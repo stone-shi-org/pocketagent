@@ -2706,21 +2706,30 @@ fleet note-write capability. On `/mcp`, `fleet_search_notes(query, hosts?, vault
 (`'search_notes'` added to `BACKEND_TOOL_ALLOWLIST` in `apps/hub/src/mcp/backend-client.ts`) using
 the existing PA-134/169 per-host `pam_` dispatch token (`ensureDispatchTokenForIdentity`), governed
 by PA-169's `scopedRegistry` and `hostRefusal` so a host-narrowed client token never dials a
-disallowed host. Each host call runs inside the shared `DispatchLimiter` with its own short
-`AbortController` timeout (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS = 5_000`) and bounded worker-pool
-concurrency (`HUB_MAX_CONCURRENT_DISPATCHES`), returning `{ results, unsupported, errors,
-hostsSearched, notice }` so a dead or older host never fails the call: HTTP `404` or MCP unknown-tool
-(`-32601` / `-32602` tool-not-found) classifies as `unsupported` rather than `errors` (the PA-70/133
-probe-not-version rule). Normalized `[0, 1]` scores (`clampScore`) are merged via
+disallowed host. Each host call runs inside a dedicated, smaller `DispatchLimiter`
+(`notesSearchLimiter`, `HUB_MAX_CONCURRENT_NOTES_SEARCHES = 4`,
+`HUB_MAX_NOTES_SEARCHES_PER_HOST = 2`, isolated from `context.limiter` so multi-host searches never
+starve `dispatch_*`/`wait` or PA-171 webhook dispatches and vice versa) with its own short
+`AbortController` timeout (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS = 5_000`), returning `{ results,
+unsupported, errors, hostsSearched, notice }` so a dead or older host never fails the call:
+`isSearchNotesUnsupportedError` (strictly scoped to the `search_notes` call site so
+`BackendMcpClient` still clears stale era verdicts and preserves original error codes/text for every
+other tool) classifies structured HTTP `404` or MCP unknown-`search_notes` errors (`-32601` /
+`-32602` tool-not-found / `isError` unknown-tool text) as `unsupported` rather than `errors` (the
+PA-70/133 probe-not-version rule). Normalized `[0, 1]` scores (`clampScore`, aligned across
+keyword-only and embedding-enabled vaults via PA-192's `combineCrossVaultScore`) are merged via
 `mergeFleetNoteResults` with a fair per-host cap (`floor(limit/H)` guaranteed share → `ceil(limit/H)`
 score-ordered expansion → unused-slot backfill → final score sort) so one large vault cannot crowd
 out smaller hosts; every hit carries `host`, `hostLabel`, `vaultId`, `vault`, `path`, and a
 Hub-origin deep link `/#/h/<hostId>/notes/<vaultId>/<path>`. On `/mcp`, matching outer backend file
-fences (`<<<FILE …>>>`) are unwrapped before re-fencing snippets with `fenceHostText(hostId, ...)`
-plus `FENCE_NOTICE`. For the browser UI, `POST /api/hub/notes/search` (`apps/hub/src/routes/notes.ts`,
-gated strictly by the Hub browser cookie session + CSRF, rejecting `phm_` tokens with `401`) fans
-out to each bound host's `POST /api/notes/search` with its `pah_` credential using the same merge,
-cap, timeout, `DispatchLimiter`, and 404→`unsupported` rules. On the frontend, `HubNotesSearch.tsx`
+fences (`<<<FILE …>>>`) are unwrapped from snippets and **every** host-supplied free-text field
+(`snippet`, `location`, `path`, `vault`, `vaultsSearched[].name`, `vaultsSearched[].degradedReason`,
+`errors[].error`, `unsupported[].reason`, `hostsSearched[].reason`) is fenced with
+`fenceHostText(hostId, ...)` plus `FENCE_NOTICE`. For the browser UI, `POST /api/hub/notes/search`
+(`apps/hub/src/routes/notes.ts`, gated strictly by the Hub browser cookie session + CSRF, rejecting
+`phm_` tokens with `401`) fans out to each bound host's `POST /api/notes/search` with its `pah_`
+credential using the same merge, cap, timeout, `notesSearchLimiter`, and 404→`unsupported` rules. On
+the frontend, `HubNotesSearch.tsx`
 powers both the compact search box on the Notes home in Hub mode (`NotesSection` in single-host view,
 shared once above the host groups in all-hosts view, hidden in standalone mode) and the dedicated
 `#/hub/notes` search page (`HubNotesSearchPage.tsx`, reachable from the Hub sidebar, `HubPage`,
@@ -3670,7 +3679,7 @@ Beyond task dispatch (PA-134), fleet administration is split across three tiers 
 existing invariants without widening the dispatch token or exposing agent install or server restart
 to an agent:
 
-- **Tier 1: Read-only fleet views (`read` scope, approval-exempt).** Seven Hub `/mcp` tools (`fleet_versions`, `fleet_drain_state`, `fleet_agent_status`, `fleet_health`, `fleet_attention`, `fleet_usage`, plus `fleet_search_notes` from PA-196) fan out across registered hosts (`hosts?: string[]`, defaulting to all bound hosts) using the existing PA-134 per-host `read`-scoped dispatch token and return per-host results alongside separate `errors` (and `unsupported` for `fleet_search_notes`) so one dead or token-less host never fails the call. `fleet_versions` calls `hostVersionStatus` from `packages/protocol/src/version-drift.ts` directly against `latestRelease` (never a second copy of semver comparison). `fleet_drain_state` calls `get_drain_state` (`GET /api/admin/drain-state`, `scope: 'read'`). `fleet_agent_status` reads `list_agents` (`setupState`, `installedVersion`, `latestVersion`, `hasUpdate`, `resolvedPath`, `officialInstall`, `otherCopies`). `fleet_health` reports live reachability, PA-73 push relay status, and credential state (`hubBind`, `dispatchToken`, `adminToken`). `fleet_attention` calls `get_attention_snapshot` (`scope: 'read'`) and returns pending approvals, failed/throttled webhook deliveries, stalled working-tree queues, and failed cron runs, each with a Hub-origin deep link (`/#/h/<hostId>/...`) and untrusted strings fenced via `fenceHostText`. `fleet_search_notes` calls `search_notes` (`BACKEND_TOOL_ALLOWLIST`), merges normalized `[0, 1]` scores with a per-host cap, reports 404/unknown-tool hosts as `unsupported`, fences snippets with `fenceHostText`, and emits `/#/h/<hostId>/notes/<vaultId>/<path>` deep links.
+- **Tier 1: Read-only fleet views (`read` scope, approval-exempt).** Seven Hub `/mcp` tools (`fleet_versions`, `fleet_drain_state`, `fleet_agent_status`, `fleet_health`, `fleet_attention`, `fleet_usage`, plus `fleet_search_notes` from PA-196) fan out across registered hosts (`hosts?: string[]`, defaulting to all bound hosts) using the existing PA-134 per-host `read`-scoped dispatch token and return per-host results alongside separate `errors` (and `unsupported` for `fleet_search_notes`) so one dead or token-less host never fails the call. `fleet_versions` calls `hostVersionStatus` from `packages/protocol/src/version-drift.ts` directly against `latestRelease` (never a second copy of semver comparison). `fleet_drain_state` calls `get_drain_state` (`GET /api/admin/drain-state`, `scope: 'read'`). `fleet_agent_status` reads `list_agents` (`setupState`, `installedVersion`, `latestVersion`, `hasUpdate`, `resolvedPath`, `officialInstall`, `otherCopies`). `fleet_health` reports live reachability, PA-73 push relay status, and credential state (`hubBind`, `dispatchToken`, `adminToken`). `fleet_attention` calls `get_attention_snapshot` (`scope: 'read'`) and returns pending approvals, failed/throttled webhook deliveries, stalled working-tree queues, and failed cron runs, each with a Hub-origin deep link (`/#/h/<hostId>/...`) and untrusted strings fenced via `fenceHostText`. `fleet_search_notes` calls `search_notes` (`BACKEND_TOOL_ALLOWLIST`), merges normalized `[0, 1]` scores with a per-host cap, reports 404/unknown-tool hosts as `unsupported`, fences all host-supplied text fields with `fenceHostText`, and emits `/#/h/<hostId>/notes/<vaultId>/<path>` deep links.
 - **Tier 2: Gated, audited config changes (separate `admin`-scoped token).** Five Hub `/mcp` tools (`update_webhook`, `update_cron_job`, `update_custom_claude_provider`, `update_planner_settings`, `provision_template`) expose only the backend's existing validated routes (`PATCH /api/webhooks/:id`, `PATCH /api/cron/jobs/:id`, `PATCH /api/custom-claude-providers/:id`, `PATCH /api/planner/settings`, and the PA-70 `Provisioner` over an MCP-backed `ProvisionTransport` calling `provision_request`). Every Tier 2 tool is mutating (`readOnlyHint: false`) and carries `_meta[MCP_APPROVAL_SCOPE_ARG_META_KEY] = 'host'` (or `'hosts'` for `provision_template`, which `PlannerChatService.effectiveMcpToolIdentity` expands into one per-host subject per entry so a batch approval must be granted for every target host in `hosts[]`, with per-host `rememberScopes: ['workspace']` only). Tier 2 never widens the PA-134 dispatch token (`HUB_FLEET_BACKEND_SCOPES` stays `['read', 'sessions', 'planner']`); instead, `FleetService.ensureAdminToken` lazily mints and verifies a separate `pam_` token with `HUB_FLEET_ADMIN_SCOPES = ['admin']` (`label: "Hub fleet admin"`), stored in `hub_hosts.mcp_admin_*` (migration #4) and revoked alongside the dispatch token on unbind/disable. Each backend route writes an `auditConfigChange` line at `warn` naming `mcp:Hub fleet admin`. Forbidden fields (`skipPermissionsEnabled`, `skipPermissions`, `yoloEnabled`, and any secret field such as `apiKey`, `botToken`, `secret`, `token`, `embeddingApiKey`, `webSearchApiKey`, `urlFetchApiKey`, `bearerToken`, `headerValue`) and creating or deleting webhooks/cron jobs are refused outright at both the Hub and backend MCP layers.
 - **Tier 3: Human-only maintenance actions on `HubPage` (no MCP tool).** Per PA-68/104 and PA-69, server restart and coding-agent installation/update remain unreachable from any agent (`apps/hub/tests/fleet-mcp-tools.test.ts` greps the Hub `/mcp` catalog to assert no restart, install, agent-update, skip-permissions, `yoloEnabled`, `force`, or secret tool or field exists). Instead, `FleetMaintenanceSection` on `HubPage` provides two operator buttons: **"Restart drained hosts"** (calls `POST /api/admin/restart` with `{ force: false }` per selected host, displays any `409 drain_blocked` blockers with deep links, and requires a separate, explicit per-host confirmation before sending `force: true`) and **"Update [agent] on hosts…"** (calls `POST /api/agents/install` with `{ id, action: 'update' }` sequentially one host at a time, streaming each host's install log).
 
@@ -4609,12 +4618,18 @@ These are load-bearing. Several were bugs first.
   existing PA-134/169 dispatch token and enforces PA-169 `scopedRegistry` / `hostRefusal` so a
   host-narrowed client token never dials disallowed hosts. The PA-135 catalog grep in
   `apps/hub/tests/fleet-mcp-tools.test.ts` asserts that no fleet note-write/edit/delete tool or
-  write field exists in the Hub `/mcp` catalog or `BACKEND_TOOL_ALLOWLIST`. Snippets returned over
-  `/mcp` are fenced with `fenceHostText` (unwrapping any matching outer backend file fence first);
-  HTTP 404 or MCP unknown-tool responses classify into `unsupported` rather than `errors`
-  (probe-not-version, PA-70/133); every fan-out runs through the shared `DispatchLimiter` with a
-  short per-host timeout (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS`); and `POST /api/hub/notes/search` is
-  strictly browser-session + CSRF only (rejecting `phm_` tokens with `401`). Asserted in
+  write field exists in the Hub `/mcp` catalog or `BACKEND_TOOL_ALLOWLIST`. Every host-supplied
+  free-text field returned over `/mcp` (`snippet`, `location`, `path`, `vault`,
+  `vaultsSearched[].name`, `vaultsSearched[].degradedReason`, `errors[].error`,
+  `unsupported[].reason`, `hostsSearched[].reason`) is fenced with `fenceHostText` (unwrapping any
+  matching outer backend file fence from snippets first); `isSearchNotesUnsupportedError` runs only
+  at the `search_notes` call site (preserving `BackendMcpClient` era-verdict resets and original
+  error messages for every other tool) to classify structured HTTP 404 or MCP unknown-tool responses
+  into `unsupported` rather than `errors` (probe-not-version, PA-70/133); every fan-out runs through
+  a dedicated, smaller `notesSearchLimiter` (`HUB_MAX_CONCURRENT_NOTES_SEARCHES = 4`,
+  `HUB_MAX_NOTES_SEARCHES_PER_HOST = 2`, never consuming Hub `dispatch_*`/`wait` slots) with a short
+  per-host timeout (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS`); and `POST /api/hub/notes/search` is strictly
+  browser-session + CSRF only (rejecting `phm_` tokens with `401`). Asserted in
   `apps/hub/tests/fleet-notes-search.test.ts`, `apps/hub/tests/fleet-mcp-tools.test.ts`,
   `apps/hub/tests/fleet-mcp-gate.test.ts`, `apps/web/src/hosts/host-status.test.ts`,
   `apps/web/src/hooks/useHashRoute.test.ts`, `apps/web/src/hosts/hub-view.test.ts`,

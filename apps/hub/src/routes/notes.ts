@@ -1,6 +1,5 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { HubNotesSearchRequest } from '@pocketagent/protocol';
-import { HUB_MAX_CONCURRENT_DISPATCHES } from '../mcp/tools.js';
 import {
   HostNotesSearchUnsupportedError,
   runFleetNotesSearch,
@@ -15,13 +14,14 @@ import {
  * `Origin` gate (never reachable with a `phm_` MCP bearer token, which gets
  * 401). Fans out directly to each enabled bound backend's `POST /api/notes/search`
  * using the host's scoped `pah_` credential — reusing the exact same merging,
- * per-host cap, `DispatchLimiter`, per-host short timeout, and probe-not-version
+ * per-host cap, dedicated Notes search `DispatchLimiter` (isolated from Hub
+ * dispatch/wait slots), per-host short timeout, and probe-not-version
  * `unsupported` classification (HTTP 404 -> `unsupported`, never `errors`) as
  * `fleet_search_notes` on `/mcp`, while returning plain (non-LLM-fenced)
- * snippets for human display in React.
+ * text for human display in React.
  */
 export const hubNotesRoutes: FastifyPluginAsync<{ timeoutMs?: number }> = async (app, opts) => {
-  const { registry, limiter, fetchImpl } = app.hub;
+  const { registry, notesSearchLimiter, fetchImpl } = app.hub;
 
   app.post('/api/hub/notes/search', async (request, reply) => {
     const parsed = HubNotesSearchRequest.safeParse(request.body);
@@ -40,15 +40,15 @@ export const hubNotesRoutes: FastifyPluginAsync<{ timeoutMs?: number }> = async 
     try {
       const result = await runFleetNotesSearch({
         registry,
-        limiter,
+        limiter: notesSearchLimiter,
         query: parsed.data.query,
         hosts: parsed.data.hosts,
         vaults: parsed.data.vaults,
         limit: parsed.data.limit,
         timeoutMs: opts.timeoutMs,
-        maxConcurrency: HUB_MAX_CONCURRENT_DISPATCHES,
+        maxConcurrency: notesSearchLimiter.maxTotal,
         signal: abort.signal,
-        fenceSnippets: false,
+        fenceHostFields: false,
         searchHost: async (row, params, signal) => {
           const credential = registry.credentialFor(row);
           if (credential === null) {

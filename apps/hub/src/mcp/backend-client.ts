@@ -62,52 +62,11 @@ export class BackendMcpError extends Error {
   override readonly name = 'BackendMcpError';
   constructor(
     message: string,
-    readonly code: 'not_allowed' | 'unreachable' | 'rejected' | 'tool_error' | 'unsupported',
+    readonly code: 'not_allowed' | 'unreachable' | 'rejected' | 'tool_error',
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
   }
-}
-
-/**
- * PA-70 / PA-133 / PA-196 probe-not-version classification for an older
- * backend that does not serve `/mcp` at all (HTTP 404). Distinguishes HTTP 404
- * from `-32001 Session not found`, which is a stale legacy session rather than
- * a missing endpoint.
- */
-function isHttp404Error(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { code?: unknown; status?: unknown; data?: { status?: unknown }; cause?: unknown };
-  const message = err instanceof Error ? err.message : String(err);
-  if (/session not found/i.test(message)) return false;
-  if (e.code === 404 || e.status === 404 || e.data?.status === 404) return true;
-  if (/\bHTTP\s*404\b|\b404\s+not found\b|\bstatus\s*(?:code\s*)?404\b|\(404\)|\b404\b/i.test(message)) return true;
-  if (e.cause && e.cause !== err && isHttp404Error(e.cause)) return true;
-  return false;
-}
-
-/**
- * PA-196 probe-not-version classification for a backend whose `/mcp` exists
- * but does not register `tool` (e.g. an older build before PA-192).
- * `@modelcontextprotocol/server` throws `InvalidParams` (`-32602`) with
- * `"Tool <name> not found"`, while other MCP servers may throw `MethodNotFound`
- * (`-32601`) or return an `isError` text saying `"unknown tool"`.
- */
-function isUnknownToolError(err: unknown, tool: string): boolean {
-  if (isHttp404Error(err)) return true;
-  const code = (err as { code?: unknown } | null)?.code;
-  const message = err instanceof Error ? err.message : String(err);
-  if (code === -32601) return true;
-  if (isUnknownToolText(message, tool)) return true;
-  return false;
-}
-
-function isUnknownToolText(text: string, tool: string): boolean {
-  if (/\bunknown tool\b/i.test(text)) return true;
-  if (/\btool\b[^\n]*\bnot found\b/i.test(text)) return true;
-  if (new RegExp(`tool\\s+["'\`]?${tool.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["'\`]?\\s+(?:is\\s+)?not\\s+(?:found|supported|registered|available)`, 'i').test(text)) {
-    return true;
-  }
-  return false;
 }
 
 export interface BackendTarget {
@@ -165,22 +124,16 @@ export class BackendMcpClient {
           { timeout: opts.timeoutMs ?? CALL_TIMEOUT_MS, ...(opts.signal ? { signal: opts.signal } : {}) },
         );
       } catch (err) {
-        if (isUnknownToolError(err, tool)) {
-          throw new BackendMcpError(`${target.hostId} does not support "${tool}".`, 'unsupported');
-        }
         // The connection worked and the call did not: drop the verdict so a
         // server that changed era since is re-probed next time. The call is
         // *not* retried — it may have run, and dispatch is not idempotent.
         this.verdicts.delete(target.hostId);
-        throw new BackendMcpError(`${tool} failed on ${target.hostId}: ${(err as Error).message}`, 'unreachable');
+        throw new BackendMcpError(`${tool} failed on ${target.hostId}: ${(err as Error).message}`, 'unreachable', {
+          cause: err,
+        });
       }
       const text = textOf(result);
-      if ('isError' in result && result.isError) {
-        if (isUnknownToolText(text, tool)) {
-          throw new BackendMcpError(text || `${target.hostId} does not support "${tool}".`, 'unsupported');
-        }
-        throw new BackendMcpError(text || `${tool} failed.`, 'tool_error');
-      }
+      if ('isError' in result && result.isError) throw new BackendMcpError(text || `${tool} failed.`, 'tool_error');
       const structured = 'structuredContent' in result ? result.structuredContent : undefined;
       if (structured && typeof structured === 'object' && !Array.isArray(structured)) {
         return structured as Record<string, unknown>;
@@ -222,15 +175,13 @@ export class BackendMcpClient {
     } catch (err) {
       this.verdicts.delete(target.hostId);
       const message = (err as Error).message;
-      if (isHttp404Error(err)) {
-        throw new BackendMcpError(`${target.hostId} does not support MCP (${message}).`, 'unsupported');
-      }
       const rejected = /\b401\b|unauthori[sz]ed/i.test(message);
       throw new BackendMcpError(
         rejected
           ? `${target.hostId} rejected the Hub's dispatch token. Re-enable the Fleet agent to mint a new one.`
           : `Could not reach ${target.hostId}'s MCP endpoint: ${message}`,
         rejected ? 'rejected' : 'unreachable',
+        { cause: err },
       );
     }
     const era = client.getProtocolEra();

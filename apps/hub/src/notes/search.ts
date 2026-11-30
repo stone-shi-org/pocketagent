@@ -26,17 +26,24 @@ import type { HostRegistry } from '../registry/store.js';
  * - **Fair score-interleaved merging with per-host cap:** one host with a huge
  *   vault cannot crowd out smaller vaults on other hosts, while unused slots
  *   still backfill up to `limit` when some hosts return fewer hits.
- * - **Bounded by `DispatchLimiter` + per-host short timeout:** a dead or hung
- *   backend aborts quickly, releases its limiter slot, and never stalls or fails
- *   the surviving hosts.
- * - **Untrusted text fencing (MCP):** every snippet returned to an LLM is
- *   fenced with `fenceHostText(hostId, ...)` after stripping any matching outer
- *   backend `<<<FILE ...>>>` wrapper so models see one clean, unclosable fence.
+ * - **Bounded by a dedicated `DispatchLimiter` + per-host short timeout:** a dead
+ *   or hung backend aborts quickly, releases its limiter slot, and never stalls
+ *   surviving hosts or consumes Hub dispatch/wait slots.
+ * - **Untrusted text fencing (MCP):** every host-supplied free-text field
+ *   returned to an LLM (`snippet`, `location`, `path`, `vault`,
+ *   `vaultsSearched[].name`, `vaultsSearched[].degradedReason`, `errors[].error`,
+ *   `unsupported[].reason`, `hostsSearched[].reason`) is fenced with
+ *   `fenceHostText(hostId, ...)` (stripping any matching outer backend
+ *   `<<<FILE ...>>>` wrapper from snippets first) so models see clean,
+ *   unclosable fences.
  */
 
 export const DEFAULT_NOTES_SEARCH_TIMEOUT_MS = 5_000;
 export const DEFAULT_FLEET_NOTES_SEARCH_LIMIT = 20;
 export const MAX_FLEET_NOTES_SEARCH_LIMIT = 50;
+/** Separate smaller ceiling for Notes search so fan-out never starves dispatch/wait slots. */
+export const HUB_MAX_CONCURRENT_NOTES_SEARCHES = 4;
+export const HUB_MAX_NOTES_SEARCHES_PER_HOST = 2;
 
 export interface HostDispatchLimiter {
   run<T>(hostId: string, fn: () => Promise<T>): Promise<T>;
@@ -48,6 +55,53 @@ export class HostNotesSearchUnsupportedError extends Error {
   constructor(message: string) {
     super(message);
   }
+}
+
+function isStructuredHttp404(err: unknown, visited = new Set<unknown>()): boolean {
+  if (!err || typeof err !== 'object' || visited.has(err)) return false;
+  visited.add(err);
+  const e = err as { code?: unknown; status?: unknown; data?: { status?: unknown }; cause?: unknown };
+  const message = err instanceof Error ? err.message : String(err);
+  // `-32001 Session not found` is a stale legacy MCP session, not a missing endpoint.
+  if (/session not found/i.test(message)) return false;
+  if (e.code === 404 || e.status === 404 || e.data?.status === 404) return true;
+  if (/\bHTTP\s*404\b|\b404\s+not found\b|\bstatus(?:\s+code)?\s*404\b/i.test(message)) return true;
+  if (e.cause && isStructuredHttp404(e.cause, visited)) return true;
+  return false;
+}
+
+const UNKNOWN_SEARCH_NOTES_TOOL_RE =
+  /\bunknown tool\b|\btool\s+["'`]?search_notes["'`]?\s+(?:is\s+)?not\s+(?:found|supported|registered|available)\b|\btool\s+not found\b/i;
+
+function isSearchNotesUnknownToolCause(err: unknown, visited = new Set<unknown>()): boolean {
+  if (!err || typeof err !== 'object' || visited.has(err)) return false;
+  visited.add(err);
+  const e = err as { code?: unknown; cause?: unknown };
+  const message = err instanceof Error ? err.message : String(err);
+  if (e.code === -32601) return true;
+  if (e.code === -32602 && UNKNOWN_SEARCH_NOTES_TOOL_RE.test(message)) return true;
+  if (e.cause && isSearchNotesUnknownToolCause(e.cause, visited)) return true;
+  return false;
+}
+
+/**
+ * PA-70 / PA-133 / PA-196 probe-not-version classification strictly scoped to
+ * the `search_notes` MCP call site. Kept out of `BackendMcpClient` so non-search
+ * tools (`dispatch_*`, `wait`, etc.) always clear stale era verdicts and retain
+ * their original error codes and messages.
+ */
+export function isSearchNotesUnsupportedError(err: unknown): boolean {
+  if (!(err instanceof BackendMcpError)) return false;
+  if (err.code === 'unreachable') {
+    const root = err.cause ?? err;
+    if (isStructuredHttp404(root)) return true;
+    if (isSearchNotesUnknownToolCause(root)) return true;
+    return false;
+  }
+  if (err.code === 'tool_error') {
+    return UNKNOWN_SEARCH_NOTES_TOOL_RE.test(err.message);
+  }
+  return false;
 }
 
 export interface RawBackendNoteHit {
@@ -77,12 +131,12 @@ export interface FleetNotesSearchOptions {
   readonly limit?: number | undefined;
   /** Short per-host timeout in ms (default `DEFAULT_NOTES_SEARCH_TIMEOUT_MS`). */
   readonly timeoutMs?: number | undefined;
-  /** Maximum concurrent host calls in the worker pool (defaults to 6, matching DispatchLimiter). */
+  /** Maximum concurrent host calls in the worker pool (defaults to `HUB_MAX_CONCURRENT_NOTES_SEARCHES`). */
   readonly maxConcurrency?: number | undefined;
   /** Caller abort signal (e.g. client disconnected). */
   readonly signal?: AbortSignal | undefined;
-  /** True for `/mcp` (`fleet_search_notes`): wraps snippets in `fenceHostText`. False for browser UI. */
-  readonly fenceSnippets: boolean;
+  /** True for `/mcp` (`fleet_search_notes`): wraps all host-supplied text fields in `fenceHostText`. False for browser UI. */
+  readonly fenceHostFields: boolean;
   /** Per-host search implementation (MCP `search_notes` or REST `POST /api/notes/search`). */
   readonly searchHost: (
     row: HubHostRow,
@@ -325,25 +379,26 @@ function selectTargetRows(
   };
 }
 
-function normalizeHostHits(
-  row: HubHostRow,
-  rawResults: unknown,
-  fenceSnippets: boolean,
-): HubNotesSearchHit[] {
+const SAFE_OPAQUE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+const SAFE_HEX_VERSION_RE = /^[0-9a-f]{1,128}$/i;
+
+function normalizeHostHits(row: HubHostRow, rawResults: unknown): HubNotesSearchHit[] {
   if (!Array.isArray(rawResults)) return [];
   const hits: HubNotesSearchHit[] = [];
   for (const item of rawResults as RawBackendNoteHit[]) {
     if (!item || typeof item !== 'object') continue;
-    const path = typeof item.path === 'string' ? item.path.trim() : '';
-    const vaultId =
+    const rawPath = typeof item.path === 'string' ? sanitizeUntrustedText(item.path).trim() : '';
+    const rawVaultId =
       typeof item.vaultId === 'string' && item.vaultId.trim().length > 0
-        ? item.vaultId.trim()
+        ? sanitizeUntrustedText(item.vaultId).trim()
         : typeof item.vault === 'string' && item.vault.trim().length > 0
-          ? item.vault.trim()
+          ? sanitizeUntrustedText(item.vault).trim()
           : '';
-    const vault =
-      typeof item.vault === 'string' && item.vault.trim().length > 0 ? item.vault.trim() : vaultId;
-    if (!path || !vaultId) continue;
+    const rawVault =
+      typeof item.vault === 'string' && item.vault.trim().length > 0
+        ? sanitizeUntrustedText(item.vault).trim()
+        : rawVaultId;
+    if (!rawPath || !rawVaultId) continue;
 
     const kind =
       typeof item.kind === 'string' && VALID_KINDS.has(item.kind)
@@ -357,40 +412,71 @@ function normalizeHostHits(
       typeof item.ordinal === 'number' && Number.isFinite(item.ordinal) && item.ordinal >= 0
         ? Math.floor(item.ordinal)
         : 0;
-    const version = typeof item.version === 'string' ? item.version : '';
+    const version = typeof item.version === 'string' ? sanitizeUntrustedText(item.version).trim() : '';
     const rawLocation = typeof item.location === 'string' ? item.location : '';
     const location = sanitizeUntrustedText(rawLocation).replace(/\s+/g, ' ').trim();
     const rawSnippet = typeof item.snippet === 'string' ? item.snippet : '';
     const unwrappedSnippet = unwrapBackendFileFence(rawSnippet);
-    const snippet = fenceSnippets
-      ? fenceHostText(row.id, unwrappedSnippet)
-      : sanitizeUntrustedText(unwrappedSnippet);
 
     hits.push({
       host: row.id,
       hostLabel: row.label,
-      vaultId,
-      vault,
-      path,
+      vaultId: rawVaultId,
+      vault: rawVault,
+      path: rawPath,
       kind,
       version,
       ordinal,
       location,
-      snippet,
+      snippet: sanitizeUntrustedText(unwrappedSnippet),
       score: clampScore(item.score),
       matchType,
-      deepLink: deepLinkNote(row.id, vaultId, path),
+      deepLink: deepLinkNote(row.id, rawVaultId, rawPath),
     });
   }
   return hits;
 }
 
-function normalizeVaultSummaries(raw: unknown): NoteSearchVaultSummary[] | undefined {
+function fenceHitForMcp(hit: HubNotesSearchHit): HubNotesSearchHit {
+  return {
+    ...hit,
+    vaultId: SAFE_OPAQUE_ID_RE.test(hit.vaultId) ? hit.vaultId : fenceHostText(hit.host, hit.vaultId),
+    vault: fenceHostText(hit.host, hit.vault),
+    path: fenceHostText(hit.host, hit.path),
+    version:
+      hit.version.length === 0 || SAFE_HEX_VERSION_RE.test(hit.version)
+        ? hit.version
+        : fenceHostText(hit.host, hit.version),
+    location: hit.location.length > 0 ? fenceHostText(hit.host, hit.location) : '',
+    snippet: fenceHostText(hit.host, hit.snippet),
+  };
+}
+
+function normalizeVaultSummaries(
+  hostId: string,
+  raw: unknown,
+  fenceHostFields: boolean,
+): NoteSearchVaultSummary[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: NoteSearchVaultSummary[] = [];
   for (const item of raw) {
     const parsed = NoteSearchVaultSummary.safeParse(item);
-    if (parsed.success) out.push(parsed.data);
+    if (!parsed.success) continue;
+    const v = parsed.data;
+    if (fenceHostFields) {
+      out.push({
+        ...v,
+        id: SAFE_OPAQUE_ID_RE.test(v.id) ? v.id : fenceHostText(hostId, v.id),
+        name: fenceHostText(hostId, v.name),
+        degradedReason: v.degradedReason !== null ? fenceHostText(hostId, v.degradedReason) : null,
+      });
+    } else {
+      out.push({
+        ...v,
+        name: sanitizeUntrustedText(v.name),
+        degradedReason: v.degradedReason !== null ? sanitizeUntrustedText(v.degradedReason) : null,
+      });
+    }
   }
   return out;
 }
@@ -468,7 +554,10 @@ export async function runFleetNotesSearch(opts: FleetNotesSearchOptions): Promis
     reason: e.error,
   }));
 
-  const maxConcurrency = Math.max(1, Math.min(rows.length || 1, Math.floor(opts.maxConcurrency ?? 6)));
+  const maxConcurrency = Math.max(
+    1,
+    Math.min(rows.length || 1, Math.floor(opts.maxConcurrency ?? HUB_MAX_CONCURRENT_NOTES_SEARCHES)),
+  );
   let nextIndex = 0;
 
   const worker = async (): Promise<void> => {
@@ -496,9 +585,9 @@ export async function runFleetNotesSearch(opts: FleetNotesSearchOptions): Promis
             opts.signal,
           ),
         );
-        const normalizedHits = normalizeHostHits(row, payload.results, opts.fenceSnippets);
+        const normalizedHits = normalizeHostHits(row, payload.results);
         hitsByHost.set(row.id, normalizedHits);
-        const vaultsSearched = normalizeVaultSummaries(payload.vaultsSearched);
+        const vaultsSearched = normalizeVaultSummaries(row.id, payload.vaultsSearched, opts.fenceHostFields);
         hostsSearched.push({
           host: row.id,
           label: row.label,
@@ -507,10 +596,7 @@ export async function runFleetNotesSearch(opts: FleetNotesSearchOptions): Promis
           ...(vaultsSearched ? { vaultsSearched } : {}),
         });
       } catch (err) {
-        if (
-          err instanceof HostNotesSearchUnsupportedError ||
-          (err instanceof BackendMcpError && err.code === 'unsupported')
-        ) {
+        if (err instanceof HostNotesSearchUnsupportedError) {
           const reason = err.message || `${row.label} does not support Notes search (upgrade host).`;
           unsupported.push({ host: row.id, label: row.label, reason });
           hostsSearched.push({
@@ -537,16 +623,29 @@ export async function runFleetNotesSearch(opts: FleetNotesSearchOptions): Promis
 
   await Promise.all(Array.from({ length: maxConcurrency }, () => worker()));
 
-  const results = mergeFleetNoteResults(hitsByHost, limit);
-  unsupported.sort((a, b) => a.host.localeCompare(b.host));
-  errors.sort((a, b) => a.host.localeCompare(b.host));
-  hostsSearched.sort((a, b) => a.host.localeCompare(b.host));
+  const merged = mergeFleetNoteResults(hitsByHost, limit);
+  const results = opts.fenceHostFields ? merged.map(fenceHitForMcp) : merged;
+  const finalUnsupported = opts.fenceHostFields
+    ? unsupported.map((u) => ({ ...u, reason: fenceHostText(u.host, u.reason) }))
+    : unsupported;
+  const finalErrors = opts.fenceHostFields
+    ? errors.map((e) => ({ ...e, error: fenceHostText(e.host, e.error) }))
+    : errors;
+  const finalHostsSearched = opts.fenceHostFields
+    ? hostsSearched.map((h) =>
+        h.reason !== undefined ? { ...h, reason: fenceHostText(h.host, h.reason) } : h,
+      )
+    : hostsSearched;
+
+  finalUnsupported.sort((a, b) => a.host.localeCompare(b.host));
+  finalErrors.sort((a, b) => a.host.localeCompare(b.host));
+  finalHostsSearched.sort((a, b) => a.host.localeCompare(b.host));
 
   return {
     query,
     results,
-    unsupported,
-    errors,
-    hostsSearched,
+    unsupported: finalUnsupported,
+    errors: finalErrors,
+    hostsSearched: finalHostsSearched,
   };
 }

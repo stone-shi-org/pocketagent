@@ -25,7 +25,7 @@ import { HubMcpAttachService } from './mcp/attach.js';
 import { WebhookRoutingService } from './mcp/webhook-routing.js';
 import { HubMcpServer } from './mcp/server.js';
 import { HubMcpTokenStore } from './mcp/tokens.js';
-import { DispatchLimiter } from './mcp/tools.js';
+import { createNotesSearchLimiter, DispatchLimiter } from './mcp/tools.js';
 import { hubFleetRoutes } from './routes/fleet.js';
 import { hubMcpTokenRoutes } from './routes/mcp-tokens.js';
 import { hubNotesRoutes } from './routes/notes.js';
@@ -95,6 +95,8 @@ export interface HubContext {
   readonly mcpServer: HubMcpServer;
   readonly backendMcp: BackendMcpClient;
   readonly limiter: DispatchLimiter;
+  /** PA-196: separate, smaller limiter for Notes search fan-out so dispatch/wait slots are never starved. */
+  readonly notesSearchLimiter: DispatchLimiter;
   readonly fleet: FleetService;
   /** PA-169: the Hub's `/mcp` offered to sessions on each backend. */
   readonly mcpAttach: HubMcpAttachService;
@@ -181,6 +183,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const mcpTokens = new HubMcpTokenStore(db);
   const backendMcp = new BackendMcpClient(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {});
   const limiter = new DispatchLimiter();
+  const notesSearchLimiter = createNotesSearchLimiter();
   const fleetRef: { current?: FleetService } = {};
   const webhookRoutingRef: { current?: WebhookRoutingService } = {};
   const mcpServer = new HubMcpServer({
@@ -188,6 +191,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       registry,
       client: backendMcp,
       limiter,
+      notesSearchLimiter,
       latestRelease: config.latestRelease,
       pushRelay,
       templates,
@@ -243,6 +247,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     mcpServer,
     backendMcp,
     limiter,
+    notesSearchLimiter,
     fleet,
     mcpAttach,
     webhookRouting,

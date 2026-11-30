@@ -25,8 +25,11 @@ import { FENCE_NOTICE, fenceApproval, fenceHostText, fenceTurnResult } from './f
 import type { HubMcpPrincipal } from './tokens.js';
 import {
   DEFAULT_FLEET_NOTES_SEARCH_LIMIT,
+  HUB_MAX_CONCURRENT_NOTES_SEARCHES,
+  HUB_MAX_NOTES_SEARCHES_PER_HOST,
   HostNotesSearchUnsupportedError,
   MAX_FLEET_NOTES_SEARCH_LIMIT,
+  isSearchNotesUnsupportedError,
   runFleetNotesSearch,
   searchHostWithVaultSubset,
 } from '../notes/search.js';
@@ -67,6 +70,12 @@ export interface FleetToolDeps {
   readonly registry: HostRegistry;
   readonly client: BackendMcpClient;
   readonly limiter: DispatchLimiter;
+  /**
+   * PA-196: separate, smaller `DispatchLimiter` for Notes search fan-out so
+   * multi-host searches never starve `dispatch_*`/`wait` or PA-171 webhook
+   * dispatches (and in-flight dispatches never fail healthy search hosts).
+   */
+  readonly notesSearchLimiter?: DispatchLimiter;
   readonly latestRelease?: string | null;
   readonly pushRelay?: PushNotificationRelay;
   readonly templates?: TemplateStore;
@@ -101,24 +110,39 @@ export interface FleetToolDefinition {
   readonly handler: (deps: FleetToolDeps, ctx: FleetToolContext, args: Record<string, unknown>) => Promise<unknown>;
 }
 
+export interface DispatchLimiterOptions {
+  readonly maxTotal?: number;
+  readonly maxPerHost?: number;
+  readonly kindLabel?: string;
+}
+
 /**
  * Counts work in flight per host and overall. A refusal names the cap, so the
  * model can wait on what it already started instead of retrying blind.
  */
 export class DispatchLimiter {
+  readonly maxTotal: number;
+  readonly maxPerHost: number;
+  private readonly kindLabel: string;
   private total = 0;
   private readonly perHost = new Map<string, number>();
 
+  constructor(opts: DispatchLimiterOptions = {}) {
+    this.maxTotal = opts.maxTotal ?? HUB_MAX_CONCURRENT_DISPATCHES;
+    this.maxPerHost = opts.maxPerHost ?? HUB_MAX_DISPATCHES_PER_HOST;
+    this.kindLabel = opts.kindLabel ?? 'dispatch or wait';
+  }
+
   async run<T>(hostId: string, fn: () => Promise<T>): Promise<T> {
     const mine = this.perHost.get(hostId) ?? 0;
-    if (this.total >= HUB_MAX_CONCURRENT_DISPATCHES) {
+    if (this.total >= this.maxTotal) {
       throw new Error(
-        `The Hub already has ${HUB_MAX_CONCURRENT_DISPATCHES} dispatch or wait calls in flight. Wait for one to finish first.`,
+        `The Hub already has ${this.maxTotal} ${this.kindLabel} calls in flight. Wait for one to finish first.`,
       );
     }
-    if (mine >= HUB_MAX_DISPATCHES_PER_HOST) {
+    if (mine >= this.maxPerHost) {
       throw new Error(
-        `The Hub already has ${HUB_MAX_DISPATCHES_PER_HOST} dispatch or wait calls in flight to ${hostId}. Wait for one to finish first.`,
+        `The Hub already has ${this.maxPerHost} ${this.kindLabel} calls in flight to ${hostId}. Wait for one to finish first.`,
       );
     }
     this.total += 1;
@@ -136,6 +160,14 @@ export class DispatchLimiter {
   inFlight(): number {
     return this.total;
   }
+}
+
+export function createNotesSearchLimiter(): DispatchLimiter {
+  return new DispatchLimiter({
+    maxTotal: HUB_MAX_CONCURRENT_NOTES_SEARCHES,
+    maxPerHost: HUB_MAX_NOTES_SEARCHES_PER_HOST,
+    kindLabel: 'notes search',
+  });
 }
 
 const hostArg = {
@@ -1174,17 +1206,18 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
           ? Math.max(1, Math.min(MAX_FLEET_NOTES_SEARCH_LIMIT, Math.floor(args.limit)))
           : DEFAULT_FLEET_NOTES_SEARCH_LIMIT;
 
+      const searchLimiter = deps.notesSearchLimiter ?? deps.limiter;
       const res = await runFleetNotesSearch({
         registry: deps.registry,
-        limiter: deps.limiter,
+        limiter: searchLimiter,
         query,
         ...(hosts && hosts.length > 0 ? { hosts } : {}),
         ...(vaults && vaults.length > 0 ? { vaults } : {}),
         limit,
         timeoutMs: deps.notesSearchTimeoutMs,
-        maxConcurrency: HUB_MAX_CONCURRENT_DISPATCHES,
+        maxConcurrency: searchLimiter.maxTotal,
         signal: ctx.signal,
-        fenceSnippets: true,
+        fenceHostFields: true,
         searchHost: async (row, params, signal, timeoutMs) => {
           let target: BackendTarget;
           try {
@@ -1196,18 +1229,27 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
             }
             throw err;
           }
-          return searchHostWithVaultSubset(params, (subsetVaults) =>
-            deps.client.call(
-              target,
-              'search_notes',
-              {
-                query: params.query,
-                ...(subsetVaults ? { vaults: subsetVaults } : {}),
-                limit: params.limit,
-              },
-              { depth: ctx.depth, signal, timeoutMs },
-            ),
-          );
+          return searchHostWithVaultSubset(params, async (subsetVaults) => {
+            try {
+              return await deps.client.call(
+                target,
+                'search_notes',
+                {
+                  query: params.query,
+                  ...(subsetVaults ? { vaults: subsetVaults } : {}),
+                  limit: params.limit,
+                },
+                { depth: ctx.depth, signal, timeoutMs },
+              );
+            } catch (err) {
+              if (isSearchNotesUnsupportedError(err)) {
+                throw new HostNotesSearchUnsupportedError(
+                  `${row.label} does not support Notes search (upgrade host).`,
+                );
+              }
+              throw err;
+            }
+          });
         },
       });
       return {

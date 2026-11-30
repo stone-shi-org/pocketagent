@@ -309,10 +309,13 @@ async function main() {
     (fullRes.data?.results ?? []).every(
       (r) =>
         /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.snippet) &&
+        /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.vault) &&
+        /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.path) &&
+        (r.location === '' || /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.location)) &&
         !r.snippet.includes('<<<END deadbeef>>>') &&
         r.deepLink.startsWith(`/#/h/${r.host}/notes/`),
     ),
-    'every snippet is fenced with fenceHostText and carries a Hub deep link',
+    'every host-supplied field (snippet, vault, path, location) is fenced with fenceHostText and carries a Hub deep link',
   );
 
   const macOnlyMcp = await apiJson(hubUrl, hubCookie, 'POST', '/api/hub/mcp/tokens', {
@@ -420,8 +423,10 @@ async function main() {
       !degradedMcp.isError &&
         (degradedMcp.data?.results?.length ?? 0) > 0 &&
         degradedMcp.data.results.every((r) => r.host === 'dev01') &&
-        (degradedMcp.data?.errors ?? []).some((e) => e.host === 'mac01'),
-      'fleet_search_notes returns dev01 results plus error entry for dead mac01',
+        (degradedMcp.data?.errors ?? []).some(
+          (e) => e.host === 'mac01' && /^<<<HOST mac01 [0-9a-f]{16}>>>\n/.test(e.error),
+        ),
+      'fleet_search_notes returns dev01 results plus fenced error entry for dead mac01',
     );
 
     await page.goto(`${hubUrl}/#/hub/notes`, { waitUntil: 'networkidle' });
