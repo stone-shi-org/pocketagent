@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   ATTACHED_FILE_NOTE_PREFIX,
+  ATTACHED_IMAGE_NOTE_PREFIX,
+  NOTE_SELECTION_DATA_PREAMBLE,
   appendNoteContextToPrompt,
   clampSelectionText,
   formatNoteContextBlock,
+  isNoContextSlashCommand,
   MAX_NOTE_CONTEXT_SELECTION_CHARS,
   parseAttachedFileNotes,
   parseNoteContextBlock,
+  splitTrailingAttachedImageNotes,
 } from '@pocketagent/protocol';
 
 describe('PA-191 protocol note context helpers', () => {
@@ -38,6 +42,7 @@ describe('PA-191 protocol note context helpers', () => {
     });
     expect(single).toContain('[Current note: Inbox/Ideas.md]');
     expect(single).toContain('[Selected text: Inbox/Ideas.md (line 7)]');
+    expect(single).toContain(NOTE_SELECTION_DATA_PREAMBLE);
     expect(parseNoteContextBlock(single)).toEqual({
       text: 'Tighten this sentence',
       noteContext: {
@@ -143,18 +148,49 @@ describe('PA-191 protocol note context helpers', () => {
     expect(parsed.noteContext?.selection?.truncatedChars).toBe(250);
   });
 
-  it('never appends note context to slash commands', () => {
+  it('omits note context for built-in control slash commands while preserving it for custom slash commands', () => {
     const ctx = {
       notePath: 'Welcome.md',
       selection: { notePath: 'Welcome.md', text: 'selected', startLine: 1, endLine: 1 },
     };
+    expect(isNoContextSlashCommand('/clear')).toBe(true);
+    expect(isNoContextSlashCommand('/compact focus on tasks')).toBe(true);
+    expect(isNoContextSlashCommand('  /context')).toBe(true);
+    expect(isNoContextSlashCommand('/mcp')).toBe(true);
+    expect(isNoContextSlashCommand('/review explain this')).toBe(false);
+    expect(isNoContextSlashCommand('/explain')).toBe(false);
+
     expect(appendNoteContextToPrompt('/clear', ctx)).toBe('/clear');
     expect(appendNoteContextToPrompt('/compact focus on tasks', ctx)).toBe('/compact focus on tasks');
     expect(appendNoteContextToPrompt('  /context', ctx)).toBe('  /context');
+
+    const custom = appendNoteContextToPrompt('/review explain this', ctx);
+    expect(custom).toContain('/review explain this');
+    expect(custom).toContain('[Current note: Welcome.md]');
+    expect(custom).toContain('[Selected text: Welcome.md (line 1)]');
+    expect(custom).toContain(NOTE_SELECTION_DATA_PREAMBLE);
+    expect(parseNoteContextBlock(custom).text).toBe('/review explain this');
   });
 
-  it('interoperates cleanly when [Attached file saved to: ...] follows the note context block', () => {
-    const withNote = appendNoteContextToPrompt('Compare this PDF with my note', {
+  it('parses legacy selection blocks without the data-boundary preamble for backward compatibility', () => {
+    const legacy =
+      'Tighten this\n\n[Current note: Projects/Plan.md]\n[Selected text: Projects/Plan.md (lines 2-3)]\n```text\nline two\nline three\n```';
+    expect(parseNoteContextBlock(legacy)).toEqual({
+      text: 'Tighten this',
+      noteContext: {
+        notePath: 'Projects/Plan.md',
+        selection: {
+          notePath: 'Projects/Plan.md',
+          text: 'line two\nline three',
+          startLine: 2,
+          endLine: 3,
+        },
+      },
+    });
+  });
+
+  it('interoperates cleanly when [Attached image saved to: ...] and [Attached file saved to: ...] follow the note context block', () => {
+    const withNote = appendNoteContextToPrompt('Compare this screenshot and PDF with my note', {
       notePath: 'Meeting Notes/Q4 Plan.md',
       selection: {
         notePath: 'Meeting Notes/Q4 Plan.md',
@@ -163,13 +199,21 @@ describe('PA-191 protocol note context helpers', () => {
         endLine: 4,
       },
     });
-    const withAttachment = `${withNote}\n\n${ATTACHED_FILE_NOTE_PREFIX}.pocketagent/uploads/spec.pdf]`;
+    const withImageAndFile =
+      `${withNote}\n\n` +
+      `${ATTACHED_IMAGE_NOTE_PREFIX}.pocketagent/attachments/attachment_1_ab.png]\n` +
+      `${ATTACHED_FILE_NOTE_PREFIX}.pocketagent/uploads/spec.pdf]`;
 
-    const afterFiles = parseAttachedFileNotes(withAttachment);
+    const afterFiles = parseAttachedFileNotes(withImageAndFile);
     expect(afterFiles.paths).toEqual(['.pocketagent/uploads/spec.pdf']);
 
-    const afterNote = parseNoteContextBlock(afterFiles.text);
-    expect(afterNote.text).toBe('Compare this PDF with my note');
+    const afterImage = splitTrailingAttachedImageNotes(afterFiles.text);
+    expect(afterImage.imageNotes).toEqual([
+      `${ATTACHED_IMAGE_NOTE_PREFIX}.pocketagent/attachments/attachment_1_ab.png]`,
+    ]);
+
+    const afterNote = parseNoteContextBlock(afterImage.text);
+    expect(afterNote.text).toBe('Compare this screenshot and PDF with my note');
     expect(afterNote.noteContext).toEqual({
       notePath: 'Meeting Notes/Q4 Plan.md',
       selection: {

@@ -81,6 +81,8 @@ export interface AgentPaneProps {
   onDismissNoteChip?: () => void;
   onDismissSelectionChip?: () => void;
   onRestoreNoteChip?: () => void;
+  /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
+  onPromptSent?: () => void;
   /** PA-191: vault root path to derive per-turn changed-file chips. */
   vaultRootPath?: string;
   onOpenChangedFileNote?: (relPath: string) => void;
@@ -105,6 +107,23 @@ const CODING_STARTER_PROMPTS = [
 ];
 
 /**
+ * PA-191: Live-listen mic capture must only run in the active/visible pane
+ * instance so two mounted copies of the same session (e.g. a vault panel and
+ * a full desktop tab) never capture two mics or send duplicate voice prompts.
+ */
+export function shouldCaptureAgentVoice(active: boolean, serverVoiceModeEnabled: boolean): boolean {
+  return active && serverVoiceModeEnabled;
+}
+
+/**
+ * PA-191: TTS talk-back playback must only enqueue audio in the active pane
+ * instance so a hidden copy never speaks a reply twice.
+ */
+export function shouldPlayAgentTts(active: boolean): boolean {
+  return active;
+}
+
+/**
  * Shared structured coding-agent chat pane used by both the full-page
  * `AgentPage` route and the Notes vault side panel (`VaultChatPanel`, PA-191).
  */
@@ -120,6 +139,7 @@ export function AgentPane({
   onDismissNoteChip,
   onDismissSelectionChip,
   onRestoreNoteChip,
+  onPromptSent,
   vaultRootPath,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
@@ -259,6 +279,18 @@ export function AgentPane({
     onTurnCompleteRef.current = onTurnComplete;
   }, [onTurnComplete]);
 
+  // PA-191: track pane visibility inside the long-lived WS connection closure
+  // without reconnecting the socket when switching desktop tabs or collapsing
+  // the vault side panel.
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const reconcileActiveVoiceRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    activeRef.current = active;
+    reconcileActiveVoiceRef.current?.();
+  }, [active]);
+
   useEffect(() => {
     onStatusChange?.({
       status,
@@ -286,22 +318,30 @@ export function AgentPane({
     ttsQueueRef.current = ttsQueue;
     let liveListen: LiveListenController | null = null;
     let liveListenStarting = false;
-    // The most recently requested state, kept separate from `liveListen`
-    // itself (which only reflects a *committed* controller) — `start()` can
-    // take a few hundred ms (the mic permission prompt), and a
-    // `voice_mode_changed(false)` landing during that window must not be
-    // lost just because there was nothing yet to stop.
+    // The most recently requested local capture state, kept separate from
+    // `liveListen` itself (which only reflects a *committed* controller) —
+    // `start()` can take a few hundred ms (the mic permission prompt), and a
+    // `voice_mode_changed(false)` or tab-hide landing during that window must
+    // not be lost just because there was nothing yet to stop.
     let desiredLiveListen = false;
+    // The server's authoritative voice-mode toggle for this session, separate
+    // from `desiredLiveListen` (which is gated on `activeRef.current`).
+    let serverVoiceModeEnabled = false;
 
     /**
      * Reconciles the real `LiveListenController` (a live mic stream) with
-     * the server's authoritative toggle state — called from every place
-     * that learns what that state is (`onAttached`, `onStatus`,
-     * `onVoiceModeChanged`), not just the toggle click, so a session that
-     * already had live-listen on when this tab attached actually starts
-     * capturing rather than only showing the indicator.
+     * `shouldCaptureAgentVoice(active, serverVoiceModeEnabled)`. Called whenever
+     * server voice state arrives (`onAttached`, `onStatus`, `onVoiceModeChanged`)
+     * AND whenever `active` flips (tab switch / side-panel collapse).
+     *
+     * When stopping locally because this pane became hidden (`notifyServerStop:
+     * false`), we silence local mic + audio WITHOUT sending `stop_speech` to
+     * the server so another active copy of the same session keeps voice intact.
      */
-    async function syncLiveListen(shouldBeOn: boolean): Promise<void> {
+    async function syncLiveListen(
+      shouldBeOn: boolean,
+      opts: { notifyServerStop?: boolean } = {},
+    ): Promise<void> {
       desiredLiveListen = shouldBeOn;
       // PA-83: the speaker is decided here, *before* the two convergence
       // guards below — those are about whether the mic controller already
@@ -326,13 +366,11 @@ export function AgentPane({
         const controller = liveListen;
         liveListen = null;
         setMicLevel(0);
-        // The local queue is already muted above; this is the server half —
-        // its pump still holds every sentence pushed before the toggle and
-        // would go on synthesizing them. The `voice_mode` handler cancels
-        // for the same reason, making this belt-and-suspenders rather than
-        // the only thing standing between a switched-off stream and a
-        // reply that keeps reading itself out.
-        conn.sendStopSpeech();
+        // The local queue is already muted above; notify the server half only
+        // when voice mode itself turned off, not when merely hiding this pane.
+        if (opts.notifyServerStop !== false) {
+          conn.sendStopSpeech();
+        }
         await controller?.stop();
         return;
       }
@@ -507,9 +545,19 @@ export function AgentPane({
         liveListenStarting = false;
         // Converges any request that arrived mid-start (a no-op if nothing
         // changed — `syncLiveListen` itself checks that first).
-        if (desiredLiveListen !== (liveListen !== null)) void syncLiveListen(desiredLiveListen);
+        if (desiredLiveListen !== (liveListen !== null)) {
+          void syncLiveListen(desiredLiveListen, { notifyServerStop: !serverVoiceModeEnabled });
+        }
       }
     }
+
+    reconcileActiveVoiceRef.current = () => {
+      const wantCapture = shouldCaptureAgentVoice(activeRef.current, serverVoiceModeEnabled);
+      void syncLiveListen(wantCapture, { notifyServerStop: false });
+      if (!shouldPlayAgentTts(activeRef.current)) {
+        ttsQueue.stop();
+      }
+    };
 
     const conn = new TerminalConnection({
       // The socket is bound to *this pane's* host, not to whichever host the
@@ -524,8 +572,11 @@ export function AgentPane({
           setStatus(info.status);
           setFatal(null);
           setMissing(false);
+          serverVoiceModeEnabled = info.voiceModeEnabled;
           setLiveListenActive(info.voiceModeEnabled);
-          void syncLiveListen(info.voiceModeEnabled);
+          void syncLiveListen(shouldCaptureAgentVoice(activeRef.current, info.voiceModeEnabled), {
+            notifyServerStop: !info.voiceModeEnabled,
+          });
         },
         onStatus: (next, info) => {
           setStatus(next);
@@ -538,8 +589,11 @@ export function AgentPane({
           if (info) {
             latestTitle = info.title;
             setSession(info);
+            serverVoiceModeEnabled = info.voiceModeEnabled;
             setLiveListenActive(info.voiceModeEnabled);
-            void syncLiveListen(info.voiceModeEnabled);
+            void syncLiveListen(shouldCaptureAgentVoice(activeRef.current, info.voiceModeEnabled), {
+              notifyServerStop: !info.voiceModeEnabled,
+            });
           }
         },
         // PA-20 Phase 2: broadcast to every tab attached to this session,
@@ -548,13 +602,17 @@ export function AgentPane({
         // of truth rather than the toggle click optimistically flipping
         // local state.
         onVoiceModeChanged: (enabled) => {
+          serverVoiceModeEnabled = enabled;
           setLiveListenActive(enabled);
-          void syncLiveListen(enabled);
+          void syncLiveListen(shouldCaptureAgentVoice(activeRef.current, enabled), {
+            notifyServerStop: !enabled,
+          });
         },
         // PA-20 Phase 3: one sentence's synthesized reply audio. `data` is
         // empty on the pure end-of-turn marker — `TtsPlaybackQueue.enqueue`
         // already no-ops on that, so nothing needs filtering here.
         onTtsAudio: (chunk) => {
+          if (!shouldPlayAgentTts(activeRef.current)) return;
           ttsQueue.enqueue(chunk.data, chunk.sampleRateHz);
         },
         onAgentEvent: (event) => {
@@ -564,7 +622,7 @@ export function AgentPane({
           // `VoiceTtsService.mutedUntilNextTurn` uses on the server. Without
           // it the local queue would stay muted for the rest of the session
           // once anything ever stopped it.
-          if (event.kind === 'user_prompt') ttsQueue.arm();
+          if (event.kind === 'user_prompt' && shouldPlayAgentTts(activeRef.current)) ttsQueue.arm();
           if (event.kind === 'rate_limit' && event.resetsAt === null) {
             // agy reports the exhaustion in its turn stream but puts the reset
             // schedule in `/usage`; use the already-cached endpoint rather
@@ -659,8 +717,13 @@ export function AgentPane({
     void ensureNotificationPermission();
 
     const onMicChange = (): void => {
-      if (desiredLiveListen && liveListen) {
-        void syncLiveListen(false).then(() => syncLiveListen(true));
+      if (desiredLiveListen && liveListen && activeRef.current) {
+        void syncLiveListen(false, { notifyServerStop: false }).then(() => {
+          if (shouldCaptureAgentVoice(activeRef.current, serverVoiceModeEnabled)) {
+            return syncLiveListen(true);
+          }
+          return undefined;
+        });
       }
     };
     if (typeof window !== 'undefined') {
@@ -668,6 +731,7 @@ export function AgentPane({
     }
 
     return () => {
+      reconcileActiveVoiceRef.current = null;
       if (typeof window !== 'undefined') {
         window.removeEventListener(MIC_CHANGE_EVENT, onMicChange);
       }
@@ -1246,9 +1310,11 @@ export function AgentPane({
         onSelectPrompt={(text) => {
           const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext));
           if (alive) {
-            sendPrompt(outgoing);
+            if (sendPrompt(outgoing)) onPromptSent?.();
           } else {
-            void resumeAndSend(outgoing);
+            void resumeAndSend(outgoing).then((ok) => {
+              if (ok) onPromptSent?.();
+            });
           }
         }}
       />
@@ -1326,6 +1392,7 @@ export function AgentPane({
         onDismissNoteChip={onDismissNoteChip}
         onDismissSelectionChip={onDismissSelectionChip}
         onRestoreNoteChip={onRestoreNoteChip}
+        onPromptSent={onPromptSent}
         supportsVoiceInput={voiceEnabled}
         onTranscribeVoice={
           voiceEnabled ? (audio) => api.transcribeVoice(sessionId, audio).then((res) => res.text) : undefined

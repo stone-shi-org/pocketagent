@@ -10,8 +10,29 @@ import type {
   NoteVaultInfo,
   PlannerChat,
   ProjectListResponse,
+  SessionInfo,
 } from '@pocketagent/protocol';
 import { authHeaders, createTestApp, TEST_AGENT_ID, type TestApp } from './helpers.js';
+
+let fakeStructuredSeq = 0;
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: () => {
+    fakeStructuredSeq += 1;
+    const sid = `sess-vault-panel-${fakeStructuredSeq}`;
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'system', subtype: 'init', session_id: sid };
+        await new Promise(() => {});
+      },
+      interrupt: async () => {},
+      setPermissionMode: async () => {},
+      supportedModels: async () => [],
+      supportedCommands: async () => [],
+      setModel: async () => {},
+      applyFlagSettings: async () => {},
+    };
+  },
+}));
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, {
@@ -531,5 +552,111 @@ describe('PA-191 (Notes 4): vault side-panel chat listing, approvals & live-relo
     expect(
       extCompare.diffLines?.some((l) => l.type === 'add' && l.text.includes('Phase 3 (added by coding agent)')),
     ).toBe(true);
+  });
+
+  it('creates real structured coding sessions in a vault and worktree via POST /api/sessions with default approval gate while excluding terminal sessions from /chats', async () => {
+    const t: TestApp = await createTestApp({ MAX_SESSIONS: '10' });
+    cleanups.push(() => t.cleanup());
+
+    const createVaultRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/notes/vaults',
+      headers: authHeaders(t.cookie),
+      payload: {
+        mode: 'new',
+        name: 'Coding Panel Vault',
+        parentDir: t.workspaceRoot,
+        folderName: 'coding-panel-vault',
+      },
+    });
+    expect(createVaultRes.statusCode).toBe(201);
+    const vault = createVaultRes.json() as NoteVaultInfo;
+
+    fs.writeFileSync(path.join(vault.path, 'Index.md'), '# Index\n');
+    git(vault.path, ['add', '-A']);
+    git(vault.path, ['commit', '-m', 'Initial vault commit']);
+
+    const wtRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/worktrees`,
+      headers: authHeaders(t.cookie),
+      payload: { branchName: 'reorg/panel-test' },
+    });
+    expect(wtRes.statusCode).toBe(201);
+    const wtCwd = (wtRes.json() as { cwd: string }).cwd;
+
+    // 1. Start a structured coding session from the vault panel (exact payload VaultChatPanel sends).
+    const startMainRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(t.cookie),
+      payload: {
+        agent: 'claude',
+        cwd: vault.path,
+        cols: 80,
+        rows: 24,
+        transport: 'structured',
+      },
+    });
+    expect(startMainRes.statusCode, startMainRes.body).toBe(201);
+    const mainSession = startMainRes.json() as SessionInfo;
+    expect(mainSession.transport).toBe('structured');
+    expect(mainSession.cwd).toBe(vault.path);
+    // Invariant: skipPermissions defaults strictly to false.
+    expect(mainSession.skipPermissionsEnabled).toBe(false);
+
+    // 2. Start a second structured coding session in the vault's reorganization worktree.
+    const startWtRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(t.cookie),
+      payload: {
+        agent: 'claude',
+        cwd: wtCwd,
+        cols: 80,
+        rows: 24,
+        transport: 'structured',
+      },
+    });
+    expect(startWtRes.statusCode, startWtRes.body).toBe(201);
+    const wtSession = startWtRes.json() as SessionInfo;
+    expect(wtSession.skipPermissionsEnabled).toBe(false);
+
+    // 3. Start a real terminal-transport session in the same vault (must NOT appear in panel /chats).
+    const startTermRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(t.cookie),
+      payload: {
+        agent: TEST_AGENT_ID,
+        cwd: vault.path,
+        cols: 80,
+        rows: 24,
+        transport: 'terminal',
+      },
+    });
+    expect(startTermRes.statusCode, startTermRes.body).toBe(201);
+    const termSession = startTermRes.json() as SessionInfo;
+    expect(termSession.transport).toBe('terminal');
+
+    // 4. Verify GET /api/notes/vaults/:id/chats lists both structured sessions and excludes the terminal session.
+    const chatsRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/chats`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(chatsRes.statusCode).toBe(200);
+    const chats = chatsRes.json() as NoteVaultChatsResponse;
+
+    const sessionIds = chats.codingChats.map((c) => c.sessionId);
+    expect(sessionIds).toContain(mainSession.id);
+    expect(sessionIds).toContain(wtSession.id);
+    expect(sessionIds).not.toContain(termSession.id);
+    expect(chats.codingChats.every((c) => c.transport === 'structured')).toBe(true);
+
+    const wtRow = chats.codingChats.find((c) => c.sessionId === wtSession.id);
+    expect(wtRow?.worktreeBranch).toBe('reorg/panel-test');
+    const mainRow = chats.codingChats.find((c) => c.sessionId === mainSession.id);
+    expect(mainRow?.worktreeBranch).toBeNull();
   });
 });

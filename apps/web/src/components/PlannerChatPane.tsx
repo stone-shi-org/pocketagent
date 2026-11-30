@@ -104,6 +104,8 @@ export interface PlannerChatPaneProps {
   lockedDocWorkspaceId?: string;
   /** PA-191: live vault auto-approve & version-store state for immediate standing disclosure. */
   vaultInfo?: { name: string; autoApproveEdits: boolean; versionStoreAvailable: boolean };
+  /** PA-191: called when freshly fetched workspace state updates auto-approve or version-store status. */
+  onDocWorkspaceSynced?: (info: { autoApproveEdits: boolean; versionStoreAvailable: boolean }) => void;
   /** PA-191: live vault file paths for `@note` mention autocomplete. */
   vaultFiles?: readonly string[];
   /** PA-191: live IDE-style current-note and selection context chips. */
@@ -111,6 +113,8 @@ export interface PlannerChatPaneProps {
   onDismissNoteChip?: () => void;
   onDismissSelectionChip?: () => void;
   onRestoreNoteChip?: () => void;
+  /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
+  onPromptSent?: () => void;
   /** Optional override for empty-chat starter prompt chips. */
   starterPrompts?: readonly { label: string; prompt: string }[];
   onOpenChangedFileNote?: (relPath: string) => void;
@@ -266,6 +270,47 @@ function formatArtifactDate(timestamp: number | string): string {
  * two, since `PermissionDecision` has no workspace/global concept of its
  * own. A full drag/minimize `ApprovalSheet` mirror is future scope.
  */
+export interface AutoApproveWorkspaceSummary {
+  name: string;
+  autoApproveEdits: boolean;
+  versionStoreAvailable: boolean;
+}
+
+/**
+ * PA-143 / PA-191: Resolves the workspace metadata used for the standing
+ * "Auto-approve edits is enabled" disclosure. Always prefers the freshly
+ * fetched `attachedDocWorkspace` over page-load `vaultInfo` so turning
+ * auto-approve on from a full-page chat or another device surfaces the
+ * mandatory warning immediately; `vaultInfo` is only a placeholder while the
+ * initial workspace fetch is still in flight.
+ */
+export function resolveEffectiveAutoApproveWorkspace(
+  attachedDocWorkspace: Pick<DocWorkspace, 'name' | 'autoApproveEdits' | 'versionStoreAvailable'> | null,
+  vaultInfo: AutoApproveWorkspaceSummary | null | undefined,
+  lockedDocWorkspaceId: string | undefined,
+  attachedDocWorkspaceId: string | null,
+): AutoApproveWorkspaceSummary | null {
+  if (attachedDocWorkspace) {
+    return {
+      name: attachedDocWorkspace.name,
+      autoApproveEdits: attachedDocWorkspace.autoApproveEdits,
+      versionStoreAvailable: attachedDocWorkspace.versionStoreAvailable !== false,
+    };
+  }
+  if (
+    vaultInfo &&
+    lockedDocWorkspaceId &&
+    (!attachedDocWorkspaceId || attachedDocWorkspaceId === lockedDocWorkspaceId)
+  ) {
+    return {
+      name: vaultInfo.name,
+      autoApproveEdits: vaultInfo.autoApproveEdits,
+      versionStoreAvailable: vaultInfo.versionStoreAvailable,
+    };
+  }
+  return null;
+}
+
 export function PlannerChatPane({
   chatId,
   active = true,
@@ -276,11 +321,13 @@ export function PlannerChatPane({
   embedded = false,
   lockedDocWorkspaceId,
   vaultInfo,
+  onDocWorkspaceSynced,
   vaultFiles,
   noteContext = null,
   onDismissNoteChip,
   onDismissSelectionChip,
   onRestoreNoteChip,
+  onPromptSent,
   starterPrompts: starterPromptsOverride,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
@@ -471,6 +518,13 @@ export function PlannerChatPane({
   }, []);
 
   const shouldStream = active && isDocumentVisible;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  useEffect(() => {
+    if (!active) {
+      ttsQueueRef.current?.stop();
+    }
+  }, [active]);
   // PA-36: this page had no "gone" detection at all before — a deleted chat
   // silently rendered as `chat === null` / "Untitled chat" with an empty
   // transcript, same failure shape `ChatPreviewPage`'s own `missing` state
@@ -574,6 +628,73 @@ export function PlannerChatPane({
   useEffect(() => {
     void refreshDocWorkspaceFiles();
   }, [refreshDocWorkspaceFiles]);
+
+  // PA-191: Sync local vault auto-approve toggles from `NotesVaultPage` into
+  // `docWorkspaces` immediately so the standing disclosure updates without
+  // waiting for the next server round-trip.
+  const prevVaultAutoApproveRef = useRef<{ autoApproveEdits: boolean; versionStoreAvailable: boolean } | null>(null);
+  useEffect(() => {
+    if (!lockedDocWorkspaceId || !vaultInfo) return;
+    const prev = prevVaultAutoApproveRef.current;
+    prevVaultAutoApproveRef.current = {
+      autoApproveEdits: vaultInfo.autoApproveEdits,
+      versionStoreAvailable: vaultInfo.versionStoreAvailable,
+    };
+    if (!prev) return;
+    if (
+      prev.autoApproveEdits === vaultInfo.autoApproveEdits &&
+      prev.versionStoreAvailable === vaultInfo.versionStoreAvailable
+    ) {
+      return;
+    }
+    setDocWorkspaces((list) => {
+      const existing = list.find((w) => w.id === lockedDocWorkspaceId);
+      if (
+        !existing ||
+        (existing.autoApproveEdits === vaultInfo.autoApproveEdits &&
+          (existing.versionStoreAvailable !== false) === vaultInfo.versionStoreAvailable)
+      ) {
+        return list;
+      }
+      return list.map((w) =>
+        w.id === lockedDocWorkspaceId
+          ? {
+              ...w,
+              autoApproveEdits: vaultInfo.autoApproveEdits,
+              versionStoreAvailable: vaultInfo.versionStoreAvailable,
+            }
+          : w,
+      );
+    });
+  }, [lockedDocWorkspaceId, vaultInfo?.autoApproveEdits, vaultInfo?.versionStoreAvailable]);
+
+  // PA-191: Propagate fresher server workspace flags back up to `NotesVaultPage`
+  // when auto-approve was changed from a full-page chat or another device.
+  const onDocWorkspaceSyncedRef = useRef(onDocWorkspaceSynced);
+  onDocWorkspaceSyncedRef.current = onDocWorkspaceSynced;
+  useEffect(() => {
+    if (!lockedDocWorkspaceId || !attachedDocWorkspace || attachedDocWorkspace.id !== lockedDocWorkspaceId) return;
+    const freshAuto = attachedDocWorkspace.autoApproveEdits;
+    const freshVersionStore = attachedDocWorkspace.versionStoreAvailable !== false;
+    if (
+      vaultInfo &&
+      vaultInfo.autoApproveEdits === freshAuto &&
+      vaultInfo.versionStoreAvailable === freshVersionStore
+    ) {
+      return;
+    }
+    onDocWorkspaceSyncedRef.current?.({
+      autoApproveEdits: freshAuto,
+      versionStoreAvailable: freshVersionStore,
+    });
+  }, [
+    lockedDocWorkspaceId,
+    attachedDocWorkspace?.id,
+    attachedDocWorkspace?.autoApproveEdits,
+    attachedDocWorkspace?.versionStoreAvailable,
+    vaultInfo?.autoApproveEdits,
+    vaultInfo?.versionStoreAvailable,
+  ]);
 
   // Poll while background document extraction is active
   useEffect(() => {
@@ -974,7 +1095,9 @@ export function PlannerChatPane({
   const onStreamEvent = useCallback(
     (event: AgentEvent): void => {
       if (event.kind === 'tts_audio') {
-        ttsQueueRef.current?.enqueue(event.chunk.data, event.chunk.sampleRateHz);
+        if (activeRef.current) {
+          ttsQueueRef.current?.enqueue(event.chunk.data, event.chunk.sampleRateHz);
+        }
         return;
       }
       // PA-122: a snapshot of the queue, not part of the transcript.
@@ -1029,14 +1152,18 @@ export function PlannerChatPane({
     };
   }, [chatId, shouldStream, onStreamEvent]);
 
-  // PA-76: Refetch chat and transcript when tab becomes active/visible again.
+  // PA-76 + PA-191: Refetch chat, transcript, and attached doc workspace state
+  // when the tab or vault panel becomes active/visible again so standing
+  // disclosures (like auto-approve edits) reflect any changes made elsewhere.
   const wasStreaming = useRef(shouldStream);
   useEffect(() => {
     if (shouldStream && !wasStreaming.current) {
       void load();
+      void refreshDocWorkspaces();
+      void refreshDocWorkspaceFiles();
     }
     wasStreaming.current = shouldStream;
-  }, [shouldStream, load]);
+  }, [shouldStream, load, refreshDocWorkspaces, refreshDocWorkspaceFiles]);
 
   const pending = transcript?.pending[0] ?? null;
   // PA-178: this chat's shared browser, and any request for a person to use it.
@@ -1095,20 +1222,12 @@ export function PlannerChatPane({
     });
   }, [onStatusChange, isChatBusy, transcript?.pending.length, chat?.title]);
 
-  const effectiveAutoApproveWorkspace =
-    vaultInfo && lockedDocWorkspaceId && attachedDocWorkspaceId === lockedDocWorkspaceId
-      ? {
-          name: vaultInfo.name,
-          autoApproveEdits: vaultInfo.autoApproveEdits,
-          versionStoreAvailable: vaultInfo.versionStoreAvailable,
-        }
-      : attachedDocWorkspace
-        ? {
-            name: attachedDocWorkspace.name,
-            autoApproveEdits: attachedDocWorkspace.autoApproveEdits,
-            versionStoreAvailable: attachedDocWorkspace.versionStoreAvailable !== false,
-          }
-        : null;
+  const effectiveAutoApproveWorkspace = resolveEffectiveAutoApproveWorkspace(
+    attachedDocWorkspace,
+    vaultInfo,
+    lockedDocWorkspaceId,
+    attachedDocWorkspaceId,
+  );
   // PA-99: PromptBox manages its own busy state (swapping send into stop).
   // PA-122: no longer disabled while an approval is pending — a message typed
   // then is queued behind the approval, which still waits for its own answer.
@@ -1997,7 +2116,7 @@ export function PlannerChatPane({
               starterPrompts={starterPromptsOverride ?? starterPrompts}
               onSelectPrompt={(text) => {
                 const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext));
-                void handleSend(outgoing);
+                if (handleSend(outgoing)) onPromptSent?.();
               }}
               onUndoTurn={(turnId) => void handleUndoTurn(turnId, false)}
               undoingTurnId={undoingTurnId}
@@ -2284,6 +2403,7 @@ export function PlannerChatPane({
         onDismissNoteChip={onDismissNoteChip}
         onDismissSelectionChip={onDismissSelectionChip}
         onRestoreNoteChip={onRestoreNoteChip}
+        onPromptSent={onPromptSent}
         supportsVoiceInput={voiceEnabled}
         onTranscribeVoice={
           voiceEnabled

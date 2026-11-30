@@ -4,6 +4,7 @@ import {
   LIMITS,
   PROTOCOL_VERSION,
   appendSpokenSummaryInstruction,
+  attachedImageNote,
   SERVER_PROTOCOL_RANGE,
   isSupportedProtocolVersion,
   WsCloseCode,
@@ -678,7 +679,7 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
             try {
               if (sent.image) {
                 const relPath = saveAttachmentToWorkspace(session.spec.cwd, sent.image);
-                notes.push(`[Attached image saved to: ${relPath}]`);
+                notes.push(attachedImageNote(relPath));
               }
               // The note is the agent's only way to learn the file exists, and
               // the one thing that survives a queued re-send (PA-11 persists the

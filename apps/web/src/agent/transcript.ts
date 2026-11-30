@@ -3,6 +3,7 @@ import {
   displayNameForLandedPath,
   parseAttachedFileNotes,
   parseNoteContextBlock,
+  splitTrailingAttachedImageNotes,
   stripSpokenSummaryInstruction,
 } from '@pocketagent/protocol';
 import type {
@@ -104,9 +105,22 @@ export function userPromptView(event: { text: string; attachments?: PromptAttach
     };
   }
   const parsedFiles = parseAttachedFileNotes(shown);
-  const parsedNote = parseNoteContextBlock(parsedFiles.text);
+  // PA-191: on coding-agent prompts with an inline image, `ws/index.ts` appends
+  // `[Attached image saved to: …]` after the client's trailing note-context
+  // block. Peel any trailing image notes before parsing note context, then keep
+  // them in the displayed text (matching non-note inline-image prompts).
+  const splitImages = splitTrailingAttachedImageNotes(parsedFiles.text);
+  const parsedNote = parseNoteContextBlock(splitImages.text);
+  const finalText =
+    parsedNote.noteContext && splitImages.imageNotes.length > 0
+      ? parsedNote.text
+        ? `${parsedNote.text}\n\n${splitImages.imageNotes.join('\n')}`
+        : splitImages.imageNotes.join('\n')
+      : parsedNote.noteContext
+        ? parsedNote.text
+        : parsedFiles.text;
   return {
-    text: parsedNote.text,
+    text: finalText,
     ...(parsedNote.noteContext ? { rawText: parsedFiles.text, noteContext: parsedNote.noteContext } : {}),
     files: parsedFiles.paths.map((p) => ({ name: displayNameForLandedPath(p), path: p })),
   };

@@ -815,4 +815,52 @@ describe('PA-191 note & selection prompt context parsing', () => {
       expect(item.noteContext).toEqual({ notePath: 'Inbox/Brief.md', selection: null });
     }
   });
+
+  it('parses trailing note & selection context even when coding-agent inline image notes follow it', async () => {
+    const {
+      ATTACHED_FILE_NOTE_PREFIX,
+      ATTACHED_IMAGE_NOTE_PREFIX,
+      appendNoteContextToPrompt,
+      appendSpokenSummaryInstruction,
+    } = await import('@pocketagent/protocol');
+
+    const withNote = appendNoteContextToPrompt('Describe how this diagram fits my note', {
+      notePath: 'Architecture/Overview.md',
+      selection: {
+        notePath: 'Architecture/Overview.md',
+        text: '## Data Flow\nDraft section',
+        startLine: 5,
+        endLine: 6,
+      },
+    });
+    const imageLine = `${ATTACHED_IMAGE_NOTE_PREFIX}.pocketagent/attachments/attachment_1_ab.png]`;
+    const wireWithImage = appendSpokenSummaryInstruction(
+      `${withNote}\n\n${imageLine}\n${ATTACHED_FILE_NOTE_PREFIX}.pocketagent/attachments/spec.pdf]`,
+    );
+
+    const state = applyEvent(emptyTranscript(), {
+      kind: 'user_prompt',
+      id: 'u-note-img-1',
+      text: wireWithImage,
+      image: { mediaType: 'image/png', data: 'iVBORw0KGgo=' },
+    });
+    const item = state.items[0];
+    expect(item?.type).toBe('text');
+    if (item?.type === 'text') {
+      expect(item.text).toBe(`Describe how this diagram fits my note\n\n${imageLine}`);
+      expect(item.text).not.toContain('[Current note:');
+      expect(item.text).not.toContain('[Selected text:');
+      expect(item.rawText).toBe(`${withNote}\n\n${imageLine}`);
+      expect(item.files).toEqual([{ name: 'spec.pdf', path: '.pocketagent/attachments/spec.pdf' }]);
+      expect(item.noteContext).toEqual({
+        notePath: 'Architecture/Overview.md',
+        selection: {
+          notePath: 'Architecture/Overview.md',
+          text: '## Data Flow\nDraft section',
+          startLine: 5,
+          endLine: 6,
+        },
+      });
+    }
+  });
 });

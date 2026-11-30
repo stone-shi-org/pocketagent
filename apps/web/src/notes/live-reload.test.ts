@@ -220,4 +220,64 @@ describe('classifyVaultEvent (PA-189)', () => {
       { kind: 'update_sync_status', status: syncStatus },
     ]);
   });
+
+  it('reloads a clean open note in place after edits from BOTH Pocket Agent and coding agents (PA-191 AC)', () => {
+    const pocketEdit: NoteVaultEvent = {
+      type: 'file_changed',
+      vaultId: 'v1',
+      path: 'Welcome.md',
+      version: 'sha-pocket-v2',
+      size: 64,
+      mtimeMs: 1_700_000_010_000,
+      actor: 'agent:planner-chat-42',
+      actorLabel: 'Vault Editor',
+      changedAt: 1_700_000_010_000,
+    };
+    const pocketActions = classifyVaultEvent(pocketEdit, baseState);
+    expect(pocketActions).toContainEqual({ kind: 'refresh_tree' });
+    expect(pocketActions).toContainEqual({
+      kind: 'reload_active_in_place',
+      path: 'Welcome.md',
+      version: 'sha-pocket-v2',
+    });
+
+    const codingEdit: NoteVaultEvent = {
+      type: 'file_changed',
+      vaultId: 'v1',
+      path: 'Welcome.md',
+      version: 'sha-coding-v3',
+      size: 80,
+      mtimeMs: 1_700_000_020_000,
+      actor: 'external',
+      actorLabel: 'external',
+      changedAt: 1_700_000_020_000,
+    };
+    const codingActions = classifyVaultEvent(codingEdit, {
+      ...baseState,
+      currentVersion: 'sha-pocket-v2',
+    });
+    expect(codingActions).toContainEqual({ kind: 'refresh_tree' });
+    expect(codingActions).toContainEqual({
+      kind: 'reload_active_in_place',
+      path: 'Welcome.md',
+      version: 'sha-coding-v3',
+    });
+
+    // When the user has unsaved edits, coding-agent edits also open a conflict banner rather than overwriting.
+    const dirtyCodingActions = classifyVaultEvent(codingEdit, {
+      ...baseState,
+      isDirty: true,
+    });
+    expect(dirtyCodingActions.some((a) => a.kind === 'reload_active_in_place')).toBe(false);
+    expect(dirtyCodingActions).toContainEqual({
+      kind: 'show_modified_conflict',
+      path: 'Welcome.md',
+      detail: {
+        currentVersion: 'sha-coding-v3',
+        actor: 'external',
+        actorLabel: 'external',
+        changedAt: 1_700_000_020_000,
+      },
+    });
+  });
 });

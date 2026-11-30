@@ -29,6 +29,8 @@ export interface ChatPreviewPaneProps {
   onDismissNoteChip?: () => void;
   onDismissSelectionChip?: () => void;
   onRestoreNoteChip?: () => void;
+  /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
+  onPromptSent?: () => void;
   /** PA-191: vault root path to derive per-turn changed-file chips. */
   vaultRootPath?: string;
   onOpenChangedFileNote?: (relPath: string) => void;
@@ -51,6 +53,7 @@ export function ChatPreviewPane({
   onDismissNoteChip,
   onDismissSelectionChip,
   onRestoreNoteChip,
+  onPromptSent,
   vaultRootPath,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
@@ -296,6 +299,7 @@ export function ChatPreviewPane({
           onDismissNoteChip={onDismissNoteChip}
           onDismissSelectionChip={onDismissSelectionChip}
           onRestoreNoteChip={onRestoreNoteChip}
+          onPromptSent={onPromptSent}
         />
       )}
     </div>

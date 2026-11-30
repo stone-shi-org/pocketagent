@@ -1615,11 +1615,33 @@ function normalizeCodexItem(itemRaw: unknown, phase: 'started' | 'completed'): A
   }
 
   if (type === 'fileChange') {
-    // Never observed live (see this section's own doc comment) — the
-    // approval-request params only carry an `itemId` back-reference, not the
-    // file/diff itself, so there is nothing more specific to show yet.
+    const rawChanges = Array.isArray(itemRaw.changes)
+      ? itemRaw.changes
+          .filter((entry): entry is Record<string, unknown> => isRecord(entry) && typeof entry.path === 'string')
+          .map((entry) => ({
+            path: entry.path as string,
+            ...(typeof entry.kind === 'string' ? { kind: entry.kind } : {}),
+            ...(typeof entry.diff === 'string' ? { diff: entry.diff } : {}),
+          }))
+      : [];
     if (phase === 'started') {
-      return [{ kind: 'tool_use', id, name: 'fileChange', input: {}, summary: 'Edit file', filePath: null }];
+      const firstPath = rawChanges.length === 1 ? rawChanges[0]!.path : null;
+      const summary =
+        rawChanges.length === 1
+          ? `Edit ${rawChanges[0]!.path}`
+          : rawChanges.length > 1
+            ? `Edit ${rawChanges.length} files`
+            : 'Edit file';
+      return [
+        {
+          kind: 'tool_use',
+          id,
+          name: 'fileChange',
+          input: rawChanges.length > 0 ? { changes: rawChanges } : {},
+          summary,
+          filePath: firstPath,
+        },
+      ];
     }
     return [
       {

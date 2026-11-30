@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   chatDotState,
   plannerChatDotState,
@@ -72,6 +72,41 @@ export function highestDotState(states: readonly (ChatDotState | null)[]): ChatD
   return best;
 }
 
+/**
+ * PA-191: Computes the vault panel's aggregate status dot. `livePaneDot` only
+ * applies while a pane is actually mounted (`view === 'chat' && hasActiveChat`),
+ * so unmounting a pane or returning to the chat list never leaves a stale dot.
+ */
+export function computeVaultAggregateDot(
+  rowDots: readonly (ChatDotState | null)[],
+  view: 'list' | 'chat' | 'new',
+  hasActiveChat: boolean,
+  livePaneDot: ChatDotState | null,
+): ChatDotState | null {
+  const effectiveLiveDot = view === 'chat' && hasActiveChat ? livePaneDot : null;
+  return highestDotState([...rowDots, effectiveLiveDot]);
+}
+
+/**
+ * PA-191: Determines whether promoting the panel's current chat to a full tab
+ * can proceed and which full-view target it opens. When a target is returned,
+ * `VaultChatPanel` detaches the side-panel pane first so two copies of the same
+ * session/chat are never mounted simultaneously.
+ */
+export function resolvePromoteToFullTab(
+  activeChat: VaultActiveChatRef | null,
+  hasOpenFullSession: boolean,
+): { kind: 'pocket'; chatId: string } | { kind: 'coding-session'; sessionId: string } | null {
+  if (!activeChat) return null;
+  if (activeChat.kind === 'pocket') {
+    return { kind: 'pocket', chatId: activeChat.chatId };
+  }
+  if (activeChat.kind === 'coding-session' && hasOpenFullSession) {
+    return { kind: 'coding-session', sessionId: activeChat.sessionId };
+  }
+  return null;
+}
+
 type UnifiedVaultChatRow =
   | {
       kind: 'coding';
@@ -97,6 +132,8 @@ export interface VaultChatPanelProps {
   onDismissNoteChip: () => void;
   onDismissSelectionChip: () => void;
   onRestoreNoteChip: () => void;
+  /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
+  onPromptSent?: () => void;
   /** True only when the vault tab is active AND the chat panel is visible. */
   panelVisible: boolean;
   /** Triggered by Vault Actions or worktree buttons to open New Chat in a specific mode. */
@@ -127,6 +164,7 @@ export function VaultChatPanel({
   onDismissNoteChip,
   onDismissSelectionChip,
   onRestoreNoteChip,
+  onPromptSent,
   panelVisible,
   launchRequest = null,
   onVaultUpdated,
@@ -184,9 +222,62 @@ export function VaultChatPanel({
     (next: VaultActiveChatRef | null) => {
       setActiveChatState(next);
       saveVaultActiveChat(endpoint.id, vault.id, next);
-      if (next === null) setLivePaneDot(null);
+      setLivePaneDot(null);
     },
     [endpoint.id, vault.id],
+  );
+
+  const activeChatKey =
+    activeChat === null
+      ? null
+      : activeChat.kind === 'pocket'
+        ? `pocket:${activeChat.chatId}`
+        : activeChat.kind === 'coding-session'
+          ? `coding-session:${activeChat.sessionId}`
+          : `coding-preview:${activeChat.conversationId}`;
+
+  // PA-191: Reset `livePaneDot` whenever the active pane unmounts (switching
+  // back to the list, opening New Chat, or switching to a different chat).
+  useEffect(() => {
+    setLivePaneDot(null);
+  }, [view, activeChatKey]);
+
+  // PA-191: Keep latest vault flags fresh when opening the New Chat launcher
+  // (e.g. if `autoApproveEdits` was toggled from a full-page chat or another device).
+  const vaultRef = useRef(vault);
+  vaultRef.current = vault;
+  useEffect(() => {
+    if (view !== 'new' || !panelVisible) return;
+    let cancelled = false;
+    void api
+      .getVault(vault.id)
+      .then((fresh) => {
+        if (!cancelled) onVaultUpdated(fresh);
+      })
+      .catch(() => {
+        // Non-fatal refresh.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, view, panelVisible, vault.id, onVaultUpdated]);
+
+  const handleDocWorkspaceSynced = useCallback(
+    (info: { autoApproveEdits: boolean; versionStoreAvailable: boolean }) => {
+      const cur = vaultRef.current;
+      if (
+        cur.autoApproveEdits === info.autoApproveEdits &&
+        cur.versionStoreAvailable === info.versionStoreAvailable
+      ) {
+        return;
+      }
+      onVaultUpdated({
+        ...cur,
+        autoApproveEdits: info.autoApproveEdits,
+        versionStoreAvailable: info.versionStoreAvailable,
+      });
+    },
+    [onVaultUpdated],
   );
 
   // Re-initialize active chat when switching vaults
@@ -348,8 +439,14 @@ export function VaultChatPanel({
   }, [unifiedRows, filter]);
 
   const aggregateDot = useMemo(
-    () => highestDotState([...unifiedRows.map((r) => r.dot), livePaneDot]),
-    [unifiedRows, livePaneDot],
+    () =>
+      computeVaultAggregateDot(
+        unifiedRows.map((r) => r.dot),
+        view,
+        activeChat !== null,
+        livePaneDot,
+      ),
+    [unifiedRows, view, activeChat, livePaneDot],
   );
 
   useEffect(() => {
@@ -567,11 +664,17 @@ export function VaultChatPanel({
   }, [setActiveChat, refreshChats]);
 
   const openCurrentInFullTab = (): void => {
-    if (!activeChat) return;
-    if (activeChat.kind === 'pocket') {
-      onOpenFullPlannerChat(activeChat.chatId);
-    } else if (activeChat.kind === 'coding-session' && onOpenFullSession) {
-      onOpenFullSession(activeChat.sessionId);
+    const target = resolvePromoteToFullTab(activeChat, Boolean(onOpenFullSession));
+    if (!target) return;
+    // PA-191: Detach the embedded pane before opening the full desktop tab so
+    // two mounted copies of the same session/chat never double-capture voice or
+    // double-play TTS while the vault tab stays mounted in the background.
+    setActiveChat(null);
+    setView('list');
+    if (target.kind === 'pocket') {
+      onOpenFullPlannerChat(target.chatId);
+    } else if (onOpenFullSession) {
+      onOpenFullSession(target.sessionId);
     }
   };
 
@@ -992,6 +1095,7 @@ export function VaultChatPanel({
               onDismissNoteChip={onDismissNoteChip}
               onDismissSelectionChip={onDismissSelectionChip}
               onRestoreNoteChip={onRestoreNoteChip}
+              onPromptSent={onPromptSent}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
@@ -1015,6 +1119,7 @@ export function VaultChatPanel({
               onDismissNoteChip={onDismissNoteChip}
               onDismissSelectionChip={onDismissSelectionChip}
               onRestoreNoteChip={onRestoreNoteChip}
+              onPromptSent={onPromptSent}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
@@ -1037,11 +1142,13 @@ export function VaultChatPanel({
                 autoApproveEdits: vault.autoApproveEdits,
                 versionStoreAvailable: vault.versionStoreAvailable,
               }}
+              onDocWorkspaceSynced={handleDocWorkspaceSynced}
               vaultFiles={vaultFiles}
               noteContext={noteContext}
               onDismissNoteChip={onDismissNoteChip}
               onDismissSelectionChip={onDismissSelectionChip}
               onRestoreNoteChip={onRestoreNoteChip}
+              onPromptSent={onPromptSent}
               starterPrompts={VAULT_STARTER_PROMPTS}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}

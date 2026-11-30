@@ -11,6 +11,7 @@ import {
 import {
   appendNoteContextToPrompt,
   isAutoApprovingAgentMode,
+  isNoContextSlashCommand,
   LIMITS,
   type AgentModeInfo,
   type EffortLevel,
@@ -290,6 +291,12 @@ interface Props {
   onDismissNoteChip?: () => void;
   onDismissSelectionChip?: () => void;
   onRestoreNoteChip?: () => void;
+  /**
+   * PA-191: invoked once a prompt has actually been accepted/sent (e.g. so
+   * `NotesVaultPage` clears one-shot selection context and never silently
+   * re-sends an earlier selection on subsequent turns).
+   */
+  onPromptSent?: () => void;
   /** @internal Test-only initial voice recording state (PA-138). */
   initialVoiceRecording?: boolean;
   /** @internal Test-only initial voice RMS level (PA-138). */
@@ -344,6 +351,36 @@ export function mentionFragment(text: string): string | null {
  */
 export function formatMentionInsertion(filePath: string): string {
   return /\s/.test(filePath) ? `@"${filePath}" ` : `@${filePath} `;
+}
+
+/**
+ * PA-191: replaces the trailing `@<fragment>` mention in `composerText` with a
+ * formatted workspace file mention. Exported pure so `@note` autocomplete
+ * wiring is directly testable.
+ */
+export function applyMentionPick(composerText: string, filePath: string): string {
+  const formatted = formatMentionInsertion(filePath);
+  return composerText.replace(/(^|\s)@"?[^\s@"]*$/, (_match, lead: string) => `${lead}${formatted}`);
+}
+
+/**
+ * PA-191: builds the exact outgoing prompt string handed to `onSend`, combining
+ * the user's typed text with any non-dismissed note/selection context chips and
+ * enforcing `maxInputChars`. Kept pure so both `PromptBox` and tests exercise
+ * the exact same submission rule.
+ */
+export function composeOutgoingPrompt(
+  typedText: string,
+  noteContext: ActiveNoteContext | null | undefined,
+  maxInputChars = LIMITS.maxInputChars,
+): { outgoing: string; contextApplied: boolean; tooLong: boolean } {
+  const effective = buildEffectiveNotePromptContext(noteContext);
+  const outgoing = appendNoteContextToPrompt(typedText, effective);
+  return {
+    outgoing,
+    contextApplied: outgoing !== typedText,
+    tooLong: outgoing.length > maxInputChars,
+  };
 }
 
 /** PA-142: matches workspace file paths against `@<fragment>`. */
@@ -414,6 +451,7 @@ export function PromptBox({
   onDismissNoteChip,
   onDismissSelectionChip,
   onRestoreNoteChip,
+  onPromptSent,
   initialVoiceRecording = false,
   initialVoiceLevel = 0,
   initialTranscribing = false,
@@ -458,12 +496,17 @@ export function PromptBox({
   const canAttach = supportsImageAttachment || supportsFiles;
   const fileBlock = filesBlockSend(pendingFiles);
   const hasAttachment = attachedImage !== null || pendingFiles.length > 0;
-  const effectiveNoteContext = useMemo(() => buildEffectiveNotePromptContext(noteContext), [noteContext]);
-  const hasNoteContextUi = Boolean(
-    noteContext &&
-      ((noteContext.notePath && (noteContext.includeNotePath || Boolean(onRestoreNoteChip))) ||
-        (noteContext.includeSelection && noteContext.selection && noteContext.selection.text.length > 0)),
-  );
+  // PA-191: hide pending note-context chips whenever the typed text invokes a
+  // built-in control slash command (`/clear`, `/compact`, `/context`, `/mcp`,
+  // etc.) so the UI never displays a chip that `appendNoteContextToPrompt` omits.
+  const noteContextSuppressed = isNoContextSlashCommand(text);
+  const hasNoteContextUi =
+    !noteContextSuppressed &&
+    Boolean(
+      noteContext &&
+        ((noteContext.notePath && (noteContext.includeNotePath || Boolean(onRestoreNoteChip))) ||
+          (noteContext.includeSelection && noteContext.selection && noteContext.selection.text.length > 0)),
+    );
 
   // An upload still running when the composer goes away has nobody to hand
   // its id to.
@@ -689,6 +732,7 @@ export function PromptBox({
     }
     setText('');
     clearAttachments();
+    onPromptSent?.();
   }
 
   function send(): void {
@@ -702,8 +746,8 @@ export function PromptBox({
       );
       return;
     }
-    const outgoing = appendNoteContextToPrompt(value, effectiveNoteContext);
-    if (outgoing.length > LIMITS.maxInputChars) {
+    const composed = composeOutgoingPrompt(value, noteContext, LIMITS.maxInputChars);
+    if (composed.tooLong) {
       setAttachError(
         `Prompt plus attached note context exceeds the ${LIMITS.maxInputChars.toLocaleString()} character limit. Remove the selection chip or shorten the prompt.`,
       );
@@ -711,7 +755,7 @@ export function PromptBox({
     }
     setAttachError(null);
     void unlockAudioContext();
-    const sent = onSend(outgoing, attachedImage ?? undefined, sendableIds());
+    const sent = onSend(composed.outgoing, attachedImage ?? undefined, sendableIds());
     if (typeof sent === 'boolean') {
       if (sent) recordSentAndClear(value);
     } else {
@@ -860,15 +904,15 @@ export function PromptBox({
         setText(fullText);
         return;
       }
-      const outgoing = appendNoteContextToPrompt(fullText, effectiveNoteContext);
-      if (outgoing.length > LIMITS.maxInputChars) {
+      const composed = composeOutgoingPrompt(fullText, noteContext, LIMITS.maxInputChars);
+      if (composed.tooLong) {
         setAttachError(
           `Prompt plus attached note context exceeds the ${LIMITS.maxInputChars.toLocaleString()} character limit. Remove the selection chip or shorten the prompt.`,
         );
         setText(fullText);
         return;
       }
-      const sent = await onSend(outgoing, attachedImage ?? undefined, sendableIds());
+      const sent = await onSend(composed.outgoing, attachedImage ?? undefined, sendableIds());
       if (sent) {
         recordSentAndClear(fullText);
       } else {
@@ -920,8 +964,7 @@ export function PromptBox({
   }
 
   function pickMention(filePath: string): void {
-    const formatted = formatMentionInsertion(filePath);
-    setText((prev) => prev.replace(/(^|\s)@"?[^\s@"]*$/, (_match, lead: string) => `${lead}${formatted}`));
+    setText((prev) => applyMentionPick(prev, filePath));
     setDismissed(false);
     ref.current?.focus();
   }

@@ -687,6 +687,9 @@ export function NotesVaultPage({
       setSaveError(null);
       setNoteError(null);
       setSaveState('saved');
+      // PA-191: External reload changed the note buffer; drop any earlier
+      // selection so stale line numbers/text are never attached to a prompt.
+      setNoteSelection(null);
 
       const nextCursor = preserveCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd);
       if (isDesktopRef.current && modeRef.current !== 'read' && cmEditorRef.current) {
@@ -1197,9 +1200,30 @@ export function NotesVaultPage({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [active, doc, mode, cancelDebounce, runSave, setChatPanelOpen, loadLinkIndexData]);
 
+  const handleChatPromptSent = useCallback(() => {
+    // PA-191: Selection context is one-shot per prompt so subsequent prompts
+    // never silently re-send up to 8,000 chars of an earlier selection.
+    setNoteSelection(null);
+    setSelectionChipDismissed(false);
+  }, []);
+
+  const flushDirtyDraftForChat = useCallback(() => {
+    // PA-191: When focus moves into the AI chat panel while the open note has a
+    // debounced unsaved draft, flush the save immediately so disk line numbers
+    // match the editor's current selection before the agent reads the file.
+    if (!activePathRef.current || !isMarkdownPath(activePathRef.current)) return;
+    if (conflictRef.current || inFlightSaveRef.current) return;
+    if (draftRef.current !== savedContentRef.current) {
+      cancelDebounce();
+      void runSave();
+    }
+  }, [cancelDebounce, runSave]);
+
   const handleDraftChange = (nextValue: string): void => {
     setDraft(nextValue);
     draftRef.current = nextValue;
+    // PA-191: Editing invalidates previously captured selection line numbers.
+    setNoteSelection(null);
     if (conflictRef.current) return;
     if (nextValue === savedContentRef.current) {
       cancelDebounce();
@@ -2830,6 +2854,7 @@ export function NotesVaultPage({
               className="notes-chat-panel"
               style={{ width: chatPanelWidth }}
               aria-label="Vault AI chat"
+              onFocus={flushDirtyDraftForChat}
             >
               <VaultChatPanel
                 vault={vault}
@@ -2838,6 +2863,7 @@ export function NotesVaultPage({
                 onDismissNoteChip={() => setNoteChipDismissed(true)}
                 onDismissSelectionChip={() => setSelectionChipDismissed(true)}
                 onRestoreNoteChip={() => setNoteChipDismissed(false)}
+                onPromptSent={handleChatPromptSent}
                 panelVisible={active && chatPanelOpen}
                 launchRequest={chatLaunchRequest}
                 onVaultUpdated={setVault}
@@ -2862,6 +2888,7 @@ export function NotesVaultPage({
           role="dialog"
           aria-modal="true"
           aria-label="Vault AI chat"
+          onFocus={flushDirtyDraftForChat}
         >
           <VaultChatPanel
             vault={vault}
@@ -2870,6 +2897,7 @@ export function NotesVaultPage({
             onDismissNoteChip={() => setNoteChipDismissed(true)}
             onDismissSelectionChip={() => setSelectionChipDismissed(true)}
             onRestoreNoteChip={() => setNoteChipDismissed(false)}
+            onPromptSent={handleChatPromptSent}
             panelVisible={active && chatPanelOpen}
             launchRequest={chatLaunchRequest}
             onVaultUpdated={setVault}

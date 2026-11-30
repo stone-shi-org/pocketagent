@@ -61,6 +61,15 @@ function normalizeSlashes(p: string): string {
 }
 
 /**
+ * On macOS `/var`, `/tmp`, and `/etc` are symlinks to `/private/var`,
+ * `/private/tmp`, and `/private/etc`. Strip the `/private` alias on both sides
+ * so canonical `realpath` vault roots and uncanonical tool paths still match.
+ */
+function stripMacPrivatePrefix(p: string): string {
+  return p.replace(/^\/private(\/(?:var|tmp|etc)(?:\/|$))/, '$1');
+}
+
+/**
  * Resolves a tool call's `filePath` into a clean vault-relative POSIX path, or
  * returns `null` if the path escapes the vault or points into internal metadata
  * directories (`.git/`, `.obsidian/`, `.pocketagent/`, `.worktrees/`).
@@ -70,8 +79,8 @@ export function toVaultRelativePath(rawPath: string | null | undefined, vaultRoo
   const trimmed = rawPath.trim();
   if (!trimmed) return null;
 
-  const normPath = trimmed.replace(/\\/g, '/');
-  const normRoot = normalizeSlashes(vaultRootPath.trim());
+  const normPath = stripMacPrivatePrefix(trimmed.replace(/\\/g, '/'));
+  const normRoot = stripMacPrivatePrefix(normalizeSlashes(vaultRootPath.trim()));
   if (!normRoot) return null;
 
   let rel: string;
@@ -157,6 +166,251 @@ function candidateFilePathForTool(tool: ToolItem): string | null {
   return null;
 }
 
+interface ExtractedFileMutation {
+  rawPath: string;
+  hasFullWrite: boolean;
+  inlineDiff: InlineToolDiff | null;
+}
+
+/**
+ * Converts unified-diff / Codex `apply_patch` body lines (`' '`, `'-'`, `'+'`,
+ * and `@@` hunk separators) into before/after snippets for `NoteDiffDialog`.
+ */
+function parseUnifiedHunkLines(
+  bodyLines: readonly string[],
+  toolName: string,
+  mode: 'update' | 'add' | 'delete' = 'update',
+): InlineToolDiff | null {
+  const beforeHunks: string[] = [];
+  const afterHunks: string[] = [];
+  let curBefore: string[] = [];
+  let curAfter: string[] = [];
+  let sawDiffLine = false;
+
+  const flush = (): void => {
+    if (curBefore.length > 0 || curAfter.length > 0) {
+      beforeHunks.push(curBefore.join('\n'));
+      afterHunks.push(curAfter.join('\n'));
+      curBefore = [];
+      curAfter = [];
+    }
+  };
+
+  for (const line of bodyLines) {
+    if (line.startsWith('@@')) {
+      flush();
+      continue;
+    }
+    if (line === '*** End of File' || line.startsWith('\\ No newline')) {
+      continue;
+    }
+    if (line.startsWith('+++ ') || line.startsWith('--- ')) {
+      continue;
+    }
+    if (line.startsWith('+')) {
+      sawDiffLine = true;
+      curAfter.push(line.slice(1));
+    } else if (line.startsWith('-')) {
+      sawDiffLine = true;
+      curBefore.push(line.slice(1));
+    } else if (line.startsWith(' ')) {
+      sawDiffLine = true;
+      const text = line.slice(1);
+      curBefore.push(text);
+      curAfter.push(text);
+    } else if (mode === 'add') {
+      sawDiffLine = true;
+      curAfter.push(line);
+    }
+  }
+  flush();
+
+  if (!sawDiffLine) return null;
+  return {
+    toolName,
+    before: mode === 'add' ? '' : beforeHunks.join('\n⋯\n'),
+    after: mode === 'delete' ? '' : afterHunks.join('\n⋯\n'),
+  };
+}
+
+/**
+ * Parses Codex `apply_patch` text (`*** Update File:`, `*** Add File:`,
+ * `*** Delete File:`, optional `*** Move to:`) and standard unified diffs
+ * (`--- a/...` / `+++ b/...`) into per-file mutation entries.
+ */
+export function parseApplyPatchMutations(patchText: string, toolName = 'apply_patch'): ExtractedFileMutation[] {
+  const lines = patchText.replace(/\r\n/g, '\n').split('\n');
+  const codexResults: ExtractedFileMutation[] = [];
+
+  type ActiveSection = {
+    path: string;
+    mode: 'update' | 'add' | 'delete';
+    body: string[];
+  };
+  let current: ActiveSection | null = null;
+  let sawCodexHeader = false;
+
+  const commitCodex = (): void => {
+    if (!current) return;
+    const inlineDiff = parseUnifiedHunkLines(current.body, toolName, current.mode);
+    codexResults.push({
+      rawPath: current.path,
+      hasFullWrite: current.mode === 'add',
+      inlineDiff,
+    });
+    current = null;
+  };
+
+  for (const line of lines) {
+    if (line === '*** Begin Patch') continue;
+    if (line === '*** End Patch') {
+      commitCodex();
+      break;
+    }
+    const updateMatch = /^\*\*\* Update File:\s*(.+)$/.exec(line);
+    if (updateMatch) {
+      sawCodexHeader = true;
+      commitCodex();
+      current = { path: updateMatch[1]!.trim(), mode: 'update', body: [] };
+      continue;
+    }
+    const addMatch = /^\*\*\* Add File:\s*(.+)$/.exec(line);
+    if (addMatch) {
+      sawCodexHeader = true;
+      commitCodex();
+      current = { path: addMatch[1]!.trim(), mode: 'add', body: [] };
+      continue;
+    }
+    const deleteMatch = /^\*\*\* Delete File:\s*(.+)$/.exec(line);
+    if (deleteMatch) {
+      sawCodexHeader = true;
+      commitCodex();
+      current = { path: deleteMatch[1]!.trim(), mode: 'delete', body: [] };
+      continue;
+    }
+    const moveMatch = /^\*\*\* Move to:\s*(.+)$/.exec(line);
+    if (moveMatch && current) {
+      current.path = moveMatch[1]!.trim();
+      continue;
+    }
+    if (current) {
+      current.body.push(line);
+    }
+  }
+  commitCodex();
+
+  if (sawCodexHeader) {
+    return codexResults;
+  }
+
+  // Fallback: standard unified diff (`--- a/path` / `+++ b/path`).
+  const unifiedResults: ExtractedFileMutation[] = [];
+  let uPath: string | null = null;
+  let uMode: 'update' | 'add' | 'delete' = 'update';
+  let uBody: string[] = [];
+
+  const stripDiffPrefix = (raw: string): string => raw.replace(/^(?:a|b)\//, '').trim();
+  const commitUnified = (): void => {
+    if (!uPath) return;
+    unifiedResults.push({
+      rawPath: uPath,
+      hasFullWrite: uMode === 'add',
+      inlineDiff: parseUnifiedHunkLines(uBody, toolName, uMode),
+    });
+    uPath = null;
+    uMode = 'update';
+    uBody = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.startsWith('--- ')) {
+      const next = lines[i + 1];
+      if (next && next.startsWith('+++ ')) {
+        commitUnified();
+        const fromRaw = line.slice(4).split('\t')[0]!.trim();
+        const toRaw = next.slice(4).split('\t')[0]!.trim();
+        if (fromRaw === '/dev/null' && toRaw !== '/dev/null') {
+          uPath = stripDiffPrefix(toRaw);
+          uMode = 'add';
+        } else if (toRaw === '/dev/null' && fromRaw !== '/dev/null') {
+          uPath = stripDiffPrefix(fromRaw);
+          uMode = 'delete';
+        } else if (toRaw !== '/dev/null') {
+          uPath = stripDiffPrefix(toRaw);
+          uMode = 'update';
+        }
+        i++;
+        continue;
+      }
+    }
+    if (uPath) {
+      uBody.push(line);
+    }
+  }
+  commitUnified();
+
+  return unifiedResults;
+}
+
+function extractMutationsForTool(tool: ToolItem): ExtractedFileMutation[] {
+  const input = tool.input;
+  if (tool.name === 'apply_patch') {
+    for (const key of ['patch', 'input', 'patchText', 'diff', 'raw_patch']) {
+      const raw = input[key];
+      if (typeof raw === 'string' && raw.trim()) {
+        const parsed = parseApplyPatchMutations(raw, tool.name);
+        if (parsed.length > 0) return parsed;
+      }
+    }
+  }
+
+  if (tool.name === 'fileChange') {
+    if (Array.isArray(input.changes) && input.changes.length > 0) {
+      const out: ExtractedFileMutation[] = [];
+      for (const item of input.changes) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.path !== 'string' || !rec.path.trim()) continue;
+        const kind = typeof rec.kind === 'string' ? rec.kind.toLowerCase() : '';
+        const mode: 'update' | 'add' | 'delete' =
+          kind === 'add' || kind === 'create'
+            ? 'add'
+            : kind === 'delete' || kind === 'remove'
+              ? 'delete'
+              : 'update';
+        const diffText = typeof rec.diff === 'string' ? rec.diff : null;
+        const inlineDiff = diffText
+          ? parseUnifiedHunkLines(diffText.replace(/\r\n/g, '\n').split('\n'), tool.name, mode)
+          : null;
+        out.push({
+          rawPath: rec.path,
+          hasFullWrite: mode === 'add',
+          inlineDiff,
+        });
+      }
+      if (out.length > 0) return out;
+    }
+    for (const key of ['patch', 'diff', 'input']) {
+      const raw = input[key];
+      if (typeof raw === 'string' && raw.trim()) {
+        const parsed = parseApplyPatchMutations(raw, tool.name);
+        if (parsed.length > 0) return parsed;
+      }
+    }
+  }
+
+  const singlePath = candidateFilePathForTool(tool);
+  if (!singlePath) return [];
+  return [
+    {
+      rawPath: singlePath,
+      hasFullWrite: FULL_WRITE_TOOLS.has(tool.name),
+      inlineDiff: extractInlineDiff(tool),
+    },
+  ];
+}
+
 /**
  * Derives vault-relative changed files from a coding-agent turn's tool calls.
  * Skips errored, denied, and still-awaiting-approval tool calls, deduplicates
@@ -184,26 +438,28 @@ export function extractCodingTurnChangedFiles(
     // a backend omitted tool_result on history replay — checking `result === null`
     // only while awaitingApproval would miss completed turns on some backends,
     // whereas `isError`/`denied`/`awaitingApproval` already exclude aborted calls.
-    const relPath = toVaultRelativePath(candidateFilePathForTool(leaf), vaultRootPath);
-    if (!relPath) continue;
+    const mutations = extractMutationsForTool(leaf);
+    for (const mutation of mutations) {
+      const relPath = toVaultRelativePath(mutation.rawPath, vaultRootPath);
+      if (!relPath) continue;
 
-    let entry = byPath.get(relPath);
-    if (!entry) {
-      entry = {
-        relPath,
-        toolNames: new Set<string>(),
-        inlineDiffs: [],
-        hasFullWrite: false,
-      };
-      byPath.set(relPath, entry);
-    }
-    entry.toolNames.add(leaf.name);
-    if (FULL_WRITE_TOOLS.has(leaf.name)) {
-      entry.hasFullWrite = true;
-    }
-    const diff = extractInlineDiff(leaf);
-    if (diff) {
-      entry.inlineDiffs.push(diff);
+      let entry = byPath.get(relPath);
+      if (!entry) {
+        entry = {
+          relPath,
+          toolNames: new Set<string>(),
+          inlineDiffs: [],
+          hasFullWrite: false,
+        };
+        byPath.set(relPath, entry);
+      }
+      entry.toolNames.add(leaf.name);
+      if (mutation.hasFullWrite || FULL_WRITE_TOOLS.has(leaf.name)) {
+        entry.hasFullWrite = true;
+      }
+      if (mutation.inlineDiff) {
+        entry.inlineDiffs.push(mutation.inlineDiff);
+      }
     }
   }
 

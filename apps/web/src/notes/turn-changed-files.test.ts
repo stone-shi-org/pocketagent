@@ -100,4 +100,98 @@ describe('apps/web/src/notes/turn-changed-files', () => {
       { toolName: 'replace_file_content', before: 'draft', after: 'final' },
     ]);
   });
+
+  it('matches macOS /private/var and /private/tmp realpath aliases in both directions (PA-191)', () => {
+    expect(
+      toVaultRelativePath(
+        '/var/folders/ab/cd/T/my-vault/Projects/Roadmap.md',
+        '/private/var/folders/ab/cd/T/my-vault',
+      ),
+    ).toBe('Projects/Roadmap.md');
+
+    expect(
+      toVaultRelativePath(
+        '/private/tmp/notes-vault/Daily/2026-11-30.md',
+        '/tmp/notes-vault',
+      ),
+    ).toBe('Daily/2026-11-30.md');
+
+    // Still rejects escaping outside the aliased vault root
+    expect(
+      toVaultRelativePath('/var/folders/ab/cd/T/other-vault/Secret.md', '/private/var/folders/ab/cd/T/my-vault'),
+    ).toBeNull();
+  });
+
+  it('extracts multi-file Codex apply_patch and fileChange mutations with inline diffs (PA-191)', () => {
+    const patchText = [
+      '*** Begin Patch',
+      '*** Update File: Projects/Roadmap.md',
+      '@@ -1,3 +1,3 @@',
+      ' # Roadmap',
+      '-Old milestone',
+      '+Shipped milestone',
+      '*** Add File: Inbox/NewNote.md',
+      '+# New Note',
+      '+Body line',
+      '*** Update File: Drafts/OldName.md',
+      '*** Move to: Published/Renamed.md',
+      '@@ -1 +1 @@',
+      '-draft',
+      '+published',
+      '*** Update File: .obsidian/workspace.json',
+      '@@ -1 +1 @@',
+      '-{}',
+      '+{"x":1}',
+      '*** End Patch',
+    ].join('\n');
+
+    const leaves: TranscriptItem[] = [
+      makeTool({
+        key: 'cx1',
+        name: 'apply_patch',
+        filePath: null,
+        input: { patch: patchText },
+      }),
+      makeTool({
+        key: 'cx2',
+        name: 'fileChange',
+        filePath: null,
+        input: {
+          changes: [
+            {
+              path: '/private/tmp/codex-vault/Notes/Summary.md',
+              kind: 'update',
+              diff: '@@ -1,2 +1,2 @@\n # Summary\n-v1\n+v2\n',
+            },
+            {
+              path: '/tmp/outside/Secret.md',
+              kind: 'update',
+              diff: '@@ -1 +1 @@\n-a\n+b\n',
+            },
+          ],
+        },
+      }),
+    ];
+
+    const files = extractCodingTurnChangedFiles(leaves, '/tmp/codex-vault');
+    expect(files.map((f) => f.relPath)).toEqual([
+      'Projects/Roadmap.md',
+      'Inbox/NewNote.md',
+      'Published/Renamed.md',
+      'Notes/Summary.md',
+    ]);
+    expect(files[0]!.inlineDiffs).toEqual([
+      { toolName: 'apply_patch', before: '# Roadmap\nOld milestone', after: '# Roadmap\nShipped milestone' },
+    ]);
+    expect(files[1]!.hasFullWrite).toBe(true);
+    expect(files[1]!.inlineDiffs).toEqual([
+      { toolName: 'apply_patch', before: '', after: '# New Note\nBody line' },
+    ]);
+    expect(files[2]!.inlineDiffs).toEqual([
+      { toolName: 'apply_patch', before: 'draft', after: 'published' },
+    ]);
+    expect(files[3]!.inlineDiffs).toEqual([
+      { toolName: 'fileChange', before: '# Summary\nv1', after: '# Summary\nv2' },
+    ]);
+  });
 });

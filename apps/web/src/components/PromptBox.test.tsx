@@ -744,4 +744,122 @@ describe('PromptBox push-to-talk recording and transcribing preservation (PA-138
     expect(htmlDismissed).toContain('Current note');
     expect(htmlDismissed).not.toContain('aria-label="Remove current note context');
   });
+
+  it('attaches selection context to the outgoing prompt, drops it when removed or cleared after send, and distinguishes control vs custom slash commands (PA-191 AC)', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { NOTE_SELECTION_DATA_PREAMBLE } = await import('@pocketagent/protocol');
+    const { PromptBox, applyMentionPick, composeOutgoingPrompt, filterWorkspaceFiles, mentionFragment } = await import('./PromptBox.js');
+
+    const fullCtx = {
+      notePath: 'Projects/Roadmap.md',
+      includeNotePath: true,
+      selection: {
+        notePath: 'Projects/Roadmap.md',
+        text: 'Ship Notes 4 side panel.',
+        startLine: 12,
+        endLine: 14,
+      },
+      includeSelection: true,
+    };
+
+    // 1. Outgoing prompt carries both note path and fenced selection with data-boundary preamble
+    const withSel = composeOutgoingPrompt('Tighten this paragraph', fullCtx);
+    expect(withSel.contextApplied).toBe(true);
+    expect(withSel.tooLong).toBe(false);
+    expect(withSel.outgoing).toContain('Tighten this paragraph');
+    expect(withSel.outgoing).toContain('[Current note: Projects/Roadmap.md]');
+    expect(withSel.outgoing).toContain('[Selected text: Projects/Roadmap.md (lines 12-14)]');
+    expect(withSel.outgoing).toContain(NOTE_SELECTION_DATA_PREAMBLE);
+    expect(withSel.outgoing).toContain('Ship Notes 4 side panel.');
+
+    // 2. Removing the selection chip before send omits the selection while keeping current note path
+    const selRemoved = composeOutgoingPrompt('Tighten this paragraph', {
+      ...fullCtx,
+      includeSelection: false,
+    });
+    expect(selRemoved.outgoing).toBe('Tighten this paragraph\n\n[Current note: Projects/Roadmap.md]');
+
+    // 3. After send clears one-shot selection (`selection: null`), subsequent prompts never re-send it
+    const afterSendCleared = composeOutgoingPrompt('Next follow-up question', {
+      ...fullCtx,
+      selection: null,
+    });
+    expect(afterSendCleared.outgoing).toBe('Next follow-up question\n\n[Current note: Projects/Roadmap.md]');
+    expect(afterSendCleared.outgoing).not.toContain('Ship Notes 4 side panel.');
+
+    // 4. Removing both chips sends only the raw typed text
+    const bothRemoved = composeOutgoingPrompt('General question', {
+      ...fullCtx,
+      includeNotePath: false,
+      includeSelection: false,
+    });
+    expect(bothRemoved.outgoing).toBe('General question');
+    expect(bothRemoved.contextApplied).toBe(false);
+
+    // 5. Custom slash command `/review explain this` keeps visible chips AND appends context;
+    //    control slash command `/clear` hides pending chips AND omits context.
+    const customSlash = composeOutgoingPrompt('/review explain this', fullCtx);
+    expect(customSlash.contextApplied).toBe(true);
+    expect(customSlash.outgoing).toContain('[Selected text: Projects/Roadmap.md (lines 12-14)]');
+
+    const controlSlash = composeOutgoingPrompt('/clear', fullCtx);
+    expect(controlSlash.contextApplied).toBe(false);
+    expect(controlSlash.outgoing).toBe('/clear');
+
+    const storage = new Map<string, string>();
+    const fakeSessionStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, v); },
+      removeItem: (k: string) => { storage.delete(k); },
+    };
+    const originalStorage = globalThis.sessionStorage;
+    (globalThis as unknown as { sessionStorage: typeof fakeSessionStorage }).sessionStorage = fakeSessionStorage;
+
+    try {
+      fakeSessionStorage.setItem('pocketagent:draft:sess-slash-clear', '/clear');
+      const htmlClear = renderToStaticMarkup(
+        <PromptBox sessionId="sess-slash-clear" onSend={() => true} disabled={false} noteContext={fullCtx} />,
+      );
+      expect(htmlClear).not.toContain('aria-label="Current note context"');
+
+      fakeSessionStorage.setItem('pocketagent:draft:sess-slash-custom', '/review explain this');
+      const htmlReview = renderToStaticMarkup(
+        <PromptBox sessionId="sess-slash-custom" onSend={() => true} disabled={false} noteContext={fullCtx} />,
+      );
+      expect(htmlReview).toContain('aria-label="Current note context"');
+      expect(htmlReview).toContain('L12–14');
+
+      // 6. @note autocomplete wiring: typing `@Road` opens the workspace file picker in PromptBox
+      const vaultFiles = ['Welcome.md', 'Projects/Roadmap.md', 'Meeting Notes/Q4 Plan.md'];
+      fakeSessionStorage.setItem('pocketagent:draft:sess-mention-wire', 'Compare with @Road');
+      const htmlMention = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-mention-wire"
+          onSend={() => true}
+          disabled={false}
+          workspaceFiles={vaultFiles}
+        />,
+      );
+      expect(htmlMention).toContain('aria-label="Workspace files"');
+      expect(htmlMention).toContain('@Projects/Roadmap.md');
+
+      // Verify full mention pick replacement for bare and space-containing Obsidian paths
+      expect(mentionFragment('Compare with @Road')).toBe('Road');
+      const matched = filterWorkspaceFiles(vaultFiles, 'Road');
+      expect(matched).toEqual(['Projects/Roadmap.md']);
+      expect(applyMentionPick('Compare with @Road', matched[0]!)).toBe(
+        'Compare with @Projects/Roadmap.md ',
+      );
+
+      expect(applyMentionPick('See @"Q4', 'Meeting Notes/Q4 Plan.md')).toBe(
+        'See @"Meeting Notes/Q4 Plan.md" ',
+      );
+    } finally {
+      if (originalStorage !== undefined) {
+        globalThis.sessionStorage = originalStorage;
+      } else {
+        delete (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      }
+    }
+  });
 });

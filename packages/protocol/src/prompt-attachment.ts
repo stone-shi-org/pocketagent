@@ -123,6 +123,19 @@ export function attachedFileNote(relPath: string): string {
 }
 
 /**
+ * The note a coding agent's prompt carries for an inline image saved into the
+ * workspace (`ws/index.ts`). Kept distinct from `ATTACHED_FILE_NOTE_PREFIX` so
+ * `parseAttachedFileNotes` continues to leave image notes out of non-image file
+ * chips, while `splitTrailingAttachedImageNotes` lets trailing note-context
+ * parsing peel past an appended image note.
+ */
+export const ATTACHED_IMAGE_NOTE_PREFIX = '[Attached image saved to: ';
+
+export function attachedImageNote(relPath: string): string {
+  return `${ATTACHED_IMAGE_NOTE_PREFIX}${relPath}]`;
+}
+
+/**
  * PA-137/139: the line that follows a file's note when its text was extracted
  * into a sidecar (or per-sheet CSVs). Parsed back out with the file notes,
  * but it names no chip of its own: the sidecar is a byproduct of the file
@@ -213,6 +226,31 @@ export function parseAttachedFileNotes(text: string): { text: string; paths: str
   }
   if (paths.length === 0) return { text, paths };
   return { text: lines.join('\n').replace(/\s+$/, ''), paths };
+}
+
+/**
+ * Splits trailing `[Attached image saved to: …]` lines off a prompt (after
+ * `parseAttachedFileNotes` has peeled any `[Attached file saved to: …]` lines).
+ * Only *trailing* whole lines are removed so mid-text quotes are never touched.
+ */
+export function splitTrailingAttachedImageNotes(text: string): { text: string; imageNotes: string[] } {
+  const lines = text.split('\n');
+  const imageNotes: string[] = [];
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1]!;
+    if (last.startsWith(ATTACHED_IMAGE_NOTE_PREFIX) && last.endsWith(']')) {
+      imageNotes.unshift(last);
+      lines.pop();
+      continue;
+    }
+    if (imageNotes.length > 0 && last.trim() === '') {
+      lines.pop();
+      continue;
+    }
+    break;
+  }
+  if (imageNotes.length === 0) return { text, imageNotes };
+  return { text: lines.join('\n').replace(/\s+$/, ''), imageNotes };
 }
 
 /**

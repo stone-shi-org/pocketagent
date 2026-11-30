@@ -1627,6 +1627,41 @@ describe('normalizeCodexEvent: approvals', () => {
       normalizeCodexEvent({ method: 'item/commandExecution/requestApproval', params: { threadId: 't' } }),
     ).toEqual([]);
   });
+
+  it('forwards Codex fileChange item changes into tool_use input while preserving fallback when absent', () => {
+    expect(
+      normalizeCodexEvent({
+        method: 'item/started',
+        params: {
+          item: {
+            type: 'fileChange',
+            id: 'fc-1',
+            changes: [{ path: '/vault/Notes/Plan.md', kind: 'update', diff: '@@ -1 +1 @@\n-old\n+new\n' }],
+          },
+        },
+      }),
+    ).toEqual([
+      {
+        kind: 'tool_use',
+        id: 'fc-1',
+        name: 'fileChange',
+        input: {
+          changes: [{ path: '/vault/Notes/Plan.md', kind: 'update', diff: '@@ -1 +1 @@\n-old\n+new\n' }],
+        },
+        summary: 'Edit /vault/Notes/Plan.md',
+        filePath: '/vault/Notes/Plan.md',
+      },
+    ]);
+
+    expect(
+      normalizeCodexEvent({
+        method: 'item/started',
+        params: { item: { type: 'fileChange', id: 'fc-2' } },
+      }),
+    ).toEqual([
+      { kind: 'tool_use', id: 'fc-2', name: 'fileChange', input: {}, summary: 'Edit file', filePath: null },
+    ]);
+  });
 });
 
 describe('normalizeCodexEvent: robustness', () => {

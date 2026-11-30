@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ATTACHED_FILE_NOTE_PREFIX, EXTRACTED_TEXT_NOTE_PREFIX, PromptAttachment } from '@pocketagent/protocol';
+import {
+  ATTACHED_FILE_NOTE_PREFIX,
+  ATTACHED_IMAGE_NOTE_PREFIX,
+  EXTRACTED_TEXT_NOTE_PREFIX,
+  PromptAttachment,
+} from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 import { isContained } from '../workspaces/index.js';
 import { PLANNER_UPLOADS_DIR, SESSION_ATTACHMENTS_DIR } from './index.js';
@@ -172,7 +177,7 @@ export class AttachmentRetentionService {
     };
     for (const row of this.opts.db.prepare('SELECT text FROM session_prompt_queue').all() as { text: string }[]) {
       for (const line of row.text.split('\n')) {
-        for (const prefix of [ATTACHED_FILE_NOTE_PREFIX, EXTRACTED_TEXT_NOTE_PREFIX, '[Attached image saved to: ']) {
+        for (const prefix of [ATTACHED_FILE_NOTE_PREFIX, EXTRACTED_TEXT_NOTE_PREFIX, ATTACHED_IMAGE_NOTE_PREFIX]) {
           if (line.startsWith(prefix) && line.endsWith(']')) {
             add(line.slice(prefix.length, -1).replace(/ \(truncated(?:\s[\s\S]*)?\)$/, ''));
           }
