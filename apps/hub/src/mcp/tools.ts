@@ -23,6 +23,13 @@ import { isSystemTemplateId, type TemplateStore } from '../templates/store.js';
 import { BackendMcpError, type BackendMcpClient, type BackendTarget } from './backend-client.js';
 import { FENCE_NOTICE, fenceApproval, fenceHostText, fenceTurnResult } from './fence.js';
 import type { HubMcpPrincipal } from './tokens.js';
+import {
+  DEFAULT_FLEET_NOTES_SEARCH_LIMIT,
+  HostNotesSearchUnsupportedError,
+  MAX_FLEET_NOTES_SEARCH_LIMIT,
+  runFleetNotesSearch,
+  searchHostWithVaultSubset,
+} from '../notes/search.js';
 
 /**
  * PA-134 / PA-135: the Hub `/mcp` catalog — the Fleet agent's tools.
@@ -74,6 +81,8 @@ export interface FleetToolDeps {
    * target (`MCP_DISPATCH_ORIGIN_META_KEY`), or null for any other principal.
    */
   readonly dispatchOriginFor?: (principalId: string) => McpDispatchOrigin | null;
+  /** PA-196: override for the per-host Notes search short timeout (default 5s). */
+  readonly notesSearchTimeoutMs?: number;
   readonly log?: FastifyBaseLogger;
 }
 
@@ -1107,6 +1116,104 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
         });
         return { usage: Array.isArray(res.usage) ? res.usage : [] };
       });
+    },
+  },
+  {
+    name: 'fleet_search_notes',
+    title: 'Search Notes vaults across machines',
+    description:
+      'Read-only search across Notes vaults on every allowed host behind this Hub (fans out to each host’s ' +
+      'search_notes, merges normalized [0,1] scores with a per-host cap so one big vault cannot crowd out the rest, ' +
+      'and returns host, vault, path, Hub deepLink, and fenced untrusted-data snippets). A host without Notes search ' +
+      'is reported under unsupported rather than errors; one dead host never fails the call. Strictly read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 2000,
+          description: 'Natural-language or keyword search query across Notes vaults.',
+        },
+        hosts: {
+          type: 'array',
+          items: hostArg,
+          maxItems: 50,
+          description: 'Optional subset of host ids from list_hosts; omit to search every enabled host.',
+        },
+        vaults: {
+          type: 'array',
+          items: { type: 'string', minLength: 1, maxLength: 200 },
+          maxItems: 50,
+          description: 'Optional subset of vault names or ids to search on each host; omit for all vaults.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_FLEET_NOTES_SEARCH_LIMIT,
+          description: `Maximum total merged results across hosts (default ${DEFAULT_FLEET_NOTES_SEARCH_LIMIT}, max ${MAX_FLEET_NOTES_SEARCH_LIMIT}).`,
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    targetOf: (args) =>
+      Array.isArray(args.hosts) && args.hosts.length > 0 ? args.hosts.map(String).join(',') : null,
+    async handler(deps, ctx, args) {
+      const query = typeof args.query === 'string' ? args.query.trim() : '';
+      if (!query) throw new Error('Enter a non-empty search query.');
+      const hosts = Array.isArray(args.hosts)
+        ? args.hosts.map((h) => String(h ?? '').trim()).filter((h) => h.length > 0)
+        : undefined;
+      const vaults = Array.isArray(args.vaults)
+        ? args.vaults.map((v) => String(v ?? '').trim()).filter((v) => v.length > 0)
+        : undefined;
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(MAX_FLEET_NOTES_SEARCH_LIMIT, Math.floor(args.limit)))
+          : DEFAULT_FLEET_NOTES_SEARCH_LIMIT;
+
+      const res = await runFleetNotesSearch({
+        registry: deps.registry,
+        limiter: deps.limiter,
+        query,
+        ...(hosts && hosts.length > 0 ? { hosts } : {}),
+        ...(vaults && vaults.length > 0 ? { vaults } : {}),
+        limit,
+        timeoutMs: deps.notesSearchTimeoutMs,
+        maxConcurrency: HUB_MAX_CONCURRENT_DISPATCHES,
+        signal: ctx.signal,
+        fenceSnippets: true,
+        searchHost: async (row, params, signal, timeoutMs) => {
+          let target: BackendTarget;
+          try {
+            target = await targetFor(deps, row.id);
+          } catch (err) {
+            const msg = errorText(err);
+            if (/has no MCP server|predates PA-118/i.test(msg)) {
+              throw new HostNotesSearchUnsupportedError(msg);
+            }
+            throw err;
+          }
+          return searchHostWithVaultSubset(params, (subsetVaults) =>
+            deps.client.call(
+              target,
+              'search_notes',
+              {
+                query: params.query,
+                ...(subsetVaults ? { vaults: subsetVaults } : {}),
+                limit: params.limit,
+              },
+              { depth: ctx.depth, signal, timeoutMs },
+            ),
+          );
+        },
+      });
+      return {
+        ...res,
+        notice: FENCE_NOTICE,
+      };
     },
   },
 

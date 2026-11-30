@@ -111,6 +111,20 @@ describe('hostRecordFor', () => {
     expect(record.aliases).toEqual([]);
   });
 
+  it('aliases the Hub registry id onto the default host so Hub deep links /#/h/<hubHostId>/... resolve (PA-196)', () => {
+    const record = hostRecordFor({
+      endpoint: DEFAULT_HOST,
+      label: 'Dev 01',
+      hubHostId: 'dev01',
+      isDefault: true,
+      probe: probeOk({ id: 'sha-dev01' }),
+    });
+    expect(record.aliases).toEqual(['sha-dev01', 'dev01']);
+    expect(findHost([record], 'dev01')).toBe(record);
+    expect(findHost([record], 'local')).toBe(record);
+    expect(findHost([record], 'sha-dev01')).toBe(record);
+  });
+
   it('says where it looked when a host did not answer', () => {
     // The standalone deployment overwhelmingly fails this way — nothing is
     // proxying that prefix yet — and a message with no path in it sends the

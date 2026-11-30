@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { HubHostId } from './hub-registry.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
@@ -749,3 +750,75 @@ export const NoteAttachmentUploadResponse = z.object({
   embedText: z.string(),
 });
 export type NoteAttachmentUploadResponse = z.infer<typeof NoteAttachmentUploadResponse>;
+
+/**
+ * PA-196 (Notes 9): Hub-level cross-machine Notes search DTOs, shared between
+ * `apps/hub` (`POST /api/hub/notes/search`) and `apps/web` (Hub Notes search
+ * UI). Strictly read-only — no write DTO exists at the Hub layer.
+ */
+export const HubNotesSearchRequest = z.object({
+  query: z.string().trim().min(1).max(2000),
+  /** Optional subset of Hub host ids; omitted/empty searches every enabled host. */
+  hosts: z.array(HubHostId).max(50).optional(),
+  /** Optional subset of vault names or ids; omitted/empty searches all vaults on each host. */
+  vaults: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+  /** Maximum merged results across hosts (default 20, max 50). */
+  limit: z.number().int().min(1).max(50).optional(),
+});
+export type HubNotesSearchRequest = z.infer<typeof HubNotesSearchRequest>;
+
+export const HubNotesSearchHit = z.object({
+  /** Hub registry host id (e.g. `dev01`). */
+  host: z.string(),
+  /** Human-readable host label registered on the Hub. */
+  hostLabel: z.string(),
+  /** Vault id on that host (for deep links and proxied API calls). */
+  vaultId: z.string(),
+  /** Human-readable vault label (`doc_workspaces.name`). */
+  vault: z.string(),
+  path: z.string(),
+  kind: DocFileKind,
+  version: z.string(),
+  ordinal: z.number().int().nonnegative(),
+  location: z.string(),
+  snippet: z.string(),
+  /** Relevance score normalized to `[0, 1]`. */
+  score: z.number().min(0).max(1),
+  matchType: DocSearchMatchType,
+  /** Hub-origin deep link `/#/h/<hostId>/notes/<vaultId>/<path>` opening the note via the proxy. */
+  deepLink: z.string(),
+});
+export type HubNotesSearchHit = z.infer<typeof HubNotesSearchHit>;
+
+export const HubNotesSearchUnsupportedHost = z.object({
+  host: z.string(),
+  label: z.string(),
+  reason: z.string(),
+});
+export type HubNotesSearchUnsupportedHost = z.infer<typeof HubNotesSearchUnsupportedHost>;
+
+export const HubNotesSearchErrorHost = z.object({
+  host: z.string(),
+  label: z.string(),
+  error: z.string(),
+});
+export type HubNotesSearchErrorHost = z.infer<typeof HubNotesSearchErrorHost>;
+
+export const HubNotesSearchHostStatus = z.object({
+  host: z.string(),
+  label: z.string(),
+  status: z.enum(['ok', 'unsupported', 'error']),
+  hitCount: z.number().int().nonnegative(),
+  vaultsSearched: z.array(NoteSearchVaultSummary).optional(),
+  reason: z.string().optional(),
+});
+export type HubNotesSearchHostStatus = z.infer<typeof HubNotesSearchHostStatus>;
+
+export const HubNotesSearchResponse = z.object({
+  query: z.string(),
+  results: z.array(HubNotesSearchHit),
+  unsupported: z.array(HubNotesSearchUnsupportedHost),
+  errors: z.array(HubNotesSearchErrorHost),
+  hostsSearched: z.array(HubNotesSearchHostStatus),
+});
+export type HubNotesSearchResponse = z.infer<typeof HubNotesSearchResponse>;

@@ -42,6 +42,8 @@ interface Props {
   onOpenHost: (hostId: string) => void;
   onOpenTemplates: () => void;
   onOpenTemplate: (templateId: string) => void;
+  /** PA-196: open the Hub cross-machine Notes search page (`#/hub/notes`). */
+  onOpenNotesSearch?: () => void;
   /** PA-134: open a Pocket Agent chat on a host (routing id), for the Fleet agent. */
   onOpenFleetChat: (hostId: string, chatId: string) => void;
   onApiError: (error: unknown) => void;
@@ -79,6 +81,7 @@ export function HubPage({
   onOpenHost,
   onOpenTemplates,
   onOpenTemplate,
+  onOpenNotesSearch,
   onOpenFleetChat,
   onApiError,
 }: Props): JSX.Element {
@@ -294,6 +297,26 @@ export function HubPage({
           </div>
         </div>
       </section>
+
+      {onOpenNotesSearch && (
+        <section className="hub-section" aria-labelledby="hub-notes-search-heading">
+          <h2 id="hub-notes-search-heading">Notes search</h2>
+          <div className="hub-row-card">
+            <Icon name="search" size={20} className="hub-row-icon" />
+            <div className="hub-row-main">
+              <strong>Search notes across machines</strong>
+              <span>
+                Read-only search across Notes vaults on every bound host, grouped by machine with direct links through the Hub proxy.
+              </span>
+            </div>
+            <div className="hub-row-actions">
+              <button type="button" className="primary" onClick={onOpenNotesSearch}>
+                Search notes
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       <section className="hub-section" aria-labelledby="hub-push-heading">
         <h2 id="hub-push-heading">Notifications</h2>

@@ -23,6 +23,7 @@ pnpm demo:attachments-ui  # PA-136/137: PDF/xlsx/md attached in real Chrome, bot
 pnpm demo:fleet           # PA-134/169/171: Hub /mcp + Fleet agent + client token + webhook routed to another host — real Chrome
 pnpm demo:browser-view    # PA-178: a login handed to a person through the live browser view, phone and desktop — real Chrome + Chromium
 pnpm demo:notes-ui        # PA-194: Obsidian-style CodeMirror 6 live preview, wikilink navigation, image paste, desktop + phone — real Chrome
+pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes + Hub search UI + killed-host degradation — real Chrome
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -157,7 +158,7 @@ and `adopt.test.ts` skip themselves when `tmux` is not installed.
 ### Live demos
 
 The unit suite cannot cover xterm rendering, a real agent, a real tmux server, or a layout
-decision. Twenty-five demo scripts do; all but nine run against a *running* server:
+decision. Twenty-six demo scripts do; all but ten run against a *running* server:
 
 ```bash
 pnpm demo:protocol        # terminal transport over HTTP+WS
@@ -185,6 +186,7 @@ pnpm demo:attachments-ui  # PA-136/137: scratch server + fake LLM; files attache
 pnpm demo:fleet           # PA-134/169/171: two real backends + a real Hub + fake LLM and push service; real Chrome
 pnpm demo:browser-view    # PA-178: scratch server + fake LLM + a local login site; the viewer in real Chrome, a real shared Chromium
 pnpm demo:notes-ui        # PA-194: scratch server + fixture vault; CodeMirror 6 live preview, wikilink navigation, image paste, phone fallback
+pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes (full + narrowed tokens), Hub Notes search UI, killed-host error — real Chrome
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -320,6 +322,19 @@ and `#` tag autocomplete, Obsidian shortcuts including `Ctrl+O` Quick Switcher, 
 navigation inside Live Preview, image paste landing in `.obsidian/app.json`'s `Assets/` folder and
 rendering inline, and byte-identical open/edit/undo/save); phone checks that the desktop-only gate
 keeps the Notes 1 plain `<textarea>` with no CodeMirror mounted.
+
+`pnpm demo:notes-hub` is the tenth, and where PA-196's acceptance criteria live: two real backends
+(`dev01` and `mac01`, each with its own Notes vault and indexed notes) bound behind a real Hub. Over
+real MCP SDK clients against the Hub's `/mcp`, it verifies that `fleet_search_notes` returns
+score-interleaved, per-host-capped, nonce-fenced results from both hosts with Hub-origin deep links
+(`/#/h/<hostId>/notes/<vaultId>/<path>`), and that a PA-169 client token limited to `mac01` returns
+only `mac01` hits and refuses `hosts: ["dev01"]` before dialing `dev01`. In real Chrome at desktop
+(`1440×900`) and phone (`iPhone 13`) viewports, it exercises the Notes home search box and the
+dedicated `#/hub/notes` search page (grouped by host, clicking a result opens the note on its host
+through the Hub proxy, including default-host `/#/h/<defaultHostId>/notes/...` deep links), then
+kills `mac01` and verifies that both `fleet_search_notes` and the Hub UI still return `dev01`'s
+results alongside a clear error entry for `mac01`. Like `demo:fleet`, it needs
+`PLAYWRIGHT_BROWSERS_PATH` pointing at a directory with the Chromium revision Playwright expects.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -2403,7 +2418,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-196)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -2605,6 +2620,36 @@ directories, realpath containment, `O_EXCL | O_NOFOLLOW` no-overwrite, and strea
 without writing `.gitignore`, since vault attachments belong in git). Notes 1–2 saving,
 `baseVersion` conflicts, Notes 2 in-place live reload (`applyExternalContent`), and Notes 4 AI chat
 selection chips stay intact.
+
+**Hub search across machines (PA-196).** `apps/hub/src/notes/search.ts` adds read-only cross-host
+notes search over both the Hub's `/mcp` endpoint and the Hub browser UI without introducing any
+fleet note-write capability. On `/mcp`, `fleet_search_notes(query, hosts?, vaults?, limit?)`
+(`HUB_FLEET_TOOL_NAMES`, `HUB_FLEET_TOOL_SCOPES.fleet_search_notes = 'read'`, `readOnly: true`, no
+`MCP_APPROVAL_SCOPE_ARG_META_KEY`) fans out to each allowed bound host's `search_notes` tool
+(`'search_notes'` added to `BACKEND_TOOL_ALLOWLIST` in `apps/hub/src/mcp/backend-client.ts`) using
+the existing PA-134/169 per-host `pam_` dispatch token (`ensureDispatchTokenForIdentity`), governed
+by PA-169's `scopedRegistry` and `hostRefusal` so a host-narrowed client token never dials a
+disallowed host. Each host call runs inside the shared `DispatchLimiter` with its own short
+`AbortController` timeout (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS = 5_000`) and bounded worker-pool
+concurrency (`HUB_MAX_CONCURRENT_DISPATCHES`), returning `{ results, unsupported, errors,
+hostsSearched, notice }` so a dead or older host never fails the call: HTTP `404` or MCP unknown-tool
+(`-32601` / `-32602` tool-not-found) classifies as `unsupported` rather than `errors` (the PA-70/133
+probe-not-version rule). Normalized `[0, 1]` scores (`clampScore`) are merged via
+`mergeFleetNoteResults` with a fair per-host cap (`floor(limit/H)` guaranteed share → `ceil(limit/H)`
+score-ordered expansion → unused-slot backfill → final score sort) so one large vault cannot crowd
+out smaller hosts; every hit carries `host`, `hostLabel`, `vaultId`, `vault`, `path`, and a
+Hub-origin deep link `/#/h/<hostId>/notes/<vaultId>/<path>`. On `/mcp`, matching outer backend file
+fences (`<<<FILE …>>>`) are unwrapped before re-fencing snippets with `fenceHostText(hostId, ...)`
+plus `FENCE_NOTICE`. For the browser UI, `POST /api/hub/notes/search` (`apps/hub/src/routes/notes.ts`,
+gated strictly by the Hub browser cookie session + CSRF, rejecting `phm_` tokens with `401`) fans
+out to each bound host's `POST /api/notes/search` with its `pah_` credential using the same merge,
+cap, timeout, `DispatchLimiter`, and 404→`unsupported` rules. On the frontend, `HubNotesSearch.tsx`
+powers both the compact search box on the Notes home in Hub mode (`NotesSection` in single-host view,
+shared once above the host groups in all-hosts view, hidden in standalone mode) and the dedicated
+`#/hub/notes` search page (`HubNotesSearchPage.tsx`, reachable from the Hub sidebar, `HubPage`,
+and Hub overflow menu), grouping results by host with real `<a>` deep links; `HostRecord.aliases`
+(`apps/web/src/hosts/host-status.ts`) includes `entry.hubHostId` so `/#/h/<defaultHostId>/notes/...`
+deep links resolve directly to the default host without an alias miss.
 
 ### The composer's fourth row
 
@@ -3548,7 +3593,7 @@ Beyond task dispatch (PA-134), fleet administration is split across three tiers 
 existing invariants without widening the dispatch token or exposing agent install or server restart
 to an agent:
 
-- **Tier 1: Read-only fleet views (`read` scope, approval-exempt).** Six Hub `/mcp` tools (`fleet_versions`, `fleet_drain_state`, `fleet_agent_status`, `fleet_health`, `fleet_attention`, `fleet_usage`) fan out across registered hosts (`hosts?: string[]`, defaulting to all bound hosts) using the existing PA-134 per-host `read`-scoped dispatch token and return `{ hosts: [...], errors: [...] }` so one dead or token-less host never fails the call. `fleet_versions` calls `hostVersionStatus` from `packages/protocol/src/version-drift.ts` directly against `latestRelease` (never a second copy of semver comparison). `fleet_drain_state` calls `get_drain_state` (`GET /api/admin/drain-state`, `scope: 'read'`). `fleet_agent_status` reads `list_agents` (`setupState`, `installedVersion`, `latestVersion`, `hasUpdate`, `resolvedPath`, `officialInstall`, `otherCopies`). `fleet_health` reports live reachability, PA-73 push relay status, and credential state (`hubBind`, `dispatchToken`, `adminToken`). `fleet_attention` calls `get_attention_snapshot` (`scope: 'read'`) and returns pending approvals, failed/throttled webhook deliveries, stalled working-tree queues, and failed cron runs, each with a Hub-origin deep link (`/#/h/<hostId>/...`) and untrusted strings fenced via `fenceHostText`.
+- **Tier 1: Read-only fleet views (`read` scope, approval-exempt).** Seven Hub `/mcp` tools (`fleet_versions`, `fleet_drain_state`, `fleet_agent_status`, `fleet_health`, `fleet_attention`, `fleet_usage`, plus `fleet_search_notes` from PA-196) fan out across registered hosts (`hosts?: string[]`, defaulting to all bound hosts) using the existing PA-134 per-host `read`-scoped dispatch token and return per-host results alongside separate `errors` (and `unsupported` for `fleet_search_notes`) so one dead or token-less host never fails the call. `fleet_versions` calls `hostVersionStatus` from `packages/protocol/src/version-drift.ts` directly against `latestRelease` (never a second copy of semver comparison). `fleet_drain_state` calls `get_drain_state` (`GET /api/admin/drain-state`, `scope: 'read'`). `fleet_agent_status` reads `list_agents` (`setupState`, `installedVersion`, `latestVersion`, `hasUpdate`, `resolvedPath`, `officialInstall`, `otherCopies`). `fleet_health` reports live reachability, PA-73 push relay status, and credential state (`hubBind`, `dispatchToken`, `adminToken`). `fleet_attention` calls `get_attention_snapshot` (`scope: 'read'`) and returns pending approvals, failed/throttled webhook deliveries, stalled working-tree queues, and failed cron runs, each with a Hub-origin deep link (`/#/h/<hostId>/...`) and untrusted strings fenced via `fenceHostText`. `fleet_search_notes` calls `search_notes` (`BACKEND_TOOL_ALLOWLIST`), merges normalized `[0, 1]` scores with a per-host cap, reports 404/unknown-tool hosts as `unsupported`, fences snippets with `fenceHostText`, and emits `/#/h/<hostId>/notes/<vaultId>/<path>` deep links.
 - **Tier 2: Gated, audited config changes (separate `admin`-scoped token).** Five Hub `/mcp` tools (`update_webhook`, `update_cron_job`, `update_custom_claude_provider`, `update_planner_settings`, `provision_template`) expose only the backend's existing validated routes (`PATCH /api/webhooks/:id`, `PATCH /api/cron/jobs/:id`, `PATCH /api/custom-claude-providers/:id`, `PATCH /api/planner/settings`, and the PA-70 `Provisioner` over an MCP-backed `ProvisionTransport` calling `provision_request`). Every Tier 2 tool is mutating (`readOnlyHint: false`) and carries `_meta[MCP_APPROVAL_SCOPE_ARG_META_KEY] = 'host'` (or `'hosts'` for `provision_template`, which `PlannerChatService.effectiveMcpToolIdentity` expands into one per-host subject per entry so a batch approval must be granted for every target host in `hosts[]`, with per-host `rememberScopes: ['workspace']` only). Tier 2 never widens the PA-134 dispatch token (`HUB_FLEET_BACKEND_SCOPES` stays `['read', 'sessions', 'planner']`); instead, `FleetService.ensureAdminToken` lazily mints and verifies a separate `pam_` token with `HUB_FLEET_ADMIN_SCOPES = ['admin']` (`label: "Hub fleet admin"`), stored in `hub_hosts.mcp_admin_*` (migration #4) and revoked alongside the dispatch token on unbind/disable. Each backend route writes an `auditConfigChange` line at `warn` naming `mcp:Hub fleet admin`. Forbidden fields (`skipPermissionsEnabled`, `skipPermissions`, `yoloEnabled`, and any secret field such as `apiKey`, `botToken`, `secret`, `token`, `embeddingApiKey`, `webSearchApiKey`, `urlFetchApiKey`, `bearerToken`, `headerValue`) and creating or deleting webhooks/cron jobs are refused outright at both the Hub and backend MCP layers.
 - **Tier 3: Human-only maintenance actions on `HubPage` (no MCP tool).** Per PA-68/104 and PA-69, server restart and coding-agent installation/update remain unreachable from any agent (`apps/hub/tests/fleet-mcp-tools.test.ts` greps the Hub `/mcp` catalog to assert no restart, install, agent-update, skip-permissions, `yoloEnabled`, `force`, or secret tool or field exists). Instead, `FleetMaintenanceSection` on `HubPage` provides two operator buttons: **"Restart drained hosts"** (calls `POST /api/admin/restart` with `{ force: false }` per selected host, displays any `409 drain_blocked` blockers with deep links, and requires a separate, explicit per-host confirmation before sending `force: true`) and **"Update [agent] on hosts…"** (calls `POST /api/agents/install` with `{ id, action: 'update' }` sequentially one host at a time, streaming each host's install log).
 
@@ -4101,8 +4146,8 @@ These are load-bearing. Several were bugs first.
 - **Fleet administration is split into read-only views, gated config mutations on a separate
   `admin`-scoped token, and human-only restart/install UI buttons** (PA-135). Tier 1 tools
   (`fleet_versions`, `fleet_drain_state`, `fleet_agent_status`, `fleet_health`, `fleet_attention`,
-  `fleet_usage`) use the `read` scope on the PA-134 dispatch token and return per-host results with
-  errors kept separate so a dead host never fails the call. Tier 2 config tools (`update_webhook`,
+  `fleet_usage`, plus `fleet_search_notes` from PA-196) use the `read` scope on the PA-134 dispatch
+  token and return per-host results with errors kept separate so a dead host never fails the call. Tier 2 config tools (`update_webhook`,
   `update_cron_job`, `update_custom_claude_provider`, `update_planner_settings`,
   `provision_template`) never widen the dispatch token (`HUB_FLEET_BACKEND_SCOPES` stays without
   `admin`); they use a separate per-host `pam_` token with `HUB_FLEET_ADMIN_SCOPES = ['admin']`
@@ -4437,6 +4482,23 @@ These are load-bearing. Several were bugs first.
   size cap). Asserted in `apps/web/src/notes/cm-live-preview.test.ts`,
   `apps/server/tests/notes-live-preview.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`, and end
   to end in real Chrome by `pnpm demo:notes-ui`.
+- **Hub notes search is strictly read-only, scoped to allowed hosts, fenced, rate-limited, and uses
+  probe-not-version for older backends** (PA-196). `fleet_search_notes` (`scope: 'read'`,
+  `readOnlyHint: true`) fans out only to `'search_notes'` in `BACKEND_TOOL_ALLOWLIST` with the
+  existing PA-134/169 dispatch token and enforces PA-169 `scopedRegistry` / `hostRefusal` so a
+  host-narrowed client token never dials disallowed hosts. The PA-135 catalog grep in
+  `apps/hub/tests/fleet-mcp-tools.test.ts` asserts that no fleet note-write/edit/delete tool or
+  write field exists in the Hub `/mcp` catalog or `BACKEND_TOOL_ALLOWLIST`. Snippets returned over
+  `/mcp` are fenced with `fenceHostText` (unwrapping any matching outer backend file fence first);
+  HTTP 404 or MCP unknown-tool responses classify into `unsupported` rather than `errors`
+  (probe-not-version, PA-70/133); every fan-out runs through the shared `DispatchLimiter` with a
+  short per-host timeout (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS`); and `POST /api/hub/notes/search` is
+  strictly browser-session + CSRF only (rejecting `phm_` tokens with `401`). Asserted in
+  `apps/hub/tests/fleet-notes-search.test.ts`, `apps/hub/tests/fleet-mcp-tools.test.ts`,
+  `apps/hub/tests/fleet-mcp-gate.test.ts`, `apps/web/src/hosts/host-status.test.ts`,
+  `apps/web/src/hooks/useHashRoute.test.ts`, `apps/web/src/hosts/hub-view.test.ts`,
+  `apps/web/src/components/HubNotesSearch.test.ts`, and end to end in real Chrome by
+  `pnpm demo:notes-hub`.
 - **The browser never supplies an executable or argv.** Adoption and resume both take their
   `cwd` from the server-validated target. **PA-68 extends this to installing one**, which is the
   sharpest case yet: `POST /api/agents/install` takes an id out of a closed set plus an *action*

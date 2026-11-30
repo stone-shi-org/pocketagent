@@ -65,6 +65,7 @@ export async function createTestHub(
     /** PA-110: an in-memory mDNS bus member; see `mdns-discovery.test.ts`. */
     mdnsTransport?: () => Promise<MdnsTransport>;
     discoveryRefreshWaitMs?: number;
+    notesSearchTimeoutMs?: number;
   } = {},
 ): Promise<TestHub> {
   const config = makeHubConfig(options.config ?? {});
@@ -77,6 +78,9 @@ export async function createTestHub(
     ...(options.discoveryRefreshWaitMs === undefined
       ? {}
       : { discoveryRefreshWaitMs: options.discoveryRefreshWaitMs }),
+    ...(options.notesSearchTimeoutMs === undefined
+      ? {}
+      : { notesSearchTimeoutMs: options.notesSearchTimeoutMs }),
     serveStatic: false,
     // Off by default: a suite that wants health behaviour starts it itself,
     // and the rest should not have background probes racing their assertions.

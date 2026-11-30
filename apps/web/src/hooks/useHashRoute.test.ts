@@ -34,6 +34,8 @@ const ROUTES: { hash: string; route: Route }[] = [
   // PA-110: the Hub's own home. `#/hub` must never be read as a host segment
   // (`HOST_SEGMENT` needs `#/h/`), which this row checks in both directions.
   { hash: '#/hub', route: { name: 'hub' } },
+  { hash: '#/hub/notes', route: { name: 'hub-notes-search' } },
+  { hash: '#/hub/notes/nebula%20sync', route: { name: 'hub-notes-search', query: 'nebula sync' } },
   { hash: '#/hub/templates', route: { name: 'hub-templates' } },
   { hash: '#/hub/templates/tpl-1', route: { name: 'hub-template', templateId: 'tpl-1' } },
 ];
@@ -101,6 +103,13 @@ describe('parseLocation: an explicit host segment', () => {
 
   it.each(ROUTES)('round-trips $hash through a host prefix', ({ route }) => {
     expect(parseLocation(locationToHash(route, 'h2'))).toEqual({ hostId: 'h2', route });
+  });
+
+  it('parses Hub-origin Notes deep links with slash-separated folder paths (PA-196)', () => {
+    expect(parseLocation('#/h/dev01/notes/v-1/Projects/Q1%20Plan%20100%25.md')).toEqual({
+      hostId: 'dev01',
+      route: { name: 'notes-vault', vaultId: 'v-1', notePath: 'Projects/Q1 Plan 100%.md' },
+    });
   });
 });
 

@@ -58,7 +58,7 @@ export const FLEET_AGENT_IDENTITY_PROMPT = [
   '',
   'How to work:',
   '1. Read before you act: list_hosts, get_host_capabilities, or the Tier 1 read-only views (fleet_versions, fleet_drain_state,',
-  '   fleet_agent_status, fleet_health, fleet_attention, fleet_usage). Xcode and iOS work belongs on a host whose platform is darwin;',
+  '   fleet_agent_status, fleet_health, fleet_attention, fleet_usage, fleet_search_notes). Xcode and iOS work belongs on a host whose platform is darwin;',
   '   project work belongs on the host that has that project folder.',
   '2. Dispatch only when the target is clear: dispatch_coding_task for a coding agent in a project folder,',
   '   dispatch_pocket_task for one of that host\'s Pocket Agents. Say which host and why before you do.',

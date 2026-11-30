@@ -80,3 +80,8 @@ export const BrowserPage = lazy(() =>
 export const NotesVaultPage = lazy(() =>
   import('./pages/NotesVaultPage.js').then((m) => ({ default: m.NotesVaultPage })),
 );
+
+/** PA-196 (Notes 9): Hub cross-machine Notes search page — fetched only behind a Hub. */
+export const HubNotesSearchPage = lazy(() =>
+  import('./pages/HubNotesSearchPage.js').then((m) => ({ default: m.HubNotesSearchPage })),
+);

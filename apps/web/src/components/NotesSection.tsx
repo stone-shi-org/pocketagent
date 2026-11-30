@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react';
 import type { NoteVaultInfo, PlannerWorkspace } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import type { HostRecord } from '../hosts/host-status.js';
 import { loadNotesCollapsed, saveNotesCollapsed } from '../hosts/tree-pref.js';
 import { describeVaultSyncBadge } from '../notes/sync-format.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { CreateVaultDialog } from './CreateVaultDialog.js';
+import { HubNotesSearch } from './HubNotesSearch.js';
 import { Icon } from './Icon.js';
 import { codeServerLink, isShortGitBranch } from './ProjectList.js';
 
@@ -16,6 +18,13 @@ interface Props {
   search?: string;
   liveOnly?: boolean;
   codeServerBaseUrl?: string | null;
+  /** PA-196: true when served behind a PocketAgent Hub. */
+  hubMode?: boolean;
+  /** PA-196: render the inline compact cross-host Notes search box directly in this section (single-host view). */
+  showHubSearchBox?: boolean;
+  hubHosts?: readonly HostRecord[];
+  onOpenHubNote?: (routingHostId: string, vaultId: string, notePath: string) => void;
+  onOpenHubNotesSearch?: (query?: string) => void;
   onOpenVault: (vaultId: string) => void;
   onComposeInVault: (cwd: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
@@ -38,6 +47,11 @@ export function NotesSection({
   search = '',
   liveOnly = false,
   codeServerBaseUrl = null,
+  hubMode = false,
+  showHubSearchBox = false,
+  hubHosts = [],
+  onOpenHubNote,
+  onOpenHubNotesSearch,
   onOpenVault,
   onComposeInVault,
   onOpenPlannerChat,
@@ -191,6 +205,17 @@ export function NotesSection({
           </button>
         </h2>
         <span className="spacer" />
+        {hubMode && onOpenHubNotesSearch && (
+          <button
+            type="button"
+            className="round-btn plain"
+            onClick={() => onOpenHubNotesSearch()}
+            aria-label="Search notes across hosts"
+            title="Search notes across all hosts"
+          >
+            <Icon name="search" size={17} />
+          </button>
+        )}
         <button
           type="button"
           className="round-btn plain"
@@ -201,6 +226,18 @@ export function NotesSection({
           <Icon name="plus" size={18} />
         </button>
       </div>
+
+      {hubMode && showHubSearchBox && !isCollapsed && onOpenHubNote && (
+        <div className="notes-hub-search-inline">
+          <HubNotesSearch
+            compact
+            hosts={hubHosts}
+            onOpenNote={onOpenHubNote}
+            {...(onOpenHubNotesSearch ? { onExpand: (q) => onOpenHubNotesSearch(q) } : {})}
+            onApiError={onApiError}
+          />
+        </div>
+      )}
 
       {error && (
         <div className="error-box" role="alert">

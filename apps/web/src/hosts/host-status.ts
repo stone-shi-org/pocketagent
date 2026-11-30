@@ -243,6 +243,14 @@ export function hostRecordFor(entry: {
   // available as `reportedName`, and still stands in for a placeholder.
   const reportedName = info?.name ?? null;
   const label = entry.labelIsPlaceholder ? (reportedName ?? entry.label) : entry.label;
+  // Aliases that resolve to this host in `#/h/<id>/...` deep links:
+  // - the backend's own sha256 `HostInfo.id` (PA-67 bookmark compatibility), and
+  // - in Hub mode, the Hub registry row id (`hubHostId`, PA-196) when it differs
+  //   from the routing id (the default host routes as `local` so bare URLs stay
+  //   unchanged, while Hub-origin deep links name `/#/h/<hubHostId>/...`).
+  const aliasSet = new Set<string>();
+  if (info && info.id !== entry.endpoint.id) aliasSet.add(info.id);
+  if (entry.hubHostId && entry.hubHostId !== entry.endpoint.id) aliasSet.add(entry.hubHostId);
   return {
     endpoint: entry.endpoint,
     label,
@@ -254,9 +262,7 @@ export function hostRecordFor(entry: {
       hostMessageFor(label, entry.endpoint, entry.probe, status, compatibility),
     runningSessions: info?.runningSessions ?? null,
     version: info?.version ?? null,
-    // The reported id is only an alias when it differs from the routing id, so
-    // a Hub-registered host whose slug already matches does not list itself.
-    aliases: info && info.id !== entry.endpoint.id ? [info.id] : [],
+    aliases: [...aliasSet],
     isDefault: entry.isDefault ?? entry.endpoint.id === DEFAULT_HOST_ID,
     canRemove: entry.canRemove ?? entry.endpoint.basePath !== '',
     hubBound: entry.hubBound ?? null,

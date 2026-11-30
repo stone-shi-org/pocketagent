@@ -13,6 +13,7 @@ import {
   AgentsFleetPage,
   CronJobEditorPage,
   CronJobsPage,
+  HubNotesSearchPage,
   HubTemplateEditorPage,
   HubTemplatesPage,
   PlannerAgentEditorPage,
@@ -218,6 +219,32 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     );
   }
 
+  // PA-196: `#/hub/notes` cross-machine Notes search page (Hub-only, host-less).
+  if (route.name === 'hub-notes-search') {
+    if (directory.source !== 'hub') {
+      return <NoHub onHome={() => nav.goToHost(null)} />;
+    }
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <HubNotesSearchPage
+          hosts={hosts}
+          {...(route.query !== undefined ? { initialQuery: route.query } : {})}
+          onOpenNote={(routingHostId, vaultId, notePath) =>
+            nav.openOn(routingHostId, { name: 'notes-vault', vaultId, notePath })
+          }
+          onQuerySubmitted={(nextQuery) =>
+            navigate(
+              nextQuery ? { name: 'hub-notes-search', query: nextQuery } : { name: 'hub-notes-search' },
+              { hostId: null },
+            )
+          }
+          onBack={() => navigate({ name: 'list' }, { hostId: null })}
+          onApiError={handleApiError}
+        />
+      </Suspense>
+    );
+  }
+
   // PA-110: `#/hub` on an install with no Hub gets the same explanation as a
   // template link does, rather than a page of failed requests.
   if (route.name === 'hub' && directory.source !== 'hub') {
@@ -234,6 +261,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         directory={directory}
         onOpenTemplates={() => navigate({ name: 'hub-templates' }, { hostId: null })}
         onOpenTemplate={(templateId) => navigate({ name: 'hub-template', templateId }, { hostId: null })}
+        onOpenNotesSearch={() => navigate({ name: 'hub-notes-search' }, { hostId: null })}
         onApiError={handleApiError}
         onLogout={logout}
       />
@@ -267,6 +295,15 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         onOpenProviders={() => navigate({ name: 'providers' })}
         onOpenPlannerChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
         onOpenVault={(hostId, vaultId) => nav.openOn(hostId, { name: 'notes-vault', vaultId })}
+        onOpenNote={(hostId, vaultId, notePath) =>
+          nav.openOn(hostId, { name: 'notes-vault', vaultId, notePath })
+        }
+        onOpenHubNotesSearch={(query) =>
+          navigate(
+            query ? { name: 'hub-notes-search', query } : { name: 'hub-notes-search' },
+            { hostId: null },
+          )
+        }
         onApiError={handleApiError}
         onLogout={logout}
         onOpenHub={() => navigate({ name: 'hub' }, { hostId: null })}

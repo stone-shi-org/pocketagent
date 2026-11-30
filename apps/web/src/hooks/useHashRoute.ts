@@ -56,6 +56,11 @@ export type Route =
    * `hub-templates` is, and the home screen of a Hub with no hosts at all.
    */
   | { name: 'hub' }
+  /**
+   * PA-196 (Notes 9): Hub-level Notes search across all bound machines.
+   * Host-less like `#/hub` and `#/hub/templates`.
+   */
+  | { name: 'hub-notes-search'; query?: string }
   /** One template's editor and its instantiate flow. `newTemplateId(kind)`
       for an unsaved one — the kind cannot be changed later, so it has to be
       chosen before the form exists and rides in this segment. */
@@ -182,6 +187,12 @@ function parse(hash: string): Route {
 
   if (/^#\/hub\/templates$/.exec(hash)) return { name: 'hub-templates' };
 
+  const hubNotesSearch = /^#\/hub\/notes(?:\/(.*))?$/.exec(hash);
+  if (hubNotesSearch) {
+    const query = hubNotesSearch[1] ? decodeURIComponent(hubNotesSearch[1]) : '';
+    return query ? { name: 'hub-notes-search', query } : { name: 'hub-notes-search' };
+  }
+
   if (/^#\/hub$/.exec(hash)) return { name: 'hub' };
 
   if (/^#\/browsers$/.exec(hash)) return { name: 'browsers' };
@@ -243,6 +254,8 @@ function toHash(route: Route): string {
         : `#/notes/${encodeURIComponent(route.vaultId)}`;
     case 'hub':
       return '#/hub';
+    case 'hub-notes-search':
+      return route.query ? `#/hub/notes/${encodeURIComponent(route.query)}` : '#/hub/notes';
     case 'hub-templates':
       return '#/hub/templates';
     case 'hub-template':

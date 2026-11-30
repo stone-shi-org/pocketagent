@@ -14816,3 +14816,344 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   font-style: normal;
   color: var(--text-dim);
 }
+
+/* ==========================================================================
+   PA-196 (Notes 9): Hub search across machines (Notes home + #/hub/notes)
+   ========================================================================== */
+
+.hub-notes-home-card {
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notes-hub-search-inline {
+  padding: 4px 8px 8px;
+}
+
+.hub-notes-search {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hub-notes-search.compact {
+  gap: 8px;
+}
+
+.hub-notes-search-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hub-notes-search.compact .hub-notes-search-form {
+  gap: 6px;
+}
+
+.hub-notes-search-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0 8px 0 10px;
+}
+
+.hub-notes-search-input-wrap:focus-within {
+  border-color: var(--accent);
+  background: var(--bg-elev-2);
+}
+
+.hub-notes-search-icon {
+  color: var(--text-dim);
+  margin-right: 6px;
+}
+
+.hub-notes-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  padding: 9px 0;
+  outline: none;
+}
+
+.hub-notes-search.compact .hub-notes-search-input {
+  font-size: 13px;
+  padding: 6px 0;
+}
+
+.hub-notes-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.hub-notes-clear-btn:hover {
+  color: var(--text);
+  background: var(--border);
+}
+
+.hub-notes-submit-btn {
+  flex: none;
+  padding: 8px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.hub-notes-submit-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.hub-notes-submit-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.hub-notes-search.compact .hub-notes-submit-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.hub-notes-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hub-notes-host-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hub-notes-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.hub-notes-filter-pill.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.hub-notes-vault-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.hub-notes-vault-filter input {
+  flex: 1;
+  min-width: 0;
+  max-width: 360px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev-2);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.hub-notes-results-region {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hub-notes-loading {
+  font-size: 13px;
+  color: var(--text-dim);
+  padding: 6px 2px;
+}
+
+.hub-notes-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.hub-notes-notices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hub-notes-notice {
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+}
+
+.hub-notes-notice.error {
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  color: var(--danger);
+}
+
+.hub-notes-notice.unsupported {
+  background: var(--bg-elev);
+  color: var(--text-dim);
+}
+
+.hub-notes-host-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hub-notes-search.compact .hub-notes-host-groups {
+  max-height: 360px;
+  overflow-y: auto;
+  gap: 8px;
+}
+
+.hub-notes-host-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev-2);
+  overflow: hidden;
+}
+
+.hub-notes-host-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.hub-notes-host-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.hub-notes-host-id {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.hub-notes-host-count {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.hub-notes-hit-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.hub-notes-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 12px;
+  text-decoration: none;
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+
+.hub-notes-hit:last-child {
+  border-bottom: none;
+}
+
+.hub-notes-hit:hover,
+.hub-notes-hit:focus-visible {
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg));
+  outline: none;
+}
+
+.hub-notes-hit-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.hub-notes-vault-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.hub-notes-hit-path {
+  font-weight: 600;
+  color: var(--accent);
+  word-break: break-word;
+}
+
+.hub-notes-hit-loc {
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.hub-notes-hit-score {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.hub-notes-hit-snippet {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.hub-header-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}

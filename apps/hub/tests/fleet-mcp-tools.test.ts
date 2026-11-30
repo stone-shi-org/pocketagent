@@ -5,11 +5,13 @@ import {
   HUB_FLEET_BACKEND_ADMIN_TOKEN_LABEL,
   HUB_FLEET_BACKEND_SCOPES,
   HUB_FLEET_TOOL_NAMES,
+  HUB_FLEET_TOOL_SCOPES,
   MAX_MCP_CALL_DEPTH,
   MCP_APPROVAL_SCOPE_ARG_META_KEY,
   MCP_DEPTH_META_KEY,
 } from '@pocketagent/protocol';
 import { authHeaders } from '../../server/tests/helpers.js';
+import { BACKEND_TOOL_ALLOWLIST } from '../src/mcp/backend-client.js';
 import { DispatchLimiter, HUB_MAX_CONCURRENT_DISPATCHES, HUB_MAX_DISPATCHES_PER_HOST } from '../src/mcp/tools.js';
 import {
   backendTokens,
@@ -137,6 +139,53 @@ for (const era of ['legacy', 'modern'] as Era[]) {
       const schemas = JSON.stringify(tools.map((t) => t.inputSchema));
       for (const forbidden of ['browserId', 'helpId', 'cdp', 'screencast', 'insertText']) {
         expect(schemas, forbidden).not.toContain(forbidden);
+      }
+    });
+
+    it('catalog-grep: Notes tools are strictly read-only — no fleet note/vault write tool or write field (PA-135 / PA-196)', async () => {
+      const { tools } = await client.listTools();
+      const notesTools = tools.filter((t) => /note|vault/i.test(t.name));
+      expect(notesTools.map((t) => t.name)).toEqual(['fleet_search_notes']);
+      for (const tool of notesTools) {
+        expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
+        expect(HUB_FLEET_TOOL_SCOPES[tool.name as keyof typeof HUB_FLEET_TOOL_SCOPES], tool.name).toBe('read');
+        expect(tool._meta?.[MCP_APPROVAL_SCOPE_ARG_META_KEY], tool.name).toBeUndefined();
+      }
+      expect(
+        tools
+          .map((t) => t.name)
+          .some((n) =>
+            /(write|edit|create|save|delete|remove|rename|move|sync|capture|append).*(note|vault)|(note|vault).*(write|edit|create|save|delete|remove|rename|move|sync|capture|append)|fleet_(write|edit|create|save|delete|rename|sync)/i.test(
+              n,
+            ),
+          ),
+      ).toBe(false);
+      const schemas = JSON.stringify(tools.map((t) => t.inputSchema));
+      for (const forbidden of [
+        'baseVersion',
+        'noteContent',
+        'fromPath',
+        'toPath',
+        'updateLinks',
+        'newPath',
+        'vaultPath',
+        'write_note',
+        'edit_note',
+      ]) {
+        expect(schemas, forbidden).not.toContain(forbidden);
+      }
+      expect(BACKEND_TOOL_ALLOWLIST.has('search_notes')).toBe(true);
+      for (const forbiddenBackendTool of [
+        'write_file',
+        'edit_file',
+        'write_note',
+        'save_note',
+        'create_note',
+        'delete_note',
+        'rename_note',
+        'capture_note',
+      ]) {
+        expect(BACKEND_TOOL_ALLOWLIST.has(forbiddenBackendTool), forbiddenBackendTool).toBe(false);
       }
     });
 

@@ -13,10 +13,18 @@ import type { HostSource } from './directory.js';
  */
 
 /** The routes that belong to the Hub rather than to any host. */
-export type HubRoute = Extract<Route, { name: 'hub' } | { name: 'hub-templates' } | { name: 'hub-template' }>;
+export type HubRoute = Extract<
+  Route,
+  { name: 'hub' } | { name: 'hub-templates' } | { name: 'hub-template' } | { name: 'hub-notes-search' }
+>;
 
 export function isHubRoute(route: Route): route is HubRoute {
-  return route.name === 'hub' || route.name === 'hub-templates' || route.name === 'hub-template';
+  return (
+    route.name === 'hub' ||
+    route.name === 'hub-templates' ||
+    route.name === 'hub-template' ||
+    route.name === 'hub-notes-search'
+  );
 }
 
 /**
@@ -50,6 +58,7 @@ export type MenuItemId =
   | 'hub-overview'
   | 'hub-add-host'
   | 'hub-templates'
+  | 'hub-notes-search'
   | 'signout';
 
 export interface MenuItem {
@@ -93,6 +102,7 @@ export function overflowMenuItems(context: MenuContext): MenuItem[] {
       { id: 'hub-overview', label: 'Hosts overview' },
       { id: 'hub-add-host', label: 'Add host…' },
       { id: 'hub-templates', label: 'Config templates…' },
+      { id: 'hub-notes-search', label: 'Search notes…' },
       SIGN_OUT,
     ];
   }

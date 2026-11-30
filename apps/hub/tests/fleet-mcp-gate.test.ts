@@ -84,6 +84,12 @@ describe('the Hub /mcp gate', () => {
     }
     const write = await fetch(`${hub.baseUrl}/api/hub/fleet/disable`, { method: 'POST', headers: bearer(token) });
     expect(write.status).toBe(401);
+    const notesSearch = await fetch(`${hub.baseUrl}/api/hub/notes/search`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...bearer(token) },
+      body: JSON.stringify({ query: 'roadmap' }),
+    });
+    expect(notesSearch.status).toBe(401);
   });
 
   it('is not the gate for /mcpx or /mcp/x (exact match)', async () => {

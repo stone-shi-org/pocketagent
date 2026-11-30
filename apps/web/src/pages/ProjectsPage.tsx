@@ -18,6 +18,7 @@ import { UsageBar } from '../components/UsageBar.js';
 import { PocketAgentsSection } from '../components/PocketAgentsSection.js';
 import { ShellSection } from '../components/ShellSection.js';
 import { NotesSection } from '../components/NotesSection.js';
+import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { HostGroup } from '../components/HostGroup.js';
 import { HostSheet } from '../components/HostSheet.js';
 import { AddHostDialog } from '../components/AddHostDialog.js';
@@ -58,6 +59,10 @@ interface Props {
   onOpenPlannerChat: (hostId: string, chatId: string) => void;
   /** PA-188: opens a Notes vault, from the home screen's "Notes" section. */
   onOpenVault: (hostId: string, vaultId: string) => void;
+  /** PA-196: opens a specific note on a host (from Hub cross-machine Notes search). */
+  onOpenNote?: (hostId: string, vaultId: string, notePath: string) => void;
+  /** PA-196: opens the full Hub Notes search page (`#/hub/notes`). */
+  onOpenHubNotesSearch?: (query?: string) => void;
   onApiError: (error: unknown) => void;
   onLogout: () => void;
   /** PA-110: the Hub's own view, offered from the host sheet when a Hub serves this page. */
@@ -98,6 +103,8 @@ export function ProjectsPage({
   onOpenProviders,
   onOpenPlannerChat,
   onOpenVault,
+  onOpenNote,
+  onOpenHubNotesSearch,
   onApiError,
   onLogout,
   onOpenHub,
@@ -227,6 +234,17 @@ export function ProjectsPage({
 
       <div className="home-scroll">
         <LiveOnlyToggle checked={liveOnly} onChange={setLiveOnly} />
+        {directory.source === 'hub' && visible.length > 1 && onOpenNote && !liveOnly && (
+          <div className="hub-notes-home-card">
+            <HubNotesSearch
+              compact
+              hosts={hosts}
+              onOpenNote={onOpenNote}
+              {...(onOpenHubNotesSearch ? { onExpand: (q) => onOpenHubNotesSearch(q) } : {})}
+              onApiError={onApiError}
+            />
+          </div>
+        )}
         {visible.map((host) => {
           const hostId = host.endpoint.id;
           const state = fleet.stateFor(hostId);
@@ -287,6 +305,11 @@ export function ProjectsPage({
                   search={search}
                   liveOnly={liveOnly}
                   codeServerBaseUrl={state.host?.codeServerBaseUrl}
+                  hubMode={directory.source === 'hub'}
+                  showHubSearchBox={directory.source === 'hub' && visible.length === 1}
+                  hubHosts={hosts}
+                  {...(onOpenNote ? { onOpenHubNote: onOpenNote } : {})}
+                  {...(onOpenHubNotesSearch ? { onOpenHubNotesSearch } : {})}
                   onOpenVault={(vaultId) => onOpenVault(hostId, vaultId)}
                   onComposeInVault={(cwd) => onCompose(hostId, cwd)}
                   onOpenPlannerChat={(chatId) => onOpenPlannerChat(hostId, chatId)}

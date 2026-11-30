@@ -1,10 +1,12 @@
 import {
   HubDiscoveryResponse,
+  HubNotesSearchResponse,
   PushStatusResponse,
   HubHostListResponse,
   HubTemplateListResponse,
   InstantiateHubTemplateResponse,
   type CreateHubTemplateRequest,
+  type HubNotesSearchRequest,
   type HubTemplate,
   type InstantiateHubTemplateRequest,
   type ProvisioningResult,
@@ -295,4 +297,27 @@ export async function disableHubWebhookRouting(hostId: string): Promise<HubWebho
   return hubRequest<HubWebhookRoutingState>(`/api/hub/webhook-routing/${encodeURIComponent(hostId)}`, {
     method: 'DELETE',
   });
+}
+
+// ---- PA-196 (Notes 9): Hub search across machines ------------------------------
+
+/**
+ * Search Notes vaults across all enabled bound hosts behind this Hub.
+ * Calls the Hub's own `POST /api/hub/notes/search` with the browser's Hub
+ * session cookie; one dead or old host never fails the call.
+ */
+export async function searchHubNotes(
+  body: HubNotesSearchRequest,
+  signal?: AbortSignal,
+): Promise<HubNotesSearchResponse> {
+  const raw = await hubRequest<unknown>('/api/hub/notes/search', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+  const parsed = HubNotesSearchResponse.safeParse(raw);
+  if (!parsed.success) {
+    throw new ApiError('The Hub returned an unexpected Notes search response.', 502, 'bad_response');
+  }
+  return parsed.data;
 }

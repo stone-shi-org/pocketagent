@@ -44,6 +44,7 @@ import { DEFAULT_HOST_ID } from '../api/host.js';
 import { PocketAgentsSection } from '../components/PocketAgentsSection.js';
 import { ShellSection } from '../components/ShellSection.js';
 import { NotesSection } from '../components/NotesSection.js';
+import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
 import { UsageBar } from '../components/UsageBar.js';
 import { OverflowMenu, menuHandlers } from './ProjectsPage.js';
@@ -52,6 +53,7 @@ import {
   AgentsFleetPage,
   CronJobEditorPage,
   CronJobsPage,
+  HubNotesSearchPage,
   HubPage,
   HubTemplateEditorPage,
   HubTemplatesPage,
@@ -321,6 +323,14 @@ export function DesktopShell({
    */
   const tabsAvailable = !(hubMode && hosts.length === 0);
   const openHub = (): void => onNavigate({ name: 'hub' }, { hostId: null });
+  const openHubNotesSearch = useCallback(
+    (query?: string): void =>
+      onNavigate(
+        query && query.trim() ? { name: 'hub-notes-search', query: query.trim() } : { name: 'hub-notes-search' },
+        { hostId: null },
+      ),
+    [onNavigate],
+  );
   // PA-134: the Fleet agent's entry, in the Hub sidebar and the host sheet.
   const fleetEntry = useFleetEntry(directory);
   // PA-171: webhook deliveries that ran on another host open there, in a tab of their own.
@@ -894,6 +904,7 @@ export function DesktopShell({
                       'hub-overview': openHub,
                       'hub-add-host': () => setShowAddHost(true),
                       'hub-templates': () => onNavigate({ name: 'hub-templates' }, { hostId: null }),
+                      'hub-notes-search': () => openHubNotesSearch(),
                       signout: onLogout,
                     }
                   : {
@@ -932,6 +943,7 @@ export function DesktopShell({
             fleet={fleetProp}
             onOverview={openHub}
             onTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
+            onNotesSearch={() => openHubNotesSearch()}
             onOpenHost={(hostId) => nav.goToHost(hostId)}
             onAddHost={() => setShowAddHost(true)}
             canManage={directory.canManage}
@@ -972,6 +984,19 @@ export function DesktopShell({
         </div>
 
         <div className="sidebar-scroll">
+          {hubMode && visible.length > 1 && !liveOnly && (
+            <div className="hub-notes-home-card">
+              <HubNotesSearch
+                compact
+                hosts={hosts}
+                onOpenNote={(routingHostId, vaultId, notePath) =>
+                  openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath })
+                }
+                onExpand={(q) => openHubNotesSearch(q)}
+                onApiError={onApiError}
+              />
+            </div>
+          )}
           {visible.map((host) => {
             const hostId = host.endpoint.id;
             const hostState = fleet.stateFor(hostId);
@@ -1048,6 +1073,13 @@ export function DesktopShell({
                     search={search}
                     liveOnly={liveOnly}
                     codeServerBaseUrl={hostState.host?.codeServerBaseUrl}
+                    hubMode={hubMode}
+                    showHubSearchBox={hubMode && visible.length === 1}
+                    hubHosts={hosts}
+                    onOpenHubNote={(routingHostId, vaultId, notePath) =>
+                      openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath })
+                    }
+                    onOpenHubNotesSearch={openHubNotesSearch}
                     onOpenVault={(vaultId) => openPermanentTab(hostId, { name: 'notes-vault', vaultId })}
                     onComposeInVault={(cwd) => nav.openOn(hostId, { name: 'compose', cwd })}
                     onOpenPlannerChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
@@ -1312,7 +1344,19 @@ export function DesktopShell({
           </div>
         )}
 
-        {hubView && !isHubTemplateRoute(route) ? (
+        {route.name === 'hub-notes-search' && directory.source === 'hub' ? (
+          <Suspense fallback={<PageFallback />}>
+            <HubNotesSearchPage
+              hosts={hosts}
+              {...(route.query !== undefined ? { initialQuery: route.query } : {})}
+              onOpenNote={(routingHostId, vaultId, notePath) =>
+                openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath })
+              }
+              onQuerySubmitted={(nextQuery) => openHubNotesSearch(nextQuery)}
+              onApiError={onApiError}
+            />
+          </Suspense>
+        ) : hubView && !isHubTemplateRoute(route) ? (
           /* PA-110. Host-less, like the template pane below: nothing here is
              any one machine's, and with no host there is no provider to give. */
           <Suspense fallback={<PageFallback />}>
@@ -1321,6 +1365,7 @@ export function DesktopShell({
               onOpenHost={(hostId) => nav.goToHost(hostId)}
               onOpenTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
               onOpenTemplate={(templateId) => onNavigate({ name: 'hub-template', templateId }, { hostId: null })}
+              onOpenNotesSearch={() => openHubNotesSearch()}
               onOpenFleetChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
               onApiError={onApiError}
             />
@@ -1516,6 +1561,7 @@ function HubSidebar({
   fleet,
   onOverview,
   onTemplates,
+  onNotesSearch,
   onOpenHost,
   onAddHost,
   canManage,
@@ -1526,14 +1572,16 @@ function HubSidebar({
   fleet: { problem: string | null; onOpen: () => void; onProblem: () => void } | null;
   onOverview: () => void;
   onTemplates: () => void;
+  onNotesSearch: () => void;
   onOpenHost: (hostId: string) => void;
   onAddHost: () => void;
   canManage: boolean;
 }): JSX.Element {
   const templates = route.name === 'hub-templates' || route.name === 'hub-template';
+  const notesSearch = route.name === 'hub-notes-search';
   // Anything else is the overview — including a host route on a Hub with no
   // hosts, which renders the Hub page whatever the URL said.
-  const overview = !templates;
+  const overview = !templates && !notesSearch;
   return (
     <div className="sidebar-scroll hub-sidebar">
       <nav className="hub-nav" aria-label="Hub">
@@ -1544,6 +1592,10 @@ function HubSidebar({
         <button type="button" className={`hub-nav-item${templates ? ' active' : ''}`} onClick={onTemplates}>
           <Icon name="template" size={17} />
           Config templates
+        </button>
+        <button type="button" className={`hub-nav-item${notesSearch ? ' active' : ''}`} onClick={onNotesSearch}>
+          <Icon name="search" size={17} />
+          Search notes
         </button>
         {fleet && (
           <button

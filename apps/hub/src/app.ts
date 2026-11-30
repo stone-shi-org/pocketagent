@@ -28,6 +28,7 @@ import { HubMcpTokenStore } from './mcp/tokens.js';
 import { DispatchLimiter } from './mcp/tools.js';
 import { hubFleetRoutes } from './routes/fleet.js';
 import { hubMcpTokenRoutes } from './routes/mcp-tokens.js';
+import { hubNotesRoutes } from './routes/notes.js';
 import { HubPushService } from './push/service.js';
 import { PushNotificationRelay } from './push/relay.js';
 import { Provisioner } from './templates/provisioner.js';
@@ -93,6 +94,7 @@ export interface HubContext {
   readonly mcpTokens: HubMcpTokenStore;
   readonly mcpServer: HubMcpServer;
   readonly backendMcp: BackendMcpClient;
+  readonly limiter: DispatchLimiter;
   readonly fleet: FleetService;
   /** PA-169: the Hub's `/mcp` offered to sessions on each backend. */
   readonly mcpAttach: HubMcpAttachService;
@@ -128,6 +130,8 @@ export interface BuildHubOptions {
   readonly mdnsTransport?: () => Promise<MdnsTransport>;
   /** How long `POST /api/hub/discovery/refresh` waits for answers. */
   readonly discoveryRefreshWaitMs?: number;
+  /** PA-196: override for the per-host Notes search short timeout (default 5s). */
+  readonly notesSearchTimeoutMs?: number;
 }
 
 export interface BuiltHub {
@@ -176,13 +180,14 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
 
   const mcpTokens = new HubMcpTokenStore(db);
   const backendMcp = new BackendMcpClient(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {});
+  const limiter = new DispatchLimiter();
   const fleetRef: { current?: FleetService } = {};
   const webhookRoutingRef: { current?: WebhookRoutingService } = {};
   const mcpServer = new HubMcpServer({
     deps: {
       registry,
       client: backendMcp,
-      limiter: new DispatchLimiter(),
+      limiter,
       latestRelease: config.latestRelease,
       pushRelay,
       templates,
@@ -190,6 +195,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       ensureDispatchToken: (host) => fleetRef.current!.ensureDispatchTokenFor(host),
       // PA-171: only a webhook-routing token resolves to an origin.
       dispatchOriginFor: (principalId) => webhookRoutingRef.current?.originFor(principalId) ?? null,
+      ...(options.notesSearchTimeoutMs === undefined ? {} : { notesSearchTimeoutMs: options.notesSearchTimeoutMs }),
       log: app.log,
     },
     version: HUB_VERSION,
@@ -236,6 +242,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     mcpTokens,
     mcpServer,
     backendMcp,
+    limiter,
     fleet,
     mcpAttach,
     webhookRouting,
@@ -343,6 +350,9 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   await app.register(hubPushRoutes);
   await app.register(hubFleetRoutes);
   await app.register(hubMcpTokenRoutes);
+  await app.register(hubNotesRoutes, {
+    ...(options.notesSearchTimeoutMs === undefined ? {} : { timeoutMs: options.notesSearchTimeoutMs }),
+  });
   // PA-134: the Hub's own MCP endpoint. Authenticated by the gate above
   // (`request.hubMcpPrincipal`), served by `HubMcpServer`.
   app.route({

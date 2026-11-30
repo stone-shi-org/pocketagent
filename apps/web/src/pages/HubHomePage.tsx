@@ -27,6 +27,7 @@ export function HubHomePage({
   directory,
   onOpenTemplates,
   onOpenTemplate,
+  onOpenNotesSearch,
   onApiError,
   onLogout,
 }: {
@@ -34,6 +35,7 @@ export function HubHomePage({
   directory: HostDirectory;
   onOpenTemplates: () => void;
   onOpenTemplate: (templateId: string) => void;
+  onOpenNotesSearch: () => void;
   onApiError: (error: unknown) => void;
   onLogout: () => void;
 }): JSX.Element {
@@ -92,6 +94,7 @@ export function HubHomePage({
                 // with no handler is not rendered.
                 'hub-add-host': () => setShowAdd(true),
                 'hub-templates': onOpenTemplates,
+                'hub-notes-search': onOpenNotesSearch,
                 signout: onLogout,
               },
             )}
@@ -106,6 +109,7 @@ export function HubHomePage({
             onOpenHost={(hostId) => nav.goToHost(hostId)}
             onOpenTemplates={onOpenTemplates}
             onOpenTemplate={onOpenTemplate}
+            onOpenNotesSearch={onOpenNotesSearch}
             onOpenFleetChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
             onApiError={onApiError}
           />
