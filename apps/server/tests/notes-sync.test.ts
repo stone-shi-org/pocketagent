@@ -8,6 +8,7 @@ import type {
   NoteDocumentResponse,
   NoteVaultEvent,
   NoteVaultInfo,
+  PlannerChat,
   TriggerVaultSyncResponse,
   VaultSyncConflictsResponse,
   VaultSyncStatus,
@@ -16,7 +17,43 @@ import type {
   VaultWorktreesResponse,
 } from '@pocketagent/protocol';
 import { assertNoForcePushArgv, parseDetailedGitStatus } from '../src/notes/sync.js';
-import { createTestApp, type TestApp } from './helpers.js';
+import { treeRootOf } from '../src/git/worktree-paths.js';
+import { authHeaders, createTestApp, type TestApp } from './helpers.js';
+
+function sseResponse(dataLines: string[]): Response {
+  const body = dataLines.map((line) => `data: ${line}\n\n`).join('') + 'data: [DONE]\n\n';
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function fakeCompletionResponse(content: string): Response {
+  return sseResponse([JSON.stringify({ choices: [{ delta: { content } }] })]);
+}
+
+function fakeToolCallResponse(name: string, args: Record<string, unknown>, id = 'call_1'): Response {
+  return sseResponse([
+    JSON.stringify({
+      choices: [
+        {
+          delta: {
+            tool_calls: [{ index: 0, id, function: { name, arguments: JSON.stringify(args) } }],
+          },
+        },
+      ],
+    }),
+  ]);
+}
+
+async function waitForCondition(predicate: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('Timed out waiting for condition');
+}
 
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
   return execFileSync('git', args, {
@@ -709,5 +746,810 @@ describe('PA-190 (Notes 3): git sync engine, conflicts & opt-in worktrees', () =
     });
     expect(discardRes.statusCode).toBe(204);
     expect(fs.existsSync(wt.cwd)).toBe(false);
+  });
+
+  describe('review regressions & edge cases', () => {
+    it('never emits unhandled rejections when vault directory disappears or vault is deleted during sync (Must-Fix #1)', async () => {
+      const rejections: unknown[] = [];
+      const onRejection = (reason: unknown) => {
+        rejections.push(reason);
+      };
+      process.on('unhandledRejection', onRejection);
+      cleanups.push(() => {
+        process.off('unhandledRejection', onRejection);
+      });
+
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // Remove the vault directory on disk so realpath/git fails.
+      fs.rmSync(vault.path, { recursive: true, force: true });
+
+      const errStatus = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(errStatus.state).toBe('error');
+      expect(errStatus.lastError).toBeTruthy();
+
+      // Trigger background-style queued follow-up + delete vault from DB mid-flight.
+      const vault2 = await cloneVaultViaApi(t, fixture.bareRemote, 'Deleted Vault', 'deleted-vault');
+      const syncPromise = t.context.notesSync.syncVault(vault2.id, 'manual');
+      // Queue a follow-up while first sync is active, then delete vault before follow-up completes.
+      void t.context.notesSync.syncVault(vault2.id, 'interval').catch(() => undefined);
+      t.context.docWorkspaces.delete(vault2.id);
+      await syncPromise.catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 100));
+
+      expect(rejections).toEqual([]);
+    });
+
+    it('serializes editor saves and Pocket Agent turns against in-flight conflicting sync so rebase --abort never wipes edits (Must-Fix #2)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+      let llmFetchCalled!: () => void;
+      const llmFetchReady = new Promise<void>((r) => {
+        llmFetchCalled = r;
+      });
+      const llmFetch = vi.fn().mockImplementation(async () => {
+        llmFetchCalled();
+        const next = toolCalls.shift();
+        if (next) {
+          return fakeToolCallResponse(next.name, next.args, `call_${Date.now()}`);
+        }
+        return fakeCompletionResponse('Done editing.');
+      });
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        llmFetch as unknown as typeof fetch,
+      );
+      cleanups.push(t.cleanup);
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://api.example.com' },
+      });
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(t.cookie),
+        payload: { autoApproveEdits: true },
+      });
+
+      // Set up a conflict on Welcome.md AND install a slow pre-fetch delay by making peer B push.
+      fs.writeFileSync(path.join(fixture.peerB, 'Welcome.md'), '# Welcome\n\nPeer B conflict line.\n');
+      git(fixture.peerB, ['add', 'Welcome.md']);
+      git(fixture.peerB, ['commit', '-m', 'Peer B edit']);
+      git(fixture.peerB, ['push']);
+
+      fs.writeFileSync(path.join(vault.path, 'Welcome.md'), '# Welcome\n\nLocal conflict line.\n');
+
+      // Spy on `runGit` to pause right before `git rebase --abort` while an editor PUT arrives.
+      let releaseRebaseAbort!: () => void;
+      let runGitSpy!: ReturnType<typeof vi.spyOn>;
+      const rebaseAbortEntered = new Promise<void>((resolve) => {
+        const origRunGit = (t.context.notesSync as unknown as {
+          runGit: (cwd: string, argv: string[], opts?: unknown) => Promise<unknown>;
+        }).runGit.bind(t.context.notesSync);
+        runGitSpy = vi.spyOn(
+          t.context.notesSync as unknown as { runGit: typeof origRunGit },
+          'runGit',
+        ).mockImplementation(async (cwd, argv, opts) => {
+          if (argv[0] === 'rebase' && argv[1] === '--abort') {
+            resolve();
+            await new Promise<void>((r) => {
+              releaseRebaseAbort = r;
+            });
+          }
+          return origRunGit(cwd, argv, opts);
+        });
+      });
+
+      const syncPromise = t.context.notesSync.syncVault(vault.id, 'manual');
+      await rebaseAbortEntered;
+
+      // Read Daily.md version first so PUT passes optimistic concurrency check.
+      const dailyBeforeRes = await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/note?path=${encodeURIComponent('Daily.md')}`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(dailyBeforeRes.statusCode).toBe(200);
+      const dailyVersion = dailyBeforeRes.json<NoteDocumentResponse>().version;
+
+      // Editor save arrives while sync is mid-rebase (holding vaultWriteLock).
+      let editorSaveCompleted = false;
+      const editorSavePromise = t.app
+        .inject({
+          method: 'PUT',
+          url: `/api/notes/vaults/${vault.id}/note`,
+          headers: authHeaders(t.cookie),
+          payload: {
+            path: 'Daily.md',
+            content: '# Daily\n\n- saved during rebase\n',
+            baseVersion: dailyVersion,
+          },
+        })
+        .then((res) => {
+          editorSaveCompleted = true;
+          return res;
+        });
+
+      await new Promise((r) => setTimeout(r, 80));
+      // Editor save MUST still be waiting for the lock while rebase --abort has not finished!
+      expect(editorSaveCompleted).toBe(false);
+
+      releaseRebaseAbort();
+      const conflictStatus = await syncPromise;
+      expect(conflictStatus.state).toBe('conflict');
+
+      const saveRes = await editorSavePromise;
+      expect(saveRes.statusCode).toBe(200);
+      expect(fs.readFileSync(path.join(vault.path, 'Daily.md'), 'utf8')).toContain(
+        'saved during rebase',
+      );
+      runGitSpy.mockRestore();
+
+      // Resolve conflict cleanly so vault is idle again.
+      const resolveRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/sync/conflicts/resolve`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          resolutions: [{ path: 'Welcome.md', choice: 'local' }],
+          resumeSync: true,
+        },
+      });
+      expect(resolveRes.statusCode).toBe(200);
+
+      // Part (b): Pocket Agent turn starting *during* an in-flight sync waits on vaultWriteLock.
+      const chatRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { title: 'Vault Sync Race Chat', docWorkspaceId: vault.id, modelId: 'gpt-4o' },
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chat = chatRes.json<PlannerChat>();
+
+      toolCalls.push({
+        name: 'write_file',
+        args: { path: 'AgentDuringSync.md', content: '# Written after sync lock\n' },
+      });
+
+      let releaseHold!: () => void;
+      let holdEntered!: () => void;
+      const holdStarted = new Promise<void>((r) => {
+        holdEntered = r;
+      });
+      const lockHolder = t.context.notesSync.withVaultWriteLock(vault.id, async () => {
+        holdEntered();
+        await new Promise<void>((r) => {
+          releaseHold = r;
+        });
+      });
+      await holdStarted;
+
+      const turnPromise = (async () => {
+        for await (const _ev of t.context.plannerChats.sendMessage(chat.id, 'Create AgentDuringSync.md')) {
+          // drain turn stream
+        }
+      })();
+      await new Promise((r) => setTimeout(r, 80));
+      // While the sync lock is held, the Pocket Agent turn has not even written the file yet.
+      expect(fs.existsSync(path.join(vault.path, 'AgentDuringSync.md'))).toBe(false);
+
+      releaseHold();
+      await lockHolder;
+      await llmFetchReady;
+      await turnPromise;
+
+      expect(fs.readFileSync(path.join(vault.path, 'AgentDuringSync.md'), 'utf8')).toContain(
+        'Written after sync lock',
+      );
+      await waitForCondition(
+        () => git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main']).includes('AgentDuringSync.md'),
+      );
+    });
+
+    it('never re-triggers a resolved conflict when remote advances before the resolution is pushed (Must-Fix #3)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // 1. Trigger a real conflict on Welcome.md.
+      fs.writeFileSync(path.join(fixture.peerB, 'Welcome.md'), '# Welcome\n\nPeer B R1.\n');
+      git(fixture.peerB, ['add', 'Welcome.md']);
+      git(fixture.peerB, ['commit', '-m', 'Peer B R1']);
+      git(fixture.peerB, ['push']);
+
+      fs.writeFileSync(path.join(vault.path, 'Welcome.md'), '# Welcome\n\nLocal L1.\n');
+      const conflictRes = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(conflictRes.state).toBe('conflict');
+
+      // 2. Resolve with a custom combined text, keeping sync paused (`resumeSync: false`)
+      //    so the 2-parent merge commit is NOT pushed yet.
+      const resolveRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/sync/conflicts/resolve`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          resolutions: [
+            { path: 'Welcome.md', choice: 'custom', content: '# Welcome\n\nCombined L1 + R1.\n' },
+          ],
+          resumeSync: false,
+        },
+      });
+      expect(resolveRes.statusCode).toBe(200);
+      expect(resolveRes.json<TriggerVaultSyncResponse>().syncStatus.state).toBe('paused');
+
+      // 3. Before local pushes, Peer B pushes a NEW unrelated commit R2 touching Daily.md!
+      fs.writeFileSync(path.join(fixture.peerB, 'Daily.md'), '# Daily\n\n- item 1\n- R2 item\n');
+      git(fixture.peerB, ['add', 'Daily.md']);
+      git(fixture.peerB, ['commit', '-m', 'Peer B R2']);
+      git(fixture.peerB, ['push']);
+
+      // 4. Resume and sync: MUST NOT re-conflict on Welcome.md!
+      await t.context.notesSync.updateSettings(vault.id, { paused: false });
+      const resync = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(resync.state).toBe('idle');
+      expect(resync.conflict).toBeNull();
+      expect(resync.ahead).toBe(0);
+      expect(resync.behind).toBe(0);
+
+      expect(fs.readFileSync(path.join(vault.path, 'Welcome.md'), 'utf8')).toContain(
+        'Combined L1 + R1.',
+      );
+      expect(fs.readFileSync(path.join(vault.path, 'Daily.md'), 'utf8')).toContain('- R2 item');
+
+      // Peer B pulls cleanly and sees the combined resolution too.
+      git(fixture.peerB, ['pull', '--rebase']);
+      expect(fs.readFileSync(path.join(fixture.peerB, 'Welcome.md'), 'utf8')).toContain(
+        'Combined L1 + R1.',
+      );
+    });
+
+    it('flushes syncs deferred behind RunQueue via sweepDueVaults and after runExclusiveOnMainVault (Must-Fix #4)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      const treeKey = treeRootOf(fs.realpathSync(vault.path));
+
+      // Acquire RunQueue externally (simulating another exclusive op that does not emit onTreeIdle).
+      const grant = t.context.webhooks.runQueue.tryAcquire(treeKey, 'external-op-1');
+      expect(grant.granted).toBe(true);
+
+      fs.writeFileSync(path.join(vault.path, 'Deferred.md'), '# Deferred edit\n');
+      const deferred = await t.context.notesSync.syncVault(vault.id, 'interval');
+      expect(deferred.waitingForTurn).toBe(true);
+
+      // Release RunQueue WITHOUT emitting onTreeIdle; sweepDueVaults must flush it!
+      t.context.webhooks.runQueue.release(treeKey, 'external-op-1');
+      await t.context.notesSync.sweepDueVaults();
+
+      const afterSweep = await t.context.notesSync.getSyncStatus(vault.id, true);
+      expect(afterSweep.waitingForTurn).toBe(false);
+      expect(afterSweep.state).toBe('idle');
+      expect(git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main'])).toContain(
+        'Deferred.md',
+      );
+    });
+
+    it('handles created-then-renamed, created-then-deleted, and deleted-tracked paths in Pocket Agent changedFiles (Must-Fix #5)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // Simulate a Pocket Agent turn that:
+      // 1. created Temp.md then renamed it to Final.md (Temp.md no longer exists and was never tracked),
+      // 2. created Scratch.md then deleted it (Scratch.md no longer exists and was never tracked),
+      // 3. deleted tracked Daily.md (Daily.md missing from disk, still in git index).
+      fs.writeFileSync(path.join(vault.path, 'Final.md'), '# Final note\n');
+      fs.rmSync(path.join(vault.path, 'Daily.md'));
+
+      const status = await t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'pocket_agent',
+        agentName: 'Pocket Agent',
+        chatId: 'chat-rename-del',
+        turnId: 'turn-rename-del',
+        changedFiles: ['Temp.md', 'Final.md', 'Scratch.md', 'Daily.md'],
+      });
+      expect(status.state).toBe('idle');
+      expect(status.lastError).toBeNull();
+
+      const logLine = git(vault.path, ['log', '-1', '--format=%an|%s']);
+      expect(logLine).toContain('Pocket Agent');
+      expect(logLine).toContain('chat-rename-del');
+
+      const remoteTree = git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main']);
+      expect(remoteTree).toContain('Final.md');
+      expect(remoteTree).not.toContain('Daily.md');
+    });
+
+    it('falls back to default PocketAgent git identity when user.name/user.email are unset (Must-Fix #6)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          notesSyncGitEnv: {
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_CONFIG_NOSYSTEM: '1',
+          },
+        },
+      );
+      cleanups.push(t.cleanup);
+
+      // Clone directly WITHOUT calling configureGitIdentity().
+      const cloneRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: {
+          mode: 'clone',
+          remoteUrl: fixture.bareRemote,
+          parentDir: t.workspaceRoot,
+          folderName: 'docker-no-identity',
+          name: 'Docker Vault',
+        },
+      });
+      expect(cloneRes.statusCode).toBe(201);
+      const vault = cloneRes.json<NoteVaultInfo>();
+
+      // 1. Human sync commit succeeds with fallback identity.
+      fs.writeFileSync(path.join(vault.path, 'DockerNote.md'), '# No gitconfig\n');
+      const sync1 = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(sync1.state).toBe('idle');
+      expect(git(vault.path, ['log', '-1', '--format=%an <%ae>'])).toBe(
+        'PocketAgent <pocketagent@localhost>',
+      );
+
+      // 2. Conflict resolution merge succeeds without configured identity.
+      git(fixture.peerB, ['pull', '--rebase']);
+      fs.writeFileSync(path.join(fixture.peerB, 'Welcome.md'), '# Welcome\n\nRemote Docker.\n');
+      git(fixture.peerB, ['add', 'Welcome.md']);
+      git(fixture.peerB, ['commit', '-m', 'Remote Docker']);
+      git(fixture.peerB, ['push']);
+
+      fs.writeFileSync(path.join(vault.path, 'Welcome.md'), '# Welcome\n\nLocal Docker.\n');
+      const conflict = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(conflict.state).toBe('conflict');
+
+      const resolved = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/sync/conflicts/resolve`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          resolutions: [{ path: 'Welcome.md', choice: 'local' }],
+          resumeSync: true,
+        },
+      });
+      expect(resolved.statusCode).toBe(200);
+      expect(resolved.json<TriggerVaultSyncResponse>().syncStatus.state).toBe('idle');
+
+      // 3. Worktree merge with commitDirty succeeds without configured identity.
+      const wtRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/worktrees`,
+        headers: authHeaders(t.cookie),
+        payload: { branchName: 'reorg/docker-id' },
+      });
+      expect(wtRes.statusCode).toBe(201);
+      const wt = wtRes.json<VaultWorktreeInfo>();
+      fs.writeFileSync(path.join(wt.cwd, 'WorktreeDocker.md'), '# From worktree\n');
+
+      const mergeRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/worktrees/merge`,
+        headers: authHeaders(t.cookie),
+        payload: { branch: 'reorg/docker-id', commitDirty: true, removeWorktree: true },
+      });
+      expect(mergeRes.statusCode).toBe(200);
+      expect(mergeRes.json<MergeVaultWorktreeResponse>().syncStatus.state).toBe('idle');
+    });
+
+    it('never executes repo-local git hooks (core.hooksPath=/dev/null hardening) (Must-Fix #7)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      const marker = path.join(fixture.tmpRoot, 'hook-ran.marker');
+      const hooksDir = path.join(vault.path, '.evil-hooks');
+      fs.mkdirSync(hooksDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(hooksDir, 'pre-commit'),
+        `#!/bin/sh\ntouch "${marker}"\nexit 1\n`,
+        { mode: 0o755 },
+      );
+      git(vault.path, ['config', 'core.hooksPath', '.evil-hooks']);
+
+      fs.writeFileSync(path.join(vault.path, 'SafeNote.md'), '# Hook must not execute\n');
+      const status = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(status.state).toBe('idle');
+      expect(fs.existsSync(marker)).toBe(false);
+    });
+
+    it('detects parent-dir coding session occupancy while keeping linked worktrees independent, and syncs unattached Pocket Agent vault edits (Should-Fix #1)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+      const llmFetch = vi.fn().mockImplementation(async () => {
+        const next = toolCalls.shift();
+        if (next) return fakeToolCallResponse(next.name, next.args, `call_${Date.now()}`);
+        return fakeCompletionResponse('Edited vault file.');
+      });
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        llmFetch as unknown as typeof fetch,
+      );
+      cleanups.push(t.cleanup);
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://api.example.com' },
+      });
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(t.cookie),
+        payload: { autoApproveEdits: true },
+      });
+
+      // 1. Coding session in parent directory blocks vault sync.
+      const parentDir = path.dirname(fs.realpathSync(vault.path));
+      const busySpy = vi.spyOn(t.context.sessions, 'busyTreeRoots').mockReturnValue(new Set([parentDir]));
+      fs.writeFileSync(path.join(vault.path, 'ParentBusy.md'), '# Wait for parent\n');
+      const blocked = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(blocked.waitingForTurn).toBe(true);
+
+      // 2. Coding session inside `.worktrees/<branch>` does NOT block main vault sync!
+      const wtDir = path.join(fs.realpathSync(vault.path), '.worktrees', 'reorg-1');
+      fs.mkdirSync(wtDir, { recursive: true });
+      busySpy.mockReturnValue(new Set([wtDir]));
+      const allowed = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(allowed.waitingForTurn).toBe(false);
+      expect(allowed.state).toBe('idle');
+      busySpy.mockRestore();
+
+      // 3. Unattached Pocket Agent chat (no docWorkspaceId) writing into the vault triggers post-turn sync!
+      const unattachedRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { title: 'General Chat', modelId: 'gpt-4o' },
+      });
+      expect(unattachedRes.statusCode).toBe(201);
+      const unattached = unattachedRes.json<PlannerChat>();
+
+      toolCalls.push({
+        name: 'write_file',
+        args: {
+          path: path.join(vault.path, 'UnattachedEdit.md'),
+          content: '# Written by unattached Pocket Agent\n',
+        },
+      });
+      const unattachedTurn = (async () => {
+        for await (const ev of t.context.plannerChats.sendMessage(
+          unattached.id,
+          'Write UnattachedEdit.md into vault',
+        )) {
+          if (ev.kind === 'permission_request') {
+            const approveRes = await t.app.inject({
+              method: 'POST',
+              url: `/api/planner/chats/${encodeURIComponent(unattached.id)}/approvals/${encodeURIComponent(ev.id)}`,
+              headers: authHeaders(t.cookie),
+              payload: { decision: 'allow_once' },
+            });
+            expect(approveRes.statusCode).toBe(200);
+          }
+        }
+      })();
+      await unattachedTurn;
+
+      await waitForCondition(
+        () => git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main']).includes('UnattachedEdit.md'),
+      );
+      const lastAuthor = git(vault.path, ['log', '-1', '--format=%an|%s']);
+      expect(lastAuthor).toContain('Pocket Agent');
+      expect(lastAuthor).toContain(unattached.id);
+    });
+
+    it('detects interrupted git operations without staging conflict markers and awaits in-flight sync on stop() (Should-Fix #2)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // Simulate a server crash that left `.git/rebase-merge` behind + a dirty file.
+      fs.mkdirSync(path.join(vault.path, '.git', 'rebase-merge'), { recursive: true });
+      fs.writeFileSync(path.join(vault.path, 'UntrackedDirty.md'), '<<<<<<< conflict\n');
+
+      const syncRes = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(syncRes.state).toBe('error');
+      expect(syncRes.lastError).toMatch(/Interrupted git rebase/i);
+      // MUST NOT have staged or committed the dirty file!
+      expect(git(vault.path, ['status', '--porcelain'])).toContain('?? UntrackedDirty.md');
+
+      // Status refresh also surfaces the interrupted git op as error.
+      const statusRes = await t.context.notesSync.getSyncStatus(vault.id, true);
+      expect(statusRes.state).toBe('error');
+      expect(statusRes.lastError).toMatch(/Interrupted git rebase/i);
+
+      // Clean up simulated state and verify `await stop()` waits for an active sync.
+      fs.rmSync(path.join(vault.path, '.git', 'rebase-merge'), { recursive: true, force: true });
+      fs.rmSync(path.join(vault.path, 'UntrackedDirty.md'));
+
+      let releaseFetch!: () => void;
+      const fetchEntered = new Promise<void>((resolve) => {
+        const origRunGit = (t.context.notesSync as unknown as {
+          runGit: (cwd: string, argv: string[], opts?: unknown) => Promise<unknown>;
+        }).runGit.bind(t.context.notesSync);
+        vi.spyOn(
+          t.context.notesSync as unknown as { runGit: typeof origRunGit },
+          'runGit',
+        ).mockImplementation(async (cwd, argv, opts) => {
+          if (argv[0] === 'fetch') {
+            resolve();
+            await new Promise<void>((r) => {
+              releaseFetch = r;
+            });
+          }
+          return origRunGit(cwd, argv, opts);
+        });
+      });
+
+      const activeSync = t.context.notesSync.syncVault(vault.id, 'manual');
+      await fetchEntered;
+
+      let stopResolved = false;
+      const stopPromise = t.context.notesSync.stop(5000).then(() => {
+        stopResolved = true;
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(stopResolved).toBe(false);
+
+      releaseFetch();
+      await activeSync;
+      await stopPromise;
+      expect(stopResolved).toBe(true);
+    });
+
+    it('separates human UI edits from coding-agent commits and preserves multiple deferred agent attributions (Should-Fix #3)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // 1. Human saves a note via the UI API (records `actor='user'` in doc_file_versions).
+      const uiSave = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/note`,
+        headers: authHeaders(t.cookie),
+        payload: { path: 'HumanUi.md', content: '# Written by human in UI\n' },
+      });
+      expect(uiSave.statusCode).toBe(201);
+
+      // Coding agent creates a separate note on disk.
+      fs.writeFileSync(path.join(vault.path, 'AgentWork.md'), '# Written by Claude\n');
+
+      const sync1 = await t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'coding_agent',
+        agentId: 'claude',
+        agentDisplayName: 'claude',
+        sessionId: 'sess-sep-1',
+      });
+      expect(sync1.state).toBe('idle');
+
+      // AgentWork.md must be committed under `claude via PocketAgent`, HumanUi.md under `Stone Human`!
+      const agentCommitAuthor = git(vault.path, ['log', '-1', '--format=%an', '--', 'AgentWork.md']);
+      const humanCommitAuthor = git(vault.path, ['log', '-1', '--format=%an', '--', 'HumanUi.md']);
+      expect(agentCommitAuthor).toBe('claude via PocketAgent');
+      expect(humanCommitAuthor).toBe('Stone Human');
+
+      // 2. Two coding agents defer behind an occupied vault; both are named when idle!
+      const treeKey = treeRootOf(fs.realpathSync(vault.path));
+      t.context.webhooks.runQueue.tryAcquire(treeKey, 'blocker-multi');
+      fs.writeFileSync(path.join(vault.path, 'MultiAgent.md'), '# Combined agent work\n');
+
+      await t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'coding_agent',
+        agentId: 'claude',
+        agentDisplayName: 'claude',
+        sessionId: 'sess-a1',
+      });
+      await t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'coding_agent',
+        agentId: 'codex',
+        agentDisplayName: 'codex',
+        sessionId: 'sess-b2',
+      });
+
+      t.context.webhooks.runQueue.release(treeKey, 'blocker-multi');
+      await t.context.notesSync.sweepDueVaults();
+
+      const multiMsg = git(vault.path, ['log', '-1', '--format=%s']);
+      expect(multiMsg).toContain('claude');
+      expect(multiMsg).toContain('codex');
+      expect(multiMsg).toContain('sess-a1');
+      expect(multiMsg).toContain('sess-b2');
+    });
+
+    it('reports non-zero ahead count when first push -u fails with no tracking upstream yet (Should-Fix #4)', async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketagent-empty-remote-'));
+      cleanups.push(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+      const emptyBare = path.join(tmpRoot, 'empty-remote.git');
+      fs.mkdirSync(emptyBare, { recursive: true });
+      git(emptyBare, ['init', '--bare', '--initial-branch=main']);
+
+      // Reject the very first push so no upstream tracking branch is created.
+      fs.writeFileSync(
+        path.join(emptyBare, 'hooks', 'pre-receive'),
+        '#!/bin/sh\necho "first push denied" >&2\nexit 1\n',
+        { mode: 0o755 },
+      );
+
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const createRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: {
+          mode: 'new',
+          name: 'Brand New Remote Vault',
+          parentDir: t.workspaceRoot,
+          folderName: 'brand-new-vault',
+        },
+      });
+      expect(createRes.statusCode).toBe(201);
+      const vault = createRes.json<NoteVaultInfo>();
+      configureGitIdentity(vault.path);
+      git(vault.path, ['remote', 'add', 'origin', emptyBare]);
+
+      fs.writeFileSync(path.join(vault.path, 'FirstNote.md'), '# First\n');
+      const status = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(status.state).toBe('error');
+      expect(status.lastError).toContain('first push denied');
+      expect(status.ahead).toBeGreaterThanOrEqual(1);
+    });
+
+    it('wakes deferred sync automatically via real plannerChats idle callback and attributes post-turn commit (Untested AC)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      let releaseSecondLlmCall!: () => void;
+      let secondCallEntered!: () => void;
+      const secondCallStarted = new Promise<void>((r) => {
+        secondCallEntered = r;
+      });
+      let step = 0;
+
+      const llmFetch = vi.fn().mockImplementation(async () => {
+        step += 1;
+        if (step === 1) {
+          return fakeToolCallResponse(
+            'write_file',
+            { path: 'RealIdleWake.md', content: '# Created during real Pocket Agent turn\n' },
+            'call_real_1',
+          );
+        }
+        secondCallEntered();
+        await new Promise<void>((r) => {
+          releaseSecondLlmCall = r;
+        });
+        return fakeCompletionResponse('All done.');
+      });
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        llmFetch as unknown as typeof fetch,
+      );
+      cleanups.push(t.cleanup);
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://api.example.com' },
+      });
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(t.cookie),
+        payload: { autoApproveEdits: true },
+      });
+
+      const chatRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { title: 'Real Idle Wake Chat', docWorkspaceId: vault.id, modelId: 'gpt-4o' },
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chat = chatRes.json<PlannerChat>();
+
+      // Start a real Pocket Agent turn (NO mocked busy sets!).
+      const turnPromise = (async () => {
+        for await (const _ev of t.context.plannerChats.sendMessage(chat.id, 'Create RealIdleWake.md')) {
+          // drain turn stream
+        }
+      })();
+      await secondCallStarted;
+
+      // While the real turn is mid-flight, a manual sync MUST defer (`waitingForTurn: true`).
+      const duringTurn = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(duringTurn.waitingForTurn).toBe(true);
+
+      // Let the turn finish -> real `onTurnComplete` + `onAnyChatIdle` wake sync automatically!
+      releaseSecondLlmCall();
+      await turnPromise;
+
+      await waitForCondition(async () => {
+        if (!git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main']).includes('RealIdleWake.md')) {
+          return false;
+        }
+        const st = await t.context.notesSync.getSyncStatus(vault.id, false);
+        return !st.waitingForTurn && st.state === 'idle';
+      });
+      const statusAfter = await t.context.notesSync.getSyncStatus(vault.id, true);
+      expect(statusAfter.waitingForTurn).toBe(false);
+      expect(statusAfter.state).toBe('idle');
+
+      const logLine = git(vault.path, ['log', '-1', '--format=%an|%s']);
+      expect(logLine).toContain('Pocket Agent');
+      expect(logLine).toContain(chat.id);
+    });
   });
 });

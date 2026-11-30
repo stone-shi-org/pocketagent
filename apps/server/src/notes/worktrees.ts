@@ -485,7 +485,9 @@ export class NotesWorktreeService {
         );
       }
       await this.sync.runGit(wt.cwd, ['add', '-A']);
+      const wtIdArgs = await this.sync.humanGitIdentityArgs(wt.cwd);
       await this.sync.runGit(wt.cwd, [
+        ...wtIdArgs,
         'commit',
         '-m',
         `Commit worktree changes before merge (${wt.branch})`,
@@ -498,6 +500,7 @@ export class NotesWorktreeService {
     try {
       await this.sync.runExclusiveOnMainVault(vaultId, async (realPath) => {
         await ensureWorktreesExcluded(realPath);
+        const mainIdArgs = await this.sync.humanGitIdentityArgs(realPath);
         // Commit any clean human edits on main checkout so merge never clobbers them.
         const { stdout: mainStatusOut } = await this.sync.runGit(realPath, [
           'status',
@@ -509,6 +512,7 @@ export class NotesWorktreeService {
         if (mainStatus.dirtyCount > 0) {
           await this.sync.runGit(realPath, ['add', '-A']);
           await this.sync.runGit(realPath, [
+            ...mainIdArgs,
             'commit',
             '-m',
             `Vault sync: save edits before merging ${wt.branch}`,
@@ -518,6 +522,7 @@ export class NotesWorktreeService {
         // Merge worktree branch into main branch.
         try {
           await this.sync.runGit(realPath, [
+            ...mainIdArgs,
             'merge',
             '--no-ff',
             '-m',

@@ -878,6 +878,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesVaults.attachSyncServices(notesSync, notesWorktrees);
   notesVaults.attachChatServices({ projects, sessions, plannerChats });
   notesLinks.attachSyncService(notesSync);
+  plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
     const merged = new Map<string, QueuedRunSummary[]>();
@@ -1306,7 +1307,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   app.addHook('onClose', async () => {
     notesLinks.close();
-    notesSync.stop();
+    await notesSync.stop();
     docWorkspaces.close();
     usage.stop();
     attachmentStaging.stop();
