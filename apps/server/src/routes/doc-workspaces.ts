@@ -451,7 +451,9 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     const body = (request.body ?? {}) as { content?: unknown };
     const initialContent = typeof body.content === 'string' ? body.content : undefined;
     try {
-      const result = app.pocket.docWorkspaces.createBrief(id, initialContent);
+      const result = await runWithVaultLockIfNotes(id, () =>
+        app.pocket.docWorkspaces.createBrief(id, initialContent),
+      );
       return noStore(reply).code(result.created ? 201 : 200).send(result);
     } catch (err) {
       return mapDocWorkspaceError(reply, err);
@@ -492,12 +494,14 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
             : body;
 
       try {
-        const entry = await app.pocket.docWorkspaces.uploadFile(
-          id,
-          dir,
-          name,
-          source,
-          LIMITS.maxAttachmentBytes,
+        const entry = await runWithVaultLockIfNotes(id, () =>
+          app.pocket.docWorkspaces.uploadFile(
+            id,
+            dir,
+            name,
+            source,
+            LIMITS.maxAttachmentBytes,
+          ),
         );
         return noStore(reply).code(201).send(entry);
       } catch (err) {

@@ -20,6 +20,7 @@ import {
   ensureWorktreesExcluded,
   NotesSyncError,
   parseDetailedGitStatus,
+  resolveGitDir,
   type NotesSyncService,
 } from './sync.js';
 
@@ -264,7 +265,7 @@ export class NotesWorktreeService {
   async listWorktrees(vaultId: string): Promise<VaultWorktreesResponse> {
     const ws = this.requireVault(vaultId);
     const vaultRealPath = await this.sync.resolveValidatedVaultDir(ws);
-    if (!(await pathExists(path.join(vaultRealPath, '.git')))) {
+    if ((await resolveGitDir(vaultRealPath)) === null) {
       return { mainBranch: null, worktrees: [] };
     }
 
@@ -468,6 +469,14 @@ export class NotesWorktreeService {
       );
     }
 
+    const wtInterrupted = await this.sync.detectInterruptedGitOp(wt.cwd);
+    if (wtInterrupted) {
+      throw new NotesWorktreeError(
+        `Interrupted git ${wtInterrupted} detected in worktree "${wt.branch}"; finish or abort it before merging.`,
+        'git_failed',
+      );
+    }
+
     // Check dirty state in the worktree before taking the main vault lock.
     const { stdout: wtStatusOut } = await this.sync.runGit(wt.cwd, [
       'status',
@@ -499,6 +508,13 @@ export class NotesWorktreeService {
 
     try {
       await this.sync.runExclusiveOnMainVault(vaultId, async (realPath) => {
+        const mainInterrupted = await this.sync.detectInterruptedGitOp(realPath);
+        if (mainInterrupted) {
+          throw new NotesWorktreeError(
+            `Interrupted git ${mainInterrupted} detected in vault; finish or abort it before merging.`,
+            'git_failed',
+          );
+        }
         await ensureWorktreesExcluded(realPath);
         const mainIdArgs = await this.sync.humanGitIdentityArgs(realPath);
         // Commit any clean human edits on main checkout so merge never clobbers them.
@@ -520,6 +536,7 @@ export class NotesWorktreeService {
         }
 
         // Merge worktree branch into main branch.
+        const mainGitDir = await resolveGitDir(realPath);
         try {
           await this.sync.runGit(realPath, [
             ...mainIdArgs,
@@ -530,7 +547,8 @@ export class NotesWorktreeService {
             wt.branch!,
           ]);
         } catch (err) {
-          const mergeHeadExists = await pathExists(path.join(realPath, '.git', 'MERGE_HEAD'));
+          const mergeHeadExists =
+            mainGitDir !== null && (await pathExists(path.join(mainGitDir, 'MERGE_HEAD')));
           let conflictedFiles: string[] = [];
           if (mergeHeadExists) {
             try {

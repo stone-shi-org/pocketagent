@@ -78,6 +78,57 @@ export const SAFE_GIT_CONFIG_ARGS = [
   'core.hooksPath=/dev/null',
 ] as const;
 
+/**
+ * Builds a non-interactive `GIT_SSH_COMMAND` value by preserving the user's
+ * effective SSH command (`GIT_SSH_COMMAND` env var, git `core.sshCommand`, or
+ * legacy `GIT_SSH` executable) and appending `-o BatchMode=yes` if no
+ * `BatchMode` option is already specified.
+ */
+export function buildBatchModeGitSshCommand(
+  env: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  coreSshCommand?: string | null,
+): string {
+  const fromEnv = env.GIT_SSH_COMMAND?.trim();
+  const fromConfig = coreSshCommand?.trim();
+  const fromLegacy = env.GIT_SSH?.trim();
+  let base: string;
+  if (fromEnv) {
+    base = fromEnv;
+  } else if (fromConfig) {
+    base = fromConfig;
+  } else if (fromLegacy) {
+    base = `'${fromLegacy.replace(/'/g, "'\\''")}'`;
+  } else {
+    base = 'ssh';
+  }
+  if (/\bBatchMode\s*=/i.test(base)) {
+    return base;
+  }
+  return `${base} -o BatchMode=yes`;
+}
+
+/**
+ * Reads git's effective `core.sshCommand` in `cwd` (respecting `env`, e.g.
+ * `GIT_CONFIG_GLOBAL`), returning `null` when unset. Only called when
+ * `GIT_SSH_COMMAND` is not already set in env and a network git command needs it.
+ */
+export async function resolveCoreSshCommand(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      [...SAFE_GIT_CONFIG_ARGS, 'config', '--get', 'core.sshCommand'],
+      { cwd, env, timeout: 5_000, encoding: 'utf8' },
+    );
+    const trimmed = stdout.trim();
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
 async function computeGitStatus(cwd: string): Promise<GitStatus | null> {
   let stdout: string;
   try {

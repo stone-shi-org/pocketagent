@@ -52,7 +52,12 @@ import {
   isProtectedWorkspacePath,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
-import { GitStatusTracker, SAFE_GIT_CONFIG_ARGS } from '../git/status.js';
+import {
+  buildBatchModeGitSshCommand,
+  GitStatusTracker,
+  resolveCoreSshCommand,
+  SAFE_GIT_CONFIG_ARGS,
+} from '../git/status.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import { readGitBranch, type ProjectService } from '../projects/index.js';
 import { buildChildEnv } from '../sessions/env.js';
@@ -443,15 +448,17 @@ export class NotesVaultService {
     }
 
     try {
+      const baseEnv = buildChildEnv({
+        cwd: parentReal,
+        overrides: { GIT_TERMINAL_PROMPT: '0' },
+      });
+      const coreSsh = baseEnv.GIT_SSH_COMMAND ? null : await resolveCoreSshCommand(parentReal, baseEnv);
       await execFileAsync('git', [...SAFE_GIT_CONFIG_ARGS, 'clone', '--', remoteUrl, targetPath], {
         cwd: parentReal,
-        env: buildChildEnv({
-          cwd: parentReal,
-          overrides: {
-            GIT_TERMINAL_PROMPT: '0',
-            GIT_SSH_COMMAND: 'ssh -o BatchMode=yes',
-          },
-        }),
+        env: {
+          ...baseEnv,
+          GIT_SSH_COMMAND: buildBatchModeGitSshCommand(baseEnv, coreSsh),
+        },
         timeout: GIT_CLONE_TIMEOUT_MS,
       });
     } catch (err) {

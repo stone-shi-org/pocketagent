@@ -16,7 +16,13 @@ import type {
   VaultWorktreeInfo,
   VaultWorktreesResponse,
 } from '@pocketagent/protocol';
-import { assertNoForcePushArgv, parseDetailedGitStatus } from '../src/notes/sync.js';
+import { buildBatchModeGitSshCommand } from '../src/git/status.js';
+import {
+  assertNoForcePushArgv,
+  parseDetailedGitStatus,
+  resolveGitDir,
+  type VaultWriteLockToken,
+} from '../src/notes/sync.js';
 import { treeRootOf } from '../src/git/worktree-paths.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
 
@@ -1550,6 +1556,785 @@ describe('PA-190 (Notes 3): git sync engine, conflicts & opt-in worktrees', () =
       const logLine = git(vault.path, ['log', '-1', '--format=%an|%s']);
       expect(logLine).toContain('Pocket Agent');
       expect(logLine).toContain(chat.id);
+    });
+  });
+
+  describe('re-review regressions (lock token, network unlock, gitignore, unattached occupancy, SSH & git hardening)', () => {
+    it('prevents fire-and-forget work and stale tokens from bypassing withVaultWriteLock (Re-review Must-Fix #1)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // Part (a): Direct interleaving proof — fire-and-forget spawned inside a locked callback
+      // MUST NOT inherit "lock held", and a stale captured token MUST NOT bypass a subsequent holder.
+      const events: string[] = [];
+      let bgPromise!: Promise<void>;
+      let staleToken!: VaultWriteLockToken;
+
+      await t.context.notesSync.withVaultWriteLock(vault.id, async (token) => {
+        staleToken = token;
+        events.push('outer:start');
+        // Explicit live token is re-entrant while outer holds the lock.
+        await t.context.notesSync.withVaultWriteLock(
+          vault.id,
+          async () => {
+            events.push('reentrant:inside');
+          },
+          token,
+        );
+        // Fire-and-forget WITHOUT token must wait until outer releases.
+        bgPromise = t.context.notesSync.withVaultWriteLock(vault.id, async () => {
+          events.push('bg:start');
+          await new Promise((r) => setTimeout(r, 40));
+          events.push('bg:end');
+        });
+        await new Promise((r) => setTimeout(r, 25));
+        events.push('outer:end');
+      });
+
+      // Editor save arriving while `bg` holds the lock (and even a caller passing `staleToken`)
+      // MUST wait until `bg` releases!
+      const editorAfter = t.context.notesSync.withVaultWriteLock(
+        vault.id,
+        async () => {
+          events.push('editor:save');
+        },
+        staleToken,
+      );
+      await Promise.all([bgPromise, editorAfter]);
+      expect(events).toEqual([
+        'outer:start',
+        'reentrant:inside',
+        'outer:end',
+        'bg:start',
+        'bg:end',
+        'editor:save',
+      ]);
+
+      // Part (b): Exact rename -> commitScopedPaths -> deferred flushDeferredForVault -> rebase --abort
+      // interleaving from re-review #1: editor save MUST wait for background rebase --abort.
+      fs.writeFileSync(path.join(fixture.peerB, 'Welcome.md'), '# Welcome\n\nPeer B rename race.\n');
+      git(fixture.peerB, ['add', 'Welcome.md']);
+      git(fixture.peerB, ['commit', '-m', 'Peer B conflict']);
+      git(fixture.peerB, ['push']);
+
+      fs.writeFileSync(path.join(vault.path, 'Welcome.md'), '# Welcome\n\nLocal rename race.\n');
+      git(vault.path, ['add', 'Welcome.md']);
+      git(vault.path, ['commit', '-m', 'Local conflict']);
+
+      let releaseRebaseAbort!: () => void;
+      let deferredTriggered = false;
+      const rebaseAbortEntered = new Promise<void>((resolve) => {
+        const origRunGit = (t.context.notesSync as unknown as {
+          runGit: (cwd: string, argv: string[], opts?: unknown) => Promise<unknown>;
+        }).runGit.bind(t.context.notesSync);
+        vi.spyOn(
+          t.context.notesSync as unknown as { runGit: typeof origRunGit },
+          'runGit',
+        ).mockImplementation(async (cwd, argv, opts) => {
+          // While `commitScopedPaths` is inside `runExclusiveOnMainVault` holding RunQueue,
+          // trigger an interval sync so it defers and gets flushed fire-and-forget in `finally`!
+          if (!deferredTriggered && argv[0] === 'add' && argv.includes('Journal.md')) {
+            deferredTriggered = true;
+            await t.context.notesSync.syncVault(vault.id, 'interval');
+          }
+          if (argv[0] === 'rebase' && argv[1] === '--abort') {
+            resolve();
+            await new Promise<void>((r) => {
+              releaseRebaseAbort = r;
+            });
+          }
+          return origRunGit(cwd, argv, opts);
+        });
+      });
+
+      // Capture Daily.md's current version hash before rename (content is preserved in Journal.md).
+      const dailyVersionBefore = (
+        await t.app.inject({
+          method: 'GET',
+          url: `/api/notes/vaults/${vault.id}/note?path=${encodeURIComponent('Daily.md')}`,
+          headers: authHeaders(t.cookie),
+        })
+      ).json<NoteDocumentResponse>().version;
+
+      const renameRes = await t.context.notesLinks.executeRename(vault.id, 'Daily.md', 'Journal.md', {
+        updateLinks: true,
+      });
+      expect(renameRes.ok).toBe(true);
+      await rebaseAbortEntered;
+
+      let editorSaveFinished = false;
+      const editorSavePromise = t.app
+        .inject({
+          method: 'PUT',
+          url: `/api/notes/vaults/${vault.id}/note`,
+          headers: authHeaders(t.cookie),
+          payload: {
+            path: 'Journal.md',
+            content: '# Journal\n\n- preserved across background flush rebase abort\n',
+            baseVersion: dailyVersionBefore,
+          },
+        })
+        .then((res) => {
+          editorSaveFinished = true;
+          return res;
+        });
+
+      await new Promise((r) => setTimeout(r, 80));
+      // Background flushed sync MUST genuinely hold the lock — editor save MUST wait!
+      expect(editorSaveFinished).toBe(false);
+
+      releaseRebaseAbort();
+      const saveRes = await editorSavePromise;
+      expect(saveRes.statusCode).toBe(200);
+      expect(fs.readFileSync(path.join(vault.path, 'Journal.md'), 'utf8')).toContain(
+        'preserved across background flush rebase abort',
+      );
+    });
+
+    it('serializes doc-workspace file upload and PlannerChatService.undoTurn behind withVaultWriteLock (Re-review Must-Fix #2)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+      const llmFetch = vi.fn().mockImplementation(async () => {
+        const next = toolCalls.shift();
+        if (next) return fakeToolCallResponse(next.name, next.args, `call_${Date.now()}`);
+        return fakeCompletionResponse('Done.');
+      });
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        llmFetch as unknown as typeof fetch,
+      );
+      cleanups.push(t.cleanup);
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://api.example.com' },
+      });
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(t.cookie),
+        payload: { autoApproveEdits: true },
+      });
+
+      // Part (a): `POST /api/doc-workspaces/:id/files/upload` waits for `withVaultWriteLock`.
+      let releaseUploadHold!: () => void;
+      let uploadHoldReady!: () => void;
+      const uploadHoldEntered = new Promise<void>((r) => {
+        uploadHoldReady = r;
+      });
+      const uploadHolder = t.context.notesSync.withVaultWriteLock(vault.id, async () => {
+        uploadHoldReady();
+        await new Promise<void>((r) => {
+          releaseUploadHold = r;
+        });
+      });
+      await uploadHoldEntered;
+
+      let uploadCompleted = false;
+      const uploadPromise = t.app
+        .inject({
+          method: 'POST',
+          url: `/api/doc-workspaces/${vault.id}/files/upload?name=Uploaded.md`,
+          headers: {
+            cookie: t.cookie,
+            'content-type': 'text/markdown',
+          },
+          payload: '# Uploaded while locked\n',
+        })
+        .then((res) => {
+          uploadCompleted = true;
+          return res;
+        });
+
+      await new Promise((r) => setTimeout(r, 80));
+      expect(uploadCompleted).toBe(false);
+
+      releaseUploadHold();
+      await uploadHolder;
+      const uploadRes = await uploadPromise;
+      expect(uploadRes.statusCode).toBe(201);
+      expect(fs.readFileSync(path.join(vault.path, 'Uploaded.md'), 'utf8')).toContain(
+        'Uploaded while locked',
+      );
+
+      // Part (b): `PlannerChatService.undoTurn` waits for `withVaultWriteLock`.
+      const chatRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { title: 'Undo Lock Chat', docWorkspaceId: vault.id, modelId: 'gpt-4o' },
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chat = chatRes.json<PlannerChat>();
+
+      toolCalls.push({
+        name: 'write_file',
+        args: { path: 'UndoTarget.md', content: '# Created by agent\n' },
+      });
+      let recordedTurnId = '';
+      for await (const ev of t.context.plannerChats.sendMessage(chat.id, 'Create UndoTarget.md')) {
+        if (ev.kind === 'turn_complete' && ev.turnId) {
+          recordedTurnId = ev.turnId;
+        }
+      }
+      expect(recordedTurnId).toBeTruthy();
+      await waitForCondition(async () => {
+        const st = await t.context.notesSync.getSyncStatus(vault.id, false);
+        return st.state === 'idle' && !st.waitingForTurn;
+      });
+
+      let releaseUndoHold!: () => void;
+      let undoHoldReady!: () => void;
+      const undoHoldEntered = new Promise<void>((r) => {
+        undoHoldReady = r;
+      });
+      const undoHolder = t.context.notesSync.withVaultWriteLock(vault.id, async () => {
+        undoHoldReady();
+        await new Promise<void>((r) => {
+          releaseUndoHold = r;
+        });
+      });
+      await undoHoldEntered;
+
+      let undoCompleted = false;
+      const undoPromise = t.context.plannerChats.undoTurn(chat.id, recordedTurnId).then((res) => {
+        undoCompleted = true;
+        return res;
+      });
+
+      await new Promise((r) => setTimeout(r, 80));
+      expect(undoCompleted).toBe(false);
+
+      releaseUndoHold();
+      await undoHolder;
+      const undoOutcome = await undoPromise;
+      expect(undoOutcome.ok).toBe(true);
+      expect(fs.existsSync(path.join(vault.path, 'UndoTarget.md'))).toBe(false);
+    });
+
+    it('releases vault write lock across git fetch/push and Pocket Agent bash commands (Re-review Must-Fix #3)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+      const llmFetch = vi.fn().mockImplementation(async () => {
+        const next = toolCalls.shift();
+        if (next) return fakeToolCallResponse(next.name, next.args, `call_${Date.now()}`);
+        return fakeCompletionResponse('Bash done.');
+      });
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        llmFetch as unknown as typeof fetch,
+      );
+      cleanups.push(t.cleanup);
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://api.example.com' },
+      });
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      fs.writeFileSync(path.join(vault.path, 'LocalChange.md'), '# Local\n');
+
+      // Pause inside `git fetch` AND `git push` and verify editor PUT completes IMMEDIATELY during both!
+      let releaseFetch!: () => void;
+      let releasePush!: () => void;
+      let fetchReady!: () => void;
+      let pushReady!: () => void;
+      const fetchEntered = new Promise<void>((r) => {
+        fetchReady = r;
+      });
+      const pushEntered = new Promise<void>((r) => {
+        pushReady = r;
+      });
+
+      const origRunGit = (t.context.notesSync as unknown as {
+        runGit: (cwd: string, argv: string[], opts?: unknown) => Promise<unknown>;
+      }).runGit.bind(t.context.notesSync);
+      const runGitSpy = vi
+        .spyOn(t.context.notesSync as unknown as { runGit: typeof origRunGit }, 'runGit')
+        .mockImplementation(async (cwd, argv, opts) => {
+          if (argv[0] === 'fetch') {
+            fetchReady();
+            await new Promise<void>((r) => {
+              releaseFetch = r;
+            });
+          } else if (argv[0] === 'push') {
+            pushReady();
+            await new Promise<void>((r) => {
+              releasePush = r;
+            });
+          }
+          return origRunGit(cwd, argv, opts);
+        });
+
+      const dailyRes1 = await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/note?path=Daily.md`,
+        headers: authHeaders(t.cookie),
+      });
+      const v1 = dailyRes1.json<NoteDocumentResponse>().version;
+
+      const syncPromise = t.context.notesSync.syncVault(vault.id, 'manual');
+      await fetchEntered;
+
+      // Editor save MUST complete immediately while `git fetch` is still blocked!
+      const saveDuringFetch = await t.app.inject({
+        method: 'PUT',
+        url: `/api/notes/vaults/${vault.id}/note`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: 'Daily.md',
+          content: '# Daily\n\n- saved during fetch\n',
+          baseVersion: v1,
+        },
+      });
+      expect(saveDuringFetch.statusCode).toBe(200);
+      const v2 = saveDuringFetch.json<{ version: string }>().version;
+
+      releaseFetch();
+      await pushEntered;
+
+      // Editor save MUST also complete immediately while `git push` is still blocked!
+      const saveDuringPush = await t.app.inject({
+        method: 'PUT',
+        url: `/api/notes/vaults/${vault.id}/note`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: 'Daily.md',
+          content: '# Daily\n\n- saved during push\n',
+          baseVersion: v2,
+        },
+      });
+      expect(saveDuringPush.statusCode).toBe(200);
+
+      releasePush();
+      const finalStatus = await syncPromise;
+      runGitSpy.mockRestore();
+
+      expect(finalStatus.state).toBe('idle');
+      // The save made during `fetch` was committed in Phase 3 and pushed to remote!
+      expect(git(fixture.bareRemote, ['show', 'main:Daily.md'])).toContain('saved during fetch');
+      // The save made during `push` survived cleanly on disk and is reflected in dirtyCount!
+      expect(fs.readFileSync(path.join(vault.path, 'Daily.md'), 'utf8')).toContain(
+        'saved during push',
+      );
+      expect(finalStatus.dirtyCount).toBe(1);
+
+      // Part (b): Pocket Agent `bash` running in the vault does NOT stall editor saves,
+      // while still preventing sync from running mid-turn!
+      const chatRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { title: 'Bash Vault Chat', docWorkspaceId: vault.id, modelId: 'gpt-4o' },
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chat = chatRes.json<PlannerChat>();
+
+      // Approve `bash` globally so the turn executes immediately without blocking on approval.
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/tools/bash',
+        headers: authHeaders(t.cookie),
+        payload: { globalRule: 'allow' },
+      });
+
+      const markerStart = path.join(fixture.tmpRoot, 'bash-started.marker');
+      const markerRelease = path.join(fixture.tmpRoot, 'bash-release.marker');
+      toolCalls.push({
+        name: 'bash',
+        args: {
+          cwd: vault.path,
+          command: `touch "${markerStart}" && while [ ! -f "${markerRelease}" ]; do sleep 0.02; done`,
+        },
+      });
+
+      const bashTurn = (async () => {
+        for await (const ev of t.context.plannerChats.sendMessage(chat.id, 'Run shell in vault')) {
+          if (ev.kind === 'permission_request') {
+            await t.app.inject({
+              method: 'POST',
+              url: `/api/planner/chats/${encodeURIComponent(chat.id)}/approvals/${encodeURIComponent(ev.id)}`,
+              headers: authHeaders(t.cookie),
+              payload: { decision: 'allow_once' },
+            });
+          }
+        }
+      })();
+
+      await waitForCondition(() => fs.existsSync(markerStart));
+
+      // While `bash` is still running, sync MUST defer, yet an editor PUT MUST complete immediately!
+      const syncDuringBash = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(syncDuringBash.waitingForTurn).toBe(true);
+
+      const v3 = (
+        await t.app.inject({
+          method: 'GET',
+          url: `/api/notes/vaults/${vault.id}/note?path=Daily.md`,
+          headers: authHeaders(t.cookie),
+        })
+      ).json<NoteDocumentResponse>().version;
+      const saveDuringBash = await t.app.inject({
+        method: 'PUT',
+        url: `/api/notes/vaults/${vault.id}/note`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: 'Daily.md',
+          content: '# Daily\n\n- saved during bash\n',
+          baseVersion: v3,
+        },
+      });
+      expect(saveDuringBash.statusCode).toBe(200);
+
+      fs.writeFileSync(markerRelease, 'go');
+      await bashTurn;
+    });
+
+    it('drops gitignored untracked paths in changedFiles and commitScopedPaths without failing git add (Re-review Must-Fix #4)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      fs.writeFileSync(path.join(vault.path, '.gitignore'), 'Assets/\n*.tmp\n');
+      git(vault.path, ['add', '.gitignore']);
+      git(vault.path, ['commit', '-m', 'Add gitignore']);
+      git(vault.path, ['push']);
+
+      fs.mkdirSync(path.join(vault.path, 'Assets'), { recursive: true });
+      fs.writeFileSync(path.join(vault.path, 'Assets', 'a.png'), Buffer.from([137, 80, 78, 71]));
+      fs.writeFileSync(path.join(vault.path, 'AgentNote.md'), '# Tracked note\n');
+
+      const status = await t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'pocket_agent',
+        agentName: 'Pocket Agent',
+        chatId: 'chat-ignored',
+        turnId: 'turn-ignored',
+        changedFiles: ['AgentNote.md', 'Assets/a.png'],
+      });
+      expect(status.state).toBe('idle');
+      expect(status.lastError).toBeNull();
+
+      const lastLog = git(vault.path, ['log', '-1', '--format=%an|%s']);
+      expect(lastLog).toContain('Pocket Agent');
+      expect(lastLog).toContain('chat-ignored');
+      const remoteTree = git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main']);
+      expect(remoteTree).toContain('AgentNote.md');
+      expect(remoteTree).not.toContain('Assets/a.png');
+
+      // `commitScopedPaths` with a mix of normal + ignored paths also succeeds cleanly.
+      fs.writeFileSync(path.join(vault.path, 'ScopedOk.md'), '# Scoped\n');
+      fs.writeFileSync(path.join(vault.path, 'scratch.tmp'), 'ignored');
+      const sha = await t.context.notesSync.commitScopedPaths(
+        vault.id,
+        ['ScopedOk.md', 'scratch.tmp'],
+        'Scoped commit with ignored path',
+      );
+      expect(sha).toBeTruthy();
+      expect(git(vault.path, ['ls-tree', '-r', '--name-only', 'HEAD'])).toContain('ScopedOk.md');
+      expect(git(vault.path, ['ls-tree', '-r', '--name-only', 'HEAD'])).not.toContain('scratch.tmp');
+    });
+
+    it('keeps an unattached Pocket Agent chat occupying a vault between tool calls for the whole turn (Re-review Must-Fix #5)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      let betweenToolsEntered!: () => void;
+      const betweenToolsReady = new Promise<void>((r) => {
+        betweenToolsEntered = r;
+      });
+      let releaseBetweenTools!: () => void;
+      let llmStep = 0;
+      let targetVaultPath = '';
+
+      const llmFetch = vi.fn().mockImplementation(async () => {
+        llmStep += 1;
+        if (llmStep === 1) {
+          return fakeToolCallResponse(
+            'write_file',
+            { path: path.join(targetVaultPath, 'Step1.md'), content: '# Step 1\n' },
+            'call_step1',
+          );
+        }
+        if (llmStep === 2) {
+          // Tool call #1 finished, tool call #2 has NOT started yet — zero tools currently running!
+          betweenToolsEntered();
+          await new Promise<void>((r) => {
+            releaseBetweenTools = r;
+          });
+          return fakeToolCallResponse(
+            'write_file',
+            { path: path.join(targetVaultPath, 'Step2.md'), content: '# Step 2\n' },
+            'call_step2',
+          );
+        }
+        return fakeCompletionResponse('Both steps finished.');
+      });
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        llmFetch as unknown as typeof fetch,
+      );
+      cleanups.push(t.cleanup);
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://api.example.com' },
+      });
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/tools/write_file',
+        headers: authHeaders(t.cookie),
+        payload: { globalRule: 'allow' },
+      });
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      targetVaultPath = vault.path;
+
+      // Unattached chat (no docWorkspaceId).
+      const chatRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { title: 'Unattached Multi-Tool Chat', modelId: 'gpt-4o' },
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chat = chatRes.json<PlannerChat>();
+
+      // Approve `write_file` for this test turn via `resolveApproval` as each tool call arrives.
+      const runWithApprovals = async (
+        stream: AsyncGenerator<{ kind: string; id?: string }>,
+      ): Promise<void> => {
+        for await (const ev of stream) {
+          if (ev.kind === 'permission_request' && ev.id) {
+            await runWithApprovals(
+              t.context.plannerChats.resolveApproval(chat.id, ev.id, 'allow_once'),
+            );
+          }
+        }
+      };
+
+      const turnPromise = runWithApprovals(
+        t.context.plannerChats.sendMessage(chat.id, 'Write Step1 and Step2'),
+      );
+
+      await betweenToolsReady;
+
+      // Between tool calls (no tool executing right now!), the vault MUST STILL be occupied!
+      expect(t.context.plannerChats.busyDocWorkspaceIds().has(vault.id)).toBe(true);
+      const midTurnSync = await t.context.notesSync.syncVault(vault.id, 'interval');
+      expect(midTurnSync.waitingForTurn).toBe(true);
+      // Step1.md must NOT have been pushed mid-turn under human identity!
+      expect(git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main'])).not.toContain(
+        'Step1.md',
+      );
+
+      releaseBetweenTools();
+      await turnPromise;
+
+      await waitForCondition(async () => {
+        const tree = git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main']);
+        if (!tree.includes('Step1.md') || !tree.includes('Step2.md')) return false;
+        const st = await t.context.notesSync.getSyncStatus(vault.id, false);
+        return st.state === 'idle' && !st.waitingForTurn;
+      });
+      expect(t.context.plannerChats.busyDocWorkspaceIds().has(vault.id)).toBe(false);
+      const commitAuthor = git(vault.path, ['log', '-1', '--format=%an|%s', '--', 'Step1.md']);
+      expect(commitAuthor).toContain('Pocket Agent');
+      expect(commitAuthor).toContain(chat.id);
+    });
+
+    it('preserves user GIT_SSH_COMMAND, core.sshCommand, and GIT_SSH while enforcing BatchMode=yes (Re-review Must-Fix #6)', async () => {
+      expect(buildBatchModeGitSshCommand({})).toBe('ssh -o BatchMode=yes');
+      expect(
+        buildBatchModeGitSshCommand({ GIT_SSH_COMMAND: 'ssh -i ~/.ssh/obsidian -F ~/.ssh/alt' }),
+      ).toBe('ssh -i ~/.ssh/obsidian -F ~/.ssh/alt -o BatchMode=yes');
+      expect(
+        buildBatchModeGitSshCommand({ GIT_SSH_COMMAND: 'ssh -o BatchMode=no -i ~/.ssh/obsidian' }),
+      ).toBe('ssh -o BatchMode=no -i ~/.ssh/obsidian');
+      expect(buildBatchModeGitSshCommand({}, 'ssh -i /custom/vault_ed25519')).toBe(
+        'ssh -i /custom/vault_ed25519 -o BatchMode=yes',
+      );
+      expect(buildBatchModeGitSshCommand({ GIT_SSH: "/opt/my ssh/bin's" })).toBe(
+        "'/opt/my ssh/bin'\\''s' -o BatchMode=yes",
+      );
+
+      // Integration check: repo `core.sshCommand` is preserved and gets `-o BatchMode=yes` on push.
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      git(vault.path, ['config', 'core.sshCommand', 'ssh -i /tmp/custom-vault-key']);
+
+      const dumpFile = path.join(fixture.tmpRoot, 'ssh-env.txt');
+      fs.writeFileSync(
+        path.join(fixture.bareRemote, 'hooks', 'pre-receive'),
+        `#!/bin/sh\necho "$GIT_SSH_COMMAND" > "${dumpFile}"\nexit 0\n`,
+        { mode: 0o755 },
+      );
+
+      fs.writeFileSync(path.join(vault.path, 'SshPreserve.md'), '# SSH check\n');
+      const res = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(res.state).toBe('idle');
+      const captured = fs.readFileSync(dumpFile, 'utf8').trim();
+      expect(captured).toContain('ssh -i /tmp/custom-vault-key');
+      expect(captured).toContain('-o BatchMode=yes');
+    });
+
+    it('handles merge.ff=only, commit.gpgsign=true, REVERT_HEAD/BISECT_LOG/gitdir files, parent-dir non-attribution, and empty changedFiles (Re-review Should-Fix)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // 1. `merge.ff=only` + `commit.gpgsign=true` must NOT break commits or post-resolution merges.
+      git(vault.path, ['config', 'merge.ff', 'only']);
+      git(vault.path, ['config', 'commit.gpgsign', 'true']);
+      git(vault.path, ['config', 'gpg.program', '/nonexistent/gpg-must-not-run']);
+
+      fs.writeFileSync(path.join(fixture.peerB, 'Welcome.md'), '# Welcome\n\nPeer B ff-only.\n');
+      git(fixture.peerB, ['add', 'Welcome.md']);
+      git(fixture.peerB, ['commit', '-m', 'Peer B ff-only']);
+      git(fixture.peerB, ['push']);
+
+      fs.writeFileSync(path.join(vault.path, 'Welcome.md'), '# Welcome\n\nLocal ff-only.\n');
+      const conflictRes = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(conflictRes.state).toBe('conflict');
+
+      const resolved = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/sync/conflicts/resolve`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          resolutions: [{ path: 'Welcome.md', choice: 'custom', content: '# Welcome\n\nResolved ff-only.\n' }],
+          resumeSync: false,
+        },
+      });
+      expect(resolved.statusCode).toBe(200);
+
+      // Peer B advances again -> next sync uses `git merge --no-ff --no-edit` (succeeds despite merge.ff=only!).
+      fs.writeFileSync(path.join(fixture.peerB, 'Daily.md'), '# Daily\n\n- ff-only delta\n');
+      git(fixture.peerB, ['add', 'Daily.md']);
+      git(fixture.peerB, ['commit', '-m', 'Peer B delta']);
+      git(fixture.peerB, ['push']);
+
+      await t.context.notesSync.updateSettings(vault.id, { paused: false });
+      const resync = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(resync.state).toBe('idle');
+      expect(fs.readFileSync(path.join(vault.path, 'Welcome.md'), 'utf8')).toContain('Resolved ff-only.');
+      expect(fs.readFileSync(path.join(vault.path, 'Daily.md'), 'utf8')).toContain('ff-only delta');
+
+      // 2. REVERT_HEAD, BISECT_LOG, and `.git` file (`gitdir:`) detection + commitScopedPaths & worktree merge guard.
+      fs.writeFileSync(path.join(vault.path, '.git', 'REVERT_HEAD'), 'deadbeef\n');
+      expect(await t.context.notesSync.detectInterruptedGitOp(vault.path)).toContain('REVERT_HEAD');
+      fs.writeFileSync(path.join(vault.path, 'BlockedScoped.md'), '# Should not commit\n');
+      expect(
+        await t.context.notesSync.commitScopedPaths(vault.id, ['BlockedScoped.md'], 'Should skip'),
+      ).toBeNull();
+      fs.rmSync(path.join(vault.path, '.git', 'REVERT_HEAD'));
+
+      fs.writeFileSync(path.join(vault.path, '.git', 'BISECT_LOG'), '# bisect\n');
+      expect(await t.context.notesSync.detectInterruptedGitOp(vault.path)).toContain('BISECT_LOG');
+      fs.rmSync(path.join(vault.path, '.git', 'BISECT_LOG'));
+      fs.rmSync(path.join(vault.path, 'BlockedScoped.md'));
+
+      // `.git` file layout (linked worktree uses `.git` file pointing to `<main>/.git/worktrees/<name>`).
+      const wtRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/worktrees`,
+        headers: authHeaders(t.cookie),
+        payload: { branchName: 'reorg/gitdir-check' },
+      });
+      expect(wtRes.statusCode).toBe(201);
+      const wt = wtRes.json<VaultWorktreeInfo>();
+      const wtGitDir = await resolveGitDir(wt.cwd);
+      expect(wtGitDir).toBeTruthy();
+      fs.writeFileSync(path.join(wtGitDir!, 'REVERT_HEAD'), 'deadbeef\n');
+      expect(await t.context.notesSync.detectInterruptedGitOp(wt.cwd)).toContain('REVERT_HEAD');
+      const blockedMerge = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/worktrees/merge`,
+        headers: authHeaders(t.cookie),
+        payload: { branch: 'reorg/gitdir-check' },
+      });
+      expect(blockedMerge.statusCode).toBe(422);
+      expect(blockedMerge.json<{ error: { message: string } }>().error.message).toMatch(
+        /REVERT_HEAD/,
+      );
+      fs.rmSync(path.join(wtGitDir!, 'REVERT_HEAD'));
+      await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/worktrees/discard`,
+        headers: authHeaders(t.cookie),
+        payload: { branch: 'reorg/gitdir-check' },
+      });
+
+      // 3. Parent-dir coding session completing its turn MUST NOT attribute dirty child-vault files to it.
+      fs.writeFileSync(path.join(vault.path, 'UnrelatedHuman.md'), '# Human dirty note\n');
+      const parentDir = path.dirname(fs.realpathSync(vault.path));
+      const getSessionSpy = vi.spyOn(t.context.sessions, 'get').mockReturnValue({
+        id: 'parent-sess-1',
+        spec: { agent: 'claude', agentDisplayName: 'Claude', cwd: parentDir },
+      } as unknown as ReturnType<typeof t.context.sessions.get>);
+
+      await (
+        t.context.notesSync as unknown as { handleCodingSessionTurnComplete: (id: string) => Promise<void> }
+      ).handleCodingSessionTurnComplete('parent-sess-1');
+      getSessionSpy.mockRestore();
+
+      // UnrelatedHuman.md must remain uncommitted (NOT committed under `claude via PocketAgent`)!
+      expect(git(vault.path, ['status', '--porcelain'])).toContain('UnrelatedHuman.md');
+
+      // 4. Pocket Agent attribution with empty `changedFiles: []` or undefined does NOT steal human UI edits.
+      const uiSave = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/note`,
+        headers: authHeaders(t.cookie),
+        payload: { path: 'UiOwned.md', content: '# UI owned\n' },
+      });
+      expect(uiSave.statusCode).toBe(201);
+      fs.rmSync(path.join(vault.path, 'UnrelatedHuman.md'));
+
+      const syncEmpty = await t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'pocket_agent',
+        agentName: 'Pocket Agent',
+        chatId: 'chat-no-edits',
+        changedFiles: [],
+      });
+      expect(syncEmpty.state).toBe('idle');
+      expect(git(vault.path, ['log', '-1', '--format=%an', '--', 'UiOwned.md'])).toBe('Stone Human');
     });
   });
 });

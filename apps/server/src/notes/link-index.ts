@@ -45,7 +45,7 @@ import {
   type VaultResolutionIndex,
 } from './link-parser.js';
 import { isObsidianPath, readObsidianLinkFormat, readObsidianVaultConfig } from './obsidian-config.js';
-import type { NotesSyncService } from './sync.js';
+import type { NotesSyncService, VaultWriteLockToken } from './sync.js';
 import { normalizeNoteTag } from './tags.js';
 
 /**
@@ -1430,7 +1430,7 @@ export class NotesLinkIndexService {
     toPathRaw: string,
     opts?: { updateLinks?: boolean | undefined },
   ): Promise<NoteRenameResponse> {
-    const run = async (): Promise<NoteRenameResponse> => {
+    const run = async (lockToken?: VaultWriteLockToken): Promise<NoteRenameResponse> => {
       const updateLinks = opts?.updateLinks !== false;
       const plan = this.computeRenamePlan(vaultId, fromPathRaw, toPathRaw, updateLinks);
       const changeId = `rename_${crypto.randomUUID()}`;
@@ -1500,7 +1500,7 @@ export class NotesLinkIndexService {
             ? ` (updated links in ${updatedNotePaths.length} ${updatedNotePaths.length === 1 ? 'note' : 'notes'})`
             : '';
         const commitMsg = `Rename ${plan.fromPath} → ${plan.toPath}${linkSuffix}`;
-        commitSha = await this.notesSync.commitScopedPaths(vaultId, touchedPaths, commitMsg);
+        commitSha = await this.notesSync.commitScopedPaths(vaultId, touchedPaths, commitMsg, lockToken);
       }
 
       return {
@@ -1517,7 +1517,7 @@ export class NotesLinkIndexService {
       };
     };
 
-    return this.notesSync ? this.notesSync.withVaultWriteLock(vaultId, run) : run();
+    return this.notesSync ? this.notesSync.withVaultWriteLock(vaultId, (lockToken) => run(lockToken)) : run();
   }
 
   /**
@@ -1530,7 +1530,7 @@ export class NotesLinkIndexService {
     changeId: string,
     opts?: { confirmConflicts?: boolean | undefined },
   ): Promise<UndoVaultChangeResponse> {
-    const run = async (): Promise<UndoVaultChangeResponse> => {
+    const run = async (lockToken?: VaultWriteLockToken): Promise<UndoVaultChangeResponse> => {
       this.requireNotesVault(vaultId);
       const trimmedId = changeId.trim();
       if (!trimmedId) {
@@ -1550,6 +1550,7 @@ export class NotesLinkIndexService {
           vaultId,
           res.touchedPaths,
           `Undo vault rename (${res.restoredPaths.length} ${res.restoredPaths.length === 1 ? 'file' : 'files'} restored)`,
+          lockToken,
         );
       }
 
@@ -1562,7 +1563,7 @@ export class NotesLinkIndexService {
       };
     };
 
-    return this.notesSync ? this.notesSync.withVaultWriteLock(vaultId, run) : run();
+    return this.notesSync ? this.notesSync.withVaultWriteLock(vaultId, (lockToken) => run(lockToken)) : run();
   }
 }
 

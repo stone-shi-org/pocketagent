@@ -1105,14 +1105,19 @@ export class PlannerChatService {
 
   /**
    * PA-190: Document workspaces / Notes vaults currently occupied by an
-   * in-flight Pocket Agent turn (either actively running, parked on an
-   * unanswered approval, or executing a mutating tool targeting a vault).
+   * in-flight Pocket Agent turn (either attached to a vault, actively running
+   * a mutating tool targeting a vault, or an unattached turn that has already
+   * mutated a vault and is still mid-turn / parked on approval).
    * Derived live on every call, never cached — mirrors `SessionManager.busyTreeRoots()`.
    */
   busyDocWorkspaceIds(): Set<string> {
     const busy = new Set<string>();
     for (const turn of this.inFlightTurns()) {
       if (turn.docWorkspaceId) busy.add(turn.docWorkspaceId);
+      const touched = this.turnTouchedVaultsByChat.get(turn.chatId);
+      if (touched) {
+        for (const vid of touched) busy.add(vid);
+      }
     }
     for (const [vaultId, count] of this.activeToolVaultCounts) {
       if (count > 0) busy.add(vaultId);
@@ -1121,6 +1126,13 @@ export class PlannerChatService {
   }
 
   private readonly activeToolVaultCounts = new Map<string, number>();
+  /**
+   * PA-190: Tracks Notes vaults mutated by a chat during its current turn so an
+   * unattached Pocket Agent chat keeps occupying a vault across the whole turn
+   * (between tool calls and while parked on approvals), not only during a single
+   * `runTool` call. Cleared in `settleIdle` / `clearHistory` / `dispose`.
+   */
+  private readonly turnTouchedVaultsByChat = new Map<string, Set<string>>();
   private vaultWriteLock: (<T>(vaultId: string, fn: () => Promise<T>) => Promise<T>) | null = null;
 
   /**
@@ -1168,6 +1180,8 @@ export class PlannerChatService {
     this.scheduledWakeTimersByChat.clear();
     for (const timer of this.liveExpiryTimers.values()) clearTimeout(timer);
     this.liveExpiryTimers.clear();
+    this.turnTouchedVaultsByChat.clear();
+    this.activeToolVaultCounts.clear();
     for (const timer of this.drainRetryTimeouts.values()) {
       clearTimeout(timer);
     }
@@ -1648,10 +1662,14 @@ export class PlannerChatService {
     this.notify(chatId, { kind: 'prompt_queue', prompts: this.queuedPrompts(chatId) });
   }
 
-  private readonly globalIdleListeners = new Set<(chatId: string, docWorkspaceId: string | null) => void>();
+  private readonly globalIdleListeners = new Set<
+    (chatId: string, docWorkspaceId: string | null, touchedVaultIds?: readonly string[]) => void
+  >();
 
   /** PA-190: Notify whenever any Pocket Agent chat settles idle (no active turn or pending approval). */
-  onAnyChatIdle(listener: (chatId: string, docWorkspaceId: string | null) => void): () => void {
+  onAnyChatIdle(
+    listener: (chatId: string, docWorkspaceId: string | null, touchedVaultIds?: readonly string[]) => void,
+  ): () => void {
     this.globalIdleListeners.add(listener);
     return () => {
       this.globalIdleListeners.delete(listener);
@@ -1659,6 +1677,10 @@ export class PlannerChatService {
   }
 
   private settleIdle(chatId: string): void {
+    const touchedSet = this.turnTouchedVaultsByChat.get(chatId);
+    const touchedVaultIds = touchedSet ? [...touchedSet] : [];
+    this.turnTouchedVaultsByChat.delete(chatId);
+
     const waiters = this.idleWaiters.get(chatId);
     if (waiters) {
       this.idleWaiters.delete(chatId);
@@ -1675,7 +1697,7 @@ export class PlannerChatService {
       const docWorkspaceId = chat?.docWorkspaceId ?? null;
       for (const listener of [...this.globalIdleListeners]) {
         try {
-          listener(chatId, docWorkspaceId);
+          listener(chatId, docWorkspaceId, touchedVaultIds);
         } catch (err) {
           this.opts.logger?.warn({ err, chatId }, 'planner global idle listener threw');
         }
@@ -2077,11 +2099,38 @@ export class PlannerChatService {
     if (!this.opts.docWorkspaces) {
       throw new PlannerChatError('Document workspaces service is not available.', 'not_configured');
     }
-    return this.opts.docWorkspaces.undoTurn(chat.id, turnId, {
-      actor: 'user',
-      ...(opts?.force !== undefined ? { force: opts.force } : {}),
-      ...(opts?.confirm !== undefined ? { confirm: opts.confirm } : {}),
-    });
+    const execUndo = (): Promise<UndoTurnResponse> =>
+      this.opts.docWorkspaces!.undoTurn(chat.id, turnId, {
+        actor: 'user',
+        ...(opts?.force !== undefined ? { force: opts.force } : {}),
+        ...(opts?.confirm !== undefined ? { confirm: opts.confirm } : {}),
+      });
+
+    // PA-190: Serialize turn undo (used by web UI and Telegram `/undo`) with
+    // `NotesSyncService.withVaultWriteLock` for every Notes vault touched by the
+    // turn so restoring files can never race an in-flight rebase/merge.
+    const locker = this.vaultWriteLock;
+    if (!locker) return execUndo();
+
+    const vaultIds = new Set<string>();
+    if (chat.docWorkspaceId) {
+      const attached = this.opts.docWorkspaces.get(chat.docWorkspaceId);
+      if (attached?.kind === 'notes') vaultIds.add(attached.id);
+    }
+    for (const entry of this.opts.docWorkspaces.listTurnChangedFiles(turnId)) {
+      const ws = this.opts.docWorkspaces.get(entry.workspaceId);
+      if (ws?.kind === 'notes') vaultIds.add(ws.id);
+    }
+    const sortedIds = [...vaultIds].sort();
+    if (sortedIds.length === 0) return execUndo();
+
+    let wrapped: () => Promise<UndoTurnResponse> = execUndo;
+    for (let i = sortedIds.length - 1; i >= 0; i--) {
+      const vid = sortedIds[i]!;
+      const inner = wrapped;
+      wrapped = () => locker(vid, inner);
+    }
+    return wrapped();
   }
 
   /**
@@ -2122,6 +2171,7 @@ export class PlannerChatService {
     this.mailboxByChat.delete(id);
     this.turnMemories.delete(id);
     this.turnIdByChat.delete(id);
+    this.turnTouchedVaultsByChat.delete(id);
     const workspacePath = this.workspacePathFor(chat);
     await clearTranscriptEvents(workspacePath, chat.id);
     // PA-121: the fold marker counts turns of the transcript just deleted.
@@ -4696,12 +4746,34 @@ export class PlannerChatService {
       return execCore();
     }
 
+    // Mark every touched vault occupied for the rest of this turn (including
+    // between tool calls and while parked on approvals) so sync never commits
+    // half-done work from an unattached Pocket Agent chat mid-turn.
+    let turnSet = this.turnTouchedVaultsByChat.get(chat.id);
+    if (!turnSet) {
+      turnSet = new Set<string>();
+      this.turnTouchedVaultsByChat.set(chat.id, turnSet);
+    }
     for (const vid of touchedVaultIds) {
+      turnSet.add(vid);
       this.activeToolVaultCounts.set(vid, (this.activeToolVaultCounts.get(vid) ?? 0) + 1);
     }
     try {
       const locker = this.vaultWriteLock;
       if (!locker) return await execCore();
+
+      // Long-running shell tools (`bash` / `exec_command`) must not hold the
+      // vault write lock across their command timeout (which would stall editor
+      // saves). Because `turnTouchedVaultsByChat` already prevents any new sync
+      // from starting, a quick lock barrier waits for any already in-flight
+      // commit/rebase to finish and then releases before spawning the shell.
+      if (tool.name === 'bash' || tool.name === 'exec_command') {
+        for (const vid of touchedVaultIds) {
+          await locker(vid, async () => undefined);
+        }
+        return await execCore();
+      }
+
       let wrapped: () => Promise<{ content: string; isError: boolean; image?: PromptImage }> = execCore;
       for (let i = touchedVaultIds.length - 1; i >= 0; i--) {
         const vid = touchedVaultIds[i]!;
