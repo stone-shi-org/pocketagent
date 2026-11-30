@@ -219,9 +219,55 @@ function splitMarkdownSections(text: string): HeadingSection[] {
     currentLines = [];
   };
 
-  for (let i = 0; i < lines.length; i++) {
+  let i = 0;
+
+  // PA-192: Keep leading YAML frontmatter (`--- ... ---` / `...`) intact in
+  // the opening preamble chunk so its closing `---` is never misparsed as a
+  // Setext H2 underline for the last frontmatter key.
+  if (lines.length >= 2 && /^---[ \t]*$/.test(lines[0]!.replace(/^\uFEFF/, ''))) {
+    let closeIdx = -1;
+    for (let k = 1; k < lines.length; k++) {
+      if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[k]!)) {
+        closeIdx = k;
+        break;
+      }
+    }
+    if (closeIdx !== -1) {
+      for (let k = 0; k <= closeIdx; k++) {
+        currentLines.push(lines[k]!);
+      }
+      i = closeIdx + 1;
+    }
+  }
+
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+
+  for (; i < lines.length; i++) {
     const line = lines[i]!;
     const lineNum = i + 1;
+    const trimmedStart = line.trimStart();
+
+    // Track fenced code blocks so `# comments` inside code blocks are never
+    // treated as Markdown headings.
+    if (fenceChar === null) {
+      const openFence = /^(`{3,}|~{3,})/.exec(trimmedStart);
+      if (openFence) {
+        const marker = openFence[1]!;
+        fenceChar = marker[0] as '`' | '~';
+        fenceLen = marker.length;
+        currentLines.push(line);
+        continue;
+      }
+    } else {
+      const closeRe = fenceChar === '`' ? /^`{3,}[ \t]*$/ : /^~{3,}[ \t]*$/;
+      if (closeRe.test(trimmedStart) && trimmedStart.trimEnd().length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      currentLines.push(line);
+      continue;
+    }
 
     // ATX heading: `# Heading` .. `###### Heading`
     const atx = /^(#{1,6})\s+(.+?)\s*$/.exec(line);

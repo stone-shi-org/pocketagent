@@ -1092,6 +1092,17 @@ export function AgentPane({
             tooltip={session.approvalDisclosure}
           />
         )}
+        {/* PA-192 (Notes 5): standing disclosure when read-only Notes search
+            MCP (`pocketagent-notes`) is auto-attached in memory to a Claude
+            session started inside a vault. */}
+        {session?.notesMcpAttached && (
+          <TopbarDisclosureBadge
+            variant="info"
+            icon="search"
+            label="Notes search"
+            tooltip="Notes search MCP is attached (read-only): this session can list vaults, search across all Notes vaults, and read notes via PocketAgent's /mcp. No MCP write tool is exposed; file edits still go through this agent's approval-gated tools."
+          />
+        )}
         <div className="row" style={{ flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
           <ConnectionBadge state={connection} />
           <StatusBadge status={status} />

@@ -21,6 +21,7 @@ import {
   type PromptImage,
   type SessionStatus,
   FLEET_MCP_SERVER_NAME,
+  NOTES_MCP_SERVER_NAME,
 } from '@pocketagent/protocol';
 import { EventBuffer } from '../terminal/event-buffer.js';
 import {
@@ -119,6 +120,14 @@ export interface StructuredSessionSpec {
    * child's environment, never written into the repository.
    */
   fleetMcp?: { url: string; token: string };
+  /**
+   * PA-192 (Notes 5): this backend's `/mcp` and an ephemeral read-only Notes
+   * search token (`pan_…`) auto-attached when a structured Claude-family
+   * session starts inside a Notes vault. In memory only — never persisted,
+   * never in the child's environment, never written into the repository,
+   * revoked on session exit.
+   */
+  notesMcp?: { url: string; token: string };
 }
 
 export interface StructuredSessionEvents {
@@ -317,6 +326,10 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   get fleetMcpAttached(): boolean {
     return this.spec.fleetMcp !== undefined;
   }
+  /** PA-192 (Notes 5): whether read-only Notes search `/mcp` was auto-attached at spawn. */
+  get notesMcpAttached(): boolean {
+    return this.spec.notesMcp !== undefined;
+  }
   /** Claude Code's own generated title for this conversation, if found yet. */
   get derivedTitle(): string | null {
     return this._derivedTitle;
@@ -342,6 +355,22 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     // fields are required together — `bypassPermissions` alone is refused by
     // the SDK. `canUseTool` stays wired either way: the SDK simply never
     // calls it once permissions are bypassed.
+    const mcpServers: Record<string, { type: 'http'; url: string; headers: Record<string, string> }> = {};
+    if (this.spec.fleetMcp) {
+      mcpServers[FLEET_MCP_SERVER_NAME] = {
+        type: 'http',
+        url: this.spec.fleetMcp.url,
+        headers: { Authorization: `Bearer ${this.spec.fleetMcp.token}` },
+      };
+    }
+    if (this.spec.notesMcp) {
+      mcpServers[NOTES_MCP_SERVER_NAME] = {
+        type: 'http',
+        url: this.spec.notesMcp.url,
+        headers: { Authorization: `Bearer ${this.spec.notesMcp.token}` },
+      };
+    }
+
     const options: Options = {
       cwd: this.spec.cwd,
       // `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS` makes the CLI emit
@@ -359,17 +388,7 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         : {}),
       ...(this.spec.maxBudgetUsd !== undefined ? { maxBudgetUsd: this.spec.maxBudgetUsd } : {}),
       ...(this.spec.executablePath ? { pathToClaudeCodeExecutable: this.spec.executablePath } : {}),
-      ...(this.spec.fleetMcp
-        ? {
-            mcpServers: {
-              [FLEET_MCP_SERVER_NAME]: {
-                type: 'http' as const,
-                url: this.spec.fleetMcp.url,
-                headers: { Authorization: `Bearer ${this.spec.fleetMcp.token}` },
-              },
-            },
-          }
-        : {}),
+      ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
     };
 
     try {

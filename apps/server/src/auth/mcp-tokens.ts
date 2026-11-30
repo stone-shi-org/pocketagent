@@ -20,6 +20,12 @@ export interface McpClientIdentity {
    * carry a Hub-stated dispatch origin (`MCP_DISPATCH_ORIGIN_META_KEY`).
    */
   mintedByHubId?: string | null;
+  /**
+   * PA-192: optional closed allowlist of MCP tool names (used by auto-attached
+   * vault coding sessions so they receive ONLY read-only notes tools and never
+   * broader host read tools, session transcripts, or skill prompts).
+   */
+  allowedTools?: readonly string[] | null;
 }
 
 export interface MintedMcpClientToken {

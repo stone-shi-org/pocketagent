@@ -509,6 +509,15 @@ input[type='number']::-webkit-outer-spin-button {
 .topbar-badge--warn:focus-visible {
   background: #ffecc9;
 }
+.topbar-badge--info {
+  background: #eef4ff;
+  border: 1px solid #c9dcfb;
+  color: #1f539e;
+}
+.topbar-badge--info:hover,
+.topbar-badge--info:focus-visible {
+  background: #e0ecff;
+}
 .topbar-badge-tooltip {
   position: absolute;
   top: calc(100% + 8px);

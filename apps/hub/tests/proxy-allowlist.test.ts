@@ -57,6 +57,17 @@ describe('resolveProxyTarget', () => {
       hostId: 'dev01',
       upstreamPath: '/api/notes/vaults/v1/chats',
     });
+    // PA-192: cross-vault search endpoint proxies cleanly through the Hub.
+    expect(resolveProxyTarget('/api/notes/search')).toEqual({
+      kind: 'proxy',
+      hostId: null,
+      upstreamPath: '/api/notes/search',
+    });
+    expect(resolveProxyTarget('/h/dev01/api/notes/search')).toEqual({
+      kind: 'proxy',
+      hostId: 'dev01',
+      upstreamPath: '/api/notes/search',
+    });
   });
 
   it("keeps the Hub's own namespaces away from the default host", () => {

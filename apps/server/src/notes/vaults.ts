@@ -8,6 +8,8 @@ import type {
   CreateNewVaultRequest,
   DocWorkspace,
   NoteDocumentResponse,
+  NotesSearchRequest,
+  NotesSearchResponse,
   NoteVaultChatsResponse,
   NoteVaultEvent,
   NoteVaultInfo,
@@ -522,6 +524,66 @@ export class NotesVaultService {
       codingChats,
       plannerChats: vaultPlannerChats,
     };
+  }
+
+  /**
+   * PA-192 (Notes 5): Resolves a single Notes vault by exact ID, exact name, or
+   * case-insensitive name. Throws `DocWorkspaceValidationError` if unknown or ambiguous.
+   */
+  resolveVault(idOrName: string): DocWorkspace {
+    const trimmed = idOrName.trim();
+    if (!trimmed) {
+      throw new DocWorkspaceValidationError('Vault name or id is required.');
+    }
+    const matches = this.docWorkspaces.resolveNotesVaults([trimmed]);
+    const hit = matches[0];
+    if (!hit) {
+      throw new DocWorkspaceNotFoundError(trimmed);
+    }
+    return hit;
+  }
+
+  /**
+   * PA-192 (Notes 5): Returns the Notes vault containing `cwd` (including the
+   * vault root, any subfolder, or an opt-in `.worktrees/<branch>` checkout),
+   * resolved via `fs.realpathSync` + `isContained` — never string prefix checks.
+   */
+  findVaultForCwd(cwd: string): DocWorkspace | null {
+    let cwdReal: string;
+    try {
+      cwdReal = fs.realpathSync(cwd);
+    } catch {
+      cwdReal = path.resolve(cwd);
+    }
+
+    let best: { ws: DocWorkspace; depth: number } | null = null;
+    for (const ws of this.docWorkspaces.list('notes')) {
+      let vaultReal: string;
+      try {
+        vaultReal = fs.realpathSync(ws.path);
+      } catch {
+        vaultReal = path.resolve(ws.path);
+      }
+      if (!isContained(vaultReal, cwdReal)) continue;
+      if (!best || vaultReal.length > best.depth) {
+        best = { ws, depth: vaultReal.length };
+      }
+    }
+    return best?.ws ?? null;
+  }
+
+  /**
+   * PA-192 (Notes 5): Cross-vault search across all Notes vaults (default) or
+   * a named subset (`vaults?: string[]`), with optional `path` and `tag` filters.
+   */
+  async searchNotes(input: NotesSearchRequest): Promise<NotesSearchResponse> {
+    return this.docWorkspaces.searchNotes({
+      query: input.query,
+      vaults: input.vaults,
+      path: input.path,
+      tag: input.tag,
+      limit: input.limit,
+    });
   }
 }
 

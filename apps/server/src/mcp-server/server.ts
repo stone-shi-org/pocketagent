@@ -328,7 +328,8 @@ export class McpServerService {
       });
     }
     for (const [principalId, handler] of this.modernHandlers) {
-      if (this.opts.resolve(principalId)?.scopes.includes('read') !== true) continue;
+      const p = this.opts.resolve(principalId);
+      if (p?.scopes.includes('read') !== true || p.allowedTools != null) continue;
       handler.notify.resourceUpdated(uri);
     }
   }
@@ -352,11 +353,12 @@ export class McpServerService {
 
     // `MCP_TOOLS` order is fixed, which is what 2026-07-28's "tools/list in a
     // deterministic order" asks for (client-side caching, prompt-cache hits).
+    const allowedTools = initial?.allowedTools ?? null;
     for (const tool of MCP_TOOLS) {
-      if (!toolAllowed(tool, scopes)) continue;
+      if (!toolAllowed(tool, scopes, allowedTools)) continue;
       this.registerTool(server, tool, principalId, depth, era);
     }
-    if (scopes.has('read')) {
+    if (scopes.has('read') && allowedTools === null) {
       this.registerResources(server, principalId, era);
       this.registerSkillPrompts(server);
     }
@@ -390,10 +392,12 @@ export class McpServerService {
         // Re-read on every call: a revoked token or a narrowed scope must not
         // keep working for the life of a long-lived session.
         const principal = this.opts.resolve(principalId);
-        if (!principal || !toolAllowed(tool, principal.scopes)) {
+        if (!principal || !toolAllowed(tool, principal.scopes, principal.allowedTools)) {
           return errorResult(
             principal
-              ? `This token no longer has the "${tool.scope}" scope.`
+              ? principal.allowedTools != null && !principal.allowedTools.includes(tool.name)
+                ? `This session credential does not have access to "${tool.name}".`
+                : `This token no longer has the "${tool.scope}" scope.`
               : 'This MCP client token has been revoked.',
           );
         }

@@ -33,6 +33,9 @@ import {
   type DocWorkspaceSearchResponse,
   type ExtractedAttachmentFile,
   type NoteDocumentResponse,
+  type NoteSearchHit,
+  type NoteSearchVaultSummary,
+  type NotesSearchResponse,
   type NoteVaultEvent,
   type NoteVersionConflictDetail,
   type PromptAttachment,
@@ -43,6 +46,7 @@ import {
   type VaultWatcherStatus,
 } from '@pocketagent/protocol';
 import { isObsidianPath } from '../notes/obsidian-config.js';
+import { extractNoteTags, normalizeNoteTag, noteHasTag } from '../notes/tags.js';
 import {
   documentKindFor,
   extractDocumentText,
@@ -650,6 +654,8 @@ export class DocWorkspaceService {
   private readonly versionStoreOverrides = new Map<string, boolean>();
   /** Tracks `(chatId:workspaceId:relPath) -> sha256` last read or written by each chat for optimistic concurrency. */
   private readonly chatReadVersions = new Map<string, string>();
+  /** PA-192: Content-addressed in-memory cache of normalized note tags keyed by file `sha256`. */
+  private readonly fileTagCache = new Map<string, readonly string[]>();
   /** Tracks turnIds whose changes have been undone so retention and UI know which turns are still open for undo. */
   private readonly undoneTurns = new Set<string>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -5465,6 +5471,122 @@ export class DocWorkspaceService {
   }
 
   /**
+   * PA-192: Resolves a single or multi-vault selector against registered Notes
+   * vaults (`kind = 'notes'`). Supports exact ID, exact name, or
+   * case-insensitive name matching. Omitted/empty (or `['*']`) returns all
+   * registered Notes vaults.
+   */
+  resolveNotesVaults(requested?: readonly string[]): DocWorkspace[] {
+    const allVaults = this.list('notes');
+    if (!requested || requested.length === 0) return allVaults;
+    const cleaned = requested.map((v) => v.trim()).filter((v) => v.length > 0);
+    if (cleaned.length === 0 || (cleaned.length === 1 && cleaned[0] === '*')) {
+      return allVaults;
+    }
+
+    const availableLabel =
+      allVaults.length > 0
+        ? allVaults.map((v) => `"${v.name}" (${v.id})`).join(', ')
+        : '(none registered)';
+
+    const resolved: DocWorkspace[] = [];
+    const seen = new Set<string>();
+    for (const ref of cleaned) {
+      const byId = allVaults.find((v) => v.id === ref);
+      if (byId) {
+        if (!seen.has(byId.id)) {
+          seen.add(byId.id);
+          resolved.push(byId);
+        }
+        continue;
+      }
+      const exactName = allVaults.filter((v) => v.name === ref);
+      if (exactName.length === 1) {
+        const hit = exactName[0]!;
+        if (!seen.has(hit.id)) {
+          seen.add(hit.id);
+          resolved.push(hit);
+        }
+        continue;
+      }
+      if (exactName.length > 1) {
+        throw new DocWorkspaceValidationError(
+          `Ambiguous Notes vault name "${ref}" (matches ids: ${exactName.map((v) => v.id).join(', ')}). Specify the vault id instead.`,
+        );
+      }
+      const lower = ref.toLowerCase();
+      const ciName = allVaults.filter((v) => v.name.toLowerCase() === lower);
+      if (ciName.length === 1) {
+        const hit = ciName[0]!;
+        if (!seen.has(hit.id)) {
+          seen.add(hit.id);
+          resolved.push(hit);
+        }
+        continue;
+      }
+      if (ciName.length > 1) {
+        throw new DocWorkspaceValidationError(
+          `Ambiguous Notes vault name "${ref}" (matches ids: ${ciName.map((v) => v.id).join(', ')}). Specify the vault id instead.`,
+        );
+      }
+      throw new DocWorkspaceValidationError(
+        `Unknown Notes vault "${ref}". Available vaults: ${availableLabel}.`,
+      );
+    }
+    return resolved;
+  }
+
+  /**
+   * PA-192: Returns the set of `rel_path`s in `workspaceId` whose content
+   * carries `normalizedTag` (frontmatter `tags`/`tag` or inline `#tag`,
+   * matching nested subtags). Tags are cached content-addressed by `sha256`
+   * so unchanged notes are never re-parsed.
+   */
+  private findMatchingPathsForTag(
+    workspaceId: string,
+    normalizedTag: string,
+    pathFilter: string,
+    kindFilter?: DocFileKind,
+  ): Set<string> {
+    const where = ['workspace_id = ?'];
+    const params: Array<string | number> = [workspaceId];
+    if (pathFilter) {
+      where.push('(rel_path = ? OR rel_path LIKE ?)');
+      params.push(pathFilter, `${pathFilter}/%`);
+    }
+    if (kindFilter) {
+      where.push('kind = ?');
+      params.push(kindFilter);
+    }
+    const fileRows = this.db
+      .prepare(`SELECT DISTINCT rel_path, sha256 FROM doc_chunks WHERE ${where.join(' AND ')}`)
+      .all(...params) as Array<{ rel_path: string; sha256: string }>;
+
+    const matched = new Set<string>();
+    const chunkStmt = this.db.prepare(
+      'SELECT content FROM doc_chunks WHERE workspace_id = ? AND rel_path = ? ORDER BY ordinal ASC',
+    );
+
+    for (const row of fileRows) {
+      let tags = this.fileTagCache.get(row.sha256);
+      if (tags === undefined) {
+        const chunks = chunkStmt.all(workspaceId, row.rel_path) as Array<{ content: string }>;
+        const combined = chunks.map((c) => c.content).join('\n\n');
+        tags = extractNoteTags(combined);
+        if (this.fileTagCache.size >= 10_000) {
+          const oldestKey = this.fileTagCache.keys().next().value;
+          if (oldestKey !== undefined) this.fileTagCache.delete(oldestKey);
+        }
+        this.fileTagCache.set(row.sha256, tags);
+      }
+      if (noteHasTag(tags, normalizedTag)) {
+        matched.add(row.rel_path);
+      }
+    }
+    return matched;
+  }
+
+  /**
    * Hybrid document search (`search_documents` tool & Workspace Panel search box):
    * combines FTS5 `bm25` keyword ranking with PA-29 cosine similarity over chunk
    * embeddings from the current global `embeddingModelId`.
@@ -5478,6 +5600,7 @@ export class DocWorkspaceService {
       query: string;
       path?: string | undefined;
       kind?: DocFileKind | undefined;
+      tag?: string | undefined;
       limit?: number | undefined;
       chatId?: string | undefined;
     },
@@ -5501,7 +5624,15 @@ export class DocWorkspaceService {
     await this.syncWorkspaceIndexForSearch(workspaceId);
 
     const pathFilter = opts.path?.trim() ? normalizeWorkspaceRelPath(opts.path) : '';
+    if (pathFilter) assertNotProtectedObsidianPath(pathFilter);
     const kindFilter = opts.kind;
+    let tagFilter: string | null = null;
+    if (opts.tag?.trim()) {
+      tagFilter = normalizeNoteTag(opts.tag);
+      if (!tagFilter) {
+        throw new DocWorkspaceValidationError(`Invalid tag filter: "${opts.tag}".`);
+      }
+    }
 
     // If embeddings are enabled and there is a small pending batch, give background
     // embedding a short bounded window so newly added/edited files or model changes
@@ -5541,6 +5672,23 @@ export class DocWorkspaceService {
       };
     }
 
+    const tagPaths = tagFilter
+      ? this.findMatchingPathsForTag(workspaceId, tagFilter, pathFilter, kindFilter)
+      : null;
+    if (tagPaths !== null && tagPaths.size === 0) {
+      const indexStatus = this.getIndexStatus(workspaceId, mode);
+      return {
+        query,
+        mode: mode === 'embeddings' ? (indexStatus.degradedError ? 'degraded' : 'hybrid') : 'keyword',
+        degradedReason:
+          mode === 'embeddings'
+            ? indexStatus.degradedError
+            : 'Embeddings are turned off for this workspace (keyword search only).',
+        indexStatus,
+        hits: [],
+      };
+    }
+
     // 1. FTS5 keyword search (`bm25`).
     interface FtsRow {
       id: number;
@@ -5566,7 +5714,13 @@ export class DocWorkspaceService {
         whereClauses.push('c.kind = ?');
         params.push(kindFilter);
       }
-      params.push(Math.max(limit * 5, 50));
+      const inlineTagSql = tagPaths !== null && tagPaths.size <= 400;
+      if (inlineTagSql) {
+        const list = [...tagPaths];
+        whereClauses.push(`c.rel_path IN (${list.map(() => '?').join(',')})`);
+        params.push(...list);
+      }
+      params.push(tagPaths !== null && !inlineTagSql ? Math.max(limit * 20, 500) : Math.max(limit * 5, 50));
 
       try {
         const ftsRows = this.db
@@ -5589,6 +5743,7 @@ export class DocWorkspaceService {
           .all(...params) as FtsRow[];
 
         for (const r of ftsRows) {
+          if (tagPaths !== null && !tagPaths.has(r.rel_path)) continue;
           ftsById.set(r.id, {
             row: r,
             bm25Score: normalizeBm25(r.rank),
@@ -5651,7 +5806,7 @@ export class DocWorkspaceService {
         ordinal: row.ordinal,
         location: row.location,
         content: row.content,
-        score: queryVector ? 0.5 * bm25Score : bm25Score,
+        score: clampScore(queryVector ? 0.5 * bm25Score : bm25Score),
         matchType: 'keyword',
       });
     }
@@ -5695,6 +5850,7 @@ export class DocWorkspaceService {
       }>;
 
       for (const vr of vecRows) {
+        if (tagPaths !== null && !tagPaths.has(vr.rel_path)) continue;
         const buf = vr.embedding;
         if (!buf || buf.byteLength < 4) continue;
         // Ensure 4-byte alignment for Float32Array view; copy only if unaligned.
@@ -5707,7 +5863,7 @@ export class DocWorkspaceService {
         const existingFts = ftsById.get(vr.id);
         if (existingFts) {
           // PA-29 hybrid score: 50% normalized BM25 + 50% cosine similarity.
-          const blended = 0.5 * existingFts.bm25Score + 0.5 * Math.max(0, cosine);
+          const blended = clampScore(0.5 * existingFts.bm25Score + 0.5 * Math.max(0, cosine));
           candidates.set(vr.id, {
             id: vr.id,
             rel_path: vr.rel_path,
@@ -5727,7 +5883,7 @@ export class DocWorkspaceService {
             sha256: vr.sha256,
             ordinal: vr.ordinal,
             location: vr.location,
-            score: 0.5 * cosine,
+            score: clampScore(0.5 * cosine),
             matchType: 'semantic',
           });
         }
@@ -5764,7 +5920,7 @@ export class DocWorkspaceService {
         kind: c.kind,
         location: safeLocation,
         snippet,
-        score: Number(c.score.toFixed(4)),
+        score: Number(clampScore(c.score).toFixed(4)),
         matchType: c.matchType,
         version: c.sha256,
         ordinal: c.ordinal,
@@ -5783,6 +5939,413 @@ export class DocWorkspaceService {
             : null,
       indexStatus: finalIndexStatus,
       hits,
+    };
+  }
+
+  /**
+   * PA-192 (Notes 5): Cross-vault search across all Notes vaults (`kind = 'notes'`)
+   * or a named subset (`vaults?: string[]`), with optional `path`, `tag`, and
+   * `kind` filters.
+   *
+   * Privacy & per-vault embeddings invariant:
+   * - Each vault keeps its own index (`workspace_id` partition in `doc_chunks`).
+   * - Vaults with `indexMode !== 'embeddings'` NEVER send document chunks to the
+   *   embedding endpoint and NEVER join `doc_chunk_embeddings` (even if an
+   *   identical `sha256` was embedded by another vault). They contribute
+   *   strictly `keyword` matches.
+   * - When at least one searched vault has `indexMode === 'embeddings'`, ONLY
+   *   the query string `[query]` is sent to the embedding endpoint — once per
+   *   search. When all searched vaults are keyword-only, zero requests are made
+   *   to the embedding endpoint.
+   * - Scores are normalized to `[0, 1]` for cross-vault and Hub (PA-196) merging.
+   */
+  async searchNotes(opts: {
+    query: string;
+    vaults?: readonly string[] | undefined;
+    path?: string | undefined;
+    tag?: string | undefined;
+    kind?: DocFileKind | undefined;
+    limit?: number | undefined;
+    chatId?: string | undefined;
+  }): Promise<NotesSearchResponse> {
+    const query = opts.query.trim();
+    const limit = Math.max(1, Math.min(50, Math.floor(opts.limit ?? 10)));
+    const pathFilter = opts.path?.trim() ? normalizeWorkspaceRelPath(opts.path) : '';
+    if (pathFilter) assertNotProtectedObsidianPath(pathFilter);
+    const kindFilter = opts.kind;
+
+    let tagFilter: string | null = null;
+    if (opts.tag?.trim()) {
+      tagFilter = normalizeNoteTag(opts.tag);
+      if (!tagFilter) {
+        throw new DocWorkspaceValidationError(`Invalid tag filter: "${opts.tag}".`);
+      }
+    }
+
+    const targetVaults = this.resolveNotesVaults(opts.vaults);
+    if (targetVaults.length === 0) {
+      return {
+        query,
+        mode: 'keyword',
+        degradedReason: null,
+        vaultsSearched: [],
+        results: [],
+      };
+    }
+
+    const vaultsSearched: NoteSearchVaultSummary[] = [];
+    const activeVaults: Array<{ ws: DocWorkspace; mode: 'keyword' | 'embeddings' }> = [];
+
+    for (const ws of targetVaults) {
+      const mode = ws.indexMode ?? (ws.indexEnabled ? 'keyword' : 'off');
+      if (mode === 'off') {
+        vaultsSearched.push({
+          id: ws.id,
+          name: ws.name,
+          indexMode: 'off',
+          searchMode: 'disabled',
+          degradedReason: 'Document index is disabled for this vault.',
+        });
+        continue;
+      }
+      await this.syncWorkspaceIndexForSearch(ws.id);
+      // Bounded embedding catch-up runs ONLY for vaults that explicitly opted into embeddings.
+      if (mode === 'embeddings' && !this.embeddingErrors.has(ws.id)) {
+        const statusBefore = this.getIndexStatus(ws.id, mode);
+        if (
+          statusBefore.embeddingConfigured &&
+          statusBefore.pendingEmbeddings > 0 &&
+          statusBefore.pendingEmbeddings <= 64
+        ) {
+          const waitMs = Math.min(this.embeddingTimeoutMs, 1_500);
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            await Promise.race([
+              this.scheduleEmbeddingPass(ws.id),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, waitMs);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        } else if (statusBefore.embeddingConfigured && statusBefore.pendingEmbeddings > 64) {
+          void this.scheduleEmbeddingPass(ws.id);
+        }
+      }
+      activeVaults.push({ ws, mode });
+    }
+
+    if (activeVaults.length === 0) {
+      return {
+        query,
+        mode: 'disabled',
+        degradedReason: 'Document index is disabled for all selected vaults.',
+        vaultsSearched,
+        results: [],
+      };
+    }
+
+    const embeddedVaults = activeVaults.filter((v) => v.mode === 'embeddings');
+    const embedCfg = embeddedVaults.length > 0 && query ? this.resolveEmbeddingClient() : null;
+    let queryVector: number[] | null = null;
+    let queryEmbedError: string | null = null;
+
+    if (embeddedVaults.length > 0 && query) {
+      if (!embedCfg) {
+        queryEmbedError =
+          'No embedding provider is configured in Settings → Provider and Model. Using keyword search only.';
+      } else {
+        try {
+          // Only the query string is sent to the embedding endpoint — never content from keyword-only vaults.
+          const embRes = await embedCfg.client.embed(embedCfg.modelId, [query]);
+          queryVector = embRes.embeddings[0] ?? null;
+          if (queryVector && queryVector.length > 0) {
+            for (const v of embeddedVaults) this.embeddingErrors.delete(v.ws.id);
+          } else {
+            queryEmbedError = 'Embedding endpoint returned an empty vector.';
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          queryEmbedError = msg;
+          for (const v of embeddedVaults) this.embeddingErrors.set(v.ws.id, msg);
+          this.logger?.warn(
+            { vaults: embeddedVaults.map((v) => v.ws.id), err: msg },
+            'cross-vault query embedding failed; degrading embedded vaults to keyword search',
+          );
+        }
+      }
+    }
+
+    interface VaultCandidate {
+      id: number;
+      vaultId: string;
+      vaultName: string;
+      rel_path: string;
+      kind: DocFileKind;
+      sha256: string;
+      ordinal: number;
+      location: string;
+      content?: string;
+      score: number;
+      matchType: DocSearchMatchType;
+    }
+
+    const allCandidates: VaultCandidate[] = [];
+    const ftsQuery = query ? buildFtsMatchQuery(query) : '';
+
+    for (const { ws, mode } of activeVaults) {
+      const useSemantic = mode === 'embeddings' && queryVector !== null && embedCfg !== null;
+      const vaultSearchMode: DocWorkspaceSearchMode =
+        mode === 'embeddings' ? (useSemantic ? 'hybrid' : 'degraded') : 'keyword';
+      const vaultDegradedReason =
+        vaultSearchMode === 'degraded'
+          ? (queryEmbedError ?? this.getIndexStatus(ws.id, 'embeddings').degradedError)
+          : null;
+
+      vaultsSearched.push({
+        id: ws.id,
+        name: ws.name,
+        indexMode: mode,
+        searchMode: vaultSearchMode,
+        degradedReason: vaultDegradedReason,
+      });
+
+      if (!query) continue;
+
+      const tagPaths = tagFilter
+        ? this.findMatchingPathsForTag(ws.id, tagFilter, pathFilter, kindFilter)
+        : null;
+      if (tagPaths !== null && tagPaths.size === 0) continue;
+
+      // 1. Per-vault FTS5 keyword search.
+      interface FtsRow {
+        id: number;
+        rel_path: string;
+        kind: DocFileKind;
+        sha256: string;
+        ordinal: number;
+        location: string;
+        content: string;
+        rank: number;
+      }
+
+      const ftsById = new Map<number, { row: FtsRow; bm25Score: number }>();
+      if (ftsQuery) {
+        const whereClauses = ['doc_chunks_fts MATCH ?', 'c.workspace_id = ?'];
+        const params: Array<string | number> = [ftsQuery, ws.id];
+        if (pathFilter) {
+          whereClauses.push('(c.rel_path = ? OR c.rel_path LIKE ?)');
+          params.push(pathFilter, `${pathFilter}/%`);
+        }
+        if (kindFilter) {
+          whereClauses.push('c.kind = ?');
+          params.push(kindFilter);
+        }
+        const inlineTagSql = tagPaths !== null && tagPaths.size <= 400;
+        if (inlineTagSql) {
+          const list = [...tagPaths];
+          whereClauses.push(`c.rel_path IN (${list.map(() => '?').join(',')})`);
+          params.push(...list);
+        }
+        params.push(tagPaths !== null && !inlineTagSql ? Math.max(limit * 20, 500) : Math.max(limit * 5, 50));
+
+        try {
+          const ftsRows = this.db
+            .prepare(
+              `SELECT
+                 c.id,
+                 c.rel_path,
+                 c.kind,
+                 c.sha256,
+                 c.ordinal,
+                 c.location,
+                 c.content,
+                 bm25(doc_chunks_fts) AS rank
+               FROM doc_chunks_fts
+               JOIN doc_chunks c ON c.id = doc_chunks_fts.rowid
+               WHERE ${whereClauses.join(' AND ')}
+               ORDER BY rank ASC
+               LIMIT ?`,
+            )
+            .all(...params) as FtsRow[];
+
+          for (const r of ftsRows) {
+            if (tagPaths !== null && !tagPaths.has(r.rel_path)) continue;
+            ftsById.set(r.id, {
+              row: r,
+              bm25Score: normalizeBm25(r.rank),
+            });
+          }
+        } catch {
+          // Ignore FTS syntax edge cases and fall through to semantic or empty results.
+        }
+      }
+
+      const vaultCandidates = new Map<number, VaultCandidate>();
+      for (const [id, { row, bm25Score }] of ftsById.entries()) {
+        vaultCandidates.set(id, {
+          id,
+          vaultId: ws.id,
+          vaultName: ws.name,
+          rel_path: row.rel_path,
+          kind: row.kind,
+          sha256: row.sha256,
+          ordinal: row.ordinal,
+          location: row.location,
+          content: row.content,
+          // Keyword-only vaults keep full normalized BM25 [0, 1]; hybrid vaults blend 50/50 with cosine.
+          score: clampScore(useSemantic ? 0.5 * bm25Score : bm25Score),
+          matchType: 'keyword',
+        });
+      }
+
+      // 2. Per-vault semantic cosine search — STRICTLY skipped unless this vault opted into embeddings.
+      if (useSemantic && queryVector && embedCfg) {
+        const vecWhere = ['c.workspace_id = ?'];
+        const vecParams: Array<string | number> = [embedCfg.modelId, ws.id];
+        if (pathFilter) {
+          vecWhere.push('(c.rel_path = ? OR c.rel_path LIKE ?)');
+          vecParams.push(pathFilter, `${pathFilter}/%`);
+        }
+        if (kindFilter) {
+          vecWhere.push('c.kind = ?');
+          vecParams.push(kindFilter);
+        }
+
+        const vecRows = this.db
+          .prepare(
+            `SELECT
+               c.id,
+               c.rel_path,
+               c.kind,
+               c.sha256,
+               c.ordinal,
+               c.location,
+               e.embedding
+             FROM doc_chunks c
+             INNER JOIN doc_chunk_embeddings e
+               ON e.sha256 = c.sha256 AND e.ordinal = c.ordinal AND e.embedding_model = ?
+             WHERE ${vecWhere.join(' AND ')}`,
+          )
+          .all(...vecParams) as Array<{
+          id: number;
+          rel_path: string;
+          kind: DocFileKind;
+          sha256: string;
+          ordinal: number;
+          location: string;
+          embedding: Buffer;
+        }>;
+
+        for (const vr of vecRows) {
+          if (tagPaths !== null && !tagPaths.has(vr.rel_path)) continue;
+          const buf = vr.embedding;
+          if (!buf || buf.byteLength < 4) continue;
+          const floatView =
+            buf.byteOffset % 4 === 0
+              ? new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4))
+              : new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+          const cosine = cosineSimilarity(queryVector, floatView);
+
+          const existingFts = ftsById.get(vr.id);
+          if (existingFts) {
+            const blended = clampScore(0.5 * existingFts.bm25Score + 0.5 * Math.max(0, cosine));
+            vaultCandidates.set(vr.id, {
+              id: vr.id,
+              vaultId: ws.id,
+              vaultName: ws.name,
+              rel_path: vr.rel_path,
+              kind: vr.kind,
+              sha256: vr.sha256,
+              ordinal: vr.ordinal,
+              location: vr.location,
+              content: existingFts.row.content,
+              score: blended,
+              matchType: 'hybrid',
+            });
+          } else if (cosine > 0.15) {
+            vaultCandidates.set(vr.id, {
+              id: vr.id,
+              vaultId: ws.id,
+              vaultName: ws.name,
+              rel_path: vr.rel_path,
+              kind: vr.kind,
+              sha256: vr.sha256,
+              ordinal: vr.ordinal,
+              location: vr.location,
+              score: clampScore(0.5 * cosine),
+              matchType: 'semantic',
+            });
+          }
+        }
+      }
+
+      for (const cand of vaultCandidates.values()) {
+        allCandidates.push(cand);
+      }
+    }
+
+    const sorted = allCandidates
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          a.vaultName.localeCompare(b.vaultName) ||
+          a.rel_path.localeCompare(b.rel_path) ||
+          a.ordinal - b.ordinal,
+      )
+      .slice(0, limit);
+
+    const missingContentIds = sorted.filter((c) => c.content === undefined).map((c) => c.id);
+    if (missingContentIds.length > 0) {
+      const placeholders = missingContentIds.map(() => '?').join(',');
+      const contentRows = this.db
+        .prepare(`SELECT id, content FROM doc_chunks WHERE id IN (${placeholders})`)
+        .all(...missingContentIds) as Array<{ id: number; content: string }>;
+      const contentById = new Map(contentRows.map((r) => [r.id, r.content]));
+      for (const item of sorted) {
+        if (item.content === undefined) {
+          item.content = contentById.get(item.id) ?? '';
+        }
+      }
+    }
+
+    const results: NoteSearchHit[] = sorted.map((c) => {
+      const safeVault = sanitizeLocationLabel(c.vaultName, c.vaultId);
+      const safeLocation = sanitizeLocationLabel(c.location, `chunk ${c.ordinal + 1}`);
+      const snippet = buildSearchSnippet(c.content ?? '', query);
+      if (opts.chatId) {
+        this.recordChatFileRead(opts.chatId, c.vaultId, c.rel_path, c.sha256);
+      }
+      return {
+        vaultId: c.vaultId,
+        vault: safeVault,
+        path: c.rel_path,
+        kind: c.kind,
+        location: safeLocation,
+        snippet,
+        score: Number(clampScore(c.score).toFixed(4)),
+        matchType: c.matchType,
+        version: c.sha256,
+        ordinal: c.ordinal,
+      };
+    });
+
+    const hasHybrid = vaultsSearched.some((v) => v.searchMode === 'hybrid');
+    const firstDegraded = vaultsSearched.find((v) => v.searchMode === 'degraded');
+    const overallMode: DocWorkspaceSearchMode = hasHybrid
+      ? 'hybrid'
+      : firstDegraded
+        ? 'degraded'
+        : 'keyword';
+
+    return {
+      query,
+      mode: overallMode,
+      degradedReason: firstDegraded?.degradedReason ?? null,
+      vaultsSearched,
+      results,
     };
   }
 
@@ -5823,6 +6386,61 @@ export class DocWorkspaceService {
     );
     return `${header}\n${fenced}`;
   }
+
+  /**
+   * PA-192: Formats a cross-vault `NotesSearchResponse` for the Pocket Agent
+   * `search_documents` tool, labelling each hit with its vault name, path,
+   * heading location, normalized score, and `version` inside the nonce fence.
+   */
+  formatSearchNotesForTool(
+    res: NotesSearchResponse,
+    filters?: { path?: string; tag?: string },
+  ): string {
+    if (res.vaultsSearched.length === 0) {
+      return `[search_documents query=${JSON.stringify(res.query)} | vaults=none | hits=0]\nNo Notes vaults are registered on this host.`;
+    }
+    if (res.mode === 'disabled') {
+      return (
+        `Document index is turned off for all selected vaults (mode=off). ` +
+        `Enable indexing in vault settings or use grep_files for exact regex/literal matches.`
+      );
+    }
+
+    const vaultNames = res.vaultsSearched
+      .map((v) => sanitizeLocationLabel(v.name, v.id))
+      .join(', ');
+    const filterParts: string[] = [];
+    if (filters?.path) filterParts.push(`path=${JSON.stringify(filters.path)}`);
+    if (filters?.tag) filterParts.push(`tag=${JSON.stringify(filters.tag)}`);
+    const filterSuffix = filterParts.length > 0 ? ` | ${filterParts.join(' | ')}` : '';
+    const statusNote =
+      res.mode === 'degraded' && res.degradedReason ? ` | degraded: ${res.degradedReason}` : '';
+    const header =
+      `[search_documents query=${JSON.stringify(res.query)} | vaults=${vaultNames}${filterSuffix} | mode=${res.mode}${statusNote} | hits=${res.results.length}]`;
+
+    if (res.results.length === 0) {
+      return `${header}\nNo matching notes found across the searched vaults.`;
+    }
+
+    const lines = res.results.map((h, idx) => {
+      const locPart = h.location ? ` ${h.location}` : '';
+      return (
+        `${idx + 1}. [vault=${h.vault}] ${h.path}${locPart} [kind=${h.kind} | match=${h.matchType} | score=${h.score} | version=${h.version}]: ` +
+        `"${sanitizeUntrustedText(h.snippet)}"`
+      );
+    });
+    const fenced = wrapUntrustedFileFence(
+      'search_documents',
+      lines.join('\n'),
+      `search-notes:${res.query}`,
+    );
+    return `${header}\n${fenced}`;
+  }
+}
+
+function clampScore(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
 }
 
 function buildSearchSnippet(rawContent: string, query: string, maxChars = 220): string {

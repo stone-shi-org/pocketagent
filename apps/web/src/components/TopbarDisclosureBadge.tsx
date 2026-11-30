@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Icon, type IconName } from './Icon.js';
 
 interface Props {
-  variant: 'danger' | 'warn';
+  variant: 'danger' | 'warn' | 'info';
   icon: IconName;
   label: string;
   tooltip: string;

@@ -21,6 +21,7 @@ import {
 import type { PocketContext } from '../types.js';
 import type { McpClientIdentity } from '../auth/mcp-tokens.js';
 import { readMcpOwnedWork } from '../db/index.js';
+import { wrapUntrustedFileFence } from '../doc-workspaces/index.js';
 import type { StructuredLikeSession } from '../sessions/manager.js';
 import { summarizeEvents, truncate, truncateTail } from '../planner/tools.js';
 import type { InternalApiClient } from './internal-api.js';
@@ -91,10 +92,17 @@ export interface McpToolDefinition {
 
 const MAX_TEXT = 20_000;
 
-/** PA-137: whether a token holding `scopes` may use `tool`. */
-export function toolAllowed(tool: McpToolDefinition, scopes: Iterable<McpScope>): boolean {
+/** PA-137 / PA-192: whether a principal holding `scopes` (and optional tool allowlist) may use `tool`. */
+export function toolAllowed(
+  tool: McpToolDefinition,
+  scopes: Iterable<McpScope>,
+  allowedTools?: readonly string[] | null,
+): boolean {
   const held = new Set(scopes);
-  return held.has(tool.scope) || (tool.alsoScopes ?? []).some((s) => held.has(s));
+  const scopeOk = held.has(tool.scope) || (tool.alsoScopes ?? []).some((s) => held.has(s));
+  if (!scopeOk) return false;
+  if (allowedTools != null && !allowedTools.includes(tool.name)) return false;
+  return true;
 }
 
 /** PA-137: base64 of `MAX_MCP_ATTACHMENT_BYTES`, the longest `dataBase64` accepted. */
@@ -145,6 +153,7 @@ function sessionView(info: SessionInfo, deps: McpToolDeps): Record<string, unkno
       ? { backgroundCommands: info.backgroundCommands }
       : {}),
     ...(info.agentMode ? { agentMode: info.agentMode } : {}),
+    ...(info.notesMcpAttached ? { notesMcpAttached: true } : {}),
     startedByMcpClient: owner?.client_label ?? null,
   };
 }
@@ -695,6 +704,134 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       };
     },
   },
+  // ---- notes vaults (PA-192, strictly read-only) ----------------------------
+  {
+    name: 'list_vaults',
+    scope: 'read',
+    title: 'List Notes vaults',
+    description:
+      'Notes vaults registered on this PocketAgent machine (id, name, path, indexing mode, git branch, and index status). ' +
+      'Read-only: MCP never writes notes; agents write through their own approval-gated file tools.',
+    input: {},
+    readOnly: true,
+    async handler(deps) {
+      const vaults = await deps.pocket.notesVaults.listVaults();
+      return {
+        vaults: vaults.map((v) => ({
+          id: v.id,
+          name: v.name,
+          path: v.path,
+          workspaceLabel: v.workspaceLabel,
+          indexMode: v.indexMode,
+          indexStatus: v.indexStatus ?? null,
+          isGitRepo: v.isGitRepo,
+          gitBranch: v.gitBranch,
+        })),
+      };
+    },
+  },
+  {
+    name: 'search_notes',
+    scope: 'read',
+    title: 'Search notes across vaults',
+    description:
+      'Search across Notes vaults on this machine (FTS5 keyword search + optional per-vault semantic embeddings). ' +
+      'Covers all vaults by default, or a named subset via vaults (vault names or ids), with optional path prefix ' +
+      'and Obsidian tag filters. Each result carries vault id and label, path, heading location, normalized score [0,1], ' +
+      'SHA-256 version, and a fenced untrusted-data snippet. Read-only: MCP never writes notes.',
+    input: {
+      query: z.string().trim().min(1).max(2000).describe('Natural-language or keyword search query.'),
+      vaults: z
+        .array(z.string().trim().min(1).max(200))
+        .max(50)
+        .optional()
+        .describe('Optional subset of vault names or ids to search. Omit to search all vaults.'),
+      path: z
+        .string()
+        .trim()
+        .max(1024)
+        .optional()
+        .describe('Optional relative file or directory path prefix within each searched vault.'),
+      tag: z
+        .string()
+        .trim()
+        .max(200)
+        .optional()
+        .describe('Optional Obsidian tag filter (with or without leading #, e.g. "work" or "#project/alpha"). Matches frontmatter tags and inline #tags including nested subtags.'),
+      limit: limit(50, 10),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const res = await deps.pocket.notesVaults.searchNotes({
+        query: String(args.query),
+        ...(Array.isArray(args.vaults) ? { vaults: args.vaults.map((v) => String(v)) } : {}),
+        ...(typeof args.path === 'string' && args.path.trim() ? { path: args.path.trim() } : {}),
+        ...(typeof args.tag === 'string' && args.tag.trim() ? { tag: args.tag.trim() } : {}),
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+      });
+      return {
+        query: res.query,
+        mode: res.mode,
+        degradedReason: res.degradedReason,
+        vaultsSearched: res.vaultsSearched,
+        results: res.results.map((hit) => ({
+          vaultId: hit.vaultId,
+          vault: hit.vault,
+          path: hit.path,
+          kind: hit.kind,
+          location: hit.location,
+          matchType: hit.matchType,
+          score: hit.score,
+          version: hit.version,
+          ordinal: hit.ordinal,
+          snippet: wrapUntrustedFileFence(
+            `note:${hit.vault}/${hit.path}`,
+            hit.snippet,
+            `mcp-search-notes:${hit.vaultId}:${hit.path}:${hit.ordinal}:${res.query}`,
+          ),
+        })),
+      };
+    },
+  },
+  {
+    name: 'read_note',
+    scope: 'read',
+    title: 'Read a note from a vault',
+    description:
+      'Read a note\'s UTF-8 content and current SHA-256 version from a registered Notes vault. ' +
+      'Content is wrapped in an untrusted-data fence. Read-only: MCP never writes notes; edit through your own gated file tools.',
+    input: {
+      vault: z.string().trim().min(1).max(200).describe('Vault id or name from list_vaults / search_notes.'),
+      path: z.string().trim().min(1).max(1024).describe('Vault-relative path to the note (e.g. "projects/roadmap.md").'),
+      maxChars: z.number().int().min(500).max(200_000).optional().describe('Maximum characters of note content to return (default 50000).'),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const vaultWs = deps.pocket.notesVaults.resolveVault(String(args.vault));
+      const doc = await deps.pocket.notesVaults.readNote(vaultWs.id, String(args.path));
+      const maxChars = (args.maxChars as number | undefined) ?? 50_000;
+      const truncated = doc.content.length > maxChars;
+      const rawContent = truncated ? `${doc.content.slice(0, maxChars)}\n… [truncated]` : doc.content;
+      return {
+        vaultId: vaultWs.id,
+        vault: vaultWs.name,
+        path: doc.path,
+        name: doc.name,
+        version: doc.version,
+        size: doc.size,
+        mtimeMs: doc.mtimeMs,
+        lastActor: doc.lastActor ?? null,
+        lastUpdatedAt: doc.lastUpdatedAt ?? null,
+        truncated,
+        totalChars: doc.content.length,
+        content: wrapUntrustedFileFence(
+          `note:${vaultWs.name}/${doc.path}`,
+          rawContent,
+          `mcp-read-note:${vaultWs.id}:${doc.path}:${doc.version}`,
+        ),
+      };
+    },
+  },
 
   // ---- attachments (PA-137) -------------------------------------------------
   {
@@ -1199,7 +1336,7 @@ const PROVISION_ROUTE_PATTERNS: readonly { method: 'GET' | 'POST' | 'PATCH' | 'D
   { method: 'POST', pattern: /^\/api\/planner\/models$/ },
 ];
 
-function isAllowedProvisionRoute(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', reqPath: string): boolean {
+export function isAllowedProvisionRoute(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', reqPath: string): boolean {
   return PROVISION_ROUTE_PATTERNS.some((entry) => entry.method === method && entry.pattern.test(reqPath));
 }
 

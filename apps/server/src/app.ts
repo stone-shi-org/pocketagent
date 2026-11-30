@@ -26,6 +26,7 @@ import { McpServerService } from './mcp-server/server.js';
 import { mcpServerRoutes } from './routes/mcp-server.js';
 import { fleetMcpRoutes } from './routes/fleet-mcp.js';
 import { FleetMcpAttachStore } from './mcp-server/fleet-attach.js';
+import { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
 import { WebhookRoutingStore } from './webhooks/routing-store.js';
 import { HubDispatchClient } from './runs/hub-dispatch.js';
 import { RemoteRunExecutor, type RemoteRunExecutorOptions } from './runs/remote.js';
@@ -379,6 +380,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const mcpTokens = new McpTokenStore(db);
   // PA-169: the Hub's `/mcp` for sessions started with "attach Fleet MCP".
   const fleetMcp = new FleetMcpAttachStore({ db, encKey: config.settingsEncKey, logger: app.log });
+  // PA-192 (Notes 5): in-memory session-scoped read-only Notes MCP tokens for vault sessions.
+  const notesMcpAttach = new NotesMcpAttachRegistry();
   // PA-171: the Hub token this host's webhooks dispatch remote runs with.
   const webhookRouting = new WebhookRoutingStore({ db, encKey: config.settingsEncKey, logger: app.log });
   const remoteRuns = new RemoteRunExecutor({
@@ -953,6 +956,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     mcpTokens,
     mcpWork,
     fleetMcp,
+    notesMcpAttach,
     webhookRouting,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
@@ -963,6 +967,22 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     resolve: (id) => resolveMcpPrincipal(id),
     logger: app.log,
   });
+
+  // PA-192 (Notes 5): auto-attach in-memory read-only Notes search MCP to
+  // structured Claude-family sessions started inside any Notes vault (or one of
+  // its opt-in worktrees), and revoke immediately on session exit.
+  sessions.setNotesMcpProvider(
+    (sessionId, cwd) => {
+      const vault = notesVaults.findVaultForCwd(cwd);
+      if (!vault) return null;
+      const issued = notesMcpAttach.issue(sessionId, vault.name);
+      return { url: resolveLocalMcpUrl(app, config), token: issued.token };
+    },
+    (sessionId) => {
+      const principalId = notesMcpAttach.revokeSession(sessionId);
+      if (principalId) void context.mcpServer.revoke(principalId);
+    },
+  );
   app.decorate('pocket', context);
   internalApi.attach(app);
   // PA-134: an approval in a chat an MCP client started reaches a human by push.
@@ -980,6 +1000,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   function resolveMcpPrincipal(id: string): McpClientIdentity | null {
     const client = mcpTokens.get(id);
     if (client) return client;
+    const notesSession = notesMcpAttach.get(id);
+    if (notesSession) return notesSession;
     const hub = hubCredentials.list().find((h) => h.id === id);
     return hub ? hubAsMcpPrincipal(hub) : null;
   }
@@ -1109,6 +1131,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       const client = mcpTokens.validate(bearer, request.ip);
       if (client !== null) {
         request.mcpPrincipal = client;
+        return;
+      }
+      // PA-192: ephemeral session-scoped read-only Notes search token (`pan_…`),
+      // accepted ONLY on `/mcp` and `/api/mcp`, never on REST routes.
+      const notesSession = notesMcpAttach.validate(bearer);
+      if (notesSession !== null) {
+        request.mcpPrincipal = notesSession;
         return;
       }
       const viaHub = hubCredentials.validate(bearer, request.ip);
@@ -1258,6 +1287,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.addHook('preClose', async () => {
     // PA-118: an open MCP notification stream is a non-idle connection, so it
     // is closed here for the same reason the SSE and WebSocket kinds are.
+    notesMcpAttach.clearAll();
     await context.mcpServer.closeAll();
     app.server.closeAllConnections?.();
   });
@@ -1288,4 +1318,23 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 /** PA-118: a hub credential on the MCP endpoint, as an MCP principal. */
 function hubAsMcpPrincipal(hub: { id: string; label: string }): McpClientIdentity {
   return { id: hub.id, label: `hub:${hub.label}`, scopes: MCP_SCOPES, mintedByHubId: hub.id };
+}
+
+/**
+ * PA-192 (Notes 5): Resolves the loopback/local HTTP URL for this server's own
+ * `/mcp` endpoint so an auto-attached local Claude session can reach it whether
+ * the server is bound to loopback, `0.0.0.0`, `::`, or an ephemeral test port.
+ */
+function resolveLocalMcpUrl(app: FastifyInstance, config: Config): string {
+  const addr = app.server.address();
+  const formatHost = (raw: string): string => {
+    if (!raw || raw === '0.0.0.0') return '127.0.0.1';
+    if (raw === '::') return '[::1]';
+    if (raw.includes(':') && !raw.startsWith('[')) return `[${raw}]`;
+    return raw;
+  };
+  if (addr && typeof addr === 'object' && addr.port > 0) {
+    return `http://${formatHost(addr.address)}:${addr.port}${MCP_SERVER_PATH}`;
+  }
+  return `http://${formatHost(config.host)}:${config.port}${MCP_SERVER_PATH}`;
 }

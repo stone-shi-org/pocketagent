@@ -2,9 +2,12 @@ import { z } from 'zod';
 import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
+  DocFileKind,
+  DocSearchMatchType,
   DocWorkspaceExtractionProgress,
   DocWorkspaceIndexMode,
   DocWorkspaceIndexStatus,
+  DocWorkspaceSearchMode,
   PlannerChat,
   VaultWatcherStatus,
 } from './planner.js';
@@ -484,3 +487,66 @@ export const NoteVaultChatsResponse = z.object({
   plannerChats: z.array(PlannerChat),
 });
 export type NoteVaultChatsResponse = z.infer<typeof NoteVaultChatsResponse>;
+
+/**
+ * PA-192 (Notes 5): In-memory MCP server name auto-attached to structured
+ * Claude-family sessions started inside a Notes vault (same mechanism as
+ * `FLEET_MCP_SERVER_NAME` from PA-169).
+ */
+export const NOTES_MCP_SERVER_NAME = 'pocketagent-notes';
+
+/**
+ * PA-192 (Notes 5): Closed set of read-only `/mcp` tools granted to an
+ * auto-attached vault coding session. Never includes any write tool or
+ * session-starting tool.
+ */
+export const NOTES_MCP_TOOL_NAMES = ['list_vaults', 'search_notes', 'read_note'] as const;
+export type NotesMcpToolName = (typeof NOTES_MCP_TOOL_NAMES)[number];
+
+export const NotesSearchRequest = z.object({
+  query: z.string().trim().min(1).max(2000),
+  /** Optional subset of vault names or IDs; omitted/empty covers all vaults. */
+  vaults: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+  /** Optional relative file or folder path prefix within each searched vault. */
+  path: z.string().trim().max(1024).optional(),
+  /** Optional Obsidian tag filter (with or without leading `#`, supports nested tags). */
+  tag: z.string().trim().max(200).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+});
+export type NotesSearchRequest = z.infer<typeof NotesSearchRequest>;
+
+export const NoteSearchHit = z.object({
+  vaultId: z.string(),
+  /** Human-readable vault label (`doc_workspaces.name`). */
+  vault: z.string(),
+  path: z.string(),
+  kind: DocFileKind,
+  /** Current SHA-256 content hash (`baseVersion` for follow-up edits). */
+  version: z.string(),
+  ordinal: z.number().int().nonnegative(),
+  /** Sanitized heading/section/page/line location (e.g. `§Roadmap`). */
+  location: z.string(),
+  snippet: z.string(),
+  /** Relevance score normalized to `[0, 1]` for cross-vault and Hub (PA-196) merging. */
+  score: z.number().min(0).max(1),
+  matchType: DocSearchMatchType,
+});
+export type NoteSearchHit = z.infer<typeof NoteSearchHit>;
+
+export const NoteSearchVaultSummary = z.object({
+  id: z.string(),
+  name: z.string(),
+  indexMode: DocWorkspaceIndexMode,
+  searchMode: DocWorkspaceSearchMode,
+  degradedReason: z.string().nullable(),
+});
+export type NoteSearchVaultSummary = z.infer<typeof NoteSearchVaultSummary>;
+
+export const NotesSearchResponse = z.object({
+  query: z.string(),
+  mode: DocWorkspaceSearchMode,
+  degradedReason: z.string().nullable(),
+  vaultsSearched: z.array(NoteSearchVaultSummary),
+  results: z.array(NoteSearchHit),
+});
+export type NotesSearchResponse = z.infer<typeof NotesSearchResponse>;

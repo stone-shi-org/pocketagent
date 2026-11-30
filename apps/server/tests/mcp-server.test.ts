@@ -17,12 +17,13 @@ import {
   MCP_SESSION_RESOURCE_PREFIX,
   MCP_TOKEN_PREFIX_LENGTH,
   MCP_TOKEN_SCHEME_PREFIX,
+  NOTES_MCP_TOOL_NAMES,
   type AgentEvent,
   type McpScope,
   type PermissionRequestEvent,
 } from '@pocketagent/protocol';
 import type { StructuredLikeSession } from '../src/sessions/manager.js';
-import { MCP_TOOLS } from '../src/mcp-server/tools.js';
+import { isAllowedProvisionRoute, MCP_TOOLS } from '../src/mcp-server/tools.js';
 import { INTERNAL_CALL_HEADER } from '../src/mcp-server/internal-api.js';
 import { authHeaders, createTestApp, TEST_TOKEN, waitFor, type TestApp } from './helpers.js';
 
@@ -342,13 +343,47 @@ describeEachEra('MCP scopes', () => {
 });
 
 describe('the tool catalog', () => {
-  it('never offers to answer an approval, skip permissions, force a queue, or run a command', () => {
-    const banned = /approve|deny|decision|resolve_permission|exec|bash|shell|install|restart/i;
+  it('never offers to answer an approval, skip permissions, force a queue, run a command, or write notes', () => {
+    const bannedToolNames =
+      /write|edit|save|delete_note|create_note|update_note|rename_note|move_note|append_note|patch_note|put_note|delete_file|rmdir|mkdir|approve|deny|decision|resolve_permission|exec|bash|shell|install|restart/i;
+    const bannedFieldNames = /write|approve|skipPermissions|skipToolApprovals|argv/i;
+    const bannedExactFields = new Set([
+      'skipPermissions',
+      'skipPermissionsEnabled',
+      'force',
+      'decision',
+      'argv',
+      'args',
+      'command',
+      'executable',
+      'skipToolApprovals',
+      'skipToolApprovalsEnabled',
+      'baseVersion',
+    ]);
+    const allowedNotesTools = new Set<string>(NOTES_MCP_TOOL_NAMES);
+
     for (const tool of MCP_TOOLS) {
-      expect(tool.name).not.toMatch(banned);
-      for (const key of Object.keys(tool.input)) {
-        expect(['skipPermissions', 'force', 'decision', 'argv', 'args', 'command', 'executable', 'skipToolApprovals']).not.toContain(key);
+      expect(tool.name).not.toMatch(bannedToolNames);
+      // PA-192: every note/vault tool on `/mcp` must stay strictly read-only under scope `read`.
+      if (/note|vault/i.test(tool.name)) {
+        expect(allowedNotesTools.has(tool.name)).toBe(true);
+        expect(tool.scope).toBe('read');
+        expect(tool.readOnly).toBe(true);
+        expect(tool.destructive).not.toBe(true);
       }
+      for (const key of Object.keys(tool.input)) {
+        expect(bannedExactFields.has(key), `banned field ${key} on ${tool.name}`).toBe(false);
+        expect(key, `banned field pattern ${key} on ${tool.name}`).not.toMatch(bannedFieldNames);
+      }
+    }
+
+    // PA-192: `provision_request` must never allow mutating notes or doc-workspaces either.
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
+      const m = method === 'PUT' ? 'POST' : method;
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/note')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/doc-workspaces/v1')).toBe(false);
     }
   });
 });

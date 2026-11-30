@@ -279,6 +279,14 @@ export function basePlannerSystemPrompt(
             'markers, and grep_files searches across them. Every change to a workspace file is saved as a restorable version; ' +
             'pass baseVersion from your last read when updating an existing file (required for sheet_edit and doc_edit). ' +
             'New artifacts from create_sheet, create_doc, and export_pdf default to outputs/ inside the document workspace.',
+          ...(docWorkspace.kind === 'notes'
+            ? [
+                '- This attached workspace is a Notes vault. Use search_documents(query, vaults?, path?, tag?) to ' +
+                  'search across all registered Notes vaults by default (or pass vaults: ["<name>"] to narrow scope, ' +
+                  'path for a folder/file prefix, or tag for an Obsidian #tag). Each result carries the vault label, ' +
+                  'path, heading location, version hash, and fenced snippet.',
+              ]
+            : []),
           // Prod chat b5defce8: asked for one .txt per PDF, the model had
           // already read every PDF through read_file, then went hunting for
           // pypdf/pdftotext/soffice in bash, found none, and told the user

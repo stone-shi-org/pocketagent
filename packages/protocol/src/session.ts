@@ -163,6 +163,13 @@ export const SessionInfo = z.object({
    */
   fleetMcpAttached: z.boolean().optional(),
   /**
+   * PA-192 (Notes 5): true when this structured Claude-family session was
+   * started inside a Notes vault and auto-attached to PocketAgent's read-only
+   * Notes search MCP server (`pocketagent-notes`) in memory. Disclosed in the
+   * session header on every visit; optional so older frames still parse.
+   */
+  notesMcpAttached: z.boolean().optional(),
+  /**
    * PA-20 Phase 2: true while this session's live-listen/talk-back mode is
    * on. Runtime-togglable (the `voice_mode` WS message), not creation-time
    * like `skipPermissionsEnabled` — a client turns it on/off per chat, so

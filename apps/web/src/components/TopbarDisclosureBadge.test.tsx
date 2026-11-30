@@ -31,4 +31,17 @@ describe('TopbarDisclosureBadge', () => {
     expect(html).toContain('role="tooltip"');
     expect(html).toContain(disclosure);
   });
+
+  it('renders info Notes search disclosure badge with hover tooltip text', () => {
+    const disclosure =
+      'Notes search MCP is attached (read-only): this session can list vaults, search across all Notes vaults, and read notes.';
+    const html = renderToStaticMarkup(
+      <TopbarDisclosureBadge variant="info" icon="search" label="Notes search" tooltip={disclosure} />,
+    );
+
+    expect(html).toContain('topbar-badge--info');
+    expect(html).toContain('Notes search');
+    expect(html).toContain('role="tooltip"');
+    expect(html).toContain(disclosure);
+  });
 });

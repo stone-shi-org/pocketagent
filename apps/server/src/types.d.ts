@@ -18,6 +18,7 @@ import type { AdoptionService } from './adopt/index.js';
 import type { ProjectService } from './projects/index.js';
 import type { McpTokenStore, McpClientIdentity } from './auth/mcp-tokens.js';
 import type { FleetMcpAttachStore } from './mcp-server/fleet-attach.js';
+import type { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
 import type { WebhookRoutingStore } from './webhooks/routing-store.js';
 import type { McpWorkService } from './mcp-server/work.js';
 import type { McpServerService } from './mcp-server/server.js';
@@ -126,6 +127,8 @@ export interface PocketContext {
   mcpServer: McpServerService;
   /** PA-169: the Hub's `/mcp`, as this host's sessions may attach it. */
   fleetMcp: FleetMcpAttachStore;
+  /** PA-192 (Notes 5): in-memory session-scoped read-only Notes MCP tokens auto-attached to vault sessions. */
+  notesMcpAttach: NotesMcpAttachRegistry;
   /** PA-171: where this host's webhooks dispatch remote runs, through the Hub. */
   webhookRouting: WebhookRoutingStore;
   /** PA-178: the shared browsers agents log in with, and the live viewer's source. */

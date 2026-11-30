@@ -5,6 +5,7 @@ import {
   CreateVaultWorktreeRequest,
   DiscardVaultWorktreeRequest,
   MergeVaultWorktreeRequest,
+  NotesSearchRequest,
   ResolveVaultSyncConflictsRequest,
   SaveNoteRequest,
   UpdateVaultRequest,
@@ -111,6 +112,26 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     const vaults = await app.pocket.notesVaults.listVaults();
     const response: NoteVaultListResponse = { vaults };
     return noStore(reply).send(response);
+  });
+
+  /**
+   * PA-192 (Notes 5): Cross-vault search across all Notes vaults by default or
+   * a named subset (`vaults?: string[]`), with optional `path` and `tag` filters.
+   * Strictly read-only.
+   */
+  app.post('/api/notes/search', async (request, reply) => {
+    const parsed = NotesSearchRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesVaults.searchNotes(parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
   });
 
   app.post('/api/notes/vaults', async (request, reply) => {

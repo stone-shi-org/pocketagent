@@ -1663,12 +1663,15 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
   {
     name: 'search_documents',
     description:
-      'Hybrid ranked document search (FTS5 BM25 keyword + semantic embeddings) across a document workspace. ' +
-      'Returns located snippets (e.g. `contract.pdf p.12`, `§3.2 Pricing`, `slide 7`, `Summary!A1:F40`) together ' +
+      'Hybrid ranked document search (FTS5 BM25 keyword + optional per-workspace/per-vault semantic embeddings) across ' +
+      'a document workspace or across Notes vaults. Returns labelled, located snippets (vault label when searching ' +
+      'Notes vaults, plus path and e.g. `contract.pdf p.12`, `§3.2 Pricing`, `slide 7`, `Summary!A1:F40`) together ' +
       'with each file\'s `version` hash so a follow-up `read_file` or edit (`write_file`, `edit_file`, `sheet_edit`) ' +
-      'can pass `baseVersion`. Use `search_documents` for natural-language queries, keyword-ranked relevance, or ' +
-      'semantic/conceptual search across PDF, docx, pptx, xlsx, and Markdown/text documents; use `grep_files` ' +
-      'instead for exact string or regular expression line matching, or `sheet_find` for exact spreadsheet cell/formula lookup.',
+      'can pass `baseVersion`. For Notes vaults, searches across all registered vaults by default or a named subset via ' +
+      '`vaults`, with optional `path` prefix and Obsidian `tag` filters. Use `search_documents` for natural-language ' +
+      'queries, keyword-ranked relevance, or semantic/conceptual search across PDF, docx, pptx, xlsx, and Markdown/text ' +
+      'documents; use `grep_files` instead for exact string or regular expression line matching, or `sheet_find` for ' +
+      'exact spreadsheet cell/formula lookup.',
     parameters: {
       type: 'object',
       properties: {
@@ -1676,9 +1679,21 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           type: 'string',
           description: 'Natural-language or keyword search query.',
         },
+        vaults: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional list of Notes vault names or IDs to search (pass an empty list or omit in a Notes vault / ' +
+            'unattached chat to search across all registered Notes vaults).',
+        },
         path: {
           type: 'string',
-          description: 'Optional relative file or directory path within the workspace (or absolute path inside a workspace) to scope the search.',
+          description: 'Optional relative file or directory path within the workspace/vaults (or absolute path inside a workspace/vault) to scope the search.',
+        },
+        tag: {
+          type: 'string',
+          description:
+            'Optional Obsidian tag filter (with or without leading `#`, e.g. "work" or "#project/alpha"). Matches YAML frontmatter tags and inline #tags including nested subtags.',
         },
         kind: {
           type: 'string',
@@ -1703,20 +1718,128 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return { content: 'A non-empty search query is required.', isError: true };
       }
 
+      const rawKind = typeof args.kind === 'string' ? args.kind.trim() : undefined;
+      const validKinds = new Set(['pdf', 'docx', 'xlsx', 'pptx', 'text']);
+      if (rawKind !== undefined && !validKinds.has(rawKind)) {
+        return {
+          content: `Invalid kind "${rawKind}". Expected one of: pdf, docx, xlsx, pptx, text.`,
+          isError: true,
+        };
+      }
+
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(50, Math.floor(args.limit)))
+          : 10;
+
+      const rawTag = typeof args.tag === 'string' && args.tag.trim() ? args.tag.trim() : undefined;
       const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
-      let workspaceId: string | null = deps.docWorkspaceId ?? null;
+
+      let requestedVaults: string[] | undefined;
+      if (args.vaults !== undefined) {
+        if (!Array.isArray(args.vaults) || args.vaults.some((v) => typeof v !== 'string')) {
+          return { content: 'Parameter `vaults` must be an array of vault names or IDs.', isError: true };
+        }
+        requestedVaults = args.vaults.map((v) => v.trim()).filter((v) => v.length > 0);
+      }
+
+      const attachedWs = deps.docWorkspaceId ? deps.docWorkspaces.get(deps.docWorkspaceId) : null;
+      if (deps.docWorkspaceId && !attachedWs && requestedVaults === undefined) {
+        return { content: `Attached document workspace not found: ${deps.docWorkspaceId}`, isError: true };
+      }
+
+      // PA-192: Explicit `vaults` always runs cross-vault Notes search.
+      if (requestedVaults !== undefined) {
+        if (rawPath && path.isAbsolute(rawPath)) {
+          return {
+            content: 'When `vaults` is specified, `path` must be a relative path prefix within each vault.',
+            isError: true,
+          };
+        }
+        try {
+          const res = await deps.docWorkspaces.searchNotes({
+            query,
+            vaults: requestedVaults,
+            path: rawPath || undefined,
+            tag: rawTag,
+            kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
+            limit,
+            chatId: deps.plannerChatId ?? undefined,
+          });
+          return deps.docWorkspaces.formatSearchNotesForTool(res, {
+            ...(rawPath ? { path: rawPath } : {}),
+            ...(rawTag ? { tag: rawTag } : {}),
+          });
+        } catch (err) {
+          return { content: (err as Error).message, isError: true };
+        }
+      }
+
+      // PA-192: When attached to a Notes vault, search across ALL Notes vaults
+      // by default (or scope to the matching vault if an absolute path is passed).
+      if (attachedWs?.kind === 'notes') {
+        let vaultScope: string[] | undefined;
+        let relPathFilter: string | undefined;
+        if (rawPath) {
+          if (path.isAbsolute(rawPath)) {
+            const match = deps.docWorkspaces.findContainingWorkspace(rawPath);
+            if (!match) {
+              return {
+                content: `Path "${rawPath}" is outside registered workspaces and vaults.`,
+                isError: true,
+              };
+            }
+            if (match.workspace.kind === 'notes') {
+              vaultScope = [match.workspace.id];
+              relPathFilter = match.relPath || undefined;
+            } else {
+              try {
+                const res = await deps.docWorkspaces.searchDocuments(match.workspace.id, {
+                  query,
+                  path: match.relPath || undefined,
+                  tag: rawTag,
+                  kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
+                  limit,
+                  chatId: deps.plannerChatId ?? undefined,
+                });
+                return deps.docWorkspaces.formatSearchDocumentsForTool(res);
+              } catch (err) {
+                return { content: (err as Error).message, isError: true };
+              }
+            }
+          } else {
+            relPathFilter = rawPath;
+          }
+        }
+        try {
+          const res = await deps.docWorkspaces.searchNotes({
+            query,
+            vaults: vaultScope,
+            path: relPathFilter,
+            tag: rawTag,
+            kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
+            limit,
+            chatId: deps.plannerChatId ?? undefined,
+          });
+          return deps.docWorkspaces.formatSearchNotesForTool(res, {
+            ...(relPathFilter ? { path: relPathFilter } : {}),
+            ...(rawTag ? { tag: rawTag } : {}),
+          });
+        } catch (err) {
+          return { content: (err as Error).message, isError: true };
+        }
+      }
+
+      // Single regular document workspace (`kind = 'documents'`) or unattached chat.
+      let workspaceId: string | null = attachedWs?.id ?? null;
       let relPathFilter: string | undefined;
 
-      if (workspaceId) {
-        const ws = deps.docWorkspaces.get(workspaceId);
-        if (!ws) {
-          return { content: `Attached document workspace not found: ${workspaceId}`, isError: true };
-        }
+      if (workspaceId && attachedWs) {
         if (rawPath) {
           if (path.isAbsolute(rawPath)) {
             const match = deps.docWorkspaces.findContainingWorkspace(rawPath, workspaceId);
             if (!match) {
-              return { content: `Path "${rawPath}" is outside the attached document workspace "${ws.name}".`, isError: true };
+              return { content: `Path "${rawPath}" is outside the attached document workspace "${attachedWs.name}".`, isError: true };
             }
             relPathFilter = match.relPath || undefined;
           } else {
@@ -1728,7 +1851,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             }
           }
         }
-      } else if (rawPath) {
+      } else if (rawPath && path.isAbsolute(rawPath)) {
         try {
           const real = await resolveExistingPathWithin(deps, rawPath);
           const match = deps.docWorkspaces.findContainingWorkspace(real);
@@ -1738,16 +1861,68 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
               isError: true,
             };
           }
+          if (match.workspace.kind === 'notes') {
+            const res = await deps.docWorkspaces.searchNotes({
+              query,
+              vaults: [match.workspace.id],
+              path: match.relPath || undefined,
+              tag: rawTag,
+              kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
+              limit,
+              chatId: deps.plannerChatId ?? undefined,
+            });
+            return deps.docWorkspaces.formatSearchNotesForTool(res, {
+              ...(match.relPath ? { path: match.relPath } : {}),
+              ...(rawTag ? { tag: rawTag } : {}),
+            });
+          }
           workspaceId = match.workspace.id;
           relPathFilter = match.relPath || undefined;
         } catch (err) {
           return { content: (err as Error).message, isError: true };
         }
-      } else if (deps.workspacePath) {
-        const match = deps.docWorkspaces.findContainingWorkspace(deps.workspacePath);
-        if (match) {
-          workspaceId = match.workspace.id;
-          relPathFilter = match.relPath || undefined;
+      } else {
+        // Unattached chat without an absolute path: check if Notes vaults exist first
+        // (unless the chat's own workspacePath is inside a regular doc workspace or a relative path points to one).
+        const noteVaults = deps.docWorkspaces.list('notes');
+        if (rawPath && noteVaults.length === 0) {
+          try {
+            const real = await resolveExistingPathWithin(deps, rawPath);
+            const match = deps.docWorkspaces.findContainingWorkspace(real);
+            if (!match) {
+              return {
+                content: `Path "${rawPath}" is not inside a registered document workspace. Use grep_files for non-document project directories.`,
+                isError: true,
+              };
+            }
+            workspaceId = match.workspace.id;
+            relPathFilter = match.relPath || undefined;
+          } catch (err) {
+            return { content: (err as Error).message, isError: true };
+          }
+        } else if (noteVaults.length > 0) {
+          try {
+            const res = await deps.docWorkspaces.searchNotes({
+              query,
+              path: rawPath || undefined,
+              tag: rawTag,
+              kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
+              limit,
+              chatId: deps.plannerChatId ?? undefined,
+            });
+            return deps.docWorkspaces.formatSearchNotesForTool(res, {
+              ...(rawPath ? { path: rawPath } : {}),
+              ...(rawTag ? { tag: rawTag } : {}),
+            });
+          } catch (err) {
+            return { content: (err as Error).message, isError: true };
+          }
+        } else if (deps.workspacePath) {
+          const match = deps.docWorkspaces.findContainingWorkspace(deps.workspacePath);
+          if (match) {
+            workspaceId = match.workspace.id;
+            relPathFilter = match.relPath || undefined;
+          }
         }
       }
 
@@ -1764,24 +1939,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
       }
 
-      const rawKind = typeof args.kind === 'string' ? args.kind.trim() : undefined;
-      const validKinds = new Set(['pdf', 'docx', 'xlsx', 'pptx', 'text']);
-      if (rawKind !== undefined && !validKinds.has(rawKind)) {
-        return {
-          content: `Invalid kind "${rawKind}". Expected one of: pdf, docx, xlsx, pptx, text.`,
-          isError: true,
-        };
-      }
-
-      const limit =
-        typeof args.limit === 'number' && Number.isFinite(args.limit)
-          ? Math.max(1, Math.min(50, Math.floor(args.limit)))
-          : 10;
-
       try {
         const res = await deps.docWorkspaces.searchDocuments(workspaceId, {
           query,
           path: relPathFilter,
+          tag: rawTag,
           kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
           limit,
           chatId: deps.plannerChatId ?? undefined,

@@ -285,9 +285,25 @@ export class SessionManager {
    * documented limitation; a Pocket Agent's `browser_endpoint` tool has none).
    */
   private sessionEnvFor: (cwd: string) => Record<string, string> = () => ({});
+  /**
+   * PA-192 (Notes 5): acquires an ephemeral, read-only Notes search MCP entry
+   * when a structured Claude-family session starts inside a Notes vault, and
+   * revokes it when the session ends or fails to start. Other structured
+   * agents (`codex`, `opencode`, `pi`, `agy`) are follow-ups.
+   */
+  private notesMcpAcquire: ((sessionId: string, cwd: string) => { url: string; token: string } | null) | null = null;
+  private notesMcpRelease: ((sessionId: string) => void) | null = null;
 
   setSessionEnvProvider(provider: (cwd: string) => Record<string, string>): void {
     this.sessionEnvFor = provider;
+  }
+
+  setNotesMcpProvider(
+    acquire: (sessionId: string, cwd: string) => { url: string; token: string } | null,
+    release: (sessionId: string) => void,
+  ): void {
+    this.notesMcpAcquire = acquire;
+    this.notesMcpRelease = release;
   }
   /**
    * PA-165: when each session's most recent turn completed — what the chat
@@ -737,6 +753,7 @@ export class SessionManager {
       // session's tree would stay blocked until the 30s sweep noticed.
       if (session.status !== 'running' && session.status !== 'starting') {
         this.notifyTreeIdle(session.spec.cwd);
+        this.notesMcpRelease?.(session.id);
       }
     });
     if (session.transport === 'structured') {
@@ -748,6 +765,7 @@ export class SessionManager {
       this.persist(session);
       // A dead session holds nothing, so its tree may now be free.
       this.notifyTreeIdle(session.spec.cwd);
+      this.notesMcpRelease?.(session.id);
       // Keep the object (and its output buffer) around so the user can read the
       // final screen after the process dies. The sweep evicts it later.
       this.opts.logger?.info(
@@ -1158,6 +1176,12 @@ export class SessionManager {
         });
       }
 
+      // PA-192 (Notes 5): auto-attach read-only Notes search MCP in memory for
+      // Claude-family structured sessions started inside a Notes vault.
+      // Other agents (codex, opencode, pi, agy) return earlier above and are
+      // tracked as follow-ups since each needs its own config mechanism.
+      const notesMcp = this.notesMcpAcquire?.(id, input.cwd) ?? undefined;
+
       return this.startStructured({
         id,
         title,
@@ -1176,6 +1200,7 @@ export class SessionManager {
         ...(input.plannerChatId ? { plannerChatId: input.plannerChatId } : {}),
         skipPermissions,
         ...(fleetMcp ? { fleetMcp } : {}),
+        ...(notesMcp ? { notesMcp } : {}),
       });
     }
 
@@ -1254,6 +1279,7 @@ export class SessionManager {
     effort?: EffortLevel | null;
     plannerChatId?: string | null;
     fleetMcp?: { url: string; token: string };
+    notesMcp?: { url: string; token: string };
   }): Promise<StructuredSession> {
     const session = new StructuredSession({
       id: args.id,
@@ -1281,6 +1307,7 @@ export class SessionManager {
       ...(args.effort !== undefined ? { effort: args.effort } : {}),
       plannerChatId: args.plannerChatId ?? null,
       ...(args.fleetMcp ? { fleetMcp: args.fleetMcp } : {}),
+      ...(args.notesMcp ? { notesMcp: args.notesMcp } : {}),
     });
 
     this.insertRow(session, args.createdAt);
@@ -1301,6 +1328,7 @@ export class SessionManager {
     try {
       await session.start();
     } catch (err) {
+      this.notesMcpRelease?.(args.id);
       this.persist(session);
       this.live.delete(args.id);
       throw new SessionError(
@@ -2206,6 +2234,8 @@ export class SessionManager {
       // PA-169: disclosed on every visit while the session lives — it can
       // start work on other machines.
       fleetMcpAttached: 'fleetMcpAttached' in session && session.fleetMcpAttached === true,
+      // PA-192: disclosed in the session header on every visit while the session lives.
+      notesMcpAttached: 'notesMcpAttached' in session && session.notesMcpAttached === true,
       providerDisclosure: this.opts.agents.get(session.spec.agent)?.providerDisclosure ?? null,
       approvalDisclosure: resolveApprovalDisclosure(this.opts.agents.get(session.spec.agent)),
       ...((session instanceof AgySession || session instanceof StructuredSession) &&
