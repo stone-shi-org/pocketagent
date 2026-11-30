@@ -22,11 +22,14 @@ import {
   type VaultTagsResponse,
 } from '@pocketagent/protocol';
 import {
+  compileVaultResolutionIndex,
+  computeRewrittenLink,
   computeShortestUniqueTarget,
   findUnlinkedMentions,
   parseNoteContent,
   resolveObsidianLinkTarget,
 } from '../src/notes/link-parser.js';
+import { DocVersionConflictError } from '../src/doc-workspaces/index.js';
 import {
   PARALLEL_SAFE_TOOLS,
   findPlannerTool,
@@ -649,7 +652,9 @@ describe('PA-193 (Notes 6): link-updating rename/move, vault link styles, one gi
     expect(previewRes.statusCode).toBe(200);
     const preview = previewRes.json() as NoteRenamePreviewResponse;
     expect(preview.affectedNoteCount).toBe(2);
-    expect(preview.totalLinkUpdates).toBe(7);
+    // 5 wikilinks in Welcome.md + 1 markdown link in Projects/Alpha/Spec.md.
+    // Frontmatter alias `[[System Design]]` still resolves to the renamed note, so Obsidian leaves it alone.
+    expect(preview.totalLinkUpdates).toBe(6);
     expect(preview.linkStyle).toBe('wikilink');
     expect(preview.affectedNotes.map((n) => n.path)).toEqual([
       'Projects/Alpha/Spec.md',
@@ -667,7 +672,7 @@ describe('PA-193 (Notes 6): link-updating rename/move, vault link styles, one gi
     const renamed = renameRes.json() as NoteRenameResponse;
     expect(renamed.ok).toBe(true);
     expect(renamed.changeId).toMatch(/^rename_/);
-    expect(renamed.totalLinkUpdates).toBe(7);
+    expect(renamed.totalLinkUpdates).toBe(6);
     expect(renamed.updatedNotePaths.sort()).toEqual(['Projects/Alpha/Spec.md', 'Welcome.md']);
     expect(renamed.commitSha).toBeTruthy();
 
@@ -675,7 +680,7 @@ describe('PA-193 (Notes 6): link-updating rename/move, vault link styles, one gi
     expect(fs.existsSync(path.join(vault.path, 'Topics/Architecture.md'))).toBe(false);
     expect(fs.existsSync(path.join(vault.path, 'Topics/System Architecture.md'))).toBe(true);
 
-    // Every inbound link updated cleanly (preserving headings, block refs, embeds, escaped table pipe, aliases)
+    // Every inbound link updated cleanly (preserving headings, block refs, embeds, escaped table pipe, original syntax)
     const welcomeAfter = fs.readFileSync(path.join(vault.path, 'Welcome.md'), 'utf8');
     expect(welcomeAfter).toContain('Read [[System Architecture]] first and check [[System Architecture#Storage|Storage Layer]].');
     expect(welcomeAfter).toContain('Decision reference: [[System Architecture#^storage-decision]].');
@@ -686,8 +691,10 @@ describe('PA-193 (Notes 6): link-updating rename/move, vault link styles, one gi
     expect(welcomeAfter).toContain('<!-- [[Architecture]] System Design #ignored/html-comment -->');
 
     const specAfter = fs.readFileSync(path.join(vault.path, 'Projects/Alpha/Spec.md'), 'utf8');
-    expect(specAfter).toContain('related: "[[System Architecture|System Design]]"');
-    expect(specAfter).toContain('Details link: [[System Architecture#Overview|Spec Link]].');
+    // Frontmatter alias link stays untouched because `System Design` still resolves to the renamed note.
+    expect(specAfter).toContain('related: "[[System Design]]"');
+    // Markdown link preserves its original Markdown syntax even in a wikilink-default vault!
+    expect(specAfter).toContain('Details link: [Spec Link](../../Topics/System%20Architecture.md#Overview).');
 
     // Exactly ONE new git commit containing ONLY the rename + updated notes (Scratch.md remains untracked!)
     const commitsAfter = gitIn(vault.path, ['rev-list', '--count', 'HEAD']);
@@ -773,10 +780,11 @@ describe('PA-193 (Notes 6): link-updating rename/move, vault link styles, one gi
     const body = res.json() as NoteRenameResponse;
     expect(body.linkStyle).toBe('markdown');
 
-    // Inbound links use percent-encoded Markdown link style; frontmatter wikilink stays valid YAML wikilink!
+    // Each link preserves its own original syntax (Markdown stays Markdown, wikilink stays wikilink)
+    // while following `.obsidian/app.json` `newLinkFormat: 'relative'`.
     const indexAfter = fs.readFileSync(path.join(vault.path, 'Index.md'), 'utf8');
     expect(indexAfter).toContain('main: "[[Archive/New Guide]]"');
-    expect(indexAfter).toContain('Read [My Guide](Archive/New%20Guide.md) and [New Guide](Archive/New%20Guide.md).');
+    expect(indexAfter).toContain('Read [My Guide](Archive/New%20Guide.md) and [[Archive/New Guide]].');
 
     const siblingAfter = fs.readFileSync(path.join(vault.path, 'Topics/Sibling.md'), 'utf8');
     expect(siblingAfter).toContain('Points to [New Guide](../Archive/New%20Guide.md#Intro).');
@@ -922,4 +930,358 @@ describe('PA-193 (Notes 6): agent exposure — Pocket Agent get_backlinks and /m
       expect(obs.isError).toBe(true);
     });
   }
+});
+
+describe('PA-193 review fixes: linear-time parsing, scoped O(1) resolution, atomic rename rollback, syntax/title/relative fidelity', () => {
+  it('parses very large and adversarial Markdown notes in linear time without blocking the event loop', () => {
+    const cases: Array<{ name: string; text: string; expectedLinks: number; maxMs: number }> = [
+      { name: 'unclosed [ x 40,000 (80 KB)', text: '[ '.repeat(40_000), expectedLinks: 0, maxMs: 500 },
+      { name: 'unclosed [a]( x 40,000 (160 KB)', text: '[a]('.repeat(40_000), expectedLinks: 0, maxMs: 500 },
+      {
+        name: '280 KB task list with no blank lines',
+        text: '- [ ] Finish task item with some description text here\n'.repeat(5_200),
+        expectedLinks: 0,
+        maxMs: 500,
+      },
+      {
+        name: '280 KB task list with unclosed [ per line',
+        text: '- [ ] Finish [task item with some description text here\n'.repeat(5_200),
+        expectedLinks: 0,
+        maxMs: 500,
+      },
+      { name: 'unclosed backticks x 40,000', text: '` '.repeat(40_000), expectedLinks: 0, maxMs: 500 },
+      {
+        name: '1 MB note with 20,000 real links',
+        text: 'See [[Alpha]] and [Beta](Beta.md) #work/perf.\n'.repeat(10_000) + 'x'.repeat(600_000),
+        expectedLinks: 20_000,
+        maxMs: 1_500,
+      },
+    ];
+
+    for (const c of cases) {
+      const start = performance.now();
+      const parsed = parseNoteContent(c.text);
+      const elapsedMs = performance.now() - start;
+      expect(parsed.links.length, c.name).toBe(c.expectedLinks);
+      expect(elapsedMs, `${c.name} took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(c.maxMs);
+    }
+  });
+
+  it('resolves 50,000 links across 5,000 files in O(1) per lookup and scopes live creation recomputes to matching target keys only', async () => {
+    // 1. Scale check on compiled O(1) index (previously ~4 minutes at O(files * links)).
+    const files = Array.from({ length: 5_000 }, (_, i) => `Folder${i % 50}/Sub${i % 10}/Note-${i}.md`);
+    const aliases = new Map<string, readonly string[]>();
+    for (let i = 0; i < 500; i++) {
+      aliases.set(files[i]!, [`Alias ${i}`]);
+    }
+    const t0 = performance.now();
+    const compiled = compileVaultResolutionIndex(files, aliases);
+    let resolvedCount = 0;
+    for (let i = 0; i < 50_000; i++) {
+      const target =
+        i % 10 === 0
+          ? `Alias ${i % 500}`
+          : i % 3 === 0
+            ? `Sub${i % 10}/Note-${i % 5_000}`
+            : `Note-${i % 5_000}`;
+      const hit = resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: target, heading: null, blockRef: null },
+        files[i % 5_000]!,
+        compiled,
+      );
+      if (hit) resolvedCount++;
+    }
+    const elapsedMs = performance.now() - t0;
+    expect(resolvedCount).toBe(50_000);
+    expect(elapsedMs).toBeLessThan(2_000);
+
+    // 2. Live event scoping: creating an unrelated attachment (e.g. image paste) must re-resolve 0 links;
+    //    creating a file that satisfies a dangling link re-resolves only links matching its basename.
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'ScopedVault', 'scoped-vault');
+    writeVaultFile(vault.path, 'Alpha.md', '# Alpha\n\nLinks to [[Beta]] and ![[future-chart.png]].\n');
+    writeVaultFile(vault.path, 'Beta.md', '# Beta\n\nLinks to [[Alpha]] and [[Gamma]].\n');
+    writeVaultFile(vault.path, 'Gamma.md', '# Gamma\n\nLinks to [[Beta]].\n');
+    await t.app.pocket.docWorkspaces.rescanAndRetryWatcher(vault.id);
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    // Paste an unrelated image via attachment landing -> `file_changed` with `created: true`, non-md.
+    t.app.pocket.notesLinks.resetStats();
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const uploadRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/attachments?name=${encodeURIComponent('unrelated-paste.png')}`,
+      headers: {
+        ...authHeaders(t.cookie),
+        'content-type': 'image/png',
+      },
+      payload: pngBytes,
+    });
+    expect(uploadRes.statusCode).toBe(201);
+    expect(t.app.pocket.notesLinks.stats.linksReResolved).toBe(0);
+
+    // Creating an unrelated note re-resolves ONLY its own links (0 links in existing notes).
+    t.app.pocket.notesLinks.resetStats();
+    const createRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/note`,
+      headers: authHeaders(t.cookie),
+      payload: { path: 'BrandNew.md', content: '# Brand New\n\nPoints to [[Alpha]].\n' },
+    });
+    expect(createRes.statusCode).toBe(201);
+    expect(t.app.pocket.notesLinks.stats.linksReResolved).toBe(1);
+
+    // Creating `Assets/future-chart.png` (referenced by Alpha.md) re-resolves ONLY that 1 matching link!
+    t.app.pocket.notesLinks.resetStats();
+    writeVaultFile(vault.path, 'Assets/future-chart.png', pngBytes);
+    await t.app.pocket.docWorkspaces.registerLandedFile(
+      vault.id,
+      'Assets/future-chart.png',
+      path.join(vault.path, 'Assets/future-chart.png'),
+    );
+    expect(t.app.pocket.notesLinks.stats.linksReResolved).toBe(1);
+    const chartBl = t.app.pocket.notesLinks.getBacklinks(vault.id, 'Assets/future-chart.png');
+    expect(chartBl.linkedCount).toBe(1);
+    expect(chartBl.linked[0]!.sourcePath).toBe('Alpha.md');
+  });
+
+  it('rolls back rename and earlier link rewrites atomically on a mid-way partial rename failure', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'AtomicVault', 'atomic-vault');
+    writeVaultFile(vault.path, 'Target.md', '# Target\n');
+    writeVaultFile(vault.path, 'A.md', '# A\n\nLinks to [[Target]].\n');
+    writeVaultFile(vault.path, 'B.md', '# B\n\nLinks to [[Target]].\n');
+    gitIn(vault.path, ['add', '-A']);
+    gitIn(vault.path, ['commit', '-m', 'Initial atomic test vault']);
+
+    const commitsBefore = gitIn(vault.path, ['rev-list', '--count', 'HEAD']);
+    const targetBefore = fs.readFileSync(path.join(vault.path, 'Target.md'), 'utf8');
+    const aBefore = fs.readFileSync(path.join(vault.path, 'A.md'), 'utf8');
+
+    // Simulate a concurrent external edit to `B.md` landing AFTER `A.md` is rewritten
+    // so `saveTextFile` for `B.md` hits a real `DocVersionConflictError`.
+    const origSaveTextFile = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
+    let saveCalls = 0;
+    const concurrentBContent = '# B\n\nConcurrent agent edit still linking [[Target]].\n';
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+      saveCalls++;
+      if (relPath === 'B.md') {
+        writeVaultFile(vault.path, 'B.md', concurrentBContent);
+      }
+      return origSaveTextFile(wsId, relPath, content, baseVersion, actor);
+    };
+
+    try {
+      const renameRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/rename`,
+        headers: authHeaders(t.cookie),
+        payload: { fromPath: 'Target.md', toPath: 'Renamed.md' },
+      });
+      expect(renameRes.statusCode).toBe(409);
+      expect(renameRes.json()).toMatchObject({ error: { code: 'version_conflict' } });
+    } finally {
+      t.app.pocket.docWorkspaces.saveTextFile = origSaveTextFile;
+    }
+
+    // Both A.md (succeeded) and B.md (failed) were attempted.
+    expect(saveCalls).toBe(2);
+    // Target.md is restored to its original path and Renamed.md is gone.
+    expect(fs.existsSync(path.join(vault.path, 'Target.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'Renamed.md'))).toBe(false);
+    expect(fs.readFileSync(path.join(vault.path, 'Target.md'), 'utf8')).toBe(targetBefore);
+    // Earlier rewrite on A.md was rolled back to its exact original text (no broken [[Renamed]]!).
+    expect(fs.readFileSync(path.join(vault.path, 'A.md'), 'utf8')).toBe(aBefore);
+    // B.md kept the concurrent external edit intact.
+    expect(fs.readFileSync(path.join(vault.path, 'B.md'), 'utf8')).toBe(concurrentBContent);
+    // No git commit was created on failed rename.
+    expect(gitIn(vault.path, ['rev-list', '--count', 'HEAD'])).toBe(commitsBefore);
+    // Backlinks index cleanly reflects Target.md with both A.md and B.md pointing at it.
+    const bl = t.app.pocket.notesLinks.getBacklinks(vault.id, 'Target.md');
+    expect(bl.linkedCount).toBe(2);
+    expect(bl.linked.map((g) => g.sourcePath).sort()).toEqual(['A.md', 'B.md']);
+
+    // Direct service call also throws DocVersionConflictError cleanly.
+    const orig2 = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+      if (relPath === 'B.md') {
+        writeVaultFile(vault.path, 'B.md', '# B\n\nSecond concurrent edit [[Target]].\n');
+      }
+      return orig2(wsId, relPath, content, baseVersion, actor);
+    };
+    try {
+      await expect(
+        t.app.pocket.notesLinks.executeRename(vault.id, 'Target.md', 'Renamed2.md'),
+      ).rejects.toBeInstanceOf(DocVersionConflictError);
+    } finally {
+      t.app.pocket.docWorkspaces.saveTextFile = orig2;
+    }
+    expect(fs.existsSync(path.join(vault.path, 'Target.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'Renamed2.md'))).toBe(false);
+    expect(fs.readFileSync(path.join(vault.path, 'A.md'), 'utf8')).toBe(aBefore);
+  });
+
+  it('preserves Markdown link syntax, single-quoted titles containing ", and untouched alias links on rename', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'SyntaxVault', 'syntax-vault');
+    writeVaultFile(
+      vault.path,
+      'Topics/Foo.md',
+      '---\naliases: [Core Alias]\n---\n# Foo\n\n## Intro\nHello.\n',
+    );
+    writeVaultFile(
+      vault.path,
+      'Hub.md',
+      [
+        '# Hub',
+        'Markdown custom label: [the doc](Topics/Foo.md)',
+        'Markdown matching title: [Foo](Topics/Foo.md#Intro)',
+        `Markdown single-quoted title with double quotes: [quoted](Topics/Foo.md 'Say "hello"')`,
+        `Markdown double-quoted title: [dbl](Topics/Foo.md "It's \\"fine\\"")`,
+        'Wikilink: [[Foo]]',
+        'Alias wikilink: [[Core Alias]]',
+        '',
+      ].join('\n'),
+    );
+
+    const hubBefore = fs.readFileSync(path.join(vault.path, 'Hub.md'), 'utf8');
+
+    const res = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/rename`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'Topics/Foo.md', toPath: 'Topics/Bar Baz.md' },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as NoteRenameResponse;
+    expect(body.totalLinkUpdates).toBe(5); // 4 markdown links + 1 wikilink; alias link left untouched!
+
+    const hubAfter = fs.readFileSync(path.join(vault.path, 'Hub.md'), 'utf8');
+    // Markdown links stay Markdown links (never converted to [[Bar Baz|the doc]]).
+    expect(hubAfter).toContain('Markdown custom label: [the doc](Topics/Bar%20Baz.md)');
+    expect(hubAfter).toContain('Markdown matching title: [Bar Baz](Topics/Bar%20Baz.md#Intro)');
+    // Single-quoted title containing `"` stays valid single-quoted Markdown!
+    expect(hubAfter).toContain(
+      `Markdown single-quoted title with double quotes: [quoted](Topics/Bar%20Baz.md 'Say "hello"')`,
+    );
+    expect(hubAfter).toContain(`Markdown double-quoted title: [dbl](Topics/Bar%20Baz.md "It's \\"fine\\"")`);
+    // Wikilink stays wikilink.
+    expect(hubAfter).toContain('Wikilink: [[Bar Baz]]');
+    // Alias link stays untouched and still resolves!
+    expect(hubAfter).toContain('Alias wikilink: [[Core Alias]]');
+
+    // Re-parsing the rewritten note parses every single link cleanly (including the single-quoted title).
+    const reparsed = parseNoteContent(hubAfter);
+    expect(reparsed.links).toHaveLength(6);
+    const quotedLink = reparsed.links.find((l) => l.displayText === 'quoted');
+    expect(quotedLink?.markdownTitle).toBe('Say "hello"');
+    expect(quotedLink?.markdownTitleQuote).toBe("'");
+
+    // Defensive escaping even if computeRewrittenLink is called directly without `markdownTitleQuote`.
+    const directRewrite = computeRewrittenLink({
+      link: { ...quotedLink!, markdownTitleQuote: undefined },
+      oldTargetPath: 'Topics/Bar Baz.md',
+      newTargetPath: 'Topics/Qux.md',
+      newSourcePath: 'Hub.md',
+      postRenameFiles: ['Hub.md', 'Topics/Qux.md'],
+      newLinkFormat: 'shortest',
+      matchedByAlias: false,
+    });
+    expect(directRewrite).toBe('[quoted](Topics/Qux.md "Say \\"hello\\"")');
+
+    // All 6 inbound links still resolve as backlinks on `Topics/Bar Baz.md`.
+    const bl = t.app.pocket.notesLinks.getBacklinks(vault.id, 'Topics/Bar Baz.md');
+    expect(bl.linkedCount).toBe(6);
+
+    // Single undo restores everything verbatim.
+    const undoRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/changes/${encodeURIComponent(body.changeId)}/undo`,
+      headers: authHeaders(t.cookie),
+      payload: {},
+    });
+    expect(undoRes.statusCode).toBe(200);
+    expect(fs.readFileSync(path.join(vault.path, 'Hub.md'), 'utf8')).toBe(hubBefore);
+  });
+
+  it('resolves Obsidian-relative wikilinks ([[../x]], [[./x]]) and rebases them on rename and folder move', async () => {
+    // Pure unit checks for relative wikilink resolution.
+    const files = ['Topics/Sibling.md', 'Topics/Sub/Child.md', 'Topics/Sub/Local.md', 'Other/Missing.md'];
+    const idx = compileVaultResolutionIndex(files, new Map());
+    expect(
+      resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: '../Sibling', heading: null, blockRef: null },
+        'Topics/Sub/Child.md',
+        idx,
+      ),
+    ).toEqual({ targetPath: 'Topics/Sibling.md', matchedByAlias: false });
+    expect(
+      resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: './Local', heading: null, blockRef: null },
+        'Topics/Sub/Child.md',
+        idx,
+      ),
+    ).toEqual({ targetPath: 'Topics/Sub/Local.md', matchedByAlias: false });
+    // Explicit `../Missing` must NOT fall back to `Other/Missing.md`.
+    expect(
+      resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: '../Missing', heading: null, blockRef: null },
+        'Topics/Sub/Child.md',
+        idx,
+      ),
+    ).toBeNull();
+
+    // End-to-end vault test with `newLinkFormat: 'relative'`.
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'RelWikiVault', 'rel-wiki-vault');
+    writeVaultFile(
+      vault.path,
+      '.obsidian/app.json',
+      JSON.stringify({ useMarkdownLinks: false, newLinkFormat: 'relative' }),
+    );
+    writeVaultFile(vault.path, 'Topics/Sibling.md', '# Sibling\n');
+    writeVaultFile(vault.path, 'Topics/Sub/Local.md', '# Local\n');
+    writeVaultFile(
+      vault.path,
+      'Topics/Sub/Child.md',
+      '# Child\n\nUp: [[../Sibling#Top|Parent]] and local: [[./Local]].\n',
+    );
+
+    // 1. Backlinks resolve `[[../Sibling]]` and `[[./Local]]`.
+    expect(t.app.pocket.notesLinks.getBacklinks(vault.id, 'Topics/Sibling.md').linkedCount).toBe(1);
+    expect(t.app.pocket.notesLinks.getBacklinks(vault.id, 'Topics/Sub/Local.md').linkedCount).toBe(1);
+
+    // 2. Rename `Topics/Sibling.md` -> `Topics/Renamed Sibling.md`: `[[../Sibling#Top|Parent]]` updates cleanly.
+    const r1 = await t.app.pocket.notesLinks.executeRename(
+      vault.id,
+      'Topics/Sibling.md',
+      'Topics/Renamed Sibling.md',
+    );
+    expect(r1.ok).toBe(true);
+    expect(fs.readFileSync(path.join(vault.path, 'Topics/Sub/Child.md'), 'utf8')).toContain(
+      'Up: [[../Renamed Sibling#Top|Parent]] and local: [[./Local]].',
+    );
+
+    // 3. Move `Topics/Sub/Child.md` -> `Archive/Deep/Child.md`: both relative wikilinks rebase!
+    const childBeforeMove = fs.readFileSync(path.join(vault.path, 'Topics/Sub/Child.md'), 'utf8');
+    const r2 = await t.app.pocket.notesLinks.executeRename(
+      vault.id,
+      'Topics/Sub/Child.md',
+      'Archive/Deep/Child.md',
+    );
+    expect(r2.ok).toBe(true);
+    const childMoved = fs.readFileSync(path.join(vault.path, 'Archive/Deep/Child.md'), 'utf8');
+    expect(childMoved).toContain(
+      'Up: [[../../Topics/Renamed Sibling#Top|Parent]] and local: [[../../Topics/Sub/Local]].',
+    );
+
+    // Backlinks still resolve after the move.
+    expect(t.app.pocket.notesLinks.getBacklinks(vault.id, 'Topics/Renamed Sibling.md').linkedCount).toBe(1);
+    expect(t.app.pocket.notesLinks.getBacklinks(vault.id, 'Topics/Sub/Local.md').linkedCount).toBe(1);
+
+    // 4. Single undo reverts the move and restores the original relative wikilinks.
+    const undone = await t.app.pocket.notesLinks.undoChange(vault.id, r2.changeId);
+    expect(undone.ok).toBe(true);
+    expect(fs.readFileSync(path.join(vault.path, 'Topics/Sub/Child.md'), 'utf8')).toBe(childBeforeMove);
+  });
 });

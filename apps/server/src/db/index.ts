@@ -1889,6 +1889,14 @@ export const MIGRATIONS: readonly string[] = [
 
   // PA-193 (Notes 6): per-vault content-addressed link and tag index tables.
   NOTE_LINK_INDEX_DDL,
+
+  // PA-193 review fix: index normalized target name key on `note_links` so file
+  // creations/renames only re-resolve links matching the affected basename/aliases.
+  `
+  ALTER TABLE note_links ADD COLUMN target_key TEXT NOT NULL DEFAULT '';
+  CREATE INDEX IF NOT EXISTS idx_note_links_ws_target_key
+    ON note_links (workspace_id, target_key);
+  `,
 ];
 
 /**
@@ -2479,6 +2487,15 @@ export function openDatabase(databasePath: string): Db {
   db.exec(NOTE_VAULT_SYNC_DDL);
   // PA-193 (Notes 6), same positional-migration hazard: ensure link/tag index tables exist.
   db.exec(NOTE_LINK_INDEX_DDL);
+  const noteLinkColumns = new Set(
+    (db.prepare('PRAGMA table_info(note_links)').all() as { name: string }[]).map(
+      (column) => column.name,
+    ),
+  );
+  if (noteLinkColumns.size > 0 && !noteLinkColumns.has('target_key')) {
+    db.exec("ALTER TABLE note_links ADD COLUMN target_key TEXT NOT NULL DEFAULT ''");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_note_links_ws_target_key ON note_links (workspace_id, target_key)');
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');

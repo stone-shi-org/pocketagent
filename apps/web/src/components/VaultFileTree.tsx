@@ -529,7 +529,7 @@ export function VaultFileTree({
                   </p>
                   <p className="notes-rename-preview-meta">
                     <code>{renamePreview.fromPath}</code> → <code>{renamePreview.toPath}</code> ·
-                    style: <code>{renamePreview.linkStyle}</code> · single undoable change
+                    preserves each link&apos;s syntax · single undoable change
                   </p>
                   <ul className="notes-rename-affected-list">
                     {renamePreview.affectedNotes.map((n) => (

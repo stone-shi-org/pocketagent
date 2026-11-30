@@ -28,13 +28,17 @@ import {
 import {
   applyTextEdits,
   buildLineContext,
+  compileVaultResolutionIndex,
   computeRewrittenLink,
+  fileTargetKeys,
   findUnlinkedMentions,
+  isExplicitRelativeLinkTarget,
   isMarkdownPath,
   noteTitleFromPath,
   parentDirOf,
   parseNoteContent,
   resolveObsidianLinkTarget,
+  targetNameKey,
   type ParsedNoteContent,
   type TextEdit,
   type VaultResolutionIndex,
@@ -69,6 +73,7 @@ export interface LinkIndexStats {
   cacheHits: number;
   skippedUnchanged: number;
   dbWrites: number;
+  linksReResolved: number;
 }
 
 export interface NotesLinkIndexServiceOptions {
@@ -173,12 +178,16 @@ export class NotesLinkIndexService {
   /** Tracks vaults that have completed at least one full target-resolution pass since boot. */
   private readonly resolvedVaults = new Set<string>();
 
+  /** Tracks last-seen non-Markdown paths per vault so `ensureVaultIndexed` detects attachment additions/removals incrementally. */
+  private readonly knownNonMdFiles = new Map<string, Set<string>>();
+
   /** Observable counters so tests can prove unchanged files perform zero parses and zero DB writes. */
   readonly stats: LinkIndexStats = {
     filesParsed: 0,
     cacheHits: 0,
     skippedUnchanged: 0,
     dbWrites: 0,
+    linksReResolved: 0,
   };
 
   constructor(opts: NotesLinkIndexServiceOptions) {
@@ -209,6 +218,7 @@ export class NotesLinkIndexService {
     this.docWorkspaces.setTagPathResolver(null);
     this.contentCache.clear();
     this.contentCacheChars = 0;
+    this.knownNonMdFiles.clear();
   }
 
   resetStats(): void {
@@ -216,6 +226,7 @@ export class NotesLinkIndexService {
     this.stats.cacheHits = 0;
     this.stats.skippedUnchanged = 0;
     this.stats.dbWrites = 0;
+    this.stats.linksReResolved = 0;
   }
 
   private requireNotesVault(vaultId: string): DocWorkspace {
@@ -268,6 +279,13 @@ export class NotesLinkIndexService {
 
   // ---- Live Notes 2 Event Integration ---------------------------------------
 
+  private getIndexedAliases(vaultId: string, relPath: string): string[] {
+    const row = this.db
+      .prepare('SELECT aliases_json FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?')
+      .get(vaultId, relPath) as { aliases_json: string } | undefined;
+    return row ? parseJsonArray<string>(row.aliases_json) : [];
+  }
+
   private handleWorkspaceEvent(event: NoteVaultEvent): void {
     const ws = this.docWorkspaces.get(event.vaultId);
     if (!ws || ws.kind !== 'notes') return;
@@ -276,43 +294,82 @@ export class NotesLinkIndexService {
       switch (event.type) {
         case 'file_changed': {
           if (isMarkdownPath(event.path)) {
+            const prevAliases = this.getIndexedAliases(event.vaultId, event.path);
             const res = this.indexFile(event.vaultId, event.path, {
               knownSha256: event.version,
               reResolveTargets: false,
             });
-            if (res.changed || event.created) {
-              const allFiles = this.listCurrentVaultFilePaths(event.vaultId);
+            if (res.changed) {
+              const targetKeys = new Set<string>();
+              const targetPaths: string[] = [];
               if (event.created || res.aliasesChanged) {
-                this.recomputeLinkTargets(event.vaultId, allFiles);
-              } else {
-                this.recomputeLinkTargets(event.vaultId, allFiles, [event.path]);
+                const nextAliases = this.getIndexedAliases(event.vaultId, event.path);
+                for (const k of fileTargetKeys(event.path, [...prevAliases, ...nextAliases])) {
+                  targetKeys.add(k);
+                }
+                if (res.aliasesChanged) {
+                  targetPaths.push(event.path);
+                }
               }
+              this.recomputeLinkTargets(event.vaultId, null, {
+                onlySources: [event.path],
+                targetKeys: targetKeys.size > 0 ? [...targetKeys] : undefined,
+                targetPaths: targetPaths.length > 0 ? targetPaths : undefined,
+              });
             }
           } else if (event.created) {
-            // New non-markdown attachment (e.g. image/PDF) may satisfy existing embeds/links.
-            const allFiles = this.listCurrentVaultFilePaths(event.vaultId);
-            this.recomputeLinkTargets(event.vaultId, allFiles);
+            // New non-markdown attachment (e.g. pasted image) can only resolve links
+            // whose target name matches its basename — never re-resolve unrelated links.
+            const nonMdSet = this.knownNonMdFiles.get(event.vaultId);
+            if (nonMdSet) nonMdSet.add(event.path);
+            const targetKeys = fileTargetKeys(event.path);
+            if (targetKeys.length > 0) {
+              this.recomputeLinkTargets(event.vaultId, null, { targetKeys });
+            }
           }
           break;
         }
         case 'file_deleted': {
+          const prevAliases = this.getIndexedAliases(event.vaultId, event.path);
           const hadMeta = this.deleteIndexedFileRows(event.vaultId, event.path);
+          const nonMdSet = this.knownNonMdFiles.get(event.vaultId);
+          if (nonMdSet) nonMdSet.delete(event.path);
           if (hadMeta || this.resolvedVaults.has(event.vaultId)) {
-            const allFiles = this.listCurrentVaultFilePaths(event.vaultId);
-            this.recomputeLinkTargets(event.vaultId, allFiles);
+            const targetKeys = fileTargetKeys(event.path, prevAliases);
+            this.recomputeLinkTargets(event.vaultId, null, {
+              targetPaths: [event.path],
+              targetKeys,
+            });
           }
           break;
         }
         case 'file_renamed': {
+          const prevAliases = this.getIndexedAliases(event.vaultId, event.fromPath);
           this.deleteIndexedFileRows(event.vaultId, event.fromPath);
+          const nonMdSet = this.knownNonMdFiles.get(event.vaultId);
+          if (nonMdSet) {
+            nonMdSet.delete(event.fromPath);
+            if (!isMarkdownPath(event.toPath)) nonMdSet.add(event.toPath);
+          }
+          let nextAliases: string[] = [];
           if (isMarkdownPath(event.toPath)) {
             this.indexFile(event.vaultId, event.toPath, {
               knownSha256: event.version,
               reResolveTargets: false,
             });
+            nextAliases = this.getIndexedAliases(event.vaultId, event.toPath);
           }
-          const allFiles = this.listCurrentVaultFilePaths(event.vaultId);
-          this.recomputeLinkTargets(event.vaultId, allFiles);
+          const targetKeys = [
+            ...new Set([
+              ...fileTargetKeys(event.fromPath, prevAliases),
+              ...fileTargetKeys(event.toPath, nextAliases),
+            ]),
+          ];
+          this.recomputeLinkTargets(event.vaultId, null, {
+            onlySources: isMarkdownPath(event.toPath) ? [event.toPath] : undefined,
+            targetPaths: [event.fromPath, event.toPath],
+            targetKeys,
+          });
           break;
         }
         case 'vault_resync': {
@@ -534,9 +591,9 @@ export class NotesLinkIndexService {
         const insertLink = this.db.prepare(
           `INSERT INTO note_links (
              workspace_id, source_path, sha256, syntax, is_embed, raw_text, raw_target,
-             heading, block_ref, display_text, line, start_offset, end_offset,
+             target_key, heading, block_ref, display_text, line, start_offset, end_offset,
              context, match_start, match_end, target_path, in_frontmatter
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const { link: l, matchStart, matchEnd, context } of linkMatches) {
           insertLink.run(
@@ -547,6 +604,7 @@ export class NotesLinkIndexService {
             l.isEmbed ? 1 : 0,
             l.rawText,
             l.rawTarget,
+            targetNameKey(l.rawTarget),
             l.heading,
             l.blockRef,
             l.displayText,
@@ -566,12 +624,15 @@ export class NotesLinkIndexService {
     this.stats.dbWrites++;
 
     if (opts?.reResolveTargets !== false && ws.id) {
-      const allFiles = this.listCurrentVaultFilePaths(vaultId);
-      if (aliasesChanged || !existingMeta) {
-        this.recomputeLinkTargets(vaultId, allFiles);
-      } else {
-        this.recomputeLinkTargets(vaultId, allFiles, [relPath]);
-      }
+      const targetKeys =
+        aliasesChanged || !existingMeta
+          ? fileTargetKeys(relPath, [...prevAliases, ...parsed.aliases])
+          : undefined;
+      this.recomputeLinkTargets(vaultId, null, {
+        onlySources: [relPath],
+        targetKeys,
+        targetPaths: aliasesChanged ? [relPath] : undefined,
+      });
     }
 
     return { changed: true, reparsed, aliasesChanged };
@@ -594,26 +655,32 @@ export class NotesLinkIndexService {
     const fileItems = items.filter((item) => !item.isDir);
     const allFilePaths = fileItems.map((item) => item.relPath);
     const seenMdPaths = new Set<string>();
+    const currentNonMdPaths = new Set<string>();
 
     const existingMetas = this.db
-      .prepare('SELECT rel_path, sha256 FROM note_file_meta WHERE workspace_id = ?')
-      .all(vaultId) as Array<{ rel_path: string; sha256: string }>;
-    const metaShaByPath = new Map(existingMetas.map((r) => [r.rel_path, r.sha256]));
+      .prepare('SELECT rel_path, sha256, aliases_json FROM note_file_meta WHERE workspace_id = ?')
+      .all(vaultId) as Array<{ rel_path: string; sha256: string; aliases_json: string }>;
+    const metaByPath = new Map(existingMetas.map((r) => [r.rel_path, r]));
 
     const docFiles = this.db
       .prepare('SELECT rel_path, size, mtime_ms, sha256 FROM doc_files WHERE workspace_id = ?')
       .all(vaultId) as Array<{ rel_path: string; size: number; mtime_ms: number; sha256: string }>;
     const docFileByPath = new Map(docFiles.map((r) => [r.rel_path, r]));
 
-    let structuralOrAliasChange = false;
     const changedSources: string[] = [];
+    const affectedTargetKeys = new Set<string>();
+    const affectedTargetPaths = new Set<string>();
     const now = Date.now();
 
     for (const item of fileItems) {
-      if (!isMarkdownPath(item.relPath)) continue;
+      if (!isMarkdownPath(item.relPath)) {
+        currentNonMdPaths.add(item.relPath);
+        continue;
+      }
       seenMdPaths.add(item.relPath);
 
-      const metaSha = metaShaByPath.get(item.relPath);
+      const meta = metaByPath.get(item.relPath);
+      const metaSha = meta?.sha256;
       const docRow = docFileByPath.get(item.relPath);
       if (
         !opts?.forceHashCheck &&
@@ -628,6 +695,7 @@ export class NotesLinkIndexService {
         continue;
       }
 
+      const prevAliases = meta ? parseJsonArray<string>(meta.aliases_json) : [];
       const existedBefore = metaSha !== undefined;
       const res = this.indexFile(vaultId, item.relPath, {
         forceHashCheck: opts?.forceHashCheck,
@@ -637,7 +705,13 @@ export class NotesLinkIndexService {
       if (res.changed) {
         changedSources.push(item.relPath);
         if (!existedBefore || res.aliasesChanged) {
-          structuralOrAliasChange = true;
+          const nextAliases = this.getIndexedAliases(vaultId, item.relPath);
+          for (const k of fileTargetKeys(item.relPath, [...prevAliases, ...nextAliases])) {
+            affectedTargetKeys.add(k);
+          }
+          if (res.aliasesChanged) {
+            affectedTargetPaths.add(item.relPath);
+          }
         }
       }
     }
@@ -645,16 +719,41 @@ export class NotesLinkIndexService {
     // Prune deleted Markdown files.
     for (const oldMeta of existingMetas) {
       if (!seenMdPaths.has(oldMeta.rel_path)) {
+        const prevAliases = parseJsonArray<string>(oldMeta.aliases_json);
         this.deleteIndexedFileRows(vaultId, oldMeta.rel_path);
-        structuralOrAliasChange = true;
+        affectedTargetPaths.add(oldMeta.rel_path);
+        for (const k of fileTargetKeys(oldMeta.rel_path, prevAliases)) {
+          affectedTargetKeys.add(k);
+        }
       }
     }
 
-    if (opts?.forceResolve || structuralOrAliasChange || !this.resolvedVaults.has(vaultId)) {
+    // Track non-Markdown attachment additions/deletions incrementally.
+    const prevNonMdPaths = this.knownNonMdFiles.get(vaultId);
+    if (prevNonMdPaths) {
+      for (const p of currentNonMdPaths) {
+        if (!prevNonMdPaths.has(p)) {
+          for (const k of fileTargetKeys(p)) affectedTargetKeys.add(k);
+        }
+      }
+      for (const p of prevNonMdPaths) {
+        if (!currentNonMdPaths.has(p)) {
+          affectedTargetPaths.add(p);
+          for (const k of fileTargetKeys(p)) affectedTargetKeys.add(k);
+        }
+      }
+    }
+    this.knownNonMdFiles.set(vaultId, currentNonMdPaths);
+
+    if (opts?.forceResolve || !this.resolvedVaults.has(vaultId)) {
       this.recomputeLinkTargets(vaultId, allFilePaths);
       this.resolvedVaults.add(vaultId);
-    } else if (changedSources.length > 0) {
-      this.recomputeLinkTargets(vaultId, allFilePaths, changedSources);
+    } else if (changedSources.length > 0 || affectedTargetKeys.size > 0 || affectedTargetPaths.size > 0) {
+      this.recomputeLinkTargets(vaultId, allFilePaths, {
+        onlySources: changedSources.length > 0 ? changedSources : undefined,
+        targetKeys: affectedTargetKeys.size > 0 ? [...affectedTargetKeys] : undefined,
+        targetPaths: affectedTargetPaths.size > 0 ? [...affectedTargetPaths] : undefined,
+      });
     }
 
     return {
@@ -680,50 +779,89 @@ export class NotesLinkIndexService {
         aliasesByPath.set(r.rel_path, list);
       }
     }
-    return { files: allFilePaths, aliasesByPath };
+    return compileVaultResolutionIndex(allFilePaths, aliasesByPath);
   }
 
   /**
-   * Resolves `note_links.target_path` in memory against the vault's current file
-   * list and aliases, updating SQLite ONLY for rows whose `target_path` changed.
+   * Resolves `note_links.target_path` in memory using O(1) basename/path-suffix/alias
+   * maps, updating SQLite ONLY for rows whose `target_path` changed.
+   *
+   * When `scope` is supplied, only links whose `source_path`, `target_key`, or
+   * current `target_path` match the changed file(s) are queried and re-resolved.
+   * If zero candidate rows match, exits immediately without walking disk or
+   * building the resolution index.
    */
   private recomputeLinkTargets(
     vaultId: string,
-    allFilePaths: readonly string[],
-    onlySources?: readonly string[],
+    allFilePaths: readonly string[] | null,
+    scope?: {
+      onlySources?: readonly string[] | undefined;
+      targetKeys?: readonly string[] | undefined;
+      targetPaths?: readonly string[] | undefined;
+    },
   ): void {
-    const index = this.buildResolutionIndex(vaultId, allFilePaths);
-    let rows: Array<{
+    type CandidateLinkRow = {
       id: number;
       source_path: string;
       syntax: NoteBacklinkSyntax;
       raw_target: string;
+      target_key: string;
       heading: string | null;
       block_ref: string | null;
       target_path: string | null;
-    }>;
+    };
 
-    if (onlySources && onlySources.length > 0) {
-      const placeholders = onlySources.map(() => '?').join(',');
-      rows = this.db
-        .prepare(
-          `SELECT id, source_path, syntax, raw_target, heading, block_ref, target_path
-           FROM note_links
-           WHERE workspace_id = ? AND source_path IN (${placeholders})`,
-        )
-        .all(vaultId, ...onlySources) as typeof rows;
+    let rows: CandidateLinkRow[];
+
+    if (scope) {
+      const byId = new Map<number, CandidateLinkRow>();
+      const queryColumnIn = (column: 'source_path' | 'target_key' | 'target_path', values?: readonly string[]) => {
+        if (!values || values.length === 0) return;
+        const unique = [...new Set(values.filter((v) => v.length > 0))];
+        if (unique.length === 0) return;
+        const chunkSize = 400;
+        for (let i = 0; i < unique.length; i += chunkSize) {
+          const slice = unique.slice(i, i + chunkSize);
+          const placeholders = slice.map(() => '?').join(',');
+          const found = this.db
+            .prepare(
+              `SELECT id, source_path, syntax, raw_target, target_key, heading, block_ref, target_path
+               FROM note_links
+               WHERE workspace_id = ? AND ${column} IN (${placeholders})`,
+            )
+            .all(vaultId, ...slice) as CandidateLinkRow[];
+          for (const r of found) {
+            byId.set(r.id, r);
+          }
+        }
+      };
+
+      queryColumnIn('source_path', scope.onlySources);
+      queryColumnIn('target_key', scope.targetKeys);
+      queryColumnIn('target_path', scope.targetPaths);
+      rows = [...byId.values()];
+      if (rows.length === 0) {
+        return;
+      }
     } else {
       rows = this.db
         .prepare(
-          `SELECT id, source_path, syntax, raw_target, heading, block_ref, target_path
+          `SELECT id, source_path, syntax, raw_target, target_key, heading, block_ref, target_path
            FROM note_links
            WHERE workspace_id = ?`,
         )
-        .all(vaultId) as typeof rows;
+        .all(vaultId) as CandidateLinkRow[];
+      if (rows.length === 0) {
+        return;
+      }
     }
 
-    const updates: Array<{ id: number; targetPath: string | null }> = [];
+    const files = allFilePaths ?? this.listCurrentVaultFilePaths(vaultId);
+    const index = this.buildResolutionIndex(vaultId, files);
+
+    const updates: Array<{ id: number; targetPath: string | null; targetKey: string | null }> = [];
     for (const row of rows) {
+      this.stats.linksReResolved++;
       const resolved = resolveObsidianLinkTarget(
         {
           syntax: row.syntax,
@@ -735,17 +873,28 @@ export class NotesLinkIndexService {
         index,
       );
       const nextTarget = resolved?.targetPath ?? null;
-      if (nextTarget !== row.target_path) {
-        updates.push({ id: row.id, targetPath: nextTarget });
+      const expectedKey = row.raw_target ? targetNameKey(row.raw_target) : '';
+      const keyNeedsBackfill = row.target_key !== expectedKey;
+      if (nextTarget !== row.target_path || keyNeedsBackfill) {
+        updates.push({
+          id: row.id,
+          targetPath: nextTarget,
+          targetKey: keyNeedsBackfill ? expectedKey : null,
+        });
       }
     }
 
     if (updates.length === 0) return;
 
     const tx = this.db.transaction(() => {
-      const stmt = this.db.prepare('UPDATE note_links SET target_path = ? WHERE id = ?');
+      const stmtTargetOnly = this.db.prepare('UPDATE note_links SET target_path = ? WHERE id = ?');
+      const stmtTargetAndKey = this.db.prepare('UPDATE note_links SET target_path = ?, target_key = ? WHERE id = ?');
       for (const u of updates) {
-        stmt.run(u.targetPath, u.id);
+        if (u.targetKey !== null) {
+          stmtTargetAndKey.run(u.targetPath, u.targetKey, u.id);
+        } else {
+          stmtTargetOnly.run(u.targetPath, u.id);
+        }
       }
     });
     tx();
@@ -1107,10 +1256,15 @@ export class NotesLinkIndexService {
     const fileAbsByRel = new Map(allFiles.map((f) => [f.relPath, f.absPath]));
     const preIndex = this.buildResolutionIndex(vaultId, allFilePaths);
     const postRenameFiles = allFilePaths.map((p) => movedMap.get(p) ?? p);
+    const postAliasesByPath = new Map<string, readonly string[]>();
+    for (const [p, aliasList] of preIndex.aliasesByPath.entries()) {
+      postAliasesByPath.set(movedMap.get(p) ?? p, aliasList);
+    }
+    const postIndex = compileVaultResolutionIndex(postRenameFiles, postAliasesByPath);
 
     // Gather every candidate Markdown file that may need link rewriting:
     // 1. Every source note linking to any moved target path.
-    // 2. Every moved Markdown note whose parent folder changed (for outgoing relative Markdown links).
+    // 2. Every moved Markdown note whose parent folder changed (for outgoing relative Markdown & relative wikilinks).
     const candidateSources = new Set<string>();
     const movedTargets = [...movedMap.keys()];
     if (movedTargets.length > 0) {
@@ -1165,7 +1319,23 @@ export class NotesLinkIndexService {
         const oldTarget = resolved.targetPath;
         const newTarget = movedMap.get(oldTarget) ?? oldTarget;
         const targetMoved = movedMap.has(oldTarget);
-        const needsRelativeRebase = srcFolderChanged && link.syntax === 'markdown' && !targetMoved;
+
+        // Obsidian leaves frontmatter-alias links (`[[System Design]]`) untouched when
+        // the alias still resolves unambiguously to the renamed note.
+        if (resolved.matchedByAlias) {
+          const postResolved = resolveObsidianLinkTarget(link, newSrcPath, postIndex);
+          if (postResolved && postResolved.targetPath === newTarget) {
+            continue;
+          }
+        }
+
+        const isExplicitRel = isExplicitRelativeLinkTarget(link.rawTarget);
+        const needsRelativeRebase =
+          srcFolderChanged &&
+          !targetMoved &&
+          (link.syntax === 'markdown' ||
+            isExplicitRel ||
+            (link.syntax === 'wikilink' && newLinkFormat === 'relative'));
 
         if (!targetMoved && !needsRelativeRebase) continue;
 
@@ -1175,7 +1345,8 @@ export class NotesLinkIndexService {
           newTargetPath: newTarget,
           newSourcePath: newSrcPath,
           postRenameFiles,
-          linkStyle: needsRelativeRebase ? 'markdown' : linkStyle,
+          postRenameIndex: postIndex,
+          linkStyle,
           newLinkFormat,
           matchedByAlias: resolved.matchedByAlias,
         });
@@ -1245,6 +1416,12 @@ export class NotesLinkIndexService {
    * Executes a file or folder rename/move together with inbound (and folder-move
    * outgoing relative) link updates as ONE versioned change (`changeId` = `turn_id`
    * in `doc_file_versions`) and ONE scoped git commit.
+   *
+   * Atomicity invariant: if any rewrite save fails mid-way (e.g. a concurrent edit
+   * triggers a `DocVersionConflictError`), every change already applied under
+   * `changeId` (the rename and earlier rewrites) is immediately rolled back via
+   * `undoWorkspaceChange`, the link index is refreshed, no git commit is made,
+   * and the original error is rethrown.
    */
   async executeRename(
     vaultId: string,
@@ -1252,61 +1429,94 @@ export class NotesLinkIndexService {
     toPathRaw: string,
     opts?: { updateLinks?: boolean | undefined },
   ): Promise<NoteRenameResponse> {
-    const updateLinks = opts?.updateLinks !== false;
-    const plan = this.computeRenamePlan(vaultId, fromPathRaw, toPathRaw, updateLinks);
-    const changeId = `rename_${crypto.randomUUID()}`;
+    const run = async (): Promise<NoteRenameResponse> => {
+      const updateLinks = opts?.updateLinks !== false;
+      const plan = this.computeRenamePlan(vaultId, fromPathRaw, toPathRaw, updateLinks);
+      const changeId = `rename_${crypto.randomUUID()}`;
 
-    // 1. Perform the file/folder rename under `changeId`.
-    this.docWorkspaces.rename(vaultId, plan.fromPath, plan.toPath, {
-      actor: 'user',
-      turnId: changeId,
-    });
+      const updatedNotePaths: string[] = [];
+      let renameCompleted = false;
 
-    // 2. Rewrite every affected note under the exact same `changeId` so one undo reverts all.
-    const updatedNotePaths: string[] = [];
-    for (const rw of plan.rewrites) {
-      await this.docWorkspaces.saveTextFile(vaultId, rw.newPath, rw.newContent, rw.baseVersion, {
-        actor: 'user',
-        chatId: null,
-        turnId: changeId,
-        toolUseId: null,
-      });
-      updatedNotePaths.push(rw.newPath);
-    }
+      try {
+        // 1. Perform the file/folder rename under `changeId`.
+        this.docWorkspaces.rename(vaultId, plan.fromPath, plan.toPath, {
+          actor: 'user',
+          turnId: changeId,
+        });
+        renameCompleted = true;
 
-    // 3. Immediately refresh the link index so subsequent backlinks/tags queries reflect the rename.
-    this.ensureVaultIndexed(vaultId, { forceResolve: true });
-
-    // 4. Create ONE scoped git commit containing only the renamed path(s) and updated notes.
-    let commitSha: string | null = null;
-    if (this.notesSync) {
-      const touchedPaths: string[] = [];
-      for (const pair of plan.movedPairs) {
-        touchedPaths.push(pair.fromPath, pair.toPath);
+        // 2. Rewrite every affected note under the exact same `changeId` so one undo reverts all.
+        for (const rw of plan.rewrites) {
+          await this.docWorkspaces.saveTextFile(vaultId, rw.newPath, rw.newContent, rw.baseVersion, {
+            actor: 'user',
+            chatId: null,
+            turnId: changeId,
+            toolUseId: null,
+          });
+          updatedNotePaths.push(rw.newPath);
+        }
+      } catch (err) {
+        if (renameCompleted) {
+          try {
+            await this.docWorkspaces.undoWorkspaceChange(vaultId, changeId, {
+              confirmConflicts: true,
+              actor: 'user',
+            });
+          } catch (rollbackErr) {
+            this.logger?.warn(
+              {
+                vaultId,
+                changeId,
+                err: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+              },
+              'failed to roll back partial vault rename after mid-way error',
+            );
+          }
+          try {
+            this.ensureVaultIndexed(vaultId, { forceResolve: true });
+          } catch {
+            // Best-effort index refresh before propagating the original error.
+          }
+        }
+        throw err;
       }
-      for (const p of updatedNotePaths) {
-        touchedPaths.push(p);
-      }
-      const linkSuffix =
-        updatedNotePaths.length > 0
-          ? ` (updated links in ${updatedNotePaths.length} ${updatedNotePaths.length === 1 ? 'note' : 'notes'})`
-          : '';
-      const commitMsg = `Rename ${plan.fromPath} → ${plan.toPath}${linkSuffix}`;
-      commitSha = await this.notesSync.commitScopedPaths(vaultId, touchedPaths, commitMsg);
-    }
 
-    return {
-      ok: true,
-      changeId,
-      fromPath: plan.fromPath,
-      toPath: plan.toPath,
-      isDir: plan.isDir,
-      movedFileCount: plan.movedPairs.length,
-      updatedNotePaths,
-      totalLinkUpdates: plan.totalLinkUpdates,
-      linkStyle: plan.linkStyle,
-      commitSha,
+      // 3. Immediately refresh the link index so subsequent backlinks/tags queries reflect the rename.
+      this.ensureVaultIndexed(vaultId, { forceResolve: true });
+
+      // 4. Create ONE scoped git commit containing only the renamed path(s) and updated notes.
+      let commitSha: string | null = null;
+      if (this.notesSync) {
+        const touchedPaths: string[] = [];
+        for (const pair of plan.movedPairs) {
+          touchedPaths.push(pair.fromPath, pair.toPath);
+        }
+        for (const p of updatedNotePaths) {
+          touchedPaths.push(p);
+        }
+        const linkSuffix =
+          updatedNotePaths.length > 0
+            ? ` (updated links in ${updatedNotePaths.length} ${updatedNotePaths.length === 1 ? 'note' : 'notes'})`
+            : '';
+        const commitMsg = `Rename ${plan.fromPath} → ${plan.toPath}${linkSuffix}`;
+        commitSha = await this.notesSync.commitScopedPaths(vaultId, touchedPaths, commitMsg);
+      }
+
+      return {
+        ok: true,
+        changeId,
+        fromPath: plan.fromPath,
+        toPath: plan.toPath,
+        isDir: plan.isDir,
+        movedFileCount: plan.movedPairs.length,
+        updatedNotePaths,
+        totalLinkUpdates: plan.totalLinkUpdates,
+        linkStyle: plan.linkStyle,
+        commitSha,
+      };
     };
+
+    return this.notesSync ? this.notesSync.withVaultWriteLock(vaultId, run) : run();
   }
 
   /**
@@ -1319,35 +1529,39 @@ export class NotesLinkIndexService {
     changeId: string,
     opts?: { confirmConflicts?: boolean | undefined },
   ): Promise<UndoVaultChangeResponse> {
-    this.requireNotesVault(vaultId);
-    const trimmedId = changeId.trim();
-    if (!trimmedId) {
-      throw new DocWorkspaceValidationError('Change id is required.');
-    }
+    const run = async (): Promise<UndoVaultChangeResponse> => {
+      this.requireNotesVault(vaultId);
+      const trimmedId = changeId.trim();
+      if (!trimmedId) {
+        throw new DocWorkspaceValidationError('Change id is required.');
+      }
 
-    const res = await this.docWorkspaces.undoWorkspaceChange(vaultId, trimmedId, {
-      confirmConflicts: opts?.confirmConflicts,
-      actor: 'user',
-    });
+      const res = await this.docWorkspaces.undoWorkspaceChange(vaultId, trimmedId, {
+        confirmConflicts: opts?.confirmConflicts,
+        actor: 'user',
+      });
 
-    this.ensureVaultIndexed(vaultId, { forceResolve: true });
+      this.ensureVaultIndexed(vaultId, { forceResolve: true });
 
-    let commitSha: string | null = null;
-    if (res.ok && res.touchedPaths.length > 0 && this.notesSync) {
-      commitSha = await this.notesSync.commitScopedPaths(
-        vaultId,
-        res.touchedPaths,
-        `Undo vault rename (${res.restoredPaths.length} ${res.restoredPaths.length === 1 ? 'file' : 'files'} restored)`,
-      );
-    }
+      let commitSha: string | null = null;
+      if (res.ok && res.touchedPaths.length > 0 && this.notesSync) {
+        commitSha = await this.notesSync.commitScopedPaths(
+          vaultId,
+          res.touchedPaths,
+          `Undo vault rename (${res.restoredPaths.length} ${res.restoredPaths.length === 1 ? 'file' : 'files'} restored)`,
+        );
+      }
 
-    return {
-      ok: res.ok,
-      changeId: res.changeId,
-      restoredPaths: res.restoredPaths,
-      skippedConflicts: res.skippedConflicts,
-      commitSha,
+      return {
+        ok: res.ok,
+        changeId: res.changeId,
+        restoredPaths: res.restoredPaths,
+        skippedConflicts: res.skippedConflicts,
+        commitSha,
+      };
     };
+
+    return this.notesSync ? this.notesSync.withVaultWriteLock(vaultId, run) : run();
   }
 }
 
