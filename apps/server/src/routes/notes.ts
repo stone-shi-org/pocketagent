@@ -5,9 +5,12 @@ import {
   CreateVaultWorktreeRequest,
   DiscardVaultWorktreeRequest,
   MergeVaultWorktreeRequest,
+  NoteRenamePreviewRequest,
+  NoteRenameRequest,
   NotesSearchRequest,
   ResolveVaultSyncConflictsRequest,
   SaveNoteRequest,
+  UndoVaultChangeRequest,
   UpdateVaultRequest,
   type NoteVaultListResponse,
   type RescanVaultResponse,
@@ -481,6 +484,102 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         branch: parsed.data.branch,
       });
       return reply.code(204).send();
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-193 (Notes 6): Link index, backlinks, tags, quick switcher, rename ----
+
+  app.get('/api/notes/vaults/:id/backlinks', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { path?: string; includeUnlinked?: string; limit?: string };
+    if (!query.path || !query.path.trim()) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required path query parameter.' },
+      });
+    }
+    const includeUnlinked = query.includeUnlinked !== 'false' && query.includeUnlinked !== '0';
+    const parsedLimit = query.limit !== undefined ? Number(query.limit) : undefined;
+    try {
+      const result = app.pocket.notesLinks.getBacklinks(id, query.path, {
+        includeUnlinked,
+        ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/tags', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { tag?: string };
+    try {
+      const result = app.pocket.notesLinks.getTags(id, query.tag);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/index/notes', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const result = app.pocket.notesLinks.listIndexNotes(id);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/rename/preview', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = NoteRenamePreviewRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const preview = app.pocket.notesLinks.previewRename(id, parsed.data.fromPath, parsed.data.toPath);
+      return noStore(reply).send(preview);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/rename', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = NoteRenameRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesLinks.executeRename(id, parsed.data.fromPath, parsed.data.toPath, {
+        updateLinks: parsed.data.updateLinks,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/changes/:changeId/undo', async (request, reply) => {
+    const { id, changeId } = request.params as { id: string; changeId: string };
+    const parsed = UndoVaultChangeRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesLinks.undoChange(id, changeId, {
+        confirmConflicts: parsed.data.confirmConflicts,
+      });
+      return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
     }

@@ -1,0 +1,1362 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type Database from 'better-sqlite3';
+import type {
+  DocWorkspace,
+  NoteBacklinkFileGroup,
+  NoteBacklinkMatch,
+  NoteBacklinksResponse,
+  NoteBacklinkSyntax,
+  NoteRenameAffectedNotePreview,
+  NoteRenamePreviewResponse,
+  NoteRenameResponse,
+  NoteUnlinkedMentionFileGroup,
+  NoteVaultEvent,
+  ObsidianLinkStyle,
+  UndoVaultChangeResponse,
+  VaultIndexNoteItem,
+  VaultIndexNotesResponse,
+  VaultTagItem,
+  VaultTagsResponse,
+} from '@pocketagent/protocol';
+import {
+  DocWorkspaceNotFoundError,
+  DocWorkspaceValidationError,
+  type DocWorkspaceService,
+} from '../doc-workspaces/index.js';
+import {
+  applyTextEdits,
+  buildLineContext,
+  computeRewrittenLink,
+  findUnlinkedMentions,
+  isMarkdownPath,
+  noteTitleFromPath,
+  parentDirOf,
+  parseNoteContent,
+  resolveObsidianLinkTarget,
+  type ParsedNoteContent,
+  type TextEdit,
+  type VaultResolutionIndex,
+} from './link-parser.js';
+import { isObsidianPath, readObsidianLinkFormat, readObsidianVaultConfig } from './obsidian-config.js';
+import type { NotesSyncService } from './sync.js';
+import { normalizeNoteTag } from './tags.js';
+
+/**
+ * PA-193 (Notes 6): Server-side content-addressed link and tag index per vault.
+ *
+ * Design invariants:
+ * - Strictly derived inside SQLite (`note_file_meta`, `note_tags`, `note_links`,
+ *   `note_parsed_cache`) — never writes any file into a vault or `.obsidian/`.
+ * - Content-addressed: indexing an unchanged file (`sha256` match) performs zero
+ *   reads/parses/DB writes (a true no-op). Identical content across renames or
+ *   copies reuses `note_parsed_cache` without re-parsing Markdown.
+ * - Updated live by Notes 2's watcher and all in-app mutations via
+ *   `docWorkspaces.onWorkspaceEvents`.
+ * - Atomic link-updating rename/move records every file move and inbound link
+ *   rewrite under one shared `changeId` (`turn_id` in `doc_file_versions`) so a
+ *   single undo reverts the entire change, and creates one scoped git commit.
+ */
+
+const MAX_INDEXABLE_NOTE_BYTES = 5 * 1024 * 1024;
+const MAX_CONTENT_CACHE_CHARS = 16 * 1024 * 1024;
+const MAX_BACKLINK_LIMIT = 500;
+const RECENT_MTIME_GUARD_MS = 5_000;
+
+export interface LinkIndexStats {
+  filesParsed: number;
+  cacheHits: number;
+  skippedUnchanged: number;
+  dbWrites: number;
+}
+
+export interface NotesLinkIndexServiceOptions {
+  db: Database.Database;
+  docWorkspaces: DocWorkspaceService;
+  logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
+}
+
+interface NoteFileMetaRow {
+  workspace_id: string;
+  rel_path: string;
+  sha256: string;
+  title: string;
+  aliases_json: string;
+  headings_json: string;
+  blocks_json: string;
+  updated_at: number;
+}
+
+interface NoteLinkRow {
+  id: number;
+  workspace_id: string;
+  source_path: string;
+  sha256: string;
+  syntax: NoteBacklinkSyntax;
+  is_embed: number;
+  raw_text: string;
+  raw_target: string;
+  heading: string | null;
+  block_ref: string | null;
+  display_text: string | null;
+  line: number;
+  start_offset: number;
+  end_offset: number;
+  context: string;
+  match_start: number;
+  match_end: number;
+  target_path: string | null;
+  in_frontmatter: number;
+}
+
+interface PlannedFileRewrite {
+  oldPath: string;
+  newPath: string;
+  baseVersion: string;
+  newContent: string;
+  edits: TextEdit[];
+}
+
+interface RenamePlan {
+  fromPath: string;
+  toPath: string;
+  isDir: boolean;
+  movedPairs: Array<{ fromPath: string; toPath: string }>;
+  linkStyle: ObsidianLinkStyle;
+  rewrites: PlannedFileRewrite[];
+  totalLinkUpdates: number;
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function parseJsonArray<T>(raw: string | null | undefined): T[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function arraysEqualCaseSensitive(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function normalizeRelInput(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '');
+}
+
+export class NotesLinkIndexService {
+  private readonly db: Database.Database;
+  private readonly docWorkspaces: DocWorkspaceService;
+  private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
+  private notesSync: NotesSyncService | null = null;
+  private readonly unsubscribeEvents: () => void;
+
+  /** Bounded in-memory LRU cache (`sha256` -> UTF-8 markdown text) for fast unlinked-mention scans. */
+  private readonly contentCache = new Map<string, string>();
+  private contentCacheChars = 0;
+
+  /** Tracks vaults that have completed at least one full target-resolution pass since boot. */
+  private readonly resolvedVaults = new Set<string>();
+
+  /** Observable counters so tests can prove unchanged files perform zero parses and zero DB writes. */
+  readonly stats: LinkIndexStats = {
+    filesParsed: 0,
+    cacheHits: 0,
+    skippedUnchanged: 0,
+    dbWrites: 0,
+  };
+
+  constructor(opts: NotesLinkIndexServiceOptions) {
+    this.db = opts.db;
+    this.docWorkspaces = opts.docWorkspaces;
+    this.logger = opts.logger;
+
+    // Live incremental updates from Notes 2 watcher and all explicit DocWorkspaceService mutations.
+    this.unsubscribeEvents = this.docWorkspaces.onWorkspaceEvents((event) => {
+      this.handleWorkspaceEvent(event);
+    });
+
+    // Back Notes 5 `searchNotes(..., { tag })` with the persistent SQLite `note_tags` index.
+    this.docWorkspaces.setTagPathResolver((workspaceId, normalizedTag, pathFilter) => {
+      const ws = this.docWorkspaces.get(workspaceId);
+      if (!ws || ws.kind !== 'notes') return null;
+      this.ensureVaultIndexed(workspaceId);
+      return this.queryPathsForTag(workspaceId, normalizedTag, pathFilter);
+    });
+  }
+
+  attachSyncService(notesSync: NotesSyncService): void {
+    this.notesSync = notesSync;
+  }
+
+  close(): void {
+    this.unsubscribeEvents();
+    this.docWorkspaces.setTagPathResolver(null);
+    this.contentCache.clear();
+    this.contentCacheChars = 0;
+  }
+
+  resetStats(): void {
+    this.stats.filesParsed = 0;
+    this.stats.cacheHits = 0;
+    this.stats.skippedUnchanged = 0;
+    this.stats.dbWrites = 0;
+  }
+
+  private requireNotesVault(vaultId: string): DocWorkspace {
+    const ws = this.docWorkspaces.get(vaultId);
+    if (!ws || ws.kind !== 'notes') {
+      throw new DocWorkspaceNotFoundError(vaultId);
+    }
+    return ws;
+  }
+
+  private cacheContent(sha256: string, text: string): void {
+    if (text.length > MAX_CONTENT_CACHE_CHARS / 4) return;
+    if (this.contentCache.has(sha256)) {
+      // Refresh LRU position.
+      this.contentCache.delete(sha256);
+      this.contentCache.set(sha256, text);
+      return;
+    }
+    while (this.contentCacheChars + text.length > MAX_CONTENT_CACHE_CHARS && this.contentCache.size > 0) {
+      const oldest = this.contentCache.entries().next().value as [string, string] | undefined;
+      if (!oldest) break;
+      this.contentCache.delete(oldest[0]);
+      this.contentCacheChars -= oldest[1].length;
+    }
+    this.contentCache.set(sha256, text);
+    this.contentCacheChars += text.length;
+  }
+
+  private readMarkdownContentCached(absPath: string, knownSha256?: string): { text: string; sha256: string } | null {
+    if (knownSha256) {
+      const hit = this.contentCache.get(knownSha256);
+      if (hit !== undefined) {
+        return { text: hit, sha256: knownSha256 };
+      }
+    }
+    try {
+      const stat = fs.lstatSync(absPath);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_INDEXABLE_NOTE_BYTES) {
+        return null;
+      }
+      const buf = fs.readFileSync(absPath);
+      const sha256 = sha256Buffer(buf);
+      const text = buf.toString('utf8');
+      this.cacheContent(sha256, text);
+      return { text, sha256 };
+    } catch {
+      return null;
+    }
+  }
+
+  // ---- Live Notes 2 Event Integration ---------------------------------------
+
+  private handleWorkspaceEvent(event: NoteVaultEvent): void {
+    const ws = this.docWorkspaces.get(event.vaultId);
+    if (!ws || ws.kind !== 'notes') return;
+
+    try {
+      switch (event.type) {
+        case 'file_changed': {
+          if (isMarkdownPath(event.path)) {
+            const res = this.indexFile(event.vaultId, event.path, {
+              knownSha256: event.version,
+              reResolveTargets: false,
+            });
+            if (res.changed || event.created) {
+              const allFiles = this.listCurrentVaultFilePaths(event.vaultId);
+              if (event.created || res.aliasesChanged) {
+                this.recomputeLinkTargets(event.vaultId, allFiles);
+              } else {
+                this.recomputeLinkTargets(event.vaultId, allFiles, [event.path]);
+              }
+            }
+          } else if (event.created) {
+            // New non-markdown attachment (e.g. image/PDF) may satisfy existing embeds/links.
+            const allFiles = this.listCurrentVaultFilePaths(event.vaultId);
+            this.recomputeLinkTargets(event.vaultId, allFiles);
+          }
+          break;
+        }
+        case 'file_deleted': {
+          const hadMeta = this.deleteIndexedFileRows(event.vaultId, event.path);
+          if (hadMeta || this.resolvedVaults.has(event.vaultId)) {
+            const allFiles = this.listCurrentVaultFilePaths(event.vaultId);
+            this.recomputeLinkTargets(event.vaultId, allFiles);
+          }
+          break;
+        }
+        case 'file_renamed': {
+          this.deleteIndexedFileRows(event.vaultId, event.fromPath);
+          if (isMarkdownPath(event.toPath)) {
+            this.indexFile(event.vaultId, event.toPath, {
+              knownSha256: event.version,
+              reResolveTargets: false,
+            });
+          }
+          const allFiles = this.listCurrentVaultFilePaths(event.vaultId);
+          this.recomputeLinkTargets(event.vaultId, allFiles);
+          break;
+        }
+        case 'vault_resync': {
+          this.ensureVaultIndexed(event.vaultId, { forceResolve: true });
+          break;
+        }
+        default:
+          break;
+      }
+    } catch (err) {
+      this.logger?.warn(
+        { vaultId: event.vaultId, eventType: event.type, err: err instanceof Error ? err.message : String(err) },
+        'notes link index live update failed',
+      );
+    }
+  }
+
+  private listCurrentVaultFilePaths(vaultId: string): string[] {
+    try {
+      const { items } = this.docWorkspaces.listWorkspaceDiskFiles(vaultId);
+      return items.filter((item) => !item.isDir).map((item) => item.relPath);
+    } catch {
+      return [];
+    }
+  }
+
+  private deleteIndexedFileRows(vaultId: string, relPath: string): boolean {
+    const existing = this.db
+      .prepare('SELECT 1 FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?')
+      .get(vaultId, relPath) as { 1: number } | undefined;
+    if (!existing) return false;
+    const tx = this.db.transaction(() => {
+      this.db.prepare('DELETE FROM note_links WHERE workspace_id = ? AND source_path = ?').run(vaultId, relPath);
+      this.db.prepare('DELETE FROM note_tags WHERE workspace_id = ? AND rel_path = ?').run(vaultId, relPath);
+      this.db.prepare('DELETE FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?').run(vaultId, relPath);
+    });
+    tx();
+    this.stats.dbWrites++;
+    return true;
+  }
+
+  // ---- Content-Addressed Single-File & Vault Indexing -----------------------
+
+  /**
+   * Indexes a single Markdown file in `vaultId`.
+   *
+   * **No-op invariant:** when the file's content hash already matches
+   * `note_file_meta.sha256`, returns `{ changed: false, reparsed: false }` with
+   * zero Markdown parsing and zero SQLite writes (and zero disk reads when
+   * `knownSha256` or matching `(size, mtime_ms)` in `doc_files` proves it).
+   */
+  indexFile(
+    vaultId: string,
+    relPathRaw: string,
+    opts?: {
+      knownSha256?: string | undefined;
+      forceHashCheck?: boolean | undefined;
+      reResolveTargets?: boolean | undefined;
+      diskStat?: { absPath: string; size: number; mtimeMs: number } | undefined;
+    },
+  ): { changed: boolean; reparsed: boolean; aliasesChanged: boolean } {
+    const ws = this.requireNotesVault(vaultId);
+    const relPath = normalizeRelInput(relPathRaw);
+    if (!relPath || isObsidianPath(relPath) || !isMarkdownPath(relPath)) {
+      return { changed: false, reparsed: false, aliasesChanged: false };
+    }
+
+    const existingMeta = this.db
+      .prepare('SELECT * FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?')
+      .get(vaultId, relPath) as NoteFileMetaRow | undefined;
+
+    // Fast path 1: caller already supplied a verified `sha256` (e.g. from Notes 2 event).
+    if (opts?.knownSha256 && existingMeta && existingMeta.sha256 === opts.knownSha256) {
+      this.stats.skippedUnchanged++;
+      return { changed: false, reparsed: false, aliasesChanged: false };
+    }
+
+    let absPath: string;
+    let size: number;
+    let mtimeMs: number;
+    if (opts?.diskStat) {
+      absPath = opts.diskStat.absPath;
+      size = opts.diskStat.size;
+      mtimeMs = opts.diskStat.mtimeMs;
+    } else {
+      try {
+        const resolved = this.docWorkspaces.resolveExistingPath(vaultId, relPath);
+        absPath = resolved.absPath;
+      } catch {
+        const deleted = this.deleteIndexedFileRows(vaultId, relPath);
+        return { changed: deleted, reparsed: false, aliasesChanged: deleted };
+      }
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(absPath);
+      } catch {
+        const deleted = this.deleteIndexedFileRows(vaultId, relPath);
+        return { changed: deleted, reparsed: false, aliasesChanged: deleted };
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        const deleted = this.deleteIndexedFileRows(vaultId, relPath);
+        return { changed: deleted, reparsed: false, aliasesChanged: deleted };
+      }
+      size = stat.size;
+      mtimeMs = Math.floor(stat.mtimeMs);
+    }
+
+    if (size > MAX_INDEXABLE_NOTE_BYTES) {
+      return { changed: false, reparsed: false, aliasesChanged: false };
+    }
+
+    // Fast path 2: `doc_files` matches `(size, mtime_ms)` and `note_file_meta.sha256` matches `doc_files.sha256`.
+    if (!opts?.forceHashCheck && existingMeta) {
+      const docFileRow = this.db
+        .prepare('SELECT size, mtime_ms, sha256 FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
+        .get(vaultId, relPath) as { size: number; mtime_ms: number; sha256: string } | undefined;
+      if (
+        docFileRow &&
+        docFileRow.size === size &&
+        docFileRow.mtime_ms === mtimeMs &&
+        docFileRow.sha256 === existingMeta.sha256 &&
+        Math.abs(Date.now() - mtimeMs) >= RECENT_MTIME_GUARD_MS
+      ) {
+        this.stats.skippedUnchanged++;
+        return { changed: false, reparsed: false, aliasesChanged: false };
+      }
+    }
+
+    // Read file bytes once, hash in memory, and short-circuit if unchanged.
+    let buf: Buffer;
+    try {
+      buf = fs.readFileSync(absPath);
+    } catch {
+      const deleted = this.deleteIndexedFileRows(vaultId, relPath);
+      return { changed: deleted, reparsed: false, aliasesChanged: deleted };
+    }
+    const sha256 = sha256Buffer(buf);
+    if (existingMeta && existingMeta.sha256 === sha256) {
+      this.stats.skippedUnchanged++;
+      return { changed: false, reparsed: false, aliasesChanged: false };
+    }
+
+    const text = buf.toString('utf8');
+    this.cacheContent(sha256, text);
+
+    // Content-addressed parse cache lookup by `sha256`.
+    let parsed: ParsedNoteContent;
+    let reparsed = false;
+    const cachedRow = this.db
+      .prepare('SELECT parsed_json FROM note_parsed_cache WHERE sha256 = ?')
+      .get(sha256) as { parsed_json: string } | undefined;
+    if (cachedRow) {
+      try {
+        parsed = JSON.parse(cachedRow.parsed_json) as ParsedNoteContent;
+        this.stats.cacheHits++;
+      } catch {
+        parsed = parseNoteContent(text);
+        reparsed = true;
+        this.stats.filesParsed++;
+      }
+    } else {
+      parsed = parseNoteContent(text);
+      reparsed = true;
+      this.stats.filesParsed++;
+    }
+
+    const prevAliases = existingMeta ? parseJsonArray<string>(existingMeta.aliases_json) : [];
+    const aliasesChanged = !existingMeta || !arraysEqualCaseSensitive(prevAliases, parsed.aliases);
+    const title = noteTitleFromPath(relPath);
+    const now = Date.now();
+
+    // Precompute context match offsets so `getBacklinks` requires zero disk reads.
+    const lineStarts = buildLineStartsFast(text);
+    const linkMatches = parsed.links.map((l) => {
+      const ctx = buildLineContext(text, lineStarts, l.startOffset, l.endOffset);
+      return { link: l, matchStart: ctx.matchStart, matchEnd: ctx.matchEnd, context: ctx.context };
+    });
+
+    const writeTx = this.db.transaction(() => {
+      if (reparsed) {
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO note_parsed_cache (sha256, parsed_json, updated_at)
+             VALUES (?, ?, ?)`,
+          )
+          .run(sha256, JSON.stringify(parsed), now);
+      }
+
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO note_file_meta (
+             workspace_id, rel_path, sha256, title, aliases_json, headings_json, blocks_json, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          vaultId,
+          relPath,
+          sha256,
+          title,
+          JSON.stringify(parsed.aliases),
+          JSON.stringify(parsed.headings),
+          JSON.stringify(parsed.blocks),
+          now,
+        );
+
+      this.db.prepare('DELETE FROM note_tags WHERE workspace_id = ? AND rel_path = ?').run(vaultId, relPath);
+      if (parsed.tags.length > 0) {
+        const insertTag = this.db.prepare(
+          `INSERT OR IGNORE INTO note_tags (workspace_id, rel_path, sha256, tag, source, line)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        for (const t of parsed.tags) {
+          insertTag.run(vaultId, relPath, sha256, t.tag, t.source, t.line);
+        }
+      }
+
+      this.db.prepare('DELETE FROM note_links WHERE workspace_id = ? AND source_path = ?').run(vaultId, relPath);
+      if (linkMatches.length > 0) {
+        const insertLink = this.db.prepare(
+          `INSERT INTO note_links (
+             workspace_id, source_path, sha256, syntax, is_embed, raw_text, raw_target,
+             heading, block_ref, display_text, line, start_offset, end_offset,
+             context, match_start, match_end, target_path, in_frontmatter
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const { link: l, matchStart, matchEnd, context } of linkMatches) {
+          insertLink.run(
+            vaultId,
+            relPath,
+            sha256,
+            l.syntax,
+            l.isEmbed ? 1 : 0,
+            l.rawText,
+            l.rawTarget,
+            l.heading,
+            l.blockRef,
+            l.displayText,
+            l.line,
+            l.startOffset,
+            l.endOffset,
+            context,
+            matchStart,
+            matchEnd,
+            null,
+            l.inFrontmatter ? 1 : 0,
+          );
+        }
+      }
+    });
+    writeTx();
+    this.stats.dbWrites++;
+
+    if (opts?.reResolveTargets !== false && ws.id) {
+      const allFiles = this.listCurrentVaultFilePaths(vaultId);
+      if (aliasesChanged || !existingMeta) {
+        this.recomputeLinkTargets(vaultId, allFiles);
+      } else {
+        this.recomputeLinkTargets(vaultId, allFiles, [relPath]);
+      }
+    }
+
+    return { changed: true, reparsed, aliasesChanged };
+  }
+
+  /**
+   * Reconciles the link & tag index for `vaultId` incrementally against disk.
+   * Unchanged files are skipped without reading or parsing.
+   */
+  ensureVaultIndexed(
+    vaultId: string,
+    opts?: { forceResolve?: boolean | undefined; forceHashCheck?: boolean | undefined },
+  ): {
+    workspace: DocWorkspace;
+    realRoot: string;
+    allFiles: Array<{ relPath: string; absPath: string; size: number; mtimeMs: number }>;
+  } {
+    const ws = this.requireNotesVault(vaultId);
+    const { realRoot, items } = this.docWorkspaces.listWorkspaceDiskFiles(vaultId);
+    const fileItems = items.filter((item) => !item.isDir);
+    const allFilePaths = fileItems.map((item) => item.relPath);
+    const seenMdPaths = new Set<string>();
+
+    const existingMetas = this.db
+      .prepare('SELECT rel_path, sha256 FROM note_file_meta WHERE workspace_id = ?')
+      .all(vaultId) as Array<{ rel_path: string; sha256: string }>;
+    const metaShaByPath = new Map(existingMetas.map((r) => [r.rel_path, r.sha256]));
+
+    const docFiles = this.db
+      .prepare('SELECT rel_path, size, mtime_ms, sha256 FROM doc_files WHERE workspace_id = ?')
+      .all(vaultId) as Array<{ rel_path: string; size: number; mtime_ms: number; sha256: string }>;
+    const docFileByPath = new Map(docFiles.map((r) => [r.rel_path, r]));
+
+    let structuralOrAliasChange = false;
+    const changedSources: string[] = [];
+    const now = Date.now();
+
+    for (const item of fileItems) {
+      if (!isMarkdownPath(item.relPath)) continue;
+      seenMdPaths.add(item.relPath);
+
+      const metaSha = metaShaByPath.get(item.relPath);
+      const docRow = docFileByPath.get(item.relPath);
+      if (
+        !opts?.forceHashCheck &&
+        metaSha &&
+        docRow &&
+        docRow.sha256 === metaSha &&
+        docRow.size === item.size &&
+        docRow.mtime_ms === item.mtimeMs &&
+        Math.abs(now - item.mtimeMs) >= RECENT_MTIME_GUARD_MS
+      ) {
+        this.stats.skippedUnchanged++;
+        continue;
+      }
+
+      const existedBefore = metaSha !== undefined;
+      const res = this.indexFile(vaultId, item.relPath, {
+        forceHashCheck: opts?.forceHashCheck,
+        reResolveTargets: false,
+        diskStat: { absPath: item.absPath, size: item.size, mtimeMs: item.mtimeMs },
+      });
+      if (res.changed) {
+        changedSources.push(item.relPath);
+        if (!existedBefore || res.aliasesChanged) {
+          structuralOrAliasChange = true;
+        }
+      }
+    }
+
+    // Prune deleted Markdown files.
+    for (const oldMeta of existingMetas) {
+      if (!seenMdPaths.has(oldMeta.rel_path)) {
+        this.deleteIndexedFileRows(vaultId, oldMeta.rel_path);
+        structuralOrAliasChange = true;
+      }
+    }
+
+    if (opts?.forceResolve || structuralOrAliasChange || !this.resolvedVaults.has(vaultId)) {
+      this.recomputeLinkTargets(vaultId, allFilePaths);
+      this.resolvedVaults.add(vaultId);
+    } else if (changedSources.length > 0) {
+      this.recomputeLinkTargets(vaultId, allFilePaths, changedSources);
+    }
+
+    return {
+      workspace: ws,
+      realRoot,
+      allFiles: fileItems.map((i) => ({
+        relPath: i.relPath,
+        absPath: i.absPath,
+        size: i.size,
+        mtimeMs: i.mtimeMs,
+      })),
+    };
+  }
+
+  private buildResolutionIndex(vaultId: string, allFilePaths: readonly string[]): VaultResolutionIndex {
+    const aliasRows = this.db
+      .prepare("SELECT rel_path, aliases_json FROM note_file_meta WHERE workspace_id = ? AND aliases_json != '[]'")
+      .all(vaultId) as Array<{ rel_path: string; aliases_json: string }>;
+    const aliasesByPath = new Map<string, readonly string[]>();
+    for (const r of aliasRows) {
+      const list = parseJsonArray<string>(r.aliases_json);
+      if (list.length > 0) {
+        aliasesByPath.set(r.rel_path, list);
+      }
+    }
+    return { files: allFilePaths, aliasesByPath };
+  }
+
+  /**
+   * Resolves `note_links.target_path` in memory against the vault's current file
+   * list and aliases, updating SQLite ONLY for rows whose `target_path` changed.
+   */
+  private recomputeLinkTargets(
+    vaultId: string,
+    allFilePaths: readonly string[],
+    onlySources?: readonly string[],
+  ): void {
+    const index = this.buildResolutionIndex(vaultId, allFilePaths);
+    let rows: Array<{
+      id: number;
+      source_path: string;
+      syntax: NoteBacklinkSyntax;
+      raw_target: string;
+      heading: string | null;
+      block_ref: string | null;
+      target_path: string | null;
+    }>;
+
+    if (onlySources && onlySources.length > 0) {
+      const placeholders = onlySources.map(() => '?').join(',');
+      rows = this.db
+        .prepare(
+          `SELECT id, source_path, syntax, raw_target, heading, block_ref, target_path
+           FROM note_links
+           WHERE workspace_id = ? AND source_path IN (${placeholders})`,
+        )
+        .all(vaultId, ...onlySources) as typeof rows;
+    } else {
+      rows = this.db
+        .prepare(
+          `SELECT id, source_path, syntax, raw_target, heading, block_ref, target_path
+           FROM note_links
+           WHERE workspace_id = ?`,
+        )
+        .all(vaultId) as typeof rows;
+    }
+
+    const updates: Array<{ id: number; targetPath: string | null }> = [];
+    for (const row of rows) {
+      const resolved = resolveObsidianLinkTarget(
+        {
+          syntax: row.syntax,
+          rawTarget: row.raw_target,
+          heading: row.heading,
+          blockRef: row.block_ref,
+        },
+        row.source_path,
+        index,
+      );
+      const nextTarget = resolved?.targetPath ?? null;
+      if (nextTarget !== row.target_path) {
+        updates.push({ id: row.id, targetPath: nextTarget });
+      }
+    }
+
+    if (updates.length === 0) return;
+
+    const tx = this.db.transaction(() => {
+      const stmt = this.db.prepare('UPDATE note_links SET target_path = ? WHERE id = ?');
+      for (const u of updates) {
+        stmt.run(u.targetPath, u.id);
+      }
+    });
+    tx();
+    this.stats.dbWrites++;
+  }
+
+  // ---- Backlinks (Linked + Unlinked Mentions) -------------------------------
+
+  getBacklinks(
+    vaultId: string,
+    targetPathRaw: string,
+    opts?: { includeUnlinked?: boolean | undefined; limit?: number | undefined },
+  ): NoteBacklinksResponse {
+    const { allFiles } = this.ensureVaultIndexed(vaultId);
+    const allFilePaths = allFiles.map((f) => f.relPath);
+    const index = this.buildResolutionIndex(vaultId, allFilePaths);
+
+    const cleanedTarget = normalizeRelInput(targetPathRaw);
+    if (!cleanedTarget || isObsidianPath(cleanedTarget)) {
+      throw new DocWorkspaceValidationError(`Invalid note path: "${targetPathRaw}".`);
+    }
+
+    // Match exact path first (exact case, then case-insensitive), then Obsidian wikilink resolution.
+    let targetPath: string | null = null;
+    if (allFilePaths.includes(cleanedTarget)) {
+      targetPath = cleanedTarget;
+    } else {
+      const lower = cleanedTarget.toLowerCase();
+      const ciHit = allFilePaths.find((p) => p.toLowerCase() === lower);
+      if (ciHit) {
+        targetPath = ciHit;
+      } else {
+        const resolved = resolveObsidianLinkTarget(
+          { syntax: 'wikilink', rawTarget: cleanedTarget, heading: null, blockRef: null },
+          '',
+          index,
+        );
+        targetPath = resolved?.targetPath ?? null;
+      }
+    }
+
+    if (!targetPath) {
+      throw new DocWorkspaceValidationError(`Note not found in vault: "${targetPathRaw}".`);
+    }
+
+    const metaRow = this.db
+      .prepare('SELECT title, aliases_json FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?')
+      .get(vaultId, targetPath) as { title: string; aliases_json: string } | undefined;
+    const targetTitle = metaRow?.title ?? noteTitleFromPath(targetPath);
+    const aliases = parseJsonArray<string>(metaRow?.aliases_json);
+
+    const limit = Math.max(1, Math.min(MAX_BACKLINK_LIMIT, Math.floor(opts?.limit ?? 100)));
+    const includeUnlinked = opts?.includeUnlinked !== false;
+
+    // 1. Linked mentions (excluding self-links, matching Obsidian's Backlinks pane).
+    const linkedRows = this.db
+      .prepare(
+        `SELECT * FROM note_links
+         WHERE workspace_id = ? AND target_path = ? AND source_path != ?
+         ORDER BY source_path ASC, line ASC, start_offset ASC`,
+      )
+      .all(vaultId, targetPath, targetPath) as NoteLinkRow[];
+
+    const linkedGroupsMap = new Map<string, NoteBacklinkFileGroup>();
+    const allLinkedFiles = new Set<string>();
+    let returnedLinked = 0;
+
+    for (const row of linkedRows) {
+      allLinkedFiles.add(row.source_path);
+      if (returnedLinked >= limit) continue;
+      let group = linkedGroupsMap.get(row.source_path);
+      if (!group) {
+        group = {
+          sourcePath: row.source_path,
+          sourceTitle: noteTitleFromPath(row.source_path),
+          sourceVersion: row.sha256,
+          matches: [],
+        };
+        linkedGroupsMap.set(row.source_path, group);
+      }
+      const match: NoteBacklinkMatch = {
+        line: row.line,
+        context: row.context,
+        matchStart: row.match_start,
+        matchEnd: row.match_end,
+        rawText: row.raw_text,
+        syntax: row.syntax,
+        isEmbed: row.is_embed === 1,
+        heading: row.heading,
+        blockRef: row.block_ref,
+        displayText: row.display_text,
+      };
+      group.matches.push(match);
+      returnedLinked++;
+    }
+
+    // 2. Unlinked mentions (title + frontmatter aliases, Markdown target notes only).
+    const unlinkedGroups: NoteUnlinkedMentionFileGroup[] = [];
+    let unlinkedCount = 0;
+    let unlinkedFileCount = 0;
+
+    if (includeUnlinked && isMarkdownPath(targetPath)) {
+      const searchTerms = [targetTitle, ...aliases].filter((t) => t.trim().length > 0);
+      if (searchTerms.length > 0) {
+        const metaShaMap = new Map(
+          (
+            this.db
+              .prepare('SELECT rel_path, sha256 FROM note_file_meta WHERE workspace_id = ?')
+              .all(vaultId) as Array<{ rel_path: string; sha256: string }>
+          ).map((r) => [r.rel_path, r.sha256]),
+        );
+
+        const mdFiles = allFiles
+          .filter((f) => f.relPath !== targetPath && isMarkdownPath(f.relPath))
+          .sort((a, b) => a.relPath.localeCompare(b.relPath));
+
+        let returnedUnlinked = 0;
+        for (const file of mdFiles) {
+          const knownSha = metaShaMap.get(file.relPath);
+          const loaded = this.readMarkdownContentCached(file.absPath, knownSha);
+          if (!loaded) continue;
+          const mentions = findUnlinkedMentions(loaded.text, searchTerms);
+          if (mentions.length === 0) continue;
+
+          unlinkedFileCount++;
+          unlinkedCount += mentions.length;
+
+          if (returnedUnlinked < limit) {
+            const take = mentions.slice(0, limit - returnedUnlinked);
+            unlinkedGroups.push({
+              sourcePath: file.relPath,
+              sourceTitle: noteTitleFromPath(file.relPath),
+              sourceVersion: loaded.sha256,
+              matches: take.map((m) => ({
+                line: m.line,
+                context: m.context,
+                matchStart: m.matchStart,
+                matchEnd: m.matchEnd,
+                matchedText: m.matchedText,
+                matchedTerm: m.matchedTerm,
+              })),
+            });
+            returnedUnlinked += take.length;
+          }
+        }
+      }
+    }
+
+    return {
+      vaultId,
+      targetPath,
+      targetTitle,
+      aliases,
+      linkedCount: linkedRows.length,
+      linkedFileCount: allLinkedFiles.size,
+      unlinkedCount,
+      unlinkedFileCount,
+      linked: [...linkedGroupsMap.values()],
+      unlinked: unlinkedGroups,
+    };
+  }
+
+  // ---- Nested Tags View & Filtering -----------------------------------------
+
+  private queryPathsForTag(vaultId: string, normalizedTag: string, pathFilter: string): Set<string> {
+    const where = ['workspace_id = ?', '(tag = ? OR tag LIKE ?)'];
+    const params: string[] = [vaultId, normalizedTag, `${normalizedTag}/%`];
+    if (pathFilter) {
+      where.push('(rel_path = ? OR rel_path LIKE ?)');
+      params.push(pathFilter, `${pathFilter}/%`);
+    }
+    const rows = this.db
+      .prepare(`SELECT DISTINCT rel_path FROM note_tags WHERE ${where.join(' AND ')}`)
+      .all(...params) as Array<{ rel_path: string }>;
+    return new Set(rows.map((r) => r.rel_path));
+  }
+
+  getTags(vaultId: string, filterTagRaw?: string): VaultTagsResponse {
+    this.ensureVaultIndexed(vaultId);
+
+    let normalizedFilter: string | null = null;
+    if (filterTagRaw && filterTagRaw.trim()) {
+      normalizedFilter = normalizeNoteTag(filterTagRaw);
+      if (!normalizedFilter) {
+        throw new DocWorkspaceValidationError(`Invalid tag filter: "${filterTagRaw}".`);
+      }
+    }
+
+    const rows = this.db
+      .prepare('SELECT rel_path, tag FROM note_tags WHERE workspace_id = ?')
+      .all(vaultId) as Array<{ rel_path: string; tag: string }>;
+
+    const totalFilesByTag = new Map<string, Set<string>>();
+    const directFilesByTag = new Map<string, Set<string>>();
+    const occurrencesByTag = new Map<string, number>();
+
+    for (const row of rows) {
+      let directSet = directFilesByTag.get(row.tag);
+      if (!directSet) {
+        directSet = new Set();
+        directFilesByTag.set(row.tag, directSet);
+      }
+      directSet.add(row.rel_path);
+
+      // Roll up `#a/b/c` into `#a`, `#a/b`, and `#a/b/c` with unique file counts.
+      const parts = row.tag.split('/');
+      let prefix = '';
+      for (let i = 0; i < parts.length; i++) {
+        prefix = i === 0 ? parts[0]! : `${prefix}/${parts[i]!}`;
+        let totalSet = totalFilesByTag.get(prefix);
+        if (!totalSet) {
+          totalSet = new Set();
+          totalFilesByTag.set(prefix, totalSet);
+        }
+        totalSet.add(row.rel_path);
+        occurrencesByTag.set(prefix, (occurrencesByTag.get(prefix) ?? 0) + 1);
+      }
+    }
+
+    const tags: VaultTagItem[] = [...totalFilesByTag.entries()]
+      .map(([tag, fileSet]) => ({
+        tag,
+        count: fileSet.size,
+        directCount: directFilesByTag.get(tag)?.size ?? 0,
+        occurrenceCount: occurrencesByTag.get(tag) ?? 0,
+      }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+
+    const response: VaultTagsResponse = { vaultId, tags };
+    if (normalizedFilter) {
+      response.filteredTag = normalizedFilter;
+      response.matchingPaths = [...(totalFilesByTag.get(normalizedFilter) ?? [])].sort((a, b) =>
+        a.localeCompare(b),
+      );
+    }
+    return response;
+  }
+
+  // ---- Quick Switcher Note Index --------------------------------------------
+
+  listIndexNotes(vaultId: string): VaultIndexNotesResponse {
+    const { allFiles } = this.ensureVaultIndexed(vaultId);
+
+    const metaRows = this.db
+      .prepare('SELECT rel_path, title, aliases_json FROM note_file_meta WHERE workspace_id = ?')
+      .all(vaultId) as Array<{ rel_path: string; title: string; aliases_json: string }>;
+    const metaByPath = new Map(
+      metaRows.map((r) => [r.rel_path, { title: r.title, aliases: parseJsonArray<string>(r.aliases_json) }]),
+    );
+
+    const tagRows = this.db
+      .prepare('SELECT DISTINCT rel_path, tag FROM note_tags WHERE workspace_id = ? ORDER BY tag ASC')
+      .all(vaultId) as Array<{ rel_path: string; tag: string }>;
+    const tagsByPath = new Map<string, string[]>();
+    for (const r of tagRows) {
+      let arr = tagsByPath.get(r.rel_path);
+      if (!arr) {
+        arr = [];
+        tagsByPath.set(r.rel_path, arr);
+      }
+      arr.push(r.tag);
+    }
+
+    const notes: VaultIndexNoteItem[] = allFiles
+      .map((file) => {
+        const meta = metaByPath.get(file.relPath);
+        const isMd = isMarkdownPath(file.relPath);
+        return {
+          path: file.relPath,
+          title: meta?.title ?? noteTitleFromPath(file.relPath),
+          aliases: meta?.aliases ?? [],
+          tags: tagsByPath.get(file.relPath) ?? [],
+          isMarkdown: isMd,
+          mtimeMs: file.mtimeMs,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isMarkdown !== b.isMarkdown) return a.isMarkdown ? -1 : 1;
+        if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+        return a.path.localeCompare(b.path);
+      });
+
+    return { vaultId, notes };
+  }
+
+  // ---- Link-Updating Rename / Move & Single Undo ----------------------------
+
+  private computeRenamePlan(
+    vaultId: string,
+    fromPathRaw: string,
+    toPathRaw: string,
+    updateLinks: boolean,
+  ): RenamePlan {
+    const { realRoot, allFiles } = this.ensureVaultIndexed(vaultId);
+
+    if (isObsidianPath(fromPathRaw) || isObsidianPath(toPathRaw)) {
+      throw new DocWorkspaceValidationError(
+        'Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.',
+      );
+    }
+
+    const from = this.docWorkspaces.resolveExistingPath(vaultId, fromPathRaw);
+    if (!from.relPath) {
+      throw new DocWorkspaceValidationError('Cannot rename the vault root.');
+    }
+    const to = this.docWorkspaces.resolveCreatablePath(vaultId, toPathRaw);
+    if (!to.relPath) {
+      throw new DocWorkspaceValidationError('Destination path is required.');
+    }
+    if (from.relPath === to.relPath) {
+      throw new DocWorkspaceValidationError('Source and destination paths are identical.');
+    }
+    if (fs.existsSync(to.absPath)) {
+      throw new DocWorkspaceValidationError(`Destination already exists: ${to.relPath}`);
+    }
+
+    const fromStat = fs.lstatSync(from.absPath);
+    const isDir = fromStat.isDirectory();
+    if (!isDir && !fromStat.isFile()) {
+      throw new DocWorkspaceValidationError('Only regular files and directories can be renamed.');
+    }
+    if (isDir && (to.relPath === from.relPath || to.relPath.startsWith(`${from.relPath}/`))) {
+      throw new DocWorkspaceValidationError('Cannot move a folder inside itself.');
+    }
+
+    const movedPairs: Array<{ fromPath: string; toPath: string }> = [];
+    if (isDir) {
+      const prefix = `${from.relPath}/`;
+      for (const f of allFiles) {
+        if (f.relPath.startsWith(prefix)) {
+          movedPairs.push({
+            fromPath: f.relPath,
+            toPath: `${to.relPath}/${f.relPath.slice(prefix.length)}`,
+          });
+        }
+      }
+    } else {
+      movedPairs.push({ fromPath: from.relPath, toPath: to.relPath });
+    }
+
+    const obsidianConfig = readObsidianVaultConfig(realRoot);
+    const newLinkFormat = readObsidianLinkFormat(realRoot);
+    const linkStyle = obsidianConfig.linkStyle;
+
+    if (!updateLinks || movedPairs.length === 0) {
+      return {
+        fromPath: from.relPath,
+        toPath: to.relPath,
+        isDir,
+        movedPairs,
+        linkStyle,
+        rewrites: [],
+        totalLinkUpdates: 0,
+      };
+    }
+
+    const movedMap = new Map(movedPairs.map((p) => [p.fromPath, p.toPath]));
+    const allFilePaths = allFiles.map((f) => f.relPath);
+    const fileAbsByRel = new Map(allFiles.map((f) => [f.relPath, f.absPath]));
+    const preIndex = this.buildResolutionIndex(vaultId, allFilePaths);
+    const postRenameFiles = allFilePaths.map((p) => movedMap.get(p) ?? p);
+
+    // Gather every candidate Markdown file that may need link rewriting:
+    // 1. Every source note linking to any moved target path.
+    // 2. Every moved Markdown note whose parent folder changed (for outgoing relative Markdown links).
+    const candidateSources = new Set<string>();
+    const movedTargets = [...movedMap.keys()];
+    if (movedTargets.length > 0) {
+      const chunkSize = 400;
+      for (let i = 0; i < movedTargets.length; i += chunkSize) {
+        const slice = movedTargets.slice(i, i + chunkSize);
+        const placeholders = slice.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT DISTINCT source_path FROM note_links
+             WHERE workspace_id = ? AND target_path IN (${placeholders})`,
+          )
+          .all(vaultId, ...slice) as Array<{ source_path: string }>;
+        for (const r of rows) {
+          candidateSources.add(r.source_path);
+        }
+      }
+    }
+    for (const pair of movedPairs) {
+      if (isMarkdownPath(pair.fromPath) && parentDirOf(pair.fromPath) !== parentDirOf(pair.toPath)) {
+        candidateSources.add(pair.fromPath);
+      }
+    }
+
+    const rewrites: PlannedFileRewrite[] = [];
+    let totalLinkUpdates = 0;
+
+    for (const srcPath of [...candidateSources].sort((a, b) => a.localeCompare(b))) {
+      if (!isMarkdownPath(srcPath)) continue;
+      const absPath = fileAbsByRel.get(srcPath) ?? path.join(realRoot, srcPath);
+      let buf: Buffer;
+      try {
+        buf = fs.readFileSync(absPath);
+      } catch {
+        continue;
+      }
+      const baseVersion = sha256Buffer(buf);
+      const content = buf.toString('utf8');
+      const parsed = parseNoteContent(content);
+
+      const newSrcPath = movedMap.get(srcPath) ?? srcPath;
+      const srcFolderChanged = parentDirOf(srcPath) !== parentDirOf(newSrcPath);
+      const edits: TextEdit[] = [];
+
+      for (const link of parsed.links) {
+        // Same-note `#heading` / `#^block` links never embed the filename and stay valid.
+        if (!link.rawTarget && (link.heading || link.blockRef)) continue;
+
+        const resolved = resolveObsidianLinkTarget(link, srcPath, preIndex);
+        if (!resolved) continue;
+
+        const oldTarget = resolved.targetPath;
+        const newTarget = movedMap.get(oldTarget) ?? oldTarget;
+        const targetMoved = movedMap.has(oldTarget);
+        const needsRelativeRebase = srcFolderChanged && link.syntax === 'markdown' && !targetMoved;
+
+        if (!targetMoved && !needsRelativeRebase) continue;
+
+        const replacement = computeRewrittenLink({
+          link,
+          oldTargetPath: oldTarget,
+          newTargetPath: newTarget,
+          newSourcePath: newSrcPath,
+          postRenameFiles,
+          linkStyle: needsRelativeRebase ? 'markdown' : linkStyle,
+          newLinkFormat,
+          matchedByAlias: resolved.matchedByAlias,
+        });
+
+        if (replacement !== link.rawText) {
+          edits.push({
+            startOffset: link.startOffset,
+            endOffset: link.endOffset,
+            replacement,
+            line: link.line,
+            before: link.rawText,
+          });
+        }
+      }
+
+      if (edits.length > 0) {
+        const newContent = applyTextEdits(content, edits);
+        if (newContent !== content) {
+          rewrites.push({
+            oldPath: srcPath,
+            newPath: newSrcPath,
+            baseVersion,
+            newContent,
+            edits,
+          });
+          totalLinkUpdates += edits.length;
+        }
+      }
+    }
+
+    return {
+      fromPath: from.relPath,
+      toPath: to.relPath,
+      isDir,
+      movedPairs,
+      linkStyle,
+      rewrites,
+      totalLinkUpdates,
+    };
+  }
+
+  previewRename(vaultId: string, fromPathRaw: string, toPathRaw: string): NoteRenamePreviewResponse {
+    const plan = this.computeRenamePlan(vaultId, fromPathRaw, toPathRaw, true);
+    const affectedNotes: NoteRenameAffectedNotePreview[] = plan.rewrites.map((rw) => ({
+      path: rw.oldPath,
+      linkCount: rw.edits.length,
+      samples: rw.edits.slice(0, 5).map((e) => ({
+        line: e.line,
+        before: e.before,
+        after: e.replacement,
+      })),
+    }));
+
+    return {
+      fromPath: plan.fromPath,
+      toPath: plan.toPath,
+      isDir: plan.isDir,
+      movedFileCount: plan.movedPairs.length,
+      affectedNoteCount: affectedNotes.length,
+      totalLinkUpdates: plan.totalLinkUpdates,
+      linkStyle: plan.linkStyle,
+      affectedNotes,
+    };
+  }
+
+  /**
+   * Executes a file or folder rename/move together with inbound (and folder-move
+   * outgoing relative) link updates as ONE versioned change (`changeId` = `turn_id`
+   * in `doc_file_versions`) and ONE scoped git commit.
+   */
+  async executeRename(
+    vaultId: string,
+    fromPathRaw: string,
+    toPathRaw: string,
+    opts?: { updateLinks?: boolean | undefined },
+  ): Promise<NoteRenameResponse> {
+    const updateLinks = opts?.updateLinks !== false;
+    const plan = this.computeRenamePlan(vaultId, fromPathRaw, toPathRaw, updateLinks);
+    const changeId = `rename_${crypto.randomUUID()}`;
+
+    // 1. Perform the file/folder rename under `changeId`.
+    this.docWorkspaces.rename(vaultId, plan.fromPath, plan.toPath, {
+      actor: 'user',
+      turnId: changeId,
+    });
+
+    // 2. Rewrite every affected note under the exact same `changeId` so one undo reverts all.
+    const updatedNotePaths: string[] = [];
+    for (const rw of plan.rewrites) {
+      await this.docWorkspaces.saveTextFile(vaultId, rw.newPath, rw.newContent, rw.baseVersion, {
+        actor: 'user',
+        chatId: null,
+        turnId: changeId,
+        toolUseId: null,
+      });
+      updatedNotePaths.push(rw.newPath);
+    }
+
+    // 3. Immediately refresh the link index so subsequent backlinks/tags queries reflect the rename.
+    this.ensureVaultIndexed(vaultId, { forceResolve: true });
+
+    // 4. Create ONE scoped git commit containing only the renamed path(s) and updated notes.
+    let commitSha: string | null = null;
+    if (this.notesSync) {
+      const touchedPaths: string[] = [];
+      for (const pair of plan.movedPairs) {
+        touchedPaths.push(pair.fromPath, pair.toPath);
+      }
+      for (const p of updatedNotePaths) {
+        touchedPaths.push(p);
+      }
+      const linkSuffix =
+        updatedNotePaths.length > 0
+          ? ` (updated links in ${updatedNotePaths.length} ${updatedNotePaths.length === 1 ? 'note' : 'notes'})`
+          : '';
+      const commitMsg = `Rename ${plan.fromPath} → ${plan.toPath}${linkSuffix}`;
+      commitSha = await this.notesSync.commitScopedPaths(vaultId, touchedPaths, commitMsg);
+    }
+
+    return {
+      ok: true,
+      changeId,
+      fromPath: plan.fromPath,
+      toPath: plan.toPath,
+      isDir: plan.isDir,
+      movedFileCount: plan.movedPairs.length,
+      updatedNotePaths,
+      totalLinkUpdates: plan.totalLinkUpdates,
+      linkStyle: plan.linkStyle,
+      commitSha,
+    };
+  }
+
+  /**
+   * Undoes a versioned vault change (`changeId` returned by `executeRename`) in
+   * one operation, restoring original path(s) and every rewritten note, syncing
+   * the link index, and recording one clean revert git commit when git-backed.
+   */
+  async undoChange(
+    vaultId: string,
+    changeId: string,
+    opts?: { confirmConflicts?: boolean | undefined },
+  ): Promise<UndoVaultChangeResponse> {
+    this.requireNotesVault(vaultId);
+    const trimmedId = changeId.trim();
+    if (!trimmedId) {
+      throw new DocWorkspaceValidationError('Change id is required.');
+    }
+
+    const res = await this.docWorkspaces.undoWorkspaceChange(vaultId, trimmedId, {
+      confirmConflicts: opts?.confirmConflicts,
+      actor: 'user',
+    });
+
+    this.ensureVaultIndexed(vaultId, { forceResolve: true });
+
+    let commitSha: string | null = null;
+    if (res.ok && res.touchedPaths.length > 0 && this.notesSync) {
+      commitSha = await this.notesSync.commitScopedPaths(
+        vaultId,
+        res.touchedPaths,
+        `Undo vault rename (${res.restoredPaths.length} ${res.restoredPaths.length === 1 ? 'file' : 'files'} restored)`,
+      );
+    }
+
+    return {
+      ok: res.ok,
+      changeId: res.changeId,
+      restoredPaths: res.restoredPaths,
+      skippedConflicts: res.skippedConflicts,
+      commitSha,
+    };
+  }
+}
+
+function buildLineStartsFast(source: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < source.length; i++) {
+    if (source.charCodeAt(i) === 10) {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}

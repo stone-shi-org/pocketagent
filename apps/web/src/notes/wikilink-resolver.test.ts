@@ -161,6 +161,22 @@ describe('resolveWikilinkTarget', () => {
       displayText: 'Create Me',
     });
   });
+
+  it('resolves frontmatter aliases as fallback while letting exact filenames win (PA-193)', () => {
+    const aliases = new Map<string, readonly string[]>([
+      ['Topics/Architecture.md', ['System Design', 'Welcome']],
+    ]);
+    // Alias matches when no file has that basename
+    expect(resolveWikilinkTarget('System Design', VAULT_ENTRIES, 'Welcome.md', aliases)).toMatchObject({
+      resolved: true,
+      path: 'Topics/Architecture.md',
+    });
+    // Exact filename `Welcome.md` beats another note's alias `"Welcome"`
+    expect(resolveWikilinkTarget('Welcome', VAULT_ENTRIES, 'Topics/Architecture.md', aliases)).toMatchObject({
+      resolved: true,
+      path: 'Welcome.md',
+    });
+  });
 });
 
 describe('resolveRelativeVaultHref', () => {

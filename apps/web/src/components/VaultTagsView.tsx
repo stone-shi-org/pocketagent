@@ -1,0 +1,133 @@
+import { useMemo, useState } from 'react';
+import type { VaultTagItem } from '@pocketagent/protocol';
+import { buildTagTree, filterTagTree, type TagSortMode, type TagTreeNode } from '../notes/tag-tree.js';
+import { Icon } from './Icon.js';
+
+interface Props {
+  tags: readonly VaultTagItem[];
+  loading: boolean;
+  activeTag: string | null;
+  onSelectTag: (tag: string) => void;
+  onClearTag: () => void;
+}
+
+/**
+ * PA-193 (Notes 6): Nested `#a/b` Tags view for the vault sidebar with unique
+ * note counts, filter input, sort toggle, and click-to-filter integration.
+ */
+export function VaultTagsView({
+  tags,
+  loading,
+  activeTag,
+  onSelectTag,
+  onClearTag,
+}: Props): JSX.Element {
+  const [filter, setFilter] = useState('');
+  const [sortBy, setSortBy] = useState<TagSortMode>('count');
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+
+  const tree = useMemo(() => buildTagTree(tags, sortBy), [tags, sortBy]);
+  const visibleTree = useMemo(() => filterTagTree(tree, filter), [tree, filter]);
+
+  const toggleNode = (fullTag: string): void => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(fullTag)) next.delete(fullTag);
+      else next.add(fullTag);
+      return next;
+    });
+  };
+
+  const renderNode = (node: TagTreeNode, depth: number): JSX.Element => {
+    const hasChildren = node.children.length > 0;
+    const isCollapsed = !filter.trim() && collapsed.has(node.fullTag);
+    const isActive = activeTag === node.fullTag;
+
+    return (
+      <div key={node.fullTag} className="vault-tag-branch">
+        <div
+          className={`vault-tag-row${isActive ? ' active' : ''}`}
+          style={{ paddingLeft: `${8 + depth * 14}px` }}
+        >
+          {hasChildren ? (
+            <button
+              type="button"
+              className="vault-tag-caret-btn"
+              onClick={() => toggleNode(node.fullTag)}
+              aria-label={isCollapsed ? `Expand #${node.fullTag}` : `Collapse #${node.fullTag}`}
+              aria-expanded={!isCollapsed}
+            >
+              <Icon
+                name="chevron-down"
+                size={13}
+                className={`project-caret${isCollapsed ? ' closed' : ''}`}
+              />
+            </button>
+          ) : (
+            <span className="vault-tag-caret-spacer" aria-hidden="true" />
+          )}
+
+          <button
+            type="button"
+            className="vault-tag-select-btn"
+            onClick={() => (isActive ? onClearTag() : onSelectTag(node.fullTag))}
+            title={`Filter notes by #${node.fullTag} (${node.count} ${node.count === 1 ? 'note' : 'notes'})`}
+          >
+            <span className="vault-tag-name">
+              <span className="vault-tag-hash">#</span>
+              {depth === 0 ? node.fullTag : node.segment}
+            </span>
+            <span className="project-count">{node.count}</span>
+          </button>
+        </div>
+
+        {hasChildren && !isCollapsed && node.children.map((child) => renderNode(child, depth + 1))}
+      </div>
+    );
+  };
+
+  return (
+    <div className="vault-tags-view">
+      <div className="vault-tags-controls">
+        <input
+          type="search"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          placeholder="Filter tags…"
+          aria-label="Filter vault tags"
+        />
+        <button
+          type="button"
+          className="notes-btn small"
+          onClick={() => setSortBy((prev) => (prev === 'count' ? 'name' : 'count'))}
+          title={sortBy === 'count' ? 'Sorted by count; click to sort A–Z' : 'Sorted A–Z; click to sort by count'}
+        >
+          {sortBy === 'count' ? 'Count' : 'A–Z'}
+        </button>
+      </div>
+
+      {activeTag && (
+        <div className="vault-active-tag-bar">
+          <span>
+            Filtering by <strong>#{activeTag}</strong>
+          </span>
+          <button type="button" className="notes-link-btn" onClick={onClearTag}>
+            Clear
+          </button>
+        </div>
+      )}
+
+      <div className="vault-tags-scroll" role="tree" aria-label="Vault tags">
+        {loading && tags.length === 0 ? (
+          <div className="project-empty">Loading tags…</div>
+        ) : visibleTree.length === 0 ? (
+          <div className="project-empty">
+            {tags.length === 0 ? 'No tags in this vault yet.' : 'No matching tags.'}
+          </div>
+        ) : (
+          visibleTree.map((node) => renderNode(node, 0))
+        )}
+      </div>
+    </div>
+  );
+}

@@ -2389,7 +2389,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -2426,7 +2426,7 @@ actionable message), a `15 s` periodic rescan timer takes over (never a silent s
 `POST /api/notes/vaults/:id/rescan` triggers an immediate rescan and retries live watching.
 Reconciled changes run through `ensureFileFresh` (reindexing `doc_chunks`/FTS5, scheduling
 embeddings when `indexMode === 'embeddings'`, recording `'external'` versions/moves/tombstones, and
-exposing `onWorkspaceEvents` for Notes 6's future link index). Vault-scoped events
+exposing `onWorkspaceEvents` for the Notes 6 link & tag index). Vault-scoped events
 (`connected`, `file_changed`, `file_deleted`, `file_renamed`, `tree_changed`, `watcher_status`,
 `vault_resync`) stream over SSE at `GET /api/notes/vaults/:id/events` (`openSseStream` with `15 s`
 heartbeats and a `preClose` shutdown hook; zero `PROTOCOL_VERSION` bump; proxied unbuffered through
@@ -2535,6 +2535,35 @@ into the repo, accepted only on `/mcp`, restricted via `McpClientIdentity.allowe
 disclosed on every visit via `SessionInfo.notesMcpAttached` (`TopbarDisclosureBadge` `"Notes
 search"` in `AgentPane`). Auto-attach for other coding agents (`codex`, `opencode`, `pi`, `agy`) is
 tracked as a follow-up since each needs its own config mechanism.
+
+**Server-side link & tag index, backlinks, tags view, quick switcher, and link-updating rename (PA-193).**
+`apps/server/src/notes/link-parser.ts` and `apps/server/src/notes/link-index.ts`
+(`NotesLinkIndexService`) maintain a derived, content-addressed link and tag index per Notes vault
+in SQLite (`note_file_meta`, `note_tags`, `note_links`, `note_parsed_cache` — never written into the
+vault or `.obsidian/`). Indexing short-circuits on unchanged `(mtimeMs, sizeBytes)` and reuses
+`note_parsed_cache` on matching `sha256` so re-indexing an unchanged file is strictly a no-op; live
+updates subscribe to Notes 2 `docWorkspaces.onWorkspaceEvents` and back Notes 5 `searchNotes` tag
+filtering via `DocWorkspaceService.setTagPathResolver`. The parser covers wikilinks (`[[target]]`,
+`[[target|alias]]`, `[[target#heading]]`, `[[target#^block]]`, escaped table `\|`), embeds
+(`![[...]]`), markdown links/embeds, inline `#tags`, and YAML frontmatter `tags:` / `aliases:` /
+wikilinks, skipping fenced code blocks and inline code, and resolving targets under Obsidian's rules
+(shortest unique path, case-insensitive stem, aliases, and non-markdown assets). Six routes under
+`/api/notes/vaults/:id/*` (`GET backlinks`, `GET tags`, `GET index/notes`, `POST rename/preview`,
+`POST rename`, `POST changes/:changeId/undo`, zero `PROTOCOL_VERSION` bump) power the collapsible
+Backlinks panel (`VaultBacklinksPanel.tsx`, linked and unlinked mentions with context lines), nested
+`Files | Tags` sidebar view (`VaultTagsView.tsx`, `#a/b` counts + click-to-filter, plus clickable
+`#tag` pills in Read mode and the Properties card), current-vault `Ctrl/Cmd+O` Quick Switcher
+(`VaultQuickSwitcher.tsx`, fuzzy over titles, aliases, and paths via `fuzzy-match.ts`), and
+link-updating rename/move (`VaultFileTree.tsx` + `NotesVaultPage.tsx`). Renaming or moving a note
+previews affected note/link counts and sample rewrites, respects `.obsidian/app.json` link style
+(read-only `readObsidianLinkFormat`), rewrites inbound links (and outgoing relative markdown links
+when moving folders), records the move and all link edits under **one** `changeId` in
+`doc_file_versions` (undone atomically by `DocWorkspaceService.undoWorkspaceChange`), and commits
+only the affected paths in **one** git commit (`NotesSyncService.commitScopedPaths`). Agents get
+read-only `get_backlinks` in both Pocket Agent tools (`PARALLEL_SAFE_TOOLS`, `readOnly: true`,
+nonce-fenced snippets) and `/mcp` next to `search_notes` (`NOTES_MCP_TOOL_NAMES = ['list_vaults',
+'search_notes', 'get_backlinks', 'read_note']`, scope `read`, `readOnly: true`, included in
+auto-attached Claude vault sessions), with zero MCP write/rename/undo tools.
 
 ### The composer's fourth row
 
@@ -4339,6 +4368,21 @@ These are load-bearing. Several were bugs first.
   session exit/kill, and disclosed on every visit via `SessionInfo.notesMcpAttached`. Asserted in
   `apps/server/tests/notes-search.test.ts`, `apps/server/tests/mcp-server.test.ts`,
   `apps/hub/tests/proxy-allowlist.test.ts`, and `apps/web/src/components/TopbarDisclosureBadge.test.tsx`.
+- **Notes link/tag index stays derived in SQLite, no-ops on unchanged files, performs link-updating
+  renames as one undoable change + one scoped git commit, and exposes only read-only `get_backlinks`
+  to agents** (PA-193). Derived index tables (`note_file_meta`, `note_tags`, `note_links`,
+  `note_parsed_cache`) live exclusively in `pocketagent.db` (never inside any vault or `.obsidian/`).
+  Re-indexing checks `(mtimeMs, sizeBytes)` and content-addressed `sha256` (`note_parsed_cache`) so
+  unchanged files are a strict no-op. Link-updating renames/moves respect `.obsidian/app.json`
+  (`useMarkdownLinks` / `newLinkFormat`, read-only), record the move plus every rewritten file under
+  a single `changeId` undone atomically via `POST /api/notes/vaults/:id/changes/:changeId/undo`, and
+  stage only affected paths into one git commit (`NotesSyncService.commitScopedPaths`).
+  `get_backlinks` is strictly `readOnly: true` in Pocket Agent tools and on `/mcp` (scope `read`,
+  part of `NOTES_MCP_TOOL_NAMES`); rename/undo routes are excluded from `/mcp` and
+  `isAllowedProvisionRoute`. Asserted in `apps/server/tests/notes-link-index.test.ts`,
+  `apps/server/tests/mcp-server.test.ts`, `apps/server/tests/planner-tools.test.ts`,
+  `apps/hub/tests/proxy-allowlist.test.ts`, `apps/web/src/notes/fuzzy-match.test.ts`,
+  `apps/web/src/notes/tag-tree.test.ts`, and `apps/web/src/notes/wikilink-resolver.test.ts`.
 - **The browser never supplies an executable or argv.** Adoption and resume both take their
   `cwd` from the server-validated target. **PA-68 extends this to installing one**, which is the
   sharpest case yet: `POST /api/agents/install` takes an id out of a closed set plus an *action*

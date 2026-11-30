@@ -26,6 +26,8 @@ export interface NoteRenderContext {
   resolveDownloadUrl: (relPath: string, inline?: boolean) => string;
   /** Pre-fetched markdown content keyed by vault-relative path for `![[note]]` embeds. */
   embeddedNotes?: ReadonlyMap<string, string>;
+  /** PA-193: Frontmatter aliases keyed by vault-relative path for alias wikilink resolution. */
+  aliasesByPath?: ReadonlyMap<string, readonly string[]>;
   /** Internal cycle guard for nested transclusions. */
   visitedPaths?: ReadonlySet<string>;
   /** Internal nesting depth (capped at MAX_EMBED_DEPTH). */
@@ -161,7 +163,7 @@ export function createNoteMarked(
     renderer(token) {
       const { inner } = token as ObsidianEmbedToken;
       const parsed = parseWikilinkInner(inner);
-      const resolved = resolveWikilinkTarget(inner, ctx.entries, ctx.sourcePath);
+      const resolved = resolveWikilinkTarget(inner, ctx.entries, ctx.sourcePath, ctx.aliasesByPath);
 
       if (!resolved.resolved) {
         const target = parsed.targetPath || inner;
@@ -257,7 +259,7 @@ export function createNoteMarked(
     renderer(token) {
       const { inner } = token as ObsidianWikilinkToken;
       const parsed = parseWikilinkInner(inner);
-      const resolved = resolveWikilinkTarget(inner, ctx.entries, ctx.sourcePath);
+      const resolved = resolveWikilinkTarget(inner, ctx.entries, ctx.sourcePath, ctx.aliasesByPath);
 
       if (resolved.resolved) {
         const headingAttr = resolved.heading ? ` data-note-heading="${escapeHtml(resolved.heading)}"` : '';

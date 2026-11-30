@@ -7,12 +7,16 @@ import {
   type DocFilePreviewResponse,
   type DocTrashEntry,
   type DocWorkspaceIndexMode,
+  type NoteBacklinksResponse,
   type NoteDocumentResponse,
+  type NoteRenamePreviewResponse,
   type NoteSelectionContext,
   type NoteVaultEvent,
   type NoteVaultInfo,
   type NoteVersionConflictDetail,
+  type VaultIndexNoteItem,
   type VaultSyncStatus,
+  type VaultTagItem,
   type VaultWatcherStatus,
   type VaultWorktreeInfo,
 } from '@pocketagent/protocol';
@@ -24,9 +28,12 @@ import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDial
 import { Icon } from '../components/Icon.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
+import { VaultBacklinksPanel } from '../components/VaultBacklinksPanel.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree } from '../components/VaultFileTree.js';
+import { VaultQuickSwitcher } from '../components/VaultQuickSwitcher.js';
+import { VaultTagsView } from '../components/VaultTagsView.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
@@ -215,15 +222,41 @@ export function NotesVaultPage({
   const [pendingEmbeddingsDisclosure, setPendingEmbeddingsDisclosure] = useState(false);
   const [updatingIndexMode, setUpdatingIndexMode] = useState(false);
 
+  // PA-193 (Notes 6): Link index — Backlinks panel, Tags view, Quick Switcher, and link-updating rename Undo
+  const [sidebarTab, setSidebarTab] = useState<'files' | 'tags'>('files');
+  const [vaultTags, setVaultTags] = useState<VaultTagItem[]>([]);
+  const [loadingTags, setLoadingTags] = useState(false);
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [tagMatchingPaths, setTagMatchingPaths] = useState<Set<string> | null>(null);
+  const [indexNotes, setIndexNotes] = useState<VaultIndexNoteItem[]>([]);
+  const [loadingIndexNotes, setLoadingIndexNotes] = useState(false);
+  const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [recentNotePaths, setRecentNotePaths] = useState<string[]>([]);
+  const [backlinks, setBacklinks] = useState<NoteBacklinksResponse | null>(null);
+  const [loadingBacklinks, setLoadingBacklinks] = useState(false);
+  const [backlinksError, setBacklinksError] = useState<string | null>(null);
+  const [backlinksOpen, setBacklinksOpen] = useState(false);
+  const [lastRenameUndo, setLastRenameUndo] = useState<{
+    changeId: string;
+    fromPath: string;
+    toPath: string;
+    isDir: boolean;
+    affectedCount: number;
+    linkCount: number;
+  } | null>(null);
+  const [undoingRename, setUndoingRename] = useState(false);
+
   // Refs for serialized debounced autosave (prevents self-conflicts when typing fast)
   const versionRef = useRef<string | null>(null);
   const savedContentRef = useRef<string>('');
   const draftRef = useRef<string>('');
   const activePathRef = useRef<string | null>(null);
+  const activeTagRef = useRef<string | null>(null);
   const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
   const needsResaveRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const treeRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const backlinksRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const conflictRef = useRef(false);
   const compareOpenRef = useRef(false);
   const modeRef = useRef<'read' | 'edit'>('read');
@@ -234,6 +267,7 @@ export function NotesVaultPage({
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   draftRef.current = draft;
+  activeTagRef.current = activeTag;
   conflictRef.current = conflict !== null;
   compareOpenRef.current = compareOpen;
   modeRef.current = mode;
@@ -283,6 +317,67 @@ export function NotesVaultPage({
     void loadWorktrees();
   }, [api, vaultId, loadWorktrees]);
 
+  const loadLinkIndexData = useCallback(async () => {
+    setLoadingTags(true);
+    setLoadingIndexNotes(true);
+    try {
+      const currentTag = activeTagRef.current;
+      const [tagsRes, indexRes] = await Promise.all([
+        api.getVaultTags(vaultId, currentTag ?? undefined),
+        api.listVaultIndexNotes(vaultId),
+      ]);
+      setVaultTags(tagsRes.tags);
+      if (currentTag && tagsRes.matchingPaths) {
+        setTagMatchingPaths(new Set(tagsRes.matchingPaths));
+      }
+      setIndexNotes(indexRes.notes);
+    } catch {
+      // Non-fatal: tree and note editing stay functional if index refresh fails transiently.
+    } finally {
+      setLoadingTags(false);
+      setLoadingIndexNotes(false);
+    }
+  }, [api, vaultId]);
+
+  const loadBacklinks = useCallback(
+    async (targetPath: string | null) => {
+      if (!targetPath) {
+        setBacklinks(null);
+        setBacklinksError(null);
+        setLoadingBacklinks(false);
+        return;
+      }
+      setLoadingBacklinks(true);
+      setBacklinksError(null);
+      try {
+        const res = await api.getVaultBacklinks(vaultId, targetPath, { includeUnlinked: true, limit: 100 });
+        if (activePathRef.current === targetPath) {
+          setBacklinks(res);
+        }
+      } catch (err) {
+        if (activePathRef.current === targetPath) {
+          setBacklinks(null);
+          setBacklinksError(err instanceof ApiError ? err.message : 'Could not load backlinks.');
+        }
+      } finally {
+        if (activePathRef.current === targetPath) {
+          setLoadingBacklinks(false);
+        }
+      }
+    },
+    [api, vaultId],
+  );
+
+  const scheduleBacklinksRefresh = useCallback(() => {
+    if (backlinksRefreshTimerRef.current) {
+      clearTimeout(backlinksRefreshTimerRef.current);
+    }
+    backlinksRefreshTimerRef.current = setTimeout(() => {
+      backlinksRefreshTimerRef.current = null;
+      void loadBacklinks(activePathRef.current);
+    }, TREE_REFRESH_DEBOUNCE_MS);
+  }, [loadBacklinks]);
+
   const scheduleTreeRefresh = useCallback(() => {
     if (treeRefreshTimerRef.current) {
       clearTimeout(treeRefreshTimerRef.current);
@@ -290,19 +385,29 @@ export function NotesVaultPage({
     treeRefreshTimerRef.current = setTimeout(() => {
       treeRefreshTimerRef.current = null;
       void loadTree();
+      void loadLinkIndexData();
     }, TREE_REFRESH_DEBOUNCE_MS);
-  }, [loadTree]);
+  }, [loadTree, loadLinkIndexData]);
 
   useEffect(() => {
     setLoadingTree(true);
+    setActiveTag(null);
+    setTagMatchingPaths(null);
+    setLastRenameUndo(null);
+    setRecentNotePaths([]);
     void loadTree();
-  }, [loadTree]);
+    void loadLinkIndexData();
+  }, [loadTree, loadLinkIndexData]);
 
   useEffect(
     () => () => {
       if (treeRefreshTimerRef.current) {
         clearTimeout(treeRefreshTimerRef.current);
         treeRefreshTimerRef.current = null;
+      }
+      if (backlinksRefreshTimerRef.current) {
+        clearTimeout(backlinksRefreshTimerRef.current);
+        backlinksRefreshTimerRef.current = null;
       }
     },
     [],
@@ -367,6 +472,8 @@ export function NotesVaultPage({
               setSaveState('dirty');
             }
           }
+          void loadLinkIndexData();
+          scheduleBacklinksRefresh();
           return true;
         } catch (err) {
           onApiError(err);
@@ -660,6 +767,7 @@ export function NotesVaultPage({
 
           case 'refresh_tree':
             scheduleTreeRefresh();
+            scheduleBacklinksRefresh();
             break;
 
           case 'refresh_embed':
@@ -729,6 +837,7 @@ export function NotesVaultPage({
 
           case 'resync_vault':
             scheduleTreeRefresh();
+            scheduleBacklinksRefresh();
             void syncActiveNoteWithDisk();
             break;
         }
@@ -740,6 +849,7 @@ export function NotesVaultPage({
       loadWorktrees,
       onSelectNote,
       reloadActiveNoteInPlace,
+      scheduleBacklinksRefresh,
       scheduleTreeRefresh,
       syncActiveNoteWithDisk,
     ],
@@ -825,12 +935,19 @@ export function NotesVaultPage({
     setPendingHeading(null);
   }, [pendingHeading, loadingNote, mode, doc]);
 
-  // PA-191: Reset note-context dismissal & selection whenever the open note changes.
+  // PA-191 + PA-193: Reset note-context dismissal & selection, track recent notes, and load backlinks.
   useEffect(() => {
     setNoteSelection(null);
     setNoteChipDismissed(false);
     setSelectionChipDismissed(false);
-  }, [notePath]);
+    if (notePath) {
+      setRecentNotePaths((prev) => [notePath, ...prev.filter((p) => p !== notePath)].slice(0, 25));
+      void loadBacklinks(notePath);
+    } else {
+      setBacklinks(null);
+      setBacklinksError(null);
+    }
+  }, [notePath, loadBacklinks]);
 
   // PA-191: Keep the topbar AI Chat status dot updated even while the panel is collapsed.
   useEffect(() => {
@@ -909,12 +1026,22 @@ export function NotesVaultPage({
     }
   }, []);
 
-  // Keyboard shortcuts: Ctrl/Cmd+E toggles Read/Edit; Ctrl/Cmd+S saves immediately; Ctrl/Cmd+Shift+L toggles AI chat panel
+  // Keyboard shortcuts: Ctrl/Cmd+O opens Quick Switcher; Ctrl/Cmd+E toggles Read/Edit;
+  // Ctrl/Cmd+S saves immediately; Ctrl/Cmd+Shift+L toggles AI chat panel.
+  // Gated on `active` so hidden desktop vault tabs never hijack shortcuts.
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (e: KeyboardEvent): void => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
-      if (key === 'l' && e.shiftKey) {
+      if (key === 'o' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setQuickSwitcherOpen((v) => {
+          const next = !v;
+          if (next) void loadLinkIndexData();
+          return next;
+        });
+      } else if (key === 'l' && e.shiftKey) {
         e.preventDefault();
         setChatPanelOpen((v) => !v);
       } else if (key === 'e' && doc) {
@@ -935,7 +1062,7 @@ export function NotesVaultPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [doc, mode, cancelDebounce, runSave, setChatPanelOpen]);
+  }, [active, doc, mode, cancelDebounce, runSave, setChatPanelOpen, loadLinkIndexData]);
 
   const handleDraftChange = (nextValue: string): void => {
     setDraft(nextValue);
@@ -1007,15 +1134,106 @@ export function NotesVaultPage({
     await loadTree();
   };
 
-  const handleRenameEntry = async (fromPath: string, toPath: string): Promise<void> => {
-    await api.renameDocWorkspaceFile(vaultId, { fromPath, toPath });
-    await loadTree();
-    if (notePath === fromPath) {
-      onSelectNote(toPath);
-    } else if (notePath && notePath.startsWith(`${fromPath}/`)) {
-      onSelectNote(`${toPath}/${notePath.slice(fromPath.length + 1)}`);
+  const handlePreviewRename = async (
+    fromPath: string,
+    toPath: string,
+  ): Promise<NoteRenamePreviewResponse> => {
+    return api.previewVaultRename(vaultId, { fromPath, toPath });
+  };
+
+  const handleRenameEntry = async (
+    fromPath: string,
+    toPath: string,
+    updateLinks = true,
+  ): Promise<void> => {
+    // Flush dirty edits on the open note before renaming/rewriting so nothing is lost.
+    if (doc && activePathRef.current && draftRef.current !== savedContentRef.current) {
+      cancelDebounce();
+      const ok = await runSave();
+      if (!ok) return;
+    }
+
+    const res = await api.renameVaultEntry(vaultId, { fromPath, toPath, updateLinks });
+    setLastRenameUndo({
+      changeId: res.changeId,
+      fromPath: res.fromPath,
+      toPath: res.toPath,
+      isDir: res.isDir,
+      affectedCount: res.updatedNotePaths.length,
+      linkCount: res.totalLinkUpdates,
+    });
+    await Promise.all([loadTree(), loadLinkIndexData()]);
+    if (notePath === res.fromPath) {
+      onSelectNote(res.toPath);
+    } else if (notePath && notePath.startsWith(`${res.fromPath}/`)) {
+      onSelectNote(`${res.toPath}/${notePath.slice(res.fromPath.length + 1)}`);
+    } else if (notePath && res.updatedNotePaths.includes(notePath)) {
+      await reloadActiveNoteInPlace(notePath, false);
+    }
+    scheduleBacklinksRefresh();
+  };
+
+  const handleUndoLastRename = async (): Promise<void> => {
+    if (!lastRenameUndo || undoingRename) return;
+    setUndoingRename(true);
+    try {
+      const target = lastRenameUndo;
+      const res = await api.undoVaultChange(vaultId, target.changeId);
+      if (!res.ok) {
+        if (res.skippedConflicts.length > 0) {
+          setNoteError(
+            `Could not undo automatically: ${res.skippedConflicts.map((c) => c.reason).join('; ')}`,
+          );
+        } else {
+          setNoteError('This rename was already undone or has no restorable versions.');
+        }
+        return;
+      }
+      setLastRenameUndo(null);
+      await Promise.all([loadTree(), loadLinkIndexData()]);
+      if (notePath === target.toPath) {
+        onSelectNote(target.fromPath);
+      } else if (notePath && notePath.startsWith(`${target.toPath}/`)) {
+        onSelectNote(`${target.fromPath}/${notePath.slice(target.toPath.length + 1)}`);
+      } else if (notePath) {
+        await reloadActiveNoteInPlace(notePath, false);
+      }
+      scheduleBacklinksRefresh();
+    } catch (err) {
+      onApiError(err);
+      setNoteError(err instanceof ApiError ? err.message : 'Could not undo rename.');
+    } finally {
+      setUndoingRename(false);
     }
   };
+
+  const handleSelectTag = useCallback(
+    async (rawTag: string) => {
+      const cleaned = rawTag.trim().replace(/^#+/, '').toLowerCase();
+      if (!cleaned) return;
+      try {
+        const res = await api.getVaultTags(vaultId, cleaned);
+        setVaultTags(res.tags);
+        setActiveTag(res.filteredTag ?? cleaned);
+        setTagMatchingPaths(new Set(res.matchingPaths ?? []));
+        setSidebarTab('files');
+        setTrashOpen(false);
+        if (isDesktop) {
+          setTreeOpen(true);
+        } else if (notePath) {
+          onSelectNote(undefined);
+        }
+      } catch (err) {
+        onApiError(err);
+      }
+    },
+    [api, vaultId, isDesktop, notePath, onSelectNote, onApiError],
+  );
+
+  const handleClearTagFilter = useCallback(() => {
+    setActiveTag(null);
+    setTagMatchingPaths(null);
+  }, []);
 
   const handleDeleteEntry = async (targetPath: string): Promise<void> => {
     await api.deleteDocWorkspaceFile(vaultId, targetPath);
@@ -1055,6 +1273,14 @@ export function NotesVaultPage({
       const targetPath = noteLink.getAttribute('data-note-path');
       const heading = noteLink.getAttribute('data-note-heading');
       if (targetPath) void handleNavigateFile(targetPath, heading);
+      return;
+    }
+
+    const tagChip = target.closest<HTMLElement>('[data-note-tag]');
+    if (tagChip) {
+      e.preventDefault();
+      const rawTag = tagChip.getAttribute('data-note-tag') ?? '';
+      if (rawTag) void handleSelectTag(rawTag);
       return;
     }
 
@@ -1368,6 +1594,16 @@ export function NotesVaultPage({
 
   const syncBadge = describeVaultSyncBadge(syncStatus);
 
+  const aliasesByPath = useMemo(() => {
+    const map = new Map<string, readonly string[]>();
+    for (const item of indexNotes) {
+      if (item.aliases.length > 0) {
+        map.set(item.path, item.aliases);
+      }
+    }
+    return map;
+  }, [indexNotes]);
+
   const parsedFrontmatter = useMemo(() => parseFrontmatter(markdownSource), [markdownSource]);
 
   const renderedHtml = useMemo(() => {
@@ -1377,8 +1613,9 @@ export function NotesVaultPage({
       sourcePath: doc.path,
       resolveDownloadUrl: (relPath, inline) => api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
       embeddedNotes,
+      aliasesByPath,
     });
-  }, [doc, mode, parsedFrontmatter.body, entries, api, vaultId, embeddedNotes]);
+  }, [doc, mode, parsedFrontmatter.body, entries, api, vaultId, embeddedNotes, aliasesByPath]);
 
   const showTreePane = isDesktop ? treeOpen : !notePath;
   const showContentPane = isDesktop || Boolean(notePath);
@@ -1579,6 +1816,38 @@ export function NotesVaultPage({
               <span>{mode === 'read' ? 'Edit' : 'Read'}</span>
             </button>
           </>
+        )}
+
+        {vault && (
+          <button
+            type="button"
+            className="notes-btn small"
+            onClick={() => {
+              void loadLinkIndexData();
+              setQuickSwitcherOpen(true);
+            }}
+            title="Quick switcher (Ctrl/Cmd+O)"
+            aria-label="Quick switcher"
+          >
+            <Icon name="search" size={14} />
+            {isDesktop && <span>Quick open</span>}
+          </button>
+        )}
+
+        {notePath && (
+          <button
+            type="button"
+            className={`notes-btn small${backlinksOpen ? ' primary' : ''}`}
+            onClick={() => setBacklinksOpen((v) => !v)}
+            aria-expanded={backlinksOpen}
+            title="Toggle Backlinks panel"
+          >
+            <Icon name="link" size={14} />
+            {isDesktop && <span>Backlinks</span>}
+            {backlinks && backlinks.linkedCount > 0 && (
+              <span className="notes-topbar-count">{backlinks.linkedCount}</span>
+            )}
+          </button>
         )}
 
         {vault && (
@@ -1841,6 +2110,40 @@ export function NotesVaultPage({
         </div>
       )}
 
+      {lastRenameUndo && (
+        <div className="notes-watcher-banner notes-rename-undo-banner" role="status">
+          <div className="notes-watcher-banner-text">
+            <strong>
+              Renamed <code>{lastRenameUndo.fromPath}</code> → <code>{lastRenameUndo.toPath}</code>
+            </strong>
+            <span>
+              {lastRenameUndo.linkCount > 0
+                ? `Updated ${lastRenameUndo.linkCount} ${lastRenameUndo.linkCount === 1 ? 'link' : 'links'} across ${lastRenameUndo.affectedCount} ${lastRenameUndo.affectedCount === 1 ? 'note' : 'notes'}.`
+                : 'No inbound links needed updating.'}
+            </span>
+          </div>
+          <div className="notes-sync-banner-actions">
+            <button
+              type="button"
+              className="notes-btn small primary"
+              disabled={undoingRename}
+              onClick={() => void handleUndoLastRename()}
+            >
+              <Icon name="rotate" size={14} />
+              <span>{undoingRename ? 'Undoing…' : 'Undo'}</span>
+            </button>
+            <button
+              type="button"
+              className="round-btn plain"
+              onClick={() => setLastRenameUndo(null)}
+              aria-label="Dismiss rename notice"
+            >
+              <Icon name="close" size={16} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {treeError && (
         <div className="error-box" role="alert">
           {treeError}
@@ -1853,21 +2156,65 @@ export function NotesVaultPage({
             {loadingTree ? (
               <div className="spinner">Loading vault…</div>
             ) : vault ? (
-              <VaultFileTree
-                entries={entries}
-                obsidianConfig={vault.obsidianConfig}
-                selectedPath={notePath ?? null}
-                trashEntries={trashEntries}
-                trashOpen={trashOpen}
-                onToggleTrash={() => setTrashOpen((v) => !v)}
-                onSelectFile={(p) => void handleNavigateFile(p)}
-                onCreateNote={(p) => handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`)}
-                onCreateFolder={handleCreateFolder}
-                onRenameEntry={handleRenameEntry}
-                onDeleteEntry={handleDeleteEntry}
-                onRestoreTrash={handleRestoreTrash}
-                onUploadAttachment={handleUploadAttachment}
-              />
+              <>
+                <div className="vault-sidebar-tabs" role="tablist" aria-label="Vault sidebar">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={sidebarTab === 'files'}
+                    className={`vault-sidebar-tab${sidebarTab === 'files' ? ' active' : ''}`}
+                    onClick={() => setSidebarTab('files')}
+                  >
+                    <Icon name="folder" size={14} />
+                    <span>Files</span>
+                    {activeTag && <span className="vault-sidebar-tag-dot" title={`Filtered by #${activeTag}`} />}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={sidebarTab === 'tags'}
+                    className={`vault-sidebar-tab${sidebarTab === 'tags' ? ' active' : ''}`}
+                    onClick={() => {
+                      setSidebarTab('tags');
+                      void loadLinkIndexData();
+                    }}
+                  >
+                    <span>#</span>
+                    <span>Tags</span>
+                    {vaultTags.length > 0 && <span className="project-count">{vaultTags.length}</span>}
+                  </button>
+                </div>
+
+                {sidebarTab === 'tags' ? (
+                  <VaultTagsView
+                    tags={vaultTags}
+                    loading={loadingTags}
+                    activeTag={activeTag}
+                    onSelectTag={(tag) => void handleSelectTag(tag)}
+                    onClearTag={handleClearTagFilter}
+                  />
+                ) : (
+                  <VaultFileTree
+                    entries={entries}
+                    obsidianConfig={vault.obsidianConfig}
+                    selectedPath={notePath ?? null}
+                    trashEntries={trashEntries}
+                    trashOpen={trashOpen}
+                    activeTag={activeTag}
+                    tagMatchingPaths={tagMatchingPaths}
+                    onClearTagFilter={handleClearTagFilter}
+                    onToggleTrash={() => setTrashOpen((v) => !v)}
+                    onSelectFile={(p) => void handleNavigateFile(p)}
+                    onCreateNote={(p) => handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`)}
+                    onCreateFolder={handleCreateFolder}
+                    onPreviewRename={handlePreviewRename}
+                    onRenameEntry={handleRenameEntry}
+                    onDeleteEntry={handleDeleteEntry}
+                    onRestoreTrash={handleRestoreTrash}
+                    onUploadAttachment={handleUploadAttachment}
+                  />
+                )}
+              </>
             ) : null}
           </aside>
         )}
@@ -2075,6 +2422,7 @@ export function NotesVaultPage({
                       properties={parsedFrontmatter.properties}
                       open={propertiesOpen}
                       onToggle={() => setPropertiesOpen((v) => !v)}
+                      onSelectTag={(tag) => void handleSelectTag(tag)}
                     />
                   )}
                   <article
@@ -2140,6 +2488,17 @@ export function NotesVaultPage({
                 </a>
               </div>
             ) : null}
+
+            {notePath && !loadingNote && (
+              <VaultBacklinksPanel
+                backlinks={backlinks}
+                loading={loadingBacklinks}
+                error={backlinksError}
+                open={backlinksOpen}
+                onToggleOpen={() => setBacklinksOpen((v) => !v)}
+                onOpenNote={(target) => void handleNavigateFile(target)}
+              />
+            )}
           </section>
         )}
 
@@ -2214,6 +2573,26 @@ export function NotesVaultPage({
             onApiError={onApiError}
           />
         </div>
+      )}
+
+      {quickSwitcherOpen && vault && (
+        <VaultQuickSwitcher
+          vaultName={vault.name}
+          notes={indexNotes}
+          loading={loadingIndexNotes}
+          recentPaths={recentNotePaths}
+          obsidianConfig={vault.obsidianConfig}
+          currentNotePath={notePath ?? null}
+          onSelectNote={(p) => void handleNavigateFile(p)}
+          onCreateNote={(relPath) => {
+            const title = stripMarkdownExtension(relPath.split('/').pop() ?? 'Untitled');
+            void handleCreateNote(relPath, `# ${title}\n\n`).catch((err) => {
+              onApiError(err);
+              setNoteError(err instanceof ApiError ? err.message : 'Could not create note.');
+            });
+          }}
+          onClose={() => setQuickSwitcherOpen(false)}
+        />
       )}
 
       {diffTarget && vault && (
@@ -2379,10 +2758,12 @@ function FrontmatterPropertiesCard({
   properties,
   open,
   onToggle,
+  onSelectTag,
 }: {
   properties: readonly FrontmatterProperty[];
   open: boolean;
   onToggle: () => void;
+  onSelectTag?: (tag: string) => void;
 }): JSX.Element {
   return (
     <div className="notes-properties-card">
@@ -2393,39 +2774,46 @@ function FrontmatterPropertiesCard({
       </button>
       {open && (
         <dl className="notes-properties-grid">
-          {properties.map((prop) => (
-            <div key={prop.key} className="notes-property-row">
-              <dt className="notes-property-key">{prop.key}</dt>
-              <dd className="notes-property-val">
-                {prop.value.kind === 'list' ? (
-                  <span className="notes-property-pills">
-                    {prop.value.items.map((item, idx) => (
-                      <span
-                        key={`${prop.key}-${idx}`}
-                        className={
-                          prop.key.toLowerCase() === 'tags' || prop.key.toLowerCase() === 'tag'
-                            ? 'note-tag'
-                            : 'notes-property-pill'
-                        }
-                      >
-                        {prop.key.toLowerCase() === 'tags' || prop.key.toLowerCase() === 'tag'
-                          ? item.startsWith('#')
-                            ? item
-                            : `#${item}`
-                          : item}
-                      </span>
-                    ))}
-                  </span>
-                ) : prop.value.kind === 'boolean' ? (
-                  <span className="notes-property-bool">{prop.value.value ? 'true' : 'false'}</span>
-                ) : prop.value.kind === 'null' ? (
-                  <span className="notes-property-null">—</span>
-                ) : (
-                  <span>{String(prop.value.value)}</span>
-                )}
-              </dd>
-            </div>
-          ))}
+          {properties.map((prop) => {
+            const isTagKey = prop.key.toLowerCase() === 'tags' || prop.key.toLowerCase() === 'tag';
+            return (
+              <div key={prop.key} className="notes-property-row">
+                <dt className="notes-property-key">{prop.key}</dt>
+                <dd className="notes-property-val">
+                  {prop.value.kind === 'list' ? (
+                    <span className="notes-property-pills">
+                      {prop.value.items.map((item, idx) =>
+                        isTagKey && onSelectTag ? (
+                          <button
+                            key={`${prop.key}-${idx}`}
+                            type="button"
+                            className="note-tag note-tag-btn"
+                            onClick={() => onSelectTag(item)}
+                            title={`Filter vault by ${item.startsWith('#') ? item : `#${item}`}`}
+                          >
+                            {item.startsWith('#') ? item : `#${item}`}
+                          </button>
+                        ) : (
+                          <span
+                            key={`${prop.key}-${idx}`}
+                            className={isTagKey ? 'note-tag' : 'notes-property-pill'}
+                          >
+                            {isTagKey ? (item.startsWith('#') ? item : `#${item}`) : item}
+                          </span>
+                        ),
+                      )}
+                    </span>
+                  ) : prop.value.kind === 'boolean' ? (
+                    <span className="notes-property-bool">{prop.value.value ? 'true' : 'false'}</span>
+                  ) : prop.value.kind === 'null' ? (
+                    <span className="notes-property-null">—</span>
+                  ) : (
+                    <span>{String(prop.value.value)}</span>
+                  )}
+                </dd>
+              </div>
+            );
+          })}
         </dl>
       )}
     </div>

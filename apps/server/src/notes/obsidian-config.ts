@@ -125,6 +125,22 @@ function parseDailyNotes(raw: Record<string, unknown> | null): ObsidianDailyNote
   return { folder, format, template };
 }
 
+export type ObsidianNewLinkFormat = 'shortest' | 'relative' | 'absolute';
+
+/**
+ * PA-193 (Notes 6): Reads Obsidian's `newLinkFormat` setting from
+ * `.obsidian/app.json` strictly read-only (`'shortest'` default). Kept as a
+ * separate helper so `ObsidianVaultConfig`'s existing shape stays untouched.
+ */
+export function readObsidianLinkFormat(vaultRealPath: string): ObsidianNewLinkFormat {
+  const appJson = readObsidianJsonFile(vaultRealPath, 'app.json');
+  const raw = appJson?.newLinkFormat;
+  if (raw === 'shortest' || raw === 'relative' || raw === 'absolute') {
+    return raw;
+  }
+  return 'shortest';
+}
+
 /**
  * Reads `.obsidian/app.json` and `.obsidian/daily-notes.json` strictly
  * read-only and returns sanitized vault configuration with safe defaults.

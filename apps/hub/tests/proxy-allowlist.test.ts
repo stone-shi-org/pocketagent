@@ -68,6 +68,26 @@ describe('resolveProxyTarget', () => {
       hostId: 'dev01',
       upstreamPath: '/api/notes/search',
     });
+    // PA-193: link index, backlinks, tags, quick switcher, and rename/undo endpoints proxy cleanly.
+    for (const upstream of [
+      '/api/notes/vaults/v1/backlinks?path=Topics%2FArchitecture.md',
+      '/api/notes/vaults/v1/tags?tag=project%2Falpha',
+      '/api/notes/vaults/v1/index/notes',
+      '/api/notes/vaults/v1/rename/preview',
+      '/api/notes/vaults/v1/rename',
+      '/api/notes/vaults/v1/changes/rename_123/undo',
+    ]) {
+      expect(resolveProxyTarget(upstream)).toEqual({
+        kind: 'proxy',
+        hostId: null,
+        upstreamPath: upstream,
+      });
+      expect(resolveProxyTarget(`/h/dev01${upstream}`)).toEqual({
+        kind: 'proxy',
+        hostId: 'dev01',
+        upstreamPath: upstream,
+      });
+    }
   });
 
   it("keeps the Hub's own namespaces away from the default host", () => {

@@ -38,6 +38,7 @@ import { resolveExecutable, type AgentRegistry } from '../agents/registry.js';
 import type { CustomClaudeProviderStore } from '../agents/custom-providers-store.js';
 import type { WebhookService } from '../webhooks/index.js';
 import type { CronService } from '../cron/index.js';
+import type { NotesLinkIndexService } from '../notes/link-index.js';
 import type { PlannerWorkspaceRegistry, PlannerWorkspaceRow } from './workspaces.js';
 import type { PlannerMemoryService } from './memory.js';
 import { sanitizeCompetingIdentity } from './antigravity-gemini-translator.js';
@@ -284,7 +285,8 @@ export function basePlannerSystemPrompt(
                 '- This attached workspace is a Notes vault. Use search_documents(query, vaults?, path?, tag?) to ' +
                   'search across all registered Notes vaults by default (or pass vaults: ["<name>"] to narrow scope, ' +
                   'path for a folder/file prefix, or tag for an Obsidian #tag). Each result carries the vault label, ' +
-                  'path, heading location, version hash, and fenced snippet.',
+                  'path, heading location, version hash, and fenced snippet. Use get_backlinks(path, vault?, includeUnlinked?) ' +
+                  'to inspect linked and unlinked mentions pointing to a note.',
               ]
             : []),
           // Prod chat b5defce8: asked for one .txt per PDF, the model had
@@ -484,6 +486,8 @@ export interface PlannerChatServiceOptions {
   plannerWorkspaces: PlannerWorkspaceRegistry;
   /** PA-142: Document workspaces registry and derived text store. */
   docWorkspaces?: DocWorkspaceService;
+  /** PA-193 (Notes 6): Server-side Notes link & tag index for `get_backlinks`. */
+  notesLinks?: NotesLinkIndexService;
   sessions: SessionManager;
   worktrees: WorktreeService;
   historyDeps: SessionHistoryDeps;
@@ -4470,6 +4474,7 @@ export class PlannerChatService {
       workspaces: this.opts.workspaces,
       plannerWorkspaces: this.opts.plannerWorkspaces,
       ...(this.opts.docWorkspaces ? { docWorkspaces: this.opts.docWorkspaces } : {}),
+      ...(this.opts.notesLinks ? { notesLinks: this.opts.notesLinks } : {}),
       docWorkspaceId: docWs?.id ?? null,
       docWorkspacePath: docWs?.path ?? null,
       sessions: this.opts.sessions,

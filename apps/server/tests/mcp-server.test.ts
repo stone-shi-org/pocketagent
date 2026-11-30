@@ -364,8 +364,8 @@ describe('the tool catalog', () => {
 
     for (const tool of MCP_TOOLS) {
       expect(tool.name).not.toMatch(bannedToolNames);
-      // PA-192: every note/vault tool on `/mcp` must stay strictly read-only under scope `read`.
-      if (/note|vault/i.test(tool.name)) {
+      // PA-192 / PA-193: every note/vault/backlink tool on `/mcp` must stay strictly read-only under scope `read`.
+      if (/note|vault|backlink/i.test(tool.name)) {
         expect(allowedNotesTools.has(tool.name)).toBe(true);
         expect(tool.scope).toBe('read');
         expect(tool.readOnly).toBe(true);
@@ -377,12 +377,15 @@ describe('the tool catalog', () => {
       }
     }
 
-    // PA-192: `provision_request` must never allow mutating notes or doc-workspaces either.
+    // PA-192 / PA-193: `provision_request` must never allow mutating notes or doc-workspaces either.
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
       const m = method === 'PUT' ? 'POST' : method;
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/note')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/rename')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/rename/preview')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/changes/c1/undo')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/doc-workspaces/v1')).toBe(false);
     }
   });

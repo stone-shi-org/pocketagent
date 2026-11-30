@@ -888,6 +888,80 @@ export class NotesSyncService {
     return resolvedStatus;
   }
 
+  /**
+   * PA-193 (Notes 6): Stages ONLY `relPaths` (leaving unrelated dirty files
+   * untouched) and creates one local git commit with the configured git
+   * identity. Returns the created commit SHA, or `null` when the vault is not
+   * a git repository, has an active conflict, is busy mid-turn, or has nothing
+   * staged for `relPaths`.
+   */
+  async commitScopedPaths(
+    vaultId: string,
+    relPaths: readonly string[],
+    message: string,
+  ): Promise<string | null> {
+    const filtered = [...new Set(relPaths.map((p) => p.replace(/\\/g, '/').replace(/^\/+/, '')).filter((p) => p && !isObsidianPath(p)))];
+    if (filtered.length === 0) return null;
+
+    const existingRow = readNoteVaultSync(this.db, vaultId);
+    if (parseConflictJson(existingRow?.conflict_json ?? null)) {
+      return null;
+    }
+
+    try {
+      return await this.runExclusiveOnMainVault(vaultId, async (vaultRealPath) => {
+        if (!(await pathExists(path.join(vaultRealPath, '.git')))) {
+          return null;
+        }
+        await ensureWorktreesExcluded(vaultRealPath);
+
+        // Determine which paths exist in the git index so untracked-then-moved
+        // source paths do not cause `git add -- <missing>` to fail.
+        const trackedSet = new Set<string>();
+        try {
+          const { stdout } = await this.runGit(vaultRealPath, ['ls-files', '-z']);
+          for (const entry of stdout.split('\0')) {
+            if (entry) trackedSet.add(entry);
+          }
+        } catch {
+          // Unborn repo or empty index: no tracked paths yet.
+        }
+
+        const stageList: string[] = [];
+        for (const rel of filtered) {
+          const abs = this.assertContainedRelPath(vaultRealPath, rel);
+          if ((await pathExists(abs)) || trackedSet.has(rel)) {
+            stageList.push(rel);
+          }
+        }
+        if (stageList.length === 0) return null;
+
+        await this.runGit(vaultRealPath, ['add', '-A', '--', ...stageList]);
+        if (!(await this.hasStagedChanges(vaultRealPath))) {
+          return null;
+        }
+
+        await this.commitChanges(vaultRealPath, message);
+        const { stdout: shaOut } = await this.runGit(vaultRealPath, ['rev-parse', 'HEAD']);
+        const commitSha = shaOut.trim() || null;
+
+        this.onGitChanged?.(vaultRealPath);
+        await this.getSyncStatus(vaultId, true).catch(() => undefined);
+        return commitSha;
+      });
+    } catch (err) {
+      if (err instanceof NotesSyncError && err.code === 'vault_busy') {
+        this.logger?.warn({ vaultId, err: err.message }, 'skipped scoped rename git commit while vault busy');
+        return null;
+      }
+      this.logger?.warn(
+        { vaultId, err: cleanGitError(err) },
+        'scoped git commit for vault change failed; changes remain versioned on disk',
+      );
+      return null;
+    }
+  }
+
   private async executeSync(
     ws: DocWorkspace,
     trigger: SyncTrigger,

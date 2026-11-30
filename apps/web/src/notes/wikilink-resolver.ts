@@ -155,6 +155,7 @@ export function resolveWikilinkTarget(
   inner: string,
   entries: readonly DocFileEntry[],
   sourcePath: string | null = null,
+  aliasesByPath?: ReadonlyMap<string, readonly string[]>,
 ): ResolvedWikilink {
   const parsed = parseWikilinkInner(inner);
   const defaultDisplay =
@@ -287,6 +288,27 @@ export function resolveWikilinkTarget(
           sharedAncestor: commonPrefixDepth(parentDirOf(entryPath), sourceDir),
           depth: entryPath.split('/').length,
         });
+      }
+    }
+  }
+
+  // PA-193: Frontmatter alias fallback (Obsidian rules) when no file path/basename matches.
+  if (candidates.length === 0 && !targetHasSlash && !targetHasExplicitNonMdExt && aliasesByPath) {
+    for (const entry of files) {
+      const noteAliases = aliasesByPath.get(entry.path);
+      if (!noteAliases || noteAliases.length === 0) continue;
+      for (const alias of noteAliases) {
+        if (alias.toLowerCase() === targetLower || alias.toLowerCase() === targetNoExtLower) {
+          candidates.push({
+            entry,
+            rank: 3,
+            exactCase: alias === target || alias === targetNoExt,
+            sameFolder: parentDirOf(entry.path).toLowerCase() === sourceDir.toLowerCase(),
+            sharedAncestor: commonPrefixDepth(parentDirOf(entry.path), sourceDir),
+            depth: entry.path.split('/').length,
+          });
+          break;
+        }
       }
     }
   }

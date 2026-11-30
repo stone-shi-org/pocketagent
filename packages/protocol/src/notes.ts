@@ -9,6 +9,7 @@ import {
   DocWorkspaceIndexStatus,
   DocWorkspaceSearchMode,
   PlannerChat,
+  UndoTurnConflict,
   VaultWatcherStatus,
 } from './planner.js';
 
@@ -496,11 +497,16 @@ export type NoteVaultChatsResponse = z.infer<typeof NoteVaultChatsResponse>;
 export const NOTES_MCP_SERVER_NAME = 'pocketagent-notes';
 
 /**
- * PA-192 (Notes 5): Closed set of read-only `/mcp` tools granted to an
- * auto-attached vault coding session. Never includes any write tool or
+ * PA-192 / PA-193 (Notes 5 & 6): Closed set of read-only `/mcp` tools granted
+ * to an auto-attached vault coding session. Never includes any write tool or
  * session-starting tool.
  */
-export const NOTES_MCP_TOOL_NAMES = ['list_vaults', 'search_notes', 'read_note'] as const;
+export const NOTES_MCP_TOOL_NAMES = [
+  'list_vaults',
+  'search_notes',
+  'get_backlinks',
+  'read_note',
+] as const;
 export type NotesMcpToolName = (typeof NOTES_MCP_TOOL_NAMES)[number];
 
 export const NotesSearchRequest = z.object({
@@ -550,3 +556,179 @@ export const NotesSearchResponse = z.object({
   results: z.array(NoteSearchHit),
 });
 export type NotesSearchResponse = z.infer<typeof NotesSearchResponse>;
+
+/**
+ * PA-193 (Notes 6): Server-side content-addressed link & tag index DTOs —
+ * backlinks (linked & unlinked mentions), nested tags view, Quick Switcher
+ * note metadata, and atomic link-updating rename/move with single undo.
+ */
+export const NoteBacklinkSyntax = z.enum(['wikilink', 'markdown']);
+export type NoteBacklinkSyntax = z.infer<typeof NoteBacklinkSyntax>;
+
+export const NoteBacklinkMatch = z.object({
+  /** 1-based line number in the source note. */
+  line: z.number().int().positive(),
+  /** Context line snippet surrounding the link. */
+  context: z.string(),
+  /** Character offset inside `context` where the matched link starts (inclusive). */
+  matchStart: z.number().int().nonnegative(),
+  /** Character offset inside `context` where the matched link ends (exclusive). */
+  matchEnd: z.number().int().nonnegative(),
+  /** Exact matched link substring (`[[...]]`, `![[...]]`, `[text](dest)`). */
+  rawText: z.string(),
+  syntax: NoteBacklinkSyntax,
+  isEmbed: z.boolean(),
+  heading: z.string().nullable(),
+  blockRef: z.string().nullable(),
+  displayText: z.string().nullable(),
+});
+export type NoteBacklinkMatch = z.infer<typeof NoteBacklinkMatch>;
+
+export const NoteBacklinkFileGroup = z.object({
+  sourcePath: z.string(),
+  sourceTitle: z.string(),
+  sourceVersion: z.string(),
+  matches: z.array(NoteBacklinkMatch),
+});
+export type NoteBacklinkFileGroup = z.infer<typeof NoteBacklinkFileGroup>;
+
+export const NoteUnlinkedMentionMatch = z.object({
+  /** 1-based line number in the source note. */
+  line: z.number().int().positive(),
+  context: z.string(),
+  matchStart: z.number().int().nonnegative(),
+  matchEnd: z.number().int().nonnegative(),
+  /** Exact substring matched in the source note (preserving original case). */
+  matchedText: z.string(),
+  /** Title or frontmatter alias of the target note that matched. */
+  matchedTerm: z.string(),
+});
+export type NoteUnlinkedMentionMatch = z.infer<typeof NoteUnlinkedMentionMatch>;
+
+export const NoteUnlinkedMentionFileGroup = z.object({
+  sourcePath: z.string(),
+  sourceTitle: z.string(),
+  sourceVersion: z.string(),
+  matches: z.array(NoteUnlinkedMentionMatch),
+});
+export type NoteUnlinkedMentionFileGroup = z.infer<typeof NoteUnlinkedMentionFileGroup>;
+
+export const NoteBacklinksResponse = z.object({
+  vaultId: z.string(),
+  targetPath: z.string(),
+  targetTitle: z.string(),
+  aliases: z.array(z.string()),
+  linkedCount: z.number().int().nonnegative(),
+  linkedFileCount: z.number().int().nonnegative(),
+  unlinkedCount: z.number().int().nonnegative(),
+  unlinkedFileCount: z.number().int().nonnegative(),
+  linked: z.array(NoteBacklinkFileGroup),
+  unlinked: z.array(NoteUnlinkedMentionFileGroup),
+});
+export type NoteBacklinksResponse = z.infer<typeof NoteBacklinksResponse>;
+
+export const VaultTagItem = z.object({
+  /** Normalized lowercase tag path without leading `#` (e.g. `project/alpha`). */
+  tag: z.string(),
+  /** Unique note count matching this tag OR any nested subtag (`#tag/*`). */
+  count: z.number().int().nonnegative(),
+  /** Unique note count carrying this exact tag directly. */
+  directCount: z.number().int().nonnegative(),
+  /** Total raw occurrences of this tag and its subtags across the vault. */
+  occurrenceCount: z.number().int().nonnegative(),
+});
+export type VaultTagItem = z.infer<typeof VaultTagItem>;
+
+export const VaultTagsResponse = z.object({
+  vaultId: z.string(),
+  tags: z.array(VaultTagItem),
+  filteredTag: z.string().nullable().optional(),
+  matchingPaths: z.array(z.string()).optional(),
+});
+export type VaultTagsResponse = z.infer<typeof VaultTagsResponse>;
+
+export const VaultIndexNoteItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  aliases: z.array(z.string()),
+  tags: z.array(z.string()),
+  isMarkdown: z.boolean(),
+  mtimeMs: z.number(),
+});
+export type VaultIndexNoteItem = z.infer<typeof VaultIndexNoteItem>;
+
+export const VaultIndexNotesResponse = z.object({
+  vaultId: z.string(),
+  notes: z.array(VaultIndexNoteItem),
+});
+export type VaultIndexNotesResponse = z.infer<typeof VaultIndexNotesResponse>;
+
+export const NoteRenamePreviewRequest = z.object({
+  fromPath: z.string().trim().min(1).max(1024),
+  toPath: z.string().trim().min(1).max(1024),
+});
+export type NoteRenamePreviewRequest = z.infer<typeof NoteRenamePreviewRequest>;
+
+export const NoteRenameLinkSample = z.object({
+  line: z.number().int().positive(),
+  before: z.string(),
+  after: z.string(),
+});
+export type NoteRenameLinkSample = z.infer<typeof NoteRenameLinkSample>;
+
+export const NoteRenameAffectedNotePreview = z.object({
+  path: z.string(),
+  linkCount: z.number().int().positive(),
+  samples: z.array(NoteRenameLinkSample),
+});
+export type NoteRenameAffectedNotePreview = z.infer<typeof NoteRenameAffectedNotePreview>;
+
+export const NoteRenamePreviewResponse = z.object({
+  fromPath: z.string(),
+  toPath: z.string(),
+  isDir: z.boolean(),
+  movedFileCount: z.number().int().nonnegative(),
+  affectedNoteCount: z.number().int().nonnegative(),
+  totalLinkUpdates: z.number().int().nonnegative(),
+  linkStyle: ObsidianLinkStyle,
+  affectedNotes: z.array(NoteRenameAffectedNotePreview),
+});
+export type NoteRenamePreviewResponse = z.infer<typeof NoteRenamePreviewResponse>;
+
+export const NoteRenameRequest = z.object({
+  fromPath: z.string().trim().min(1).max(1024),
+  toPath: z.string().trim().min(1).max(1024),
+  /** Rewrite inbound links (and outgoing relative markdown links when changing folder). Default true. */
+  updateLinks: z.boolean().optional(),
+});
+export type NoteRenameRequest = z.infer<typeof NoteRenameRequest>;
+
+export const NoteRenameResponse = z.object({
+  ok: z.literal(true),
+  /** Shared version-store batch ID so one undo reverts the rename and every link rewrite. */
+  changeId: z.string(),
+  fromPath: z.string(),
+  toPath: z.string(),
+  isDir: z.boolean(),
+  movedFileCount: z.number().int().nonnegative(),
+  updatedNotePaths: z.array(z.string()),
+  totalLinkUpdates: z.number().int().nonnegative(),
+  linkStyle: ObsidianLinkStyle,
+  /** Git commit SHA when the vault is a git repo and committed cleanly, else null. */
+  commitSha: z.string().nullable(),
+});
+export type NoteRenameResponse = z.infer<typeof NoteRenameResponse>;
+
+export const UndoVaultChangeRequest = z.object({
+  confirmConflicts: z.boolean().optional(),
+});
+export type UndoVaultChangeRequest = z.infer<typeof UndoVaultChangeRequest>;
+
+export const UndoVaultChangeResponse = z.object({
+  ok: z.boolean(),
+  changeId: z.string(),
+  restoredPaths: z.array(z.string()),
+  skippedConflicts: z.array(UndoTurnConflict),
+  commitSha: z.string().nullable(),
+});
+export type UndoVaultChangeResponse = z.infer<typeof UndoVaultChangeResponse>;

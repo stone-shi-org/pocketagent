@@ -95,6 +95,10 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
     shortDescription: 'Hybrid keyword + semantic search over workspace documents with located snippets',
     category: 'Files & Workspaces',
   },
+  get_backlinks: {
+    shortDescription: 'Find linked backlinks and unlinked mentions pointing to a note in a Notes vault',
+    category: 'Files & Workspaces',
+  },
   grep_files: {
     shortDescription: 'Search file contents using exact strings or regular expressions',
     category: 'Files & Workspaces',

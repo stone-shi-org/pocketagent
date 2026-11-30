@@ -43,6 +43,7 @@ import type { DocWorkspaceService } from './doc-workspaces/index.js';
 import type { NotesVaultService } from './notes/vaults.js';
 import type { NotesSyncService } from './notes/sync.js';
 import type { NotesWorktreeService } from './notes/worktrees.js';
+import type { NotesLinkIndexService } from './notes/link-index.js';
 
 export interface PocketContext {
   config: Config;
@@ -77,6 +78,8 @@ export interface PocketContext {
   notesSync: NotesSyncService;
   /** PA-190 (Notes 3): Opt-in vault reorganization worktrees and merge workflow. */
   notesWorktrees: NotesWorktreeService;
+  /** PA-193 (Notes 6): Server-side content-addressed link/tag index and link-updating rename service. */
+  notesLinks: NotesLinkIndexService;
   /** PA-6 phase 2: planner chat CRUD and the turn loop. */
   plannerChats: PlannerChatService;
   /** PA-29: the memory system — see `planner/memory.ts`'s doc comment. */

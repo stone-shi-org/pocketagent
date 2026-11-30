@@ -656,6 +656,10 @@ export class DocWorkspaceService {
   private readonly chatReadVersions = new Map<string, string>();
   /** PA-192: Content-addressed in-memory cache of normalized note tags keyed by file `sha256`. */
   private readonly fileTagCache = new Map<string, readonly string[]>();
+  /** PA-193: Optional persistent tag index lookup provided by `NotesLinkIndexService`. */
+  private tagPathResolver:
+    | ((workspaceId: string, normalizedTag: string, pathFilter: string) => Set<string> | null)
+    | null = null;
   /** Tracks turnIds whose changes have been undone so retention and UI know which turns are still open for undo. */
   private readonly undoneTurns = new Set<string>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -765,6 +769,39 @@ export class DocWorkspaceService {
   /** PA-190: Publishes a vault-scoped event (e.g. `sync_status`, `worktrees_changed`) to SSE subscribers. */
   publishWorkspaceEvent(workspaceId: string, event: NoteVaultEvent): void {
     this.emitWorkspaceEvent(workspaceId, event);
+  }
+
+  /** PA-193: Attaches the persistent SQLite tag index lookup for Notes vaults. */
+  setTagPathResolver(
+    resolver: ((workspaceId: string, normalizedTag: string, pathFilter: string) => Set<string> | null) | null,
+  ): void {
+    this.tagPathResolver = resolver;
+  }
+
+  /**
+   * PA-193: Walks current non-ignored files on disk inside `workspaceId`,
+   * reusing the exact `.gitignore`, `.obsidian/`, `.git/`, `.worktrees/`, and
+   * symlink exclusions used by `DocWorkspaceService`.
+   */
+  listWorkspaceDiskFiles(workspaceId: string): {
+    workspace: DocWorkspace;
+    realRoot: string;
+    items: Array<{
+      relPath: string;
+      name: string;
+      isDir: boolean;
+      size: number;
+      mtimeMs: number;
+      absPath: string;
+    }>;
+  } {
+    const workspace = this.require(workspaceId);
+    const realRoot = fs.realpathSync(workspace.path);
+    return {
+      workspace,
+      realRoot,
+      items: this.walkWorkspaceTree(realRoot),
+    };
   }
 
   private emitWorkspaceEvent(workspaceId: string, event: NoteVaultEvent): void {
@@ -4818,7 +4855,9 @@ export class DocWorkspaceService {
         tombstone: false,
       });
       createdVersions.push(v);
-      this.recordChatFileRead(chatId, workspaceId, initialRelPath, initialPrevSha256);
+      if (chatId) {
+        this.recordChatFileRead(chatId, workspaceId, initialRelPath, initialPrevSha256);
+      }
       if (initialRelPath !== finalRelPath) {
         this.emitWorkspaceEvent(workspaceId, {
           type: 'file_renamed',
@@ -4858,6 +4897,314 @@ export class DocWorkspaceService {
       ok,
       turnId,
       restoredPaths,
+      skippedConflicts,
+      versions: createdVersions,
+    };
+  }
+
+  /**
+   * PA-193 (Notes 6): Undoes a single workspace-scoped versioned batch (such as
+   * an atomic link-updating rename/move) identified by `changeId` (`turn_id` in
+   * `doc_file_versions`). Restores every renamed path and rewritten file in one
+   * operation, prunes empty directories left behind by an undone folder move,
+   * and returns all touched paths (both old and new) for a single scoped git commit.
+   */
+  async undoWorkspaceChange(
+    workspaceId: string,
+    changeId: string,
+    opts?: {
+      confirmConflicts?: boolean | undefined;
+      actor?: DocMutationActor | undefined;
+    },
+  ): Promise<{
+    ok: boolean;
+    changeId: string;
+    restoredPaths: string[];
+    touchedPaths: string[];
+    skippedConflicts: UndoTurnConflict[];
+    versions: DocFileVersion[];
+  }> {
+    const ws = this.require(workspaceId);
+    const realRoot = fs.realpathSync(ws.path);
+
+    if (this.isTurnUndone(changeId, workspaceId)) {
+      return {
+        ok: false,
+        changeId,
+        restoredPaths: [],
+        touchedPaths: [],
+        skippedConflicts: [],
+        versions: [],
+      };
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM doc_file_versions
+         WHERE workspace_id = ? AND turn_id = ?
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(workspaceId, changeId) as DocFileVersionRow[];
+
+    if (rows.length === 0) {
+      return {
+        ok: false,
+        changeId,
+        restoredPaths: [],
+        touchedPaths: [],
+        skippedConflicts: [],
+        versions: [],
+      };
+    }
+
+    interface ChangeFileTrack {
+      initialRelPath: string;
+      initialPrevSha256: string | null;
+      wasInitiallyCreated: boolean;
+      finalRelPath: string;
+      finalSha256: string;
+      finalTombstone: boolean;
+      lastCreatedAt: number;
+    }
+
+    const trackedByCurrentPath = new Map<string, ChangeFileTrack>();
+    for (const r of rows) {
+      if (r.from_rel_path && trackedByCurrentPath.has(r.from_rel_path)) {
+        const prevTrack = trackedByCurrentPath.get(r.from_rel_path)!;
+        trackedByCurrentPath.delete(r.from_rel_path);
+        prevTrack.finalRelPath = r.rel_path;
+        prevTrack.finalSha256 = r.sha256;
+        prevTrack.finalTombstone = r.tombstone === 1;
+        prevTrack.lastCreatedAt = r.created_at;
+        trackedByCurrentPath.set(r.rel_path, prevTrack);
+        continue;
+      }
+
+      const existing = trackedByCurrentPath.get(r.rel_path);
+      if (!existing) {
+        trackedByCurrentPath.set(r.rel_path, {
+          initialRelPath: r.from_rel_path ?? r.rel_path,
+          initialPrevSha256: r.prev_sha256,
+          wasInitiallyCreated: !r.from_rel_path && r.prev_sha256 === null && r.tombstone === 0,
+          finalRelPath: r.rel_path,
+          finalSha256: r.sha256,
+          finalTombstone: r.tombstone === 1,
+          lastCreatedAt: r.created_at,
+        });
+      } else {
+        existing.finalSha256 = r.sha256;
+        existing.finalTombstone = r.tombstone === 1;
+        existing.lastCreatedAt = r.created_at;
+      }
+    }
+
+    const confirmConflicts = Boolean(opts?.confirmConflicts);
+    const normActor = normalizeMutationActor(opts?.actor ?? 'user', {
+      toolUseId: `undo:${changeId}`,
+    });
+    const undoActor: DocMutationActor = {
+      actor: normActor.actorStr,
+      chatId: null,
+      turnId: null,
+      toolUseId: `undo:${changeId}`,
+    };
+
+    const restoredPaths: string[] = [];
+    const touchedSet = new Set<string>();
+    const skippedConflicts: UndoTurnConflict[] = [];
+    const createdVersions: DocFileVersion[] = [];
+    const removedParents = new Set<string>();
+
+    this.assertVersionStoreAvailable(workspaceId);
+
+    for (const track of trackedByCurrentPath.values()) {
+      const { initialRelPath, initialPrevSha256, wasInitiallyCreated, finalRelPath, finalSha256, finalTombstone } = track;
+      const { absPath: finalAbsPath } = this.resolveCreatablePath(workspaceId, finalRelPath);
+      const { absPath: initialAbsPath } = this.resolveCreatablePath(workspaceId, initialRelPath);
+
+      if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
+        await this.ensureFileFresh(workspaceId, finalRelPath);
+      }
+
+      let conflict: UndoTurnConflict | null = null;
+      const laterRow = this.db
+        .prepare(
+          `SELECT actor, created_at, sha256, tombstone FROM doc_file_versions
+           WHERE workspace_id = ? AND rel_path = ? AND created_at >= ? AND (turn_id IS NULL OR turn_id != ?)
+           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get(workspaceId, finalRelPath, track.lastCreatedAt, changeId) as
+        | { actor: string; created_at: number; sha256: string; tombstone: number }
+        | undefined;
+
+      if (finalTombstone) {
+        if (fs.existsSync(finalAbsPath)) {
+          const stat = fs.lstatSync(finalAbsPath);
+          conflict = {
+            relPath: finalRelPath,
+            currentActor: laterRow?.actor ?? 'external',
+            changedAt: laterRow?.created_at ?? Math.floor(stat.mtimeMs),
+            reason: `${path.basename(finalRelPath)} was recreated after this change`,
+          };
+        }
+      } else if (!fs.existsSync(finalAbsPath)) {
+        conflict = {
+          relPath: finalRelPath,
+          currentActor: laterRow?.actor ?? 'external',
+          changedAt: laterRow?.created_at ?? Date.now(),
+          reason: `${path.basename(finalRelPath)} was deleted after this change`,
+        };
+      } else {
+        const diskSha256 = computeFileSha256(finalAbsPath);
+        if (diskSha256 !== finalSha256) {
+          const stat = fs.lstatSync(finalAbsPath);
+          conflict = {
+            relPath: finalRelPath,
+            currentActor: laterRow?.actor ?? 'external',
+            changedAt: laterRow?.created_at ?? Math.floor(stat.mtimeMs),
+            reason: `${path.basename(finalRelPath)} was modified since this change (by ${laterRow?.actor ?? 'external'} at ${formatHHMM(laterRow?.created_at ?? stat.mtimeMs)})`,
+          };
+        }
+      }
+
+      if (conflict && !confirmConflicts) {
+        skippedConflicts.push(conflict);
+        continue;
+      }
+
+      if (wasInitiallyCreated || initialPrevSha256 === null) {
+        if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
+          const blob = this.storeBlobFromFile(workspaceId, finalAbsPath);
+          fs.rmSync(finalAbsPath, { force: true });
+          this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
+          this.db.prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
+          const v = this.insertVersionRow({
+            workspaceId,
+            relPath: finalRelPath,
+            sha256: blob.sha256,
+            prevSha256: blob.sha256,
+            fromRelPath: null,
+            size: blob.size,
+            prevSize: blob.size,
+            actor: undoActor,
+            summary: `Undo change: moved created file ${finalRelPath} to trash`,
+            tombstone: true,
+          });
+          createdVersions.push(v);
+          this.emitWorkspaceEvent(workspaceId, {
+            type: 'file_deleted',
+            vaultId: workspaceId,
+            path: finalRelPath,
+            actor: v.actor,
+            actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+            changedAt: v.createdAt,
+          });
+        }
+        restoredPaths.push(finalRelPath);
+        touchedSet.add(finalRelPath);
+        continue;
+      }
+
+      const preBlobPath = this.versionBlobPath(workspaceId, initialPrevSha256);
+      if (!fs.existsSync(preBlobPath)) {
+        throw new DocWorkspaceValidationError(`Pre-change version blob is missing on disk: ${initialPrevSha256}`);
+      }
+
+      let currentFinalSha: string | null = null;
+      let currentFinalSize: number | null = null;
+      if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
+        const stored = this.storeBlobFromFile(workspaceId, finalAbsPath);
+        currentFinalSha = stored.sha256;
+        currentFinalSize = stored.size;
+      }
+
+      if (initialRelPath !== finalRelPath && fs.existsSync(finalAbsPath)) {
+        fs.rmSync(finalAbsPath, { force: true });
+        this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
+        this.db.prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
+        removedParents.add(path.dirname(finalAbsPath));
+      }
+
+      fs.mkdirSync(path.dirname(initialAbsPath), { recursive: true });
+      const tmpPath = `${initialAbsPath}.undo.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+      fs.copyFileSync(preBlobPath, tmpPath);
+      fs.renameSync(tmpPath, initialAbsPath);
+
+      await this.ensureFileFresh(workspaceId, initialRelPath, { suppressExternalVersion: true });
+      const restoredStat = fs.statSync(initialAbsPath);
+      const v = this.insertVersionRow({
+        workspaceId,
+        relPath: initialRelPath,
+        sha256: initialPrevSha256,
+        prevSha256: currentFinalSha,
+        fromRelPath: initialRelPath !== finalRelPath ? finalRelPath : null,
+        size: restoredStat.size,
+        prevSize: currentFinalSize,
+        actor: undoActor,
+        summary:
+          initialRelPath !== finalRelPath
+            ? `Undo rename: moved ${finalRelPath} → ${initialRelPath}`
+            : `Undo change: restored ${initialRelPath}`,
+        tombstone: false,
+      });
+      createdVersions.push(v);
+      if (initialRelPath !== finalRelPath) {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'file_renamed',
+          vaultId: workspaceId,
+          fromPath: finalRelPath,
+          toPath: initialRelPath,
+          version: initialPrevSha256,
+          size: restoredStat.size,
+          mtimeMs: Math.floor(restoredStat.mtimeMs),
+          actor: v.actor,
+          actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+          changedAt: v.createdAt,
+        });
+      } else {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'file_changed',
+          vaultId: workspaceId,
+          path: initialRelPath,
+          version: initialPrevSha256,
+          size: restoredStat.size,
+          mtimeMs: Math.floor(restoredStat.mtimeMs),
+          actor: v.actor,
+          actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+          changedAt: v.createdAt,
+        });
+      }
+      restoredPaths.push(initialRelPath);
+      touchedSet.add(initialRelPath);
+      touchedSet.add(finalRelPath);
+    }
+
+    // Prune empty directories left behind when undoing a rename/move into a new folder.
+    for (const dir of [...removedParents].sort((a, b) => b.length - a.length)) {
+      let cur = dir;
+      while (cur !== realRoot && isContained(realRoot, cur)) {
+        try {
+          const entries = fs.readdirSync(cur);
+          if (entries.length > 0) break;
+          fs.rmdirSync(cur);
+        } catch {
+          break;
+        }
+        cur = path.dirname(cur);
+      }
+    }
+    this.watcherManager.syncDirectories(workspaceId);
+
+    const ok = skippedConflicts.length === 0 && restoredPaths.length > 0;
+    if (ok) {
+      this.undoneTurns.add(changeId);
+    }
+
+    return {
+      ok,
+      changeId,
+      restoredPaths,
+      touchedPaths: [...touchedSet],
       skippedConflicts,
       versions: createdVersions,
     };
@@ -5548,6 +5895,14 @@ export class DocWorkspaceService {
     pathFilter: string,
     kindFilter?: DocFileKind,
   ): Set<string> {
+    // PA-193: Use the persistent SQLite `note_tags` index when attached for Notes vaults.
+    if (this.tagPathResolver && (!kindFilter || kindFilter === 'text')) {
+      const fromIndex = this.tagPathResolver(workspaceId, normalizedTag, pathFilter);
+      if (fromIndex !== null) {
+        return fromIndex;
+      }
+    }
+
     const where = ['workspace_id = ?'];
     const params: Array<string | number> = [workspaceId];
     if (pathFilter) {

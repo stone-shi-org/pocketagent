@@ -315,6 +315,75 @@ export const NOTE_VAULT_SYNC_DDL = `
   );
 `;
 
+/**
+ * PA-193 (Notes 6): Server-side content-addressed link and tag index per vault.
+ * Strictly derived inside SQLite — never written into any vault directory or
+ * `.obsidian/`. Unchanged files (`sha256` match) are skipped with zero I/O.
+ */
+export const NOTE_LINK_INDEX_DDL = `
+  CREATE TABLE IF NOT EXISTS note_file_meta (
+    workspace_id   TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    rel_path       TEXT NOT NULL,
+    sha256         TEXT NOT NULL,
+    title          TEXT NOT NULL,
+    aliases_json   TEXT NOT NULL DEFAULT '[]',
+    headings_json  TEXT NOT NULL DEFAULT '[]',
+    blocks_json    TEXT NOT NULL DEFAULT '[]',
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, rel_path)
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_file_meta_ws_sha
+    ON note_file_meta (workspace_id, sha256);
+
+  CREATE TABLE IF NOT EXISTS note_tags (
+    workspace_id   TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    rel_path       TEXT NOT NULL,
+    sha256         TEXT NOT NULL,
+    tag            TEXT NOT NULL,
+    source         TEXT NOT NULL,
+    line           INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (workspace_id, rel_path, tag, source, line)
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_tags_ws_tag
+    ON note_tags (workspace_id, tag);
+  CREATE INDEX IF NOT EXISTS idx_note_tags_ws_path
+    ON note_tags (workspace_id, rel_path);
+
+  CREATE TABLE IF NOT EXISTS note_links (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id    TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    source_path     TEXT NOT NULL,
+    sha256          TEXT NOT NULL,
+    syntax          TEXT NOT NULL,
+    is_embed        INTEGER NOT NULL DEFAULT 0,
+    raw_text        TEXT NOT NULL DEFAULT '',
+    raw_target      TEXT NOT NULL,
+    heading         TEXT,
+    block_ref       TEXT,
+    display_text    TEXT,
+    line            INTEGER NOT NULL,
+    start_offset    INTEGER NOT NULL,
+    end_offset      INTEGER NOT NULL,
+    context         TEXT NOT NULL,
+    match_start     INTEGER NOT NULL DEFAULT 0,
+    match_end       INTEGER NOT NULL DEFAULT 0,
+    target_path     TEXT,
+    in_frontmatter  INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_links_ws_source
+    ON note_links (workspace_id, source_path);
+  CREATE INDEX IF NOT EXISTS idx_note_links_ws_target
+    ON note_links (workspace_id, target_path);
+  CREATE INDEX IF NOT EXISTS idx_note_links_ws_sha
+    ON note_links (workspace_id, sha256);
+
+  CREATE TABLE IF NOT EXISTS note_parsed_cache (
+    sha256         TEXT PRIMARY KEY,
+    parsed_json    TEXT NOT NULL,
+    updated_at     INTEGER NOT NULL
+  );
+`;
+
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -1817,6 +1886,9 @@ export const MIGRATIONS: readonly string[] = [
 
   // PA-190 (Notes 3): per-vault git sync settings, status, and conflict snapshot.
   NOTE_VAULT_SYNC_DDL,
+
+  // PA-193 (Notes 6): per-vault content-addressed link and tag index tables.
+  NOTE_LINK_INDEX_DDL,
 ];
 
 /**
@@ -2405,6 +2477,8 @@ export function openDatabase(databasePath: string): Db {
   }
   // PA-190 (Notes 3), same positional-migration hazard: ensure `note_vault_sync` exists.
   db.exec(NOTE_VAULT_SYNC_DDL);
+  // PA-193 (Notes 6), same positional-migration hazard: ensure link/tag index tables exist.
+  db.exec(NOTE_LINK_INDEX_DDL);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');

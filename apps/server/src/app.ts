@@ -106,6 +106,7 @@ import { DocWorkspaceService, type DocWorkspaceServiceOptions } from './doc-work
 import { NotesVaultService } from './notes/vaults.js';
 import { NotesSyncService } from './notes/sync.js';
 import { NotesWorktreeService } from './notes/worktrees.js';
+import { NotesLinkIndexService } from './notes/link-index.js';
 import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
@@ -653,6 +654,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
   });
 
+  // PA-193 (Notes 6): Per-vault content-addressed link & tag index, subscribed
+  // to Notes 2 `docWorkspaces.onWorkspaceEvents` and threaded into `plannerChats`.
+  const notesLinks = new NotesLinkIndexService({
+    db,
+    docWorkspaces,
+    logger: app.log,
+  });
+
   const plannerChats = new PlannerChatService({
     db,
     browsers,
@@ -667,6 +676,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     workspaces,
     plannerWorkspaces,
     docWorkspaces,
+    notesLinks,
     sessions,
     worktrees,
     historyDeps: { sessions, conversations, agyTranscripts, piTranscripts },
@@ -867,6 +877,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
   notesVaults.attachSyncServices(notesSync, notesWorktrees);
   notesVaults.attachChatServices({ projects, sessions, plannerChats });
+  notesLinks.attachSyncService(notesSync);
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
     const merged = new Map<string, QueuedRunSummary[]>();
@@ -929,6 +940,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesVaults,
     notesSync,
     notesWorktrees,
+    notesLinks,
     plannerChats,
     plannerMemory,
     mcpRegistry,
@@ -1293,6 +1305,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   app.addHook('onClose', async () => {
+    notesLinks.close();
     notesSync.stop();
     docWorkspaces.close();
     usage.stop();

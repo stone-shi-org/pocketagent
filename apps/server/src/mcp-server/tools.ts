@@ -794,6 +794,81 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: 'get_backlinks',
+    scope: 'read',
+    title: 'Get backlinks for a note',
+    description:
+      'Return linked backlinks (wikilinks, embeds, markdown links, heading/block refs, frontmatter links) and ' +
+      'unlinked mentions (matching the note title and frontmatter aliases) pointing to a note inside a Notes vault, ' +
+      'with fenced context lines and source note versions. Read-only: MCP never writes or renames notes.',
+    input: {
+      vault: z.string().trim().min(1).max(200).describe('Vault id or name from list_vaults / search_notes.'),
+      path: z
+        .string()
+        .trim()
+        .min(1)
+        .max(1024)
+        .describe('Vault-relative path or Obsidian note name (e.g. "projects/roadmap.md" or "roadmap").'),
+      includeUnlinked: z
+        .boolean()
+        .optional()
+        .describe('Include unlinked mentions matching title and frontmatter aliases (default true).'),
+      limit: limit(200, 50),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const vaultWs = deps.pocket.notesVaults.resolveVault(String(args.vault));
+      const res = deps.pocket.notesLinks.getBacklinks(vaultWs.id, String(args.path), {
+        includeUnlinked: args.includeUnlinked !== false,
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+      });
+      return {
+        vaultId: vaultWs.id,
+        vault: vaultWs.name,
+        targetPath: res.targetPath,
+        targetTitle: res.targetTitle,
+        aliases: res.aliases,
+        linkedCount: res.linkedCount,
+        linkedFileCount: res.linkedFileCount,
+        unlinkedCount: res.unlinkedCount,
+        unlinkedFileCount: res.unlinkedFileCount,
+        linked: res.linked.map((group) => ({
+          sourcePath: group.sourcePath,
+          sourceTitle: group.sourceTitle,
+          sourceVersion: group.sourceVersion,
+          matches: group.matches.map((m, idx) => ({
+            line: m.line,
+            syntax: m.syntax,
+            isEmbed: m.isEmbed,
+            heading: m.heading,
+            blockRef: m.blockRef,
+            displayText: m.displayText,
+            context: wrapUntrustedFileFence(
+              `note:${vaultWs.name}/${group.sourcePath}:L${m.line}`,
+              m.context,
+              `mcp-backlink:${vaultWs.id}:${group.sourcePath}:${m.line}:${idx}`,
+            ),
+          })),
+        })),
+        unlinked: res.unlinked.map((group) => ({
+          sourcePath: group.sourcePath,
+          sourceTitle: group.sourceTitle,
+          sourceVersion: group.sourceVersion,
+          matches: group.matches.map((m, idx) => ({
+            line: m.line,
+            matchedTerm: m.matchedTerm,
+            matchedText: m.matchedText,
+            context: wrapUntrustedFileFence(
+              `note:${vaultWs.name}/${group.sourcePath}:L${m.line}`,
+              m.context,
+              `mcp-unlinked:${vaultWs.id}:${group.sourcePath}:${m.line}:${idx}`,
+            ),
+          })),
+        })),
+      };
+    },
+  },
+  {
     name: 'read_note',
     scope: 'read',
     title: 'Read a note from a vault',

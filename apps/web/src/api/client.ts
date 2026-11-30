@@ -184,6 +184,15 @@ import type {
   NoteVaultChatsResponse,
   NotesSearchRequest,
   NotesSearchResponse,
+  NoteBacklinksResponse,
+  VaultTagsResponse,
+  VaultIndexNotesResponse,
+  NoteRenamePreviewRequest,
+  NoteRenamePreviewResponse,
+  NoteRenameRequest,
+  NoteRenameResponse,
+  UndoVaultChangeRequest,
+  UndoVaultChangeResponse,
   NoteDocumentResponse,
   CreateNoteRequest,
   SaveNoteRequest,
@@ -1967,6 +1976,57 @@ export function createApiClient(endpoint: HostEndpoint) {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+
+    /** PA-193 (Notes 6): Linked backlinks and unlinked mentions for a note in a vault. */
+    getVaultBacklinks: (
+      id: string,
+      notePath: string,
+      opts?: { includeUnlinked?: boolean; limit?: number },
+    ) => {
+      const qs = new URLSearchParams({ path: notePath });
+      if (opts?.includeUnlinked === false) qs.set('includeUnlinked', 'false');
+      if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+      return request<NoteBacklinksResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/backlinks?${qs.toString()}`,
+      );
+    },
+
+    /** PA-193 (Notes 6): Nested tag counts for a vault, optionally filtered to one tag's matching paths. */
+    getVaultTags: (id: string, tag?: string) => {
+      const qs = tag ? `?tag=${encodeURIComponent(tag)}` : '';
+      return request<VaultTagsResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/tags${qs}`);
+    },
+
+    /** PA-193 (Notes 6): Indexed note titles, aliases, tags, and paths for the Quick Switcher. */
+    listVaultIndexNotes: (id: string) =>
+      request<VaultIndexNotesResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/index/notes`),
+
+    /** PA-193 (Notes 6): Preview inbound link rewrites before confirming a rename or move. */
+    previewVaultRename: (id: string, body: NoteRenamePreviewRequest) =>
+      request<NoteRenamePreviewResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/rename/preview`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-193 (Notes 6): Rename or move a note/folder and rewrite inbound links as one versioned change. */
+    renameVaultEntry: (id: string, body: NoteRenameRequest) =>
+      request<NoteRenameResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/rename`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-193 (Notes 6): Undo a single versioned vault rename/link-update batch. */
+    undoVaultChange: (id: string, changeId: string, body?: UndoVaultChangeRequest) =>
+      request<UndoVaultChangeResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/changes/${encodeURIComponent(changeId)}/undo`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+        },
+      ),
   };
 }
 

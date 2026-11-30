@@ -79,6 +79,7 @@ import {
   wrapUntrustedFileFence,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
+import type { NotesLinkIndexService } from '../notes/link-index.js';
 import {
   formatDocReadText,
   previewAndApplyDocxEdits,
@@ -318,6 +319,8 @@ export interface PlannerToolDeps {
   sheetLimits?: SheetRunnerLimits;
   /** PA-142: document workspaces service and the calling chat's attached document workspace. */
   docWorkspaces?: DocWorkspaceService;
+  /** PA-193 (Notes 6): server-side Notes link & tag index for `get_backlinks`. */
+  notesLinks?: NotesLinkIndexService;
   docWorkspaceId?: string | null;
   docWorkspacePath?: string | null;
 }
@@ -1949,6 +1952,131 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           chatId: deps.plannerChatId ?? undefined,
         });
         return deps.docWorkspaces.formatSearchDocumentsForTool(res);
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'get_backlinks',
+    description:
+      'Returns linked backlinks (wikilinks, embeds, markdown links, heading/block refs, and frontmatter links) and ' +
+      'unlinked mentions (matching the note title and frontmatter aliases) pointing to a note inside a Notes vault, ' +
+      'with context lines and source note versions. Read-only and parallel-safe.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description:
+            'Vault-relative path or Obsidian note name (e.g. "Projects/Roadmap.md" or "Roadmap") to look up backlinks for.',
+        },
+        vault: {
+          type: 'string',
+          description:
+            'Optional Notes vault name or ID. Defaults to the attached Notes vault (or the sole registered vault when unattached).',
+        },
+        includeUnlinked: {
+          type: 'boolean',
+          description: 'Include unlinked mentions of the note title and frontmatter aliases (default true).',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of matches returned per section (default 50, max 200).',
+        },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.notesLinks || !deps.docWorkspaces) {
+        return { content: 'Notes link index is not available on this server.', isError: true };
+      }
+      const rawPath = String(args.path ?? '').trim();
+      if (!rawPath) {
+        return { content: 'A non-empty note `path` is required.', isError: true };
+      }
+      const includeUnlinked = args.includeUnlinked !== false;
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+          : 50;
+
+      let vaultWs = null;
+      const rawVault = typeof args.vault === 'string' && args.vault.trim() ? args.vault.trim() : null;
+      if (rawVault) {
+        try {
+          const matches = deps.docWorkspaces.resolveNotesVaults([rawVault]);
+          vaultWs = matches[0] ?? null;
+        } catch (err) {
+          return { content: (err as Error).message, isError: true };
+        }
+      } else if (deps.docWorkspaceId) {
+        const attached = deps.docWorkspaces.get(deps.docWorkspaceId);
+        if (attached?.kind === 'notes') {
+          vaultWs = attached;
+        }
+      }
+
+      if (!vaultWs) {
+        const allVaults = deps.docWorkspaces.list('notes');
+        if (allVaults.length === 1) {
+          vaultWs = allVaults[0]!;
+        } else if (allVaults.length === 0) {
+          return { content: 'No Notes vaults are registered on this host.', isError: true };
+        } else {
+          return {
+            content:
+              `Multiple Notes vaults are registered (${allVaults.map((v) => `"${v.name}"`).join(', ')}). ` +
+              'Pass `vault` to specify which vault to query.',
+            isError: true,
+          };
+        }
+      }
+
+      try {
+        const res = deps.notesLinks.getBacklinks(vaultWs.id, rawPath, {
+          includeUnlinked,
+          limit,
+        });
+        const aliasSuffix = res.aliases.length > 0 ? ` | aliases=${JSON.stringify(res.aliases)}` : '';
+        const header =
+          `[get_backlinks vault=${JSON.stringify(vaultWs.name)} | path=${JSON.stringify(res.targetPath)}${aliasSuffix} | ` +
+          `linked=${res.linkedCount} in ${res.linkedFileCount} notes | unlinked=${res.unlinkedCount} in ${res.unlinkedFileCount} notes]`;
+
+        if (res.linked.length === 0 && res.unlinked.length === 0) {
+          return `${header}\nNo linked backlinks or unlinked mentions found.`;
+        }
+
+        const lines: string[] = [];
+        if (res.linked.length > 0) {
+          lines.push('## Linked mentions');
+          for (const group of res.linked) {
+            lines.push(`- ${group.sourcePath} [version=${group.sourceVersion}] (${group.matches.length}):`);
+            for (const m of group.matches) {
+              const kindTag = m.isEmbed ? `${m.syntax},embed` : m.syntax;
+              lines.push(`  L${m.line} [${kindTag}]: ${m.context}`);
+            }
+          }
+        }
+        if (includeUnlinked && res.unlinked.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push('## Unlinked mentions');
+          for (const group of res.unlinked) {
+            lines.push(`- ${group.sourcePath} [version=${group.sourceVersion}] (${group.matches.length}):`);
+            for (const m of group.matches) {
+              lines.push(`  L${m.line} [term=${JSON.stringify(m.matchedTerm)}]: ${m.context}`);
+            }
+          }
+        }
+
+        const fenced = wrapUntrustedFileFence(
+          `backlinks:${vaultWs.name}/${res.targetPath}`,
+          lines.join('\n'),
+          `planner-backlinks:${vaultWs.id}:${res.targetPath}`,
+        );
+        return `${header}\n${fenced}`;
       } catch (err) {
         return { content: (err as Error).message, isError: true };
       }
@@ -5325,6 +5453,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'sheet_check',
   'list_dir',
   'search_documents',
+  'get_backlinks',
   'grep_files',
   'find_files',
   'get_current_time',

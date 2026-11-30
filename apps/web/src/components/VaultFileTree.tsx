@@ -1,5 +1,10 @@
 import { useMemo, useRef, useState } from 'react';
-import type { DocFileEntry, DocTrashEntry, ObsidianVaultConfig } from '@pocketagent/protocol';
+import type {
+  DocFileEntry,
+  DocTrashEntry,
+  NoteRenamePreviewResponse,
+  ObsidianVaultConfig,
+} from '@pocketagent/protocol';
 import {
   baseNameOf,
   isImagePath,
@@ -76,11 +81,16 @@ interface Props {
   selectedPath: string | null;
   trashEntries: readonly DocTrashEntry[];
   trashOpen: boolean;
+  /** PA-193: Active tag filter selected from Tags view or a note's `#tag`. */
+  activeTag?: string | null;
+  tagMatchingPaths?: ReadonlySet<string> | null;
+  onClearTagFilter?: () => void;
   onToggleTrash: () => void;
   onSelectFile: (path: string) => void;
   onCreateNote: (relPath: string) => Promise<void>;
   onCreateFolder: (relPath: string) => Promise<void>;
-  onRenameEntry: (fromPath: string, toPath: string) => Promise<void>;
+  onPreviewRename: (fromPath: string, toPath: string) => Promise<NoteRenamePreviewResponse>;
+  onRenameEntry: (fromPath: string, toPath: string, updateLinks: boolean) => Promise<void>;
   onDeleteEntry: (path: string) => Promise<void>;
   onRestoreTrash: (versionId: string) => Promise<void>;
   onUploadAttachment: (file: File, dir: string) => Promise<void>;
@@ -92,10 +102,14 @@ export function VaultFileTree({
   selectedPath,
   trashEntries,
   trashOpen,
+  activeTag = null,
+  tagMatchingPaths = null,
+  onClearTagFilter,
   onToggleTrash,
   onSelectFile,
   onCreateNote,
   onCreateFolder,
+  onPreviewRename,
   onRenameEntry,
   onDeleteEntry,
   onRestoreTrash,
@@ -107,6 +121,8 @@ export function VaultFileTree({
   const [modal, setModal] = useState<ModalAction | null>(null);
   const [inputVal, setInputVal] = useState('');
   const [moveDestDir, setMoveDestDir] = useState('');
+  const [renamePreview, setRenamePreview] = useState<NoteRenamePreviewResponse | null>(null);
+  const [updateLinksChecked, setUpdateLinksChecked] = useState(true);
   const [confirmDelete, setConfirmDelete] = useState<DocFileEntry | null>(null);
   const [busy, setBusy] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
@@ -120,9 +136,14 @@ export function VaultFileTree({
 
   const needle = filter.trim().toLowerCase();
   const filteredEntries = useMemo(() => {
-    if (!needle) return null;
-    return entries.filter((e) => !e.isDir && e.path.toLowerCase().includes(needle));
-  }, [entries, needle]);
+    if (!needle && !activeTag) return null;
+    return entries.filter((e) => {
+      if (e.isDir) return false;
+      if (activeTag && tagMatchingPaths && !tagMatchingPaths.has(e.path)) return false;
+      if (needle && !e.path.toLowerCase().includes(needle)) return false;
+      return true;
+    });
+  }, [entries, needle, activeTag, tagMatchingPaths]);
 
   const toggleDir = (dirPath: string): void => {
     setCollapsedDirs((prev) => {
@@ -136,6 +157,8 @@ export function VaultFileTree({
   const openModal = (action: ModalAction): void => {
     setMenuPath(null);
     setModalError(null);
+    setRenamePreview(null);
+    setUpdateLinksChecked(true);
     setModal(action);
     if (action.kind === 'new-note') {
       setInputVal('');
@@ -164,6 +187,7 @@ export function VaultFileTree({
           ? `${modal.folder}/${/\.(md|markdown)$/i.test(raw) ? raw : `${raw}.md`}`
           : resolveNewNotePath(raw, obsidianConfig, selectedPath);
         await onCreateNote(relPath);
+        setModal(null);
       } else if (modal.kind === 'new-folder') {
         const raw = inputVal.trim().replace(/^\/+|\/+$/g, '');
         if (!raw) {
@@ -172,25 +196,45 @@ export function VaultFileTree({
         }
         const relPath = modal.folder ? `${modal.folder}/${raw}` : raw;
         await onCreateFolder(relPath);
-      } else if (modal.kind === 'rename') {
-        const nextName = inputVal.trim();
-        if (!nextName || nextName.includes('/') || nextName.includes('\\')) {
-          setModalError('Enter a valid name without slashes.');
+        setModal(null);
+      } else if (modal.kind === 'rename' || modal.kind === 'move') {
+        // Step 2: user confirmed after seeing affected-note count.
+        if (renamePreview) {
+          await onRenameEntry(renamePreview.fromPath, renamePreview.toPath, updateLinksChecked);
+          setRenamePreview(null);
+          setModal(null);
           return;
         }
-        const parent = parentDirOf(modal.entry.path);
-        const toPath = parent ? `${parent}/${nextName}` : nextName;
-        if (toPath !== modal.entry.path) {
-          await onRenameEntry(modal.entry.path, toPath);
+
+        // Step 1: compute target path and preview affected links.
+        let toPath: string;
+        if (modal.kind === 'rename') {
+          const nextName = inputVal.trim();
+          if (!nextName || nextName.includes('/') || nextName.includes('\\')) {
+            setModalError('Enter a valid name without slashes.');
+            return;
+          }
+          const parent = parentDirOf(modal.entry.path);
+          toPath = parent ? `${parent}/${nextName}` : nextName;
+        } else {
+          const name = baseNameOf(modal.entry.path);
+          toPath = moveDestDir ? `${moveDestDir}/${name}` : name;
         }
-      } else if (modal.kind === 'move') {
-        const name = baseNameOf(modal.entry.path);
-        const toPath = moveDestDir ? `${moveDestDir}/${name}` : name;
-        if (toPath !== modal.entry.path) {
-          await onRenameEntry(modal.entry.path, toPath);
+
+        if (toPath === modal.entry.path) {
+          setModal(null);
+          return;
         }
+
+        const preview = await onPreviewRename(modal.entry.path, toPath);
+        if (preview.affectedNoteCount > 0) {
+          setRenamePreview(preview);
+          setUpdateLinksChecked(true);
+          return;
+        }
+        await onRenameEntry(preview.fromPath, preview.toPath, true);
+        setModal(null);
       }
-      setModal(null);
     } catch (err) {
       setModalError(err instanceof Error ? err.message : 'Operation failed.');
     } finally {
@@ -349,6 +393,20 @@ export function VaultFileTree({
         />
       </div>
 
+      {activeTag && (
+        <div className="vault-active-tag-bar">
+          <span>
+            Tag <strong>#{activeTag}</strong>
+            {filteredEntries ? ` (${filteredEntries.length})` : ''}
+          </span>
+          {onClearTagFilter && (
+            <button type="button" className="notes-link-btn" onClick={onClearTagFilter}>
+              Clear
+            </button>
+          )}
+        </div>
+      )}
+
       {trashOpen ? (
         <div className="vault-trash-list">
           <div className="vault-trash-head">
@@ -448,7 +506,49 @@ export function VaultFileTree({
               </div>
             )}
             <form onSubmit={(e) => void handleModalSubmit(e)} className="notes-create-form">
-              {modal.kind === 'move' ? (
+              {renamePreview ? (
+                <div className="notes-rename-preview">
+                  <p className="notes-rename-preview-summary">
+                    <strong>
+                      Update {renamePreview.totalLinkUpdates}{' '}
+                      {renamePreview.totalLinkUpdates === 1 ? 'link' : 'links'} across{' '}
+                      {renamePreview.affectedNoteCount}{' '}
+                      {renamePreview.affectedNoteCount === 1 ? 'note' : 'notes'}?
+                    </strong>
+                  </p>
+                  <p className="notes-rename-preview-meta">
+                    <code>{renamePreview.fromPath}</code> → <code>{renamePreview.toPath}</code> ·
+                    style: <code>{renamePreview.linkStyle}</code> · single undoable change
+                  </p>
+                  <ul className="notes-rename-affected-list">
+                    {renamePreview.affectedNotes.map((n) => (
+                      <li key={n.path} className="notes-rename-affected-item">
+                        <div className="notes-rename-affected-head">
+                          <span>{n.path}</span>
+                          <span className="project-count">{n.linkCount}</span>
+                        </div>
+                        {n.samples.slice(0, 2).map((s, idx) => (
+                          <div key={`${s.line}:${idx}`} className="notes-rename-sample">
+                            <span className="notes-backlink-line-num">L{s.line}</span>
+                            <code className="notes-rename-before">{s.before}</code>
+                            <span>→</span>
+                            <code className="notes-rename-after">{s.after}</code>
+                          </div>
+                        ))}
+                      </li>
+                    ))}
+                  </ul>
+                  <label className="notes-rename-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={updateLinksChecked}
+                      onChange={(e) => setUpdateLinksChecked(e.target.checked)}
+                      disabled={busy}
+                    />
+                    <span>Update links in affected notes (respects vault link style)</span>
+                  </label>
+                </div>
+              ) : modal.kind === 'move' ? (
                 <label className="notes-field">
                   <span>Destination folder</span>
                   <select
@@ -496,19 +596,33 @@ export function VaultFileTree({
                 </label>
               )}
               <div className="dialog-actions">
-                <button type="button" onClick={() => setModal(null)} disabled={busy}>
-                  Cancel
-                </button>
+                {renamePreview ? (
+                  <button
+                    type="button"
+                    onClick={() => setRenamePreview(null)}
+                    disabled={busy}
+                  >
+                    Back
+                  </button>
+                ) : (
+                  <button type="button" onClick={() => setModal(null)} disabled={busy}>
+                    Cancel
+                  </button>
+                )}
                 <button type="submit" className="primary" disabled={busy}>
                   {busy
                     ? 'Working…'
-                    : modal.kind === 'new-note'
-                      ? 'Create'
-                      : modal.kind === 'new-folder'
+                    : renamePreview
+                      ? updateLinksChecked
+                        ? `${modal.kind === 'move' ? 'Move' : 'Rename'} & update links`
+                        : `${modal.kind === 'move' ? 'Move' : 'Rename'} only`
+                      : modal.kind === 'new-note'
                         ? 'Create'
-                        : modal.kind === 'rename'
-                          ? 'Rename'
-                          : 'Move'}
+                        : modal.kind === 'new-folder'
+                          ? 'Create'
+                          : modal.kind === 'rename'
+                            ? 'Rename'
+                            : 'Move'}
                 </button>
               </div>
             </form>
