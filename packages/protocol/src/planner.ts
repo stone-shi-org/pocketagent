@@ -1689,6 +1689,30 @@ export type DocWorkspaceIndexStatus = z.infer<typeof DocWorkspaceIndexStatus>;
 export const DocWorkspaceKind = z.enum(['documents', 'notes']);
 export type DocWorkspaceKind = z.infer<typeof DocWorkspaceKind>;
 
+/**
+ * PA-189 (Notes 2): Live file watcher state for a document workspace / Notes vault.
+ * On Linux, hitting the kernel `inotify` watch limit (`ENOSPC` / `EMFILE`)
+ * transitions the watcher to `'degraded'` (`mode: 'polling'`) with an explicit
+ * message rather than silently stopping.
+ */
+export const VaultWatcherState = z.enum(['watching', 'degraded', 'stopped']);
+export type VaultWatcherState = z.infer<typeof VaultWatcherState>;
+
+export const VaultWatcherMode = z.enum(['recursive', 'per_dir', 'polling']);
+export type VaultWatcherMode = z.infer<typeof VaultWatcherMode>;
+
+export const VaultWatcherStatus = z.object({
+  state: VaultWatcherState,
+  mode: VaultWatcherMode,
+  watchedDirs: z.number().int().nonnegative(),
+  rescanIntervalMs: z.number().int().nonnegative(),
+  errorCode: z.string().nullable(),
+  message: z.string().nullable(),
+  lastScanAt: z.number().int().nullable(),
+  degradedSince: z.number().int().nullable(),
+});
+export type VaultWatcherStatus = z.infer<typeof VaultWatcherStatus>;
+
 export const DocWorkspace = z.object({
   id: z.string(),
   name: z.string(),
@@ -1698,6 +1722,7 @@ export const DocWorkspace = z.object({
   indexEnabled: z.boolean(),
   indexMode: DocWorkspaceIndexMode.optional(),
   indexStatus: DocWorkspaceIndexStatus.optional(),
+  watcherStatus: VaultWatcherStatus.optional(),
   autoApproveEdits: z.boolean(),
   inboxDir: z.string(),
   hasBrief: z.boolean().optional(),

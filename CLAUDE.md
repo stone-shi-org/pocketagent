@@ -2389,7 +2389,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188)
+### Notes vaults (PA-188, PA-189)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -2412,16 +2412,42 @@ folder, wikilink vs. markdown link style) and `.obsidian/daily-notes.json` are o
 `O_RDONLY | O_NOFOLLOW` under containment checks. `.obsidian/` is hidden from the tree and refused
 for every read/write/mkdir/rmdir/rename/delete path (HTTP and Pocket Agent tools alike).
 
-In the browser (`NotesVaultPage.tsx`, `VaultFileTree.tsx`, `apps/web/src/notes/`), vaults open at
-`#/notes/<vaultId>[/<notePath>]` (one tab per vault per host: `n:<hostId>:<vaultId>`). Read mode
-extends `renderMarkdown` (`marked` + `DOMPurify`) with Obsidian shortest-unique-path `[[wikilink]]`
-/ `[[link|alias]]` / `[[note#heading]]`, `![[embed]]` for images and nested notes (with cycle/depth
-protection), inline `#tags`, YAML frontmatter rendered as a Properties card, and unresolved links
-rendered as "create note" links honoring `.obsidian/app.json`. Plain edit mode provides a Read/Edit
-toggle and debounced autosave sending `baseVersion`; stale writes receive `409 version_conflict`
-with structured `conflict: { currentVersion, actor, actorLabel, changedAt }` and surface a banner
-naming the actor without overwriting disk. Deletes route through the doc version store tombstone
-so notes and folders are restorable from the vault's Trash view.
+**Per-vault recursive watcher, reindex on outside edits, and live reload (PA-189).**
+`apps/server/src/doc-workspaces/watcher.ts` (`WorkspaceWatcherManager`) replaces the old single
+recursive `fs.watch` call in `DocWorkspaceService`: on Linux it attaches per-directory non-recursive
+watches only to non-ignored directories (skipping `.git/`, `.obsidian/`, `.worktrees/`,
+`node_modules/`, swap/lock files, and symlinks so `.git/objects/*` never burns 256+ inotify watches),
+while macOS/Windows use a single native recursive handle with segment filtering. Events are
+trailing-debounced (`200 ms`, bounded `maxWaitMs = 750 ms`) with hinted relative paths; triggers
+arriving while a scan is in flight queue one follow-up pass (`pendingRescans`) rather than dropping
+bursts. On `ENOSPC`/`EMFILE`/`EACCES`/`ENOTSUP` or runtime watcher `'error'`, all handles close
+cleanly, `VaultWatcherStatus` transitions to `state: 'degraded'` (`mode: 'polling'`, error code +
+actionable message), a `15 s` periodic rescan timer takes over (never a silent stop), and
+`POST /api/notes/vaults/:id/rescan` triggers an immediate rescan and retries live watching.
+Reconciled changes run through `ensureFileFresh` (reindexing `doc_chunks`/FTS5, scheduling
+embeddings when `indexMode === 'embeddings'`, recording `'external'` versions/moves/tombstones, and
+exposing `onWorkspaceEvents` for Notes 6's future link index). Vault-scoped events
+(`connected`, `file_changed`, `file_deleted`, `file_renamed`, `tree_changed`, `watcher_status`,
+`vault_resync`) stream over SSE at `GET /api/notes/vaults/:id/events` (`openSseStream` with `15 s`
+heartbeats and a `preClose` shutdown hook; zero `PROTOCOL_VERSION` bump; proxied unbuffered through
+the Hub). Events emit from both watcher scans (`actor: 'external'`) and explicit `DocWorkspaceService`
+mutations (`user` / Pocket Agent actor labels).
+
+In the browser (`NotesVaultPage.tsx`, `VaultFileTree.tsx`, `NoteCompareView.tsx`,
+`apps/web/src/notes/`), vaults open at `#/notes/<vaultId>[/<notePath>]` (one tab per vault per host:
+`n:<hostId>:<vaultId>`). Read mode extends `renderMarkdown` (`marked` + `DOMPurify`) with Obsidian
+shortest-unique-path `[[wikilink]]` / `[[link|alias]]` / `[[note#heading]]`, `![[embed]]` for images
+and nested notes (with cycle/depth protection and live cache invalidation on edit), inline `#tags`,
+YAML frontmatter rendered as a Properties card, and unresolved links rendered as "create note" links
+honoring `.obsidian/app.json`. Plain edit mode provides a Read/Edit toggle and debounced autosave
+sending `baseVersion`. Over `useVaultEvents` (`live-reload.ts`, `cursor.ts`), clean open notes reload
+in place preserving scroll and cursor/selection; dirty open notes never reload or merge silently —
+autosave cancels and a `"Changed by [actor] at [time]"` banner offers **Reload**, **Keep mine**
+(saves with the new `baseVersion`), or **Compare** (`NoteCompareView` unified diff via
+`apps/web/src/agent/diff.ts`). The file tree updates live via coalesced refreshes without collapsing
+expanded folders, and degraded watcher status surfaces as a visible topbar pill/banner inside the
+vault and a badge in `NotesSection`. Deletes route through the doc version store tombstone so notes
+and folders are restorable from the vault's Trash view.
 
 ### The composer's fourth row
 
@@ -4174,6 +4200,17 @@ These are load-bearing. Several were bugs first.
   structured `conflict.actorLabel` (distinguishing `external`, `user`, and Pocket Agent names by
   comparing the on-disk `sha256` against the latest `doc_file_versions` row). Asserted in
   `apps/server/tests/notes-vaults.test.ts` and `apps/server/tests/obsidian-config.test.ts`.
+- **Notes vault watchers ignore `.git/`/`.obsidian/`/`.worktrees/`, degrade visibly on Linux
+  `inotify` limits, never silently merge unsaved edits, and close SSE streams in `preClose`**
+  (PA-189). `WorkspaceWatcherManager` (`apps/server/src/doc-workspaces/watcher.ts`) uses
+  per-directory non-recursive watches on Linux so `.git/objects/*` never consumes inotify watches,
+  and transitions to `state: 'degraded'` (`mode: 'polling'`) with a periodic rescan timer and
+  surfaced `VaultWatcherStatus` on `ENOSPC`/`EMFILE`/watch errors rather than silently stopping.
+  `GET /api/notes/vaults/:id/events` registers an app `preClose` hook so graceful restarts never hang
+  on open SSE streams. In the editor (`apps/web/src/notes/live-reload.ts`), dirty drafts are never
+  overwritten or silently merged when outside edits arrive (even if typing begins mid-reload fetch).
+  Asserted in `apps/server/tests/notes-watcher.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
+  `apps/web/src/notes/cursor.test.ts`, and `apps/web/src/notes/live-reload.test.ts`.
 - **The browser never supplies an executable or argv.** Adoption and resume both take their
   `cwd` from the server-validated target. **PA-68 extends this to installing one**, which is the
   sharpest case yet: `POST /api/agents/install` takes an id out of a closed set plus an *action*

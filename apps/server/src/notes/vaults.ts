@@ -8,10 +8,12 @@ import type {
   CreateNewVaultRequest,
   DocWorkspace,
   NoteDocumentResponse,
+  NoteVaultEvent,
   NoteVaultInfo,
   NoteVaultTreeResponse,
   SaveNoteResponse,
   UpdateVaultRequest,
+  VaultWatcherStatus,
 } from '@pocketagent/protocol';
 import {
   DocWorkspaceNotFoundError,
@@ -180,6 +182,7 @@ export class NotesVaultService {
       indexEnabled: ws.indexEnabled,
       indexMode: ws.indexMode ?? (ws.indexEnabled ? 'keyword' : 'off'),
       ...(ws.indexStatus ? { indexStatus: ws.indexStatus } : {}),
+      watcherStatus: ws.watcherStatus ?? this.docWorkspaces.getWatcherStatus(ws.id),
       autoApproveEdits: ws.autoApproveEdits,
       inboxDir: ws.inboxDir,
       versionStoreAvailable: ws.versionStoreAvailable ?? true,
@@ -413,5 +416,23 @@ export class NotesVaultService {
       throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
     }
     return this.docWorkspaces.saveTextFile(ws.id, relPath, content, baseVersion, 'user');
+  }
+
+  /** PA-189: Returns live watcher status for a notes vault (throws 404 if not found). */
+  getWatcherStatus(id: string): VaultWatcherStatus {
+    const ws = this.requireVaultDocWorkspace(id);
+    return this.docWorkspaces.getWatcherStatus(ws.id);
+  }
+
+  /** PA-189: Subscribes to vault-scoped file/tree/watcher events (throws 404 if not found). */
+  subscribeVaultEvents(id: string, listener: (event: NoteVaultEvent) => void): () => void {
+    const ws = this.requireVaultDocWorkspace(id);
+    return this.docWorkspaces.subscribeWorkspaceEvents(ws.id, listener);
+  }
+
+  /** PA-189: Triggers an immediate rescan and retries live watching if degraded. */
+  async rescanVault(id: string): Promise<VaultWatcherStatus> {
+    const ws = this.requireVaultDocWorkspace(id);
+    return this.docWorkspaces.rescanAndRetryWatcher(ws.id);
   }
 }

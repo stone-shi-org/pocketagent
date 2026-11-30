@@ -244,6 +244,14 @@ export function NotesSection({
                         <span>{vault.gitBranch}</span>
                       </span>
                     )}
+                    {vault.watcherStatus?.state === 'degraded' && (
+                      <span
+                        className="notes-watcher-badge degraded"
+                        title={vault.watcherStatus.message ?? 'File watcher degraded; using periodic rescans.'}
+                      >
+                        Polling
+                      </span>
+                    )}
                   </button>
                 )}
 

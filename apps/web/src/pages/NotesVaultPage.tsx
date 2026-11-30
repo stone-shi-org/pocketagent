@@ -4,17 +4,23 @@ import type {
   DocFilePreviewResponse,
   DocTrashEntry,
   NoteDocumentResponse,
+  NoteVaultEvent,
   NoteVaultInfo,
   NoteVersionConflictDetail,
+  VaultWatcherStatus,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { renderMarkdown } from '../agent/markdown.js';
 import { Icon } from '../components/Icon.js';
+import { NoteCompareView } from '../components/NoteCompareView.js';
 import { VaultFileTree } from '../components/VaultFileTree.js';
 import { useHostApi } from '../hosts/HostContext.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
+import { preserveCursorPosition } from '../notes/cursor.js';
 import { parseFrontmatter, type FrontmatterProperty } from '../notes/frontmatter.js';
+import { classifyVaultEvent } from '../notes/live-reload.js';
 import { extractEmbeddedNotePaths } from '../notes/note-markdown.js';
+import { useVaultEvents } from '../notes/useVaultEvents.js';
 import {
   headingSlug,
   isImagePath,
@@ -24,6 +30,7 @@ import {
 } from '../notes/wikilink-resolver.js';
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
+const TREE_REFRESH_DEBOUNCE_MS = 150;
 
 interface Props {
   vaultId: string;
@@ -36,6 +43,24 @@ interface Props {
 }
 
 type SaveState = 'saved' | 'dirty' | 'saving' | 'conflict' | 'error';
+
+type NoteConflictState =
+  | {
+      kind: 'modified';
+      message: string;
+      detail?: NoteVersionConflictDetail;
+    }
+  | {
+      kind: 'deleted';
+      actorLabel: string;
+      changedAt: number;
+    }
+  | {
+      kind: 'renamed';
+      fromPath: string;
+      toPath: string;
+      detail: NoteVersionConflictDetail;
+    };
 
 function formatTime(epochMs: number): string {
   try {
@@ -83,10 +108,13 @@ export function NotesVaultPage({
   const [draft, setDraft] = useState('');
   const [saveState, setSaveState] = useState<SaveState>('saved');
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [conflict, setConflict] = useState<{
-    message: string;
-    detail?: NoteVersionConflictDetail;
-  } | null>(null);
+  const [conflict, setConflict] = useState<NoteConflictState | null>(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareDiskContent, setCompareDiskContent] = useState<string | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [deletedNotice, setDeletedNotice] = useState<{ actorLabel: string; changedAt: number } | null>(null);
+  const [watcherStatus, setWatcherStatus] = useState<VaultWatcherStatus | null>(null);
+  const [rescanning, setRescanning] = useState(false);
   const [pendingHeading, setPendingHeading] = useState<string | null>(null);
   const [embeddedNotes, setEmbeddedNotes] = useState<Map<string, string>>(() => new Map());
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
@@ -99,11 +127,20 @@ export function NotesVaultPage({
   const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
   const needsResaveRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const treeRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const conflictRef = useRef(false);
+  const compareOpenRef = useRef(false);
+  const modeRef = useRef<'read' | 'edit'>('read');
+  const embeddedTargetsRef = useRef<string[]>([]);
+  const skipNextLoadPathRef = useRef<string | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
+  const readerScrollRef = useRef<HTMLDivElement | null>(null);
+  const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   draftRef.current = draft;
   conflictRef.current = conflict !== null;
+  compareOpenRef.current = compareOpen;
+  modeRef.current = mode;
 
   const loadTree = useCallback(async () => {
     try {
@@ -112,6 +149,9 @@ export function NotesVaultPage({
         api.listDocWorkspaceTrash(vaultId).catch(() => ({ entries: [] })),
       ]);
       setVault(treeRes.vault);
+      if (treeRes.vault.watcherStatus) {
+        setWatcherStatus(treeRes.vault.watcherStatus);
+      }
       setEntries(treeRes.entries);
       setTrashEntries(trashRes.entries);
       setTreeError(null);
@@ -127,10 +167,30 @@ export function NotesVaultPage({
     }
   }, [api, vaultId, onApiError, onBack]);
 
+  const scheduleTreeRefresh = useCallback(() => {
+    if (treeRefreshTimerRef.current) {
+      clearTimeout(treeRefreshTimerRef.current);
+    }
+    treeRefreshTimerRef.current = setTimeout(() => {
+      treeRefreshTimerRef.current = null;
+      void loadTree();
+    }, TREE_REFRESH_DEBOUNCE_MS);
+  }, [loadTree]);
+
   useEffect(() => {
     setLoadingTree(true);
     void loadTree();
   }, [loadTree]);
+
+  useEffect(
+    () => () => {
+      if (treeRefreshTimerRef.current) {
+        clearTimeout(treeRefreshTimerRef.current);
+        treeRefreshTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const cancelDebounce = useCallback(() => {
     if (debounceTimerRef.current) {
@@ -177,6 +237,9 @@ export function NotesVaultPage({
             versionRef.current = res.version;
             savedContentRef.current = contentToSave;
             setConflict(null);
+            setCompareOpen(false);
+            setCompareDiskContent(null);
+            setDeletedNotice(null);
             setDoc((prev) =>
               prev && prev.path === targetPath
                 ? { ...prev, content: contentToSave, version: res.version, size: res.size, mtimeMs: res.mtimeMs }
@@ -194,6 +257,7 @@ export function NotesVaultPage({
           if (activePathRef.current === targetPath) {
             if (err instanceof ApiError && err.status === 409 && err.code === 'version_conflict') {
               setConflict({
+                kind: 'modified',
                 message: err.message,
                 ...(err.conflict ? { detail: err.conflict } : {}),
               });
@@ -229,6 +293,9 @@ export function NotesVaultPage({
       setNoteError(null);
       setSaveError(null);
       setConflict(null);
+      setCompareOpen(false);
+      setCompareDiskContent(null);
+      setDeletedNotice(null);
       activePathRef.current = targetPath;
 
       if (isMarkdownPath(targetPath)) {
@@ -276,6 +343,293 @@ export function NotesVaultPage({
     [api, vaultId, cancelDebounce, onApiError],
   );
 
+  /**
+   * PA-189 (Notes 2): Silently reloads the active markdown note in place while
+   * keeping scroll position (Read & Edit modes) and cursor/selection (Edit mode).
+   * When `force` is false, re-verifies after the network fetch that the user did
+   * not start typing mid-fetch; if they did, escalates to the conflict banner
+   * instead of overwriting their unsaved draft.
+   */
+  const reloadActiveNoteInPlace = useCallback(
+    async (targetPath: string, force = false): Promise<void> => {
+      if (!isMarkdownPath(targetPath)) {
+        if (!isImagePath(targetPath)) {
+          try {
+            const preview = await api.previewDocWorkspaceFile(vaultId, targetPath);
+            if (activePathRef.current === targetPath) setAttachmentPreview(preview);
+          } catch {
+            // Leave existing preview intact on transient failure.
+          }
+        }
+        return;
+      }
+
+      const prevText = draftRef.current;
+      const readerEl = readerScrollRef.current;
+      const editorEl = editorTextareaRef.current;
+      const prevReaderScroll = readerEl ? readerEl.scrollTop : 0;
+      const prevEditorScroll = editorEl ? editorEl.scrollTop : 0;
+      const prevSelStart = editorEl ? editorEl.selectionStart : 0;
+      const prevSelEnd = editorEl ? editorEl.selectionEnd : 0;
+      const prevSelDir = editorEl ? editorEl.selectionDirection : undefined;
+      const editorHadFocus = editorEl !== null && document.activeElement === editorEl;
+
+      let loaded: NoteDocumentResponse;
+      try {
+        loaded = await api.readNote(vaultId, targetPath);
+      } catch (err) {
+        onApiError(err);
+        return;
+      }
+
+      if (activePathRef.current !== targetPath) return;
+
+      // Guard against a user starting to type during the read round-trip:
+      // never lose unsaved edits to a racing reload.
+      if (
+        !force &&
+        (draftRef.current !== savedContentRef.current ||
+          conflictRef.current ||
+          inFlightSaveRef.current !== null)
+      ) {
+        if (loaded.version !== versionRef.current) {
+          cancelDebounce();
+          setCompareDiskContent(loaded.content);
+          setConflict({
+            kind: 'modified',
+            message: `Modified by ${loaded.lastActor ?? 'external'} at ${formatTime(loaded.lastUpdatedAt ?? loaded.mtimeMs)}.`,
+            detail: {
+              currentVersion: loaded.version,
+              actor: loaded.lastActor ?? 'external',
+              actorLabel: loaded.lastActor ?? 'external',
+              changedAt: loaded.lastUpdatedAt ?? loaded.mtimeMs,
+            },
+          });
+          setSaveState('conflict');
+        }
+        return;
+      }
+
+      cancelDebounce();
+      setDoc(loaded);
+      setDraft(loaded.content);
+      draftRef.current = loaded.content;
+      savedContentRef.current = loaded.content;
+      versionRef.current = loaded.version;
+      setConflict(null);
+      setCompareOpen(false);
+      setCompareDiskContent(null);
+      setDeletedNotice(null);
+      setSaveError(null);
+      setNoteError(null);
+      setSaveState('saved');
+
+      const nextCursor = preserveCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd);
+      requestAnimationFrame(() => {
+        if (activePathRef.current !== targetPath) return;
+        if (modeRef.current === 'read' && readerScrollRef.current) {
+          readerScrollRef.current.scrollTop = prevReaderScroll;
+        } else if (modeRef.current === 'edit' && editorTextareaRef.current) {
+          const ta = editorTextareaRef.current;
+          ta.scrollTop = prevEditorScroll;
+          ta.setSelectionRange(nextCursor.start, nextCursor.end, prevSelDir ?? 'none');
+          if (editorHadFocus && document.activeElement !== ta) {
+            ta.focus();
+          }
+        }
+      });
+    },
+    [api, vaultId, cancelDebounce, onApiError],
+  );
+
+  const fetchCompareDiskContent = useCallback(
+    async (targetPath: string): Promise<void> => {
+      setCompareLoading(true);
+      try {
+        const latest = await api.readNote(vaultId, targetPath);
+        if (activePathRef.current !== targetPath) return;
+        setCompareDiskContent(latest.content);
+        // Keep the conflict's target baseVersion fresh if disk advanced again.
+        setConflict((prev) =>
+          prev && prev.kind === 'modified'
+            ? {
+                ...prev,
+                detail: {
+                  currentVersion: latest.version,
+                  actor: prev.detail?.actor ?? latest.lastActor ?? 'external',
+                  actorLabel: prev.detail?.actorLabel ?? latest.lastActor ?? 'external',
+                  changedAt: prev.detail?.changedAt ?? latest.lastUpdatedAt ?? latest.mtimeMs,
+                },
+              }
+            : prev,
+        );
+      } catch (err) {
+        onApiError(err);
+      } finally {
+        if (activePathRef.current === targetPath) setCompareLoading(false);
+      }
+    },
+    [api, vaultId, onApiError],
+  );
+
+  /**
+   * Re-checks the open note against disk (used on SSE reconnect or `vault_resync`).
+   * Never clobbers unsaved edits.
+   */
+  const syncActiveNoteWithDisk = useCallback(async () => {
+    const targetPath = activePathRef.current;
+    if (!targetPath || !isMarkdownPath(targetPath)) return;
+    if (inFlightSaveRef.current) return;
+    const isDirty = draftRef.current !== savedContentRef.current || conflictRef.current;
+    try {
+      const latest = await api.readNote(vaultId, targetPath);
+      if (activePathRef.current !== targetPath) return;
+      if (versionRef.current && latest.version === versionRef.current) return;
+      if (isDirty) {
+        cancelDebounce();
+        setCompareDiskContent(latest.content);
+        setConflict({
+          kind: 'modified',
+          message: `Modified by ${latest.lastActor ?? 'external'} at ${formatTime(latest.lastUpdatedAt ?? latest.mtimeMs)}.`,
+          detail: {
+            currentVersion: latest.version,
+            actor: latest.lastActor ?? 'external',
+            actorLabel: latest.lastActor ?? 'external',
+            changedAt: latest.lastUpdatedAt ?? latest.mtimeMs,
+          },
+        });
+        setSaveState('conflict');
+      } else {
+        await reloadActiveNoteInPlace(targetPath, false);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404 && activePathRef.current === targetPath) {
+        if (isDirty) {
+          cancelDebounce();
+          setConflict({ kind: 'deleted', actorLabel: 'external', changedAt: Date.now() });
+          setSaveState('conflict');
+        } else {
+          setDeletedNotice({ actorLabel: 'external', changedAt: Date.now() });
+        }
+      }
+    }
+  }, [api, vaultId, cancelDebounce, reloadActiveNoteInPlace]);
+
+  const handleVaultEvent = useCallback(
+    (event: NoteVaultEvent) => {
+      const isDirty = draftRef.current !== savedContentRef.current || conflictRef.current;
+      const actions = classifyVaultEvent(event, {
+        activePath: activePathRef.current,
+        currentVersion: versionRef.current,
+        isDirty,
+        inFlightSave: inFlightSaveRef.current !== null,
+        embeddedPaths: embeddedTargetsRef.current,
+      });
+
+      for (const action of actions) {
+        switch (action.kind) {
+          case 'update_watcher_status':
+            setWatcherStatus(action.status);
+            setVault((prev) => (prev ? { ...prev, watcherStatus: action.status } : prev));
+            break;
+
+          case 'refresh_tree':
+            scheduleTreeRefresh();
+            break;
+
+          case 'refresh_embed':
+            setEmbeddedNotes((prev) => {
+              if (!prev.has(action.path)) return prev;
+              const next = new Map(prev);
+              next.delete(action.path);
+              return next;
+            });
+            break;
+
+          case 'reload_active_in_place':
+            void reloadActiveNoteInPlace(action.path, false);
+            break;
+
+          case 'show_modified_conflict':
+            cancelDebounce();
+            setConflict({
+              kind: 'modified',
+              message: `Changed by ${action.detail.actorLabel} at ${formatTime(action.detail.changedAt)}.`,
+              detail: action.detail,
+            });
+            setSaveState('conflict');
+            if (compareOpenRef.current) {
+              void fetchCompareDiskContent(action.path);
+            }
+            break;
+
+          case 'follow_active_rename':
+            activePathRef.current = action.toPath;
+            skipNextLoadPathRef.current = action.toPath;
+            setDoc((prev) =>
+              prev && prev.path === action.fromPath
+                ? { ...prev, path: action.toPath, name: action.toPath.split('/').pop() ?? prev.name }
+                : prev,
+            );
+            onSelectNote(action.toPath);
+            if (versionRef.current && action.version !== versionRef.current) {
+              void reloadActiveNoteInPlace(action.toPath, false);
+            }
+            break;
+
+          case 'show_renamed_conflict':
+            cancelDebounce();
+            setConflict({
+              kind: 'renamed',
+              fromPath: action.fromPath,
+              toPath: action.toPath,
+              detail: action.detail,
+            });
+            setSaveState('conflict');
+            break;
+
+          case 'show_deleted_notice':
+            setDeletedNotice({ actorLabel: action.actorLabel, changedAt: action.changedAt });
+            break;
+
+          case 'show_deleted_conflict':
+            cancelDebounce();
+            setConflict({
+              kind: 'deleted',
+              actorLabel: action.actorLabel,
+              changedAt: action.changedAt,
+            });
+            setSaveState('conflict');
+            break;
+
+          case 'resync_vault':
+            scheduleTreeRefresh();
+            void syncActiveNoteWithDisk();
+            break;
+        }
+      }
+    },
+    [
+      cancelDebounce,
+      fetchCompareDiskContent,
+      onSelectNote,
+      reloadActiveNoteInPlace,
+      scheduleTreeRefresh,
+      syncActiveNoteWithDisk,
+    ],
+  );
+
+  useVaultEvents({
+    api,
+    vaultId,
+    onEvent: handleVaultEvent,
+    onReconnect: () => {
+      scheduleTreeRefresh();
+      void syncActiveNoteWithDisk();
+    },
+    onApiError,
+  });
+
   useEffect(() => {
     if (!notePath) {
       cancelDebounce();
@@ -284,7 +638,14 @@ export function NotesVaultPage({
       setDoc(null);
       setAttachmentPreview(null);
       setConflict(null);
+      setCompareOpen(false);
+      setCompareDiskContent(null);
+      setDeletedNotice(null);
       setNoteError(null);
+      return;
+    }
+    if (skipNextLoadPathRef.current === notePath) {
+      skipNextLoadPathRef.current = null;
       return;
     }
     void loadActiveFile(notePath);
@@ -299,6 +660,7 @@ export function NotesVaultPage({
     if (!doc || mode !== 'read') return [];
     return extractEmbeddedNotePaths(markdownSource, entries, doc.path);
   }, [doc, mode, markdownSource, entries]);
+  embeddedTargetsRef.current = embeddedTargets;
 
   useEffect(() => {
     if (embeddedTargets.length === 0) return;
@@ -497,6 +859,112 @@ export function NotesVaultPage({
     }
   };
 
+  const handleRescanVault = async (): Promise<void> => {
+    setRescanning(true);
+    try {
+      const res = await api.rescanVault(vaultId);
+      setWatcherStatus(res.watcherStatus);
+      setVault((prev) => (prev ? { ...prev, watcherStatus: res.watcherStatus } : prev));
+      await loadTree();
+      await syncActiveNoteWithDisk();
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not rescan vault.');
+    } finally {
+      setRescanning(false);
+    }
+  };
+
+  const handleToggleCompare = (): void => {
+    if (!notePath) return;
+    if (compareOpen) {
+      setCompareOpen(false);
+      return;
+    }
+    setCompareOpen(true);
+    void fetchCompareDiskContent(notePath);
+  };
+
+  const handleRecreateDeletedNote = async (): Promise<void> => {
+    if (!notePath) return;
+    setSaveState('saving');
+    setSaveError(null);
+    try {
+      const created = await api.createNote(vaultId, { path: notePath, content: draftRef.current });
+      if (activePathRef.current !== notePath) return;
+      setDoc(created);
+      savedContentRef.current = created.content;
+      versionRef.current = created.version;
+      setConflict(null);
+      setCompareOpen(false);
+      setDeletedNotice(null);
+      setSaveState('saved');
+      scheduleTreeRefresh();
+    } catch (err) {
+      onApiError(err);
+      setSaveError(err instanceof ApiError ? err.message : 'Could not recreate note.');
+      setSaveState('error');
+    }
+  };
+
+  const handleSaveRenamedToNew = async (toPath: string, baseVersion: string): Promise<void> => {
+    setSaveState('saving');
+    setSaveError(null);
+    try {
+      const res = await api.saveNote(vaultId, {
+        path: toPath,
+        content: draftRef.current,
+        baseVersion,
+      });
+      activePathRef.current = toPath;
+      skipNextLoadPathRef.current = toPath;
+      savedContentRef.current = draftRef.current;
+      versionRef.current = res.version;
+      setDoc((prev) =>
+        prev
+          ? {
+              ...prev,
+              path: toPath,
+              name: toPath.split('/').pop() ?? prev.name,
+              content: draftRef.current,
+              version: res.version,
+              size: res.size,
+              mtimeMs: res.mtimeMs,
+            }
+          : prev,
+      );
+      setConflict(null);
+      setCompareOpen(false);
+      setSaveState('saved');
+      onSelectNote(toPath);
+      scheduleTreeRefresh();
+    } catch (err) {
+      onApiError(err);
+      setSaveError(err instanceof ApiError ? err.message : 'Could not save to renamed path.');
+      setSaveState('error');
+    }
+  };
+
+  const handleSaveRenamedAtOld = async (fromPath: string): Promise<void> => {
+    setSaveState('saving');
+    setSaveError(null);
+    try {
+      const created = await api.createNote(vaultId, { path: fromPath, content: draftRef.current });
+      if (activePathRef.current !== fromPath) return;
+      setDoc(created);
+      savedContentRef.current = created.content;
+      versionRef.current = created.version;
+      setConflict(null);
+      setCompareOpen(false);
+      setSaveState('saved');
+      scheduleTreeRefresh();
+    } catch (err) {
+      onApiError(err);
+      setSaveError(err instanceof ApiError ? err.message : 'Could not save at original path.');
+      setSaveState('error');
+    }
+  };
+
   const handleNewPocketChatHere = async (): Promise<void> => {
     if (!vault) return;
     setActionsMenuOpen(false);
@@ -574,6 +1042,19 @@ export function NotesVaultPage({
 
         <span className="spacer" />
 
+        {watcherStatus?.state === 'degraded' && (
+          <button
+            type="button"
+            className="notes-watcher-pill degraded"
+            onClick={() => void handleRescanVault()}
+            disabled={rescanning}
+            title={watcherStatus.message ?? 'File watcher degraded; click to rescan and retry.'}
+          >
+            <Icon name="info" size={13} />
+            <span>{rescanning ? 'Scanning…' : 'Polling'}</span>
+          </button>
+        )}
+
         {doc && (
           <>
             <span className={`notes-save-pill state-${saveState}`} aria-live="polite">
@@ -648,6 +1129,27 @@ export function NotesVaultPage({
         )}
       </header>
 
+      {watcherStatus?.state === 'degraded' && (
+        <div className="notes-watcher-banner" role="status">
+          <div className="notes-watcher-banner-text">
+            <strong>Live file watcher degraded</strong>
+            <span>
+              {watcherStatus.message ??
+                `Falling back to periodic rescans every ${Math.round(watcherStatus.rescanIntervalMs / 1000)}s.`}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="notes-btn small"
+            onClick={() => void handleRescanVault()}
+            disabled={rescanning}
+          >
+            <Icon name="rotate" size={14} />
+            <span>{rescanning ? 'Scanning…' : 'Scan & retry'}</span>
+          </button>
+        </div>
+      )}
+
       {treeError && (
         <div className="error-box" role="alert">
           {treeError}
@@ -681,23 +1183,32 @@ export function NotesVaultPage({
 
         {showContentPane && (
           <section className="notes-content-pane">
-            {conflict && (
+            {conflict && conflict.kind === 'modified' && (
               <div className="notes-conflict-banner" role="alert">
                 <div className="notes-conflict-text">
-                  <strong>Save refused — newer version on disk</strong>
-                  <span>
+                  <strong>
                     {conflict.detail
-                      ? `Modified by ${conflict.detail.actorLabel} at ${formatTime(conflict.detail.changedAt)}. Your unsaved edits are still in the editor.`
-                      : conflict.message}
+                      ? `Changed by ${conflict.detail.actorLabel} at ${formatTime(conflict.detail.changedAt)}`
+                      : 'Changed on disk'}
+                  </strong>
+                  <span>
+                    Your unsaved edits are preserved in the editor. Choose Reload, Keep mine, or Compare.
                   </span>
                 </div>
                 <div className="notes-conflict-actions">
                   <button
                     type="button"
                     className="notes-btn small"
-                    onClick={() => notePath && void loadActiveFile(notePath)}
+                    onClick={() => notePath && void reloadActiveNoteInPlace(notePath, true)}
                   >
-                    Reload latest
+                    Reload
+                  </button>
+                  <button
+                    type="button"
+                    className={`notes-btn small${compareOpen ? ' primary' : ''}`}
+                    onClick={handleToggleCompare}
+                  >
+                    {compareOpen ? 'Hide compare' : 'Compare'}
                   </button>
                   {conflict.detail?.currentVersion && (
                     <button
@@ -705,10 +1216,126 @@ export function NotesVaultPage({
                       className="notes-btn small primary"
                       onClick={() => void runSave(conflict.detail!.currentVersion)}
                     >
-                      Overwrite with mine
+                      Keep mine
                     </button>
                   )}
                 </div>
+              </div>
+            )}
+
+            {conflict && conflict.kind === 'modified' && compareOpen && (
+              <NoteCompareView
+                diskContent={compareDiskContent ?? ''}
+                draftContent={draft}
+                actorLabel={conflict.detail?.actorLabel ?? 'external'}
+                changedAtLabel={
+                  conflict.detail ? formatTime(conflict.detail.changedAt) : 'recently'
+                }
+                loading={compareLoading && compareDiskContent === null}
+                onReload={() => notePath && void reloadActiveNoteInPlace(notePath, true)}
+                onKeepMine={() =>
+                  conflict.detail?.currentVersion &&
+                  void runSave(conflict.detail.currentVersion)
+                }
+                onClose={() => setCompareOpen(false)}
+              />
+            )}
+
+            {conflict && conflict.kind === 'deleted' && (
+              <div className="notes-conflict-banner" role="alert">
+                <div className="notes-conflict-text">
+                  <strong>
+                    Deleted by {conflict.actorLabel} at {formatTime(conflict.changedAt)}
+                  </strong>
+                  <span>
+                    This note was removed on disk, but your unsaved edits are still in the editor.
+                  </span>
+                </div>
+                <div className="notes-conflict-actions">
+                  <button
+                    type="button"
+                    className="notes-btn small primary"
+                    onClick={() => void handleRecreateDeletedNote()}
+                  >
+                    Keep mine
+                  </button>
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    onClick={() => {
+                      savedContentRef.current = '';
+                      setConflict(null);
+                      onSelectNote(undefined);
+                    }}
+                  >
+                    Discard
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {conflict && conflict.kind === 'renamed' && (
+              <div className="notes-conflict-banner" role="alert">
+                <div className="notes-conflict-text">
+                  <strong>
+                    Renamed to {conflict.toPath} by {conflict.detail.actorLabel} at{' '}
+                    {formatTime(conflict.detail.changedAt)}
+                  </strong>
+                  <span>
+                    Your unsaved edits are preserved. Save to the new path, recreate the old path, or reload.
+                  </span>
+                </div>
+                <div className="notes-conflict-actions">
+                  <button
+                    type="button"
+                    className="notes-btn small primary"
+                    onClick={() =>
+                      void handleSaveRenamedToNew(conflict.toPath, conflict.detail.currentVersion)
+                    }
+                  >
+                    Keep mine at new path
+                  </button>
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    onClick={() => void handleSaveRenamedAtOld(conflict.fromPath)}
+                  >
+                    Save at old path
+                  </button>
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    onClick={() => {
+                      setConflict(null);
+                      onSelectNote(conflict.toPath);
+                    }}
+                  >
+                    Reload new path
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {deletedNotice && !conflict && (
+              <div className="notes-watcher-banner" role="status">
+                <div className="notes-watcher-banner-text">
+                  <strong>
+                    Deleted by {deletedNotice.actorLabel} at {formatTime(deletedNotice.changedAt)}
+                  </strong>
+                  <span>
+                    This note was removed on disk. You can restore it from Trash in the sidebar.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="notes-btn small"
+                  onClick={() => {
+                    setDeletedNotice(null);
+                    onSelectNote(undefined);
+                  }}
+                >
+                  Close
+                </button>
               </div>
             )}
 
@@ -736,12 +1363,22 @@ export function NotesVaultPage({
                     <span>{vault.workspaceLabel}</span>
                     {vault.gitBranch && <span> · {vault.gitBranch}</span>}
                     <span> · link style: {vault.obsidianConfig.linkStyle}</span>
+                    {watcherStatus && (
+                      <span>
+                        {' · '}
+                        {watcherStatus.state === 'degraded'
+                          ? `polling (${Math.round(watcherStatus.rescanIntervalMs / 1000)}s)`
+                          : watcherStatus.state === 'watching'
+                            ? 'live watch'
+                            : 'watcher stopped'}
+                      </span>
+                    )}
                   </p>
                 )}
               </div>
             ) : doc ? (
               mode === 'read' ? (
-                <div className="notes-reader-scroll">
+                <div ref={readerScrollRef} className="notes-reader-scroll">
                   {parsedFrontmatter.properties.length > 0 && (
                     <FrontmatterPropertiesCard
                       properties={parsedFrontmatter.properties}
@@ -759,6 +1396,7 @@ export function NotesVaultPage({
               ) : (
                 <div className="notes-editor-wrap">
                   <textarea
+                    ref={editorTextareaRef}
                     className="notes-plain-editor"
                     value={draft}
                     onChange={(e) => handleDraftChange(e.target.value)}

@@ -30,6 +30,22 @@ describe('resolveProxyTarget', () => {
       hostId: 'dev01',
       upstreamPath: '/api/notes/vaults/v1/note?path=Welcome.md',
     });
+    // PA-189: vault SSE event stream and rescan endpoint proxy cleanly through the Hub.
+    expect(resolveProxyTarget('/api/notes/vaults/v1/events')).toEqual({
+      kind: 'proxy',
+      hostId: null,
+      upstreamPath: '/api/notes/vaults/v1/events',
+    });
+    expect(resolveProxyTarget('/h/dev01/api/notes/vaults/v1/events')).toEqual({
+      kind: 'proxy',
+      hostId: 'dev01',
+      upstreamPath: '/api/notes/vaults/v1/events',
+    });
+    expect(resolveProxyTarget('/h/dev01/api/notes/vaults/v1/rescan')).toEqual({
+      kind: 'proxy',
+      hostId: 'dev01',
+      upstreamPath: '/api/notes/vaults/v1/rescan',
+    });
   });
 
   it("keeps the Hub's own namespaces away from the default host", () => {

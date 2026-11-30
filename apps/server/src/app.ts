@@ -101,7 +101,7 @@ import {
   revealPlannerEmbeddingApiKey,
 } from './planner/store.js';
 import { PlannerChatService } from './planner/chats.js';
-import { DocWorkspaceService } from './doc-workspaces/index.js';
+import { DocWorkspaceService, type DocWorkspaceServiceOptions } from './doc-workspaces/index.js';
 import { NotesVaultService } from './notes/vaults.js';
 import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
@@ -226,6 +226,8 @@ export interface BuildAppOptions {
   docWorkspacesRoot?: string;
   /** PA-142: disable background fs.watch/sweep in tests unless requested. */
   enableDocWorkspaceWatchers?: boolean;
+  /** PA-189: watcher timing and `fs.watch` injection seam for tests. */
+  docWorkspaceWatcherOptions?: DocWorkspaceServiceOptions['watcherOptions'];
   /** PA-137: tests drive the retention sweep by hand. */
   disableAttachmentRetention?: boolean;
   /** PA-137: tests shorten the Telegram album window. */
@@ -629,6 +631,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     derivedRootDir: docWorkspacesRoot,
     logger: app.log,
     enableWatchers: options.enableDocWorkspaceWatchers ?? true,
+    ...(options.docWorkspaceWatcherOptions ? { watcherOptions: options.docWorkspaceWatcherOptions } : {}),
     ...(options.plannerLlmFetch ? { llmFetch: options.plannerLlmFetch } : {}),
   });
 

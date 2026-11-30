@@ -33,12 +33,14 @@ import {
   type DocWorkspaceSearchResponse,
   type ExtractedAttachmentFile,
   type NoteDocumentResponse,
+  type NoteVaultEvent,
   type NoteVersionConflictDetail,
   type PromptAttachment,
   type SaveNoteResponse,
   type UndoTurnConflict,
   type UndoTurnResponse,
   type UpdateDocWorkspaceRequest,
+  type VaultWatcherStatus,
 } from '@pocketagent/protocol';
 import { isObsidianPath } from '../notes/obsidian-config.js';
 import {
@@ -61,6 +63,11 @@ import {
 import { isContained } from '../workspaces/index.js';
 import { buildDocumentChunks, sanitizeLocationLabel, type DocChunkDraft } from './chunker.js';
 import { computeLineDiff, computeXlsxDiff } from './diff.js';
+import {
+  DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS,
+  WorkspaceWatcherManager,
+  type WorkspaceWatcherManagerOptions,
+} from './watcher.js';
 
 /**
  * PA-142 / PA-143: Document Workspaces (Phases 1 & 2 of PA-141).
@@ -102,8 +109,8 @@ const MAX_PREVIEW_TEXT_BYTES = 256 * 1024;
 const MAX_PREVIEW_DOCX_BYTES = 25 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 const MAX_WORKSPACE_WALK_ENTRIES = 5_000;
-const SWEEP_INTERVAL_MS = 60_000;
-const WATCH_DEBOUNCE_MS = 400;
+const SWEEP_INTERVAL_MS = DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS;
+const MAX_BATCH_EVENTS_FANOUT = 500;
 
 const DEFAULT_WORKSPACE_BRIEF_TEMPLATE = `# Workspace Brief
 
@@ -263,6 +270,7 @@ function rowToWorkspace(
   row: DocWorkspaceRow,
   versionStoreAvailable = true,
   indexStatus?: DocWorkspaceIndexStatus,
+  watcherStatus?: VaultWatcherStatus,
 ): DocWorkspace {
   const indexMode = indexModeFromInt(row.index_enabled);
   const kind = normalizeDocWorkspaceKind(row.kind);
@@ -275,6 +283,7 @@ function rowToWorkspace(
     indexEnabled: indexMode !== 'off',
     indexMode,
     ...(indexStatus ? { indexStatus } : {}),
+    ...(watcherStatus ? { watcherStatus } : {}),
     autoApproveEdits: row.auto_approve_edits === 1,
     inboxDir: row.inbox_dir || 'inbox',
     versionStoreAvailable,
@@ -596,6 +605,13 @@ export interface DocWorkspaceServiceOptions {
   logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   /** Enable fs.watch + periodic sweep (default true). */
   enableWatchers?: boolean;
+  /** PA-189: Optional watcher tuning / test injection seam (debounce, maxWait, degraded poll interval, watchFn). */
+  watcherOptions?: Partial<
+    Pick<
+      WorkspaceWatcherManagerOptions,
+      'debounceMs' | 'maxWaitMs' | 'degradedRescanIntervalMs' | 'forcePerDirWatch' | 'watchFn'
+    >
+  >;
   /** Retention days before thinning to daily versions (default 30). */
   retentionDays?: number;
   /** Per-workspace version blob budget in bytes (default 512 MB). */
@@ -621,10 +637,13 @@ export class DocWorkspaceService {
   private readonly llmFetch?: typeof fetch;
   private readonly embeddingTimeoutMs: number;
 
-  private readonly watchers = new Map<string, fs.FSWatcher>();
-  private readonly watchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly watcherManager: WorkspaceWatcherManager;
+  private readonly workspaceEventListeners = new Map<string, Set<(event: NoteVaultEvent) => void>>();
+  private readonly globalEventListeners = new Set<(event: NoteVaultEvent) => void>();
   private readonly inFlightExtractions = new Map<string, Promise<DocFileRow | null>>();
   private readonly activeScans = new Map<string, Promise<void>>();
+  private readonly pendingRescans = new Map<string, { hintedPaths: Set<string> | null }>();
+  private readonly knownDirsByWorkspace = new Map<string, Set<string>>();
   private readonly scanProgress = new Map<string, { total: number; completed: number; extracting: number }>();
   private readonly activeEmbeddingJobs = new Map<string, Promise<void>>();
   private readonly embeddingErrors = new Map<string, string>();
@@ -660,6 +679,25 @@ export class DocWorkspaceService {
     this.llmFetch = opts.llmFetch;
     this.embeddingTimeoutMs = opts.embeddingTimeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
 
+    this.watcherManager = new WorkspaceWatcherManager({
+      ...(opts.watcherOptions ?? {}),
+      backstopSweepIntervalMs: SWEEP_INTERVAL_MS,
+      isIgnoredName: isIgnoredEntryName,
+      logger: this.logger,
+      onBatch: (workspaceId, hintedPaths) => {
+        if (this.closed) return;
+        void this.scheduleScan(workspaceId, hintedPaths);
+      },
+      onStatusChange: (workspaceId, status) => {
+        if (this.closed) return;
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'watcher_status',
+          vaultId: workspaceId,
+          status,
+        });
+      },
+    });
+
     if (this.enableWatchers) {
       for (const ws of this.list()) {
         this.startWatcher(ws.id, ws.path);
@@ -681,18 +719,84 @@ export class DocWorkspaceService {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     }
-    for (const timer of this.watchTimers.values()) {
-      clearTimeout(timer);
+    this.watcherManager.close();
+    this.pendingRescans.clear();
+    this.workspaceEventListeners.clear();
+    this.globalEventListeners.clear();
+  }
+
+  /**
+   * PA-189 (Notes 2): Subscribes to live file/tree/watcher events for a single
+   * workspace or Notes vault. Returns an unsubscribe function.
+   */
+  subscribeWorkspaceEvents(workspaceId: string, listener: (event: NoteVaultEvent) => void): () => void {
+    let set = this.workspaceEventListeners.get(workspaceId);
+    if (!set) {
+      set = new Set();
+      this.workspaceEventListeners.set(workspaceId, set);
     }
-    this.watchTimers.clear();
-    for (const watcher of this.watchers.values()) {
-      try {
-        watcher.close();
-      } catch {
-        // Ignore close errors.
+    set.add(listener);
+    return () => {
+      set!.delete(listener);
+      if (set!.size === 0) {
+        this.workspaceEventListeners.delete(workspaceId);
+      }
+    };
+  }
+
+  /**
+   * PA-189 / Notes 6 extensibility hook: subscribes to file/tree/watcher events
+   * across all workspaces (e.g. for a link index updated on every external or
+   * in-app edit).
+   */
+  onWorkspaceEvents(listener: (event: NoteVaultEvent) => void): () => void {
+    this.globalEventListeners.add(listener);
+    return () => {
+      this.globalEventListeners.delete(listener);
+    };
+  }
+
+  private emitWorkspaceEvent(workspaceId: string, event: NoteVaultEvent): void {
+    const scoped = this.workspaceEventListeners.get(workspaceId);
+    if (scoped) {
+      for (const fn of [...scoped]) {
+        try {
+          fn(event);
+        } catch {
+          // Listener failure must never disrupt watcher/reconcile work.
+        }
       }
     }
-    this.watchers.clear();
+    if (this.globalEventListeners.size > 0) {
+      for (const fn of [...this.globalEventListeners]) {
+        try {
+          fn(event);
+        } catch {
+          // Ignore listener error.
+        }
+      }
+    }
+  }
+
+  getWatcherStatus(workspaceId: string): VaultWatcherStatus {
+    return this.watcherManager.getStatus(workspaceId);
+  }
+
+  /**
+   * Triggers an immediate reconcile scan and, if the watcher is currently
+   * degraded (e.g. after a transient Linux inotify limit error), attempts to
+   * re-arm live watching.
+   */
+  async rescanAndRetryWatcher(workspaceId: string): Promise<VaultWatcherStatus> {
+    const ws = this.require(workspaceId);
+    if (this.enableWatchers) {
+      const current = this.watcherManager.getStatus(ws.id);
+      if (current.state !== 'watching') {
+        this.watcherManager.retry(ws.id, ws.path);
+      }
+    }
+    await this.scheduleScan(ws.id, null);
+    return this.watcherManager.getStatus(ws.id);
   }
 
   // ---- Workspace CRUD -------------------------------------------------------
@@ -712,7 +816,12 @@ export class DocWorkspaceService {
             .all()
     ) as DocWorkspaceRow[];
     return rows.map((r) =>
-      rowToWorkspace(r, this.isVersionStoreAvailable(r.id), this.getIndexStatus(r.id, indexModeFromInt(r.index_enabled))),
+      rowToWorkspace(
+        r,
+        this.isVersionStoreAvailable(r.id),
+        this.getIndexStatus(r.id, indexModeFromInt(r.index_enabled)),
+        this.getWatcherStatus(r.id),
+      ),
     );
   }
 
@@ -721,7 +830,12 @@ export class DocWorkspaceService {
       .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces WHERE id = ?')
       .get(id) as DocWorkspaceRow | undefined;
     return row
-      ? rowToWorkspace(row, this.isVersionStoreAvailable(row.id), this.getIndexStatus(row.id, indexModeFromInt(row.index_enabled)))
+      ? rowToWorkspace(
+          row,
+          this.isVersionStoreAvailable(row.id),
+          this.getIndexStatus(row.id, indexModeFromInt(row.index_enabled)),
+          this.getWatcherStatus(row.id),
+        )
       : null;
   }
 
@@ -887,6 +1001,7 @@ export class DocWorkspaceService {
       indexEnabled,
       indexMode,
       indexStatus: this.getIndexStatus(id, indexMode),
+      watcherStatus: this.getWatcherStatus(id),
       autoApproveEdits,
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
@@ -967,6 +1082,7 @@ export class DocWorkspaceService {
       indexEnabled,
       indexMode: nextMode,
       indexStatus: this.getIndexStatus(id, nextMode),
+      watcherStatus: this.getWatcherStatus(id),
       autoApproveEdits,
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
@@ -976,6 +1092,9 @@ export class DocWorkspaceService {
   delete(id: string): void {
     this.require(id);
     this.stopWatcher(id);
+    this.pendingRescans.delete(id);
+    this.knownDirsByWorkspace.delete(id);
+    this.workspaceEventListeners.delete(id);
     this.embeddingErrors.delete(id);
     this.db.prepare('DELETE FROM doc_workspaces WHERE id = ?').run(id);
     const wsDerivedDir = path.join(this.derivedRootDir, id);
@@ -1211,8 +1330,13 @@ export class DocWorkspaceService {
       return;
     }
     const now = Date.now();
+    const dirs = new Set<string>();
     for (const item of walked) {
-      if (item.isDir || item.size > MAX_VERSION_BLOB_BYTES) continue;
+      if (item.isDir) {
+        dirs.add(item.relPath);
+        continue;
+      }
+      if (item.size > MAX_VERSION_BLOB_BYTES) continue;
       if (this.getDocFileRow(workspaceId, item.relPath)) continue;
       try {
         const sha256 = computeFileSha256(item.absPath);
@@ -1241,6 +1365,7 @@ export class DocWorkspaceService {
         // Skip unreadable baseline files.
       }
     }
+    this.knownDirsByWorkspace.set(workspaceId, dirs);
   }
 
   // ---- Derived Text Store & Change Detection --------------------------------
@@ -1362,7 +1487,8 @@ export class DocWorkspaceService {
 
   /**
    * Prunes any `doc_files` rows in `workspaceId` with `sha256` whose `rel_path`
-   * no longer exists on disk (completing a rename/move).
+   * no longer exists on disk (completing a rename/move). Returns the moved
+   * source `rel_path` when one was matched, or `null` otherwise.
    */
   private pruneMovedRowsWithSameHash(
     workspaceId: string,
@@ -1370,27 +1496,29 @@ export class DocWorkspaceService {
     sha256: string,
     keepRelPath: string,
     recordExternalMove = false,
-  ): boolean {
-    let recordedMove = false;
+  ): string | null {
+    let movedFrom: string | null = null;
     const sameHashRows = this.db
       .prepare('SELECT rel_path, size FROM doc_files WHERE workspace_id = ? AND sha256 = ? AND rel_path != ?')
       .all(workspaceId, sha256, keepRelPath) as Array<{ rel_path: string; size: number }>;
     for (const r of sameHashRows) {
       const candidateAbs = path.join(realRoot, ...r.rel_path.split('/'));
       if (!fs.existsSync(candidateAbs)) {
-        if (recordExternalMove && !recordedMove) {
-          this.insertVersionRow({
-            workspaceId,
-            relPath: keepRelPath,
-            sha256,
-            prevSha256: sha256,
-            fromRelPath: r.rel_path,
-            size: r.size,
-            actor: { kind: 'external' },
-            summary: `Moved ${r.rel_path} → ${keepRelPath}`,
-            tombstone: false,
-          });
-          recordedMove = true;
+        if (movedFrom === null) {
+          movedFrom = r.rel_path;
+          if (recordExternalMove) {
+            this.insertVersionRow({
+              workspaceId,
+              relPath: keepRelPath,
+              sha256,
+              prevSha256: sha256,
+              fromRelPath: r.rel_path,
+              size: r.size,
+              actor: { kind: 'external' },
+              summary: `Moved ${r.rel_path} → ${keepRelPath}`,
+              tombstone: false,
+            });
+          }
         }
         // Reuse existing chunks for `keepRelPath` if not yet populated, then prune old path.
         const targetHasChunks = this.db
@@ -1405,7 +1533,7 @@ export class DocWorkspaceService {
         this.db.prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, r.rel_path);
       }
     }
-    return recordedMove;
+    return movedFrom;
   }
 
   private async finalizeFreshFileVersion(
@@ -1457,9 +1585,14 @@ export class DocWorkspaceService {
   async ensureFileFresh(
     workspaceId: string,
     relPathRaw: string,
-    opts?: { suppressExternalVersion?: boolean },
+    opts?: {
+      suppressExternalVersion?: boolean;
+      forceHashCheck?: boolean;
+      onMovedFrom?: (fromRelPath: string) => void;
+    },
   ): Promise<DocFileRow | null> {
     const suppressExternalVersion = opts?.suppressExternalVersion ?? false;
+    const forceHashCheck = opts?.forceHashCheck ?? false;
     let resolved: { workspace: DocWorkspace; realRoot: string; absPath: string; relPath: string };
     try {
       resolved = this.resolveExistingPath(workspaceId, relPathRaw);
@@ -1494,8 +1627,9 @@ export class DocWorkspaceService {
         existing.extract_status === 'failed' ||
         (existing.extract_status === 'extracted' && fs.existsSync(this.derivedMainPath(workspaceId, existing.sha256))))
     ) {
-      // Guard against sub-millisecond writes of identical byte length within a recent 5s window.
-      if (Math.abs(Date.now() - mtimeMs) < 5_000 && size <= 16 * 1024 * 1024) {
+      // Guard against sub-millisecond writes of identical byte length within a recent 5s window
+      // (or when explicitly hinted by the filesystem watcher).
+      if ((forceHashCheck || Math.abs(Date.now() - mtimeMs) < 5_000) && size <= 16 * 1024 * 1024) {
         try {
           precomputedSha256 = computeFileSha256(absPath);
         } catch {
@@ -1543,7 +1677,14 @@ export class DocWorkspaceService {
         updated_at: now,
       };
       this.upsertDocFileRow(row);
-      this.pruneMovedRowsWithSameHash(workspaceId, realRoot, sha256, relPath, !suppressExternalVersion && !existing);
+      const movedFrom = this.pruneMovedRowsWithSameHash(
+        workspaceId,
+        realRoot,
+        sha256,
+        relPath,
+        !suppressExternalVersion && !existing,
+      );
+      if (movedFrom) opts?.onMovedFrom?.(movedFrom);
       await this.syncFileChunks(workspaceId, absPath, row);
       await this.finalizeFreshFileVersion(workspaceId, relPath, absPath, existing, row, suppressExternalVersion);
       return row;
@@ -1571,7 +1712,14 @@ export class DocWorkspaceService {
         updated_at: now,
       };
       this.upsertDocFileRow(row);
-      this.pruneMovedRowsWithSameHash(workspaceId, realRoot, sha256, relPath, !suppressExternalVersion && !existing);
+      const movedFrom = this.pruneMovedRowsWithSameHash(
+        workspaceId,
+        realRoot,
+        sha256,
+        relPath,
+        !suppressExternalVersion && !existing,
+      );
+      if (movedFrom) opts?.onMovedFrom?.(movedFrom);
       await this.syncFileChunks(workspaceId, absPath, row);
       await this.finalizeFreshFileVersion(workspaceId, relPath, absPath, existing, row, suppressExternalVersion);
       return row;
@@ -1817,66 +1965,57 @@ export class DocWorkspaceService {
   // ---- Watcher & Background Extraction Sweep --------------------------------
 
   private startWatcher(workspaceId: string, workspacePath: string): void {
-    this.stopWatcher(workspaceId);
-    try {
-      const watcher = fs.watch(workspacePath, { recursive: true }, (_eventType, filename) => {
-        if (this.closed) return;
-        if (filename) {
-          const parts = String(filename).replace(/\\/g, '/').split('/');
-          if (parts.some((p) => isIgnoredEntryName(p))) return;
-        }
-        const existingTimer = this.watchTimers.get(workspaceId);
-        if (existingTimer) clearTimeout(existingTimer);
-        const timer = setTimeout(() => {
-          this.watchTimers.delete(workspaceId);
-          void this.scheduleScan(workspaceId);
-        }, WATCH_DEBOUNCE_MS);
-        timer.unref();
-        this.watchTimers.set(workspaceId, timer);
-      });
-      watcher.on('error', () => {
-        this.stopWatcher(workspaceId);
-      });
-      this.watchers.set(workspaceId, watcher);
-    } catch {
-      // Recursive fs.watch may be unsupported on some network mounts; periodic sweep is the backstop.
-    }
+    this.watcherManager.start(workspaceId, workspacePath);
   }
 
   private stopWatcher(workspaceId: string): void {
-    const timer = this.watchTimers.get(workspaceId);
-    if (timer) {
-      clearTimeout(timer);
-      this.watchTimers.delete(workspaceId);
-    }
-    const watcher = this.watchers.get(workspaceId);
-    if (watcher) {
-      try {
-        watcher.close();
-      } catch {
-        // Ignore close errors.
-      }
-      this.watchers.delete(workspaceId);
-    }
+    this.watcherManager.stop(workspaceId);
   }
 
   /**
    * Walks a workspace in the background, refreshing `doc_files` for any added,
-   * renamed, modified, or removed files.
+   * renamed, modified, or removed files, recording `'external'` versions,
+   * reindexing chunks/embeddings, and emitting live vault events.
+   *
+   * Triggers arriving while a scan is already running are coalesced into one
+   * immediate follow-up pass so burst writes (e.g. `git pull`) are never lost.
    */
-  scheduleScan(workspaceId: string): Promise<void> {
+  scheduleScan(workspaceId: string, hintedPaths: Set<string> | null = null): Promise<void> {
     if (this.closed) return Promise.resolve();
     const existing = this.activeScans.get(workspaceId);
-    if (existing) return existing;
+    if (existing) {
+      const pending = this.pendingRescans.get(workspaceId);
+      if (!pending) {
+        this.pendingRescans.set(workspaceId, {
+          hintedPaths: hintedPaths ? new Set(hintedPaths) : null,
+        });
+      } else if (pending.hintedPaths !== null) {
+        if (hintedPaths === null) {
+          pending.hintedPaths = null;
+        } else {
+          for (const p of hintedPaths) pending.hintedPaths.add(p);
+        }
+      }
+      return existing;
+    }
 
-    const run = this.runBackgroundScan(workspaceId).finally(() => {
+    const run = (async () => {
+      let nextHints: Set<string> | null = hintedPaths ? new Set(hintedPaths) : null;
+      for (;;) {
+        await this.runBackgroundScan(workspaceId, nextHints);
+        const queued = this.pendingRescans.get(workspaceId);
+        if (!queued || this.closed) break;
+        this.pendingRescans.delete(workspaceId);
+        nextHints = queued.hintedPaths;
+      }
+    })().finally(() => {
       this.activeScans.delete(workspaceId);
     });
     this.activeScans.set(workspaceId, run);
     return run;
   }
 
-  private async runBackgroundScan(workspaceId: string): Promise<void> {
+  private async runBackgroundScan(workspaceId: string, hintedPaths: Set<string> | null = null): Promise<void> {
     const ws = this.get(workspaceId);
     if (!ws) return;
     let realRoot: string;
@@ -1888,7 +2027,9 @@ export class DocWorkspaceService {
 
     const walked = this.walkWorkspaceTree(realRoot);
     const seenFiles = new Set<string>();
-    const staleFiles: string[] = [];
+    const seenDirs = new Set<string>();
+    const staleFiles: Array<{ relPath: string; forceHashCheck: boolean }> = [];
+    const now = Date.now();
 
     const existingRows = this.db
       .prepare('SELECT * FROM doc_files WHERE workspace_id = ?')
@@ -1905,10 +2046,17 @@ export class DocWorkspaceService {
       : new Set<string>();
 
     for (const item of walked) {
-      if (item.isDir) continue;
+      if (item.isDir) {
+        seenDirs.add(item.relPath);
+        continue;
+      }
       seenFiles.add(item.relPath);
       const row = rowByPath.get(item.relPath);
+      const isHinted = hintedPaths !== null && hintedPaths.has(item.relPath);
+      const recentlyModified = Math.abs(now - item.mtimeMs) < 5_000;
       const unchanged =
+        !isHinted &&
+        !recentlyModified &&
         row &&
         row.size === item.size &&
         row.mtime_ms === item.mtimeMs &&
@@ -1919,7 +2067,7 @@ export class DocWorkspaceService {
             (indexedChunkPaths.has(item.relPath) ||
               fs.existsSync(this.derivedMainPath(workspaceId, row.sha256)))));
       if (!unchanged) {
-        staleFiles.push(item.relPath);
+        staleFiles.push({ relPath: item.relPath, forceHashCheck: isHinted || recentlyModified });
       } else if (
         ws.indexEnabled &&
         row &&
@@ -1939,10 +2087,60 @@ export class DocWorkspaceService {
       });
     }
 
+    const batchEvents: NoteVaultEvent[] = [];
     let completed = 0;
-    for (const relPath of staleFiles) {
+    for (const { relPath, forceHashCheck } of staleFiles) {
       if (this.closed || !this.get(workspaceId)) break;
-      await this.ensureFileFresh(workspaceId, relPath);
+      const beforeRow = rowByPath.get(relPath) ?? null;
+      let movedFrom: string | null = null;
+      const freshRow = await this.ensureFileFresh(workspaceId, relPath, {
+        forceHashCheck,
+        onMovedFrom: (from) => {
+          movedFrom = from;
+        },
+      });
+      if (freshRow) {
+        const eventTime = Date.now();
+        if (movedFrom) {
+          batchEvents.push({
+            type: 'file_renamed',
+            vaultId: workspaceId,
+            fromPath: movedFrom,
+            toPath: relPath,
+            version: freshRow.sha256,
+            size: freshRow.size,
+            mtimeMs: freshRow.mtime_ms,
+            actor: 'external',
+            actorLabel: 'external',
+            changedAt: eventTime,
+          });
+        } else if (!beforeRow) {
+          batchEvents.push({
+            type: 'file_changed',
+            vaultId: workspaceId,
+            path: relPath,
+            version: freshRow.sha256,
+            size: freshRow.size,
+            mtimeMs: freshRow.mtime_ms,
+            actor: 'external',
+            actorLabel: 'external',
+            changedAt: eventTime,
+            created: true,
+          });
+        } else if (beforeRow.sha256 !== freshRow.sha256) {
+          batchEvents.push({
+            type: 'file_changed',
+            vaultId: workspaceId,
+            path: relPath,
+            version: freshRow.sha256,
+            size: freshRow.size,
+            mtimeMs: freshRow.mtime_ms,
+            actor: 'external',
+            actorLabel: 'external',
+            changedAt: eventTime,
+          });
+        }
+      }
       completed++;
       this.scanProgress.set(workspaceId, {
         total: staleFiles.length,
@@ -1978,7 +2176,55 @@ export class DocWorkspaceService {
           this.db
             .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
             .run(workspaceId, oldRow.rel_path);
+          batchEvents.push({
+            type: 'file_deleted',
+            vaultId: workspaceId,
+            path: oldRow.rel_path,
+            actor: 'external',
+            actorLabel: 'external',
+            changedAt: Date.now(),
+          });
         }
+      }
+    }
+
+    // Track external empty-directory additions/removals so the file tree stays in sync.
+    const prevDirs = this.knownDirsByWorkspace.get(workspaceId);
+    let dirsChanged = false;
+    if (prevDirs) {
+      if (prevDirs.size !== seenDirs.size) {
+        dirsChanged = true;
+      } else {
+        for (const d of seenDirs) {
+          if (!prevDirs.has(d)) {
+            dirsChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    this.knownDirsByWorkspace.set(workspaceId, seenDirs);
+
+    this.watcherManager.syncDirectories(workspaceId);
+    this.watcherManager.markScanCompleted(workspaceId);
+
+    if (batchEvents.length > MAX_BATCH_EVENTS_FANOUT) {
+      this.emitWorkspaceEvent(workspaceId, {
+        type: 'vault_resync',
+        vaultId: workspaceId,
+        changedAt: Date.now(),
+        reason: `${batchEvents.length} files changed in one batch`,
+      });
+    } else {
+      for (const evt of batchEvents) {
+        this.emitWorkspaceEvent(workspaceId, evt);
+      }
+      if (batchEvents.length === 0 && dirsChanged) {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'tree_changed',
+          vaultId: workspaceId,
+          changedAt: Date.now(),
+        });
       }
     }
 
@@ -2599,6 +2845,12 @@ export class DocWorkspaceService {
   mkdir(workspaceId: string, relPathRaw: string): { path: string } {
     const { absPath, relPath } = this.resolveCreatablePath(workspaceId, relPathRaw);
     fs.mkdirSync(absPath, { recursive: true });
+    this.watcherManager.syncDirectories(workspaceId);
+    this.emitWorkspaceEvent(workspaceId, {
+      type: 'tree_changed',
+      vaultId: workspaceId,
+      changedAt: Date.now(),
+    });
     return { path: relPath };
   }
 
@@ -2662,6 +2914,19 @@ export class DocWorkspaceService {
       if (normActor.chatId) {
         this.recordChatFileRead(normActor.chatId, workspaceId, to.relPath, blob.sha256);
       }
+      const statAfter = fs.statSync(to.absPath);
+      this.emitWorkspaceEvent(workspaceId, {
+        type: 'file_renamed',
+        vaultId: workspaceId,
+        fromPath: from.relPath,
+        toPath: to.relPath,
+        version: blob.sha256,
+        size: statAfter.size,
+        mtimeMs: Math.floor(statAfter.mtimeMs),
+        actor: normActor.actorStr,
+        actorLabel: this.resolveActorLabel(normActor.actorStr, normActor.chatId),
+        changedAt: now,
+      });
       return { fromPath: from.relPath, toPath: to.relPath };
     }
 
@@ -2718,6 +2983,30 @@ export class DocWorkspaceService {
       }
     });
     updateTx();
+    this.watcherManager.syncDirectories(workspaceId);
+    const actorLabel = this.resolveActorLabel(normActor.actorStr, normActor.chatId);
+    if (childBlobs.length === 0) {
+      this.emitWorkspaceEvent(workspaceId, {
+        type: 'tree_changed',
+        vaultId: workspaceId,
+        changedAt: now,
+      });
+    } else {
+      for (const cb of childBlobs) {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'file_renamed',
+          vaultId: workspaceId,
+          fromPath: cb.oldRel,
+          toPath: cb.newRel,
+          version: cb.sha256,
+          size: cb.size,
+          mtimeMs: now,
+          actor: normActor.actorStr,
+          actorLabel,
+          changedAt: now,
+        });
+      }
+    }
 
     return { fromPath: from.relPath, toPath: to.relPath };
   }
@@ -2767,6 +3056,14 @@ export class DocWorkspaceService {
         summary: `Moved to trash (${relPath})`,
         tombstone: true,
       });
+      this.emitWorkspaceEvent(workspaceId, {
+        type: 'file_deleted',
+        vaultId: workspaceId,
+        path: relPath,
+        actor: normActor.actorStr,
+        actorLabel: this.resolveActorLabel(normActor.actorStr, normActor.chatId),
+        changedAt: Date.now(),
+      });
       return { path: relPath };
     }
 
@@ -2799,6 +3096,27 @@ export class DocWorkspaceService {
         summary: `Moved to trash (${snap.childRel})`,
         tombstone: true,
       });
+    }
+    this.watcherManager.syncDirectories(workspaceId);
+    const delNow = Date.now();
+    const delActorLabel = this.resolveActorLabel(normActor.actorStr, normActor.chatId);
+    if (snapshots.length === 0) {
+      this.emitWorkspaceEvent(workspaceId, {
+        type: 'tree_changed',
+        vaultId: workspaceId,
+        changedAt: delNow,
+      });
+    } else {
+      for (const snap of snapshots) {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'file_deleted',
+          vaultId: workspaceId,
+          path: snap.childRel,
+          actor: normActor.actorStr,
+          actorLabel: delActorLabel,
+          changedAt: delNow,
+        });
+      }
     }
     return { path: relPath };
   }
@@ -2877,6 +3195,19 @@ export class DocWorkspaceService {
         tombstone: false,
       });
     }
+
+    this.emitWorkspaceEvent(workspaceId, {
+      type: 'file_changed',
+      vaultId: workspaceId,
+      path: relPath,
+      version: newSha256,
+      size: stat.size,
+      mtimeMs: Math.floor(stat.mtimeMs),
+      actor: 'user',
+      actorLabel: 'user',
+      changedAt: Date.now(),
+      ...(prevSha256 === null ? { created: true } : {}),
+    });
 
     return {
       path: relPath,
@@ -3746,6 +4077,18 @@ export class DocWorkspaceService {
       this.recordChatFileRead(normActor.chatId, snapshot.workspaceId, snapshot.relPath, newSha256);
     }
     this.pruneVersions(snapshot.workspaceId);
+    this.emitWorkspaceEvent(snapshot.workspaceId, {
+      type: 'file_changed',
+      vaultId: snapshot.workspaceId,
+      path: snapshot.relPath,
+      version: newSha256,
+      size: stat.size,
+      mtimeMs: Math.floor(stat.mtimeMs),
+      actor: version.actor,
+      actorLabel: this.resolveActorLabel(version.actor, version.chatId),
+      changedAt: version.createdAt,
+      ...(snapshot.existed ? {} : { created: true }),
+    });
     return version;
   }
 
@@ -4009,6 +4352,18 @@ export class DocWorkspaceService {
       actor: opts?.actor ?? 'user',
       summary: `Restored ${relPath} to version ${versionId.slice(0, 10)} (${restoreSha256.slice(0, 8)})`,
       tombstone: false,
+    });
+    this.emitWorkspaceEvent(workspaceId, {
+      type: 'file_changed',
+      vaultId: workspaceId,
+      path: relPath,
+      version: restoreSha256,
+      size: stat.size,
+      mtimeMs: Math.floor(stat.mtimeMs),
+      actor: newVersion.actor,
+      actorLabel: this.resolveActorLabel(newVersion.actor, newVersion.chatId),
+      changedAt: newVersion.createdAt,
+      ...(prevSha256 === null ? { created: true } : {}),
     });
 
     return {
@@ -4394,6 +4749,14 @@ export class DocWorkspaceService {
             tombstone: true,
           });
           createdVersions.push(v);
+          this.emitWorkspaceEvent(workspaceId, {
+            type: 'file_deleted',
+            vaultId: workspaceId,
+            path: finalRelPath,
+            actor: v.actor,
+            actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+            changedAt: v.createdAt,
+          });
         }
         restoredPaths.push(finalRelPath);
         continue;
@@ -4445,6 +4808,33 @@ export class DocWorkspaceService {
       });
       createdVersions.push(v);
       this.recordChatFileRead(chatId, workspaceId, initialRelPath, initialPrevSha256);
+      if (initialRelPath !== finalRelPath) {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'file_renamed',
+          vaultId: workspaceId,
+          fromPath: finalRelPath,
+          toPath: initialRelPath,
+          version: initialPrevSha256,
+          size: restoredStat.size,
+          mtimeMs: Math.floor(restoredStat.mtimeMs),
+          actor: v.actor,
+          actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+          changedAt: v.createdAt,
+        });
+      } else {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'file_changed',
+          vaultId: workspaceId,
+          path: initialRelPath,
+          version: initialPrevSha256,
+          size: restoredStat.size,
+          mtimeMs: Math.floor(restoredStat.mtimeMs),
+          actor: v.actor,
+          actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+          changedAt: v.createdAt,
+          ...(finalTombstone ? { created: true } : {}),
+        });
+      }
       restoredPaths.push(initialRelPath);
     }
 

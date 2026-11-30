@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { GitStatus } from './session.js';
-import { DocFileEntry, DocWorkspaceExtractionProgress, DocWorkspaceIndexMode, DocWorkspaceIndexStatus } from './planner.js';
+import {
+  DocFileEntry,
+  DocWorkspaceExtractionProgress,
+  DocWorkspaceIndexMode,
+  DocWorkspaceIndexStatus,
+  VaultWatcherStatus,
+} from './planner.js';
 
 /**
  * PA-188 (Notes 1): Obsidian-style Notes vaults.
@@ -51,6 +57,7 @@ export const NoteVaultInfo = z.object({
   indexEnabled: z.boolean(),
   indexMode: DocWorkspaceIndexMode,
   indexStatus: DocWorkspaceIndexStatus.optional(),
+  watcherStatus: VaultWatcherStatus.optional(),
   autoApproveEdits: z.boolean(),
   inboxDir: z.string(),
   versionStoreAvailable: z.boolean(),
@@ -163,3 +170,93 @@ export const NoteVersionConflictDetail = z.object({
   changedAt: z.number().int(),
 });
 export type NoteVersionConflictDetail = z.infer<typeof NoteVersionConflictDetail>;
+
+/**
+ * PA-189 (Notes 2): Vault-scoped live events pushed over `GET /api/notes/vaults/:id/events`.
+ *
+ * Uses SSE rather than `/api/ws` so no `PROTOCOL_VERSION` bump is needed and
+ * the Hub's unbuffered HTTP proxy forwards it transparently.
+ */
+export const NoteVaultConnectedEvent = z.object({
+  type: z.literal('connected'),
+  vaultId: z.string(),
+  watcherStatus: VaultWatcherStatus,
+});
+export type NoteVaultConnectedEvent = z.infer<typeof NoteVaultConnectedEvent>;
+
+export const NoteVaultFileChangedEvent = z.object({
+  type: z.literal('file_changed'),
+  vaultId: z.string(),
+  path: z.string(),
+  version: z.string(),
+  size: z.number().int().nonnegative(),
+  mtimeMs: z.number(),
+  actor: z.string(),
+  actorLabel: z.string(),
+  changedAt: z.number().int(),
+  created: z.boolean().optional(),
+});
+export type NoteVaultFileChangedEvent = z.infer<typeof NoteVaultFileChangedEvent>;
+
+export const NoteVaultFileDeletedEvent = z.object({
+  type: z.literal('file_deleted'),
+  vaultId: z.string(),
+  path: z.string(),
+  actor: z.string(),
+  actorLabel: z.string(),
+  changedAt: z.number().int(),
+});
+export type NoteVaultFileDeletedEvent = z.infer<typeof NoteVaultFileDeletedEvent>;
+
+export const NoteVaultFileRenamedEvent = z.object({
+  type: z.literal('file_renamed'),
+  vaultId: z.string(),
+  fromPath: z.string(),
+  toPath: z.string(),
+  version: z.string(),
+  size: z.number().int().nonnegative(),
+  mtimeMs: z.number(),
+  actor: z.string(),
+  actorLabel: z.string(),
+  changedAt: z.number().int(),
+});
+export type NoteVaultFileRenamedEvent = z.infer<typeof NoteVaultFileRenamedEvent>;
+
+export const NoteVaultTreeChangedEvent = z.object({
+  type: z.literal('tree_changed'),
+  vaultId: z.string(),
+  changedAt: z.number().int(),
+});
+export type NoteVaultTreeChangedEvent = z.infer<typeof NoteVaultTreeChangedEvent>;
+
+export const NoteVaultWatcherStatusEvent = z.object({
+  type: z.literal('watcher_status'),
+  vaultId: z.string(),
+  status: VaultWatcherStatus,
+});
+export type NoteVaultWatcherStatusEvent = z.infer<typeof NoteVaultWatcherStatusEvent>;
+
+export const NoteVaultResyncEvent = z.object({
+  type: z.literal('vault_resync'),
+  vaultId: z.string(),
+  changedAt: z.number().int(),
+  reason: z.string(),
+});
+export type NoteVaultResyncEvent = z.infer<typeof NoteVaultResyncEvent>;
+
+export const NoteVaultEvent = z.discriminatedUnion('type', [
+  NoteVaultConnectedEvent,
+  NoteVaultFileChangedEvent,
+  NoteVaultFileDeletedEvent,
+  NoteVaultFileRenamedEvent,
+  NoteVaultTreeChangedEvent,
+  NoteVaultWatcherStatusEvent,
+  NoteVaultResyncEvent,
+]);
+export type NoteVaultEvent = z.infer<typeof NoteVaultEvent>;
+
+export const RescanVaultResponse = z.object({
+  ok: z.literal(true),
+  watcherStatus: VaultWatcherStatus,
+});
+export type RescanVaultResponse = z.infer<typeof RescanVaultResponse>;

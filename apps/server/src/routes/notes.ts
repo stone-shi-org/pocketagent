@@ -5,6 +5,7 @@ import {
   SaveNoteRequest,
   UpdateVaultRequest,
   type NoteVaultListResponse,
+  type RescanVaultResponse,
 } from '@pocketagent/protocol';
 import {
   DocVersionConflictError,
@@ -14,6 +15,7 @@ import {
 } from '../doc-workspaces/index.js';
 import { NotesVaultError } from '../notes/vaults.js';
 import { auditConfigChange } from './shared.js';
+import { openSseStream } from './sse.js';
 
 function noStore(reply: FastifyReply): FastifyReply {
   return reply.header('cache-control', 'no-store');
@@ -55,6 +57,16 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
 }
 
 export const notesRoutes: FastifyPluginAsync = async (app) => {
+  const activeStreams = new Set<ReturnType<typeof openSseStream>>();
+  // `preClose`, not `onClose`: held-open SSE streams keep `http.Server.close()`
+  // from resolving until ended — same pattern as `routes/push.ts`.
+  app.addHook('preClose', async () => {
+    for (const stream of activeStreams) {
+      stream.end();
+    }
+    activeStreams.clear();
+  });
+
   app.get('/api/notes/vaults', async (_request, reply) => {
     const vaults = await app.pocket.notesVaults.listVaults();
     const response: NoteVaultListResponse = { vaults };
@@ -196,6 +208,56 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         parsed.data.baseVersion,
       );
       return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-189 (Notes 2): Vault-scoped SSE stream delivering `file_changed`,
+   * `file_deleted`, `file_renamed`, `tree_changed`, `watcher_status`, and
+   * `vault_resync` events to connected browsers.
+   */
+  app.get('/api/notes/vaults/:id/events', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    let watcherStatus;
+    try {
+      watcherStatus = app.pocket.notesVaults.getWatcherStatus(id);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+
+    let unsubscribe = (): void => {};
+    const stream = openSseStream(request, reply, {
+      heartbeatMs: 15_000,
+      onClose: () => {
+        activeStreams.delete(stream);
+        unsubscribe();
+      },
+    });
+    activeStreams.add(stream);
+
+    unsubscribe = app.pocket.notesVaults.subscribeVaultEvents(id, (event) => {
+      stream.write(event);
+    });
+
+    stream.write({
+      type: 'connected',
+      vaultId: id,
+      watcherStatus,
+    });
+  });
+
+  /**
+   * PA-189 (Notes 2): Forces an immediate vault rescan and attempts to re-arm
+   * live watching if the watcher previously degraded to polling.
+   */
+  app.post('/api/notes/vaults/:id/rescan', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const watcherStatus = await app.pocket.notesVaults.rescanVault(id);
+      const response: RescanVaultResponse = { ok: true, watcherStatus };
+      return noStore(reply).send(response);
     } catch (err) {
       return mapNotesError(reply, err);
     }

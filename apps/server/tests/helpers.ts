@@ -118,6 +118,9 @@ export async function createTestApp(
      * list and system prompt.
      */
     browserOptions?: BuildAppOptions['browserOptions'];
+    /** PA-189: watcher timing / watchFn injection seam for deterministic watcher tests. */
+    enableDocWorkspaceWatchers?: boolean;
+    docWorkspaceWatcherOptions?: BuildAppOptions['docWorkspaceWatcherOptions'];
   } = {},
 ): Promise<TestApp> {
   const ws = makeWorkspace();
@@ -151,6 +154,10 @@ export async function createTestApp(
     plannerAiTitles: extra.plannerAiTitles ?? false,
     ...(extra.remoteRunTimings ? { remoteRunTimings: extra.remoteRunTimings } : {}),
     browserOptions: extra.browserOptions ?? { findExecutable: () => null },
+    ...(extra.enableDocWorkspaceWatchers !== undefined
+      ? { enableDocWorkspaceWatchers: extra.enableDocWorkspaceWatchers }
+      : {}),
+    ...(extra.docWorkspaceWatcherOptions ? { docWorkspaceWatcherOptions: extra.docWorkspaceWatcherOptions } : {}),
     ...(telegramFetch ? { telegramFetch } : {}),
     ...(agentInstallRunner ? { agentInstallRunner } : {}),
     agentInstallFetchScript,

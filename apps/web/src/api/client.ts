@@ -177,12 +177,14 @@ import type {
   MarkChatReadRequest,
   NoteVaultInfo,
   NoteVaultListResponse,
+  NoteVaultEvent,
   CreateVaultRequest,
   UpdateVaultRequest,
   NoteVaultTreeResponse,
   NoteDocumentResponse,
   CreateNoteRequest,
   SaveNoteRequest,
+  RescanVaultResponse,
   SaveNoteResponse,
   NoteVersionConflictDetail,
 } from '@pocketagent/protocol';
@@ -317,6 +319,77 @@ async function streamSseAt<T>(
             // A malformed frame is dropped rather than aborting the rest of
             // the stream — the turn already in flight server-side keeps going
             // either way.
+          }
+        }
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted || (err as Error)?.name === 'AbortError') return;
+    throw err;
+  }
+}
+
+/**
+ * PA-189 (Notes 2): `GET` counterpart to `streamSseAt` for long-lived
+ * vault event streams (`/api/notes/vaults/:id/events`). Uses `fetch` rather
+ * than `EventSource` so non-2xx responses (such as `401` auth expiry or `404`)
+ * surface as structured `ApiError`s and `AbortSignal` teardown is immediate.
+ */
+async function streamGetSseAt<T>(
+  endpoint: HostEndpoint,
+  path: string,
+  onEvent: (event: T) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(hostUrl(endpoint, path), {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { accept: 'text/event-stream' },
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    if (signal?.aborted || (err as Error)?.name === 'AbortError') return;
+    throw err;
+  }
+
+  if (!response.ok) {
+    const text = await response.text();
+    let parsed: unknown;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      throw new ApiError(`Unexpected response from server (${response.status}).`, response.status, 'bad_response');
+    }
+    const err = (parsed as { error?: { code?: string; message?: string } }).error;
+    throw new ApiError(
+      err?.message ?? `Request failed (${response.status}).`,
+      response.status,
+      err?.code ?? 'unknown',
+    );
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) return;
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary >= 0) {
+        const frame = buffer.slice(0, boundary).trim();
+        buffer = buffer.slice(boundary + 2);
+        if (frame.length > 0 && !frame.startsWith(':')) {
+          const jsonText = frame.startsWith('data:') ? frame.slice(5).trim() : frame;
+          try {
+            onEvent(JSON.parse(jsonText) as T);
+          } catch {
+            // Drop malformed or comment-only frames without aborting the stream.
           }
         }
         boundary = buffer.indexOf('\n\n');
@@ -1789,6 +1862,25 @@ export function createApiClient(endpoint: HostEndpoint) {
       request<SaveNoteResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/note`, {
         method: 'PUT',
         body: JSON.stringify(input),
+      }),
+
+    /** PA-189: Stream live file/tree/watcher events for a notes vault. */
+    subscribeVaultEvents: (
+      id: string,
+      onEvent: (event: NoteVaultEvent) => void,
+      signal?: AbortSignal,
+    ): Promise<void> =>
+      streamGetSseAt<NoteVaultEvent>(
+        endpoint,
+        `/api/notes/vaults/${encodeURIComponent(id)}/events`,
+        onEvent,
+        signal,
+      ),
+
+    /** PA-189: Trigger an immediate rescan and retry live watching if degraded. */
+    rescanVault: (id: string) =>
+      request<RescanVaultResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/rescan`, {
+        method: 'POST',
       }),
   };
 }

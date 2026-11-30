@@ -1,0 +1,522 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { VaultWatcherStatus } from '@pocketagent/protocol';
+
+export const DEFAULT_WATCH_DEBOUNCE_MS = 200;
+export const DEFAULT_WATCH_MAX_WAIT_MS = 750;
+export const DEFAULT_DEGRADED_RESCAN_INTERVAL_MS = 15_000;
+export const DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS = 60_000;
+const MAX_HINTED_PATHS = 500;
+const MAX_WATCH_DEPTH = 16;
+const MAX_WATCHED_DIRS_PER_WORKSPACE = 5_000;
+
+export type WatchFn = (
+  filename: fs.PathLike,
+  options: { recursive?: boolean },
+  listener: (eventType: string, filename: string | Buffer | null) => void,
+) => fs.FSWatcher;
+
+export interface WorkspaceWatcherManagerOptions {
+  debounceMs?: number;
+  maxWaitMs?: number;
+  degradedRescanIntervalMs?: number;
+  backstopSweepIntervalMs?: number;
+  /**
+   * Force per-directory non-recursive watching (default `true` on Linux).
+   * Why: on Linux, `fs.watch(root, { recursive: true })` walks every directory
+   * including `.git/objects/00..ff` (256+ watches per vault) and `.worktrees/`.
+   * Watching non-ignored directories individually keeps inotify usage small and
+   * prevents `.git/` churn from waking the watcher.
+   */
+  forcePerDirWatch?: boolean;
+  /** Injectable `fs.watch` implementation for deterministic error/ENOSPC tests. */
+  watchFn?: WatchFn;
+  isIgnoredName: (name: string) => boolean;
+  onBatch: (workspaceId: string, hintedPaths: Set<string> | null) => void;
+  onStatusChange?: (workspaceId: string, status: VaultWatcherStatus) => void;
+  logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
+}
+
+interface WatchedWorkspaceEntry {
+  workspaceId: string;
+  rootPath: string;
+  mode: 'recursive' | 'per_dir' | 'polling';
+  /** Map of canonical absDir -> FSWatcher (single root entry in recursive mode; 1 per dir in per_dir mode). */
+  dirWatchers: Map<string, fs.FSWatcher>;
+  debounceTimer: ReturnType<typeof setTimeout> | null;
+  maxWaitTimer: ReturnType<typeof setTimeout> | null;
+  pollTimer: ReturnType<typeof setInterval> | null;
+  hintedPaths: Set<string>;
+  hintedOverflow: boolean;
+  status: VaultWatcherStatus;
+}
+
+function formatSeconds(ms: number): string {
+  const secs = Math.max(1, Math.round(ms / 1000));
+  return `${secs}s`;
+}
+
+function extractErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
+    return (err as { code: string }).code;
+  }
+  return 'WATCH_ERROR';
+}
+
+function formatDegradedMessage(err: unknown, errorCode: string, rescanIntervalMs: number): string {
+  const every = formatSeconds(rescanIntervalMs);
+  if (errorCode === 'ENOSPC') {
+    return (
+      `File watcher hit the Linux inotify watch limit (ENOSPC). ` +
+      `Increase fs.inotify.max_user_watches or rely on periodic rescans (every ${every}).`
+    );
+  }
+  if (errorCode === 'EMFILE' || errorCode === 'ENFILE') {
+    return (
+      `File watcher hit the open descriptor / inotify instance limit (${errorCode}). ` +
+      `Falling back to periodic rescans (every ${every}).`
+    );
+  }
+  const detail = err instanceof Error && err.message ? err.message : errorCode;
+  return `Live file watcher unavailable (${detail}). Falling back to periodic rescans (every ${every}).`;
+}
+
+function defaultWatchFn(
+  filename: fs.PathLike,
+  options: { recursive?: boolean },
+  listener: (eventType: string, filename: string | Buffer | null) => void,
+): fs.FSWatcher {
+  return fs.watch(filename, options, listener);
+}
+
+/**
+ * PA-189 (Notes 2): Per-workspace recursive watcher with ignore filtering,
+ * trailing debounce + bounded max-wait batching, and explicit degradation to
+ * periodic polling rescans on Linux `ENOSPC` / `EMFILE` / watcher errors.
+ */
+export class WorkspaceWatcherManager {
+  private readonly debounceMs: number;
+  private readonly maxWaitMs: number;
+  private readonly degradedRescanIntervalMs: number;
+  private readonly backstopSweepIntervalMs: number;
+  private readonly usePerDirWatch: boolean;
+  private readonly watchFn: WatchFn;
+  private readonly isIgnoredName: (name: string) => boolean;
+  private readonly onBatch: (workspaceId: string, hintedPaths: Set<string> | null) => void;
+  private readonly onStatusChange?: (workspaceId: string, status: VaultWatcherStatus) => void;
+  private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
+
+  private readonly entries = new Map<string, WatchedWorkspaceEntry>();
+  private readonly lastScanAtByWorkspace = new Map<string, number>();
+  private closed = false;
+
+  constructor(opts: WorkspaceWatcherManagerOptions) {
+    this.debounceMs = Math.max(10, opts.debounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS);
+    this.maxWaitMs = Math.max(this.debounceMs, opts.maxWaitMs ?? DEFAULT_WATCH_MAX_WAIT_MS);
+    this.degradedRescanIntervalMs = Math.max(
+      100,
+      opts.degradedRescanIntervalMs ?? DEFAULT_DEGRADED_RESCAN_INTERVAL_MS,
+    );
+    this.backstopSweepIntervalMs = Math.max(
+      1_000,
+      opts.backstopSweepIntervalMs ?? DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS,
+    );
+    this.usePerDirWatch = opts.forcePerDirWatch ?? process.platform === 'linux';
+    this.watchFn = opts.watchFn ?? defaultWatchFn;
+    this.isIgnoredName = opts.isIgnoredName;
+    this.onBatch = opts.onBatch;
+    this.onStatusChange = opts.onStatusChange;
+    this.logger = opts.logger;
+  }
+
+  start(workspaceId: string, workspacePath: string): VaultWatcherStatus {
+    this.stop(workspaceId);
+    if (this.closed) {
+      return this.stoppedStatus(workspaceId);
+    }
+
+    let rootReal = path.resolve(workspacePath);
+    try {
+      rootReal = fs.realpathSync(rootReal);
+    } catch {
+      // Fall through; watchFn will report ENOENT and degrade cleanly.
+    }
+
+    const mode: 'recursive' | 'per_dir' = this.usePerDirWatch ? 'per_dir' : 'recursive';
+    const entry: WatchedWorkspaceEntry = {
+      workspaceId,
+      rootPath: rootReal,
+      mode,
+      dirWatchers: new Map(),
+      debounceTimer: null,
+      maxWaitTimer: null,
+      pollTimer: null,
+      hintedPaths: new Set(),
+      hintedOverflow: false,
+      status: {
+        state: 'watching',
+        mode,
+        watchedDirs: 0,
+        rescanIntervalMs: this.backstopSweepIntervalMs,
+        errorCode: null,
+        message: null,
+        lastScanAt: this.lastScanAtByWorkspace.get(workspaceId) ?? null,
+        degradedSince: null,
+      },
+    };
+    this.entries.set(workspaceId, entry);
+
+    if (mode === 'per_dir') {
+      this.attachPerDirTree(entry, rootReal, '', 0);
+    } else {
+      this.attachRecursiveRoot(entry);
+    }
+
+    // Re-read status in case attach transitioned the entry to degraded.
+    const finalStatus = { ...entry.status };
+    if (finalStatus.state === 'watching') {
+      this.onStatusChange?.(workspaceId, finalStatus);
+    }
+    return finalStatus;
+  }
+
+  /**
+   * Re-synchronizes watched subdirectories in `per_dir` mode (called after a
+   * reconcile scan so directories created mid-burst are guaranteed to be watched
+   * and removed directories have their handles closed).
+   */
+  syncDirectories(workspaceId: string): void {
+    if (this.closed) return;
+    const entry = this.entries.get(workspaceId);
+    if (!entry || entry.status.state !== 'watching' || entry.mode !== 'per_dir') return;
+
+    // Close handles for directories that no longer exist on disk.
+    let changed = false;
+    for (const [dirAbs, watcher] of [...entry.dirWatchers.entries()]) {
+      if (dirAbs === entry.rootPath) continue;
+      if (!fs.existsSync(dirAbs)) {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore close errors.
+        }
+        entry.dirWatchers.delete(dirAbs);
+        changed = true;
+      }
+    }
+
+    const beforeCount = entry.dirWatchers.size;
+    this.attachPerDirTree(entry, entry.rootPath, '', 0);
+    if (entry.status.state === 'watching' && (changed || entry.dirWatchers.size !== beforeCount)) {
+      entry.status = {
+        ...entry.status,
+        watchedDirs: entry.dirWatchers.size,
+      };
+    }
+  }
+
+  /** Re-attempts live watching for a workspace (e.g. after a degraded period). */
+  retry(workspaceId: string, workspacePath: string): VaultWatcherStatus {
+    return this.start(workspaceId, workspacePath);
+  }
+
+  markScanCompleted(workspaceId: string, now = Date.now()): void {
+    this.lastScanAtByWorkspace.set(workspaceId, now);
+    const entry = this.entries.get(workspaceId);
+    if (entry) {
+      entry.status = { ...entry.status, lastScanAt: now };
+    }
+  }
+
+  getStatus(workspaceId: string): VaultWatcherStatus {
+    const entry = this.entries.get(workspaceId);
+    if (!entry) return this.stoppedStatus(workspaceId);
+    return { ...entry.status };
+  }
+
+  stop(workspaceId: string): void {
+    const entry = this.entries.get(workspaceId);
+    if (!entry) return;
+    this.clearEntryTimers(entry);
+    this.closeEntryWatchers(entry);
+    this.entries.delete(workspaceId);
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const workspaceId of [...this.entries.keys()]) {
+      this.stop(workspaceId);
+    }
+  }
+
+  private stoppedStatus(workspaceId: string): VaultWatcherStatus {
+    return {
+      state: 'stopped',
+      mode: 'polling',
+      watchedDirs: 0,
+      rescanIntervalMs: this.backstopSweepIntervalMs,
+      errorCode: null,
+      message: null,
+      lastScanAt: this.lastScanAtByWorkspace.get(workspaceId) ?? null,
+      degradedSince: null,
+    };
+  }
+
+  private isIgnoredRelPath(relPosix: string): boolean {
+    if (!relPosix) return false;
+    const parts = relPosix.split('/');
+    return parts.some((p) => p.length > 0 && this.isIgnoredName(p));
+  }
+
+  private attachRecursiveRoot(entry: WatchedWorkspaceEntry): void {
+    try {
+      const watcher = this.watchFn(entry.rootPath, { recursive: true }, (_eventType, rawName) => {
+        if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+        if (entry.status.state !== 'watching') return;
+        const relPosix = rawName ? String(rawName).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : '';
+        if (relPosix && this.isIgnoredRelPath(relPosix)) return;
+        this.recordHintAndSchedule(entry, relPosix || null);
+      });
+      watcher.on('error', (err) => {
+        if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+        this.degrade(entry, err);
+      });
+      entry.dirWatchers.set(entry.rootPath, watcher);
+      entry.status = {
+        ...entry.status,
+        watchedDirs: 1,
+      };
+    } catch (err) {
+      this.degrade(entry, err);
+    }
+  }
+
+  private attachPerDirTree(
+    entry: WatchedWorkspaceEntry,
+    dirAbs: string,
+    relPrefix: string,
+    depth: number,
+  ): void {
+    if (this.closed || entry.status.state !== 'watching') return;
+    if (depth > MAX_WATCH_DEPTH) return;
+    if (entry.dirWatchers.size >= MAX_WATCHED_DIRS_PER_WORKSPACE) return;
+
+    if (!entry.dirWatchers.has(dirAbs)) {
+      if (!this.attachSingleDir(entry, dirAbs, relPrefix)) {
+        return;
+      }
+    }
+
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const d of dirents) {
+      if (entry.status.state !== 'watching') return;
+      if (entry.dirWatchers.size >= MAX_WATCHED_DIRS_PER_WORKSPACE) return;
+      if (this.isIgnoredName(d.name)) continue;
+      if (d.isSymbolicLink()) continue;
+      if (!d.isDirectory()) continue;
+      const childAbs = path.join(dirAbs, d.name);
+      try {
+        const stat = fs.lstatSync(childAbs);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const childRel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+      this.attachPerDirTree(entry, childAbs, childRel, depth + 1);
+    }
+  }
+
+  private attachSingleDir(entry: WatchedWorkspaceEntry, dirAbs: string, relPrefix: string): boolean {
+    try {
+      const watcher = this.watchFn(dirAbs, { recursive: false }, (_eventType, rawName) => {
+        if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+        if (entry.status.state !== 'watching') return;
+
+        const name = rawName ? String(rawName).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : '';
+        if (name && this.isIgnoredRelPath(name)) return;
+
+        const fullRel = name ? (relPrefix ? `${relPrefix}/${name}` : name) : relPrefix;
+        if (fullRel && this.isIgnoredRelPath(fullRel)) return;
+
+        // If a new non-ignored subdirectory appeared here, start watching it immediately.
+        if (name) {
+          const childAbs = path.join(dirAbs, name);
+          try {
+            const stat = fs.lstatSync(childAbs);
+            if (!stat.isSymbolicLink() && stat.isDirectory() && !entry.dirWatchers.has(childAbs)) {
+              const depth = fullRel ? fullRel.split('/').length : 1;
+              this.attachPerDirTree(entry, childAbs, fullRel, depth);
+              if (entry.status.state === 'watching') {
+                entry.status = { ...entry.status, watchedDirs: entry.dirWatchers.size };
+              }
+            }
+          } catch {
+            // File or directory was removed; close any stale handle for that subtree.
+            this.pruneRemovedDirHandles(entry, childAbs);
+          }
+        }
+
+        this.recordHintAndSchedule(entry, fullRel || null);
+      });
+
+      watcher.on('error', (err) => {
+        if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+        if (entry.status.state !== 'watching') return;
+
+        // Deleting a watched subdirectory can emit an error on that child handle
+        // before its parent watch notifies. Treat a vanished non-root directory as
+        // a normal directory removal rather than degrading the whole vault.
+        if (dirAbs !== entry.rootPath && !fs.existsSync(dirAbs)) {
+          this.pruneRemovedDirHandles(entry, dirAbs);
+          this.recordHintAndSchedule(entry, relPrefix || null);
+          return;
+        }
+        this.degrade(entry, err);
+      });
+
+      entry.dirWatchers.set(dirAbs, watcher);
+      entry.status = {
+        ...entry.status,
+        watchedDirs: entry.dirWatchers.size,
+      };
+      return true;
+    } catch (err) {
+      // If a transient subdirectory vanished while walking, ignore unless it is root.
+      if (dirAbs !== entry.rootPath && !fs.existsSync(dirAbs)) {
+        return false;
+      }
+      this.degrade(entry, err);
+      return false;
+    }
+  }
+
+  private pruneRemovedDirHandles(entry: WatchedWorkspaceEntry, removedAbs: string): void {
+    const prefix = `${removedAbs}${path.sep}`;
+    let removed = false;
+    for (const [watchedDir, watcher] of [...entry.dirWatchers.entries()]) {
+      if (watchedDir === removedAbs || watchedDir.startsWith(prefix)) {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore close errors.
+        }
+        entry.dirWatchers.delete(watchedDir);
+        removed = true;
+      }
+    }
+    if (removed && entry.status.state === 'watching') {
+      entry.status = { ...entry.status, watchedDirs: entry.dirWatchers.size };
+    }
+  }
+
+  private recordHintAndSchedule(entry: WatchedWorkspaceEntry, relPath: string | null): void {
+    if (!relPath) {
+      entry.hintedOverflow = true;
+    } else if (!entry.hintedOverflow) {
+      if (entry.hintedPaths.size >= MAX_HINTED_PATHS) {
+        entry.hintedOverflow = true;
+        entry.hintedPaths.clear();
+      } else {
+        entry.hintedPaths.add(relPath);
+      }
+    }
+
+    if (entry.debounceTimer) {
+      clearTimeout(entry.debounceTimer);
+    }
+    entry.debounceTimer = setTimeout(() => {
+      this.flushBatch(entry);
+    }, this.debounceMs);
+    entry.debounceTimer.unref();
+
+    if (!entry.maxWaitTimer) {
+      entry.maxWaitTimer = setTimeout(() => {
+        this.flushBatch(entry);
+      }, this.maxWaitMs);
+      entry.maxWaitTimer.unref();
+    }
+  }
+
+  private flushBatch(entry: WatchedWorkspaceEntry): void {
+    if (entry.debounceTimer) {
+      clearTimeout(entry.debounceTimer);
+      entry.debounceTimer = null;
+    }
+    if (entry.maxWaitTimer) {
+      clearTimeout(entry.maxWaitTimer);
+      entry.maxWaitTimer = null;
+    }
+    if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+
+    const hinted = entry.hintedOverflow || entry.hintedPaths.size === 0 ? null : new Set(entry.hintedPaths);
+    entry.hintedPaths.clear();
+    entry.hintedOverflow = false;
+    this.onBatch(entry.workspaceId, hinted);
+  }
+
+  private degrade(entry: WatchedWorkspaceEntry, err: unknown): void {
+    if (entry.status.state === 'degraded') return;
+    this.clearEntryTimers(entry);
+    this.closeEntryWatchers(entry);
+
+    const errorCode = extractErrorCode(err);
+    const message = formatDegradedMessage(err, errorCode, this.degradedRescanIntervalMs);
+    const now = Date.now();
+    entry.mode = 'polling';
+    entry.status = {
+      state: 'degraded',
+      mode: 'polling',
+      watchedDirs: 0,
+      rescanIntervalMs: this.degradedRescanIntervalMs,
+      errorCode,
+      message,
+      lastScanAt: entry.status.lastScanAt,
+      degradedSince: now,
+    };
+
+    this.logger?.warn(
+      { workspaceId: entry.workspaceId, rootPath: entry.rootPath, errorCode, rescanIntervalMs: this.degradedRescanIntervalMs },
+      message,
+    );
+
+    entry.pollTimer = setInterval(() => {
+      if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+      this.onBatch(entry.workspaceId, null);
+    }, this.degradedRescanIntervalMs);
+    entry.pollTimer.unref();
+
+    this.onStatusChange?.(entry.workspaceId, { ...entry.status });
+  }
+
+  private clearEntryTimers(entry: WatchedWorkspaceEntry): void {
+    if (entry.debounceTimer) {
+      clearTimeout(entry.debounceTimer);
+      entry.debounceTimer = null;
+    }
+    if (entry.maxWaitTimer) {
+      clearTimeout(entry.maxWaitTimer);
+      entry.maxWaitTimer = null;
+    }
+    if (entry.pollTimer) {
+      clearInterval(entry.pollTimer);
+      entry.pollTimer = null;
+    }
+  }
+
+  private closeEntryWatchers(entry: WatchedWorkspaceEntry): void {
+    for (const watcher of entry.dirWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    entry.dirWatchers.clear();
+  }
+}
