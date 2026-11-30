@@ -75,3 +75,8 @@ export const BrowsersPage = lazy(() =>
 export const BrowserPage = lazy(() =>
   import('./pages/BrowserPage.js').then((m) => ({ default: m.BrowserPage })),
 );
+
+/** PA-188: Notes vault view (file tree, read mode, plain editor). */
+export const NotesVaultPage = lazy(() =>
+  import('./pages/NotesVaultPage.js').then((m) => ({ default: m.NotesVaultPage })),
+);

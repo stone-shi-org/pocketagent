@@ -122,6 +122,13 @@ export interface ProjectServiceOptions {
    * every test — keeps working and simply reports no count.
    */
   getRunningSessions?: () => number;
+  /**
+   * PA-188: Canonical paths of registered Notes vaults (`doc_workspaces` with
+   * `kind = 'notes'`). Vaults are registered in `WorkspaceRegistry` so coding
+   * agents, containment, and worktrees work unchanged, but they live in the
+   * home screen's "Notes" category rather than "Projects".
+   */
+  getNoteVaultPaths?: () => ReadonlySet<string>;
 }
 
 export class ProjectService {
@@ -135,6 +142,7 @@ export class ProjectService {
   private readonly gitStatus: GitStatusTracker;
   private readonly getQueuedWork: () => Map<string, QueuedRunSummary[]>;
   private readonly getRunningSessions: (() => number) | null;
+  private readonly getNoteVaultPaths: () => ReadonlySet<string>;
 
   constructor(options: ProjectServiceOptions) {
     this.workspaces = options.workspaces;
@@ -147,6 +155,7 @@ export class ProjectService {
     this.gitStatus = new GitStatusTracker(options.gitStatusTtlMs);
     this.getQueuedWork = options.getQueuedWork ?? ((): Map<string, QueuedRunSummary[]> => new Map());
     this.getRunningSessions = options.getRunningSessions ?? null;
+    this.getNoteVaultPaths = options.getNoteVaultPaths ?? ((): ReadonlySet<string> => new Set());
   }
 
   /**
@@ -442,6 +451,7 @@ export class ProjectService {
 
     const roots = this.workspaces.getRoots();
     const added = new Set(roots);
+    const noteVaultPaths = this.getNoteVaultPaths();
     // `mainRepoCwd` rides along with each draft only long enough to decide
     // where it belongs; it is stripped before anything is returned.
     const drafts: (ProjectInfo & { mainRepoCwd: string | null })[] = [];
@@ -506,6 +516,12 @@ export class ProjectService {
       // adding the folder back brings its chats back with it.
       if (!added.has(cwd) && !roots.some((root) => isContained(root, cwd))) continue;
 
+      const mainRepoCwd = await findMainRepoCwd(cwd);
+      // PA-188: Vaults are registered in `WorkspaceRegistry` so coding agents,
+      // containment and worktrees work unchanged, but they belong in the Notes
+      // category rather than the Projects list.
+      if (noteVaultPaths.has(cwd) || (mainRepoCwd !== null && noteVaultPaths.has(mainRepoCwd))) continue;
+
       const hidden = isHidden(cwd, visibility);
       if (hidden && !includeHidden) continue;
       chats.sort((a, b) => compareByRecency(chatSortKey(a), chatSortKey(b)));
@@ -513,7 +529,6 @@ export class ProjectService {
       const subagentChats = chats.filter((c) => c.plannerChatId !== null);
       const isRepo = await isGitRepo(cwd);
       const exists = isRepo || (await pathExists(cwd));
-      const mainRepoCwd = await findMainRepoCwd(cwd);
       drafts.push({
         cwd,
         name: path.basename(cwd) || cwd,

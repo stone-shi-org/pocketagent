@@ -1,0 +1,362 @@
+import { useEffect, useState } from 'react';
+import type { NoteVaultInfo, PlannerWorkspace } from '@pocketagent/protocol';
+import { ApiError } from '../api/client.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { loadNotesCollapsed, saveNotesCollapsed } from '../hosts/tree-pref.js';
+import { ConfirmDialog } from './ConfirmDialog.js';
+import { CreateVaultDialog } from './CreateVaultDialog.js';
+import { Icon } from './Icon.js';
+import { codeServerLink, isShortGitBranch } from './ProjectList.js';
+
+interface Props {
+  vaults: NoteVaultInfo[];
+  plannerWorkspaces?: PlannerWorkspace[] | null;
+  activeVaultId?: string | null;
+  search?: string;
+  liveOnly?: boolean;
+  codeServerBaseUrl?: string | null;
+  onOpenVault: (vaultId: string) => void;
+  onComposeInVault: (cwd: string) => void;
+  onOpenPlannerChat: (chatId: string) => void;
+  onRefresh: () => Promise<void>;
+  onApiError: (error: unknown) => void;
+}
+
+/**
+ * PA-188 (Notes 1): "Notes" — fourth top-level home-screen category, rendered
+ * in the exact same position in both `ProjectsPage` (phone) and `DesktopShell`
+ * (desktop): Pocket Agents → Shell → Notes → Projects.
+ *
+ * Vaults are kept out of the Projects list and out of Pocket Agents' Workspaces
+ * list so every vault lives in one obvious home.
+ */
+export function NotesSection({
+  vaults,
+  plannerWorkspaces,
+  activeVaultId = null,
+  search = '',
+  liveOnly = false,
+  codeServerBaseUrl = null,
+  onOpenVault,
+  onComposeInVault,
+  onOpenPlannerChat,
+  onRefresh,
+  onApiError,
+}: Props): JSX.Element | null {
+  const api = useHostApi();
+  const endpoint = useHostEndpoint();
+  const hostId = endpoint.id;
+
+  const [collapsed, setCollapsed] = useState(() => loadNotesCollapsed(hostId));
+  const [showCreate, setShowCreate] = useState(false);
+  const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<NoteVaultInfo | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCollapsed(loadNotesCollapsed(hostId));
+  }, [hostId]);
+
+  useEffect(() => {
+    if (menuFor === null) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setMenuFor(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [menuFor]);
+
+  const needle = search.trim().toLowerCase();
+  const searching = needle.length > 0;
+
+  // Under "Only running", hide Notes unless actively searching.
+  if (liveOnly && !searching) return null;
+
+  const visible = vaults.filter(
+    (v) =>
+      !searching ||
+      v.name.toLowerCase().includes(needle) ||
+      v.workspaceLabel.toLowerCase().includes(needle),
+  );
+
+  // When searching and no vaults match, omit the empty section so results stay focused.
+  if (searching && visible.length === 0) return null;
+
+  const isCollapsed = !searching && collapsed;
+
+  const toggleCollapsed = (): void => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      saveNotesCollapsed(hostId, next);
+      return next;
+    });
+  };
+
+  const handleRenameSubmit = async (id: string, nextName: string): Promise<void> => {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+    setBusyId(id);
+    setError(null);
+    try {
+      await api.updateVault(id, { name: trimmed });
+      setRenaming(null);
+      await onRefresh();
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not rename vault.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRemove = async (vault: NoteVaultInfo): Promise<void> => {
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      await api.removeVault(vault.id);
+      setConfirmRemove(null);
+      await onRefresh();
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not remove vault.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleNewPocketChat = async (vault: NoteVaultInfo): Promise<void> => {
+    const defaultAgent = plannerWorkspaces?.find((w) => w.isDefault) ?? plannerWorkspaces?.[0];
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      const chat = await api.createPlannerChat({
+        ...(defaultAgent ? { workspaceId: defaultAgent.id } : {}),
+        docWorkspaceId: vault.id,
+      });
+      await onRefresh();
+      onOpenPlannerChat(chat.id);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not start Pocket Agent chat.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="agents-section notes-section">
+      <div className="shell-head">
+        <h2 className="section-heading">
+          <button
+            type="button"
+            className="shell-head-toggle"
+            onClick={toggleCollapsed}
+            aria-expanded={!isCollapsed}
+          >
+            Notes
+            <Icon name="chevron-down" className={`project-caret${isCollapsed ? ' closed' : ''}`} />
+            {isCollapsed && vaults.length > 0 && <span className="project-count">{visible.length}</span>}
+          </button>
+        </h2>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="round-btn plain"
+          onClick={() => setShowCreate(true)}
+          aria-label="Add Notes vault"
+          title="Create or clone a Notes vault"
+        >
+          <Icon name="plus" size={18} />
+        </button>
+      </div>
+
+      {error && (
+        <div className="error-box" role="alert">
+          {error}
+        </div>
+      )}
+
+      {!isCollapsed && visible.length === 0 && (
+        <div className="project-empty notes-empty-row">
+          <span>No vaults yet.</span>
+          <button type="button" className="notes-link-btn" onClick={() => setShowCreate(true)}>
+            Create or clone one
+          </button>
+        </div>
+      )}
+
+      {!isCollapsed &&
+        visible.map((vault) => {
+          const isActive = activeVaultId === vault.id;
+          const codeServerHref =
+            codeServerBaseUrl && vault.path ? codeServerLink(codeServerBaseUrl, vault.path) : null;
+
+          return (
+            <div key={vault.id} className="project-block notes-vault-row">
+              <div className="project-head">
+                {renaming?.id === vault.id ? (
+                  <form
+                    className="doc-ws-rename-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleRenameSubmit(vault.id, renaming.name);
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={renaming.name}
+                      onChange={(e) => setRenaming({ id: vault.id, name: e.target.value })}
+                      aria-label="Vault label"
+                      autoFocus
+                      disabled={busyId === vault.id}
+                    />
+                    <button type="submit" className="planner-btn" disabled={busyId === vault.id}>
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      className="planner-btn"
+                      onClick={() => setRenaming(null)}
+                      disabled={busyId === vault.id}
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    className={`project-name notes-vault-btn${isActive ? ' active' : ''}`}
+                    onClick={() => onOpenVault(vault.id)}
+                    title={vault.path}
+                  >
+                    <span className="project-icon">
+                      <Icon name="book" className="folder" />
+                    </span>
+                    <span className="project-label">{vault.name}</span>
+                    {vault.gitBranch && (
+                      <span
+                        className={`git-branch-pill${isShortGitBranch(vault.gitBranch) ? ' short' : ''}`}
+                        title={`Git branch: ${vault.gitBranch}`}
+                      >
+                        <Icon name="branch" size={12} />
+                        <span>{vault.gitBranch}</span>
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="round-btn plain"
+                  onClick={() => setMenuFor(menuFor === vault.id ? null : vault.id)}
+                  aria-label={`Options for ${vault.name}`}
+                  aria-expanded={menuFor === vault.id}
+                  disabled={busyId === vault.id}
+                >
+                  <Icon name="ellipsis" size={18} />
+                </button>
+
+                {menuFor === vault.id && (
+                  <>
+                    <div
+                      className="menu-backdrop"
+                      onClick={() => setMenuFor(null)}
+                      role="presentation"
+                    />
+                    <div className="menu project-menu" role="menu">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuFor(null);
+                          onOpenVault(vault.id);
+                        }}
+                      >
+                        Open vault
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuFor(null);
+                          setRenaming({ id: vault.id, name: vault.name });
+                        }}
+                      >
+                        Rename label…
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuFor(null);
+                          onComposeInVault(vault.path);
+                        }}
+                      >
+                        New coding chat here
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuFor(null);
+                          void handleNewPocketChat(vault);
+                        }}
+                      >
+                        New Pocket Agent chat
+                      </button>
+                      {codeServerHref && (
+                        <a
+                          role="menuitem"
+                          href={codeServerHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => setMenuFor(null)}
+                        >
+                          Open in code-server
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="danger"
+                        onClick={() => {
+                          setMenuFor(null);
+                          setConfirmRemove(vault);
+                        }}
+                      >
+                        Remove vault…
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+      {showCreate && (
+        <CreateVaultDialog
+          onClose={() => setShowCreate(false)}
+          onCreated={(vault) => {
+            void onRefresh();
+            onOpenVault(vault.id);
+          }}
+          onApiError={onApiError}
+        />
+      )}
+
+      {confirmRemove && (
+        <ConfirmDialog
+          title={`Remove "${confirmRemove.name}"?`}
+          body={`This unregisters the vault from PocketAgent. Files on disk at ${confirmRemove.path} will not be deleted.`}
+          confirmLabel="Remove"
+          danger
+          onCancel={() => setConfirmRemove(null)}
+          onConfirm={() => void handleRemove(confirmRemove)}
+        />
+      )}
+    </div>
+  );
+}

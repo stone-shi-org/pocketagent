@@ -102,6 +102,8 @@ import {
 } from './planner/store.js';
 import { PlannerChatService } from './planner/chats.js';
 import { DocWorkspaceService } from './doc-workspaces/index.js';
+import { NotesVaultService } from './notes/vaults.js';
+import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
 import { SkillRegistryService, resolvePlannerSkillsRoot, seedDefaultSkills } from './planner/skills.js';
@@ -527,6 +529,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // a closure is the only order that works; it is only ever called
     // per-request, long after both exist.
     getRunningSessions: () => sessions.runningCount(),
+    // PA-188: keep Notes vaults out of the home Projects list.
+    getNoteVaultPaths: () => notesVaults.getVaultPaths(),
   });
   const worktrees = new WorktreeService({ workspaces });
 
@@ -626,6 +630,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
     enableWatchers: options.enableDocWorkspaceWatchers ?? true,
     ...(options.plannerLlmFetch ? { llmFetch: options.plannerLlmFetch } : {}),
+  });
+
+  const notesVaults = new NotesVaultService({
+    workspaces,
+    docWorkspaces,
+    dataDir: config.dataDir,
+    logger: app.log,
   });
 
   const plannerChats = new PlannerChatService({
@@ -875,6 +886,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     plannerWorkspaces,
     plannerWorkspacesRoot,
     docWorkspaces,
+    notesVaults,
     plannerChats,
     plannerMemory,
     mcpRegistry,
@@ -1144,6 +1156,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(webhookRoutes);
   await app.register(plannerRoutes);
   await app.register(docWorkspaceRoutes);
+  await app.register(notesRoutes);
   await app.register(mcpRegistryRoutes);
   await app.register(telegramRoutes);
   await app.register(settingsRoutes);

@@ -43,6 +43,7 @@ import type { Db } from '../db/index.js';
 import { readMcpOwnedWork } from '../db/index.js';
 import { tmuxSessionScopeSliceProblem, type Config } from '../config/index.js';
 import { findSystemdRun } from '../backends/systemd-scope.js';
+import { isObsidianPath } from '../notes/obsidian-config.js';
 import {
   SETTINGS_FIELDS,
   dtoKeyFor,
@@ -3920,6 +3921,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       } catch (err) {
         return (err as Error).message;
       }
+      const docMatch = deps.docWorkspaces?.findContainingWorkspaceForTarget(target, deps.docWorkspaceId) ?? null;
+      if (docMatch && isObsidianPath(docMatch.relPath)) {
+        return { content: 'Refusing to create directories inside .obsidian/.', isError: true };
+      }
       try {
         await fs.mkdir(target, { recursive: true });
         return `Created ${requested}.`;
@@ -3954,12 +3959,15 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
       const stat = await fs.stat(real);
       if (!stat.isDirectory()) return `${requested} is not a directory.`;
+      const docMatch = deps.docWorkspaces?.findContainingWorkspace(real, deps.docWorkspaceId) ?? null;
+      if (docMatch && isObsidianPath(docMatch.relPath)) {
+        return { content: 'Refusing to modify or remove .obsidian/.', isError: true };
+      }
       try {
         if (recursive) {
-          const match = deps.docWorkspaces?.findContainingWorkspace(real, deps.docWorkspaceId) ?? null;
-          if (match && match.relPath && deps.docWorkspaces) {
+          if (docMatch && docMatch.relPath && deps.docWorkspaces) {
             const actor = deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user';
-            await deps.docWorkspaces.deleteFile(match.workspace.id, match.relPath, {
+            await deps.docWorkspaces.deleteFile(docMatch.workspace.id, docMatch.relPath, {
               actor,
               turnId: deps.plannerTurnId,
               toolUseId: deps.plannerToolUseId,

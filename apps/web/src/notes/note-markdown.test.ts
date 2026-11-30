@@ -1,0 +1,123 @@
+import { describe, expect, it } from 'vitest';
+import type { DocFileEntry } from '@pocketagent/protocol';
+import { markdownToHtml } from '../agent/markdown.js';
+import { extractEmbeddedNotePaths } from './note-markdown.js';
+
+function file(path: string): DocFileEntry {
+  return {
+    path,
+    name: path.split('/').pop() ?? path,
+    isDir: false,
+    size: 42,
+    mtimeMs: 1_700_000_000_000,
+    kind: path.endsWith('.md') ? 'text' : 'other',
+    extractStatus: 'none',
+    extractError: null,
+    extractedChars: null,
+    pages: null,
+    totalPages: null,
+    truncated: false,
+  };
+}
+
+const ENTRIES: DocFileEntry[] = [
+  file('Welcome.md'),
+  file('Topics/Architecture.md'),
+  file('Topics/CycleA.md'),
+  file('Topics/CycleB.md'),
+  file('Assets/diagram.png'),
+];
+
+function makeCtx(overrides: {
+  sourcePath?: string;
+  embeddedNotes?: ReadonlyMap<string, string>;
+} = {}) {
+  return {
+    entries: ENTRIES,
+    sourcePath: overrides.sourcePath ?? 'Welcome.md',
+    embeddedNotes: overrides.embeddedNotes,
+    resolveDownloadUrl: (relPath: string, inline?: boolean) =>
+      `/api/doc-workspaces/v1/files/download?path=${encodeURIComponent(relPath)}${inline ? '&inline=1' : ''}`,
+  };
+}
+
+describe('markdownToHtml with Obsidian noteContext (PA-188)', () => {
+  it('renders resolved wikilinks, aliases, heading links, and unresolved create-note links', () => {
+    const md = [
+      'Read [[Architecture]], [[Architecture|Arch Guide]], [[Architecture#Overview]], and [[New Idea]].',
+    ].join('\n');
+
+    const html = markdownToHtml(md, null, makeCtx());
+
+    expect(html).toContain('data-note-path="Topics/Architecture.md"');
+    expect(html).toContain('>Arch Guide</a>');
+    expect(html).toContain('data-note-heading="Overview"');
+    expect(html).toContain('note-wikilink-unresolved');
+    expect(html).toContain('data-note-create="New Idea"');
+  });
+
+  it('renders image embeds with optional width and note embeds with heading extraction', () => {
+    const embedded = new Map<string, string>([
+      [
+        'Topics/Architecture.md',
+        '---\ntitle: Arch\n---\n\n# Architecture\n\nIntro\n\n## Overview\n\nSystem overview text.\n\n## Details\n\nHidden details.\n',
+      ],
+    ]);
+
+    const md = '![[diagram.png|320]]\n\n![[Architecture#Overview]]';
+    const html = markdownToHtml(md, null, makeCtx({ embeddedNotes: embedded }));
+
+    expect(html).toContain('<img');
+    expect(html).toContain('path=Assets%2Fdiagram.png&amp;inline=1');
+    expect(html).toContain('width="320"');
+
+    expect(html).toContain('data-embed-path="Topics/Architecture.md"');
+    expect(html).toContain('System overview text.');
+    expect(html).not.toContain('Hidden details.');
+  });
+
+  it('prevents infinite recursion on cyclic note embeds', () => {
+    const embedded = new Map<string, string>([
+      ['Topics/CycleA.md', 'From A: ![[CycleB]]'],
+      ['Topics/CycleB.md', 'From B: ![[CycleA]]'],
+    ]);
+
+    const html = markdownToHtml('Start ![[CycleA]]', null, makeCtx({ sourcePath: 'Welcome.md', embeddedNotes: embedded }));
+    expect(html).toContain('From A:');
+    expect(html).toContain('From B:');
+    expect(html).toContain('Nested embed skipped');
+  });
+
+  it('renders #tags in prose while ignoring code spans, headings, pure numbers, and URL fragments', () => {
+    const md = [
+      '# Heading',
+      '',
+      'Track #project/notes-1 and #urgent, not `#code-tag` or #123 or https://example.com/#frag.',
+    ].join('\n');
+
+    const html = markdownToHtml(md, null, makeCtx());
+    expect(html).toContain('data-note-tag="project/notes-1"');
+    expect(html).toContain('data-note-tag="urgent"');
+    expect(html).not.toContain('data-note-tag="code-tag"');
+    expect(html).not.toContain('data-note-tag="123"');
+    expect(html).not.toContain('data-note-tag="frag"');
+  });
+
+  it('escapes HTML special characters inside wikilink targets', () => {
+    const md = '[[<img src=x onerror=alert(3)>]]';
+    const html = markdownToHtml(md, null, makeCtx());
+    expect(html).not.toContain('<img src=x');
+    expect(html).toContain('&lt;img');
+  });
+
+  it('extracts embedded markdown note paths while ignoring fenced code blocks and images', () => {
+    const md = [
+      '![[Architecture]]',
+      '![[diagram.png]]',
+      '```md',
+      '![[CycleA]]',
+      '```',
+    ].join('\n');
+    expect(extractEmbeddedNotePaths(md, ENTRIES, 'Welcome.md')).toEqual(['Topics/Architecture.md']);
+  });
+});

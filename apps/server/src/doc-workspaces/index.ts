@@ -28,14 +28,19 @@ import {
   type DocWorkspaceFilesResponse,
   type DocWorkspaceIndexMode,
   type DocWorkspaceIndexStatus,
+  type DocWorkspaceKind,
   type DocWorkspaceSearchMode,
   type DocWorkspaceSearchResponse,
   type ExtractedAttachmentFile,
+  type NoteDocumentResponse,
+  type NoteVersionConflictDetail,
   type PromptAttachment,
+  type SaveNoteResponse,
   type UndoTurnConflict,
   type UndoTurnResponse,
   type UpdateDocWorkspaceRequest,
 } from '@pocketagent/protocol';
+import { isObsidianPath } from '../notes/obsidian-config.js';
 import {
   documentKindFor,
   extractDocumentText,
@@ -139,6 +144,7 @@ interface DocWorkspaceRow {
   name: string;
   path: string;
   created_at: number;
+  kind?: string;
   index_enabled: number;
   auto_approve_edits: number;
   inbox_dir: string;
@@ -249,17 +255,23 @@ export function indexModeToInt(mode: DocWorkspaceIndexMode): number {
   return 1;
 }
 
+function normalizeDocWorkspaceKind(raw: string | undefined): DocWorkspaceKind {
+  return raw === 'notes' ? 'notes' : 'documents';
+}
+
 function rowToWorkspace(
   row: DocWorkspaceRow,
   versionStoreAvailable = true,
   indexStatus?: DocWorkspaceIndexStatus,
 ): DocWorkspace {
   const indexMode = indexModeFromInt(row.index_enabled);
+  const kind = normalizeDocWorkspaceKind(row.kind);
   return {
     id: row.id,
     name: row.name,
     path: row.path,
     createdAt: row.created_at,
+    kind,
     indexEnabled: indexMode !== 'off',
     indexMode,
     ...(indexStatus ? { indexStatus } : {}),
@@ -321,9 +333,18 @@ export class DocWorkspaceNotFoundError extends Error {
 }
 
 export class DocWorkspaceConflictError extends Error {
-  constructor(message: string) {
+  readonly conflict?: NoteVersionConflictDetail;
+  constructor(message: string, conflict?: NoteVersionConflictDetail) {
     super(message);
     this.name = 'DocWorkspaceConflictError';
+    if (conflict) this.conflict = conflict;
+  }
+}
+
+export class DocWorkspaceAlreadyExistsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DocWorkspaceAlreadyExistsError';
   }
 }
 
@@ -331,20 +352,36 @@ export const DocVersionConflictError = DocWorkspaceConflictError;
 export type DocVersionConflictError = DocWorkspaceConflictError;
 
 /**
- * Built-in ignore rules for workspace files (PA-142 §3):
- * `.git`, `node_modules`, `~$*` Office lock files, `.~lock.*#` LibreOffice locks,
- * editor swap/backup files (`*.swp`, `*.swo`, `*.swn`, `*~`, `#*#`, `.#*`),
- * OS metadata (`.DS_Store`, `Thumbs.db`), and `.pocketagent*`.
+ * Built-in ignore rules for workspace files (PA-142 §3 + PA-188 `.obsidian/`):
+ * `.git`, `.obsidian`, `.worktrees`, `node_modules`, `~$*` Office lock files,
+ * `.~lock.*#` LibreOffice locks, editor swap/backup files (`*.swp`, `*.swo`,
+ * `*.swn`, `*~`, `#*#`, `.#*`), OS metadata (`.DS_Store`, `Thumbs.db`), and
+ * `.pocketagent*`.
  */
 export function isIgnoredEntryName(name: string): boolean {
   if (!name || name === '.' || name === '..') return true;
-  if (name === '.git' || name === 'node_modules' || name === '.DS_Store' || name === 'Thumbs.db') return true;
+  if (
+    name === '.git' ||
+    name.toLowerCase() === '.obsidian' ||
+    name === '.worktrees' ||
+    name === 'node_modules' ||
+    name === '.DS_Store' ||
+    name === 'Thumbs.db'
+  ) {
+    return true;
+  }
   if (name.startsWith('~$')) return true;
   if (name.startsWith('.~lock.') && name.endsWith('#')) return true;
   if (name.startsWith('.#') || (name.startsWith('#') && name.endsWith('#'))) return true;
   if (name.endsWith('~') || name.endsWith('.swp') || name.endsWith('.swo') || name.endsWith('.swn')) return true;
   if (name.startsWith('.pocketagent')) return true;
   return false;
+}
+
+function assertNotProtectedObsidianPath(relPath: string): void {
+  if (relPath && isObsidianPath(relPath)) {
+    throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
+  }
 }
 
 interface GitignoreRule {
@@ -660,10 +697,20 @@ export class DocWorkspaceService {
 
   // ---- Workspace CRUD -------------------------------------------------------
 
-  list(): DocWorkspace[] {
-    const rows = this.db
-      .prepare('SELECT id, name, path, created_at, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces ORDER BY created_at ASC, name ASC')
-      .all() as DocWorkspaceRow[];
+  list(kind?: DocWorkspaceKind): DocWorkspace[] {
+    const rows = (
+      kind
+        ? this.db
+            .prepare(
+              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces WHERE kind = ? ORDER BY created_at ASC, name ASC',
+            )
+            .all(kind)
+        : this.db
+            .prepare(
+              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces ORDER BY created_at ASC, name ASC',
+            )
+            .all()
+    ) as DocWorkspaceRow[];
     return rows.map((r) =>
       rowToWorkspace(r, this.isVersionStoreAvailable(r.id), this.getIndexStatus(r.id, indexModeFromInt(r.index_enabled))),
     );
@@ -671,7 +718,7 @@ export class DocWorkspaceService {
 
   get(id: string): DocWorkspace | null {
     const row = this.db
-      .prepare('SELECT id, name, path, created_at, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces WHERE id = ?')
+      .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces WHERE id = ?')
       .get(id) as DocWorkspaceRow | undefined;
     return row
       ? rowToWorkspace(row, this.isVersionStoreAvailable(row.id), this.getIndexStatus(row.id, indexModeFromInt(row.index_enabled)))
@@ -809,6 +856,7 @@ export class DocWorkspaceService {
     const indexEnabledInt = indexModeToInt(indexMode);
     const indexEnabled = indexMode !== 'off';
     const autoApproveEdits = input.autoApproveEdits ?? false;
+    const kind: DocWorkspaceKind = input.kind === 'notes' ? 'notes' : 'documents';
 
     if (autoApproveEdits && !this.isVersionStoreAvailable(id)) {
       throw new DocWorkspaceValidationError('Cannot enable auto-approve edits while the version store is unavailable');
@@ -816,14 +864,14 @@ export class DocWorkspaceService {
 
     this.db
       .prepare(
-        `INSERT INTO doc_workspaces (id, name, path, created_at, index_enabled, auto_approve_edits, inbox_dir)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO doc_workspaces (id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, name, realPath, createdAt, indexEnabledInt, autoApproveEdits ? 1 : 0, inboxDir);
+      .run(id, name, realPath, createdAt, kind, indexEnabledInt, autoApproveEdits ? 1 : 0, inboxDir);
 
     this.seedBaselineFiles(id, realPath);
 
-    (log ?? this.logger)?.warn({ id, name, path: realPath, created, indexMode }, 'document workspace created');
+    (log ?? this.logger)?.warn({ id, name, path: realPath, created, kind, indexMode }, 'document workspace created');
 
     if (this.enableWatchers) {
       this.startWatcher(id, realPath);
@@ -835,6 +883,7 @@ export class DocWorkspaceService {
       name,
       path: realPath,
       createdAt,
+      kind,
       indexEnabled,
       indexMode,
       indexStatus: this.getIndexStatus(id, indexMode),
@@ -854,6 +903,11 @@ export class DocWorkspaceService {
     if (!name) throw new DocWorkspaceValidationError('Workspace name cannot be empty');
     let nextPath = existing.path;
     if (patch.path !== undefined) {
+      if (existing.kind === 'notes') {
+        throw new DocWorkspaceValidationError(
+          'Cannot change the directory path of a notes vault; renaming changes the label only.',
+        );
+      }
       const { realPath, created } = this.validateAndResolveFolder(patch.path, patch.createPath ?? false, id);
       nextPath = realPath;
       (log ?? this.logger)?.warn({ id, name, path: realPath, created }, 'document workspace path updated');
@@ -948,6 +1002,7 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError(`Workspace directory is not accessible: ${workspace.path}`);
     }
     const relPath = normalizeWorkspaceRelPath(relPathRaw);
+    assertNotProtectedObsidianPath(relPath);
     const joined = relPath ? path.resolve(realRoot, ...relPath.split('/')) : realRoot;
     let realTarget: string;
     try {
@@ -959,6 +1014,7 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError('Path escapes the document workspace');
     }
     const canonicalRel = path.relative(realRoot, realTarget).split(path.sep).filter(Boolean).join('/');
+    assertNotProtectedObsidianPath(canonicalRel);
     return { workspace, realRoot, absPath: realTarget, relPath: canonicalRel };
   }
 
@@ -978,6 +1034,7 @@ export class DocWorkspaceService {
     if (!relPath) {
       throw new DocWorkspaceValidationError('Relative file path is required');
     }
+    assertNotProtectedObsidianPath(relPath);
     const joined = path.resolve(realRoot, ...relPath.split('/'));
     if (!isContained(realRoot, joined)) {
       throw new DocWorkspaceValidationError('Path escapes the document workspace');
@@ -999,6 +1056,7 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError('Path escapes the document workspace');
     }
     const canonicalRel = path.relative(realRoot, absPath).split(path.sep).filter(Boolean).join('/');
+    assertNotProtectedObsidianPath(canonicalRel);
     return { workspace, realRoot, absPath, relPath: canonicalRel };
   }
 
@@ -3246,17 +3304,64 @@ export class DocWorkspaceService {
     }
   }
 
-  private formatStaleConflictMessage(workspaceId: string, relPath: string, fallbackMtimeMs: number): string {
+  private resolveActorLabel(actor: string, chatId?: string | null): string {
+    if (actor === 'user') return 'user';
+    if (actor === 'external') return 'external';
+    const targetChatId = chatId ?? (actor.startsWith('agent:') ? actor.slice(6) : null);
+    if (targetChatId) {
+      try {
+        const row = this.db
+          .prepare(
+            `SELECT c.title AS chat_title, w.name AS workspace_name
+             FROM planner_chats c
+             LEFT JOIN planner_workspaces w ON w.id = c.workspace_id
+             WHERE c.id = ?`,
+          )
+          .get(targetChatId) as { chat_title: string | null; workspace_name: string | null } | undefined;
+        if (row?.workspace_name && row?.chat_title) {
+          return `${row.workspace_name} (${row.chat_title})`;
+        }
+        if (row?.workspace_name) return row.workspace_name;
+        if (row?.chat_title) return row.chat_title;
+      } catch {
+        // Fall through to raw actor string when planner tables are unavailable.
+      }
+    }
+    return actor;
+  }
+
+  private buildStaleConflict(
+    workspaceId: string,
+    relPath: string,
+    currentSha256: string,
+    fallbackMtimeMs: number,
+  ): { message: string; conflict: NoteVersionConflictDetail } {
     const latest = this.db
       .prepare(
-        `SELECT actor, created_at FROM doc_file_versions
+        `SELECT sha256, actor, chat_id, created_at FROM doc_file_versions
          WHERE workspace_id = ? AND rel_path = ?
          ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
-      .get(workspaceId, relPath) as { actor: string; created_at: number } | undefined;
-    const actor = latest ? latest.actor : 'external';
-    const timeStr = formatHHMM(latest ? latest.created_at : fallbackMtimeMs);
-    return `${path.basename(relPath)} changed since you read it (changed by: ${actor}, ${timeStr}); re-read it first`;
+      .get(workspaceId, relPath) as
+      | { sha256: string; actor: string; chat_id: string | null; created_at: number }
+      | undefined;
+    // Only attribute the current on-disk content to the recorded version actor
+    // when its sha256 matches what is actually on disk; otherwise an external
+    // process (e.g. Obsidian, git, or a local editor) modified it since then.
+    const matched = latest && latest.sha256 === currentSha256 ? latest : undefined;
+    const actor = matched ? matched.actor : 'external';
+    const actorLabel = this.resolveActorLabel(actor, matched?.chat_id);
+    const changedAt = matched ? matched.created_at : fallbackMtimeMs;
+    const timeStr = formatHHMM(changedAt);
+    return {
+      message: `${path.basename(relPath)} changed since you read it (changed by: ${actorLabel}, ${timeStr}); re-read it first`,
+      conflict: {
+        currentVersion: currentSha256,
+        actor,
+        actorLabel,
+        changedAt,
+      },
+    };
   }
 
   private doesVersionMatch(currentSha256: string, candidate: string): boolean {
@@ -3304,9 +3409,13 @@ export class DocWorkspaceService {
 
     if (baseVersion !== undefined && baseVersion.trim() !== '') {
       if (!this.doesVersionMatch(currentSha256, baseVersion)) {
-        throw new DocWorkspaceConflictError(
-          this.formatStaleConflictMessage(workspaceId, relPath, Math.floor(stat.mtimeMs)),
+        const { message, conflict } = this.buildStaleConflict(
+          workspaceId,
+          relPath,
+          currentSha256,
+          Math.floor(stat.mtimeMs),
         );
+        throw new DocWorkspaceConflictError(message, conflict);
       }
       return currentSha256;
     }
@@ -3314,9 +3423,13 @@ export class DocWorkspaceService {
     if (chatId) {
       const lastRead = this.getChatLastReadVersion(chatId, workspaceId, relPath);
       if (!lastRead || !this.doesVersionMatch(currentSha256, lastRead)) {
-        throw new DocWorkspaceConflictError(
-          this.formatStaleConflictMessage(workspaceId, relPath, Math.floor(stat.mtimeMs)),
+        const { message, conflict } = this.buildStaleConflict(
+          workspaceId,
+          relPath,
+          currentSha256,
+          Math.floor(stat.mtimeMs),
         );
+        throw new DocWorkspaceConflictError(message, conflict);
       }
     }
     return currentSha256;
@@ -3328,8 +3441,9 @@ export class DocWorkspaceService {
    *
    * Returns `null` if `absPath` is outside any registered document workspace.
    * When `absPath` is inside a document workspace:
-   * 1. Verifies the version store is available.
-   * 2. If the file exists on disk, runs `ensureFileFresh` (capturing any external
+   * 1. Rejects any target inside `.obsidian/` (hidden & read-only invariant, PA-188).
+   * 2. Verifies the version store is available.
+   * 3. If the file exists on disk, runs `ensureFileFresh` (capturing any external
    *    change first), verifies `baseVersion` (or per-chat last-read hash when
    *    `baseVersion` is omitted), and stores the pre-mutation blob in `versions/`.
    */
@@ -3352,13 +3466,13 @@ export class DocWorkspaceService {
     if (!match || !match.relPath) return null;
 
     const { workspace, relPath, realTarget } = match;
+    assertNotProtectedObsidianPath(relPath);
     this.assertVersionStoreAvailable(workspace.id);
 
     if (!fs.existsSync(realTarget)) {
       if (opts?.baseVersion && opts.baseVersion.trim() !== '') {
-        throw new DocWorkspaceConflictError(
-          this.formatStaleConflictMessage(workspace.id, relPath, Date.now()),
-        );
+        const { message, conflict } = this.buildStaleConflict(workspace.id, relPath, '', Date.now());
+        throw new DocWorkspaceConflictError(message, conflict);
       }
       return {
         workspaceId: workspace.id,
@@ -3382,9 +3496,13 @@ export class DocWorkspaceService {
     const explicitBase = opts?.baseVersion?.trim();
     if (explicitBase) {
       if (!this.doesVersionMatch(currentSha256, explicitBase)) {
-        throw new DocWorkspaceConflictError(
-          this.formatStaleConflictMessage(workspace.id, relPath, Math.floor(stat.mtimeMs)),
+        const { message, conflict } = this.buildStaleConflict(
+          workspace.id,
+          relPath,
+          currentSha256,
+          Math.floor(stat.mtimeMs),
         );
+        throw new DocWorkspaceConflictError(message, conflict);
       }
     } else if (opts?.chatId) {
       const lastRead = this.getChatLastReadVersion(opts.chatId, workspace.id, relPath);
@@ -3394,9 +3512,13 @@ export class DocWorkspaceService {
         );
       }
       if (!this.doesVersionMatch(currentSha256, lastRead)) {
-        throw new DocWorkspaceConflictError(
-          this.formatStaleConflictMessage(workspace.id, relPath, Math.floor(stat.mtimeMs)),
+        const { message, conflict } = this.buildStaleConflict(
+          workspace.id,
+          relPath,
+          currentSha256,
+          Math.floor(stat.mtimeMs),
         );
+        throw new DocWorkspaceConflictError(message, conflict);
       }
     } else if (opts?.requireBaseVersion) {
       throw new DocWorkspaceConflictError(
@@ -3410,6 +3532,168 @@ export class DocWorkspaceService {
       existed: true,
       prevSha256: currentSha256,
       prevSize: stat.size,
+    };
+  }
+
+  /**
+   * PA-188: Reads a UTF-8 note/text file inside a workspace, running
+   * `ensureFileFresh` first so the returned `version` (`sha256`) reflects disk
+   * and any external edits are captured into version history before the user
+   * starts editing.
+   */
+  async readTextFile(workspaceId: string, relPathRaw: string): Promise<NoteDocumentResponse> {
+    const { absPath, relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
+    if (!relPath) throw new DocWorkspaceValidationError('File path is required');
+    const stat = fs.lstatSync(absPath);
+    if (!stat.isFile()) throw new DocWorkspaceValidationError('Requested path is not a file');
+    const maxNoteBytes = 5 * 1024 * 1024;
+    if (stat.size > maxNoteBytes) {
+      throw new DocWorkspaceValidationError(`File exceeds maximum editable size (${maxNoteBytes} bytes)`);
+    }
+
+    const row = await this.ensureFileFresh(workspaceId, relPath);
+    const fd = fs.openSync(absPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    let buf: Buffer;
+    try {
+      buf = Buffer.allocUnsafe(stat.size);
+      if (stat.size > 0) {
+        fs.readSync(fd, buf, 0, stat.size, 0);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (buf.length > 0 && !isUtf8Text(buf, true)) {
+      throw new DocWorkspaceValidationError('File is not a UTF-8 text note');
+    }
+    const content = buf.toString('utf8');
+    const version = row?.sha256 ?? crypto.createHash('sha256').update(buf).digest('hex');
+
+    const latest = this.db
+      .prepare(
+        `SELECT actor, chat_id, created_at FROM doc_file_versions
+         WHERE workspace_id = ? AND rel_path = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(workspaceId, relPath) as { actor: string; chat_id: string | null; created_at: number } | undefined;
+
+    return {
+      path: relPath,
+      name: path.basename(relPath),
+      content,
+      version,
+      size: stat.size,
+      mtimeMs: Math.floor(stat.mtimeMs),
+      lastActor: latest ? this.resolveActorLabel(latest.actor, latest.chat_id) : null,
+      lastUpdatedAt: latest ? latest.created_at : Math.floor(stat.mtimeMs),
+    };
+  }
+
+  /**
+   * PA-188: Creates a new UTF-8 note inside a workspace, refusing to overwrite
+   * an existing file and recording the creation in `doc_file_versions`.
+   */
+  async createTextFile(
+    workspaceId: string,
+    relPathRaw: string,
+    content = '',
+    actor: DocMutationActor = 'user',
+  ): Promise<NoteDocumentResponse> {
+    this.assertVersionStoreAvailable(workspaceId);
+    const { absPath, relPath } = this.resolveCreatablePath(workspaceId, relPathRaw);
+    if (fs.existsSync(absPath)) {
+      throw new DocWorkspaceAlreadyExistsError(`File already exists: ${relPath}`);
+    }
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    try {
+      fs.writeFileSync(absPath, content, { encoding: 'utf8', flag: 'wx' });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new DocWorkspaceAlreadyExistsError(`File already exists: ${relPath}`);
+      }
+      throw err;
+    }
+
+    const version = await this.recordMutationAfterWrite(
+      {
+        workspaceId,
+        relPath,
+        existed: false,
+        prevSha256: null,
+        prevSize: 0,
+      },
+      absPath,
+      actor,
+    );
+    const stat = fs.statSync(absPath);
+    return {
+      path: relPath,
+      name: path.basename(relPath),
+      content,
+      version: version.sha256,
+      size: stat.size,
+      mtimeMs: Math.floor(stat.mtimeMs),
+      lastActor: this.resolveActorLabel(version.actor, version.chatId),
+      lastUpdatedAt: version.createdAt,
+    };
+  }
+
+  /**
+   * PA-188: Saves an existing UTF-8 note with mandatory optimistic concurrency
+   * (`baseVersion`). Stale saves throw `DocWorkspaceConflictError` naming the
+   * actor and leave disk untouched.
+   */
+  async saveTextFile(
+    workspaceId: string,
+    relPathRaw: string,
+    content: string,
+    baseVersion: string,
+    actor: DocMutationActor = 'user',
+  ): Promise<SaveNoteResponse> {
+    const { absPath, relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
+    if (!relPath) throw new DocWorkspaceValidationError('File path is required');
+    const statBefore = fs.lstatSync(absPath);
+    if (!statBefore.isFile()) throw new DocWorkspaceValidationError('Requested path is not a file');
+
+    const snapshot = await this.checkBaseVersionAndSnapshot(absPath, {
+      baseVersion,
+      restrictedWorkspaceId: workspaceId,
+      requireBaseVersion: true,
+    });
+    if (!snapshot) {
+      throw new DocWorkspaceValidationError('Path is not inside this workspace');
+    }
+
+    const bytes = Buffer.from(content, 'utf8');
+    const nextSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (snapshot.prevSha256 && nextSha256 === snapshot.prevSha256) {
+      return {
+        ok: true,
+        path: relPath,
+        version: snapshot.prevSha256,
+        size: statBefore.size,
+        mtimeMs: Math.floor(statBefore.mtimeMs),
+        unchanged: true,
+      };
+    }
+
+    const tmpPath = `${absPath}.save.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      fs.writeFileSync(tmpPath, bytes);
+      fs.renameSync(tmpPath, absPath);
+    } catch (err) {
+      fs.rmSync(tmpPath, { force: true });
+      throw err;
+    }
+
+    const recorded = await this.recordMutationAfterWrite(snapshot, absPath, actor);
+    const statAfter = fs.statSync(absPath);
+    return {
+      ok: true,
+      path: relPath,
+      version: recorded.sha256,
+      size: statAfter.size,
+      mtimeMs: Math.floor(statAfter.mtimeMs),
+      versionId: recorded.id,
     };
   }
 

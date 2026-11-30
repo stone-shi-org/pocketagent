@@ -5,6 +5,7 @@ import {
   type BrowserTreeEntry,
   type DocWorkspace,
   type HostInfo,
+  type NoteVaultInfo,
   type PlannerChat,
   type PlannerWorkspace,
   type ProjectInfo,
@@ -62,6 +63,8 @@ export interface HostSlice {
   plannerWorkspaces: PlannerWorkspace[] | null;
   plannerChats: PlannerChat[];
   docWorkspaces: DocWorkspace[];
+  /** PA-188: Obsidian-style Notes vaults on this host. */
+  noteVaults: NoteVaultInfo[];
 }
 
 const EMPTY_SLICE: HostSlice = {
@@ -74,6 +77,7 @@ const EMPTY_SLICE: HostSlice = {
   plannerWorkspaces: null,
   plannerChats: [],
   docWorkspaces: [],
+  noteVaults: [],
 };
 
 export interface UseHostFleetOptions {
@@ -95,6 +99,8 @@ export interface HostFleet {
   stateFor: (hostId: string) => ProjectsState;
   /** This host's Pocket Agents data, ready for `PocketAgentsSection`. */
   plannerFor: (hostId: string) => PlannerChatsState;
+  /** PA-188: This host's Notes vaults, ready for `NotesSection` and desktop tabs. */
+  vaultsFor: (hostId: string) => NoteVaultInfo[];
   /** Re-reads one host now, regardless of its tier or backoff. */
   refreshHost: (hostId: string) => Promise<void>;
   /** Re-reads every host currently being polled. */
@@ -134,9 +140,10 @@ export function useHostFleet({
         failures: metaRef.current[hostId]?.failures ?? 0,
       };
       try {
-        const [list, planner] = await Promise.all([
+        const [list, planner, vaultsRes] = await Promise.all([
           client.listProjects(),
           fetchPlannerChats(client),
+          client.listVaults().catch(() => ({ vaults: [] })),
         ]);
         metaRef.current[hostId] = { lastAttemptAt: Date.now(), failures: 0 };
         setSlices((prev) => ({
@@ -154,6 +161,7 @@ export function useHostFleet({
             plannerWorkspaces: planner.workspaces,
             plannerChats: planner.chats,
             docWorkspaces: planner.docWorkspaces,
+            noteVaults: vaultsRes.vaults,
           },
         }));
       } catch (err) {
@@ -315,6 +323,11 @@ export function useHostFleet({
     [planners],
   );
 
+  const vaultsFor = useCallback(
+    (hostId: string): NoteVaultInfo[] => slices[hostId]?.noteVaults ?? EMPTY_SLICE.noteVaults,
+    [slices],
+  );
+
   const refreshAll = useCallback(async () => {
     await Promise.all(
       hosts
@@ -323,5 +336,5 @@ export function useHostFleet({
     );
   }, [hosts, poll, refreshHost]);
 
-  return { stateFor, plannerFor, refreshHost, refreshAll };
+  return { stateFor, plannerFor, vaultsFor, refreshHost, refreshAll };
 }

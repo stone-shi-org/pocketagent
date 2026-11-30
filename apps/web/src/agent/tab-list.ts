@@ -28,6 +28,8 @@ export type TabRoute = Extract<
   // PA-178: one tab per shared browser, and the list in the admin tab.
   | { name: 'browser' }
   | { name: 'browsers' }
+  // PA-188: one tab per Notes vault per host; switching notes stays in the same vault tab.
+  | { name: 'notes-vault' }
 >;
 
 export interface OpenTab {
@@ -66,7 +68,8 @@ export function isTabRoute(route: Route): route is TabRoute {
     route.name === 'planner' ||
     route.name === 'planner-agent' ||
     route.name === 'browser' ||
-    route.name === 'browsers'
+    route.name === 'browsers' ||
+    route.name === 'notes-vault'
   );
 }
 
@@ -107,6 +110,8 @@ export function tabIdFor(route: TabRoute, hostId: string): string {
       return `a:agents:${hostId}`;
     case 'browser':
       return `b:${hostId}:${route.browserId}`;
+    case 'notes-vault':
+      return `n:${hostId}:${route.vaultId}`;
     case 'settings':
     case 'providers':
     case 'cron':

@@ -1686,11 +1686,15 @@ export const DocWorkspaceIndexStatus = z.object({
 });
 export type DocWorkspaceIndexStatus = z.infer<typeof DocWorkspaceIndexStatus>;
 
+export const DocWorkspaceKind = z.enum(['documents', 'notes']);
+export type DocWorkspaceKind = z.infer<typeof DocWorkspaceKind>;
+
 export const DocWorkspace = z.object({
   id: z.string(),
   name: z.string(),
   path: z.string(),
   createdAt: z.number().int(),
+  kind: DocWorkspaceKind.optional(),
   indexEnabled: z.boolean(),
   indexMode: DocWorkspaceIndexMode.optional(),
   indexStatus: DocWorkspaceIndexStatus.optional(),
@@ -1710,6 +1714,7 @@ export const CreateDocWorkspaceRequest = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   path: z.string().trim().min(1).max(2048),
   createPath: z.boolean().optional(),
+  kind: DocWorkspaceKind.optional(),
   indexEnabled: z.boolean().optional(),
   indexMode: DocWorkspaceIndexMode.optional(),
   autoApproveEdits: z.boolean().optional(),

@@ -28,6 +28,7 @@ export interface HostTreeState {
   expandedDeleted?: string[];
   expandedChats?: string[];
   shellCollapsed?: boolean;
+  notesCollapsed?: boolean;
   collapsedPocketAgents?: string[];
   collapsedPocketAgentCron?: string[];
 }
@@ -53,6 +54,7 @@ export function loadHostTreeState(hostId: string): HostTreeState {
       expandedDeleted: cleanStringArray(obj.expandedDeleted),
       expandedChats: cleanStringArray(obj.expandedChats),
       shellCollapsed: typeof obj.shellCollapsed === 'boolean' ? obj.shellCollapsed : undefined,
+      notesCollapsed: typeof obj.notesCollapsed === 'boolean' ? obj.notesCollapsed : undefined,
       collapsedPocketAgents: cleanStringArray(obj.collapsedPocketAgents),
       collapsedPocketAgentCron: cleanStringArray(obj.collapsedPocketAgentCron),
     };
@@ -129,6 +131,16 @@ export function loadShellCollapsed(hostId: string): boolean {
 
 export function saveShellCollapsed(hostId: string, collapsed: boolean): void {
   updateHostTreeState(hostId, { shellCollapsed: collapsed });
+}
+
+// Helpers for NotesSection (PA-188)
+export function loadNotesCollapsed(hostId: string): boolean {
+  const state = loadHostTreeState(hostId);
+  return state.notesCollapsed ?? false;
+}
+
+export function saveNotesCollapsed(hostId: string, collapsed: boolean): void {
+  updateHostTreeState(hostId, { notesCollapsed: collapsed });
 }
 
 // Helpers for PocketAgentsSection

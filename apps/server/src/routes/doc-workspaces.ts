@@ -32,8 +32,14 @@ function notFound(reply: FastifyReply, message: string): FastifyReply {
   return reply.code(404).send({ error: { code: 'not_found', message } });
 }
 
-function conflict(reply: FastifyReply, message: string): FastifyReply {
-  return reply.code(409).send({ error: { code: 'version_conflict', message } });
+function conflict(reply: FastifyReply, err: DocVersionConflictError): FastifyReply {
+  return reply.code(409).send({
+    error: {
+      code: 'version_conflict',
+      message: err.message,
+      ...(err.conflict ? { conflict: err.conflict } : {}),
+    },
+  });
 }
 
 function noStore(reply: FastifyReply): FastifyReply {
@@ -45,7 +51,7 @@ function mapDocWorkspaceError(reply: FastifyReply, err: unknown): FastifyReply |
     return notFound(reply, err.message);
   }
   if (err instanceof DocVersionConflictError) {
-    return conflict(reply, err.message);
+    return conflict(reply, err);
   }
   if (err instanceof DocWorkspaceValidationError) {
     return badRequest(reply, err.message);

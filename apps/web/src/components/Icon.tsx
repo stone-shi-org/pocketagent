@@ -67,7 +67,9 @@ export type IconName =
   | 'file'
   | 'info'
   | 'grip'
-  | 'globe';
+  | 'globe'
+  | 'book'
+  | 'eye';
 
 interface Props {
   name: IconName;
@@ -579,6 +581,20 @@ const PATHS: Record<IconName, JSX.Element> = {
       <circle cx="15" cy="12" r="1.3" fill="currentColor" stroke="none" />
       <circle cx="9" cy="18" r="1.3" fill="currentColor" stroke="none" />
       <circle cx="15" cy="18" r="1.3" fill="currentColor" stroke="none" />
+    </>
+  ),
+  // PA-188: Notes vault book icon.
+  book: (
+    <>
+      <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+      <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+    </>
+  ),
+  // PA-188: Read-mode toggle icon for notes.
+  eye: (
+    <>
+      <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z" />
+      <circle cx="12" cy="12" r="3" />
     </>
   ),
 };

@@ -24,6 +24,7 @@ import {
   WebhooksPage,
   BrowserPage,
   BrowsersPage,
+  NotesVaultPage,
 } from './lazy-pages.js';
 import { api } from './api/client.js';
 import { useHostDirectory } from './hosts/directory.js';
@@ -265,6 +266,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         onOpenPlanner={() => navigate({ name: 'planner' })}
         onOpenProviders={() => navigate({ name: 'providers' })}
         onOpenPlannerChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
+        onOpenVault={(hostId, vaultId) => nav.openOn(hostId, { name: 'notes-vault', vaultId })}
         onApiError={handleApiError}
         onLogout={logout}
         onOpenHub={() => navigate({ name: 'hub' }, { hostId: null })}
@@ -504,6 +506,29 @@ function PhoneRoute({
           onBack={() => navigate({ name: 'list' })}
           onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
           onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
+          onApiError={onApiError}
+        />
+      </Suspense>
+    );
+  }
+
+  if (route.name === 'notes-vault') {
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <NotesVaultPage
+          key={route.vaultId}
+          vaultId={route.vaultId}
+          {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
+          onSelectNote={(nextPath) =>
+            navigate(
+              nextPath
+                ? { name: 'notes-vault', vaultId: route.vaultId, notePath: nextPath }
+                : { name: 'notes-vault', vaultId: route.vaultId },
+            )
+          }
+          onComposeInVault={(cwd) => navigate({ name: 'compose', cwd })}
+          onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
+          onBack={() => navigate({ name: 'list' })}
           onApiError={onApiError}
         />
       </Suspense>

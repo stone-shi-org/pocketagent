@@ -25,6 +25,12 @@ const ROUTES: { hash: string; route: Route }[] = [
   // PA-178: a shared browser's live view.
   { hash: '#/browser/pocket-agent-1', route: { name: 'browser', browserId: 'pocket-agent-1' } },
   { hash: '#/browsers', route: { name: 'browsers' } },
+  // PA-188: Notes vaults and optional deep-linked note paths.
+  { hash: '#/notes/vault-1', route: { name: 'notes-vault', vaultId: 'vault-1' } },
+  {
+    hash: '#/notes/vault-1/Topics%2FArchitecture.md',
+    route: { name: 'notes-vault', vaultId: 'vault-1', notePath: 'Topics/Architecture.md' },
+  },
   // PA-110: the Hub's own home. `#/hub` must never be read as a host segment
   // (`HOST_SEGMENT` needs `#/h/`), which this row checks in both directions.
   { hash: '#/hub', route: { name: 'hub' } },

@@ -562,7 +562,9 @@ export function PocketAgentsSection({
           </button>
         </div>
 
-        {docWorkspaces.map((docWs) => {
+        {docWorkspaces
+          .filter((docWs) => docWs.kind !== 'notes')
+          .map((docWs) => {
           const collapseKey = `docws:${docWs.id}`;
           const isCollapsed = collapsed.has(collapseKey);
           const attachedChats = chats.filter((c) => c.docWorkspaceId === docWs.id && !c.parentChatId);

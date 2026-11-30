@@ -1,0 +1,203 @@
+import type { FastifyPluginAsync, FastifyReply } from 'fastify';
+import {
+  CreateNoteRequest,
+  CreateVaultRequest,
+  SaveNoteRequest,
+  UpdateVaultRequest,
+  type NoteVaultListResponse,
+} from '@pocketagent/protocol';
+import {
+  DocVersionConflictError,
+  DocWorkspaceAlreadyExistsError,
+  DocWorkspaceNotFoundError,
+  DocWorkspaceValidationError,
+} from '../doc-workspaces/index.js';
+import { NotesVaultError } from '../notes/vaults.js';
+import { auditConfigChange } from './shared.js';
+
+function noStore(reply: FastifyReply): FastifyReply {
+  return reply.header('cache-control', 'no-store');
+}
+
+function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never {
+  if (err instanceof DocWorkspaceNotFoundError) {
+    return reply.code(404).send({ error: { code: 'not_found', message: err.message } });
+  }
+  if (err instanceof DocWorkspaceAlreadyExistsError) {
+    return reply.code(409).send({ error: { code: 'already_exists', message: err.message } });
+  }
+  if (err instanceof DocVersionConflictError) {
+    return reply.code(409).send({
+      error: {
+        code: 'version_conflict',
+        message: err.message,
+        ...(err.conflict ? { conflict: err.conflict } : {}),
+      },
+    });
+  }
+  if (err instanceof DocWorkspaceValidationError) {
+    return reply.code(400).send({ error: { code: 'bad_request', message: err.message } });
+  }
+  if (err instanceof NotesVaultError) {
+    const status =
+      err.code === 'not_found'
+        ? 404
+        : err.code === 'forbidden'
+          ? 403
+          : err.code === 'already_exists'
+            ? 409
+            : err.code === 'git_failed'
+              ? 422
+              : 400;
+    return reply.code(status).send({ error: { code: err.code, message: err.message } });
+  }
+  throw err;
+}
+
+export const notesRoutes: FastifyPluginAsync = async (app) => {
+  app.get('/api/notes/vaults', async (_request, reply) => {
+    const vaults = await app.pocket.notesVaults.listVaults();
+    const response: NoteVaultListResponse = { vaults };
+    return noStore(reply).send(response);
+  });
+
+  app.post('/api/notes/vaults', async (request, reply) => {
+    const parsed = CreateVaultRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const vault =
+        parsed.data.mode === 'new'
+          ? await app.pocket.notesVaults.createNewVault(parsed.data, request.log)
+          : await app.pocket.notesVaults.cloneVault(parsed.data, request.log);
+      auditConfigChange(request, 'notes vault created', {
+        vaultId: vault.id,
+        name: vault.name,
+        path: vault.path,
+        mode: parsed.data.mode,
+      });
+      return noStore(reply).code(201).send(vault);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const vault = await app.pocket.notesVaults.getVault(id);
+    if (!vault) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'Notes vault not found.' } });
+    }
+    return noStore(reply).send(vault);
+  });
+
+  app.patch('/api/notes/vaults/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const rawBody = request.body;
+    if (rawBody && typeof rawBody === 'object' && 'path' in rawBody) {
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: 'Cannot change the directory path of a notes vault; renaming changes the label only.',
+        },
+      });
+    }
+    const parsed = UpdateVaultRequest.safeParse(rawBody);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const vault = await app.pocket.notesVaults.updateVault(id, parsed.data, request.log);
+      auditConfigChange(request, 'notes vault updated', {
+        vaultId: vault.id,
+        fields: Object.keys(parsed.data),
+      });
+      return noStore(reply).send(vault);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.delete('/api/notes/vaults/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const removed = app.pocket.notesVaults.removeVault(id);
+      auditConfigChange(request, 'notes vault removed', {
+        vaultId: id,
+        name: removed.name,
+        path: removed.path,
+      });
+      return reply.code(204).send();
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/tree', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const tree = await app.pocket.notesVaults.getVaultTree(id);
+      return noStore(reply).send(tree);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/note', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { path?: string };
+    if (!query.path || !query.path.trim()) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required path query parameter.' },
+      });
+    }
+    try {
+      const doc = await app.pocket.notesVaults.readNote(id, query.path);
+      return noStore(reply).send(doc);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/note', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = CreateNoteRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const doc = await app.pocket.notesVaults.createNote(id, parsed.data.path, parsed.data.content);
+      return noStore(reply).code(201).send(doc);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.put('/api/notes/vaults/:id/note', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = SaveNoteRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesVaults.saveNote(
+        id,
+        parsed.data.path,
+        parsed.data.content,
+        parsed.data.baseVersion,
+      );
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+};

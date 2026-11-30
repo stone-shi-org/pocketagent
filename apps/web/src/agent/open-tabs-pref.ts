@@ -35,7 +35,8 @@ export type StoredRouteShape =
   | { name: 'planner' }
   | { name: 'planner-agent'; agentId: string }
   | { name: 'browser'; browserId: string }
-  | { name: 'browsers' };
+  | { name: 'browsers' }
+  | { name: 'notes-vault'; vaultId: string; notePath?: string };
 
 /**
  * A stored tab: its route, plus which host it was open on (PA-67).
@@ -68,6 +69,13 @@ function isStoredRouteShape(value: unknown): value is StoredRouteShape {
   if (entry.name === 'planner-agent') return typeof entry.agentId === 'string' && entry.agentId.length > 0;
   if (entry.name === 'browser') return typeof entry.browserId === 'string' && entry.browserId.length > 0;
   if (entry.name === 'browsers') return true;
+  if (entry.name === 'notes-vault') {
+    return (
+      typeof entry.vaultId === 'string' &&
+      entry.vaultId.length > 0 &&
+      (entry.notePath === undefined || typeof entry.notePath === 'string')
+    );
+  }
   return false;
 }
 

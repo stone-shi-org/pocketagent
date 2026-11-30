@@ -2238,9 +2238,9 @@ transcript hides that transcript's row (they are one chat, and the session is th
 of it), and a chat's timestamp falls back through `lastActivityAt → startedAt → createdAt`
 so a brand new one does not sort last.
 
-**The home screen has three top-level categories, not one list**: "Pocket Agents"
-(`PocketAgentsSection`), "Shell" (`ShellSection`), then "Projects" (`ProjectList`), in that
-order in both layouts. **Shell is a category, not a project** (PA-25): `isShellSession`
+**The home screen has four top-level categories, not one list**: "Pocket Agents"
+(`PocketAgentsSection`), "Shell" (`ShellSection`), "Notes" (`NotesSection`, PA-188), then
+"Projects" (`ProjectList`), in that exact order in both desktop and phone layouts. **Shell is a category, not a project** (PA-25): `isShellSession`
 (adopted, or `agent === 'shell'`) diverts a session out of `byCwd` entirely and
 `ProjectService.shells` returns it as `ProjectsResponse.shells` — a flat,
 `ShellSessionSummary[]` sibling of `projects`. This replaced a synthetic `ProjectInfo` with
@@ -2388,6 +2388,40 @@ call site responsible for threading it, where one that forgot would silently mov
 another machine while still typechecking. `navigate` preserves the current host unless explicitly
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
+
+### Notes vaults (PA-188)
+
+A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
+(`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
+`apps/server/src/notes/vaults.ts` (`NotesVaultService`) and exposed under `/api/notes/vaults*`
+(`routes/notes.ts`, schemas in `packages/protocol/src/notes.ts`). Vaults are created either as
+`mode: 'new'` (`mkdir` under a chosen workspace root + `git init`) or `mode: 'clone'` (`git clone`
+with argv-only `execFile`, `GIT_TERMINAL_PROMPT=0`, `buildChildEnv`, and the server user's existing
+SSH key / credential helper — no new credential storage). Because a vault is a real workspace and
+doc workspace, coding agents start with a real `cwd` and full tools, and attached Pocket Agent chats
+receive the full doc-workspace toolset; `ProjectService.list()` excludes vault paths (and their
+linked worktrees) from Projects, and `PocketAgentsSection` filters `kind === 'notes'` out of the
+generic Workspaces list so vaults appear exclusively in the **Notes** section.
+
+Vault renames (`PATCH /api/notes/vaults/:id`) change the label (`doc_workspaces.name`) only — the
+directory never moves on disk (`path` is rejected on both `/api/notes/vaults/:id` and
+`/api/doc-workspaces/:id` for notes vaults), because Claude Code transcripts are keyed on `cwd` and
+session rows store absolute paths. Read-only Obsidian compatibility lives in
+`apps/server/src/notes/obsidian-config.ts`: `.obsidian/app.json` (new-note location, attachment
+folder, wikilink vs. markdown link style) and `.obsidian/daily-notes.json` are opened with
+`O_RDONLY | O_NOFOLLOW` under containment checks. `.obsidian/` is hidden from the tree and refused
+for every read/write/mkdir/rmdir/rename/delete path (HTTP and Pocket Agent tools alike).
+
+In the browser (`NotesVaultPage.tsx`, `VaultFileTree.tsx`, `apps/web/src/notes/`), vaults open at
+`#/notes/<vaultId>[/<notePath>]` (one tab per vault per host: `n:<hostId>:<vaultId>`). Read mode
+extends `renderMarkdown` (`marked` + `DOMPurify`) with Obsidian shortest-unique-path `[[wikilink]]`
+/ `[[link|alias]]` / `[[note#heading]]`, `![[embed]]` for images and nested notes (with cycle/depth
+protection), inline `#tags`, YAML frontmatter rendered as a Properties card, and unresolved links
+rendered as "create note" links honoring `.obsidian/app.json`. Plain edit mode provides a Read/Edit
+toggle and debounced autosave sending `baseVersion`; stale writes receive `409 version_conflict`
+with structured `conflict: { currentVersion, actor, actorLabel, changedAt }` and surface a banner
+naming the actor without overwriting disk. Deletes route through the doc version store tombstone
+so notes and folders are restorable from the vault's Trash view.
 
 ### The composer's fourth row
 
@@ -4129,6 +4163,17 @@ These are load-bearing. Several were bugs first.
   `sqlite-vec` is not needed). Asserted in `apps/server/tests/doc-workspaces.test.ts` and
   `apps/server/tests/planner-tools.test.ts`.
   **Phase 4 (`docs/docx-engine.ts`, `docs/artifacts.ts`, PA-145)** retargets in-place spreadsheet editing (`sheet_edit`), introduces Word document inspection and editing (`doc_read`, `doc_edit`), and adds new artifact creation and export tools (`create_sheet`, `create_doc`, `export_pdf`). In workspace mode, `sheet_edit` edits in place by default (`outputPath` defaults to source with `allowOverwrite: true`), requires `baseVersion`, warns on Office lock files (`~$book.xlsx`, `.~lock.book.xlsx#`) in both the tool result and approval card without refusing, and is undone by `undoTurn`. `doc_read(path, section?)` (`readOnly: true`, in `PARALLEL_SAFE_TOOLS`) parses paragraphs with stable IDs (`p1`, `p2`), headings, tables (`t1.r1.c1`), comments, and existing tracked changes. `doc_edit(path, edits[], mode: tracked | direct, baseVersion)` patches `word/document.xml` runs by byte offset, keeps run formatting (styles) of edited text, preserves all untouched zip entries byte-identical, and defaults to `mode: 'tracked'` (author: `"Pocket Agent (<agent name>)"`, `w:ins`/`w:del`, and `w:comment`) so reviewers accept or reject each change in Word; approval cards render redline diffs (insertions underlined, deletions struck). `create_sheet(path, sheets)` writes a new `.xlsx` and recalculates formulas via headless LibreOffice (`sheet_check`) when present; `create_doc(path, markdown, template?)` converts Markdown into `.docx` reusing styles from an optional template `.docx`; and `export_pdf(source, output)` converts `.docx`, `.xlsx`, or `.pptx` to PDF via headless LibreOffice (argv-only, isolated profile, timeout). Outputs default to `outputs/` in the workspace, and creation is exclusive unless `overwrite: true` is passed with `baseVersion`. The Workspace panel and chat render "Changed files" chips linking to the compare view and docx preview (`DocRedlineView`). Asserted in `apps/server/tests/doc-workspaces-phase4.test.ts` and `apps/server/tests/planner-tools.test.ts`.
+- **Notes vaults never write under `.obsidian/`, never move directories on rename, and never
+  silently overwrite stale edits** (PA-188). `isObsidianPath` (`apps/server/src/notes/obsidian-config.ts`)
+  is enforced across `DocWorkspaceService` (`isIgnoredEntryName`, `resolveExistingPath`,
+  `resolveCreatablePath`, `checkBaseVersionAndSnapshot`) and `planner/tools.ts` (`mkdir`, `rmdir`),
+  and `readObsidianVaultConfig` opens `.obsidian/*.json` with `O_RDONLY | O_NOFOLLOW` under
+  containment. `PATCH /api/notes/vaults/:id` and `PATCH /api/doc-workspaces/:id` refuse `path`
+  changes for `kind = 'notes'` so Claude transcripts and session rows keyed on `cwd` stay valid.
+  `PUT /api/notes/vaults/:id/note` requires `baseVersion` and returns `409 version_conflict` with
+  structured `conflict.actorLabel` (distinguishing `external`, `user`, and Pocket Agent names by
+  comparing the on-disk `sha256` against the latest `doc_file_versions` row). Asserted in
+  `apps/server/tests/notes-vaults.test.ts` and `apps/server/tests/obsidian-config.test.ts`.
 - **The browser never supplies an executable or argv.** Adoption and resume both take their
   `cwd` from the server-validated target. **PA-68 extends this to installing one**, which is the
   sharpest case yet: `POST /api/agents/install` takes an id out of a closed set plus an *action*

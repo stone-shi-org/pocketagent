@@ -1,0 +1,356 @@
+import { Marked, type TokenizerAndRendererExtension, type Tokens } from 'marked';
+import type { DocFileEntry } from '@pocketagent/protocol';
+import { renderArtifactImage, renderArtifactLink, type ArtifactResolver } from '../agent/artifact-refs.js';
+import { parseFrontmatter } from './frontmatter.js';
+import {
+  baseNameOf,
+  headingSlug,
+  parseWikilinkInner,
+  resolveRelativeVaultHref,
+  resolveWikilinkTarget,
+  stripMarkdownExtension,
+} from './wikilink-resolver.js';
+
+/**
+ * PA-188 (Notes 1): Obsidian-compatible Markdown extensions for `renderMarkdown`.
+ *
+ * Implemented as `marked` inline extensions and renderer hooks so fenced code
+ * blocks and inline code spans are never mangled, and every byte of HTML
+ * continues to flow through DOMPurify in `agent/markdown.ts`.
+ */
+
+export interface NoteRenderContext {
+  entries: readonly DocFileEntry[];
+  sourcePath: string | null;
+  /** Returns an inline-download URL for a vault-relative file path. */
+  resolveDownloadUrl: (relPath: string, inline?: boolean) => string;
+  /** Pre-fetched markdown content keyed by vault-relative path for `![[note]]` embeds. */
+  embeddedNotes?: ReadonlyMap<string, string>;
+  /** Internal cycle guard for nested transclusions. */
+  visitedPaths?: ReadonlySet<string>;
+  /** Internal nesting depth (capped at MAX_EMBED_DEPTH). */
+  depth?: number;
+}
+
+const MAX_EMBED_DEPTH = 3;
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function parseEmbedWidth(alias: string | null): number | null {
+  if (!alias) return null;
+  const m = /^(\d+)(?:x\d+)?$/.exec(alias.trim());
+  if (!m?.[1]) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n < 16 || n > 4096) return null;
+  return n;
+}
+
+/**
+ * Extracts a heading section from a markdown body (used by `![[note#Heading]]`
+ * embeds). Matches ATX headings by exact case-insensitive title or heading slug.
+ */
+export function extractHeadingSection(body: string, heading: string): string | null {
+  const targetLower = heading.trim().toLowerCase();
+  const targetSlug = headingSlug(heading);
+  const lines = body.split(/\r?\n/);
+  let startIdx = -1;
+  let startLevel = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(lines[i]!);
+    if (!m) continue;
+    const level = m[1]!.length;
+    const title = m[2]!.trim();
+    if (startIdx === -1) {
+      if (title.toLowerCase() === targetLower || headingSlug(title) === targetSlug) {
+        startIdx = i;
+        startLevel = level;
+      }
+    } else if (level <= startLevel) {
+      return lines.slice(startIdx, i).join('\n');
+    }
+  }
+
+  if (startIdx === -1) return null;
+  return lines.slice(startIdx).join('\n');
+}
+
+/**
+ * Finds all vault-relative paths of markdown notes referenced via `![[...]]`
+ * embeds in `source` (skipping fenced code blocks and inline code spans).
+ */
+export function extractEmbeddedNotePaths(
+  source: string,
+  entries: readonly DocFileEntry[],
+  sourcePath: string | null,
+): string[] {
+  const { body } = parseFrontmatter(source);
+  // Strip fenced code blocks and inline code spans before scanning for embeds.
+  const stripped = body
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '')
+    .replace(/`[^`\n]+`/g, '');
+
+  const found = new Set<string>();
+  const re = /!\[\[([^[\]\n]+)\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(stripped)) !== null) {
+    const inner = match[1]!;
+    const resolved = resolveWikilinkTarget(inner, entries, sourcePath);
+    if (resolved.resolved && resolved.isMarkdown && resolved.path !== sourcePath) {
+      found.add(resolved.path);
+    }
+  }
+  return Array.from(found);
+}
+
+interface ObsidianEmbedToken extends Tokens.Generic {
+  type: 'obsidianEmbed';
+  raw: string;
+  inner: string;
+}
+
+interface ObsidianWikilinkToken extends Tokens.Generic {
+  type: 'obsidianWikilink';
+  raw: string;
+  inner: string;
+}
+
+interface ObsidianTagToken extends Tokens.Generic {
+  type: 'obsidianTag';
+  raw: string;
+  leading: string;
+  tag: string;
+}
+
+/**
+ * Builds a configured `Marked` instance with Obsidian wikilink, embed, `#tag`,
+ * heading-id, and relative-link extensions.
+ */
+export function createNoteMarked(
+  ctx: NoteRenderContext,
+  resolveArtifact: ArtifactResolver | null = null,
+): Marked {
+  const depth = ctx.depth ?? 0;
+  const visited = new Set<string>(ctx.visitedPaths ?? []);
+  if (ctx.sourcePath) visited.add(ctx.sourcePath);
+
+  const obsidianEmbed: TokenizerAndRendererExtension = {
+    name: 'obsidianEmbed',
+    level: 'inline',
+    start(src) {
+      const idx = src.indexOf('![[');
+      return idx >= 0 ? idx : undefined;
+    },
+    tokenizer(src): ObsidianEmbedToken | undefined {
+      const m = /^!\[\[([^[\]\n]+)\]\]/.exec(src);
+      if (!m?.[1]) return undefined;
+      return {
+        type: 'obsidianEmbed',
+        raw: m[0],
+        inner: m[1],
+      };
+    },
+    renderer(token) {
+      const { inner } = token as ObsidianEmbedToken;
+      const parsed = parseWikilinkInner(inner);
+      const resolved = resolveWikilinkTarget(inner, ctx.entries, ctx.sourcePath);
+
+      if (!resolved.resolved) {
+        const target = parsed.targetPath || inner;
+        return `<a href="#" class="note-wikilink note-wikilink-unresolved note-embed-missing" data-note-create="${escapeHtml(target)}" title="Create note: ${escapeHtml(target)}">${escapeHtml(resolved.displayText)}</a>`;
+      }
+
+      if (resolved.isImage) {
+        const url = ctx.resolveDownloadUrl(resolved.path, true);
+        const width = parseEmbedWidth(parsed.alias);
+        const alt = width !== null ? baseNameOf(resolved.path) : (parsed.alias ?? baseNameOf(resolved.path));
+        const widthAttr = width !== null ? ` width="${width}"` : '';
+        return `<figure class="note-embed note-embed-image"><img src="${escapeHtml(url)}" alt="${escapeHtml(alt)}" loading="lazy"${widthAttr} /></figure>`;
+      }
+
+      if (resolved.isMarkdown) {
+        const title = parsed.alias ?? stripMarkdownExtension(baseNameOf(resolved.path));
+        const headingAttr = resolved.heading ? ` data-note-heading="${escapeHtml(resolved.heading)}"` : '';
+        const headingLabel = resolved.heading ? ` › ${escapeHtml(resolved.heading)}` : '';
+
+        if (depth >= MAX_EMBED_DEPTH || visited.has(resolved.path)) {
+          return (
+            `<div class="note-embed note-embed-note" data-embed-path="${escapeHtml(resolved.path)}">` +
+            `<div class="note-embed-head"><a href="#" class="note-wikilink" data-note-path="${escapeHtml(resolved.path)}"${headingAttr}>${escapeHtml(title)}${headingLabel}</a></div>` +
+            `<div class="note-embed-body note-embed-muted">Nested embed skipped (maximum depth or cycle reached).</div>` +
+            `</div>`
+          );
+        }
+
+        const embeddedRaw = ctx.embeddedNotes?.get(resolved.path);
+        let bodyHtml: string;
+        if (embeddedRaw === undefined) {
+          bodyHtml = `<div class="note-embed-muted">Loading embedded note…</div>`;
+        } else {
+          const { body: embeddedBody } = parseFrontmatter(embeddedRaw);
+          const snippet = resolved.heading
+            ? (extractHeadingSection(embeddedBody, resolved.heading) ?? embeddedBody)
+            : embeddedBody;
+          const childVisited = new Set(visited);
+          childVisited.add(resolved.path);
+          const childMarked = createNoteMarked(
+            {
+              ...ctx,
+              sourcePath: resolved.path,
+              visitedPaths: childVisited,
+              depth: depth + 1,
+            },
+            resolveArtifact,
+          );
+          bodyHtml = childMarked.parse(snippet, { async: false });
+        }
+
+        return (
+          `<div class="note-embed note-embed-note" data-embed-path="${escapeHtml(resolved.path)}">` +
+          `<div class="note-embed-head"><a href="#" class="note-wikilink" data-note-path="${escapeHtml(resolved.path)}"${headingAttr}>${escapeHtml(title)}${headingLabel}</a></div>` +
+          `<div class="note-embed-body">${bodyHtml}</div>` +
+          `</div>`
+        );
+      }
+
+      // Non-image, non-markdown attachment (e.g. PDF)
+      const url = ctx.resolveDownloadUrl(resolved.path, true);
+      const label = parsed.alias ?? baseNameOf(resolved.path);
+      return `<a class="note-embed-file" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`;
+    },
+  };
+
+  const obsidianWikilink: TokenizerAndRendererExtension = {
+    name: 'obsidianWikilink',
+    level: 'inline',
+    start(src) {
+      let from = 0;
+      while (from < src.length) {
+        const idx = src.indexOf('[[', from);
+        if (idx === -1) return undefined;
+        // Skip `![[` embeds (handled by `obsidianEmbed`).
+        if (idx > 0 && src[idx - 1] === '!') {
+          from = idx + 2;
+          continue;
+        }
+        return idx;
+      }
+      return undefined;
+    },
+    tokenizer(src): ObsidianWikilinkToken | undefined {
+      const m = /^\[\[([^[\]\n]+)\]\]/.exec(src);
+      if (!m?.[1]) return undefined;
+      return {
+        type: 'obsidianWikilink',
+        raw: m[0],
+        inner: m[1],
+      };
+    },
+    renderer(token) {
+      const { inner } = token as ObsidianWikilinkToken;
+      const parsed = parseWikilinkInner(inner);
+      const resolved = resolveWikilinkTarget(inner, ctx.entries, ctx.sourcePath);
+
+      if (resolved.resolved) {
+        const headingAttr = resolved.heading ? ` data-note-heading="${escapeHtml(resolved.heading)}"` : '';
+        return `<a href="#" class="note-wikilink" data-note-path="${escapeHtml(resolved.path)}"${headingAttr}>${escapeHtml(resolved.displayText)}</a>`;
+      }
+
+      const target = parsed.targetPath || inner;
+      return `<a href="#" class="note-wikilink note-wikilink-unresolved" data-note-create="${escapeHtml(target)}" title="Create note: ${escapeHtml(target)}">${escapeHtml(resolved.displayText)}</a>`;
+    },
+  };
+
+  // Match `#tag` or `#nested/tag` at start-of-string or preceded by horizontal whitespace.
+  // Excludes pure numbers (`#123`) and URL fragments (`https://a.b#c`).
+  const TAG_RE = /^([ \t]*)#((?:[\p{L}\p{N}_-]+\/)*[\p{L}\p{N}_-]+)/u;
+  const HAS_NON_DIGIT = /[^\d]/;
+
+  const obsidianTag: TokenizerAndRendererExtension = {
+    name: 'obsidianTag',
+    level: 'inline',
+    start(src) {
+      const re = /(?:^|[ \t]+)#(?=[\p{L}\p{N}_-])/gu;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(src)) !== null) {
+        const tail = src.slice(m.index);
+        const full = TAG_RE.exec(tail);
+        if (full?.[2] && HAS_NON_DIGIT.test(full[2])) {
+          return m.index;
+        }
+      }
+      return undefined;
+    },
+    tokenizer(src): ObsidianTagToken | undefined {
+      const m = TAG_RE.exec(src);
+      if (!m?.[2] || !HAS_NON_DIGIT.test(m[2])) return undefined;
+      return {
+        type: 'obsidianTag',
+        raw: m[0],
+        leading: m[1] ?? '',
+        tag: m[2],
+      };
+    },
+    renderer(token) {
+      const { leading, tag } = token as ObsidianTagToken;
+      return `${leading}<span class="note-tag" data-note-tag="${escapeHtml(tag)}">#${escapeHtml(tag)}</span>`;
+    },
+  };
+
+  const instance = new Marked({ gfm: true, breaks: true });
+  instance.use({
+    extensions: [obsidianEmbed, obsidianWikilink, obsidianTag],
+    renderer: {
+      heading(token: Tokens.Heading) {
+        const inner = this.parser.parseInline(token.tokens);
+        const slug = headingSlug(token.text);
+        return `<h${token.depth} id="${escapeHtml(slug)}">${inner}</h${token.depth}>\n`;
+      },
+      image(token: Tokens.Image) {
+        const artifact = renderArtifactImage(token.href, token.text, resolveArtifact);
+        if (artifact) return artifact;
+        const rel = resolveRelativeVaultHref(token.href, ctx.entries, ctx.sourcePath);
+        if (rel) {
+          const url = ctx.resolveDownloadUrl(rel.path, true);
+          return `<img src="${escapeHtml(url)}" alt="${escapeHtml(token.text)}" loading="lazy" />`;
+        }
+        return false;
+      },
+      link(token: Tokens.Link) {
+        const inner = this.parser.parseInline(token.tokens);
+        const artifact = renderArtifactLink(token.href, inner, resolveArtifact);
+        if (artifact) return artifact;
+        const rel = resolveRelativeVaultHref(token.href, ctx.entries, ctx.sourcePath);
+        if (rel) {
+          const headingAttr = rel.heading ? ` data-note-heading="${escapeHtml(rel.heading)}"` : '';
+          return `<a href="#" class="note-wikilink" data-note-path="${escapeHtml(rel.path)}"${headingAttr}>${inner}</a>`;
+        }
+        // Unresolved relative `.md` link renders as a create-note link too
+        const href = token.href.trim();
+        if (href && !/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('//') && !href.startsWith('#')) {
+          const clean = href.split('#')[0] ?? href;
+          if (/\.md$/i.test(clean)) {
+            let decoded = clean;
+            try {
+              decoded = decodeURIComponent(clean);
+            } catch {
+              // keep raw
+            }
+            return `<a href="#" class="note-wikilink note-wikilink-unresolved" data-note-create="${escapeHtml(decoded)}" title="Create note: ${escapeHtml(decoded)}">${inner}</a>`;
+          }
+        }
+        return false;
+      },
+    },
+  });
+
+  return instance;
+}

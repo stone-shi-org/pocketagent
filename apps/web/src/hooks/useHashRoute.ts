@@ -39,6 +39,8 @@ export type Route =
   | { name: 'browser'; browserId: string }
   /** PA-178: every shared browser on the host — see `BrowsersPage`. */
   | { name: 'browsers' }
+  /** PA-188: an Obsidian-style Notes vault, optionally deep-linked to a specific note path. */
+  | { name: 'notes-vault'; vaultId: string; notePath?: string }
   /**
    * The Hub's config templates (PA-70) — see `HubTemplatesPage`.
    *
@@ -187,6 +189,13 @@ function parse(hash: string): Route {
   const browser = /^#\/browser\/([^/?]+)/.exec(hash);
   if (browser?.[1]) return { name: 'browser', browserId: decodeURIComponent(browser[1]) };
 
+  const notesVault = /^#\/notes\/([^/?]+)(?:\/(.*))?$/.exec(hash);
+  if (notesVault?.[1]) {
+    const vaultId = decodeURIComponent(notesVault[1]);
+    const rawNote = notesVault[2] ? decodeURIComponent(notesVault[2]) : '';
+    return rawNote ? { name: 'notes-vault', vaultId, notePath: rawNote } : { name: 'notes-vault', vaultId };
+  }
+
   if (/^#\/agents$/.exec(hash)) return { name: 'agents' };
 
   if (/^#\/providers$/.exec(hash)) return { name: 'providers' };
@@ -228,6 +237,10 @@ function toHash(route: Route): string {
       return `#/browser/${encodeURIComponent(route.browserId)}`;
     case 'browsers':
       return '#/browsers';
+    case 'notes-vault':
+      return route.notePath
+        ? `#/notes/${encodeURIComponent(route.vaultId)}/${encodeURIComponent(route.notePath)}`
+        : `#/notes/${encodeURIComponent(route.vaultId)}`;
     case 'hub':
       return '#/hub';
     case 'hub-templates':

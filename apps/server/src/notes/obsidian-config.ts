@@ -1,0 +1,149 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ObsidianDailyNotesConfig, ObsidianNewFileLocation, ObsidianVaultConfig } from '@pocketagent/protocol';
+import { isContained } from '../workspaces/index.js';
+
+/**
+ * PA-188 (Notes 1): Read-only reader for Obsidian vault configuration under
+ * `.obsidian/`. PocketAgent treats `.obsidian/` as strictly hidden and
+ * read-only — nothing in this module (or anywhere else in the server) ever
+ * creates or writes files under `.obsidian/`.
+ */
+
+const MAX_OBSIDIAN_JSON_BYTES = 64 * 1024;
+
+export const DEFAULT_OBSIDIAN_VAULT_CONFIG: ObsidianVaultConfig = {
+  newFileLocation: 'root',
+  newFileFolderPath: '',
+  attachmentFolderPath: '',
+  linkStyle: 'wikilink',
+  dailyNotes: null,
+};
+
+/**
+ * True when any path segment is `.obsidian` (case-insensitive so macOS and
+ * Windows case-folding cannot smuggle `.Obsidian/` past the guard).
+ */
+export function isObsidianPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/');
+  for (const part of normalized.split('/')) {
+    if (part.toLowerCase() === '.obsidian') return true;
+  }
+  return false;
+}
+
+/**
+ * Sanitizes a vault-relative folder path from Obsidian JSON settings.
+ * Returns `''` if the value is empty or attempts traversal / `.obsidian` access.
+ */
+function sanitizeRelativeFolder(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!trimmed || trimmed === '.') return '';
+  if (trimmed.includes('\0')) return '';
+  const parts = trimmed.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..' || part.toLowerCase() === '.obsidian') {
+      return '';
+    }
+  }
+  return parts.join('/');
+}
+
+/**
+ * Sanitizes Obsidian's `attachmentFolderPath` setting, which supports four
+ * conventions:
+ * - `''` or `'/'`: vault root
+ * - `'.'`: same folder as the current note
+ * - `'./assets'`: subfolder relative to the current note's folder
+ * - `'assets/images'`: vault-relative folder
+ */
+function sanitizeAttachmentFolder(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().replace(/\\/g, '/');
+  if (!trimmed || trimmed === '/') return '';
+  if (trimmed === '.' || trimmed === './') return '.';
+  if (trimmed.includes('\0')) return '';
+
+  const relativeToCurrent = trimmed.startsWith('./');
+  const rest = relativeToCurrent ? trimmed.slice(2).replace(/^\/+|\/+$/g, '') : trimmed.replace(/^\/+|\/+$/g, '');
+  if (!rest) return relativeToCurrent ? '.' : '';
+
+  const parts = rest.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..' || part.toLowerCase() === '.obsidian') {
+      return '';
+    }
+  }
+  return relativeToCurrent ? `./${parts.join('/')}` : parts.join('/');
+}
+
+function readObsidianJsonFile(vaultRealPath: string, fileName: string): Record<string, unknown> | null {
+  const obsidianDir = path.join(vaultRealPath, '.obsidian');
+  let obsidianReal: string;
+  try {
+    obsidianReal = fs.realpathSync(obsidianDir);
+  } catch {
+    return null;
+  }
+  if (!isContained(vaultRealPath, obsidianReal)) return null;
+
+  const filePath = path.join(obsidianReal, fileName);
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_OBSIDIAN_JSON_BYTES) {
+      return null;
+    }
+    const buf = Buffer.allocUnsafe(stat.size);
+    const n = fs.readSync(fd, buf, 0, stat.size, 0);
+    const parsed: unknown = JSON.parse(buf.subarray(0, n).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parseNewFileLocation(raw: unknown): ObsidianNewFileLocation {
+  if (raw === 'root' || raw === 'current' || raw === 'folder') return raw;
+  return 'root';
+}
+
+function parseDailyNotes(raw: Record<string, unknown> | null): ObsidianDailyNotesConfig | null {
+  if (!raw) return null;
+  const folder = sanitizeRelativeFolder(raw.folder);
+  const format = typeof raw.format === 'string' && raw.format.trim() ? raw.format.trim().slice(0, 120) : 'YYYY-MM-DD';
+  const template = sanitizeRelativeFolder(raw.template);
+  return { folder, format, template };
+}
+
+/**
+ * Reads `.obsidian/app.json` and `.obsidian/daily-notes.json` strictly
+ * read-only and returns sanitized vault configuration with safe defaults.
+ */
+export function readObsidianVaultConfig(vaultRealPath: string): ObsidianVaultConfig {
+  const appJson = readObsidianJsonFile(vaultRealPath, 'app.json');
+  const dailyNotesJson = readObsidianJsonFile(vaultRealPath, 'daily-notes.json');
+
+  const newFileLocation = parseNewFileLocation(appJson?.newFileLocation);
+  const newFileFolderPath = sanitizeRelativeFolder(appJson?.newFileFolderPath);
+  const attachmentFolderPath = sanitizeAttachmentFolder(appJson?.attachmentFolderPath);
+  const linkStyle = appJson?.useMarkdownLinks === true ? 'markdown' : 'wikilink';
+  const dailyNotes = parseDailyNotes(dailyNotesJson);
+
+  return {
+    newFileLocation,
+    newFileFolderPath,
+    attachmentFolderPath,
+    linkStyle,
+    dailyNotes,
+  };
+}

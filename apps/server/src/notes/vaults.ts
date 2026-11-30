@@ -1,0 +1,417 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type {
+  CloneVaultRequest,
+  CreateNewVaultRequest,
+  DocWorkspace,
+  NoteDocumentResponse,
+  NoteVaultInfo,
+  NoteVaultTreeResponse,
+  SaveNoteResponse,
+  UpdateVaultRequest,
+} from '@pocketagent/protocol';
+import {
+  DocWorkspaceNotFoundError,
+  DocWorkspaceValidationError,
+  type DocWorkspaceService,
+} from '../doc-workspaces/index.js';
+import { GitStatusTracker } from '../git/status.js';
+import { readGitBranch } from '../projects/index.js';
+import { buildChildEnv } from '../sessions/env.js';
+import { isContained, WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
+import { isObsidianPath, readObsidianVaultConfig } from './obsidian-config.js';
+
+const execFileAsync = promisify(execFile);
+
+const GIT_CLONE_TIMEOUT_MS = 120_000;
+const GIT_INIT_TIMEOUT_MS = 15_000;
+
+export class NotesVaultError extends Error {
+  override readonly name = 'NotesVaultError';
+  constructor(
+    message: string,
+    readonly code: 'invalid' | 'forbidden' | 'not_found' | 'already_exists' | 'git_failed',
+  ) {
+    super(message);
+  }
+}
+
+export interface NotesVaultServiceOptions {
+  workspaces: WorkspaceRegistry;
+  docWorkspaces: DocWorkspaceService;
+  dataDir: string;
+  logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
+  gitStatusTtlMs?: number;
+}
+
+function sanitizeFolderName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new NotesVaultError('Vault folder name cannot be empty.', 'invalid');
+  }
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('\0') ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    throw new NotesVaultError(`Invalid vault folder name: "${trimmed}".`, 'invalid');
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === '.git' || lower === '.obsidian' || lower === '.worktrees') {
+    throw new NotesVaultError(`Refusing reserved folder name: "${trimmed}".`, 'invalid');
+  }
+  return trimmed.slice(0, 120);
+}
+
+function deriveFolderNameFromLabel(label: string): string {
+  const cleaned = label
+    .trim()
+    .replace(/[/\\:\0*?<>|"]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return sanitizeFolderName(cleaned || 'notes-vault');
+}
+
+function validateRemoteUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new NotesVaultError('Git remote URL is required.', 'invalid');
+  }
+  if (trimmed.startsWith('-')) {
+    throw new NotesVaultError('Git remote URL must not start with "-".', 'invalid');
+  }
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new NotesVaultError('Git remote URL must not contain whitespace or control characters.', 'invalid');
+  }
+  return trimmed;
+}
+
+function inferFolderNameFromRemote(remoteUrl: string): string {
+  const stripped = remoteUrl.replace(/\/+$/, '').replace(/\.git$/i, '');
+  const lastSlash = stripped.lastIndexOf('/');
+  const lastColon = stripped.lastIndexOf(':');
+  const idx = Math.max(lastSlash, lastColon);
+  const candidate = idx >= 0 ? stripped.slice(idx + 1) : stripped;
+  return sanitizeFolderName(candidate || 'notes-vault');
+}
+
+function gitErrorMessage(err: unknown): string {
+  const e = err as { stderr?: string; message?: string; killed?: boolean };
+  if (e.killed) return 'git command timed out.';
+  const stderr = typeof e.stderr === 'string' ? e.stderr.trim() : '';
+  if (stderr) return stderr.slice(0, 600);
+  return e.message ?? 'git command failed.';
+}
+
+async function isGitRepoDir(dir: string): Promise<boolean> {
+  try {
+    await fsp.stat(path.join(dir, '.git'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * PA-188 (Notes 1): Coordinates `WorkspaceRegistry` + `DocWorkspaceService`
+ * (`kind = 'notes'`) + read-only `.obsidian/` config for Obsidian-style vaults.
+ */
+export class NotesVaultService {
+  private readonly workspaces: WorkspaceRegistry;
+  private readonly docWorkspaces: DocWorkspaceService;
+  private readonly dataDirReal: string;
+  private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
+  private readonly gitStatus: GitStatusTracker;
+
+  constructor(opts: NotesVaultServiceOptions) {
+    this.workspaces = opts.workspaces;
+    this.docWorkspaces = opts.docWorkspaces;
+    const resolvedData = path.resolve(opts.dataDir);
+    let dataDirReal = resolvedData;
+    try {
+      dataDirReal = fs.realpathSync(resolvedData);
+    } catch {
+      dataDirReal = resolvedData;
+    }
+    this.dataDirReal = dataDirReal;
+    this.logger = opts.logger;
+    this.gitStatus = new GitStatusTracker(opts.gitStatusTtlMs);
+  }
+
+  /** Canonical paths of every registered notes vault (for ProjectService exclusion). */
+  getVaultPaths(): Set<string> {
+    const out = new Set<string>();
+    for (const ws of this.docWorkspaces.list('notes')) {
+      out.add(ws.path);
+      try {
+        out.add(fs.realpathSync(ws.path));
+      } catch {
+        // Keep stored path if directory is temporarily absent.
+      }
+    }
+    return out;
+  }
+
+  private async toVaultInfo(ws: DocWorkspace): Promise<NoteVaultInfo> {
+    let realPath = ws.path;
+    try {
+      realPath = fs.realpathSync(ws.path);
+    } catch {
+      realPath = ws.path;
+    }
+    const isRepo = await isGitRepoDir(realPath);
+    const gitBranch = isRepo ? await readGitBranch(realPath) : null;
+    const gitStatus = isRepo ? await this.gitStatus.get(realPath) : null;
+    const obsidianConfig = readObsidianVaultConfig(realPath);
+
+    return {
+      id: ws.id,
+      name: ws.name,
+      path: ws.path,
+      workspaceLabel: this.workspaces.labelFor(ws.path),
+      createdAt: ws.createdAt,
+      kind: 'notes',
+      indexEnabled: ws.indexEnabled,
+      indexMode: ws.indexMode ?? (ws.indexEnabled ? 'keyword' : 'off'),
+      ...(ws.indexStatus ? { indexStatus: ws.indexStatus } : {}),
+      autoApproveEdits: ws.autoApproveEdits,
+      inboxDir: ws.inboxDir,
+      versionStoreAvailable: ws.versionStoreAvailable ?? true,
+      defaultWorktreeMode: 'none',
+      isGitRepo: isRepo,
+      gitBranch,
+      gitStatus,
+      obsidianConfig,
+    };
+  }
+
+  async listVaults(): Promise<NoteVaultInfo[]> {
+    const rows = this.docWorkspaces.list('notes');
+    return Promise.all(rows.map((ws) => this.toVaultInfo(ws)));
+  }
+
+  async getVault(id: string): Promise<NoteVaultInfo | null> {
+    const ws = this.docWorkspaces.get(id);
+    if (!ws || ws.kind !== 'notes') return null;
+    return this.toVaultInfo(ws);
+  }
+
+  private requireVaultDocWorkspace(id: string): DocWorkspace {
+    const ws = this.docWorkspaces.get(id);
+    if (!ws || ws.kind !== 'notes') {
+      throw new DocWorkspaceNotFoundError(id);
+    }
+    return ws;
+  }
+
+  private async resolveValidatedParentDir(parentDirRaw: string): Promise<string> {
+    let parentReal: string;
+    try {
+      parentReal = await this.workspaces.canonicalDirectory(parentDirRaw);
+    } catch (err) {
+      if (err instanceof WorkspaceError) {
+        const code = err.code === 'not_found' ? 'not_found' : err.code === 'forbidden' ? 'forbidden' : 'invalid';
+        throw new NotesVaultError(err.message, code);
+      }
+      throw err;
+    }
+    if (parentReal === path.parse(parentReal).root) {
+      throw new NotesVaultError('Refusing to create a vault directly under filesystem root "/".', 'forbidden');
+    }
+    if (isContained(this.dataDirReal, parentReal) || isContained(parentReal, this.dataDirReal)) {
+      throw new NotesVaultError('Vault parent directory cannot be inside or contain the PocketAgent data directory.', 'forbidden');
+    }
+    return parentReal;
+  }
+
+  private assertTargetPathSafe(parentReal: string, folderName: string): string {
+    const targetPath = path.join(parentReal, folderName);
+    if (!isContained(parentReal, targetPath) || targetPath === parentReal) {
+      throw new NotesVaultError('Target vault path escapes parent directory.', 'invalid');
+    }
+    if (isContained(this.dataDirReal, targetPath) || isContained(targetPath, this.dataDirReal)) {
+      throw new NotesVaultError('Vault path cannot be inside or contain the PocketAgent data directory.', 'forbidden');
+    }
+    if (fs.existsSync(targetPath)) {
+      throw new NotesVaultError(`Target directory already exists: ${targetPath}`, 'already_exists');
+    }
+    return targetPath;
+  }
+
+  private async registerVaultDirectory(
+    targetPath: string,
+    name: string,
+    log?: { warn: (obj: object, msg?: string) => void },
+  ): Promise<NoteVaultInfo> {
+    const alreadyRoot = this.workspaces.getRoots().includes(fs.realpathSync(targetPath));
+    let registeredPath: string;
+    try {
+      registeredPath = await this.workspaces.add(targetPath);
+    } catch (err) {
+      if (err instanceof WorkspaceError) {
+        throw new NotesVaultError(err.message, err.code === 'forbidden' ? 'forbidden' : 'invalid');
+      }
+      throw err;
+    }
+
+    try {
+      const ws = this.docWorkspaces.create(
+        {
+          name,
+          path: registeredPath,
+          kind: 'notes',
+          autoApproveEdits: false,
+          indexMode: 'keyword',
+        },
+        log,
+      );
+      return this.toVaultInfo(ws);
+    } catch (err) {
+      if (!alreadyRoot) {
+        this.workspaces.remove(registeredPath);
+      }
+      throw err;
+    }
+  }
+
+  async createNewVault(
+    input: CreateNewVaultRequest,
+    log?: { warn: (obj: object, msg?: string) => void },
+  ): Promise<NoteVaultInfo> {
+    const parentReal = await this.resolveValidatedParentDir(input.parentDir);
+    const folderName = input.folderName ? sanitizeFolderName(input.folderName) : deriveFolderNameFromLabel(input.name);
+    const targetPath = this.assertTargetPathSafe(parentReal, folderName);
+
+    try {
+      await fsp.mkdir(targetPath);
+    } catch (err) {
+      throw new NotesVaultError(
+        `Could not create vault directory: ${err instanceof Error ? err.message : String(err)}`,
+        'forbidden',
+      );
+    }
+
+    const targetReal = await fsp.realpath(targetPath);
+    try {
+      await execFileAsync('git', ['init'], {
+        cwd: targetReal,
+        env: buildChildEnv({ cwd: targetReal, overrides: { GIT_TERMINAL_PROMPT: '0' } }),
+        timeout: GIT_INIT_TIMEOUT_MS,
+      });
+    } catch (err) {
+      await fsp.rm(targetReal, { recursive: true, force: true }).catch(() => undefined);
+      throw new NotesVaultError(`git init failed: ${gitErrorMessage(err)}`, 'git_failed');
+    }
+
+    const vault = await this.registerVaultDirectory(targetReal, input.name.trim(), log);
+    (log ?? this.logger)?.warn({ vaultId: vault.id, name: vault.name, path: vault.path, mode: 'new' }, 'notes vault created');
+    return vault;
+  }
+
+  async cloneVault(
+    input: CloneVaultRequest,
+    log?: { warn: (obj: object, msg?: string) => void },
+  ): Promise<NoteVaultInfo> {
+    const remoteUrl = validateRemoteUrl(input.remoteUrl);
+    const parentReal = await this.resolveValidatedParentDir(input.parentDir);
+    const folderName = input.folderName ? sanitizeFolderName(input.folderName) : inferFolderNameFromRemote(remoteUrl);
+    const targetPath = this.assertTargetPathSafe(parentReal, folderName);
+
+    try {
+      await execFileAsync('git', ['clone', '--', remoteUrl, targetPath], {
+        cwd: parentReal,
+        env: buildChildEnv({ cwd: parentReal, overrides: { GIT_TERMINAL_PROMPT: '0' } }),
+        timeout: GIT_CLONE_TIMEOUT_MS,
+      });
+    } catch (err) {
+      await fsp.rm(targetPath, { recursive: true, force: true }).catch(() => undefined);
+      throw new NotesVaultError(`git clone failed: ${gitErrorMessage(err)}`, 'git_failed');
+    }
+
+    const targetReal = await fsp.realpath(targetPath);
+    const label = input.name?.trim() || folderName;
+    const vault = await this.registerVaultDirectory(targetReal, label, log);
+    (log ?? this.logger)?.warn(
+      { vaultId: vault.id, name: vault.name, path: vault.path, mode: 'clone' },
+      'notes vault cloned',
+    );
+    return vault;
+  }
+
+  /**
+   * Renames a vault's label (or updates vault settings). The directory on disk
+   * never moves because Claude transcripts are keyed on cwd and session rows
+   * store absolute paths.
+   */
+  async updateVault(
+    id: string,
+    patch: UpdateVaultRequest,
+    log?: { warn: (obj: object, msg?: string) => void },
+  ): Promise<NoteVaultInfo> {
+    this.requireVaultDocWorkspace(id);
+    const updated = this.docWorkspaces.update(
+      id,
+      {
+        ...(patch.name !== undefined ? { name: patch.name } : {}),
+        ...(patch.indexMode !== undefined ? { indexMode: patch.indexMode } : {}),
+        ...(patch.autoApproveEdits !== undefined ? { autoApproveEdits: patch.autoApproveEdits } : {}),
+        ...(patch.inboxDir !== undefined ? { inboxDir: patch.inboxDir } : {}),
+      },
+      log,
+    );
+    return this.toVaultInfo(updated);
+  }
+
+  /**
+   * Unregisters the vault from both `doc_workspaces` and `WorkspaceRegistry`.
+   * Files on disk are left untouched.
+   */
+  removeVault(id: string): { path: string; name: string } {
+    const ws = this.requireVaultDocWorkspace(id);
+    this.docWorkspaces.delete(id);
+    this.workspaces.remove(ws.path);
+    return { path: ws.path, name: ws.name };
+  }
+
+  async getVaultTree(id: string): Promise<NoteVaultTreeResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    const files = this.docWorkspaces.listFiles(ws.id);
+    const vault = await this.toVaultInfo(files.workspace);
+    return {
+      vault,
+      entries: files.entries,
+      hasBrief: files.hasBrief,
+      progress: files.progress,
+    };
+  }
+
+  async readNote(id: string, relPath: string): Promise<NoteDocumentResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    if (isObsidianPath(relPath)) {
+      throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
+    }
+    return this.docWorkspaces.readTextFile(ws.id, relPath);
+  }
+
+  async createNote(id: string, relPath: string, content: string): Promise<NoteDocumentResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    if (isObsidianPath(relPath)) {
+      throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
+    }
+    return this.docWorkspaces.createTextFile(ws.id, relPath, content, 'user');
+  }
+
+  async saveNote(id: string, relPath: string, content: string, baseVersion: string): Promise<SaveNoteResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    if (isObsidianPath(relPath)) {
+      throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
+    }
+    return this.docWorkspaces.saveTextFile(ws.id, relPath, content, baseVersion, 'user');
+  }
+}

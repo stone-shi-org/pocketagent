@@ -1784,6 +1784,13 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject
     ON webhook_deliveries (issue_key, status, finished_at DESC);
   `,
+
+  // PA-188 (Notes 1): distinguish Obsidian-style Notes vaults (`kind = 'notes'`)
+  // from regular document workspaces (`kind = 'documents'`) without introducing
+  // a separate workspace table.
+  `
+  ALTER TABLE doc_workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'documents';
+  `,
 ];
 
 /**
@@ -2361,6 +2368,15 @@ export function openDatabase(databasePath: string): Db {
   // and `planner_chats.doc_workspace_id` exist even if a sibling branch's migration
   // advanced the checkpoint count.
   db.exec(DOC_WORKSPACES_DDL);
+  // PA-188, same positional-migration hazard: ensure `doc_workspaces.kind` exists.
+  const docWorkspaceColumns = new Set(
+    (db.prepare('PRAGMA table_info(doc_workspaces)').all() as { name: string }[]).map(
+      (column) => column.name,
+    ),
+  );
+  if (docWorkspaceColumns.size > 0 && !docWorkspaceColumns.has('kind')) {
+    db.exec("ALTER TABLE doc_workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'documents'");
+  }
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');

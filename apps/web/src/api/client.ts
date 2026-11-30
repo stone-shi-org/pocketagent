@@ -175,6 +175,16 @@ import type {
   UndoTurnResponse,
   ChatReadKind,
   MarkChatReadRequest,
+  NoteVaultInfo,
+  NoteVaultListResponse,
+  CreateVaultRequest,
+  UpdateVaultRequest,
+  NoteVaultTreeResponse,
+  NoteDocumentResponse,
+  CreateNoteRequest,
+  SaveNoteRequest,
+  SaveNoteResponse,
+  NoteVersionConflictDetail,
 } from '@pocketagent/protocol';
 import { DEFAULT_HOST, hostUrl, type HostEndpoint } from './host.js';
 
@@ -184,6 +194,7 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code: string,
     readonly blockers?: DrainStateResponse['blockers'],
+    readonly conflict?: NoteVersionConflictDetail,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -218,7 +229,7 @@ async function requestAt<T>(
 
   if (!response.ok) {
     const parsed = body as {
-      error?: { code?: string; message?: string };
+      error?: { code?: string; message?: string; conflict?: NoteVersionConflictDetail };
       blockers?: DrainStateResponse['blockers'];
     };
     const err = parsed.error;
@@ -227,6 +238,7 @@ async function requestAt<T>(
       response.status,
       err?.code ?? 'unknown',
       Array.isArray(parsed.blockers) ? parsed.blockers : undefined,
+      err?.conflict,
     );
   }
 
@@ -1735,6 +1747,49 @@ export function createApiClient(endpoint: HostEndpoint) {
         endpoint,
         `/api/doc-workspaces/${encodeURIComponent(id)}/files/zip${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ''}`,
       ),
+
+    // ---- PA-188: Notes Vaults -----------------------------------------------
+
+    listVaults: () => request<NoteVaultListResponse>('/api/notes/vaults'),
+
+    getVault: (id: string) => request<NoteVaultInfo>(`/api/notes/vaults/${encodeURIComponent(id)}`),
+
+    createVault: (input: CreateVaultRequest) =>
+      request<NoteVaultInfo>('/api/notes/vaults', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
+
+    updateVault: (id: string, patch: UpdateVaultRequest) =>
+      request<NoteVaultInfo>(`/api/notes/vaults/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }),
+
+    removeVault: (id: string) =>
+      request<void>(`/api/notes/vaults/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+
+    getVaultTree: (id: string) =>
+      request<NoteVaultTreeResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/tree`),
+
+    readNote: (id: string, notePath: string) =>
+      request<NoteDocumentResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/note?path=${encodeURIComponent(notePath)}`,
+      ),
+
+    createNote: (id: string, input: CreateNoteRequest) =>
+      request<NoteDocumentResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/note`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
+
+    saveNote: (id: string, input: SaveNoteRequest) =>
+      request<SaveNoteResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/note`, {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      }),
   };
 }
 

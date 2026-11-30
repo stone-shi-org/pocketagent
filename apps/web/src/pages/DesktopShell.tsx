@@ -43,6 +43,7 @@ import type { HostNav } from '../hosts/HostNav.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
 import { PocketAgentsSection } from '../components/PocketAgentsSection.js';
 import { ShellSection } from '../components/ShellSection.js';
+import { NotesSection } from '../components/NotesSection.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
 import { UsageBar } from '../components/UsageBar.js';
 import { OverflowMenu, menuHandlers } from './ProjectsPage.js';
@@ -63,6 +64,7 @@ import {
   WebhooksPage,
   BrowserPage,
   BrowsersPage,
+  NotesVaultPage,
 } from '../lazy-pages.js';
 import { SessionRoute } from './SessionRoute.js';
 import { ChatPreviewPage } from './ChatPreviewPage.js';
@@ -130,6 +132,10 @@ function storedToRoute(stored: StoredTabRoute): TabRoute {
       return { name: 'browser', browserId: stored.browserId };
     case 'browsers':
       return { name: 'browsers' };
+    case 'notes-vault':
+      return stored.notePath !== undefined
+        ? { name: 'notes-vault', vaultId: stored.vaultId, notePath: stored.notePath }
+        : { name: 'notes-vault', vaultId: stored.vaultId };
   }
 }
 
@@ -163,12 +169,21 @@ function routeToStored(route: TabRoute): StoredRouteShape {
       return { name: 'browser', browserId: route.browserId };
     case 'browsers':
       return { name: 'browsers' };
+    case 'notes-vault':
+      return route.notePath !== undefined
+        ? { name: 'notes-vault', vaultId: route.vaultId, notePath: route.notePath }
+        : { name: 'notes-vault', vaultId: route.vaultId };
   }
 }
 
 type UtilityTabRoute = Exclude<
   TabRoute,
-  { name: 'terminal' } | { name: 'chat' } | { name: 'planner-chat' } | { name: 'agents' } | { name: 'browser' }
+  | { name: 'terminal' }
+  | { name: 'chat' }
+  | { name: 'planner-chat' }
+  | { name: 'agents' }
+  | { name: 'browser' }
+  | { name: 'notes-vault' }
 >;
 
 /** A type predicate, not a plain boolean check, so narrowing `tab.route` on
@@ -635,6 +650,18 @@ export function DesktopShell({
         hostLabel: hostLabelFor(tab.hostId),
       };
     }
+    if (tab.route.name === 'notes-vault') {
+      const vaultId = tab.route.vaultId;
+      const vaultInfo = fleet.vaultsFor(tab.hostId).find((v) => v.id === vaultId);
+      const vaultTitle = vaultInfo?.name ?? vaultId;
+      return {
+        id: tab.id,
+        title: `Notes · ${vaultTitle}`,
+        status: null,
+        preview: tab.preview ?? false,
+        hostLabel: hostLabelFor(tab.hostId),
+      };
+    }
     const found = chatById.get(tab.id) ?? knownTitles.current.get(tab.id);
     if (found) {
       return {
@@ -1012,6 +1039,21 @@ export function DesktopShell({
                     search={search}
                     liveOnly={liveOnly}
                   />
+                  {/* PA-188: "Notes" sits as the fourth home category in the exact
+                      same order as the phone layout (Pocket Agents → Shell → Notes → Projects). */}
+                  <NotesSection
+                    vaults={fleet.vaultsFor(hostId)}
+                    plannerWorkspaces={planner.workspaces}
+                    activeVaultId={activeHere && route.name === 'notes-vault' ? route.vaultId : null}
+                    search={search}
+                    liveOnly={liveOnly}
+                    codeServerBaseUrl={hostState.host?.codeServerBaseUrl}
+                    onOpenVault={(vaultId) => openPermanentTab(hostId, { name: 'notes-vault', vaultId })}
+                    onComposeInVault={(cwd) => nav.openOn(hostId, { name: 'compose', cwd })}
+                    onOpenPlannerChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
+                    onRefresh={() => fleet.refreshHost(hostId)}
+                    onApiError={onApiError}
+                  />
                   <ProjectList
                     state={hostState}
                     search={search}
@@ -1224,6 +1266,30 @@ export function DesktopShell({
                       onApiError={onApiError}
                     />
                   </Suspense>
+                ) : tab.route.name === 'notes-vault' ? (
+                  (() => {
+                    const vaultRoute = tab.route;
+                    return (
+                      <Suspense fallback={<PageFallback />}>
+                        <NotesVaultPage
+                          vaultId={vaultRoute.vaultId}
+                          {...(vaultRoute.notePath !== undefined ? { notePath: vaultRoute.notePath } : {})}
+                          onSelectNote={(nextPath) =>
+                            nav.openOn(
+                              tab.hostId,
+                              nextPath
+                                ? { name: 'notes-vault', vaultId: vaultRoute.vaultId, notePath: nextPath }
+                                : { name: 'notes-vault', vaultId: vaultRoute.vaultId },
+                            )
+                          }
+                          onComposeInVault={(cwd) => nav.openOn(tab.hostId, { name: 'compose', cwd })}
+                          onOpenPlannerChat={(chatId) => openPermanentTab(tab.hostId, { name: 'planner-chat', chatId })}
+                          onBack={() => closeTab(tab.id)}
+                          onApiError={onApiError}
+                        />
+                      </Suspense>
+                    );
+                  })()
                 ) : (
                   <Suspense fallback={<PageFallback />}>
                     <PlannerAgentEditorPage

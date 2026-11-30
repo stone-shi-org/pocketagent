@@ -17,6 +17,7 @@ import {
 import { UsageBar } from '../components/UsageBar.js';
 import { PocketAgentsSection } from '../components/PocketAgentsSection.js';
 import { ShellSection } from '../components/ShellSection.js';
+import { NotesSection } from '../components/NotesSection.js';
 import { HostGroup } from '../components/HostGroup.js';
 import { HostSheet } from '../components/HostSheet.js';
 import { AddHostDialog } from '../components/AddHostDialog.js';
@@ -55,6 +56,8 @@ interface Props {
   onOpenProviders: () => void;
   /** PA-6: opens one Pocket Agent chat, from the home screen's own "Pocket Agents" section. */
   onOpenPlannerChat: (hostId: string, chatId: string) => void;
+  /** PA-188: opens a Notes vault, from the home screen's "Notes" section. */
+  onOpenVault: (hostId: string, vaultId: string) => void;
   onApiError: (error: unknown) => void;
   onLogout: () => void;
   /** PA-110: the Hub's own view, offered from the host sheet when a Hub serves this page. */
@@ -94,6 +97,7 @@ export function ProjectsPage({
   onOpenPlanner,
   onOpenProviders,
   onOpenPlannerChat,
+  onOpenVault,
   onApiError,
   onLogout,
   onOpenHub,
@@ -274,6 +278,20 @@ export function ProjectsPage({
                   onNewShell={() => setShowShell(hostId)}
                   search={search}
                   liveOnly={liveOnly}
+                />
+                {/* PA-188: "Notes" sits as the fourth home category in the exact
+                    same position on phone and desktop (Pocket Agents → Shell → Notes → Projects). */}
+                <NotesSection
+                  vaults={fleet.vaultsFor(hostId)}
+                  plannerWorkspaces={planner.workspaces}
+                  search={search}
+                  liveOnly={liveOnly}
+                  codeServerBaseUrl={state.host?.codeServerBaseUrl}
+                  onOpenVault={(vaultId) => onOpenVault(hostId, vaultId)}
+                  onComposeInVault={(cwd) => onCompose(hostId, cwd)}
+                  onOpenPlannerChat={(chatId) => onOpenPlannerChat(hostId, chatId)}
+                  onRefresh={() => fleet.refreshHost(hostId)}
+                  onApiError={onApiError}
                 />
                 <ProjectList
                   state={state}

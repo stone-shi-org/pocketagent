@@ -19,6 +19,19 @@ describe('resolveProxyTarget', () => {
     });
   });
 
+  it('proxies Notes vault routes for both default and named hosts (PA-188)', () => {
+    expect(resolveProxyTarget('/api/notes/vaults')).toEqual({
+      kind: 'proxy',
+      hostId: null,
+      upstreamPath: '/api/notes/vaults',
+    });
+    expect(resolveProxyTarget('/h/dev01/api/notes/vaults/v1/note?path=Welcome.md')).toEqual({
+      kind: 'proxy',
+      hostId: 'dev01',
+      upstreamPath: '/api/notes/vaults/v1/note?path=Welcome.md',
+    });
+  });
+
   it("keeps the Hub's own namespaces away from the default host", () => {
     expect(resolveProxyTarget('/api/hub/hosts').kind).toBe('hub');
     expect(resolveProxyTarget('/api/auth/login').kind).toBe('hub');

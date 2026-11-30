@@ -1,6 +1,9 @@
 import { Marked, type Tokens } from 'marked';
 import DOMPurify from 'dompurify';
 import { renderArtifactImage, renderArtifactLink, type ArtifactResolver } from './artifact-refs.js';
+import { createNoteMarked, type NoteRenderContext } from '../notes/note-markdown.js';
+
+export type { NoteRenderContext } from '../notes/note-markdown.js';
 
 /**
  * One configured `marked` per resolver, because `artifact:` references need
@@ -37,25 +40,46 @@ function markedFor(resolve: ArtifactResolver | null): Marked {
 }
 
 /** Markdown to HTML, unsanitized. Exported for tests; render with `renderMarkdown`. */
-export function markdownToHtml(source: string, resolveArtifact: ArtifactResolver | null = null): string {
+export function markdownToHtml(
+  source: string,
+  resolveArtifact: ArtifactResolver | null = null,
+  noteContext: NoteRenderContext | null = null,
+): string {
+  if (noteContext) {
+    return createNoteMarked(noteContext, resolveArtifact).parse(source, { async: false });
+  }
   return markedFor(resolveArtifact).parse(source, { async: false });
 }
 
 /**
- * Render agent prose to HTML.
+ * Render agent prose or vault notes to HTML.
  *
- * The output is model-generated and may contain anything, so it is sanitized
- * before it reaches the DOM — this is untrusted content even though it comes
- * from our own server. `ADD_ATTR: target` lets links open in a new tab without
- * the sanitizer stripping the attribute. `resolveArtifact` turns a Pocket
- * Agent's `artifact:<name>` reference into its artifact route (see
- * `artifact-refs.ts`); the sanitizer still runs over the result.
+ * The output is untrusted content (model-generated or cloned from a git
+ * repository), so it is always sanitized with DOMPurify before it reaches the
+ * DOM. `ADD_ATTR: target` lets links open in a new tab; `data-note-*` and
+ * `data-embed-path` carry wikilink/embed/tag targets for delegated click
+ * handlers in Notes read mode.
  */
-export function renderMarkdown(source: string, resolveArtifact: ArtifactResolver | null = null): string {
-  const html = markdownToHtml(source, resolveArtifact);
+export function renderMarkdown(
+  source: string,
+  resolveArtifact: ArtifactResolver | null = null,
+  noteContext: NoteRenderContext | null = null,
+): string {
+  const html = markdownToHtml(source, resolveArtifact, noteContext);
   return DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
-    ADD_ATTR: ['target', 'rel', 'loading'],
+    ADD_ATTR: [
+      'target',
+      'rel',
+      'loading',
+      'id',
+      'width',
+      'data-note-path',
+      'data-note-heading',
+      'data-note-create',
+      'data-note-tag',
+      'data-embed-path',
+    ],
     FORBID_TAGS: ['style', 'form', 'input', 'button'],
     FORBID_ATTR: ['style', 'onerror', 'onload'],
   });

@@ -31,6 +31,10 @@ describe('tabIdFor', () => {
     // PA-178: a shared browser is its own tab, one per browser per host.
     expect(tabIdFor({ name: 'browser', browserId: 'pocket-a1' }, H)).toBe('b:local:pocket-a1');
     expect(tabIdFor({ name: 'browser', browserId: 'pocket-a1' }, 'dev02')).toBe('b:dev02:pocket-a1');
+    // PA-188: each Notes vault is its own tab per host; switching notes inside it shares the tab.
+    expect(tabIdFor({ name: 'notes-vault', vaultId: 'v1' }, H)).toBe('n:local:v1');
+    expect(tabIdFor({ name: 'notes-vault', vaultId: 'v1', notePath: 'Welcome.md' }, H)).toBe('n:local:v1');
+    expect(tabIdFor({ name: 'notes-vault', vaultId: 'v1' }, 'dev02')).toBe('n:dev02:v1');
   });
 
   it('maps every admin-page route to the same fixed sentinel id (PA-36 round 2)', () => {
