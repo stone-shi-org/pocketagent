@@ -49,7 +49,12 @@ import {
 } from '../notes/chat-panel-pref.js';
 import { preserveCursorPosition } from '../notes/cursor.js';
 import { parseFrontmatter, type FrontmatterProperty } from '../notes/frontmatter.js';
-import { classifyVaultEvent } from '../notes/live-reload.js';
+import {
+  classifyVaultEvent,
+  reconcileDeferredEventsAfterSave,
+  type DeferredActiveVaultEvent,
+  type LiveReloadAction,
+} from '../notes/live-reload.js';
 import {
   extractTextareaSelection,
   locateSelectionLinesInMarkdown,
@@ -279,6 +284,8 @@ export function NotesVaultPage({
   const activePathRef = useRef<string | null>(null);
   const activeTagRef = useRef<string | null>(null);
   const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
+  const deferredActiveEventsRef = useRef<DeferredActiveVaultEvent[]>([]);
+  const applyLiveReloadActionsRef = useRef<(actions: readonly LiveReloadAction[]) => void>(() => undefined);
   const needsResaveRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const treeRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -479,16 +486,20 @@ export function NotesVaultPage({
       setSaveError(null);
 
       const promise = (async (): Promise<boolean> => {
+        let saveSucceeded = false;
+        let conflictVersion: string | null = null;
         try {
           const res = await api.saveNote(vaultId, {
             path: targetPath,
             content: contentToSave,
             baseVersion,
           });
+          saveSucceeded = true;
           // Only update state if we're still on the same note.
           if (activePathRef.current === targetPath) {
             versionRef.current = res.version;
             savedContentRef.current = contentToSave;
+            conflictRef.current = false;
             setConflict(null);
             setCompareOpen(false);
             setCompareDiskContent(null);
@@ -506,32 +517,54 @@ export function NotesVaultPage({
           }
           void loadLinkIndexData();
           scheduleBacklinksRefresh();
-          return true;
         } catch (err) {
           onApiError(err);
           if (activePathRef.current === targetPath) {
             if (err instanceof ApiError && err.status === 409 && err.code === 'version_conflict') {
+              conflictVersion = err.conflict?.currentVersion ?? null;
+              conflictRef.current = true;
               setConflict({
                 kind: 'modified',
                 message: err.message,
                 ...(err.conflict ? { detail: err.conflict } : {}),
               });
               setSaveState('conflict');
-              return false;
+            } else {
+              setSaveError(err instanceof ApiError ? err.message : 'Could not save note.');
+              setSaveState('error');
             }
-            setSaveError(err instanceof ApiError ? err.message : 'Could not save note.');
-            setSaveState('error');
           }
-          return false;
         } finally {
           inFlightSaveRef.current = null;
-          if (needsResaveRef.current && !conflictRef.current && activePathRef.current === targetPath) {
-            needsResaveRef.current = false;
-            if (draftRef.current !== savedContentRef.current) {
-              void runSave();
+        }
+
+        if (activePathRef.current === targetPath) {
+          const deferred = deferredActiveEventsRef.current.splice(0);
+          if (deferred.length > 0) {
+            const replayActions = reconcileDeferredEventsAfterSave(deferred, {
+              activePath: targetPath,
+              settledVersion: versionRef.current,
+              savedFromVersion: saveSucceeded ? baseVersion : null,
+              conflictVersion,
+              isDirty: draftRef.current !== savedContentRef.current || conflictRef.current,
+              embeddedPaths: embeddedTargetsRef.current,
+            });
+            if (replayActions.length > 0) {
+              applyLiveReloadActionsRef.current(replayActions);
             }
           }
         }
+
+        if (conflictRef.current) {
+          needsResaveRef.current = false;
+        } else if (needsResaveRef.current && activePathRef.current === targetPath) {
+          needsResaveRef.current = false;
+          if (draftRef.current !== savedContentRef.current) {
+            void runSave();
+          }
+        }
+
+        return saveSucceeded && !conflictRef.current;
       })();
 
       inFlightSaveRef.current = promise;
@@ -544,6 +577,8 @@ export function NotesVaultPage({
   const loadActiveFile = useCallback(
     async (targetPath: string, initialMode?: NoteViewMode) => {
       cancelDebounce();
+      deferredActiveEventsRef.current = [];
+      conflictRef.current = false;
       setLoadingNote(true);
       setNoteError(null);
       setSaveError(null);
@@ -658,6 +693,7 @@ export function NotesVaultPage({
       ) {
         if (loaded.version !== versionRef.current) {
           cancelDebounce();
+          conflictRef.current = true;
           setCompareDiskContent(loaded.content);
           setConflict({
             kind: 'modified',
@@ -675,6 +711,8 @@ export function NotesVaultPage({
       }
 
       cancelDebounce();
+      deferredActiveEventsRef.current = [];
+      conflictRef.current = false;
       setDoc(loaded);
       setDraft(loaded.content);
       draftRef.current = loaded.content;
@@ -755,7 +793,15 @@ export function NotesVaultPage({
   const syncActiveNoteWithDisk = useCallback(async () => {
     const targetPath = activePathRef.current;
     if (!targetPath || !isMarkdownPath(targetPath)) return;
-    if (inFlightSaveRef.current) return;
+    if (inFlightSaveRef.current) {
+      deferredActiveEventsRef.current.push({
+        type: 'vault_resync',
+        vaultId,
+        changedAt: Date.now(),
+        reason: 'Re-check deferred until in-flight save settles',
+      });
+      return;
+    }
     const isDirty = draftRef.current !== savedContentRef.current || conflictRef.current;
     try {
       const latest = await api.readNote(vaultId, targetPath);
@@ -763,6 +809,7 @@ export function NotesVaultPage({
       if (versionRef.current && latest.version === versionRef.current) return;
       if (isDirty) {
         cancelDebounce();
+        conflictRef.current = true;
         setCompareDiskContent(latest.content);
         setConflict({
           kind: 'modified',
@@ -782,6 +829,7 @@ export function NotesVaultPage({
       if (err instanceof ApiError && err.status === 404 && activePathRef.current === targetPath) {
         if (isDirty) {
           cancelDebounce();
+          conflictRef.current = true;
           setConflict({ kind: 'deleted', actorLabel: 'external', changedAt: Date.now() });
           setSaveState('conflict');
         } else {
@@ -791,17 +839,8 @@ export function NotesVaultPage({
     }
   }, [api, vaultId, cancelDebounce, reloadActiveNoteInPlace]);
 
-  const handleVaultEvent = useCallback(
-    (event: NoteVaultEvent) => {
-      const isDirty = draftRef.current !== savedContentRef.current || conflictRef.current;
-      const actions = classifyVaultEvent(event, {
-        activePath: activePathRef.current,
-        currentVersion: versionRef.current,
-        isDirty,
-        inFlightSave: inFlightSaveRef.current !== null,
-        embeddedPaths: embeddedTargetsRef.current,
-      });
-
+  const applyLiveReloadActions = useCallback(
+    (actions: readonly LiveReloadAction[]) => {
       for (const action of actions) {
         switch (action.kind) {
           case 'update_watcher_status':
@@ -832,12 +871,17 @@ export function NotesVaultPage({
             });
             break;
 
+          case 'defer_until_save_settles':
+            deferredActiveEventsRef.current.push(action.event);
+            break;
+
           case 'reload_active_in_place':
             void reloadActiveNoteInPlace(action.path, false);
             break;
 
           case 'show_modified_conflict':
             cancelDebounce();
+            conflictRef.current = true;
             setConflict({
               kind: 'modified',
               message: `Changed by ${action.detail.actorLabel} at ${formatTime(action.detail.changedAt)}.`,
@@ -865,6 +909,7 @@ export function NotesVaultPage({
 
           case 'show_renamed_conflict':
             cancelDebounce();
+            conflictRef.current = true;
             setConflict({
               kind: 'renamed',
               fromPath: action.fromPath,
@@ -880,6 +925,7 @@ export function NotesVaultPage({
 
           case 'show_deleted_conflict':
             cancelDebounce();
+            conflictRef.current = true;
             setConflict({
               kind: 'deleted',
               actorLabel: action.actorLabel,
@@ -906,6 +952,22 @@ export function NotesVaultPage({
       scheduleTreeRefresh,
       syncActiveNoteWithDisk,
     ],
+  );
+  applyLiveReloadActionsRef.current = applyLiveReloadActions;
+
+  const handleVaultEvent = useCallback(
+    (event: NoteVaultEvent) => {
+      const isDirty = draftRef.current !== savedContentRef.current || conflictRef.current;
+      const actions = classifyVaultEvent(event, {
+        activePath: activePathRef.current,
+        currentVersion: versionRef.current,
+        isDirty,
+        inFlightSave: inFlightSaveRef.current !== null,
+        embeddedPaths: embeddedTargetsRef.current,
+      });
+      applyLiveReloadActions(actions);
+    },
+    [applyLiveReloadActions],
   );
 
   useVaultEvents({
@@ -994,6 +1056,8 @@ export function NotesVaultPage({
     }
     if (!notePath) {
       cancelDebounce();
+      deferredActiveEventsRef.current = [];
+      conflictRef.current = false;
       activePathRef.current = null;
       versionRef.current = null;
       savedContentRef.current = '';

@@ -6,9 +6,9 @@ export const DEFAULT_WATCH_DEBOUNCE_MS = 200;
 export const DEFAULT_WATCH_MAX_WAIT_MS = 750;
 export const DEFAULT_DEGRADED_RESCAN_INTERVAL_MS = 15_000;
 export const DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS = 60_000;
+export const DEFAULT_MAX_WATCH_DEPTH = 16;
+export const DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE = 5_000;
 const MAX_HINTED_PATHS = 500;
-const MAX_WATCH_DEPTH = 16;
-const MAX_WATCHED_DIRS_PER_WORKSPACE = 5_000;
 
 export type WatchFn = (
   filename: fs.PathLike,
@@ -21,6 +21,10 @@ export interface WorkspaceWatcherManagerOptions {
   maxWaitMs?: number;
   degradedRescanIntervalMs?: number;
   backstopSweepIntervalMs?: number;
+  /** Maximum directory nesting depth watched in `per_dir` mode before degrading visibly (default 16). */
+  maxWatchDepth?: number;
+  /** Maximum watched directories per workspace in `per_dir` mode before degrading visibly (default 5_000). */
+  maxWatchedDirs?: number;
   /**
    * Force per-directory non-recursive watching (default `true` on Linux).
    * Why: on Linux, `fs.watch(root, { recursive: true })` walks every directory
@@ -63,7 +67,12 @@ function extractErrorCode(err: unknown): string {
   return 'WATCH_ERROR';
 }
 
-function formatDegradedMessage(err: unknown, errorCode: string, rescanIntervalMs: number): string {
+function formatDegradedMessage(
+  err: unknown,
+  errorCode: string,
+  rescanIntervalMs: number,
+  limits: { maxWatchDepth: number; maxWatchedDirs: number },
+): string {
   const every = formatSeconds(rescanIntervalMs);
   if (errorCode === 'ENOSPC') {
     return (
@@ -74,6 +83,18 @@ function formatDegradedMessage(err: unknown, errorCode: string, rescanIntervalMs
   if (errorCode === 'EMFILE' || errorCode === 'ENFILE') {
     return (
       `File watcher hit the open descriptor / inotify instance limit (${errorCode}). ` +
+      `Falling back to periodic rescans (every ${every}).`
+    );
+  }
+  if (errorCode === 'WATCH_DEPTH_LIMIT') {
+    return (
+      `Live file watcher disabled: folder nesting exceeds ${limits.maxWatchDepth} levels (${errorCode}). ` +
+      `Falling back to periodic rescans (every ${every}).`
+    );
+  }
+  if (errorCode === 'WATCH_DIR_LIMIT') {
+    return (
+      `Live file watcher disabled: folder count exceeds ${limits.maxWatchedDirs} directories (${errorCode}). ` +
       `Falling back to periodic rescans (every ${every}).`
     );
   }
@@ -99,6 +120,8 @@ export class WorkspaceWatcherManager {
   private readonly maxWaitMs: number;
   private readonly degradedRescanIntervalMs: number;
   private readonly backstopSweepIntervalMs: number;
+  private readonly maxWatchDepth: number;
+  private readonly maxWatchedDirs: number;
   private readonly usePerDirWatch: boolean;
   private readonly watchFn: WatchFn;
   private readonly isIgnoredName: (name: string) => boolean;
@@ -121,6 +144,8 @@ export class WorkspaceWatcherManager {
       1_000,
       opts.backstopSweepIntervalMs ?? DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS,
     );
+    this.maxWatchDepth = Math.max(1, opts.maxWatchDepth ?? DEFAULT_MAX_WATCH_DEPTH);
+    this.maxWatchedDirs = Math.max(1, opts.maxWatchedDirs ?? DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE);
     this.usePerDirWatch = opts.forcePerDirWatch ?? process.platform === 'linux';
     this.watchFn = opts.watchFn ?? defaultWatchFn;
     this.isIgnoredName = opts.isIgnoredName;
@@ -298,10 +323,28 @@ export class WorkspaceWatcherManager {
     depth: number,
   ): void {
     if (this.closed || entry.status.state !== 'watching') return;
-    if (depth > MAX_WATCH_DEPTH) return;
-    if (entry.dirWatchers.size >= MAX_WATCHED_DIRS_PER_WORKSPACE) return;
+    if (depth > this.maxWatchDepth) {
+      this.degrade(
+        entry,
+        Object.assign(
+          new Error(`Folder nesting exceeds ${this.maxWatchDepth} levels (${relPrefix || dirAbs})`),
+          { code: 'WATCH_DEPTH_LIMIT' },
+        ),
+      );
+      return;
+    }
 
     if (!entry.dirWatchers.has(dirAbs)) {
+      if (entry.dirWatchers.size >= this.maxWatchedDirs) {
+        this.degrade(
+          entry,
+          Object.assign(
+            new Error(`Watched folder count exceeds ${this.maxWatchedDirs} directories`),
+            { code: 'WATCH_DIR_LIMIT' },
+          ),
+        );
+        return;
+      }
       if (!this.attachSingleDir(entry, dirAbs, relPrefix)) {
         return;
       }
@@ -316,7 +359,6 @@ export class WorkspaceWatcherManager {
 
     for (const d of dirents) {
       if (entry.status.state !== 'watching') return;
-      if (entry.dirWatchers.size >= MAX_WATCHED_DIRS_PER_WORKSPACE) return;
       if (this.isIgnoredName(d.name)) continue;
       if (d.isSymbolicLink()) continue;
       if (!d.isDirectory()) continue;
@@ -466,7 +508,10 @@ export class WorkspaceWatcherManager {
     this.closeEntryWatchers(entry);
 
     const errorCode = extractErrorCode(err);
-    const message = formatDegradedMessage(err, errorCode, this.degradedRescanIntervalMs);
+    const message = formatDegradedMessage(err, errorCode, this.degradedRescanIntervalMs, {
+      maxWatchDepth: this.maxWatchDepth,
+      maxWatchedDirs: this.maxWatchedDirs,
+    });
     const now = Date.now();
     entry.mode = 'polling';
     entry.status = {

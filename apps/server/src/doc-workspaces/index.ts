@@ -661,11 +661,17 @@ export interface DocWorkspaceServiceOptions {
   logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   /** Enable fs.watch + periodic sweep (default true). */
   enableWatchers?: boolean;
-  /** PA-189: Optional watcher tuning / test injection seam (debounce, maxWait, degraded poll interval, watchFn). */
+  /** PA-189: Optional watcher tuning / test injection seam (debounce, maxWait, degraded poll interval, limits, watchFn). */
   watcherOptions?: Partial<
     Pick<
       WorkspaceWatcherManagerOptions,
-      'debounceMs' | 'maxWaitMs' | 'degradedRescanIntervalMs' | 'forcePerDirWatch' | 'watchFn'
+      | 'debounceMs'
+      | 'maxWaitMs'
+      | 'degradedRescanIntervalMs'
+      | 'maxWatchDepth'
+      | 'maxWatchedDirs'
+      | 'forcePerDirWatch'
+      | 'watchFn'
     >
   >;
   /** Retention days before thinning to daily versions (default 30). */
@@ -2277,6 +2283,40 @@ export class DocWorkspaceService {
       }
     }
 
+    const truncatedDeletedHints: DocFileRow[] = [];
+    if (walked.truncated && hintedPaths && hintedPaths.size > 0) {
+      // Even when a full directory walk hits its entry cap, targeted watcher hints
+      // for files past the cap should still reindex (or prune that exact deleted file)
+      // without touching any unwalked rows.
+      const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
+      for (const rawHint of hintedPaths) {
+        let relPath: string;
+        try {
+          relPath = normalizeWorkspaceRelPath(rawHint);
+        } catch {
+          continue;
+        }
+        if (!relPath || seenFiles.has(relPath) || seenDirs.has(relPath)) continue;
+        if (isProtectedWorkspacePath(relPath)) continue;
+        if (ws.kind === 'notes' && isHiddenWorkspacePath(relPath)) continue;
+        const absPath = path.join(realRoot, ...relPath.split('/'));
+        const relCheck = path.relative(realRoot, absPath);
+        if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+        try {
+          const stat = fs.lstatSync(absPath);
+          if (!stat.isSymbolicLink() && stat.isFile() && !isGitIgnored(relPath, false)) {
+            seenFiles.add(relPath);
+            staleFiles.push({ relPath, forceHashCheck: true });
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            const oldRow = rowByPath.get(relPath);
+            if (oldRow) truncatedDeletedHints.push(oldRow);
+          }
+        }
+      }
+    }
+
     if (staleFiles.length > 0) {
       this.scanProgress.set(workspaceId, {
         total: staleFiles.length,
@@ -2350,41 +2390,11 @@ export class DocWorkspaceService {
     this.scanProgress.delete(workspaceId);
 
     // Prune deleted paths after processing new/renamed files so rename sha256 reuse succeeds first.
-    // Never prune when the walk was truncated: unseen rows still exist on disk beyond the cap.
+    // Never prune unseen rows when the walk was truncated: they still exist on disk beyond the cap.
     if (!walked.truncated) {
       for (const oldRow of existingRows) {
         if (!seenFiles.has(oldRow.rel_path)) {
-          // Check if this row was already pruned as a move by pruneMovedRowsWithSameHash.
-          const stillInDb = this.getDocFileRow(workspaceId, oldRow.rel_path);
-          if (stillInDb) {
-            if (this.isVersionStoreAvailable(workspaceId) && fs.existsSync(this.versionBlobPath(workspaceId, oldRow.sha256))) {
-              this.insertVersionRow({
-                workspaceId,
-                relPath: oldRow.rel_path,
-                sha256: oldRow.sha256,
-                prevSha256: oldRow.sha256,
-                fromRelPath: null,
-                size: oldRow.size,
-                actor: { kind: 'external' },
-                summary: `Moved to trash (${oldRow.rel_path})`,
-                tombstone: true,
-              });
-            }
-            this.db
-              .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?')
-              .run(workspaceId, oldRow.rel_path);
-            this.db
-              .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
-              .run(workspaceId, oldRow.rel_path);
-            batchEvents.push({
-              type: 'file_deleted',
-              vaultId: workspaceId,
-              path: oldRow.rel_path,
-              actor: 'external',
-              actorLabel: 'external',
-              changedAt: Date.now(),
-            });
-          }
+          this.pruneDeletedFileRow(workspaceId, oldRow, batchEvents);
         }
       }
     } else {
@@ -2392,24 +2402,30 @@ export class DocWorkspaceService {
         { workspaceId, maxEntries: walked.maxEntries, seen: walked.items.length },
         'workspace walk truncated; skipping missing-file prune to avoid false tombstones',
       );
+      for (const oldRow of truncatedDeletedHints) {
+        this.pruneDeletedFileRow(workspaceId, oldRow, batchEvents);
+      }
     }
 
     // Track external empty-directory additions/removals so the file tree stays in sync.
-    const prevDirs = this.knownDirsByWorkspace.get(workspaceId);
+    // Skip when truncated so a partial directory prefix never causes spurious `tree_changed` churn.
     let dirsChanged = false;
-    if (prevDirs) {
-      if (prevDirs.size !== seenDirs.size) {
-        dirsChanged = true;
-      } else {
-        for (const d of seenDirs) {
-          if (!prevDirs.has(d)) {
-            dirsChanged = true;
-            break;
+    if (!walked.truncated) {
+      const prevDirs = this.knownDirsByWorkspace.get(workspaceId);
+      if (prevDirs) {
+        if (prevDirs.size !== seenDirs.size) {
+          dirsChanged = true;
+        } else {
+          for (const d of seenDirs) {
+            if (!prevDirs.has(d)) {
+              dirsChanged = true;
+              break;
+            }
           }
         }
       }
+      this.knownDirsByWorkspace.set(workspaceId, seenDirs);
     }
-    this.knownDirsByWorkspace.set(workspaceId, seenDirs);
 
     this.watcherManager.syncDirectories(workspaceId);
     this.watcherManager.markScanCompleted(workspaceId);
@@ -2438,6 +2454,43 @@ export class DocWorkspaceService {
     if (latestWs && latestWs.indexMode === 'embeddings') {
       void this.scheduleEmbeddingPass(workspaceId);
     }
+  }
+
+  private pruneDeletedFileRow(
+    workspaceId: string,
+    oldRow: DocFileRow,
+    batchEvents: NoteVaultEvent[],
+  ): void {
+    // Check if this row was already pruned as a move by pruneMovedRowsWithSameHash.
+    const stillInDb = this.getDocFileRow(workspaceId, oldRow.rel_path);
+    if (!stillInDb) return;
+    if (this.isVersionStoreAvailable(workspaceId) && fs.existsSync(this.versionBlobPath(workspaceId, oldRow.sha256))) {
+      this.insertVersionRow({
+        workspaceId,
+        relPath: oldRow.rel_path,
+        sha256: oldRow.sha256,
+        prevSha256: oldRow.sha256,
+        fromRelPath: null,
+        size: oldRow.size,
+        actor: { kind: 'external' },
+        summary: `Moved to trash (${oldRow.rel_path})`,
+        tombstone: true,
+      });
+    }
+    this.db
+      .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?')
+      .run(workspaceId, oldRow.rel_path);
+    this.db
+      .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
+      .run(workspaceId, oldRow.rel_path);
+    batchEvents.push({
+      type: 'file_deleted',
+      vaultId: workspaceId,
+      path: oldRow.rel_path,
+      actor: 'external',
+      actorLabel: 'external',
+      changedAt: Date.now(),
+    });
   }
 
   // ---- Directory Walk & Ignore Filtering ------------------------------------

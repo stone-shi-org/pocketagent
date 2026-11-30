@@ -2449,13 +2449,18 @@ watches only to non-ignored directories (skipping `.git/`, `.obsidian/`, `.workt
 while macOS/Windows use a single native recursive handle with segment filtering. Events are
 trailing-debounced (`200 ms`, bounded `maxWaitMs = 750 ms`) with hinted relative paths; triggers
 arriving while a scan is in flight queue one follow-up pass (`pendingRescans`) rather than dropping
-bursts. On `ENOSPC`/`EMFILE`/`EACCES`/`ENOTSUP` or runtime watcher `'error'`, all handles close
-cleanly, `VaultWatcherStatus` transitions to `state: 'degraded'` (`mode: 'polling'`, error code +
-actionable message), a `15 s` periodic rescan timer takes over (never a silent stop), and
+bursts. On `ENOSPC`/`EMFILE`/`EACCES`/`ENOTSUP`, runtime watcher `'error'`, or exceeding the
+per-workspace watch depth (`DEFAULT_MAX_WATCH_DEPTH = 16`, `WATCH_DEPTH_LIMIT`) or watched-folder
+count (`DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE = 5_000`, `WATCH_DIR_LIMIT`) limits, all handles
+close cleanly, `VaultWatcherStatus` transitions to `state: 'degraded'` (`mode: 'polling'`, error
+code + actionable message), a `15 s` periodic rescan timer takes over (never a silent stop), and
 `POST /api/notes/vaults/:id/rescan` triggers an immediate rescan and retries live watching.
 Reconciled changes run through `ensureFileFresh` (reindexing `doc_chunks`/FTS5, scheduling
 embeddings when `indexMode === 'embeddings'`, recording `'external'` versions/moves/tombstones, and
-exposing `onWorkspaceEvents` for the Notes 6 link & tag index). Vault-scoped events
+exposing `onWorkspaceEvents` for the Notes 6 link & tag index); when a vault exceeds the walk entry
+cap (`walked.truncated`), `runBackgroundScan` skips missing-file pruning and directory-diff churn so
+no false `file_deleted` events or tombstones are emitted while still honoring targeted watcher hints
+for files past the cap. Vault-scoped events
 (`connected`, `file_changed`, `file_deleted`, `file_renamed`, `tree_changed`, `watcher_status`,
 `vault_resync`) stream over SSE at `GET /api/notes/vaults/:id/events` (`openSseStream` with `15 s`
 heartbeats and a `preClose` shutdown hook; zero `PROTOCOL_VERSION` bump; proxied unbuffered through
@@ -2470,13 +2475,15 @@ and nested notes (with cycle/depth protection and live cache invalidation on edi
 YAML frontmatter rendered as a Properties card, and unresolved links rendered as "create note" links
 honoring `.obsidian/app.json`. Plain edit mode provides a Read/Edit toggle and debounced autosave
 sending `baseVersion`. Over `useVaultEvents` (`live-reload.ts`, `cursor.ts`), clean open notes reload
-in place preserving scroll and cursor/selection; dirty open notes never reload or merge silently —
-autosave cancels and a `"Changed by [actor] at [time]"` banner offers **Reload**, **Keep mine**
-(saves with the new `baseVersion`), or **Compare** (`NoteCompareView` unified diff via
-`apps/web/src/agent/diff.ts`). The file tree updates live via coalesced refreshes without collapsing
-expanded folders, and degraded watcher status surfaces as a visible topbar pill/banner inside the
-vault and a badge in `NotesSection`. Deletes route through the doc version store tombstone so notes
-and folders are restorable from the vault's Trash view.
+in place preserving scroll and cursor/selection; active-note events arriving while a `PUT` save is in
+flight are deferred and reconciled via `reconcileDeferredEventsAfterSave` once the `PUT` settles so
+an outside edit landing after our save (before the HTTP response returns) is never dropped; dirty
+open notes never reload or merge silently — autosave cancels and a `"Changed by [actor] at [time]"`
+banner offers **Reload**, **Keep mine** (saves with the new `baseVersion`), or **Compare**
+(`NoteCompareView` unified diff via `apps/web/src/agent/diff.ts`). The file tree updates live via
+coalesced refreshes without collapsing expanded folders, and degraded watcher status surfaces as a
+visible topbar pill/banner inside the vault and a badge in `NotesSection`. Deletes route through the
+doc version store tombstone so notes and folders are restorable from the vault's Trash view.
 
 **Per-vault git sync engine, conflicts, and opt-in worktrees (PA-190).**
 `apps/server/src/notes/sync.ts` (`NotesSyncService`, durable state in `note_vault_sync`) makes each
@@ -4439,14 +4446,20 @@ These are load-bearing. Several were bugs first.
   comparing the on-disk `sha256` against the latest `doc_file_versions` row). Asserted in
   `apps/server/tests/notes-vaults.test.ts` and `apps/server/tests/obsidian-config.test.ts`.
 - **Notes vault watchers ignore `.git/`/`.obsidian/`/`.worktrees/`, degrade visibly on Linux
-  `inotify` limits, never silently merge unsaved edits, and close SSE streams in `preClose`**
+  `inotify` and depth/folder-count limits, never emit false deletes on truncated walks, never
+  silently merge unsaved edits or drop events mid-save, and close SSE streams in `preClose`**
   (PA-189). `WorkspaceWatcherManager` (`apps/server/src/doc-workspaces/watcher.ts`) uses
   per-directory non-recursive watches on Linux so `.git/objects/*` never consumes inotify watches,
   and transitions to `state: 'degraded'` (`mode: 'polling'`) with a periodic rescan timer and
-  surfaced `VaultWatcherStatus` on `ENOSPC`/`EMFILE`/watch errors rather than silently stopping.
-  `GET /api/notes/vaults/:id/events` registers an app `preClose` hook so graceful restarts never hang
-  on open SSE streams. In the editor (`apps/web/src/notes/live-reload.ts`), dirty drafts are never
-  overwritten or silently merged when outside edits arrive (even if typing begins mid-reload fetch).
+  surfaced `VaultWatcherStatus` on `ENOSPC`/`EMFILE`/watch errors as well as depth (`> 16`,
+  `WATCH_DEPTH_LIMIT`) and watched-folder count (`> 5,000`, `WATCH_DIR_LIMIT`) limits rather than
+  silently skipping subfolders; `POST /api/notes/vaults/:id/rescan` recovers to live watching once
+  limits clear. `runBackgroundScan` skips missing-file pruning when `walked.truncated` is true so
+  large vaults never suffer false `file_deleted` events or tombstones. `GET /api/notes/vaults/:id/events`
+  registers an app `preClose` hook so graceful restarts never hang on open SSE streams. In the editor
+  (`apps/web/src/notes/live-reload.ts`), dirty drafts are never overwritten or silently merged when
+  outside edits arrive (even if typing begins mid-reload fetch), and active-note events arriving
+  during an in-flight `PUT` are deferred and reconciled on settlement (`reconcileDeferredEventsAfterSave`).
   Asserted in `apps/server/tests/notes-watcher.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
   `apps/web/src/notes/cursor.test.ts`, and `apps/web/src/notes/live-reload.test.ts`.
 - **Notes git sync never runs mid-turn, never force-pushes, never auto-resolves conflicts, never

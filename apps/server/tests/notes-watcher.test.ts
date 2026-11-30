@@ -11,7 +11,11 @@ import type {
   NoteVaultListResponse,
   RescanVaultResponse,
 } from '@pocketagent/protocol';
-import type { WatchFn } from '../src/doc-workspaces/watcher.js';
+import {
+  DEFAULT_MAX_WATCH_DEPTH,
+  DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE,
+  type WatchFn,
+} from '../src/doc-workspaces/watcher.js';
 import { createTestApp, type TestApp } from './helpers.js';
 
 function git(cwd: string, args: string[]): string {
@@ -627,5 +631,265 @@ describe('Notes 2: File watcher, reindex on outside edits, and live SSE events (
     await cleanupFn();
     expect(Date.now() - closeStart).toBeLessThan(3_000);
     sse.close();
+  });
+
+  it('degrades visibly on depth limit (WATCH_DEPTH_LIMIT), keeps polling deep edits, and recovers via rescan', async () => {
+    expect(DEFAULT_MAX_WATCH_DEPTH).toBe(16);
+    expect(DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE).toBe(5_000);
+
+    const { t, baseUrl } = await bootListeningApp({
+      docWorkspaceWatcherOptions: {
+        debounceMs: 50,
+        maxWaitMs: 150,
+        degradedRescanIntervalMs: 200,
+        maxWatchDepth: 3,
+        forcePerDirWatch: true,
+      },
+    });
+
+    // 1. Create a vault and populate up to the exact depth limit (3); watcher stays healthy ('watching').
+    const createRes = await fetch(`${baseUrl}/api/notes/vaults`, {
+      method: 'POST',
+      headers: { cookie: t.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'new', name: 'Depth Vault', parentDir: t.workspaceRoot }),
+    });
+    expect(createRes.status).toBe(201);
+    const vault = (await createRes.json()) as NoteVaultInfo;
+    const existingDir = vault.path;
+    fs.mkdirSync(path.join(existingDir, 'd1', 'd2', 'd3'), { recursive: true });
+    fs.writeFileSync(path.join(existingDir, 'd1', 'd2', 'd3', 'ok.md'), '# Depth 3\n');
+    await t.context.docWorkspaces.rescanAndRetryWatcher(vault.id);
+    expect(t.context.docWorkspaces.getWatcherStatus(vault.id).state).toBe('watching');
+    expect(t.context.docWorkspaces.getWatcherStatus(vault.id).errorCode).toBeNull();
+
+    const sse = await openVaultSse(baseUrl, t.cookie, vault.id);
+    cleanups.push(async () => sse.close());
+    const connected = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'connected' }> => e.type === 'connected',
+    );
+    expect(connected.watcherStatus.state).toBe('watching');
+
+    // 2. Creating depth 4 (exceeds maxWatchDepth=3) degrades visibly instead of silently skipping.
+    const deepDir = path.join(existingDir, 'd1', 'd2', 'd3', 'd4');
+    fs.mkdirSync(deepDir, { recursive: true });
+
+    const degradedEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'watcher_status' }> =>
+        e.type === 'watcher_status' && e.status.state === 'degraded',
+      3_000,
+    );
+    expect(degradedEvt.status.mode).toBe('polling');
+    expect(degradedEvt.status.errorCode).toBe('WATCH_DEPTH_LIMIT');
+    expect(degradedEvt.status.message).toContain('3');
+
+    // Vault list reports degraded watcher status too.
+    const listRes = await fetch(`${baseUrl}/api/notes/vaults`, { headers: { cookie: t.cookie } });
+    const list = (await listRes.json()) as NoteVaultListResponse;
+    const listed = list.vaults.find((v) => v.id === vault.id);
+    expect(listed?.watcherStatus?.state).toBe('degraded');
+    expect(listed?.watcherStatus?.errorCode).toBe('WATCH_DEPTH_LIMIT');
+
+    // 3. While degraded, periodic polling rescans still detect edits inside the deep folder.
+    fs.writeFileSync(path.join(deepDir, 'deep-note.md'), '# Deep\n\nFound via polling depthfallbacktoken.\n');
+    const deepEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'file_changed' }> =>
+        e.type === 'file_changed' && e.path === 'd1/d2/d3/d4/deep-note.md',
+      3_000,
+    );
+    expect(deepEvt.created).toBe(true);
+
+    // 4. Retrying while the deep folder still exists keeps the watcher degraded visibly.
+    const stillBadRes = await fetch(`${baseUrl}/api/notes/vaults/${vault.id}/rescan`, {
+      method: 'POST',
+      headers: { cookie: t.cookie },
+    });
+    expect(stillBadRes.status).toBe(200);
+    const stillBadBody = (await stillBadRes.json()) as RescanVaultResponse;
+    expect(stillBadBody.watcherStatus.state).toBe('degraded');
+    expect(stillBadBody.watcherStatus.errorCode).toBe('WATCH_DEPTH_LIMIT');
+
+    // 5. Removing the deep folder and rescanning recovers back to live watching.
+    fs.rmSync(deepDir, { recursive: true, force: true });
+    const recoverRes = await fetch(`${baseUrl}/api/notes/vaults/${vault.id}/rescan`, {
+      method: 'POST',
+      headers: { cookie: t.cookie },
+    });
+    expect(recoverRes.status).toBe(200);
+    const recoverBody = (await recoverRes.json()) as RescanVaultResponse;
+    expect(recoverBody.watcherStatus.state).toBe('watching');
+    expect(recoverBody.watcherStatus.errorCode).toBeNull();
+
+    const recoveredEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'watcher_status' }> =>
+        e.type === 'watcher_status' && e.status.state === 'watching',
+      2_000,
+    );
+    expect(recoveredEvt.status.errorCode).toBeNull();
+
+    // Verify live watching works again after recovery.
+    fs.writeFileSync(path.join(existingDir, 'd1', 'd2', 'd3', 'ok.md'), '# Depth 3\n\nRecovered live edit.\n');
+    const liveEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'file_changed' }> =>
+        e.type === 'file_changed' && e.path === 'd1/d2/d3/ok.md' && !e.created,
+      2_000,
+    );
+    expect(liveEvt.actor).toBe('external');
+  });
+
+  it('degrades visibly on folder-count limit (WATCH_DIR_LIMIT), starts degraded when over cap, and recovers via rescan', async () => {
+    const { t, baseUrl } = await bootListeningApp({
+      docWorkspaceWatcherOptions: {
+        debounceMs: 50,
+        maxWaitMs: 150,
+        degradedRescanIntervalMs: 200,
+        maxWatchedDirs: 3, // root + 2 subdirs = 3 (exact limit stays watching)
+        forcePerDirWatch: true,
+      },
+    });
+
+    // 1. Vault already exceeding maxWatchedDirs (root + 3 subdirs = 4 > 3) starts degraded immediately.
+    const preOverDir = path.join(t.workspaceRoot, 'pre-over-dir-limit');
+    fs.mkdirSync(path.join(preOverDir, 'a'), { recursive: true });
+    fs.mkdirSync(path.join(preOverDir, 'b'), { recursive: true });
+    fs.mkdirSync(path.join(preOverDir, 'c'), { recursive: true });
+    const preVault = t.context.docWorkspaces.create({
+      name: 'Pre Over Vault',
+      path: preOverDir,
+      kind: 'notes',
+    });
+    expect(preVault.watcherStatus?.state).toBe('degraded');
+    expect(preVault.watcherStatus?.errorCode).toBe('WATCH_DIR_LIMIT');
+    expect(preVault.watcherStatus?.message).toContain('3');
+
+    // 2. Vault at exact maxWatchedDirs (root + 2 subdirs = 3) starts watching.
+    const exactDir = path.join(t.workspaceRoot, 'exact-dir-limit');
+    fs.mkdirSync(path.join(exactDir, 'sub1'), { recursive: true });
+    fs.mkdirSync(path.join(exactDir, 'sub2'), { recursive: true });
+    const vault = t.context.docWorkspaces.create({
+      name: 'Exact Dir Vault',
+      path: exactDir,
+      kind: 'notes',
+    });
+    expect(vault.watcherStatus?.state).toBe('watching');
+    expect(vault.watcherStatus?.watchedDirs).toBe(3);
+
+    const sse = await openVaultSse(baseUrl, t.cookie, vault.id);
+    cleanups.push(async () => sse.close());
+    await sse.waitFor((e): e is Extract<NoteVaultEvent, { type: 'connected' }> => e.type === 'connected');
+
+    // 3. Adding a 3rd subdir (total 4 > 3) degrades visibly with WATCH_DIR_LIMIT.
+    const extraDir = path.join(exactDir, 'sub3');
+    fs.mkdirSync(extraDir, { recursive: true });
+
+    const degradedEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'watcher_status' }> =>
+        e.type === 'watcher_status' && e.status.state === 'degraded',
+      3_000,
+    );
+    expect(degradedEvt.status.mode).toBe('polling');
+    expect(degradedEvt.status.errorCode).toBe('WATCH_DIR_LIMIT');
+
+    // 4. While degraded, edits inside sub3 are still picked up by periodic polling rescans.
+    fs.writeFileSync(path.join(extraDir, 'polled.md'), '# Sub3\n\nDetected via polling.\n');
+    const polledEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'file_changed' }> =>
+        e.type === 'file_changed' && e.path === 'sub3/polled.md',
+      3_000,
+    );
+    expect(polledEvt.created).toBe(true);
+
+    // 5. Removing sub3 and triggering rescan recovers back to watching with 3 watched dirs.
+    fs.rmSync(extraDir, { recursive: true, force: true });
+    const recoverRes = await fetch(`${baseUrl}/api/notes/vaults/${vault.id}/rescan`, {
+      method: 'POST',
+      headers: { cookie: t.cookie },
+    });
+    expect(recoverRes.status).toBe(200);
+    const recoverBody = (await recoverRes.json()) as RescanVaultResponse;
+    expect(recoverBody.watcherStatus.state).toBe('watching');
+    expect(recoverBody.watcherStatus.watchedDirs).toBe(3);
+    expect(recoverBody.watcherStatus.errorCode).toBeNull();
+
+    const recoveredEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'watcher_status' }> =>
+        e.type === 'watcher_status' && e.status.state === 'watching',
+      2_000,
+    );
+    expect(recoveredEvt.status.errorCode).toBeNull();
+  });
+
+  it('never emits false file_deleted events or tombstones when a vault exceeds the walk entry cap', async () => {
+    const { t, baseUrl } = await bootListeningApp({
+      docWorkspaceWatcherOptions: { debounceMs: 60, maxWaitMs: 200 },
+    });
+
+    const vaultDir = path.join(t.workspaceRoot, 'walk-cap-vault');
+    fs.mkdirSync(vaultDir, { recursive: true });
+    for (let i = 1; i <= 10; i++) {
+      const name = `note-${String(i).padStart(2, '0')}.md`;
+      fs.writeFileSync(path.join(vaultDir, name), `# Note ${i}\n\nInitial content ${i}.\n`);
+    }
+
+    const vault = t.context.docWorkspaces.create({
+      name: 'Walk Cap Vault',
+      path: vaultDir,
+      kind: 'notes',
+    });
+
+    // Initial full scan indexes all 10 files.
+    await t.context.docWorkspaces.scheduleScan(vault.id, null);
+    const countRows = (): number =>
+      (
+        t.context.db
+          .prepare('SELECT COUNT(*) AS cnt FROM doc_files WHERE workspace_id = ?')
+          .get(vault.id) as { cnt: number }
+      ).cnt;
+    expect(countRows()).toBe(10);
+
+    // Lower the notes walk cap below the vault size so subsequent walks truncate at 5 entries.
+    t.context.docWorkspaces.setWalkLimitsForTest({ maxNotesWalkEntries: 5 });
+
+    const sse = await openVaultSse(baseUrl, t.cookie, vault.id);
+    cleanups.push(async () => sse.close());
+    await sse.waitFor((e): e is Extract<NoteVaultEvent, { type: 'connected' }> => e.type === 'connected');
+
+    // 1. A full unhinted scan under truncation must NOT prune the unseen 5 files.
+    await t.context.docWorkspaces.scheduleScan(vault.id, null);
+    expect(countRows()).toBe(10);
+    expect(sse.events.filter((e) => e.type === 'file_deleted')).toHaveLength(0);
+    expect(t.context.docWorkspaces.listTrash(vault.id).entries).toHaveLength(0);
+
+    // 2. Editing a file beyond the walk cap (`note-09.md`) via the watcher still reindexes and pushes `file_changed`,
+    //    with zero false `file_deleted` events for any of the other unwalked files.
+    fs.writeFileSync(
+      path.join(vaultDir, 'note-09.md'),
+      '# Note 9\n\nUpdated beyond cap walkcapupdate09.\n',
+    );
+    const changedEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'file_changed' }> =>
+        e.type === 'file_changed' && e.path === 'note-09.md',
+      3_000,
+    );
+    expect(changedEvt.actor).toBe('external');
+    expect(sse.events.filter((e) => e.type === 'file_deleted')).toHaveLength(0);
+    expect(countRows()).toBe(10);
+
+    const search = await t.context.docWorkspaces.searchDocuments(vault.id, {
+      query: 'walkcapupdate09',
+    });
+    expect(search.hits.some((h) => h.path === 'note-09.md')).toBe(true);
+
+    // 3. Deleting a specific file beyond the cap (`note-10.md`) prunes ONLY that hinted file, not `note-06..09`.
+    fs.rmSync(path.join(vaultDir, 'note-10.md'));
+    const deletedEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'file_deleted' }> =>
+        e.type === 'file_deleted' && e.path === 'note-10.md',
+      3_000,
+    );
+    expect(deletedEvt.actor).toBe('external');
+    expect(sse.events.filter((e) => e.type === 'file_deleted').map((e) => (e.type === 'file_deleted' ? e.path : ''))).toEqual([
+      'note-10.md',
+    ]);
+    expect(countRows()).toBe(9);
   });
 });
