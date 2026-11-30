@@ -8,7 +8,7 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown, markdownKeymap, markdownLanguage } from '@codemirror/lang-markdown';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { Annotation, Compartment, EditorState } from '@codemirror/state';
+import { Annotation, Compartment, EditorState, Text } from '@codemirror/state';
 import { drawSelection, EditorView, keymap } from '@codemirror/view';
 import { tags as lezerTags } from '@lezer/highlight';
 import { GFM } from '@lezer/markdown';
@@ -24,6 +24,7 @@ import {
   setAutocompleteDataEffect,
 } from '../notes/cm-autocomplete.js';
 import {
+  buildExternalContentSpecs,
   detectLineSeparator,
   extractDocHeadings,
   findFrontmatterSpan,
@@ -127,10 +128,6 @@ function extractImageFilesFromDataTransfer(dt: DataTransfer | null): File[] {
   return files;
 }
 
-function cmDocLength(content: string): number {
-  return content.replace(/\r\n/g, '\n').length;
-}
-
 function initialCursorAfterFrontmatter(doc: EditorState['doc']): number {
   const fm = findFrontmatterSpan(doc);
   if (!fm) return 0;
@@ -197,10 +194,10 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         const docLen = activeView.state.doc.length;
         const from = Math.max(0, Math.min(insertFrom, docLen));
         const to = Math.max(from, Math.min(insertTo, docLen));
-        const text = uploadedEmbeds.join('\n');
+        const inserted = Text.of(uploadedEmbeds);
         activeView.dispatch({
-          changes: { from, to, insert: text },
-          selection: { anchor: from + text.length },
+          changes: { from, to, insert: inserted },
+          selection: { anchor: from + inserted.length },
           userEvent: 'input.paste',
         });
         activeView.focus();
@@ -389,16 +386,16 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         return;
       }
       lastContentRef.current = props.content;
-      const nextLen = cmDocLength(props.content);
-      const clampedAnchor = Math.min(view.state.selection.main.anchor, nextLen);
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: props.content },
-        selection: { anchor: clampedAnchor },
-        effects: lineSepCompartmentRef.current.reconfigure(
-          EditorState.lineSeparator.of(detectLineSeparator(props.content)),
-        ),
-        annotations: remoteUpdateAnnotation.of(true),
-      });
+      const specs = buildExternalContentSpecs(
+        view.state,
+        lineSepCompartmentRef.current,
+        props.content,
+        { anchor: view.state.selection.main.anchor },
+        remoteUpdateAnnotation.of(true),
+      );
+      for (const spec of specs) {
+        view.dispatch(spec);
+      }
     }, [props.content]);
 
     useImperativeHandle(
@@ -416,17 +413,16 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           const view = viewRef.current;
           if (!view) return;
           lastContentRef.current = nextContent;
-          const nextLen = cmDocLength(nextContent);
-          const clampedStart = Math.max(0, Math.min(cursor.start, nextLen));
-          const clampedEnd = Math.max(clampedStart, Math.min(cursor.end, nextLen));
-          view.dispatch({
-            changes: { from: 0, to: view.state.doc.length, insert: nextContent },
-            selection: { anchor: clampedStart, head: clampedEnd },
-            effects: lineSepCompartmentRef.current.reconfigure(
-              EditorState.lineSeparator.of(detectLineSeparator(nextContent)),
-            ),
-            annotations: remoteUpdateAnnotation.of(true),
-          });
+          const specs = buildExternalContentSpecs(
+            view.state,
+            lineSepCompartmentRef.current,
+            nextContent,
+            { anchor: cursor.start, head: cursor.end },
+            remoteUpdateAnnotation.of(true),
+          );
+          for (const spec of specs) {
+            view.dispatch(spec);
+          }
           requestAnimationFrame(() => {
             if (viewRef.current !== view) return;
             view.scrollDOM.scrollTop = scrollTop;

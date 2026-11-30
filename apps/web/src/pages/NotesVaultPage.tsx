@@ -47,7 +47,7 @@ import {
   saveVaultChatPanelWidth,
   VAULT_CHAT_PANEL_DEFAULT_WIDTH,
 } from '../notes/chat-panel-pref.js';
-import { preserveCursorPosition } from '../notes/cursor.js';
+import { preserveCodeMirrorCursorPosition, preserveCursorPosition } from '../notes/cursor.js';
 import { parseFrontmatter, type FrontmatterProperty } from '../notes/frontmatter.js';
 import {
   classifyVaultEvent,
@@ -729,7 +729,9 @@ export function NotesVaultPage({
       // selection so stale line numbers/text are never attached to a prompt.
       setNoteSelection(null);
 
-      const nextCursor = preserveCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd);
+      const nextCursor = usingCm
+        ? preserveCodeMirrorCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd)
+        : preserveCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd);
       if (isDesktopRef.current && modeRef.current !== 'read' && cmEditorRef.current) {
         cmEditorRef.current.applyExternalContent(
           loaded.content,

@@ -737,7 +737,7 @@ export class NotesVaultService {
     const noteDir = validateOptionalNoteDir(opts.notePath);
     const landingDir = resolveNoteAttachmentLandingDir(obsidianConfig.attachmentFolderPath, noteDir);
     const safeName = ensureImageExtension(
-      sanitizeAttachmentName(opts.rawName.trim() || 'pasted-image'),
+      sanitizeNoteAttachmentName(opts.rawName.trim() || 'pasted-image'),
       opts.contentType,
     );
     const maxBytes = opts.maxBytes ?? LIMITS.maxAttachmentBytes;
@@ -899,7 +899,7 @@ export class NotesVaultService {
       try {
         for (const entry of staged) {
           const safeName = ensureFileExtension(
-            sanitizeAttachmentName(entry.name || 'attachment'),
+            sanitizeNoteAttachmentName(entry.name || 'attachment'),
             entry.mediaType,
           );
           const { absPath, relPath } = landAttachment(
@@ -1347,10 +1347,39 @@ function resolveNoteAttachmentLandingDir(attachmentFolderPath: string, noteDir: 
   return targetDir;
 }
 
+/**
+ * PA-194: Sanitizes a vault attachment filename so it is safe both on disk
+ * (via PA-136's `sanitizeAttachmentName`) and inside Obsidian wikilinks
+ * (`![[...]]`) and Markdown image embeds (`![alt](url)`).
+ *
+ * Strips Obsidian link metacharacters (`[`, `]`, `|`, `#`, `^`) so uploaded
+ * filenames can never terminate `![[...]]` early or be misparsed as heading
+ * or block references.
+ */
+export function sanitizeNoteAttachmentName(raw: string): string {
+  const base = sanitizeAttachmentName(raw);
+  const rawExt = path.posix.extname(base);
+  const ext = /^\.[A-Za-z0-9]{1,16}$/.test(rawExt) ? rawExt : '';
+  let stem = ext ? base.slice(0, -rawExt.length) : base;
+  stem = stem
+    .replace(/[[\]|#^]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!stem || /^_+$/.test(stem)) {
+    stem = 'file';
+  }
+  return sanitizeAttachmentName(`${stem}${ext}`);
+}
+
 function encodePosixPathSegments(posixPath: string): string {
   return posixPath
     .split('/')
-    .map((seg) => (seg === '.' || seg === '..' ? seg : encodeURIComponent(seg)))
+    .map((seg) =>
+      seg === '.' || seg === '..'
+        ? seg
+        : encodeURIComponent(seg).replace(/\(/g, '%28').replace(/\)/g, '%29'),
+    )
     .join('/');
 }
 

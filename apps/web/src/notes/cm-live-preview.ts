@@ -5,6 +5,8 @@ import {
   type Extension,
   type Line,
   type Range,
+  type Text,
+  type Transaction,
 } from '@codemirror/state';
 import {
   Decoration,
@@ -21,9 +23,14 @@ import {
   findFencedCodeBlocks,
   findFrontmatterSpan,
   findGfmTables,
+  findGfmTablesInRange,
   getActiveLineRanges,
+  hasTablePipe,
   isBlockInActiveRanges,
   isLineInActiveRanges,
+  type FencedCodeBlockSpan,
+  type FrontmatterSpan,
+  type GfmTableSpan,
 } from './cm-helpers.js';
 import { extractHeadingSection } from './note-markdown.js';
 import {
@@ -1015,32 +1022,398 @@ function resolveMarkdownImageUrl(
 
 const STANDALONE_OBSIDIAN_EMBED_RE = /^[ \t]*!\[\[([^[\]\n]+)\]\][ \t]*$/;
 const STANDALONE_MD_IMAGE_RE = /^[ \t]*!\[([^\]\n]*)\]\(([^)\n]+)\)[ \t]*$/;
+const FRONTMATTER_OPEN_RE = /^\uFEFF?---[ \t]*$/;
+const FENCE_CANDIDATE_RE = /^[ \t]{0,3}(?:`{3,}|~{3,})/;
+
+export type StandaloneEmbedSpan =
+  | {
+      kind: 'obsidian';
+      line: number;
+      from: number;
+      to: number;
+      inner: string;
+      /** Offset of the first character inside `![[` for click-to-edit placement. */
+      editPos: number;
+    }
+  | {
+      kind: 'markdown-image';
+      line: number;
+      from: number;
+      to: number;
+      alt: string;
+      href: string;
+    };
+
+export interface BlockStructureCache {
+  frontmatter: FrontmatterSpan | null;
+  codeBlocks: readonly FencedCodeBlockSpan[];
+  tables: readonly GfmTableSpan[];
+  standaloneEmbeds: readonly StandaloneEmbedSpan[];
+}
 
 export interface BlockLayoutAnalysis {
   decorations: DecorationSet;
-  /** 1-based line ranges covered by block structures so inline plugin skips them. */
+  /** 1-based line numbers covered by block structures so inline plugin skips them. */
   excludedLines: ReadonlySet<number>;
+  /** Document-only cached block spans reused across cursor moves and local edits. */
+  cache: BlockStructureCache;
+  /** Bit-key encoding which cached blocks currently intersect the active selection. */
+  activeKey: string;
+  /** Whether a `livePreviewContextField` value was present when built. */
+  hasContext: boolean;
+}
+
+const EMPTY_BLOCK_CACHE: BlockStructureCache = {
+  frontmatter: null,
+  codeBlocks: [],
+  tables: [],
+  standaloneEmbeds: [],
+};
+
+const EMPTY_EXCLUDED_LINES: ReadonlySet<number> = new Set();
+
+function isLineInExcludedRanges(ln: number, ranges: readonly [number, number][]): boolean {
+  for (const [a, b] of ranges) {
+    if (ln >= a && ln <= b) return true;
+  }
+  return false;
+}
+
+function scanStandaloneEmbedsInRange(
+  doc: Text,
+  startLine: number,
+  endLine: number,
+  excludedRanges: readonly [number, number][],
+): StandaloneEmbedSpan[] {
+  const embeds: StandaloneEmbedSpan[] = [];
+  const clampedStart = Math.max(1, startLine);
+  const clampedEnd = Math.min(doc.lines, endLine);
+  for (let ln = clampedStart; ln <= clampedEnd; ln++) {
+    if (isLineInExcludedRanges(ln, excludedRanges)) continue;
+    const line = doc.line(ln);
+    const obsMatch = STANDALONE_OBSIDIAN_EMBED_RE.exec(line.text);
+    if (obsMatch?.[1]) {
+      embeds.push({
+        kind: 'obsidian',
+        line: ln,
+        from: line.from,
+        to: line.to,
+        inner: obsMatch[1],
+        editPos: line.from + line.text.indexOf('![[') + 3,
+      });
+      continue;
+    }
+    const mdImgMatch = STANDALONE_MD_IMAGE_RE.exec(line.text);
+    if (mdImgMatch) {
+      embeds.push({
+        kind: 'markdown-image',
+        line: ln,
+        from: line.from,
+        to: line.to,
+        alt: mdImgMatch[1] ?? '',
+        href: mdImgMatch[2] ?? '',
+      });
+    }
+  }
+  return embeds;
 }
 
 /**
- * Pure block-level decoration builder, exported for unit testing on `EditorState`.
+ * Full-document scan for block-level markdown structures (frontmatter, fenced
+ * code blocks, GFM tables, and standalone block embeds). Used on initial state
+ * creation and whenever an edit alters frontmatter or fence boundaries.
  */
-export function buildLivePreviewBlockLayout(state: EditorState): BlockLayoutAnalysis {
-  const ctx = state.field(livePreviewContextField, false);
-  const excludedLines = new Set<number>();
-  if (!ctx) {
-    return { decorations: Decoration.none, excludedLines };
+export function scanBlockStructure(doc: Text): BlockStructureCache {
+  const fm = findFrontmatterSpan(doc);
+  const startLn = fm ? fm.endLine + 1 : 1;
+  const codeBlocks = findFencedCodeBlocks(doc, startLn);
+  const excludedRanges: Array<[number, number]> = [];
+  if (fm) excludedRanges.push([fm.startLine, fm.endLine]);
+  for (const b of codeBlocks) excludedRanges.push([b.startLine, b.endLine]);
+  const tables = findGfmTables(doc, excludedRanges);
+  for (const t of tables) excludedRanges.push([t.startLine, t.endLine]);
+  const standaloneEmbeds = scanStandaloneEmbedsInRange(doc, startLn, doc.lines, excludedRanges);
+  return {
+    frontmatter: fm,
+    codeBlocks,
+    tables,
+    standaloneEmbeds,
+  };
+}
+
+function shiftCodeBlock(
+  b: FencedCodeBlockSpan,
+  lineDelta: number,
+  posDelta: number,
+): FencedCodeBlockSpan {
+  if (lineDelta === 0 && posDelta === 0) return b;
+  return {
+    from: b.from + posDelta,
+    to: b.to + posDelta,
+    startLine: b.startLine + lineDelta,
+    endLine: b.endLine + lineDelta,
+    lang: b.lang,
+    code: b.code,
+    bodyFrom: b.bodyFrom + posDelta,
+  };
+}
+
+function shiftTable(t: GfmTableSpan, lineDelta: number, posDelta: number): GfmTableSpan {
+  if (lineDelta === 0 && posDelta === 0) return t;
+  return {
+    from: t.from + posDelta,
+    to: t.to + posDelta,
+    startLine: t.startLine + lineDelta,
+    endLine: t.endLine + lineDelta,
+    rawText: t.rawText,
+    lineStarts: t.lineStarts.map((p) => p + posDelta),
+  };
+}
+
+function shiftStandaloneEmbed(
+  e: StandaloneEmbedSpan,
+  lineDelta: number,
+  posDelta: number,
+): StandaloneEmbedSpan {
+  if (lineDelta === 0 && posDelta === 0) return e;
+  if (e.kind === 'obsidian') {
+    return {
+      kind: 'obsidian',
+      line: e.line + lineDelta,
+      from: e.from + posDelta,
+      to: e.to + posDelta,
+      inner: e.inner,
+      editPos: e.editPos + posDelta,
+    };
+  }
+  return {
+    kind: 'markdown-image',
+    line: e.line + lineDelta,
+    from: e.from + posDelta,
+    to: e.to + posDelta,
+    alt: e.alt,
+    href: e.href,
+  };
+}
+
+/**
+ * Incrementally updates `prevCache` across a CodeMirror `Transaction` without
+ * rescanning untouched regions of the document. Falls back to `scanBlockStructure`
+ * only when frontmatter or fence delimiters (` ``` ` / ` ~~~ `) may have changed.
+ */
+export function updateBlockStructureCache(
+  prevCache: BlockStructureCache,
+  tr: Transaction,
+): BlockStructureCache {
+  if (!tr.docChanged) return prevCache;
+
+  const oldDoc = tr.startState.doc;
+  const newDoc = tr.state.doc;
+
+  let minFromA = Infinity;
+  let maxToA = -1;
+  let minFromB = Infinity;
+  let maxToB = -1;
+  tr.changes.iterChanges((fromA, toA, fromB, toB) => {
+    if (fromA < minFromA) minFromA = fromA;
+    if (toA > maxToA) maxToA = toA;
+    if (fromB < minFromB) minFromB = fromB;
+    if (toB > maxToB) maxToB = toB;
+  });
+  if (maxToA === -1) return prevCache;
+
+  const minLineA = oldDoc.lineAt(minFromA).number;
+  const maxLineA = oldDoc.lineAt(maxToA).number;
+  const minLineB = newDoc.lineAt(minFromB).number;
+  const maxLineB = newDoc.lineAt(maxToB).number;
+  const lineDelta = newDoc.lines - oldDoc.lines;
+  const posDelta = newDoc.length - oldDoc.length;
+
+  // 1. Frontmatter check: any edit touching an existing frontmatter block,
+  //    line 1, or a document with an unclosed opening `---` rescans fully.
+  if (prevCache.frontmatter !== null) {
+    if (minLineA <= prevCache.frontmatter.endLine) {
+      return scanBlockStructure(newDoc);
+    }
+  } else if (
+    minLineA === 1 ||
+    (newDoc.lines >= 1 && FRONTMATTER_OPEN_RE.test(newDoc.line(1).text))
+  ) {
+    return scanBlockStructure(newDoc);
   }
 
-  const doc = state.doc;
-  const activeRanges = getActiveLineRanges(state);
+  // 2. Fence delimiter check: any touched line matching ``` or ~~~ before or
+  //    after the edit can create, close, or merge code blocks across the file.
+  for (let ln = minLineA; ln <= maxLineA; ln++) {
+    if (FENCE_CANDIDATE_RE.test(oldDoc.line(ln).text)) {
+      return scanBlockStructure(newDoc);
+    }
+  }
+  for (let ln = minLineB; ln <= maxLineB; ln++) {
+    if (FENCE_CANDIDATE_RE.test(newDoc.line(ln).text)) {
+      return scanBlockStructure(newDoc);
+    }
+  }
+
+  // 3. Check if the edit falls inside an existing fenced code block.
+  for (let i = 0; i < prevCache.codeBlocks.length; i++) {
+    const b = prevCache.codeBlocks[i]!;
+    if (b.startLine < minLineA && maxLineA < b.endLine) {
+      const newEndLine = b.endLine + lineDelta;
+      const bodyStartLine = b.startLine + 1;
+      const bodyFrom = newDoc.line(bodyStartLine).from;
+      const code =
+        newEndLine > bodyStartLine
+          ? newDoc.sliceString(bodyFrom, newDoc.line(newEndLine - 1).to)
+          : '';
+      const updatedBlock: FencedCodeBlockSpan = {
+        from: b.from,
+        to: b.to + posDelta,
+        startLine: b.startLine,
+        endLine: newEndLine,
+        lang: b.lang,
+        code,
+        bodyFrom,
+      };
+      const codeBlocks = prevCache.codeBlocks.map((blk, idx) => {
+        if (idx < i) return blk;
+        if (idx === i) return updatedBlock;
+        return shiftCodeBlock(blk, lineDelta, posDelta);
+      });
+      const tables = prevCache.tables.map((t) =>
+        t.startLine > b.endLine ? shiftTable(t, lineDelta, posDelta) : t,
+      );
+      const standaloneEmbeds = prevCache.standaloneEmbeds.map((e) =>
+        e.line > b.endLine ? shiftStandaloneEmbed(e, lineDelta, posDelta) : e,
+      );
+      return {
+        frontmatter: prevCache.frontmatter,
+        codeBlocks,
+        tables,
+        standaloneEmbeds,
+      };
+    }
+    if (b.startLine <= maxLineA && b.endLine >= minLineA) {
+      return scanBlockStructure(newDoc);
+    }
+  }
+
+  // 4. Edit lies strictly in prose / table / embed lines outside frontmatter
+  //    and fenced code blocks. Shift trailing code blocks and only rescan the
+  //    local dirty window expanded across contiguous pipe lines.
+  let segMinB = prevCache.frontmatter ? prevCache.frontmatter.endLine + 1 : 1;
+  let segMaxB = newDoc.lines;
+  const codeBlocks: FencedCodeBlockSpan[] = [];
+  for (const b of prevCache.codeBlocks) {
+    if (b.endLine < minLineA) {
+      codeBlocks.push(b);
+      if (b.endLine + 1 > segMinB) segMinB = b.endLine + 1;
+    } else {
+      const shifted = shiftCodeBlock(b, lineDelta, posDelta);
+      codeBlocks.push(shifted);
+      if (shifted.startLine - 1 < segMaxB) segMaxB = shifted.startLine - 1;
+    }
+  }
+
+  let dirtyStartB = minLineB;
+  while (dirtyStartB > segMinB && hasTablePipe(newDoc.line(dirtyStartB - 1).text)) {
+    dirtyStartB--;
+  }
+  let dirtyEndB = maxLineB;
+  while (dirtyEndB < segMaxB && hasTablePipe(newDoc.line(dirtyEndB + 1).text)) {
+    dirtyEndB++;
+  }
+  const dirtyStartA = dirtyStartB;
+  const dirtyEndA = dirtyEndB - lineDelta;
+
+  const dirtyTables = findGfmTablesInRange(newDoc, dirtyStartB, dirtyEndB);
+  const dirtyExcluded: Array<[number, number]> = dirtyTables.map((t) => [t.startLine, t.endLine]);
+  const dirtyEmbeds = scanStandaloneEmbedsInRange(newDoc, dirtyStartB, dirtyEndB, dirtyExcluded);
+
+  const tables: GfmTableSpan[] = [];
+  let insertedDirtyTables = false;
+  for (const t of prevCache.tables) {
+    if (t.endLine < dirtyStartA) {
+      tables.push(t);
+    } else if (t.startLine > dirtyEndA) {
+      if (!insertedDirtyTables) {
+        for (const dt of dirtyTables) tables.push(dt);
+        insertedDirtyTables = true;
+      }
+      tables.push(shiftTable(t, lineDelta, posDelta));
+    }
+  }
+  if (!insertedDirtyTables) {
+    for (const dt of dirtyTables) tables.push(dt);
+  }
+
+  const standaloneEmbeds: StandaloneEmbedSpan[] = [];
+  let insertedDirtyEmbeds = false;
+  for (const e of prevCache.standaloneEmbeds) {
+    if (e.line < dirtyStartA) {
+      standaloneEmbeds.push(e);
+    } else if (e.line > dirtyEndA) {
+      if (!insertedDirtyEmbeds) {
+        for (const de of dirtyEmbeds) standaloneEmbeds.push(de);
+        insertedDirtyEmbeds = true;
+      }
+      standaloneEmbeds.push(shiftStandaloneEmbed(e, lineDelta, posDelta));
+    }
+  }
+  if (!insertedDirtyEmbeds) {
+    for (const de of dirtyEmbeds) standaloneEmbeds.push(de);
+  }
+
+  return {
+    frontmatter: prevCache.frontmatter,
+    codeBlocks,
+    tables,
+    standaloneEmbeds,
+  };
+}
+
+function computeActiveBlockKey(
+  cache: BlockStructureCache,
+  activeRanges: readonly [number, number][],
+): string {
+  const parts: string[] = [];
+  if (cache.frontmatter) {
+    parts.push(
+      isBlockInActiveRanges(cache.frontmatter.startLine, cache.frontmatter.endLine, activeRanges)
+        ? '1'
+        : '0',
+    );
+  } else {
+    parts.push('-');
+  }
+  parts.push('|');
+  for (const b of cache.codeBlocks) {
+    parts.push(isBlockInActiveRanges(b.startLine, b.endLine, activeRanges) ? '1' : '0');
+  }
+  parts.push('|');
+  for (const t of cache.tables) {
+    parts.push(isBlockInActiveRanges(t.startLine, t.endLine, activeRanges) ? '1' : '0');
+  }
+  parts.push('|');
+  for (const e of cache.standaloneEmbeds) {
+    parts.push(isLineInActiveRanges(e.line, activeRanges) ? '1' : '0');
+  }
+  return parts.join('');
+}
+
+function buildDecorationsFromCache(
+  doc: Text,
+  cache: BlockStructureCache,
+  activeRanges: readonly [number, number][],
+  ctx: LivePreviewContext,
+  activeKey: string,
+): BlockLayoutAnalysis {
+  const excludedLines = new Set<number>();
   const ranges: Range<Decoration>[] = [];
-  const excludedRanges: Array<[number, number]> = [];
 
   // 1. YAML Frontmatter
-  const fm = findFrontmatterSpan(doc);
+  const fm = cache.frontmatter;
   if (fm) {
-    excludedRanges.push([fm.startLine, fm.endLine]);
     for (let ln = fm.startLine; ln <= fm.endLine; ln++) excludedLines.add(ln);
 
     if (isBlockInActiveRanges(fm.startLine, fm.endLine, activeRanges)) {
@@ -1060,9 +1433,7 @@ export function buildLivePreviewBlockLayout(state: EditorState): BlockLayoutAnal
   }
 
   // 2. Fenced Code Blocks (follow `--console` / `--console-text` rule)
-  const codeBlocks = findFencedCodeBlocks(doc, fm ? fm.endLine + 1 : 1);
-  for (const block of codeBlocks) {
-    excludedRanges.push([block.startLine, block.endLine]);
+  for (const block of cache.codeBlocks) {
     for (let ln = block.startLine; ln <= block.endLine; ln++) excludedLines.add(ln);
 
     if (isBlockInActiveRanges(block.startLine, block.endLine, activeRanges)) {
@@ -1084,9 +1455,7 @@ export function buildLivePreviewBlockLayout(state: EditorState): BlockLayoutAnal
   }
 
   // 3. GFM Tables
-  const tables = findGfmTables(doc, excludedRanges);
-  for (const table of tables) {
-    excludedRanges.push([table.startLine, table.endLine]);
+  for (const table of cache.tables) {
     for (let ln = table.startLine; ln <= table.endLine; ln++) excludedLines.add(ln);
 
     if (isBlockInActiveRanges(table.startLine, table.endLine, activeRanges)) {
@@ -1105,39 +1474,28 @@ export function buildLivePreviewBlockLayout(state: EditorState): BlockLayoutAnal
   }
 
   // 4. Standalone image / note embeds (`![[...]]` or `![alt](href)` on their own line)
-  const startLn = fm ? fm.endLine + 1 : 1;
-  for (let ln = startLn; ln <= doc.lines; ln++) {
-    if (excludedLines.has(ln)) continue;
-    const line = doc.line(ln);
-    const obsMatch = STANDALONE_OBSIDIAN_EMBED_RE.exec(line.text);
-    if (obsMatch?.[1]) {
-      const inner = obsMatch[1];
-      const active = isLineInActiveRanges(ln, activeRanges);
-      const widget = buildObsidianEmbedWidget(inner, line.from + line.text.indexOf('![[') + 3, true, ctx);
+  for (const embed of cache.standaloneEmbeds) {
+    const active = isLineInActiveRanges(embed.line, activeRanges);
+    if (embed.kind === 'obsidian') {
+      const widget = buildObsidianEmbedWidget(embed.inner, embed.editPos, true, ctx);
       if (!active) {
-        excludedLines.add(ln);
-        ranges.push(Decoration.replace({ widget, block: true }).range(line.from, line.to));
+        excludedLines.add(embed.line);
+        ranges.push(Decoration.replace({ widget, block: true }).range(embed.from, embed.to));
       } else {
         // While editing the embed syntax, still show a live preview right below the line.
-        ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(line.to));
+        ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(embed.to));
       }
       continue;
     }
 
-    const mdImgMatch = STANDALONE_MD_IMAGE_RE.exec(line.text);
-    if (mdImgMatch) {
-      const alt = mdImgMatch[1] ?? '';
-      const href = mdImgMatch[2] ?? '';
-      const url = resolveMarkdownImageUrl(href, ctx);
-      if (url) {
-        const active = isLineInActiveRanges(ln, activeRanges);
-        const widget = new ImageEmbedWidget(url, alt, null, line.from, true);
-        if (!active) {
-          excludedLines.add(ln);
-          ranges.push(Decoration.replace({ widget, block: true }).range(line.from, line.to));
-        } else {
-          ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(line.to));
-        }
+    const url = resolveMarkdownImageUrl(embed.href, ctx);
+    if (url) {
+      const widget = new ImageEmbedWidget(url, embed.alt, null, embed.from, true);
+      if (!active) {
+        excludedLines.add(embed.line);
+        ranges.push(Decoration.replace({ widget, block: true }).range(embed.from, embed.to));
+      } else {
+        ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(embed.to));
       }
     }
   }
@@ -1145,7 +1503,30 @@ export function buildLivePreviewBlockLayout(state: EditorState): BlockLayoutAnal
   return {
     decorations: Decoration.set(ranges, true),
     excludedLines,
+    cache,
+    activeKey,
+    hasContext: true,
   };
+}
+
+/**
+ * Pure block-level decoration builder, exported for unit testing on `EditorState`.
+ */
+export function buildLivePreviewBlockLayout(state: EditorState): BlockLayoutAnalysis {
+  const ctx = state.field(livePreviewContextField, false);
+  if (!ctx) {
+    return {
+      decorations: Decoration.none,
+      excludedLines: EMPTY_EXCLUDED_LINES,
+      cache: EMPTY_BLOCK_CACHE,
+      activeKey: '',
+      hasContext: false,
+    };
+  }
+  const cache = scanBlockStructure(state.doc);
+  const activeRanges = getActiveLineRanges(state);
+  const activeKey = computeActiveBlockKey(cache, activeRanges);
+  return buildDecorationsFromCache(state.doc, cache, activeRanges, ctx, activeKey);
 }
 
 export const livePreviewBlockField = StateField.define<BlockLayoutAnalysis>({
@@ -1154,10 +1535,39 @@ export const livePreviewBlockField = StateField.define<BlockLayoutAnalysis>({
   },
   update(value, tr) {
     const contextChanged = tr.effects.some((e) => e.is(setLivePreviewContextEffect));
-    if (tr.docChanged || tr.selection || contextChanged) {
-      return buildLivePreviewBlockLayout(tr.state);
+    if (!tr.docChanged && !tr.selection && !contextChanged) {
+      return value;
     }
-    return value;
+    const ctx = tr.state.field(livePreviewContextField, false);
+    if (!ctx) {
+      return value.hasContext
+        ? {
+            decorations: Decoration.none,
+            excludedLines: EMPTY_EXCLUDED_LINES,
+            cache: EMPTY_BLOCK_CACHE,
+            activeKey: '',
+            hasContext: false,
+          }
+        : value;
+    }
+
+    const activeRanges = getActiveLineRanges(tr.state);
+    if (!tr.docChanged) {
+      // Reuse the cached block structure without scanning the document.
+      const cache = value.hasContext ? value.cache : scanBlockStructure(tr.state.doc);
+      const nextActiveKey = computeActiveBlockKey(cache, activeRanges);
+      if (!contextChanged && value.hasContext && nextActiveKey === value.activeKey) {
+        // Cursor moved without entering or leaving any block structure.
+        return value;
+      }
+      return buildDecorationsFromCache(tr.state.doc, cache, activeRanges, ctx, nextActiveKey);
+    }
+
+    const nextCache = value.hasContext
+      ? updateBlockStructureCache(value.cache, tr)
+      : scanBlockStructure(tr.state.doc);
+    const nextActiveKey = computeActiveBlockKey(nextCache, activeRanges);
+    return buildDecorationsFromCache(tr.state.doc, nextCache, activeRanges, ctx, nextActiveKey);
   },
   provide: (field) => EditorView.decorations.from(field, (v) => v.decorations),
 });
@@ -1574,11 +1984,24 @@ export function buildLivePreviewInlineDecorations(
   return Decoration.set(ranges, true);
 }
 
+function activeRangesEqual(
+  a: readonly [number, number][],
+  b: readonly [number, number][],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]![0] !== b[i]![0] || a[i]![1] !== b[i]![1]) return false;
+  }
+  return true;
+}
+
 const livePreviewInlinePlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    activeRanges: Array<[number, number]>;
 
     constructor(view: EditorView) {
+      this.activeRanges = getActiveLineRanges(view.state);
       this.decorations = buildLivePreviewInlineDecorations(view.state, view.visibleRanges);
     }
 
@@ -1586,11 +2009,23 @@ const livePreviewInlinePlugin = ViewPlugin.fromClass(
       const contextChanged = update.transactions.some((tr) =>
         tr.effects.some((e) => e.is(setLivePreviewContextEffect)),
       );
-      if (update.docChanged || update.selectionSet || update.viewportChanged || contextChanged) {
+      if (update.docChanged || update.viewportChanged || contextChanged) {
+        this.activeRanges = getActiveLineRanges(update.state);
         this.decorations = buildLivePreviewInlineDecorations(
           update.state,
           update.view.visibleRanges,
         );
+        return;
+      }
+      if (update.selectionSet) {
+        const nextRanges = getActiveLineRanges(update.state);
+        if (!activeRangesEqual(this.activeRanges, nextRanges)) {
+          this.activeRanges = nextRanges;
+          this.decorations = buildLivePreviewInlineDecorations(
+            update.state,
+            update.view.visibleRanges,
+          );
+        }
       }
     }
   },

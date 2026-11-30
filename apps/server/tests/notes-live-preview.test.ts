@@ -15,6 +15,7 @@ import {
   findPlannerTool,
   type PlannerToolDeps,
 } from '../src/planner/tools.js';
+import { sanitizeNoteAttachmentName } from '../src/notes/vaults.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
 
 /** Minimal valid 1x1 transparent PNG. */
@@ -439,5 +440,59 @@ describe('PA-194 (Notes 7): Live Preview byte fidelity, agent edit_file, and att
     } finally {
       fs.rmSync(outsideDir, { recursive: true, force: true });
     }
+  });
+
+  it('strips Obsidian wikilink metacharacters from attachment filenames and encodes parens in markdown links', async () => {
+    expect(sanitizeNoteAttachmentName('slide #2 [draft]^block|alt (1).png')).toBe(
+      'slide _2 _draft_block_alt (1).png',
+    );
+    expect(sanitizeNoteAttachmentName('#[].png')).toBe('file.png');
+    expect(sanitizeNoteAttachmentName('[[#]]^|.png')).toBe('file.png');
+    expect(sanitizeNoteAttachmentName('[].env')).toBe('file.env');
+
+    // 1. Wikilink style: landed basename contains no [, ], |, #, ^ so ![[...]] stays intact.
+    writeObsidianAppJson(vault.path, {
+      attachmentFolderPath: 'Assets',
+      useMarkdownLinks: false,
+      newLinkFormat: 'shortest',
+    });
+    const uglyName = 'slide #2 [draft]^block|alt (1).png';
+    const wikiRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/attachments?name=${encodeURIComponent(uglyName)}&notePath=Welcome.md`,
+      headers: {
+        ...authHeaders(testApp.cookie),
+        'content-type': 'image/png',
+      },
+      payload: PNG_BYTES,
+    });
+    expect(wikiRes.statusCode).toBe(201);
+    const wikiBody = wikiRes.json<NoteAttachmentUploadResponse>();
+    expect(wikiBody.name).not.toMatch(/[[\]|#^]/);
+    expect(wikiBody.embedText).toBe(`![[${wikiBody.name}]]`);
+    expect(wikiBody.embedText).toMatch(/^!\[\[[^[\]|#^]+\]\]$/);
+
+    // 2. Markdown style: parentheses in filename are percent-encoded as %28 / %29.
+    writeObsidianAppJson(vault.path, {
+      attachmentFolderPath: 'Assets',
+      useMarkdownLinks: true,
+      newLinkFormat: 'relative',
+    });
+    const mdRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/attachments?name=${encodeURIComponent(uglyName)}&notePath=Welcome.md`,
+      headers: {
+        ...authHeaders(testApp.cookie),
+        'content-type': 'image/png',
+      },
+      payload: PNG_BYTES,
+    });
+    expect(mdRes.statusCode).toBe(201);
+    const mdBody = mdRes.json<NoteAttachmentUploadResponse>();
+    expect(mdBody.name).not.toMatch(/[[\]|#^]/);
+    const urlMatch = /^!\[([^\]\n]*)\]\(([^)\n]+)\)$/.exec(mdBody.embedText);
+    expect(urlMatch).not.toBeNull();
+    expect(urlMatch![2]).toContain('%281%29');
+    expect(urlMatch![2]).not.toMatch(/[()]/);
   });
 });

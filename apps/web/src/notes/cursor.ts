@@ -99,3 +99,43 @@ export function preserveCursorPosition(
   const nextEnd = mapSingleOffset(prevText, nextText, selectionEnd);
   return nextStart <= nextEnd ? { start: nextStart, end: nextEnd } : { start: nextEnd, end: nextStart };
 }
+
+/**
+ * Normalizes raw disk text into the same line-break coordinate space that
+ * CodeMirror 6 uses when configured with `detectLineSeparator`: pure-CRLF
+ * documents count each `\r\n` as 1 line-break character in `state.doc`, while
+ * LF and mixed-line-ending documents split strictly on `\n`.
+ *
+ * Kept free of `@codemirror/*` imports so `NotesVaultPage` never pulls
+ * CodeMirror into the phone bundle.
+ */
+function normalizeForCodeMirrorOffsets(raw: string): string {
+  if (!raw.includes('\r\n')) return raw;
+  let crlfCount = 0;
+  let bareLfCount = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) === 10) {
+      if (i > 0 && raw.charCodeAt(i - 1) === 13) crlfCount++;
+      else bareLfCount++;
+    }
+  }
+  return crlfCount > 0 && bareLfCount === 0 ? raw.replace(/\r\n/g, '\n') : raw;
+}
+
+/**
+ * PA-194: Maps a CodeMirror 6 selection range across an in-place reload of raw
+ * disk content, avoiding offset drift on CRLF files and LF↔CRLF conversions.
+ */
+export function preserveCodeMirrorCursorPosition(
+  prevRawText: string,
+  nextRawText: string,
+  selectionStart: number,
+  selectionEnd: number,
+): CursorRange {
+  return preserveCursorPosition(
+    normalizeForCodeMirrorOffsets(prevRawText),
+    normalizeForCodeMirrorOffsets(nextRawText),
+    selectionStart,
+    selectionEnd,
+  );
+}

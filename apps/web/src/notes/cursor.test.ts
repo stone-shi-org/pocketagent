@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { preserveCursorPosition } from './cursor.js';
+import { preserveCodeMirrorCursorPosition, preserveCursorPosition } from './cursor.js';
 
 describe('preserveCursorPosition (PA-189)', () => {
   it('keeps cursor offset unchanged when text is appended after cursor', () => {
@@ -41,5 +41,46 @@ describe('preserveCursorPosition (PA-189)', () => {
     const mapped = preserveCursorPosition(prev, next, prevOffset, prevOffset);
     expect(mapped.start).toBe('short\ntiny'.length);
     expect(mapped.end).toBe(mapped.start);
+  });
+});
+
+describe('preserveCodeMirrorCursorPosition (PA-194)', () => {
+  it('maps LF-normalized CodeMirror offsets accurately across CRLF reloads without CR drift', () => {
+    const prevRaw = 'alpha\r\nbeta\r\ngamma\r\ndelta';
+    const nextRaw = 'HEADER 1\r\nHEADER 2\r\nalpha\r\nbeta\r\ngamma\r\ndelta';
+    const prevCmText = prevRaw.replace(/\r\n/g, '\n');
+    const nextCmText = nextRaw.replace(/\r\n/g, '\n');
+
+    const cmOffset = prevCmText.indexOf('gamma');
+    const mapped = preserveCodeMirrorCursorPosition(prevRaw, nextRaw, cmOffset, cmOffset + 5);
+    expect(nextCmText.slice(mapped.start, mapped.end)).toBe('gamma');
+  });
+
+  it('keeps cursor pinned when lines are deleted above it in a CRLF note', () => {
+    const prevRaw = 'HEADER 1\r\nHEADER 2\r\nalpha\r\nbeta\r\ngamma';
+    const nextRaw = 'alpha\r\nbeta\r\ngamma';
+    const prevCmText = prevRaw.replace(/\r\n/g, '\n');
+    const nextCmText = nextRaw.replace(/\r\n/g, '\n');
+
+    const cmOffset = prevCmText.indexOf('gamma');
+    const mapped = preserveCodeMirrorCursorPosition(prevRaw, nextRaw, cmOffset, cmOffset);
+    expect(nextCmText.slice(mapped.start)).toBe('gamma');
+  });
+
+  it('keeps cursor pinned across CRLF <-> LF line-ending conversions on disk', () => {
+    const crlfRaw = 'one\r\ntwo\r\nthree';
+    const lfRaw = 'one\ntwo\nthree';
+    const cmOffset = lfRaw.indexOf('three');
+
+    // CRLF -> LF (no text change)
+    expect(preserveCodeMirrorCursorPosition(crlfRaw, lfRaw, cmOffset, cmOffset)).toEqual({
+      start: cmOffset,
+      end: cmOffset,
+    });
+
+    // LF -> CRLF with insertion above cursor
+    const nextCrlf = 'zero\r\none\r\ntwo\r\nthree';
+    const mapped = preserveCodeMirrorCursorPosition(lfRaw, nextCrlf, cmOffset, cmOffset);
+    expect(nextCrlf.replace(/\r\n/g, '\n').slice(mapped.start)).toBe('three');
   });
 });

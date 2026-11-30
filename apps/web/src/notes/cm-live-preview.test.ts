@@ -1,6 +1,6 @@
-import { history, undo } from '@codemirror/commands';
+import { history, insertNewline, undo } from '@codemirror/commands';
 import { CompletionContext } from '@codemirror/autocomplete';
-import { EditorSelection, EditorState } from '@codemirror/state';
+import { Annotation, Compartment, EditorSelection, EditorState } from '@codemirror/state';
 import type { DocFileEntry, VaultIndexNoteItem, VaultTagItem } from '@pocketagent/protocol';
 import { describe, expect, it } from 'vitest';
 import {
@@ -10,6 +10,8 @@ import {
   type NoteAutocompleteData,
 } from './cm-autocomplete.js';
 import {
+  buildExternalContentSpecs,
+  cmDocLength,
   detectLineSeparator,
   extractDocHeadings,
   findFencedCodeBlocks,
@@ -23,6 +25,7 @@ import {
   buildLivePreviewInlineDecorations,
   livePreviewBlockField,
   livePreviewContextField,
+  scanBlockStructure,
   type LivePreviewContext,
 } from './cm-live-preview.js';
 import {
@@ -255,6 +258,99 @@ describe('PA-194 CodeMirror 6 Live Preview — Byte Preservation', () => {
     expect(undo({ state, dispatch })).toBe(true);
     expect(Buffer.compare(Buffer.from(serializeEditorDoc(state), 'utf8'), beforeBytes)).toBe(0);
   });
+
+  it('reloads across LF <-> CRLF line-ending flips without stray CR or collapsed lines', () => {
+    const lineSepCompartment = new Compartment();
+    const remoteAnnotation = Annotation.define<boolean>();
+    const lfDoc = '# Title\nline 1\nline 2\n';
+    const crlfDoc = '# Title\r\nline 1\r\nline 2\r\n';
+
+    const applyReload = (
+      current: EditorState,
+      nextContent: string,
+      anchor: number,
+    ): { state: EditorState; txCount: number } => {
+      const specs = buildExternalContentSpecs(
+        current,
+        lineSepCompartment,
+        nextContent,
+        { anchor },
+        remoteAnnotation.of(true),
+      );
+      let s = current;
+      for (const spec of specs) {
+        s = s.update(spec).state;
+      }
+      return { state: s, txCount: specs.length };
+    };
+
+    let state = EditorState.create({
+      doc: lfDoc,
+      extensions: [
+        lineSepCompartment.of(EditorState.lineSeparator.of(detectLineSeparator(lfDoc))),
+        history(),
+      ],
+    });
+    expect(state.lineBreak).toBe('\n');
+    expect(state.doc.lines).toBe(4);
+
+    // 1. Flip LF -> CRLF on disk
+    const toCrlf = applyReload(state, crlfDoc, 10);
+    state = toCrlf.state;
+    expect(toCrlf.txCount).toBe(2);
+    expect(state.lineBreak).toBe('\r\n');
+    expect(state.doc.lines).toBe(4);
+    for (let ln = 1; ln <= state.doc.lines; ln++) {
+      expect(state.doc.line(ln).text).not.toContain('\r');
+    }
+    expect(serializeEditorDoc(state)).toBe(crlfDoc);
+    expect(serializeEditorDoc(state)).not.toContain('\r\r\n');
+
+    // Subsequent user edit (typing + Enter via CM6 insertNewline) after LF -> CRLF
+    // reload must save clean CRLF bytes with no stray CR or bare LF.
+    state = state.update({
+      changes: { from: state.doc.line(2).to, insert: ' edited' },
+      selection: { anchor: state.doc.line(2).to + ' edited'.length },
+      userEvent: 'input',
+    }).state;
+    expect(
+      insertNewline({
+        state,
+        dispatch(tr) {
+          state = tr.state;
+        },
+      }),
+    ).toBe(true);
+    state = state.update({
+      changes: { from: state.selection.main.head, insert: 'line 1b' },
+      userEvent: 'input',
+    }).state;
+    const afterEdit = serializeEditorDoc(state);
+    expect(afterEdit).toBe('# Title\r\nline 1 edited\r\nline 1b\r\nline 2\r\n');
+    expect(afterEdit).not.toContain('\r\r\n');
+
+    // 2. Flip CRLF -> LF on disk
+    const toLf = applyReload(state, lfDoc, 8);
+    state = toLf.state;
+    expect(toLf.txCount).toBe(2);
+    expect(state.lineBreak).toBe('\n');
+    expect(state.doc.lines).toBe(4);
+    expect(state.doc.line(1).text).toBe('# Title');
+    expect(state.doc.line(2).text).toBe('line 1');
+    expect(serializeEditorDoc(state)).toBe(lfDoc);
+
+    // 3. Same line-ending reload uses a single transaction
+    const sameSep = applyReload(state, '# Title\nupdated\n', 4);
+    expect(sameSep.txCount).toBe(1);
+    expect(serializeEditorDoc(sameSep.state)).toBe('# Title\nupdated\n');
+
+    // 4. Mixed line-ending reload clamps selection safely to exact CM6 doc length
+    const mixed = 'a\r\nb\nc';
+    expect(cmDocLength(mixed)).toBe(mixed.length);
+    const toMixed = applyReload(sameSep.state, mixed, 999);
+    expect(toMixed.state.selection.main.anchor).toBe(toMixed.state.doc.length);
+    expect(serializeEditorDoc(toMixed.state)).toBe(mixed);
+  });
 });
 
 describe('PA-194 CodeMirror 6 Live Preview — Block & Inline Decorations', () => {
@@ -375,6 +471,187 @@ describe('PA-194 CodeMirror 6 Live Preview — Block & Inline Decorations', () =
     );
     expect(decos.some((d) => d.spec.class === 'cm-note-strong')).toBe(true);
     expect(decos.some((d) => d.spec.widget !== undefined)).toBe(true);
+  });
+
+  it('reuses cached block layout across cursor moves and matches full scan across incremental edits', () => {
+    const richDoc = [
+      '---',
+      'title: Incremental',
+      'tags: [design]',
+      '---',
+      '',
+      '# Section 1',
+      'Plain prose line A',
+      'Plain prose line B',
+      '',
+      '| K | V |',
+      '| --- | --- |',
+      '| a | 1 |',
+      '',
+      '```ts',
+      'const alpha = 1;',
+      'const beta = 2;',
+      '```',
+      '',
+      '![[diagram.png]]',
+      '![alt](Assets/diagram.png)',
+      '',
+      'Middle prose line',
+      '',
+      '| X | Y |',
+      '| --- | --- |',
+      '| p | q |',
+      '',
+      '~~~sh',
+      'echo hi',
+      '~~~',
+      '',
+      'Tail prose line',
+    ].join('\n');
+
+    let state = createLiveState(richDoc, richDoc.indexOf('Plain prose line A'));
+
+    const assertMatchesFullScan = (label: string): void => {
+      const incremental = state.field(livePreviewBlockField);
+      const fullCache = scanBlockStructure(state.doc);
+      const fullLayout = buildLivePreviewBlockLayout(state);
+      expect(incremental.cache, label).toEqual(fullCache);
+      expect(Array.from(incremental.excludedLines).sort((a, b) => a - b), label).toEqual(
+        Array.from(fullLayout.excludedLines).sort((a, b) => a - b),
+      );
+    };
+
+    assertMatchesFullScan('initial');
+
+    // 1. Pure prose cursor moves keep the exact same BlockLayoutAnalysis instance.
+    const layoutBeforeMove = state.field(livePreviewBlockField);
+    state = state.update({
+      selection: { anchor: state.doc.toString().indexOf('Plain prose line B') + 3 },
+    }).state;
+    expect(state.field(livePreviewBlockField)).toBe(layoutBeforeMove);
+
+    state = state.update({
+      selection: { anchor: state.doc.toString().indexOf('Tail prose line') + 2 },
+    }).state;
+    expect(state.field(livePreviewBlockField)).toBe(layoutBeforeMove);
+
+    // 2. Entering and leaving a code block reuses the exact same cached block spans.
+    const cacheBeforeBlockMove = state.field(livePreviewBlockField).cache;
+    state = state.update({
+      selection: { anchor: state.doc.toString().indexOf('const alpha') },
+    }).state;
+    expect(state.field(livePreviewBlockField)).not.toBe(layoutBeforeMove);
+    expect(state.field(livePreviewBlockField).cache).toBe(cacheBeforeBlockMove);
+    assertMatchesFullScan('cursor enters code block');
+
+    // 3. Edit prose inline (no newline) and insert/delete multiple newlines.
+    const proseA = state.doc.line(7);
+    state = state.update({
+      changes: { from: proseA.to, insert: ' updated' },
+    }).state;
+    assertMatchesFullScan('inline prose edit');
+
+    state = state.update({
+      changes: { from: state.doc.line(7).to, insert: '\nnew line 1\nnew line 2' },
+    }).state;
+    assertMatchesFullScan('prose multi-line insert');
+
+    state = state.update({
+      changes: { from: state.doc.line(8).from, to: state.doc.line(10).from },
+    }).state;
+    assertMatchesFullScan('prose multi-line delete');
+
+    // 4. Edit inside a fenced code block body (insert, add line, remove line).
+    const codeLinePos = state.doc.toString().indexOf('const alpha = 1;');
+    const codeLine = state.doc.lineAt(codeLinePos);
+    const fmRefBefore = state.field(livePreviewBlockField).cache.frontmatter;
+    state = state.update({
+      changes: { from: codeLine.to, insert: '\nconst gamma = 3;' },
+    }).state;
+    expect(state.field(livePreviewBlockField).cache.frontmatter).toBe(fmRefBefore);
+    assertMatchesFullScan('code block body newline insert');
+
+    const gammaLine = state.doc.lineAt(state.doc.toString().indexOf('const gamma = 3;'));
+    state = state.update({
+      changes: { from: gammaLine.from - 1, to: gammaLine.to },
+    }).state;
+    assertMatchesFullScan('code block body line delete');
+
+    // 5. GFM table edits: append row, break delimiter, restore delimiter, delete table.
+    const tableRowPos = state.doc.toString().indexOf('| a | 1 |');
+    const tableRowLine = state.doc.lineAt(tableRowPos);
+    state = state.update({
+      changes: { from: tableRowLine.to, insert: '\n| b | 2 |' },
+    }).state;
+    assertMatchesFullScan('table append row');
+
+    const delimPos = state.doc.toString().indexOf('| --- | --- |');
+    state = state.update({
+      changes: { from: delimPos, to: delimPos + 13, insert: 'not a table' },
+    }).state;
+    assertMatchesFullScan('table break delimiter');
+
+    const brokenPos = state.doc.toString().indexOf('not a table');
+    state = state.update({
+      changes: { from: brokenPos, to: brokenPos + 11, insert: '| --- | --- |' },
+    }).state;
+    assertMatchesFullScan('table restore delimiter');
+
+    // 6. Standalone embed creation & removal in prose.
+    const midPos = state.doc.toString().indexOf('Middle prose line');
+    const midLine = state.doc.lineAt(midPos);
+    state = state.update({
+      changes: { from: midLine.to, insert: '\n![[Summary]]' },
+    }).state;
+    assertMatchesFullScan('insert standalone embed');
+
+    const summaryPos = state.doc.toString().indexOf('![[Summary]]');
+    state = state.update({
+      changes: { from: summaryPos, insert: 'inline ' },
+    }).state;
+    assertMatchesFullScan('turn standalone embed inline');
+
+    // 7. Add and remove a fenced code block (fence delimiter fallback).
+    state = state.update({
+      changes: { from: state.doc.length, insert: '\n```js\nlet z = 0;\n```' },
+    }).state;
+    assertMatchesFullScan('append new fenced code block');
+
+    const lastFenceFrom = state.doc.line(state.doc.lines).from;
+    state = state.update({
+      changes: { from: lastFenceFrom, to: state.doc.length, insert: 'removed fence' },
+    }).state;
+    assertMatchesFullScan('unclose fenced code block');
+
+    // 8. Frontmatter edits (modify property, remove closing delimiter, restore).
+    state = state.update({
+      changes: { from: state.doc.line(2).to, insert: ' v2' },
+    }).state;
+    assertMatchesFullScan('frontmatter property edit');
+
+    const fmCloseLine = state.doc.line(4);
+    state = state.update({
+      changes: { from: fmCloseLine.from, to: fmCloseLine.to, insert: 'open-still' },
+    }).state;
+    assertMatchesFullScan('unclose frontmatter');
+
+    // Re-closing an unclosed line-1 `---` from a distant line must rescan frontmatter!
+    const line6 = state.doc.line(6);
+    state = state.update({
+      changes: { from: line6.from, to: line6.to, insert: '---' },
+    }).state;
+    assertMatchesFullScan('re-close frontmatter from later line');
+
+    // 9. Multi-cursor simultaneous edit in prose.
+    const pos1 = state.doc.toString().indexOf('Plain prose line A');
+    const pos2 = state.doc.toString().indexOf('Tail prose line');
+    state = state.update({
+      changes: [
+        { from: pos1, insert: '[1] ' },
+        { from: pos2, insert: '[2] ' },
+      ],
+    }).state;
+    assertMatchesFullScan('multi-cursor prose edit');
   });
 });
 

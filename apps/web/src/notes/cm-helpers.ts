@@ -1,4 +1,11 @@
-import type { EditorState, Text } from '@codemirror/state';
+import {
+  EditorState,
+  Transaction,
+  type Annotation,
+  type Compartment,
+  type Text,
+  type TransactionSpec,
+} from '@codemirror/state';
 import type { VaultIndexNoteItem } from '@pocketagent/protocol';
 import { baseNameOf, headingSlug, stripMarkdownExtension } from './wikilink-resolver.js';
 
@@ -71,6 +78,64 @@ export function detectLineSeparator(content: string): '\r\n' | '\n' {
  */
 export function serializeEditorDoc(state: EditorState): string {
   return state.doc.sliceString(0, state.doc.length, state.lineBreak);
+}
+
+/**
+ * Returns the CodeMirror 6 document length for `content` once parsed with
+ * `EditorState.lineSeparator.of(detectLineSeparator(content))`.
+ *
+ * When the separator is `\r\n`, every CRLF counts as 1 line-break character in
+ * `state.doc.length`; when the separator is `\n`, CodeMirror splits only on
+ * `\n`, so `state.doc.length === content.length`.
+ */
+export function cmDocLength(content: string): number {
+  return detectLineSeparator(content) === '\r\n'
+    ? content.replace(/\r\n/g, '\n').length
+    : content.length;
+}
+
+/**
+ * Builds the ordered transaction sequence required to load external disk
+ * content into an existing CodeMirror 6 `EditorState` without corrupting line
+ * endings when a note flips between LF and CRLF on disk.
+ *
+ * CodeMirror splits `changes.insert` using the *starting* state's
+ * `lineSeparator` facet before applying `effects` in the same transaction —
+ * combining `changes` and `lineSeparator` reconfiguration into one transaction
+ * leaves stray `\r` characters inside lines (emitting `\r\r\n` on the next
+ * save) or collapses LF lines into a single line. Reconfiguring the separator
+ * in its own prior transaction ensures the subsequent insert splits cleanly.
+ *
+ * Callers MUST dispatch each returned spec sequentially (one `dispatch(spec)`
+ * call per item), never merged into a single `state.update(...specs)`.
+ */
+export function buildExternalContentSpecs(
+  state: EditorState,
+  lineSepCompartment: Compartment,
+  nextContent: string,
+  selection: { anchor: number; head?: number },
+  remoteAnnotation: Annotation<boolean>,
+): TransactionSpec[] {
+  const nextSep = detectLineSeparator(nextContent);
+  const currentSep = state.lineBreak;
+  const nextLen = cmDocLength(nextContent);
+  const anchor = Math.max(0, Math.min(selection.anchor, nextLen));
+  const head =
+    selection.head === undefined ? anchor : Math.max(0, Math.min(selection.head, nextLen));
+
+  const specs: TransactionSpec[] = [];
+  if (nextSep !== currentSep) {
+    specs.push({
+      effects: lineSepCompartment.reconfigure(EditorState.lineSeparator.of(nextSep)),
+      annotations: [remoteAnnotation, Transaction.addToHistory.of(false)],
+    });
+  }
+  specs.push({
+    changes: { from: 0, to: state.doc.length, insert: nextContent },
+    selection: { anchor, head },
+    annotations: [remoteAnnotation, Transaction.addToHistory.of(false)],
+  });
+  return specs;
 }
 
 /**
@@ -204,7 +269,7 @@ function isTableDelimiterLine(text: string): boolean {
   return TABLE_DELIMITER_RE.test(text) || SINGLE_COL_TABLE_DELIM_RE.test(text);
 }
 
-function hasTablePipe(text: string): boolean {
+export function hasTablePipe(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   // Require at least one unescaped pipe character.
@@ -214,6 +279,53 @@ function hasTablePipe(text: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Scans GFM pipe tables strictly within `[startLine, endLine]` (inclusive),
+ * assuming no lines in that range are excluded by frontmatter or code blocks.
+ */
+export function findGfmTablesInRange(
+  doc: Text,
+  startLine: number,
+  endLine: number,
+): GfmTableSpan[] {
+  const tables: GfmTableSpan[] = [];
+  const clampedStart = Math.max(1, startLine);
+  const clampedEnd = Math.min(doc.lines, endLine);
+  let ln = clampedStart;
+  while (ln < clampedEnd) {
+    const headerLine = doc.line(ln);
+    const delimLine = doc.line(ln + 1);
+    if (hasTablePipe(headerLine.text) && isTableDelimiterLine(delimLine.text)) {
+      const tableStart = ln;
+      const lineStarts = [headerLine.from, delimLine.from];
+      const rawLines = [headerLine.text, delimLine.text];
+      let tableEnd = ln + 1;
+
+      while (tableEnd < clampedEnd) {
+        const nextLn = tableEnd + 1;
+        const nextLine = doc.line(nextLn);
+        if (!hasTablePipe(nextLine.text)) break;
+        tableEnd = nextLn;
+        lineStarts.push(nextLine.from);
+        rawLines.push(nextLine.text);
+      }
+
+      tables.push({
+        from: headerLine.from,
+        to: doc.line(tableEnd).to,
+        startLine: tableStart,
+        endLine: tableEnd,
+        rawText: rawLines.join('\n'),
+        lineStarts,
+      });
+      ln = tableEnd + 1;
+      continue;
+    }
+    ln++;
+  }
+  return tables;
 }
 
 /**
