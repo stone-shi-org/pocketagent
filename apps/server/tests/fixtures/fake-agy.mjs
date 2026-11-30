@@ -14,6 +14,8 @@
 //   - `session/close` -> acknowledges close
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
 
 const args = process.argv.slice(2);
@@ -440,6 +442,112 @@ function runAcpServer() {
         id: rpcId,
         result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } },
       });
+      return;
+    }
+
+    if (text === 'BACKGROUND_TASK_STALE_STEP') {
+      // Mirrors prod session nL1vy9VTsPJP (2026-11-30, agy acp v1.5.14): a
+      // background task finishes WHILE the model is still generating a step.
+      // agy then sends the completion, flushes the stale step's text and
+      // `usage_update`, consumes the wake from its mailbox, and only after a
+      // silent gap longer than the settle window starts the reacting step.
+      // The mailbox (`messages/` + `read.json`) and per-step transcript records
+      // are written the way the real binary writes them (see agy-wake-state.ts).
+      const gapMs = Number(process.env.AGY_FIXTURE_STALE_GAP_MS ?? '1200');
+      const brain = path.join(
+        process.env.HOME || os.homedir(),
+        '.gemini',
+        'antigravity-cli',
+        'brain',
+        sessionId,
+        '.system_generated',
+      );
+      const msgDir = path.join(brain, 'messages');
+      const logFile = path.join(brain, 'logs', 'transcript.jsonl');
+      fs.mkdirSync(msgDir, { recursive: true });
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      let step = 0;
+      const record = (rec) =>
+        fs.appendFileSync(logFile, JSON.stringify({ step_index: step++, ...rec }) + '\n');
+      const toolCallId = `call_stale_${turnCounter}`;
+      record({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' });
+      record({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command' }] });
+      notifyUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        name: 'run_command',
+        rawInput: { CommandLine: 'pnpm vitest run', WaitMsBeforeAsync: 100 },
+        status: 'in_progress',
+        kind: 'execute',
+        title: 'pnpm vitest run',
+      });
+      record({ source: 'MODEL', type: 'GENERIC', status: 'RUNNING' });
+      send({ jsonrpc: '2.0', id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 50, outputTokens: 10 } } });
+
+      const timers = [];
+      const later = (ms, fn) => {
+        const t = setTimeout(() => {
+          activeBgTimers.delete(t);
+          fn();
+        }, ms);
+        activeBgTimers.add(t);
+        timers.push(t);
+      };
+      const msgId = crypto.randomUUID();
+      later(100, () => {
+        // Task finished: its wake lands in the mailbox, unread.
+        fs.writeFileSync(
+          path.join(msgDir, `${msgId}.json`),
+          JSON.stringify({ id: msgId, recipient: sessionId, sender: `${sessionId}/task-1`, content: 'Task finished' }),
+        );
+        notifyUpdate({ sessionUpdate: 'tool_call_update', toolCallId, name: 'run_command', status: 'completed', kind: 'execute', rawOutput: { output: 'ok\n' } });
+        // The stale step that was generating when the task finished.
+        notifyUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Waiting for results...' } });
+        notifyUpdate({ sessionUpdate: 'usage_update', used: 11000, size: 1048576 });
+        record({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE' });
+      });
+      // Mid-gap: agy consumes the wake into the conversation (still silent on ACP).
+      later(100 + gapMs / 2, () => {
+        fs.writeFileSync(path.join(msgDir, 'read.json'), JSON.stringify({ [msgId]: true }));
+        record({ source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE' });
+      });
+      // The reacting step finally emits a tool call, then its final reply.
+      later(100 + gapMs, () => {
+        const reactId = `call_react_${turnCounter}`;
+        record({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'write_file' }] });
+        notifyUpdate({ sessionUpdate: 'usage_update', used: 11300, size: 1048576 });
+        notifyUpdate({ sessionUpdate: 'tool_call', toolCallId: reactId, name: 'write_file', status: 'in_progress', kind: 'edit', title: 'notes.md' });
+        notifyUpdate({ sessionUpdate: 'tool_call_update', toolCallId: reactId, name: 'write_file', status: 'completed', kind: 'edit' });
+        record({ source: 'MODEL', type: 'GENERIC', status: 'DONE' });
+      });
+      later(100 + gapMs + 150, () => {
+        notifyUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reacted to the finished task.' } });
+        notifyUpdate({ sessionUpdate: 'usage_update', used: 11600, size: 1048576 });
+        // Written ~10ms after the final usage_update, as measured on the real binary.
+        later(10, () => record({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE' }));
+      });
+      return;
+    }
+
+    if (text === 'WAKE_OWED_AT_END_TURN') {
+      // A background task finished during the turn; agy resolves `session/prompt`
+      // with nothing in flight but an unread wake in its mailbox, then reacts.
+      const gapMs = Number(process.env.AGY_FIXTURE_STALE_GAP_MS ?? '1200');
+      const brain = path.join(process.env.HOME || os.homedir(), '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated');
+      const msgDir = path.join(brain, 'messages');
+      fs.mkdirSync(msgDir, { recursive: true });
+      const msgId = crypto.randomUUID();
+      fs.writeFileSync(path.join(msgDir, `${msgId}.json`), JSON.stringify({ id: msgId, recipient: sessionId, content: 'Task finished' }));
+      notifyUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Started it.' } });
+      notifyUpdate({ sessionUpdate: 'usage_update', used: 11000, size: 1048576 });
+      send({ jsonrpc: '2.0', id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 50, outputTokens: 10 } } });
+      const t = setTimeout(() => {
+        activeBgTimers.delete(t);
+        fs.writeFileSync(path.join(msgDir, 'read.json'), JSON.stringify({ [msgId]: true }));
+        notifyUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reacted at end of turn.' } });
+        notifyUpdate({ sessionUpdate: 'usage_update', used: 11300, size: 1048576 });
+      }, gapMs);
+      activeBgTimers.add(t);
       return;
     }
 

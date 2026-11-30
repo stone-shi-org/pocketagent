@@ -4254,6 +4254,20 @@ These are load-bearing. Several were bugs first.
      (`midTurnSessions`) sees the session as busy while background/reactive work runs, and
      `interrupt()` cancels reactive work and parked permissions (emitting `permission_resolved`
      and the deferred `turn_complete` as `cancelled`).
+     - **A quiet window is not proof the reactive turn is over; agy's own state is asked first.**
+       Found on prod session `nL1vy9VTsPJP` (2026-11-30): a background task finished *while a step
+       was still generating*. agy sent the completion, flushed that stale step's text and
+       `usage_update`, and only then started the step that reacts, which took longer than 750 ms to
+       emit anything. The deferred `turn_complete` fired in that silence, PA-188's delivery settled,
+       and the queued PA-190 run was granted the same worktree, so two agents were editing one
+       checkout. `sessions/agy-wake-state.ts` therefore reads agy's
+       `brain/<conversation>/.system_generated/` before settling: an unread wake in `messages/`
+       (absent from `read.json`) or a last `logs/transcript.jsonl` record after which agy must run
+       another step (`USER_INPUT`, `SYSTEM_MESSAGE`, `GENERIC`, or a `PLANNER_RESPONSE` with
+       `tool_calls`) keeps the session busy, re-asked every 500 ms and bounded by the 120 s watchdog.
+       The mailbox is also checked when `session/prompt` resolves with nothing in flight.
+       Measured on v1.5.14 and v1.5.20. A missing file or an unknown record type answers "not owed",
+       so a future agy layout regresses to the timing rule rather than stranding `busy`.
      - **Known limitation & decision (long-running background commands, PA-183):** A dev server or
        file watcher started in the background never finishes, so it intentionally keeps `busy`
        true (blocking `RunQueue` on that working tree and `POST /api/admin/restart` until `force`)

@@ -317,6 +317,79 @@ describe('AgySession (ACP)', () => {
     expect(idleEmitted).toBe(1);
   });
 
+  it('stays busy when a background task finishes mid-step and the reacting step starts after the settle window (prod race, 2026-11-30)', async () => {
+    // Reproduces nL1vy9VTsPJP: completion → stale "Waiting for results..." +
+    // usage_update → >settle-window silence while agy consumes the wake → the
+    // reacting step. Before the fix, turn_complete fired in that silence and the
+    // run queue handed the working tree to a queued webhook run.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-home-'));
+    const env = { ...(process.env as Record<string, string>), HOME: home, AGY_FIXTURE_STALE_GAP_MS: '900' };
+    session = new AgySession(makeSpec({ env, reactiveSettleMs: 150, reactiveOwedPollMs: 50 }));
+    await session.start();
+    const events = collect(session);
+    let idleBeforeReaction = false;
+    let idleEmitted = 0;
+    session.on('idle', () => {
+      idleEmitted++;
+      if (!events.some((e) => e.kind === 'text' && e.text === 'Reacted to the finished task.')) {
+        idleBeforeReaction = true;
+      }
+    });
+
+    session.prompt('BACKGROUND_TASK_STALE_STEP');
+    // `text_delta`, not `text`: the assembled `text` is only flushed by the next
+    // tool_call or by settling, so waiting on it would wait out the race itself.
+    await waitFor(() => events.some((e) => e.kind === 'text_delta' && e.text === 'Waiting for results...'));
+    // Well past the 150ms settle window, inside agy's silent gap.
+    await new Promise((r) => setTimeout(r, 600));
+    expect(session.busy).toBe(true);
+    expect(events.some((e) => e.kind === 'turn_complete')).toBe(false);
+
+    await waitFor(() => events.some((e) => e.kind === 'text' && e.text === 'Reacted to the finished task.'), {
+      timeout: 5_000,
+    });
+    await waitFor(() => session?.busy === false, { timeout: 3_000 });
+    expect(idleBeforeReaction).toBe(false);
+    expect(idleEmitted).toBe(1);
+    expect(events.filter((e) => e.kind === 'turn_complete')).toHaveLength(1);
+  });
+
+  it('falls back to the timing rule when agy keeps no on-disk state (fails open, never strands busy)', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-home-'));
+    const env = { ...(process.env as Record<string, string>), HOME: home, AGY_FIXTURE_STALE_GAP_MS: '900' };
+    // Point the reader somewhere agy never writes: the pre-fix behaviour, which
+    // settles in the gap. Documents that a moved/renamed agy layout regresses to
+    // the old rule rather than holding the tree.
+    session = new AgySession(
+      makeSpec({ env, reactiveSettleMs: 150, reactiveOwedPollMs: 50, agyBrainDir: path.join(home, 'nowhere') }),
+    );
+    await session.start();
+    const events = collect(session);
+    session.prompt('BACKGROUND_TASK_STALE_STEP');
+    await waitFor(() => events.some((e) => e.kind === 'turn_complete'), { timeout: 3_000 });
+    expect(events.some((e) => e.kind === 'text' && e.text === 'Reacted to the finished task.')).toBe(false);
+  });
+
+  it('defers turn_complete when session/prompt ends with an unread wake in the mailbox', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-home-'));
+    const env = { ...(process.env as Record<string, string>), HOME: home, AGY_FIXTURE_STALE_GAP_MS: '700' };
+    session = new AgySession(makeSpec({ env, reactiveSettleMs: 150, reactiveOwedPollMs: 50 }));
+    await session.start();
+    const events = collect(session);
+    session.prompt('WAKE_OWED_AT_END_TURN');
+    await waitFor(() => events.some((e) => e.kind === 'text_delta' && e.text === 'Started it.'));
+    await new Promise((r) => setTimeout(r, 400));
+    expect(session.busy).toBe(true);
+    expect(events.some((e) => e.kind === 'turn_complete')).toBe(false);
+    await waitFor(() => events.some((e) => e.kind === 'turn_complete'), { timeout: 5_000 });
+    const texts = events.filter((e) => e.kind === 'text').map((e) => (e as { text: string }).text);
+    expect(texts).toContain('Reacted at end of turn.');
+    expect(events.findIndex((e) => e.kind === 'turn_complete')).toBeGreaterThan(
+      events.findIndex((e) => e.kind === 'text' && (e as { text: string }).text === 'Reacted at end of turn.'),
+    );
+    await waitFor(() => session?.busy === false);
+  });
+
   it('stays continuously busy across multi-step reactive wakeups with >500ms LLM gaps (no premature turn_complete or idle flap)', async () => {
     const env = {
       ...(process.env as Record<string, string>),

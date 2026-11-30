@@ -24,6 +24,7 @@ import {
   summarizeAgyTool,
 } from './normalize.js';
 import type { StructuredSessionEvents } from './structured-session.js';
+import { agyOwesReaction, defaultAgyBrainDir } from './agy-wake-state.js';
 
 export interface AgySessionSpec {
   id: string;
@@ -87,6 +88,17 @@ export interface AgySessionSpec {
    * never armed while a tool or permission is active. Defaults to 120_000ms.
    */
   reactiveLlmWatchdogMs?: number;
+  /**
+   * How often (ms) to re-ask agy's on-disk state while it still owes a
+   * reactive step (see `agy-wake-state.ts`). Defaults to 500ms. The total wait
+   * is bounded by `reactiveLlmWatchdogMs`.
+   */
+  reactiveOwedPollMs?: number;
+  /**
+   * agy's `brain` directory, for `agyOwesReaction`. Defaults to
+   * `$HOME/.gemini/antigravity-cli/brain` using the child's own HOME.
+   */
+  agyBrainDir?: string;
   /**
    * PA-75: the Pocket Agent chat that created this session via
    * `start_subagent_session`, or null for human/trigger sessions.
@@ -231,6 +243,14 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   private reactivePhase: ReactivePhase = 'idle';
   private reactiveTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingTurnComplete: PendingTurnComplete | null = null;
+  /** When the current child was spawned; older unread agy messages are not wakes. */
+  private childSpawnedAt = 0;
+  /**
+   * When settling first found agy still owing a reactive step with no ACP frame
+   * since; reset by every `session/update`. Bounds how long the on-disk answer
+   * is believed, so a wake agy never consumes cannot hold the tree forever.
+   */
+  private reactionOwedSince: number | null = null;
   private _bypassedBySettings = false;
   /**
    * Sticky latch: once this session has ever run bypassed via `settings.json`,
@@ -286,6 +306,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   private static readonly DEFAULT_REACTIVE_SETTLE_MS = 750;
   private static readonly DEFAULT_REACTIVE_FALLBACK_FLUSH_MS = 2_500;
   private static readonly DEFAULT_REACTIVE_LLM_WATCHDOG_MS = 120_000;
+  private static readonly DEFAULT_REACTIVE_OWED_POLL_MS = 500;
   private static readonly MAX_TURN_RETRIES = 2;
   private static readonly RETRY_BACKOFF_MS = [1000, 3000];
   private static readonly TRANSIENT_ERROR_PATTERN =
@@ -466,6 +487,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     const bin = this.spec.executablePath ?? 'agy';
     const child = spawn(bin, args, { cwd: this.spec.cwd, env: this.spec.env });
     this.child = child;
+    this.childSpawnedAt = Date.now();
     this.stderrTail = '';
 
     const rl = readline.createInterface({ input: child.stdout });
@@ -972,6 +994,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
 
   private handleSessionUpdate(update: unknown): void {
     if (!isRecord(update)) return;
+    // Any frame is evidence agy is working; restart the owed-reaction bound.
+    this.reactionOwedSince = null;
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
 
     if (kind === 'session_info_update') {
@@ -1123,14 +1147,53 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     this.reactivePhase = 'settling';
     this.reactiveTimer = setTimeout(() => {
       this.reactiveTimer = null;
-      if (!this.activeTurn && !this.closed && this.inFlightToolCalls.size === 0 && this.pending.size === 0) {
-        this.finishReactiveTurn();
-      } else {
-        this.updateBusy();
-      }
+      this.trySettleReactiveTurn();
     }, delayMs);
     this.reactiveTimer.unref?.();
     this.updateBusy();
+  }
+
+  /**
+   * The quiet window after a reactive step ended has elapsed. A quiet window is
+   * not proof the reactive turn is over: if a background task finished while a
+   * step was still generating, agy ends that stale step and only then starts
+   * the step that reacts to the completion, which can take longer than the
+   * window to emit anything (prod, 2026-11-30 — see `agy-wake-state.ts`). So
+   * ask agy's own state first, and keep polling while it says a step is owed,
+   * up to the same bound the silent-LLM watchdog uses.
+   */
+  private trySettleReactiveTurn(): void {
+    if (this.activeTurn || this.closed || this.inFlightToolCalls.size > 0 || this.pending.size > 0) {
+      this.updateBusy();
+      return;
+    }
+    if (this.agyOwesReaction(true)) {
+      const now = Date.now();
+      this.reactionOwedSince ??= now;
+      const boundMs = this.spec.reactiveLlmWatchdogMs ?? AgySession.DEFAULT_REACTIVE_LLM_WATCHDOG_MS;
+      if (now - this.reactionOwedSince < boundMs) {
+        this.reactivePhase = 'awaiting_llm';
+        this.reactiveTimer = setTimeout(() => {
+          this.reactiveTimer = null;
+          this.trySettleReactiveTurn();
+        }, this.spec.reactiveOwedPollMs ?? AgySession.DEFAULT_REACTIVE_OWED_POLL_MS);
+        this.reactiveTimer.unref?.();
+        this.updateBusy();
+        return;
+      }
+    }
+    this.finishReactiveTurn();
+  }
+
+  private agyOwesReaction(checkTranscript: boolean): boolean {
+    const conversationId = this._agentSessionId;
+    if (!conversationId) return false;
+    return agyOwesReaction({
+      brainDir: this.spec.agyBrainDir ?? defaultAgyBrainDir(this.spec.env.HOME),
+      conversationId,
+      sinceMs: this.childSpawnedAt,
+      checkTranscript,
+    });
   }
 
   private finishReactiveTurn(): void {
@@ -1407,7 +1470,12 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           ? usage.cachedWriteTokens
           : null;
 
-      if (this.inFlightToolCalls.size > 0 && stopReason !== 'cancelled') {
+      // A background task that finished while this turn was still generating
+      // leaves an unread wake in agy's mailbox: agy will run a reactive step
+      // right after `end_turn`, in this tree, so the turn is not over either.
+      const wakeOwed =
+        stopReason !== 'cancelled' && this.inFlightToolCalls.size === 0 && this.agyOwesReaction(false);
+      if ((this.inFlightToolCalls.size > 0 || wakeOwed) && stopReason !== 'cancelled') {
         // `agy acp` resolves `session/prompt` early while background work is
         // still running, then wakes up reactively when it completes. Defer
         // `turn_complete` until the background task + reactive wakeup actually
@@ -1423,6 +1491,9 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           cacheReadTokens,
           cacheWriteTokens,
         };
+        // Nothing in flight to complete: wait for the owed step under the
+        // silent-LLM watchdog, so a wake agy never acts on cannot strand `busy`.
+        if (this.inFlightToolCalls.size === 0) this.enterAwaitingLlm();
       } else {
         this.clearReactiveTimer();
         this.reactivePhase = 'idle';
