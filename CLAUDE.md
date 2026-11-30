@@ -23,6 +23,7 @@ pnpm demo:attachments-ui  # PA-136/137: PDF/xlsx/md attached in real Chrome, bot
 pnpm demo:fleet           # PA-134/169/171: Hub /mcp + Fleet agent + client token + webhook routed to another host — real Chrome
 pnpm demo:browser-view    # PA-178: a login handed to a person through the live browser view, phone and desktop — real Chrome + Chromium
 pnpm demo:notes-ui        # PA-194: Obsidian-style CodeMirror 6 live preview, wikilink navigation, image paste, desktop + phone — real Chrome
+pnpm demo:notes-capture-ui  # PA-195: phone & desktop quick capture to daily note or inbox, staged photo, push-to-talk, git sync — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes + Hub search UI + killed-host degradation — real Chrome
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
@@ -186,6 +187,7 @@ pnpm demo:attachments-ui  # PA-136/137: scratch server + fake LLM; files attache
 pnpm demo:fleet           # PA-134/169/171: two real backends + a real Hub + fake LLM and push service; real Chrome
 pnpm demo:browser-view    # PA-178: scratch server + fake LLM + a local login site; the viewer in real Chrome, a real shared Chromium
 pnpm demo:notes-ui        # PA-194: scratch server + fixture vault; CodeMirror 6 live preview, wikilink navigation, image paste, phone fallback
+pnpm demo:notes-capture-ui  # PA-195: scratch server + bare git remote + Obsidian clone + stub live-stt; phone & desktop quick capture — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes (full + narrowed tokens), Hub Notes search UI, killed-host error — real Chrome
 ```
 
@@ -322,6 +324,15 @@ and `#` tag autocomplete, Obsidian shortcuts including `Ctrl+O` Quick Switcher, 
 navigation inside Live Preview, image paste landing in `.obsidian/app.json`'s `Assets/` folder and
 rendering inline, and byte-identical open/edit/undo/save); phone checks that the desktop-only gate
 keeps the Notes 1 plain `<textarea>` with no CodeMirror mounted.
+
+`pnpm demo:notes-capture-ui` covers PA-195's acceptance criteria in real Chrome at phone (`iPhone 13`)
+and desktop (`1440×900`) viewports against a scratch backend, a real bare git remote with a simulated
+Obsidian desktop clone, and a local stub `live-stt` server: the Capture button on Notes home (usable
+even when Notes is collapsed, without opening a vault), remembered vault picker across reloads, live
+daily-note destination preview from `.obsidian/daily-notes.json`, staged photo cancellation leaving
+zero vault files, standalone `POST /api/voice/transcribe` push-to-talk dictation, daily-note template
+creation + timestamped append + `![[...]]` photo embed synced to the Obsidian desktop clone, inbox
+capture into `doc_workspaces.inbox_dir`, and direct Open navigation from the confirmation banner.
 
 `pnpm demo:notes-hub` is the tenth, and where PA-196's acceptance criteria live: two real backends
 (`dev01` and `mac01`, each with its own Notes vault and indexed notes) bound behind a real Hub. Over
@@ -2418,7 +2429,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-196)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -2663,6 +2674,29 @@ directories, realpath containment, `O_EXCL | O_NOFOLLOW` no-overwrite, and strea
 without writing `.gitignore`, since vault attachments belong in git). Notes 1–2 saving,
 `baseVersion` conflicts, Notes 2 in-place live reload (`applyExternalContent`), and Notes 4 AI chat
 selection chips stay intact.
+
+**Phone quick capture to daily note or inbox (PA-195).** `NotesSection.tsx` adds a one-tap **Capture**
+button on Notes home (both phone `ProjectsPage` and desktop `DesktopShell`, usable even when Notes
+is collapsed without opening a vault first) opening `NotesQuickCaptureSheet.tsx` (responsive `.sheet`
+bottom sheet on phone, centered modal on desktop; strictly `useHostApi()` / `useHostEndpoint()`).
+Vault and target preferences (`daily` | `inbox`) persist per host in `apps/web/src/notes/capture-pref.ts`.
+Pure daily-note Moment.js path resolution, client-timezone date parts (`timeZone` / `timezoneOffsetMinutes`
+with `hourCycle: 'h23'`), Obsidian template variable expansion (`{{title}}`, `{{date}}`, `{{date:FORMAT}}`,
+`{{time}}`, `{{time:FORMAT}}`), LF/CRLF-preserving timestamped append (`## HH:mm`), and collision-safe
+inbox paths live in `packages/protocol/src/notes-daily.ts`, shared between the browser's live destination
+preview and the server's `POST /api/notes/vaults/:id/capture` (`NotesVaultService.captureNote`, zero
+`PROTOCOL_VERSION` bump). Optional photos and files stage first through PA-136 (`POST /api/attachments`)
+so dismissing or switching vaults writes zero bytes to any vault, then claim atomically on submit and
+land into `.obsidian/app.json`'s `attachmentFolderPath` via `landAttachment` (no `.gitignore` written,
+embedded with `![[...]]` or markdown links). Push-to-talk dictation reuses `<MicButton>` against
+sessionless `POST /api/voice/transcribe` (sharing `routes/voice.ts`'s `live-stt` handler). Every
+capture write runs under PA-190's `NotesSyncService.withVaultWriteLock` (so a concurrent sync's
+`git rebase --abort` can never wipe it) and `DocWorkspaceService`'s per-file mutex (`withFileLock` /
+`withFileMutationLock`, also wrapping Pocket Agent `write_file` / `edit_file` in `planner/tools.ts`,
+plus a synchronous pre-truncate `sha256` re-check in `saveTextFile`). Daily-note appends use mandatory
+`baseVersion` and retry up to 8 times on `DocVersionConflictError` or concurrent `EEXIST`, then
+trigger `NotesSyncService.syncVault(id, 'capture')` (respecting `paused`, `conflict`, and mid-turn
+occupancy deferral) with a bounded 2 s wait.
 
 **Hub search across machines (PA-196).** `apps/hub/src/notes/search.ts` adds read-only cross-host
 notes search over both the Hub's `/mcp` endpoint and the Hub browser UI without introducing any
@@ -4550,6 +4584,25 @@ These are load-bearing. Several were bugs first.
   size cap). Asserted in `apps/web/src/notes/cm-live-preview.test.ts`,
   `apps/server/tests/notes-live-preview.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`, and end
   to end in real Chrome by `pnpm demo:notes-ui`.
+- **Notes quick capture serializes through vault & file locks, retries versioned appends, stages
+  attachments before landing, and stays off `/mcp`** (PA-195). `NotesVaultService.captureNote`
+  (`POST /api/notes/vaults/:id/capture`) runs file mutations under `NotesSyncService.withVaultWriteLock`
+  so an in-flight `git rebase --abort` can never wipe a capture, and `DocWorkspaceService` serializes
+  `createTextFile`, `saveTextFile`, and Pocket Agent `write_file` / `edit_file` (`withFileMutationLock`)
+  on the same per-file mutex (with a synchronous pre-truncate `sha256` re-check in `saveTextFile`
+  against out-of-process writers). Daily-note appends always pass `baseVersion` and retry on
+  `DocVersionConflictError` / concurrent creation `EEXIST`, so a capture racing an agent edit of the
+  same daily note loses neither edit. Templates are read strictly inside the vault via `lstat`-walked
+  `O_RDONLY | O_NOFOLLOW` (refusing symlinks, `.obsidian/`, and protected metadata); photos/files
+  stage first via PA-136 `POST /api/attachments` and land only on submit into `.obsidian/app.json`'s
+  `attachmentFolderPath` via `landAttachment` (with full rollback on failure); post-capture sync
+  (`SyncTrigger = 'capture'`) respects `paused`, `conflict`, and active-turn deferral; and neither
+  `POST /api/notes/vaults/:id/capture` nor `POST /api/voice/transcribe` is reachable from `/mcp` or
+  `isAllowedProvisionRoute`. Asserted in `apps/server/tests/notes-daily.test.ts`,
+  `apps/server/tests/notes-capture.test.ts`, `apps/web/src/notes/capture-pref.test.ts`,
+  `apps/server/tests/mcp-server.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
+  `apps/web/src/hosts/host-scoping.test.ts`, and end to end in real Chrome by
+  `pnpm demo:notes-capture-ui`.
 - **Hub notes search is strictly read-only, scoped to allowed hosts, fenced, rate-limited, and uses
   probe-not-version for older backends** (PA-196). `fleet_search_notes` (`scope: 'read'`,
   `readOnlyHint: true`) fans out only to `'search_notes'` in `BACKEND_TOOL_ALLOWLIST` with the

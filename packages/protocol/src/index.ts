@@ -18,6 +18,7 @@ export * from './webhooks.js';
 export * from './planner.js';
 export * from './note-context.js';
 export * from './notes.js';
+export * from './notes-daily.js';
 export * from './gemini-live.js';
 export * from './planner-memory.js';
 export * from './mcp-registry.js';

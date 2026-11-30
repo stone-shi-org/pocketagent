@@ -386,6 +386,8 @@ describe('the tool catalog', () => {
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/rename')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/rename/preview')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/changes/c1/undo')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/capture')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/voice/transcribe')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/doc-workspaces/v1')).toBe(false);
     }
   });

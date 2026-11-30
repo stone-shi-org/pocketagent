@@ -294,7 +294,9 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         onOpenPlanner={() => navigate({ name: 'planner' })}
         onOpenProviders={() => navigate({ name: 'providers' })}
         onOpenPlannerChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
-        onOpenVault={(hostId, vaultId) => nav.openOn(hostId, { name: 'notes-vault', vaultId })}
+        onOpenVault={(hostId, vaultId, notePath) =>
+          nav.openOn(hostId, notePath ? { name: 'notes-vault', vaultId, notePath } : { name: 'notes-vault', vaultId })
+        }
         onOpenNote={(hostId, vaultId, notePath) =>
           nav.openOn(hostId, { name: 'notes-vault', vaultId, notePath })
         }

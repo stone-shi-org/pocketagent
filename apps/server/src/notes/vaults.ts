@@ -1,14 +1,25 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  appendTimestampedCapture,
+  buildInboxCaptureContent,
+  buildInboxCaptureRelPath,
+  expandObsidianTemplate,
+  formatMomentDate,
   LIMITS,
+  resolveDailyNoteRelPath,
+  resolveLocalDateParts,
   type CloneVaultRequest,
   type CreateNewVaultRequest,
   type DocWorkspace,
   type NoteAttachmentUploadResponse,
+  type NoteCaptureLandedAttachment,
+  type NoteCaptureRequest,
+  type NoteCaptureResponse,
   type NoteDocumentResponse,
   type NotesSearchRequest,
   type NotesSearchResponse,
@@ -19,16 +30,22 @@ import {
   type PlannerChat,
   type SaveNoteResponse,
   type UpdateVaultRequest,
+  type VaultSyncStatus,
   type VaultWatcherStatus,
 } from '@pocketagent/protocol';
 import {
   AttachmentError,
+  landAttachment,
   openExclusiveAttachment,
   sanitizeAttachmentName,
   tooLargeMessage,
   uniqueAttachmentName,
+  type AttachmentStaging,
+  type StagedAttachment,
 } from '../attachments/index.js';
 import {
+  DocVersionConflictError,
+  DocWorkspaceAlreadyExistsError,
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
   isHiddenWorkspacePath,
@@ -54,6 +71,10 @@ const execFileAsync = promisify(execFile);
 
 const GIT_CLONE_TIMEOUT_MS = 120_000;
 const GIT_INIT_TIMEOUT_MS = 15_000;
+const DEFAULT_CAPTURE_SYNC_WAIT_MS = 2_000;
+const MAX_CAPTURE_APPEND_RETRIES = 8;
+const MAX_INBOX_NAME_ATTEMPTS = 16;
+const MAX_DAILY_TEMPLATE_BYTES = 1024 * 1024;
 
 export class NotesVaultError extends Error {
   override readonly name = 'NotesVaultError';
@@ -71,6 +92,20 @@ export interface NotesVaultServiceOptions {
   dataDir: string;
   logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   gitStatusTtlMs?: number;
+  /** Bounded wait for post-capture sync before returning the HTTP response (default 2000ms). */
+  captureSyncWaitMs?: number;
+  /** Clock provider (test seam for deterministic daily-note timestamps). */
+  now?: () => Date;
+}
+
+export interface CaptureNoteOptions {
+  attachmentStaging?: AttachmentStaging | undefined;
+  principal?: string | undefined;
+  now?: Date | undefined;
+  /** Test seam invoked right before each daily-note create/save write attempt. */
+  onBeforeSave?:
+    | ((attempt: number, info: { relPath: string; baseVersion: string | null }) => void | Promise<void>)
+    | undefined;
 }
 
 function sanitizeFolderName(raw: string): string {
@@ -154,6 +189,8 @@ export class NotesVaultService {
   private readonly dataDirReal: string;
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   private readonly gitStatus: GitStatusTracker;
+  private readonly captureSyncWaitMs: number;
+  private readonly now: () => Date;
   private sync: NotesSyncService | null = null;
   private vaultWorktrees: NotesWorktreeService | null = null;
   private chatServices: {
@@ -175,6 +212,8 @@ export class NotesVaultService {
     this.dataDirReal = dataDirReal;
     this.logger = opts.logger;
     this.gitStatus = new GitStatusTracker(opts.gitStatusTtlMs);
+    this.captureSyncWaitMs = opts.captureSyncWaitMs ?? DEFAULT_CAPTURE_SYNC_WAIT_MS;
+    this.now = opts.now ?? (() => new Date());
   }
 
   /** PA-190: Attach git sync and worktree services once `RunQueue` and `PlannerChatService` exist. */
@@ -769,9 +808,365 @@ export class NotesVaultService {
     };
     });
   }
+
+  /**
+   * PA-195 (Notes 8): Phone quick capture into today's Obsidian daily note
+   * (format/folder/template from read-only `.obsidian/daily-notes.json`,
+   * appended under `## HH:mm` using versioned `baseVersion` + retry on stale
+   * version) or a new note inside `doc_workspaces.inbox_dir`.
+   *
+   * Optional `attachmentIds` are claimed from PA-136's staging store and landed
+   * into `.obsidian/app.json`'s `attachmentFolderPath` under the vault write
+   * lock (no `.gitignore` written), then post-capture git sync is triggered.
+   */
+  async captureNote(
+    id: string,
+    input: NoteCaptureRequest,
+    opts: CaptureNoteOptions = {},
+  ): Promise<NoteCaptureResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    let vaultReal: string;
+    try {
+      vaultReal = fs.realpathSync(ws.path);
+    } catch {
+      throw new NotesVaultError('Vault directory no longer exists on disk.', 'not_found');
+    }
+
+    const obsidianConfig = readObsidianVaultConfig(vaultReal);
+    const linkFormat = readObsidianLinkFormat(vaultReal);
+    const now = opts.now ?? this.now();
+    const parts = resolveLocalDateParts(now, {
+      timeZone: input.timeZone,
+      timezoneOffsetMinutes: input.timezoneOffsetMinutes,
+    });
+    const timestampLabel = formatMomentDate('HH:mm', parts);
+
+    const dailyResolved =
+      input.target === 'daily' ? resolveDailyNoteRelPath(obsidianConfig.dailyNotes, parts) : null;
+    const targetDir =
+      input.target === 'daily'
+        ? (dailyResolved?.folder ?? '')
+        : ws.inboxDir.replace(/^\/+|\/+$/g, '');
+
+    if (dailyResolved) {
+      assertSafeNotePath(dailyResolved.relPath);
+    }
+
+    const attachmentIds = input.attachmentIds ?? [];
+    if (attachmentIds.length > 0 && !opts.attachmentStaging) {
+      throw new AttachmentError('Attachment staging is not configured on this server.', 'invalid');
+    }
+
+    const staged: StagedAttachment[] =
+      attachmentIds.length > 0 && opts.attachmentStaging
+        ? opts.attachmentStaging.take(attachmentIds, opts.principal ?? 'session')
+        : [];
+
+    const landedFiles: Array<{
+      staged: StagedAttachment;
+      absPath: string;
+      relPath: string;
+      name: string;
+      size: number;
+      embedText: string;
+    }> = [];
+
+    const rollbackAttachments = (): void => {
+      for (const item of landedFiles) {
+        try {
+          fs.renameSync(item.absPath, item.staged.stagedPath);
+        } catch {
+          try {
+            fs.copyFileSync(item.absPath, item.staged.stagedPath);
+            fs.rmSync(item.absPath, { force: true });
+          } catch {
+            fs.rmSync(item.absPath, { force: true });
+          }
+        }
+      }
+      if (staged.length > 0 && opts.attachmentStaging) {
+        opts.attachmentStaging.release(staged);
+      }
+      for (const item of landedFiles) {
+        void this.docWorkspaces.ensureFileFresh(ws.id, item.relPath, { suppressExternalVersion: true }).catch(() => undefined);
+      }
+    };
+
+    const landStagedIntoVault = async (): Promise<void> => {
+      if (staged.length === 0) return;
+      const landingDir = resolveNoteAttachmentLandingDir(obsidianConfig.attachmentFolderPath, targetDir);
+      const rawLanded: Array<{ staged: StagedAttachment; absPath: string; relPath: string }> = [];
+      try {
+        for (const entry of staged) {
+          const safeName = ensureFileExtension(
+            sanitizeAttachmentName(entry.name || 'attachment'),
+            entry.mediaType,
+          );
+          const { absPath, relPath } = landAttachment(
+            { root: vaultReal, dir: landingDir },
+            { kind: 'file', path: entry.stagedPath },
+            () => uniqueAttachmentName(safeName),
+          );
+          rawLanded.push({ staged: entry, absPath, relPath });
+        }
+      } catch (err) {
+        for (const done of rawLanded) {
+          try {
+            fs.renameSync(done.absPath, done.staged.stagedPath);
+          } catch {
+            fs.rmSync(done.absPath, { force: true });
+          }
+        }
+        opts.attachmentStaging?.release(staged);
+        throw err;
+      }
+
+      for (const item of rawLanded) {
+        const reg = await this.docWorkspaces.registerLandedFile(ws.id, item.relPath, item.absPath);
+        landedFiles.push({
+          staged: item.staged,
+          absPath: item.absPath,
+          relPath: item.relPath,
+          name: path.posix.basename(item.relPath),
+          size: reg.size,
+          embedText: '',
+        });
+      }
+
+      const allFiles = this.docWorkspaces.listFiles(ws.id).entries.filter((e) => !e.isDir);
+      const basenameCounts = new Map<string, number>();
+      for (const f of allFiles) {
+        const key = path.posix.basename(f.path).toLowerCase();
+        basenameCounts.set(key, (basenameCounts.get(key) ?? 0) + 1);
+      }
+      for (const item of landedFiles) {
+        const key = item.name.toLowerCase();
+        const isBasenameUnique = (basenameCounts.get(key) ?? 1) <= 1;
+        item.embedText = formatNoteAttachmentEmbed({
+          relPath: item.relPath,
+          noteDir: targetDir,
+          linkStyle: obsidianConfig.linkStyle,
+          linkFormat,
+          isBasenameUnique,
+        });
+      }
+    };
+
+    let resultPath: string;
+    let created = false;
+    let createdFromTemplate = false;
+    let finalVersion = '';
+    let retries = 0;
+
+    try {
+      if (input.target === 'inbox') {
+        const outcome = await this.runUnderSyncLock(ws.id, async () => {
+          await landStagedIntoVault();
+          const embedLines = landedFiles.map((f) => f.embedText);
+          const body = buildInboxCaptureContent({ text: input.text, embedLines });
+          for (let attempt = 0; attempt < MAX_INBOX_NAME_ATTEMPTS; attempt++) {
+            const disambiguator =
+              attempt === 0
+                ? undefined
+                : attempt < 8
+                  ? String(attempt + 1)
+                  : crypto.randomBytes(2).toString('hex');
+            const relPath = buildInboxCaptureRelPath(ws.inboxDir, {
+              title: input.title,
+              parts,
+              disambiguator,
+            });
+            assertSafeNotePath(relPath);
+            try {
+              const doc = await this.docWorkspaces.createTextFile(ws.id, relPath, body, 'user');
+              return { path: doc.path, version: doc.version, retries: attempt };
+            } catch (err) {
+              if (err instanceof DocWorkspaceAlreadyExistsError) {
+                continue;
+              }
+              throw err;
+            }
+          }
+          throw new NotesVaultError('Could not find a free filename in the inbox folder.', 'already_exists');
+        });
+        resultPath = outcome.path;
+        created = true;
+        finalVersion = outcome.version;
+        retries = outcome.retries;
+      } else {
+        const daily = dailyResolved!;
+        const templateRel = obsidianConfig.dailyNotes?.template ?? '';
+        let landed = false;
+
+        // Retry loop for optimistic-concurrency appends: each attempt acquires
+        // `withVaultWriteLock` (preventing overlap with git sync/rebase) and
+        // `withFileLock` inside `DocWorkspaceService` (preventing overlap with
+        // concurrent Pocket Agent edits).
+        let completed = false;
+        for (let attempt = 0; attempt < MAX_CAPTURE_APPEND_RETRIES; attempt++) {
+          const stepResult = await this.runUnderSyncLock(ws.id, async () => {
+            if (!landed) {
+              await landStagedIntoVault();
+              landed = true;
+            }
+            const embedLines = landedFiles.map((f) => f.embedText);
+            const creatable = this.docWorkspaces.resolveCreatablePath(ws.id, daily.relPath);
+            const existsNow = fs.existsSync(creatable.absPath);
+
+            if (!existsNow) {
+              const templateRaw = readVaultTemplateSafely(vaultReal, templateRel);
+              const baseContent =
+                templateRaw !== null
+                  ? expandObsidianTemplate(templateRaw, {
+                      title: daily.title,
+                      format: daily.format,
+                      parts,
+                    })
+                  : '';
+              const nextContent = appendTimestampedCapture(baseContent, {
+                timestampLabel,
+                text: input.text,
+                embedLines,
+              });
+              if (opts.onBeforeSave) {
+                await opts.onBeforeSave(attempt, { relPath: daily.relPath, baseVersion: null });
+              }
+              try {
+                const doc = await this.docWorkspaces.createTextFile(ws.id, daily.relPath, nextContent, 'user');
+                return {
+                  done: true as const,
+                  path: doc.path,
+                  version: doc.version,
+                  created: true,
+                  createdFromTemplate: templateRaw !== null,
+                };
+              } catch (err) {
+                if (err instanceof DocWorkspaceAlreadyExistsError) {
+                  return { done: false as const };
+                }
+                throw err;
+              }
+            }
+
+            let existingDoc: NoteDocumentResponse;
+            try {
+              existingDoc = await this.docWorkspaces.readTextFile(ws.id, daily.relPath);
+            } catch (err) {
+              if (isMissingNoteError(err)) {
+                return { done: false as const };
+              }
+              throw err;
+            }
+
+            const nextContent = appendTimestampedCapture(existingDoc.content, {
+              timestampLabel,
+              text: input.text,
+              embedLines,
+            });
+            if (opts.onBeforeSave) {
+              await opts.onBeforeSave(attempt, {
+                relPath: existingDoc.path,
+                baseVersion: existingDoc.version,
+              });
+            }
+            try {
+              const saved = await this.docWorkspaces.saveTextFile(
+                ws.id,
+                existingDoc.path,
+                nextContent,
+                existingDoc.version,
+                'user',
+              );
+              return {
+                done: true as const,
+                path: saved.path,
+                version: saved.version,
+                created: false,
+                createdFromTemplate: false,
+              };
+            } catch (err) {
+              if (err instanceof DocVersionConflictError || isMissingNoteError(err)) {
+                return { done: false as const };
+              }
+              throw err;
+            }
+          });
+
+          if (stepResult.done) {
+            resultPath = stepResult.path;
+            created = stepResult.created;
+            createdFromTemplate = stepResult.createdFromTemplate;
+            finalVersion = stepResult.version;
+            retries = attempt;
+            completed = true;
+            break;
+          }
+
+          // Brief jittered yield before retrying so rapid concurrent writers settle cleanly.
+          if (attempt + 1 < MAX_CAPTURE_APPEND_RETRIES) {
+            await delayMs(10 + Math.floor(Math.random() * 25));
+          }
+        }
+
+        if (!completed) {
+          throw new DocVersionConflictError(
+            `${daily.relPath} changed repeatedly while appending capture; please try again.`,
+          );
+        }
+      }
+    } catch (err) {
+      rollbackAttachments();
+      throw err;
+    }
+
+    this.invalidateGitStatus(vaultReal);
+
+    const syncStatus = await this.triggerCaptureSyncBounded(ws.id);
+    const attachments: NoteCaptureLandedAttachment[] = landedFiles.map((f) => ({
+      path: f.relPath,
+      name: f.name,
+      size: f.size,
+      embedText: f.embedText,
+    }));
+
+    return {
+      ok: true,
+      vaultId: ws.id,
+      target: input.target,
+      path: resultPath!,
+      created,
+      createdFromTemplate,
+      version: finalVersion,
+      retries,
+      attachments,
+      ...(syncStatus ? { syncStatus } : {}),
+    };
+  }
+
+  private async triggerCaptureSyncBounded(vaultId: string): Promise<VaultSyncStatus | undefined> {
+    if (!this.sync) return undefined;
+    const syncOp = this.sync.syncVault(vaultId, 'capture').catch((err) => {
+      this.logger?.warn({ err, vaultId }, 'post-capture vault sync failed');
+      return this.sync?.getSyncStatusSnapshot(vaultId);
+    });
+    if (this.captureSyncWaitMs <= 0) {
+      return this.sync.getSyncStatusSnapshot(vaultId);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const bounded = new Promise<VaultSyncStatus | undefined>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(this.sync?.getSyncStatusSnapshot(vaultId));
+        }, this.captureSyncWaitMs);
+      });
+      return await Promise.race([syncOp, bounded]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 }
 
-const MIME_TO_IMAGE_EXT: Record<string, string> = {
+const MIME_TO_EXT: Record<string, string> = {
   'image/png': '.png',
   'image/jpeg': '.jpg',
   'image/jpg': '.jpg',
@@ -780,13 +1175,131 @@ const MIME_TO_IMAGE_EXT: Record<string, string> = {
   'image/avif': '.avif',
   'image/bmp': '.bmp',
   'image/svg+xml': '.svg',
+  'image/heic': '.heic',
+  'image/heif': '.heif',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/markdown': '.md',
+  'text/csv': '.csv',
+  'application/json': '.json',
+  'audio/mpeg': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/wav': '.wav',
+  'audio/webm': '.webm',
 };
 
-function ensureImageExtension(safeName: string, contentType?: string): string {
+function ensureFileExtension(safeName: string, contentType?: string): string {
   if (path.extname(safeName)) return safeName;
   const normalizedType = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
-  const inferred = MIME_TO_IMAGE_EXT[normalizedType] ?? (normalizedType.startsWith('image/') ? '.png' : '');
+  const inferred = MIME_TO_EXT[normalizedType] ?? (normalizedType.startsWith('image/') ? '.png' : '');
   return inferred ? `${safeName}${inferred}` : safeName;
+}
+
+function ensureImageExtension(safeName: string, contentType?: string): string {
+  return ensureFileExtension(safeName, contentType);
+}
+
+function assertSafeNotePath(relPath: string): void {
+  if (isObsidianPath(relPath)) {
+    throw new DocWorkspaceValidationError(
+      'Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.',
+    );
+  }
+  if (isProtectedWorkspacePath(relPath)) {
+    throw new DocWorkspaceValidationError(`Access to protected vault metadata path is not allowed: ${relPath}`);
+  }
+  if (isHiddenWorkspacePath(relPath)) {
+    throw new DocWorkspaceValidationError(`Access to hidden vault path is not allowed: ${relPath}`);
+  }
+}
+
+function isMissingNoteError(err: unknown): boolean {
+  if (err instanceof DocWorkspaceNotFoundError) return true;
+  if (err instanceof DocWorkspaceValidationError && err.message.startsWith('Path does not exist:')) {
+    return true;
+  }
+  return (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Reads an Obsidian Daily Notes template strictly inside `vaultReal` using
+ * segment-by-segment `lstat` checks + `O_RDONLY | O_NOFOLLOW` (refusing
+ * symlinks, `.obsidian/`, `.git/`, hidden paths, or oversized/binary files).
+ * Returns `null` when no template is configured or the template file is absent.
+ */
+function readVaultTemplateSafely(vaultReal: string, templateRelRaw: string): string | null {
+  const cleaned = templateRelRaw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!cleaned) return null;
+  const candidates = cleaned.toLowerCase().endsWith('.md') ? [cleaned] : [`${cleaned}.md`, cleaned];
+
+  for (const rel of candidates) {
+    if (
+      rel.includes('\0') ||
+      isObsidianPath(rel) ||
+      isProtectedWorkspacePath(rel) ||
+      isHiddenWorkspacePath(rel)
+    ) {
+      continue;
+    }
+    const segments = rel.split('/');
+    if (segments.some((s) => !s || s === '.' || s === '..')) continue;
+
+    let current = vaultReal;
+    let symlinkOrInvalid = false;
+    for (let i = 0; i < segments.length; i++) {
+      current = path.join(current, segments[i]!);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(current);
+      } catch {
+        symlinkOrInvalid = true;
+        break;
+      }
+      if (stat.isSymbolicLink()) {
+        symlinkOrInvalid = true;
+        break;
+      }
+      if (i < segments.length - 1 && !stat.isDirectory()) {
+        symlinkOrInvalid = true;
+        break;
+      }
+    }
+    if (symlinkOrInvalid) continue;
+
+    let realFile: string;
+    try {
+      realFile = fs.realpathSync(current);
+    } catch {
+      continue;
+    }
+    if (!isContained(vaultReal, realFile)) continue;
+
+    let fd: number;
+    try {
+      fd = fs.openSync(realFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    } catch {
+      continue;
+    }
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MAX_DAILY_TEMPLATE_BYTES) continue;
+      if (stat.size === 0) return '';
+      const buf = Buffer.allocUnsafe(stat.size);
+      const bytesRead = fs.readSync(fd, buf, 0, stat.size, 0);
+      const slice = buf.subarray(0, bytesRead);
+      if (slice.includes(0)) continue;
+      return slice.toString('utf8');
+    } catch {
+      continue;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return null;
 }
 
 function validateOptionalNoteDir(notePathRaw?: string): string {
@@ -822,6 +1335,9 @@ function resolveNoteAttachmentLandingDir(attachmentFolderPath: string, noteDir: 
   if (!targetDir) return '';
   if (targetDir.includes('\0') || isObsidianPath(targetDir)) {
     throw new AttachmentError('Refusing to save an attachment into .obsidian/.', 'forbidden');
+  }
+  if (isProtectedWorkspacePath(targetDir) || isHiddenWorkspacePath(targetDir)) {
+    throw new AttachmentError('Refusing to save an attachment into a protected or hidden folder.', 'forbidden');
   }
   for (const seg of targetDir.split('/')) {
     if (!seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git') {

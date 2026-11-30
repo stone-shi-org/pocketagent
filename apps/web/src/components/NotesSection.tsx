@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react';
-import type { NoteVaultInfo, PlannerWorkspace } from '@pocketagent/protocol';
+import type { NoteCaptureResponse, NoteVaultInfo, PlannerWorkspace } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import type { HostRecord } from '../hosts/host-status.js';
 import { loadNotesCollapsed, saveNotesCollapsed } from '../hosts/tree-pref.js';
+import { describeCaptureSyncOutcome } from '../notes/capture-pref.js';
 import { describeVaultSyncBadge } from '../notes/sync-format.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { CreateVaultDialog } from './CreateVaultDialog.js';
 import { HubNotesSearch } from './HubNotesSearch.js';
 import { Icon } from './Icon.js';
+import { NotesQuickCaptureSheet } from './NotesQuickCaptureSheet.js';
 import { codeServerLink, isShortGitBranch } from './ProjectList.js';
 
 interface Props {
@@ -25,7 +27,7 @@ interface Props {
   hubHosts?: readonly HostRecord[];
   onOpenHubNote?: (routingHostId: string, vaultId: string, notePath: string) => void;
   onOpenHubNotesSearch?: (query?: string) => void;
-  onOpenVault: (vaultId: string) => void;
+  onOpenVault: (vaultId: string, notePath?: string) => void;
   onComposeInVault: (cwd: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
   onRefresh: () => Promise<void>;
@@ -64,6 +66,11 @@ export function NotesSection({
 
   const [collapsed, setCollapsed] = useState(() => loadNotesCollapsed(hostId));
   const [showCreate, setShowCreate] = useState(false);
+  const [captureModal, setCaptureModal] = useState<{ open: boolean; vaultId: string | null }>({
+    open: false,
+    vaultId: null,
+  });
+  const [lastCapture, setLastCapture] = useState<NoteCaptureResponse | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<NoteVaultInfo | null>(null);
@@ -205,6 +212,21 @@ export function NotesSection({
           </button>
         </h2>
         <span className="spacer" />
+        {vaults.length > 0 && (
+          <button
+            type="button"
+            className="notes-capture-btn"
+            onClick={() => {
+              setLastCapture(null);
+              setCaptureModal({ open: true, vaultId: null });
+            }}
+            aria-label="Quick capture to Notes"
+            title="Quick capture to today's daily note or inbox"
+          >
+            <Icon name="compose" size={15} />
+            <span>Capture</span>
+          </button>
+        )}
         {hubMode && onOpenHubNotesSearch && (
           <button
             type="button"
@@ -226,6 +248,53 @@ export function NotesSection({
           <Icon name="plus" size={18} />
         </button>
       </div>
+
+      {lastCapture && (
+        <div className="notes-capture-banner" role="status" aria-live="polite">
+          <div className="notes-capture-banner-main">
+            <span className="notes-capture-banner-path">
+              Captured to <strong>{lastCapture.path}</strong>
+              {lastCapture.attachments.length > 0 && (
+                <span>
+                  {' '}
+                  ({lastCapture.attachments.length}{' '}
+                  {lastCapture.attachments.length === 1 ? 'file' : 'files'})
+                </span>
+              )}
+            </span>
+            {(() => {
+              const syncInfo = describeCaptureSyncOutcome(lastCapture.syncStatus);
+              return (
+                <span className={`notes-capture-banner-sync tone-${syncInfo.tone}`}>
+                  {syncInfo.label}
+                </span>
+              );
+            })()}
+          </div>
+          <div className="notes-capture-banner-actions">
+            <button
+              type="button"
+              className="notes-link-btn"
+              onClick={() => {
+                const targetVaultId = lastCapture.vaultId;
+                const targetPath = lastCapture.path;
+                setLastCapture(null);
+                onOpenVault(targetVaultId, targetPath);
+              }}
+            >
+              Open
+            </button>
+            <button
+              type="button"
+              className="notes-capture-banner-dismiss"
+              onClick={() => setLastCapture(null)}
+              aria-label="Dismiss capture confirmation"
+            >
+              <Icon name="close" size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {hubMode && showHubSearchBox && !isCollapsed && onOpenHubNote && (
         <div className="notes-hub-search-inline">
@@ -366,6 +435,17 @@ export function NotesSection({
                       >
                         Open vault
                       </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuFor(null);
+                          setLastCapture(null);
+                          setCaptureModal({ open: true, vaultId: vault.id });
+                        }}
+                      >
+                        Quick capture here
+                      </button>
                       {vault.isGitRepo && (
                         <>
                           <button
@@ -449,6 +529,19 @@ export function NotesSection({
             </div>
           );
         })}
+
+      {captureModal.open && vaults.length > 0 && (
+        <NotesQuickCaptureSheet
+          vaults={vaults}
+          initialVaultId={captureModal.vaultId}
+          onClose={() => setCaptureModal({ open: false, vaultId: null })}
+          onCaptured={(result) => {
+            setLastCapture(result);
+            void onRefresh();
+          }}
+          onApiError={onApiError}
+        />
+      )}
 
       {showCreate && (
         <CreateVaultDialog

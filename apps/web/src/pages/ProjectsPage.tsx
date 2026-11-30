@@ -57,8 +57,8 @@ interface Props {
   onOpenProviders: () => void;
   /** PA-6: opens one Pocket Agent chat, from the home screen's own "Pocket Agents" section. */
   onOpenPlannerChat: (hostId: string, chatId: string) => void;
-  /** PA-188: opens a Notes vault, from the home screen's "Notes" section. */
-  onOpenVault: (hostId: string, vaultId: string) => void;
+  /** PA-188 / PA-195: opens a Notes vault (and optionally a specific note) from the Notes home section. */
+  onOpenVault: (hostId: string, vaultId: string, notePath?: string) => void;
   /** PA-196: opens a specific note on a host (from Hub cross-machine Notes search). */
   onOpenNote?: (hostId: string, vaultId: string, notePath: string) => void;
   /** PA-196: opens the full Hub Notes search page (`#/hub/notes`). */
@@ -310,7 +310,7 @@ export function ProjectsPage({
                   hubHosts={hosts}
                   {...(onOpenNote ? { onOpenHubNote: onOpenNote } : {})}
                   {...(onOpenHubNotesSearch ? { onOpenHubNotesSearch } : {})}
-                  onOpenVault={(vaultId) => onOpenVault(hostId, vaultId)}
+                  onOpenVault={(vaultId, notePath) => onOpenVault(hostId, vaultId, notePath)}
                   onComposeInVault={(cwd) => onCompose(hostId, cwd)}
                   onOpenPlannerChat={(chatId) => onOpenPlannerChat(hostId, chatId)}
                   onRefresh={() => fleet.refreshHost(hostId)}

@@ -24,8 +24,8 @@ import { getTestUtterancePcm16 } from '../voice/fixtures/test-utterance.js';
 export const voiceRoutes: FastifyPluginAsync = async (app) => {
   const { sessions, config, plannerChats } = app.pocket;
 
-  const handleTranscribe = async (
-    request: FastifyRequest<{ Params: { id: string } }>,
+  const transcribeAudioBody = async (
+    request: FastifyRequest,
     reply: FastifyReply,
   ) => {
     // `liveSttUrl` is a live (no-restart) `SETTINGS_FIELDS` entry (PA-20),
@@ -39,17 +39,6 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(503).send({
         error: { code: 'voice_disabled', message: 'Voice input is not configured on this server.' },
       });
-    }
-
-    const rawId = request.params.id;
-    const session = sessions.find(rawId);
-    const plannerChat =
-      !session && plannerChats
-        ? plannerChats.get(rawId.startsWith('planner_') ? rawId.slice('planner_'.length) : rawId)
-        : null;
-
-    if (!session && !plannerChat) {
-      return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
     }
 
     const parsed = VoiceTranscribeRequest.safeParse(request.body);
@@ -93,6 +82,33 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
     }
   };
 
+  const handleTranscribe = async (
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply,
+  ) => {
+    const client = config.liveSttUrl ? createLiveSttClient(config.liveSttUrl) : null;
+    if (!client) {
+      return reply.code(503).send({
+        error: { code: 'voice_disabled', message: 'Voice input is not configured on this server.' },
+      });
+    }
+
+    const rawId = request.params.id;
+    const session = sessions.find(rawId);
+    const plannerChat =
+      !session && plannerChats
+        ? plannerChats.get(rawId.startsWith('planner_') ? rawId.slice('planner_'.length) : rawId)
+        : null;
+
+    if (!session && !plannerChat) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
+    }
+
+    return transcribeAudioBody(request, reply);
+  };
+
+  /** PA-195 (Notes 8): Sessionless push-to-talk transcription for Quick Capture. */
+  app.post('/api/voice/transcribe', transcribeAudioBody);
   app.post<{ Params: { id: string } }>('/api/sessions/:id/voice/transcribe', handleTranscribe);
   app.post<{ Params: { id: string } }>('/api/planner/chats/:id/voice/transcribe', handleTranscribe);
 

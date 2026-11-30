@@ -1,0 +1,148 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { NoteVaultInfo } from '@pocketagent/protocol';
+import {
+  describeCaptureSyncOutcome,
+  formatCaptureDestinationPreview,
+  loadCapturePref,
+  mergeDictatedText,
+  resolveInitialCaptureVault,
+  saveCapturePref,
+} from './capture-pref.js';
+
+function makeVault(overrides: Partial<NoteVaultInfo> = {}): NoteVaultInfo {
+  return {
+    id: overrides.id ?? 'v1',
+    name: overrides.name ?? 'Personal',
+    path: overrides.path ?? '/tmp/vault',
+    workspaceLabel: 'vault',
+    createdAt: 1,
+    kind: 'notes',
+    indexEnabled: true,
+    indexMode: 'keyword',
+    autoApproveEdits: false,
+    inboxDir: overrides.inboxDir ?? 'inbox',
+    versionStoreAvailable: true,
+    defaultWorktreeMode: 'none',
+    isGitRepo: true,
+    gitBranch: 'main',
+    gitStatus: null,
+    obsidianConfig: overrides.obsidianConfig ?? {
+      newFileLocation: 'root',
+      newFileFolderPath: '',
+      attachmentFolderPath: 'Assets',
+      linkStyle: 'wikilink',
+      dailyNotes: {
+        folder: 'Daily',
+        format: 'YYYY-MM-DD',
+        template: 'Templates/Daily',
+      },
+    },
+    ...overrides,
+  };
+}
+
+describe('PA-195 (Notes 8): capture-pref helpers', () => {
+  const storage = new Map<string, string>();
+
+  beforeEach(() => {
+    storage.clear();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, v),
+        removeItem: (k: string) => storage.delete(k),
+      },
+    });
+  });
+
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>).localStorage;
+  });
+
+  it('remembers last vault and target per host independently', () => {
+    saveCapturePref('host-a', { vaultId: 'v2', target: 'inbox' });
+    saveCapturePref('host-b', { vaultId: 'v9', target: 'daily' });
+
+    expect(loadCapturePref('host-a')).toEqual({ vaultId: 'v2', target: 'inbox' });
+    expect(loadCapturePref('host-b')).toEqual({ vaultId: 'v9', target: 'daily' });
+  });
+
+  it('resolves initial vault with priority: explicit > remembered > first vault', () => {
+    const vaults = [makeVault({ id: 'v1' }), makeVault({ id: 'v2' })];
+    expect(resolveInitialCaptureVault(vaults, 'v2', 'v1')).toBe('v1');
+    expect(resolveInitialCaptureVault(vaults, 'v2', null)).toBe('v2');
+    expect(resolveInitialCaptureVault(vaults, 'deleted-vault', null)).toBe('v1');
+    expect(resolveInitialCaptureVault([], 'v1', null)).toBe('');
+  });
+
+  it('formats live daily-note and inbox destination previews matching server rules', () => {
+    const vault = makeVault({
+      inboxDir: '00 Inbox',
+      obsidianConfig: {
+        newFileLocation: 'root',
+        newFileFolderPath: '',
+        attachmentFolderPath: 'Assets',
+        linkStyle: 'wikilink',
+        dailyNotes: { folder: 'Journal', format: 'YYYY/MM/YYYY-MM-DD', template: '' },
+      },
+    });
+    const fixed = new Date(2026, 10, 30, 14, 22, 5);
+    expect(formatCaptureDestinationPreview(vault, 'daily', '', fixed)).toBe(
+      'Journal/2026/11/2026-11-30.md',
+    );
+    expect(formatCaptureDestinationPreview(vault, 'inbox', '', fixed)).toBe(
+      '00 Inbox/2026-11-30 14-22-05.md',
+    );
+    expect(formatCaptureDestinationPreview(vault, 'inbox', 'Quick idea', fixed)).toBe(
+      '00 Inbox/Quick idea.md',
+    );
+  });
+
+  it('merges dictated speech cleanly onto existing draft text', () => {
+    expect(mergeDictatedText('', '  hello world  ')).toBe('hello world');
+    expect(mergeDictatedText('First line', 'second part')).toBe('First line second part');
+    expect(mergeDictatedText('First line\n', 'second line')).toBe('First line\nsecond line');
+    expect(mergeDictatedText('Existing', '   ')).toBe('Existing');
+  });
+
+  it('describes capture sync status outcomes concisely', () => {
+    expect(describeCaptureSyncOutcome(undefined)).toEqual({ label: 'Saved locally', tone: 'muted' });
+    expect(
+      describeCaptureSyncOutcome({
+        state: 'idle',
+        paused: false,
+        intervalSeconds: 300,
+        hasRemote: true,
+        remoteName: 'origin',
+        upstreamRef: 'origin/main',
+        ahead: 0,
+        behind: 0,
+        dirtyCount: 0,
+        lastSyncAt: 1000,
+        lastAttemptAt: 1000,
+        lastError: null,
+        waitingForTurn: false,
+        conflict: null,
+      }),
+    ).toEqual({ label: 'Synced', tone: 'ok' });
+    expect(
+      describeCaptureSyncOutcome({
+        state: 'idle',
+        paused: false,
+        intervalSeconds: 300,
+        hasRemote: true,
+        remoteName: 'origin',
+        upstreamRef: 'origin/main',
+        ahead: 0,
+        behind: 0,
+        dirtyCount: 1,
+        lastSyncAt: 1000,
+        lastAttemptAt: 1000,
+        lastError: null,
+        waitingForTurn: true,
+        conflict: null,
+      }),
+    ).toEqual({ label: 'Sync queued (agent busy)', tone: 'busy' });
+  });
+});

@@ -47,7 +47,7 @@ const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_CONFLICT_FILE_BYTES = 512 * 1024;
 const MAX_ERROR_LEN = 1200;
 
-export type SyncTrigger = 'interval' | 'post_turn' | 'manual' | 'post_merge';
+export type SyncTrigger = 'interval' | 'post_turn' | 'manual' | 'post_merge' | 'capture';
 
 export type SyncAttribution =
   | {
@@ -1208,8 +1208,8 @@ export class NotesSyncService {
     const paused = (existingRow?.paused ?? 0) === 1;
     const intervalSeconds = existingRow?.interval_seconds ?? DEFAULT_SYNC_INTERVAL_SECONDS;
 
-    // Automatic syncs respect the Pause toggle.
-    if (paused && (trigger === 'interval' || trigger === 'post_turn')) {
+    // Automatic syncs (including post-capture) respect the Pause toggle.
+    if (paused && (trigger === 'interval' || trigger === 'post_turn' || trigger === 'capture')) {
       return this.rowToStatus(vaultId, existingRow);
     }
 
@@ -1248,7 +1248,7 @@ export class NotesSyncService {
     // If paused on a conflict, never auto-resolve. Only clear if resolved externally.
     const existingConflict = parseConflictJson(existingRow?.conflict_json ?? null);
     if (existingConflict) {
-      if (trigger === 'interval' || trigger === 'post_turn') {
+      if (trigger === 'interval' || trigger === 'post_turn' || trigger === 'capture') {
         return this.rowToStatus(vaultId, existingRow);
       }
       const externallyResolved = await this.isConflictResolvedExternally(

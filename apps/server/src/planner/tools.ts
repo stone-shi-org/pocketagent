@@ -2944,7 +2944,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return { content: `${requested} is outside every project workspace and every planner workspace.`, isError: true };
       }
       const target = path.join(realParent, path.basename(absolute));
-      try {
+      const runWrite = async (): Promise<string | { content: string; isError: boolean }> => {
         const existing = await fs.stat(target).catch(() => null);
         if (existing?.isDirectory()) return { content: `${requested} is a directory, not a file.`, isError: true };
         const snapshot = deps.docWorkspaces
@@ -2965,6 +2965,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           return `Wrote ${content.length} characters to ${requested} (version=${rec.sha256}).`;
         }
         return `Wrote ${content.length} characters to ${requested}.`;
+      };
+      try {
+        return deps.docWorkspaces
+          ? await deps.docWorkspaces.withFileMutationLock(target, deps.docWorkspaceId, runWrite)
+          : await runWrite();
       } catch (err) {
         if (err instanceof Error && err.name === 'DocWorkspaceConflictError') {
           return { content: err.message, isError: true };
@@ -3027,43 +3032,48 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       } catch (err) {
         return { content: (err as Error).message, isError: true };
       }
-      const stat = await fs.stat(real);
-      if (!stat.isFile()) return { content: `${requested} is not a file.`, isError: true };
-      if (stat.size > MAX_READ_FILE_TOTAL_BYTES) {
-        return { content: `${requested} is too large to edit with this tool (${stat.size} bytes).`, isError: true };
-      }
-      let snapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
-      if (deps.docWorkspaces) {
+      const runEdit = async (): Promise<string | { content: string; isError: boolean }> => {
+        const stat = await fs.stat(real);
+        if (!stat.isFile()) return { content: `${requested} is not a file.`, isError: true };
+        if (stat.size > MAX_READ_FILE_TOTAL_BYTES) {
+          return { content: `${requested} is too large to edit with this tool (${stat.size} bytes).`, isError: true };
+        }
+        let snapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
+        if (deps.docWorkspaces) {
+          try {
+            snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(real, {
+              chatId: deps.plannerChatId,
+              baseVersion,
+              restrictedWorkspaceId: deps.docWorkspaceId,
+            });
+          } catch (err) {
+            return { content: (err as Error).message, isError: true };
+          }
+        }
+        const buffer = await fs.readFile(real);
+        if (looksBinary(buffer)) return { content: `${requested} looks like a binary file.`, isError: true };
+        const beforeText = buffer.toString('utf8');
+        const outcome = applyEdits(beforeText, edits, requested);
+        if (!outcome.ok) return { content: outcome.message, isError: true };
         try {
-          snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(real, {
-            chatId: deps.plannerChatId,
-            baseVersion,
-            restrictedWorkspaceId: deps.docWorkspaceId,
-          });
+          await fs.writeFile(real, outcome.content, 'utf8');
+          if (snapshot && deps.docWorkspaces) {
+            const rec = await deps.docWorkspaces.recordMutationAfterWrite(snapshot, real, {
+              actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
+              chatId: deps.plannerChatId,
+              turnId: deps.plannerTurnId,
+              toolUseId: deps.plannerToolUseId,
+            });
+            return `Replaced ${outcome.replaced} block${outcome.replaced === 1 ? '' : 's'} in ${requested} (first change at line ${outcome.firstChangedLine}, version=${rec.sha256}).`;
+          }
         } catch (err) {
-          return { content: (err as Error).message, isError: true };
+          return { content: `Could not write ${requested}: ${(err as Error).message}`, isError: true };
         }
-      }
-      const buffer = await fs.readFile(real);
-      if (looksBinary(buffer)) return { content: `${requested} looks like a binary file.`, isError: true };
-      const beforeText = buffer.toString('utf8');
-      const outcome = applyEdits(beforeText, edits, requested);
-      if (!outcome.ok) return { content: outcome.message, isError: true };
-      try {
-        await fs.writeFile(real, outcome.content, 'utf8');
-        if (snapshot && deps.docWorkspaces) {
-          const rec = await deps.docWorkspaces.recordMutationAfterWrite(snapshot, real, {
-            actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
-            chatId: deps.plannerChatId,
-            turnId: deps.plannerTurnId,
-            toolUseId: deps.plannerToolUseId,
-          });
-          return `Replaced ${outcome.replaced} block${outcome.replaced === 1 ? '' : 's'} in ${requested} (first change at line ${outcome.firstChangedLine}, version=${rec.sha256}).`;
-        }
-      } catch (err) {
-        return { content: `Could not write ${requested}: ${(err as Error).message}`, isError: true };
-      }
-      return `Replaced ${outcome.replaced} block${outcome.replaced === 1 ? '' : 's'} in ${requested} (first change at line ${outcome.firstChangedLine}).`;
+        return `Replaced ${outcome.replaced} block${outcome.replaced === 1 ? '' : 's'} in ${requested} (first change at line ${outcome.firstChangedLine}).`;
+      };
+      return deps.docWorkspaces
+        ? deps.docWorkspaces.withFileMutationLock(real, deps.docWorkspaceId, runEdit)
+        : runEdit();
     },
   },
   // ---- PA-140: Spreadsheet tools (.xlsx / .xlsm) ----------------------------

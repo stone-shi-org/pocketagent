@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LIMITS } from './limits.js';
 import { HubHostId } from './hub-registry.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
@@ -826,3 +827,64 @@ export const HubNotesSearchResponse = z.object({
   hostsSearched: z.array(HubNotesSearchHostStatus),
 });
 export type HubNotesSearchResponse = z.infer<typeof HubNotesSearchResponse>;
+
+/**
+ * PA-195 (Notes 8): Phone quick capture into today's daily note or the vault's
+ * inbox folder (`doc_workspaces.inbox_dir`). Optional attachments ride through
+ * PA-136's staging endpoint (`POST /api/attachments`) and land into the vault's
+ * `.obsidian/app.json` attachment folder on submit.
+ */
+export const NoteCaptureTarget = z.enum(['daily', 'inbox']);
+export type NoteCaptureTarget = z.infer<typeof NoteCaptureTarget>;
+
+export const NoteCaptureRequest = z
+  .object({
+    target: NoteCaptureTarget,
+    /** Captured markdown/plain text body (may be empty if at least one attachment is provided). */
+    text: z.string().max(LIMITS.maxInputChars).default(''),
+    /** Optional note title for `inbox` captures; ignored for `daily` captures. */
+    title: z.string().trim().max(120).optional(),
+    /** Optional PA-136 staged attachment IDs from `POST /api/attachments`. */
+    attachmentIds: z.array(z.string().min(1).max(128)).max(LIMITS.maxAttachmentsPerPrompt).optional(),
+    /** Optional client IANA timezone (e.g. `America/Los_Angeles`) so daily note date/time match the phone. */
+    timeZone: z.string().trim().min(1).max(100).optional(),
+    /** Optional fallback offset in minutes east of UTC (`-new Date().getTimezoneOffset()`). */
+    timezoneOffsetMinutes: z.number().int().min(-840).max(840).optional(),
+  })
+  .refine(
+    (data) => data.text.trim().length > 0 || (data.attachmentIds !== undefined && data.attachmentIds.length > 0),
+    { message: 'Capture requires text or at least one attachment.' },
+  );
+export type NoteCaptureRequest = z.infer<typeof NoteCaptureRequest>;
+
+export const NoteCaptureLandedAttachment = z.object({
+  /** Vault-relative POSIX path where the attachment landed. */
+  path: z.string(),
+  /** Unique sanitized basename written to disk. */
+  name: z.string(),
+  size: z.number().int().nonnegative(),
+  /** Obsidian embed syntax inserted into the capture (`![[...]]` or markdown link). */
+  embedText: z.string(),
+});
+export type NoteCaptureLandedAttachment = z.infer<typeof NoteCaptureLandedAttachment>;
+
+export const NoteCaptureResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  target: NoteCaptureTarget,
+  /** Vault-relative POSIX path of today's daily note or the newly created inbox note. */
+  path: z.string(),
+  /** True when the file was newly created (inbox note, or missing daily note). */
+  created: z.boolean(),
+  /** True when a missing daily note was initialized from `.obsidian/daily-notes.json`'s template. */
+  createdFromTemplate: z.boolean(),
+  /** New SHA-256 content version after the capture write. */
+  version: z.string(),
+  /** Number of optimistic-concurrency retries performed on stale `baseVersion` or concurrent create. */
+  retries: z.number().int().nonnegative(),
+  /** Attachments landed into the vault's attachment folder and embedded in the capture. */
+  attachments: z.array(NoteCaptureLandedAttachment),
+  /** Snapshot of the vault's sync status after triggering post-capture sync (when available). */
+  syncStatus: VaultSyncStatus.optional(),
+});
+export type NoteCaptureResponse = z.infer<typeof NoteCaptureResponse>;

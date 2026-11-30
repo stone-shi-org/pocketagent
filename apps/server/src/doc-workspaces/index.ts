@@ -899,6 +899,24 @@ export class DocWorkspaceService {
   }
 
   /**
+   * PA-195 (Notes 8): Serializes an arbitrary doc-workspace file mutation (e.g.
+   * Pocket Agent `edit_file` / `write_file`) against `createTextFile` /
+   * `saveTextFile` on the same `(workspaceId, relPath)` mutex, closing the async
+   * TOCTOU window between `checkBaseVersionAndSnapshot` and the disk write.
+   */
+  async withFileMutationLock<T>(
+    absPath: string,
+    restrictedWorkspaceId: string | null | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const match = this.findContainingWorkspaceForTarget(absPath, restrictedWorkspaceId);
+    if (!match || !match.relPath) {
+      return fn();
+    }
+    return this.withFileLock(match.workspace.id, match.relPath, fn);
+  }
+
+  /**
    * True when `absPath` falls inside a registered doc workspace (or the
    * specified `restrictedWorkspaceId`) under a protected metadata path such as
    * `.git/`, `.obsidian/`, `.worktrees/`, or `.pocketagent*`.
@@ -4405,6 +4423,24 @@ export class DocWorkspaceService {
           mtimeMs: Math.floor(statBefore.mtimeMs),
           unchanged: true,
         };
+      }
+
+      // Close the async window between `ensureFileFresh` and truncate: if an
+      // out-of-process writer (coding agent or Obsidian) changed the file on
+      // disk while `checkBaseVersionAndSnapshot` awaited indexing, refuse
+      // rather than silently clobbering their edit.
+      if (snapshot.prevSha256) {
+        const liveSha256 = computeFileSha256(absPath);
+        if (liveSha256 !== snapshot.prevSha256) {
+          const liveStat = fs.lstatSync(absPath);
+          const { message, conflict } = this.buildStaleConflict(
+            workspaceId,
+            relPath,
+            liveSha256,
+            Math.floor(liveStat.mtimeMs),
+          );
+          throw new DocWorkspaceConflictError(message, conflict);
+        }
       }
 
       const fd = fs.openSync(absPath, fs.constants.O_WRONLY | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW);

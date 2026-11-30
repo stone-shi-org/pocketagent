@@ -286,6 +286,8 @@ describe('the proxy refuses without dialing the backend', () => {
       '/api/notes/vaults/v1/worktrees/diff?branch=reorg%2F2026-11',
       '/api/notes/vaults/v1/worktrees/merge',
       '/api/notes/vaults/v1/worktrees/discard',
+      '/api/notes/vaults/v1/capture',
+      '/api/voice/transcribe',
     ]) {
       expect(resolveProxyTarget(`/h/dev01${upstream}`)).toEqual({
         kind: 'proxy',

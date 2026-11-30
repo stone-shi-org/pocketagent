@@ -194,6 +194,8 @@ import type {
   UndoVaultChangeRequest,
   UndoVaultChangeResponse,
   NoteAttachmentUploadResponse,
+  NoteCaptureRequest,
+  NoteCaptureResponse,
   NoteDocumentResponse,
   CreateNoteRequest,
   SaveNoteRequest,
@@ -606,6 +608,13 @@ export function createApiClient(endpoint: HostEndpoint) {
         returned text through the same path a typed message already uses. */
     transcribeVoice: (id: string, audio: VoiceTranscribeRequest['audio']) =>
       request<VoiceTranscribeResponse>(`/api/sessions/${encodeURIComponent(id)}/voice/transcribe`, {
+        method: 'POST',
+        body: JSON.stringify({ audio }),
+      }),
+
+    /** PA-195 (Notes 8): sessionless push-to-talk transcription for Notes Quick Capture. */
+    transcribeVoiceStandalone: (audio: VoiceTranscribeRequest['audio']) =>
+      request<VoiceTranscribeResponse>('/api/voice/transcribe', {
         method: 'POST',
         body: JSON.stringify({ audio }),
       }),
@@ -2053,6 +2062,17 @@ export function createApiClient(endpoint: HostEndpoint) {
         },
       );
     },
+
+    /**
+     * PA-195 (Notes 8): Phone quick capture to today's Obsidian daily note or
+     * a new note in `doc_workspaces.inbox_dir`, landing optional staged attachments
+     * and triggering post-capture git sync.
+     */
+    captureNote: (id: string, body: NoteCaptureRequest) =>
+      request<NoteCaptureResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/capture`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
   };
 }
 

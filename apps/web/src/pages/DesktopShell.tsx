@@ -1080,7 +1080,12 @@ export function DesktopShell({
                       openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath })
                     }
                     onOpenHubNotesSearch={openHubNotesSearch}
-                    onOpenVault={(vaultId) => openPermanentTab(hostId, { name: 'notes-vault', vaultId })}
+                    onOpenVault={(vaultId, notePath) =>
+                      openPermanentTab(
+                        hostId,
+                        notePath ? { name: 'notes-vault', vaultId, notePath } : { name: 'notes-vault', vaultId },
+                      )
+                    }
                     onComposeInVault={(cwd) => nav.openOn(hostId, { name: 'compose', cwd })}
                     onOpenPlannerChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
                     onRefresh={() => fleet.refreshHost(hostId)}

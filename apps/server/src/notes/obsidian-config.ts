@@ -32,9 +32,22 @@ export function isObsidianPath(relPath: string): boolean {
   return false;
 }
 
+function isDisallowedObsidianSegment(part: string): boolean {
+  const lower = part.toLowerCase();
+  return (
+    !part ||
+    part === '.' ||
+    part === '..' ||
+    lower === '.obsidian' ||
+    lower === '.git' ||
+    lower === '.worktrees' ||
+    lower.startsWith('.pocketagent')
+  );
+}
+
 /**
  * Sanitizes a vault-relative folder path from Obsidian JSON settings.
- * Returns `''` if the value is empty or attempts traversal / `.obsidian` access.
+ * Returns `''` if the value is empty or attempts traversal / protected metadata access.
  */
 function sanitizeRelativeFolder(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -43,7 +56,7 @@ function sanitizeRelativeFolder(raw: unknown): string {
   if (trimmed.includes('\0')) return '';
   const parts = trimmed.split('/');
   for (const part of parts) {
-    if (!part || part === '.' || part === '..' || part.toLowerCase() === '.obsidian') {
+    if (isDisallowedObsidianSegment(part)) {
       return '';
     }
   }
@@ -71,7 +84,7 @@ function sanitizeAttachmentFolder(raw: unknown): string {
 
   const parts = rest.split('/');
   for (const part of parts) {
-    if (!part || part === '.' || part === '..' || part.toLowerCase() === '.obsidian') {
+    if (isDisallowedObsidianSegment(part)) {
       return '';
     }
   }

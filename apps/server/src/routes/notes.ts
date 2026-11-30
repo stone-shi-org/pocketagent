@@ -8,6 +8,7 @@ import {
   LIMITS,
   MAX_ATTACHMENT_NAME_CHARS,
   MergeVaultWorktreeRequest,
+  NoteCaptureRequest,
   NoteRenamePreviewRequest,
   NoteRenameRequest,
   NotesSearchRequest,
@@ -29,7 +30,7 @@ import {
 import { NotesSyncError } from '../notes/sync.js';
 import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
-import { sendAttachmentError } from './attachments.js';
+import { attachmentPrincipal, sendAttachmentError } from './attachments.js';
 import { auditConfigChange } from './shared.js';
 import { openSseStream } from './sse.js';
 
@@ -294,6 +295,31 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         parsed.data.baseVersion,
       );
       return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-195 (Notes 8): Phone quick capture into today's Obsidian daily note
+   * (format/folder/template from `.obsidian/daily-notes.json`, appended under
+   * a timestamp with `baseVersion` retry) or a new note in `inbox_dir`,
+   * landing optional PA-136 staged attachments and triggering git sync.
+   */
+  app.post('/api/notes/vaults/:id/capture', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = NoteCaptureRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesVaults.captureNote(id, parsed.data, {
+        attachmentStaging: app.pocket.attachmentStaging,
+        principal: attachmentPrincipal(request),
+      });
+      return noStore(reply).code(result.created ? 201 : 200).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
     }

@@ -1,0 +1,141 @@
+import {
+  buildInboxCaptureRelPath,
+  resolveDailyNoteRelPath,
+  resolveLocalDateParts,
+  type NoteCaptureTarget,
+  type NoteVaultInfo,
+  type VaultSyncStatus,
+} from '@pocketagent/protocol';
+import { DEFAULT_HOST_ID } from '../api/host.js';
+
+/**
+ * PA-195 (Notes 8): Per-host Quick Capture preferences (last-used vault &
+ * target) and pure formatting helpers for the live destination preview,
+ * push-to-talk transcript merging, and post-capture sync summary.
+ */
+
+const KEY_PREFIX = 'pocketagent:notes-capture-pref:';
+
+export interface NotesCapturePref {
+  vaultId?: string;
+  target?: NoteCaptureTarget;
+}
+
+export function loadCapturePref(hostId: string): NotesCapturePref {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(KEY_PREFIX + (hostId || DEFAULT_HOST_ID));
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const obj = parsed as Record<string, unknown>;
+    const vaultId = typeof obj.vaultId === 'string' && obj.vaultId.trim() ? obj.vaultId.trim() : undefined;
+    const target: NoteCaptureTarget | undefined =
+      obj.target === 'daily' || obj.target === 'inbox' ? obj.target : undefined;
+    return {
+      ...(vaultId ? { vaultId } : {}),
+      ...(target ? { target } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function saveCapturePref(hostId: string, patch: NotesCapturePref): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const current = loadCapturePref(hostId);
+    const next: NotesCapturePref = {
+      ...current,
+      ...patch,
+    };
+    localStorage.setItem(KEY_PREFIX + (hostId || DEFAULT_HOST_ID), JSON.stringify(next));
+  } catch {
+    /* private browsing or quota exceeded */
+  }
+}
+
+/**
+ * Picks the vault to pre-select in Quick Capture: explicit vault (e.g. from a
+ * vault's three-dot menu), then last-used remembered vault if still registered,
+ * then the first available vault on this host.
+ */
+export function resolveInitialCaptureVault(
+  vaults: readonly NoteVaultInfo[],
+  savedVaultId?: string,
+  explicitVaultId?: string | null,
+): string {
+  if (explicitVaultId && vaults.some((v) => v.id === explicitVaultId)) {
+    return explicitVaultId;
+  }
+  if (savedVaultId && vaults.some((v) => v.id === savedVaultId)) {
+    return savedVaultId;
+  }
+  return vaults[0]?.id ?? '';
+}
+
+/**
+ * Computes the live vault-relative destination preview shown beneath the
+ * `Today's daily note | Inbox` toggle using the exact same `@pocketagent/protocol`
+ * functions the server uses.
+ */
+export function formatCaptureDestinationPreview(
+  vault: Pick<NoteVaultInfo, 'inboxDir' | 'obsidianConfig'> | undefined,
+  target: NoteCaptureTarget,
+  title = '',
+  now: Date = new Date(),
+): string {
+  if (!vault) return '';
+  const parts = resolveLocalDateParts(now);
+  if (target === 'daily') {
+    return resolveDailyNoteRelPath(vault.obsidianConfig.dailyNotes, parts).relPath;
+  }
+  return buildInboxCaptureRelPath(vault.inboxDir, {
+    title: title.trim() || undefined,
+    parts,
+  });
+}
+
+/**
+ * Appends a transcribed push-to-talk utterance into the capture textarea without
+ * clobbering existing typed/dictated text.
+ */
+export function mergeDictatedText(existingText: string, transcript: string): string {
+  const clean = transcript.trim();
+  if (!clean) return existingText;
+  if (!existingText) return clean;
+  if (/\s$/.test(existingText)) return `${existingText}${clean}`;
+  return `${existingText} ${clean}`;
+}
+
+/**
+ * Concise status phrase summarizing the post-capture git sync outcome for the
+ * Notes home confirmation banner.
+ */
+export function describeCaptureSyncOutcome(syncStatus?: VaultSyncStatus): {
+  label: string;
+  tone: 'ok' | 'busy' | 'warn' | 'muted';
+} {
+  if (!syncStatus || syncStatus.state === 'no_remote') {
+    return { label: 'Saved locally', tone: 'muted' };
+  }
+  if (syncStatus.waitingForTurn) {
+    return { label: 'Sync queued (agent busy)', tone: 'busy' };
+  }
+  if (syncStatus.state === 'syncing') {
+    return { label: 'Syncing…', tone: 'busy' };
+  }
+  if (syncStatus.paused || syncStatus.state === 'paused') {
+    return { label: 'Sync paused', tone: 'muted' };
+  }
+  if (syncStatus.state === 'conflict') {
+    return { label: 'Sync paused (conflict)', tone: 'warn' };
+  }
+  if (syncStatus.state === 'error') {
+    return {
+      label: syncStatus.lastError ? `Sync error: ${syncStatus.lastError}` : 'Sync failed',
+      tone: 'warn',
+    };
+  }
+  return { label: 'Synced', tone: 'ok' };
+}
