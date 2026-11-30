@@ -1,9 +1,12 @@
+import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import {
   CreateNoteRequest,
   CreateVaultRequest,
   CreateVaultWorktreeRequest,
   DiscardVaultWorktreeRequest,
+  LIMITS,
+  MAX_ATTACHMENT_NAME_CHARS,
   MergeVaultWorktreeRequest,
   NoteRenamePreviewRequest,
   NoteRenameRequest,
@@ -16,6 +19,7 @@ import {
   type RescanVaultResponse,
   type TriggerVaultSyncResponse,
 } from '@pocketagent/protocol';
+import { AttachmentError, tooLargeMessage } from '../attachments/index.js';
 import {
   DocVersionConflictError,
   DocWorkspaceAlreadyExistsError,
@@ -25,6 +29,7 @@ import {
 import { NotesSyncError } from '../notes/sync.js';
 import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
+import { sendAttachmentError } from './attachments.js';
 import { auditConfigChange } from './shared.js';
 import { openSseStream } from './sse.js';
 
@@ -33,6 +38,9 @@ function noStore(reply: FastifyReply): FastifyReply {
 }
 
 function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never {
+  if (err instanceof AttachmentError) {
+    return sendAttachmentError(reply, err);
+  }
   if (err instanceof DocWorkspaceNotFoundError) {
     return reply.code(404).send({ error: { code: 'not_found', message: err.message } });
   }
@@ -583,5 +591,67 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     } catch (err) {
       return mapNotesError(reply, err);
     }
+  });
+
+  // ---- PA-194 (Notes 7): Image paste/drop via attachment landing rules ----
+  await app.register(async (scope) => {
+    scope.removeAllContentTypeParsers();
+    scope.addContentTypeParser('*', (_request, payload, done) => {
+      done(null, payload);
+    });
+
+    scope.post('/api/notes/vaults/:id/attachments', async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const query = request.query as { name?: unknown; notePath?: unknown };
+      const rawName = typeof query.name === 'string' ? query.name : '';
+      if (rawName.length > MAX_ATTACHMENT_NAME_CHARS) {
+        return reply.code(400).send({
+          error: {
+            code: 'attachment_invalid',
+            message: `File name exceeds maximum length (${MAX_ATTACHMENT_NAME_CHARS} chars).`,
+          },
+        });
+      }
+      const notePath = typeof query.notePath === 'string' && query.notePath.trim() ? query.notePath.trim() : undefined;
+      const declared = Number(request.headers['content-length']);
+      if (Number.isFinite(declared) && declared > LIMITS.maxAttachmentBytes) {
+        reply.header('connection', 'close');
+        return reply.code(413).send({
+          error: {
+            code: 'attachment_too_large',
+            message: tooLargeMessage(LIMITS.maxAttachmentBytes),
+          },
+        });
+      }
+
+      const body = request.body as Readable | Buffer | string | undefined;
+      if (!body) {
+        return reply.code(400).send({
+          error: { code: 'attachment_invalid', message: 'The request has no file body.' },
+        });
+      }
+      const source: AsyncIterable<Buffer | Uint8Array> | Iterable<Buffer | Uint8Array> =
+        Buffer.isBuffer(body)
+          ? [body]
+          : typeof body === 'string'
+            ? [Buffer.from(body)]
+            : body;
+
+      const contentTypeHeader = request.headers['content-type'];
+      const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
+
+      try {
+        const result = await app.pocket.notesVaults.landNoteAttachment(id, {
+          rawName,
+          contentType,
+          notePath,
+          source,
+          maxBytes: LIMITS.maxAttachmentBytes,
+        });
+        return noStore(reply).code(201).send(result);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    });
   });
 };

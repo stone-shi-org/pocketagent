@@ -22,6 +22,7 @@ pnpm demo:mcp           # PA-118: /mcp as an external agent sees it, against a s
 pnpm demo:attachments-ui  # PA-136/137: PDF/xlsx/md attached in real Chrome, both chat kinds, both viewports, text read
 pnpm demo:fleet           # PA-134/169/171: Hub /mcp + Fleet agent + client token + webhook routed to another host — real Chrome
 pnpm demo:browser-view    # PA-178: a login handed to a person through the live browser view, phone and desktop — real Chrome + Chromium
+pnpm demo:notes-ui        # PA-194: Obsidian-style CodeMirror 6 live preview, wikilink navigation, image paste, desktop + phone — real Chrome
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -156,7 +157,7 @@ and `adopt.test.ts` skip themselves when `tmux` is not installed.
 ### Live demos
 
 The unit suite cannot cover xterm rendering, a real agent, a real tmux server, or a layout
-decision. Twenty-four demo scripts do; all but eight run against a *running* server:
+decision. Twenty-five demo scripts do; all but nine run against a *running* server:
 
 ```bash
 pnpm demo:protocol        # terminal transport over HTTP+WS
@@ -183,6 +184,7 @@ pnpm demo:mcp             # PA-118: scratch server + SDK client; PA_MCP_REAL_AGE
 pnpm demo:attachments-ui  # PA-136/137: scratch server + fake LLM; files attached in real Chrome, phone and desktop
 pnpm demo:fleet           # PA-134/169/171: two real backends + a real Hub + fake LLM and push service; real Chrome
 pnpm demo:browser-view    # PA-178: scratch server + fake LLM + a local login site; the viewer in real Chrome, a real shared Chromium
+pnpm demo:notes-ui        # PA-194: scratch server + fixture vault; CodeMirror 6 live preview, wikilink navigation, image paste, phone fallback
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -306,6 +308,18 @@ against a dev cache). Three things it found, each now a comment where it bites: 
 blocked by the app's `img-src 'self' data:` (taps still landed, mapped from the element's box, so
 only a decode check catches it); `Emulation.setTouchEmulationEnabled` refuses `maxTouchPoints: 0`;
 and `Input.dispatchMouseEvent` does not return while a `confirm()` it opened is showing.
+
+`pnpm demo:notes-ui` is the ninth, and where PA-194's acceptance criteria live: a scratch backend
+with a fixture Obsidian vault (`.obsidian/app.json`, frontmatter, headings, bold/italic/code,
+checkboxes, quirky list markers, uneven GFM table, fenced code block, wikilinks, image and note
+embeds) driven in real Chrome at desktop (`1440×900`) and phone (`iPhone 13`) viewports. Desktop
+checks the three-mode `Read | Live | Source` switch, CodeMirror 6 live preview (hidden syntax off
+the active line, revealed on click/cursor, Properties frontmatter block, `--console` /
+`--console-text` code blocks, click-to-edit GFM table, single-byte checkbox toggle, `[[` wikilink
+and `#` tag autocomplete, Obsidian shortcuts including `Ctrl+O` Quick Switcher, wikilink click
+navigation inside Live Preview, image paste landing in `.obsidian/app.json`'s `Assets/` folder and
+rendering inline, and byte-identical open/edit/undo/save); phone checks that the desktop-only gate
+keeps the Notes 1 plain `<textarea>` with no CodeMirror mounted.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -2389,7 +2403,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -2562,8 +2576,35 @@ when moving folders), records the move and all link edits under **one** `changeI
 only the affected paths in **one** git commit (`NotesSyncService.commitScopedPaths`). Agents get
 read-only `get_backlinks` in both Pocket Agent tools (`PARALLEL_SAFE_TOOLS`, `readOnly: true`,
 nonce-fenced snippets) and `/mcp` next to `search_notes` (`NOTES_MCP_TOOL_NAMES = ['list_vaults',
-'search_notes', 'get_backlinks', 'read_note']`, scope `read`, `readOnly: true`, included in
-auto-attached Claude vault sessions), with zero MCP write/rename/undo tools.
+`NOTES_MCP_TOOL_NAMES = ['list_vaults', 'search_notes', 'get_backlinks', 'read_note']`, scope
+`read`, `readOnly: true`, included in auto-attached Claude vault sessions), with zero MCP
+write/rename/undo tools.
+
+**Desktop Obsidian-style Live Preview editor (CodeMirror 6, PA-194).** Editing uses CodeMirror 6
+with decorations rather than a WYSIWYG/ProseMirror document tree so file bytes stay verbatim (no
+list-marker normalization, spacing churn, or table reformatting) and agent exact-match `edit_file`
+continues to apply cleanly. Gated strictly on `useIsDesktop()` (`DESKTOP_QUERY` in
+`apps/web/src/hooks/useMediaQuery.ts`): desktop gets a three-mode `Read | Live | Source` switch
+backed by a lazily-loaded `CodeMirrorNoteEditor` chunk (`apps/web/src/components/CodeMirrorNoteEditor.tsx`,
+`cm-helpers.ts`, `cm-live-preview.ts`, `cm-autocomplete.ts`, `cm-shortcuts.ts`), while phones keep
+Notes 1's plain `<textarea>` and never download CodeMirror. `detectLineSeparator` +
+`EditorState.lineSeparator` + `serializeEditorDoc` preserve LF and CRLF endings byte-for-byte
+(unlike `state.doc.toString()`, which always emits LF). Multi-line block widgets (YAML frontmatter
+Properties card, `--console` / `--console-text` fenced code blocks with Copy/Edit, GFM tables
+editable on click, standalone image/note embeds) live in a CodeMirror `StateField` (`block: true`)
+while inline/single-line decorations hide markdown delimiters except on lines intersecting the
+active cursor/selection (`ViewPlugin`), with clickable wikilinks/links/tags, single-byte `[ ]` ↔
+`[x]` checkboxes, `[[` / `![[` / `#` autocomplete from Notes 6's link/tag index, and Obsidian
+keyboard shortcuts (`Mod-b`, `Mod-i`, `Mod-k`, `Mod-l` / `Mod-Enter`, `Mod-Shift-x`, plus
+non-double-fired `Mod-o`, `Mod-e`, `Mod-s`, `Mod-Shift-l`). Image paste and drag-and-drop upload to
+`POST /api/notes/vaults/:id/attachments` (`NotesVaultService.landNoteAttachment`), resolving the
+target directory server-side from read-only `.obsidian/app.json` (`attachmentFolderPath`,
+`useMarkdownLinks`, `newLinkFormat`) and landing through PA-136's attachment landing rules
+(`sanitizeAttachmentName`, `uniqueAttachmentName`, `openExclusiveAttachment` with `lstat`-walked
+directories, realpath containment, `O_EXCL | O_NOFOLLOW` no-overwrite, and streaming byte cap —
+without writing `.gitignore`, since vault attachments belong in git). Notes 1–2 saving,
+`baseVersion` conflicts, Notes 2 in-place live reload (`applyExternalContent`), and Notes 4 AI chat
+selection chips stay intact.
 
 ### The composer's fourth row
 
@@ -4383,6 +4424,19 @@ These are load-bearing. Several were bugs first.
   `apps/server/tests/mcp-server.test.ts`, `apps/server/tests/planner-tools.test.ts`,
   `apps/hub/tests/proxy-allowlist.test.ts`, `apps/web/src/notes/fuzzy-match.test.ts`,
   `apps/web/src/notes/tag-tree.test.ts`, and `apps/web/src/notes/wikilink-resolver.test.ts`.
+- **Notes Live Preview stays byte-identical on no-op, desktop-only, and lands pasted/dropped images
+  exclusively through PA-136's attachment landing rules** (PA-194). `CodeMirrorNoteEditor` uses
+  CodeMirror 6 decorations over raw bytes (no WYSIWYG/AST round-trip) and `serializeEditorDoc`
+  respecting `EditorState.lineSeparator` (`\r\n` vs `\n`), so opening/editing/undoing leaves LF and
+  CRLF notes byte-identical and agent exact-match `edit_file` applies cleanly after live-preview
+  edits. Gated on `useIsDesktop()` (`DESKTOP_QUERY`) with `React.lazy` chunk splitting so phones keep
+  the Notes 1 plain `<textarea>`. `POST /api/notes/vaults/:id/attachments` resolves
+  `.obsidian/app.json`'s `attachmentFolderPath` server-side (never accepting an arbitrary directory
+  from the browser, refusing `.obsidian`/`.git`/symlinks) and lands files via `openExclusiveAttachment`
+  (`lstat`-walked segments, realpath containment, `O_EXCL | O_NOFOLLOW` no-overwrite, streaming
+  size cap). Asserted in `apps/web/src/notes/cm-live-preview.test.ts`,
+  `apps/server/tests/notes-live-preview.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`, and end
+  to end in real Chrome by `pnpm demo:notes-ui`.
 - **The browser never supplies an executable or argv.** Adoption and resume both take their
   `cwd` from the server-validated target. **PA-68 extends this to installing one**, which is the
   sharpest case yet: `POST /api/agents/install` takes an id out of a closed set plus an *action*

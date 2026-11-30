@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   chatDotState,
   plannerChatDotState,
@@ -7,6 +7,7 @@ import {
   type DocFilePreviewResponse,
   type DocTrashEntry,
   type DocWorkspaceIndexMode,
+  type NoteAttachmentUploadResponse,
   type NoteBacklinksResponse,
   type NoteDocumentResponse,
   type NoteRenamePreviewResponse,
@@ -23,6 +24,7 @@ import {
 import { ApiError } from '../api/client.js';
 import { renderMarkdown } from '../agent/markdown.js';
 import { ChatStatusDot } from '../components/ChatStatusDot.js';
+import type { CodeMirrorNoteEditorHandle } from '../components/CodeMirrorNoteEditor.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDialog.js';
 import { Icon } from '../components/Icon.js';
@@ -72,6 +74,18 @@ import {
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const TREE_REFRESH_DEBOUNCE_MS = 150;
+
+/**
+ * PA-194 (Notes 7): Lazily load CodeMirror 6 only on desktop (`useIsDesktop()`)
+ * so phone browsers keep the Notes 1 plain editor and never download the CM6 chunk.
+ */
+const CodeMirrorNoteEditor = lazy(() =>
+  import('../components/CodeMirrorNoteEditor.js').then((m) => ({
+    default: m.CodeMirrorNoteEditor,
+  })),
+);
+
+type NoteViewMode = 'read' | 'live' | 'source';
 
 interface Props {
   vaultId: string;
@@ -192,7 +206,7 @@ export function NotesVaultPage({
   const [attachmentPreview, setAttachmentPreview] = useState<DocFilePreviewResponse | null>(null);
   const [loadingNote, setLoadingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
-  const [mode, setMode] = useState<'read' | 'edit'>('read');
+  const [mode, setMode] = useState<NoteViewMode>('read');
   const [propertiesOpen, setPropertiesOpen] = useState(true);
 
   // Editor & optimistic concurrency state
@@ -259,18 +273,22 @@ export function NotesVaultPage({
   const backlinksRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const conflictRef = useRef(false);
   const compareOpenRef = useRef(false);
-  const modeRef = useRef<'read' | 'edit'>('read');
+  const modeRef = useRef<NoteViewMode>('read');
+  const lastEditModeRef = useRef<'live' | 'source'>('live');
+  const isDesktopRef = useRef(isDesktop);
   const embeddedTargetsRef = useRef<string[]>([]);
   const skipNextLoadPathRef = useRef<string | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const cmEditorRef = useRef<CodeMirrorNoteEditorHandle | null>(null);
 
   draftRef.current = draft;
   activeTagRef.current = activeTag;
   conflictRef.current = conflict !== null;
   compareOpenRef.current = compareOpen;
   modeRef.current = mode;
+  isDesktopRef.current = isDesktop;
 
   const loadWorktrees = useCallback(async () => {
     try {
@@ -510,7 +528,7 @@ export function NotesVaultPage({
 
   // Load selected note or attachment whenever `notePath` changes
   const loadActiveFile = useCallback(
-    async (targetPath: string, initialMode?: 'read' | 'edit') => {
+    async (targetPath: string, initialMode?: NoteViewMode) => {
       cancelDebounce();
       setLoadingNote(true);
       setNoteError(null);
@@ -590,12 +608,21 @@ export function NotesVaultPage({
       const prevText = draftRef.current;
       const readerEl = readerScrollRef.current;
       const editorEl = editorTextareaRef.current;
+      const cmHandle = cmEditorRef.current;
+      const usingCm = isDesktopRef.current && modeRef.current !== 'read' && cmHandle !== null;
       const prevReaderScroll = readerEl ? readerEl.scrollTop : 0;
-      const prevEditorScroll = editorEl ? editorEl.scrollTop : 0;
-      const prevSelStart = editorEl ? editorEl.selectionStart : 0;
-      const prevSelEnd = editorEl ? editorEl.selectionEnd : 0;
+      const prevEditorScroll = usingCm
+        ? cmHandle.getScrollTop()
+        : editorEl
+          ? editorEl.scrollTop
+          : 0;
+      const cmSel = usingCm ? cmHandle.getSelection() : null;
+      const prevSelStart = cmSel ? cmSel.start : editorEl ? editorEl.selectionStart : 0;
+      const prevSelEnd = cmSel ? cmSel.end : editorEl ? editorEl.selectionEnd : 0;
       const prevSelDir = editorEl ? editorEl.selectionDirection : undefined;
-      const editorHadFocus = editorEl !== null && document.activeElement === editorEl;
+      const editorHadFocus = usingCm
+        ? cmHandle.hasFocus()
+        : editorEl !== null && document.activeElement === editorEl;
 
       let loaded: NoteDocumentResponse;
       try {
@@ -648,19 +675,28 @@ export function NotesVaultPage({
       setSaveState('saved');
 
       const nextCursor = preserveCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd);
-      requestAnimationFrame(() => {
-        if (activePathRef.current !== targetPath) return;
-        if (modeRef.current === 'read' && readerScrollRef.current) {
-          readerScrollRef.current.scrollTop = prevReaderScroll;
-        } else if (modeRef.current === 'edit' && editorTextareaRef.current) {
-          const ta = editorTextareaRef.current;
-          ta.scrollTop = prevEditorScroll;
-          ta.setSelectionRange(nextCursor.start, nextCursor.end, prevSelDir ?? 'none');
-          if (editorHadFocus && document.activeElement !== ta) {
-            ta.focus();
+      if (isDesktopRef.current && modeRef.current !== 'read' && cmEditorRef.current) {
+        cmEditorRef.current.applyExternalContent(
+          loaded.content,
+          nextCursor,
+          prevEditorScroll,
+          editorHadFocus,
+        );
+      } else {
+        requestAnimationFrame(() => {
+          if (activePathRef.current !== targetPath) return;
+          if (modeRef.current === 'read' && readerScrollRef.current) {
+            readerScrollRef.current.scrollTop = prevReaderScroll;
+          } else if (modeRef.current !== 'read' && editorTextareaRef.current) {
+            const ta = editorTextareaRef.current;
+            ta.scrollTop = prevEditorScroll;
+            ta.setSelectionRange(nextCursor.start, nextCursor.end, prevSelDir ?? 'none');
+            if (editorHadFocus && document.activeElement !== ta) {
+              ta.focus();
+            }
           }
-        }
-      });
+        });
+      }
     },
     [api, vaultId, cancelDebounce, onApiError],
   );
@@ -890,10 +926,10 @@ export function NotesVaultPage({
   // Cleanup debounce on unmount
   useEffect(() => () => cancelDebounce(), [cancelDebounce]);
 
-  // Fetch embedded notes referenced via `![[note]]` in read mode
+  // Fetch embedded notes referenced via `![[note]]` in Read and Live Preview modes
   const markdownSource = doc ? draft : '';
   const embeddedTargets = useMemo(() => {
-    if (!doc || mode !== 'read') return [];
+    if (!doc || (mode !== 'read' && mode !== 'live')) return [];
     return extractEmbeddedNotePaths(markdownSource, entries, doc.path);
   }, [doc, mode, markdownSource, entries]);
   embeddedTargetsRef.current = embeddedTargets;
@@ -924,16 +960,21 @@ export function NotesVaultPage({
 
   // Scroll to heading after navigating via `[[note#heading]]`
   useEffect(() => {
-    if (!pendingHeading || loadingNote || mode !== 'read') return;
-    const container = articleRef.current;
-    if (!container) return;
-    const slug = headingSlug(pendingHeading);
-    const el = container.querySelector<HTMLElement>(`[id="${CSS.escape(slug)}"]`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!pendingHeading || loadingNote || !doc) return;
+    if (mode === 'read') {
+      const container = articleRef.current;
+      if (!container) return;
+      const slug = headingSlug(pendingHeading);
+      const el = container.querySelector<HTMLElement>(`[id="${CSS.escape(slug)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      setPendingHeading(null);
+    } else if (isDesktop && cmEditorRef.current) {
+      cmEditorRef.current.scrollToHeading(pendingHeading);
+      setPendingHeading(null);
     }
-    setPendingHeading(null);
-  }, [pendingHeading, loadingNote, mode, doc]);
+  }, [pendingHeading, loadingNote, mode, doc, isDesktop]);
 
   // PA-191 + PA-193: Reset note-context dismissal & selection, track recent notes, and load backlinks.
   useEffect(() => {
@@ -1007,10 +1048,10 @@ export function NotesVaultPage({
     return () => document.removeEventListener('selectionchange', onSelectionChange);
   }, [mode, doc, captureArticleSelection]);
 
-  // PA-191: Capture selection + 1-based line range in Edit mode textarea.
+  // PA-191: Capture selection + 1-based line range in plain Edit mode textarea.
   const captureEditorSelection = useCallback(() => {
     const ta = editorTextareaRef.current;
-    if (!ta || modeRef.current !== 'edit') return;
+    if (!ta || modeRef.current === 'read') return;
     const start = ta.selectionStart ?? 0;
     const end = ta.selectionEnd ?? 0;
     if (end <= start) {
@@ -1026,12 +1067,13 @@ export function NotesVaultPage({
     }
   }, []);
 
-  // Keyboard shortcuts: Ctrl/Cmd+O opens Quick Switcher; Ctrl/Cmd+E toggles Read/Edit;
+  // Keyboard shortcuts: Ctrl/Cmd+O opens Quick Switcher; Ctrl/Cmd+E toggles Read/Edit (Live on desktop);
   // Ctrl/Cmd+S saves immediately; Ctrl/Cmd+Shift+L toggles AI chat panel.
   // Gated on `active` so hidden desktop vault tabs never hijack shortcuts.
   useEffect(() => {
     if (!active) return;
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented) return;
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
       if (key === 'o' && !e.shiftKey && !e.altKey) {
@@ -1046,15 +1088,15 @@ export function NotesVaultPage({
         setChatPanelOpen((v) => !v);
       } else if (key === 'e' && doc) {
         e.preventDefault();
-        if (mode === 'edit') {
+        if (mode !== 'read') {
           cancelDebounce();
           void runSave().then((ok) => {
             if (ok) setMode('read');
           });
         } else {
-          setMode('edit');
+          setMode(lastEditModeRef.current);
         }
-      } else if (key === 's' && doc && mode === 'edit') {
+      } else if (key === 's' && doc && mode !== 'read') {
         e.preventDefault();
         cancelDebounce();
         void runSave();
@@ -1081,21 +1123,35 @@ export function NotesVaultPage({
     }, AUTOSAVE_DEBOUNCE_MS);
   };
 
-  const handleToggleMode = async (): Promise<void> => {
-    if (!doc) return;
-    if (mode === 'edit') {
+  const handleSelectMode = async (nextMode: NoteViewMode): Promise<void> => {
+    if (!doc || nextMode === mode) return;
+    if (nextMode === 'read') {
       cancelDebounce();
       if (draftRef.current !== savedContentRef.current) {
         const ok = await runSave();
         if (!ok) return; // Stay in edit mode when conflict banner is showing
       }
       setMode('read');
+      return;
+    }
+    lastEditModeRef.current = nextMode;
+    setMode(nextMode);
+  };
+
+  const handleToggleMode = async (): Promise<void> => {
+    if (!doc) return;
+    if (mode !== 'read') {
+      await handleSelectMode('read');
     } else {
-      setMode('edit');
+      await handleSelectMode(lastEditModeRef.current);
     }
   };
 
-  const handleNavigateFile = async (targetPath: string, heading?: string | null): Promise<void> => {
+  const handleNavigateFile = async (
+    targetPath: string,
+    heading?: string | null,
+    opts?: { preserveMode?: boolean },
+  ): Promise<void> => {
     // Flush dirty edit before switching notes; abort switch if conflict occurs so draft is never lost.
     if (doc && activePathRef.current && draftRef.current !== savedContentRef.current) {
       cancelDebounce();
@@ -1105,13 +1161,19 @@ export function NotesVaultPage({
     if (heading) setPendingHeading(heading);
     if (targetPath === notePath) {
       // Same-note heading jump
-      if (heading && articleRef.current) {
-        const el = articleRef.current.querySelector<HTMLElement>(`[id="${CSS.escape(headingSlug(heading))}"]`);
-        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (heading) {
+        if (modeRef.current === 'read' && articleRef.current) {
+          const el = articleRef.current.querySelector<HTMLElement>(`[id="${CSS.escape(headingSlug(heading))}"]`);
+          el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } else if (isDesktopRef.current && cmEditorRef.current) {
+          cmEditorRef.current.scrollToHeading(heading);
+        }
       }
       return;
     }
-    setMode('read');
+    if (!opts?.preserveMode) {
+      setMode('read');
+    }
     onSelectNote(targetPath);
   };
 
@@ -1125,9 +1187,56 @@ export function NotesVaultPage({
     versionRef.current = created.version;
     setConflict(null);
     setSaveState('saved');
-    setMode('edit');
+    setMode(lastEditModeRef.current);
     onSelectNote(created.path);
   };
+
+  const handleCreateNoteFromLink = (rawTarget: string): void => {
+    if (!vault || !rawTarget) return;
+    const newPath = resolveNewNotePath(rawTarget, vault.obsidianConfig, notePath ?? null);
+    const title = stripMarkdownExtension(newPath.split('/').pop() ?? rawTarget);
+    void handleCreateNote(newPath, `# ${title}\n\n`).catch((err) => {
+      onApiError(err);
+      setNoteError(err instanceof ApiError ? err.message : 'Could not create note.');
+    });
+  };
+
+  const handleUploadPastedImage = useCallback(
+    async (file: File): Promise<NoteAttachmentUploadResponse> => {
+      const res = await api.uploadNoteAttachment(vaultId, file, {
+        ...(activePathRef.current ? { notePath: activePathRef.current } : {}),
+        ...(file.name ? { name: file.name } : {}),
+      });
+      // Immediately include the newly landed attachment in `entries` so Live
+      // Preview resolves and renders the inserted embed without waiting for SSE.
+      setEntries((prev) => {
+        if (prev.some((e) => e.path === res.path)) return prev;
+        const synthetic: DocFileEntry = {
+          path: res.path,
+          name: res.name,
+          isDir: false,
+          size: res.size,
+          mtimeMs: res.mtimeMs,
+          kind: 'other',
+          extractStatus: 'none',
+          extractError: null,
+          extractedChars: null,
+          pages: null,
+          totalPages: null,
+          truncated: false,
+        };
+        return [...prev, synthetic];
+      });
+      scheduleTreeRefresh();
+      return res;
+    },
+    [api, vaultId, scheduleTreeRefresh],
+  );
+
+  const resolveVaultDownloadUrl = useCallback(
+    (relPath: string, inline?: boolean) => api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
+    [api, vaultId],
+  );
 
   const handleCreateFolder = async (relPath: string): Promise<void> => {
     await api.mkdirDocWorkspaceFile(vaultId, { path: relPath });
@@ -1806,15 +1915,53 @@ export function NotesVaultPage({
                       ? 'Save error'
                       : 'Saved'}
             </span>
-            <button
-              type="button"
-              className={`notes-btn small${mode === 'edit' ? ' primary' : ''}`}
-              onClick={() => void handleToggleMode()}
-              title={mode === 'read' ? 'Switch to Edit mode (Ctrl/Cmd+E)' : 'Switch to Read mode (Ctrl/Cmd+E)'}
-            >
-              <Icon name={mode === 'read' ? 'edit' : 'eye'} size={15} />
-              <span>{mode === 'read' ? 'Edit' : 'Read'}</span>
-            </button>
+            {isDesktop ? (
+              <div className="notes-mode-switch" role="group" aria-label="Editor mode">
+                <button
+                  type="button"
+                  className={`notes-mode-btn${mode === 'read' ? ' active' : ''}`}
+                  aria-pressed={mode === 'read'}
+                  data-note-mode="read"
+                  onClick={() => void handleSelectMode('read')}
+                  title="Read mode (Ctrl/Cmd+E)"
+                >
+                  <Icon name="eye" size={14} />
+                  <span>Read</span>
+                </button>
+                <button
+                  type="button"
+                  className={`notes-mode-btn${mode === 'live' ? ' active' : ''}`}
+                  aria-pressed={mode === 'live'}
+                  data-note-mode="live"
+                  onClick={() => void handleSelectMode('live')}
+                  title="Live preview editor (Ctrl/Cmd+E)"
+                >
+                  <Icon name="edit" size={14} />
+                  <span>Live</span>
+                </button>
+                <button
+                  type="button"
+                  className={`notes-mode-btn${mode === 'source' ? ' active' : ''}`}
+                  aria-pressed={mode === 'source'}
+                  data-note-mode="source"
+                  onClick={() => void handleSelectMode('source')}
+                  title="Source mode (raw markdown)"
+                >
+                  <Icon name="code" size={14} />
+                  <span>Source</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className={`notes-btn small${mode !== 'read' ? ' primary' : ''}`}
+                onClick={() => void handleToggleMode()}
+                title={mode === 'read' ? 'Switch to Edit mode (Ctrl/Cmd+E)' : 'Switch to Read mode (Ctrl/Cmd+E)'}
+              >
+                <Icon name={mode === 'read' ? 'edit' : 'eye'} size={15} />
+                <span>{mode === 'read' ? 'Edit' : 'Read'}</span>
+              </button>
+            )}
           </>
         )}
 
@@ -2433,6 +2580,50 @@ export function NotesVaultPage({
                     onKeyUp={captureArticleSelection}
                     dangerouslySetInnerHTML={{ __html: renderedHtml }}
                   />
+                </div>
+              ) : isDesktop ? (
+                <div className="notes-editor-wrap notes-cm-wrap">
+                  <Suspense fallback={<div className="spinner">Loading editor…</div>}>
+                    <CodeMirrorNoteEditor
+                      ref={cmEditorRef}
+                      vaultId={vaultId}
+                      notePath={doc.path}
+                      noteName={doc.name}
+                      content={draft}
+                      mode={mode}
+                      entries={entries}
+                      indexNotes={indexNotes}
+                      vaultTags={vaultTags}
+                      aliasesByPath={aliasesByPath}
+                      embeddedNotes={embeddedNotes}
+                      resolveDownloadUrl={resolveVaultDownloadUrl}
+                      onChange={handleDraftChange}
+                      onSelectionChange={(sel) => {
+                        setNoteSelection(sel);
+                        if (sel) setSelectionChipDismissed(false);
+                      }}
+                      onNavigateNote={(target, heading) =>
+                        void handleNavigateFile(target, heading, { preserveMode: true })
+                      }
+                      onCreateNote={handleCreateNoteFromLink}
+                      onSelectTag={(tag) => void handleSelectTag(tag)}
+                      onUploadImage={handleUploadPastedImage}
+                      onUploadError={(msg) => setNoteError(msg)}
+                      onQuickSwitcher={() => {
+                        setQuickSwitcherOpen((v) => {
+                          const next = !v;
+                          if (next) void loadLinkIndexData();
+                          return next;
+                        });
+                      }}
+                      onToggleReadMode={() => void handleToggleMode()}
+                      onSaveNow={() => {
+                        cancelDebounce();
+                        void runSave();
+                      }}
+                      onToggleChatPanel={() => setChatPanelOpen((v) => !v)}
+                    />
+                  </Suspense>
                 </div>
               ) : (
                 <div className="notes-editor-wrap">

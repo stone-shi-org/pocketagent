@@ -3275,6 +3275,53 @@ export class DocWorkspaceService {
   }
 
   /**
+   * PA-194 (Notes 7): Registers a newly landed exclusive-create attachment
+   * (already written via PA-136's attachment landing rules) in `doc_files`,
+   * refreshes watcher directories, stores its blob if eligible, and emits a
+   * `file_changed` SSE event so file trees and Live Preview update immediately.
+   */
+  async registerLandedFile(workspaceId: string, relPath: string, absPath: string): Promise<DocFileEntry> {
+    this.watcherManager.syncDirectories(workspaceId);
+    const row = await this.ensureFileFresh(workspaceId, relPath, { suppressExternalVersion: true });
+    const stat = fs.statSync(absPath);
+    const kind = row?.kind ?? classifyFileKind(absPath);
+    const newSha256 = row?.sha256 ?? computeFileSha256(absPath);
+
+    if (stat.size <= MAX_VERSION_BLOB_BYTES) {
+      this.storeBlobFromFile(workspaceId, absPath, newSha256);
+    }
+
+    this.emitWorkspaceEvent(workspaceId, {
+      type: 'file_changed',
+      vaultId: workspaceId,
+      path: relPath,
+      version: newSha256,
+      size: stat.size,
+      mtimeMs: Math.floor(stat.mtimeMs),
+      actor: 'user',
+      actorLabel: 'user',
+      changedAt: Date.now(),
+      created: true,
+    });
+
+    return {
+      path: relPath,
+      name: path.basename(relPath),
+      isDir: false,
+      size: stat.size,
+      mtimeMs: Math.floor(stat.mtimeMs),
+      sha256: newSha256,
+      kind,
+      extractStatus: row?.extract_status ?? 'none',
+      extractError: row?.extract_error ?? null,
+      extractedChars: row?.extracted_chars ?? null,
+      pages: row?.pages ?? null,
+      totalPages: row?.total_pages ?? null,
+      truncated: row ? row.truncated === 1 : false,
+    };
+  }
+
+  /**
    * Builds an in-memory `.zip` archive of a folder (or the entire workspace when
    * `relPathRaw` is empty), skipping ignored entries.
    */

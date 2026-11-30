@@ -1,0 +1,564 @@
+#!/usr/bin/env node
+/* global getComputedStyle, DataTransfer, ClipboardEvent */
+/**
+ * PA-194 (Notes 7) acceptance criteria, in real Chrome, at desktop and phone
+ * viewports:
+ * - Desktop Read | Live | Source segmented switch backed by CodeMirror 6.
+ * - Live preview: hidden markdown syntax off the active line, revealed on the
+ *   active line/selection; Properties frontmatter block; `--console` code block;
+ *   rendered GFM table editable on click; interactive checkbox toggle; inline
+ *   image & `![[note]]` embeds.
+ * - `[[` wikilink autocomplete & `#` tag autocomplete from Notes 6's index.
+ * - Obsidian keyboard shortcuts (Mod-b bold, Mod-o Quick Switcher).
+ * - Wikilink click navigation directly inside Live Preview.
+ * - Image paste landing in `.obsidian/app.json`'s `attachmentFolderPath`
+ *   through PA-136's attachment landing rules and rendering inline.
+ * - Byte-identical round-trip when opened, edited, undone, and saved.
+ * - Phone viewport (`iPhone 13` / coarse pointer) keeping Notes 1's plain
+ *   `<textarea>` editor with no CodeMirror mounted.
+ *
+ * Self-contained: starts a scratch backend with throwaway data root, workspace,
+ * and HOME (never touches prod state; killed strictly by its own pid).
+ *
+ * `pnpm build` first. Run with: pnpm demo:notes-ui
+ */
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { chromium, devices } from 'playwright';
+
+let step = 0;
+let failures = 0;
+const ok = (label, detail = '') => console.log(`  ✅ ${label}${detail ? ` — ${detail}` : ''}`);
+const bad = (label, detail = '') => {
+  failures += 1;
+  console.log(`  ❌ ${label}${detail ? ` — ${detail}` : ''}`);
+};
+const check = (cond, label, detail = '') => (cond ? ok(label, detail) : bad(label, detail));
+const heading = (title) => console.log(`\n[${++step}] ${title}`);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..');
+const SHOTS = path.join(REPO_ROOT, 'screenshots');
+fs.mkdirSync(SHOTS, { recursive: true });
+
+const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-notes-ui-demo-')));
+const MASTER = crypto.randomBytes(32).toString('base64url');
+const PORT = 19_200 + Math.floor(Math.random() * 800);
+const BASE = `http://127.0.0.1:${PORT}`;
+
+const dataDir = path.join(scratch, 'data');
+const workspace = path.join(scratch, 'workspace');
+const home = path.join(scratch, 'home');
+for (const dir of [dataDir, workspace, home]) fs.mkdirSync(dir, { recursive: true });
+
+// Minimal valid 1×1 blue PNG.
+const PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const PNG_BYTES = Buffer.from(PNG_BASE64, 'base64');
+
+// Killed strictly by its own pid, never by pattern — see CLAUDE.md's 2026-09-17 note.
+const server = spawn(process.execPath, ['apps/server/dist/server.js'], {
+  cwd: REPO_ROOT,
+  env: {
+    ...process.env,
+    HOME: home,
+    HOST: '127.0.0.1',
+    PORT: String(PORT),
+    NODE_ENV: 'development',
+    LOG_LEVEL: 'warn',
+    POCKETAGENT_AUTH_TOKEN: MASTER,
+    POCKETAGENT_WORKSPACE_ROOTS: workspace,
+    POCKETAGENT_DATA_DIR: dataDir,
+    POCKETAGENT_BACKEND: 'direct',
+    POCKETAGENT_COOKIE_SECURE: 'false',
+    POCKETAGENT_ADOPT_TMUX_SOCKET: '',
+  },
+  stdio: ['ignore', 'ignore', 'pipe'],
+});
+server.stderr.on('data', (chunk) => {
+  if (/error|fatal/i.test(String(chunk))) process.stderr.write(`[server] ${chunk}`);
+});
+
+let browser = null;
+const cleanup = () => {
+  try {
+    server.kill('SIGKILL');
+  } catch {
+    /* already exited */
+  }
+  try {
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch {
+    console.log(`(scratch left at ${scratch})`);
+  }
+};
+process.on('exit', cleanup);
+
+async function waitForHealth() {
+  for (let i = 0; i < 150; i++) {
+    try {
+      if ((await fetch(`${BASE}/health`)).ok) return true;
+    } catch {
+      /* starting */
+    }
+    await sleep(150);
+  }
+  return false;
+}
+
+function findInstalledChromium() {
+  const roots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+    '/opt/pw-browsers',
+  ].filter(Boolean);
+  for (const root of roots) {
+    try {
+      const dirs = fs
+        .readdirSync(root)
+        .filter((d) => d.startsWith('chromium-'))
+        .sort()
+        .reverse();
+      for (const d of dirs) {
+        for (const sub of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
+          const candidate = path.join(root, d, sub);
+          if (fs.existsSync(candidate)) return candidate;
+        }
+      }
+    } catch {
+      /* ignore missing dir */
+    }
+  }
+  return null;
+}
+
+async function launchBrowser() {
+  const discovered = findInstalledChromium();
+  const candidates = [
+    {},
+    { args: ['--no-sandbox'] },
+    ...(discovered ? [{ executablePath: discovered, args: ['--no-sandbox'] }] : []),
+    { channel: 'chrome' },
+    { executablePath: '/usr/bin/google-chrome', args: ['--no-sandbox'] },
+  ];
+  for (const options of candidates) {
+    try {
+      return await chromium.launch(options);
+    } catch {
+      /* try next */
+    }
+  }
+  throw new Error('Could not launch Chromium via Playwright');
+}
+
+async function until(predicate, timeout = 8000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    try {
+      if (await predicate()) return true;
+    } catch {
+      /* retry */
+    }
+    if (Date.now() > deadline) return false;
+    await sleep(100);
+  }
+}
+
+async function apiLogin() {
+  const res = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: BASE },
+    body: JSON.stringify({ token: MASTER }),
+  });
+  if (!res.ok) throw new Error(`Login failed: ${res.status}`);
+  const cookie = res.headers.get('set-cookie')?.split(';')[0];
+  if (!cookie) throw new Error('No auth cookie returned');
+  return cookie;
+}
+
+async function createFixtureVault(cookie) {
+  const createRes = await fetch(`${BASE}/api/notes/vaults`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: BASE, cookie },
+    body: JSON.stringify({
+      mode: 'new',
+      name: 'Notes 7 Demo Vault',
+      parentDir: workspace,
+      folderName: 'notes7-demo',
+    }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`Create vault failed: ${createRes.status} ${await createRes.text()}`);
+  }
+  const vault = await createRes.json();
+
+  // Seed `.obsidian/app.json` + rich fixture notes + image attachment
+  fs.mkdirSync(path.join(vault.path, '.obsidian'), { recursive: true });
+  fs.writeFileSync(
+    path.join(vault.path, '.obsidian', 'app.json'),
+    JSON.stringify(
+      {
+        newFileLocation: 'root',
+        attachmentFolderPath: 'Assets',
+        useMarkdownLinks: false,
+        newLinkFormat: 'shortest',
+      },
+      null,
+      2,
+    ),
+  );
+  fs.mkdirSync(path.join(vault.path, 'Topics'), { recursive: true });
+  fs.mkdirSync(path.join(vault.path, 'Assets'), { recursive: true });
+  fs.writeFileSync(path.join(vault.path, 'Assets', 'diagram.png'), PNG_BYTES);
+
+  const welcomeMd = [
+    '---',
+    'title: Welcome',
+    'tags:',
+    '  - home',
+    '  - project/alpha',
+    'status: active',
+    '---',
+    '',
+    '# Welcome to Notes 7',
+    '',
+    'Explore **bold text**, *italic*, `inline()`, [[Architecture]], and #design here.',
+    '',
+    '* quirky star bullet   ',
+    '- [ ] Ship live preview',
+    '- [x] Already finished',
+    '',
+    '| Area|Status  |',
+    '|---|---:|',
+    '| Editor |  Live |',
+    '',
+    '```ts',
+    'export const mode = "live-preview";',
+    '```',
+    '',
+    '![[diagram.png]]',
+    '![[Summary]]',
+    '',
+    'End of note.',
+  ].join('\n');
+
+  const archMd = [
+    '---',
+    'title: Architecture',
+    'aliases:',
+    '  - System Design',
+    'tags:',
+    '  - design',
+    '---',
+    '',
+    '# Architecture',
+    '',
+    '## Overview',
+    '',
+    '* star bullet stays exact',
+    'Back to [[Welcome]].',
+  ].join('\n');
+
+  const summaryMd = '## Highlights\n\nEmbedded summary content from Summary.md.\n';
+
+  fs.writeFileSync(path.join(vault.path, 'Welcome.md'), welcomeMd, 'utf8');
+  fs.writeFileSync(path.join(vault.path, 'Topics', 'Architecture.md'), archMd, 'utf8');
+  fs.writeFileSync(path.join(vault.path, 'Topics', 'Summary.md'), summaryMd, 'utf8');
+
+  // Force vault rescan so link & tag index has every fixture file immediately
+  await fetch(`${BASE}/api/notes/vaults/${encodeURIComponent(vault.id)}/rescan`, {
+    method: 'POST',
+    headers: { origin: BASE, cookie },
+  });
+
+  return { vault, archMd };
+}
+
+try {
+  heading('Start scratch server and seed fixture Obsidian vault');
+  check(await waitForHealth(), 'scratch server healthy', BASE);
+  const cookie = await apiLogin();
+  const { vault, archMd } = await createFixtureVault(cookie);
+  ok('fixture vault created', `${vault.name} (${vault.path})`);
+
+  browser = await launchBrowser();
+
+  // ---- Desktop session ----
+  const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await desktopCtx.newPage();
+
+  heading('Desktop: login and open Welcome.md with Read / Live / Source switch');
+  await page.goto(`${BASE}/#/notes/${encodeURIComponent(vault.id)}/Welcome.md`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await page.fill('input[type="password"]', MASTER);
+  await page.click('button[type="submit"]');
+  await page.waitForSelector('.notes-mode-switch', { timeout: 15_000 });
+
+  check(await page.locator('[data-note-mode="read"]').isVisible(), 'Read mode button visible');
+  check(await page.locator('[data-note-mode="live"]').isVisible(), 'Live mode button visible');
+  check(await page.locator('[data-note-mode="source"]').isVisible(), 'Source mode button visible');
+
+  heading('Live Preview: block widgets, hidden syntax, --console code block, and inline embeds');
+  await page.click('[data-note-mode="live"]');
+  await page.waitForSelector('.cm-notes-mode-live .cm-editor', { timeout: 15_000 });
+
+  // Place cursor on the last line so all earlier blocks/lines are off-active-line
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await sleep(250);
+
+  check(
+    await page.locator('.cm-note-properties-widget').isVisible(),
+    'frontmatter renders as Properties block widget',
+  );
+  check(
+    await page.locator('.cm-note-table-widget table').isVisible(),
+    'GFM table renders as HTML <table> block widget',
+  );
+  check(
+    await page.locator('.cm-note-code-widget').isVisible(),
+    'fenced code block renders as block widget',
+  );
+
+  const codeColors = await page.locator('.cm-note-code-widget').evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { bg: cs.backgroundColor, fg: cs.color };
+  });
+  check(
+    codeColors.bg === 'rgb(11, 14, 19)' && codeColors.fg === 'rgb(230, 237, 243)',
+    'code block follows --console / --console-text rule',
+    `${codeColors.bg} / ${codeColors.fg}`,
+  );
+
+  check(
+    (await page.locator('.cm-note-strong').first().innerText()) === 'bold text',
+    'bold syntax markers hidden off-active-line',
+  );
+
+  const diagramDecoded = await until(async () => {
+    return await page.locator('.cm-note-embed-image img').first().evaluate(
+      (img) => img.complete && img.naturalWidth > 0,
+    );
+  }, 8000);
+  check(diagramDecoded, 'inline ![[diagram.png]] image renders and decodes');
+
+  const noteEmbedLoaded = await until(async () => {
+    const txt = await page.locator('.cm-note-embed-note').first().innerText();
+    return txt.includes('Embedded summary content');
+  }, 8000);
+  check(noteEmbedLoaded, 'inline ![[Summary]] note embed renders live content');
+
+  await page.screenshot({ path: path.join(SHOTS, 'notes-live-preview.png') });
+
+  heading('Click-to-edit table & code block, and active-line syntax reveal');
+  await page.locator('.cm-note-table-widget td').first().click();
+  await page.waitForSelector('.cm-note-table-source-line', { timeout: 5000 });
+  check(
+    (await page.locator('.cm-note-table-source-line').count()) === 3,
+    'clicking rendered table reveals raw pipe table for editing',
+  );
+
+  await page.locator('.cm-note-code-widget pre').click();
+  await page.waitForSelector('.cm-note-code-line', { timeout: 5000 });
+  const activeCodeColors = await page
+    .locator('.cm-note-code-line:not(.cm-note-code-fence-line)')
+    .first()
+    .evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { bg: cs.backgroundColor, fg: cs.color };
+    });
+  check(
+    activeCodeColors.bg === 'rgb(11, 14, 19)' && activeCodeColors.fg === 'rgb(230, 237, 243)',
+    'active code block lines keep --console / --console-text styling',
+    `${activeCodeColors.bg} / ${activeCodeColors.fg}`,
+  );
+
+  heading('Checkbox toggle updates only [ ] -> [x] and leaves quirky markdown byte-identical');
+  // Move cursor back to bottom so checkbox widget is shown
+  await page.keyboard.press('Control+End');
+  await sleep(150);
+  await page.locator('.cm-note-checkbox').first().click();
+  const checkboxSaved = await until(async () => {
+    const disk = fs.readFileSync(path.join(vault.path, 'Welcome.md'), 'utf8');
+    return disk.includes('- [x] Ship live preview');
+  }, 5000);
+  const afterCheckboxDisk = fs.readFileSync(path.join(vault.path, 'Welcome.md'), 'utf8');
+  check(checkboxSaved, 'checkbox toggle saves [x] to disk');
+  check(
+    afterCheckboxDisk.includes('* quirky star bullet   ') &&
+      afterCheckboxDisk.includes('| Area|Status  |'),
+    'untouched star bullet, trailing spaces, and uneven table stay byte-identical',
+  );
+
+  heading('[[ wikilink autocomplete, # tag autocomplete, and Obsidian shortcuts');
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('Link: [[Arch', { delay: 20 });
+  await page.waitForSelector('.cm-tooltip-autocomplete', { timeout: 5000 });
+  const linkMenuText = await page.locator('.cm-tooltip-autocomplete').innerText();
+  check(linkMenuText.includes('Architecture'), '[[ autocomplete lists Architecture from link index');
+  await page.keyboard.press('Enter');
+  await sleep(150);
+
+  await page.keyboard.type(' #des', { delay: 20 });
+  await page.waitForSelector('.cm-tooltip-autocomplete', { timeout: 5000 });
+  const tagMenuText = await page.locator('.cm-tooltip-autocomplete').innerText();
+  check(tagMenuText.includes('#design'), '# tag autocomplete lists #design');
+  await page.keyboard.press('Enter');
+  await sleep(150);
+
+  // Test Mod-b bold shortcut on newly typed word
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('highlight', { delay: 15 });
+  await page.keyboard.press('Control+b');
+  await page.keyboard.press('Control+s');
+  const shortcutsSaved = await until(async () => {
+    const disk = fs.readFileSync(path.join(vault.path, 'Welcome.md'), 'utf8');
+    return (
+      disk.includes('Link: [[Architecture]] #design') &&
+      disk.includes('**highlight**')
+    );
+  }, 5000);
+  check(shortcutsSaved, '[[ autocomplete, # tag autocomplete, and Mod-b bold saved cleanly');
+
+  // Test Ctrl+O Quick Switcher works while CodeMirror has focus
+  await page.keyboard.press('Control+o');
+  const switcherVisible = await until(
+    () => page.locator('.notes-switcher-dialog').isVisible(),
+    4000,
+  );
+  check(switcherVisible, 'Ctrl+O opens Notes 6 Quick Switcher from inside CodeMirror');
+  await page.keyboard.press('Escape');
+  await sleep(150);
+
+  heading('Image paste lands in .obsidian/app.json Assets/ folder and renders inline');
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.press('Enter');
+
+  // Dispatch a real synthetic ClipboardEvent with an image/png File onto `.cm-content`
+  await page.locator('.cm-content').evaluate((el, b64) => {
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    const file = new File([arr], 'pasted-demo.png', { type: 'image/png' });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    const evt = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    el.dispatchEvent(evt);
+  }, PNG_BASE64);
+
+  const pastedSaved = await until(async () => {
+    const assets = fs.readdirSync(path.join(vault.path, 'Assets'));
+    const landed = assets.find((f) => f.startsWith('pasted-demo_') && f.endsWith('.png'));
+    if (!landed) return false;
+    const disk = fs.readFileSync(path.join(vault.path, 'Welcome.md'), 'utf8');
+    return disk.includes(`![[${landed}]]`);
+  }, 8000);
+  const pastedFile = fs
+    .readdirSync(path.join(vault.path, 'Assets'))
+    .find((f) => f.startsWith('pasted-demo_') && f.endsWith('.png'));
+  check(pastedSaved && Boolean(pastedFile), 'pasted image landed in Assets/ and embedded as ![[...]]', pastedFile ?? '');
+  if (pastedFile) {
+    const landedBytes = fs.readFileSync(path.join(vault.path, 'Assets', pastedFile));
+    check(landedBytes.equals(PNG_BYTES), 'landed PNG bytes match pasted clipboard bytes');
+  }
+
+  // Move cursor up so the newly pasted image embed renders inline in Live Preview
+  await page.keyboard.press('ArrowUp');
+  const pastedDecoded = await until(async () => {
+    const imgs = page.locator('.cm-note-embed-image img');
+    const count = await imgs.count();
+    if (count < 2) return false;
+    return await imgs.last().evaluate((img) => img.complete && img.naturalWidth > 0);
+  }, 6000);
+  check(pastedDecoded, 'newly pasted image renders inline in Live Preview');
+  await page.screenshot({ path: path.join(SHOTS, 'notes-live-pasted-image.png') });
+
+  heading('Source mode toggle shows raw markdown without block widgets');
+  await page.click('[data-note-mode="source"]');
+  await page.waitForSelector('.cm-notes-mode-source .cm-editor', { timeout: 5000 });
+  check(
+    (await page.locator('.cm-note-properties-widget').count()) === 0 &&
+      (await page.locator('.cm-note-code-widget').count()) === 0,
+    'Source mode removes live-preview block widgets and displays raw markdown',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'notes-source-mode.png') });
+
+  heading('Wikilink click navigation inside Live Preview + byte-identical round-trip');
+  await page.click('[data-note-mode="live"]');
+  await page.waitForSelector('.cm-notes-mode-live .cm-editor', { timeout: 5000 });
+  // Ensure cursor is not on the wikilink line so the clickable wikilink widget is active
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await sleep(200);
+
+  await page.locator('.cm-note-wikilink[data-note-path="Topics/Architecture.md"]').first().click();
+  const navigated = await until(async () => {
+    const pathLabel = await page.locator('.notes-topbar-path').innerText();
+    return pathLabel.trim() === 'Topics/Architecture.md';
+  }, 8000);
+  check(navigated, 'clicking wikilink in Live Preview navigates to Topics/Architecture.md');
+  check(
+    await page.locator('.cm-notes-mode-live .cm-editor').isVisible(),
+    'navigation from Live Preview keeps Live Preview open',
+  );
+
+  // Open, edit, undo (no net change), and save -> Architecture.md stays byte-identical on disk
+  const archBeforeBytes = Buffer.from(archMd, 'utf8');
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('X');
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('Control+s');
+  await sleep(400);
+  const archAfterBytes = fs.readFileSync(path.join(vault.path, 'Topics', 'Architecture.md'));
+  check(
+    Buffer.compare(archBeforeBytes, archAfterBytes) === 0,
+    'open, edit+undo, and save leaves Architecture.md byte-identical',
+  );
+
+  await desktopCtx.close();
+
+  // ---- Phone viewport session (desktop-only gating) ----
+  heading('Phone viewport keeps Notes 1 plain editor (no CodeMirror mounted)');
+  const phoneCtx = await browser.newContext({ ...devices['iPhone 13'] });
+  const phonePage = await phoneCtx.newPage();
+  await phonePage.goto(`${BASE}/#/notes/${encodeURIComponent(vault.id)}/Welcome.md`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await phonePage.fill('input[type="password"]', MASTER);
+  await phonePage.click('button[type="submit"]');
+  await phonePage.waitForSelector('.notes-reader', { timeout: 15_000 });
+
+  check(
+    (await phonePage.locator('.notes-mode-switch').count()) === 0,
+    'phone does not show desktop 3-way Read/Live/Source switch',
+  );
+  await phonePage.locator('button:has-text("Edit")').click();
+  await phonePage.waitForSelector('.notes-plain-editor', { timeout: 5000 });
+  check(
+    await phonePage.locator('.notes-plain-editor').isVisible(),
+    'phone mounts Notes 1 plain <textarea> editor',
+  );
+  check(
+    (await phonePage.locator('.cm-editor').count()) === 0,
+    'no CodeMirror editor mounted on phone',
+  );
+  await phonePage.screenshot({ path: path.join(SHOTS, 'notes-phone-plain-editor.png') });
+  await phoneCtx.close();
+
+  console.log(`\nSummary: ${failures === 0 ? 'ALL CHECKS PASSED' : `${failures} FAILURE(S)`}`);
+} catch (err) {
+  failures += 1;
+  console.error('\nDemo crashed:', err);
+} finally {
+  if (browser) await browser.close().catch(() => undefined);
+  cleanup();
+  process.exit(failures === 0 ? 0 : 1);
+}

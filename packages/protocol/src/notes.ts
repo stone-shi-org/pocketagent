@@ -732,3 +732,20 @@ export const UndoVaultChangeResponse = z.object({
   commitSha: z.string().nullable(),
 });
 export type UndoVaultChangeResponse = z.infer<typeof UndoVaultChangeResponse>;
+
+/**
+ * PA-194 (Notes 7): Response from `POST /api/notes/vaults/:id/attachments`
+ * after landing a pasted or dropped image into the vault's `.obsidian/app.json`
+ * `attachmentFolderPath` through PA-136's attachment landing rules.
+ */
+export const NoteAttachmentUploadResponse = z.object({
+  /** Vault-relative POSIX path where the attachment landed. */
+  path: z.string(),
+  /** Unique sanitized basename written to disk. */
+  name: z.string(),
+  size: z.number().int().nonnegative(),
+  mtimeMs: z.number(),
+  /** Ready-to-insert Obsidian embed syntax respecting `.obsidian/app.json`. */
+  embedText: z.string(),
+});
+export type NoteAttachmentUploadResponse = z.infer<typeof NoteAttachmentUploadResponse>;

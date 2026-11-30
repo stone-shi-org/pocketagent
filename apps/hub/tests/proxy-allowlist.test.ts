@@ -76,6 +76,7 @@ describe('resolveProxyTarget', () => {
       '/api/notes/vaults/v1/rename/preview',
       '/api/notes/vaults/v1/rename',
       '/api/notes/vaults/v1/changes/rename_123/undo',
+      '/api/notes/vaults/v1/attachments?name=diagram.png&notePath=Welcome.md',
     ]) {
       expect(resolveProxyTarget(upstream)).toEqual({
         kind: 'proxy',

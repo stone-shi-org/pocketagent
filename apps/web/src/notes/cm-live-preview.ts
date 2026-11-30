@@ -1,0 +1,1609 @@
+import {
+  StateEffect,
+  StateField,
+  type EditorState,
+  type Extension,
+  type Line,
+  type Range,
+} from '@codemirror/state';
+import {
+  Decoration,
+  EditorView,
+  ViewPlugin,
+  WidgetType,
+  type DecorationSet,
+  type ViewUpdate,
+} from '@codemirror/view';
+import type { DocFileEntry } from '@pocketagent/protocol';
+import { renderMarkdown } from '../agent/markdown.js';
+import { parseFrontmatter, type FrontmatterProperty } from './frontmatter.js';
+import {
+  findFencedCodeBlocks,
+  findFrontmatterSpan,
+  findGfmTables,
+  getActiveLineRanges,
+  isBlockInActiveRanges,
+  isLineInActiveRanges,
+} from './cm-helpers.js';
+import { extractHeadingSection } from './note-markdown.js';
+import {
+  baseNameOf,
+  parseWikilinkInner,
+  resolveRelativeVaultHref,
+  resolveWikilinkTarget,
+  stripMarkdownExtension,
+  type ParsedWikilink,
+  type ResolvedWikilink,
+} from './wikilink-resolver.js';
+
+/**
+ * PA-194 (Notes 7): Obsidian-style Live Preview decorations for CodeMirror 6.
+ *
+ * Key design invariants:
+ * - Never mutates document bytes on render; decorations are strictly visual.
+ * - Multi-line block replacements (YAML frontmatter, fenced code blocks, GFM
+ *   tables, and standalone block embeds) live in a `StateField` (`block: true`),
+ *   which CodeMirror 6 requires whenever a decoration replaces across line breaks.
+ * - Inline and single-line decorations live in a `ViewPlugin` over visible
+ *   ranges (plus exported pure builder for unit testing on `EditorState`).
+ * - Markdown syntax is hidden except on lines intersecting the active cursor
+ *   or selection.
+ * - Code blocks strictly follow `styles.css`'s `--console` / `--console-text`
+ *   rule in both rendered-widget and active-editing states.
+ */
+
+export interface LivePreviewContext {
+  vaultId: string;
+  sourcePath: string | null;
+  entries: readonly DocFileEntry[];
+  aliasesByPath: ReadonlyMap<string, readonly string[]>;
+  embeddedNotes: ReadonlyMap<string, string>;
+  resolveDownloadUrl: (relPath: string, inline?: boolean) => string;
+  onNavigateNote: (path: string, heading?: string | null) => void;
+  onCreateNote: (rawTarget: string) => void;
+  onSelectTag: (tag: string) => void;
+}
+
+export const setLivePreviewContextEffect = StateEffect.define<LivePreviewContext>();
+
+export const livePreviewContextField = StateField.define<LivePreviewContext>({
+  create: () => ({
+    vaultId: '',
+    sourcePath: null,
+    entries: [],
+    aliasesByPath: new Map(),
+    embeddedNotes: new Map(),
+    resolveDownloadUrl: (relPath) => relPath,
+    onNavigateNote: () => undefined,
+    onCreateNote: () => undefined,
+    onSelectTag: () => undefined,
+  }),
+  update(value, tr) {
+    for (const eff of tr.effects) {
+      if (eff.is(setLivePreviewContextEffect)) return eff.value;
+    }
+    return value;
+  },
+});
+
+// ---- Utilities --------------------------------------------------------------
+
+function isSafeExternalHref(href: string): boolean {
+  const trimmed = href.trim().toLowerCase();
+  return (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('mailto:')
+  );
+}
+
+function parseEmbedWidth(alias: string | null): number | null {
+  if (!alias) return null;
+  const m = /^(\d+)(?:x\d+)?$/.exec(alias.trim());
+  if (!m?.[1]) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n < 16 || n > 4096) return null;
+  return n;
+}
+
+function focusPosInView(view: EditorView, pos: number): void {
+  const clamped = Math.max(0, Math.min(pos, view.state.doc.length));
+  view.dispatch({
+    selection: { anchor: clamped },
+    scrollIntoView: false,
+  });
+  view.focus();
+}
+
+function serializePropertiesKey(props: readonly FrontmatterProperty[]): string {
+  return JSON.stringify(props);
+}
+
+// ---- Block Widgets ----------------------------------------------------------
+
+class FrontmatterPropertiesWidget extends WidgetType {
+  private readonly propsKey: string;
+
+  constructor(
+    readonly properties: readonly FrontmatterProperty[],
+    readonly editPos: number,
+    readonly ctx: LivePreviewContext,
+  ) {
+    super();
+    this.propsKey = serializePropertiesKey(properties);
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof FrontmatterPropertiesWidget &&
+      other.propsKey === this.propsKey &&
+      other.editPos === this.editPos
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const card = document.createElement('div');
+    card.className = 'notes-properties-card cm-note-properties-widget';
+    card.setAttribute('data-cm-block', 'frontmatter');
+
+    const head = document.createElement('div');
+    head.className = 'cm-note-properties-head';
+
+    let open = true;
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'notes-properties-toggle';
+    toggleBtn.setAttribute('aria-expanded', 'true');
+
+    const caret = document.createElement('span');
+    caret.className = 'cm-note-properties-caret';
+    caret.textContent = '▾';
+
+    const title = document.createElement('span');
+    title.textContent = 'Properties';
+
+    const count = document.createElement('span');
+    count.className = 'project-count';
+    count.textContent = String(this.properties.length);
+
+    toggleBtn.append(caret, title, count);
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'cm-note-block-edit-btn';
+    editBtn.textContent = 'Edit YAML';
+    editBtn.title = 'Click to edit raw YAML frontmatter';
+    editBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      focusPosInView(view, this.editPos);
+    });
+
+    head.append(toggleBtn, editBtn);
+    card.appendChild(head);
+
+    const grid = document.createElement('dl');
+    grid.className = 'notes-properties-grid';
+
+    if (this.properties.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cm-note-properties-empty';
+      empty.textContent = 'Empty frontmatter (click to edit YAML)';
+      grid.appendChild(empty);
+    } else {
+      for (const prop of this.properties) {
+        const row = document.createElement('div');
+        row.className = 'notes-property-row';
+
+        const dt = document.createElement('dt');
+        dt.className = 'notes-property-key';
+        dt.textContent = prop.key;
+
+        const dd = document.createElement('dd');
+        dd.className = 'notes-property-val';
+        const isTagKey = prop.key.toLowerCase() === 'tags' || prop.key.toLowerCase() === 'tag';
+
+        if (prop.value.kind === 'list') {
+          const pills = document.createElement('span');
+          pills.className = 'notes-property-pills';
+          for (const item of prop.value.items) {
+            if (isTagKey) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'note-tag note-tag-btn';
+              btn.textContent = item.startsWith('#') ? item : `#${item}`;
+              btn.addEventListener('mousedown', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.ctx.onSelectTag(item);
+              });
+              pills.appendChild(btn);
+            } else {
+              const pill = document.createElement('span');
+              pill.className = 'notes-property-pill';
+              pill.textContent = item;
+              pills.appendChild(pill);
+            }
+          }
+          dd.appendChild(pills);
+        } else if (prop.value.kind === 'boolean') {
+          const span = document.createElement('span');
+          span.className = 'notes-property-bool';
+          span.textContent = prop.value.value ? 'true' : 'false';
+          dd.appendChild(span);
+        } else if (prop.value.kind === 'null') {
+          const span = document.createElement('span');
+          span.className = 'notes-property-null';
+          span.textContent = '—';
+          dd.appendChild(span);
+        } else {
+          const span = document.createElement('span');
+          span.textContent = String(prop.value.value);
+          dd.appendChild(span);
+        }
+
+        row.append(dt, dd);
+        grid.appendChild(row);
+      }
+    }
+
+    card.appendChild(grid);
+
+    toggleBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      open = !open;
+      toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      caret.textContent = open ? '▾' : '▸';
+      grid.style.display = open ? '' : 'none';
+    });
+
+    grid.addEventListener('mousedown', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button')) return;
+      e.preventDefault();
+      focusPosInView(view, this.editPos);
+    });
+
+    return card;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class CodeBlockWidget extends WidgetType {
+  constructor(
+    readonly lang: string,
+    readonly code: string,
+    readonly bodyFrom: number,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof CodeBlockWidget &&
+      other.lang === this.lang &&
+      other.code === this.code &&
+      other.bodyFrom === this.bodyFrom
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-note-code-widget';
+    wrap.setAttribute('data-cm-block', 'code');
+
+    const header = document.createElement('div');
+    header.className = 'cm-note-code-header';
+
+    const langBadge = document.createElement('span');
+    langBadge.className = 'cm-note-code-lang';
+    langBadge.textContent = this.lang || 'text';
+
+    const actions = document.createElement('div');
+    actions.className = 'cm-note-code-actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'cm-note-code-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(this.code).catch(() => undefined);
+      }
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => {
+        copyBtn.textContent = 'Copy';
+      }, 1200);
+    });
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'cm-note-code-btn';
+    editBtn.textContent = 'Edit';
+    editBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      focusPosInView(view, this.bodyFrom);
+    });
+
+    actions.append(copyBtn, editBtn);
+    header.append(langBadge, actions);
+
+    const pre = document.createElement('pre');
+    pre.className = 'cm-note-code-pre';
+    const codeEl = document.createElement('code');
+    codeEl.textContent = this.code;
+    pre.appendChild(codeEl);
+
+    pre.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      focusPosInView(view, this.bodyFrom);
+    });
+
+    wrap.append(header, pre);
+    return wrap;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class TableWidget extends WidgetType {
+  constructor(
+    readonly rawText: string,
+    readonly lineStarts: readonly number[],
+    readonly ctx: LivePreviewContext,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof TableWidget &&
+      other.rawText === this.rawText &&
+      other.lineStarts.length === this.lineStarts.length &&
+      other.lineStarts[0] === this.lineStarts[0] &&
+      other.ctx.entries === this.ctx.entries &&
+      other.ctx.aliasesByPath === this.ctx.aliasesByPath
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-note-table-widget answer';
+    wrap.setAttribute('data-cm-block', 'table');
+
+    const html = renderMarkdown(this.rawText, null, {
+      entries: this.ctx.entries,
+      sourcePath: this.ctx.sourcePath,
+      resolveDownloadUrl: this.ctx.resolveDownloadUrl,
+      embeddedNotes: this.ctx.embeddedNotes,
+      aliasesByPath: this.ctx.aliasesByPath,
+    });
+    // Output is sanitized through DOMPurify inside `renderMarkdown`.
+    wrap.innerHTML = html;
+
+    // Prevent `<a href="#">` clicks from navigating the SPA hash away to `#`.
+    wrap.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('a[href="#"], [data-note-path], [data-note-create], [data-note-tag]')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+
+    wrap.addEventListener('mousedown', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const noteLink = target.closest<HTMLElement>('[data-note-path]');
+      if (noteLink && !(e as MouseEvent).altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const p = noteLink.getAttribute('data-note-path');
+        const heading = noteLink.getAttribute('data-note-heading');
+        if (p) this.ctx.onNavigateNote(p, heading);
+        return;
+      }
+
+      const createLink = target.closest<HTMLElement>('[data-note-create]');
+      if (createLink && !(e as MouseEvent).altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const raw = createLink.getAttribute('data-note-create');
+        if (raw) this.ctx.onCreateNote(raw);
+        return;
+      }
+
+      const tagChip = target.closest<HTMLElement>('[data-note-tag]');
+      if (tagChip && !(e as MouseEvent).altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const tag = tagChip.getAttribute('data-note-tag');
+        if (tag) this.ctx.onSelectTag(tag);
+        return;
+      }
+
+      const externalA = target.closest<HTMLAnchorElement>('a[href]');
+      if (externalA && !(e as MouseEvent).altKey) {
+        const href = externalA.getAttribute('href') ?? '';
+        if (isSafeExternalHref(href)) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.open(href, '_blank', 'noopener,noreferrer');
+          return;
+        }
+      }
+
+      // Click on a table cell enters raw markdown table editing at the matching row.
+      e.preventDefault();
+      const tr = target.closest('tr');
+      let targetPos = this.lineStarts[0] ?? 0;
+      if (tr) {
+        const inThead = tr.parentElement?.tagName.toLowerCase() === 'thead';
+        if (inThead) {
+          targetPos = this.lineStarts[0] ?? 0;
+        } else {
+          const tbodyRows = Array.from(wrap.querySelectorAll('tbody tr'));
+          const bodyIdx = tbodyRows.indexOf(tr);
+          // Line 0 is header, line 1 is delimiter, line 2+ are tbody rows.
+          const mdLineIdx = bodyIdx >= 0 ? bodyIdx + 2 : 0;
+          targetPos = this.lineStarts[mdLineIdx] ?? this.lineStarts[0] ?? 0;
+        }
+      }
+      focusPosInView(view, targetPos);
+    });
+
+    return wrap;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class ImageEmbedWidget extends WidgetType {
+  constructor(
+    readonly url: string,
+    readonly alt: string,
+    readonly width: number | null,
+    readonly editPos: number,
+    readonly isBlock: boolean,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof ImageEmbedWidget &&
+      other.url === this.url &&
+      other.alt === this.alt &&
+      other.width === this.width &&
+      other.editPos === this.editPos &&
+      other.isBlock === this.isBlock
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const container = document.createElement(this.isBlock ? 'figure' : 'span');
+    container.className = this.isBlock
+      ? 'cm-note-embed-image cm-note-embed-block'
+      : 'cm-note-embed-image cm-note-embed-inline';
+    container.setAttribute('data-cm-widget', 'image');
+
+    const img = document.createElement('img');
+    img.src = this.url;
+    img.alt = this.alt;
+    img.loading = 'lazy';
+    if (this.width !== null) {
+      img.width = this.width;
+      img.style.width = `${this.width}px`;
+    }
+    container.appendChild(img);
+
+    container.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      focusPosInView(view, this.editPos);
+    });
+
+    return container;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class NoteEmbedWidget extends WidgetType {
+  constructor(
+    readonly targetPath: string,
+    readonly title: string,
+    readonly heading: string | null,
+    readonly embeddedContent: string | undefined,
+    readonly editPos: number,
+    readonly ctx: LivePreviewContext,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof NoteEmbedWidget &&
+      other.targetPath === this.targetPath &&
+      other.title === this.title &&
+      other.heading === this.heading &&
+      other.embeddedContent === this.embeddedContent &&
+      other.editPos === this.editPos
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const card = document.createElement('div');
+    card.className = 'cm-note-embed-note';
+    card.setAttribute('data-cm-block', 'embed-note');
+    card.setAttribute('data-embed-path', this.targetPath);
+
+    const head = document.createElement('div');
+    head.className = 'cm-note-embed-head';
+
+    const link = document.createElement('a');
+    link.href = '#';
+    link.className = 'note-wikilink';
+    link.textContent = this.heading ? `${this.title} › ${this.heading}` : this.title;
+    link.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    link.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.altKey) {
+        focusPosInView(view, this.editPos);
+      } else {
+        this.ctx.onNavigateNote(this.targetPath, this.heading);
+      }
+    });
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'cm-note-block-edit-btn';
+    editBtn.textContent = 'Edit';
+    editBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      focusPosInView(view, this.editPos);
+    });
+
+    head.append(link, editBtn);
+    card.appendChild(head);
+
+    const body = document.createElement('div');
+    body.className = 'cm-note-embed-body answer';
+    if (this.embeddedContent === undefined) {
+      const muted = document.createElement('div');
+      muted.className = 'note-embed-muted';
+      muted.textContent = 'Loading embedded note…';
+      body.appendChild(muted);
+    } else {
+      const { body: rawBody } = parseFrontmatter(this.embeddedContent);
+      const snippet = this.heading
+        ? (extractHeadingSection(rawBody, this.heading) ?? rawBody)
+        : rawBody;
+      const visited = new Set<string>();
+      if (this.ctx.sourcePath) visited.add(this.ctx.sourcePath);
+      visited.add(this.targetPath);
+      body.innerHTML = renderMarkdown(snippet, null, {
+        entries: this.ctx.entries,
+        sourcePath: this.targetPath,
+        resolveDownloadUrl: this.ctx.resolveDownloadUrl,
+        embeddedNotes: this.ctx.embeddedNotes,
+        aliasesByPath: this.ctx.aliasesByPath,
+        visitedPaths: visited,
+        depth: 1,
+      });
+    }
+
+    body.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('a[href="#"], [data-note-path], [data-note-create], [data-note-tag]')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+    body.addEventListener('mousedown', (e) => {
+      const target = e.target as HTMLElement | null;
+      const innerNoteLink = target?.closest<HTMLElement>('[data-note-path]');
+      if (innerNoteLink && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const p = innerNoteLink.getAttribute('data-note-path');
+        const h = innerNoteLink.getAttribute('data-note-heading');
+        if (p) this.ctx.onNavigateNote(p, h);
+        return;
+      }
+      const innerCreate = target?.closest<HTMLElement>('[data-note-create]');
+      if (innerCreate && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const raw = innerCreate.getAttribute('data-note-create');
+        if (raw) this.ctx.onCreateNote(raw);
+        return;
+      }
+      e.preventDefault();
+      focusPosInView(view, this.editPos);
+    });
+
+    card.appendChild(body);
+    return card;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class FileEmbedWidget extends WidgetType {
+  constructor(
+    readonly url: string,
+    readonly label: string,
+    readonly editPos: number,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return other instanceof FileEmbedWidget && other.url === this.url && other.label === this.label;
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const a = document.createElement('a');
+    a.className = 'note-embed-file cm-note-embed-file';
+    a.href = this.url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = this.label;
+    a.addEventListener('click', (e) => {
+      if (e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+
+    a.addEventListener('mousedown', (e) => {
+      if (e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusPosInView(view, this.editPos);
+      }
+    });
+    return a;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+// ---- Inline Widgets ---------------------------------------------------------
+
+class HorizontalRuleWidget extends WidgetType {
+  override eq(): boolean {
+    return true;
+  }
+
+  override toDOM(): HTMLElement {
+    const hr = document.createElement('hr');
+    hr.className = 'cm-note-hr';
+    return hr;
+  }
+}
+
+class BulletWidget extends WidgetType {
+  override eq(): boolean {
+    return true;
+  }
+
+  override toDOM(): HTMLElement {
+    const span = document.createElement('span');
+    span.className = 'cm-note-bullet';
+    span.setAttribute('aria-hidden', 'true');
+    span.textContent = '•';
+    return span;
+  }
+}
+
+class CheckboxWidget extends WidgetType {
+  constructor(
+    readonly checked: boolean,
+    readonly charPos: number,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof CheckboxWidget &&
+      other.checked === this.checked &&
+      other.charPos === this.charPos
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.className = 'cm-note-checkbox';
+    input.checked = this.checked;
+    input.setAttribute('aria-label', this.checked ? 'Completed task' : 'Incomplete task');
+
+    input.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const cur = view.state.doc.sliceString(this.charPos, this.charPos + 1);
+      if (cur !== ' ' && cur !== 'x' && cur !== 'X') return;
+      view.dispatch({
+        changes: {
+          from: this.charPos,
+          to: this.charPos + 1,
+          insert: cur === ' ' ? 'x' : ' ',
+        },
+        userEvent: 'input',
+      });
+    });
+
+    return input;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class WikilinkWidget extends WidgetType {
+  constructor(
+    readonly resolved: ResolvedWikilink,
+    readonly parsed: ParsedWikilink,
+    readonly rawInner: string,
+    readonly editPos: number,
+    readonly isMissingEmbed: boolean,
+    readonly ctx: LivePreviewContext,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof WikilinkWidget &&
+      other.rawInner === this.rawInner &&
+      other.resolved.resolved === this.resolved.resolved &&
+      other.resolved.displayText === this.resolved.displayText &&
+      other.isMissingEmbed === this.isMissingEmbed &&
+      other.editPos === this.editPos &&
+      (other.resolved.resolved && this.resolved.resolved
+        ? other.resolved.path === this.resolved.path && other.resolved.heading === this.resolved.heading
+        : true)
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const a = document.createElement('a');
+    a.href = '#';
+    a.className = this.resolved.resolved
+      ? 'note-wikilink cm-note-wikilink'
+      : `note-wikilink note-wikilink-unresolved cm-note-wikilink${this.isMissingEmbed ? ' note-embed-missing' : ''}`;
+    a.textContent = this.resolved.displayText;
+
+    if (this.resolved.resolved) {
+      a.setAttribute('data-note-path', this.resolved.path);
+      if (this.resolved.heading) a.setAttribute('data-note-heading', this.resolved.heading);
+      a.title = `Open ${this.resolved.path} (Alt+Click to edit)`;
+    } else {
+      const target = this.parsed.targetPath || this.rawInner;
+      a.setAttribute('data-note-create', target);
+      a.title = `Create note: ${target} (Alt+Click to edit)`;
+    }
+
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    a.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.altKey) {
+        focusPosInView(view, this.editPos);
+        return;
+      }
+      if (this.resolved.resolved) {
+        this.ctx.onNavigateNote(this.resolved.path, this.resolved.heading);
+      } else {
+        const target = this.parsed.targetPath || this.rawInner;
+        this.ctx.onCreateNote(target);
+      }
+    });
+
+    return a;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class MarkdownLinkWidget extends WidgetType {
+  constructor(
+    readonly label: string,
+    readonly href: string,
+    readonly resolvedVaultPath: string | null,
+    readonly resolvedHeading: string | null,
+    readonly unresolvedMdTarget: string | null,
+    readonly editPos: number,
+    readonly ctx: LivePreviewContext,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof MarkdownLinkWidget &&
+      other.label === this.label &&
+      other.href === this.href &&
+      other.resolvedVaultPath === this.resolvedVaultPath &&
+      other.unresolvedMdTarget === this.unresolvedMdTarget &&
+      other.editPos === this.editPos
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const a = document.createElement('a');
+    a.textContent = this.label;
+
+    if (this.resolvedVaultPath) {
+      a.href = '#';
+      a.className = 'note-wikilink cm-note-mdlink';
+      a.setAttribute('data-note-path', this.resolvedVaultPath);
+      a.title = `Open ${this.resolvedVaultPath} (Alt+Click to edit)`;
+    } else if (this.unresolvedMdTarget) {
+      a.href = '#';
+      a.className = 'note-wikilink note-wikilink-unresolved cm-note-mdlink';
+      a.setAttribute('data-note-create', this.unresolvedMdTarget);
+      a.title = `Create note: ${this.unresolvedMdTarget} (Alt+Click to edit)`;
+    } else if (isSafeExternalHref(this.href)) {
+      a.href = this.href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.className = 'cm-note-extlink';
+      a.title = `${this.href} (Alt+Click to edit)`;
+    } else {
+      a.href = '#';
+      a.className = 'cm-note-mdlink-plain';
+    }
+
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    a.addEventListener('mousedown', (e) => {
+      if (e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusPosInView(view, this.editPos);
+        return;
+      }
+      if (this.resolvedVaultPath) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.ctx.onNavigateNote(this.resolvedVaultPath, this.resolvedHeading);
+      } else if (this.unresolvedMdTarget) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.ctx.onCreateNote(this.unresolvedMdTarget);
+      } else if (isSafeExternalHref(this.href)) {
+        e.preventDefault();
+        e.stopPropagation();
+        window.open(this.href, '_blank', 'noopener,noreferrer');
+      } else {
+        e.preventDefault();
+        focusPosInView(view, this.editPos);
+      }
+    });
+
+    return a;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class TagWidget extends WidgetType {
+  constructor(
+    readonly tag: string,
+    readonly editPos: number,
+    readonly ctx: LivePreviewContext,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return other instanceof TagWidget && other.tag === this.tag && other.editPos === this.editPos;
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const span = document.createElement('span');
+    span.className = 'note-tag cm-note-tag-pill';
+    span.setAttribute('data-note-tag', this.tag);
+    span.textContent = `#${this.tag}`;
+    span.title = `Filter vault by #${this.tag} (Alt+Click to edit)`;
+    span.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.altKey) {
+        focusPosInView(view, this.editPos);
+      } else {
+        this.ctx.onSelectTag(this.tag);
+      }
+    });
+    return span;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+// ---- Embed widget factory ---------------------------------------------------
+
+function buildObsidianEmbedWidget(
+  inner: string,
+  editPos: number,
+  isBlock: boolean,
+  ctx: LivePreviewContext,
+): WidgetType {
+  const parsed = parseWikilinkInner(inner);
+  const resolved = resolveWikilinkTarget(inner, ctx.entries, ctx.sourcePath, ctx.aliasesByPath);
+
+  if (!resolved.resolved) {
+    return new WikilinkWidget(resolved, parsed, inner, editPos, true, ctx);
+  }
+  if (resolved.isImage) {
+    const url = ctx.resolveDownloadUrl(resolved.path, true);
+    const width = parseEmbedWidth(parsed.alias);
+    const alt = width !== null ? baseNameOf(resolved.path) : (parsed.alias ?? baseNameOf(resolved.path));
+    return new ImageEmbedWidget(url, alt, width, editPos, isBlock);
+  }
+  if (resolved.isMarkdown && resolved.path !== ctx.sourcePath) {
+    const title = parsed.alias ?? stripMarkdownExtension(baseNameOf(resolved.path));
+    return new NoteEmbedWidget(
+      resolved.path,
+      title,
+      resolved.heading,
+      ctx.embeddedNotes.get(resolved.path),
+      editPos,
+      ctx,
+    );
+  }
+  const url = ctx.resolveDownloadUrl(resolved.path, true);
+  const label = parsed.alias ?? baseNameOf(resolved.path);
+  return new FileEmbedWidget(url, label, editPos);
+}
+
+function resolveMarkdownImageUrl(
+  href: string,
+  ctx: LivePreviewContext,
+): string | null {
+  const rel = resolveRelativeVaultHref(href, ctx.entries, ctx.sourcePath);
+  if (rel) {
+    return ctx.resolveDownloadUrl(rel.path, true);
+  }
+  const trimmed = href.trim();
+  if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+// ---- Block-level StateField (Frontmatter, Code Blocks, Tables, Standalone Embeds)
+
+const STANDALONE_OBSIDIAN_EMBED_RE = /^[ \t]*!\[\[([^[\]\n]+)\]\][ \t]*$/;
+const STANDALONE_MD_IMAGE_RE = /^[ \t]*!\[([^\]\n]*)\]\(([^)\n]+)\)[ \t]*$/;
+
+export interface BlockLayoutAnalysis {
+  decorations: DecorationSet;
+  /** 1-based line ranges covered by block structures so inline plugin skips them. */
+  excludedLines: ReadonlySet<number>;
+}
+
+/**
+ * Pure block-level decoration builder, exported for unit testing on `EditorState`.
+ */
+export function buildLivePreviewBlockLayout(state: EditorState): BlockLayoutAnalysis {
+  const ctx = state.field(livePreviewContextField, false);
+  const excludedLines = new Set<number>();
+  if (!ctx) {
+    return { decorations: Decoration.none, excludedLines };
+  }
+
+  const doc = state.doc;
+  const activeRanges = getActiveLineRanges(state);
+  const ranges: Range<Decoration>[] = [];
+  const excludedRanges: Array<[number, number]> = [];
+
+  // 1. YAML Frontmatter
+  const fm = findFrontmatterSpan(doc);
+  if (fm) {
+    excludedRanges.push([fm.startLine, fm.endLine]);
+    for (let ln = fm.startLine; ln <= fm.endLine; ln++) excludedLines.add(ln);
+
+    if (isBlockInActiveRanges(fm.startLine, fm.endLine, activeRanges)) {
+      for (let ln = fm.startLine; ln <= fm.endLine; ln++) {
+        const line = doc.line(ln);
+        ranges.push(Decoration.line({ class: 'cm-note-frontmatter-source-line' }).range(line.from));
+      }
+    } else {
+      const parsed = parseFrontmatter(doc.sliceString(fm.from, fm.to));
+      ranges.push(
+        Decoration.replace({
+          widget: new FrontmatterPropertiesWidget(parsed.properties, fm.editPos, ctx),
+          block: true,
+        }).range(fm.from, fm.to),
+      );
+    }
+  }
+
+  // 2. Fenced Code Blocks (follow `--console` / `--console-text` rule)
+  const codeBlocks = findFencedCodeBlocks(doc, fm ? fm.endLine + 1 : 1);
+  for (const block of codeBlocks) {
+    excludedRanges.push([block.startLine, block.endLine]);
+    for (let ln = block.startLine; ln <= block.endLine; ln++) excludedLines.add(ln);
+
+    if (isBlockInActiveRanges(block.startLine, block.endLine, activeRanges)) {
+      for (let ln = block.startLine; ln <= block.endLine; ln++) {
+        const line = doc.line(ln);
+        const classes = ['cm-note-code-line'];
+        if (ln === block.startLine) classes.push('cm-note-code-line-first', 'cm-note-code-fence-line');
+        if (ln === block.endLine) classes.push('cm-note-code-line-last', 'cm-note-code-fence-line');
+        ranges.push(Decoration.line({ class: classes.join(' ') }).range(line.from));
+      }
+    } else {
+      ranges.push(
+        Decoration.replace({
+          widget: new CodeBlockWidget(block.lang, block.code, block.bodyFrom),
+          block: true,
+        }).range(block.from, block.to),
+      );
+    }
+  }
+
+  // 3. GFM Tables
+  const tables = findGfmTables(doc, excludedRanges);
+  for (const table of tables) {
+    excludedRanges.push([table.startLine, table.endLine]);
+    for (let ln = table.startLine; ln <= table.endLine; ln++) excludedLines.add(ln);
+
+    if (isBlockInActiveRanges(table.startLine, table.endLine, activeRanges)) {
+      for (let ln = table.startLine; ln <= table.endLine; ln++) {
+        const line = doc.line(ln);
+        ranges.push(Decoration.line({ class: 'cm-note-table-source-line' }).range(line.from));
+      }
+    } else {
+      ranges.push(
+        Decoration.replace({
+          widget: new TableWidget(table.rawText, table.lineStarts, ctx),
+          block: true,
+        }).range(table.from, table.to),
+      );
+    }
+  }
+
+  // 4. Standalone image / note embeds (`![[...]]` or `![alt](href)` on their own line)
+  const startLn = fm ? fm.endLine + 1 : 1;
+  for (let ln = startLn; ln <= doc.lines; ln++) {
+    if (excludedLines.has(ln)) continue;
+    const line = doc.line(ln);
+    const obsMatch = STANDALONE_OBSIDIAN_EMBED_RE.exec(line.text);
+    if (obsMatch?.[1]) {
+      const inner = obsMatch[1];
+      const active = isLineInActiveRanges(ln, activeRanges);
+      const widget = buildObsidianEmbedWidget(inner, line.from + line.text.indexOf('![[') + 3, true, ctx);
+      if (!active) {
+        excludedLines.add(ln);
+        ranges.push(Decoration.replace({ widget, block: true }).range(line.from, line.to));
+      } else {
+        // While editing the embed syntax, still show a live preview right below the line.
+        ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(line.to));
+      }
+      continue;
+    }
+
+    const mdImgMatch = STANDALONE_MD_IMAGE_RE.exec(line.text);
+    if (mdImgMatch) {
+      const alt = mdImgMatch[1] ?? '';
+      const href = mdImgMatch[2] ?? '';
+      const url = resolveMarkdownImageUrl(href, ctx);
+      if (url) {
+        const active = isLineInActiveRanges(ln, activeRanges);
+        const widget = new ImageEmbedWidget(url, alt, null, line.from, true);
+        if (!active) {
+          excludedLines.add(ln);
+          ranges.push(Decoration.replace({ widget, block: true }).range(line.from, line.to));
+        } else {
+          ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(line.to));
+        }
+      }
+    }
+  }
+
+  return {
+    decorations: Decoration.set(ranges, true),
+    excludedLines,
+  };
+}
+
+export const livePreviewBlockField = StateField.define<BlockLayoutAnalysis>({
+  create(state) {
+    return buildLivePreviewBlockLayout(state);
+  },
+  update(value, tr) {
+    const contextChanged = tr.effects.some((e) => e.is(setLivePreviewContextEffect));
+    if (tr.docChanged || tr.selection || contextChanged) {
+      return buildLivePreviewBlockLayout(tr.state);
+    }
+    return value;
+  },
+  provide: (field) => EditorView.decorations.from(field, (v) => v.decorations),
+});
+
+// ---- Inline & Single-Line Decorations ---------------------------------------
+
+const ATX_HEADING_RE = /^(#{1,6})([ \t]+)(.+)$/;
+const HR_LINE_RE = /^[ \t]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const BLOCKQUOTE_RE = /^([ \t]{0,3}(?:>[ \t]?)+)/;
+const TASK_LIST_RE = /^([ \t]*)([-*+]|\d+\.)([ \t]+)\[([ xX])\](?=[ \t]|$)/;
+const UNORDERED_BULLET_RE = /^([ \t]*)([-*+])([ \t]+)/;
+
+interface SpanClaim {
+  from: number;
+  to: number;
+}
+
+function overlapsAny(from: number, to: number, spans: readonly SpanClaim[]): boolean {
+  for (const s of spans) {
+    if (from < s.to && to > s.from) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure single-line inline decorator — scans one markdown line into CM6
+ * `Range<Decoration>` items without ever mutating bytes or producing overlapping
+ * replacement ranges. Exported for unit testing.
+ */
+export function buildInlineDecorationsForLine(
+  line: Line,
+  isActive: boolean,
+  ctx: LivePreviewContext,
+): Range<Decoration>[] {
+  const ranges: Range<Decoration>[] = [];
+  const text = line.text;
+  if (!text) return ranges;
+
+  const claimedReplace: SpanClaim[] = [];
+  const claimReplace = (from: number, to: number, deco: Decoration): boolean => {
+    if (from >= to) return false;
+    if (overlapsAny(from, to, claimedReplace)) return false;
+    claimedReplace.push({ from, to });
+    ranges.push(deco.range(from, to));
+    return true;
+  };
+
+  // 1. Horizontal rule (non-frontmatter thematic break)
+  if (HR_LINE_RE.test(text)) {
+    if (!isActive) {
+      claimReplace(line.from, line.to, Decoration.replace({ widget: new HorizontalRuleWidget() }));
+    } else {
+      ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(line.from, line.to));
+    }
+    return ranges;
+  }
+
+  let scanStartOffset = 0;
+
+  // 2. ATX Heading (`#`..`######`)
+  const headingMatch = ATX_HEADING_RE.exec(text);
+  if (headingMatch) {
+    const level = headingMatch[1]!.length;
+    const prefixLen = headingMatch[1]!.length + headingMatch[2]!.length;
+    ranges.push(Decoration.line({ class: `cm-note-heading cm-note-h${level}` }).range(line.from));
+    if (!isActive) {
+      claimReplace(line.from, line.from + prefixLen, Decoration.replace({}));
+    } else {
+      ranges.push(
+        Decoration.mark({ class: 'cm-note-syntax-muted' }).range(line.from, line.from + prefixLen),
+      );
+    }
+    scanStartOffset = prefixLen;
+  } else {
+    // 3. Blockquote (`> `)
+    const bqMatch = BLOCKQUOTE_RE.exec(text);
+    if (bqMatch) {
+      const prefixLen = bqMatch[1]!.length;
+      ranges.push(Decoration.line({ class: 'cm-note-blockquote-line' }).range(line.from));
+      if (!isActive) {
+        claimReplace(line.from, line.from + prefixLen, Decoration.replace({}));
+      } else {
+        ranges.push(
+          Decoration.mark({ class: 'cm-note-syntax-muted' }).range(line.from, line.from + prefixLen),
+        );
+      }
+      scanStartOffset = prefixLen;
+    }
+
+    // 4. Task list checkbox (`- [ ] `, `* [x] `, `1. [ ] `)
+    const restAfterBq = text.slice(scanStartOffset);
+    const taskMatch = TASK_LIST_RE.exec(restAfterBq);
+    if (taskMatch) {
+      const indentLen = taskMatch[1]!.length;
+      const marker = taskMatch[2]!;
+      const spaceLen = taskMatch[3]!.length;
+      const checkChar = taskMatch[4]!;
+      const checked = checkChar === 'x' || checkChar === 'X';
+      const isUnordered = marker === '-' || marker === '*' || marker === '+';
+
+      const markerStart = line.from + scanStartOffset + indentLen;
+      const bracketStart = markerStart + marker.length + spaceLen;
+      const charPos = bracketStart + 1;
+      const bracketEnd = bracketStart + 3;
+
+      if (!isActive) {
+        const replaceFrom = isUnordered ? markerStart : bracketStart;
+        claimReplace(
+          replaceFrom,
+          bracketEnd,
+          Decoration.replace({ widget: new CheckboxWidget(checked, charPos) }),
+        );
+      } else {
+        ranges.push(
+          Decoration.mark({ class: 'cm-note-syntax-muted' }).range(markerStart, bracketEnd),
+        );
+      }
+
+      if (checked && bracketEnd < line.to) {
+        const textStart = text[bracketEnd - line.from] === ' ' ? bracketEnd + 1 : bracketEnd;
+        if (textStart < line.to) {
+          ranges.push(Decoration.mark({ class: 'cm-note-task-done' }).range(textStart, line.to));
+        }
+      }
+      scanStartOffset = bracketEnd - line.from;
+    } else {
+      // 5. Plain unordered list bullet (`- `, `* `, `+ `)
+      const bulletMatch = UNORDERED_BULLET_RE.exec(restAfterBq);
+      if (bulletMatch) {
+        const markerStart = line.from + scanStartOffset + bulletMatch[1]!.length;
+        const markerEnd = markerStart + 1;
+        if (!isActive) {
+          claimReplace(markerStart, markerEnd, Decoration.replace({ widget: new BulletWidget() }));
+        } else {
+          ranges.push(
+            Decoration.mark({ class: 'cm-note-syntax-muted' }).range(markerStart, markerEnd),
+          );
+        }
+        scanStartOffset = markerEnd - line.from + bulletMatch[3]!.length;
+      }
+    }
+  }
+
+  // ---- Inline token scanning on `text[scanStartOffset..]` -------------------
+
+  // Pass A: Inline code spans (`` `...` ``) — protected spans skipped by later passes.
+  const codeSpans: SpanClaim[] = [];
+  {
+    let i = scanStartOffset;
+    while (i < text.length) {
+      if (text[i] === '`') {
+        let tickLen = 1;
+        while (i + tickLen < text.length && text[i + tickLen] === '`') tickLen++;
+        const needle = '`'.repeat(tickLen);
+        const closeIdx = text.indexOf(needle, i + tickLen);
+        if (closeIdx === -1) {
+          i += tickLen;
+          continue;
+        }
+        const openFrom = line.from + i;
+        const openTo = openFrom + tickLen;
+        const closeFrom = line.from + closeIdx;
+        const closeTo = closeFrom + tickLen;
+        codeSpans.push({ from: openFrom, to: closeTo });
+
+        if (!isActive) {
+          claimReplace(openFrom, openTo, Decoration.replace({}));
+          claimReplace(closeFrom, closeTo, Decoration.replace({}));
+        } else {
+          ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(openFrom, openTo));
+          ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(closeFrom, closeTo));
+        }
+        if (openTo < closeFrom) {
+          ranges.push(Decoration.mark({ class: 'cm-note-inline-code' }).range(openTo, closeFrom));
+        }
+        i = closeIdx + tickLen;
+      } else {
+        i++;
+      }
+    }
+  }
+
+  const inProtected = (from: number, to: number): boolean =>
+    overlapsAny(from, to, codeSpans) || overlapsAny(from, to, claimedReplace);
+
+  // Pass B: Inline Obsidian embeds `![[...]]`
+  {
+    const re = /!\[\[([^[\]\n]+)\]\]/g;
+    re.lastIndex = scanStartOffset;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const from = line.from + m.index;
+      const to = from + m[0].length;
+      if (inProtected(from, to)) continue;
+      const inner = m[1]!;
+      if (!isActive) {
+        const widget = buildObsidianEmbedWidget(inner, from + 3, false, ctx);
+        claimReplace(from, to, Decoration.replace({ widget }));
+      } else {
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(from, from + 3));
+        ranges.push(Decoration.mark({ class: 'cm-note-wikilink-active' }).range(from + 3, to - 2));
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(to - 2, to));
+      }
+    }
+  }
+
+  // Pass C: Obsidian wikilinks `[[...]]`
+  {
+    const re = /\[\[([^[\]\n]+)\]\]/g;
+    re.lastIndex = scanStartOffset;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > 0 && text[m.index - 1] === '!') continue;
+      const from = line.from + m.index;
+      const to = from + m[0].length;
+      if (inProtected(from, to)) continue;
+      const inner = m[1]!;
+      if (!isActive) {
+        const parsed = parseWikilinkInner(inner);
+        const resolved = resolveWikilinkTarget(inner, ctx.entries, ctx.sourcePath, ctx.aliasesByPath);
+        claimReplace(
+          from,
+          to,
+          Decoration.replace({
+            widget: new WikilinkWidget(resolved, parsed, inner, from + 2, false, ctx),
+          }),
+        );
+      } else {
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(from, from + 2));
+        ranges.push(Decoration.mark({ class: 'cm-note-wikilink-active' }).range(from + 2, to - 2));
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(to - 2, to));
+      }
+    }
+  }
+
+  // Pass D: Inline Markdown images `![alt](href)`
+  {
+    const re = /!\[([^\]\n]*)\]\(([^)\n]+)\)/g;
+    re.lastIndex = scanStartOffset;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const from = line.from + m.index;
+      const to = from + m[0].length;
+      if (inProtected(from, to)) continue;
+      const alt = m[1] ?? '';
+      const href = m[2] ?? '';
+      const url = resolveMarkdownImageUrl(href, ctx);
+      if (!isActive && url) {
+        claimReplace(
+          from,
+          to,
+          Decoration.replace({ widget: new ImageEmbedWidget(url, alt, null, from + 2, false) }),
+        );
+      } else if (isActive) {
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(from, from + 2));
+        const closeBracket = from + 2 + alt.length;
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(closeBracket, to));
+      }
+    }
+  }
+
+  // Pass E: Markdown links `[label](href)`
+  {
+    const re = /\[([^\]\n]+)\]\(([^)\n]+)\)/g;
+    re.lastIndex = scanStartOffset;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > 0 && text[m.index - 1] === '!') continue;
+      if (m.index > 0 && text[m.index - 1] === '[') continue;
+      const from = line.from + m.index;
+      const to = from + m[0].length;
+      if (inProtected(from, to)) continue;
+      const label = m[1]!;
+      const href = m[2]!.trim();
+
+      if (!isActive) {
+        const rel = resolveRelativeVaultHref(href, ctx.entries, ctx.sourcePath);
+        let unresolvedMdTarget: string | null = null;
+        if (!rel && href && !/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('//') && !href.startsWith('#')) {
+          const clean = href.split('#')[0] ?? href;
+          if (/\.md$/i.test(clean)) {
+            try {
+              unresolvedMdTarget = decodeURIComponent(clean);
+            } catch {
+              unresolvedMdTarget = clean;
+            }
+          }
+        }
+        claimReplace(
+          from,
+          to,
+          Decoration.replace({
+            widget: new MarkdownLinkWidget(
+              label,
+              href,
+              rel?.path ?? null,
+              rel?.heading ?? null,
+              unresolvedMdTarget,
+              from + 1,
+              ctx,
+            ),
+          }),
+        );
+      } else {
+        const labelEnd = from + 1 + label.length;
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(from, from + 1));
+        ranges.push(Decoration.mark({ class: 'cm-note-wikilink-active' }).range(from + 1, labelEnd));
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(labelEnd, to));
+      }
+    }
+  }
+
+  // Pass F: Emphasis — Bold+Italic (`***...***`), Bold (`**...**` / `__...__`),
+  // Strikethrough (`~~...~~`), Italic (`*...*` / `_..._`).
+  // Delimiters are hidden individually so inner wikilinks/inline-code keep working!
+  const applyPairedDelim = (re: RegExp, delimLen: number, className: string): void => {
+    re.lastIndex = scanStartOffset;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const from = line.from + m.index;
+      const to = from + m[0].length;
+      const openFrom = from;
+      const openTo = from + delimLen;
+      const closeFrom = to - delimLen;
+      const closeTo = to;
+      if (openTo >= closeFrom) continue;
+      if (
+        overlapsAny(openFrom, openTo, codeSpans) ||
+        overlapsAny(closeFrom, closeTo, codeSpans) ||
+        overlapsAny(openFrom, openTo, claimedReplace) ||
+        overlapsAny(closeFrom, closeTo, claimedReplace)
+      ) {
+        continue;
+      }
+      if (!isActive) {
+        const okOpen = claimReplace(openFrom, openTo, Decoration.replace({}));
+        const okClose = claimReplace(closeFrom, closeTo, Decoration.replace({}));
+        if (okOpen && okClose) {
+          ranges.push(Decoration.mark({ class: className }).range(openTo, closeFrom));
+        }
+      } else {
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(openFrom, openTo));
+        ranges.push(Decoration.mark({ class: className }).range(openTo, closeFrom));
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(closeFrom, closeTo));
+      }
+    }
+  };
+
+  applyPairedDelim(/\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*/g, 3, 'cm-note-strong cm-note-em');
+  applyPairedDelim(/\*\*(?!\s|\*)(.+?)(?<!\s|\*)\*\*/g, 2, 'cm-note-strong');
+  applyPairedDelim(/(?<![\p{L}\p{N}_])__(?!\s|_)(.+?)(?<!\s|_)__(?![\p{L}\p{N}_])/gu, 2, 'cm-note-strong');
+  applyPairedDelim(/~~(?!\s)(.+?)(?<!\s)~~/g, 2, 'cm-note-strike');
+  applyPairedDelim(/(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)/g, 1, 'cm-note-em');
+  applyPairedDelim(/(?<![\p{L}\p{N}_])_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?![\p{L}\p{N}_])/gu, 1, 'cm-note-em');
+
+  // Pass G: Inline Obsidian `#tags`
+  {
+    const re = /(^|[ \t])#((?:[\p{L}\p{N}_-]+\/)*[\p{L}\p{N}_-]+)/gu;
+    const HAS_NON_DIGIT = /[^\d]/;
+    re.lastIndex = scanStartOffset;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const tag = m[2];
+      if (!tag || !HAS_NON_DIGIT.test(tag)) continue;
+      const hashOffset = m.index + (m[1]?.length ?? 0);
+      const from = line.from + hashOffset;
+      const to = from + 1 + tag.length;
+      if (inProtected(from, to)) continue;
+      if (!isActive) {
+        claimReplace(from, to, Decoration.replace({ widget: new TagWidget(tag, from + 1, ctx) }));
+      } else {
+        ranges.push(Decoration.mark({ class: 'cm-note-tag-active' }).range(from, to));
+      }
+    }
+  }
+
+  return ranges;
+}
+
+/**
+ * Pure range builder for inline decorations across visible ranges of `state`.
+ * Exported so unit tests can inspect exact inline decorations on `EditorState`.
+ */
+export function buildLivePreviewInlineDecorations(
+  state: EditorState,
+  visibleRanges: readonly { from: number; to: number }[],
+): DecorationSet {
+  const ctx = state.field(livePreviewContextField, false);
+  const blockLayout = state.field(livePreviewBlockField, false);
+  if (!ctx) return Decoration.none;
+
+  const excludedLines = blockLayout?.excludedLines ?? new Set<number>();
+  const activeRanges = getActiveLineRanges(state);
+  const ranges: Range<Decoration>[] = [];
+  const visitedLines = new Set<number>();
+
+  for (const vr of visibleRanges) {
+    let pos = vr.from;
+    while (pos <= vr.to) {
+      const line = state.doc.lineAt(pos);
+      if (!visitedLines.has(line.number)) {
+        visitedLines.add(line.number);
+        if (!excludedLines.has(line.number)) {
+          const isActive = isLineInActiveRanges(line.number, activeRanges);
+          const lineDecos = buildInlineDecorationsForLine(line, isActive, ctx);
+          for (const d of lineDecos) ranges.push(d);
+        }
+      }
+      if (line.to >= vr.to || line.to >= state.doc.length) break;
+      pos = line.to + 1;
+    }
+  }
+
+  return Decoration.set(ranges, true);
+}
+
+const livePreviewInlinePlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+
+    constructor(view: EditorView) {
+      this.decorations = buildLivePreviewInlineDecorations(view.state, view.visibleRanges);
+    }
+
+    update(update: ViewUpdate): void {
+      const contextChanged = update.transactions.some((tr) =>
+        tr.effects.some((e) => e.is(setLivePreviewContextEffect)),
+      );
+      if (update.docChanged || update.selectionSet || update.viewportChanged || contextChanged) {
+        this.decorations = buildLivePreviewInlineDecorations(
+          update.state,
+          update.view.visibleRanges,
+        );
+      }
+    }
+  },
+  {
+    decorations: (v) => v.decorations,
+  },
+);
+
+/**
+ * Returns the complete CodeMirror 6 extension bundle for Live Preview mode.
+ * Mount inside a `Compartment` alongside `livePreviewContextField` so switching
+ * between Live and Source toggles decorations cleanly without unmounting CM6.
+ */
+export function livePreviewDecorationsExtension(): Extension {
+  return [livePreviewBlockField, livePreviewInlinePlugin];
+}

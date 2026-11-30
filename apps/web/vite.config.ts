@@ -74,6 +74,16 @@ export default defineConfig({
         manualChunks: {
           vendor: ['react', 'react-dom'],
           xterm: ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-web-links'],
+          codemirror: [
+            '@codemirror/state',
+            '@codemirror/view',
+            '@codemirror/language',
+            '@codemirror/commands',
+            '@codemirror/autocomplete',
+            '@codemirror/lang-markdown',
+            '@lezer/markdown',
+            '@lezer/highlight',
+          ],
         },
       },
     },

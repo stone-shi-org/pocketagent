@@ -3,22 +3,31 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type {
-  CloneVaultRequest,
-  CreateNewVaultRequest,
-  DocWorkspace,
-  NoteDocumentResponse,
-  NotesSearchRequest,
-  NotesSearchResponse,
-  NoteVaultChatsResponse,
-  NoteVaultEvent,
-  NoteVaultInfo,
-  NoteVaultTreeResponse,
-  PlannerChat,
-  SaveNoteResponse,
-  UpdateVaultRequest,
-  VaultWatcherStatus,
+import {
+  LIMITS,
+  type CloneVaultRequest,
+  type CreateNewVaultRequest,
+  type DocWorkspace,
+  type NoteAttachmentUploadResponse,
+  type NoteDocumentResponse,
+  type NotesSearchRequest,
+  type NotesSearchResponse,
+  type NoteVaultChatsResponse,
+  type NoteVaultEvent,
+  type NoteVaultInfo,
+  type NoteVaultTreeResponse,
+  type PlannerChat,
+  type SaveNoteResponse,
+  type UpdateVaultRequest,
+  type VaultWatcherStatus,
 } from '@pocketagent/protocol';
+import {
+  AttachmentError,
+  openExclusiveAttachment,
+  sanitizeAttachmentName,
+  tooLargeMessage,
+  uniqueAttachmentName,
+} from '../attachments/index.js';
 import {
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
@@ -30,7 +39,12 @@ import { readGitBranch, type ProjectService } from '../projects/index.js';
 import { buildChildEnv } from '../sessions/env.js';
 import type { SessionManager } from '../sessions/manager.js';
 import { isContained, WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
-import { isObsidianPath, readObsidianVaultConfig } from './obsidian-config.js';
+import {
+  isObsidianPath,
+  readObsidianLinkFormat,
+  readObsidianVaultConfig,
+  type ObsidianNewLinkFormat,
+} from './obsidian-config.js';
 import type { NotesSyncService } from './sync.js';
 import type { NotesWorktreeService } from './worktrees.js';
 
@@ -585,6 +599,206 @@ export class NotesVaultService {
       limit: input.limit,
     });
   }
+
+  /**
+   * PA-194 (Notes 7): Lands a pasted or dropped image into the vault's
+   * `.obsidian/app.json` `attachmentFolderPath` using PA-136's attachment
+   * landing rules (`lstat`-walked segments, realpath containment, sanitized
+   * unique basename, `O_EXCL | O_NOFOLLOW` no-overwrite, byte-cap streaming).
+   * Never writes into `.obsidian/` or `.git/` and never writes a `.gitignore`
+   * (vault attachments belong in the vault's git history).
+   */
+  async landNoteAttachment(
+    id: string,
+    opts: {
+      rawName: string;
+      contentType?: string | undefined;
+      notePath?: string | undefined;
+      source: AsyncIterable<Buffer | Uint8Array> | Iterable<Buffer | Uint8Array>;
+      maxBytes?: number | undefined;
+    },
+  ): Promise<NoteAttachmentUploadResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    let vaultReal: string;
+    try {
+      vaultReal = fs.realpathSync(ws.path);
+    } catch {
+      throw new NotesVaultError('Vault directory no longer exists on disk.', 'not_found');
+    }
+
+    const obsidianConfig = readObsidianVaultConfig(vaultReal);
+    const linkFormat = readObsidianLinkFormat(vaultReal);
+    const noteDir = validateOptionalNoteDir(opts.notePath);
+    const landingDir = resolveNoteAttachmentLandingDir(obsidianConfig.attachmentFolderPath, noteDir);
+    const safeName = ensureImageExtension(
+      sanitizeAttachmentName(opts.rawName.trim() || 'pasted-image'),
+      opts.contentType,
+    );
+    const maxBytes = opts.maxBytes ?? LIMITS.maxAttachmentBytes;
+
+    const { fd, absPath, relPath } = openExclusiveAttachment(
+      { root: vaultReal, dir: landingDir },
+      () => uniqueAttachmentName(safeName),
+    );
+
+    let totalBytes = 0;
+    let closed = false;
+    try {
+      for await (const chunk of opts.source) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > maxBytes) {
+          throw new AttachmentError(tooLargeMessage(maxBytes), 'too_large');
+        }
+        if (buf.length > 0) {
+          fs.writeSync(fd, buf);
+        }
+      }
+      if (totalBytes === 0) {
+        throw new AttachmentError('The uploaded attachment is empty.', 'invalid');
+      }
+      fs.closeSync(fd);
+      closed = true;
+    } catch (err) {
+      if (!closed) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close error during cleanup.
+        }
+      }
+      try {
+        fs.rmSync(absPath, { force: true });
+      } catch {
+        // Ignore cleanup error.
+      }
+      throw err;
+    }
+
+    const entry = await this.docWorkspaces.registerLandedFile(ws.id, relPath, absPath);
+    this.invalidateGitStatus(vaultReal);
+
+    const fileName = path.posix.basename(relPath);
+    const allFiles = this.docWorkspaces.listFiles(ws.id).entries.filter((e) => !e.isDir);
+    const basenameMatches = allFiles.filter(
+      (e) => path.posix.basename(e.path).toLowerCase() === fileName.toLowerCase(),
+    ).length;
+    const isBasenameUnique = basenameMatches <= 1;
+
+    const embedText = formatNoteAttachmentEmbed({
+      relPath,
+      noteDir,
+      linkStyle: obsidianConfig.linkStyle,
+      linkFormat,
+      isBasenameUnique,
+    });
+
+    return {
+      path: relPath,
+      name: fileName,
+      size: entry.size,
+      mtimeMs: entry.mtimeMs,
+      embedText,
+    };
+  }
+}
+
+const MIME_TO_IMAGE_EXT: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/avif': '.avif',
+  'image/bmp': '.bmp',
+  'image/svg+xml': '.svg',
+};
+
+function ensureImageExtension(safeName: string, contentType?: string): string {
+  if (path.extname(safeName)) return safeName;
+  const normalizedType = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  const inferred = MIME_TO_IMAGE_EXT[normalizedType] ?? (normalizedType.startsWith('image/') ? '.png' : '');
+  return inferred ? `${safeName}${inferred}` : safeName;
+}
+
+function validateOptionalNoteDir(notePathRaw?: string): string {
+  if (!notePathRaw || !notePathRaw.trim()) return '';
+  const cleaned = notePathRaw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!cleaned) return '';
+  if (cleaned.includes('\0') || isObsidianPath(cleaned)) {
+    throw new DocWorkspaceValidationError('Invalid notePath for attachment placement.');
+  }
+  const segments = cleaned.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git') {
+      throw new DocWorkspaceValidationError('Invalid notePath for attachment placement.');
+    }
+  }
+  return segments.length > 1 ? segments.slice(0, -1).join('/') : '';
+}
+
+function resolveNoteAttachmentLandingDir(attachmentFolderPath: string, noteDir: string): string {
+  const setting = attachmentFolderPath.trim().replace(/\\/g, '/');
+  let targetDir = '';
+  if (!setting || setting === '/') {
+    targetDir = '';
+  } else if (setting === '.' || setting === './') {
+    targetDir = noteDir;
+  } else if (setting.startsWith('./')) {
+    const sub = setting.slice(2).replace(/^\/+|\/+$/g, '');
+    targetDir = noteDir ? (sub ? `${noteDir}/${sub}` : noteDir) : sub;
+  } else {
+    targetDir = setting.replace(/^\/+|\/+$/g, '');
+  }
+
+  if (!targetDir) return '';
+  if (targetDir.includes('\0') || isObsidianPath(targetDir)) {
+    throw new AttachmentError('Refusing to save an attachment into .obsidian/.', 'forbidden');
+  }
+  for (const seg of targetDir.split('/')) {
+    if (!seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git') {
+      throw new AttachmentError('Refusing invalid attachment folder path.', 'forbidden');
+    }
+  }
+  return targetDir;
+}
+
+function encodePosixPathSegments(posixPath: string): string {
+  return posixPath
+    .split('/')
+    .map((seg) => (seg === '.' || seg === '..' ? seg : encodeURIComponent(seg)))
+    .join('/');
+}
+
+function relativePosixPath(fromDir: string, toPath: string): string {
+  if (!fromDir) return toPath;
+  const rel = path.posix.relative(fromDir, toPath);
+  return rel || path.posix.basename(toPath);
+}
+
+function formatNoteAttachmentEmbed(opts: {
+  relPath: string;
+  noteDir: string;
+  linkStyle: 'wikilink' | 'markdown';
+  linkFormat: ObsidianNewLinkFormat;
+  isBasenameUnique: boolean;
+}): string {
+  const fileName = path.posix.basename(opts.relPath);
+  if (opts.linkStyle === 'markdown') {
+    const target =
+      opts.linkFormat === 'absolute'
+        ? opts.relPath
+        : relativePosixPath(opts.noteDir, opts.relPath);
+    return `![${fileName}](${encodePosixPathSegments(target)})`;
+  }
+  if (opts.linkFormat === 'absolute') {
+    return `![[${opts.relPath}]]`;
+  }
+  if (opts.linkFormat === 'relative') {
+    return `![[${relativePosixPath(opts.noteDir, opts.relPath)}]]`;
+  }
+  // shortest (Obsidian default)
+  return opts.isBasenameUnique ? `![[${fileName}]]` : `![[${opts.relPath}]]`;
 }
 
 function plannerChatAttentionRank(chat: PlannerChat): number {

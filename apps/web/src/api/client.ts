@@ -193,6 +193,7 @@ import type {
   NoteRenameResponse,
   UndoVaultChangeRequest,
   UndoVaultChangeResponse,
+  NoteAttachmentUploadResponse,
   NoteDocumentResponse,
   CreateNoteRequest,
   SaveNoteRequest,
@@ -2027,6 +2028,30 @@ export function createApiClient(endpoint: HostEndpoint) {
           body: JSON.stringify(body ?? {}),
         },
       ),
+
+    /**
+     * PA-194 (Notes 7): Upload a pasted/dropped image into the vault's
+     * `.obsidian/app.json` attachment folder through server-side attachment
+     * landing rules.
+     */
+    uploadNoteAttachment: (
+      id: string,
+      file: File,
+      opts?: { notePath?: string; name?: string; signal?: AbortSignal },
+    ) => {
+      const qs = new URLSearchParams();
+      qs.set('name', opts?.name || file.name || 'pasted-image.png');
+      if (opts?.notePath) qs.set('notePath', opts.notePath);
+      return request<NoteAttachmentUploadResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/attachments?${qs.toString()}`,
+        {
+          method: 'POST',
+          body: file,
+          headers: { 'content-type': file.type || 'application/octet-stream' },
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        },
+      );
+    },
   };
 }
 

@@ -1,0 +1,362 @@
+import type { EditorState, Text } from '@codemirror/state';
+import type { VaultIndexNoteItem } from '@pocketagent/protocol';
+import { baseNameOf, headingSlug, stripMarkdownExtension } from './wikilink-resolver.js';
+
+/**
+ * PA-194 (Notes 7): Pure helpers shared by CodeMirror 6 live-preview
+ * decorations, autocomplete, shortcuts, and byte-preservation logic.
+ */
+
+export interface FrontmatterSpan {
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+  /** Offset of line 2 (first YAML property line) for click-to-edit cursor placement. */
+  editPos: number;
+}
+
+export interface FencedCodeBlockSpan {
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+  lang: string;
+  code: string;
+  /** Offset of the first code content line (or closing fence if empty). */
+  bodyFrom: number;
+}
+
+export interface GfmTableSpan {
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+  rawText: string;
+  /** Document offset of each line in the table (0-indexed relative to startLine). */
+  lineStarts: number[];
+}
+
+export interface DocHeadingItem {
+  level: number;
+  text: string;
+  slug: string;
+  lineNumber: number;
+  from: number;
+}
+
+/**
+ * Detects the native line ending of a markdown document so CodeMirror 6's
+ * `EditorState.lineSeparator` preserves CRLF vs LF byte-for-byte across edits.
+ */
+export function detectLineSeparator(content: string): '\r\n' | '\n' {
+  const crlfIdx = content.indexOf('\r\n');
+  if (crlfIdx === -1) return '\n';
+  // Check whether there are any bare LF endings outside CRLF pairs.
+  let crlfCount = 0;
+  let bareLfCount = 0;
+  for (let i = 0; i < content.length; i++) {
+    if (content.charCodeAt(i) === 10) {
+      if (i > 0 && content.charCodeAt(i - 1) === 13) crlfCount++;
+      else bareLfCount++;
+    }
+  }
+  return crlfCount > 0 && bareLfCount === 0 ? '\r\n' : '\n';
+}
+
+/**
+ * Serializes a CodeMirror 6 `EditorState` document using its configured
+ * `state.lineBreak` (`\r\n` or `\n`). Unlike `state.doc.toString()` — which
+ * always emits `\n` — this preserves CRLF files byte-for-byte.
+ */
+export function serializeEditorDoc(state: EditorState): string {
+  return state.doc.sliceString(0, state.doc.length, state.lineBreak);
+}
+
+/**
+ * Returns 1-based line ranges covered by every selection range in `state`.
+ */
+export function getActiveLineRanges(state: EditorState): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  for (const r of state.selection.ranges) {
+    const startLine = state.doc.lineAt(r.from).number;
+    const endLine = state.doc.lineAt(r.to).number;
+    ranges.push([startLine, endLine]);
+  }
+  return ranges;
+}
+
+export function isLineInActiveRanges(
+  lineNumber: number,
+  activeRanges: readonly [number, number][],
+): boolean {
+  for (const [start, end] of activeRanges) {
+    if (lineNumber >= start && lineNumber <= end) return true;
+  }
+  return false;
+}
+
+export function isBlockInActiveRanges(
+  startLine: number,
+  endLine: number,
+  activeRanges: readonly [number, number][],
+): boolean {
+  for (const [selStart, selEnd] of activeRanges) {
+    if (selStart <= endLine && selEnd >= startLine) return true;
+  }
+  return false;
+}
+
+/**
+ * Locates leading YAML frontmatter (`---` on line 1 closed by `---` or `...`).
+ * Tolerates a leading UTF-8 BOM without ever stripping it from document bytes.
+ */
+export function findFrontmatterSpan(doc: Text): FrontmatterSpan | null {
+  if (doc.lines < 2) return null;
+  const first = doc.line(1);
+  if (!/^\uFEFF?---[ \t]*$/.test(first.text)) return null;
+
+  for (let ln = 2; ln <= doc.lines; ln++) {
+    const line = doc.line(ln);
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(line.text)) {
+      const editPos = ln > 2 ? doc.line(2).from : line.from;
+      return {
+        from: first.from,
+        to: line.to,
+        startLine: 1,
+        endLine: ln,
+        editPos,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Scans fenced code blocks (` ``` ` and ` ~~~ `) deterministically directly
+ * from `doc`, starting after any YAML frontmatter.
+ */
+export function findFencedCodeBlocks(
+  doc: Text,
+  startLineNumber = 1,
+): FencedCodeBlockSpan[] {
+  const blocks: FencedCodeBlockSpan[] = [];
+  let inFence: {
+    char: '`' | '~';
+    len: number;
+    startLine: number;
+    from: number;
+    lang: string;
+    bodyFrom: number;
+    codeLines: string[];
+  } | null = null;
+
+  for (let ln = startLineNumber; ln <= doc.lines; ln++) {
+    const line = doc.line(ln);
+    if (!inFence) {
+      const open = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)/.exec(line.text);
+      if (open) {
+        const fence = open[1]!;
+        const char = fence[0] as '`' | '~';
+        // CommonMark: backtick info strings cannot contain backticks.
+        if (char === '`' && line.text.slice(open[0].length).includes('`')) continue;
+        const nextLineFrom = ln < doc.lines ? doc.line(ln + 1).from : line.to;
+        inFence = {
+          char,
+          len: fence.length,
+          startLine: ln,
+          from: line.from,
+          lang: (open[2] ?? '').trim(),
+          bodyFrom: nextLineFrom,
+          codeLines: [],
+        };
+      }
+      continue;
+    }
+
+    const closeRe =
+      inFence.char === '`'
+        ? new RegExp(`^[ \\t]{0,3}\`{${inFence.len},}[ \\t]*$`)
+        : new RegExp(`^[ \\t]{0,3}~{${inFence.len},}[ \\t]*$`);
+    if (closeRe.test(line.text)) {
+      blocks.push({
+        from: inFence.from,
+        to: line.to,
+        startLine: inFence.startLine,
+        endLine: ln,
+        lang: inFence.lang,
+        code: inFence.codeLines.join('\n'),
+        bodyFrom: inFence.bodyFrom,
+      });
+      inFence = null;
+    } else {
+      inFence.codeLines.push(line.text);
+    }
+  }
+
+  return blocks;
+}
+
+const TABLE_DELIMITER_RE = /^[ \t]{0,3}\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/;
+const SINGLE_COL_TABLE_DELIM_RE = /^[ \t]{0,3}\|[ \t]*:?-{3,}:?[ \t]*\|[ \t]*$/;
+
+function isTableDelimiterLine(text: string): boolean {
+  return TABLE_DELIMITER_RE.test(text) || SINGLE_COL_TABLE_DELIM_RE.test(text);
+}
+
+function hasTablePipe(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  // Require at least one unescaped pipe character.
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === '|' && (i === 0 || trimmed[i - 1] !== '\\')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Scans GFM pipe tables outside frontmatter and fenced code blocks.
+ */
+export function findGfmTables(
+  doc: Text,
+  excludedLineRanges: readonly [number, number][],
+): GfmTableSpan[] {
+  const isExcluded = (ln: number): boolean => {
+    for (const [a, b] of excludedLineRanges) {
+      if (ln >= a && ln <= b) return true;
+    }
+    return false;
+  };
+
+  const tables: GfmTableSpan[] = [];
+  let ln = 1;
+  while (ln < doc.lines) {
+    if (isExcluded(ln) || isExcluded(ln + 1)) {
+      ln++;
+      continue;
+    }
+    const headerLine = doc.line(ln);
+    const delimLine = doc.line(ln + 1);
+    if (hasTablePipe(headerLine.text) && isTableDelimiterLine(delimLine.text)) {
+      const startLine = ln;
+      const lineStarts = [headerLine.from, delimLine.from];
+      const rawLines = [headerLine.text, delimLine.text];
+      let endLine = ln + 1;
+
+      while (endLine < doc.lines) {
+        const nextLn = endLine + 1;
+        if (isExcluded(nextLn)) break;
+        const nextLine = doc.line(nextLn);
+        if (!hasTablePipe(nextLine.text)) break;
+        endLine = nextLn;
+        lineStarts.push(nextLine.from);
+        rawLines.push(nextLine.text);
+      }
+
+      tables.push({
+        from: headerLine.from,
+        to: doc.line(endLine).to,
+        startLine,
+        endLine,
+        rawText: rawLines.join('\n'),
+        lineStarts,
+      });
+      ln = endLine + 1;
+      continue;
+    }
+    ln++;
+  }
+  return tables;
+}
+
+/**
+ * Returns true if `lineNumber` lies inside YAML frontmatter or a fenced code block.
+ */
+export function isLineInsideCodeOrFrontmatter(doc: Text, lineNumber: number): boolean {
+  const fm = findFrontmatterSpan(doc);
+  if (fm && lineNumber >= fm.startLine && lineNumber <= fm.endLine) return true;
+  const blocks = findFencedCodeBlocks(doc, fm ? fm.endLine + 1 : 1);
+  for (const b of blocks) {
+    if (lineNumber >= b.startLine && lineNumber <= b.endLine) return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts ATX headings (`#`..`######`) outside frontmatter and fenced code blocks.
+ */
+export function extractDocHeadings(doc: Text): DocHeadingItem[] {
+  const fm = findFrontmatterSpan(doc);
+  const startLn = fm ? fm.endLine + 1 : 1;
+  const codeBlocks = findFencedCodeBlocks(doc, startLn);
+  const inCode = (ln: number): boolean =>
+    codeBlocks.some((b) => ln >= b.startLine && ln <= b.endLine);
+
+  const headings: DocHeadingItem[] = [];
+  for (let ln = startLn; ln <= doc.lines; ln++) {
+    if (inCode(ln)) continue;
+    const line = doc.line(ln);
+    const m = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(line.text);
+    if (!m) continue;
+    const text = m[2]!.trim();
+    if (!text) continue;
+    headings.push({
+      level: m[1]!.length,
+      text,
+      slug: headingSlug(text),
+      lineNumber: ln,
+      from: line.from,
+    });
+  }
+  return headings;
+}
+
+/**
+ * Computes Obsidian's shortest unique wikilink target for a note path:
+ * basename without `.md` if unique across the vault, else full path without `.md`.
+ */
+export function shortestWikilinkTarget(
+  notePath: string,
+  allNotes: readonly VaultIndexNoteItem[],
+): string {
+  const noExt = stripMarkdownExtension(notePath);
+  const base = stripMarkdownExtension(baseNameOf(notePath));
+  const baseLower = base.toLowerCase();
+  let matches = 0;
+  for (const item of allNotes) {
+    if (!item.isMarkdown) continue;
+    if (stripMarkdownExtension(baseNameOf(item.path)).toLowerCase() === baseLower) {
+      matches++;
+      if (matches > 1) return noExt;
+    }
+  }
+  return base;
+}
+
+/**
+ * Checks whether `pos` lies inside an inline code span (`` `...` ``) on its line.
+ */
+export function isPosInsideInlineCode(lineText: string, offsetInLine: number): boolean {
+  let i = 0;
+  while (i < lineText.length) {
+    if (lineText[i] === '`') {
+      let tickLen = 1;
+      while (i + tickLen < lineText.length && lineText[i + tickLen] === '`') tickLen++;
+      const needle = '`'.repeat(tickLen);
+      const closeIdx = lineText.indexOf(needle, i + tickLen);
+      if (closeIdx === -1) {
+        // Unclosed backtick run; treat as plain text.
+        i += tickLen;
+        continue;
+      }
+      const spanEnd = closeIdx + tickLen;
+      if (offsetInLine >= i && offsetInLine < spanEnd) return true;
+      i = spanEnd;
+    } else {
+      i++;
+    }
+  }
+  return false;
+}
