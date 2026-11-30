@@ -5,10 +5,20 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { findMainRepoCwd, readGitBranch } from '../projects/index.js';
-import { parsePorcelainV2 } from './status.js';
+import { parsePorcelainV2, SAFE_GIT_CONFIG_ARGS } from './status.js';
 import { worktreePathFor } from './worktree-paths.js';
 
 const execFileAsync = promisify(execFile);
+
+function runSafeGit(
+  args: readonly string[],
+  opts?: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number },
+): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync('git', [...SAFE_GIT_CONFIG_ARGS, ...args], {
+    ...opts,
+    encoding: 'utf8',
+  });
+}
 
 export class WorktreeError extends Error {
   override readonly name = 'WorktreeError';
@@ -184,7 +194,7 @@ export class WorktreeService {
           ? ['worktree', 'add', '-B', branch, worktreePath, baseRef]
           : ['worktree', 'add', '-b', branch, worktreePath, baseRef];
     try {
-      await execFileAsync('git', addArgs, {
+      await runSafeGit(addArgs, {
         cwd: projectCwd,
       });
     } catch (err) {
@@ -228,7 +238,7 @@ export class WorktreeService {
       const branchName = path.basename(worktreeCwd);
       if (await branchExists(mainCwd, branchName)) {
         try {
-          await execFileAsync('git', ['branch', '-D', branchName], { cwd: mainCwd });
+          await runSafeGit(['branch', '-D', branchName], { cwd: mainCwd });
         } catch {
           /* ignore if branch cannot be deleted */
         }
@@ -243,13 +253,13 @@ export class WorktreeService {
       const branchName = path.basename(worktreeCwd);
       if (await branchExists(mainCwd, branchName)) {
         try {
-          await execFileAsync('git', ['branch', '-D', branchName], { cwd: mainCwd });
+          await runSafeGit(['branch', '-D', branchName], { cwd: mainCwd });
         } catch {
           /* ignore if branch cannot be deleted */
         }
       }
       try {
-        await execFileAsync('git', ['worktree', 'prune'], { cwd: mainCwd });
+        await runSafeGit(['worktree', 'prune'], { cwd: mainCwd });
       } catch {
         /* ignore */
       }
@@ -292,13 +302,13 @@ export class WorktreeService {
     }
 
     try {
-      await execFileAsync('git', ['worktree', 'remove', worktreeCwd], { cwd: mainCwd });
+      await runSafeGit(['worktree', 'remove', worktreeCwd], { cwd: mainCwd });
     } catch (err) {
       throw new WorktreeError(gitErrorMessage(err), 'git_failed');
     }
 
     try {
-      await execFileAsync('git', ['branch', '-d', branch], { cwd: mainCwd });
+      await runSafeGit(['branch', '-d', branch], { cwd: mainCwd });
     } catch (err) {
       // The worktree is already gone at this point — the mergeability check
       // above should make this unreachable outside a same-instant race (a
@@ -317,7 +327,7 @@ export class WorktreeService {
    */
   async deleteRemoteBranch(input: DeleteRemoteBranchInput): Promise<void> {
     try {
-      await execFileAsync('git', ['push', input.remoteName, '--delete', input.remoteBranch], {
+      await runSafeGit(['push', input.remoteName, '--delete', input.remoteBranch], {
         cwd: input.mainCwd,
       });
     } catch (err) {
@@ -348,7 +358,7 @@ async function pathExists(target: string): Promise<boolean> {
 async function assertValidBranchName(name: string): Promise<void> {
   if (!name) throw new WorktreeError('A branch name is required.', 'invalid_branch');
   try {
-    await execFileAsync('git', ['check-ref-format', '--branch', name]);
+    await runSafeGit(['check-ref-format', '--branch', name]);
   } catch {
     throw new WorktreeError(`"${name}" is not a valid branch name.`, 'invalid_branch');
   }
@@ -356,7 +366,7 @@ async function assertValidBranchName(name: string): Promise<void> {
 
 async function branchExists(projectCwd: string, branch: string): Promise<boolean> {
   try {
-    await execFileAsync('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
+    await runSafeGit(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
       cwd: projectCwd,
     });
     return true;
@@ -373,7 +383,7 @@ async function branchExists(projectCwd: string, branch: string): Promise<boolean
  */
 async function pruneWorktrees(projectCwd: string): Promise<void> {
   try {
-    await execFileAsync('git', ['worktree', 'prune'], { cwd: projectCwd });
+    await runSafeGit(['worktree', 'prune'], { cwd: projectCwd });
   } catch {
     // Best-effort — see comment above.
   }
@@ -386,7 +396,7 @@ async function pruneWorktrees(projectCwd: string): Promise<void> {
  */
 async function isBranchCheckedOut(projectCwd: string, branch: string): Promise<boolean> {
   try {
-    const { stdout } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], {
+    const { stdout } = await runSafeGit(['worktree', 'list', '--porcelain'], {
       cwd: projectCwd,
     });
     const targetLine = `branch refs/heads/${branch}`;
@@ -453,7 +463,7 @@ async function readUpstream(
 /** Whether every commit on `branch` is reachable from `target` — i.e. `git branch -d branch` would succeed. */
 async function isMergedInto(repoCwd: string, branch: string, target: string): Promise<boolean> {
   try {
-    await execFileAsync('git', ['merge-base', '--is-ancestor', branch, target], { cwd: repoCwd });
+    await runSafeGit(['merge-base', '--is-ancestor', branch, target], { cwd: repoCwd });
     return true;
   } catch (err) {
     // Exit code 1 is `git merge-base --is-ancestor`'s documented "no" answer,

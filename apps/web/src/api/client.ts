@@ -1893,10 +1893,11 @@ export function createApiClient(endpoint: HostEndpoint) {
         body: JSON.stringify(input),
       }),
 
-    saveNote: (id: string, input: SaveNoteRequest) =>
+    saveNote: (id: string, input: SaveNoteRequest, opts?: { keepalive?: boolean }) =>
       request<SaveNoteResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/note`, {
         method: 'PUT',
         body: JSON.stringify(input),
+        ...(opts?.keepalive ? { keepalive: true } : {}),
       }),
 
     /** PA-189: Stream live file/tree/watcher events for a notes vault. */

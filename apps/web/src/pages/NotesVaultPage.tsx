@@ -63,6 +63,12 @@ import {
   SYNC_INTERVAL_OPTIONS,
 } from '../notes/sync-format.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
+import {
+  decideLeaveNoteAction,
+  hasUnsavedEditorState,
+  pendingFlushPayload,
+  type UnsavedEditorSnapshot,
+} from '../notes/unsaved-guard.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
 import {
   headingSlug,
@@ -195,11 +201,17 @@ export function NotesVaultPage({
 
   const [vault, setVault] = useState<NoteVaultInfo | null>(null);
   const [entries, setEntries] = useState<DocFileEntry[]>([]);
+  const [treeTruncated, setTreeTruncated] = useState(false);
+  const [treeMaxEntries, setTreeMaxEntries] = useState<number | null>(null);
   const [trashEntries, setTrashEntries] = useState<DocTrashEntry[]>([]);
   const [trashOpen, setTrashOpen] = useState(false);
   const [treeOpen, setTreeOpen] = useState(true);
   const [loadingTree, setLoadingTree] = useState(true);
   const [treeError, setTreeError] = useState<string | null>(null);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<{
+    title: string;
+    run: () => void | Promise<void>;
+  } | null>(null);
 
   // Active file state
   const [doc, setDoc] = useState<NoteDocumentResponse | null>(null);
@@ -313,6 +325,8 @@ export function NotesVaultPage({
         setSyncStatus(treeRes.vault.syncStatus);
       }
       setEntries(treeRes.entries);
+      setTreeTruncated(Boolean(treeRes.truncated));
+      setTreeMaxEntries(treeRes.maxEntries ?? null);
       setTrashEntries(trashRes.entries);
       setTreeError(null);
     } catch (err) {
@@ -902,11 +916,85 @@ export function NotesVaultPage({
     onApiError,
   });
 
+  const currentUnsavedSnapshot = useCallback((): UnsavedEditorSnapshot => {
+    return {
+      path: activePathRef.current,
+      draft: draftRef.current,
+      savedContent: savedContentRef.current,
+      version: versionRef.current,
+      hasConflict: conflictRef.current,
+      inFlightSave: inFlightSaveRef.current !== null,
+    };
+  }, []);
+
+  /**
+   * Flushes any pending non-conflicted draft synchronously via a `keepalive`
+   * PUT when an external navigation (hash change, browser Back) or tab unmount
+   * interrupts the 800 ms autosave debounce window.
+   */
+  const flushPendingDraftOnInterrupt = useCallback(() => {
+    const payload = pendingFlushPayload(currentUnsavedSnapshot());
+    cancelDebounce();
+    if (!payload) return;
+    // Mark saved optimistically on the ref so a duplicate flush cannot fire twice.
+    savedContentRef.current = payload.content;
+    void api.saveNote(vaultId, payload, { keepalive: true }).catch(() => undefined);
+  }, [api, vaultId, cancelDebounce, currentUnsavedSnapshot]);
+
+  /**
+   * Guards every in-app note leave/switch/rename/Back action:
+   * - Clean state: runs `proceed()` immediately.
+   * - Dirty draft / in-flight save: flushes the save first and aborts if a
+   *   conflict or error occurs so edits are never dropped.
+   * - Active conflict draft: prompts for explicit confirmation before discarding.
+   */
+  const guardBeforeLeavingNote = useCallback(
+    async (title: string, proceed: () => void | Promise<void>): Promise<void> => {
+      const decision = decideLeaveNoteAction(currentUnsavedSnapshot());
+      if (decision.kind === 'proceed') {
+        await proceed();
+        return;
+      }
+      if (decision.kind === 'confirm_discard_conflict') {
+        setPendingLeaveAction({ title, run: proceed });
+        return;
+      }
+      cancelDebounce();
+      const ok = await runSave();
+      if (!ok) return;
+      await proceed();
+    },
+    [cancelDebounce, currentUnsavedSnapshot, runSave],
+  );
+
+  // Browser tab close / page reload guard whenever unsaved edits or conflict drafts exist.
   useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent): void => {
+      if (!hasUnsavedEditorState(currentUnsavedSnapshot())) return;
+      // Kick off a best-effort keepalive flush for non-conflicted drafts too.
+      const payload = pendingFlushPayload(currentUnsavedSnapshot());
+      if (payload) {
+        void api.saveNote(vaultId, payload, { keepalive: true }).catch(() => undefined);
+      }
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [api, vaultId, currentUnsavedSnapshot]);
+
+  useEffect(() => {
+    // If notePath changed externally (e.g. browser Back/Forward or hash edit)
+    // while a previous note still had a pending debounced edit, flush it first.
+    if (activePathRef.current && activePathRef.current !== (notePath ?? null)) {
+      flushPendingDraftOnInterrupt();
+    }
     if (!notePath) {
       cancelDebounce();
       activePathRef.current = null;
       versionRef.current = null;
+      savedContentRef.current = '';
+      draftRef.current = '';
       setDoc(null);
       setAttachmentPreview(null);
       setConflict(null);
@@ -921,10 +1009,13 @@ export function NotesVaultPage({
       return;
     }
     void loadActiveFile(notePath);
-  }, [notePath, loadActiveFile, cancelDebounce]);
+  }, [notePath, loadActiveFile, cancelDebounce, flushPendingDraftOnInterrupt]);
 
-  // Cleanup debounce on unmount
-  useEffect(() => () => cancelDebounce(), [cancelDebounce]);
+  // Flush any pending non-conflicted edit on unmount (e.g. closing a desktop vault tab
+  // within the 800 ms autosave debounce window).
+  const flushOnUnmountRef = useRef(flushPendingDraftOnInterrupt);
+  flushOnUnmountRef.current = flushPendingDraftOnInterrupt;
+  useEffect(() => () => flushOnUnmountRef.current(), []);
 
   // Fetch embedded notes referenced via `![[note]]` in Read and Live Preview modes
   const markdownSource = doc ? draft : '';
@@ -1152,15 +1243,8 @@ export function NotesVaultPage({
     heading?: string | null,
     opts?: { preserveMode?: boolean },
   ): Promise<void> => {
-    // Flush dirty edit before switching notes; abort switch if conflict occurs so draft is never lost.
-    if (doc && activePathRef.current && draftRef.current !== savedContentRef.current) {
-      cancelDebounce();
-      const ok = await runSave();
-      if (!ok) return;
-    }
-    if (heading) setPendingHeading(heading);
     if (targetPath === notePath) {
-      // Same-note heading jump
+      // Same-note heading jump does not leave the open note.
       if (heading) {
         if (modeRef.current === 'read' && articleRef.current) {
           const el = articleRef.current.querySelector<HTMLElement>(`[id="${CSS.escape(headingSlug(heading))}"]`);
@@ -1171,24 +1255,31 @@ export function NotesVaultPage({
       }
       return;
     }
-    if (!opts?.preserveMode) {
-      setMode('read');
-    }
-    onSelectNote(targetPath);
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+      if (heading) setPendingHeading(heading);
+      if (!opts?.preserveMode) {
+        setMode('read');
+      }
+      onSelectNote(targetPath);
+    });
   };
 
   const handleCreateNote = async (relPath: string, initialContent = ''): Promise<void> => {
-    const created = await api.createNote(vaultId, { path: relPath, content: initialContent });
-    await loadTree();
-    activePathRef.current = created.path;
-    setDoc(created);
-    setDraft(created.content);
-    savedContentRef.current = created.content;
-    versionRef.current = created.version;
-    setConflict(null);
-    setSaveState('saved');
-    setMode(lastEditModeRef.current);
-    onSelectNote(created.path);
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
+      const created = await api.createNote(vaultId, { path: relPath, content: initialContent });
+      await loadTree();
+      activePathRef.current = created.path;
+      skipNextLoadPathRef.current = created.path;
+      setDoc(created);
+      setDraft(created.content);
+      draftRef.current = created.content;
+      savedContentRef.current = created.content;
+      versionRef.current = created.version;
+      setConflict(null);
+      setSaveState('saved');
+      setMode(lastEditModeRef.current);
+      onSelectNote(created.path);
+    });
   };
 
   const handleCreateNoteFromLink = (rawTarget: string): void => {
@@ -1255,8 +1346,18 @@ export function NotesVaultPage({
     toPath: string,
     updateLinks = true,
   ): Promise<void> => {
+    const affectsOpenNote =
+      Boolean(notePath) &&
+      (notePath === fromPath || (notePath !== undefined && notePath.startsWith(`${fromPath}/`)));
+
+    // Never silently drop a conflict draft when renaming the open note or its folder.
+    if (affectsOpenNote && conflictRef.current) {
+      setNoteError('Resolve or reload the active edit conflict before renaming this note.');
+      return;
+    }
+
     // Flush dirty edits on the open note before renaming/rewriting so nothing is lost.
-    if (doc && activePathRef.current && draftRef.current !== savedContentRef.current) {
+    if (doc && activePathRef.current && (draftRef.current !== savedContentRef.current || inFlightSaveRef.current)) {
       cancelDebounce();
       const ok = await runSave();
       if (!ok) return;
@@ -1273,9 +1374,12 @@ export function NotesVaultPage({
     });
     await Promise.all([loadTree(), loadLinkIndexData()]);
     if (notePath === res.fromPath) {
+      activePathRef.current = res.toPath;
       onSelectNote(res.toPath);
     } else if (notePath && notePath.startsWith(`${res.fromPath}/`)) {
-      onSelectNote(`${res.toPath}/${notePath.slice(res.fromPath.length + 1)}`);
+      const nextNote = `${res.toPath}/${notePath.slice(res.fromPath.length + 1)}`;
+      activePathRef.current = nextNote;
+      onSelectNote(nextNote);
     } else if (notePath && res.updatedNotePaths.includes(notePath)) {
       await reloadActiveNoteInPlace(notePath, false);
     }
@@ -1330,13 +1434,15 @@ export function NotesVaultPage({
         if (isDesktop) {
           setTreeOpen(true);
         } else if (notePath) {
-          onSelectNote(undefined);
+          await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+            onSelectNote(undefined);
+          });
         }
       } catch (err) {
         onApiError(err);
       }
     },
-    [api, vaultId, isDesktop, notePath, onSelectNote, onApiError],
+    [api, vaultId, isDesktop, notePath, onSelectNote, onApiError, guardBeforeLeavingNote],
   );
 
   const handleClearTagFilter = useCallback(() => {
@@ -1348,6 +1454,10 @@ export function NotesVaultPage({
     await api.deleteDocWorkspaceFile(vaultId, targetPath);
     await loadTree();
     if (notePath === targetPath || (notePath && notePath.startsWith(`${targetPath}/`))) {
+      activePathRef.current = null;
+      savedContentRef.current = '';
+      draftRef.current = '';
+      setConflict(null);
       onSelectNote(undefined);
     }
   };
@@ -1357,7 +1467,9 @@ export function NotesVaultPage({
     await loadTree();
     setTrashOpen(false);
     if (res.relPath) {
-      onSelectNote(res.relPath);
+      await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+        onSelectNote(res.relPath);
+      });
     }
   };
 
@@ -1365,7 +1477,9 @@ export function NotesVaultPage({
     try {
       const uploaded = await api.uploadDocWorkspaceFile(vaultId, file, { dir });
       await loadTree();
-      onSelectNote(uploaded.path);
+      await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+        onSelectNote(uploaded.path);
+      });
     } catch (err) {
       onApiError(err);
       setTreeError(err instanceof ApiError ? err.message : 'Could not upload file.');
@@ -1747,21 +1861,25 @@ export function NotesVaultPage({
             type="button"
             className="round-btn plain"
             onClick={() => {
-              if (doc && draftRef.current !== savedContentRef.current) {
-                cancelDebounce();
-                void runSave().then((ok) => {
-                  if (ok) onSelectNote(undefined);
-                });
-              } else {
+              void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
                 onSelectNote(undefined);
-              }
+              });
             }}
             aria-label="Back to files"
           >
             <Icon name="chevron-left" size={20} />
           </button>
         ) : (
-          <button type="button" className="round-btn plain" onClick={onBack} aria-label="Back">
+          <button
+            type="button"
+            className="round-btn plain"
+            onClick={() => {
+              void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+                onBack();
+              });
+            }}
+            aria-label="Back"
+          >
             <Icon name="chevron-left" size={20} />
           </button>
         )}
@@ -2350,6 +2468,8 @@ export function NotesVaultPage({
                     activeTag={activeTag}
                     tagMatchingPaths={tagMatchingPaths}
                     onClearTagFilter={handleClearTagFilter}
+                    truncated={treeTruncated}
+                    maxEntries={treeMaxEntries}
                     onToggleTrash={() => setTrashOpen((v) => !v)}
                     onSelectFile={(p) => void handleNavigateFile(p)}
                     onCreateNote={(p) => handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`)}
@@ -2764,6 +2884,24 @@ export function NotesVaultPage({
             onApiError={onApiError}
           />
         </div>
+      )}
+
+      {pendingLeaveAction && (
+        <ConfirmDialog
+          title={pendingLeaveAction.title}
+          body="This note has unsaved edits in an active conflict banner. Leaving now will discard those unsaved local edits."
+          confirmLabel="Discard & leave"
+          danger
+          onCancel={() => setPendingLeaveAction(null)}
+          onConfirm={() => {
+            const action = pendingLeaveAction;
+            setPendingLeaveAction(null);
+            conflictRef.current = false;
+            setConflict(null);
+            savedContentRef.current = draftRef.current;
+            void action.run();
+          }}
+        />
       )}
 
       {quickSwitcherOpen && vault && (

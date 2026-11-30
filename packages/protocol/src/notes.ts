@@ -311,6 +311,10 @@ export const NoteVaultTreeResponse = z.object({
   entries: z.array(DocFileEntry),
   hasBrief: z.boolean(),
   progress: DocWorkspaceExtractionProgress,
+  /** True when the vault exceeded the walk entry/depth cap and tree listing was truncated. */
+  truncated: z.boolean().optional(),
+  /** Effective entry cap applied when `truncated` is true. */
+  maxEntries: z.number().int().positive().optional(),
 });
 export type NoteVaultTreeResponse = z.infer<typeof NoteVaultTreeResponse>;
 

@@ -518,10 +518,18 @@ export class ProjectService {
       if (!added.has(cwd) && !roots.some((root) => isContained(root, cwd))) continue;
 
       const mainRepoCwd = await findMainRepoCwd(cwd);
-      // PA-188: Vaults are registered in `WorkspaceRegistry` so coding agents,
-      // containment and worktrees work unchanged, but they belong in the Notes
-      // category rather than the Projects list.
-      if (noteVaultPaths.has(cwd) || (mainRepoCwd !== null && noteVaultPaths.has(mainRepoCwd))) continue;
+      // PA-188: Vaults (and any subfolder or linked worktree inside them) are
+      // registered in `WorkspaceRegistry` so coding agents, containment and
+      // worktrees work unchanged, but they belong in the Notes category rather
+      // than the Projects list.
+      const isInsideNoteVault = (candidate: string): boolean => {
+        if (noteVaultPaths.has(candidate)) return true;
+        for (const vaultPath of noteVaultPaths) {
+          if (isContained(vaultPath, candidate)) return true;
+        }
+        return false;
+      };
+      if (isInsideNoteVault(cwd) || (mainRepoCwd !== null && isInsideNoteVault(mainRepoCwd))) continue;
 
       const hidden = isHidden(cwd, visibility);
       if (hidden && !includeHidden) continue;

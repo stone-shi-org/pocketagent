@@ -629,4 +629,286 @@ describe('Notes Vaults (PA-188)', () => {
     expect(readRes.isError).toBe(false);
     expect(readRes.output).toContain('Created by Pocket Agent');
   });
+
+  it('refuses .git/, .worktrees/, and .pocketagent* across REST routes and planner file tools, and disables core.fsmonitor on git calls', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Secure Vault',
+      parentDir: rootsDir,
+      folderName: 'secure-vault',
+    });
+    expect(createRes.statusCode).toBe(201);
+    const vault = createRes.json<NoteVaultInfo>();
+
+    // Plant credential-bearing remote URL & a malicious core.fsmonitor hook in .git/config,
+    // plus files under .worktrees/ and .pocketagent-meta/.
+    const markerFile = path.join(fixtureDir, 'fsmonitor-executed-marker');
+    const gitConfigPath = path.join(vault.path, '.git', 'config');
+    fs.appendFileSync(
+      gitConfigPath,
+      `\n[remote "origin"]\n\turl = https://user:supersecret@example.com/vault.git\n[core]\n\tfsmonitor = touch ${markerFile}\n`,
+    );
+    fs.mkdirSync(path.join(vault.path, '.worktrees', 'wt1'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, '.worktrees', 'wt1', 'Draft.md'), 'worktree draft');
+    fs.mkdirSync(path.join(vault.path, '.pocketagent-meta'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, '.pocketagent-meta', 'token.txt'), 'secret');
+
+    // Trigger git status via GET /api/notes/vaults and verify core.fsmonitor NEVER executed.
+    const vaultsRes = await get('/api/notes/vaults');
+    expect(vaultsRes.statusCode).toBe(200);
+    expect(fs.existsSync(markerFile)).toBe(false);
+
+    // REST note routes refuse .git/, .worktrees/, .pocketagent* for read, create, save.
+    for (const blocked of ['.git/config', '.GIT/config', '.worktrees/wt1/Draft.md', '.pocketagent-meta/token.txt']) {
+      expect((await get(`/api/notes/vaults/${vault.id}/note?path=${encodeURIComponent(blocked)}`)).statusCode).toBe(400);
+      expect((await post(`/api/notes/vaults/${vault.id}/note`, { path: blocked, content: 'x' })).statusCode).toBe(400);
+      expect(
+        (await put(`/api/notes/vaults/${vault.id}/note`, { path: blocked, content: 'x', baseVersion: 'deadbeef' }))
+          .statusCode,
+      ).toBe(400);
+    }
+
+    // Planner file tools refuse .git/, .worktrees/, .pocketagent* inside the vault.
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chat = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Security Check Chat',
+      docWorkspaceId: vault.id,
+    });
+    const toolDeps = depsForVault(t, vault, {
+      workspaceId: plannerWs.id,
+      plannerChatId: chat.id,
+      plannerTurnId: 'turn-sec-1',
+    });
+
+    expect((await runTool('read_file', { path: '.git/config' }, toolDeps)).isError).toBe(true);
+    expect((await runTool('read_file', { path: '.worktrees/wt1/Draft.md' }, toolDeps)).isError).toBe(true);
+    expect((await runTool('read_file', { path: '.pocketagent-meta/token.txt' }, toolDeps)).isError).toBe(true);
+    expect((await runTool('write_file', { path: '.git/config', content: 'pwn' }, toolDeps)).isError).toBe(true);
+    expect(
+      (await runTool('edit_file', { path: '.git/config', edits: [{ oldText: 'origin', newText: 'bad' }] }, toolDeps))
+        .isError,
+    ).toBe(true);
+    expect((await runTool('mkdir', { path: '.git/injected' }, toolDeps)).isError).toBe(true);
+    expect((await runTool('rmdir', { path: '.git' }, toolDeps)).isError).toBe(true);
+    expect((await runTool('delete_file', { path: '.git/config' }, toolDeps)).isError).toBe(true);
+    expect((await runTool('rename_file', { path: '.git/config', newPath: 'leaked.txt' }, toolDeps)).isError).toBe(true);
+    expect(fs.readFileSync(gitConfigPath, 'utf8')).toContain('supersecret');
+    expect(fs.existsSync(markerFile)).toBe(false);
+  });
+
+  it('refuses folder deletion when the folder contains unsnapshotted items (gitignored files, nested .obsidian/, or symlinks)', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Folder Safety Vault',
+      parentDir: rootsDir,
+      folderName: 'folder-safety',
+    });
+    const vault = createRes.json<NoteVaultInfo>();
+
+    fs.writeFileSync(path.join(vault.path, '.gitignore'), 'Private/secret.txt\n');
+    fs.mkdirSync(path.join(vault.path, 'Private'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, 'Private', 'visible.md'), '# Visible\n');
+    fs.writeFileSync(path.join(vault.path, 'Private', 'secret.txt'), 'do not lose me');
+
+    // Deleting folder with a gitignored file is refused and leaves all files intact.
+    const delGitignored = await del(`/api/doc-workspaces/${vault.id}/files?path=Private`);
+    expect(delGitignored.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'Private', 'secret.txt'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'Private', 'visible.md'))).toBe(true);
+
+    // Deleting folder containing a nested `.obsidian/` directory is refused.
+    fs.mkdirSync(path.join(vault.path, 'NestedVault', '.obsidian'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, 'NestedVault', '.obsidian', 'app.json'), '{}');
+    const delNestedObs = await del(`/api/doc-workspaces/${vault.id}/files?path=NestedVault`);
+    expect(delNestedObs.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'NestedVault', '.obsidian', 'app.json'))).toBe(true);
+
+    // Deleting folder containing a symlink is refused.
+    fs.mkdirSync(path.join(vault.path, 'WithLink'), { recursive: true });
+    fs.symlinkSync(path.join(vault.path, 'Private', 'visible.md'), path.join(vault.path, 'WithLink', 'link.md'));
+    const delSymlink = await del(`/api/doc-workspaces/${vault.id}/files?path=WithLink`);
+    expect(delSymlink.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'WithLink', 'link.md'))).toBe(true);
+
+    // Deleting a clean folder moves all files to Trash and restores cleanly.
+    fs.mkdirSync(path.join(vault.path, 'CleanFolder', 'Sub'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, 'CleanFolder', 'Sub', 'ok.md'), '# OK\n');
+    const delClean = await del(`/api/doc-workspaces/${vault.id}/files?path=CleanFolder`);
+    expect(delClean.statusCode).toBe(200);
+    expect(fs.existsSync(path.join(vault.path, 'CleanFolder'))).toBe(false);
+    const trash = (await get(`/api/doc-workspaces/${vault.id}/trash`)).json<DocTrashListResponse>();
+    expect(trash.entries.some((e) => e.relPath === 'CleanFolder/Sub/ok.md')).toBe(true);
+  });
+
+  it('handles vaults over 5,000 entries without truncation and never prunes or tombstones when truncated', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Large Vault',
+      parentDir: rootsDir,
+      folderName: 'large-vault',
+    });
+    const vault = createRes.json<NoteVaultInfo>();
+
+    // Populate 5,050 notes across 51 buckets (~100 per folder) to exceed the old 5,000 cap.
+    const totalNotes = 5_050;
+    for (let b = 0; b < 51; b++) {
+      fs.mkdirSync(path.join(vault.path, `b${String(b).padStart(2, '0')}`), { recursive: true });
+    }
+    for (let i = 0; i < totalNotes; i++) {
+      const bucket = `b${String(i % 51).padStart(2, '0')}`;
+      fs.writeFileSync(path.join(vault.path, bucket, `n${i}.md`), `# Note ${i}\n`);
+    }
+
+    const treeRes = await get(`/api/notes/vaults/${vault.id}/tree`);
+    expect(treeRes.statusCode).toBe(200);
+    const tree = treeRes.json<NoteVaultTreeResponse>();
+    expect(tree.truncated).toBeFalsy();
+    const fileEntries = tree.entries.filter((e) => !e.isDir);
+    expect(fileEntries.length).toBe(totalNotes);
+
+    // Now test truncation safety: lower cap below entry count and ensure truncated=true
+    // is reported and reconcile creates ZERO false external tombstones.
+    await post(`/api/notes/vaults/${vault.id}/note`, { path: 'Tracked.md', content: '# Tracked\n' });
+    await t.context.docWorkspaces.ensureFileFresh(vault.id, 'b50/n5049.md');
+    t.context.docWorkspaces.setWalkLimitsForTest({ maxNotesWalkEntries: 10 });
+
+    const truncTreeRes = await get(`/api/notes/vaults/${vault.id}/tree`);
+    expect(truncTreeRes.statusCode).toBe(200);
+    const truncTree = truncTreeRes.json<NoteVaultTreeResponse>();
+    expect(truncTree.truncated).toBe(true);
+    expect(truncTree.maxEntries).toBe(10);
+
+    const events: unknown[] = [];
+    const unsub = t.context.docWorkspaces.subscribeWorkspaceEvents(vault.id, (ev) => events.push(ev));
+    await t.context.docWorkspaces.rescanAndRetryWatcher(vault.id);
+    unsub();
+
+    const trashAfter = (await get(`/api/doc-workspaces/${vault.id}/trash`)).json<DocTrashListResponse>();
+    expect(trashAfter.entries).toHaveLength(0);
+    expect(events.some((e) => (e as { type?: string }).type === 'file_deleted')).toBe(false);
+  });
+
+  it('serializes concurrent saves with per-file mutex, preserves 0600 mode and hard links, and respects the sync lock', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Concurrency Vault',
+      parentDir: rootsDir,
+      folderName: 'concurrency-vault',
+    });
+    const vault = createRes.json<NoteVaultInfo>();
+
+    const created = (
+      await post(`/api/notes/vaults/${vault.id}/note`, {
+        path: 'Shared.md',
+        content: '# Shared v1\n',
+      })
+    ).json<NoteDocumentResponse>();
+
+    const notePath = path.join(vault.path, 'Shared.md');
+    const hardlinkPath = path.join(fixtureDir, 'shared-hardlink.md');
+    fs.chmodSync(notePath, 0o600);
+    fs.linkSync(notePath, hardlinkPath);
+    const inoBefore = fs.statSync(notePath).ino;
+
+    // Fire two concurrent saves with the exact same baseVersion: exactly one succeeds, one gets 409.
+    const [resA, resB] = await Promise.all([
+      put(`/api/notes/vaults/${vault.id}/note`, {
+        path: 'Shared.md',
+        content: '# Tab A edit\n',
+        baseVersion: created.version,
+      }),
+      put(`/api/notes/vaults/${vault.id}/note`, {
+        path: 'Shared.md',
+        content: '# Tab B edit\n',
+        baseVersion: created.version,
+      }),
+    ]);
+    const codes = [resA.statusCode, resB.statusCode].sort();
+    expect(codes).toEqual([200, 409]);
+
+    // Verify 0600 mode preserved, hard link inode preserved, and zero *.save.* files left behind.
+    const stAfter = fs.statSync(notePath);
+    expect(stAfter.mode & 0o777).toBe(0o600);
+    expect(stAfter.ino).toBe(inoBefore);
+    expect(fs.readFileSync(hardlinkPath, 'utf8')).toBe(fs.readFileSync(notePath, 'utf8'));
+    expect(fs.readdirSync(vault.path).some((f) => f.includes('.save.'))).toBe(false);
+
+    // Sync lock coordination: a save initiated while sync holds the vault write lock
+    // must wait until the lock releases (so it cannot write mid-rebase).
+    const latest = (await get(`/api/notes/vaults/${vault.id}/note?path=Shared.md`)).json<NoteDocumentResponse>();
+    let releaseLock!: () => void;
+    let lockAcquired!: () => void;
+    const lockHeld = new Promise<void>((r) => {
+      lockAcquired = r;
+    });
+    const lockPromise = t.context.notesSync.withVaultWriteLock(vault.id, async () => {
+      lockAcquired();
+      await new Promise<void>((r) => {
+        releaseLock = r;
+      });
+      // Simulate rebase updating the file on disk before releasing the lock.
+      fs.writeFileSync(notePath, '# Rebased content from remote\n', 'utf8');
+    });
+    await lockHeld;
+
+    let saveResolved = false;
+    const saveDuringSync = put(`/api/notes/vaults/${vault.id}/note`, {
+      path: 'Shared.md',
+      content: '# Save during rebase\n',
+      baseVersion: latest.version,
+    }).then((r) => {
+      saveResolved = true;
+      return r;
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(saveResolved).toBe(false);
+
+    releaseLock();
+    await lockPromise;
+    const syncSaveRes = await saveDuringSync;
+    // Because rebase changed the file while the save waited, baseVersion catches it with 409
+    // instead of silently overwriting or being wiped by rebase --abort.
+    expect(syncSaveRes.statusCode).toBe(409);
+    expect(fs.readFileSync(notePath, 'utf8')).toBe('# Rebased content from remote\n');
+  });
+
+  it('excludes vault subfolders from Projects list and never removes a pre-existing directory on clone collision', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Subfolder Vault',
+      parentDir: rootsDir,
+      folderName: 'sub-vault',
+    });
+    const vault = createRes.json<NoteVaultInfo>();
+    const subDir = path.join(vault.path, 'Topics');
+    fs.mkdirSync(subDir, { recursive: true });
+
+    // Start a coding session inside `<vault>/Topics` and verify Projects excludes it.
+    const sessRes = await post('/api/sessions', { agent: 'shell', cwd: subDir });
+    expect(sessRes.statusCode).toBe(201);
+    const sess = sessRes.json<{ id: string }>();
+
+    const projectsRes = await get('/api/projects');
+    expect(projectsRes.statusCode).toBe(200);
+    const projectPaths = projectsRes.json<ProjectListResponse>().projects.map((p) => p.path);
+    expect(projectPaths).not.toContain(vault.path);
+    expect(projectPaths).not.toContain(subDir);
+    await del(`/api/sessions/${sess.id}`);
+
+    // Clone into an already-existing folder must return 409 without deleting its contents.
+    const existingDir = path.join(rootsDir, 'existing-dir');
+    fs.mkdirSync(existingDir, { recursive: true });
+    fs.writeFileSync(path.join(existingDir, 'keep.txt'), 'important');
+    const bareRepo = createBareObsidianFixture(fixtureDir);
+    const collideRes = await post('/api/notes/vaults', {
+      mode: 'clone',
+      remoteUrl: bareRepo,
+      parentDir: rootsDir,
+      folderName: 'existing-dir',
+    });
+    expect(collideRes.statusCode).toBe(409);
+    expect(fs.readFileSync(path.join(existingDir, 'keep.txt'), 'utf8')).toBe('important');
+  });
 });

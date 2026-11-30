@@ -1810,6 +1810,10 @@ export const DocWorkspaceFilesResponse = z.object({
   entries: z.array(DocFileEntry),
   hasBrief: z.boolean(),
   progress: DocWorkspaceExtractionProgress,
+  /** True when the workspace exceeded the walk entry/depth cap and listing was truncated. */
+  truncated: z.boolean().optional(),
+  /** Effective entry cap applied when `truncated` is true. */
+  maxEntries: z.number().int().positive().optional(),
 });
 export type DocWorkspaceFilesResponse = z.infer<typeof DocWorkspaceFilesResponse>;
 

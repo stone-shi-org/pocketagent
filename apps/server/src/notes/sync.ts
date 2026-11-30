@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -24,8 +25,10 @@ import {
 import {
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
+  isProtectedWorkspacePath,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
+import { SAFE_GIT_CONFIG_ARGS } from '../git/status.js';
 import { findWorktreeRoot, treeRootOf } from '../git/worktree-paths.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import type { RunQueue } from '../runs/queue.js';
@@ -281,15 +284,19 @@ export class NotesSyncService {
   /** Coalesced follow-up trigger arriving while an op is already running. */
   private readonly queuedFollowUp = new Map<
     string,
-    { trigger: SyncTrigger; attribution?: SyncAttribution }
+    { trigger: SyncTrigger; attributions: SyncAttribution[] }
   >();
   /** Syncs deferred because an agent or Pocket Agent chat was mid-turn in the vault tree. */
   private readonly deferredUntilIdle = new Map<
     string,
-    { trigger: SyncTrigger; attribution?: SyncAttribution }
+    { trigger: SyncTrigger; attributions: SyncAttribution[] }
   >();
   /** In-memory `syncing` flag so concurrent readers immediately see active sync state. */
   private readonly syncingVaults = new Set<string>();
+  /** Per-vault async write mutex shared between git sync/rebase and editor/agent mutations. */
+  private readonly vaultWriteLocks = new Map<string, Promise<unknown>>();
+  /** Tracks which vault locks the current async context already holds (prevents reentrant deadlock). */
+  private readonly heldVaultLocks = new AsyncLocalStorage<Set<string>>();
 
   constructor(opts: NotesSyncServiceOptions) {
     this.db = opts.db;
@@ -311,12 +318,16 @@ export class NotesSyncService {
     if (this.sessions) {
       this.unsubscribes.push(
         this.sessions.onSessionTurnComplete((sessionId) => {
-          void this.handleCodingSessionTurnComplete(sessionId);
+          void this.handleCodingSessionTurnComplete(sessionId).catch((err) => {
+            this.logger?.warn({ err, sessionId }, 'notes post-turn coding sync failed unexpectedly');
+          });
         }),
       );
       this.unsubscribes.push(
         this.sessions.onTreeIdle((treeRoot) => {
-          void this.handleTreeIdle(treeRoot);
+          void this.handleTreeIdle(treeRoot).catch((err) => {
+            this.logger?.warn({ err, treeRoot }, 'notes tree-idle deferred sync failed unexpectedly');
+          });
         }),
       );
     }
@@ -325,18 +336,31 @@ export class NotesSyncService {
       this.unsubscribes.push(
         this.plannerChats.observeAll((chatId, event) => {
           if (event.kind !== 'turn_complete') return;
-          const changedPaths: string[] = [];
+          const changedByWorkspace = new Map<string, string[]>();
           for (const entry of event.changedFiles ?? []) {
-            if (entry.relPath) changedPaths.push(entry.relPath);
-            if (entry.fromRelPath) changedPaths.push(entry.fromRelPath);
+            if (!entry.workspaceId) continue;
+            const list = changedByWorkspace.get(entry.workspaceId) ?? [];
+            if (entry.relPath) list.push(entry.relPath);
+            if (entry.fromRelPath) list.push(entry.fromRelPath);
+            changedByWorkspace.set(entry.workspaceId, list);
           }
-          void this.handlePlannerTurnComplete(chatId, event.turnId, changedPaths);
+          void this.handlePlannerTurnComplete(chatId, event.turnId, changedByWorkspace).catch((err) => {
+            this.logger?.warn({ err, chatId }, 'notes post-turn planner sync failed unexpectedly');
+          });
         }),
       );
       this.unsubscribes.push(
         this.plannerChats.onAnyChatIdle((_chatId, docWorkspaceId) => {
           if (docWorkspaceId) {
-            void this.flushDeferredForVault(docWorkspaceId);
+            void this.flushDeferredForVault(docWorkspaceId).catch((err) => {
+              this.logger?.warn({ err, vaultId: docWorkspaceId }, 'notes planner-idle deferred sync failed unexpectedly');
+            });
+          } else if (this.deferredUntilIdle.size > 0) {
+            for (const vaultId of [...this.deferredUntilIdle.keys()]) {
+              void this.flushDeferredForVault(vaultId).catch((err) => {
+                this.logger?.warn({ err, vaultId }, 'notes planner-idle deferred sync failed unexpectedly');
+              });
+            }
           }
         }),
       );
@@ -344,14 +368,20 @@ export class NotesSyncService {
 
     if (this.enableInterval && this.sweepTickMs > 0) {
       this.timer = setInterval(() => {
-        void this.sweepDueVaults();
+        void this.sweepDueVaults().catch((err) => {
+          this.logger?.warn({ err }, 'notes interval sync sweep failed unexpectedly');
+        });
       }, this.sweepTickMs);
       this.timer.unref?.();
     }
   }
 
-  /** Stop the interval sweep timer and detach all turn/idle listeners. */
-  stop(): void {
+  /**
+   * Stop the interval sweep timer, detach all turn/idle listeners, and await any
+   * in-flight git sync operations (up to `timeoutMs`) so shutdown does not leave
+   * a half-finished rebase or merge behind.
+   */
+  async stop(timeoutMs = 10_000): Promise<void> {
     this.stopped = true;
     if (this.timer !== null) {
       clearInterval(this.timer);
@@ -367,6 +397,20 @@ export class NotesSyncService {
     this.unsubscribes = [];
     this.queuedFollowUp.clear();
     this.deferredUntilIdle.clear();
+
+    const inFlight = [...this.activeOps.values()];
+    if (inFlight.length > 0) {
+      let timerHandle: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        Promise.allSettled(inFlight),
+        new Promise<void>((resolve) => {
+          timerHandle = setTimeout(resolve, timeoutMs);
+          timerHandle.unref?.();
+        }),
+      ]).finally(() => {
+        if (timerHandle !== null) clearTimeout(timerHandle);
+      });
+    }
   }
 
   /** Run argv-only `git` inside a validated directory with `buildChildEnv`. */
@@ -379,11 +423,12 @@ export class NotesSyncService {
       cwd,
       overrides: {
         GIT_TERMINAL_PROMPT: '0',
+        GIT_SSH_COMMAND: 'ssh -o BatchMode=yes',
         ...(this.gitEnvOverrides ?? {}),
         ...(opts.envOverrides ?? {}),
       },
     });
-    const fullArgv = ['-c', 'core.quotepath=false', ...argv];
+    const fullArgv = [...SAFE_GIT_CONFIG_ARGS, '-c', 'core.quotepath=false', ...argv];
     const { stdout, stderr } = await execFileAsync('git', fullArgv, {
       cwd,
       env,
@@ -404,10 +449,11 @@ export class NotesSyncService {
       cwd,
       overrides: {
         GIT_TERMINAL_PROMPT: '0',
+        GIT_SSH_COMMAND: 'ssh -o BatchMode=yes',
         ...(this.gitEnvOverrides ?? {}),
       },
     });
-    const fullArgv = ['-c', 'core.quotepath=false', ...argv];
+    const fullArgv = [...SAFE_GIT_CONFIG_ARGS, '-c', 'core.quotepath=false', ...argv];
     const { stdout } = await execFileAsync('git', fullArgv, {
       cwd,
       env,
@@ -460,17 +506,34 @@ export class NotesSyncService {
 
   /**
    * Derived live occupancy check (mirrors `RunQueue`):
-   * returns true when a coding session is mid-turn in the main vault tree OR
-   * a Pocket Agent chat attached to this vault is mid-turn / awaiting approval.
+   * returns true when a coding session is mid-turn in the main vault tree (or a
+   * parent directory containing the vault, or a non-worktree subdirectory inside
+   * it) OR a Pocket Agent chat attached to (or actively mutating) this vault is
+   * mid-turn / awaiting approval.
    *
-   * Because `treeRootOf` distinguishes `<vault>` from `<vault>/.worktrees/<x>`,
-   * an agent working inside a worktree does NOT mark the main vault busy.
+   * Linked worktrees (`.worktrees/<branch>`) remain completely independent so an
+   * agent reorganizing a vault in a worktree does NOT block main-vault sync.
    */
   isVaultOccupied(vaultId: string, vaultRealPath: string): boolean {
     const vaultTree = treeRootOf(vaultRealPath);
     if (this.sessions) {
       for (const busy of this.sessions.busyTreeRoots()) {
-        if (treeRootOf(busy) === vaultTree) return true;
+        let busyReal = busy;
+        try {
+          busyReal = fs.realpathSync(busy);
+        } catch {
+          busyReal = path.resolve(busy);
+        }
+        // A session inside any linked `.worktrees/<x>` occupies only its worktree.
+        if (findWorktreeRoot(busyReal) !== null) continue;
+        const busyTree = treeRootOf(busyReal);
+        if (
+          busyTree === vaultTree ||
+          isContained(busyTree, vaultTree) ||
+          isContained(vaultTree, busyTree)
+        ) {
+          return true;
+        }
       }
     }
     if (this.plannerChats) {
@@ -495,11 +558,16 @@ export class NotesSyncService {
         const realPath = await this.resolveValidatedVaultDir(ws);
         if (await pathExists(path.join(realPath, '.git'))) {
           const { status, remoteName, upstreamRef, hasRemote } = await this.inspectLocalGit(realPath);
+          const interrupted = await this.detectInterruptedGitOp(realPath);
           const paused = (row?.paused ?? 0) === 1;
           const existingConflict = parseConflictJson(row?.conflict_json ?? null);
           let state: VaultSyncState;
+          let lastError = hasRemote ? (row?.last_error ?? null) : null;
           if (existingConflict) {
             state = 'conflict';
+          } else if (interrupted) {
+            state = 'error';
+            lastError = `Interrupted git ${interrupted} detected in vault; finish or abort it before syncing.`;
           } else if (!hasRemote) {
             state = 'no_remote';
           } else if (paused) {
@@ -516,7 +584,7 @@ export class NotesSyncService {
             state,
             last_sync_at: row?.last_sync_at ?? null,
             last_attempt_at: row?.last_attempt_at ?? null,
-            last_error: hasRemote ? (row?.last_error ?? null) : null,
+            last_error: lastError,
             ahead: status.ahead,
             behind: status.behind,
             dirty_count: status.dirtyCount,
@@ -555,6 +623,37 @@ export class NotesSyncService {
   }
 
   /**
+   * Serializes editor file mutations (`saveNote`, `createNote`, rename, delete,
+   * attachment upload) against git sync / rebase / conflict-resolution operations
+   * on the same vault so an editor save can never land mid-rebase and be wiped
+   * by `git rebase --abort`.
+   */
+  async withVaultWriteLock<T>(vaultId: string, fn: () => Promise<T>): Promise<T> {
+    const held = this.heldVaultLocks.getStore();
+    if (held?.has(vaultId)) {
+      return fn();
+    }
+    const prev = this.vaultWriteLocks.get(vaultId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.catch(() => undefined).then(() => gate);
+    this.vaultWriteLocks.set(vaultId, tail);
+    await prev.catch(() => undefined);
+    const nextHeld = new Set(held ?? []);
+    nextHeld.add(vaultId);
+    try {
+      return await this.heldVaultLocks.run(nextHeld, fn);
+    } finally {
+      release();
+      if (this.vaultWriteLocks.get(vaultId) === tail) {
+        this.vaultWriteLocks.delete(vaultId);
+      }
+    }
+  }
+
+  /**
    * Run an exclusive git operation on the main vault (shared by sync and
    * worktree merge so they never overlap each other or a live agent turn).
    */
@@ -585,50 +684,102 @@ export class NotesSyncService {
       }
     }
     try {
-      return await fn(vaultRealPath, ws);
+      return await this.withVaultWriteLock(vaultId, () => fn(vaultRealPath, ws));
     } finally {
       this.runQueue?.release(treeKey, claimId);
+      if (this.deferredUntilIdle.has(vaultId) && !this.stopped) {
+        void this.flushDeferredForVault(vaultId).catch((err) => {
+          this.logger?.warn({ err, vaultId }, 'deferred vault sync flush after exclusive op failed');
+        });
+      }
     }
+  }
+
+  private mergeAttributions(
+    existing: readonly SyncAttribution[],
+    incoming: readonly SyncAttribution[],
+  ): SyncAttribution[] {
+    const out = [...existing];
+    for (const item of incoming) {
+      if (item.kind === 'coding_agent') {
+        if (!out.some((a) => a.kind === 'coding_agent' && a.sessionId === item.sessionId)) {
+          out.push(item);
+        }
+      } else {
+        const match = out.find(
+          (a): a is Extract<SyncAttribution, { kind: 'pocket_agent' }> =>
+            a.kind === 'pocket_agent' && a.chatId === item.chatId && a.turnId === item.turnId,
+        );
+        if (match) {
+          if (item.changedFiles && item.changedFiles.length > 0) {
+            match.changedFiles = [...new Set([...(match.changedFiles ?? []), ...item.changedFiles])];
+          }
+        } else {
+          out.push({ ...item, ...(item.changedFiles ? { changedFiles: [...item.changedFiles] } : {}) });
+        }
+      }
+    }
+    return out;
   }
 
   /** Trigger a sync for one vault (interval, post-turn, manual, or post-merge). */
   async syncVault(
     vaultId: string,
     trigger: SyncTrigger,
-    attribution?: SyncAttribution,
+    attribution?: SyncAttribution | readonly SyncAttribution[],
   ): Promise<VaultSyncStatus> {
     const ws = this.requireVault(vaultId);
+    const incomingAttributions: SyncAttribution[] = attribution
+      ? Array.isArray(attribution)
+        ? [...attribution]
+        : [attribution as SyncAttribution]
+      : [];
     const existing = this.activeOps.get(vaultId);
     if (existing) {
-      // Coalesce concurrent triggers: queue at most one follow-up pass.
+      // Coalesce concurrent triggers: queue at most one follow-up pass, preserving all attributions.
       const prev = this.queuedFollowUp.get(vaultId);
       this.queuedFollowUp.set(vaultId, {
         trigger: trigger === 'manual' ? 'manual' : (prev?.trigger ?? trigger),
-        attribution: attribution ?? prev?.attribution,
+        attributions: this.mergeAttributions(prev?.attributions ?? [], incomingAttributions),
       });
       return existing;
     }
 
-    const op = this.executeSync(ws, trigger, attribution).finally(() => {
+    const op = this.executeSync(ws, trigger, incomingAttributions).finally(() => {
       this.activeOps.delete(vaultId);
       this.syncingVaults.delete(vaultId);
       const followUp = this.queuedFollowUp.get(vaultId);
       if (followUp && !this.stopped) {
         this.queuedFollowUp.delete(vaultId);
-        void this.syncVault(vaultId, followUp.trigger, followUp.attribution);
+        void this.syncVault(vaultId, followUp.trigger, followUp.attributions).catch((err) => {
+          this.logger?.warn({ err, vaultId }, 'queued follow-up vault sync failed');
+        });
       }
     });
     this.activeOps.set(vaultId, op);
     return op;
   }
 
-  /** Sweep every registered Notes vault and sync any whose interval is due. */
+  /** Sweep every registered Notes vault and sync any whose interval is due (and retry deferred vaults when idle). */
   async sweepDueVaults(now = Date.now()): Promise<void> {
     if (this.stopped) return;
     const vaults = this.docWorkspaces.list('notes');
     for (const ws of vaults) {
       if (this.stopped) return;
-      if (this.activeOps.has(ws.id) || this.deferredUntilIdle.has(ws.id)) continue;
+      if (this.activeOps.has(ws.id)) continue;
+
+      // Backstop for deferred syncs (RunQueue's 30s backstop rule): if a sync was
+      // deferred while another exclusive op or agent held the vault and no idle
+      // callback woke it, retry as soon as the vault is unoccupied.
+      if (this.deferredUntilIdle.has(ws.id)) {
+        try {
+          await this.flushDeferredForVault(ws.id);
+        } catch (err) {
+          this.logger?.debug?.({ err, vaultId: ws.id }, 'deferred vault sync sweep retry failed');
+        }
+        continue;
+      }
+
       const row = readNoteVaultSync(this.db, ws.id);
       const paused = (row?.paused ?? 0) === 1;
       const intervalSeconds = row?.interval_seconds ?? DEFAULT_SYNC_INTERVAL_SECONDS;
@@ -768,14 +919,25 @@ export class NotesSyncService {
         }
       }
 
+      const interrupted = await this.detectInterruptedGitOp(vaultRealPath);
+      if (interrupted) {
+        throw new NotesSyncError(
+          `Interrupted git ${interrupted} detected in vault; finish or abort it before resolving conflicts.`,
+          'git_failed',
+        );
+      }
+
       // 2. Commit any unrelated dirty files outside conflicted paths, then restore
       // conflicted paths to HEAD so `git merge --no-commit --no-ff` can start cleanly.
       await ensureWorktreesExcluded(vaultRealPath);
       const { status: preStatus } = await this.inspectLocalGit(vaultRealPath);
       const unrelatedDirty = preStatus.dirtyPaths.filter((p) => !conflictedSet.has(p));
-      if (unrelatedDirty.length > 0) {
-        await this.runGit(vaultRealPath, ['add', '--', ...unrelatedDirty]);
-        await this.commitChanges(vaultRealPath, 'Vault sync: save edits before conflict resolution');
+      const stageableUnrelated = await this.filterStageablePaths(vaultRealPath, unrelatedDirty);
+      if (stageableUnrelated.length > 0) {
+        await this.runGit(vaultRealPath, ['add', '-A', '--', ...stageableUnrelated]);
+        if (await this.hasStagedChanges(vaultRealPath)) {
+          await this.commitChanges(vaultRealPath, 'Vault sync: save edits before conflict resolution');
+        }
       }
 
       for (const filePath of conflictedSet) {
@@ -791,9 +953,10 @@ export class NotesSyncService {
 
       // 3. Start 2-parent merge against `conflict.remoteSha` without auto-committing.
       let mergeStarted = false;
+      const identityArgs = await this.humanGitIdentityArgs(vaultRealPath);
       try {
         try {
-          await this.runGit(vaultRealPath, ['merge', '--no-commit', '--no-ff', conflict.remoteSha]);
+          await this.runGit(vaultRealPath, [...identityArgs, 'merge', '--no-commit', '--no-ff', conflict.remoteSha]);
           mergeStarted = true;
         } catch {
           // Expected when files conflict — verify MERGE_HEAD exists.
@@ -895,14 +1058,49 @@ export class NotesSyncService {
    * a git repository, has an active conflict, is busy mid-turn, or has nothing
    * staged for `relPaths`.
    */
+  private async filterStageablePaths(
+    vaultRealPath: string,
+    relPaths: readonly string[],
+  ): Promise<string[]> {
+    const normalized = [
+      ...new Set(
+        relPaths
+          .map((p) => p.replace(/\\/g, '/').replace(/^\/+/, ''))
+          .filter((p) => p && !isObsidianPath(p) && !isProtectedWorkspacePath(p)),
+      ),
+    ];
+    if (normalized.length === 0) return [];
+
+    const trackedSet = new Set<string>();
+    try {
+      const { stdout } = await this.runGit(vaultRealPath, ['ls-files', '-z']);
+      for (const entry of stdout.split('\0')) {
+        if (entry) trackedSet.add(entry);
+      }
+    } catch {
+      // Unborn repo or empty index: no tracked paths yet.
+    }
+
+    const stageList: string[] = [];
+    for (const rel of normalized) {
+      let abs: string;
+      try {
+        abs = this.assertContainedRelPath(vaultRealPath, rel);
+      } catch {
+        continue;
+      }
+      if ((await pathExists(abs)) || trackedSet.has(rel)) {
+        stageList.push(rel);
+      }
+    }
+    return stageList;
+  }
+
   async commitScopedPaths(
     vaultId: string,
     relPaths: readonly string[],
     message: string,
   ): Promise<string | null> {
-    const filtered = [...new Set(relPaths.map((p) => p.replace(/\\/g, '/').replace(/^\/+/, '')).filter((p) => p && !isObsidianPath(p)))];
-    if (filtered.length === 0) return null;
-
     const existingRow = readNoteVaultSync(this.db, vaultId);
     if (parseConflictJson(existingRow?.conflict_json ?? null)) {
       return null;
@@ -915,25 +1113,7 @@ export class NotesSyncService {
         }
         await ensureWorktreesExcluded(vaultRealPath);
 
-        // Determine which paths exist in the git index so untracked-then-moved
-        // source paths do not cause `git add -- <missing>` to fail.
-        const trackedSet = new Set<string>();
-        try {
-          const { stdout } = await this.runGit(vaultRealPath, ['ls-files', '-z']);
-          for (const entry of stdout.split('\0')) {
-            if (entry) trackedSet.add(entry);
-          }
-        } catch {
-          // Unborn repo or empty index: no tracked paths yet.
-        }
-
-        const stageList: string[] = [];
-        for (const rel of filtered) {
-          const abs = this.assertContainedRelPath(vaultRealPath, rel);
-          if ((await pathExists(abs)) || trackedSet.has(rel)) {
-            stageList.push(rel);
-          }
-        }
+        const stageList = await this.filterStageablePaths(vaultRealPath, relPaths);
         if (stageList.length === 0) return null;
 
         await this.runGit(vaultRealPath, ['add', '-A', '--', ...stageList]);
@@ -962,10 +1142,65 @@ export class NotesSyncService {
     }
   }
 
+  private async detectInterruptedGitOp(vaultRealPath: string): Promise<string | null> {
+    const gitDir = path.join(vaultRealPath, '.git');
+    if (await pathExists(path.join(gitDir, 'rebase-merge'))) return 'rebase (.git/rebase-merge)';
+    if (await pathExists(path.join(gitDir, 'rebase-apply'))) return 'rebase (.git/rebase-apply)';
+    if (await pathExists(path.join(gitDir, 'MERGE_HEAD'))) return 'merge (.git/MERGE_HEAD)';
+    if (await pathExists(path.join(gitDir, 'CHERRY_PICK_HEAD'))) return 'cherry-pick (.git/CHERRY_PICK_HEAD)';
+    return null;
+  }
+
+  private async hasMergeCommitsSince(vaultRealPath: string, upstreamRef: string): Promise<boolean> {
+    try {
+      const { stdout } = await this.runGit(vaultRealPath, [
+        'rev-list',
+        '--merges',
+        '--count',
+        `${upstreamRef}..HEAD`,
+      ]);
+      return Number(stdout.trim() || 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private persistErrorIfVaultExists(
+    vaultId: string,
+    existingRow: NoteVaultSyncRow | null,
+    errorMessage: string,
+    paused: boolean,
+    intervalSeconds: number,
+  ): VaultSyncStatus {
+    this.syncingVaults.delete(vaultId);
+    const stillExists = this.docWorkspaces.get(vaultId);
+    if (!stillExists || stillExists.kind !== 'notes') {
+      return this.rowToStatus(vaultId, existingRow);
+    }
+    const now = Date.now();
+    this.logger?.debug?.({ vaultId, error: errorMessage }, 'notes vault sync failed');
+    return this.persistAndEmit(vaultId, {
+      vault_id: vaultId,
+      paused: paused ? 1 : 0,
+      interval_seconds: intervalSeconds,
+      state: 'error',
+      last_sync_at: existingRow?.last_sync_at ?? null,
+      last_attempt_at: now,
+      last_error: errorMessage,
+      ahead: existingRow?.ahead ?? 0,
+      behind: existingRow?.behind ?? 0,
+      dirty_count: existingRow?.dirty_count ?? 0,
+      remote_name: existingRow?.remote_name ?? null,
+      upstream_ref: existingRow?.upstream_ref ?? null,
+      conflict_json: null,
+      updated_at: now,
+    });
+  }
+
   private async executeSync(
     ws: DocWorkspace,
     trigger: SyncTrigger,
-    attribution?: SyncAttribution,
+    attributions: readonly SyncAttribution[] = [],
   ): Promise<VaultSyncStatus> {
     const vaultId = ws.id;
     const now = Date.now();
@@ -978,7 +1213,19 @@ export class NotesSyncService {
       return this.rowToStatus(vaultId, existingRow);
     }
 
-    const vaultRealPath = await this.resolveValidatedVaultDir(ws);
+    let vaultRealPath: string;
+    try {
+      vaultRealPath = await this.resolveValidatedVaultDir(ws);
+    } catch (err) {
+      return this.persistErrorIfVaultExists(
+        vaultId,
+        existingRow,
+        err instanceof Error ? err.message : cleanGitError(err),
+        paused,
+        intervalSeconds,
+      );
+    }
+
     if (!(await pathExists(path.join(vaultRealPath, '.git')))) {
       return this.persistAndEmit(vaultId, {
         vault_id: vaultId,
@@ -1007,7 +1254,7 @@ export class NotesSyncService {
       const externallyResolved = await this.isConflictResolvedExternally(
         vaultRealPath,
         existingConflict.remoteSha,
-      );
+      ).catch(() => false);
       if (!externallyResolved) {
         return this.rowToStatus(vaultId, existingRow);
       }
@@ -1018,7 +1265,7 @@ export class NotesSyncService {
       const prev = this.deferredUntilIdle.get(vaultId);
       this.deferredUntilIdle.set(vaultId, {
         trigger: trigger === 'manual' ? 'manual' : (prev?.trigger ?? trigger),
-        attribution: attribution ?? prev?.attribution,
+        attributions: this.mergeAttributions(prev?.attributions ?? [], attributions),
       });
       const waitingStatus = this.rowToStatus(vaultId, existingRow);
       this.emitSyncStatus(vaultId, waitingStatus);
@@ -1030,7 +1277,11 @@ export class NotesSyncService {
     if (this.runQueue) {
       const grant = this.runQueue.tryAcquire(treeKey, claimId);
       if (!grant.granted) {
-        this.deferredUntilIdle.set(vaultId, { trigger, attribution });
+        const prev = this.deferredUntilIdle.get(vaultId);
+        this.deferredUntilIdle.set(vaultId, {
+          trigger: trigger === 'manual' ? 'manual' : (prev?.trigger ?? trigger),
+          attributions: this.mergeAttributions(prev?.attributions ?? [], attributions),
+        });
         const waitingStatus = this.rowToStatus(vaultId, existingRow);
         this.emitSyncStatus(vaultId, waitingStatus);
         return waitingStatus;
@@ -1041,6 +1292,7 @@ export class NotesSyncService {
     this.syncingVaults.add(vaultId);
 
     try {
+      return await this.withVaultWriteLock(vaultId, async () => {
       // Emit transient `syncing` status to connected clients.
       const syncingRow: NoteVaultSyncRow = {
         vault_id: vaultId,
@@ -1060,13 +1312,37 @@ export class NotesSyncService {
       };
       this.emitSyncStatus(vaultId, this.rowToStatus(vaultId, syncingRow));
 
+      // Guard against leftover interrupted git operations (e.g. server crash mid-rebase/merge)
+      // before running `git add -A`, so conflict markers are never committed on a detached HEAD.
+      const interrupted = await this.detectInterruptedGitOp(vaultRealPath);
+      if (interrupted) {
+        return this.persistErrorIfVaultExists(
+          vaultId,
+          existingRow,
+          `Interrupted git ${interrupted} detected in vault; finish or abort it before syncing.`,
+          paused,
+          intervalSeconds,
+        );
+      }
+
       // Step 1: Ensure `.worktrees/` is excluded, then stage & commit any local changes.
       await ensureWorktreesExcluded(vaultRealPath);
-      let gitInfo = await this.inspectLocalGit(vaultRealPath);
+      let gitInfo: Awaited<ReturnType<NotesSyncService['inspectLocalGit']>>;
+      try {
+        gitInfo = await this.inspectLocalGit(vaultRealPath);
+      } catch (err) {
+        return this.persistErrorIfVaultExists(
+          vaultId,
+          existingRow,
+          cleanGitError(err),
+          paused,
+          intervalSeconds,
+        );
+      }
 
       if (gitInfo.status.dirtyCount > 0) {
         try {
-          await this.stageAndCommitDirty(vaultRealPath, gitInfo.status, trigger, attribution);
+          await this.stageAndCommitDirty(vaultId, vaultRealPath, gitInfo.status, trigger, attributions);
         } catch (err) {
           const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
           return this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds);
@@ -1116,7 +1392,8 @@ export class NotesSyncService {
           ? `${remoteName}/${gitInfo.status.branch}`
           : null);
 
-      // Step 4: Pull --rebase (or fast-forward when ahead === 0).
+      // Step 4: Pull --rebase (or fast-forward when ahead === 0, or merge when local history
+      // contains a conflict-resolution/worktree merge commit so resolved conflicts never return).
       if (upstreamRef) {
         const { ahead, behind } = await this.computeAheadBehind(
           vaultRealPath,
@@ -1141,80 +1418,144 @@ export class NotesSyncService {
               return this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds);
             }
           } else {
-            // Diverged: run `git rebase <upstreamRef>`; on conflict, capture both sides and abort.
             const localHeadSha = gitInfo.status.headOid;
             const remoteSha = await this.revParse(vaultRealPath, upstreamRef);
             const baseSha = remoteSha
               ? await this.mergeBase(vaultRealPath, localHeadSha, remoteSha)
               : null;
+            const hasLocalMerges = await this.hasMergeCommitsSince(vaultRealPath, upstreamRef);
 
-            try {
-              await this.runGit(vaultRealPath, ['rebase', upstreamRef]);
-            } catch (err) {
-              const inRebase =
-                (await pathExists(path.join(vaultRealPath, '.git', 'rebase-merge'))) ||
-                (await pathExists(path.join(vaultRealPath, '.git', 'rebase-apply')));
-              const unmerged = inRebase ? await this.listUnmergedPaths(vaultRealPath) : [];
+            if (hasLocalMerges) {
+              // Unpushed local history contains a merge commit (e.g. a prior conflict resolution
+              // or worktree merge). Plain `git rebase` would flatten the merge commit and replay
+              // the already-resolved conflict; use `git merge --no-edit` to apply only the new
+              // upstream delta on top of the resolved state.
+              const identityArgs = await this.humanGitIdentityArgs(vaultRealPath);
+              try {
+                await this.runGit(vaultRealPath, [...identityArgs, 'merge', '--no-edit', upstreamRef]);
+              } catch (err) {
+                const inMerge = await pathExists(path.join(vaultRealPath, '.git', 'MERGE_HEAD'));
+                const unmerged = inMerge ? await this.listUnmergedPaths(vaultRealPath) : [];
+                if (inMerge && unmerged.length > 0 && remoteSha) {
+                  const conflictFiles = await this.classifyConflictFiles(
+                    vaultRealPath,
+                    [...unmerged].sort(),
+                    localHeadSha,
+                    remoteSha,
+                    baseSha,
+                  );
+                  await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
 
-              if (inRebase && unmerged.length > 0 && remoteSha) {
-                // Also inspect multi-commit overlap via `git merge-tree` when available.
-                const extraPaths = await this.detectMergeTreeConflicts(
-                  vaultRealPath,
-                  localHeadSha,
-                  remoteSha,
-                );
-                const allPaths = [...new Set([...unmerged, ...extraPaths])].sort();
-                const conflictFiles = await this.classifyConflictFiles(
-                  vaultRealPath,
-                  allPaths,
-                  localHeadSha,
-                  remoteSha,
-                  baseSha,
-                );
-
-                // Abort rebase immediately so working tree stays clean at `localHeadSha`.
-                await this.runGit(vaultRealPath, ['rebase', '--abort']).catch(() => undefined);
-
-                const conflictSummary: VaultSyncConflictSummary = {
-                  detectedAt: Date.now(),
-                  branch: gitInfo.status.branch ?? 'HEAD',
-                  upstream: upstreamRef,
-                  localHeadSha,
-                  remoteSha,
-                  baseSha,
-                  files: conflictFiles,
-                };
-                const afterAbort = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
-                const ab = await this.computeAheadBehind(
-                  vaultRealPath,
-                  afterAbort.status.headOid,
-                  upstreamRef,
-                );
-                this.onGitChanged?.(vaultRealPath);
-                return this.persistAndEmit(vaultId, {
-                  vault_id: vaultId,
-                  paused: 1,
-                  interval_seconds: intervalSeconds,
-                  state: 'conflict',
-                  last_sync_at: existingRow?.last_sync_at ?? null,
-                  last_attempt_at: Date.now(),
-                  last_error: `Sync conflict in ${conflictFiles.length} ${conflictFiles.length === 1 ? 'file' : 'files'}; rebase aborted and sync paused.`,
-                  ahead: ab.ahead,
-                  behind: ab.behind,
-                  dirty_count: afterAbort.status.dirtyCount,
-                  remote_name: remoteName,
-                  upstream_ref: upstreamRef,
-                  conflict_json: JSON.stringify(conflictSummary),
-                  updated_at: Date.now(),
-                });
+                  const conflictSummary: VaultSyncConflictSummary = {
+                    detectedAt: Date.now(),
+                    branch: gitInfo.status.branch ?? 'HEAD',
+                    upstream: upstreamRef,
+                    localHeadSha,
+                    remoteSha,
+                    baseSha,
+                    files: conflictFiles,
+                  };
+                  const afterAbort = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
+                  const ab = await this.computeAheadBehind(
+                    vaultRealPath,
+                    afterAbort.status.headOid,
+                    upstreamRef,
+                  );
+                  this.onGitChanged?.(vaultRealPath);
+                  return this.persistAndEmit(vaultId, {
+                    vault_id: vaultId,
+                    paused: 1,
+                    interval_seconds: intervalSeconds,
+                    state: 'conflict',
+                    last_sync_at: existingRow?.last_sync_at ?? null,
+                    last_attempt_at: Date.now(),
+                    last_error: `Sync conflict in ${conflictFiles.length} ${conflictFiles.length === 1 ? 'file' : 'files'}; merge aborted and sync paused.`,
+                    ahead: ab.ahead,
+                    behind: ab.behind,
+                    dirty_count: afterAbort.status.dirtyCount,
+                    remote_name: remoteName,
+                    upstream_ref: upstreamRef,
+                    conflict_json: JSON.stringify(conflictSummary),
+                    updated_at: Date.now(),
+                  });
+                }
+                if (inMerge) {
+                  await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
+                }
+                const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
+                return this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds);
               }
+            } else {
+              // Linear divergence: run `git rebase <upstreamRef>`; on conflict, capture both sides and abort.
+              const identityArgs = await this.humanGitIdentityArgs(vaultRealPath);
+              try {
+                await this.runGit(vaultRealPath, [...identityArgs, 'rebase', upstreamRef]);
+              } catch (err) {
+                const inRebase =
+                  (await pathExists(path.join(vaultRealPath, '.git', 'rebase-merge'))) ||
+                  (await pathExists(path.join(vaultRealPath, '.git', 'rebase-apply')));
+                const unmerged = inRebase ? await this.listUnmergedPaths(vaultRealPath) : [];
 
-              // Non-conflict rebase error: abort if rebase state exists and report git's error.
-              if (inRebase) {
-                await this.runGit(vaultRealPath, ['rebase', '--abort']).catch(() => undefined);
+                if (inRebase && unmerged.length > 0 && remoteSha) {
+                  // Also inspect multi-commit overlap via `git merge-tree` when available.
+                  const extraPaths = await this.detectMergeTreeConflicts(
+                    vaultRealPath,
+                    localHeadSha,
+                    remoteSha,
+                  );
+                  const allPaths = [...new Set([...unmerged, ...extraPaths])].sort();
+                  const conflictFiles = await this.classifyConflictFiles(
+                    vaultRealPath,
+                    allPaths,
+                    localHeadSha,
+                    remoteSha,
+                    baseSha,
+                  );
+
+                  // Abort rebase immediately so working tree stays clean at `localHeadSha`.
+                  await this.runGit(vaultRealPath, ['rebase', '--abort']).catch(() => undefined);
+
+                  const conflictSummary: VaultSyncConflictSummary = {
+                    detectedAt: Date.now(),
+                    branch: gitInfo.status.branch ?? 'HEAD',
+                    upstream: upstreamRef,
+                    localHeadSha,
+                    remoteSha,
+                    baseSha,
+                    files: conflictFiles,
+                  };
+                  const afterAbort = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
+                  const ab = await this.computeAheadBehind(
+                    vaultRealPath,
+                    afterAbort.status.headOid,
+                    upstreamRef,
+                  );
+                  this.onGitChanged?.(vaultRealPath);
+                  return this.persistAndEmit(vaultId, {
+                    vault_id: vaultId,
+                    paused: 1,
+                    interval_seconds: intervalSeconds,
+                    state: 'conflict',
+                    last_sync_at: existingRow?.last_sync_at ?? null,
+                    last_attempt_at: Date.now(),
+                    last_error: `Sync conflict in ${conflictFiles.length} ${conflictFiles.length === 1 ? 'file' : 'files'}; rebase aborted and sync paused.`,
+                    ahead: ab.ahead,
+                    behind: ab.behind,
+                    dirty_count: afterAbort.status.dirtyCount,
+                    remote_name: remoteName,
+                    upstream_ref: upstreamRef,
+                    conflict_json: JSON.stringify(conflictSummary),
+                    updated_at: Date.now(),
+                  });
+                }
+
+                // Non-conflict rebase error: abort if rebase state exists and report git's error.
+                if (inRebase) {
+                  await this.runGit(vaultRealPath, ['rebase', '--abort']).catch(() => undefined);
+                }
+                const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
+                return this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds);
               }
-              const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
-              return this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds);
             }
           }
         }
@@ -1274,72 +1615,176 @@ export class NotesSyncService {
         conflict_json: null,
         updated_at: finishedAt,
       });
+      });
+    } catch (err) {
+      return this.persistErrorIfVaultExists(
+        vaultId,
+        existingRow,
+        cleanGitError(err),
+        paused,
+        intervalSeconds,
+      );
     } finally {
       this.syncingVaults.delete(vaultId);
       this.runQueue?.release(treeKey, claimId);
     }
   }
 
+  /**
+   * Returns true when `relPath` on disk has the exact SHA-256 of the latest
+   * `doc_file_versions` row recorded by `actor = 'user'`, proving the dirty
+   * bytes came from the human Notes editor rather than a coding agent.
+   */
+  private async isHumanUiEditedDirtyFile(
+    vaultId: string,
+    vaultRealPath: string,
+    relPath: string,
+  ): Promise<boolean> {
+    try {
+      const latest = this.db
+        .prepare(
+          `SELECT sha256, actor
+             FROM doc_file_versions
+            WHERE workspace_id = ? AND rel_path = ?
+            ORDER BY created_at DESC
+            LIMIT 1`,
+        )
+        .get(vaultId, relPath) as { sha256: string; actor: string } | undefined;
+      if (!latest || latest.actor !== 'user') return false;
+      const abs = this.assertContainedRelPath(vaultRealPath, relPath);
+      const buf = await fsp.readFile(abs);
+      const digest = crypto.createHash('sha256').update(buf).digest('hex');
+      return digest === latest.sha256;
+    } catch {
+      return false;
+    }
+  }
+
   private async stageAndCommitDirty(
+    vaultId: string,
     vaultRealPath: string,
     status: DetailedGitStatus,
     trigger: SyncTrigger,
-    attribution?: SyncAttribution,
+    attributions: readonly SyncAttribution[],
   ): Promise<void> {
-    if (attribution?.kind === 'pocket_agent') {
-      const authorName = `Pocket Agent (${attribution.agentName})`;
-      const authorEmail = await this.resolveAgentEmail(vaultRealPath);
-      const msg = `Notes update by Pocket Agent (${attribution.agentName}) (chat ${attribution.chatId})`;
+    const pocketAttributions = attributions.filter(
+      (a): a is Extract<SyncAttribution, { kind: 'pocket_agent' }> => a.kind === 'pocket_agent',
+    );
+    const codingAttributions = attributions.filter(
+      (a): a is Extract<SyncAttribution, { kind: 'coding_agent' }> => a.kind === 'coding_agent',
+    );
 
-      if (attribution.changedFiles && attribution.changedFiles.length > 0) {
-        const turnPaths = attribution.changedFiles.filter((p) => !isObsidianPath(p));
-        if (turnPaths.length > 0) {
-          await this.runGit(vaultRealPath, ['add', '-A', '--', ...turnPaths]);
+    // 1. Commit Pocket Agent turns with explicit `changedFiles` first (filtering to
+    // existing/tracked paths so created-then-renamed/deleted files never fail `git add`).
+    for (const pa of pocketAttributions) {
+      const authorName = `Pocket Agent (${pa.agentName})`;
+      const authorEmail = await this.resolveAgentEmail(vaultRealPath);
+      const msg = `Notes update by Pocket Agent (${pa.agentName}) (chat ${pa.chatId})`;
+
+      if (pa.changedFiles && pa.changedFiles.length > 0) {
+        const stageList = await this.filterStageablePaths(vaultRealPath, pa.changedFiles);
+        if (stageList.length > 0) {
+          await this.runGit(vaultRealPath, ['add', '-A', '--', ...stageList]);
           if (await this.hasStagedChanges(vaultRealPath)) {
             await this.commitChanges(vaultRealPath, msg, { name: authorName, email: authorEmail });
           }
         }
-        // Any remaining dirty changes outside the Pocket Agent's turn belong to the human.
-        const remaining = await this.inspectLocalGit(vaultRealPath);
-        if (remaining.status.dirtyCount > 0) {
-          await this.runGit(vaultRealPath, ['add', '-A']);
-          if (await this.hasStagedChanges(vaultRealPath)) {
-            await this.commitChanges(
-              vaultRealPath,
-              `Vault sync (${trigger}): ${remaining.status.dirtyCount} ${remaining.status.dirtyCount === 1 ? 'change' : 'changes'}`,
-            );
+      } else {
+        await this.runGit(vaultRealPath, ['add', '-A']);
+        if (await this.hasStagedChanges(vaultRealPath)) {
+          await this.commitChanges(vaultRealPath, msg, { name: authorName, email: authorEmail });
+        }
+      }
+    }
+
+    // 2. Commit coding-agent turns, separating any dirty files proven to be human UI saves
+    // so human edits are not misattributed to the coding agent.
+    if (codingAttributions.length > 0) {
+      const afterPocket = await this.inspectLocalGit(vaultRealPath);
+      if (afterPocket.status.dirtyCount > 0) {
+        const humanPaths: string[] = [];
+        const agentPaths: string[] = [];
+        for (const p of afterPocket.status.dirtyPaths) {
+          if (await this.isHumanUiEditedDirtyFile(vaultId, vaultRealPath, p)) {
+            humanPaths.push(p);
+          } else {
+            agentPaths.push(p);
           }
         }
-        return;
-      }
 
+        const primary = codingAttributions[0]!;
+        const authorName =
+          codingAttributions.length === 1
+            ? `${primary.agentId} via PocketAgent`
+            : `${codingAttributions.map((a) => a.agentId).join(' + ')} via PocketAgent`;
+        const authorEmail = await this.resolveAgentEmail(vaultRealPath);
+        const msg =
+          codingAttributions.length === 1
+            ? `Notes update by ${primary.agentDisplayName} (session ${primary.sessionId})`
+            : `Notes update by ${codingAttributions.map((a) => `${a.agentDisplayName} (session ${a.sessionId})`).join(', ')}`;
+
+        if (humanPaths.length > 0 && agentPaths.length > 0) {
+          const stageAgent = await this.filterStageablePaths(vaultRealPath, agentPaths);
+          if (stageAgent.length > 0) {
+            await this.runGit(vaultRealPath, ['add', '-A', '--', ...stageAgent]);
+            if (await this.hasStagedChanges(vaultRealPath)) {
+              await this.commitChanges(vaultRealPath, msg, { name: authorName, email: authorEmail });
+            }
+          }
+        } else if (agentPaths.length > 0) {
+          await this.runGit(vaultRealPath, ['add', '-A']);
+          if (await this.hasStagedChanges(vaultRealPath)) {
+            await this.commitChanges(vaultRealPath, msg, { name: authorName, email: authorEmail });
+          }
+        }
+      }
+    }
+
+    // 3. Commit any remaining dirty changes under the human git identity (with Docker fallback).
+    const remaining = await this.inspectLocalGit(vaultRealPath);
+    if (remaining.status.dirtyCount > 0) {
       await this.runGit(vaultRealPath, ['add', '-A']);
       if (await this.hasStagedChanges(vaultRealPath)) {
-        await this.commitChanges(vaultRealPath, msg, { name: authorName, email: authorEmail });
+        const count = remaining.status.dirtyCount || status.dirtyCount;
+        await this.commitChanges(
+          vaultRealPath,
+          `Vault sync (${trigger}): ${count} ${count === 1 ? 'change' : 'changes'}`,
+        );
       }
-      return;
     }
+  }
 
-    if (attribution?.kind === 'coding_agent') {
-      const authorName = `${attribution.agentId} via PocketAgent`;
-      const authorEmail = await this.resolveAgentEmail(vaultRealPath);
-      const msg = `Notes update by ${attribution.agentDisplayName} (session ${attribution.sessionId})`;
-      await this.runGit(vaultRealPath, ['add', '-A']);
-      if (await this.hasStagedChanges(vaultRealPath)) {
-        await this.commitChanges(vaultRealPath, msg, { name: authorName, email: authorEmail });
-      }
-      return;
+  /**
+   * Resolves the configured git user identity, falling back to
+   * `PocketAgent <pocketagent@localhost>` when unset (e.g. default Docker containers)
+   * so human commits, conflict merges, and worktree merges never fail with
+   * "unable to auto-detect email address".
+   */
+  async resolveHumanIdentity(vaultRealPath: string): Promise<{ name: string; email: string }> {
+    let name = '';
+    let email = '';
+    try {
+      const { stdout } = await this.runGit(vaultRealPath, ['config', '--get', 'user.name']);
+      name = stdout.trim();
+    } catch {
+      // Unset.
     }
+    try {
+      const { stdout } = await this.runGit(vaultRealPath, ['config', '--get', 'user.email']);
+      email = stdout.trim();
+    } catch {
+      // Unset.
+    }
+    return {
+      name: name || 'PocketAgent',
+      email: email || 'pocketagent@localhost',
+    };
+  }
 
-    // Human edits use the configured git identity untouched.
-    await this.runGit(vaultRealPath, ['add', '-A']);
-    if (await this.hasStagedChanges(vaultRealPath)) {
-      const count = status.dirtyCount;
-      await this.commitChanges(
-        vaultRealPath,
-        `Vault sync (${trigger}): ${count} ${count === 1 ? 'change' : 'changes'}`,
-      );
-    }
+  /** Returns `-c user.name=... -c user.email=...` args using configured identity or Docker fallback. */
+  async humanGitIdentityArgs(vaultRealPath: string): Promise<string[]> {
+    const id = await this.resolveHumanIdentity(vaultRealPath);
+    return ['-c', `user.name=${id.name}`, '-c', `user.email=${id.email}`];
   }
 
   private async commitChanges(
@@ -1347,12 +1792,16 @@ export class NotesSyncService {
     message: string,
     agentIdentity?: { name: string; email: string },
   ): Promise<void> {
-    const argv: string[] = [];
-    if (agentIdentity) {
-      argv.push('-c', `user.name=${agentIdentity.name}`, '-c', `user.email=${agentIdentity.email}`);
-    }
-    argv.push('commit', '-m', message);
-    await this.runGit(vaultRealPath, argv);
+    const identity = agentIdentity ?? (await this.resolveHumanIdentity(vaultRealPath));
+    await this.runGit(vaultRealPath, [
+      '-c',
+      `user.name=${identity.name}`,
+      '-c',
+      `user.email=${identity.email}`,
+      'commit',
+      '-m',
+      message,
+    ]);
   }
 
   private async resolveAgentEmail(vaultRealPath: string): Promise<string> {
@@ -1413,6 +1862,28 @@ export class NotesSyncService {
         }
       } catch {
         remoteName = null;
+      }
+    }
+
+    // When a remote is configured but the branch has no tracking upstream yet
+    // (e.g. after a failed first `push -u`), `git status --porcelain=2` omits
+    // `# branch.ab`, so compute ahead/behind explicitly rather than reporting 0/0.
+    if (!status.hasUpstream && status.headOid !== null && remoteName !== null) {
+      const candidateRef =
+        status.branch && (await this.refExists(vaultRealPath, `refs/remotes/${remoteName}/${status.branch}`))
+          ? `${remoteName}/${status.branch}`
+          : null;
+      if (candidateRef) {
+        const ab = await this.computeAheadBehind(vaultRealPath, status.headOid, candidateRef);
+        status.ahead = ab.ahead;
+        status.behind = ab.behind;
+      } else {
+        try {
+          const { stdout: countOut } = await this.runGit(vaultRealPath, ['rev-list', '--count', 'HEAD']);
+          status.ahead = Number(countOut.trim() || 0);
+        } catch {
+          // Leave as 0.
+        }
       }
     }
 
@@ -1684,20 +2155,35 @@ export class NotesSyncService {
     });
   }
 
-  private findVaultForMainTree(treeRoot: string): DocWorkspace | null {
-    const normalizedTree = treeRootOf(treeRoot);
+  private findVaultsForTree(treeRoot: string): DocWorkspace[] {
+    let dirReal = treeRoot;
+    try {
+      dirReal = fs.realpathSync(treeRoot);
+    } catch {
+      dirReal = path.resolve(treeRoot);
+    }
+    // Linked worktrees (`.worktrees/<branch>`) never trigger main-vault sync/push.
+    if (findWorktreeRoot(dirReal) !== null) return [];
+    const normalizedTree = treeRootOf(dirReal);
+
+    const matches: DocWorkspace[] = [];
     for (const ws of this.docWorkspaces.list('notes')) {
       let vaultReal = ws.path;
       try {
         vaultReal = fs.realpathSync(ws.path);
       } catch {
-        vaultReal = ws.path;
+        vaultReal = path.resolve(ws.path);
       }
-      if (treeRootOf(vaultReal) === normalizedTree) {
-        return ws;
+      const vaultTree = treeRootOf(vaultReal);
+      if (
+        vaultTree === normalizedTree ||
+        isContained(normalizedTree, vaultTree) ||
+        isContained(vaultTree, normalizedTree)
+      ) {
+        matches.push(ws);
       }
     }
-    return null;
+    return matches;
   }
 
   private async handleCodingSessionTurnComplete(sessionId: string): Promise<void> {
@@ -1705,70 +2191,87 @@ export class NotesSyncService {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     // Linked worktrees (`.worktrees/<branch>`) resolve to their own tree root, so
-    // `findVaultForMainTree` returns null and worktree turns NEVER trigger a sync/push.
-    let sessionRealCwd = session.spec.cwd;
-    try {
-      sessionRealCwd = fs.realpathSync(session.spec.cwd);
-    } catch {
-      sessionRealCwd = session.spec.cwd;
-    }
-    const vault = this.findVaultForMainTree(sessionRealCwd);
-    if (!vault) return;
+    // `findVaultsForTree` returns empty and worktree turns NEVER trigger a sync/push.
+    const vaults = this.findVaultsForTree(session.spec.cwd);
+    if (vaults.length === 0) return;
 
-    try {
-      const vaultReal = await this.resolveValidatedVaultDir(vault);
-      if (!(await pathExists(path.join(vaultReal, '.git')))) return;
-      const gitInfo = await this.inspectLocalGit(vaultReal);
-      if (gitInfo.status.dirtyCount === 0 && !this.deferredUntilIdle.has(vault.id)) return;
-      await this.syncVault(vault.id, 'post_turn', {
-        kind: 'coding_agent',
-        agentId: session.spec.agent,
-        agentDisplayName: session.spec.agentDisplayName,
-        sessionId: session.id,
-      });
-    } catch (err) {
-      this.logger?.debug?.({ err, vaultId: vault.id, sessionId }, 'post-turn coding sync skipped');
+    for (const vault of vaults) {
+      try {
+        const vaultReal = await this.resolveValidatedVaultDir(vault);
+        if (!(await pathExists(path.join(vaultReal, '.git')))) continue;
+        const gitInfo = await this.inspectLocalGit(vaultReal);
+        if (gitInfo.status.dirtyCount === 0 && !this.deferredUntilIdle.has(vault.id)) continue;
+        await this.syncVault(vault.id, 'post_turn', {
+          kind: 'coding_agent',
+          agentId: session.spec.agent,
+          agentDisplayName: session.spec.agentDisplayName,
+          sessionId: session.id,
+        });
+      } catch (err) {
+        this.logger?.debug?.({ err, vaultId: vault.id, sessionId }, 'post-turn coding sync skipped');
+      }
     }
   }
 
   private async handlePlannerTurnComplete(
     chatId: string,
     turnId?: string,
-    changedFiles?: string[],
+    changedByWorkspace?: Map<string, string[]>,
   ): Promise<void> {
     if (this.stopped || !this.plannerChats) return;
     const chat = this.plannerChats.get(chatId);
-    if (!chat?.docWorkspaceId) return;
-    const ws = this.docWorkspaces.get(chat.docWorkspaceId);
-    if (!ws || ws.kind !== 'notes') return;
+    if (!chat) return;
 
-    const dbEntries = turnId ? this.docWorkspaces.listTurnChangedFiles(turnId, ws.id) : [];
-    const dbPaths: string[] = [];
-    for (const entry of dbEntries) {
-      if (entry.relPath) dbPaths.push(entry.relPath);
-      if (entry.fromRelPath) dbPaths.push(entry.fromRelPath);
+    // Collect every notes vault touched during this turn — both the attached
+    // `chat.docWorkspaceId` AND any other notes vault mutated by an unattached chat.
+    const touchedFilesByVault = new Map<string, string[]>();
+    if (changedByWorkspace) {
+      for (const [wsId, paths] of changedByWorkspace) {
+        const ws = this.docWorkspaces.get(wsId);
+        if (ws?.kind === 'notes' && paths.length > 0) {
+          touchedFilesByVault.set(wsId, [...new Set(paths)]);
+        }
+      }
     }
-    const files = [...new Set([...(changedFiles ?? []), ...dbPaths])];
-    const touched = files.length > 0;
+    if (turnId) {
+      const dbEntries = this.docWorkspaces.listTurnChangedFiles(turnId);
+      for (const entry of dbEntries) {
+        const ws = this.docWorkspaces.get(entry.workspaceId);
+        if (ws?.kind !== 'notes') continue;
+        const list = touchedFilesByVault.get(entry.workspaceId) ?? [];
+        if (entry.relPath) list.push(entry.relPath);
+        if (entry.fromRelPath) list.push(entry.fromRelPath);
+        touchedFilesByVault.set(entry.workspaceId, [...new Set(list)]);
+      }
+    }
 
-    if (touched) {
-      await this.syncVault(ws.id, 'post_turn', {
-        kind: 'pocket_agent',
-        agentName: chat.workspaceName ?? 'Pocket Agent',
-        chatId: chat.id,
-        ...(turnId ? { turnId } : {}),
-        changedFiles: files,
-      });
-    } else if (this.deferredUntilIdle.has(ws.id)) {
-      await this.flushDeferredForVault(ws.id);
+    for (const [vaultId, files] of touchedFilesByVault) {
+      try {
+        await this.syncVault(vaultId, 'post_turn', {
+          kind: 'pocket_agent',
+          agentName: chat.workspaceName ?? 'Pocket Agent',
+          chatId: chat.id,
+          ...(turnId ? { turnId } : {}),
+          changedFiles: files,
+        });
+      } catch (err) {
+        this.logger?.debug?.({ err, vaultId, chatId }, 'post-turn planner sync skipped');
+      }
+    }
+
+    if (chat.docWorkspaceId && !touchedFilesByVault.has(chat.docWorkspaceId)) {
+      if (this.deferredUntilIdle.has(chat.docWorkspaceId)) {
+        await this.flushDeferredForVault(chat.docWorkspaceId);
+      }
     }
   }
 
   private async handleTreeIdle(treeRoot: string): Promise<void> {
     if (this.stopped) return;
-    const vault = this.findVaultForMainTree(treeRoot);
-    if (!vault) return;
-    await this.flushDeferredForVault(vault.id);
+    const vaults = this.findVaultsForTree(treeRoot);
+    for (const vault of vaults) {
+      await this.flushDeferredForVault(vault.id);
+    }
   }
 
   private async flushDeferredForVault(vaultId: string): Promise<void> {
@@ -1784,7 +2287,7 @@ export class NotesSyncService {
       const vaultReal = await this.resolveValidatedVaultDir(ws);
       if (this.isVaultOccupied(vaultId, vaultReal)) return;
       this.deferredUntilIdle.delete(vaultId);
-      await this.syncVault(vaultId, deferred.trigger, deferred.attribution);
+      await this.syncVault(vaultId, deferred.trigger, deferred.attributions);
     } catch (err) {
       this.logger?.debug?.({ err, vaultId }, 'deferred vault sync flush failed');
     }

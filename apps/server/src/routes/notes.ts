@@ -566,9 +566,11 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       });
     }
     try {
-      const result = await app.pocket.notesLinks.executeRename(id, parsed.data.fromPath, parsed.data.toPath, {
-        updateLinks: parsed.data.updateLinks,
-      });
+      const result = await app.pocket.notesSync.withVaultWriteLock(id, () =>
+        app.pocket.notesLinks.executeRename(id, parsed.data.fromPath, parsed.data.toPath, {
+          updateLinks: parsed.data.updateLinks,
+        }),
+      );
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
@@ -584,9 +586,11 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       });
     }
     try {
-      const result = await app.pocket.notesLinks.undoChange(id, changeId, {
-        confirmConflicts: parsed.data.confirmConflicts,
-      });
+      const result = await app.pocket.notesSync.withVaultWriteLock(id, () =>
+        app.pocket.notesLinks.undoChange(id, changeId, {
+          confirmConflicts: parsed.data.confirmConflicts,
+        }),
+      );
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

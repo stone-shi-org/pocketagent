@@ -44,6 +44,7 @@ import { readMcpOwnedWork } from '../db/index.js';
 import { tmuxSessionScopeSliceProblem, type Config } from '../config/index.js';
 import { findSystemdRun } from '../backends/systemd-scope.js';
 import { isObsidianPath } from '../notes/obsidian-config.js';
+import { isProtectedWorkspacePath } from '../doc-workspaces/index.js';
 import {
   SETTINGS_FIELDS,
   dtoKeyFor,
@@ -877,6 +878,9 @@ async function resolveExistingPathWithin(deps: PlannerToolDeps, requested: strin
   if (!isWithinTrustedRoot(deps, real)) {
     throw new Error(`${requested} is outside every project workspace and every planner workspace.`);
   }
+  if (deps.docWorkspaces?.isProtectedPath(real, deps.docWorkspaceId)) {
+    throw new Error(`Access to protected workspace metadata path is not allowed: ${requested}`);
+  }
   return real;
 }
 
@@ -932,6 +936,9 @@ async function resolveCreatablePath(deps: PlannerToolDeps, requested: string): P
   const finalTarget = suffix ? path.join(real, suffix) : real;
   if (!isWithinTrustedRoot(deps, finalTarget)) {
     throw new Error(`${requested} is outside every project workspace and every planner workspace.`);
+  }
+  if (deps.docWorkspaces?.isProtectedPath(finalTarget, deps.docWorkspaceId)) {
+    throw new Error(`Access to protected workspace metadata path is not allowed: ${requested}`);
   }
   return finalTarget;
 }
@@ -4209,11 +4216,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       try {
         target = await resolveCreatablePath(deps, requested);
       } catch (err) {
-        return (err as Error).message;
+        return { content: (err as Error).message, isError: true };
       }
       const docMatch = deps.docWorkspaces?.findContainingWorkspaceForTarget(target, deps.docWorkspaceId) ?? null;
-      if (docMatch && isObsidianPath(docMatch.relPath)) {
-        return { content: 'Refusing to create directories inside .obsidian/.', isError: true };
+      if (docMatch && (isObsidianPath(docMatch.relPath) || isProtectedWorkspacePath(docMatch.relPath))) {
+        return { content: `Refusing to create directories inside protected metadata path: ${requested}.`, isError: true };
       }
       try {
         await fs.mkdir(target, { recursive: true });
@@ -4245,13 +4252,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       try {
         real = await resolveExistingPathWithin(deps, requested);
       } catch (err) {
-        return (err as Error).message;
+        return { content: (err as Error).message, isError: true };
       }
       const stat = await fs.stat(real);
       if (!stat.isDirectory()) return `${requested} is not a directory.`;
       const docMatch = deps.docWorkspaces?.findContainingWorkspace(real, deps.docWorkspaceId) ?? null;
-      if (docMatch && isObsidianPath(docMatch.relPath)) {
-        return { content: 'Refusing to modify or remove .obsidian/.', isError: true };
+      if (docMatch && (isObsidianPath(docMatch.relPath) || isProtectedWorkspacePath(docMatch.relPath))) {
+        return { content: `Refusing to modify or remove protected metadata path: ${requested}.`, isError: true };
       }
       try {
         if (recursive) {

@@ -67,12 +67,23 @@ export class GitStatusTracker {
   }
 }
 
+/**
+ * Safe git `-c` flags that disable untrusted per-repo command execution
+ * (`core.fsmonitor` and `core.hooksPath`) on every server-initiated git call.
+ */
+export const SAFE_GIT_CONFIG_ARGS = [
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.hooksPath=/dev/null',
+] as const;
+
 async function computeGitStatus(cwd: string): Promise<GitStatus | null> {
   let stdout: string;
   try {
     ({ stdout } = await execFileAsync(
       'git',
-      ['status', '--porcelain=2', '--branch', '--untracked-files=normal'],
+      [...SAFE_GIT_CONFIG_ARGS, 'status', '--porcelain=2', '--branch', '--untracked-files=normal'],
       { cwd },
     ));
   } catch {

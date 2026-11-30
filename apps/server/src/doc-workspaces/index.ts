@@ -113,6 +113,9 @@ const MAX_PREVIEW_TEXT_BYTES = 256 * 1024;
 const MAX_PREVIEW_DOCX_BYTES = 25 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 const MAX_WORKSPACE_WALK_ENTRIES = 5_000;
+const MAX_NOTES_WALK_ENTRIES = 50_000;
+const MAX_WORKSPACE_WALK_DEPTH = 16;
+const MAX_NOTES_WALK_DEPTH = 32;
 const SWEEP_INTERVAL_MS = DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS;
 const MAX_BATCH_EVENTS_FANOUT = 500;
 
@@ -373,13 +376,14 @@ export type DocVersionConflictError = DocWorkspaceConflictError;
  */
 export function isIgnoredEntryName(name: string): boolean {
   if (!name || name === '.' || name === '..') return true;
+  const lower = name.toLowerCase();
   if (
-    name === '.git' ||
-    name.toLowerCase() === '.obsidian' ||
-    name === '.worktrees' ||
-    name === 'node_modules' ||
-    name === '.DS_Store' ||
-    name === 'Thumbs.db'
+    lower === '.git' ||
+    lower === '.obsidian' ||
+    lower === '.worktrees' ||
+    lower === 'node_modules' ||
+    lower === '.ds_store' ||
+    lower === 'thumbs.db'
   ) {
     return true;
   }
@@ -387,13 +391,31 @@ export function isIgnoredEntryName(name: string): boolean {
   if (name.startsWith('.~lock.') && name.endsWith('#')) return true;
   if (name.startsWith('.#') || (name.startsWith('#') && name.endsWith('#'))) return true;
   if (name.endsWith('~') || name.endsWith('.swp') || name.endsWith('.swo') || name.endsWith('.swn')) return true;
-  if (name.startsWith('.pocketagent')) return true;
+  if (lower.startsWith('.pocketagent')) return true;
   return false;
 }
 
-function assertNotProtectedObsidianPath(relPath: string): void {
-  if (relPath && isObsidianPath(relPath)) {
+/**
+ * True when any path segment in `relPath` is a protected/ignored workspace
+ * metadata segment (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`, etc.).
+ */
+export function isProtectedWorkspacePath(relPath: string): boolean {
+  if (!relPath) return false;
+  const normalized = relPath.replace(/\\/g, '/');
+  for (const part of normalized.split('/')) {
+    if (!part) continue;
+    if (isIgnoredEntryName(part)) return true;
+  }
+  return false;
+}
+
+function assertNotProtectedWorkspacePath(relPath: string): void {
+  if (!relPath) return;
+  if (isObsidianPath(relPath)) {
     throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
+  }
+  if (isProtectedWorkspacePath(relPath)) {
+    throw new DocWorkspaceValidationError(`Access to protected workspace metadata path is not allowed: ${relPath}`);
   }
 }
 
@@ -624,10 +646,29 @@ export interface DocWorkspaceServiceOptions {
   llmFetch?: typeof fetch;
   /** Per-batch embedding timeout in milliseconds (default 15_000). */
   embeddingTimeoutMs?: number;
+  /** Optional walk entry cap for document workspaces (default 5_000; injectable in tests). */
+  maxWalkEntries?: number;
+  /** Optional walk entry cap for notes vaults (default 50_000; injectable in tests). */
+  maxNotesWalkEntries?: number;
 }
 
 const EMBEDDING_BATCH_SIZE = 16;
 const DEFAULT_EMBEDDING_TIMEOUT_MS = 15_000;
+
+interface WalkedWorkspaceEntry {
+  relPath: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+  mtimeMs: number;
+  absPath: string;
+}
+
+interface WorkspaceWalkResult {
+  items: WalkedWorkspaceEntry[];
+  truncated: boolean;
+  maxEntries: number;
+}
 
 export class DocWorkspaceService {
   private readonly db: Database.Database;
@@ -640,6 +681,10 @@ export class DocWorkspaceService {
   private readonly versionBudgetBytes: number;
   private readonly llmFetch?: typeof fetch;
   private readonly embeddingTimeoutMs: number;
+  private maxWalkEntries: number;
+  private maxNotesWalkEntries: number;
+  /** Per-file async mutex keyed by `${workspaceId}\0${relPath}` to serialize save/create operations. */
+  private readonly fileLocks = new Map<string, Promise<unknown>>();
 
   private readonly watcherManager: WorkspaceWatcherManager;
   private readonly workspaceEventListeners = new Map<string, Set<(event: NoteVaultEvent) => void>>();
@@ -688,6 +733,8 @@ export class DocWorkspaceService {
     this.versionBudgetBytes = opts.versionBudgetBytes ?? DEFAULT_VERSION_BUDGET_BYTES;
     this.llmFetch = opts.llmFetch;
     this.embeddingTimeoutMs = opts.embeddingTimeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
+    this.maxWalkEntries = opts.maxWalkEntries ?? MAX_WORKSPACE_WALK_ENTRIES;
+    this.maxNotesWalkEntries = opts.maxNotesWalkEntries ?? MAX_NOTES_WALK_ENTRIES;
 
     this.watcherManager = new WorkspaceWatcherManager({
       ...(opts.watcherOptions ?? {}),
@@ -778,6 +825,56 @@ export class DocWorkspaceService {
     this.tagPathResolver = resolver;
   }
 
+  /** Test seam to adjust walk entry caps without creating tens of thousands of files. */
+  setWalkLimitsForTest(opts: { maxWalkEntries?: number; maxNotesWalkEntries?: number }): void {
+    if (opts.maxWalkEntries !== undefined) this.maxWalkEntries = opts.maxWalkEntries;
+    if (opts.maxNotesWalkEntries !== undefined) this.maxNotesWalkEntries = opts.maxNotesWalkEntries;
+  }
+
+  private walkOptionsForWorkspace(ws?: DocWorkspace | null): { maxEntries: number; maxDepth: number } {
+    if (ws?.kind === 'notes') {
+      return { maxEntries: this.maxNotesWalkEntries, maxDepth: MAX_NOTES_WALK_DEPTH };
+    }
+    return { maxEntries: this.maxWalkEntries, maxDepth: MAX_WORKSPACE_WALK_DEPTH };
+  }
+
+  private async withFileLock<T>(workspaceId: string, relPath: string, fn: () => Promise<T>): Promise<T> {
+    const key = `${workspaceId}\0${relPath}`;
+    const prev = this.fileLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.catch(() => undefined).then(() => gate);
+    this.fileLocks.set(key, tail);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.fileLocks.get(key) === tail) {
+        this.fileLocks.delete(key);
+      }
+    }
+  }
+
+  /**
+   * True when `absPath` falls inside a registered doc workspace (or the
+   * specified `restrictedWorkspaceId`) under a protected metadata path such as
+   * `.git/`, `.obsidian/`, `.worktrees/`, or `.pocketagent*`.
+   */
+  isProtectedPath(absPath: string, restrictedWorkspaceId?: string | null): boolean {
+    const existing = this.findContainingWorkspace(absPath, restrictedWorkspaceId);
+    if (existing && existing.relPath && isProtectedWorkspacePath(existing.relPath)) {
+      return true;
+    }
+    const target = this.findContainingWorkspaceForTarget(absPath, restrictedWorkspaceId);
+    if (target && target.relPath && isProtectedWorkspacePath(target.relPath)) {
+      return true;
+    }
+    return false;
+  }
+
   /**
    * PA-193: Walks current non-ignored files on disk inside `workspaceId`,
    * reusing the exact `.gitignore`, `.obsidian/`, `.git/`, `.worktrees/`, and
@@ -786,21 +883,17 @@ export class DocWorkspaceService {
   listWorkspaceDiskFiles(workspaceId: string): {
     workspace: DocWorkspace;
     realRoot: string;
-    items: Array<{
-      relPath: string;
-      name: string;
-      isDir: boolean;
-      size: number;
-      mtimeMs: number;
-      absPath: string;
-    }>;
+    items: WalkedWorkspaceEntry[];
+    truncated: boolean;
   } {
     const workspace = this.require(workspaceId);
     const realRoot = fs.realpathSync(workspace.path);
+    const walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(workspace));
     return {
       workspace,
       realRoot,
-      items: this.walkWorkspaceTree(realRoot),
+      items: walked.items,
+      truncated: walked.truncated,
     };
   }
 
@@ -1169,7 +1262,7 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError(`Workspace directory is not accessible: ${workspace.path}`);
     }
     const relPath = normalizeWorkspaceRelPath(relPathRaw);
-    assertNotProtectedObsidianPath(relPath);
+    assertNotProtectedWorkspacePath(relPath);
     const joined = relPath ? path.resolve(realRoot, ...relPath.split('/')) : realRoot;
     let realTarget: string;
     try {
@@ -1181,7 +1274,7 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError('Path escapes the document workspace');
     }
     const canonicalRel = path.relative(realRoot, realTarget).split(path.sep).filter(Boolean).join('/');
-    assertNotProtectedObsidianPath(canonicalRel);
+    assertNotProtectedWorkspacePath(canonicalRel);
     return { workspace, realRoot, absPath: realTarget, relPath: canonicalRel };
   }
 
@@ -1201,7 +1294,7 @@ export class DocWorkspaceService {
     if (!relPath) {
       throw new DocWorkspaceValidationError('Relative file path is required');
     }
-    assertNotProtectedObsidianPath(relPath);
+    assertNotProtectedWorkspacePath(relPath);
     const joined = path.resolve(realRoot, ...relPath.split('/'));
     if (!isContained(realRoot, joined)) {
       throw new DocWorkspaceValidationError('Path escapes the document workspace');
@@ -1223,7 +1316,7 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError('Path escapes the document workspace');
     }
     const canonicalRel = path.relative(realRoot, absPath).split(path.sep).filter(Boolean).join('/');
-    assertNotProtectedObsidianPath(canonicalRel);
+    assertNotProtectedWorkspacePath(canonicalRel);
     return { workspace, realRoot, absPath, relPath: canonicalRel };
   }
 
@@ -1371,15 +1464,16 @@ export class DocWorkspaceService {
 
   private seedBaselineFiles(workspaceId: string, realRoot: string): void {
     if (!this.isVersionStoreAvailable(workspaceId)) return;
-    let walked: ReturnType<DocWorkspaceService['walkWorkspaceTree']>;
+    const ws = this.get(workspaceId);
+    let walked: WorkspaceWalkResult;
     try {
-      walked = this.walkWorkspaceTree(realRoot);
+      walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(ws));
     } catch {
       return;
     }
     const now = Date.now();
     const dirs = new Set<string>();
-    for (const item of walked) {
+    for (const item of walked.items) {
       if (item.isDir) {
         dirs.add(item.relPath);
         continue;
@@ -2073,7 +2167,7 @@ export class DocWorkspaceService {
       return;
     }
 
-    const walked = this.walkWorkspaceTree(realRoot);
+    const walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(ws));
     const seenFiles = new Set<string>();
     const seenDirs = new Set<string>();
     const staleFiles: Array<{ relPath: string; forceHashCheck: boolean }> = [];
@@ -2093,7 +2187,7 @@ export class DocWorkspaceService {
         )
       : new Set<string>();
 
-    for (const item of walked) {
+    for (const item of walked.items) {
       if (item.isDir) {
         seenDirs.add(item.relPath);
         continue;
@@ -2200,40 +2294,48 @@ export class DocWorkspaceService {
     this.scanProgress.delete(workspaceId);
 
     // Prune deleted paths after processing new/renamed files so rename sha256 reuse succeeds first.
-    for (const oldRow of existingRows) {
-      if (!seenFiles.has(oldRow.rel_path)) {
-        // Check if this row was already pruned as a move by pruneMovedRowsWithSameHash.
-        const stillInDb = this.getDocFileRow(workspaceId, oldRow.rel_path);
-        if (stillInDb) {
-          if (this.isVersionStoreAvailable(workspaceId) && fs.existsSync(this.versionBlobPath(workspaceId, oldRow.sha256))) {
-            this.insertVersionRow({
-              workspaceId,
-              relPath: oldRow.rel_path,
-              sha256: oldRow.sha256,
-              prevSha256: oldRow.sha256,
-              fromRelPath: null,
-              size: oldRow.size,
-              actor: { kind: 'external' },
-              summary: `Moved to trash (${oldRow.rel_path})`,
-              tombstone: true,
+    // Never prune when the walk was truncated: unseen rows still exist on disk beyond the cap.
+    if (!walked.truncated) {
+      for (const oldRow of existingRows) {
+        if (!seenFiles.has(oldRow.rel_path)) {
+          // Check if this row was already pruned as a move by pruneMovedRowsWithSameHash.
+          const stillInDb = this.getDocFileRow(workspaceId, oldRow.rel_path);
+          if (stillInDb) {
+            if (this.isVersionStoreAvailable(workspaceId) && fs.existsSync(this.versionBlobPath(workspaceId, oldRow.sha256))) {
+              this.insertVersionRow({
+                workspaceId,
+                relPath: oldRow.rel_path,
+                sha256: oldRow.sha256,
+                prevSha256: oldRow.sha256,
+                fromRelPath: null,
+                size: oldRow.size,
+                actor: { kind: 'external' },
+                summary: `Moved to trash (${oldRow.rel_path})`,
+                tombstone: true,
+              });
+            }
+            this.db
+              .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?')
+              .run(workspaceId, oldRow.rel_path);
+            this.db
+              .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
+              .run(workspaceId, oldRow.rel_path);
+            batchEvents.push({
+              type: 'file_deleted',
+              vaultId: workspaceId,
+              path: oldRow.rel_path,
+              actor: 'external',
+              actorLabel: 'external',
+              changedAt: Date.now(),
             });
           }
-          this.db
-            .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?')
-            .run(workspaceId, oldRow.rel_path);
-          this.db
-            .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
-            .run(workspaceId, oldRow.rel_path);
-          batchEvents.push({
-            type: 'file_deleted',
-            vaultId: workspaceId,
-            path: oldRow.rel_path,
-            actor: 'external',
-            actorLabel: 'external',
-            changedAt: Date.now(),
-          });
         }
       }
+    } else {
+      this.logger?.warn(
+        { workspaceId, maxEntries: walked.maxEntries, seen: walked.items.length },
+        'workspace walk truncated; skipping missing-file prune to avoid false tombstones',
+      );
     }
 
     // Track external empty-directory additions/removals so the file tree stays in sync.
@@ -2284,26 +2386,25 @@ export class DocWorkspaceService {
 
   // ---- Directory Walk & Ignore Filtering ------------------------------------
 
-  private walkWorkspaceTree(realRoot: string): Array<{
-    relPath: string;
-    name: string;
-    isDir: boolean;
-    size: number;
-    mtimeMs: number;
-    absPath: string;
-  }> {
+  private walkWorkspaceTree(
+    realRoot: string,
+    opts?: { maxEntries?: number; maxDepth?: number },
+  ): WorkspaceWalkResult {
+    const maxEntries = opts?.maxEntries ?? this.maxWalkEntries;
+    const maxDepth = opts?.maxDepth ?? MAX_WORKSPACE_WALK_DEPTH;
     const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
-    const results: Array<{
-      relPath: string;
-      name: string;
-      isDir: boolean;
-      size: number;
-      mtimeMs: number;
-      absPath: string;
-    }> = [];
+    const results: WalkedWorkspaceEntry[] = [];
+    let truncated = false;
 
     const visit = (dirAbs: string, relPrefix: string, depth: number): void => {
-      if (depth > 16 || results.length >= MAX_WORKSPACE_WALK_ENTRIES) return;
+      if (depth > maxDepth) {
+        truncated = true;
+        return;
+      }
+      if (results.length >= maxEntries) {
+        truncated = true;
+        return;
+      }
       let dirents: fs.Dirent[];
       try {
         dirents = fs.readdirSync(dirAbs, { withFileTypes: true });
@@ -2316,12 +2417,15 @@ export class DocWorkspaceService {
       });
 
       for (const d of dirents) {
-        if (results.length >= MAX_WORKSPACE_WALK_ENTRIES) break;
         if (isIgnoredEntryName(d.name)) continue;
         if (d.isSymbolicLink()) continue;
         const relPath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
         const isDir = d.isDirectory();
         if (isGitIgnored(relPath, isDir)) continue;
+        if (results.length >= maxEntries) {
+          truncated = true;
+          break;
+        }
         const absPath = path.join(dirAbs, d.name);
         let stat: fs.Stats;
         try {
@@ -2341,7 +2445,7 @@ export class DocWorkspaceService {
     };
 
     visit(realRoot, '', 0);
-    return results;
+    return { items: results, truncated, maxEntries };
   }
 
   /**
@@ -2363,7 +2467,7 @@ export class DocWorkspaceService {
       };
     }
 
-    const walked = this.walkWorkspaceTree(realRoot);
+    const walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(workspace));
     const dbRows = this.db
       .prepare('SELECT * FROM doc_files WHERE workspace_id = ?')
       .all(workspaceId) as DocFileRow[];
@@ -2381,7 +2485,7 @@ export class DocWorkspaceService {
     let failedDocs = 0;
     let scannedDocs = 0;
 
-    for (const item of walked) {
+    for (const item of walked.items) {
       if (item.isDir) {
         entries.push({
           path: item.relPath,
@@ -2517,6 +2621,7 @@ export class DocWorkspaceService {
       entries,
       hasBrief,
       progress,
+      ...(walked.truncated ? { truncated: true, maxEntries: walked.maxEntries } : {}),
     };
   }
 
@@ -2673,10 +2778,10 @@ export class DocWorkspaceService {
     if (!match) return [];
 
     const { workspace, realRoot, realTarget } = match;
-    const walked = this.walkWorkspaceTree(realRoot);
+    const walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(workspace));
     const hits: string[] = [];
 
-    for (const item of walked) {
+    for (const item of walked.items) {
       if (hits.length >= maxHits) break;
       if (item.isDir) continue;
       if (!isContained(realTarget, item.absPath)) continue;
@@ -2979,9 +3084,9 @@ export class DocWorkspaceService {
     }
 
     // Directory rename: snapshot all contained files and record move versions.
-    const walkedChildren = this.walkWorkspaceTree(from.absPath);
+    const walkedChildren = this.walkWorkspaceTree(from.absPath, this.walkOptionsForWorkspace(from.workspace));
     const childBlobs: Array<{ oldRel: string; newRel: string; sha256: string; size: number }> = [];
-    for (const child of walkedChildren) {
+    for (const child of walkedChildren.items) {
       if (child.isDir) continue;
       const oldRel = `${from.relPath}/${child.relPath}`;
       const newRel = `${to.relPath}/${child.relPath}`;
@@ -3115,14 +3220,92 @@ export class DocWorkspaceService {
       return { path: relPath };
     }
 
-    // Directory delete: move every contained file to trash before removing directory.
-    const walkedChildren = this.walkWorkspaceTree(absPath);
+    // Directory delete: inspect EVERY entry on disk before removing anything.
+    // Never silently destroy hidden/protected folders (.obsidian/, .git/, .worktrees/),
+    // gitignored files, symlinks, oversized files, or entries past a walk cap without
+    // snapshotting them into the version store first.
+    const workspace = this.require(workspaceId);
+    const realRoot = fs.realpathSync(workspace.path);
+    const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
+    const { maxEntries } = this.walkOptionsForWorkspace(workspace);
+    const filesToSnapshot: Array<{ childRel: string; absPath: string; size: number }> = [];
+    let inspectedCount = 0;
+
+    const inspectDirForDelete = (dirAbs: string, relPrefix: string, depth: number): void => {
+      if (depth > 64) {
+        throw new DocWorkspaceValidationError(
+          `Cannot safely move folder "${relPath}" to Trash: directory nesting exceeds 64 levels.`,
+        );
+      }
+      let dirents: fs.Dirent[];
+      try {
+        dirents = fs.readdirSync(dirAbs, { withFileTypes: true });
+      } catch (err) {
+        throw new DocWorkspaceValidationError(
+          `Cannot read folder "${relPrefix}" before deleting: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      for (const d of dirents) {
+        inspectedCount++;
+        if (inspectedCount > maxEntries) {
+          throw new DocWorkspaceValidationError(
+            `Cannot safely move folder "${relPath}" to Trash: contains more than ${maxEntries} entries; delete smaller subfolders first.`,
+          );
+        }
+        const entryRel = `${relPrefix}/${d.name}`;
+        const entryAbs = path.join(dirAbs, d.name);
+        if (d.isSymbolicLink()) {
+          throw new DocWorkspaceValidationError(
+            `Cannot safely move folder "${relPath}" to Trash because it contains a symbolic link ("${entryRel}") that cannot be backed up.`,
+          );
+        }
+        let entryStat: fs.Stats;
+        try {
+          entryStat = fs.lstatSync(entryAbs);
+        } catch (err) {
+          throw new DocWorkspaceValidationError(
+            `Cannot inspect "${entryRel}" before deleting: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (entryStat.isSymbolicLink()) {
+          throw new DocWorkspaceValidationError(
+            `Cannot safely move folder "${relPath}" to Trash because it contains a symbolic link ("${entryRel}") that cannot be backed up.`,
+          );
+        }
+        if (isIgnoredEntryName(d.name)) {
+          throw new DocWorkspaceValidationError(
+            `Cannot safely move folder "${relPath}" to Trash because it contains protected/ignored item "${entryRel}" that would not be backed up.`,
+          );
+        }
+        const isDir = entryStat.isDirectory();
+        if (isGitIgnored(entryRel, isDir)) {
+          throw new DocWorkspaceValidationError(
+            `Cannot safely move folder "${relPath}" to Trash because it contains gitignored item "${entryRel}" that would not be backed up; remove or move it first.`,
+          );
+        }
+        if (isDir) {
+          inspectDirForDelete(entryAbs, entryRel, depth + 1);
+        } else if (entryStat.isFile()) {
+          if (entryStat.size > MAX_VERSION_BLOB_BYTES) {
+            throw new DocWorkspaceValidationError(
+              `Cannot safely move folder "${relPath}" to Trash because "${entryRel}" exceeds the maximum backup size (${MAX_VERSION_BLOB_BYTES} bytes).`,
+            );
+          }
+          filesToSnapshot.push({ childRel: entryRel, absPath: entryAbs, size: entryStat.size });
+        } else {
+          throw new DocWorkspaceValidationError(
+            `Cannot safely move folder "${relPath}" to Trash because it contains special file "${entryRel}" that cannot be backed up.`,
+          );
+        }
+      }
+    };
+
+    inspectDirForDelete(absPath, relPath, 0);
+
     const snapshots: Array<{ childRel: string; sha256: string; size: number }> = [];
-    for (const child of walkedChildren) {
-      if (child.isDir) continue;
-      const childRel = `${relPath}/${child.relPath}`;
+    for (const child of filesToSnapshot) {
       const blob = this.storeBlobFromFile(workspaceId, child.absPath);
-      snapshots.push({ childRel, sha256: blob.sha256, size: blob.size });
+      snapshots.push({ childRel: child.childRel, sha256: blob.sha256, size: blob.size });
     }
     fs.rmSync(absPath, { recursive: true, force: true });
     this.db
@@ -3332,11 +3515,11 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError('Target path for zip download must be a directory');
     }
 
-    const walked = this.walkWorkspaceTree(realRoot);
+    const walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(workspace));
     const filesMap: Record<string, Uint8Array> = {};
     let totalBytes = 0;
 
-    for (const item of walked) {
+    for (const item of walked.items) {
       if (item.isDir) continue;
       if (relPath && item.relPath !== relPath && !item.relPath.startsWith(`${relPath}/`)) continue;
       if (totalBytes + item.size > MAX_ZIP_TOTAL_BYTES) {
@@ -3892,7 +4075,7 @@ export class DocWorkspaceService {
     if (!match || !match.relPath) return null;
 
     const { workspace, relPath, realTarget } = match;
-    assertNotProtectedObsidianPath(relPath);
+    assertNotProtectedWorkspacePath(relPath);
     this.assertVersionStoreAvailable(workspace.id);
 
     if (!fs.existsSync(realTarget)) {
@@ -4026,47 +4209,52 @@ export class DocWorkspaceService {
   ): Promise<NoteDocumentResponse> {
     this.assertVersionStoreAvailable(workspaceId);
     const { absPath, relPath } = this.resolveCreatablePath(workspaceId, relPathRaw);
-    if (fs.existsSync(absPath)) {
-      throw new DocWorkspaceAlreadyExistsError(`File already exists: ${relPath}`);
-    }
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    try {
-      fs.writeFileSync(absPath, content, { encoding: 'utf8', flag: 'wx' });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+    return this.withFileLock(workspaceId, relPath, async () => {
+      if (fs.existsSync(absPath)) {
         throw new DocWorkspaceAlreadyExistsError(`File already exists: ${relPath}`);
       }
-      throw err;
-    }
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      try {
+        fs.writeFileSync(absPath, content, { encoding: 'utf8', flag: 'wx' });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new DocWorkspaceAlreadyExistsError(`File already exists: ${relPath}`);
+        }
+        throw err;
+      }
 
-    const version = await this.recordMutationAfterWrite(
-      {
-        workspaceId,
-        relPath,
-        existed: false,
-        prevSha256: null,
-        prevSize: 0,
-      },
-      absPath,
-      actor,
-    );
-    const stat = fs.statSync(absPath);
-    return {
-      path: relPath,
-      name: path.basename(relPath),
-      content,
-      version: version.sha256,
-      size: stat.size,
-      mtimeMs: Math.floor(stat.mtimeMs),
-      lastActor: this.resolveActorLabel(version.actor, version.chatId),
-      lastUpdatedAt: version.createdAt,
-    };
+      const version = await this.recordMutationAfterWrite(
+        {
+          workspaceId,
+          relPath,
+          existed: false,
+          prevSha256: null,
+          prevSize: 0,
+        },
+        absPath,
+        actor,
+      );
+      const stat = fs.statSync(absPath);
+      return {
+        path: relPath,
+        name: path.basename(relPath),
+        content,
+        version: version.sha256,
+        size: stat.size,
+        mtimeMs: Math.floor(stat.mtimeMs),
+        lastActor: this.resolveActorLabel(version.actor, version.chatId),
+        lastUpdatedAt: version.createdAt,
+      };
+    });
   }
 
   /**
    * PA-188: Saves an existing UTF-8 note with mandatory optimistic concurrency
-   * (`baseVersion`). Stale saves throw `DocWorkspaceConflictError` naming the
-   * actor and leave disk untouched.
+   * (`baseVersion`), serialized per file via `withFileLock` so two concurrent
+   * tabs with the same `baseVersion` cannot both pass. Writes in-place via
+   * `O_WRONLY | O_TRUNC | O_NOFOLLOW` (the pre-write content is already backed
+   * up in `<dataDir>/doc-workspaces/<id>/versions/`), preserving file mode and
+   * hard links and never leaving `*.save.*` temp files inside the vault/git.
    */
   async saveTextFile(
     workspaceId: string,
@@ -4075,52 +4263,62 @@ export class DocWorkspaceService {
     baseVersion: string,
     actor: DocMutationActor = 'user',
   ): Promise<SaveNoteResponse> {
-    const { absPath, relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
+    const { relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
     if (!relPath) throw new DocWorkspaceValidationError('File path is required');
-    const statBefore = fs.lstatSync(absPath);
-    if (!statBefore.isFile()) throw new DocWorkspaceValidationError('Requested path is not a file');
 
-    const snapshot = await this.checkBaseVersionAndSnapshot(absPath, {
-      baseVersion,
-      restrictedWorkspaceId: workspaceId,
-      requireBaseVersion: true,
-    });
-    if (!snapshot) {
-      throw new DocWorkspaceValidationError('Path is not inside this workspace');
-    }
+    return this.withFileLock(workspaceId, relPath, async () => {
+      // Re-resolve inside the lock in case a concurrent rename/delete occurred while waiting.
+      const resolved = this.resolveExistingPath(workspaceId, relPath);
+      const absPath = resolved.absPath;
+      const statBefore = fs.lstatSync(absPath);
+      if (!statBefore.isFile()) throw new DocWorkspaceValidationError('Requested path is not a file');
 
-    const bytes = Buffer.from(content, 'utf8');
-    const nextSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
-    if (snapshot.prevSha256 && nextSha256 === snapshot.prevSha256) {
+      const snapshot = await this.checkBaseVersionAndSnapshot(absPath, {
+        baseVersion,
+        restrictedWorkspaceId: workspaceId,
+        requireBaseVersion: true,
+      });
+      if (!snapshot) {
+        throw new DocWorkspaceValidationError('Path is not inside this workspace');
+      }
+
+      const bytes = Buffer.from(content, 'utf8');
+      const nextSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+      if (snapshot.prevSha256 && nextSha256 === snapshot.prevSha256) {
+        return {
+          ok: true,
+          path: relPath,
+          version: snapshot.prevSha256,
+          size: statBefore.size,
+          mtimeMs: Math.floor(statBefore.mtimeMs),
+          unchanged: true,
+        };
+      }
+
+      const fd = fs.openSync(absPath, fs.constants.O_WRONLY | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW);
+      try {
+        let offset = 0;
+        while (offset < bytes.length) {
+          const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+          if (written <= 0) break;
+          offset += written;
+        }
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      const recorded = await this.recordMutationAfterWrite(snapshot, absPath, actor);
+      const statAfter = fs.statSync(absPath);
       return {
         ok: true,
         path: relPath,
-        version: snapshot.prevSha256,
-        size: statBefore.size,
-        mtimeMs: Math.floor(statBefore.mtimeMs),
-        unchanged: true,
+        version: recorded.sha256,
+        size: statAfter.size,
+        mtimeMs: Math.floor(statAfter.mtimeMs),
+        versionId: recorded.id,
       };
-    }
-
-    const tmpPath = `${absPath}.save.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-    try {
-      fs.writeFileSync(tmpPath, bytes);
-      fs.renameSync(tmpPath, absPath);
-    } catch (err) {
-      fs.rmSync(tmpPath, { force: true });
-      throw err;
-    }
-
-    const recorded = await this.recordMutationAfterWrite(snapshot, absPath, actor);
-    const statAfter = fs.statSync(absPath);
-    return {
-      ok: true,
-      path: relPath,
-      version: recorded.sha256,
-      size: statAfter.size,
-      mtimeMs: Math.floor(statAfter.mtimeMs),
-      versionId: recorded.id,
-    };
+    });
   }
 
   /**
@@ -5792,8 +5990,8 @@ export class DocWorkspaceService {
       return;
     }
 
-    const walked = this.walkWorkspaceTree(realRoot);
-    const fileItems = walked.filter((item) => !item.isDir);
+    const walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(ws));
+    const fileItems = walked.items.filter((item) => !item.isDir);
     const dbRows = this.db
       .prepare('SELECT * FROM doc_files WHERE workspace_id = ?')
       .all(workspaceId) as DocFileRow[];
@@ -5849,16 +6047,18 @@ export class DocWorkspaceService {
       }
     }
 
-    for (const oldRow of dbRows) {
-      if (!seenPaths.has(oldRow.rel_path)) {
-        const stillInDb = this.getDocFileRow(workspaceId, oldRow.rel_path);
-        if (stillInDb) {
-          this.db
-            .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?')
-            .run(workspaceId, oldRow.rel_path);
-          this.db
-            .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
-            .run(workspaceId, oldRow.rel_path);
+    if (!walked.truncated) {
+      for (const oldRow of dbRows) {
+        if (!seenPaths.has(oldRow.rel_path)) {
+          const stillInDb = this.getDocFileRow(workspaceId, oldRow.rel_path);
+          if (stillInDb) {
+            this.db
+              .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?')
+              .run(workspaceId, oldRow.rel_path);
+            this.db
+              .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
+              .run(workspaceId, oldRow.rel_path);
+          }
         }
       }
     }
@@ -6026,7 +6226,7 @@ export class DocWorkspaceService {
     await this.syncWorkspaceIndexForSearch(workspaceId);
 
     const pathFilter = opts.path?.trim() ? normalizeWorkspaceRelPath(opts.path) : '';
-    if (pathFilter) assertNotProtectedObsidianPath(pathFilter);
+    if (pathFilter) assertNotProtectedWorkspacePath(pathFilter);
     const kindFilter = opts.kind;
     let tagFilter: string | null = null;
     if (opts.tag?.trim()) {
@@ -6373,7 +6573,7 @@ export class DocWorkspaceService {
     const query = opts.query.trim();
     const limit = Math.max(1, Math.min(50, Math.floor(opts.limit ?? 10)));
     const pathFilter = opts.path?.trim() ? normalizeWorkspaceRelPath(opts.path) : '';
-    if (pathFilter) assertNotProtectedObsidianPath(pathFilter);
+    if (pathFilter) assertNotProtectedWorkspacePath(pathFilter);
     const kindFilter = opts.kind;
 
     let tagFilter: string | null = null;

@@ -13639,6 +13639,17 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   background: var(--accent);
 }
 
+.vault-truncated-banner {
+  margin: 0 8px 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--warn, #b45309);
+  background: rgb(180 83 9 / 10%);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
 .vault-active-tag-bar {
   display: flex;
   align-items: center;

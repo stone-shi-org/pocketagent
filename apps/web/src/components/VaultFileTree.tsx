@@ -85,6 +85,9 @@ interface Props {
   activeTag?: string | null;
   tagMatchingPaths?: ReadonlySet<string> | null;
   onClearTagFilter?: () => void;
+  /** True when the vault exceeded the walk entry cap and listing was truncated. */
+  truncated?: boolean;
+  maxEntries?: number | null;
   onToggleTrash: () => void;
   onSelectFile: (path: string) => void;
   onCreateNote: (relPath: string) => Promise<void>;
@@ -105,6 +108,8 @@ export function VaultFileTree({
   activeTag = null,
   tagMatchingPaths = null,
   onClearTagFilter,
+  truncated = false,
+  maxEntries = null,
   onToggleTrash,
   onSelectFile,
   onCreateNote,
@@ -392,6 +397,12 @@ export function VaultFileTree({
           aria-label="Filter vault files"
         />
       </div>
+
+      {truncated && (
+        <div className="vault-truncated-banner" role="status">
+          Showing first {maxEntries ? maxEntries.toLocaleString() : entries.length.toLocaleString()} items — vault exceeds display limit.
+        </div>
+      )}
 
       {activeTag && (
         <div className="vault-active-tag-bar">

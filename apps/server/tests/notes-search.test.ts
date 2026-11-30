@@ -667,9 +667,18 @@ describe('Every agent surface returns labelled results from multiple vaults (PA-
       expect(String(readRes.data!.content)).toMatch(/<<<FILE note:Work\/Design\/NoteB\.md [0-9a-f]{16}>>>/);
       expect(String(readRes.data!.content)).toContain('Multi-vault search pipeline for work docs.');
 
-      // 5. read_note refuses `.obsidian/` and path traversal
+      // 5. read_note refuses `.obsidian/`, `.git/`, `.worktrees/`, `.pocketagent*`, and path traversal
       const obs = await callMcpTool(client, 'read_note', { vault: 'Work', path: '.obsidian/app.json' });
       expect(obs.isError).toBe(true);
+      const gitCfg = await callMcpTool(client, 'read_note', { vault: 'Work', path: '.git/config' });
+      expect(gitCfg.isError).toBe(true);
+      fs.mkdirSync(path.join(work.path, '.worktrees', 'branch1'), { recursive: true });
+      fs.writeFileSync(path.join(work.path, '.worktrees', 'branch1', 'secret.md'), 'secret');
+      const wt = await callMcpTool(client, 'read_note', { vault: 'Work', path: '.worktrees/branch1/secret.md' });
+      expect(wt.isError).toBe(true);
+      fs.writeFileSync(path.join(work.path, '.pocketagent-secret'), 'tok');
+      const paMeta = await callMcpTool(client, 'read_note', { vault: 'Work', path: '.pocketagent-secret' });
+      expect(paMeta.isError).toBe(true);
       const trav = await callMcpTool(client, 'read_note', { vault: 'Work', path: '../personal-vault/Ideas/NoteA.md' });
       expect(trav.isError).toBe(true);
     });

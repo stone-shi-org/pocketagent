@@ -31,9 +31,10 @@ import {
 import {
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
+  isProtectedWorkspacePath,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
-import { GitStatusTracker } from '../git/status.js';
+import { GitStatusTracker, SAFE_GIT_CONFIG_ARGS } from '../git/status.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import { readGitBranch, type ProjectService } from '../projects/index.js';
 import { buildChildEnv } from '../sessions/env.js';
@@ -352,6 +353,9 @@ export class NotesVaultService {
     try {
       await fsp.mkdir(targetPath);
     } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new NotesVaultError(`Target directory already exists: ${targetPath}`, 'already_exists');
+      }
       throw new NotesVaultError(
         `Could not create vault directory: ${err instanceof Error ? err.message : String(err)}`,
         'forbidden',
@@ -360,7 +364,7 @@ export class NotesVaultService {
 
     const targetReal = await fsp.realpath(targetPath);
     try {
-      await execFileAsync('git', ['init'], {
+      await execFileAsync('git', [...SAFE_GIT_CONFIG_ARGS, 'init'], {
         cwd: targetReal,
         env: buildChildEnv({ cwd: targetReal, overrides: { GIT_TERMINAL_PROMPT: '0' } }),
         timeout: GIT_INIT_TIMEOUT_MS,
@@ -384,10 +388,30 @@ export class NotesVaultService {
     const folderName = input.folderName ? sanitizeFolderName(input.folderName) : inferFolderNameFromRemote(remoteUrl);
     const targetPath = this.assertTargetPathSafe(parentReal, folderName);
 
+    // Atomically claim the directory with an exclusive mkdir before cloning so a
+    // failed clone can never `rm -rf` a directory a concurrent clone just created.
     try {
-      await execFileAsync('git', ['clone', '--', remoteUrl, targetPath], {
+      await fsp.mkdir(targetPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new NotesVaultError(`Target directory already exists: ${targetPath}`, 'already_exists');
+      }
+      throw new NotesVaultError(
+        `Could not create vault directory: ${err instanceof Error ? err.message : String(err)}`,
+        'forbidden',
+      );
+    }
+
+    try {
+      await execFileAsync('git', [...SAFE_GIT_CONFIG_ARGS, 'clone', '--', remoteUrl, targetPath], {
         cwd: parentReal,
-        env: buildChildEnv({ cwd: parentReal, overrides: { GIT_TERMINAL_PROMPT: '0' } }),
+        env: buildChildEnv({
+          cwd: parentReal,
+          overrides: {
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_SSH_COMMAND: 'ssh -o BatchMode=yes',
+          },
+        }),
         timeout: GIT_CLONE_TIMEOUT_MS,
       });
     } catch (err) {
@@ -397,7 +421,13 @@ export class NotesVaultService {
 
     const targetReal = await fsp.realpath(targetPath);
     const label = input.name?.trim() || folderName;
-    const vault = await this.registerVaultDirectory(targetReal, label, log);
+    let vault: NoteVaultInfo;
+    try {
+      vault = await this.registerVaultDirectory(targetReal, label, log);
+    } catch (err) {
+      await fsp.rm(targetReal, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    }
     (log ?? this.logger)?.warn(
       { vaultId: vault.id, name: vault.name, path: vault.path, mode: 'clone' },
       'notes vault cloned',
@@ -460,13 +490,24 @@ export class NotesVaultService {
       entries: files.entries,
       hasBrief: files.hasBrief,
       progress: files.progress,
+      ...(files.truncated ? { truncated: true, maxEntries: files.maxEntries } : {}),
     };
+  }
+
+  private runUnderSyncLock<T>(vaultId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.sync) {
+      return this.sync.withVaultWriteLock(vaultId, fn);
+    }
+    return fn();
   }
 
   async readNote(id: string, relPath: string): Promise<NoteDocumentResponse> {
     const ws = this.requireVaultDocWorkspace(id);
     if (isObsidianPath(relPath)) {
       throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
+    }
+    if (isProtectedWorkspacePath(relPath)) {
+      throw new DocWorkspaceValidationError(`Access to protected vault metadata path is not allowed: ${relPath}`);
     }
     return this.docWorkspaces.readTextFile(ws.id, relPath);
   }
@@ -476,7 +517,12 @@ export class NotesVaultService {
     if (isObsidianPath(relPath)) {
       throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
     }
-    return this.docWorkspaces.createTextFile(ws.id, relPath, content, 'user');
+    if (isProtectedWorkspacePath(relPath)) {
+      throw new DocWorkspaceValidationError(`Access to protected vault metadata path is not allowed: ${relPath}`);
+    }
+    return this.runUnderSyncLock(ws.id, () =>
+      this.docWorkspaces.createTextFile(ws.id, relPath, content, 'user'),
+    );
   }
 
   async saveNote(id: string, relPath: string, content: string, baseVersion: string): Promise<SaveNoteResponse> {
@@ -484,7 +530,12 @@ export class NotesVaultService {
     if (isObsidianPath(relPath)) {
       throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
     }
-    return this.docWorkspaces.saveTextFile(ws.id, relPath, content, baseVersion, 'user');
+    if (isProtectedWorkspacePath(relPath)) {
+      throw new DocWorkspaceValidationError(`Access to protected vault metadata path is not allowed: ${relPath}`);
+    }
+    return this.runUnderSyncLock(ws.id, () =>
+      this.docWorkspaces.saveTextFile(ws.id, relPath, content, baseVersion, 'user'),
+    );
   }
 
   /** PA-189: Returns live watcher status for a notes vault (throws 404 if not found). */
@@ -619,6 +670,7 @@ export class NotesVaultService {
     },
   ): Promise<NoteAttachmentUploadResponse> {
     const ws = this.requireVaultDocWorkspace(id);
+    return this.runUnderSyncLock(ws.id, async () => {
     let vaultReal: string;
     try {
       vaultReal = fs.realpathSync(ws.path);
@@ -700,6 +752,7 @@ export class NotesVaultService {
       mtimeMs: entry.mtimeMs,
       embedText,
     };
+    });
   }
 }
 

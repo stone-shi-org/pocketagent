@@ -201,6 +201,14 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
+  const runWithVaultLockIfNotes = async <T>(workspaceId: string, fn: () => Promise<T> | T): Promise<T> => {
+    const ws = app.pocket.docWorkspaces.get(workspaceId);
+    if (ws?.kind === 'notes' && app.pocket.notesSync) {
+      return app.pocket.notesSync.withVaultWriteLock(workspaceId, async () => fn());
+    }
+    return fn();
+  };
+
   app.post('/api/doc-workspaces/:id/files/mkdir', async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = DocFileMkdirRequest.safeParse(request.body);
@@ -208,7 +216,7 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
     try {
-      const result = app.pocket.docWorkspaces.mkdir(id, parsed.data.path);
+      const result = await runWithVaultLockIfNotes(id, () => app.pocket.docWorkspaces.mkdir(id, parsed.data.path));
       return noStore(reply).code(201).send({ ok: true, path: result.path });
     } catch (err) {
       return mapDocWorkspaceError(reply, err);
@@ -222,11 +230,11 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
     try {
-      const result = await app.pocket.docWorkspaces.rename(
-        id,
-        parsed.data.fromPath,
-        parsed.data.toPath,
-        { actor: 'user', baseVersion: parsed.data.baseVersion },
+      const result = await runWithVaultLockIfNotes(id, () =>
+        app.pocket.docWorkspaces.rename(id, parsed.data.fromPath, parsed.data.toPath, {
+          actor: 'user',
+          baseVersion: parsed.data.baseVersion,
+        }),
       );
       return noStore(reply).send({ ok: true, ...result });
     } catch (err) {
@@ -241,10 +249,12 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
       return badRequest(reply, 'Missing required path query parameter.');
     }
     try {
-      const result = await app.pocket.docWorkspaces.deleteFile(id, query.path, {
-        actor: 'user',
-        baseVersion: query.baseVersion,
-      });
+      const result = await runWithVaultLockIfNotes(id, () =>
+        app.pocket.docWorkspaces.deleteFile(id, query.path!, {
+          actor: 'user',
+          baseVersion: query.baseVersion,
+        }),
+      );
       return noStore(reply).send({ ok: true, path: result.path });
     } catch (err) {
       return mapDocWorkspaceError(reply, err);
@@ -313,10 +323,12 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
     try {
-      const response = await app.pocket.docWorkspaces.restoreVersion(id, versionId, {
-        actor: 'user',
-        target: parsed.data.target,
-      });
+      const response = await runWithVaultLockIfNotes(id, () =>
+        app.pocket.docWorkspaces.restoreVersion(id, versionId, {
+          actor: 'user',
+          target: parsed.data.target,
+        }),
+      );
       return noStore(reply).send(response);
     } catch (err) {
       return mapDocWorkspaceError(reply, err);
@@ -340,10 +352,12 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
     try {
-      const response = await app.pocket.docWorkspaces.restoreFromTrash(id, versionId, {
-        actor: 'user',
-        overwrite: parsed.data.overwrite,
-      });
+      const response = await runWithVaultLockIfNotes(id, () =>
+        app.pocket.docWorkspaces.restoreFromTrash(id, versionId, {
+          actor: 'user',
+          overwrite: parsed.data.overwrite,
+        }),
+      );
       return noStore(reply).send(response);
     } catch (err) {
       return mapDocWorkspaceError(reply, err);
@@ -357,12 +371,14 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
     try {
-      const response = await app.pocket.docWorkspaces.restoreFromTrash(id, {
-        versionId: parsed.data.versionId,
-        path: parsed.data.path,
-        overwrite: parsed.data.overwrite,
-        actor: 'user',
-      });
+      const response = await runWithVaultLockIfNotes(id, () =>
+        app.pocket.docWorkspaces.restoreFromTrash(id, {
+          versionId: parsed.data.versionId,
+          path: parsed.data.path,
+          overwrite: parsed.data.overwrite,
+          actor: 'user',
+        }),
+      );
       return noStore(reply).send(response);
     } catch (err) {
       return mapDocWorkspaceError(reply, err);

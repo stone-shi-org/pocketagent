@@ -30,7 +30,7 @@ import type { Db } from '../db/index.js';
 import { readMcpOwnedWork } from '../db/index.js';
 import type { Config } from '../config/index.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
-import type { DocWorkspaceService } from '../doc-workspaces/index.js';
+import { isProtectedWorkspacePath, type DocWorkspaceService } from '../doc-workspaces/index.js';
 import type { SessionManager } from '../sessions/manager.js';
 import type { SessionHistoryDeps } from '../sessions/history.js';
 import type { WorktreeService } from '../git/worktree.js';
@@ -1105,16 +1105,31 @@ export class PlannerChatService {
 
   /**
    * PA-190: Document workspaces / Notes vaults currently occupied by an
-   * in-flight Pocket Agent turn (either actively running or parked on an
-   * unanswered approval). Derived live on every call, never cached — mirrors
-   * `SessionManager.busyTreeRoots()`.
+   * in-flight Pocket Agent turn (either actively running, parked on an
+   * unanswered approval, or executing a mutating tool targeting a vault).
+   * Derived live on every call, never cached — mirrors `SessionManager.busyTreeRoots()`.
    */
   busyDocWorkspaceIds(): Set<string> {
     const busy = new Set<string>();
     for (const turn of this.inFlightTurns()) {
       if (turn.docWorkspaceId) busy.add(turn.docWorkspaceId);
     }
+    for (const [vaultId, count] of this.activeToolVaultCounts) {
+      if (count > 0) busy.add(vaultId);
+    }
     return busy;
+  }
+
+  private readonly activeToolVaultCounts = new Map<string, number>();
+  private vaultWriteLock: (<T>(vaultId: string, fn: () => Promise<T>) => Promise<T>) | null = null;
+
+  /**
+   * PA-190: Attach `NotesSyncService.withVaultWriteLock` so Pocket Agent turns
+   * and mutating tools targeting a Notes vault wait for any in-flight git sync /
+   * rebase before writing (preventing `git rebase --abort` from wiping writes).
+   */
+  attachVaultWriteLock(locker: <T>(vaultId: string, fn: () => Promise<T>) => Promise<T>): void {
+    this.vaultWriteLock = locker;
   }
 
   /**
@@ -2769,6 +2784,15 @@ export class PlannerChatService {
     this.turnPollChecksByChat.set(chat.id, new Map());
     this.checkBackInScheduledThisTurn.delete(chat.id);
     try {
+      // PA-190: `beginTurn` has already marked `chat.docWorkspaceId` busy so no
+      // new git sync can start; wait for any already in-flight sync/rebase on
+      // this vault to finish before the turn reads or mutates files.
+      if (chat.docWorkspaceId && this.vaultWriteLock) {
+        const docWs = this.opts.docWorkspaces?.get(chat.docWorkspaceId);
+        if (docWs?.kind === 'notes') {
+          await this.vaultWriteLock(docWs.id, async () => undefined);
+        }
+      }
       const modelId = this.resolveModelId(chat, opts.modelId);
       const workspacePath = this.workspacePathFor(chat);
 
@@ -4022,6 +4046,7 @@ export class PlannerChatService {
         const candidate = path.isAbsolute(p) ? path.resolve(p) : path.resolve(docWs.path, p);
         const match = this.opts.docWorkspaces?.findContainingWorkspaceForTarget(candidate, docWs.id) ?? null;
         if (!match || match.workspace.id !== docWs.id) return false;
+        if (match.relPath && isProtectedWorkspacePath(match.relPath)) return false;
         return allowRoot ? true : Boolean(match.relPath);
       };
       if (toolName === 'sheet_edit') {
@@ -4621,6 +4646,31 @@ export class PlannerChatService {
     };
   }
 
+  private collectTouchedNotesVaultIds(
+    tool: PlannerToolDefinition,
+    args: Record<string, unknown>,
+    chat: PlannerChat,
+  ): string[] {
+    if (tool.readOnly || !this.opts.docWorkspaces) return [];
+    const ids = new Set<string>();
+    const attached = chat.docWorkspaceId ? this.opts.docWorkspaces.get(chat.docWorkspaceId) : null;
+    if (attached?.kind === 'notes') {
+      ids.add(attached.id);
+    }
+
+    const baseDir = attached?.path ?? this.workspacePathFor(chat);
+    for (const key of ['path', 'file_path', 'outputPath', 'fromPath', 'toPath', 'cwd', 'source', 'destination']) {
+      const val = args[key];
+      if (typeof val !== 'string' || !val.trim()) continue;
+      const candidate = path.isAbsolute(val) ? path.resolve(val) : path.resolve(baseDir, val);
+      const match = this.opts.docWorkspaces.findContainingWorkspaceForTarget(candidate);
+      if (match?.workspace.kind === 'notes') {
+        ids.add(match.workspace.id);
+      }
+    }
+    return [...ids].sort();
+  }
+
   private async runTool(
     tool: PlannerToolDefinition,
     args: Record<string, unknown>,
@@ -4628,15 +4678,43 @@ export class PlannerChatService {
     signal?: AbortSignal,
     toolUseId?: string,
   ): Promise<{ content: string; isError: boolean; image?: PromptImage }> {
-    try {
-      const raw = await tool.execute(this.buildToolDeps(chat, signal, toolUseId), args);
-      if (typeof raw === 'object' && raw !== null && 'content' in raw) {
-        return { content: raw.content, isError: Boolean(raw.isError), ...(raw.image ? { image: raw.image } : {}) };
+    const execCore = async (): Promise<{ content: string; isError: boolean; image?: PromptImage }> => {
+      try {
+        const raw = await tool.execute(this.buildToolDeps(chat, signal, toolUseId), args);
+        if (typeof raw === 'object' && raw !== null && 'content' in raw) {
+          return { content: raw.content, isError: Boolean(raw.isError), ...(raw.image ? { image: raw.image } : {}) };
+        }
+        return { content: String(raw), isError: false };
+      } catch (err) {
+        this.opts.logger?.warn({ err, tool: tool.name, chat: chat.id }, 'planner tool execution failed');
+        return { content: `Error running tool "${tool.name}": ${(err as Error).message}`, isError: true };
       }
-      return { content: String(raw), isError: false };
-    } catch (err) {
-      this.opts.logger?.warn({ err, tool: tool.name, chat: chat.id }, 'planner tool execution failed');
-      return { content: `Error running tool "${tool.name}": ${(err as Error).message}`, isError: true };
+    };
+
+    const touchedVaultIds = this.collectTouchedNotesVaultIds(tool, args, chat);
+    if (touchedVaultIds.length === 0) {
+      return execCore();
+    }
+
+    for (const vid of touchedVaultIds) {
+      this.activeToolVaultCounts.set(vid, (this.activeToolVaultCounts.get(vid) ?? 0) + 1);
+    }
+    try {
+      const locker = this.vaultWriteLock;
+      if (!locker) return await execCore();
+      let wrapped: () => Promise<{ content: string; isError: boolean; image?: PromptImage }> = execCore;
+      for (let i = touchedVaultIds.length - 1; i >= 0; i--) {
+        const vid = touchedVaultIds[i]!;
+        const inner = wrapped;
+        wrapped = () => locker(vid, inner);
+      }
+      return await wrapped();
+    } finally {
+      for (const vid of touchedVaultIds) {
+        const next = (this.activeToolVaultCounts.get(vid) ?? 1) - 1;
+        if (next <= 0) this.activeToolVaultCounts.delete(vid);
+        else this.activeToolVaultCounts.set(vid, next);
+      }
     }
   }
 
