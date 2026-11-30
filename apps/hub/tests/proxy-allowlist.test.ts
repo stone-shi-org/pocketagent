@@ -233,4 +233,22 @@ describe('the proxy refuses without dialing the backend', () => {
     expect(backend.requests).toHaveLength(1);
     expect(backend.requests[0]?.url).toBe('/api/auth/hubs');
   });
+
+  it('proxies PA-190 notes sync, conflict, and worktree routes (including branch names with slashes in query)', () => {
+    for (const upstream of [
+      '/api/notes/vaults/v1/sync',
+      '/api/notes/vaults/v1/sync/conflicts',
+      '/api/notes/vaults/v1/sync/conflicts/resolve',
+      '/api/notes/vaults/v1/worktrees',
+      '/api/notes/vaults/v1/worktrees/diff?branch=reorg%2F2026-11',
+      '/api/notes/vaults/v1/worktrees/merge',
+      '/api/notes/vaults/v1/worktrees/discard',
+    ]) {
+      expect(resolveProxyTarget(`/h/dev01${upstream}`)).toEqual({
+        kind: 'proxy',
+        hostId: 'dev01',
+        upstreamPath: upstream,
+      });
+    }
+  });
 });

@@ -2389,7 +2389,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189)
+### Notes vaults (PA-188, PA-189, PA-190)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -2448,6 +2448,36 @@ autosave cancels and a `"Changed by [actor] at [time]"` banner offers **Reload**
 expanded folders, and degraded watcher status surfaces as a visible topbar pill/banner inside the
 vault and a badge in `NotesSection`. Deletes route through the doc version store tombstone so notes
 and folders are restorable from the vault's Trash view.
+
+**Per-vault git sync engine, conflicts, and opt-in worktrees (PA-190).**
+`apps/server/src/notes/sync.ts` (`NotesSyncService`, durable state in `note_vault_sync`) makes each
+Notes vault a git peer of Obsidian desktop/mobile clients (PocketAgent never acts as a WebDAV peer):
+it stages & commits local edits (ensuring `.worktrees/` is in `.git/info/exclude`), fetches, runs
+`pull --rebase` (or `--ff-only` when ahead is 0), and pushes the main branch on a configurable
+per-vault interval (default `300 s`, `0` = manual/post-turn only), after coding-agent or Pocket
+Agent turns that touched the vault, and on manual **Sync now** (`POST /api/notes/vaults/:id/sync`),
+with a **Pause sync** toggle (`PATCH /api/notes/vaults/:id`). Every `git` call is argv-only
+(`execFile`), runs with `buildChildEnv` (`POCKETAGENT_*` stripped, `GIT_TERMINAL_PROMPT=0`), uses
+the server user's existing SSH keys or credential helper (no new secret store), and re-validates
+the vault directory via `workspaces.resolveWorkspacePath` (realpath + containment). Agent-turn
+commits attribute the agent (`<agent> via PocketAgent` with session ID; `Pocket Agent (<name>)`
+with chat ID, separating unrelated human dirty edits), while human edits use the configured git
+identity. Sync never runs mid-turn: occupancy is derived live from `sessions.busyTreeRoots()`
+(`treeRootOf` keeps `<vault>` and `<vault>/.worktrees/<branch>` independent) and
+`plannerChats.busyDocWorkspaceIds()` (covering turns parked on unanswered approvals), coordinated
+with `RunQueue`; busy syncs defer (`waitingForTurn: true`) and wake immediately on idle. On rebase
+conflict, the rebase is aborted immediately (`git rebase --abort`), sync pauses with
+`state: 'conflict'`, both local & remote sides are exposed via
+`GET /api/notes/vaults/:id/sync/conflicts`, nothing auto-resolves, and
+`POST /api/notes/vaults/:id/sync/conflicts/resolve` creates a clean 2-parent merge commit
+(`git merge --no-commit --no-ff <remoteSha>` + explicit human/agent-assisted per-file choices) so
+the subsequent push is a pure fast-forward (**no force-push, ever**). Auth/push failures appear
+directly in `VaultSyncStatus.lastError` with git's own stderr message (shown in `NotesSection` rows
+and the `NotesVaultPage` header/popover) rather than noisy log lines. Opt-in vault reorganizations
+(`apps/server/src/notes/worktrees.ts`, `GET/POST /api/notes/vaults/:id/worktrees`, `/worktrees/diff`,
+`/worktrees/merge`, `/worktrees/discard`) run in `.worktrees/<branch>`, are never pushed by the sync
+loop, preview commits + unified diff (`VaultWorktreeMergeDialog.tsx`), and merge into main followed
+by reindex and sync.
 
 ### The composer's fourth row
 
@@ -4211,6 +4241,18 @@ These are load-bearing. Several were bugs first.
   overwritten or silently merged when outside edits arrive (even if typing begins mid-reload fetch).
   Asserted in `apps/server/tests/notes-watcher.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
   `apps/web/src/notes/cursor.test.ts`, and `apps/web/src/notes/live-reload.test.ts`.
+- **Notes git sync never runs mid-turn, never force-pushes, never auto-resolves conflicts, and
+  never pushes opt-in `.worktrees/*` branches** (PA-190). `NotesSyncService`
+  (`apps/server/src/notes/sync.ts`) derives live occupancy from `sessions.busyTreeRoots()` +
+  `plannerChats.busyDocWorkspaceIds()` and coordinates with `RunQueue` so sync defers whenever a
+  coding session or Pocket Agent turn occupies the main vault tree (while linked worktrees remain
+  independent via `treeRootOf`). `assertNoForcePushArgv` rejects `-f`/`--force`/
+  `--force-with-lease`/`+refspec`/`--all`/`--branches`/`--mirror`, and sync pushes only `HEAD` on
+  the main vault checkout (`findWorktreeRoot(vaultRealPath) === null`). Rebase conflicts abort
+  immediately (`git rebase --abort`), pause sync, preserve both sides, and resolve via explicit
+  per-file human/agent choices into a 2-parent merge commit. Asserted in
+  `apps/server/tests/notes-sync.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
+  `apps/web/src/notes/live-reload.test.ts`, and `apps/web/src/notes/sync-format.test.ts`.
 - **The browser never supplies an executable or argv.** Adoption and resume both take their
   `cwd` from the server-validated target. **PA-68 extends this to installing one**, which is the
   sharpest case yet: `POST /api/agents/install` takes an id out of a closed set plus an *action*

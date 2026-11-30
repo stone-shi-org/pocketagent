@@ -25,6 +25,8 @@ import { readGitBranch } from '../projects/index.js';
 import { buildChildEnv } from '../sessions/env.js';
 import { isContained, WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
 import { isObsidianPath, readObsidianVaultConfig } from './obsidian-config.js';
+import type { NotesSyncService } from './sync.js';
+import type { NotesWorktreeService } from './worktrees.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -130,6 +132,8 @@ export class NotesVaultService {
   private readonly dataDirReal: string;
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   private readonly gitStatus: GitStatusTracker;
+  private sync: NotesSyncService | null = null;
+  private vaultWorktrees: NotesWorktreeService | null = null;
 
   constructor(opts: NotesVaultServiceOptions) {
     this.workspaces = opts.workspaces;
@@ -144,6 +148,16 @@ export class NotesVaultService {
     this.dataDirReal = dataDirReal;
     this.logger = opts.logger;
     this.gitStatus = new GitStatusTracker(opts.gitStatusTtlMs);
+  }
+
+  /** PA-190: Attach git sync and worktree services once `RunQueue` and `PlannerChatService` exist. */
+  attachSyncServices(sync: NotesSyncService, vaultWorktrees: NotesWorktreeService): void {
+    this.sync = sync;
+    this.vaultWorktrees = vaultWorktrees;
+  }
+
+  invalidateGitStatus(realPath: string): void {
+    this.gitStatus.invalidate(realPath);
   }
 
   /** Canonical paths of every registered notes vault (for ProjectService exclusion). */
@@ -171,6 +185,11 @@ export class NotesVaultService {
     const gitBranch = isRepo ? await readGitBranch(realPath) : null;
     const gitStatus = isRepo ? await this.gitStatus.get(realPath) : null;
     const obsidianConfig = readObsidianVaultConfig(realPath);
+    const syncStatus = this.sync ? this.sync.getSyncStatusSnapshot(ws.id) : undefined;
+    const worktreeCount =
+      isRepo && this.vaultWorktrees
+        ? await this.vaultWorktrees.countWorktrees(realPath)
+        : undefined;
 
     return {
       id: ws.id,
@@ -183,6 +202,8 @@ export class NotesVaultService {
       indexMode: ws.indexMode ?? (ws.indexEnabled ? 'keyword' : 'off'),
       ...(ws.indexStatus ? { indexStatus: ws.indexStatus } : {}),
       watcherStatus: ws.watcherStatus ?? this.docWorkspaces.getWatcherStatus(ws.id),
+      ...(syncStatus ? { syncStatus } : {}),
+      ...(worktreeCount !== undefined ? { worktreeCount } : {}),
       autoApproveEdits: ws.autoApproveEdits,
       inboxDir: ws.inboxDir,
       versionStoreAvailable: ws.versionStoreAvailable ?? true,
@@ -274,6 +295,9 @@ export class NotesVaultService {
         },
         log,
       );
+      if (this.sync) {
+        await this.sync.getSyncStatus(ws.id, true).catch(() => undefined);
+      }
       return this.toVaultInfo(ws);
     } catch (err) {
       if (!alreadyRoot) {
@@ -368,6 +392,17 @@ export class NotesVaultService {
       },
       log,
     );
+    if (
+      this.sync &&
+      (patch.syncPaused !== undefined || patch.syncIntervalSeconds !== undefined)
+    ) {
+      await this.sync.updateSettings(id, {
+        ...(patch.syncPaused !== undefined ? { paused: patch.syncPaused } : {}),
+        ...(patch.syncIntervalSeconds !== undefined
+          ? { intervalSeconds: patch.syncIntervalSeconds }
+          : {}),
+      });
+    }
     return this.toVaultInfo(updated);
   }
 

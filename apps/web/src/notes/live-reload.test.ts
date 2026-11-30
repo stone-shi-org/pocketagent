@@ -174,4 +174,50 @@ describe('classifyVaultEvent (PA-189)', () => {
       classifyVaultEvent({ type: 'watcher_status', vaultId: 'v1', status: degraded }, baseState),
     ).toEqual([{ kind: 'update_watcher_status', status: degraded }]);
   });
+
+  it('handles PA-190 sync_status, worktrees_changed, and connected.syncStatus events', () => {
+    const syncStatus = {
+      state: 'conflict' as const,
+      paused: true,
+      intervalSeconds: 300,
+      hasRemote: true,
+      remoteName: 'origin',
+      upstreamRef: 'origin/main',
+      ahead: 1,
+      behind: 1,
+      dirtyCount: 0,
+      lastSyncAt: 1_700_000_000_000,
+      lastAttemptAt: 1_700_000_005_000,
+      lastError: 'Sync conflict in 1 file',
+      waitingForTurn: false,
+      conflict: null,
+    };
+    expect(
+      classifyVaultEvent({ type: 'sync_status', vaultId: 'v1', status: syncStatus }, baseState),
+    ).toEqual([{ kind: 'update_sync_status', status: syncStatus }]);
+
+    expect(
+      classifyVaultEvent({ type: 'worktrees_changed', vaultId: 'v1', changedAt: 1_700_000_006_000 }, baseState),
+    ).toEqual([{ kind: 'refresh_worktrees' }]);
+
+    const watcherStatus: VaultWatcherStatus = {
+      state: 'watching',
+      mode: 'per_dir',
+      watchedDirs: 3,
+      rescanIntervalMs: 15_000,
+      errorCode: null,
+      message: null,
+      lastScanAt: 1_700_000_000_000,
+      degradedSince: null,
+    };
+    expect(
+      classifyVaultEvent(
+        { type: 'connected', vaultId: 'v1', watcherStatus, syncStatus },
+        baseState,
+      ),
+    ).toEqual([
+      { kind: 'update_watcher_status', status: watcherStatus },
+      { kind: 'update_sync_status', status: syncStatus },
+    ]);
+  });
 });

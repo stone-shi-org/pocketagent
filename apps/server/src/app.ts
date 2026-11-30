@@ -103,6 +103,8 @@ import {
 import { PlannerChatService } from './planner/chats.js';
 import { DocWorkspaceService, type DocWorkspaceServiceOptions } from './doc-workspaces/index.js';
 import { NotesVaultService } from './notes/vaults.js';
+import { NotesSyncService } from './notes/sync.js';
+import { NotesWorktreeService } from './notes/worktrees.js';
 import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
@@ -228,6 +230,12 @@ export interface BuildAppOptions {
   enableDocWorkspaceWatchers?: boolean;
   /** PA-189: watcher timing and `fs.watch` injection seam for tests. */
   docWorkspaceWatcherOptions?: DocWorkspaceServiceOptions['watcherOptions'];
+  /** PA-190: enable background Notes vault git sync interval loop (default true). */
+  enableNotesSync?: boolean;
+  /** PA-190: Notes git sync interval sweep tick in ms (test seam). */
+  notesSyncSweepTickMs?: number;
+  /** PA-190: extra env overrides for Notes git subprocesses (test seam). */
+  notesSyncGitEnv?: Record<string, string>;
   /** PA-137: tests drive the retention sweep by hand. */
   disableAttachmentRetention?: boolean;
   /** PA-137: tests shorten the Telegram album window. */
@@ -831,6 +839,31 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
   });
 
+  // PA-190 (Notes 3): per-vault git sync engine and opt-in worktree merge service.
+  // Constructed after `plannerChats` and `webhooks` so it shares `webhooks.runQueue`
+  // and derives live turn occupancy from both `sessions` and `plannerChats`.
+  const notesSync = new NotesSyncService({
+    db,
+    workspaces,
+    docWorkspaces,
+    sessions,
+    plannerChats,
+    runQueue: webhooks.runQueue,
+    enableInterval: options.enableNotesSync ?? true,
+    ...(options.notesSyncSweepTickMs !== undefined ? { sweepTickMs: options.notesSyncSweepTickMs } : {}),
+    ...(options.notesSyncGitEnv ? { gitEnvOverrides: options.notesSyncGitEnv } : {}),
+    onGitChanged: (vaultRealPath) => notesVaults.invalidateGitStatus(vaultRealPath),
+    logger: app.log,
+  });
+  const notesWorktrees = new NotesWorktreeService({
+    docWorkspaces,
+    worktrees,
+    sync: notesSync,
+    sessions,
+    onGitChanged: (vaultRealPath) => notesVaults.invalidateGitStatus(vaultRealPath),
+  });
+  notesVaults.attachSyncServices(notesSync, notesWorktrees);
+
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
     const merged = new Map<string, QueuedRunSummary[]>();
     for (const source of [webhooks.queuedByTree(), promptQueue.queuedByTree()]) {
@@ -890,6 +923,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     plannerWorkspacesRoot,
     docWorkspaces,
     notesVaults,
+    notesSync,
+    notesWorktrees,
     plannerChats,
     plannerMemory,
     mcpRegistry,
@@ -968,6 +1003,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // prompts, since `PromptQueueService` has already registered itself with the
   // shared queue above.
   webhooks.init();
+
+  // PA-190: wire live turn-completion / idle hooks and start interval sync sweep.
+  notesSync.init();
 
   // No reconciliation needed at boot — a due workspace is simply discovered
   // on the first tick, whenever the server last shut down.
@@ -1224,6 +1262,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   app.addHook('onClose', async () => {
+    notesSync.stop();
     docWorkspaces.close();
     usage.stop();
     attachmentStaging.stop();

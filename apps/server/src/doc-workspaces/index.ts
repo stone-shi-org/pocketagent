@@ -756,6 +756,11 @@ export class DocWorkspaceService {
     };
   }
 
+  /** PA-190: Publishes a vault-scoped event (e.g. `sync_status`, `worktrees_changed`) to SSE subscribers. */
+  publishWorkspaceEvent(workspaceId: string, event: NoteVaultEvent): void {
+    this.emitWorkspaceEvent(workspaceId, event);
+  }
+
   private emitWorkspaceEvent(workspaceId: string, event: NoteVaultEvent): void {
     const scoped = this.workspaceEventListeners.get(workspaceId);
     if (scoped) {

@@ -47,6 +47,179 @@ export const ObsidianVaultConfig = z.object({
 });
 export type ObsidianVaultConfig = z.infer<typeof ObsidianVaultConfig>;
 
+/**
+ * PA-190 (Notes 3): Per-vault git sync engine status, conflict details, and
+ * opt-in worktree merge DTOs.
+ */
+export const VaultSyncState = z.enum([
+  'idle',
+  'syncing',
+  'paused',
+  'conflict',
+  'error',
+  'no_remote',
+]);
+export type VaultSyncState = z.infer<typeof VaultSyncState>;
+
+export const VaultSyncConflictFileStatus = z.enum(['modified', 'added', 'deleted']);
+export type VaultSyncConflictFileStatus = z.infer<typeof VaultSyncConflictFileStatus>;
+
+export const VaultSyncConflictFileSummary = z.object({
+  path: z.string(),
+  localStatus: VaultSyncConflictFileStatus,
+  remoteStatus: VaultSyncConflictFileStatus,
+  isBinary: z.boolean(),
+});
+export type VaultSyncConflictFileSummary = z.infer<typeof VaultSyncConflictFileSummary>;
+
+export const VaultSyncConflictSummary = z.object({
+  detectedAt: z.number().int(),
+  branch: z.string(),
+  upstream: z.string(),
+  localHeadSha: z.string(),
+  remoteSha: z.string(),
+  baseSha: z.string().nullable(),
+  files: z.array(VaultSyncConflictFileSummary),
+});
+export type VaultSyncConflictSummary = z.infer<typeof VaultSyncConflictSummary>;
+
+export const VaultSyncStatus = z.object({
+  state: VaultSyncState,
+  paused: z.boolean(),
+  /** Automatic sync interval in seconds (`0` disables interval sync; default 300). */
+  intervalSeconds: z.number().int().min(0),
+  hasRemote: z.boolean(),
+  remoteName: z.string().nullable(),
+  upstreamRef: z.string().nullable(),
+  ahead: z.number().int().nonnegative(),
+  behind: z.number().int().nonnegative(),
+  dirtyCount: z.number().int().nonnegative(),
+  lastSyncAt: z.number().int().nullable(),
+  lastAttemptAt: z.number().int().nullable(),
+  lastError: z.string().nullable(),
+  /** True when a sync trigger was deferred because an agent or chat is mid-turn in the vault tree. */
+  waitingForTurn: z.boolean(),
+  conflict: VaultSyncConflictSummary.nullable(),
+});
+export type VaultSyncStatus = z.infer<typeof VaultSyncStatus>;
+
+export const VaultSyncConflictFileDetail = VaultSyncConflictFileSummary.extend({
+  localContent: z.string().nullable(),
+  remoteContent: z.string().nullable(),
+  baseContent: z.string().nullable(),
+  diskContent: z.string().nullable(),
+  truncated: z.boolean().optional(),
+});
+export type VaultSyncConflictFileDetail = z.infer<typeof VaultSyncConflictFileDetail>;
+
+export const VaultSyncConflictsResponse = z.object({
+  vaultId: z.string(),
+  conflict: VaultSyncConflictSummary.nullable(),
+  files: z.array(VaultSyncConflictFileDetail),
+});
+export type VaultSyncConflictsResponse = z.infer<typeof VaultSyncConflictsResponse>;
+
+export const VaultSyncConflictResolutionChoice = z.enum([
+  'local',
+  'remote',
+  'disk',
+  'custom',
+  'delete',
+]);
+export type VaultSyncConflictResolutionChoice = z.infer<typeof VaultSyncConflictResolutionChoice>;
+
+export const VaultSyncConflictFileResolution = z.object({
+  path: z.string().trim().min(1).max(1024),
+  choice: VaultSyncConflictResolutionChoice,
+  content: z.string().optional(),
+});
+export type VaultSyncConflictFileResolution = z.infer<typeof VaultSyncConflictFileResolution>;
+
+export const ResolveVaultSyncConflictsRequest = z.object({
+  resolutions: z.array(VaultSyncConflictFileResolution).min(1),
+  resumeSync: z.boolean().optional(),
+});
+export type ResolveVaultSyncConflictsRequest = z.infer<typeof ResolveVaultSyncConflictsRequest>;
+
+export const TriggerVaultSyncResponse = z.object({
+  ok: z.literal(true),
+  syncStatus: VaultSyncStatus,
+});
+export type TriggerVaultSyncResponse = z.infer<typeof TriggerVaultSyncResponse>;
+
+export const VaultWorktreeInfo = z.object({
+  cwd: z.string(),
+  branch: z.string(),
+  headSha: z.string(),
+  aheadOfMain: z.number().int().nonnegative(),
+  dirtyCount: z.number().int().nonnegative(),
+  hasActiveSession: z.boolean(),
+});
+export type VaultWorktreeInfo = z.infer<typeof VaultWorktreeInfo>;
+
+export const VaultWorktreesResponse = z.object({
+  mainBranch: z.string().nullable(),
+  worktrees: z.array(VaultWorktreeInfo),
+});
+export type VaultWorktreesResponse = z.infer<typeof VaultWorktreesResponse>;
+
+export const CreateVaultWorktreeRequest = z.object({
+  branchName: z.string().trim().min(1).max(160),
+});
+export type CreateVaultWorktreeRequest = z.infer<typeof CreateVaultWorktreeRequest>;
+
+export const VaultWorktreeCommitSummary = z.object({
+  sha: z.string(),
+  shortSha: z.string(),
+  subject: z.string(),
+  author: z.string(),
+  committedAt: z.number().int(),
+});
+export type VaultWorktreeCommitSummary = z.infer<typeof VaultWorktreeCommitSummary>;
+
+export const VaultWorktreeDiffFile = z.object({
+  path: z.string(),
+  oldPath: z.string().optional(),
+  status: z.enum(['added', 'modified', 'deleted', 'renamed']),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+  isBinary: z.boolean(),
+});
+export type VaultWorktreeDiffFile = z.infer<typeof VaultWorktreeDiffFile>;
+
+export const VaultWorktreeDiffResponse = z.object({
+  mainBranch: z.string(),
+  branch: z.string(),
+  cwd: z.string(),
+  commits: z.array(VaultWorktreeCommitSummary),
+  dirtyFiles: z.array(z.string()),
+  files: z.array(VaultWorktreeDiffFile),
+  patch: z.string(),
+  truncated: z.boolean(),
+});
+export type VaultWorktreeDiffResponse = z.infer<typeof VaultWorktreeDiffResponse>;
+
+export const MergeVaultWorktreeRequest = z.object({
+  branch: z.string().trim().min(1).max(160),
+  removeWorktree: z.boolean().optional(),
+  commitDirty: z.boolean().optional(),
+});
+export type MergeVaultWorktreeRequest = z.infer<typeof MergeVaultWorktreeRequest>;
+
+export const MergeVaultWorktreeResponse = z.object({
+  ok: z.literal(true),
+  mergedBranch: z.string(),
+  mainBranch: z.string(),
+  worktreeRemoved: z.boolean(),
+  syncStatus: VaultSyncStatus,
+});
+export type MergeVaultWorktreeResponse = z.infer<typeof MergeVaultWorktreeResponse>;
+
+export const DiscardVaultWorktreeRequest = z.object({
+  branch: z.string().trim().min(1).max(160),
+});
+export type DiscardVaultWorktreeRequest = z.infer<typeof DiscardVaultWorktreeRequest>;
+
 export const NoteVaultInfo = z.object({
   id: z.string(),
   name: z.string(),
@@ -58,6 +231,8 @@ export const NoteVaultInfo = z.object({
   indexMode: DocWorkspaceIndexMode,
   indexStatus: DocWorkspaceIndexStatus.optional(),
   watcherStatus: VaultWatcherStatus.optional(),
+  syncStatus: VaultSyncStatus.optional(),
+  worktreeCount: z.number().int().nonnegative().optional(),
   autoApproveEdits: z.boolean(),
   inboxDir: z.string(),
   versionStoreAvailable: z.boolean(),
@@ -114,6 +289,14 @@ export const UpdateVaultRequest = z.object({
   indexMode: DocWorkspaceIndexMode.optional(),
   autoApproveEdits: z.boolean().optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
+  syncPaused: z.boolean().optional(),
+  syncIntervalSeconds: z
+    .number()
+    .int()
+    .refine((v) => v === 0 || (v >= 30 && v <= 86_400), {
+      message: 'Sync interval must be 0 (manual only) or between 30 and 86400 seconds.',
+    })
+    .optional(),
 });
 export type UpdateVaultRequest = z.infer<typeof UpdateVaultRequest>;
 
@@ -181,6 +364,7 @@ export const NoteVaultConnectedEvent = z.object({
   type: z.literal('connected'),
   vaultId: z.string(),
   watcherStatus: VaultWatcherStatus,
+  syncStatus: VaultSyncStatus.optional(),
 });
 export type NoteVaultConnectedEvent = z.infer<typeof NoteVaultConnectedEvent>;
 
@@ -244,6 +428,20 @@ export const NoteVaultResyncEvent = z.object({
 });
 export type NoteVaultResyncEvent = z.infer<typeof NoteVaultResyncEvent>;
 
+export const NoteVaultSyncStatusEvent = z.object({
+  type: z.literal('sync_status'),
+  vaultId: z.string(),
+  status: VaultSyncStatus,
+});
+export type NoteVaultSyncStatusEvent = z.infer<typeof NoteVaultSyncStatusEvent>;
+
+export const NoteVaultWorktreesChangedEvent = z.object({
+  type: z.literal('worktrees_changed'),
+  vaultId: z.string(),
+  changedAt: z.number().int(),
+});
+export type NoteVaultWorktreesChangedEvent = z.infer<typeof NoteVaultWorktreesChangedEvent>;
+
 export const NoteVaultEvent = z.discriminatedUnion('type', [
   NoteVaultConnectedEvent,
   NoteVaultFileChangedEvent,
@@ -252,6 +450,8 @@ export const NoteVaultEvent = z.discriminatedUnion('type', [
   NoteVaultTreeChangedEvent,
   NoteVaultWatcherStatusEvent,
   NoteVaultResyncEvent,
+  NoteVaultSyncStatusEvent,
+  NoteVaultWorktreesChangedEvent,
 ]);
 export type NoteVaultEvent = z.infer<typeof NoteVaultEvent>;
 

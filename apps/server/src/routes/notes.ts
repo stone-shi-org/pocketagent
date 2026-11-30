@@ -2,10 +2,15 @@ import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import {
   CreateNoteRequest,
   CreateVaultRequest,
+  CreateVaultWorktreeRequest,
+  DiscardVaultWorktreeRequest,
+  MergeVaultWorktreeRequest,
+  ResolveVaultSyncConflictsRequest,
   SaveNoteRequest,
   UpdateVaultRequest,
   type NoteVaultListResponse,
   type RescanVaultResponse,
+  type TriggerVaultSyncResponse,
 } from '@pocketagent/protocol';
 import {
   DocVersionConflictError,
@@ -13,7 +18,9 @@ import {
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
 } from '../doc-workspaces/index.js';
+import { NotesSyncError } from '../notes/sync.js';
 import { NotesVaultError } from '../notes/vaults.js';
+import { NotesWorktreeError } from '../notes/worktrees.js';
 import { auditConfigChange } from './shared.js';
 import { openSseStream } from './sse.js';
 
@@ -52,6 +59,39 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
               ? 422
               : 400;
     return reply.code(status).send({ error: { code: err.code, message: err.message } });
+  }
+  if (err instanceof NotesSyncError) {
+    const status =
+      err.code === 'not_found'
+        ? 404
+        : err.code === 'forbidden'
+          ? 403
+          : err.code === 'vault_busy' || err.code === 'conflict' || err.code === 'no_conflict'
+            ? 409
+            : err.code === 'git_failed'
+              ? 422
+              : 400;
+    return reply.code(status).send({
+      error: { code: err.code, message: err.message, ...(err.details ?? {}) },
+    });
+  }
+  if (err instanceof NotesWorktreeError) {
+    const status =
+      err.code === 'not_found'
+        ? 404
+        : err.code === 'already_exists' ||
+            err.code === 'branch_exists' ||
+            err.code === 'worktree_busy' ||
+            err.code === 'worktree_dirty' ||
+            err.code === 'vault_conflict' ||
+            err.code === 'merge_conflict'
+          ? 409
+          : err.code === 'git_failed'
+            ? 422
+            : 400;
+    return reply.code(status).send({
+      error: { code: err.code, message: err.message, ...(err.details ?? {}) },
+    });
   }
   throw err;
 }
@@ -241,10 +281,12 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       stream.write(event);
     });
 
+    const syncStatus = app.pocket.notesSync.getSyncStatusSnapshot(id);
     stream.write({
       type: 'connected',
       vaultId: id,
       watcherStatus,
+      syncStatus,
     });
   });
 
@@ -258,6 +300,152 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       const watcherStatus = await app.pocket.notesVaults.rescanVault(id);
       const response: RescanVaultResponse = { ok: true, watcherStatus };
       return noStore(reply).send(response);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-190 (Notes 3): Git sync & conflicts -------------------------------
+
+  app.get('/api/notes/vaults/:id/sync', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const status = await app.pocket.notesSync.getSyncStatus(id, true);
+      return noStore(reply).send(status);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/sync', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const syncStatus = await app.pocket.notesSync.syncVault(id, 'manual');
+      const response: TriggerVaultSyncResponse = { ok: true, syncStatus };
+      return noStore(reply).send(response);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/sync/conflicts', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const conflicts = await app.pocket.notesSync.getConflicts(id);
+      return noStore(reply).send(conflicts);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/sync/conflicts/resolve', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = ResolveVaultSyncConflictsRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const syncStatus = await app.pocket.notesSync.resolveConflicts(id, parsed.data);
+      auditConfigChange(request, 'notes vault sync conflict resolved', {
+        vaultId: id,
+        files: parsed.data.resolutions.map((r) => ({ path: r.path, choice: r.choice })),
+        resumeSync: parsed.data.resumeSync !== false,
+      });
+      const response: TriggerVaultSyncResponse = { ok: true, syncStatus };
+      return noStore(reply).send(response);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-190 (Notes 3): Opt-in vault worktrees & merge ---------------------
+
+  app.get('/api/notes/vaults/:id/worktrees', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const res = await app.pocket.notesWorktrees.listWorktrees(id);
+      return noStore(reply).send(res);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/worktrees', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = CreateVaultWorktreeRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const worktree = await app.pocket.notesWorktrees.createWorktree(id, parsed.data.branchName);
+      auditConfigChange(request, 'notes vault worktree created', {
+        vaultId: id,
+        branch: worktree.branch,
+        cwd: worktree.cwd,
+      });
+      return noStore(reply).code(201).send(worktree);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/worktrees/diff', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { branch?: string };
+    if (!query.branch || !query.branch.trim()) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required branch query parameter.' },
+      });
+    }
+    try {
+      const diff = await app.pocket.notesWorktrees.diffWorktree(id, query.branch);
+      return noStore(reply).send(diff);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/worktrees/merge', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = MergeVaultWorktreeRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesWorktrees.mergeWorktree(id, parsed.data);
+      auditConfigChange(request, 'notes vault worktree merged', {
+        vaultId: id,
+        branch: result.mergedBranch,
+        mainBranch: result.mainBranch,
+        worktreeRemoved: result.worktreeRemoved,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/worktrees/discard', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = DiscardVaultWorktreeRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      await app.pocket.notesWorktrees.discardWorktree(id, parsed.data.branch);
+      auditConfigChange(request, 'notes vault worktree discarded', {
+        vaultId: id,
+        branch: parsed.data.branch,
+      });
+      return reply.code(204).send();
     } catch (err) {
       return mapNotesError(reply, err);
     }

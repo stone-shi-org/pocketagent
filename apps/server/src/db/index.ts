@@ -292,6 +292,29 @@ export const CHAT_READ_MARKS_DDL = `
  */
 export const CHAT_READ_MARKS_EPOCH_KEY = 'chat_read_marks_epoch';
 
+/**
+ * PA-190 (Notes 3): Durable per-vault git sync settings and status (paused,
+ * interval, last sync/attempt, ahead/behind, last error, and conflict snapshot).
+ */
+export const NOTE_VAULT_SYNC_DDL = `
+  CREATE TABLE IF NOT EXISTS note_vault_sync (
+    vault_id          TEXT PRIMARY KEY REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    paused            INTEGER NOT NULL DEFAULT 0,
+    interval_seconds  INTEGER NOT NULL DEFAULT 300,
+    state             TEXT NOT NULL DEFAULT 'idle',
+    last_sync_at      INTEGER,
+    last_attempt_at   INTEGER,
+    last_error        TEXT,
+    ahead             INTEGER NOT NULL DEFAULT 0,
+    behind            INTEGER NOT NULL DEFAULT 0,
+    dirty_count       INTEGER NOT NULL DEFAULT 0,
+    remote_name       TEXT,
+    upstream_ref      TEXT,
+    conflict_json     TEXT,
+    updated_at        INTEGER NOT NULL
+  );
+`;
+
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -1791,6 +1814,9 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE doc_workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'documents';
   `,
+
+  // PA-190 (Notes 3): per-vault git sync settings, status, and conflict snapshot.
+  NOTE_VAULT_SYNC_DDL,
 ];
 
 /**
@@ -2377,6 +2403,8 @@ export function openDatabase(databasePath: string): Db {
   if (docWorkspaceColumns.size > 0 && !docWorkspaceColumns.has('kind')) {
     db.exec("ALTER TABLE doc_workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'documents'");
   }
+  // PA-190 (Notes 3), same positional-migration hazard: ensure `note_vault_sync` exists.
+  db.exec(NOTE_VAULT_SYNC_DDL);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');
@@ -4021,4 +4049,96 @@ export function pruneOldSessions(db: Db, keep: number): number {
           )`,
     )
     .run(keep).changes;
+}
+
+export interface NoteVaultSyncRow {
+  vault_id: string;
+  paused: number;
+  interval_seconds: number;
+  state: string;
+  last_sync_at: number | null;
+  last_attempt_at: number | null;
+  last_error: string | null;
+  ahead: number;
+  behind: number;
+  dirty_count: number;
+  remote_name: string | null;
+  upstream_ref: string | null;
+  conflict_json: string | null;
+  updated_at: number;
+}
+
+export function readNoteVaultSync(db: Db, vaultId: string): NoteVaultSyncRow | null {
+  const row = db
+    .prepare('SELECT * FROM note_vault_sync WHERE vault_id = ?')
+    .get(vaultId) as NoteVaultSyncRow | undefined;
+  return row ?? null;
+}
+
+export function upsertNoteVaultSync(db: Db, row: NoteVaultSyncRow): void {
+  db.prepare(
+    `INSERT INTO note_vault_sync (
+      vault_id, paused, interval_seconds, state, last_sync_at, last_attempt_at,
+      last_error, ahead, behind, dirty_count, remote_name, upstream_ref,
+      conflict_json, updated_at
+    ) VALUES (
+      @vault_id, @paused, @interval_seconds, @state, @last_sync_at, @last_attempt_at,
+      @last_error, @ahead, @behind, @dirty_count, @remote_name, @upstream_ref,
+      @conflict_json, @updated_at
+    )
+    ON CONFLICT(vault_id) DO UPDATE SET
+      paused = excluded.paused,
+      interval_seconds = excluded.interval_seconds,
+      state = excluded.state,
+      last_sync_at = excluded.last_sync_at,
+      last_attempt_at = excluded.last_attempt_at,
+      last_error = excluded.last_error,
+      ahead = excluded.ahead,
+      behind = excluded.behind,
+      dirty_count = excluded.dirty_count,
+      remote_name = excluded.remote_name,
+      upstream_ref = excluded.upstream_ref,
+      conflict_json = excluded.conflict_json,
+      updated_at = excluded.updated_at`,
+  ).run(row);
+}
+
+export function updateNoteVaultSyncSettings(
+  db: Db,
+  vaultId: string,
+  patch: { paused?: boolean; intervalSeconds?: number },
+  now = Date.now(),
+): NoteVaultSyncRow {
+  const existing = readNoteVaultSync(db, vaultId);
+  const paused = patch.paused !== undefined ? (patch.paused ? 1 : 0) : (existing?.paused ?? 0);
+  const intervalSeconds =
+    patch.intervalSeconds !== undefined
+      ? patch.intervalSeconds
+      : (existing?.interval_seconds ?? 300);
+  let state = existing?.state ?? 'idle';
+  if (state !== 'conflict' && state !== 'syncing' && state !== 'no_remote') {
+    if (paused === 1) {
+      state = 'paused';
+    } else if (state === 'paused') {
+      state = existing?.last_error ? 'error' : 'idle';
+    }
+  }
+  const next: NoteVaultSyncRow = {
+    vault_id: vaultId,
+    paused,
+    interval_seconds: intervalSeconds,
+    state,
+    last_sync_at: existing?.last_sync_at ?? null,
+    last_attempt_at: existing?.last_attempt_at ?? null,
+    last_error: existing?.last_error ?? null,
+    ahead: existing?.ahead ?? 0,
+    behind: existing?.behind ?? 0,
+    dirty_count: existing?.dirty_count ?? 0,
+    remote_name: existing?.remote_name ?? null,
+    upstream_ref: existing?.upstream_ref ?? null,
+    conflict_json: existing?.conflict_json ?? null,
+    updated_at: now,
+  };
+  upsertNoteVaultSync(db, next);
+  return next;
 }

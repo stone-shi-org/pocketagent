@@ -7,19 +7,31 @@ import type {
   NoteVaultEvent,
   NoteVaultInfo,
   NoteVersionConflictDetail,
+  VaultSyncStatus,
   VaultWatcherStatus,
+  VaultWorktreeInfo,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { renderMarkdown } from '../agent/markdown.js';
+import { ConfirmDialog } from '../components/ConfirmDialog.js';
+import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDialog.js';
 import { Icon } from '../components/Icon.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
+import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree } from '../components/VaultFileTree.js';
+import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
 import { useHostApi } from '../hosts/HostContext.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
 import { preserveCursorPosition } from '../notes/cursor.js';
 import { parseFrontmatter, type FrontmatterProperty } from '../notes/frontmatter.js';
 import { classifyVaultEvent } from '../notes/live-reload.js';
 import { extractEmbeddedNotePaths } from '../notes/note-markdown.js';
+import {
+  describeVaultSyncBadge,
+  formatAheadBehind,
+  formatRelativeSyncTime,
+  SYNC_INTERVAL_OPTIONS,
+} from '../notes/sync-format.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
 import {
   headingSlug,
@@ -115,6 +127,15 @@ export function NotesVaultPage({
   const [deletedNotice, setDeletedNotice] = useState<{ actorLabel: string; changedAt: number } | null>(null);
   const [watcherStatus, setWatcherStatus] = useState<VaultWatcherStatus | null>(null);
   const [rescanning, setRescanning] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<VaultSyncStatus | null>(null);
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const [conflictDialogOpen, setConflictDialogOpen] = useState(false);
+  const [worktrees, setWorktrees] = useState<VaultWorktreeInfo[]>([]);
+  const [createWorktreeOpen, setCreateWorktreeOpen] = useState(false);
+  const [mergeBranch, setMergeBranch] = useState<string | null>(null);
+  const [confirmDiscardBranch, setConfirmDiscardBranch] = useState<string | null>(null);
+  const [syncActionError, setSyncActionError] = useState<string | null>(null);
   const [pendingHeading, setPendingHeading] = useState<string | null>(null);
   const [embeddedNotes, setEmbeddedNotes] = useState<Map<string, string>>(() => new Map());
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
@@ -142,6 +163,15 @@ export function NotesVaultPage({
   compareOpenRef.current = compareOpen;
   modeRef.current = mode;
 
+  const loadWorktrees = useCallback(async () => {
+    try {
+      const res = await api.listVaultWorktrees(vaultId);
+      setWorktrees(res.worktrees);
+    } catch {
+      // Non-fatal if vault is not a git repo.
+    }
+  }, [api, vaultId]);
+
   const loadTree = useCallback(async () => {
     try {
       const [treeRes, trashRes] = await Promise.all([
@@ -151,6 +181,9 @@ export function NotesVaultPage({
       setVault(treeRes.vault);
       if (treeRes.vault.watcherStatus) {
         setWatcherStatus(treeRes.vault.watcherStatus);
+      }
+      if (treeRes.vault.syncStatus) {
+        setSyncStatus(treeRes.vault.syncStatus);
       }
       setEntries(treeRes.entries);
       setTrashEntries(trashRes.entries);
@@ -166,6 +199,14 @@ export function NotesVaultPage({
       setLoadingTree(false);
     }
   }, [api, vaultId, onApiError, onBack]);
+
+  useEffect(() => {
+    void api
+      .getVaultSyncStatus(vaultId)
+      .then((s) => setSyncStatus(s))
+      .catch(() => undefined);
+    void loadWorktrees();
+  }, [api, vaultId, loadWorktrees]);
 
   const scheduleTreeRefresh = useCallback(() => {
     if (treeRefreshTimerRef.current) {
@@ -533,6 +574,15 @@ export function NotesVaultPage({
             setVault((prev) => (prev ? { ...prev, watcherStatus: action.status } : prev));
             break;
 
+          case 'update_sync_status':
+            setSyncStatus(action.status);
+            setVault((prev) => (prev ? { ...prev, syncStatus: action.status } : prev));
+            break;
+
+          case 'refresh_worktrees':
+            void loadWorktrees();
+            break;
+
           case 'refresh_tree':
             scheduleTreeRefresh();
             break;
@@ -612,6 +662,7 @@ export function NotesVaultPage({
     [
       cancelDebounce,
       fetchCompareDiskContent,
+      loadWorktrees,
       onSelectNote,
       reloadActiveNoteInPlace,
       scheduleTreeRefresh,
@@ -983,6 +1034,74 @@ export function NotesVaultPage({
     }
   };
 
+  const handleSyncNow = async (): Promise<void> => {
+    if (syncingNow) return;
+    setSyncingNow(true);
+    setSyncActionError(null);
+    try {
+      const res = await api.syncVaultNow(vaultId);
+      setSyncStatus(res.syncStatus);
+      setVault((prev) => (prev ? { ...prev, syncStatus: res.syncStatus } : prev));
+    } catch (err) {
+      onApiError(err);
+      setSyncActionError(err instanceof ApiError ? err.message : 'Could not sync vault.');
+    } finally {
+      setSyncingNow(false);
+    }
+  };
+
+  const handleTogglePauseSync = async (): Promise<void> => {
+    const nextPaused = !(syncStatus?.paused ?? false);
+    setSyncActionError(null);
+    try {
+      const updated = await api.updateVault(vaultId, { syncPaused: nextPaused });
+      setVault(updated);
+      if (updated.syncStatus) setSyncStatus(updated.syncStatus);
+    } catch (err) {
+      onApiError(err);
+      setSyncActionError(err instanceof ApiError ? err.message : 'Could not update sync pause state.');
+    }
+  };
+
+  const handleIntervalChange = async (seconds: number): Promise<void> => {
+    setSyncActionError(null);
+    try {
+      const updated = await api.updateVault(vaultId, { syncIntervalSeconds: seconds });
+      setVault(updated);
+      if (updated.syncStatus) setSyncStatus(updated.syncStatus);
+    } catch (err) {
+      onApiError(err);
+      setSyncActionError(err instanceof ApiError ? err.message : 'Could not update sync interval.');
+    }
+  };
+
+  const handleDiscardWorktree = async (branch: string): Promise<void> => {
+    setSyncActionError(null);
+    try {
+      await api.discardVaultWorktree(vaultId, { branch });
+      setConfirmDiscardBranch(null);
+      await loadWorktrees();
+    } catch (err) {
+      onApiError(err);
+      setSyncActionError(err instanceof ApiError ? err.message : 'Could not discard worktree.');
+    }
+  };
+
+  const handleAskAgentResolvePocket = async (prompt: string): Promise<void> => {
+    if (!vault) return;
+    setConflictDialogOpen(false);
+    void navigator.clipboard?.writeText(prompt).catch(() => undefined);
+    await handleNewPocketChatHere();
+  };
+
+  const handleAskAgentResolveCoding = (cwd: string, prompt: string): void => {
+    setConflictDialogOpen(false);
+    void navigator.clipboard?.writeText(prompt).catch(() => undefined);
+    onComposeInVault(cwd);
+  };
+
+  const syncBadge = describeVaultSyncBadge(syncStatus);
+
   const parsedFrontmatter = useMemo(() => parseFrontmatter(markdownSource), [markdownSource]);
 
   const renderedHtml = useMemo(() => {
@@ -1041,6 +1160,122 @@ export function NotesVaultPage({
         </div>
 
         <span className="spacer" />
+
+        {vault?.isGitRepo && syncBadge && (
+          <div className="notes-sync-anchor">
+            <button
+              type="button"
+              className={`notes-sync-pill tone-${syncBadge.tone}`}
+              onClick={() => setSyncPopoverOpen((v) => !v)}
+              aria-expanded={syncPopoverOpen}
+              title={syncBadge.title}
+            >
+              <Icon name="rotate" size={13} className={syncStatus?.state === 'syncing' || syncingNow ? 'spin' : undefined} />
+              <span>{syncBadge.label}</span>
+              {syncBadge.aheadBehind && (
+                <span className="notes-sync-ab">{syncBadge.aheadBehind}</span>
+              )}
+            </button>
+            {syncPopoverOpen && syncStatus && (
+              <>
+                <div
+                  className="menu-backdrop"
+                  onClick={() => setSyncPopoverOpen(false)}
+                  role="presentation"
+                />
+                <div className="notes-sync-popover" role="dialog" aria-label="Git sync status">
+                  <div className="notes-sync-popover-head">
+                    <strong>Git sync</strong>
+                    <span className={`notes-sync-badge tone-${syncBadge.tone}`}>
+                      {syncBadge.label}
+                    </span>
+                  </div>
+                  <dl className="notes-sync-meta">
+                    <div>
+                      <dt>Last sync</dt>
+                      <dd>{formatRelativeSyncTime(syncStatus.lastSyncAt)}</dd>
+                    </div>
+                    <div>
+                      <dt>Ahead / behind</dt>
+                      <dd>{formatAheadBehind(syncStatus.ahead, syncStatus.behind) ?? 'In sync'}</dd>
+                    </div>
+                    {syncStatus.upstreamRef && (
+                      <div>
+                        <dt>Upstream</dt>
+                        <dd>
+                          <code>{syncStatus.upstreamRef}</code>
+                        </dd>
+                      </div>
+                    )}
+                    {syncStatus.dirtyCount > 0 && (
+                      <div>
+                        <dt>Local changes</dt>
+                        <dd>{syncStatus.dirtyCount} uncommitted</dd>
+                      </div>
+                    )}
+                  </dl>
+
+                  {syncStatus.lastError && (
+                    <div className="notes-sync-error-box" role="alert">
+                      {syncStatus.lastError}
+                    </div>
+                  )}
+
+                  <div className="notes-sync-popover-controls">
+                    <button
+                      type="button"
+                      className="notes-btn small primary"
+                      disabled={syncingNow || syncStatus.state === 'syncing'}
+                      onClick={() => void handleSyncNow()}
+                    >
+                      <Icon name="rotate" size={14} />
+                      <span>{syncingNow || syncStatus.state === 'syncing' ? 'Syncing…' : 'Sync now'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      onClick={() => void handleTogglePauseSync()}
+                    >
+                      <Icon name={syncStatus.paused ? 'play' : 'stop'} size={13} />
+                      <span>{syncStatus.paused ? 'Resume sync' : 'Pause sync'}</span>
+                    </button>
+                    {syncStatus.state === 'conflict' && (
+                      <button
+                        type="button"
+                        className="notes-btn small danger"
+                        onClick={() => {
+                          setSyncPopoverOpen(false);
+                          setConflictDialogOpen(true);
+                        }}
+                      >
+                        Resolve conflicts…
+                      </button>
+                    )}
+                  </div>
+
+                  <label className="notes-sync-interval-field">
+                    <span>Auto-sync interval</span>
+                    <select
+                      value={syncStatus.intervalSeconds}
+                      onChange={(e) => void handleIntervalChange(Number(e.target.value))}
+                    >
+                      {SYNC_INTERVAL_OPTIONS.map((opt) => (
+                        <option key={opt.seconds} value={opt.seconds}>
+                          {opt.label}
+                        </option>
+                      ))}
+                      {!SYNC_INTERVAL_OPTIONS.some((o) => o.seconds === syncStatus.intervalSeconds) && (
+                        <option value={syncStatus.intervalSeconds}>
+                          Every {syncStatus.intervalSeconds}s
+                        </option>
+                      )}
+                    </select>
+                  </label>
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
         {watcherStatus?.state === 'degraded' && (
           <button
@@ -1112,6 +1347,40 @@ export function NotesVaultPage({
                   >
                     New Pocket Agent chat in vault
                   </button>
+                  {vault.isGitRepo && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setActionsMenuOpen(false);
+                          void handleSyncNow();
+                        }}
+                      >
+                        Sync now
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setActionsMenuOpen(false);
+                          void handleTogglePauseSync();
+                        }}
+                      >
+                        {syncStatus?.paused ? 'Resume sync' : 'Pause sync'}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setActionsMenuOpen(false);
+                          setCreateWorktreeOpen(true);
+                        }}
+                      >
+                        Reorganize in worktree…
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     role="menuitem"
@@ -1147,6 +1416,108 @@ export function NotesVaultPage({
             <Icon name="rotate" size={14} />
             <span>{rescanning ? 'Scanning…' : 'Scan & retry'}</span>
           </button>
+        </div>
+      )}
+
+      {syncStatus?.state === 'conflict' && (
+        <div className="notes-sync-banner conflict" role="alert">
+          <div className="notes-sync-banner-text">
+            <strong>
+              Git sync paused — conflict in {syncStatus.conflict?.files.length ?? 0}{' '}
+              {(syncStatus.conflict?.files.length ?? 0) === 1 ? 'file' : 'files'}
+            </strong>
+            <span>
+              Rebase was aborted safely so neither edit was lost. Review both sides or ask an agent
+              to reconcile them.
+            </span>
+          </div>
+          <div className="notes-sync-banner-actions">
+            <button
+              type="button"
+              className="notes-btn small primary"
+              onClick={() => setConflictDialogOpen(true)}
+            >
+              Resolve conflicts…
+            </button>
+          </div>
+        </div>
+      )}
+
+      {syncStatus?.state === 'error' && syncStatus.lastError && (
+        <div className="notes-sync-banner error" role="alert">
+          <div className="notes-sync-banner-text">
+            <strong>Git sync failed</strong>
+            <span className="notes-sync-error-inline">{syncStatus.lastError}</span>
+          </div>
+          <div className="notes-sync-banner-actions">
+            <button
+              type="button"
+              className="notes-btn small"
+              disabled={syncingNow}
+              onClick={() => void handleSyncNow()}
+            >
+              <Icon name="rotate" size={14} />
+              <span>{syncingNow ? 'Syncing…' : 'Retry sync'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {syncActionError && (
+        <div className="notes-sync-banner error" role="alert">
+          <div className="notes-sync-banner-text">
+            <span>{syncActionError}</span>
+          </div>
+          <button
+            type="button"
+            className="round-btn plain"
+            onClick={() => setSyncActionError(null)}
+            aria-label="Dismiss error"
+          >
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+      )}
+
+      {worktrees.length > 0 && (
+        <div className="notes-worktree-bar" role="region" aria-label="Vault reorganization worktrees">
+          <span className="notes-worktree-bar-label">
+            <Icon name="branch" size={14} />
+            <span>Reorganization worktrees (local only, never auto-pushed):</span>
+          </span>
+          <div className="notes-worktree-bar-list">
+            {worktrees.map((wt) => (
+              <div key={wt.branch} className="notes-worktree-chip">
+                <code>{wt.branch}</code>
+                <span className="notes-worktree-meta">
+                  +{wt.aheadOfMain} {wt.aheadOfMain === 1 ? 'commit' : 'commits'}
+                  {wt.dirtyCount > 0 ? ` · ${wt.dirtyCount} uncommitted` : ''}
+                </span>
+                <button
+                  type="button"
+                  className="notes-btn small primary"
+                  onClick={() => setMergeBranch(wt.branch)}
+                >
+                  Review &amp; merge…
+                </button>
+                <button
+                  type="button"
+                  className="notes-btn small"
+                  onClick={() => onComposeInVault(wt.cwd)}
+                >
+                  Open chat
+                </button>
+                <button
+                  type="button"
+                  className="notes-btn small danger"
+                  onClick={() => setConfirmDiscardBranch(wt.branch)}
+                  title="Discard worktree and delete local branch"
+                >
+                  Discard
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -1447,6 +1818,69 @@ export function NotesVaultPage({
           </section>
         )}
       </div>
+
+      {conflictDialogOpen && vault && (
+        <VaultConflictDialog
+          vaultId={vault.id}
+          vaultName={vault.name}
+          vaultPath={vault.path}
+          onResolved={(status) => {
+            setSyncStatus(status);
+            setVault((prev) => (prev ? { ...prev, syncStatus: status } : prev));
+            setConflictDialogOpen(false);
+            scheduleTreeRefresh();
+            void syncActiveNoteWithDisk();
+          }}
+          onAskCodingAgent={handleAskAgentResolveCoding}
+          onAskPocketAgent={(prompt) => void handleAskAgentResolvePocket(prompt)}
+          onClose={() => setConflictDialogOpen(false)}
+          onApiError={onApiError}
+        />
+      )}
+
+      {createWorktreeOpen && vault && (
+        <CreateVaultWorktreeDialog
+          vaultId={vault.id}
+          vaultName={vault.name}
+          onCreated={(wt, openChat) => {
+            setCreateWorktreeOpen(false);
+            void loadWorktrees();
+            if (openChat) {
+              onComposeInVault(wt.cwd);
+            }
+          }}
+          onClose={() => setCreateWorktreeOpen(false)}
+          onApiError={onApiError}
+        />
+      )}
+
+      {mergeBranch && vault && (
+        <VaultWorktreeMergeDialog
+          vaultId={vault.id}
+          branch={mergeBranch}
+          onMerged={(res) => {
+            setMergeBranch(null);
+            setSyncStatus(res.syncStatus);
+            setVault((prev) => (prev ? { ...prev, syncStatus: res.syncStatus } : prev));
+            void loadWorktrees();
+            scheduleTreeRefresh();
+            void syncActiveNoteWithDisk();
+          }}
+          onClose={() => setMergeBranch(null)}
+          onApiError={onApiError}
+        />
+      )}
+
+      {confirmDiscardBranch && (
+        <ConfirmDialog
+          title={`Discard worktree "${confirmDiscardBranch}"?`}
+          body={`This permanently removes .worktrees/${confirmDiscardBranch.replace(/\//g, '-')} and deletes its local branch. Any unmerged commits on that branch will be lost.`}
+          confirmLabel="Discard worktree"
+          danger
+          onCancel={() => setConfirmDiscardBranch(null)}
+          onConfirm={() => void handleDiscardWorktree(confirmDiscardBranch)}
+        />
+      )}
     </div>
   );
 }

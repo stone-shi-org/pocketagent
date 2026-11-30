@@ -1,4 +1,9 @@
-import type { NoteVaultEvent, NoteVersionConflictDetail, VaultWatcherStatus } from '@pocketagent/protocol';
+import type {
+  NoteVaultEvent,
+  NoteVersionConflictDetail,
+  VaultSyncStatus,
+  VaultWatcherStatus,
+} from '@pocketagent/protocol';
 
 /**
  * PA-189 (Notes 2): Pure event-to-action classifier for `NotesVaultPage`.
@@ -25,6 +30,8 @@ export interface EditorLiveState {
 
 export type LiveReloadAction =
   | { kind: 'update_watcher_status'; status: VaultWatcherStatus }
+  | { kind: 'update_sync_status'; status: VaultSyncStatus }
+  | { kind: 'refresh_worktrees' }
   | { kind: 'refresh_tree' }
   | { kind: 'refresh_embed'; path: string }
   | { kind: 'reload_active_in_place'; path: string; version: string }
@@ -42,11 +49,24 @@ export type LiveReloadAction =
 
 export function classifyVaultEvent(event: NoteVaultEvent, state: EditorLiveState): LiveReloadAction[] {
   switch (event.type) {
-    case 'connected':
-      return [{ kind: 'update_watcher_status', status: event.watcherStatus }];
+    case 'connected': {
+      const actions: LiveReloadAction[] = [
+        { kind: 'update_watcher_status', status: event.watcherStatus },
+      ];
+      if (event.syncStatus) {
+        actions.push({ kind: 'update_sync_status', status: event.syncStatus });
+      }
+      return actions;
+    }
 
     case 'watcher_status':
       return [{ kind: 'update_watcher_status', status: event.status }];
+
+    case 'sync_status':
+      return [{ kind: 'update_sync_status', status: event.status }];
+
+    case 'worktrees_changed':
+      return [{ kind: 'refresh_worktrees' }];
 
     case 'tree_changed':
       return [{ kind: 'refresh_tree' }];

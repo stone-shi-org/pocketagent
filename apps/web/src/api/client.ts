@@ -187,6 +187,17 @@ import type {
   RescanVaultResponse,
   SaveNoteResponse,
   NoteVersionConflictDetail,
+  VaultSyncStatus,
+  TriggerVaultSyncResponse,
+  VaultSyncConflictsResponse,
+  ResolveVaultSyncConflictsRequest,
+  VaultWorktreesResponse,
+  VaultWorktreeInfo,
+  CreateVaultWorktreeRequest,
+  VaultWorktreeDiffResponse,
+  MergeVaultWorktreeRequest,
+  MergeVaultWorktreeResponse,
+  DiscardVaultWorktreeRequest,
 } from '@pocketagent/protocol';
 import { DEFAULT_HOST, hostUrl, type HostEndpoint } from './host.js';
 
@@ -1881,6 +1892,66 @@ export function createApiClient(endpoint: HostEndpoint) {
     rescanVault: (id: string) =>
       request<RescanVaultResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/rescan`, {
         method: 'POST',
+      }),
+
+    /** PA-190: Read fresh git sync status (refreshes local ahead/behind/dirty). */
+    getVaultSyncStatus: (id: string) =>
+      request<VaultSyncStatus>(`/api/notes/vaults/${encodeURIComponent(id)}/sync`),
+
+    /** PA-190: Manual "Sync now" trigger for a notes vault. */
+    syncVaultNow: (id: string) =>
+      request<TriggerVaultSyncResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/sync`, {
+        method: 'POST',
+      }),
+
+    /** PA-190: Inspect both sides of every conflicted file after a paused rebase conflict. */
+    getVaultSyncConflicts: (id: string) =>
+      request<VaultSyncConflictsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/sync/conflicts`,
+      ),
+
+    /** PA-190: Complete conflict resolution with explicit per-file choices. */
+    resolveVaultSyncConflicts: (id: string, body: ResolveVaultSyncConflictsRequest) =>
+      request<TriggerVaultSyncResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/sync/conflicts/resolve`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-190: List linked `.worktrees/*` reorganization branches for a notes vault. */
+    listVaultWorktrees: (id: string) =>
+      request<VaultWorktreesResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/worktrees`),
+
+    /** PA-190: Create an opt-in `.worktrees/<branch>` checkout for a large vault change. */
+    createVaultWorktree: (id: string, body: CreateVaultWorktreeRequest) =>
+      request<VaultWorktreeInfo>(`/api/notes/vaults/${encodeURIComponent(id)}/worktrees`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-190: Preview commits and unified diff for a vault worktree before merge. */
+    getVaultWorktreeDiff: (id: string, branch: string) =>
+      request<VaultWorktreeDiffResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/worktrees/diff?branch=${encodeURIComponent(branch)}`,
+      ),
+
+    /** PA-190: Merge a vault worktree into main and sync to remote. */
+    mergeVaultWorktree: (id: string, body: MergeVaultWorktreeRequest) =>
+      request<MergeVaultWorktreeResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/worktrees/merge`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-190: Discard an unwanted vault worktree and its local branch. */
+    discardVaultWorktree: (id: string, body: DiscardVaultWorktreeRequest) =>
+      request<void>(`/api/notes/vaults/${encodeURIComponent(id)}/worktrees/discard`, {
+        method: 'POST',
+        body: JSON.stringify(body),
       }),
   };
 }

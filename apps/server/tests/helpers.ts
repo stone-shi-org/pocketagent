@@ -121,6 +121,10 @@ export async function createTestApp(
     /** PA-189: watcher timing / watchFn injection seam for deterministic watcher tests. */
     enableDocWorkspaceWatchers?: boolean;
     docWorkspaceWatcherOptions?: BuildAppOptions['docWorkspaceWatcherOptions'];
+    /** PA-190: Notes git sync interval loop & git env seams for tests. */
+    enableNotesSync?: boolean;
+    notesSyncSweepTickMs?: number;
+    notesSyncGitEnv?: Record<string, string>;
   } = {},
 ): Promise<TestApp> {
   const ws = makeWorkspace();
@@ -158,6 +162,9 @@ export async function createTestApp(
       ? { enableDocWorkspaceWatchers: extra.enableDocWorkspaceWatchers }
       : {}),
     ...(extra.docWorkspaceWatcherOptions ? { docWorkspaceWatcherOptions: extra.docWorkspaceWatcherOptions } : {}),
+    enableNotesSync: extra.enableNotesSync ?? false,
+    ...(extra.notesSyncSweepTickMs !== undefined ? { notesSyncSweepTickMs: extra.notesSyncSweepTickMs } : {}),
+    ...(extra.notesSyncGitEnv ? { notesSyncGitEnv: extra.notesSyncGitEnv } : {}),
     ...(telegramFetch ? { telegramFetch } : {}),
     ...(agentInstallRunner ? { agentInstallRunner } : {}),
     agentInstallFetchScript,

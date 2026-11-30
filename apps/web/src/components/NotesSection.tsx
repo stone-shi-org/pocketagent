@@ -3,6 +3,7 @@ import type { NoteVaultInfo, PlannerWorkspace } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { loadNotesCollapsed, saveNotesCollapsed } from '../hosts/tree-pref.js';
+import { describeVaultSyncBadge } from '../notes/sync-format.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { CreateVaultDialog } from './CreateVaultDialog.js';
 import { Icon } from './Icon.js';
@@ -145,6 +146,35 @@ export function NotesSection({
     }
   };
 
+  const handleSyncVaultNow = async (vault: NoteVaultInfo): Promise<void> => {
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      await api.syncVaultNow(vault.id);
+      await onRefresh();
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not sync vault.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleTogglePauseSync = async (vault: NoteVaultInfo): Promise<void> => {
+    const currentlyPaused = vault.syncStatus?.paused ?? false;
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      await api.updateVault(vault.id, { syncPaused: !currentlyPaused });
+      await onRefresh();
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not update sync pause state.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <div className="agents-section notes-section">
       <div className="shell-head">
@@ -244,6 +274,21 @@ export function NotesSection({
                         <span>{vault.gitBranch}</span>
                       </span>
                     )}
+                    {(() => {
+                      const badge = describeVaultSyncBadge(vault.syncStatus);
+                      if (!badge || vault.syncStatus?.state === 'no_remote') return null;
+                      return (
+                        <span
+                          className={`notes-sync-badge tone-${badge.tone}`}
+                          title={badge.title}
+                        >
+                          <span>{badge.label}</span>
+                          {badge.aheadBehind && (
+                            <span className="notes-sync-ab">{badge.aheadBehind}</span>
+                          )}
+                        </span>
+                      );
+                    })()}
                     {vault.watcherStatus?.state === 'degraded' && (
                       <span
                         className="notes-watcher-badge degraded"
@@ -284,6 +329,30 @@ export function NotesSection({
                       >
                         Open vault
                       </button>
+                      {vault.isGitRepo && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMenuFor(null);
+                              void handleSyncVaultNow(vault);
+                            }}
+                          >
+                            Sync now
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMenuFor(null);
+                              void handleTogglePauseSync(vault);
+                            }}
+                          >
+                            {vault.syncStatus?.paused ? 'Resume sync' : 'Pause sync'}
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         role="menuitem"

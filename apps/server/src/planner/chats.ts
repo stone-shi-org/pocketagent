@@ -557,6 +557,8 @@ export interface InFlightPlannerTurn {
   title: string;
   /** Which Pocket Agent it belongs to, when the chat still resolves. */
   workspaceName: string | null;
+  /** Attached document workspace / Notes vault id, if any (PA-190). */
+  docWorkspaceId: string | null;
   reason: 'mid_turn' | 'awaiting_approval';
 }
 
@@ -1079,6 +1081,7 @@ export class PlannerChatService {
         chatId,
         title: chat?.title ?? chat?.workspaceName ?? chatId,
         workspaceName: chat?.workspaceName ?? null,
+        docWorkspaceId: chat?.docWorkspaceId ?? null,
         reason,
       });
     };
@@ -1086,6 +1089,20 @@ export class PlannerChatService {
     // Second, so it wins for a chat that appears in both.
     for (const pending of this.pendingTurns.values()) describe(pending.chatId, 'awaiting_approval');
     return [...byChat.values()];
+  }
+
+  /**
+   * PA-190: Document workspaces / Notes vaults currently occupied by an
+   * in-flight Pocket Agent turn (either actively running or parked on an
+   * unanswered approval). Derived live on every call, never cached — mirrors
+   * `SessionManager.busyTreeRoots()`.
+   */
+  busyDocWorkspaceIds(): Set<string> {
+    const busy = new Set<string>();
+    for (const turn of this.inFlightTurns()) {
+      if (turn.docWorkspaceId) busy.add(turn.docWorkspaceId);
+    }
+    return busy;
   }
 
   /**
@@ -1604,15 +1621,37 @@ export class PlannerChatService {
     this.notify(chatId, { kind: 'prompt_queue', prompts: this.queuedPrompts(chatId) });
   }
 
+  private readonly globalIdleListeners = new Set<(chatId: string, docWorkspaceId: string | null) => void>();
+
+  /** PA-190: Notify whenever any Pocket Agent chat settles idle (no active turn or pending approval). */
+  onAnyChatIdle(listener: (chatId: string, docWorkspaceId: string | null) => void): () => void {
+    this.globalIdleListeners.add(listener);
+    return () => {
+      this.globalIdleListeners.delete(listener);
+    };
+  }
+
   private settleIdle(chatId: string): void {
     const waiters = this.idleWaiters.get(chatId);
-    if (!waiters) return;
-    this.idleWaiters.delete(chatId);
-    for (const listener of waiters) {
-      try {
-        listener();
-      } catch (err) {
-        this.opts.logger?.warn({ err, chatId }, 'planner idle listener threw');
+    if (waiters) {
+      this.idleWaiters.delete(chatId);
+      for (const listener of waiters) {
+        try {
+          listener();
+        } catch (err) {
+          this.opts.logger?.warn({ err, chatId }, 'planner idle listener threw');
+        }
+      }
+    }
+    if (this.globalIdleListeners.size > 0) {
+      const chat = this.get(chatId);
+      const docWorkspaceId = chat?.docWorkspaceId ?? null;
+      for (const listener of [...this.globalIdleListeners]) {
+        try {
+          listener(chatId, docWorkspaceId);
+        } catch (err) {
+          this.opts.logger?.warn({ err, chatId }, 'planner global idle listener threw');
+        }
       }
     }
   }

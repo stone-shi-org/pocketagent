@@ -61,6 +61,10 @@ export class GitStatusTracker {
     this.cache.set(cwd, { status, computedAt: Date.now() });
     return status;
   }
+
+  invalidate(cwd: string): void {
+    this.cache.delete(cwd);
+  }
 }
 
 async function computeGitStatus(cwd: string): Promise<GitStatus | null> {

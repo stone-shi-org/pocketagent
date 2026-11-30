@@ -40,6 +40,8 @@ import type { AttachmentStaging } from './attachments/index.js';
 import type { AttachmentRetentionService } from './attachments/retention.js';
 import type { DocWorkspaceService } from './doc-workspaces/index.js';
 import type { NotesVaultService } from './notes/vaults.js';
+import type { NotesSyncService } from './notes/sync.js';
+import type { NotesWorktreeService } from './notes/worktrees.js';
 
 export interface PocketContext {
   config: Config;
@@ -70,6 +72,10 @@ export interface PocketContext {
   docWorkspaces: DocWorkspaceService;
   /** PA-188 (Notes 1): Obsidian-style Notes vaults (`WorkspaceRegistry` + `doc_workspaces` kind='notes'). */
   notesVaults: NotesVaultService;
+  /** PA-190 (Notes 3): Per-vault git sync engine (commit / pull --rebase / push, conflicts). */
+  notesSync: NotesSyncService;
+  /** PA-190 (Notes 3): Opt-in vault reorganization worktrees and merge workflow. */
+  notesWorktrees: NotesWorktreeService;
   /** PA-6 phase 2: planner chat CRUD and the turn loop. */
   plannerChats: PlannerChatService;
   /** PA-29: the memory system — see `planner/memory.ts`'s doc comment. */
