@@ -1,10 +1,11 @@
 import { z } from 'zod';
-import { GitStatus } from './session.js';
+import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
   DocWorkspaceExtractionProgress,
   DocWorkspaceIndexMode,
   DocWorkspaceIndexStatus,
+  PlannerChat,
   VaultWatcherStatus,
 } from './planner.js';
 
@@ -460,3 +461,26 @@ export const RescanVaultResponse = z.object({
   watcherStatus: VaultWatcherStatus,
 });
 export type RescanVaultResponse = z.infer<typeof RescanVaultResponse>;
+
+/**
+ * PA-191 (Notes 4): Coding-agent chat belonging to a Notes vault (either the
+ * main vault checkout or one of its opt-in reorganization worktrees). Reuses
+ * `ChatSummary` verbatim so PA-165 status dots (`chatDotState`) stay identical.
+ */
+export const NoteVaultCodingChat = ChatSummary.extend({
+  cwd: z.string(),
+  worktreeBranch: z.string().nullable(),
+});
+export type NoteVaultCodingChat = z.infer<typeof NoteVaultCodingChat>;
+
+/**
+ * PA-191 (Notes 4): Response from `GET /api/notes/vaults/:id/chats` listing
+ * both structured coding-agent chats (cwd = vault / vault worktrees) and
+ * Pocket Agent chats attached to this vault's doc workspace.
+ */
+export const NoteVaultChatsResponse = z.object({
+  vaultId: z.string(),
+  codingChats: z.array(NoteVaultCodingChat),
+  plannerChats: z.array(PlannerChat),
+});
+export type NoteVaultChatsResponse = z.infer<typeof NoteVaultChatsResponse>;

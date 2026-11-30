@@ -1,0 +1,1078 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  chatDotState,
+  plannerChatDotState,
+  type AgentInfo,
+  type ChatDotState,
+  type EffortLevel,
+  type NoteVaultCodingChat,
+  type NoteVaultInfo,
+  type PlannerChat,
+  type PlannerModel,
+  type PlannerProvider,
+  type PlannerWorkspace,
+} from '@pocketagent/protocol';
+import { ApiError } from '../api/client.js';
+import { agentIconName } from '../agent/agent-icon.js';
+import { isInstallable } from '../agent/agent-setup.js';
+import { toPlannerModelInfos } from '../agent/planner-models.js';
+import { resolveCurrentModel } from '../agent/transcript.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import {
+  loadVaultActiveChat,
+  saveVaultActiveChat,
+  type VaultActiveChatRef,
+} from '../notes/chat-panel-pref.js';
+import type { ActiveNoteContext } from '../notes/note-context.js';
+import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
+import { AgentPane } from './AgentPane.js';
+import { AgentSetupDialog } from './AgentSetupDialog.js';
+import { ChatPreviewPane } from './ChatPreviewPane.js';
+import { ChatStatusDot } from './ChatStatusDot.js';
+import { Icon } from './Icon.js';
+import { PlannerChatPane } from './PlannerChatPane.js';
+import { effortLabel } from './PromptBox.js';
+import { SelectorRow, type SelectorOption } from './SelectorRow.js';
+import { formatRelative } from './StatusBadge.js';
+
+export const VAULT_STARTER_PROMPTS: readonly { label: string; prompt: string }[] = [
+  {
+    label: 'Summarize note',
+    prompt: 'Summarize the current note and list any key action items.',
+  },
+  {
+    label: 'Tighten wording',
+    prompt: 'Tighten and clarify the wording of the current note while preserving its meaning and structure.',
+  },
+  {
+    label: 'Find related notes',
+    prompt: 'Search this vault for related notes and suggest wikilinks to connect them.',
+  },
+  {
+    label: 'Draft outline',
+    prompt: 'Draft a clear outline to expand the current note.',
+  },
+];
+
+const DOT_PRIORITY: Record<ChatDotState, number> = {
+  approval: 0,
+  running: 1,
+  unread: 2,
+  idle: 3,
+};
+
+export function highestDotState(states: readonly (ChatDotState | null)[]): ChatDotState | null {
+  let best: ChatDotState | null = null;
+  for (const s of states) {
+    if (!s) continue;
+    if (!best || DOT_PRIORITY[s] < DOT_PRIORITY[best]) {
+      best = s;
+    }
+  }
+  return best;
+}
+
+type UnifiedVaultChatRow =
+  | {
+      kind: 'coding';
+      id: string;
+      title: string;
+      updatedAt: number;
+      dot: ChatDotState | null;
+      chat: NoteVaultCodingChat;
+    }
+  | {
+      kind: 'pocket';
+      id: string;
+      title: string;
+      updatedAt: number;
+      dot: ChatDotState | null;
+      chat: PlannerChat;
+    };
+
+export interface VaultChatPanelProps {
+  vault: NoteVaultInfo;
+  vaultFiles: readonly string[];
+  noteContext: ActiveNoteContext;
+  onDismissNoteChip: () => void;
+  onDismissSelectionChip: () => void;
+  onRestoreNoteChip: () => void;
+  /** True only when the vault tab is active AND the chat panel is visible. */
+  panelVisible: boolean;
+  /** Triggered by Vault Actions or worktree buttons to open New Chat in a specific mode. */
+  launchRequest?: { kind: 'coding' | 'pocket'; seq: number; cwd?: string } | null;
+  onVaultUpdated: (vault: NoteVaultInfo) => void;
+  onOpenNote: (relPath: string) => void;
+  onOpenDiff: (target: ChangedFileDiffTarget) => void;
+  onOpenFullSession?: (sessionId: string) => void;
+  onOpenFullPlannerChat: (chatId: string) => void;
+  onClose: () => void;
+  onTurnComplete?: () => void;
+  onUndoTurnCompleted?: () => void;
+  onDotStateChange?: (dot: ChatDotState | null) => void;
+  onApiError: (error: unknown) => void;
+}
+
+/**
+ * PA-191 (Notes 4): Right-hand side panel (and phone full-screen sheet) inside
+ * `NotesVaultPage`. Lists this vault's structured coding-agent sessions and
+ * Pocket Agent chats, embeds a composer-style New Chat launcher (no terminal
+ * transport), and mounts the shared `AgentPane` / `ChatPreviewPane` /
+ * `PlannerChatPane` components directly.
+ */
+export function VaultChatPanel({
+  vault,
+  vaultFiles,
+  noteContext,
+  onDismissNoteChip,
+  onDismissSelectionChip,
+  onRestoreNoteChip,
+  panelVisible,
+  launchRequest = null,
+  onVaultUpdated,
+  onOpenNote,
+  onOpenDiff,
+  onOpenFullSession,
+  onOpenFullPlannerChat,
+  onClose,
+  onTurnComplete,
+  onUndoTurnCompleted,
+  onDotStateChange,
+  onApiError,
+}: VaultChatPanelProps): JSX.Element {
+  const api = useHostApi();
+  const endpoint = useHostEndpoint();
+
+  const [activeChat, setActiveChatState] = useState<VaultActiveChatRef | null>(() =>
+    loadVaultActiveChat(endpoint.id, vault.id),
+  );
+  const [view, setView] = useState<'list' | 'chat' | 'new'>(() =>
+    loadVaultActiveChat(endpoint.id, vault.id) ? 'chat' : 'list',
+  );
+  const [filter, setFilter] = useState<'all' | 'coding' | 'pocket'>('all');
+
+  // Vault chat lists
+  const [codingChats, setCodingChats] = useState<NoteVaultCodingChat[]>([]);
+  const [plannerChats, setPlannerChats] = useState<PlannerChat[]>([]);
+  const [loadingChats, setLoadingChats] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+
+  // Live status override from the currently mounted pane so dot updates immediately
+  const [livePaneDot, setLivePaneDot] = useState<ChatDotState | null>(null);
+
+  // New Chat launcher state
+  const [newKind, setNewKind] = useState<'coding' | 'pocket'>('coding');
+  const [targetCwd, setTargetCwd] = useState<string>(vault.path);
+  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string>('');
+  const [codingModel, setCodingModel] = useState<string>('');
+  const [codingEffort, setCodingEffort] = useState<EffortLevel | null>(null);
+  const [skipPermissions, setSkipPermissions] = useState(false);
+  const [setupAgentId, setSetupAgentId] = useState<string | null>(null);
+
+  const [plannerWorkspaces, setPlannerWorkspaces] = useState<PlannerWorkspace[]>([]);
+  const [plannerModels, setPlannerModels] = useState<PlannerModel[]>([]);
+  const [plannerProviders, setPlannerProviders] = useState<PlannerProvider[]>([]);
+  const [selectedPlannerWorkspaceId, setSelectedPlannerWorkspaceId] = useState<string>('');
+  const [selectedPlannerModelId, setSelectedPlannerModelId] = useState<string>('');
+  const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
+
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const setActiveChat = useCallback(
+    (next: VaultActiveChatRef | null) => {
+      setActiveChatState(next);
+      saveVaultActiveChat(endpoint.id, vault.id, next);
+      if (next === null) setLivePaneDot(null);
+    },
+    [endpoint.id, vault.id],
+  );
+
+  // Re-initialize active chat when switching vaults
+  useEffect(() => {
+    const stored = loadVaultActiveChat(endpoint.id, vault.id);
+    setActiveChatState(stored);
+    setView(stored ? 'chat' : 'list');
+    setTargetCwd(vault.path);
+    setLivePaneDot(null);
+  }, [endpoint.id, vault.id, vault.path]);
+
+  // Honor external launch requests (e.g. Vault Actions -> New coding/Pocket chat)
+  const [lastLaunchSeq, setLastLaunchSeq] = useState(0);
+  useEffect(() => {
+    if (!launchRequest || launchRequest.seq === lastLaunchSeq) return;
+    setLastLaunchSeq(launchRequest.seq);
+    setNewKind(launchRequest.kind);
+    setTargetCwd(launchRequest.cwd ?? vault.path);
+    setSkipPermissions(false);
+    setCreateError(null);
+    setView('new');
+  }, [launchRequest, lastLaunchSeq, vault.path]);
+
+  const refreshChats = useCallback(async () => {
+    try {
+      const res = await api.listVaultChats(vault.id);
+      setCodingChats(res.codingChats);
+      setPlannerChats(res.plannerChats);
+      setListError(null);
+    } catch (err) {
+      onApiError(err);
+      setListError(err instanceof ApiError ? err.message : 'Could not load vault chats.');
+    } finally {
+      setLoadingChats(false);
+    }
+  }, [api, vault.id, onApiError]);
+
+  useEffect(() => {
+    setLoadingChats(true);
+    void refreshChats();
+  }, [refreshChats]);
+
+  useEffect(() => {
+    if (!panelVisible) return;
+    const timer = setInterval(() => {
+      void refreshChats();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [panelVisible, refreshChats]);
+
+  // Fetch agent + planner catalogs when New Chat view is opened (or eagerly once)
+  const refreshCatalogs = useCallback(async () => {
+    try {
+      const [agentsRes, pwRes, pmRes, ppRes] = await Promise.all([
+        api.listAgents(),
+        api.listPlannerWorkspaces().catch(() => ({ workspaces: [] as PlannerWorkspace[] })),
+        api.listPlannerModels().catch(() => ({ models: [] as PlannerModel[] })),
+        api.listPlannerProviders().catch(() => ({ providers: [] as PlannerProvider[] })),
+      ]);
+      setAgents(agentsRes.agents);
+      setPlannerWorkspaces(pwRes.workspaces);
+      setPlannerModels(pmRes.models);
+      setPlannerProviders(ppRes.providers);
+
+      const structuredAgents = agentsRes.agents.filter(
+        (a) => a.id !== 'shell' && a.transports.includes('structured'),
+      );
+      setSelectedAgentId((prev) => {
+        if (prev && structuredAgents.some((a) => a.id === prev)) return prev;
+        return structuredAgents.find((a) => a.available)?.id ?? structuredAgents[0]?.id ?? '';
+      });
+      setSelectedPlannerWorkspaceId((prev) => {
+        if (prev && pwRes.workspaces.some((w) => w.id === prev)) return prev;
+        return pwRes.workspaces.find((w) => w.isDefault)?.id ?? pwRes.workspaces[0]?.id ?? '';
+      });
+    } catch {
+      // Non-fatal until user tries to create a chat.
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void refreshCatalogs();
+  }, [refreshCatalogs]);
+
+  // Keep coding model & effort seeded from selected agent's cached defaults
+  const structuredAgents = useMemo(
+    () => agents.filter((a) => a.id !== 'shell' && a.transports.includes('structured')),
+    [agents],
+  );
+  const selectedAgent = useMemo(
+    () => structuredAgents.find((a) => a.id === selectedAgentId) ?? null,
+    [structuredAgents, selectedAgentId],
+  );
+  useEffect(() => {
+    setSkipPermissions(false);
+    if (!selectedAgent) {
+      setCodingModel('');
+      setCodingEffort(null);
+      return;
+    }
+    const resolved = resolveCurrentModel(selectedAgent.cachedModels, selectedAgent.defaultModel);
+    setCodingModel(resolved?.value ?? '');
+    setCodingEffort(selectedAgent.defaultEffort ?? null);
+  }, [selectedAgent]);
+
+  // Keep Pocket Agent model seeded from chosen Pocket Agent's default
+  const selectedPlannerWorkspace = useMemo(
+    () => plannerWorkspaces.find((w) => w.id === selectedPlannerWorkspaceId) ?? null,
+    [plannerWorkspaces, selectedPlannerWorkspaceId],
+  );
+  const plannerModelInfos = useMemo(
+    () => toPlannerModelInfos(plannerModels, plannerProviders),
+    [plannerModels, plannerProviders],
+  );
+  useEffect(() => {
+    const def = selectedPlannerWorkspace?.defaultModelId;
+    if (def && plannerModelInfos.some((m) => m.value === def)) {
+      setSelectedPlannerModelId(def);
+    } else {
+      setSelectedPlannerModelId(plannerModelInfos[0]?.value ?? '');
+    }
+  }, [selectedPlannerWorkspace, plannerModelInfos]);
+
+  // Unified sorted chat list
+  const unifiedRows = useMemo<UnifiedVaultChatRow[]>(() => {
+    const rows: UnifiedVaultChatRow[] = [];
+    for (const c of codingChats) {
+      rows.push({
+        kind: 'coding',
+        id: `coding:${c.id}`,
+        title: c.title,
+        updatedAt: c.updatedAt,
+        dot: chatDotState(c),
+        chat: c,
+      });
+    }
+    for (const p of plannerChats) {
+      rows.push({
+        kind: 'pocket',
+        id: `pocket:${p.id}`,
+        title: p.title ?? 'Untitled chat',
+        updatedAt: p.lastActivityAt,
+        dot: plannerChatDotState(p),
+        chat: p,
+      });
+    }
+    rows.sort((a, b) => {
+      const aRank = a.dot ? DOT_PRIORITY[a.dot] : 4;
+      const bRank = b.dot ? DOT_PRIORITY[b.dot] : 4;
+      if (aRank !== bRank) return aRank - bRank;
+      return b.updatedAt - a.updatedAt;
+    });
+    return rows;
+  }, [codingChats, plannerChats]);
+
+  const filteredRows = useMemo(() => {
+    if (filter === 'all') return unifiedRows;
+    return unifiedRows.filter((r) => r.kind === filter);
+  }, [unifiedRows, filter]);
+
+  const aggregateDot = useMemo(
+    () => highestDotState([...unifiedRows.map((r) => r.dot), livePaneDot]),
+    [unifiedRows, livePaneDot],
+  );
+
+  useEffect(() => {
+    onDotStateChange?.(aggregateDot);
+  }, [onDotStateChange, aggregateDot]);
+
+  // Dot for *other* chats in this vault when viewing one chat (so approvals elsewhere stay visible)
+  const otherChatDot = useMemo(() => {
+    if (!activeChat) return null;
+    const states: (ChatDotState | null)[] = [];
+    for (const row of unifiedRows) {
+      if (
+        row.kind === 'coding' &&
+        activeChat.kind === 'coding-session' &&
+        row.chat.sessionId === activeChat.sessionId
+      ) {
+        continue;
+      }
+      if (
+        row.kind === 'coding' &&
+        activeChat.kind === 'coding-preview' &&
+        row.chat.conversationId === activeChat.conversationId
+      ) {
+        continue;
+      }
+      if (
+        row.kind === 'pocket' &&
+        activeChat.kind === 'pocket' &&
+        row.chat.id === activeChat.chatId
+      ) {
+        continue;
+      }
+      states.push(row.dot);
+    }
+    return highestDotState(states);
+  }, [unifiedRows, activeChat]);
+
+  const openChatRow = (row: UnifiedVaultChatRow): void => {
+    if (row.kind === 'pocket') {
+      setActiveChat({ kind: 'pocket', chatId: row.chat.id });
+      setView('chat');
+      return;
+    }
+    if (row.chat.sessionId) {
+      setActiveChat({ kind: 'coding-session', sessionId: row.chat.sessionId });
+      setView('chat');
+      return;
+    }
+    if (row.chat.conversationId) {
+      setActiveChat({
+        kind: 'coding-preview',
+        conversationId: row.chat.conversationId,
+        cwd: row.chat.cwd,
+      });
+      setView('chat');
+    }
+  };
+
+  const handleToggleAutoApprove = async (next: boolean): Promise<void> => {
+    if (togglingAutoApprove || !vault.versionStoreAvailable) return;
+    setTogglingAutoApprove(true);
+    setCreateError(null);
+    try {
+      const updated = await api.updateVault(vault.id, { autoApproveEdits: next });
+      onVaultUpdated(updated);
+    } catch (err) {
+      onApiError(err);
+      setCreateError(err instanceof ApiError ? err.message : 'Could not update auto-approve setting.');
+    } finally {
+      setTogglingAutoApprove(false);
+    }
+  };
+
+  const selectedCodingModelInfo = selectedAgent
+    ? resolveCurrentModel(selectedAgent.cachedModels, codingModel)
+    : null;
+  const showCodingModelPicker = Boolean(selectedAgent && selectedAgent.cachedModels.length > 0);
+  const showCodingEffortPicker = Boolean(
+    showCodingModelPicker && selectedCodingModelInfo?.supportsEffort === true,
+  );
+
+  const codingAgentOptions = useMemo<SelectorOption[]>(
+    () =>
+      structuredAgents.map((a) => {
+        const canInstall = isInstallable(a.id);
+        return {
+          value: a.id,
+          label: a.displayName,
+          detail: a.available
+            ? a.description
+            : canInstall
+              ? 'Not installed — tap to install'
+              : 'Not available on this host',
+          disabled: !a.available && !canInstall,
+        };
+      }),
+    [structuredAgents],
+  );
+
+  const codingModelOptions = useMemo<SelectorOption[]>(
+    () =>
+      (selectedAgent?.cachedModels ?? []).map((m) => ({
+        value: m.value,
+        label: m.displayName,
+        detail: m.description || undefined,
+      })),
+    [selectedAgent],
+  );
+
+  const codingEffortOptions = useMemo<SelectorOption[]>(() => {
+    const levels = selectedCodingModelInfo?.supportedEffortLevels ?? [];
+    return [
+      { value: '__default__', label: 'Default' },
+      ...levels.map((l) => ({ value: l, label: effortLabel(l) })),
+    ];
+  }, [selectedCodingModelInfo]);
+
+  const plannerWorkspaceOptions = useMemo<SelectorOption[]>(
+    () =>
+      plannerWorkspaces.map((w) => ({
+        value: w.id,
+        label: w.name,
+        detail: w.isDefault ? 'Default Pocket Agent' : undefined,
+      })),
+    [plannerWorkspaces],
+  );
+
+  const plannerModelOptions = useMemo<SelectorOption[]>(
+    () =>
+      plannerModelInfos.map((m) => ({
+        value: m.value,
+        label: m.displayName,
+        detail: m.group || m.description || undefined,
+      })),
+    [plannerModelInfos],
+  );
+
+  const handleStartCodingChat = async (): Promise<void> => {
+    if (!selectedAgent || !selectedAgent.available || creating) return;
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const created = await api.createSession({
+        agent: selectedAgent.id,
+        cwd: targetCwd,
+        cols: 80,
+        rows: 24,
+        // Panel invariant (PA-191): terminal transport is never offered here.
+        transport: 'structured',
+        skipPermissions: selectedAgent.supportsSkipPermissions ? skipPermissions : false,
+        ...(codingModel ? { model: codingModel } : {}),
+        ...(showCodingEffortPicker && codingEffort !== null ? { effort: codingEffort } : {}),
+      });
+      setActiveChat({ kind: 'coding-session', sessionId: created.id });
+      setView('chat');
+      setSkipPermissions(false);
+      void refreshChats();
+    } catch (err) {
+      onApiError(err);
+      setCreateError(err instanceof ApiError ? err.message : 'Could not start coding session.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleStartPocketChat = async (): Promise<void> => {
+    if (creating) return;
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const created = await api.createPlannerChat({
+        ...(selectedPlannerWorkspaceId ? { workspaceId: selectedPlannerWorkspaceId } : {}),
+        docWorkspaceId: vault.id,
+        ...(selectedPlannerModelId ? { modelId: selectedPlannerModelId } : {}),
+      });
+      setActiveChat({ kind: 'pocket', chatId: created.id });
+      setView('chat');
+      void refreshChats();
+    } catch (err) {
+      onApiError(err);
+      setCreateError(err instanceof ApiError ? err.message : 'Could not start Pocket Agent chat.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleCodingStatusChange = useCallback(
+    (info: { awaitingApproval: boolean; busy: boolean; status: string }) => {
+      if (info.awaitingApproval) setLivePaneDot('approval');
+      else if (info.busy) setLivePaneDot('running');
+      else if (info.status === 'running' || info.status === 'starting') setLivePaneDot('idle');
+      else setLivePaneDot(null);
+    },
+    [],
+  );
+
+  const handlePocketStatusChange = useCallback(
+    (info: { awaitingApproval: boolean; busy: boolean }) => {
+      if (info.awaitingApproval) setLivePaneDot('approval');
+      else if (info.busy) setLivePaneDot('running');
+      else setLivePaneDot(null);
+    },
+    [],
+  );
+
+  const handlePaneTurnComplete = useCallback(() => {
+    void refreshChats();
+    onTurnComplete?.();
+  }, [refreshChats, onTurnComplete]);
+
+  const handlePaneBack = useCallback(() => {
+    setActiveChat(null);
+    setView('list');
+    void refreshChats();
+  }, [setActiveChat, refreshChats]);
+
+  const openCurrentInFullTab = (): void => {
+    if (!activeChat) return;
+    if (activeChat.kind === 'pocket') {
+      onOpenFullPlannerChat(activeChat.chatId);
+    } else if (activeChat.kind === 'coding-session' && onOpenFullSession) {
+      onOpenFullSession(activeChat.sessionId);
+    }
+  };
+
+  return (
+    <div className="vault-chat-panel">
+      <div className="vault-chat-panel-bar">
+        {view === 'chat' && activeChat ? (
+          <>
+            <button
+              type="button"
+              className="vault-chat-bar-btn"
+              onClick={() => {
+                setView('list');
+                void refreshChats();
+              }}
+              aria-label="Back to vault chats list"
+            >
+              <Icon name="chevron-left" size={16} />
+              <span>Chats</span>
+              {otherChatDot && <ChatStatusDot state={otherChatDot} />}
+            </button>
+            <span className="vault-chat-kind-pill">
+              {activeChat.kind === 'pocket' ? 'Pocket Agent' : 'Coding agent'}
+            </span>
+            <span className="spacer" />
+            <button
+              type="button"
+              className="vault-chat-bar-btn"
+              onClick={() => {
+                setTargetCwd(vault.path);
+                setCreateError(null);
+                setView('new');
+              }}
+              title="Start a new chat in this vault"
+              aria-label="New chat"
+            >
+              <Icon name="plus" size={15} />
+              <span>New</span>
+            </button>
+            {(activeChat.kind === 'pocket' || (activeChat.kind === 'coding-session' && onOpenFullSession)) && (
+              <button
+                type="button"
+                className="vault-chat-bar-btn icon-only"
+                onClick={openCurrentInFullTab}
+                title="Open chat in full view"
+                aria-label="Open chat in full view"
+              >
+                <Icon name="link" size={15} />
+              </button>
+            )}
+          </>
+        ) : view === 'new' ? (
+          <>
+            <button
+              type="button"
+              className="vault-chat-bar-btn"
+              onClick={() => setView(activeChat ? 'chat' : 'list')}
+              aria-label="Cancel new chat"
+            >
+              <Icon name="chevron-left" size={16} />
+              <span>{activeChat ? 'Back' : 'Chats'}</span>
+            </button>
+            <strong className="vault-chat-bar-title">New vault chat</strong>
+            <span className="spacer" />
+          </>
+        ) : (
+          <>
+            <strong className="vault-chat-bar-title">
+              <Icon name="agents" size={15} />
+              <span>Vault AI chats</span>
+            </strong>
+            <span className="spacer" />
+            <button
+              type="button"
+              className="vault-chat-bar-btn primary"
+              onClick={() => {
+                setTargetCwd(vault.path);
+                setCreateError(null);
+                setView('new');
+              }}
+            >
+              <Icon name="plus" size={14} />
+              <span>New chat</span>
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          className="round-btn plain vault-chat-close-btn"
+          onClick={onClose}
+          aria-label="Close AI chat panel"
+          title="Close AI chat panel"
+        >
+          <Icon name="close" size={16} />
+        </button>
+      </div>
+
+      {view === 'list' && (
+        <div className="vault-chat-list-view">
+          <div className="vault-chat-filters" role="tablist" aria-label="Filter vault chats">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={filter === 'all'}
+              className={filter === 'all' ? 'active' : ''}
+              onClick={() => setFilter('all')}
+            >
+              All ({unifiedRows.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={filter === 'coding'}
+              className={filter === 'coding' ? 'active' : ''}
+              onClick={() => setFilter('coding')}
+            >
+              Coding ({codingChats.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={filter === 'pocket'}
+              className={filter === 'pocket' ? 'active' : ''}
+              onClick={() => setFilter('pocket')}
+            >
+              Pocket Agent ({plannerChats.length})
+            </button>
+          </div>
+
+          {listError && (
+            <div className="error-box" role="alert">
+              {listError}
+            </div>
+          )}
+
+          {loadingChats && unifiedRows.length === 0 ? (
+            <div className="spinner">Loading chats…</div>
+          ) : filteredRows.length === 0 ? (
+            <div className="vault-chat-empty">
+              <Icon name="agents" size={28} />
+              <p className="vault-chat-empty-title">No chats in this vault yet</p>
+              <p className="vault-chat-empty-desc">
+                Start a structured coding-agent session or a Pocket Agent chat to ask questions, edit
+                notes, or refactor this vault.
+              </p>
+              <div className="vault-chat-empty-actions">
+                <button
+                  type="button"
+                  className="notes-btn small primary"
+                  onClick={() => {
+                    setNewKind('coding');
+                    setTargetCwd(vault.path);
+                    setView('new');
+                  }}
+                >
+                  New coding chat
+                </button>
+                <button
+                  type="button"
+                  className="notes-btn small"
+                  onClick={() => {
+                    setNewKind('pocket');
+                    setTargetCwd(vault.path);
+                    setView('new');
+                  }}
+                >
+                  New Pocket Agent chat
+                </button>
+              </div>
+            </div>
+          ) : (
+            <ul className="vault-chat-list" aria-label="Previous vault chats">
+              {filteredRows.map((row) => {
+                const isSelected =
+                  activeChat !== null &&
+                  ((row.kind === 'pocket' &&
+                    activeChat.kind === 'pocket' &&
+                    activeChat.chatId === row.chat.id) ||
+                    (row.kind === 'coding' &&
+                      activeChat.kind === 'coding-session' &&
+                      activeChat.sessionId === row.chat.sessionId) ||
+                    (row.kind === 'coding' &&
+                      activeChat.kind === 'coding-preview' &&
+                      activeChat.conversationId === row.chat.conversationId));
+                return (
+                  <li key={row.id}>
+                    <button
+                      type="button"
+                      className={`vault-chat-row${isSelected ? ' active' : ''}`}
+                      onClick={() => openChatRow(row)}
+                    >
+                      <span className="vault-chat-row-icon">
+                        <Icon
+                          name={row.kind === 'coding' ? agentIconName(row.chat.agent ?? '') : 'agent-generic'}
+                          size={16}
+                        />
+                      </span>
+                      <span className="vault-chat-row-main">
+                        <span className="vault-chat-row-title">{row.title}</span>
+                        <span className="vault-chat-row-meta">
+                          <span>
+                            {row.kind === 'coding'
+                              ? row.chat.agentDisplayName
+                              : `Pocket Agent · ${row.chat.workspaceName}`}
+                          </span>
+                          {row.kind === 'coding' && row.chat.worktreeBranch && (
+                            <span className="vault-chat-wt-badge">
+                              <Icon name="branch" size={11} />
+                              {row.chat.worktreeBranch}
+                            </span>
+                          )}
+                          <span>· {formatRelative(row.updatedAt)}</span>
+                        </span>
+                      </span>
+                      {row.dot && (
+                        <span className="vault-chat-row-dot">
+                          <ChatStatusDot state={row.dot} />
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {view === 'new' && (
+        <div className="vault-chat-new-view">
+          <div className="notes-segmented vault-chat-kind-tabs" role="tablist" aria-label="Chat kind">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={newKind === 'coding'}
+              className={newKind === 'coding' ? 'active' : ''}
+              onClick={() => {
+                setNewKind('coding');
+                setCreateError(null);
+              }}
+            >
+              Coding agent
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={newKind === 'pocket'}
+              className={newKind === 'pocket' ? 'active' : ''}
+              onClick={() => {
+                setNewKind('pocket');
+                setCreateError(null);
+              }}
+            >
+              Pocket Agent
+            </button>
+          </div>
+
+          {createError && (
+            <div className="error-box" role="alert">
+              {createError}
+            </div>
+          )}
+
+          {newKind === 'coding' ? (
+            <div className="vault-chat-launcher-form">
+              <p className="vault-chat-launcher-hint">
+                Starts a structured coding-agent session in{' '}
+                <code>{targetCwd === vault.path ? vault.name : targetCwd}</code>. Tool approvals
+                appear inside this panel.
+              </p>
+
+              <SelectorRow
+                icon={agentIconName(selectedAgentId)}
+                label="Agent"
+                ariaLabel="Coding agent"
+                value={selectedAgentId}
+                options={codingAgentOptions}
+                onChange={(val) => {
+                  const chosen = structuredAgents.find((a) => a.id === val);
+                  if (chosen && !chosen.available) {
+                    setSetupAgentId(chosen.id);
+                    return;
+                  }
+                  setSelectedAgentId(val);
+                }}
+              />
+
+              {showCodingModelPicker && (
+                <SelectorRow
+                  icon="brain"
+                  label="Model"
+                  ariaLabel="Coding model"
+                  value={codingModel}
+                  options={codingModelOptions}
+                  onChange={setCodingModel}
+                />
+              )}
+
+              {showCodingEffortPicker && (
+                <SelectorRow
+                  icon="stepper"
+                  label="Effort"
+                  ariaLabel="Reasoning effort"
+                  value={codingEffort ?? '__default__'}
+                  options={codingEffortOptions}
+                  onChange={(val) => setCodingEffort(val === '__default__' ? null : val)}
+                />
+              )}
+
+              {selectedAgent?.forcesSkipPermissions ? (
+                <p className="warn-note danger-note">
+                  {selectedAgent.displayName} has no approval gate in this mode — every tool call
+                  runs immediately, unattended. This cannot be turned off.
+                </p>
+              ) : (
+                selectedAgent?.supportsSkipPermissions && (
+                  <div className="vault-chat-approval-box">
+                    <label className="vault-chat-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={skipPermissions}
+                        onChange={(e) => setSkipPermissions(e.target.checked)}
+                      />
+                      <span>Skip approvals for this session</span>
+                    </label>
+                    <p className="warn-note danger-note">
+                      Off by default. Every tool call runs immediately without asking.
+                    </p>
+                  </div>
+                )
+              )}
+
+              {selectedAgent?.providerDisclosure && (
+                <p className="warn-note">{selectedAgent.providerDisclosure}</p>
+              )}
+              {selectedAgent?.approvalDisclosure && (
+                <p className="warn-note">{selectedAgent.approvalDisclosure}</p>
+              )}
+
+              <button
+                type="button"
+                className="notes-btn primary vault-chat-start-btn"
+                disabled={creating || !selectedAgent || !selectedAgent.available}
+                onClick={() => void handleStartCodingChat()}
+              >
+                {creating ? 'Starting…' : 'Start coding chat'}
+              </button>
+            </div>
+          ) : (
+            <div className="vault-chat-launcher-form">
+              <p className="vault-chat-launcher-hint">
+                Starts a Pocket Agent chat attached to <strong>{vault.name}</strong> with version
+                history and &ldquo;Undo this turn&rdquo;.
+              </p>
+
+              {plannerWorkspaceOptions.length > 0 && (
+                <SelectorRow
+                  icon="agent-generic"
+                  label="Pocket Agent"
+                  ariaLabel="Pocket Agent"
+                  value={selectedPlannerWorkspaceId}
+                  options={plannerWorkspaceOptions}
+                  onChange={setSelectedPlannerWorkspaceId}
+                />
+              )}
+
+              {plannerModelOptions.length > 0 && (
+                <SelectorRow
+                  icon="brain"
+                  label="Model"
+                  ariaLabel="Pocket Agent model"
+                  value={selectedPlannerModelId}
+                  options={plannerModelOptions}
+                  onChange={setSelectedPlannerModelId}
+                />
+              )}
+
+              <div className="vault-chat-approval-box">
+                <label className="vault-chat-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={vault.autoApproveEdits && vault.versionStoreAvailable}
+                    disabled={!vault.versionStoreAvailable || togglingAutoApprove}
+                    onChange={(e) => void handleToggleAutoApprove(e.target.checked)}
+                  />
+                  <span>Auto-approve Pocket Agent edits in this vault</span>
+                </label>
+                <p className="warn-note">
+                  {vault.versionStoreAvailable
+                    ? 'Applies to file writes, edits, moves, and deletes inside this vault (every change is versioned and undoable). Commands and paths outside this vault always ask for approval.'
+                    : 'Unavailable because this vault’s version store could not be initialized.'}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                className="notes-btn primary vault-chat-start-btn"
+                disabled={creating || plannerModelOptions.length === 0}
+                onClick={() => void handleStartPocketChat()}
+              >
+                {creating ? 'Starting…' : 'Start Pocket Agent chat'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {view === 'chat' && activeChat && (
+        <div className="vault-chat-active-pane">
+          {activeChat.kind === 'coding-session' ? (
+            <AgentPane
+              key={activeChat.sessionId}
+              sessionId={activeChat.sessionId}
+              embedded
+              active={panelVisible}
+              workspaceFiles={vaultFiles}
+              noteContext={noteContext}
+              onDismissNoteChip={onDismissNoteChip}
+              onDismissSelectionChip={onDismissSelectionChip}
+              onRestoreNoteChip={onRestoreNoteChip}
+              vaultRootPath={vault.path}
+              onOpenChangedFileNote={onOpenNote}
+              onOpenChangedFileDiff={onOpenDiff}
+              starterPrompts={VAULT_STARTER_PROMPTS}
+              onBack={handlePaneBack}
+              onResumed={(nextSessionId) => {
+                setActiveChat({ kind: 'coding-session', sessionId: nextSessionId });
+                void refreshChats();
+              }}
+              onTurnComplete={handlePaneTurnComplete}
+              onStatusChange={handleCodingStatusChange}
+              onApiError={onApiError}
+            />
+          ) : activeChat.kind === 'coding-preview' ? (
+            <ChatPreviewPane
+              key={activeChat.conversationId}
+              conversationId={activeChat.conversationId}
+              embedded
+              workspaceFiles={vaultFiles}
+              noteContext={noteContext}
+              onDismissNoteChip={onDismissNoteChip}
+              onDismissSelectionChip={onDismissSelectionChip}
+              onRestoreNoteChip={onRestoreNoteChip}
+              vaultRootPath={vault.path}
+              onOpenChangedFileNote={onOpenNote}
+              onOpenChangedFileDiff={onOpenDiff}
+              onBack={handlePaneBack}
+              onStarted={(nextSessionId) => {
+                setActiveChat({ kind: 'coding-session', sessionId: nextSessionId });
+                void refreshChats();
+              }}
+              onApiError={onApiError}
+            />
+          ) : (
+            <PlannerChatPane
+              key={activeChat.chatId}
+              chatId={activeChat.chatId}
+              embedded
+              active={panelVisible}
+              lockedDocWorkspaceId={vault.id}
+              vaultInfo={{
+                name: vault.name,
+                autoApproveEdits: vault.autoApproveEdits,
+                versionStoreAvailable: vault.versionStoreAvailable,
+              }}
+              vaultFiles={vaultFiles}
+              noteContext={noteContext}
+              onDismissNoteChip={onDismissNoteChip}
+              onDismissSelectionChip={onDismissSelectionChip}
+              onRestoreNoteChip={onRestoreNoteChip}
+              starterPrompts={VAULT_STARTER_PROMPTS}
+              onOpenChangedFileNote={onOpenNote}
+              onOpenChangedFileDiff={onOpenDiff}
+              onUndoTurnCompleted={onUndoTurnCompleted}
+              onTurnComplete={handlePaneTurnComplete}
+              onStatusChange={handlePocketStatusChange}
+              onBack={handlePaneBack}
+              onOpenSession={(sid) => {
+                setActiveChat({ kind: 'coding-session', sessionId: sid });
+                void refreshChats();
+              }}
+              onOpenPlannerChat={(cid) => {
+                setActiveChat({ kind: 'pocket', chatId: cid });
+                void refreshChats();
+              }}
+              onApiError={onApiError}
+            />
+          )}
+        </div>
+      )}
+
+      {setupAgentId && (
+        <AgentSetupDialog
+          focusAgentId={setupAgentId}
+          onApiError={onApiError}
+          onChanged={() => {
+            void refreshCatalogs();
+          }}
+          onClose={() => setSetupAgentId(null)}
+        />
+      )}
+    </div>
+  );
+}

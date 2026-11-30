@@ -527,6 +527,7 @@ function PhoneRoute({
             )
           }
           onComposeInVault={(cwd) => navigate({ name: 'compose', cwd })}
+          onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
           onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
           onBack={() => navigate({ name: 'list' })}
           onApiError={onApiError}

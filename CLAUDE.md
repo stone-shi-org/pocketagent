@@ -2389,7 +2389,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -2478,6 +2478,33 @@ and the `NotesVaultPage` header/popover) rather than noisy log lines. Opt-in vau
 `/worktrees/merge`, `/worktrees/discard`) run in `.worktrees/<branch>`, are never pushed by the sync
 loop, preview commits + unified diff (`VaultWorktreeMergeDialog.tsx`), and merge into main followed
 by reindex and sync.
+
+**Side-panel AI chat in a vault with visible current-note context (PA-191).**
+`NotesVaultPage` includes a collapsible, resizable right-hand chat panel (`VaultChatPanel.tsx`, full-
+screen sheet on phone; open/closed state, width, and active chat remembered per vault in
+`apps/web/src/notes/chat-panel-pref.ts`, toggleable from the topbar button with PA-165 status dot or
+`Ctrl/Cmd+Shift+L`). Because `ProjectService.list()` excludes vaults from `/api/projects`,
+`GET /api/notes/vaults/:id/chats` (`NotesVaultService.listVaultChats` backed by
+`ProjectService.listChatsForCwd`, zero `PROTOCOL_VERSION` bump) returns both structured coding-agent
+chats (`cwd = vault` or its opt-in worktrees, excluding `transport === 'terminal'`, shells, and
+hidden chats while reusing session collapse, disk transcripts, and PA-165 read marks) and Pocket
+Agent chats attached to `docWorkspaceId = vault.id`. `AgentPage`, `PlannerChatPage`, and
+`ChatPreviewPage` are thin route wrappers around shared embeddable panes (`AgentPane.tsx`,
+`PlannerChatPane.tsx`, `ChatPreviewPane.tsx`) rather than copies, so `ApprovalSheet` (anchored inside
+`.agent-pane--embedded`), tool cards, diffs, queueing, interrupt, standing disclosures, and PA-165
+`useMarkChatRead` (gated on `active && chatPanelOpen`) work unchanged. IDE-style current-note and
+selection context (`packages/protocol/src/note-context.ts`, `apps/web/src/notes/note-context.ts`) is
+surfaced as removable visible chips above `PromptBox` (`PendingNoteContextChips` /
+`SentNoteContextChips`) and appended as plain trailing prompt text in the same slot as
+`[Attached file saved to: …]` (never hidden; skipped on leading `/` slash commands; clamped at 8,000
+chars with dynamic backtick fencing; passive chips never enable empty sends), while `@note` mentions
+autocomplete vault file paths (quoting paths containing spaces). Per-turn changed-files chips link to
+both the note and its diff (`NoteDiffDialog.tsx`) for both chat kinds — Pocket Agent via
+`TurnCompleteEvent.changedFiles` + `versions/compare` + existing `"Undo this turn"`, and coding
+agents via `extractCodingTurnChangedFiles` + Notes 2 `'external'` version diffs (with inline tool-
+diff fallback/toggle). Edits from either chat kind appear in the open note via Notes 2 live reload,
+and approval rules are unchanged (`auto_approve_edits` seventh override governs Pocket Agent vault
+edits; coding agents obey their own approval gate and opt-in `skipPermissions`).
 
 ### The composer's fourth row
 
@@ -4253,6 +4280,21 @@ These are load-bearing. Several were bugs first.
   per-file human/agent choices into a 2-parent merge commit. Asserted in
   `apps/server/tests/notes-sync.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
   `apps/web/src/notes/live-reload.test.ts`, and `apps/web/src/notes/sync-format.test.ts`.
+- **Notes vault side-panel chat never offers terminal transport, never hides injected note context,
+  and never relaxes any approval rule** (PA-191). `GET /api/notes/vaults/:id/chats`
+  (`ProjectService.listChatsForCwd(..., { structuredOnly: true })`) and `VaultChatPanel`'s coding-
+  agent launcher exclude `transport === 'terminal'` and `shell` sessions. Current-note and
+  selection context (`packages/protocol/src/note-context.ts`) is always appended as plain trailing
+  prompt text in the same visible slot as `[Attached file saved to: …]` (shown as removable chips
+  before send, preserved in `TextItem.rawText` for expand/copy, skipped on leading `/` commands, and
+  never enabling an empty send). Approval semantics are unchanged: Pocket Agent vault edits obey
+  only the vault's `auto_approve_edits` seventh override (with live `versionStoreAvailable` check and
+  no `skipToolApprovalsEnabled` on create), and coding agents obey their own gate and off-by-default
+  `skipPermissions` opt-in. Asserted in `apps/server/tests/note-context.test.ts`,
+  `apps/server/tests/notes-chat.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
+  `apps/web/src/notes/note-context.test.ts`, `apps/web/src/notes/chat-panel-pref.test.ts`,
+  `apps/web/src/notes/turn-changed-files.test.ts`, `apps/web/src/agent/transcript.test.ts`,
+  `apps/web/src/components/Transcript.test.tsx`, and `apps/web/src/components/PromptBox.test.tsx`.
 - **The browser never supplies an executable or argv.** Adoption and resume both take their
   `cwd` from the server-validated target. **PA-68 extends this to installing one**, which is the
   sharpest case yet: `POST /api/agents/install` takes an id out of a closed set plus an *action*

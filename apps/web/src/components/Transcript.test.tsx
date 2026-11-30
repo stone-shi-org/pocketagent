@@ -111,4 +111,100 @@ describe('Transcript component', () => {
     expect(html).toContain('title="Run the whole test suite and summarise every failure"');
     expect(html).toContain('>Run tests</button>');
   });
+
+  it('renders sent note/selection chips and dual note + diff actions for both coding and Pocket Agent turns (PA-191)', async () => {
+    const { appendNoteContextToPrompt } = await import('@pocketagent/protocol');
+    const { applyEvents } = await import('../agent/transcript.js');
+
+    // Coding-agent turn (derives changed files from Edit tool calls; no Undo button)
+    const codingState = applyEvents(emptyTranscript(), [
+      {
+        kind: 'user_prompt',
+        id: 'u1',
+        text: appendNoteContextToPrompt('Fix heading', {
+          notePath: 'Projects/Plan.md',
+          selection: {
+            notePath: 'Projects/Plan.md',
+            text: '# Old Heading',
+            startLine: 1,
+            endLine: 1,
+          },
+        }),
+      },
+      {
+        kind: 'tool_use',
+        id: 'tu1',
+        name: 'Edit',
+        summary: 'Edit Plan.md',
+        filePath: '/vault/Projects/Plan.md',
+        input: { old_string: '# Old Heading', new_string: '# New Heading' },
+      },
+      { kind: 'tool_result', id: 'tr1', toolUseId: 'tu1', content: 'ok', truncated: false, isError: false },
+      {
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+        isError: false,
+        numTurns: 1,
+        durationMs: 1200,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+      },
+    ]);
+
+    const codingHtml = renderToStaticMarkup(
+      <Transcript
+        state={codingState}
+        vaultRootPath="/vault"
+        onOpenChangedFileNote={() => {}}
+        onOpenChangedFileDiff={() => {}}
+      />,
+    );
+    expect(codingHtml).toContain('aria-label="Note context sent"');
+    expect(codingHtml).toContain('Plan.md');
+    expect(codingHtml).toContain('L1');
+    expect(codingHtml).toContain('Changed 1 file');
+    expect(codingHtml).toContain('Projects/Plan.md');
+    expect(codingHtml).toContain('>Diff</button>');
+    expect(codingHtml).not.toContain('Undo this turn');
+
+    // Pocket Agent turn (uses TurnCompleteEvent.changedFiles + Undo this turn)
+    const pocketState = applyEvents(emptyTranscript(), [
+      { kind: 'user_prompt', id: 'u2', text: 'Update summary' },
+      {
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+        isError: false,
+        numTurns: 1,
+        durationMs: 900,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+        turnId: 'turn-42',
+        changedFiles: [
+          {
+            workspaceId: 'vault-1',
+            relPath: 'Welcome.md',
+            versionId: 'ver-9',
+            action: 'modified',
+            summary: 'Updated intro',
+            tombstone: false,
+          },
+        ],
+      },
+    ]);
+
+    const pocketHtml = renderToStaticMarkup(
+      <Transcript
+        state={pocketState}
+        onUndoTurn={() => {}}
+        onOpenChangedFileNote={() => {}}
+        onOpenChangedFileDiff={() => {}}
+      />,
+    );
+    expect(pocketHtml).toContain('Changed 1 file');
+    expect(pocketHtml).toContain('Welcome.md');
+    expect(pocketHtml).toContain('>Diff</button>');
+    expect(pocketHtml).toContain('Undo this turn');
+  });
 });

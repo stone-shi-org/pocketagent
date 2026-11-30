@@ -755,3 +755,64 @@ describe('modes and context usage events (PA-184)', () => {
     expect(s.mode).toBe('plan');
   });
 });
+
+describe('PA-191 note & selection prompt context parsing', () => {
+  it('parses trailing note & selection context after attached-file notes while keeping rawText verbatim', async () => {
+    const { ATTACHED_FILE_NOTE_PREFIX, appendNoteContextToPrompt } = await import('@pocketagent/protocol');
+    const withNote = appendNoteContextToPrompt('Refine this section', {
+      notePath: 'Projects/Notes4.md',
+      selection: {
+        notePath: 'Projects/Notes4.md',
+        text: 'Selection body line 1\nSelection body line 2',
+        startLine: 10,
+        endLine: 11,
+      },
+    });
+    const wireText = `${withNote}\n\n${ATTACHED_FILE_NOTE_PREFIX}.pocketagent/uploads/diagram.png]`;
+
+    const state = applyEvent(emptyTranscript(), {
+      kind: 'user_prompt',
+      id: 'u-note-1',
+      text: wireText,
+    });
+    const item = state.items[0];
+    expect(item?.type).toBe('text');
+    if (item?.type === 'text') {
+      expect(item.text).toBe('Refine this section');
+      expect(item.rawText).toBe(withNote);
+      expect(item.files).toEqual([{ name: 'diagram.png', path: '.pocketagent/uploads/diagram.png' }]);
+      expect(item.noteContext).toEqual({
+        notePath: 'Projects/Notes4.md',
+        selection: {
+          notePath: 'Projects/Notes4.md',
+          text: 'Selection body line 1\nSelection body line 2',
+          startLine: 10,
+          endLine: 11,
+        },
+      });
+    }
+  });
+
+  it('parses note context on Pocket Agent prompts that carry attachment metadata', async () => {
+    const { appendNoteContextToPrompt } = await import('@pocketagent/protocol');
+    const promptWithNote = appendNoteContextToPrompt('Summarize with PDF', {
+      notePath: 'Inbox/Brief.md',
+      selection: null,
+    });
+
+    const state = applyEvent(emptyTranscript(), {
+      kind: 'user_prompt',
+      id: 'u-note-2',
+      text: promptWithNote,
+      attachments: [{ name: 'spec.pdf', path: 'artifacts/spec.pdf', size: 1024, mediaType: 'application/pdf' }],
+    });
+    const item = state.items[0];
+    expect(item?.type).toBe('text');
+    if (item?.type === 'text') {
+      expect(item.text).toBe('Summarize with PDF');
+      expect(item.rawText).toBe(promptWithNote);
+      expect(item.files).toHaveLength(1);
+      expect(item.noteContext).toEqual({ notePath: 'Inbox/Brief.md', selection: null });
+    }
+  });
+});

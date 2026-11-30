@@ -2,6 +2,7 @@ import {
   cleanCompactionErrorMessage,
   displayNameForLandedPath,
   parseAttachedFileNotes,
+  parseNoteContextBlock,
   stripSpokenSummaryInstruction,
 } from '@pocketagent/protocol';
 import type {
@@ -11,6 +12,7 @@ import type {
   DocTurnChangedFile,
   EffortLevel,
   ModelInfo,
+  NotePromptContext,
   PermissionRequestEvent,
   PromptAttachment,
   PromptImage,
@@ -60,6 +62,11 @@ export interface TextItem {
       when the event carried metadata (a Pocket Agent), not when the chip was
       read back out of a coding agent's prompt text. */
   files?: PromptFileChip[];
+  /** PA-191: visible trailing note/selection context parsed from user prompt text. */
+  noteContext?: NotePromptContext;
+  /** PA-191: verbatim prompt text including the trailing note-context block so
+      expanding the turn header or copying always shows the exact text sent. */
+  rawText?: string;
 }
 
 export interface PromptFileChip {
@@ -83,14 +90,26 @@ export interface PromptFileChip {
  */
 export function userPromptView(event: { text: string; attachments?: PromptAttachment[] | undefined }): {
   text: string;
+  rawText?: string;
   files: PromptFileChip[];
+  noteContext?: NotePromptContext;
 } {
   const shown = stripSpokenSummaryInstruction(event.text);
   if (event.attachments && event.attachments.length > 0) {
-    return { text: shown, files: event.attachments.map((a) => ({ ...a })) };
+    const parsedNote = parseNoteContextBlock(shown);
+    return {
+      text: parsedNote.text,
+      ...(parsedNote.noteContext ? { rawText: shown, noteContext: parsedNote.noteContext } : {}),
+      files: event.attachments.map((a) => ({ ...a })),
+    };
   }
-  const parsed = parseAttachedFileNotes(shown);
-  return { text: parsed.text, files: parsed.paths.map((p) => ({ name: displayNameForLandedPath(p), path: p })) };
+  const parsedFiles = parseAttachedFileNotes(shown);
+  const parsedNote = parseNoteContextBlock(parsedFiles.text);
+  return {
+    text: parsedNote.text,
+    ...(parsedNote.noteContext ? { rawText: parsedFiles.text, noteContext: parsedNote.noteContext } : {}),
+    files: parsedFiles.paths.map((p) => ({ name: displayNameForLandedPath(p), path: p })),
+  };
 }
 
 export interface ThinkingItem {
@@ -285,6 +304,8 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
             streaming: false,
             image: event.image,
             ...(view.files.length > 0 ? { files: view.files } : {}),
+            ...(view.noteContext ? { noteContext: view.noteContext } : {}),
+            ...(view.rawText !== undefined ? { rawText: view.rawText } : {}),
           },
         ],
       };

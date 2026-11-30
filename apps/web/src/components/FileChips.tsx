@@ -1,6 +1,8 @@
-import { createContext, useContext } from 'react';
+import { createContext, useContext, useState } from 'react';
+import type { NotePromptContext } from '@pocketagent/protocol';
 import type { PromptFileChip } from '../agent/transcript.js';
 import { formatFileSize, type PendingFile } from '../agent/file-attachment.js';
+import { formatSelectionChipLabel, type ActiveNoteContext } from '../notes/note-context.js';
 import { CopyButton } from './CopyButton.js';
 import { Icon } from './Icon.js';
 
@@ -97,6 +99,207 @@ export function PendingFileChips({
           </button>
         </span>
       ))}
+    </div>
+  );
+}
+
+function noteBasename(relPath: string): string {
+  const idx = relPath.lastIndexOf('/');
+  return idx >= 0 ? relPath.slice(idx + 1) : relPath;
+}
+
+/**
+ * PA-191 (Notes 4): Visible, removable IDE-style context chips shown above the
+ * vault chat composer for the currently open note and any active text selection.
+ */
+export function PendingNoteContextChips({
+  context,
+  onDismissNote,
+  onDismissSelection,
+  onRestoreNote,
+}: {
+  context: ActiveNoteContext;
+  onDismissNote?: () => void;
+  onDismissSelection?: () => void;
+  onRestoreNote?: () => void;
+}): JSX.Element | null {
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  const showNoteChip = Boolean(context.notePath && context.includeNotePath);
+  const showRestore = Boolean(context.notePath && !context.includeNotePath && onRestoreNote);
+  const showSelectionChip = Boolean(context.includeSelection && context.selection && context.selection.text.length > 0);
+
+  if (!showNoteChip && !showRestore && !showSelectionChip) return null;
+
+  const sel = showSelectionChip ? context.selection! : null;
+  const selLabel = sel ? formatSelectionChipLabel(sel) : '';
+
+  return (
+    <div className="note-context-chips-wrap">
+      <div className="file-chip-row pending note-context-chip-row" aria-label="Current note context">
+        {showNoteChip && context.notePath && (
+          <span
+            className="file-chip ready note-context-chip"
+            title={`Current note attached to prompt: ${context.notePath}`}
+          >
+            <span className="file-chip-link">
+              <Icon name="book" size={14} />
+              <span className="file-chip-name">{noteBasename(context.notePath)}</span>
+              {context.notePath.includes('/') && (
+                <span className="file-chip-detail">{context.notePath}</span>
+              )}
+            </span>
+            {onDismissNote && (
+              <button
+                type="button"
+                className="file-chip-remove"
+                onClick={onDismissNote}
+                aria-label={`Remove current note context (${context.notePath})`}
+                title="Remove current note from prompt"
+              >
+                <Icon name="close" size={12} />
+              </button>
+            )}
+          </span>
+        )}
+        {showSelectionChip && sel && (
+          <span
+            className="file-chip ready note-context-chip note-selection-chip"
+            title={`Selected text attached to prompt (${selLabel}). Click to preview.`}
+          >
+            <button
+              type="button"
+              className="file-chip-link note-selection-preview-btn"
+              onClick={() => setPreviewOpen((v) => !v)}
+              aria-expanded={previewOpen}
+            >
+              <Icon name="code" size={14} />
+              <span className="file-chip-name">Selection</span>
+              <span className="file-chip-detail">
+                {selLabel}
+                {sel.truncatedChars ? ' · truncated' : ''}
+              </span>
+            </button>
+            {onDismissSelection && (
+              <button
+                type="button"
+                className="file-chip-remove"
+                onClick={() => {
+                  setPreviewOpen(false);
+                  onDismissSelection();
+                }}
+                aria-label="Remove selection context"
+                title="Remove selected text from prompt"
+              >
+                <Icon name="close" size={12} />
+              </button>
+            )}
+          </span>
+        )}
+        {showRestore && context.notePath && onRestoreNote && (
+          <button
+            type="button"
+            className="note-context-restore-btn"
+            onClick={onRestoreNote}
+            title={`Re-attach ${context.notePath} to this prompt`}
+          >
+            <Icon name="plus" size={12} />
+            <span>Current note</span>
+          </button>
+        )}
+      </div>
+      {previewOpen && sel && (
+        <div className="note-selection-preview" role="region" aria-label="Selected text preview">
+          <div className="note-selection-preview-head">
+            <span>
+              {sel.notePath ?? context.notePath ?? 'Selection'} · {selLabel}
+              {sel.truncatedChars ? ` (${sel.truncatedChars.toLocaleString()} chars omitted)` : ''}
+            </span>
+            <button
+              type="button"
+              className="note-selection-preview-close"
+              onClick={() => setPreviewOpen(false)}
+              aria-label="Close selection preview"
+            >
+              Hide
+            </button>
+          </div>
+          <pre className="note-selection-preview-body">{sel.text}</pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * PA-191 (Notes 4): Visible context chips rendered under a sent user turn in
+ * `Transcript`, parsed back out of the prompt text so live turns and replayed
+ * history stay identical and never hide what the agent received.
+ */
+export function SentNoteContextChips({
+  context,
+  onOpenNote,
+}: {
+  context: NotePromptContext;
+  onOpenNote?: (relPath: string) => void;
+}): JSX.Element | null {
+  const [selectionOpen, setSelectionOpen] = useState(false);
+
+  if (!context.notePath && !context.selection) return null;
+  const sel = context.selection;
+  const selLabel = sel ? formatSelectionChipLabel(sel) : '';
+
+  return (
+    <div className="note-context-sent-wrap">
+      <div className="file-chip-row note-context-chip-row" aria-label="Note context sent">
+        {context.notePath && (
+          <span className="file-chip note-context-chip" title={context.notePath}>
+            {onOpenNote ? (
+              <button
+                type="button"
+                className="file-chip-link note-context-open-btn"
+                onClick={() => onOpenNote(context.notePath!)}
+                title={`Open ${context.notePath}`}
+              >
+                <Icon name="book" size={14} />
+                <span className="file-chip-name">{noteBasename(context.notePath)}</span>
+                {context.notePath.includes('/') && (
+                  <span className="file-chip-detail">{context.notePath}</span>
+                )}
+              </button>
+            ) : (
+              <span className="file-chip-link">
+                <Icon name="book" size={14} />
+                <span className="file-chip-name">{noteBasename(context.notePath)}</span>
+                {context.notePath.includes('/') && (
+                  <span className="file-chip-detail">{context.notePath}</span>
+                )}
+              </span>
+            )}
+          </span>
+        )}
+        {sel && (
+          <span className="file-chip note-context-chip note-selection-chip">
+            <button
+              type="button"
+              className="file-chip-link note-selection-preview-btn"
+              onClick={() => setSelectionOpen((v) => !v)}
+              aria-expanded={selectionOpen}
+              title="Toggle selected text that was included in the prompt"
+            >
+              <Icon name="code" size={14} />
+              <span className="file-chip-name">Selection</span>
+              <span className="file-chip-detail">
+                {selLabel}
+                {sel.truncatedChars ? ' · truncated' : ''}
+              </span>
+            </button>
+          </span>
+        )}
+      </div>
+      {selectionOpen && sel && (
+        <pre className="note-selection-preview-body sent">{sel.text}</pre>
+      )}
     </div>
   );
 }

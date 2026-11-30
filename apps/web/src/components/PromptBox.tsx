@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import {
+  appendNoteContextToPrompt,
   isAutoApprovingAgentMode,
   LIMITS,
   type AgentModeInfo,
@@ -27,7 +28,8 @@ import {
   routeAttachment,
   type PendingFile,
 } from '../agent/file-attachment.js';
-import { PendingFileChips } from './FileChips.js';
+import { buildEffectiveNotePromptContext, type ActiveNoteContext } from '../notes/note-context.js';
+import { PendingFileChips, PendingNoteContextChips } from './FileChips.js';
 import { resolveCurrentMode, resolveCurrentModel } from '../agent/transcript.js';
 import { getVoiceDirectSendPref } from '../agent/voice-prefs.js';
 import type { RecordedUtterance } from '../audio/capture.js';
@@ -279,6 +281,15 @@ interface Props {
    * mention autocomplete in the composer.
    */
   workspaceFiles?: readonly string[];
+  /**
+   * PA-191 (Notes 4): visible IDE-style current-note and selection context chips.
+   * Appended to the outgoing prompt text on send — never hidden, and never
+   * enables sending an empty prompt on its own.
+   */
+  noteContext?: ActiveNoteContext | null;
+  onDismissNoteChip?: () => void;
+  onDismissSelectionChip?: () => void;
+  onRestoreNoteChip?: () => void;
   /** @internal Test-only initial voice recording state (PA-138). */
   initialVoiceRecording?: boolean;
   /** @internal Test-only initial voice RMS level (PA-138). */
@@ -318,11 +329,21 @@ export function filterSlashCommands(
     .slice(0, max);
 }
 
-const MENTION_TRIGGER = /(?:^|\s)@([^\s@]*)$/;
+const MENTION_TRIGGER = /(?:^|\s)@"?([^\s@"]*)$/;
 
 /** PA-142: trailing `@<fragment>` in the composer, or `null` when not mentioning a file. */
 export function mentionFragment(text: string): string | null {
   return MENTION_TRIGGER.exec(text)?.[1] ?? null;
+}
+
+/**
+ * PA-191: formats a picked `@note` mention for insertion into the prompt box.
+ * Paths without whitespace stay bare (`@Projects/Roadmap.md `); Obsidian note
+ * names containing spaces are quoted (`@"Meeting Notes/Q4 Plan.md" `) so the
+ * path boundary stays unambiguous.
+ */
+export function formatMentionInsertion(filePath: string): string {
+  return /\s/.test(filePath) ? `@"${filePath}" ` : `@${filePath} `;
 }
 
 /** PA-142: matches workspace file paths against `@<fragment>`. */
@@ -389,6 +410,10 @@ export function PromptBox({
   onInterrupt,
   historyKey,
   workspaceFiles = [],
+  noteContext = null,
+  onDismissNoteChip,
+  onDismissSelectionChip,
+  onRestoreNoteChip,
   initialVoiceRecording = false,
   initialVoiceLevel = 0,
   initialTranscribing = false,
@@ -433,6 +458,12 @@ export function PromptBox({
   const canAttach = supportsImageAttachment || supportsFiles;
   const fileBlock = filesBlockSend(pendingFiles);
   const hasAttachment = attachedImage !== null || pendingFiles.length > 0;
+  const effectiveNoteContext = useMemo(() => buildEffectiveNotePromptContext(noteContext), [noteContext]);
+  const hasNoteContextUi = Boolean(
+    noteContext &&
+      ((noteContext.notePath && (noteContext.includeNotePath || Boolean(onRestoreNoteChip))) ||
+        (noteContext.includeSelection && noteContext.selection && noteContext.selection.text.length > 0)),
+  );
 
   // An upload still running when the composer goes away has nobody to hand
   // its id to.
@@ -671,8 +702,16 @@ export function PromptBox({
       );
       return;
     }
+    const outgoing = appendNoteContextToPrompt(value, effectiveNoteContext);
+    if (outgoing.length > LIMITS.maxInputChars) {
+      setAttachError(
+        `Prompt plus attached note context exceeds the ${LIMITS.maxInputChars.toLocaleString()} character limit. Remove the selection chip or shorten the prompt.`,
+      );
+      return;
+    }
+    setAttachError(null);
     void unlockAudioContext();
-    const sent = onSend(value, attachedImage ?? undefined, sendableIds());
+    const sent = onSend(outgoing, attachedImage ?? undefined, sendableIds());
     if (typeof sent === 'boolean') {
       if (sent) recordSentAndClear(value);
     } else {
@@ -821,7 +860,15 @@ export function PromptBox({
         setText(fullText);
         return;
       }
-      const sent = await onSend(fullText, attachedImage ?? undefined, sendableIds());
+      const outgoing = appendNoteContextToPrompt(fullText, effectiveNoteContext);
+      if (outgoing.length > LIMITS.maxInputChars) {
+        setAttachError(
+          `Prompt plus attached note context exceeds the ${LIMITS.maxInputChars.toLocaleString()} character limit. Remove the selection chip or shorten the prompt.`,
+        );
+        setText(fullText);
+        return;
+      }
+      const sent = await onSend(outgoing, attachedImage ?? undefined, sendableIds());
       if (sent) {
         recordSentAndClear(fullText);
       } else {
@@ -873,7 +920,8 @@ export function PromptBox({
   }
 
   function pickMention(filePath: string): void {
-    setText((prev) => prev.replace(/(^|\s)@[^\s@]*$/, `$1@${filePath} `));
+    const formatted = formatMentionInsertion(filePath);
+    setText((prev) => prev.replace(/(^|\s)@"?[^\s@"]*$/, (_match, lead: string) => `${lead}${formatted}`));
     setDismissed(false);
     ref.current?.focus();
   }
@@ -1210,10 +1258,19 @@ export function PromptBox({
           ))}
         </div>
       )}
-      {!pickerOpen && !mentionOpen && !isVoiceRecording && (hasAttachment || attachError || voiceError || liveListenError) && (
-        // One stack above the bar, so file chips and an image preview (or an
-        // error) sit one above the other instead of on top of each other.
+      {!pickerOpen && !mentionOpen && !isVoiceRecording && (hasAttachment || hasNoteContextUi || attachError || voiceError || liveListenError) && (
+        // One stack above the bar, so note context chips, file chips and an
+        // image preview (or an error) sit one above the other instead of on top
+        // of each other.
         <div className="attach-stack">
+          {noteContext && hasNoteContextUi && (
+            <PendingNoteContextChips
+              context={noteContext}
+              onDismissNote={onDismissNoteChip}
+              onDismissSelection={onDismissSelectionChip}
+              onRestoreNote={onRestoreNoteChip}
+            />
+          )}
           {pendingFiles.length > 0 && <PendingFileChips files={pendingFiles} onRemove={removeFile} />}
           {(attachedImage || attachError || voiceError || liveListenError) && (
             <div className="attach-preview">

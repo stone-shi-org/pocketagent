@@ -1,30 +1,50 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  DocFileEntry,
-  DocFilePreviewResponse,
-  DocTrashEntry,
-  NoteDocumentResponse,
-  NoteVaultEvent,
-  NoteVaultInfo,
-  NoteVersionConflictDetail,
-  VaultSyncStatus,
-  VaultWatcherStatus,
-  VaultWorktreeInfo,
+import {
+  chatDotState,
+  plannerChatDotState,
+  type ChatDotState,
+  type DocFileEntry,
+  type DocFilePreviewResponse,
+  type DocTrashEntry,
+  type NoteDocumentResponse,
+  type NoteSelectionContext,
+  type NoteVaultEvent,
+  type NoteVaultInfo,
+  type NoteVersionConflictDetail,
+  type VaultSyncStatus,
+  type VaultWatcherStatus,
+  type VaultWorktreeInfo,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { renderMarkdown } from '../agent/markdown.js';
+import { ChatStatusDot } from '../components/ChatStatusDot.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDialog.js';
 import { Icon } from '../components/Icon.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
+import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
+import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree } from '../components/VaultFileTree.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
-import { useHostApi } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
+import {
+  clampVaultChatPanelWidth,
+  loadVaultChatPanelOpen,
+  loadVaultChatPanelWidth,
+  saveVaultChatPanelOpen,
+  saveVaultChatPanelWidth,
+  VAULT_CHAT_PANEL_DEFAULT_WIDTH,
+} from '../notes/chat-panel-pref.js';
 import { preserveCursorPosition } from '../notes/cursor.js';
 import { parseFrontmatter, type FrontmatterProperty } from '../notes/frontmatter.js';
 import { classifyVaultEvent } from '../notes/live-reload.js';
+import {
+  extractTextareaSelection,
+  locateSelectionLinesInMarkdown,
+  type ActiveNoteContext,
+} from '../notes/note-context.js';
 import { extractEmbeddedNotePaths } from '../notes/note-markdown.js';
 import {
   describeVaultSyncBadge,
@@ -32,6 +52,7 @@ import {
   formatRelativeSyncTime,
   SYNC_INTERVAL_OPTIONS,
 } from '../notes/sync-format.js';
+import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
 import {
   headingSlug,
@@ -47,8 +68,11 @@ const TREE_REFRESH_DEBOUNCE_MS = 150;
 interface Props {
   vaultId: string;
   notePath?: string;
+  /** PA-165 / PA-191: false while this vault sits in a hidden desktop tab. */
+  active?: boolean;
   onSelectNote: (notePath: string | undefined) => void;
   onComposeInVault: (cwd: string) => void;
+  onOpenSession?: (sessionId: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
   onBack: () => void;
   onApiError: (error: unknown) => void;
@@ -91,14 +115,61 @@ function formatTime(epochMs: number): string {
 export function NotesVaultPage({
   vaultId,
   notePath,
+  active = true,
   onSelectNote,
   onComposeInVault,
+  onOpenSession,
   onOpenPlannerChat,
   onBack,
   onApiError,
 }: Props): JSX.Element {
   const api = useHostApi();
+  const endpoint = useHostEndpoint();
   const isDesktop = useIsDesktop();
+
+  // PA-191 (Notes 4): per-vault collapsible AI chat panel state & IDE note context
+  const [chatPanelOpen, setChatPanelOpenState] = useState<boolean>(() =>
+    loadVaultChatPanelOpen(endpoint.id, vaultId),
+  );
+  const [chatPanelWidth, setChatPanelWidth] = useState<number>(() => loadVaultChatPanelWidth());
+  const [chatLaunchRequest, setChatLaunchRequest] = useState<{
+    kind: 'coding' | 'pocket';
+    seq: number;
+    cwd?: string;
+  } | null>(null);
+  const chatLaunchSeqRef = useRef(0);
+  const [vaultChatDot, setVaultChatDot] = useState<ChatDotState | null>(null);
+  const [noteSelection, setNoteSelection] = useState<NoteSelectionContext | null>(null);
+  const [noteChipDismissed, setNoteChipDismissed] = useState(false);
+  const [selectionChipDismissed, setSelectionChipDismissed] = useState(false);
+  const [diffTarget, setDiffTarget] = useState<ChangedFileDiffTarget | null>(null);
+  const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
+
+  const setChatPanelOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setChatPanelOpenState((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        saveVaultChatPanelOpen(endpoint.id, vaultId, resolved);
+        return resolved;
+      });
+    },
+    [endpoint.id, vaultId],
+  );
+
+  useEffect(() => {
+    setChatPanelOpenState(loadVaultChatPanelOpen(endpoint.id, vaultId));
+    setVaultChatDot(null);
+    setDiffTarget(null);
+  }, [endpoint.id, vaultId]);
+
+  const openChatPanelForNew = useCallback(
+    (kind: 'coding' | 'pocket', cwd?: string) => {
+      const seq = ++chatLaunchSeqRef.current;
+      setChatLaunchRequest({ kind, seq, ...(cwd ? { cwd } : {}) });
+      setChatPanelOpen(true);
+    },
+    [setChatPanelOpen],
+  );
 
   const [vault, setVault] = useState<NoteVaultInfo | null>(null);
   const [entries, setEntries] = useState<DocFileEntry[]>([]);
@@ -750,12 +821,99 @@ export function NotesVaultPage({
     setPendingHeading(null);
   }, [pendingHeading, loadingNote, mode, doc]);
 
-  // Keyboard shortcuts: Ctrl/Cmd+E toggles Read/Edit; Ctrl/Cmd+S saves immediately
+  // PA-191: Reset note-context dismissal & selection whenever the open note changes.
+  useEffect(() => {
+    setNoteSelection(null);
+    setNoteChipDismissed(false);
+    setSelectionChipDismissed(false);
+  }, [notePath]);
+
+  // PA-191: Keep the topbar AI Chat status dot updated even while the panel is collapsed.
+  useEffect(() => {
+    if (!active || chatPanelOpen || !vault) return;
+    let cancelled = false;
+    const poll = async (): Promise<void> => {
+      try {
+        const res = await api.listVaultChats(vault.id);
+        if (cancelled) return;
+        const states = [
+          ...res.codingChats.map((c) => chatDotState(c)),
+          ...res.plannerChats.map((p) => plannerChatDotState(p)),
+        ];
+        setVaultChatDot(highestDotState(states));
+      } catch {
+        // Non-fatal background indicator refresh.
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 10_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [api, active, chatPanelOpen, vault]);
+
+  // PA-191: Capture selection in Read mode without losing it when focus moves to the chat panel.
+  const captureArticleSelection = useCallback(() => {
+    const article = articleRef.current;
+    if (!article || modeRef.current !== 'read') return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const anchorIn = sel.anchorNode !== null && article.contains(sel.anchorNode);
+    const focusIn = sel.focusNode !== null && article.contains(sel.focusNode);
+    if (!anchorIn || !focusIn) return;
+    if (sel.isCollapsed) {
+      setNoteSelection(null);
+      return;
+    }
+    const extracted = locateSelectionLinesInMarkdown(
+      draftRef.current,
+      sel.toString(),
+      activePathRef.current,
+    );
+    if (extracted) {
+      setNoteSelection(extracted);
+      setSelectionChipDismissed(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (mode !== 'read' || !doc) return;
+    const onSelectionChange = (): void => {
+      captureArticleSelection();
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  }, [mode, doc, captureArticleSelection]);
+
+  // PA-191: Capture selection + 1-based line range in Edit mode textarea.
+  const captureEditorSelection = useCallback(() => {
+    const ta = editorTextareaRef.current;
+    if (!ta || modeRef.current !== 'edit') return;
+    const start = ta.selectionStart ?? 0;
+    const end = ta.selectionEnd ?? 0;
+    if (end <= start) {
+      if (document.activeElement === ta) {
+        setNoteSelection(null);
+      }
+      return;
+    }
+    const extracted = extractTextareaSelection(draftRef.current, start, end, activePathRef.current);
+    if (extracted) {
+      setNoteSelection(extracted);
+      setSelectionChipDismissed(false);
+    }
+  }, []);
+
+  // Keyboard shortcuts: Ctrl/Cmd+E toggles Read/Edit; Ctrl/Cmd+S saves immediately; Ctrl/Cmd+Shift+L toggles AI chat panel
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
-      if (key === 'e' && doc) {
+      if (key === 'l' && e.shiftKey) {
+        e.preventDefault();
+        setChatPanelOpen((v) => !v);
+      } else if (key === 'e' && doc) {
         e.preventDefault();
         if (mode === 'edit') {
           cancelDebounce();
@@ -773,7 +931,7 @@ export function NotesVaultPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [doc, mode, cancelDebounce, runSave]);
+  }, [doc, mode, cancelDebounce, runSave, setChatPanelOpen]);
 
   const handleDraftChange = (nextValue: string): void => {
     setDraft(nextValue);
@@ -1015,6 +1173,86 @@ export function NotesVaultPage({
       setSaveState('error');
     }
   };
+
+  const handleToggleAutoApproveEdits = async (): Promise<void> => {
+    if (!vault || !vault.versionStoreAvailable || togglingAutoApprove) return;
+    setTogglingAutoApprove(true);
+    setActionsMenuOpen(false);
+    try {
+      const updated = await api.updateVault(vault.id, {
+        autoApproveEdits: !vault.autoApproveEdits,
+      });
+      setVault(updated);
+    } catch (err) {
+      onApiError(err);
+      setNoteError(err instanceof ApiError ? err.message : 'Could not update auto-approve setting.');
+    } finally {
+      setTogglingAutoApprove(false);
+    }
+  };
+
+  const handleChatResizerPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = chatPanelWidth;
+    let latestWidth = startWidth;
+    const onMove = (moveEvent: PointerEvent): void => {
+      // Panel is on the right: dragging left increases width.
+      const delta = startX - moveEvent.clientX;
+      latestWidth = clampVaultChatPanelWidth(startWidth + delta);
+      setChatPanelWidth(latestWidth);
+    };
+    const onUp = (): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      saveVaultChatPanelWidth(latestWidth);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const handleChatTurnComplete = useCallback(() => {
+    scheduleTreeRefresh();
+    if (watcherStatus?.state === 'degraded') {
+      void syncActiveNoteWithDisk();
+    }
+  }, [scheduleTreeRefresh, watcherStatus?.state, syncActiveNoteWithDisk]);
+
+  const handleChatUndoCompleted = useCallback(() => {
+    scheduleTreeRefresh();
+    void syncActiveNoteWithDisk();
+  }, [scheduleTreeRefresh, syncActiveNoteWithDisk]);
+
+  const handleOpenNoteFromChat = useCallback(
+    (targetPath: string) => {
+      void handleNavigateFile(targetPath);
+      if (!isDesktop) {
+        setChatPanelOpen(false);
+      }
+    },
+    [isDesktop, setChatPanelOpen, notePath, doc],
+  );
+
+  const vaultFilePaths = useMemo(() => {
+    const files = entries.filter((e) => !e.isDir).map((e) => e.path);
+    files.sort((a, b) => {
+      const aMd = isMarkdownPath(a) ? 0 : 1;
+      const bMd = isMarkdownPath(b) ? 0 : 1;
+      if (aMd !== bMd) return aMd - bMd;
+      return a.localeCompare(b);
+    });
+    return files;
+  }, [entries]);
+
+  const activeNoteContext = useMemo<ActiveNoteContext>(
+    () => ({
+      notePath: notePath ?? null,
+      includeNotePath: Boolean(notePath) && !noteChipDismissed,
+      selection: noteSelection,
+      includeSelection: Boolean(noteSelection) && !selectionChipDismissed,
+    }),
+    [notePath, noteChipDismissed, noteSelection, selectionChipDismissed],
+  );
 
   const handleNewPocketChatHere = async (): Promise<void> => {
     if (!vault) return;
@@ -1316,6 +1554,24 @@ export function NotesVaultPage({
         )}
 
         {vault && (
+          <button
+            type="button"
+            className={`notes-btn small notes-chat-toggle-btn${chatPanelOpen ? ' primary' : ''}`}
+            onClick={() => setChatPanelOpen((v) => !v)}
+            aria-expanded={chatPanelOpen}
+            title={
+              chatPanelOpen
+                ? 'Hide AI chat panel (Ctrl/Cmd+Shift+L)'
+                : 'Open AI chat panel (Ctrl/Cmd+Shift+L)'
+            }
+          >
+            <Icon name="agents" size={15} />
+            <span>AI Chat</span>
+            {vaultChatDot && <ChatStatusDot state={vaultChatDot} />}
+          </button>
+        )}
+
+        {vault && (
           <div className="notes-menu-anchor">
             <button
               type="button"
@@ -1335,17 +1591,38 @@ export function NotesVaultPage({
                     role="menuitem"
                     onClick={() => {
                       setActionsMenuOpen(false);
-                      onComposeInVault(vault.path);
+                      openChatPanelForNew('coding', vault.path);
                     }}
                   >
-                    New coding chat in vault
+                    New coding chat in panel
                   </button>
                   <button
                     type="button"
                     role="menuitem"
-                    onClick={() => void handleNewPocketChatHere()}
+                    onClick={() => {
+                      setActionsMenuOpen(false);
+                      openChatPanelForNew('pocket');
+                    }}
                   >
-                    New Pocket Agent chat in vault
+                    New Pocket Agent chat in panel
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setActionsMenuOpen(false);
+                      onComposeInVault(vault.path);
+                    }}
+                  >
+                    Open full-page composer…
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!vault.versionStoreAvailable || togglingAutoApprove}
+                    onClick={() => void handleToggleAutoApproveEdits()}
+                  >
+                    Auto-approve Pocket Agent edits: {vault.autoApproveEdits && vault.versionStoreAvailable ? 'On' : 'Off'}
                   </button>
                   {vault.isGitRepo && (
                     <>
@@ -1761,6 +2038,8 @@ export function NotesVaultPage({
                     ref={articleRef}
                     className="notes-reader answer"
                     onClick={handleArticleClick}
+                    onMouseUp={captureArticleSelection}
+                    onKeyUp={captureArticleSelection}
                     dangerouslySetInnerHTML={{ __html: renderedHtml }}
                   />
                 </div>
@@ -1771,6 +2050,9 @@ export function NotesVaultPage({
                     className="notes-plain-editor"
                     value={draft}
                     onChange={(e) => handleDraftChange(e.target.value)}
+                    onSelect={captureEditorSelection}
+                    onMouseUp={captureEditorSelection}
+                    onKeyUp={captureEditorSelection}
                     aria-label={`Edit ${doc.name}`}
                     spellCheck
                   />
@@ -1817,7 +2099,88 @@ export function NotesVaultPage({
             ) : null}
           </section>
         )}
+
+        {isDesktop && chatPanelOpen && vault && (
+          <>
+            <div
+              className="notes-chat-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize AI chat panel"
+              onPointerDown={handleChatResizerPointerDown}
+              onDoubleClick={() => {
+                setChatPanelWidth(VAULT_CHAT_PANEL_DEFAULT_WIDTH);
+                saveVaultChatPanelWidth(VAULT_CHAT_PANEL_DEFAULT_WIDTH);
+              }}
+            />
+            <aside
+              className="notes-chat-panel"
+              style={{ width: chatPanelWidth }}
+              aria-label="Vault AI chat"
+            >
+              <VaultChatPanel
+                vault={vault}
+                vaultFiles={vaultFilePaths}
+                noteContext={activeNoteContext}
+                onDismissNoteChip={() => setNoteChipDismissed(true)}
+                onDismissSelectionChip={() => setSelectionChipDismissed(true)}
+                onRestoreNoteChip={() => setNoteChipDismissed(false)}
+                panelVisible={active && chatPanelOpen}
+                launchRequest={chatLaunchRequest}
+                onVaultUpdated={setVault}
+                onOpenNote={handleOpenNoteFromChat}
+                onOpenDiff={setDiffTarget}
+                onOpenFullSession={onOpenSession}
+                onOpenFullPlannerChat={onOpenPlannerChat}
+                onClose={() => setChatPanelOpen(false)}
+                onTurnComplete={handleChatTurnComplete}
+                onUndoTurnCompleted={handleChatUndoCompleted}
+                onDotStateChange={setVaultChatDot}
+                onApiError={onApiError}
+              />
+            </aside>
+          </>
+        )}
       </div>
+
+      {!isDesktop && chatPanelOpen && vault && (
+        <div
+          className="notes-chat-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Vault AI chat"
+        >
+          <VaultChatPanel
+            vault={vault}
+            vaultFiles={vaultFilePaths}
+            noteContext={activeNoteContext}
+            onDismissNoteChip={() => setNoteChipDismissed(true)}
+            onDismissSelectionChip={() => setSelectionChipDismissed(true)}
+            onRestoreNoteChip={() => setNoteChipDismissed(false)}
+            panelVisible={active && chatPanelOpen}
+            launchRequest={chatLaunchRequest}
+            onVaultUpdated={setVault}
+            onOpenNote={handleOpenNoteFromChat}
+            onOpenDiff={setDiffTarget}
+            onOpenFullSession={onOpenSession}
+            onOpenFullPlannerChat={onOpenPlannerChat}
+            onClose={() => setChatPanelOpen(false)}
+            onTurnComplete={handleChatTurnComplete}
+            onUndoTurnCompleted={handleChatUndoCompleted}
+            onDotStateChange={setVaultChatDot}
+            onApiError={onApiError}
+          />
+        </div>
+      )}
+
+      {diffTarget && vault && (
+        <NoteDiffDialog
+          vaultId={vault.id}
+          target={diffTarget}
+          onOpenNote={handleOpenNoteFromChat}
+          onClose={() => setDiffTarget(null)}
+        />
+      )}
 
       {conflictDialogOpen && vault && (
         <VaultConflictDialog

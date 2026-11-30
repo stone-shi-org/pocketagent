@@ -46,6 +46,17 @@ describe('resolveProxyTarget', () => {
       hostId: 'dev01',
       upstreamPath: '/api/notes/vaults/v1/rescan',
     });
+    // PA-191: vault chat listing endpoint proxies cleanly through the Hub.
+    expect(resolveProxyTarget('/api/notes/vaults/v1/chats')).toEqual({
+      kind: 'proxy',
+      hostId: null,
+      upstreamPath: '/api/notes/vaults/v1/chats',
+    });
+    expect(resolveProxyTarget('/h/dev01/api/notes/vaults/v1/chats')).toEqual({
+      kind: 'proxy',
+      hostId: 'dev01',
+      upstreamPath: '/api/notes/vaults/v1/chats',
+    });
   });
 
   it("keeps the Hub's own namespaces away from the default host", () => {

@@ -1,16 +1,26 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { cleanCompactionErrorMessage, extractSpokenSummary, stripSpokenSummary } from '@pocketagent/protocol';
+import {
+  cleanCompactionErrorMessage,
+  extractSpokenSummary,
+  stripSpokenSummary,
+  type DocTurnChangedFile,
+} from '@pocketagent/protocol';
 import type { TranscriptItem, TranscriptState, TurnNode } from '../agent/transcript.js';
 import { groupIntoTurns } from '../agent/transcript.js';
 import { HEADLINE_SEPARATOR, promptHeadline, promptHeadlineParts } from '../agent/prompt-headline.js';
 import { renderMarkdown } from '../agent/markdown.js';
 import { enhanceCodeBlocks, handleCodeBlockClick } from '../agent/code-blocks.js';
 import { copyText } from '../agent/clipboard.js';
+import {
+  extractCodingTurnChangedFiles,
+  type ChangedFileDiffTarget,
+  type DerivedTurnChangedFile,
+} from '../notes/turn-changed-files.js';
 import { ToolCard } from './ToolCard.js';
 import { CopyButton } from './CopyButton.js';
 import { FollowUpChips } from './FollowUpChips.js';
 import { Icon } from './Icon.js';
-import { ArtifactHrefContext, SentFileChips } from './FileChips.js';
+import { ArtifactHrefContext, SentFileChips, SentNoteContextChips } from './FileChips.js';
 
 /**
  * Only the most recent turns' prompts stay pinned at the top as their output
@@ -58,6 +68,9 @@ export function Transcript({
   onUndoTurn,
   undoingTurnId,
   onOpenChangedFileCompare,
+  vaultRootPath,
+  onOpenChangedFileNote,
+  onOpenChangedFileDiff,
 }: {
   state: TranscriptState;
   /** Messages from the conversation being resumed, shown above this session. */
@@ -73,6 +86,12 @@ export function Transcript({
   undoingTurnId?: string | null;
   /** PA-145: called when the user clicks a changed file to open its compare view in the workspace panel. */
   onOpenChangedFileCompare?: (file: { workspaceId?: string; relPath: string; versionId?: string }) => void;
+  /** PA-191: canonical vault root path so coding-agent turns derive per-turn changed-file chips. */
+  vaultRootPath?: string;
+  /** PA-191: open a vault note directly from a changed-files chip or sent note-context chip. */
+  onOpenChangedFileNote?: (relPath: string) => void;
+  /** PA-191: open the diff viewer for a vault file modified in a Pocket Agent or coding-agent turn. */
+  onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
 }): JSX.Element {
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -207,6 +226,9 @@ export function Transcript({
             onUndoTurn={onUndoTurn}
             undoingTurnId={undoingTurnId}
             onOpenChangedFileCompare={onOpenChangedFileCompare}
+            vaultRootPath={vaultRootPath}
+            onOpenChangedFileNote={onOpenChangedFileNote}
+            onOpenChangedFileDiff={onOpenChangedFileDiff}
             busy={state.busy}
           />
         );
@@ -233,6 +255,9 @@ export function Transcript({
             onUndoTurn={onUndoTurn}
             undoingTurnId={undoingTurnId}
             onOpenChangedFileCompare={onOpenChangedFileCompare}
+            vaultRootPath={vaultRootPath}
+            onOpenChangedFileNote={onOpenChangedFileNote}
+            onOpenChangedFileDiff={onOpenChangedFileDiff}
             busy={state.busy}
           />
         );
@@ -341,6 +366,9 @@ function TurnPanel({
   onUndoTurn,
   undoingTurnId,
   onOpenChangedFileCompare,
+  vaultRootPath,
+  onOpenChangedFileNote,
+  onOpenChangedFileDiff,
   busy,
 }: {
   turn: TurnNode;
@@ -353,12 +381,22 @@ function TurnPanel({
   onUndoTurn?: (turnId: string) => void;
   undoingTurnId?: string | null;
   onOpenChangedFileCompare?: (file: { workspaceId?: string; relPath: string; versionId?: string }) => void;
+  vaultRootPath?: string;
+  onOpenChangedFileNote?: (relPath: string) => void;
+  onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
   busy?: boolean;
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const promptText = turn.prompt?.text ?? '';
-  const isMultiline = promptText.includes('\n') || promptText.length > 80;
+  const fullPromptText = turn.prompt?.rawText ?? promptText;
+  const isMultiline =
+    Boolean(turn.prompt?.noteContext) || fullPromptText.includes('\n') || fullPromptText.length > 80;
   const headline = useMemo(() => (promptText ? promptHeadlineParts(promptText) : null), [promptText]);
+  const derivedCodingFiles = useMemo(
+    () => (vaultRootPath ? extractCodingTurnChangedFiles(turn.leaves, vaultRootPath) : []),
+    [turn.leaves, vaultRootPath],
+  );
+  const hasTurnFooter = useMemo(() => turn.leaves.some((leaf) => leaf.type === 'turn'), [turn.leaves]);
 
   const toggleExpand = (): void => {
     setExpanded((v) => !v);
@@ -384,7 +422,7 @@ function TurnPanel({
           <div className={`prompt-text${expanded ? ' expanded' : ''}${!expanded && headline?.change ? ' has-change' : ''}`}>
             {turn.prompt.text
               ? expanded
-                ? promptText
+                ? fullPromptText
                 : headline?.change
                   ? (
                     // Two spans so the summary is what ellipsizes on a narrow
@@ -401,9 +439,11 @@ function TurnPanel({
                   ? turn.prompt.files.length === 1
                     ? `Sent ${turn.prompt.files[0]!.name}`
                     : `Sent ${turn.prompt.files.length} files`
-                  : ''}
+                  : turn.prompt.noteContext?.notePath
+                    ? `About ${turn.prompt.noteContext.notePath}`
+                    : ''}
           </div>
-          {turn.prompt.text && <CopyButton text={turn.prompt.text} label="Copy prompt" />}
+          {fullPromptText && <CopyButton text={fullPromptText} label="Copy prompt" />}
           {isMultiline && (
             <button
               type="button"
@@ -429,6 +469,9 @@ function TurnPanel({
         </div>
       )}
       {turn.prompt?.files && turn.prompt.files.length > 0 && <SentFileChips files={turn.prompt.files} />}
+      {turn.prompt?.noteContext && (
+        <SentNoteContextChips context={turn.prompt.noteContext} onOpenNote={onOpenChangedFileNote} />
+      )}
       <div className="turn-body">
         {turn.leaves.map((leaf) => (
           <Item
@@ -438,9 +481,21 @@ function TurnPanel({
             onUndoTurn={onUndoTurn}
             undoingTurnId={undoingTurnId}
             onOpenChangedFileCompare={onOpenChangedFileCompare}
+            derivedCodingFiles={derivedCodingFiles}
+            onOpenChangedFileNote={onOpenChangedFileNote}
+            onOpenChangedFileDiff={onOpenChangedFileDiff}
             busy={busy}
           />
         ))}
+        {/* Replayed disk transcripts omit TurnCompleteEvent; still surface
+            derived changed-files chips for vault coding-agent turns. */}
+        {!hasTurnFooter && derivedCodingFiles.length > 0 && (
+          <ChangedFilesBox
+            derivedCodingFiles={derivedCodingFiles}
+            onOpenChangedFileNote={onOpenChangedFileNote}
+            onOpenChangedFileDiff={onOpenChangedFileDiff}
+          />
+        )}
       </div>
     </>
   );
@@ -452,6 +507,9 @@ function Item({
   onUndoTurn,
   undoingTurnId,
   onOpenChangedFileCompare,
+  derivedCodingFiles,
+  onOpenChangedFileNote,
+  onOpenChangedFileDiff,
   busy,
 }: {
   item: TranscriptItem;
@@ -459,6 +517,9 @@ function Item({
   onUndoTurn?: (turnId: string) => void;
   undoingTurnId?: string | null;
   onOpenChangedFileCompare?: (file: { workspaceId?: string; relPath: string; versionId?: string }) => void;
+  derivedCodingFiles?: readonly DerivedTurnChangedFile[];
+  onOpenChangedFileNote?: (relPath: string) => void;
+  onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
   busy?: boolean;
 }): JSX.Element | null {
   switch (item.type) {
@@ -485,6 +546,9 @@ function Item({
           onUndoTurn={onUndoTurn}
           undoingTurnId={undoingTurnId}
           onOpenChangedFileCompare={onOpenChangedFileCompare}
+          derivedCodingFiles={derivedCodingFiles}
+          onOpenChangedFileNote={onOpenChangedFileNote}
+          onOpenChangedFileDiff={onOpenChangedFileDiff}
           busy={busy}
         />
       );
@@ -628,12 +692,183 @@ function Working(): JSX.Element {
   );
 }
 
+function ChangedFilesBox({
+  docFiles,
+  derivedCodingFiles,
+  turnId,
+  undone,
+  onUndoTurn,
+  undoingTurnId,
+  onOpenChangedFileCompare,
+  onOpenChangedFileNote,
+  onOpenChangedFileDiff,
+  busy,
+}: {
+  docFiles?: readonly DocTurnChangedFile[];
+  derivedCodingFiles?: readonly DerivedTurnChangedFile[];
+  turnId?: string;
+  undone?: boolean;
+  onUndoTurn?: (turnId: string) => void;
+  undoingTurnId?: string | null;
+  onOpenChangedFileCompare?: (file: { workspaceId?: string; relPath: string; versionId?: string }) => void;
+  onOpenChangedFileNote?: (relPath: string) => void;
+  onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
+  busy?: boolean;
+}): JSX.Element | null {
+  const [filesOpen, setFilesOpen] = useState(true);
+  const useDocFiles = Boolean(docFiles && docFiles.length > 0);
+  const count = useDocFiles ? docFiles!.length : (derivedCodingFiles?.length ?? 0);
+  if (count === 0) return null;
+
+  const isUndoing = Boolean(turnId && undoingTurnId === turnId);
+  const vaultDualActions = Boolean(onOpenChangedFileNote || onOpenChangedFileDiff);
+
+  return (
+    <div className="turn-changed-files-box">
+      <div className="turn-changed-files-chip">
+        <button
+          type="button"
+          className="turn-changed-files-toggle"
+          onClick={() => setFilesOpen((v) => !v)}
+          aria-expanded={filesOpen}
+        >
+          <Icon name="file" size={13} />
+          <span>
+            Changed {count} file{count === 1 ? '' : 's'}
+          </span>
+          <span className="chev">{filesOpen ? '▾' : '▸'}</span>
+        </button>
+        {useDocFiles && (
+          undone ? (
+            <span className="turn-undone-badge">Undone</span>
+          ) : (
+            onUndoTurn &&
+            turnId && (
+              <button
+                type="button"
+                className="turn-undo-btn"
+                disabled={Boolean(busy) || isUndoing}
+                onClick={() => onUndoTurn(turnId)}
+                title="Restore every workspace file touched by this turn to its state before the turn"
+              >
+                <Icon name="rotate" size={12} />
+                <span>{isUndoing ? 'Undoing…' : 'Undo this turn'}</span>
+              </button>
+            )
+          )
+        )}
+      </div>
+      {filesOpen && (
+        <ul className="turn-changed-files-list">
+          {useDocFiles
+            ? docFiles!.map((f) => (
+                <li key={`${f.workspaceId}:${f.relPath}:${f.versionId}`} className={vaultDualActions ? 'turn-changed-file-row' : undefined}>
+                  {vaultDualActions ? (
+                    <>
+                      {onOpenChangedFileNote && !f.tombstone ? (
+                        <button
+                          type="button"
+                          className="turn-changed-file-link"
+                          onClick={() => onOpenChangedFileNote(f.relPath)}
+                          title={`Open ${f.relPath} in note viewer`}
+                        >
+                          <code>{f.relPath}</code>
+                          {f.summary ? <span className="turn-changed-file-summary"> — {f.summary}</span> : null}
+                        </button>
+                      ) : (
+                        <span className="turn-changed-file-static">
+                          <code>{f.relPath}</code>
+                          {f.tombstone ? <span className="turn-changed-file-summary"> (deleted)</span> : null}
+                          {f.summary ? <span className="turn-changed-file-summary"> — {f.summary}</span> : null}
+                        </span>
+                      )}
+                      {onOpenChangedFileDiff && (
+                        <button
+                          type="button"
+                          className="turn-changed-file-diff-btn"
+                          onClick={() =>
+                            onOpenChangedFileDiff({
+                              relPath: f.relPath,
+                              versionId: f.versionId,
+                              summary: f.summary,
+                            })
+                          }
+                          title={`View diff for ${f.relPath}`}
+                        >
+                          Diff
+                        </button>
+                      )}
+                    </>
+                  ) : onOpenChangedFileCompare ? (
+                    <button
+                      type="button"
+                      className="turn-changed-file-link"
+                      onClick={() => onOpenChangedFileCompare(f)}
+                      title={`Compare changes for ${f.relPath} in workspace panel`}
+                    >
+                      <code>{f.relPath}</code>
+                      {f.summary ? <span className="turn-changed-file-summary"> — {f.summary}</span> : null}
+                    </button>
+                  ) : (
+                    <>
+                      <code>{f.relPath}</code>
+                      {f.summary ? <span className="turn-changed-file-summary"> — {f.summary}</span> : null}
+                    </>
+                  )}
+                </li>
+              ))
+            : derivedCodingFiles!.map((f) => (
+                <li key={f.relPath} className="turn-changed-file-row">
+                  {onOpenChangedFileNote ? (
+                    <button
+                      type="button"
+                      className="turn-changed-file-link"
+                      onClick={() => onOpenChangedFileNote(f.relPath)}
+                      title={`Open ${f.relPath} in note viewer`}
+                    >
+                      <code>{f.relPath}</code>
+                      <span className="turn-changed-file-summary"> — {f.summary}</span>
+                    </button>
+                  ) : (
+                    <span className="turn-changed-file-static">
+                      <code>{f.relPath}</code>
+                      <span className="turn-changed-file-summary"> — {f.summary}</span>
+                    </span>
+                  )}
+                  {onOpenChangedFileDiff && (
+                    <button
+                      type="button"
+                      className="turn-changed-file-diff-btn"
+                      onClick={() =>
+                        onOpenChangedFileDiff({
+                          relPath: f.relPath,
+                          inlineDiffs: f.inlineDiffs,
+                          hasFullWrite: f.hasFullWrite,
+                          summary: f.summary,
+                        })
+                      }
+                      title={`View diff for ${f.relPath}`}
+                    >
+                      Diff
+                    </button>
+                  )}
+                </li>
+              ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function TurnFooter({
   item,
   onSelectPrompt,
   onUndoTurn,
   undoingTurnId,
   onOpenChangedFileCompare,
+  derivedCodingFiles,
+  onOpenChangedFileNote,
+  onOpenChangedFileDiff,
   busy,
 }: {
   item: Extract<TranscriptItem, { type: 'turn' }>;
@@ -641,9 +876,11 @@ function TurnFooter({
   onUndoTurn?: (turnId: string) => void;
   undoingTurnId?: string | null;
   onOpenChangedFileCompare?: (file: { workspaceId?: string; relPath: string; versionId?: string }) => void;
+  derivedCodingFiles?: readonly DerivedTurnChangedFile[];
+  onOpenChangedFileNote?: (relPath: string) => void;
+  onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
   busy?: boolean;
 }): JSX.Element {
-  const [filesOpen, setFilesOpen] = useState(true);
   const bits: string[] = [];
   if (item.durationMs !== null) bits.push(`${(item.durationMs / 1000).toFixed(1)}s`);
   if (item.inputTokens !== null || item.outputTokens !== null) {
@@ -667,71 +904,21 @@ function TurnFooter({
   if (item.completedAt !== null) bits.push(new Date(item.completedAt).toLocaleTimeString());
 
   const hasChips = Boolean(item.suggestions && item.suggestions.length > 0 && onSelectPrompt);
-  const changedFiles = item.changedFiles;
-  const hasChangedFiles = Boolean(changedFiles && changedFiles.length > 0);
-  const isUndoing = Boolean(item.turnId && undoingTurnId === item.turnId);
 
   return (
     <div className="turn-footer-wrap">
-      {hasChangedFiles && changedFiles && (
-        <div className="turn-changed-files-box">
-          <div className="turn-changed-files-chip">
-            <button
-              type="button"
-              className="turn-changed-files-toggle"
-              onClick={() => setFilesOpen((v) => !v)}
-              aria-expanded={filesOpen}
-            >
-              <Icon name="file" size={13} />
-              <span>
-                Changed {changedFiles.length} file{changedFiles.length === 1 ? '' : 's'}
-              </span>
-              <span className="chev">{filesOpen ? '▾' : '▸'}</span>
-            </button>
-            {item.undone ? (
-              <span className="turn-undone-badge">Undone</span>
-            ) : (
-              onUndoTurn &&
-              item.turnId && (
-                <button
-                  type="button"
-                  className="turn-undo-btn"
-                  disabled={Boolean(busy) || isUndoing}
-                  onClick={() => onUndoTurn(item.turnId!)}
-                  title="Restore every workspace file touched by this turn to its state before the turn"
-                >
-                  <Icon name="rotate" size={12} />
-                  <span>{isUndoing ? 'Undoing…' : 'Undo this turn'}</span>
-                </button>
-              )
-            )}
-          </div>
-          {filesOpen && (
-            <ul className="turn-changed-files-list">
-              {changedFiles.map((f) => (
-                <li key={`${f.workspaceId}:${f.relPath}:${f.versionId}`}>
-                  {onOpenChangedFileCompare ? (
-                    <button
-                      type="button"
-                      className="turn-changed-file-link"
-                      onClick={() => onOpenChangedFileCompare(f)}
-                      title={`Compare changes for ${f.relPath} in workspace panel`}
-                    >
-                      <code>{f.relPath}</code>
-                      {f.summary ? <span className="turn-changed-file-summary"> — {f.summary}</span> : null}
-                    </button>
-                  ) : (
-                    <>
-                      <code>{f.relPath}</code>
-                      {f.summary ? <span className="turn-changed-file-summary"> — {f.summary}</span> : null}
-                    </>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
+      <ChangedFilesBox
+        docFiles={item.changedFiles}
+        derivedCodingFiles={derivedCodingFiles}
+        turnId={item.turnId}
+        undone={item.undone}
+        onUndoTurn={onUndoTurn}
+        undoingTurnId={undoingTurnId}
+        onOpenChangedFileCompare={onOpenChangedFileCompare}
+        onOpenChangedFileNote={onOpenChangedFileNote}
+        onOpenChangedFileDiff={onOpenChangedFileDiff}
+        busy={busy}
+      />
       {bits.length === 0 ? <div className="turn-sep" /> : <div className="turn-footer">{bits.join(' · ')}</div>}
       {hasChips && (
         <FollowUpChips
@@ -752,8 +939,9 @@ export function transcriptToMarkdown(historyTurns: TurnNode[], liveTurns: TurnNo
   const turns = [...historyTurns, ...liveTurns];
   const parts: string[] = [];
   for (const t of turns) {
-    if (t.prompt?.text) {
-      parts.push(`### User\n\n${t.prompt.text}`);
+    const exportedPrompt = t.prompt?.rawText ?? t.prompt?.text;
+    if (exportedPrompt) {
+      parts.push(`### User\n\n${exportedPrompt}`);
     }
     const assistantParts: string[] = [];
     for (const leaf of t.leaves) {

@@ -181,6 +181,7 @@ import type {
   CreateVaultRequest,
   UpdateVaultRequest,
   NoteVaultTreeResponse,
+  NoteVaultChatsResponse,
   NoteDocumentResponse,
   CreateNoteRequest,
   SaveNoteRequest,
@@ -1857,6 +1858,10 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     getVaultTree: (id: string) =>
       request<NoteVaultTreeResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/tree`),
+
+    /** PA-191 (Notes 4): structured coding-agent sessions + Pocket Agent chats for this vault. */
+    listVaultChats: (id: string) =>
+      request<NoteVaultChatsResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/chats`),
 
     readNote: (id: string, notePath: string) =>
       request<NoteDocumentResponse>(

@@ -1274,6 +1274,7 @@ export function DesktopShell({
                         <NotesVaultPage
                           vaultId={vaultRoute.vaultId}
                           {...(vaultRoute.notePath !== undefined ? { notePath: vaultRoute.notePath } : {})}
+                          active={tab.id === activeTabId}
                           onSelectNote={(nextPath) =>
                             nav.openOn(
                               tab.hostId,
@@ -1283,6 +1284,7 @@ export function DesktopShell({
                             )
                           }
                           onComposeInVault={(cwd) => nav.openOn(tab.hostId, { name: 'compose', cwd })}
+                          onOpenSession={(sessionId) => openPermanentTab(tab.hostId, { name: 'terminal', sessionId })}
                           onOpenPlannerChat={(chatId) => openPermanentTab(tab.hostId, { name: 'planner-chat', chatId })}
                           onBack={() => closeTab(tab.id)}
                           onApiError={onApiError}

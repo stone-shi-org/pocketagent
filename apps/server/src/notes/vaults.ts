@@ -8,9 +8,11 @@ import type {
   CreateNewVaultRequest,
   DocWorkspace,
   NoteDocumentResponse,
+  NoteVaultChatsResponse,
   NoteVaultEvent,
   NoteVaultInfo,
   NoteVaultTreeResponse,
+  PlannerChat,
   SaveNoteResponse,
   UpdateVaultRequest,
   VaultWatcherStatus,
@@ -21,8 +23,10 @@ import {
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
 import { GitStatusTracker } from '../git/status.js';
-import { readGitBranch } from '../projects/index.js';
+import type { PlannerChatService } from '../planner/chats.js';
+import { readGitBranch, type ProjectService } from '../projects/index.js';
 import { buildChildEnv } from '../sessions/env.js';
+import type { SessionManager } from '../sessions/manager.js';
 import { isContained, WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
 import { isObsidianPath, readObsidianVaultConfig } from './obsidian-config.js';
 import type { NotesSyncService } from './sync.js';
@@ -134,6 +138,11 @@ export class NotesVaultService {
   private readonly gitStatus: GitStatusTracker;
   private sync: NotesSyncService | null = null;
   private vaultWorktrees: NotesWorktreeService | null = null;
+  private chatServices: {
+    projects: ProjectService;
+    sessions: SessionManager;
+    plannerChats: PlannerChatService;
+  } | null = null;
 
   constructor(opts: NotesVaultServiceOptions) {
     this.workspaces = opts.workspaces;
@@ -154,6 +163,15 @@ export class NotesVaultService {
   attachSyncServices(sync: NotesSyncService, vaultWorktrees: NotesWorktreeService): void {
     this.sync = sync;
     this.vaultWorktrees = vaultWorktrees;
+  }
+
+  /** PA-191: Attach project, session, and planner chat services for vault chat listing. */
+  attachChatServices(deps: {
+    projects: ProjectService;
+    sessions: SessionManager;
+    plannerChats: PlannerChatService;
+  }): void {
+    this.chatServices = deps;
   }
 
   invalidateGitStatus(realPath: string): void {
@@ -470,4 +488,52 @@ export class NotesVaultService {
     const ws = this.requireVaultDocWorkspace(id);
     return this.docWorkspaces.rescanAndRetryWatcher(ws.id);
   }
+
+  /**
+   * PA-191 (Notes 4): Lists structured coding-agent chats whose cwd is this
+   * vault (or one of its linked worktrees) alongside Pocket Agent chats
+   * attached to this vault's doc workspace.
+   */
+  async listVaultChats(id: string): Promise<NoteVaultChatsResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    if (!this.chatServices) {
+      return { vaultId: ws.id, codingChats: [], plannerChats: [] };
+    }
+    const { projects, sessions, plannerChats } = this.chatServices;
+    let realPath = ws.path;
+    try {
+      realPath = fs.realpathSync(ws.path);
+    } catch {
+      realPath = ws.path;
+    }
+
+    const codingChats = await projects.listChatsForCwd(sessions.list(), realPath, {
+      includeWorktrees: true,
+      structuredOnly: true,
+    });
+
+    const vaultPlannerChats = plannerChats
+      .list()
+      .filter((chat) => chat.docWorkspaceId === ws.id);
+    vaultPlannerChats.sort(comparePlannerChatsForVault);
+
+    return {
+      vaultId: ws.id,
+      codingChats,
+      plannerChats: vaultPlannerChats,
+    };
+  }
+}
+
+function plannerChatAttentionRank(chat: PlannerChat): number {
+  if (chat.awaitingApproval) return 0;
+  if (chat.busy) return 1;
+  if (chat.unread) return 2;
+  return 3;
+}
+
+function comparePlannerChatsForVault(a: PlannerChat, b: PlannerChat): number {
+  const rankDiff = plannerChatAttentionRank(a) - plannerChatAttentionRank(b);
+  if (rankDiff !== 0) return rankDiff;
+  return b.lastActivityAt - a.lastActivityAt;
 }

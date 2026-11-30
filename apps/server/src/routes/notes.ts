@@ -200,6 +200,20 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
+  /**
+   * PA-191 (Notes 4): Lists structured coding-agent sessions (cwd = vault or
+   * its worktrees) and Pocket Agent chats attached to this vault's doc workspace.
+   */
+  app.get('/api/notes/vaults/:id/chats', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const chats = await app.pocket.notesVaults.listVaultChats(id);
+      return noStore(reply).send(chats);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
   app.get('/api/notes/vaults/:id/note', async (request, reply) => {
     const { id } = request.params as { id: string };
     const query = request.query as { path?: string };

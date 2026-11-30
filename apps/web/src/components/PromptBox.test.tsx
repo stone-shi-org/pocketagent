@@ -677,4 +677,71 @@ describe('PromptBox push-to-talk recording and transcribing preservation (PA-138
     expect(htmlPlan).toContain('class="mode-chip mode-chip--plan"');
     expect(htmlPlan).toContain('<span>Plan</span>');
   });
+
+  it('formats @note mentions with quoting only when paths contain whitespace (PA-191)', async () => {
+    const { filterWorkspaceFiles, formatMentionInsertion, mentionFragment } = await import('./PromptBox.js');
+    expect(mentionFragment('See @Road')).toBe('Road');
+    expect(mentionFragment('@"Meeting')).toBe('Meeting');
+    expect(formatMentionInsertion('Projects/Roadmap.md')).toBe('@Projects/Roadmap.md ');
+    expect(formatMentionInsertion('Meeting Notes/Q4 Plan.md')).toBe('@"Meeting Notes/Q4 Plan.md" ');
+
+    const files = ['Welcome.md', 'Projects/Roadmap.md', 'Meeting Notes/Q4 Plan.md'];
+    expect(filterWorkspaceFiles(files, 'road')).toEqual(['Projects/Roadmap.md']);
+    expect(filterWorkspaceFiles(files, 'q4')).toEqual(['Meeting Notes/Q4 Plan.md']);
+  });
+
+  it('renders removable current-note and selection chips while keeping empty Send disabled (PA-191)', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+
+    const htmlWithChips = renderToStaticMarkup(
+      <PromptBox
+        sessionId="sess-vault-note-ctx"
+        onSend={() => true}
+        disabled={false}
+        noteContext={{
+          notePath: 'Projects/Roadmap.md',
+          includeNotePath: true,
+          selection: {
+            notePath: 'Projects/Roadmap.md',
+            text: 'Ship Notes 4 side panel.',
+            startLine: 12,
+            endLine: 14,
+          },
+          includeSelection: true,
+        }}
+        onDismissNoteChip={() => {}}
+        onDismissSelectionChip={() => {}}
+        onRestoreNoteChip={() => {}}
+      />,
+    );
+
+    expect(htmlWithChips).toContain('aria-label="Current note context"');
+    expect(htmlWithChips).toContain('Roadmap.md');
+    expect(htmlWithChips).toContain('Selection');
+    expect(htmlWithChips).toContain('L12–14');
+    expect(htmlWithChips).toContain('aria-label="Remove selection context"');
+    // Passive note context chips must NOT enable empty Send.
+    expect(htmlWithChips).toMatch(/<button[^>]+disabled=""[^>]+aria-label="Send prompt"/);
+
+    // Dismissed note chip offers a restore affordance without showing the dismissed chip
+    const htmlDismissed = renderToStaticMarkup(
+      <PromptBox
+        sessionId="sess-vault-note-dismissed"
+        onSend={() => true}
+        disabled={false}
+        noteContext={{
+          notePath: 'Projects/Roadmap.md',
+          includeNotePath: false,
+          selection: null,
+          includeSelection: false,
+        }}
+        onDismissNoteChip={() => {}}
+        onDismissSelectionChip={() => {}}
+        onRestoreNoteChip={() => {}}
+      />,
+    );
+    expect(htmlDismissed).toContain('Current note');
+    expect(htmlDismissed).not.toContain('aria-label="Remove current note context');
+  });
 });

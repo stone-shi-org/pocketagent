@@ -863,6 +863,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     onGitChanged: (vaultRealPath) => notesVaults.invalidateGitStatus(vaultRealPath),
   });
   notesVaults.attachSyncServices(notesSync, notesWorktrees);
+  notesVaults.attachChatServices({ projects, sessions, plannerChats });
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
     const merged = new Map<string, QueuedRunSummary[]>();

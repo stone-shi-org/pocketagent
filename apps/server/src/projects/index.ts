@@ -7,6 +7,7 @@ import type {
   CronJobSummary,
   CronRunStatus,
   HostInfo,
+  NoteVaultCodingChat,
   ProjectInfo,
   QueuedRunSummary,
   SessionInfo,
@@ -598,6 +599,187 @@ export class ProjectService {
     });
     return projects;
   }
+
+  /**
+   * PA-191 (Notes 4): Coding-agent chats belonging to a single target directory
+   * (and optionally its linked git worktrees), reusing the exact same session
+   * collapse, hidden-chat filter, disk-transcript merge, provenance badges, and
+   * PA-165 read-mark attention derivation as `list()`.
+   *
+   * Exists because `list()` deliberately excludes registered Notes vaults from
+   * the Projects tree, so a vault's side-panel chat needs a dedicated lookup
+   * without duplicating any reconciliation logic.
+   */
+  async listChatsForCwd(
+    sessions: SessionInfo[],
+    targetCwd: string,
+    opts: { includeWorktrees?: boolean; structuredOnly?: boolean } = {},
+  ): Promise<NoteVaultCodingChat[]> {
+    const includeWorktrees = opts.includeWorktrees ?? true;
+    const structuredOnly = opts.structuredOnly ?? false;
+    const targetReal = await canonicalPath(targetCwd);
+
+    const cwdMatchCache = new Map<string, { matched: boolean; effectiveCwd: string; isWorktree: boolean }>();
+    const matchCwd = async (
+      rawCwd: string,
+    ): Promise<{ matched: boolean; effectiveCwd: string; isWorktree: boolean }> => {
+      const cached = cwdMatchCache.get(rawCwd);
+      if (cached) return cached;
+      const wtRoot = findWorktreeRoot(rawCwd);
+      const effectiveCwd = wtRoot ?? rawCwd;
+      const effectiveReal = await canonicalPath(effectiveCwd);
+      if (effectiveReal === targetReal) {
+        const res = { matched: true, effectiveCwd, isWorktree: false };
+        cwdMatchCache.set(rawCwd, res);
+        return res;
+      }
+      if (includeWorktrees) {
+        const mainCwd = await findMainRepoCwd(effectiveCwd);
+        if (mainCwd) {
+          const mainReal = await canonicalPath(mainCwd);
+          if (mainReal === targetReal) {
+            const res = { matched: true, effectiveCwd, isWorktree: true };
+            cwdMatchCache.set(rawCwd, res);
+            return res;
+          }
+        }
+      }
+      const res = { matched: false, effectiveCwd, isWorktree: false };
+      cwdMatchCache.set(rawCwd, res);
+      return res;
+    };
+
+    const conversations = await this.conversations.list(this.conversationLimit);
+    const removedChats = readHiddenChats(this.db);
+    const readMarks = readChatReadMarks(this.db, 'session');
+    const conversationById = new Map(conversations.map((c) => [c.id, c]));
+
+    const cronByConversation = readCronRunConversationIds(this.db);
+    const webhookByConversation = readWebhookDeliveryConversationIds(this.db);
+    const plannerChatByConversation = readPlannerChatConversationIds(this.db);
+    const plannerChatBySession = readPlannerChatSessionIds(this.db);
+    const mcpByConversation = readMcpConversationClients(this.db);
+    const mcpBySession = new Map(
+      readMcpOwnedTargets(this.db, 'session').map((row) => [row.target_id, row.client_label]),
+    );
+
+    const branchByCwd = new Map<string, string | null>();
+    const getBranch = async (cwd: string): Promise<string | null> => {
+      if (branchByCwd.has(cwd)) return branchByCwd.get(cwd) ?? null;
+      const branch = await readGitBranch(cwd);
+      branchByCwd.set(cwd, branch);
+      return branch;
+    };
+
+    // Track conversations represented by an included session OR currently live
+    // in a terminal session (so we never offer a disk-only resume row that
+    // would collide with a running terminal on the same transcript).
+    const resumedFrom = new Set<string>();
+    const results: NoteVaultCodingChat[] = [];
+
+    for (const session of representativeSessions(sessions)) {
+      if (isShellSession(session)) continue;
+      const match = await matchCwd(session.cwd);
+      if (!match.matched) continue;
+
+      const isAlive = !TERMINAL.has(session.status);
+      if (structuredOnly && session.transport === 'terminal') {
+        if (isAlive && session.agentSessionId) {
+          resumedFrom.add(session.agentSessionId);
+        }
+        continue;
+      }
+
+      if (isAlive) {
+        if (session.agentSessionId && removedChats.has(session.agentSessionId)) {
+          unhideChat(this.db, session.agentSessionId);
+          removedChats.delete(session.agentSessionId);
+        }
+        if (removedChats.has(session.id)) {
+          unhideChat(this.db, session.id);
+          removedChats.delete(session.id);
+        }
+      } else if (
+        (session.agentSessionId && removedChats.has(session.agentSessionId)) ||
+        removedChats.has(session.id)
+      ) {
+        // Hidden finished session should not leak back via its disk transcript.
+        if (session.agentSessionId) resumedFrom.add(session.agentSessionId);
+        continue;
+      }
+
+      if (session.agentSessionId) {
+        resumedFrom.add(session.agentSessionId);
+      }
+
+      const liveConversation = session.agentSessionId
+        ? conversationById.get(session.agentSessionId)
+        : undefined;
+      const plannerChatId =
+        (session.agentSessionId ? plannerChatByConversation.get(session.agentSessionId) : null) ??
+        session.plannerChatId ??
+        plannerChatBySession.get(session.id) ??
+        null;
+
+      const summary = chatFromSession(
+        session,
+        readMarks,
+        liveConversation?.title,
+        session.agentSessionId ? (cronByConversation.get(session.agentSessionId) ?? null) : null,
+        session.agentSessionId ? (webhookByConversation.get(session.agentSessionId) ?? null) : null,
+        plannerChatId,
+      );
+
+      results.push({
+        ...summary,
+        mcpClient:
+          (session.agentSessionId ? mcpByConversation.get(session.agentSessionId) : undefined) ??
+          mcpBySession.get(session.id) ??
+          null,
+        cwd: match.effectiveCwd,
+        worktreeBranch: match.isWorktree ? await getBranch(match.effectiveCwd) : null,
+      });
+    }
+
+    for (const conversation of conversations) {
+      if (resumedFrom.has(conversation.id)) continue;
+      if (removedChats.has(conversation.id)) continue;
+      const match = await matchCwd(conversation.cwd);
+      if (!match.matched) continue;
+      results.push({
+        id: conversation.id,
+        sessionId: null,
+        conversationId: conversation.id,
+        title: conversation.title,
+        agent: 'claude',
+        agentDisplayName: 'Claude Code',
+        transport: null,
+        status: null,
+        live: false,
+        updatedAt: conversation.updatedAt,
+        messageCount: conversation.messageCount,
+        directoryBusy: conversation.directoryBusy,
+        busySince: null,
+        adoptTargetId: null,
+        cronJobId: cronByConversation.get(conversation.id) ?? null,
+        webhookId: webhookByConversation.get(conversation.id) ?? null,
+        plannerChatId: plannerChatByConversation.get(conversation.id) ?? null,
+        mcpClient: mcpByConversation.get(conversation.id) ?? null,
+        rateLimit: null,
+        cwd: match.effectiveCwd,
+        worktreeBranch: match.isWorktree ? await getBranch(match.effectiveCwd) : null,
+      });
+    }
+
+    results.sort((a, b) => {
+      const aApproval = a.awaitingApproval ? 1 : 0;
+      const bApproval = b.awaitingApproval ? 1 : 0;
+      if (aApproval !== bApproval) return bApproval - aApproval;
+      return compareByRecency(chatSortKey(a), chatSortKey(b));
+    });
+
+    return results;
+  }
 }
 
 /**
@@ -920,6 +1102,14 @@ export async function findMainRepoCwd(dir: string): Promise<string | null> {
     }
   }
   return null;
+}
+
+async function canonicalPath(target: string): Promise<string> {
+  try {
+    return await fs.realpath(target);
+  } catch {
+    return path.resolve(target);
+  }
 }
 
 async function pathExists(target: string): Promise<boolean> {
