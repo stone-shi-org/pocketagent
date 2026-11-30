@@ -709,7 +709,10 @@ export class SessionManager {
     const busy: MidTurnSession[] = [];
     for (const session of this.live.values()) {
       if (!isMidTurn(session)) continue;
-      const bgCommands = session instanceof AgySession ? session.backgroundCommands : [];
+      const bgCommands =
+        session instanceof AgySession || session instanceof StructuredSession
+          ? session.backgroundCommands
+          : [];
       busy.push({
         id: session.id,
         title: this.displayTitle(session),
@@ -2205,7 +2208,8 @@ export class SessionManager {
       fleetMcpAttached: 'fleetMcpAttached' in session && session.fleetMcpAttached === true,
       providerDisclosure: this.opts.agents.get(session.spec.agent)?.providerDisclosure ?? null,
       approvalDisclosure: resolveApprovalDisclosure(this.opts.agents.get(session.spec.agent)),
-      ...(session instanceof AgySession && session.backgroundCommands.length > 0
+      ...((session instanceof AgySession || session instanceof StructuredSession) &&
+      session.backgroundCommands.length > 0
         ? { backgroundCommands: session.backgroundCommands }
         : {}),
       ...(session instanceof AgySession && session.currentMode !== null

@@ -176,8 +176,47 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   /** Set when `pump()`'s `for await` loop itself threw, as opposed to a clean
       end of stream — see `finish()`'s status choice below. */
   private _pumpErrored = false;
-  /** True while the agent is mid-turn, as opposed to idle awaiting a prompt. */
+  /**
+   * True while the session holds its working tree: a turn is running, or
+   * background work is still live (see `updateBusy`). This is what `busy`,
+   * `busySince`, the run queue and the drain read.
+   */
   private _busy = false;
+  /**
+   * True while a turn is running: from `prompt()`, or from a turn Claude
+   * starts on its own (a background task's `<task-notification>` wakes it with
+   * no prompt from us), until its `result`.
+   */
+  private turnActive = false;
+  /**
+   * The CLI's live background tasks (`background_tasks_changed`, a level
+   * signal with replace semantics — the SDK's own advice for "is background
+   * work running"). Per process: empty until the first change.
+   */
+  private liveBackgroundTasks = new Map<string, { type: string; description: string }>();
+  /**
+   * Armed when background work ran out with no turn active: the CLI is about
+   * to wake to deliver the tasks' notifications (measured: `running` ~80 ms
+   * after `background_tasks_changed []`), so settling here is the gap prod
+   * session oow6hmdO4i2_ fell into. Bounded, so a wake that never comes
+   * cannot hold the tree.
+   */
+  private wakeGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * A `turn_complete` held back while background work is live, so
+   * `RunExecutor` (which settles a run on the first one) and the UI do not
+   * report the session done while it is not. Replaced by each later result;
+   * emitted when the session really goes idle.
+   */
+  private heldTurnComplete: AgentEvent | null = null;
+  private lastNotifiedBackgroundCommands = '';
+  /**
+   * How long to wait for that wake. Measured: `session_state_changed running`
+   * ~80 ms after the last task ends; on a CLI without state events, the first
+   * assistant output ~1 s later. Generous on purpose — overstaying only delays
+   * the queue, settling early hands the tree to a second agent.
+   */
+  static WAKE_GRACE_MS = 10_000;
   /** See `busySince` getter. */
   private _busySince: number | null = null;
   /** True while the operator's global skip-permissions switch is applied here. */
@@ -251,6 +290,18 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     return this._busy;
   }
   /**
+   * Background tasks holding this session after its turn ended (a dev server,
+   * a long build, a background sub-agent). Empty while a turn is running —
+   * the same contract as `AgySession.backgroundCommands`, which the session
+   * page and the drain blockers already render.
+   */
+  get backgroundCommands(): string[] {
+    if (!this.isAlive() || this.turnActive) return [];
+    return [...this.liveBackgroundTasks.values()].map(
+      (t) => t.description || t.type || 'background task',
+    );
+  }
+  /**
    * Epoch ms when `busy` last flipped false -> true; null while idle. Stable
    * for the whole turn, unlike `lastActivityAt` — see the protocol doc comment
    * for why the project list sorts on this instead.
@@ -293,7 +344,10 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     // calls it once permissions are bypassed.
     const options: Options = {
       cwd: this.spec.cwd,
-      env: this.spec.env,
+      // `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS` makes the CLI emit
+      // `session_state_changed` (off by default; verified against 2.1.328),
+      // which is the only signal for a turn Claude starts by itself.
+      env: { ...this.spec.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
       abortController: this.abort,
       permissionMode: this.spec.skipPermissions ? 'bypassPermissions' : 'default',
       ...(this.spec.skipPermissions ? { allowDangerouslySkipPermissions: true } : {}),
@@ -515,6 +569,7 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     try {
       for await (const message of handle) {
         this._lastActivityAt = Date.now();
+        this.trackActivity(message);
         const events = reconcileBackgroundTasks(
           message,
           normalizeSdkMessageSafe(message),
@@ -532,7 +587,18 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
           if (event.kind === 'conversation_reset' && event.newConversationId) {
             this._agentSessionId = event.newConversationId;
           }
-          if (event.kind === 'turn_complete') this.setBusy(false);
+          if (event.kind === 'turn_complete') {
+            this.turnActive = false;
+            if (this.liveBackgroundTasks.size > 0) {
+              // The turn ended, the session's work did not.
+              this.heldTurnComplete = event;
+              this.updateBusy();
+              this.emitBackgroundCommandsIfChanged();
+              continue;
+            }
+            this.heldTurnComplete = null;
+            this.setBusy(false);
+          }
           this.emitEvent(event);
         }
       }
@@ -556,6 +622,10 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         // have no way to reconcile against that here, so we report the only
         // thing we actually know — our view of this turn ended in error.
         if (this._busy) {
+          this.turnActive = false;
+          this.liveBackgroundTasks.clear();
+          this.heldTurnComplete = null;
+          this.clearWakeGrace();
           this.setBusy(false);
           this.emitEvent({
             kind: 'turn_complete',
@@ -592,6 +662,14 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       });
     }
     this.backgroundTasks.pending.clear();
+    this.liveBackgroundTasks.clear();
+    this.clearWakeGrace();
+    this.turnActive = false;
+    if (this.heldTurnComplete) {
+      const held = this.heldTurnComplete;
+      this.heldTurnComplete = null;
+      this.emitEvent(held);
+    }
     this._endedAt = Date.now();
     this.setBusy(false);
     // A pump-loop exception is reported as `error`, not `exited` — `exited`
@@ -620,6 +698,86 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     if (this._busy === busy) return;
     this._busy = busy;
     this._busySince = busy ? Date.now() : null;
+    // A held `turn_complete` already moved the run queue past `onTurnComplete`
+    // while the tree was still held; this is what wakes it once it is free.
+    if (!busy) this.emit('idle');
+  }
+
+  /**
+   * Busy from every live signal, and settle a held `turn_complete` once none
+   * is left. Never called to *start* a turn — `prompt()` and `trackActivity`
+   * set `turnActive` first.
+   */
+  private updateBusy(): void {
+    const busy =
+      this.turnActive || this.liveBackgroundTasks.size > 0 || this.wakeGraceTimer !== null;
+    if (!busy && this.heldTurnComplete) {
+      const held = this.heldTurnComplete;
+      this.heldTurnComplete = null;
+      this.emitEvent(held);
+    }
+    this.setBusy(busy);
+  }
+
+  /** Read the SDK's lifecycle messages that say whether the session is working. */
+  private trackActivity(message: unknown): void {
+    if (!message || typeof message !== 'object') return;
+    const m = message as { type?: unknown; subtype?: unknown; state?: unknown; tasks?: unknown };
+    if (m.type === 'system' && m.subtype === 'background_tasks_changed' && Array.isArray(m.tasks)) {
+      const next = new Map<string, { type: string; description: string }>();
+      for (const t of m.tasks as Array<Record<string, unknown>>) {
+        if (t && typeof t.task_id === 'string') {
+          next.set(t.task_id, {
+            type: typeof t.task_type === 'string' ? t.task_type : '',
+            description: typeof t.description === 'string' ? t.description : '',
+          });
+        }
+      }
+      const drained = this.liveBackgroundTasks.size > 0 && next.size === 0;
+      this.liveBackgroundTasks = next;
+      if (drained && !this.turnActive) this.armWakeGrace();
+      this.updateBusy();
+      this.emitBackgroundCommandsIfChanged();
+      return;
+    }
+    // A turn nobody prompted: Claude woke itself to deliver a background
+    // task's notification. `session_state_changed` says so directly; on a CLI
+    // that does not emit it, the turn's own output is the first sign.
+    const selfStarted =
+      (m.type === 'system' && m.subtype === 'session_state_changed' &&
+        (m.state === 'running' || m.state === 'requires_action')) ||
+      m.type === 'assistant' ||
+      m.type === 'stream_event';
+    if (selfStarted && !this.turnActive) {
+      this.turnActive = true;
+      this.clearWakeGrace();
+      this.updateBusy();
+      this.emitBackgroundCommandsIfChanged();
+    }
+  }
+
+  private armWakeGrace(): void {
+    this.clearWakeGrace();
+    this.wakeGraceTimer = setTimeout(() => {
+      this.wakeGraceTimer = null;
+      this.updateBusy();
+    }, StructuredSession.WAKE_GRACE_MS);
+    this.wakeGraceTimer.unref?.();
+  }
+
+  private clearWakeGrace(): void {
+    if (this.wakeGraceTimer) {
+      clearTimeout(this.wakeGraceTimer);
+      this.wakeGraceTimer = null;
+    }
+  }
+
+  /** Re-announce the session when its background list changes, as `AgySession` does. */
+  private emitBackgroundCommandsIfChanged(): void {
+    const key = this.backgroundCommands.join('\0');
+    if (key === this.lastNotifiedBackgroundCommands) return;
+    this.lastNotifiedBackgroundCommands = key;
+    if (this._status === 'running') this.emit('status', this._status);
   }
 
   // ---- Conversation --------------------------------------------------------
@@ -636,6 +794,8 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   prompt(text: string, image?: PromptImage): boolean {
     if (!this.isAlive()) return false;
     this._lastActivityAt = Date.now();
+    this.turnActive = true;
+    this.clearWakeGrace();
     this.setBusy(true);
 
     this.emitEvent({ kind: 'user_prompt', id: crypto.randomBytes(6).toString('hex'), text, image });
@@ -662,6 +822,23 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
 
   async interrupt(): Promise<void> {
     if (!this.queryHandle || !this.isAlive()) return;
+    // With no turn running, Interrupt can only mean "stop what is holding
+    // this session" — the background tasks the session page names.
+    if (!this.turnActive && this.liveBackgroundTasks.size > 0) {
+      const handle = this.queryHandle;
+      const ids = [...this.liveBackgroundTasks.keys()];
+      const results = await Promise.allSettled(ids.map((id) => handle.stopTask(id)));
+      const failed = results.filter((r) => r.status === 'rejected').length;
+      this.emitEvent({
+        kind: 'notice',
+        level: failed > 0 ? 'warn' : 'info',
+        text:
+          failed > 0
+            ? `Stopped ${ids.length - failed} of ${ids.length} background tasks.`
+            : `Stopped ${ids.length} background task${ids.length === 1 ? '' : 's'}.`,
+      });
+      return;
+    }
     try {
       await this.queryHandle.interrupt();
       this.emitEvent({ kind: 'notice', level: 'info', text: 'Interrupted.' });
@@ -854,6 +1031,13 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     this.closed = true;
     this.wake();
     this.abort.abort();
+    // `finish()` returns early once the status is `killed`, so release what
+    // background work was holding here: a held `turn_complete` would otherwise
+    // never reach the run waiting on it.
+    this.liveBackgroundTasks.clear();
+    this.clearWakeGrace();
+    this.turnActive = false;
+    this.updateBusy();
     this.setStatus('killed');
   }
 

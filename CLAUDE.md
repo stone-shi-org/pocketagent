@@ -4296,6 +4296,33 @@ These are load-bearing. Several were bugs first.
      `session/load` would require a long-lived daemon to avoid spawning on `GET`).
      Asserted in `apps/server/tests/agy-session.test.ts` and `apps/server/tests/sessions.test.ts`
      against a long-lived fake ACP stdio server fixture.
+- **A Claude session is busy while its background work lives, and through the turns it starts by
+  itself** (`sessions/structured-session.ts`). Found on prod session `oow6hmdO4i2_` (2026-11-30):
+  the Agents view and the status dot said "done" while background sub-agents ran. `busy` used to
+  be set only by `prompt()` and cleared by any `turn_complete`. But a turn can end with
+  `run_in_background` work still live, and when that work finishes Claude wakes *itself* to deliver
+  its `<task-notification>`, with no prompt from us, so that whole turn ran with `busy` false.
+  Measured against CLI 2.1.328:
+  - `session_state_changed: idle` is **not** enough. It fires while a background Bash is still
+    running.
+  - So `busy` is `turnActive || liveBackgroundTasks || wake grace`. `liveBackgroundTasks` replaces
+    its set on each `background_tasks_changed`, the SDK's level signal.
+  - A turn nobody prompted is marked active by `session_state_changed: running`, which is emitted
+    only with `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` (set in the SDK `env`). On a CLI without
+    it, the turn's first assistant output marks it instead.
+  - When the last task ends with no turn running, a `WAKE_GRACE_MS` (10 s) window holds the tree:
+    the wake comes about 80 ms later. A wake that never comes settles at the bound rather than
+    stranding `busy`.
+  - `turn_complete` is **held** while background work lives. `RunExecutor` settles a run on the
+    first one, and the UI would show the turn as finished. It is emitted once, when the session
+    goes idle (also on exit or `terminate`), and `'idle'` is emitted then so the run queue wakes.
+  - Live tasks are `backgroundCommands`, the field agy uses, so the session page and the drain
+    blockers name them.
+  - With no turn running, Interrupt stops them (`Query.stopTask`). The PA-183 decision carries
+    over: a dev server left running in the background keeps the tree busy by design.
+
+  Asserted in `apps/server/tests/structured-session-background.test.ts`, which replays the recorded
+  message timeline.
 - **`cols`/`rows` are `nonnegative()`, not `positive()`** — a structured session has no
   character grid and reports 0. Requiring a positive value silently invalidated every
   `attached` frame for structured sessions.
