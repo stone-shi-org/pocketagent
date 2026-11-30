@@ -1693,8 +1693,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           type: 'array',
           items: { type: 'string' },
           description:
-            'Optional list of Notes vault names or IDs to search (pass an empty list or omit in a Notes vault / ' +
-            'unattached chat to search across all registered Notes vaults).',
+            'Optional list of Notes vault names or IDs to search (pass `[]` or `["*"]` to search all registered Notes vaults from any chat; omit in a Notes vault chat to search all vaults by default).',
         },
         path: {
           type: 'string',
@@ -1840,7 +1839,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
       }
 
-      // Single regular document workspace (`kind = 'documents'`) or unattached chat.
+      // Single regular document workspace (`kind = 'documents'`) or unattached chat
+      // without explicit `vaults`: keep pre-PA-192 behaviour so registering a Notes
+      // vault never hijacks an unattached chat's `workspacePath` or reinterprets a
+      // relative `path` as a cross-vault prefix.
       let workspaceId: string | null = attachedWs?.id ?? null;
       let relPathFilter: string | undefined;
 
@@ -1861,7 +1863,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             }
           }
         }
-      } else if (rawPath && path.isAbsolute(rawPath)) {
+      } else if (rawPath) {
         try {
           const real = await resolveExistingPathWithin(deps, rawPath);
           const match = deps.docWorkspaces.findContainingWorkspace(real);
@@ -1891,59 +1893,59 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         } catch (err) {
           return { content: (err as Error).message, isError: true };
         }
-      } else {
-        // Unattached chat without an absolute path: check if Notes vaults exist first
-        // (unless the chat's own workspacePath is inside a regular doc workspace or a relative path points to one).
-        const noteVaults = deps.docWorkspaces.list('notes');
-        if (rawPath && noteVaults.length === 0) {
-          try {
-            const real = await resolveExistingPathWithin(deps, rawPath);
-            const match = deps.docWorkspaces.findContainingWorkspace(real);
-            if (!match) {
-              return {
-                content: `Path "${rawPath}" is not inside a registered document workspace. Use grep_files for non-document project directories.`,
-                isError: true,
-              };
+      } else if (deps.workspacePath) {
+        const match = deps.docWorkspaces.findContainingWorkspace(deps.workspacePath);
+        if (match) {
+          if (match.workspace.kind === 'notes') {
+            try {
+              const res = await deps.docWorkspaces.searchNotes({
+                query,
+                vaults: [match.workspace.id],
+                path: match.relPath || undefined,
+                tag: rawTag,
+                kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
+                limit,
+                chatId: deps.plannerChatId ?? undefined,
+              });
+              return deps.docWorkspaces.formatSearchNotesForTool(res, {
+                ...(match.relPath ? { path: match.relPath } : {}),
+                ...(rawTag ? { tag: rawTag } : {}),
+              });
+            } catch (err) {
+              return { content: (err as Error).message, isError: true };
             }
-            workspaceId = match.workspace.id;
-            relPathFilter = match.relPath || undefined;
-          } catch (err) {
-            return { content: (err as Error).message, isError: true };
           }
-        } else if (noteVaults.length > 0) {
-          try {
-            const res = await deps.docWorkspaces.searchNotes({
-              query,
-              path: rawPath || undefined,
-              tag: rawTag,
-              kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
-              limit,
-              chatId: deps.plannerChatId ?? undefined,
-            });
-            return deps.docWorkspaces.formatSearchNotesForTool(res, {
-              ...(rawPath ? { path: rawPath } : {}),
-              ...(rawTag ? { tag: rawTag } : {}),
-            });
-          } catch (err) {
-            return { content: (err as Error).message, isError: true };
-          }
-        } else if (deps.workspacePath) {
-          const match = deps.docWorkspaces.findContainingWorkspace(deps.workspacePath);
-          if (match) {
-            workspaceId = match.workspace.id;
-            relPathFilter = match.relPath || undefined;
-          }
+          workspaceId = match.workspace.id;
+          relPathFilter = match.relPath || undefined;
         }
       }
 
       if (!workspaceId) {
         const all = deps.docWorkspaces.list();
         if (all.length === 1) {
-          workspaceId = all[0]!.id;
+          const sole = all[0]!;
+          if (sole.kind === 'notes') {
+            try {
+              const res = await deps.docWorkspaces.searchNotes({
+                query,
+                vaults: [sole.id],
+                tag: rawTag,
+                kind: rawKind as 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'text' | undefined,
+                limit,
+                chatId: deps.plannerChatId ?? undefined,
+              });
+              return deps.docWorkspaces.formatSearchNotesForTool(res, {
+                ...(rawTag ? { tag: rawTag } : {}),
+              });
+            } catch (err) {
+              return { content: (err as Error).message, isError: true };
+            }
+          }
+          workspaceId = sole.id;
         } else {
           return {
             content:
-              'No document workspace is attached to this chat. Attach a document workspace in the chat header or pass a `path` inside a registered document workspace (or use `grep_files` for exact regex search).',
+              'No document workspace is attached to this chat. Attach a document workspace in the chat header, pass a `path` inside a registered document workspace, or pass `vaults: []` (or vault names) to search Notes vaults (or use `grep_files` for exact regex search).',
             isError: true,
           };
         }

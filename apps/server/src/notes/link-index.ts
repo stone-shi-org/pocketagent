@@ -23,6 +23,7 @@ import type {
 import {
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
+  escapeSqlLikePrefix,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
 import {
@@ -1060,11 +1061,11 @@ export class NotesLinkIndexService {
   // ---- Nested Tags View & Filtering -----------------------------------------
 
   private queryPathsForTag(vaultId: string, normalizedTag: string, pathFilter: string): Set<string> {
-    const where = ['workspace_id = ?', '(tag = ? OR tag LIKE ?)'];
-    const params: string[] = [vaultId, normalizedTag, `${normalizedTag}/%`];
+    const where = ['workspace_id = ?', "(tag = ? OR tag LIKE ? ESCAPE '\\')"];
+    const params: string[] = [vaultId, normalizedTag, `${escapeSqlLikePrefix(normalizedTag)}/%`];
     if (pathFilter) {
-      where.push('(rel_path = ? OR rel_path LIKE ?)');
-      params.push(pathFilter, `${pathFilter}/%`);
+      where.push("(rel_path = ? OR rel_path LIKE ? ESCAPE '\\')");
+      params.push(pathFilter, `${escapeSqlLikePrefix(pathFilter)}/%`);
     }
     const rows = this.db
       .prepare(`SELECT DISTINCT rel_path FROM note_tags WHERE ${where.join(' AND ')}`)

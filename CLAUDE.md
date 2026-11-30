@@ -2556,26 +2556,32 @@ schemas in `packages/protocol/src/notes.ts`) covers **all Notes vaults** by defa
 subset (`vaults?: string[]` by id or name), plus optional `path?` prefix and Obsidian `tag?`
 (`apps/server/src/notes/tags.ts`, YAML frontmatter + inline `#tag` with nested prefix matching and a
 content-addressed `sha256` cache). Results carry vault id/label, path, sanitized heading location,
-normalized `[0, 1]` score (for cross-vault and PA-196 Hub merging), SHA-256 `version`, and fenced
-untrusted snippets. Embeddings stay opt-in per vault (`NotesVaultPage` Search Index dialog with the
-PA-144 `ConfirmDialog` disclosure naming endpoint & model); cross-vault search never sends chunks
-from a keyword-only vault to the embedding endpoint and never joins `doc_chunk_embeddings` for a
-keyword-only vault (even when an identical `sha256` was embedded in another vault), embedding only
-`[query]` once when at least one searched vault has embeddings on. All three agent surfaces share
-this engine: (1) Pocket Agent `search_documents` gains `vaults?` and `tag?` (remaining `readOnly:
-true`, in `PARALLEL_SAFE_TOOLS`, nonce-fenced, recording per-vault `baseVersion` reads, defaulting
-to all vaults in vault/unattached chats while preserving PA-144 single-workspace behavior); (2)
-`/mcp` adds `list_vaults`, `search_notes`, and `read_note` (fenced content + SHA-256 `version`)
-under scope `read` across both legacy and modern eras with **no MCP write tool**; and (3)
+normalized `[0, 1]` score via `combineCrossVaultScore` (so keyword-only and embedding-enabled
+vaults share one comparable scale both locally and in PA-196 Hub merging), SHA-256 `version`, and
+fenced untrusted snippets; hidden dotfiles (`.git`, `.obsidian`, `.env`, etc.), protected metadata,
+and `.gitignore`-ignored paths are never indexed and are refused by both `read_note` and
+`search_notes`, and SQL `LIKE` path/tag filters escape `%`, `_`, and `\`. Embeddings stay opt-in per
+vault (`NotesVaultPage` Search Index dialog with the PA-144 `ConfirmDialog` disclosure naming
+endpoint & model); cross-vault search never sends chunks from a keyword-only vault to the embedding
+endpoint and never joins `doc_chunk_embeddings` for a keyword-only vault (even when an identical
+`sha256` was embedded in another vault), embedding only `[query]` once when at least one searched
+vault has embeddings on. All three agent surfaces share this engine: (1) Pocket Agent
+`search_documents` gains `vaults?` and `tag?` (remaining `readOnly: true`, in `PARALLEL_SAFE_TOOLS`,
+nonce-fenced, recording per-vault `baseVersion` reads, defaulting to all vaults in vault-attached
+chats and searching vaults whenever `vaults` is passed, while preserving pre-PA-192 single-workspace
+and unattached `workspacePath`/relative-`path` behavior); (2) `/mcp` adds `list_vaults`,
+`search_notes`, and `read_note` (fenced content + SHA-256 `version`; `resolveVault` rejects `*`
+wildcards) under scope `read` across both legacy and modern eras with **no MCP write tool**; and (3)
 structured Claude-family sessions (`claude` and `custom-claude:*`) started inside any vault or
 vault worktree automatically receive an in-memory `mcpServers['pocketagent-notes']` entry backed by
 `NotesMcpAttachRegistry` (`apps/server/src/mcp-server/notes-attach.ts`): an in-memory-only `pan_…`
 ephemeral token (stored as `sha256` in RAM, never in SQLite, never in child `env`, never written
 into the repo, accepted only on `/mcp`, restricted via `McpClientIdentity.allowedTools` to
-`['list_vaults', 'search_notes', 'read_note']`, revoked immediately on session exit/kill),
-disclosed on every visit via `SessionInfo.notesMcpAttached` (`TopbarDisclosureBadge` `"Notes
-search"` in `AgentPane`). Auto-attach for other coding agents (`codex`, `opencode`, `pi`, `agy`) is
-tracked as a follow-up since each needs its own config mechanism.
+`['list_vaults', 'search_notes', 'read_note']`, revoked immediately on session exit/kill or any
+startup failure), disclosed on every visit via `SessionInfo.notesMcpAttached`
+(`TopbarDisclosureBadge` `"Notes search"` in `AgentPane`). Auto-attach for other coding agents
+(`codex`, `opencode`, `pi`, `agy`) is tracked as a follow-up since each needs its own config
+mechanism.
 
 **Server-side link & tag index, backlinks, tags view, quick switcher, and link-updating rename (PA-193).**
 `apps/server/src/notes/link-parser.ts` and `apps/server/src/notes/link-index.ts`

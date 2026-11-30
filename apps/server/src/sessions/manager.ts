@@ -1182,26 +1182,33 @@ export class SessionManager {
       // tracked as follow-ups since each needs its own config mechanism.
       const notesMcp = this.notesMcpAcquire?.(id, input.cwd) ?? undefined;
 
-      return this.startStructured({
-        id,
-        title,
-        adapter,
-        cwd: input.cwd,
-        workspaceLabel,
-        createdAt,
-        executable,
-        env,
-        ...(input.resumeAgentSessionId
-          ? { resumeAgentSessionId: input.resumeAgentSessionId }
-          : {}),
-        ...(input.forkSession !== undefined ? { forkSession: input.forkSession } : {}),
-        ...(model !== undefined ? { model } : {}),
-        ...(effort !== undefined ? { effort } : {}),
-        ...(input.plannerChatId ? { plannerChatId: input.plannerChatId } : {}),
-        skipPermissions,
-        ...(fleetMcp ? { fleetMcp } : {}),
-        ...(notesMcp ? { notesMcp } : {}),
-      });
+      try {
+        return await this.startStructured({
+          id,
+          title,
+          adapter,
+          cwd: input.cwd,
+          workspaceLabel,
+          createdAt,
+          executable,
+          env,
+          ...(input.resumeAgentSessionId
+            ? { resumeAgentSessionId: input.resumeAgentSessionId }
+            : {}),
+          ...(input.forkSession !== undefined ? { forkSession: input.forkSession } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+          ...(input.plannerChatId ? { plannerChatId: input.plannerChatId } : {}),
+          skipPermissions,
+          ...(fleetMcp ? { fleetMcp } : {}),
+          ...(notesMcp ? { notesMcp } : {}),
+        });
+      } catch (err) {
+        // Release the ephemeral pan_ token on ANY failure path — including throws
+        // before `session.start()` (constructor, insertRow, wire) or during persist.
+        if (notesMcp) this.notesMcpRelease?.(id);
+        throw err;
+      }
     }
 
     const session = new PtySession(

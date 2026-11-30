@@ -409,6 +409,26 @@ export function isProtectedWorkspacePath(relPath: string): boolean {
   return false;
 }
 
+/**
+ * True when any path segment in `relPath` is a hidden dotfile or dotdirectory
+ * (starts with `.`). Notes vaults never walk, index, search, or serve hidden
+ * files such as `.git/config`, `.obsidian/`, `.env`, `.hidden/...`, or `.trash/`.
+ */
+export function isHiddenWorkspacePath(relPath: string): boolean {
+  if (!relPath) return false;
+  const normalized = relPath.replace(/\\/g, '/');
+  for (const part of normalized.split('/')) {
+    if (!part) continue;
+    if (part.startsWith('.')) return true;
+  }
+  return false;
+}
+
+/** Escapes SQLite `LIKE` wildcard characters (`\`, `%`, `_`) for use with `ESCAPE '\'`. */
+export function escapeSqlLikePrefix(prefix: string): string {
+  return prefix.replace(/[\\%_]/g, '\\$&');
+}
+
 function assertNotProtectedWorkspacePath(relPath: string): void {
   if (!relPath) return;
   if (isObsidianPath(relPath)) {
@@ -416,6 +436,16 @@ function assertNotProtectedWorkspacePath(relPath: string): void {
   }
   if (isProtectedWorkspacePath(relPath)) {
     throw new DocWorkspaceValidationError(`Access to protected workspace metadata path is not allowed: ${relPath}`);
+  }
+}
+
+function assertNotHiddenNotePath(relPath: string): void {
+  if (!relPath) return;
+  if (isObsidianPath(relPath)) {
+    throw new DocWorkspaceValidationError('Access to .obsidian/ is not allowed; Obsidian metadata is hidden and read-only.');
+  }
+  if (isHiddenWorkspacePath(relPath)) {
+    throw new DocWorkspaceValidationError(`Access to hidden vault path is not allowed: ${relPath}`);
   }
 }
 
@@ -831,11 +861,15 @@ export class DocWorkspaceService {
     if (opts.maxNotesWalkEntries !== undefined) this.maxNotesWalkEntries = opts.maxNotesWalkEntries;
   }
 
-  private walkOptionsForWorkspace(ws?: DocWorkspace | null): { maxEntries: number; maxDepth: number } {
+  private walkOptionsForWorkspace(ws?: DocWorkspace | null): {
+    maxEntries: number;
+    maxDepth: number;
+    skipHidden: boolean;
+  } {
     if (ws?.kind === 'notes') {
-      return { maxEntries: this.maxNotesWalkEntries, maxDepth: MAX_NOTES_WALK_DEPTH };
+      return { maxEntries: this.maxNotesWalkEntries, maxDepth: MAX_NOTES_WALK_DEPTH, skipHidden: true };
     }
-    return { maxEntries: this.maxWalkEntries, maxDepth: MAX_WORKSPACE_WALK_DEPTH };
+    return { maxEntries: this.maxWalkEntries, maxDepth: MAX_WORKSPACE_WALK_DEPTH, skipHidden: false };
   }
 
   private async withFileLock<T>(workspaceId: string, relPath: string, fn: () => Promise<T>): Promise<T> {
@@ -1263,6 +1297,9 @@ export class DocWorkspaceService {
     }
     const relPath = normalizeWorkspaceRelPath(relPathRaw);
     assertNotProtectedWorkspacePath(relPath);
+    if (workspace.kind === 'notes') {
+      assertNotHiddenNotePath(relPath);
+    }
     const joined = relPath ? path.resolve(realRoot, ...relPath.split('/')) : realRoot;
     let realTarget: string;
     try {
@@ -1275,6 +1312,19 @@ export class DocWorkspaceService {
     }
     const canonicalRel = path.relative(realRoot, realTarget).split(path.sep).filter(Boolean).join('/');
     assertNotProtectedWorkspacePath(canonicalRel);
+    if (workspace.kind === 'notes' && canonicalRel) {
+      assertNotHiddenNotePath(canonicalRel);
+      const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
+      let isDir = false;
+      try {
+        isDir = fs.lstatSync(realTarget).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (isGitIgnored(canonicalRel, isDir)) {
+        throw new DocWorkspaceValidationError(`Access to ignored vault path is not allowed: ${canonicalRel}`);
+      }
+    }
     return { workspace, realRoot, absPath: realTarget, relPath: canonicalRel };
   }
 
@@ -1295,6 +1345,9 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError('Relative file path is required');
     }
     assertNotProtectedWorkspacePath(relPath);
+    if (workspace.kind === 'notes') {
+      assertNotHiddenNotePath(relPath);
+    }
     const joined = path.resolve(realRoot, ...relPath.split('/'));
     if (!isContained(realRoot, joined)) {
       throw new DocWorkspaceValidationError('Path escapes the document workspace');
@@ -1317,6 +1370,9 @@ export class DocWorkspaceService {
     }
     const canonicalRel = path.relative(realRoot, absPath).split(path.sep).filter(Boolean).join('/');
     assertNotProtectedWorkspacePath(canonicalRel);
+    if (workspace.kind === 'notes') {
+      assertNotHiddenNotePath(canonicalRel);
+    }
     return { workspace, realRoot, absPath, relPath: canonicalRel };
   }
 
@@ -2388,10 +2444,11 @@ export class DocWorkspaceService {
 
   private walkWorkspaceTree(
     realRoot: string,
-    opts?: { maxEntries?: number; maxDepth?: number },
+    opts?: { maxEntries?: number; maxDepth?: number; skipHidden?: boolean },
   ): WorkspaceWalkResult {
     const maxEntries = opts?.maxEntries ?? this.maxWalkEntries;
     const maxDepth = opts?.maxDepth ?? MAX_WORKSPACE_WALK_DEPTH;
+    const skipHidden = opts?.skipHidden ?? false;
     const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
     const results: WalkedWorkspaceEntry[] = [];
     let truncated = false;
@@ -2418,6 +2475,7 @@ export class DocWorkspaceService {
 
       for (const d of dirents) {
         if (isIgnoredEntryName(d.name)) continue;
+        if (skipHidden && d.name.startsWith('.')) continue;
         if (d.isSymbolicLink()) continue;
         const relPath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
         const isDir = d.isDirectory();
@@ -3108,8 +3166,8 @@ export class DocWorkspaceService {
         .run(to.relPath, workspaceId, from.relPath);
       const prefix = `${from.relPath}/`;
       const childRows = this.db
-        .prepare('SELECT rel_path FROM doc_files WHERE workspace_id = ? AND rel_path LIKE ?')
-        .all(workspaceId, `${prefix}%`) as Array<{ rel_path: string }>;
+        .prepare("SELECT rel_path FROM doc_files WHERE workspace_id = ? AND rel_path LIKE ? ESCAPE '\\'")
+        .all(workspaceId, `${escapeSqlLikePrefix(prefix)}%`) as Array<{ rel_path: string }>;
       for (const child of childRows) {
         const nextRel = `${to.relPath}/${child.rel_path.slice(prefix.length)}`;
         this.db
@@ -3308,12 +3366,13 @@ export class DocWorkspaceService {
       snapshots.push({ childRel: child.childRel, sha256: blob.sha256, size: blob.size });
     }
     fs.rmSync(absPath, { recursive: true, force: true });
+    const escapedRelPrefix = `${escapeSqlLikePrefix(relPath)}/%`;
     this.db
-      .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND (rel_path = ? OR rel_path LIKE ?)')
-      .run(workspaceId, relPath, `${relPath}/%`);
+      .prepare("DELETE FROM doc_chunks WHERE workspace_id = ? AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')")
+      .run(workspaceId, relPath, escapedRelPrefix);
     this.db
-      .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND (rel_path = ? OR rel_path LIKE ?)')
-      .run(workspaceId, relPath, `${relPath}/%`);
+      .prepare("DELETE FROM doc_files WHERE workspace_id = ? AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')")
+      .run(workspaceId, relPath, escapedRelPrefix);
     for (const snap of snapshots) {
       this.insertVersionRow({
         workspaceId,
@@ -6153,8 +6212,8 @@ export class DocWorkspaceService {
     const where = ['workspace_id = ?'];
     const params: Array<string | number> = [workspaceId];
     if (pathFilter) {
-      where.push('(rel_path = ? OR rel_path LIKE ?)');
-      params.push(pathFilter, `${pathFilter}/%`);
+      where.push("(rel_path = ? OR rel_path LIKE ? ESCAPE '\\')");
+      params.push(pathFilter, `${escapeSqlLikePrefix(pathFilter)}/%`);
     }
     if (kindFilter) {
       where.push('kind = ?');
@@ -6309,8 +6368,8 @@ export class DocWorkspaceService {
       const whereClauses = ['doc_chunks_fts MATCH ?', 'c.workspace_id = ?'];
       const params: Array<string | number> = [ftsQuery, workspaceId];
       if (pathFilter) {
-        whereClauses.push('(c.rel_path = ? OR c.rel_path LIKE ?)');
-        params.push(pathFilter, `${pathFilter}/%`);
+        whereClauses.push("(c.rel_path = ? OR c.rel_path LIKE ? ESCAPE '\\')");
+        params.push(pathFilter, `${escapeSqlLikePrefix(pathFilter)}/%`);
       }
       if (kindFilter) {
         whereClauses.push('c.kind = ?');
@@ -6417,8 +6476,8 @@ export class DocWorkspaceService {
       const vecWhere = ['c.workspace_id = ?'];
       const vecParams: Array<string | number> = [embedCfg.modelId, workspaceId];
       if (pathFilter) {
-        vecWhere.push('(c.rel_path = ? OR c.rel_path LIKE ?)');
-        vecParams.push(pathFilter, `${pathFilter}/%`);
+        vecWhere.push("(c.rel_path = ? OR c.rel_path LIKE ? ESCAPE '\\')");
+        vecParams.push(pathFilter, `${escapeSqlLikePrefix(pathFilter)}/%`);
       }
       if (kindFilter) {
         vecWhere.push('c.kind = ?');
@@ -6573,7 +6632,10 @@ export class DocWorkspaceService {
     const query = opts.query.trim();
     const limit = Math.max(1, Math.min(50, Math.floor(opts.limit ?? 10)));
     const pathFilter = opts.path?.trim() ? normalizeWorkspaceRelPath(opts.path) : '';
-    if (pathFilter) assertNotProtectedWorkspacePath(pathFilter);
+    if (pathFilter) {
+      assertNotProtectedWorkspacePath(pathFilter);
+      assertNotHiddenNotePath(pathFilter);
+    }
     const kindFilter = opts.kind;
 
     let tagFilter: string | null = null;
@@ -6596,7 +6658,12 @@ export class DocWorkspaceService {
     }
 
     const vaultsSearched: NoteSearchVaultSummary[] = [];
-    const activeVaults: Array<{ ws: DocWorkspace; mode: 'keyword' | 'embeddings' }> = [];
+    const activeVaults: Array<{
+      ws: DocWorkspace;
+      mode: 'keyword' | 'embeddings';
+      isGitIgnored: (rel: string, isDir: boolean) => boolean;
+      pathIgnored: boolean;
+    }> = [];
 
     for (const ws of targetVaults) {
       const mode = ws.indexMode ?? (ws.indexEnabled ? 'keyword' : 'off');
@@ -6610,6 +6677,43 @@ export class DocWorkspaceService {
         });
         continue;
       }
+      let realRoot = ws.path;
+      try {
+        realRoot = fs.realpathSync(ws.path);
+      } catch {
+        realRoot = ws.path;
+      }
+      const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
+      let pathIgnored = false;
+      if (pathFilter) {
+        const candidateAbs = path.resolve(realRoot, ...pathFilter.split('/'));
+        try {
+          const st = fs.lstatSync(candidateAbs);
+          pathIgnored = st.isSymbolicLink() || isGitIgnored(pathFilter, st.isDirectory());
+        } catch {
+          pathIgnored = isGitIgnored(pathFilter, false) || isGitIgnored(pathFilter, true);
+        }
+      }
+      activeVaults.push({ ws, mode, isGitIgnored, pathIgnored });
+    }
+
+    if (activeVaults.length === 0) {
+      return {
+        query,
+        mode: 'disabled',
+        degradedReason: 'Document index is disabled for all selected vaults.',
+        vaultsSearched,
+        results: [],
+      };
+    }
+
+    if (pathFilter && activeVaults.every((v) => v.pathIgnored)) {
+      throw new DocWorkspaceValidationError(`Access to ignored vault path is not allowed: ${pathFilter}`);
+    }
+
+    const searchableVaults = activeVaults.filter((v) => !v.pathIgnored);
+
+    for (const { ws, mode } of searchableVaults) {
       await this.syncWorkspaceIndexForSearch(ws.id);
       // Bounded embedding catch-up runs ONLY for vaults that explicitly opted into embeddings.
       if (mode === 'embeddings' && !this.embeddingErrors.has(ws.id)) {
@@ -6636,20 +6740,9 @@ export class DocWorkspaceService {
           void this.scheduleEmbeddingPass(ws.id);
         }
       }
-      activeVaults.push({ ws, mode });
     }
 
-    if (activeVaults.length === 0) {
-      return {
-        query,
-        mode: 'disabled',
-        degradedReason: 'Document index is disabled for all selected vaults.',
-        vaultsSearched,
-        results: [],
-      };
-    }
-
-    const embeddedVaults = activeVaults.filter((v) => v.mode === 'embeddings');
+    const embeddedVaults = searchableVaults.filter((v) => v.mode === 'embeddings');
     const embedCfg = embeddedVaults.length > 0 && query ? this.resolveEmbeddingClient() : null;
     let queryVector: number[] | null = null;
     let queryEmbedError: string | null = null;
@@ -6696,9 +6789,10 @@ export class DocWorkspaceService {
 
     const allCandidates: VaultCandidate[] = [];
     const ftsQuery = query ? buildFtsMatchQuery(query) : '';
+    const escapedPathLike = pathFilter ? `${escapeSqlLikePrefix(pathFilter)}/%` : '';
 
-    for (const { ws, mode } of activeVaults) {
-      const useSemantic = mode === 'embeddings' && queryVector !== null && embedCfg !== null;
+    for (const { ws, mode, isGitIgnored, pathIgnored } of activeVaults) {
+      const useSemantic = !pathIgnored && mode === 'embeddings' && queryVector !== null && embedCfg !== null;
       const vaultSearchMode: DocWorkspaceSearchMode =
         mode === 'embeddings' ? (useSemantic ? 'hybrid' : 'degraded') : 'keyword';
       const vaultDegradedReason =
@@ -6714,7 +6808,10 @@ export class DocWorkspaceService {
         degradedReason: vaultDegradedReason,
       });
 
-      if (!query) continue;
+      if (!query || pathIgnored) continue;
+
+      const isDisallowedNotePath = (relPath: string): boolean =>
+        isHiddenWorkspacePath(relPath) || isProtectedWorkspacePath(relPath) || isGitIgnored(relPath, false);
 
       const tagPaths = tagFilter
         ? this.findMatchingPathsForTag(ws.id, tagFilter, pathFilter, kindFilter)
@@ -6738,8 +6835,8 @@ export class DocWorkspaceService {
         const whereClauses = ['doc_chunks_fts MATCH ?', 'c.workspace_id = ?'];
         const params: Array<string | number> = [ftsQuery, ws.id];
         if (pathFilter) {
-          whereClauses.push('(c.rel_path = ? OR c.rel_path LIKE ?)');
-          params.push(pathFilter, `${pathFilter}/%`);
+          whereClauses.push("(c.rel_path = ? OR c.rel_path LIKE ? ESCAPE '\\')");
+          params.push(pathFilter, escapedPathLike);
         }
         if (kindFilter) {
           whereClauses.push('c.kind = ?');
@@ -6774,6 +6871,7 @@ export class DocWorkspaceService {
             .all(...params) as FtsRow[];
 
           for (const r of ftsRows) {
+            if (isDisallowedNotePath(r.rel_path)) continue;
             if (tagPaths !== null && !tagPaths.has(r.rel_path)) continue;
             ftsById.set(r.id, {
               row: r,
@@ -6797,8 +6895,10 @@ export class DocWorkspaceService {
           ordinal: row.ordinal,
           location: row.location,
           content: row.content,
-          // Keyword-only vaults keep full normalized BM25 [0, 1]; hybrid vaults blend 50/50 with cosine.
-          score: clampScore(useSemantic ? 0.5 * bm25Score : bm25Score),
+          // Keep keyword hits on the exact same [0, 1] scale across keyword-only
+          // and embedding-enabled vaults so neither vault mode is systematically
+          // penalized here or in PA-196 Hub merging.
+          score: combineCrossVaultScore(bm25Score, 0),
           matchType: 'keyword',
         });
       }
@@ -6808,8 +6908,8 @@ export class DocWorkspaceService {
         const vecWhere = ['c.workspace_id = ?'];
         const vecParams: Array<string | number> = [embedCfg.modelId, ws.id];
         if (pathFilter) {
-          vecWhere.push('(c.rel_path = ? OR c.rel_path LIKE ?)');
-          vecParams.push(pathFilter, `${pathFilter}/%`);
+          vecWhere.push("(c.rel_path = ? OR c.rel_path LIKE ? ESCAPE '\\')");
+          vecParams.push(pathFilter, escapedPathLike);
         }
         if (kindFilter) {
           vecWhere.push('c.kind = ?');
@@ -6842,6 +6942,7 @@ export class DocWorkspaceService {
         }>;
 
         for (const vr of vecRows) {
+          if (isDisallowedNotePath(vr.rel_path)) continue;
           if (tagPaths !== null && !tagPaths.has(vr.rel_path)) continue;
           const buf = vr.embedding;
           if (!buf || buf.byteLength < 4) continue;
@@ -6853,7 +6954,7 @@ export class DocWorkspaceService {
 
           const existingFts = ftsById.get(vr.id);
           if (existingFts) {
-            const blended = clampScore(0.5 * existingFts.bm25Score + 0.5 * Math.max(0, cosine));
+            const blended = combineCrossVaultScore(existingFts.bm25Score, cosine);
             vaultCandidates.set(vr.id, {
               id: vr.id,
               vaultId: ws.id,
@@ -6877,7 +6978,7 @@ export class DocWorkspaceService {
               sha256: vr.sha256,
               ordinal: vr.ordinal,
               location: vr.location,
-              score: clampScore(0.5 * cosine),
+              score: combineCrossVaultScore(0, cosine),
               matchType: 'semantic',
             });
           }
@@ -7043,6 +7144,21 @@ export class DocWorkspaceService {
 function clampScore(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.max(0, Math.min(1, value));
+}
+
+/**
+ * Combines normalized FTS5 BM25 `(0, 1)` and cosine similarity `[-1, 1]` onto a
+ * single `[0, 1]` scale comparable across keyword-only and embedding-enabled
+ * vaults (both within one host and across hosts in PA-196 Hub merging):
+ * - Keyword-only hits (`cosine <= 0`, including keyword-only vaults and
+ *   unembedded chunks in embedding vaults): `bm25`.
+ * - Semantic-only hits (`bm25 === 0`): `0.5 * max(0, cosine)`.
+ * - Hybrid hits (`bm25 > 0 && cosine > 0`): `bm25 + (1 - bm25) * 0.5 * cosine`.
+ */
+export function combineCrossVaultScore(bm25Score: number, cosine: number): number {
+  const k = clampScore(bm25Score);
+  const s = clampScore(cosine);
+  return clampScore(k + (1 - k) * 0.5 * s);
 }
 
 function buildSearchSnippet(rawContent: string, query: string, maxChars = 220): string {

@@ -31,6 +31,7 @@ import {
 import {
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
+  isHiddenWorkspacePath,
   isProtectedWorkspacePath,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
@@ -509,6 +510,9 @@ export class NotesVaultService {
     if (isProtectedWorkspacePath(relPath)) {
       throw new DocWorkspaceValidationError(`Access to protected vault metadata path is not allowed: ${relPath}`);
     }
+    if (isHiddenWorkspacePath(relPath)) {
+      throw new DocWorkspaceValidationError(`Access to hidden vault path is not allowed: ${relPath}`);
+    }
     return this.docWorkspaces.readTextFile(ws.id, relPath);
   }
 
@@ -519,6 +523,9 @@ export class NotesVaultService {
     }
     if (isProtectedWorkspacePath(relPath)) {
       throw new DocWorkspaceValidationError(`Access to protected vault metadata path is not allowed: ${relPath}`);
+    }
+    if (isHiddenWorkspacePath(relPath)) {
+      throw new DocWorkspaceValidationError(`Access to hidden vault path is not allowed: ${relPath}`);
     }
     return this.runUnderSyncLock(ws.id, () =>
       this.docWorkspaces.createTextFile(ws.id, relPath, content, 'user'),
@@ -532,6 +539,9 @@ export class NotesVaultService {
     }
     if (isProtectedWorkspacePath(relPath)) {
       throw new DocWorkspaceValidationError(`Access to protected vault metadata path is not allowed: ${relPath}`);
+    }
+    if (isHiddenWorkspacePath(relPath)) {
+      throw new DocWorkspaceValidationError(`Access to hidden vault path is not allowed: ${relPath}`);
     }
     return this.runUnderSyncLock(ws.id, () =>
       this.docWorkspaces.saveTextFile(ws.id, relPath, content, baseVersion, 'user'),
@@ -593,19 +603,24 @@ export class NotesVaultService {
 
   /**
    * PA-192 (Notes 5): Resolves a single Notes vault by exact ID, exact name, or
-   * case-insensitive name. Throws `DocWorkspaceValidationError` if unknown or ambiguous.
+   * case-insensitive name. Throws `DocWorkspaceValidationError` if unknown,
+   * wildcard (`*`), or ambiguous.
    */
   resolveVault(idOrName: string): DocWorkspace {
     const trimmed = idOrName.trim();
     if (!trimmed) {
       throw new DocWorkspaceValidationError('Vault name or id is required.');
     }
+    if (trimmed === '*') {
+      throw new DocWorkspaceValidationError(
+        'A specific vault name or id is required ("*" wildcard is not allowed).',
+      );
+    }
     const matches = this.docWorkspaces.resolveNotesVaults([trimmed]);
-    const hit = matches[0];
-    if (!hit) {
+    if (matches.length !== 1) {
       throw new DocWorkspaceNotFoundError(trimmed);
     }
-    return hit;
+    return matches[0]!;
   }
 
   /**

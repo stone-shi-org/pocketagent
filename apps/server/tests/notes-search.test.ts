@@ -20,6 +20,7 @@ import {
   type SessionInfo,
 } from '@pocketagent/protocol';
 import { chunkTextOrMarkdown } from '../src/doc-workspaces/chunker.js';
+import { combineCrossVaultScore } from '../src/doc-workspaces/index.js';
 import { extractNoteTags, normalizeNoteTag, noteHasTag } from '../src/notes/tags.js';
 import {
   PARALLEL_SAFE_TOOLS,
@@ -150,11 +151,11 @@ function writeVaultNote(vault: NoteVaultInfo, relPath: string, content: string):
 
 function makePlannerDeps(
   app: TestApp,
-  opts: { docWorkspaceId?: string | null; plannerChatId?: string } = {},
+  opts: { docWorkspaceId?: string | null; plannerChatId?: string; workspacePath?: string } = {},
 ): PlannerToolDeps {
   const plannerWs = app.context.plannerWorkspaces.list()[0]!;
   return {
-    workspacePath: plannerWs.path,
+    workspacePath: opts.workspacePath ?? plannerWs.path,
     plannerWorkspaceId: plannerWs.id,
     plannerChatId: opts.plannerChatId ?? 'chat-test-1',
     docWorkspaceId: opts.docWorkspaceId ?? null,
@@ -561,9 +562,9 @@ describe('Every agent surface returns labelled results from multiple vaults (PA-
     expect(filteredOut).toContain('[vault=Work] Specs/Atlas.md');
     expect(filteredOut).not.toContain('[vault=Personal]');
 
-    // 3. From an unattached Pocket Agent chat (no docWorkspaceId) -> still searches all vaults
+    // 3. From an unattached Pocket Agent chat (no docWorkspaceId): explicit `vaults: []` searches all vaults
     const unattachedDeps = makePlannerDeps(t, { docWorkspaceId: null, plannerChatId: 'chat-free-1' });
-    const rawUnattached = await tool.execute(unattachedDeps, { query: 'atlas' });
+    const rawUnattached = await tool.execute(unattachedDeps, { query: 'atlas', vaults: [] });
     const unattachedOut = typeof rawUnattached === 'string' ? rawUnattached : rawUnattached.content;
     expect(unattachedOut).toContain('[vault=Personal]');
     expect(unattachedOut).toContain('[vault=Work]');
@@ -575,6 +576,74 @@ describe('Every agent surface returns labelled results from multiple vaults (PA-
       edits: [{ oldText: 'Solar atlas overview.', newText: 'Solar atlas overview (updated).' }],
     });
     expect(typeof editRes === 'string' ? false : editRes.isError).toBeFalsy();
+  });
+
+  it('preserves pre-PA-192 search_documents behavior for unattached chats even when Notes vaults exist', async () => {
+    t = await createTestApp({ MAX_SESSIONS: '20' });
+    const personal = await createVault(t, 'Personal', 'personal-vault');
+    const work = await createVault(t, 'Work', 'work-vault');
+
+    writeVaultNote(personal, 'sub/VaultDoc.md', '# Vault Personal\n\nAtlas vault-only content in personal.\n');
+    writeVaultNote(work, 'sub/VaultDoc.md', '# Vault Work\n\nAtlas vault-only content in work.\n');
+
+    // Create a regular `documents` workspace whose folder acts as the Pocket Agent's own workspacePath.
+    const docsDir = path.join(t.workspaceRoot, 'agent-docs');
+    fs.mkdirSync(path.join(docsDir, 'sub'), { recursive: true });
+    fs.writeFileSync(
+      path.join(docsDir, 'Root.md'),
+      '# Root Spec\n\nAtlas root document in regular workspace.\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(docsDir, 'sub', 'Clause.md'),
+      '# Sub Clause\n\nAtlas relative path document in regular workspace.\n',
+      'utf8',
+    );
+    const docsWs = t.context.docWorkspaces.create({ path: docsDir, name: 'Agent Docs', kind: 'documents' });
+    await t.context.docWorkspaces.waitForIndexing(docsWs.id);
+
+    const tool = findPlannerTool('search_documents')!;
+
+    // 1. Unattached chat whose `workspacePath` is inside a regular `documents` workspace:
+    //    must keep searching its OWN document workspace (never hijacked by registered vaults).
+    const docsAgentDeps = makePlannerDeps(t, {
+      docWorkspaceId: null,
+      workspacePath: docsDir,
+      plannerChatId: 'chat-docs-unattached',
+    });
+    const ownRes = await tool.execute(docsAgentDeps, { query: 'atlas' });
+    expect(typeof ownRes === 'string' ? false : ownRes.isError).toBeFalsy();
+    const ownOut = typeof ownRes === 'string' ? ownRes : ownRes.content;
+    expect(ownOut).toContain('Root.md');
+    expect(ownOut).toContain('sub/Clause.md');
+    expect(ownOut).not.toContain('[vault=Personal]');
+    expect(ownOut).not.toContain('[vault=Work]');
+
+    // 2. Relative `path` in that unattached chat resolves against `workspacePath` inside `docsWs`,
+    //    NOT reinterpreted as a cross-vault prefix.
+    const relRes = await tool.execute(docsAgentDeps, { query: 'atlas', path: 'sub/Clause.md' });
+    expect(typeof relRes === 'string' ? false : relRes.isError).toBeFalsy();
+    const relOut = typeof relRes === 'string' ? relRes : relRes.content;
+    expect(relOut).toContain('sub/Clause.md');
+    expect(relOut).not.toContain('Root.md');
+    expect(relOut).not.toContain('[vault=');
+
+    // 3. Passing explicit `vaults: []` (or named vaults) from that unattached chat opts into cross-vault search.
+    const explicitVaults = await tool.execute(docsAgentDeps, { query: 'atlas', vaults: [] });
+    expect(typeof explicitVaults === 'string' ? false : explicitVaults.isError).toBeFalsy();
+    const explicitOut = typeof explicitVaults === 'string' ? explicitVaults : explicitVaults.content;
+    expect(explicitOut).toContain('[vault=Personal]');
+    expect(explicitOut).toContain('[vault=Work]');
+    expect(explicitOut).not.toContain('sub/Clause.md');
+
+    // 4. Unattached chat whose `workspacePath` is NOT inside any doc workspace (multiple workspaces + vaults):
+    //    without `vaults`, preserves pre-PA-192 error and never treats a relative `path` as a vault prefix.
+    const plainUnattached = makePlannerDeps(t, { docWorkspaceId: null, plannerChatId: 'chat-plain-unattached' });
+    const noScope = await tool.execute(plainUnattached, { query: 'atlas' });
+    expect(typeof noScope === 'string' ? false : noScope.isError).toBe(true);
+
+    const bogusRel = await tool.execute(plainUnattached, { query: 'atlas', path: 'sub' });
+    expect(typeof bogusRel === 'string' ? false : bogusRel.isError).toBe(true);
   });
 
   for (const era of ERAS) {
@@ -912,5 +981,283 @@ describe('Every agent surface returns labelled results from multiple vaults (PA-
     expect((startRes.json() as SessionInfo).notesMcpAttached).toBe(true);
     const mcpServers = seenSdkOptions.at(-1)!.mcpServers as Record<string, unknown>;
     expect(mcpServers[NOTES_MCP_SERVER_NAME]).toBeDefined();
+  });
+
+  it('refuses hidden, protected, symlinked-to-hidden, and .gitignore-ignored paths over MCP (pam_ and pan_) and never indexes them', async () => {
+    t = await createTestApp({ MAX_SESSIONS: '20' });
+    await t.app.listen({ port: 0, host: '127.0.0.1' });
+    const baseUrl = `http://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
+
+    const personal = await createVault(t, 'Personal', 'personal-vault');
+    const work = await createVault(t, 'Work', 'work-vault');
+
+    writeVaultNote(work, 'Visible.md', '# Visible Note\n\nPublic roadmap note.\n');
+
+    // Plant credentials / secrets in hidden, protected, and .gitignore-ignored paths inside Work
+    fs.appendFileSync(
+      path.join(work.path, '.git', 'config'),
+      '\n[remote "origin"]\n\turl = https://user:SUPER_GIT_CREDENTIAL_XYZ@example.com/vault.git\n',
+      'utf8',
+    );
+    fs.mkdirSync(path.join(work.path, '.obsidian'), { recursive: true });
+    fs.writeFileSync(path.join(work.path, '.obsidian', 'app.json'), '{"token":"OBSIDIAN_SECRET_TOKEN_XYZ"}', 'utf8');
+    fs.writeFileSync(path.join(work.path, '.env'), 'API_KEY=ENV_API_SECRET_XYZ\n', 'utf8');
+    fs.mkdirSync(path.join(work.path, '.hidden'), { recursive: true });
+    fs.writeFileSync(path.join(work.path, '.hidden', 'secret.md'), '# Hidden\n\nHIDDEN_DIR_SECRET_XYZ\n', 'utf8');
+    fs.mkdirSync(path.join(work.path, '.worktrees', 'wt1'), { recursive: true });
+    fs.writeFileSync(path.join(work.path, '.worktrees', 'wt1', 'secret.md'), 'WORKTREE_SECRET_XYZ\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, '.pocketagent-secret'), 'POCKETAGENT_META_SECRET_XYZ\n', 'utf8');
+    fs.mkdirSync(path.join(work.path, 'node_modules', 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(work.path, 'node_modules', 'pkg', 'readme.md'), 'NODE_MODULES_SECRET_XYZ\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, '.gitignore'), 'ignored-dir/\n*.ignored.md\n', 'utf8');
+    fs.mkdirSync(path.join(work.path, 'ignored-dir'), { recursive: true });
+    fs.writeFileSync(path.join(work.path, 'ignored-dir', 'secret.md'), '# Ignored\n\nGITIGNORED_DIR_SECRET_XYZ\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, 'private.ignored.md'), '# Ignored File\n\nGITIGNORED_FILE_SECRET_XYZ\n', 'utf8');
+    fs.symlinkSync(path.join(work.path, '.env'), path.join(work.path, 'sneaky-env.md'));
+    fs.symlinkSync(path.join(work.path, 'ignored-dir', 'secret.md'), path.join(work.path, 'sneaky-ignored.md'));
+
+    await t.context.docWorkspaces.waitForIndexing(work.id);
+    await t.context.docWorkspaces.waitForIndexing(personal.id);
+
+    // Connect both a read-scope `pam_` MCP client AND an auto-attached Claude session `pan_` client
+    const pamToken = await mintMcpToken(t, ['read'], 'hidden-check-pam');
+    const pamClient = await connectMcp(`${baseUrl}/mcp`, { authorization: `Bearer ${pamToken}` }, 'legacy');
+
+    const sessRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(t.cookie),
+      payload: { agent: 'claude', transport: 'structured', cwd: work.path, cols: 80, rows: 24 },
+    });
+    expect(sessRes.statusCode, sessRes.body).toBe(201);
+    const notesEntry = (
+      seenSdkOptions.at(-1)!.mcpServers as Record<string, { url: string; headers: Record<string, string> }>
+    )[NOTES_MCP_SERVER_NAME]!;
+    const panClient = await connectMcp(notesEntry.url, notesEntry.headers, 'legacy');
+
+    const blockedReadPaths = [
+      '.git/config',
+      '.obsidian/app.json',
+      '.env',
+      '.hidden/secret.md',
+      '.worktrees/wt1/secret.md',
+      '.pocketagent-secret',
+      'node_modules/pkg/readme.md',
+      'ignored-dir/secret.md',
+      'private.ignored.md',
+      'sneaky-env.md',
+      'sneaky-ignored.md',
+      '../personal-vault/Visible.md',
+    ];
+
+    const secretSentinels = [
+      'SUPER_GIT_CREDENTIAL_XYZ',
+      'OBSIDIAN_SECRET_TOKEN_XYZ',
+      'ENV_API_SECRET_XYZ',
+      'HIDDEN_DIR_SECRET_XYZ',
+      'WORKTREE_SECRET_XYZ',
+      'POCKETAGENT_META_SECRET_XYZ',
+      'NODE_MODULES_SECRET_XYZ',
+      'GITIGNORED_DIR_SECRET_XYZ',
+      'GITIGNORED_FILE_SECRET_XYZ',
+    ];
+
+    const blockedSearchPaths = [
+      '.git',
+      '.git/config',
+      '.obsidian',
+      '.env',
+      '.hidden',
+      '.worktrees',
+      'node_modules',
+      'ignored-dir',
+      'ignored-dir/secret.md',
+      'private.ignored.md',
+    ];
+
+    for (const client of [pamClient, panClient]) {
+      // 1. read_note refuses every hidden, protected, symlinked-to-hidden, and gitignored path
+      for (const p of blockedReadPaths) {
+        const res = await callMcpTool(client, 'read_note', { vault: 'Work', path: p });
+        expect(res.isError, `read_note(${p}) should fail`).toBe(true);
+      }
+
+      // 2. read_note refuses '*' wildcard vault selector (never silently returns first vault)
+      const starRes = await callMcpTool(client, 'read_note', { vault: '*', path: 'Visible.md' });
+      expect(starRes.isError).toBe(true);
+
+      // 3. search_notes never indexes or returns any hidden/protected/ignored content
+      for (const sentinel of secretSentinels) {
+        const res = await callMcpTool(client, 'search_notes', { query: sentinel });
+        expect(res.isError, res.text).toBe(false);
+        expect(res.data!.results as unknown[], `sentinel ${sentinel} leaked into index`).toEqual([]);
+      }
+
+      // 4. search_notes refuses explicit hidden, protected, or ignored `path` filters
+      for (const p of blockedSearchPaths) {
+        const res = await callMcpTool(client, 'search_notes', {
+          query: 'roadmap',
+          vaults: ['Work'],
+          path: p,
+        });
+        expect(res.isError, `search_notes(path=${p}) should fail`).toBe(true);
+      }
+
+      // Sanity: visible note still reads and searches cleanly
+      const okRead = await callMcpTool(client, 'read_note', { vault: 'Work', path: 'Visible.md' });
+      expect(okRead.isError, okRead.text).toBe(false);
+      expect(String(okRead.data!.content)).toContain('Public roadmap note.');
+    }
+  });
+
+  it('keeps cross-vault scores comparable across keyword-only and embedding-enabled vaults', async () => {
+    // Unit-level invariants for combineCrossVaultScore
+    expect(combineCrossVaultScore(0.75, 0)).toBeCloseTo(0.75, 6);
+    expect(combineCrossVaultScore(0.75, -0.4)).toBeCloseTo(0.75, 6);
+    expect(combineCrossVaultScore(0.75, 0.8)).toBeGreaterThan(0.75);
+    expect(combineCrossVaultScore(0.75, 0.8)).toBeLessThanOrEqual(1);
+    expect(combineCrossVaultScore(0, 0.9)).toBeCloseTo(0.45, 6);
+    // Stronger exact keyword match still outranks weak tangential hybrid match
+    expect(combineCrossVaultScore(0.9, 0)).toBeGreaterThan(combineCrossVaultScore(0.3, 0.6));
+
+    let failDocEmbeds = false;
+    const fakeEmbed = createFakeEmbeddingFetch();
+    const controllableFetch: typeof fetch = async (input, init) => {
+      if (failDocEmbeds && String(init?.body ?? '').includes('Quarterly budget forecast details')) {
+        return new Response('embedding batch temporarily unavailable', { status: 503 });
+      }
+      return fakeEmbed.fetchImpl(input, init);
+    };
+    t = await createTestApp({ MAX_SESSIONS: '20' }, undefined, undefined, undefined, controllableFetch);
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: {
+        embeddingBaseUrl: 'https://embed.example.test/v1',
+        embeddingModelId: 'test-embed-v1',
+      },
+    });
+
+    const kwVault = await createVault(t, 'KeywordVault', 'kw-vault');
+    const embVault = await createVault(t, 'EmbedVault', 'emb-vault');
+
+    const identical = '# Budget Overview\n\nQuarterly budget forecast details.\n';
+    writeVaultNote(kwVault, 'Plan.md', identical);
+    writeVaultNote(embVault, 'Plan.md', identical);
+    writeVaultNote(embVault, 'Coffee.md', '# Coffee\n\nEspresso roast profile.\n');
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${embVault.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { indexMode: 'embeddings' },
+    });
+    await t.context.docWorkspaces.waitForIndexing(embVault.id);
+    await t.context.docWorkspaces.waitForIndexing(kwVault.id);
+
+    // 1. Embedded hybrid match in EmbedVault must NEVER score lower than identical keyword match in KeywordVault
+    const hybridRes = await t.context.notesVaults.searchNotes({ query: 'budget forecast' });
+    const kwHit = hybridRes.results.find((r) => r.vault === 'KeywordVault' && r.path === 'Plan.md')!;
+    const embHit = hybridRes.results.find((r) => r.vault === 'EmbedVault' && r.path === 'Plan.md')!;
+    expect(kwHit).toBeDefined();
+    expect(embHit).toBeDefined();
+    expect(kwHit.matchType).toBe('keyword');
+    expect(embHit.matchType).toBe('hybrid');
+    expect(embHit.score).toBeGreaterThanOrEqual(kwHit.score);
+    expect(embHit.score).toBeLessThanOrEqual(1);
+
+    // 2. When a chunk in EmbedVault has not been embedded yet while useSemantic is true,
+    //    it must receive the EXACT same keyword score as the identical chunk in KeywordVault (never 0.5x).
+    failDocEmbeds = true;
+    t.db.prepare('DELETE FROM doc_chunk_embeddings WHERE sha256 = ?').run(kwHit.version);
+    await t.context.docWorkspaces.scheduleEmbeddingPass(embVault.id);
+    const resUnembedded = await t.context.notesVaults.searchNotes({ query: 'budget forecast' });
+    expect(resUnembedded.mode).toBe('hybrid');
+    const kwHit2 = resUnembedded.results.find((r) => r.vault === 'KeywordVault' && r.path === 'Plan.md')!;
+    const embHit2 = resUnembedded.results.find((r) => r.vault === 'EmbedVault' && r.path === 'Plan.md')!;
+    expect(kwHit2.matchType).toBe('keyword');
+    expect(embHit2.matchType).toBe('keyword');
+    expect(embHit2.score).toBe(kwHit2.score);
+  });
+
+  it('escapes SQL LIKE wildcards (% and _) in path and tag filters and rejects resolveVault("*")', async () => {
+    t = await createTestApp({ MAX_SESSIONS: '20' });
+    const vault = await createVault(t, 'Wildcards', 'wildcards-vault');
+
+    writeVaultNote(
+      vault,
+      '100%_Notes/Match.md',
+      '---\ntags: [ops_a/sub]\n---\n# Exact\n\nUnique wildcardcheck entry inside percent underscore folder.\n',
+    );
+    writeVaultNote(
+      vault,
+      '100abcXNotes/NoMatch.md',
+      '---\ntags: [opsXa/sub]\n---\n# Other\n\nUnique wildcardcheck entry inside sibling folder.\n',
+    );
+    await t.context.docWorkspaces.waitForIndexing(vault.id);
+
+    // Path prefix with literal `%` and `_` must NOT match `100abcXNotes`
+    const pathFiltered = await t.context.notesVaults.searchNotes({
+      query: 'wildcardcheck',
+      path: '100%_Notes',
+    });
+    expect(pathFiltered.results).toHaveLength(1);
+    expect(pathFiltered.results[0]!.path).toBe('100%_Notes/Match.md');
+
+    // Tag filter with literal `_` must NOT match `opsXa/sub`
+    const tagFiltered = await t.context.notesVaults.searchNotes({
+      query: 'wildcardcheck',
+      tag: '#ops_a',
+    });
+    expect(tagFiltered.results).toHaveLength(1);
+    expect(tagFiltered.results[0]!.path).toBe('100%_Notes/Match.md');
+
+    // resolveVault('*') must throw even when only one vault exists
+    expect(() => t.context.notesVaults.resolveVault('*')).toThrow(/wildcard/i);
+  });
+
+  it('releases the ephemeral pan_ token if startStructured throws before session.start()', async () => {
+    t = await createTestApp({ MAX_SESSIONS: '20' });
+    const vault = await createVault(t, 'CrashVault', 'crash-vault');
+
+    // Force `insertRow` inside `startStructured` to throw BEFORE `session.start()` is reached.
+    t.db.exec(`
+      CREATE TRIGGER fail_session_insert_test
+      BEFORE INSERT ON sessions
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated pre-start insert failure');
+      END;
+    `);
+    const issuedTokens: string[] = [];
+    const origIssue = t.context.notesMcpAttach.issue.bind(t.context.notesMcpAttach);
+    const issueSpy = vi.spyOn(t.context.notesMcpAttach, 'issue').mockImplementation((sessionId, vaultName) => {
+      const res = origIssue(sessionId, vaultName);
+      issuedTokens.push(res.token);
+      return res;
+    });
+    try {
+      expect(t.context.notesMcpAttach.activeCount()).toBe(0);
+      const startRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers: authHeaders(t.cookie),
+        payload: {
+          agent: 'claude',
+          transport: 'structured',
+          cwd: vault.path,
+          cols: 80,
+          rows: 24,
+        },
+      });
+      expect(startRes.statusCode).toBeGreaterThanOrEqual(500);
+      // Verify a pan_ token actually WAS issued before insertRow threw, and was immediately released — zero leak!
+      expect(issuedTokens).toHaveLength(1);
+      expect(t.context.notesMcpAttach.activeCount()).toBe(0);
+      expect(t.context.notesMcpAttach.validate(issuedTokens[0])).toBeNull();
+    } finally {
+      issueSpy.mockRestore();
+      t.db.exec('DROP TRIGGER IF EXISTS fail_session_insert_test');
+    }
   });
 });
