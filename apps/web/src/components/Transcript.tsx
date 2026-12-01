@@ -69,6 +69,7 @@ export function Transcript({
   undoingTurnId,
   onOpenChangedFileCompare,
   vaultRootPath,
+  sessionCwd,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
 }: {
@@ -88,6 +89,8 @@ export function Transcript({
   onOpenChangedFileCompare?: (file: { workspaceId?: string; relPath: string; versionId?: string }) => void;
   /** PA-191: canonical vault root path so coding-agent turns derive per-turn changed-file chips. */
   vaultRootPath?: string;
+  /** PA-191: live or saved session cwd (may be a linked worktree or symlink alias of the vault). */
+  sessionCwd?: string;
   /** PA-191: open a vault note directly from a changed-files chip or sent note-context chip. */
   onOpenChangedFileNote?: (relPath: string) => void;
   /** PA-191: open the diff viewer for a vault file modified in a Pocket Agent or coding-agent turn. */
@@ -227,6 +230,8 @@ export function Transcript({
             undoingTurnId={undoingTurnId}
             onOpenChangedFileCompare={onOpenChangedFileCompare}
             vaultRootPath={vaultRootPath}
+            sessionCwd={sessionCwd}
+            transcriptCwd={state.cwd ?? undefined}
             onOpenChangedFileNote={onOpenChangedFileNote}
             onOpenChangedFileDiff={onOpenChangedFileDiff}
             busy={state.busy}
@@ -256,6 +261,8 @@ export function Transcript({
             undoingTurnId={undoingTurnId}
             onOpenChangedFileCompare={onOpenChangedFileCompare}
             vaultRootPath={vaultRootPath}
+            sessionCwd={sessionCwd}
+            transcriptCwd={state.cwd ?? undefined}
             onOpenChangedFileNote={onOpenChangedFileNote}
             onOpenChangedFileDiff={onOpenChangedFileDiff}
             busy={state.busy}
@@ -367,6 +374,8 @@ function TurnPanel({
   undoingTurnId,
   onOpenChangedFileCompare,
   vaultRootPath,
+  sessionCwd,
+  transcriptCwd,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
   busy,
@@ -382,6 +391,8 @@ function TurnPanel({
   undoingTurnId?: string | null;
   onOpenChangedFileCompare?: (file: { workspaceId?: string; relPath: string; versionId?: string }) => void;
   vaultRootPath?: string;
+  sessionCwd?: string;
+  transcriptCwd?: string;
   onOpenChangedFileNote?: (relPath: string) => void;
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
   busy?: boolean;
@@ -393,8 +404,14 @@ function TurnPanel({
     Boolean(turn.prompt?.noteContext) || fullPromptText.includes('\n') || fullPromptText.length > 80;
   const headline = useMemo(() => (promptText ? promptHeadlineParts(promptText) : null), [promptText]);
   const derivedCodingFiles = useMemo(
-    () => (vaultRootPath ? extractCodingTurnChangedFiles(turn.leaves, vaultRootPath) : []),
-    [turn.leaves, vaultRootPath],
+    () =>
+      vaultRootPath
+        ? extractCodingTurnChangedFiles(turn.leaves, vaultRootPath, {
+            sessionCwd,
+            extraRootPaths: transcriptCwd ? [transcriptCwd] : undefined,
+          })
+        : [],
+    [turn.leaves, vaultRootPath, sessionCwd, transcriptCwd],
   );
   const hasTurnFooter = useMemo(() => turn.leaves.some((leaf) => leaf.type === 'turn'), [turn.leaves]);
 
@@ -818,8 +835,8 @@ function ChangedFilesBox({
                 </li>
               ))
             : derivedCodingFiles!.map((f) => (
-                <li key={f.relPath} className="turn-changed-file-row">
-                  {onOpenChangedFileNote ? (
+                <li key={`${f.inWorktree ? 'wt:' : 'main:'}${f.relPath}`} className="turn-changed-file-row">
+                  {onOpenChangedFileNote && !f.inWorktree ? (
                     <button
                       type="button"
                       className="turn-changed-file-link"
@@ -830,12 +847,26 @@ function ChangedFilesBox({
                       <span className="turn-changed-file-summary"> — {f.summary}</span>
                     </button>
                   ) : (
-                    <span className="turn-changed-file-static">
+                    <span
+                      className="turn-changed-file-static"
+                      title={
+                        f.inWorktree
+                          ? `Edited inside worktree${f.worktreeBranch ? ` (${f.worktreeBranch})` : ''} — not yet in main vault checkout`
+                          : undefined
+                      }
+                    >
                       <code>{f.relPath}</code>
-                      <span className="turn-changed-file-summary"> — {f.summary}</span>
+                      {f.inWorktree ? (
+                        <span className="turn-changed-file-summary">
+                          {' '}
+                          (worktree{f.worktreeBranch ? `: ${f.worktreeBranch}` : ''}) — {f.summary}
+                        </span>
+                      ) : (
+                        <span className="turn-changed-file-summary"> — {f.summary}</span>
+                      )}
                     </span>
                   )}
-                  {onOpenChangedFileDiff && (
+                  {onOpenChangedFileDiff && (!f.inWorktree || f.inlineDiffs.length > 0) && (
                     <button
                       type="button"
                       className="turn-changed-file-diff-btn"
@@ -845,6 +876,8 @@ function ChangedFilesBox({
                           inlineDiffs: f.inlineDiffs,
                           hasFullWrite: f.hasFullWrite,
                           summary: f.summary,
+                          ...(f.inWorktree ? { inWorktree: true } : {}),
+                          ...(f.worktreeBranch ? { worktreeBranch: f.worktreeBranch } : {}),
                         })
                       }
                       title={`View diff for ${f.relPath}`}

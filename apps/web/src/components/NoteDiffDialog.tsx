@@ -26,12 +26,13 @@ interface Props {
  */
 export function NoteDiffDialog({ vaultId, target, onOpenNote, onClose }: Props): JSX.Element {
   const api = useHostApi();
-  const [loading, setLoading] = useState(true);
+  const isWorktreeInlineOnly = Boolean(target.inWorktree && !target.versionId);
+  const [loading, setLoading] = useState(!isWorktreeInlineOnly);
   const [error, setError] = useState<string | null>(null);
   const [compareResult, setCompareResult] = useState<DocVersionCompareResponse | null>(null);
   const [versionMeta, setVersionMeta] = useState<string | null>(null);
   const [showFull, setShowFull] = useState(false);
-  const [viewMode, setViewMode] = useState<'version' | 'tool'>('version');
+  const [viewMode, setViewMode] = useState<'version' | 'tool'>(isWorktreeInlineOnly ? 'tool' : 'version');
 
   const hasInlineDiffs = Boolean(target.inlineDiffs && target.inlineDiffs.length > 0);
 
@@ -48,10 +49,25 @@ export function NoteDiffDialog({ vaultId, target, onOpenNote, onClose }: Props):
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     setError(null);
     setCompareResult(null);
     setVersionMeta(null);
+
+    // PA-191: Edits made inside an opt-in vault worktree live in `.worktrees/`,
+    // not in the main checkout's Notes 2 version store. Render the worktree's
+    // inline tool diff directly instead of fetching main-checkout history.
+    if (target.inWorktree && !target.versionId) {
+      setLoading(false);
+      setViewMode('tool');
+      if (!hasInlineDiffs) {
+        setError(
+          'Edited in a vault worktree (not yet merged to the main vault). Preview the branch diff from Vault → Worktrees.',
+        );
+      }
+      return;
+    }
+
+    setLoading(true);
     setViewMode('version');
 
     const load = async (): Promise<void> => {
@@ -160,7 +176,9 @@ export function NoteDiffDialog({ vaultId, target, onOpenNote, onClose }: Props):
             <span className="notes-diff-dialog-sub">
               {showVersionView && versionMeta
                 ? versionMeta
-                : target.summary ?? 'Turn changes'}
+                : target.inWorktree
+                  ? `${target.summary ?? 'Turn changes'} · worktree${target.worktreeBranch ? ` (${target.worktreeBranch})` : ''}`
+                  : target.summary ?? 'Turn changes'}
               {showVersionView && versionStat && (
                 <>
                   {' · '}
@@ -204,16 +222,18 @@ export function NoteDiffDialog({ vaultId, target, onOpenNote, onClose }: Props):
                 {showFull ? 'Context only' : 'Full diff'}
               </button>
             )}
-            <button
-              type="button"
-              className="notes-btn small primary"
-              onClick={() => {
-                onOpenNote(target.relPath);
-                onClose();
-              }}
-            >
-              Open note
-            </button>
+            {!target.inWorktree && (
+              <button
+                type="button"
+                className="notes-btn small primary"
+                onClick={() => {
+                  onOpenNote(target.relPath);
+                  onClose();
+                }}
+              >
+                Open note
+              </button>
+            )}
             <button
               type="button"
               className="round-btn plain"

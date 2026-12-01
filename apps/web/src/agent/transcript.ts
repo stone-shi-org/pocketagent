@@ -210,6 +210,8 @@ export interface TranscriptState {
   files: string[];
   model: string | null;
   agentSessionId: string | null;
+  /** Working directory reported by the agent on `session_started`, if any. */
+  cwd: string | null;
   /** True between a user prompt and the matching turn_complete. */
   busy: boolean;
   totalCostUsd: number;
@@ -250,6 +252,7 @@ export function emptyTranscript(): TranscriptState {
     files: [],
     model: null,
     agentSessionId: null,
+    cwd: null,
     busy: false,
     totalCostUsd: 0,
     effort: null,
@@ -292,6 +295,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         ...state,
         model,
         agentSessionId: event.agentSessionId,
+        cwd: event.cwd || state.cwd,
       };
     }
 
@@ -574,6 +578,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         ...emptyTranscript(),
         model: state.model,
         agentSessionId: event.newConversationId,
+        cwd: state.cwd,
         commands: state.commands,
         models: state.models,
         effort: state.effort,

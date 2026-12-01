@@ -243,16 +243,37 @@ export function VaultChatPanel({
   }, [view, activeChatKey]);
 
   // PA-191: Keep latest vault flags fresh when opening the New Chat launcher
-  // (e.g. if `autoApproveEdits` was toggled from a full-page chat or another device).
+  // (e.g. if `autoApproveEdits` was toggled from a full-page chat or another device),
+  // while ignoring stale responses that started before a newer local toggle.
   const vaultRef = useRef(vault);
   vaultRef.current = vault;
+  const vaultMutationGenRef = useRef(0);
+  const prevVaultAutoRef = useRef<{ id: string; autoApproveEdits: boolean; versionStoreAvailable: boolean }>({
+    id: vault.id,
+    autoApproveEdits: vault.autoApproveEdits,
+    versionStoreAvailable: vault.versionStoreAvailable,
+  });
+  if (
+    prevVaultAutoRef.current.id !== vault.id ||
+    prevVaultAutoRef.current.autoApproveEdits !== vault.autoApproveEdits ||
+    prevVaultAutoRef.current.versionStoreAvailable !== vault.versionStoreAvailable
+  ) {
+    prevVaultAutoRef.current = {
+      id: vault.id,
+      autoApproveEdits: vault.autoApproveEdits,
+      versionStoreAvailable: vault.versionStoreAvailable,
+    };
+    vaultMutationGenRef.current += 1;
+  }
+
   useEffect(() => {
     if (view !== 'new' || !panelVisible) return;
     let cancelled = false;
+    const reqGen = vaultMutationGenRef.current;
     void api
       .getVault(vault.id)
       .then((fresh) => {
-        if (!cancelled) onVaultUpdated(fresh);
+        if (!cancelled && reqGen === vaultMutationGenRef.current) onVaultUpdated(fresh);
       })
       .catch(() => {
         // Non-fatal refresh.
@@ -509,8 +530,10 @@ export function VaultChatPanel({
     if (togglingAutoApprove || !vault.versionStoreAvailable) return;
     setTogglingAutoApprove(true);
     setCreateError(null);
+    vaultMutationGenRef.current += 1;
     try {
       const updated = await api.updateVault(vault.id, { autoApproveEdits: next });
+      vaultMutationGenRef.current += 1;
       onVaultUpdated(updated);
     } catch (err) {
       onApiError(err);
@@ -1113,6 +1136,7 @@ export function VaultChatPanel({
             <ChatPreviewPane
               key={activeChat.conversationId}
               conversationId={activeChat.conversationId}
+              initialCwd={activeChat.cwd}
               embedded
               workspaceFiles={vaultFiles}
               noteContext={noteContext}

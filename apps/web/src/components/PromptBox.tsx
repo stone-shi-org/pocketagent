@@ -373,9 +373,10 @@ export function composeOutgoingPrompt(
   typedText: string,
   noteContext: ActiveNoteContext | null | undefined,
   maxInputChars = LIMITS.maxInputChars,
+  advertisedCommands?: readonly SlashCommandInfo[],
 ): { outgoing: string; contextApplied: boolean; tooLong: boolean } {
   const effective = buildEffectiveNotePromptContext(noteContext);
-  const outgoing = appendNoteContextToPrompt(typedText, effective);
+  const outgoing = appendNoteContextToPrompt(typedText, effective, advertisedCommands);
   return {
     outgoing,
     contextApplied: outgoing !== typedText,
@@ -497,9 +498,10 @@ export function PromptBox({
   const fileBlock = filesBlockSend(pendingFiles);
   const hasAttachment = attachedImage !== null || pendingFiles.length > 0;
   // PA-191: hide pending note-context chips whenever the typed text invokes a
-  // built-in control slash command (`/clear`, `/compact`, `/context`, `/mcp`,
-  // etc.) so the UI never displays a chip that `appendNoteContextToPrompt` omits.
-  const noteContextSuppressed = isNoContextSlashCommand(text);
+  // control slash command (either in the cross-agent built-in table or a bare
+  // invocation of a command advertised by this session) so the UI never shows
+  // a chip that `appendNoteContextToPrompt` omits.
+  const noteContextSuppressed = isNoContextSlashCommand(text, commands);
   const hasNoteContextUi =
     !noteContextSuppressed &&
     Boolean(
@@ -711,7 +713,7 @@ export function PromptBox({
     uploadControllers.current.clear();
   }
 
-  function recordSentAndClear(sentText: string): void {
+  function recordSentAndClear(sentText: string, contextApplied: boolean): void {
     if (sentText.trim()) {
       const trimmed = sentText.trim();
       if (historyKey) {
@@ -732,7 +734,12 @@ export function PromptBox({
     }
     setText('');
     clearAttachments();
-    onPromptSent?.();
+    // Only consume one-shot note selection when note context was actually
+    // attached to the outgoing prompt (e.g. sending `/compact` preserves the
+    // user's selection chip for their next real prompt).
+    if (contextApplied) {
+      onPromptSent?.();
+    }
   }
 
   function send(): void {
@@ -746,7 +753,7 @@ export function PromptBox({
       );
       return;
     }
-    const composed = composeOutgoingPrompt(value, noteContext, LIMITS.maxInputChars);
+    const composed = composeOutgoingPrompt(value, noteContext, LIMITS.maxInputChars, commands);
     if (composed.tooLong) {
       setAttachError(
         `Prompt plus attached note context exceeds the ${LIMITS.maxInputChars.toLocaleString()} character limit. Remove the selection chip or shorten the prompt.`,
@@ -757,10 +764,10 @@ export function PromptBox({
     void unlockAudioContext();
     const sent = onSend(composed.outgoing, attachedImage ?? undefined, sendableIds());
     if (typeof sent === 'boolean') {
-      if (sent) recordSentAndClear(value);
+      if (sent) recordSentAndClear(value, composed.contextApplied);
     } else {
       void sent.then((ok) => {
-        if (ok) recordSentAndClear(value);
+        if (ok) recordSentAndClear(value, composed.contextApplied);
       });
     }
   }
@@ -904,7 +911,7 @@ export function PromptBox({
         setText(fullText);
         return;
       }
-      const composed = composeOutgoingPrompt(fullText, noteContext, LIMITS.maxInputChars);
+      const composed = composeOutgoingPrompt(fullText, noteContext, LIMITS.maxInputChars, commands);
       if (composed.tooLong) {
         setAttachError(
           `Prompt plus attached note context exceeds the ${LIMITS.maxInputChars.toLocaleString()} character limit. Remove the selection chip or shorten the prompt.`,
@@ -914,7 +921,7 @@ export function PromptBox({
       }
       const sent = await onSend(composed.outgoing, attachedImage ?? undefined, sendableIds());
       if (sent) {
-        recordSentAndClear(fullText);
+        recordSentAndClear(fullText, composed.contextApplied);
       } else {
         setText(fullText);
       }

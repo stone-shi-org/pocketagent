@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { ToolItem, TranscriptItem } from '../agent/transcript.js';
-import { extractCodingTurnChangedFiles, toVaultRelativePath } from './turn-changed-files.js';
+import {
+  detectWorktreeBranchFromCwd,
+  extractCodingTurnChangedFiles,
+  resolveVaultChangedFilePath,
+  toVaultRelativePath,
+} from './turn-changed-files.js';
 
 function makeTool(overrides: Partial<ToolItem>): ToolItem {
   return {
@@ -193,5 +198,68 @@ describe('apps/web/src/notes/turn-changed-files', () => {
     expect(files[3]!.inlineDiffs).toEqual([
       { toolName: 'fileChange', before: '# Summary\nv1', after: '# Summary\nv2' },
     ]);
+  });
+
+  it('resolves worktree session absolute and relative edits with inWorktree=true and handles non-macOS symlinked roots (PA-191 re-review)', () => {
+    const wtCwd = '/data/vaults/my-notes/.worktrees/reorg-topics';
+    expect(detectWorktreeBranchFromCwd(wtCwd, vaultRoot)).toBe('reorg-topics');
+    expect(detectWorktreeBranchFromCwd(vaultRoot, vaultRoot)).toBeNull();
+
+    // Absolute edit inside the session's worktree is NOT dropped and is marked inWorktree=true
+    expect(
+      resolveVaultChangedFilePath(`${wtCwd}/Projects/Roadmap.md`, vaultRoot, { sessionCwd: wtCwd }),
+    ).toEqual({
+      relPath: 'Projects/Roadmap.md',
+      inWorktree: true,
+      worktreeBranch: 'reorg-topics',
+    });
+
+    // Relative edit (e.g. Codex apply_patch) in a worktree session is also marked inWorktree=true
+    expect(
+      resolveVaultChangedFilePath('Inbox/NewNote.md', vaultRoot, { sessionCwd: wtCwd }),
+    ).toEqual({
+      relPath: 'Inbox/NewNote.md',
+      inWorktree: true,
+      worktreeBranch: 'reorg-topics',
+    });
+
+    // Internal directories inside the worktree and other worktrees stay excluded
+    expect(
+      resolveVaultChangedFilePath(`${wtCwd}/.obsidian/workspace.json`, vaultRoot, { sessionCwd: wtCwd }),
+    ).toBeNull();
+    expect(
+      resolveVaultChangedFilePath('/data/vaults/my-notes/.worktrees/other-branch/A.md', vaultRoot, {
+        sessionCwd: wtCwd,
+      }),
+    ).toBeNull();
+
+    // Full extraction on a worktree coding turn preserves chips + diffs for both Edit and apply_patch
+    const wtLeaves: TranscriptItem[] = [
+      makeTool({
+        key: 'wt-edit',
+        name: 'Edit',
+        filePath: `${wtCwd}/Projects/Roadmap.md`,
+        input: { old_string: 'old', new_string: 'new' },
+      }),
+      makeTool({
+        key: 'wt-patch',
+        name: 'apply_patch',
+        filePath: null,
+        input: {
+          patch: '*** Begin Patch\n*** Add File: Inbox/NewNote.md\n+# Worktree Note\n*** End Patch',
+        },
+      }),
+    ];
+    const wtFiles = extractCodingTurnChangedFiles(wtLeaves, vaultRoot, { sessionCwd: wtCwd });
+    expect(wtFiles.map((f) => ({ relPath: f.relPath, inWorktree: f.inWorktree, worktreeBranch: f.worktreeBranch }))).toEqual([
+      { relPath: 'Projects/Roadmap.md', inWorktree: true, worktreeBranch: 'reorg-topics' },
+      { relPath: 'Inbox/NewNote.md', inWorktree: true, worktreeBranch: 'reorg-topics' },
+    ]);
+
+    // Non-macOS Linux symlink alias (vault realpath `/mnt/data/notes`, agent session_started.cwd `/home/me/notes`)
+    const linuxResolved = resolveVaultChangedFilePath('/home/me/notes/Topics/Linux.md', '/mnt/data/notes', {
+      extraRootPaths: ['/home/me/notes'],
+    });
+    expect(linuxResolved).toEqual({ relPath: 'Topics/Linux.md', inWorktree: false });
   });
 });

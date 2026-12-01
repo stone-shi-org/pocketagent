@@ -3,7 +3,15 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { NoteVaultInfo } from '@pocketagent/protocol';
 import { AgentPane, shouldCaptureAgentVoice, shouldPlayAgentTts } from './AgentPane.js';
 import { ChatPreviewPane } from './ChatPreviewPane.js';
-import { PlannerChatPane, resolveEffectiveAutoApproveWorkspace } from './PlannerChatPane.js';
+import { NoteDiffDialog } from './NoteDiffDialog.js';
+import {
+  PlannerChatPane,
+  resolveEffectiveAutoApproveWorkspace,
+  shouldApplyWorkspaceFetch,
+} from './PlannerChatPane.js';
+import { Transcript } from './Transcript.js';
+import { applyEvents, emptyTranscript } from '../agent/transcript.js';
+import { VoiceOwnershipRegistry } from '../audio/voice-owner.js';
 import {
   VaultChatPanel,
   computeVaultAggregateDot,
@@ -314,5 +322,120 @@ describe('PA-191 extracted panes (AgentPane, PlannerChatPane, ChatPreviewPane, V
     expect(computeVaultAggregateDot(['idle'], 'list', true, 'approval')).toBe('idle');
     expect(computeVaultAggregateDot(['idle'], 'new', true, 'running')).toBe('idle');
     expect(computeVaultAggregateDot([], 'chat', false, 'running')).toBeNull();
+  });
+
+  it('preserves full-page desktop tab voice across tab switches while silencing inactive embedded panels and duplicate copies (PA-191 re-review)', () => {
+    const registry = new VoiceOwnershipRegistry();
+    const fullNotify = vi.fn();
+    const panelNotify = vi.fn();
+
+    // 1. Standalone full-page desktop tab keeps owning voice/TTS even when switching away to another tab.
+    const fullTab = registry.register('session:s-1', { active: true, embedded: false }, fullNotify);
+    expect(fullTab.ownsVoice()).toBe(true);
+    fullTab.update({ active: false, embedded: false });
+    expect(fullTab.ownsVoice()).toBe(true);
+
+    // 2. When a vault side-panel copy of the SAME session mounts and is active, ownership transfers to the panel
+    //    and the background full tab is notified & silenced (no double mic or double TTS).
+    const panel = registry.register('session:s-1', { active: true, embedded: true }, panelNotify);
+    expect(panel.ownsVoice()).toBe(true);
+    expect(fullTab.ownsVoice()).toBe(false);
+    expect(fullNotify).toHaveBeenCalled();
+
+    // 3. When the user switches to a third desktop tab (both hidden), the embedded panel yields and the full tab
+    //    retakes single ownership without cutting off replies.
+    panel.update({ active: false, embedded: true });
+    expect(panel.ownsVoice()).toBe(false);
+    expect(fullTab.ownsVoice()).toBe(true);
+
+    // 4. Switching to the full tab keeps single ownership on the full tab.
+    fullTab.update({ active: true, embedded: false });
+    expect(fullTab.ownsVoice()).toBe(true);
+    expect(panel.ownsVoice()).toBe(false);
+
+    // 5. Releasing the full tab leaves an inactive embedded panel silent until it becomes active.
+    fullTab.release();
+    expect(panel.ownsVoice()).toBe(false);
+    panel.update({ active: true, embedded: true });
+    expect(panel.ownsVoice()).toBe(true);
+    panel.release();
+  });
+
+  it('ignores stale workspace fetches that started before a newer local auto-approve toggle (PA-191 re-review)', () => {
+    expect(shouldApplyWorkspaceFetch(0, 0)).toBe(true);
+    expect(shouldApplyWorkspaceFetch(0, 1)).toBe(false);
+    expect(shouldApplyWorkspaceFetch(2, 2)).toBe(true);
+  });
+
+  it('renders worktree changed-file chips without linking to the main checkout and opens NoteDiffDialog directly on inline worktree diffs (PA-191 re-review)', () => {
+    const vaultRoot = '/data/vaults/personal';
+    const wtCwd = `${vaultRoot}/.worktrees/reorg-topics`;
+    const state = applyEvents(emptyTranscript(), [
+      {
+        kind: 'session_started',
+        agentSessionId: 'agent-wt-1',
+        model: 'claude-sonnet',
+        cwd: wtCwd,
+        tools: [],
+        permissionMode: 'default',
+      },
+      { kind: 'user_prompt', id: 'u1', text: 'Reorganize Roadmap in worktree' },
+      {
+        kind: 'tool_use',
+        id: 'tu1',
+        name: 'Edit',
+        summary: 'Edit Roadmap.md',
+        filePath: `${wtCwd}/Projects/Roadmap.md`,
+        input: { old_string: 'Draft', new_string: 'Final' },
+      },
+      { kind: 'tool_result', id: 'tr1', toolUseId: 'tu1', content: 'ok', truncated: false, isError: false },
+      {
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+        numTurns: 1,
+        costUsd: 0.01,
+        durationMs: 500,
+        inputTokens: 100,
+        outputTokens: 50,
+        isError: false,
+      },
+    ]);
+
+    const transcriptHtml = renderToStaticMarkup(
+      <Transcript
+        state={state}
+        vaultRootPath={vaultRoot}
+        sessionCwd={wtCwd}
+        onOpenChangedFileNote={vi.fn()}
+        onOpenChangedFileDiff={vi.fn()}
+      />,
+    );
+    expect(transcriptHtml).toContain('Projects/Roadmap.md');
+    expect(transcriptHtml).toContain('worktree: reorg-topics');
+    // Must NOT render clickable link to main checkout's unmerged note
+    expect(transcriptHtml).not.toContain('class="turn-changed-file-link"');
+    // Must still render Diff button to inspect the worktree inline edit
+    expect(transcriptHtml).toContain('class="turn-changed-file-diff-btn"');
+
+    const diffHtml = renderToStaticMarkup(
+      <NoteDiffDialog
+        vaultId="vault-1"
+        target={{
+          relPath: 'Projects/Roadmap.md',
+          inWorktree: true,
+          worktreeBranch: 'reorg-topics',
+          summary: 'Edited via Edit',
+          inlineDiffs: [{ toolName: 'Edit', before: 'Draft', after: 'Final' }],
+        }}
+        onOpenNote={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(diffHtml).toContain('Projects/Roadmap.md');
+    expect(diffHtml).toContain('worktree (reorg-topics)');
+    expect(diffHtml).toContain('Draft');
+    expect(diffHtml).toContain('Final');
+    // Must NOT offer "Open note" (which would open main checkout's copy)
+    expect(diffHtml).not.toContain('Open note');
   });
 });

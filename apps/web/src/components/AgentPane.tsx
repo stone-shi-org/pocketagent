@@ -51,6 +51,7 @@ import { vadOptionsForSensitivity, type VadOptions } from '../audio/vad.js';
 import { isSkipCommand } from '../audio/voice-commands.js';
 import { judgeUtterance } from '../audio/utterance-harness.js';
 import { MIC_CHANGE_EVENT } from '../audio/devices.js';
+import { voiceOwners, type VoiceOwnerHandle } from '../audio/voice-owner.js';
 
 
 /**
@@ -107,20 +108,23 @@ const CODING_STARTER_PROMPTS = [
 ];
 
 /**
- * PA-191: Live-listen mic capture must only run in the active/visible pane
- * instance so two mounted copies of the same session (e.g. a vault panel and
- * a full desktop tab) never capture two mics or send duplicate voice prompts.
+ * PA-191: Live-listen mic capture runs only in the pane that currently owns
+ * voice for this session (`voiceOwners`). Standalone full-page desktop tabs
+ * keep ownership when switching tabs (unchanged from pre-PA-191 behaviour),
+ * inactive embedded vault panels never capture, and when two copies of the
+ * same session are mounted simultaneously strictly one captures.
  */
-export function shouldCaptureAgentVoice(active: boolean, serverVoiceModeEnabled: boolean): boolean {
-  return active && serverVoiceModeEnabled;
+export function shouldCaptureAgentVoice(voiceOwned: boolean, serverVoiceModeEnabled: boolean): boolean {
+  return voiceOwned && serverVoiceModeEnabled;
 }
 
 /**
- * PA-191: TTS talk-back playback must only enqueue audio in the active pane
- * instance so a hidden copy never speaks a reply twice.
+ * PA-191: TTS talk-back playback runs only in the pane that currently owns
+ * voice for this session so two mounted copies never speak a reply twice while
+ * standalone full-page desktop tabs continue speaking across tab switches.
  */
-export function shouldPlayAgentTts(active: boolean): boolean {
-  return active;
+export function shouldPlayAgentTts(voiceOwned: boolean): boolean {
+  return voiceOwned;
 }
 
 /**
@@ -279,17 +283,42 @@ export function AgentPane({
     onTurnCompleteRef.current = onTurnComplete;
   }, [onTurnComplete]);
 
-  // PA-191: track pane visibility inside the long-lived WS connection closure
-  // without reconnecting the socket when switching desktop tabs or collapsing
-  // the vault side panel.
-  const activeRef = useRef(active);
-  activeRef.current = active;
+  // PA-191: coordinate voice & TTS ownership across panes sharing `sessionId`
+  // without reconnecting the WebSocket on tab switch or panel collapse.
+  const voiceOwnerRef = useRef<VoiceOwnerHandle | null>(null);
+  const voiceOwnedRef = useRef(!embedded || active);
   const reconcileActiveVoiceRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    activeRef.current = active;
+    const handle = voiceOwners.register(
+      `session:${sessionId}`,
+      { active, embedded },
+      () => {
+        voiceOwnedRef.current = handle.ownsVoice();
+        reconcileActiveVoiceRef.current?.();
+      },
+    );
+    voiceOwnerRef.current = handle;
+    voiceOwnedRef.current = handle.ownsVoice();
     reconcileActiveVoiceRef.current?.();
-  }, [active]);
+    return () => {
+      handle.release();
+      if (voiceOwnerRef.current === handle) voiceOwnerRef.current = null;
+      voiceOwnedRef.current = false;
+    };
+  }, [sessionId]);
+
+  useEffect(() => {
+    const handle = voiceOwnerRef.current;
+    if (!handle) {
+      voiceOwnedRef.current = !embedded || active;
+      reconcileActiveVoiceRef.current?.();
+      return;
+    }
+    handle.update({ active, embedded });
+    voiceOwnedRef.current = handle.ownsVoice();
+    reconcileActiveVoiceRef.current?.();
+  }, [active, embedded]);
 
   useEffect(() => {
     onStatusChange?.({
@@ -552,9 +581,9 @@ export function AgentPane({
     }
 
     reconcileActiveVoiceRef.current = () => {
-      const wantCapture = shouldCaptureAgentVoice(activeRef.current, serverVoiceModeEnabled);
+      const wantCapture = shouldCaptureAgentVoice(voiceOwnedRef.current, serverVoiceModeEnabled);
       void syncLiveListen(wantCapture, { notifyServerStop: false });
-      if (!shouldPlayAgentTts(activeRef.current)) {
+      if (!shouldPlayAgentTts(voiceOwnedRef.current)) {
         ttsQueue.stop();
       }
     };
@@ -574,7 +603,7 @@ export function AgentPane({
           setMissing(false);
           serverVoiceModeEnabled = info.voiceModeEnabled;
           setLiveListenActive(info.voiceModeEnabled);
-          void syncLiveListen(shouldCaptureAgentVoice(activeRef.current, info.voiceModeEnabled), {
+          void syncLiveListen(shouldCaptureAgentVoice(voiceOwnedRef.current, info.voiceModeEnabled), {
             notifyServerStop: !info.voiceModeEnabled,
           });
         },
@@ -591,7 +620,7 @@ export function AgentPane({
             setSession(info);
             serverVoiceModeEnabled = info.voiceModeEnabled;
             setLiveListenActive(info.voiceModeEnabled);
-            void syncLiveListen(shouldCaptureAgentVoice(activeRef.current, info.voiceModeEnabled), {
+            void syncLiveListen(shouldCaptureAgentVoice(voiceOwnedRef.current, info.voiceModeEnabled), {
               notifyServerStop: !info.voiceModeEnabled,
             });
           }
@@ -604,7 +633,7 @@ export function AgentPane({
         onVoiceModeChanged: (enabled) => {
           serverVoiceModeEnabled = enabled;
           setLiveListenActive(enabled);
-          void syncLiveListen(shouldCaptureAgentVoice(activeRef.current, enabled), {
+          void syncLiveListen(shouldCaptureAgentVoice(voiceOwnedRef.current, enabled), {
             notifyServerStop: !enabled,
           });
         },
@@ -612,7 +641,7 @@ export function AgentPane({
         // empty on the pure end-of-turn marker — `TtsPlaybackQueue.enqueue`
         // already no-ops on that, so nothing needs filtering here.
         onTtsAudio: (chunk) => {
-          if (!shouldPlayAgentTts(activeRef.current)) return;
+          if (!shouldPlayAgentTts(voiceOwnedRef.current)) return;
           ttsQueue.enqueue(chunk.data, chunk.sampleRateHz);
         },
         onAgentEvent: (event) => {
@@ -622,7 +651,7 @@ export function AgentPane({
           // `VoiceTtsService.mutedUntilNextTurn` uses on the server. Without
           // it the local queue would stay muted for the rest of the session
           // once anything ever stopped it.
-          if (event.kind === 'user_prompt' && shouldPlayAgentTts(activeRef.current)) ttsQueue.arm();
+          if (event.kind === 'user_prompt' && shouldPlayAgentTts(voiceOwnedRef.current)) ttsQueue.arm();
           if (event.kind === 'rate_limit' && event.resetsAt === null) {
             // agy reports the exhaustion in its turn stream but puts the reset
             // schedule in `/usage`; use the already-cached endpoint rather
@@ -717,9 +746,9 @@ export function AgentPane({
     void ensureNotificationPermission();
 
     const onMicChange = (): void => {
-      if (desiredLiveListen && liveListen && activeRef.current) {
+      if (desiredLiveListen && liveListen && voiceOwnedRef.current) {
         void syncLiveListen(false, { notifyServerStop: false }).then(() => {
-          if (shouldCaptureAgentVoice(activeRef.current, serverVoiceModeEnabled)) {
+          if (shouldCaptureAgentVoice(voiceOwnedRef.current, serverVoiceModeEnabled)) {
             return syncLiveListen(true);
           }
           return undefined;
@@ -1305,15 +1334,17 @@ export function AgentPane({
         history={history}
         starterPrompts={starterPrompts}
         vaultRootPath={vaultRootPath}
+        sessionCwd={session?.cwd ?? undefined}
         onOpenChangedFileNote={onOpenChangedFileNote}
         onOpenChangedFileDiff={onOpenChangedFileDiff}
         onSelectPrompt={(text) => {
-          const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext));
+          const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), transcript.commands);
+          const contextApplied = outgoing !== text;
           if (alive) {
-            if (sendPrompt(outgoing)) onPromptSent?.();
+            if (sendPrompt(outgoing) && contextApplied) onPromptSent?.();
           } else {
             void resumeAndSend(outgoing).then((ok) => {
-              if (ok) onPromptSent?.();
+              if (ok && contextApplied) onPromptSent?.();
             });
           }
         }}

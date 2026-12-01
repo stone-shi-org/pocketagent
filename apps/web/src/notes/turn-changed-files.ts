@@ -22,6 +22,15 @@ export interface ChangedFileDiffTarget {
   hasFullWrite?: boolean;
   /** Optional summary text (e.g. `Edited via Edit` or Pocket Agent summary). */
   summary?: string;
+  /**
+   * PA-191: True when the edit occurred inside an opt-in vault worktree rather
+   * than the main checkout. `NoteDiffDialog` renders the inline tool edit
+   * directly instead of querying main-checkout version history or opening the
+   * main checkout's unmerged copy.
+   */
+  inWorktree?: boolean;
+  /** Optional worktree folder/branch label when `inWorktree` is true. */
+  worktreeBranch?: string;
 }
 
 export interface DerivedTurnChangedFile {
@@ -30,6 +39,21 @@ export interface DerivedTurnChangedFile {
   inlineDiffs: InlineToolDiff[];
   hasFullWrite: boolean;
   summary: string;
+  inWorktree: boolean;
+  worktreeBranch?: string;
+}
+
+export interface CodingTurnPathOptions {
+  /** Live or saved cwd of the coding session (may be a worktree or symlink alias). */
+  sessionCwd?: string | null;
+  /** Additional known path aliases for this session (e.g. `session_started.cwd`). */
+  extraRootPaths?: readonly (string | null | undefined)[];
+}
+
+export interface ResolvedVaultChangedFile {
+  relPath: string;
+  inWorktree: boolean;
+  worktreeBranch?: string;
 }
 
 const MUTATING_FILE_TOOLS = new Set([
@@ -69,30 +93,15 @@ function stripMacPrivatePrefix(p: string): string {
   return p.replace(/^\/private(\/(?:var|tmp|etc)(?:\/|$))/, '$1');
 }
 
-/**
- * Resolves a tool call's `filePath` into a clean vault-relative POSIX path, or
- * returns `null` if the path escapes the vault or points into internal metadata
- * directories (`.git/`, `.obsidian/`, `.pocketagent/`, `.worktrees/`).
- */
-export function toVaultRelativePath(rawPath: string | null | undefined, vaultRootPath: string): string | null {
-  if (!rawPath) return null;
-  const trimmed = rawPath.trim();
-  if (!trimmed) return null;
+function normalizeRootForMatch(raw: string): string {
+  return stripMacPrivatePrefix(normalizeSlashes(raw.trim()));
+}
 
-  const normPath = stripMacPrivatePrefix(trimmed.replace(/\\/g, '/'));
-  const normRoot = stripMacPrivatePrefix(normalizeSlashes(vaultRootPath.trim()));
-  if (!normRoot) return null;
+function isAbsolutePath(normPath: string): boolean {
+  return normPath.startsWith('/') || /^[a-zA-Z]:\//.test(normPath);
+}
 
-  let rel: string;
-  if (normPath.startsWith('/') || /^[a-zA-Z]:\//.test(normPath)) {
-    const prefix = `${normRoot}/`;
-    if (!normPath.startsWith(prefix)) return null;
-    rel = normPath.slice(prefix.length);
-  } else {
-    rel = normPath.replace(/^\.\//, '');
-  }
-
-  // Collapse `.` segments and reject any `..` traversal.
+function cleanRelativeVaultPath(rel: string): string | null {
   const segments: string[] = [];
   for (const seg of rel.split('/')) {
     if (!seg || seg === '.') continue;
@@ -102,6 +111,142 @@ export function toVaultRelativePath(rawPath: string | null | undefined, vaultRoo
   if (segments.length === 0) return null;
   if (IGNORED_TOP_SEGMENTS.has(segments[0]!)) return null;
   return segments.join('/');
+}
+
+/**
+ * Detects whether `candidateCwd` is a linked vault worktree checkout under
+ * `<vault>/.worktrees/<name>` (including when reached through a symlinked vault
+ * prefix). Returns the worktree folder label or `null` for main-vault paths.
+ */
+export function detectWorktreeBranchFromCwd(
+  candidateCwd: string | null | undefined,
+  vaultRootPath: string,
+): string | null {
+  if (!candidateCwd) return null;
+  const normCwd = normalizeRootForMatch(candidateCwd);
+  const normVault = normalizeRootForMatch(vaultRootPath);
+  if (!normCwd || !normVault) return null;
+
+  const directPrefix = `${normVault}/.worktrees/`;
+  if (normCwd.startsWith(directPrefix)) {
+    const rest = normCwd.slice(directPrefix.length);
+    const label = rest.split('/').filter(Boolean)[0];
+    return label ?? null;
+  }
+
+  // Also handle a worktree reached via a symlinked vault root (e.g. Linux
+  // `/home/me/notes/.worktrees/reorg` when `vault.path` is `/mnt/data/notes`),
+  // provided the main vault root itself does not sit inside `.worktrees/`.
+  if (!normVault.includes('/.worktrees/')) {
+    const marker = '/.worktrees/';
+    const idx = normCwd.lastIndexOf(marker);
+    if (idx > 0) {
+      const rest = normCwd.slice(idx + marker.length);
+      const label = rest.split('/').filter(Boolean)[0];
+      return label ?? null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves a tool call's `filePath` into a clean relative POSIX path together
+ * with whether the file belongs to a linked vault worktree rather than the main
+ * vault checkout.
+ *
+ * - For worktree sessions (`sessionCwd` under `<vault>/.worktrees/<name>`),
+ *   absolute paths inside that worktree AND relative paths (e.g. Codex
+ *   `apply_patch`) resolve with `inWorktree: true` so chips are not dropped
+ *   and never open the main checkout's unmerged copy.
+ * - For main-vault sessions, additional non-worktree `sessionCwd` /
+ *   `extraRootPaths` (e.g. `session_started.cwd` on symlinked Linux paths) and
+ *   macOS `/private` aliases all resolve cleanly to the main vault.
+ * - Rejects paths escaping the matched root or targeting `.git/`, `.obsidian/`,
+ *   `.pocketagent/`, or `.worktrees/`.
+ */
+export function resolveVaultChangedFilePath(
+  rawPath: string | null | undefined,
+  vaultRootPath: string,
+  options?: CodingTurnPathOptions,
+): ResolvedVaultChangedFile | null {
+  if (!rawPath) return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+
+  const normVault = normalizeRootForMatch(vaultRootPath);
+  if (!normVault) return null;
+
+  const worktreeRoots: Array<{ root: string; branch: string }> = [];
+  const mainRoots: string[] = [normVault];
+
+  const seenWorktree = new Set<string>();
+  const seenMain = new Set<string>([normVault]);
+
+  const candidates = [options?.sessionCwd, ...(options?.extraRootPaths ?? [])];
+  for (const cand of candidates) {
+    if (!cand || !cand.trim()) continue;
+    const normCand = normalizeRootForMatch(cand);
+    if (!normCand) continue;
+    const wtBranch = detectWorktreeBranchFromCwd(normCand, normVault);
+    if (wtBranch) {
+      if (!seenWorktree.has(normCand)) {
+        seenWorktree.add(normCand);
+        worktreeRoots.push({ root: normCand, branch: wtBranch });
+      }
+    } else if (!seenMain.has(normCand)) {
+      seenMain.add(normCand);
+      mainRoots.push(normCand);
+    }
+  }
+
+  const normPath = stripMacPrivatePrefix(trimmed.replace(/\\/g, '/'));
+  const sessionInWorktree = worktreeRoots.length > 0;
+  const primaryWorktreeBranch = worktreeRoots[0]?.branch;
+
+  if (!isAbsolutePath(normPath)) {
+    const cleaned = cleanRelativeVaultPath(normPath.replace(/^\.\//, ''));
+    if (!cleaned) return null;
+    return {
+      relPath: cleaned,
+      inWorktree: sessionInWorktree,
+      ...(sessionInWorktree && primaryWorktreeBranch ? { worktreeBranch: primaryWorktreeBranch } : {}),
+    };
+  }
+
+  // Match worktree roots BEFORE main vault roots because a worktree path lives
+  // underneath `<vault>/.worktrees/<name>`.
+  for (const wt of worktreeRoots) {
+    const prefix = `${wt.root}/`;
+    if (normPath.startsWith(prefix)) {
+      const cleaned = cleanRelativeVaultPath(normPath.slice(prefix.length));
+      if (!cleaned) return null;
+      return { relPath: cleaned, inWorktree: true, worktreeBranch: wt.branch };
+    }
+  }
+
+  for (const root of mainRoots) {
+    const prefix = `${root}/`;
+    if (normPath.startsWith(prefix)) {
+      const cleaned = cleanRelativeVaultPath(normPath.slice(prefix.length));
+      if (!cleaned) return null;
+      return { relPath: cleaned, inWorktree: false };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resolves a tool call's `filePath` into a clean vault-relative POSIX path, or
+ * returns `null` if the path escapes the vault/worktree or points into internal
+ * metadata directories (`.git/`, `.obsidian/`, `.pocketagent/`, `.worktrees/`).
+ */
+export function toVaultRelativePath(
+  rawPath: string | null | undefined,
+  vaultRootPath: string,
+  options?: CodingTurnPathOptions,
+): string | null {
+  return resolveVaultChangedFilePath(rawPath, vaultRootPath, options)?.relPath ?? null;
 }
 
 function extractInlineDiff(tool: ToolItem): InlineToolDiff | null {
@@ -419,11 +564,14 @@ function extractMutationsForTool(tool: ToolItem): ExtractedFileMutation[] {
 export function extractCodingTurnChangedFiles(
   leaves: readonly TranscriptItem[],
   vaultRootPath: string,
+  options?: CodingTurnPathOptions,
 ): DerivedTurnChangedFile[] {
-  const byPath = new Map<
+  const byKey = new Map<
     string,
     {
       relPath: string;
+      inWorktree: boolean;
+      worktreeBranch?: string;
       toolNames: Set<string>;
       inlineDiffs: InlineToolDiff[];
       hasFullWrite: boolean;
@@ -440,18 +588,21 @@ export function extractCodingTurnChangedFiles(
     // whereas `isError`/`denied`/`awaitingApproval` already exclude aborted calls.
     const mutations = extractMutationsForTool(leaf);
     for (const mutation of mutations) {
-      const relPath = toVaultRelativePath(mutation.rawPath, vaultRootPath);
-      if (!relPath) continue;
+      const resolved = resolveVaultChangedFilePath(mutation.rawPath, vaultRootPath, options);
+      if (!resolved) continue;
 
-      let entry = byPath.get(relPath);
+      const mapKey = `${resolved.inWorktree ? 'wt:' : 'main:'}${resolved.relPath}`;
+      let entry = byKey.get(mapKey);
       if (!entry) {
         entry = {
-          relPath,
+          relPath: resolved.relPath,
+          inWorktree: resolved.inWorktree,
+          ...(resolved.worktreeBranch ? { worktreeBranch: resolved.worktreeBranch } : {}),
           toolNames: new Set<string>(),
           inlineDiffs: [],
           hasFullWrite: false,
         };
-        byPath.set(relPath, entry);
+        byKey.set(mapKey, entry);
       }
       entry.toolNames.add(leaf.name);
       if (mutation.hasFullWrite || FULL_WRITE_TOOLS.has(leaf.name)) {
@@ -463,7 +614,7 @@ export function extractCodingTurnChangedFiles(
     }
   }
 
-  return Array.from(byPath.values()).map((entry) => {
+  return Array.from(byKey.values()).map((entry) => {
     const toolNames = Array.from(entry.toolNames);
     const verb = entry.hasFullWrite && toolNames.length === 1 ? 'Wrote' : 'Edited';
     return {
@@ -472,6 +623,8 @@ export function extractCodingTurnChangedFiles(
       inlineDiffs: entry.inlineDiffs,
       hasFullWrite: entry.hasFullWrite,
       summary: `${verb} via ${toolNames.join(', ')}`,
+      inWorktree: entry.inWorktree,
+      ...(entry.worktreeBranch ? { worktreeBranch: entry.worktreeBranch } : {}),
     };
   });
 }

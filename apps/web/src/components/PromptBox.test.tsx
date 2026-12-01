@@ -797,14 +797,22 @@ describe('PromptBox push-to-talk recording and transcribing preservation (PA-138
     expect(bothRemoved.contextApplied).toBe(false);
 
     // 5. Custom slash command `/review explain this` keeps visible chips AND appends context;
-    //    control slash command `/clear` hides pending chips AND omits context.
-    const customSlash = composeOutgoingPrompt('/review explain this', fullCtx);
+    //    control slash commands across agents (`/clear`, `/compact`, `/diff`, `/approvals`,
+    //    `/plugin`, `/output-style`) and bare session-advertised commands (`/grill-me`) hide
+    //    pending chips, omit context, and set `contextApplied: false` so selection is NOT cleared.
+    const sessionCommands: SlashCommandInfo[] = [
+      { name: 'grill-me', description: 'Interactive design interview', argumentHint: '', aliases: ['gm'] },
+      { name: 'review', description: 'Review text', argumentHint: '<instructions>', aliases: [] },
+    ];
+    const customSlash = composeOutgoingPrompt('/review explain this', fullCtx, undefined, sessionCommands);
     expect(customSlash.contextApplied).toBe(true);
     expect(customSlash.outgoing).toContain('[Selected text: Projects/Roadmap.md (lines 12-14)]');
 
-    const controlSlash = composeOutgoingPrompt('/clear', fullCtx);
-    expect(controlSlash.contextApplied).toBe(false);
-    expect(controlSlash.outgoing).toBe('/clear');
+    for (const ctrl of ['/clear', '/compact', '/diff', '/approvals', '/plugin', '/output-style', '/grill-me']) {
+      const res = composeOutgoingPrompt(ctrl, fullCtx, undefined, sessionCommands);
+      expect(res.contextApplied, ctrl).toBe(false);
+      expect(res.outgoing, ctrl).toBe(ctrl);
+    }
 
     const storage = new Map<string, string>();
     const fakeSessionStorage = {
@@ -816,15 +824,34 @@ describe('PromptBox push-to-talk recording and transcribing preservation (PA-138
     (globalThis as unknown as { sessionStorage: typeof fakeSessionStorage }).sessionStorage = fakeSessionStorage;
 
     try {
-      fakeSessionStorage.setItem('pocketagent:draft:sess-slash-clear', '/clear');
-      const htmlClear = renderToStaticMarkup(
-        <PromptBox sessionId="sess-slash-clear" onSend={() => true} disabled={false} noteContext={fullCtx} />,
-      );
-      expect(htmlClear).not.toContain('aria-label="Current note context"');
+      for (const [id, draft] of [
+        ['sess-slash-clear', '/clear'],
+        ['sess-slash-diff', '/diff'],
+        ['sess-slash-plugin', '/plugin'],
+        ['sess-slash-advertised', '/grill-me'],
+      ] as const) {
+        fakeSessionStorage.setItem(`pocketagent:draft:${id}`, draft);
+        const htmlSuppressed = renderToStaticMarkup(
+          <PromptBox
+            sessionId={id}
+            onSend={() => true}
+            disabled={false}
+            commands={sessionCommands}
+            noteContext={fullCtx}
+          />,
+        );
+        expect(htmlSuppressed, draft).not.toContain('aria-label="Current note context"');
+      }
 
       fakeSessionStorage.setItem('pocketagent:draft:sess-slash-custom', '/review explain this');
       const htmlReview = renderToStaticMarkup(
-        <PromptBox sessionId="sess-slash-custom" onSend={() => true} disabled={false} noteContext={fullCtx} />,
+        <PromptBox
+          sessionId="sess-slash-custom"
+          onSend={() => true}
+          disabled={false}
+          commands={sessionCommands}
+          noteContext={fullCtx}
+        />,
       );
       expect(htmlReview).toContain('aria-label="Current note context"');
       expect(htmlReview).toContain('L12–14');

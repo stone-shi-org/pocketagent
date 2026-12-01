@@ -46,6 +46,7 @@ import { vadOptionsForSensitivity, type VadOptions } from '../audio/vad.js';
 import { isSkipCommand } from '../audio/voice-commands.js';
 import { judgeUtterance } from '../audio/utterance-harness.js';
 import { MIC_CHANGE_EVENT } from '../audio/devices.js';
+import { voiceOwners, type VoiceOwnerHandle } from '../audio/voice-owner.js';
 import { GeminiLiveController, type GeminiLiveState } from '../audio/gemini-live.js';
 import { getGeminiLivePref, setGeminiLivePref } from '../agent/voice-prefs.js';
 import { ArtifactHrefContext, AttachmentHrefContext } from './FileChips.js';
@@ -274,6 +275,18 @@ export interface AutoApproveWorkspaceSummary {
   name: string;
   autoApproveEdits: boolean;
   versionStoreAvailable: boolean;
+}
+
+/**
+ * PA-191: Guards workspace-fetch commits against stale in-flight requests that
+ * started before a newer local `autoApproveEdits` toggle, so an older response
+ * can never revert the banner from enabled back to hidden.
+ */
+export function shouldApplyWorkspaceFetch(
+  fetchStartedGen: number,
+  currentMutationGen: number,
+): boolean {
+  return fetchStartedGen === currentMutationGen;
 }
 
 /**
@@ -518,13 +531,43 @@ export function PlannerChatPane({
   }, []);
 
   const shouldStream = active && isDocumentVisible;
-  const activeRef = useRef(active);
-  activeRef.current = active;
+  // PA-191: Coordinate TTS ownership across panes sharing `chatId` so
+  // standalone full-page tabs keep playing in-flight TTS across tab switches
+  // while hidden embedded panels and duplicate copies stay silent.
+  const voiceOwnerRef = useRef<VoiceOwnerHandle | null>(null);
+  const voiceOwnedRef = useRef(!embedded || active);
   useEffect(() => {
-    if (!active) {
-      ttsQueueRef.current?.stop();
+    const handle = voiceOwners.register(
+      `planner:${chatId}`,
+      { active, embedded },
+      () => {
+        const owned = handle.ownsVoice();
+        voiceOwnedRef.current = owned;
+        if (!owned) ttsQueueRef.current?.stop();
+      },
+    );
+    voiceOwnerRef.current = handle;
+    voiceOwnedRef.current = handle.ownsVoice();
+    if (!voiceOwnedRef.current) ttsQueueRef.current?.stop();
+    return () => {
+      handle.release();
+      if (voiceOwnerRef.current === handle) voiceOwnerRef.current = null;
+      voiceOwnedRef.current = false;
+    };
+  }, [chatId]);
+
+  useEffect(() => {
+    const handle = voiceOwnerRef.current;
+    if (!handle) {
+      voiceOwnedRef.current = !embedded || active;
+      if (!voiceOwnedRef.current) ttsQueueRef.current?.stop();
+      return;
     }
-  }, [active]);
+    handle.update({ active, embedded });
+    const owned = handle.ownsVoice();
+    voiceOwnedRef.current = owned;
+    if (!owned) ttsQueueRef.current?.stop();
+  }, [active, embedded]);
   // PA-36: this page had no "gone" detection at all before — a deleted chat
   // silently rendered as `chat === null` / "Untitled chat" with an empty
   // transcript, same failure shape `ChatPreviewPage`'s own `missing` state
@@ -589,9 +632,16 @@ export function PlannerChatPane({
     [docWorkspaces, attachedDocWorkspaceId],
   );
 
+  // PA-191: Monotonic generation bumped on every local auto-approve toggle so
+  // an in-flight workspace fetch started before that toggle is ignored instead
+  // of reverting the standing auto-approve disclosure back to stale `false`.
+  const localMutationGenRef = useRef(0);
+
   const refreshDocWorkspaces = useCallback(async () => {
+    const reqGen = localMutationGenRef.current;
     try {
       const res = await api.listDocWorkspaces();
+      if (!shouldApplyWorkspaceFetch(reqGen, localMutationGenRef.current)) return;
       setDocWorkspaces(res.workspaces);
     } catch {
       // ignore
@@ -604,16 +654,19 @@ export function PlannerChatPane({
       setDocWorkspaceProgress({ total: 0, completed: 0, extracting: 0, failed: 0, scanned: 0 });
       return;
     }
+    const reqGen = localMutationGenRef.current;
     setDocWorkspaceLoading(true);
     setDocWorkspaceError(null);
     try {
       const res = await api.listDocWorkspaceFiles(attachedDocWorkspaceId);
       setDocWorkspaceEntries(res.entries);
       setDocWorkspaceProgress(res.progress);
-      setDocWorkspaces((prev) => {
-        const exists = prev.some((w) => w.id === res.workspace.id);
-        return exists ? prev.map((w) => (w.id === res.workspace.id ? res.workspace : w)) : [...prev, res.workspace];
-      });
+      if (shouldApplyWorkspaceFetch(reqGen, localMutationGenRef.current)) {
+        setDocWorkspaces((prev) => {
+          const exists = prev.some((w) => w.id === res.workspace.id);
+          return exists ? prev.map((w) => (w.id === res.workspace.id ? res.workspace : w)) : [...prev, res.workspace];
+        });
+      }
     } catch (err) {
       setDocWorkspaceError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -630,8 +683,8 @@ export function PlannerChatPane({
   }, [refreshDocWorkspaceFiles]);
 
   // PA-191: Sync local vault auto-approve toggles from `NotesVaultPage` into
-  // `docWorkspaces` immediately so the standing disclosure updates without
-  // waiting for the next server round-trip.
+  // `docWorkspaces` immediately and bump `localMutationGenRef` so any older
+  // in-flight fetch cannot overwrite the new local toggle.
   const prevVaultAutoApproveRef = useRef<{ autoApproveEdits: boolean; versionStoreAvailable: boolean } | null>(null);
   useEffect(() => {
     if (!lockedDocWorkspaceId || !vaultInfo) return;
@@ -647,6 +700,7 @@ export function PlannerChatPane({
     ) {
       return;
     }
+    localMutationGenRef.current += 1;
     setDocWorkspaces((list) => {
       const existing = list.find((w) => w.id === lockedDocWorkspaceId);
       if (
@@ -1095,7 +1149,7 @@ export function PlannerChatPane({
   const onStreamEvent = useCallback(
     (event: AgentEvent): void => {
       if (event.kind === 'tts_audio') {
-        if (activeRef.current) {
+        if (voiceOwnedRef.current) {
           ttsQueueRef.current?.enqueue(event.chunk.data, event.chunk.sampleRateHz);
         }
         return;
@@ -2115,8 +2169,8 @@ export function PlannerChatPane({
               state={transcript}
               starterPrompts={starterPromptsOverride ?? starterPrompts}
               onSelectPrompt={(text) => {
-                const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext));
-                if (handleSend(outgoing)) onPromptSent?.();
+                const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), PLANNER_SLASH_COMMANDS);
+                if (handleSend(outgoing) && outgoing !== text) onPromptSent?.();
               }}
               onUndoTurn={(turnId) => void handleUndoTurn(turnId, false)}
               undoingTurnId={undoingTurnId}

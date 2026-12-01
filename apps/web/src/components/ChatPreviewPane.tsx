@@ -33,6 +33,8 @@ export interface ChatPreviewPaneProps {
   onPromptSent?: () => void;
   /** PA-191: vault root path to derive per-turn changed-file chips. */
   vaultRootPath?: string;
+  /** PA-191: known cwd for this conversation (e.g. a vault worktree) before metadata loads. */
+  initialCwd?: string;
   onOpenChangedFileNote?: (relPath: string) => void;
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
 }
@@ -55,6 +57,7 @@ export function ChatPreviewPane({
   onRestoreNoteChip,
   onPromptSent,
   vaultRootPath,
+  initialCwd,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
 }: ChatPreviewPaneProps): JSX.Element {
@@ -233,6 +236,7 @@ export function ChatPreviewPane({
         state={liveState}
         history={history}
         vaultRootPath={vaultRootPath}
+        sessionCwd={conversation?.cwd ?? initialCwd}
         onOpenChangedFileNote={onOpenChangedFileNote}
         onOpenChangedFileDiff={onOpenChangedFileDiff}
       />

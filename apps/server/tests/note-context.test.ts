@@ -148,23 +148,49 @@ describe('PA-191 protocol note context helpers', () => {
     expect(parsed.noteContext?.selection?.truncatedChars).toBe(250);
   });
 
-  it('omits note context for built-in control slash commands while preserving it for custom slash commands', () => {
+  it('omits note context for cross-agent control slash commands and bare session-advertised commands while preserving custom prompt commands', () => {
     const ctx = {
       notePath: 'Welcome.md',
       selection: { notePath: 'Welcome.md', text: 'selected', startLine: 1, endLine: 1 },
     };
-    expect(isNoContextSlashCommand('/clear')).toBe(true);
-    expect(isNoContextSlashCommand('/compact focus on tasks')).toBe(true);
-    expect(isNoContextSlashCommand('  /context')).toBe(true);
-    expect(isNoContextSlashCommand('/mcp')).toBe(true);
-    expect(isNoContextSlashCommand('/review explain this')).toBe(false);
-    expect(isNoContextSlashCommand('/explain')).toBe(false);
+    const advertised = [
+      { name: 'grill-me', argumentHint: '', aliases: ['gm'] },
+      { name: 'review', argumentHint: '<instructions>', aliases: [] },
+    ];
 
-    expect(appendNoteContextToPrompt('/clear', ctx)).toBe('/clear');
-    expect(appendNoteContextToPrompt('/compact focus on tasks', ctx)).toBe('/compact focus on tasks');
-    expect(appendNoteContextToPrompt('  /context', ctx)).toBe('  /context');
+    // Claude, Codex, OpenCode, Pi, and Pocket Agent built-in control commands
+    for (const cmd of [
+      '/clear',
+      '/compact focus on tasks',
+      '  /context',
+      '/mcp',
+      '/plugin',
+      '/output-style concise',
+      '/new',
+      '/approvals',
+      '/undo',
+      '/diff',
+      '/archive',
+      '/rename New Thread',
+      '/share',
+      '/tree',
+      '/fork',
+    ]) {
+      expect(isNoContextSlashCommand(cmd, advertised), cmd).toBe(true);
+      expect(appendNoteContextToPrompt(cmd, ctx, advertised), cmd).toBe(cmd);
+    }
 
-    const custom = appendNoteContextToPrompt('/review explain this', ctx);
+    // Bare invocation of a session-advertised command (e.g. agy) omits context
+    expect(isNoContextSlashCommand('/grill-me', advertised)).toBe(true);
+    expect(isNoContextSlashCommand('/gm', advertised)).toBe(true);
+    expect(appendNoteContextToPrompt('/grill-me', ctx, advertised)).toBe('/grill-me');
+
+    // Prompt-bearing custom slash commands retain note & selection context even if advertised
+    expect(isNoContextSlashCommand('/review explain this', advertised)).toBe(false);
+    expect(isNoContextSlashCommand('/explain', advertised)).toBe(false);
+    expect(isNoContextSlashCommand('/grill-me focus on the roadmap note', advertised)).toBe(false);
+
+    const custom = appendNoteContextToPrompt('/review explain this', ctx, advertised);
     expect(custom).toContain('/review explain this');
     expect(custom).toContain('[Current note: Welcome.md]');
     expect(custom).toContain('[Selected text: Welcome.md (line 1)]');
