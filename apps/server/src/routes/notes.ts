@@ -76,7 +76,7 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
         ? 404
         : err.code === 'forbidden'
           ? 403
-          : err.code === 'already_exists'
+          : err.code === 'already_exists' || err.code === 'capture_id_conflict'
             ? 409
             : err.code === 'git_failed'
               ? 422

@@ -402,6 +402,7 @@ export const NOTE_CAPTURES_DDL = `
   CREATE TABLE IF NOT EXISTS note_captures (
     vault_id            TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
     capture_id          TEXT NOT NULL,
+    request_fingerprint TEXT,
     target              TEXT NOT NULL,
     rel_path            TEXT NOT NULL,
     created_locally     INTEGER NOT NULL DEFAULT 0,
@@ -2533,8 +2534,17 @@ export function openDatabase(databasePath: string): Db {
     db.exec("ALTER TABLE note_links ADD COLUMN target_key TEXT NOT NULL DEFAULT ''");
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_note_links_ws_target_key ON note_links (workspace_id, target_key)');
-  // PA-195 (Notes 8), same positional-migration hazard: ensure `note_captures` exists.
+  // PA-195 (Notes 8), same positional-migration hazard: ensure `note_captures`
+  // and its `request_fingerprint` column exist.
   db.exec(NOTE_CAPTURES_DDL);
+  const noteCaptureColumns = new Set(
+    (db.prepare('PRAGMA table_info(note_captures)').all() as { name: string }[]).map(
+      (column) => column.name,
+    ),
+  );
+  if (noteCaptureColumns.size > 0 && !noteCaptureColumns.has('request_fingerprint')) {
+    db.exec('ALTER TABLE note_captures ADD COLUMN request_fingerprint TEXT');
+  }
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');
@@ -4276,6 +4286,7 @@ export function updateNoteVaultSyncSettings(
 export interface NoteCaptureRow {
   vault_id: string;
   capture_id: string;
+  request_fingerprint: string | null;
   target: string;
   rel_path: string;
   created_locally: number;
@@ -4299,11 +4310,11 @@ export function readNoteCapture(db: Db, vaultId: string, captureId: string): Not
 export function insertNoteCapture(db: Db, row: NoteCaptureRow): void {
   db.prepare(
     `INSERT OR REPLACE INTO note_captures (
-      vault_id, capture_id, target, rel_path, created_locally,
+      vault_id, capture_id, request_fingerprint, target, rel_path, created_locally,
       prev_content_sha256, next_content_sha256, capture_block_json,
       response_json, created_at
     ) VALUES (
-      @vault_id, @capture_id, @target, @rel_path, @created_locally,
+      @vault_id, @capture_id, @request_fingerprint, @target, @rel_path, @created_locally,
       @prev_content_sha256, @next_content_sha256, @capture_block_json,
       @response_json, @created_at
     )`,

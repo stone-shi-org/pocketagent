@@ -273,7 +273,7 @@ const MOMENT_LOCALIZED_FORMATS: Record<string, string> = {
  * Obsidian's Daily Notes and Templates core plugins (longest tokens first).
  */
 const MOMENT_TOKEN_RE =
-  /\[([^\]]*)\]|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|YYYY|YY|Y|GGGG|GG|gggg|gg|Qo|Q|MMMM|MMM|MM|Mo|M|DDDD|DDDo|DDD|DD|Do|D|dddd|ddd|dd|do|d|WW|Wo|W|ww|wo|w|HH|H|hh|h|kk|k|mm|m|ss|s|SSS|SS|S|ZZ|Z|E|e|A|a|X|x/g;
+  /\[([^\]]*)\]|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|YYYYYY|YYYY|YY|Y|GGGG|GG|gggg|gg|NNNNN|NNNN|NNN|NN|N|Qo|Q|MMMM|MMM|MM|Mo|M|DDDD|DDDo|DDD|DD|Do|D|dddd|ddd|dd|do|d|WW|Wo|W|ww|wo|w|HH|H|hh|h|kk|k|mm|m|ss|s|SSS|SS|S|ZZ|Z|E|e|A|a|X|x/g;
 
 /**
  * Formats `parts` with a Moment.js format string (e.g. `YYYY-MM-DD`,
@@ -319,6 +319,10 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
       return formatMomentDate(localized, parts);
     }
     switch (match) {
+      case 'YYYYYY': {
+        const sign = parts.year < 0 ? '-' : '+';
+        return `${sign}${String(Math.abs(parts.year)).padStart(6, '0')}`;
+      }
       case 'YYYY':
         return pad4(parts.year);
       case 'YY':
@@ -333,6 +337,13 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
         return pad4(getLocaleWeek().weekYear);
       case 'gg':
         return pad2(getLocaleWeek().weekYear % 100);
+      case 'NNNN':
+        return parts.year >= 1 ? 'Anno Domini' : 'Before Christ';
+      case 'NNNNN':
+      case 'NNN':
+      case 'NN':
+      case 'N':
+        return parts.year >= 1 ? 'AD' : 'BC';
       case 'Qo':
         return ordinal(Math.floor((parts.month - 1) / 3) + 1);
       case 'Q':
@@ -444,7 +455,25 @@ function isProtectedSegment(segment: string): boolean {
  * Windows NTFS / Win32 reserved device names (case-insensitive, even when
  * followed by `.md` or another extension) that break git checkout on Windows.
  */
-const WINDOWS_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i;
+const WINDOWS_RESERVED_STEM_RE = /^(?:con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i;
+
+/**
+ * Returns the first hidden/protected/traversal segment in a configured vault
+ * folder path (e.g. `.daily`, `.inbox`, `.obsidian`, `.git`, `..`), or `null`
+ * if every segment is permitted. Bare `""`, `"/"`, and `"."` denote vault root.
+ */
+export function findDisallowedFolderSegment(raw: string): string | null {
+  const normalized = raw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!normalized || normalized === '.') return null;
+  for (const part of normalized.split('/')) {
+    if (!part) continue;
+    const trimmed = part.trim();
+    if (trimmed.startsWith('.') || isProtectedSegment(trimmed)) {
+      return trimmed;
+    }
+  }
+  return null;
+}
 
 /**
  * Sanitizes a single note/folder path segment against OS-forbidden filename

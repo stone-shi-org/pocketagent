@@ -2616,7 +2616,7 @@ export class NotesSyncService {
     relPath: string,
     localSha256: string,
     baseSha256: string | null,
-  ): TimestampedCaptureBlock[] | null {
+  ): { blocks: TimestampedCaptureBlock[]; localTemplatePrefix: string | null } | null {
     const rows = listDailyNoteCapturesForPath(this.db, vaultId, relPath, 64);
     if (rows.length === 0) return null;
 
@@ -2639,12 +2639,22 @@ export class NotesSyncService {
       if (!row || !row.capture_block_json) return null;
 
       let block: TimestampedCaptureBlock;
+      let templatePrefix: string | null = null;
       try {
-        const parsed = JSON.parse(row.capture_block_json) as TimestampedCaptureBlock;
+        const parsed = JSON.parse(row.capture_block_json) as TimestampedCaptureBlock & {
+          templatePrefix?: unknown;
+        };
         if (!parsed || typeof parsed.timestampLabel !== 'string' || typeof parsed.text !== 'string') {
           return null;
         }
-        block = parsed;
+        block = {
+          timestampLabel: parsed.timestampLabel,
+          text: parsed.text,
+          ...(Array.isArray(parsed.embedLines) ? { embedLines: parsed.embedLines } : {}),
+        };
+        if (typeof parsed.templatePrefix === 'string') {
+          templatePrefix = parsed.templatePrefix;
+        }
       } catch {
         return null;
       }
@@ -2653,14 +2663,17 @@ export class NotesSyncService {
 
       if (baseSha256 === null) {
         if (row.created_locally === 1 && row.prev_content_sha256 === null) {
-          return blocksReversed.reverse();
+          return {
+            blocks: blocksReversed.reverse(),
+            localTemplatePrefix: templatePrefix,
+          };
         }
         cursor = row.prev_content_sha256;
         continue;
       }
 
       if (row.prev_content_sha256 === baseSha256) {
-        return blocksReversed.reverse();
+        return { blocks: blocksReversed.reverse(), localTemplatePrefix: null };
       }
       cursor = row.prev_content_sha256;
     }
@@ -2672,15 +2685,20 @@ export class NotesSyncService {
    * PA-195 (Notes 8): Narrow, provably lossless fallback when pre-capture pull
    * could not prevent a remote daily-note conflict (e.g. offline capture or
    * desktop pushed concurrently). Auto-merges ONLY when:
-   * - Exactly one path conflicted (`allPaths.length === 1`) and it is non-binary
-   *   and non-protected, AND
+   * - Exactly one path conflicted (`allPaths.length === 1`), is non-binary,
+   *   strictly valid UTF-8 (no silent U+FFFD replacement), and non-protected, AND
    * - `resolveDailyCaptureBlockChain` cryptographically verifies via SHA-256
    *   that local's entire delta on `relPath` consists solely of quick-capture
-   *   block(s) (add/add or modify/modify with zero manual/agent edits).
+   *   block(s) (add/add or modify/modify with zero manual/agent edits), AND
+   * - On add/add (`baseSha256 === null`), any non-empty local expanded template
+   *   prefix is already matched verbatim at the start of `remoteText` so
+   *   differing local template bytes (e.g. `{{time}}` or divergent templates)
+   *   are never silently discarded.
    *
-   * Appends the captured block(s) onto `remoteSha`'s version and records a clean
-   * 2-parent merge commit (never force-pushing). Returns `false` on any mismatch
-   * or unexpected error so PA-190's normal conflict-pause path runs instead.
+   * Appends the captured block(s) onto `remoteSha`'s version under
+   * `DocWorkspaceService.withFileMutationLock` and records a clean 2-parent
+   * merge commit (never force-pushing). Returns `false` on any mismatch or
+   * unexpected error so PA-190's normal conflict-pause path runs instead.
    */
   private async tryAutoMergeDailyCaptureConflict(
     vaultId: string,
@@ -2701,15 +2719,53 @@ export class NotesSyncService {
     if (localBuf === null || remoteBuf === null) return false;
     if (isBinaryBuffer(localBuf) || isBinaryBuffer(remoteBuf)) return false;
 
+    // Refuse invalid UTF-8 byte sequences (e.g. Latin-1 / arbitrary bytes without
+    // NUL) so `toString('utf8')` + `writeFile` can never corrupt bytes into U+FFFD.
+    const localText = localBuf.toString('utf8');
+    const remoteText = remoteBuf.toString('utf8');
+    if (
+      !Buffer.from(localText, 'utf8').equals(localBuf) ||
+      !Buffer.from(remoteText, 'utf8').equals(remoteBuf)
+    ) {
+      return false;
+    }
+
     const baseBuf = baseSha ? await this.readGitBlob(vaultRealPath, baseSha, relPath) : null;
     const localSha256 = crypto.createHash('sha256').update(localBuf).digest('hex');
     const baseSha256 = baseBuf ? crypto.createHash('sha256').update(baseBuf).digest('hex') : null;
 
-    const blocks = this.resolveDailyCaptureBlockChain(vaultId, relPath, localSha256, baseSha256);
-    if (!blocks || blocks.length === 0) return false;
+    const chain = this.resolveDailyCaptureBlockChain(vaultId, relPath, localSha256, baseSha256);
+    if (!chain || chain.blocks.length === 0) return false;
 
-    let mergedContent = remoteBuf.toString('utf8');
-    for (const block of blocks) {
+    // On add/add, verify that discarding local's template header cannot lose any
+    // differing template bytes (e.g. `{{time}}` or a divergent template): every
+    // non-empty local template prefix must already match the start of `remoteText`.
+    if (baseSha256 === null) {
+      if (chain.localTemplatePrefix !== null) {
+        const localTplNorm = chain.localTemplatePrefix.replace(/\r\n?/g, '\n').trimEnd();
+        if (localTplNorm.length > 0) {
+          const remoteNorm = remoteText.replace(/\r\n?/g, '\n');
+          const prefixMatches =
+            remoteNorm === localTplNorm || remoteNorm.startsWith(`${localTplNorm}\n`);
+          if (!prefixMatches) {
+            return false;
+          }
+        }
+      } else {
+        // Legacy or untemplated row: prove local contained ONLY the bare blocks
+        // with no unrecorded template prefix.
+        let bareBlocks = '';
+        for (const block of chain.blocks) {
+          bareBlocks = appendTimestampedCapture(bareBlocks, block);
+        }
+        if (localText !== bareBlocks) {
+          return false;
+        }
+      }
+    }
+
+    let mergedContent = remoteText;
+    for (const block of chain.blocks) {
       mergedContent = appendTimestampedCapture(mergedContent, block);
     }
 
@@ -2731,8 +2787,10 @@ export class NotesSyncService {
       }
 
       const abs = this.assertContainedRelPath(vaultRealPath, relPath);
-      await fsp.mkdir(path.dirname(abs), { recursive: true });
-      await fsp.writeFile(abs, mergedContent, 'utf8');
+      await this.docWorkspaces.withFileMutationLock(abs, vaultId, async () => {
+        await fsp.mkdir(path.dirname(abs), { recursive: true });
+        await fsp.writeFile(abs, mergedContent, 'utf8');
+      });
       await this.runGit(vaultRealPath, ['add', '--', relPath]);
 
       const remaining = await this.listUnmergedPaths(vaultRealPath);
@@ -2746,7 +2804,7 @@ export class NotesSyncService {
         'Vault sync: merge remote daily note with quick capture',
       );
       this.logger?.info?.(
-        { vaultId, relPath, blocksMerged: blocks.length },
+        { vaultId, relPath, blocksMerged: chain.blocks.length },
         'auto-merged lossless daily quick-capture conflict with remote',
       );
       return true;

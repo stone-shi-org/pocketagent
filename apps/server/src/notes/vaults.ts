@@ -7,6 +7,7 @@ import {
   buildInboxCaptureContent,
   buildInboxCaptureRelPath,
   expandObsidianTemplate,
+  findDisallowedFolderSegment,
   formatMomentDate,
   LIMITS,
   resolveDailyNoteRelPath,
@@ -68,6 +69,7 @@ import {
   isObsidianPath,
   readObsidianLinkFormat,
   readObsidianVaultConfig,
+  readRawObsidianDailyNotesFolder,
   type ObsidianNewLinkFormat,
 } from './obsidian-config.js';
 import type { NotesSyncService } from './sync.js';
@@ -86,7 +88,13 @@ export class NotesVaultError extends Error {
   override readonly name = 'NotesVaultError';
   constructor(
     message: string,
-    readonly code: 'invalid' | 'forbidden' | 'not_found' | 'already_exists' | 'git_failed',
+    readonly code:
+      | 'invalid'
+      | 'forbidden'
+      | 'not_found'
+      | 'already_exists'
+      | 'capture_id_conflict'
+      | 'git_failed',
   ) {
     super(message);
   }
@@ -221,9 +229,15 @@ export class NotesVaultService {
     plannerChats: PlannerChatService;
   } | null = null;
   /** In-flight keyed captures deduplicated while waiting on locks, writes, or sync. */
-  private readonly inFlightCaptures = new Map<string, Promise<NoteCaptureResponse>>();
+  private readonly inFlightCaptures = new Map<
+    string,
+    { fingerprint: string; promise: Promise<NoteCaptureResponse> }
+  >();
   /** In-memory fallback ledger used only when `NotesVaultService` is constructed without `db`. */
-  private readonly captureMemoryLedger = new Map<string, NoteCaptureResponse>();
+  private readonly captureMemoryLedger = new Map<
+    string,
+    { fingerprint: string; response: NoteCaptureResponse }
+  >();
 
   constructor(opts: NotesVaultServiceOptions) {
     this.db = opts.db;
@@ -517,6 +531,14 @@ export class NotesVaultService {
     log?: { warn: (obj: object, msg?: string) => void },
   ): Promise<NoteVaultInfo> {
     this.requireVaultDocWorkspace(id);
+    if (patch.inboxDir !== undefined) {
+      const badSegment = findDisallowedFolderSegment(patch.inboxDir);
+      if (badSegment) {
+        throw new DocWorkspaceValidationError(
+          `Inbox folder "${patch.inboxDir}" contains a hidden or protected segment ("${badSegment}") and cannot be used.`,
+        );
+      }
+    }
     const updated = this.docWorkspaces.update(
       id,
       {
@@ -895,14 +917,27 @@ export class NotesVaultService {
     const clientKey = input.captureId?.trim() || undefined;
     const dbCaptureKey = clientKey ? `client:${clientKey}` : undefined;
     const inFlightKey = clientKey ? `${ws.id}:${clientKey}` : undefined;
+    const requestFingerprint = computeCaptureRequestFingerprint(input);
 
     if (dbCaptureKey && inFlightKey) {
-      const completed = this.readCompletedCapture(ws.id, dbCaptureKey, inFlightKey);
+      const completed = this.readCompletedCapture(
+        ws.id,
+        dbCaptureKey,
+        inFlightKey,
+        requestFingerprint,
+        input.target,
+      );
       if (completed) return completed;
 
       const existingInFlight = this.inFlightCaptures.get(inFlightKey);
       if (existingInFlight) {
-        const res = await existingInFlight;
+        if (existingInFlight.fingerprint !== requestFingerprint) {
+          throw new NotesVaultError(
+            'captureId is already in use for a different capture request.',
+            'capture_id_conflict',
+          );
+        }
+        const res = await existingInFlight.promise;
         const liveSyncStatus = this.sync?.getSyncStatusSnapshot(ws.id);
         return {
           ...res,
@@ -912,16 +947,25 @@ export class NotesVaultService {
       }
     }
 
-    const runPromise = this.executeCaptureNote(ws, vaultReal, input, opts, dbCaptureKey, inFlightKey);
+    const runPromise = this.executeCaptureNote(
+      ws,
+      vaultReal,
+      input,
+      opts,
+      dbCaptureKey,
+      inFlightKey,
+      requestFingerprint,
+    );
     if (!inFlightKey) {
       return runPromise;
     }
 
-    this.inFlightCaptures.set(inFlightKey, runPromise);
+    const entry = { fingerprint: requestFingerprint, promise: runPromise };
+    this.inFlightCaptures.set(inFlightKey, entry);
     try {
       return await runPromise;
     } finally {
-      if (this.inFlightCaptures.get(inFlightKey) === runPromise) {
+      if (this.inFlightCaptures.get(inFlightKey) === entry) {
         this.inFlightCaptures.delete(inFlightKey);
       }
     }
@@ -931,11 +975,22 @@ export class NotesVaultService {
     vaultId: string,
     dbCaptureKey: string,
     inFlightKey: string,
+    requestFingerprint: string,
+    target: NoteCaptureRequest['target'],
   ): NoteCaptureResponse | null {
     let base: NoteCaptureResponse | null = null;
     if (this.db) {
       const row = readNoteCapture(this.db, vaultId, dbCaptureKey);
       if (row) {
+        if (
+          (row.request_fingerprint !== null && row.request_fingerprint !== requestFingerprint) ||
+          (row.request_fingerprint === null && row.target !== target)
+        ) {
+          throw new NotesVaultError(
+            'captureId was already used for a different capture request.',
+            'capture_id_conflict',
+          );
+        }
         try {
           base = JSON.parse(row.response_json) as NoteCaptureResponse;
         } catch {
@@ -943,7 +998,16 @@ export class NotesVaultService {
         }
       }
     } else {
-      base = this.captureMemoryLedger.get(inFlightKey) ?? null;
+      const entry = this.captureMemoryLedger.get(inFlightKey);
+      if (entry) {
+        if (entry.fingerprint !== requestFingerprint) {
+          throw new NotesVaultError(
+            'captureId was already used for a different capture request.',
+            'capture_id_conflict',
+          );
+        }
+        base = entry.response;
+      }
     }
     if (!base) return null;
     const liveSyncStatus = this.sync?.getSyncStatusSnapshot(vaultId);
@@ -961,7 +1025,25 @@ export class NotesVaultService {
     opts: CaptureNoteOptions,
     dbCaptureKey: string | undefined,
     inFlightKey: string | undefined,
+    requestFingerprint: string,
   ): Promise<NoteCaptureResponse> {
+    if (input.target === 'daily') {
+      const rawDailyFolder = readRawObsidianDailyNotesFolder(vaultReal);
+      const badDailySegment = rawDailyFolder ? findDisallowedFolderSegment(rawDailyFolder) : null;
+      if (badDailySegment) {
+        throw new DocWorkspaceValidationError(
+          `Cannot capture to daily note: .obsidian/daily-notes.json configures a hidden or protected folder ("${rawDailyFolder}").`,
+        );
+      }
+    } else {
+      const badInboxSegment = findDisallowedFolderSegment(ws.inboxDir);
+      if (badInboxSegment) {
+        throw new DocWorkspaceValidationError(
+          `Cannot capture to inbox: configured inbox folder ("${ws.inboxDir}") contains a hidden or protected segment ("${badInboxSegment}").`,
+        );
+      }
+    }
+
     const obsidianConfig = readObsidianVaultConfig(vaultReal);
     const linkFormat = readObsidianLinkFormat(vaultReal);
     const now = opts.now ?? this.now();
@@ -1126,7 +1208,7 @@ export class NotesVaultService {
       prevContentSha256: string | null;
       version: string;
       retries: number;
-      captureBlock: TimestampedCaptureBlock | null;
+      captureBlock: (TimestampedCaptureBlock & { templatePrefix?: string }) | null;
     }): NoteCaptureResponse => {
       const baseResponse: NoteCaptureResponse = {
         ok: true,
@@ -1144,6 +1226,7 @@ export class NotesVaultService {
           insertNoteCapture(this.db, {
             vault_id: ws.id,
             capture_id: dbCaptureKey ?? `auto:${crypto.randomUUID()}`,
+            request_fingerprint: requestFingerprint,
             target: input.target,
             rel_path: params.path,
             created_locally: params.created ? 1 : 0,
@@ -1154,7 +1237,10 @@ export class NotesVaultService {
             created_at: Date.now(),
           });
         } else if (inFlightKey) {
-          this.captureMemoryLedger.set(inFlightKey, baseResponse);
+          this.captureMemoryLedger.set(inFlightKey, {
+            fingerprint: requestFingerprint,
+            response: baseResponse,
+          });
         }
       } catch (err) {
         this.logger?.warn({ err, vaultId: ws.id, path: params.path }, 'failed to persist capture ledger row');
@@ -1267,7 +1353,10 @@ export class NotesVaultService {
                       prevContentSha256: null,
                       version: doc.version,
                       retries: attempt,
-                      captureBlock,
+                      captureBlock: {
+                        ...captureBlock,
+                        ...(baseContent.length > 0 ? { templatePrefix: baseContent } : {}),
+                      },
                     });
                     if (opts.onAfterWrite) {
                       await opts.onAfterWrite({ relPath: doc.path, version: doc.version });
@@ -1354,12 +1443,18 @@ export class NotesVaultService {
         }
       } catch (err) {
         // If attachments were landed on an earlier attempt before retries
-        // exhausted or a later lock wait timed out, roll back inside the vault
-        // lock (never if the note write already committed).
+        // exhausted or a later lock wait timed out, roll back strictly inside
+        // the vault lock (never unlocked, and never if the note write already
+        // committed).
         if (!noteCommitted && stagedTaken && !attachmentsRolledBack) {
-          await this.runUnderSyncLock(ws.id, () => rollbackAttachmentsLocked(), {
-            timeoutMs: Math.min(lockTimeoutMs, 5_000),
-          }).catch(() => rollbackAttachmentsLocked());
+          try {
+            await this.runUnderSyncLock(ws.id, () => rollbackAttachmentsLocked());
+          } catch (rollbackErr) {
+            this.logger?.warn(
+              { err: rollbackErr, vaultId: ws.id },
+              'failed to roll back landed attachments under vault lock',
+            );
+          }
         }
         throw err;
       }
@@ -1452,6 +1547,16 @@ function isMissingNoteError(err: unknown): boolean {
     return true;
   }
   return (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+}
+
+function computeCaptureRequestFingerprint(input: NoteCaptureRequest): string {
+  const canonical = JSON.stringify({
+    target: input.target,
+    text: input.text,
+    title: input.target === 'inbox' ? (input.title?.trim() ?? '') : '',
+    attachmentIds: input.attachmentIds ?? [],
+  });
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
 function delayMs(ms: number): Promise<void> {

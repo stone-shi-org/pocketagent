@@ -1362,4 +1362,258 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     expect(noteTextAfterRetry.match(/Written before post-write boom/g)?.length).toBe(1);
     expect(fs.readdirSync(path.join(vault.path, 'Assets'))).toHaveLength(1);
   });
+
+  // ---- PA-195 Round-3 Review Regression & Negative Tests --------------------
+
+  it('rejects captureId reuse with different text, target, title, or attachments (409 capture_id_conflict)', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+
+    const sharedId = 'cap-conflict-check-001';
+    const firstRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { captureId: sharedId, target: 'daily', text: 'FIRST', timeZone: 'UTC' },
+    });
+    expect(firstRes.statusCode).toBe(201);
+    const firstBody = firstRes.json<NoteCaptureResponse>();
+
+    // Exact same parameters still replay cleanly with 200 deduplicated.
+    const sameRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { captureId: sharedId, target: 'daily', text: 'FIRST', timeZone: 'UTC' },
+    });
+    expect(sameRes.statusCode).toBe(200);
+    expect(sameRes.json<NoteCaptureResponse>().deduplicated).toBe(true);
+
+    // Different text with same captureId -> 409 capture_id_conflict (never silently dropped!).
+    const diffTextRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { captureId: sharedId, target: 'daily', text: 'SECOND', timeZone: 'UTC' },
+    });
+    expect(diffTextRes.statusCode).toBe(409);
+    expect(diffTextRes.json<{ error: { code: string } }>().error.code).toBe('capture_id_conflict');
+
+    // Different target (`inbox` instead of `daily`) with same captureId -> 409 capture_id_conflict.
+    const diffTargetRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { captureId: sharedId, target: 'inbox', text: 'FIRST', timeZone: 'UTC' },
+    });
+    expect(diffTargetRes.statusCode).toBe(409);
+    expect(diffTargetRes.json<{ error: { code: string } }>().error.code).toBe('capture_id_conflict');
+
+    // Different inbox title with same captureId -> 409 capture_id_conflict.
+    const inboxId = 'cap-conflict-inbox-002';
+    const inboxFirst = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { captureId: inboxId, target: 'inbox', title: 'Alpha', text: 'Same text' },
+    });
+    expect(inboxFirst.statusCode).toBe(201);
+
+    const inboxDiffTitle = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { captureId: inboxId, target: 'inbox', title: 'Beta', text: 'Same text' },
+    });
+    expect(inboxDiffTitle.statusCode).toBe(409);
+    expect(inboxDiffTitle.json<{ error: { code: string } }>().error.code).toBe('capture_id_conflict');
+
+    // Concurrent in-flight captureId collision with mismatched text -> capture_id_conflict.
+    const inflightId = 'cap-conflict-inflight-003';
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const inFlightFirst = testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      { captureId: inflightId, target: 'daily', text: 'INFLIGHT-A', timeZone: 'UTC' },
+      {
+        onBeforeSave: async () => {
+          await firstGate;
+        },
+      },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    await expect(
+      testApp.app.pocket.notesVaults.captureNote(vault.id, {
+        captureId: inflightId,
+        target: 'daily',
+        text: 'INFLIGHT-B',
+        timeZone: 'UTC',
+      }),
+    ).rejects.toMatchObject({ name: 'NotesVaultError', code: 'capture_id_conflict' });
+    releaseFirst();
+    await inFlightFirst;
+
+    // Original daily note still contains FIRST and INFLIGHT-A, never SECOND or INFLIGHT-B.
+    const dailyText = fs.readFileSync(path.join(vault.path, firstBody.path), 'utf8');
+    expect(dailyText).toContain('FIRST');
+    expect(dailyText).toContain('INFLIGHT-A');
+    expect(dailyText).not.toContain('SECOND');
+    expect(dailyText).not.toContain('INFLIGHT-B');
+  });
+
+  it('auto-merge negative boundaries: refuses differing add/add template prefix, invalid UTF-8 remote bytes, multi-file conflicts, and non-daily inbox conflicts', async () => {
+    const fixed = new Date('2026-11-30T17:15:00.000Z');
+
+    // 1) Differing local template prefix on add/add (e.g. `{{time}}` differs between desktop 09:00 and phone 17:15).
+    {
+      const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+        templateContent: '---\ncreated: {{time:HH:mm}}\n---\n# {{title}}\n',
+      });
+      const desktopDailyAbs = path.join(obsidianDesktop, 'Daily', '2026-11-30.md');
+      fs.mkdirSync(path.dirname(desktopDailyAbs), { recursive: true });
+      fs.writeFileSync(
+        desktopDailyAbs,
+        '---\ncreated: 09:00\n---\n# 2026-11-30\n\n- Desktop morning note\n',
+        'utf8',
+      );
+      git(obsidianDesktop, ['add', '-A']);
+      git(obsidianDesktop, ['commit', '-m', 'Desktop daily note with 09:00 template']);
+      git(obsidianDesktop, ['push', 'origin', 'main']);
+
+      const captured = await testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        { target: 'daily', text: 'Phone note with 17:15 template', timeZone: 'UTC' },
+        { now: fixed, prePullWaitMs: 0 },
+      );
+      expect(captured.syncStatus?.state).toBe('conflict');
+      expect(captured.syncStatus?.conflict?.files.map((f) => f.path)).toEqual(['Daily/2026-11-30.md']);
+    }
+
+    // 2) Invalid UTF-8 bytes in remote daily note (no NUL byte, e.g. Latin-1 / 0xFF 0xFE) -> must refuse auto-merge!
+    {
+      const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+        seedFiles: {
+          'Daily/2026-11-30.md': '# 2026-11-30\n\nClean base\n',
+        },
+      });
+      const desktopDailyAbs = path.join(obsidianDesktop, 'Daily', '2026-11-30.md');
+      // Write non-UTF-8 bytes (0xFF 0xFE, zero NUL bytes) to remote daily note.
+      fs.writeFileSync(
+        desktopDailyAbs,
+        Buffer.concat([
+          Buffer.from('# 2026-11-30\n\nCaf', 'utf8'),
+          Buffer.from([0xe9, 0xff, 0xfe]),
+          Buffer.from('\n', 'utf8'),
+        ]),
+      );
+      git(obsidianDesktop, ['add', '-A']);
+      git(obsidianDesktop, ['commit', '-m', 'Desktop wrote non-UTF-8 bytes']);
+      git(obsidianDesktop, ['push', 'origin', 'main']);
+
+      const captured = await testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        { target: 'daily', text: 'Phone capture against non-UTF-8 remote', timeZone: 'UTC' },
+        { now: fixed, prePullWaitMs: 0 },
+      );
+      expect(captured.syncStatus?.state).toBe('conflict');
+      expect(captured.syncStatus?.conflict?.files.map((f) => f.path)).toEqual(['Daily/2026-11-30.md']);
+    }
+
+    // 3) Second conflicted file alongside the daily note -> refuses auto-merge and pauses with both files listed!
+    {
+      const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+        seedFiles: {
+          'Daily/2026-11-30.md': '# 2026-11-30\n\nBase daily\n',
+          'Other.md': '# Other\n\nBase other\n',
+        },
+      });
+      fs.writeFileSync(path.join(obsidianDesktop, 'Daily', '2026-11-30.md'), '# 2026-11-30\n\nRemote daily\n', 'utf8');
+      fs.writeFileSync(path.join(obsidianDesktop, 'Other.md'), '# Other\n\nRemote other\n', 'utf8');
+      git(obsidianDesktop, ['add', '-A']);
+      git(obsidianDesktop, ['commit', '-m', 'Desktop edited daily and Other.md']);
+      git(obsidianDesktop, ['push', 'origin', 'main']);
+
+      // Local also edits Other.md, then captures to today's daily note without pre-pull.
+      const otherDoc = await testApp.app.pocket.notesVaults.readNote(vault.id, 'Other.md');
+      await testApp.app.pocket.notesVaults.saveNote(vault.id, 'Other.md', '# Other\n\nLocal other\n', otherDoc.version);
+
+      const captured = await testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        { target: 'daily', text: 'Phone capture alongside second conflict', timeZone: 'UTC' },
+        { now: fixed, prePullWaitMs: 0 },
+      );
+      expect(captured.syncStatus?.state).toBe('conflict');
+      expect(captured.syncStatus?.conflict?.files.map((f) => f.path)).toEqual([
+        'Daily/2026-11-30.md',
+        'Other.md',
+      ]);
+    }
+
+    // 4) Non-daily / inbox path conflict -> never auto-merged!
+    {
+      const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault();
+      const desktopInboxAbs = path.join(obsidianDesktop, 'inbox', 'Shared Idea.md');
+      fs.mkdirSync(path.dirname(desktopInboxAbs), { recursive: true });
+      fs.writeFileSync(desktopInboxAbs, 'Desktop inbox note\n', 'utf8');
+      git(obsidianDesktop, ['add', '-A']);
+      git(obsidianDesktop, ['commit', '-m', 'Desktop added inbox note']);
+      git(obsidianDesktop, ['push', 'origin', 'main']);
+
+      const captured = await testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        { target: 'inbox', title: 'Shared Idea', text: 'Phone inbox note' },
+        { now: fixed, prePullWaitMs: 0 },
+      );
+      expect(captured.path).toBe('inbox/Shared Idea.md');
+      expect(captured.syncStatus?.state).toBe('conflict');
+      expect(captured.syncStatus?.conflict?.files.map((f) => f.path)).toEqual(['inbox/Shared Idea.md']);
+    }
+  });
+
+  it('refuses hidden dot-folders explicitly instead of silently redirecting (.daily and .inbox)', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+
+    // 1) `.obsidian/daily-notes.json` configured with hidden `.daily` folder -> HTTP 400 (never writes at vault root).
+    writeObsidianJson(vault.path, 'daily-notes.json', {
+      folder: '.daily',
+      format: 'YYYY-MM-DD',
+      template: '',
+    });
+    const dailyRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { target: 'daily', text: 'Should not silently redirect to root', timeZone: 'UTC' },
+    });
+    expect(dailyRes.statusCode).toBe(400);
+    expect(dailyRes.json<{ error: { message: string } }>().error.message).toMatch(/\.daily/);
+    expect(fs.readdirSync(vault.path).filter((f) => f.endsWith('.md'))).toEqual([]);
+
+    // 2) Updating `inboxDir` to `.inbox` via PATCH is refused with HTTP 400.
+    const patchRes = await testApp.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}`,
+      headers: authHeaders(testApp.cookie),
+      payload: { inboxDir: '.inbox' },
+    });
+    expect(patchRes.statusCode).toBe(400);
+    expect(patchRes.json<{ error: { message: string } }>().error.message).toMatch(/\.inbox/);
+
+    // 3) Even if a legacy DB row already had `inbox_dir = '.inbox'`, capture refuses explicitly instead of writing `inbox/`.
+    testApp.db.prepare('UPDATE doc_workspaces SET inbox_dir = ? WHERE id = ?').run('.inbox', vault.id);
+    const inboxRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { target: 'inbox', text: 'Should not silently redirect to inbox/' },
+    });
+    expect(inboxRes.statusCode).toBe(400);
+    expect(inboxRes.json<{ error: { message: string } }>().error.message).toMatch(/\.inbox/);
+    expect(fs.existsSync(path.join(vault.path, 'inbox'))).toBe(false);
+  });
 });

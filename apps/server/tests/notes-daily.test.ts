@@ -4,6 +4,7 @@ import {
   buildInboxCaptureContent,
   buildInboxCaptureRelPath,
   expandObsidianTemplate,
+  findDisallowedFolderSegment,
   formatMomentDate,
   resolveDailyNoteRelPath,
   resolveInboxCaptureFolder,
@@ -116,6 +117,14 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
       const dec31 = resolveLocalDateParts(new Date('2026-12-31T12:00:00.000Z'), { timeZone: 'UTC' });
       expect(formatMomentDate('gggg-[W]ww', dec31)).toBe('2027-W01');
       expect(formatMomentDate('GGGG-[W]WW', dec31)).toBe('2026-W53');
+
+      // Expanded 6-digit year (`YYYYYY`) and era (`N`..`NNNNN`) tokens:
+      expect(formatMomentDate('YYYYYY N NN NNN NNNN NNNNN', sampleParts)).toBe(
+        '+002026 AD AD AD Anno Domini AD',
+      );
+      expect(formatMomentDate('YYYYYY N NNNN', { ...sampleParts, year: -44 })).toBe(
+        '-000044 BC Before Christ',
+      );
     });
 
     it('formats ordinal edge cases (1st, 2nd, 3rd, 11th, 12th, 13th, 21st, 31st)', () => {
@@ -272,8 +281,8 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
       );
     });
 
-    it('avoids Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)', () => {
-      for (const reserved of ['CON', 'prn', 'AUX', 'Nul', 'COM1', 'LPT9']) {
+    it('avoids Windows reserved device names (CON, CONIN$, CONOUT$, PRN, AUX, NUL, COM1-9, LPT1-9)', () => {
+      for (const reserved of ['CON', 'CONIN$', 'CONOUT$', 'prn', 'AUX', 'Nul', 'COM1', 'LPT9']) {
         const seg = sanitizeNoteFilenameSegment(reserved);
         expect(seg).toBe(`${reserved}_`);
         expect(
@@ -284,8 +293,20 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
         buildInboxCaptureRelPath('inbox', { title: 'con.notes', parts: sampleParts }),
       ).toBe('inbox/con_.notes.md');
       expect(
+        buildInboxCaptureRelPath('inbox', { title: 'conin$.txt', parts: sampleParts }),
+      ).toBe('inbox/conin$_.txt.md');
+      expect(
         buildInboxCaptureRelPath('inbox', { title: 'Conference', parts: sampleParts }),
       ).toBe('inbox/Conference.md');
+
+      expect(findDisallowedFolderSegment('.daily')).toBe('.daily');
+      expect(findDisallowedFolderSegment('Journal/.hidden')).toBe('.hidden');
+      expect(findDisallowedFolderSegment('.inbox')).toBe('.inbox');
+      expect(findDisallowedFolderSegment('../outside')).toBe('..');
+      expect(findDisallowedFolderSegment('')).toBeNull();
+      expect(findDisallowedFolderSegment('/')).toBeNull();
+      expect(findDisallowedFolderSegment('.')).toBeNull();
+      expect(findDisallowedFolderSegment('Inbox: phone')).toBeNull();
     });
 
     it('formats inbox note content cleanly for text + embeds', () => {

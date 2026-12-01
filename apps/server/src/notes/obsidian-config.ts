@@ -156,6 +156,18 @@ export function readObsidianLinkFormat(vaultRealPath: string): ObsidianNewLinkFo
 }
 
 /**
+ * PA-195 (Notes 8): Reads the raw `folder` field from `.obsidian/daily-notes.json`
+ * strictly read-only so quick capture can refuse hidden/disallowed folders
+ * (e.g. `.daily`) explicitly rather than silently redirecting to vault root.
+ */
+export function readRawObsidianDailyNotesFolder(vaultRealPath: string): string | null {
+  const dailyNotesJson = readObsidianJsonFile(vaultRealPath, 'daily-notes.json');
+  if (!dailyNotesJson || typeof dailyNotesJson.folder !== 'string') return null;
+  const trimmed = dailyNotesJson.folder.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
  * Reads `.obsidian/app.json` and `.obsidian/daily-notes.json` strictly
  * read-only and returns sanitized vault configuration with safe defaults.
  */
