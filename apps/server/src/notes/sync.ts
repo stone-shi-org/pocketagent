@@ -348,6 +348,8 @@ export class NotesSyncService {
   private readonly vaultWriteLocks = new Map<string, Promise<unknown>>();
   /** Live holder token symbol per vault id — strictly scoped to the active holder lifetime. */
   private readonly activeVaultLockTokens = new Map<string, symbol>();
+  /** Coalesces concurrent unlocked `git fetch` calls (e.g. `pullBeforeCapture` + `executeSync`) per vault. */
+  private readonly activeFetches = new Map<string, Promise<void>>();
 
   constructor(opts: NotesSyncServiceOptions) {
     this.db = opts.db;
@@ -770,6 +772,55 @@ export class NotesSyncService {
   }
 
   /**
+   * Coalesces concurrent unlocked `git fetch` calls for the same vault so
+   * `pullBeforeCapture` and `executeSync` never contend on `.git/refs/remotes/*.lock`.
+   * When a caller passes a tighter `timeoutMs` (e.g. `pullBeforeCapture`'s 2 s budget),
+   * waiting is bounded by `timeoutMs` without aborting a shared full sync's fetch.
+   */
+  private async fetchRemoteCoalesced(
+    vaultId: string,
+    vaultRealPath: string,
+    remoteName: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    let fetchPromise = this.activeFetches.get(vaultId);
+    if (!fetchPromise) {
+      const p = this.runGit(vaultRealPath, ['fetch', remoteName], {
+        timeoutMs: GIT_NETWORK_TIMEOUT_MS,
+        network: true,
+      })
+        .then(() => undefined)
+        .finally(() => {
+          if (this.activeFetches.get(vaultId) === p) {
+            this.activeFetches.delete(vaultId);
+          }
+        });
+      this.activeFetches.set(vaultId, p);
+      fetchPromise = p;
+    }
+
+    if (timeoutMs >= GIT_NETWORK_TIMEOUT_MS) {
+      await fetchPromise;
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        fetchPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`git fetch timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  /**
    * PA-195 (Notes 8): Bounded pre-capture pull for daily notes.
    *
    * When a vault has a git remote and sync is active (not paused, no conflict,
@@ -822,10 +873,12 @@ export class NotesSyncService {
       const remoteName = initialInfo.remoteName;
 
       const fetchBudget = Math.max(200, deadline - Date.now());
-      await this.runGit(vaultRealPath, ['fetch', remoteName], {
-        timeoutMs: Math.min(fetchBudget, GIT_NETWORK_TIMEOUT_MS),
-        network: true,
-      });
+      await this.fetchRemoteCoalesced(
+        vaultId,
+        vaultRealPath,
+        remoteName,
+        Math.min(fetchBudget, GIT_NETWORK_TIMEOUT_MS),
+      );
 
       const lockBudget = Math.max(200, deadline - Date.now());
       if (this.isVaultOccupied(vaultId, vaultRealPath)) return false;
@@ -1764,28 +1817,31 @@ export class NotesSyncService {
       const { remoteName, headBeforePull } = phase1Outcome.value;
       let lastGitInfo = phase1Outcome.value.gitInfo;
 
-      // Phase 2 (UNLOCKED): Network `git fetch`. Neither `withVaultWriteLock` nor
-      // `RunQueue` is held during network I/O so slow/blackholed remotes never stall
-      // editor saves, note switches, quick captures, or agent turn starts.
+      // Phase 2 (UNLOCKED): Network `git fetch` (coalesced with any concurrent
+      // `pullBeforeCapture`). Neither `withVaultWriteLock` nor `RunQueue` is held
+      // during network I/O so slow/blackholed remotes never stall editor saves,
+      // note switches, quick captures, or agent turn starts.
       try {
-        await this.runGit(vaultRealPath, ['fetch', remoteName], {
-          timeoutMs: GIT_NETWORK_TIMEOUT_MS,
-          network: true,
-        });
+        await this.fetchRemoteCoalesced(vaultId, vaultRealPath, remoteName, GIT_NETWORK_TIMEOUT_MS);
       } catch (err) {
         const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => lastGitInfo);
         return this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds);
       }
 
-      // Phase 3 (LOCKED): Re-verify occupancy, commit any editor edits that landed
-      // during `fetch`, integrate remote commits (`--ff-only`, `merge --no-ff --no-edit`,
-      // or `rebase`), reindex if `HEAD` moved, and compute push arguments. Lock is
-      // released before network `git push`.
+      // Phase 3 (LOCKED): Re-verify occupancy, commit any edits (including agent
+      // turns that completed during `fetch`), integrate remote commits (`--ff-only`,
+      // `merge --no-ff --no-edit`, or `rebase`), reindex if `HEAD` moved, and capture
+      // an explicit `<headSha>:refs/heads/<branch>` push plan. Lock is released
+      // before network `git push`.
+      type Phase3PushPlan = {
+        argv: string[];
+        setUpstreamBranch: string | null;
+      };
       type Phase3Result =
         | { done: true; status: VaultSyncStatus }
         | {
             done: false;
-            pushArgv: string[] | null;
+            pushPlan: Phase3PushPlan | null;
             gitInfo: Awaited<ReturnType<NotesSyncService['inspectLocalGit']>>;
           };
 
@@ -1807,13 +1863,36 @@ export class NotesSyncService {
         let gitInfo = await this.inspectLocalGit(vaultRealPath);
         lastGitInfo = gitInfo;
 
-        // An editor save or quick capture may have landed while `fetch` ran unlocked;
-        // commit it cleanly before rebase/merge so working-tree integration never fails
-        // or drops those edits.
+        // An editor save, quick capture, or agent turn may have completed while
+        // `fetch` ran unlocked. Consume any queued agent attributions so turns
+        // finishing during `fetch` keep their exact agent author rather than
+        // being committed as human edits.
         if (gitInfo.status.dirtyCount > 0) {
+          const pendingFollowUp = this.queuedFollowUp.get(vaultId);
+          const phase3Attributions = pendingFollowUp?.attributions ?? [];
+          const phase3Trigger =
+            phase3Attributions.length > 0 && pendingFollowUp
+              ? pendingFollowUp.trigger
+              : trigger;
+          if (pendingFollowUp && phase3Attributions.length > 0) {
+            this.queuedFollowUp.delete(vaultId);
+          }
           try {
-            await this.stageAndCommitDirty(vaultId, vaultRealPath, gitInfo.status, trigger, []);
+            await this.stageAndCommitDirty(
+              vaultId,
+              vaultRealPath,
+              gitInfo.status,
+              phase3Trigger,
+              phase3Attributions,
+            );
           } catch (err) {
+            if (pendingFollowUp && phase3Attributions.length > 0) {
+              const cur = this.queuedFollowUp.get(vaultId);
+              this.queuedFollowUp.set(vaultId, {
+                trigger: cur?.trigger === 'manual' ? 'manual' : pendingFollowUp.trigger,
+                attributions: this.mergeAttributions(phase3Attributions, cur?.attributions ?? []),
+              });
+            }
             const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
             return {
               done: true,
@@ -2051,28 +2130,47 @@ export class NotesSyncService {
           await this.docWorkspaces.rescanAndRetryWatcher(vaultId).catch(() => undefined);
         }
 
-        let pushArgv: string[] | null = null;
+        let pushPlan: Phase3PushPlan | null = null;
         if (gitInfo.status.headOid !== null) {
+          const branch = gitInfo.status.branch;
+          if (!branch) {
+            return {
+              done: true,
+              status: this.persistError(
+                vaultId,
+                existingRow,
+                gitInfo,
+                'Vault is in detached HEAD state; check out a branch before pushing.',
+                paused,
+                intervalSeconds,
+              ),
+            };
+          }
+          const headSha = gitInfo.status.headOid;
           const effectiveUpstream =
             gitInfo.upstreamRef ??
-            (gitInfo.status.branch &&
-            (await this.refExists(vaultRealPath, `refs/remotes/${remoteName}/${gitInfo.status.branch}`))
-              ? `${remoteName}/${gitInfo.status.branch}`
+            ((await this.refExists(vaultRealPath, `refs/remotes/${remoteName}/${branch}`))
+              ? `${remoteName}/${branch}`
               : null);
 
           const needsUpstream = !gitInfo.status.hasUpstream;
           const ab = effectiveUpstream
-            ? await this.computeAheadBehind(vaultRealPath, gitInfo.status.headOid, effectiveUpstream)
+            ? await this.computeAheadBehind(vaultRealPath, headSha, effectiveUpstream)
             : { ahead: 1, behind: 0 };
 
           if (ab.ahead > 0 || needsUpstream) {
-            pushArgv = needsUpstream
-              ? ['push', '-u', remoteName, 'HEAD']
-              : ['push', remoteName, 'HEAD'];
+            // Capture the exact commit SHA and main branch inside locked Phase 3 and push
+            // an explicit `<headSha>:refs/heads/<branch>` refspec (never bare `HEAD`) so
+            // an unlocked Phase 4 push cannot push a different branch if a session runs
+            // `git checkout -b other` concurrently.
+            pushPlan = {
+              argv: ['push', remoteName, `${headSha}:refs/heads/${branch}`],
+              setUpstreamBranch: needsUpstream ? branch : null,
+            };
           }
         }
 
-        return { done: false, pushArgv, gitInfo };
+        return { done: false, pushPlan, gitInfo };
       });
 
       if (phase3Outcome.deferred) {
@@ -2083,13 +2181,24 @@ export class NotesSyncService {
         return phase3Outcome.value.status;
       }
 
-      // Phase 4 (UNLOCKED): Push main branch (never force-push, never push worktree branches).
-      if (phase3Outcome.value.pushArgv) {
+      // Phase 4 (UNLOCKED): Push exact SHA to explicit main branch refspec (never force-push,
+      // never bare `HEAD`, never push worktree branches).
+      if (phase3Outcome.value.pushPlan) {
+        const { argv: pushArgv, setUpstreamBranch } = phase3Outcome.value.pushPlan;
         try {
-          await this.runSafeGitPush(vaultRealPath, phase3Outcome.value.pushArgv);
+          await this.runSafeGitPush(vaultRealPath, pushArgv);
         } catch (err) {
           const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => lastGitInfo);
           return this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds);
+        }
+        if (setUpstreamBranch) {
+          // Set upstream tracking explicitly on `setUpstreamBranch` (never implicit `HEAD`).
+          await this.runGit(vaultRealPath, [
+            'branch',
+            '--set-upstream-to',
+            `${remoteName}/${setUpstreamBranch}`,
+            setUpstreamBranch,
+          ]).catch(() => undefined);
         }
       }
 
@@ -2860,31 +2969,31 @@ export class NotesSyncService {
     // deferred syncs — never commit dirty child-vault files under the parent agent's name.
     const directVaults = this.findVaultsForTree(session.spec.cwd, { includeContainedVaults: false });
     const directIds = new Set(directVaults.map((v) => v.id));
-
-    for (const vault of directVaults) {
-      try {
-        const vaultReal = await this.resolveValidatedVaultDir(vault);
-        if ((await resolveGitDir(vaultReal)) === null) continue;
-        const gitInfo = await this.inspectLocalGit(vaultReal);
-        if (gitInfo.status.dirtyCount === 0 && !this.deferredUntilIdle.has(vault.id)) continue;
-        await this.syncVault(vault.id, 'post_turn', {
-          kind: 'coding_agent',
-          agentId: session.spec.agent,
-          agentDisplayName: session.spec.agentDisplayName,
-          sessionId: session.id,
-        });
-      } catch (err) {
-        this.logger?.debug?.({ err, vaultId: vault.id, sessionId }, 'post-turn coding sync skipped');
-      }
-    }
-
     const allVaults = this.findVaultsForTree(session.spec.cwd, { includeContainedVaults: true });
-    for (const vault of allVaults) {
-      if (directIds.has(vault.id)) continue;
-      if (this.deferredUntilIdle.has(vault.id)) {
-        await this.flushDeferredForVault(vault.id);
-      }
-    }
+    const deferredChildVaults = allVaults.filter(
+      (vault) => !directIds.has(vault.id) && this.deferredUntilIdle.has(vault.id),
+    );
+
+    // Fan out per-vault syncs concurrently so one slow remote never delays sibling vaults.
+    await Promise.allSettled([
+      ...directVaults.map(async (vault) => {
+        try {
+          const vaultReal = await this.resolveValidatedVaultDir(vault);
+          if ((await resolveGitDir(vaultReal)) === null) return;
+          const gitInfo = await this.inspectLocalGit(vaultReal);
+          if (gitInfo.status.dirtyCount === 0 && !this.deferredUntilIdle.has(vault.id)) return;
+          await this.syncVault(vault.id, 'post_turn', {
+            kind: 'coding_agent',
+            agentId: session.spec.agent,
+            agentDisplayName: session.spec.agentDisplayName,
+            sessionId: session.id,
+          });
+        } catch (err) {
+          this.logger?.debug?.({ err, vaultId: vault.id, sessionId }, 'post-turn coding sync skipped');
+        }
+      }),
+      ...deferredChildVaults.map((vault) => this.flushDeferredForVault(vault.id)),
+    ]);
   }
 
   private async handlePlannerTurnComplete(
@@ -2919,33 +3028,34 @@ export class NotesSyncService {
       }
     }
 
-    for (const [vaultId, files] of touchedFilesByVault) {
-      try {
-        await this.syncVault(vaultId, 'post_turn', {
-          kind: 'pocket_agent',
-          agentName: chat.workspaceName ?? 'Pocket Agent',
-          chatId: chat.id,
-          ...(turnId ? { turnId } : {}),
-          changedFiles: files,
-        });
-      } catch (err) {
-        this.logger?.debug?.({ err, vaultId, chatId }, 'post-turn planner sync skipped');
-      }
-    }
+    const tasks: Array<Promise<unknown>> = [...touchedFilesByVault.entries()].map(
+      async ([vaultId, files]) => {
+        try {
+          await this.syncVault(vaultId, 'post_turn', {
+            kind: 'pocket_agent',
+            agentName: chat.workspaceName ?? 'Pocket Agent',
+            chatId: chat.id,
+            ...(turnId ? { turnId } : {}),
+            changedFiles: files,
+          });
+        } catch (err) {
+          this.logger?.debug?.({ err, vaultId, chatId }, 'post-turn planner sync skipped');
+        }
+      },
+    );
 
     if (chat.docWorkspaceId && !touchedFilesByVault.has(chat.docWorkspaceId)) {
       if (this.deferredUntilIdle.has(chat.docWorkspaceId)) {
-        await this.flushDeferredForVault(chat.docWorkspaceId);
+        tasks.push(this.flushDeferredForVault(chat.docWorkspaceId));
       }
     }
+    await Promise.allSettled(tasks);
   }
 
   private async handleTreeIdle(treeRoot: string): Promise<void> {
     if (this.stopped) return;
     const vaults = this.findVaultsForTree(treeRoot);
-    for (const vault of vaults) {
-      await this.flushDeferredForVault(vault.id);
-    }
+    await Promise.allSettled(vaults.map((vault) => this.flushDeferredForVault(vault.id)));
   }
 
   private async flushDeferredForVault(vaultId: string): Promise<void> {

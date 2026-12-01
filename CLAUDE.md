@@ -2507,13 +2507,16 @@ it refuses to stage if an interrupted git op (`rebase-merge`, `rebase-apply`, `M
 `CHERRY_PICK_HEAD`, `REVERT_HEAD`, or `BISECT_LOG`, resolving both `.git` directories and `.git`
 gitdir files via `resolveGitDir`) is present, stages & commits local edits (ensuring `.worktrees/`
 is in `<gitdir>/info/exclude` and filtering out untracked gitignored paths via `git check-ignore
--z --stdin`), fetches, runs `pull --rebase` (or `--ff-only` when ahead is 0, or `git merge --no-ff
---no-edit <upstream>` when unpushed local history contains a conflict-resolution or worktree merge
-commit so resolved conflicts never re-trigger when the remote advances even under global
-`merge.ff=only`), and pushes the main branch on a configurable per-vault interval (default `300 s`,
-`0` = manual/post-turn only), after coding-agent or Pocket Agent turns (attached or unattached) that
-touched the vault, and on manual **Sync now** (`POST /api/notes/vaults/:id/sync`), with a **Pause
-sync** toggle (`PATCH /api/notes/vaults/:id`). Every `git` call is argv-only (`execFile`), prepends
+-z --stdin`), fetches (coalesced per vault via `fetchRemoteCoalesced` so `pullBeforeCapture` and
+`executeSync` never contend on remote-ref locks), runs `pull --rebase` (or `--ff-only` when ahead is
+0, or `git merge --no-ff --no-edit <upstream>` when unpushed local history contains a
+conflict-resolution or worktree merge commit so resolved conflicts never re-trigger when the remote
+advances even under global `merge.ff=only`), and pushes the explicit `<headSha>:refs/heads/<branch>`
+refspec captured inside locked Phase 3 (never bare `HEAD` while unlocked) on a configurable per-vault
+interval (default `300 s`, `0` = manual/post-turn only), after coding-agent or Pocket Agent turns
+(attached or unattached) that touched the vault (fanned out concurrently across multiple vaults), and
+on manual **Sync now** (`POST /api/notes/vaults/:id/sync`), with a **Pause sync** toggle
+(`PATCH /api/notes/vaults/:id`). Every `git` call is argv-only (`execFile`), prepends
 `SAFE_GIT_CONFIG_ARGS` (`-c core.fsmonitor=false -c core.hooksPath=/dev/null`) plus
 `-c commit.gpgsign=false` on sync commands, runs with `buildChildEnv` (`POCKETAGENT_*` stripped,
 `GIT_TERMINAL_PROMPT=0`, and `GIT_SSH_COMMAND` constructed via `buildBatchModeGitSshCommand` in
@@ -2523,14 +2526,18 @@ store), falls back to `PocketAgent <pocketagent@localhost>` when `user.name` / `
 unset (Docker default), and re-validates the vault directory via `workspaces.resolveWorkspacePath`
 (realpath + containment). `NotesSyncService.withVaultWriteLock` uses explicit live
 `VaultWriteLockToken` re-entrancy (never ambient `AsyncLocalStorage`, so fire-and-forget work can
-never inherit a released lock) and serializes editor saves, uploads, brief/file/version/trash
-mutations, `PlannerChatService.undoTurn`, and Pocket Agent turns/file tools against local
-working-tree sync phases (commit, rebase/merge/abort) — while releasing the lock across network
-`git fetch`/`git push` (and using a quick barrier rather than holding the lock for `bash`) so slow
-remotes or shell commands never stall editor saves; `await notesSync.stop()` waits for in-flight
-git commands during shutdown. Agent-turn commits attribute the agent (`<agent> via PocketAgent`
-with session ID — never attributing dirty child-vault files to a parent-directory session;
-`Pocket Agent (<name>)` with chat ID, separating human UI edits via `doc_file_versions` and
+never inherit a released lock) and serializes PocketAgent-managed writers (editor saves, uploads,
+captures, brief/file/version/trash mutations, `PlannerChatService.undoTurn`, and instant direct file
+tools) against local working-tree sync phases (commit, rebase/merge/abort) — while releasing the lock
+across network `git fetch`/`git push` (consuming any `queuedFollowUp` agent attributions into Phase 3
+so turns finishing during `fetch` keep their agent author) and using a brief barrier rather than
+holding the lock across slow/non-file tools (`bash`, `export_pdf`, `sheet_edit`, `doc_edit`,
+`send_telegram_message`, `start_subagent_session`) so slow remotes or tool waits never stall editor
+saves or trigger `503 lock_timeout` on quick captures (out-of-process external editors or terminal
+sessions writing during an in-place rebase remain an accepted limitation); `await notesSync.stop()`
+waits for in-flight git commands during shutdown. Agent-turn commits attribute the agent (`<agent>
+via PocketAgent` with session ID — never attributing dirty child-vault files to a parent-directory
+session; `Pocket Agent (<name>)` with chat ID, separating human UI edits via `doc_file_versions` and
 preserving multiple deferred agent attributions), while human edits use the configured git identity.
 Sync never runs mid-turn: occupancy is derived live from `sessions.busyTreeRoots()` (matching vault,
 parent dir, or non-worktree subdirs while `treeRootOf` keeps `<vault>` and
@@ -2539,7 +2546,8 @@ attached turns, approvals, AND unattached turns across their entire turn once a 
 coordinated with `RunQueue`; busy syncs defer (`waitingForTurn: true`) and wake on idle, after
 `runExclusiveOnMainVault`, or on the next `sweepDueVaults()` backstop tick. On rebase/merge
 conflict, the op is aborted immediately, sync pauses with `state: 'conflict'`, both local & remote
-sides are exposed via `GET /api/notes/vaults/:id/sync/conflicts`, nothing auto-resolves, and
+sides are exposed via `GET /api/notes/vaults/:id/sync/conflicts`, nothing auto-resolves (except
+PA-195's verified daily-capture-only SHA-256 chain in `tryAutoMergeDailyCaptureConflict`), and
 `POST /api/notes/vaults/:id/sync/conflicts/resolve` creates a clean 2-parent merge commit
 (`git merge --no-commit --no-ff <remoteSha>` + explicit human/agent-assisted per-file choices) so
 the subsequent push is a pure fast-forward (**no force-push, ever**). Auth/push failures appear
@@ -4582,26 +4590,36 @@ These are load-bearing. Several were bugs first.
   Asserted in `apps/server/tests/notes-watcher.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
   `apps/web/src/notes/cursor.test.ts`, `apps/web/src/notes/live-reload.test.ts`, and
   `apps/web/src/notes/unsaved-guard.test.ts`.
-- **Notes git sync never runs mid-turn, never force-pushes, never auto-resolves conflicts, never
-  wipes concurrent writes, and never pushes opt-in `.worktrees/*` branches** (PA-190).
+- **Notes git sync never runs mid-turn, never force-pushes, never auto-resolves conflicts (except
+  PA-195's verified daily-capture-only chain), never wipes PocketAgent-managed writes, and never
+  pushes opt-in `.worktrees/*` branches** (PA-190).
   `NotesSyncService` (`apps/server/src/notes/sync.ts`) derives live occupancy from
   `sessions.busyTreeRoots()` + `plannerChats.busyDocWorkspaceIds()` (including unattached turns for
   their full duration once a vault is touched) and coordinates with `RunQueue` (plus
   `sweepDueVaults()` backstop) so sync defers whenever a coding session or Pocket Agent turn
   occupies the main vault tree (while linked worktrees remain independent via `treeRootOf`).
   `withVaultWriteLock` uses explicit live `VaultWriteLockToken` re-entrancy (no ambient
-  `AsyncLocalStorage`) to serialize editor saves, uploads, file/version/trash mutations,
-  `PlannerChatService.undoTurn`, and Pocket Agent turns against local sync/rebase phases while
-  releasing across network `fetch`/`push` and `bash` timeouts. Every git invocation runs with
-  `SAFE_GIT_CONFIG_ARGS` (`core.fsmonitor=false`, `core.hooksPath=/dev/null`),
-  `-c commit.gpgsign=false` on sync commands, and `buildBatchModeGitSshCommand` (preserving user
-  `GIT_SSH_COMMAND` / `core.sshCommand` / `GIT_SSH` with `-o BatchMode=yes`). `assertNoForcePushArgv`
-  rejects `-f`/`--force`/`--force-with-lease`/`+refspec`/`--all`/`--branches`/`--mirror`, and sync
-  pushes only `HEAD` on the main vault checkout (`findWorktreeRoot(vaultRealPath) === null`).
+  `AsyncLocalStorage`) to serialize PocketAgent-managed writers (editor saves, uploads, captures,
+  file/version/trash mutations, `PlannerChatService.undoTurn`, and instant direct file tools)
+  against local sync/rebase phases while releasing across coalesced network `fetch`/`push` (consuming
+  any `queuedFollowUp` agent attributions into Phase 3 so turns finishing during `fetch` keep their
+  agent author) and using a brief barrier rather than holding the lock across slow/non-file tools
+  (`bash`, `export_pdf`, `sheet_edit`, `doc_edit`, `send_telegram_message`, `start_subagent_session`);
+  out-of-process external editors or terminal sessions writing concurrently during an in-place
+  rebase remain an accepted limitation. Every git invocation runs with `SAFE_GIT_CONFIG_ARGS`
+  (`core.fsmonitor=false`, `core.hooksPath=/dev/null`), `-c commit.gpgsign=false` on sync commands,
+  and `buildBatchModeGitSshCommand` (preserving user `GIT_SSH_COMMAND` / `core.sshCommand` /
+  `GIT_SSH` with `-o BatchMode=yes`). `assertNoForcePushArgv` rejects `-f`/`--force`/
+  `--force-with-lease`/`+refspec`/`--all`/`--branches`/`--mirror`, and unlocked Phase 4 pushes only
+  the explicit `<headSha>:refs/heads/<branch>` refspec captured under the Phase 3 lock (never bare
+  `HEAD`, and only on the main vault checkout with `findWorktreeRoot(vaultRealPath) === null`).
   Rebase/merge conflicts abort immediately, pause sync, preserve both sides, and resolve via
   explicit per-file human/agent choices into a 2-parent merge commit (preserved by
-  `git merge --no-ff --no-edit` on subsequent syncs if the remote advances before push). Asserted in
-  `apps/server/tests/notes-sync.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
+  `git merge --no-ff --no-edit` on subsequent syncs if the remote advances before push); the sole
+  documented exception is PA-195's `tryAutoMergeDailyCaptureConflict`, which auto-merges only when
+  a single conflicted daily-capture file's `note_captures` SHA-256 chain cryptographically proves
+  zero manual or agent edits exist locally. Asserted in `apps/server/tests/notes-sync.test.ts`,
+  `apps/server/tests/notes-capture.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
   `apps/web/src/notes/live-reload.test.ts`, and `apps/web/src/notes/sync-format.test.ts`.
 - **Notes vault side-panel chat never offers terminal transport, never hides injected note context,
   and never relaxes any approval rule** (PA-191). `GET /api/notes/vaults/:id/chats`

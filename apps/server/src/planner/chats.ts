@@ -4696,6 +4696,35 @@ export class PlannerChatService {
     };
   }
 
+  /**
+   * Fast, in-process direct filesystem mutation tools (milliseconds, no subprocess
+   * or network I/O). Safe to wrap directly inside `vaultWriteLock`.
+   */
+  private static readonly INSTANT_VAULT_FILE_TOOLS = new Set([
+    'write_file',
+    'edit_file',
+    'rename_file',
+    'delete_file',
+    'mkdir',
+    'rmdir',
+  ]);
+
+  /**
+   * Slower tools that may mutate files in an attached vault (via subprocesses such
+   * as shell, LibreOffice, or Chromium/Playwright). These mark the vault occupied
+   * and wait on a brief `vaultWriteLock` barrier before starting, then release the
+   * lock so editor saves and PA-195 quick captures are never stalled across their wait.
+   */
+  private static readonly SLOW_VAULT_MUTATING_TOOLS = new Set([
+    'bash',
+    'exec_command',
+    'export_pdf',
+    'sheet_edit',
+    'doc_edit',
+    'create_sheet',
+    'create_doc',
+  ]);
+
   private collectTouchedNotesVaultIds(
     tool: PlannerToolDefinition,
     args: Record<string, unknown>,
@@ -4704,12 +4733,16 @@ export class PlannerChatService {
     if (tool.readOnly || !this.opts.docWorkspaces) return [];
     const ids = new Set<string>();
     const attached = chat.docWorkspaceId ? this.opts.docWorkspaces.get(chat.docWorkspaceId) : null;
-    if (attached?.kind === 'notes') {
+    if (
+      attached?.kind === 'notes' &&
+      (PlannerChatService.INSTANT_VAULT_FILE_TOOLS.has(tool.name) ||
+        PlannerChatService.SLOW_VAULT_MUTATING_TOOLS.has(tool.name))
+    ) {
       ids.add(attached.id);
     }
 
     const baseDir = attached?.path ?? this.workspacePathFor(chat);
-    for (const key of ['path', 'file_path', 'outputPath', 'fromPath', 'toPath', 'cwd', 'source', 'destination']) {
+    for (const key of ['path', 'file_path', 'outputPath', 'output', 'fromPath', 'toPath', 'cwd', 'source', 'destination']) {
       const val = args[key];
       if (typeof val !== 'string' || !val.trim()) continue;
       const candidate = path.isAbsolute(val) ? path.resolve(val) : path.resolve(baseDir, val);
@@ -4762,12 +4795,14 @@ export class PlannerChatService {
       const locker = this.vaultWriteLock;
       if (!locker) return await execCore();
 
-      // Long-running shell tools (`bash` / `exec_command`) must not hold the
-      // vault write lock across their command timeout (which would stall editor
-      // saves). Because `turnTouchedVaultsByChat` already prevents any new sync
-      // from starting, a quick lock barrier waits for any already in-flight
-      // commit/rebase to finish and then releases before spawning the shell.
-      if (tool.name === 'bash' || tool.name === 'exec_command') {
+      // Only instant in-process direct file tools wrap their entire execution
+      // inside `vaultWriteLock`. Slower tools (shell, LibreOffice/PDF export,
+      // sheet/doc edits, subagent/network tools) must NOT hold `vaultWriteLock`
+      // across their wait (which would stall editor saves and trigger `503 lock_timeout`
+      // on quick captures). Because `turnTouchedVaultsByChat` already prevents any
+      // new sync from starting, a brief lock barrier waits for any already in-flight
+      // commit/rebase to finish and then releases before running the tool.
+      if (!PlannerChatService.INSTANT_VAULT_FILE_TOOLS.has(tool.name)) {
         for (const vid of touchedVaultIds) {
           await locker(vid, async () => undefined);
         }

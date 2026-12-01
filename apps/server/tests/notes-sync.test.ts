@@ -2337,4 +2337,383 @@ describe('PA-190 (Notes 3): git sync engine, conflicts & opt-in worktrees', () =
       expect(git(vault.path, ['log', '-1', '--format=%an', '--', 'UiOwned.md'])).toBe('Stone Human');
     });
   });
+
+  describe('round-3 review regressions (explicit push refspec, fetch-phase agent attribution, slow non-shell tool barrier & coalesced fetch)', () => {
+    it('pushes an explicit <headSha>:refs/heads/<branch> refspec rather than bare HEAD and never pushes a concurrently checked-out branch (Round-3 Must-Fix #1)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      fs.writeFileSync(path.join(vault.path, 'ExplicitRef.md'), '# Explicit refspec\n');
+
+      const capturedPushArgvs: string[][] = [];
+      let expectedHeadSha = '';
+      const origPush = t.context.notesSync.runSafeGitPush.bind(t.context.notesSync);
+      const pushSpy = vi
+        .spyOn(t.context.notesSync, 'runSafeGitPush')
+        .mockImplementation(async (cwd, argv) => {
+          capturedPushArgvs.push([...argv]);
+          expectedHeadSha = git(vault.path, ['rev-parse', 'main']);
+          // Simulate a coding session starting right before unlocked Phase 4 push
+          // and checking out a completely different branch!
+          git(vault.path, ['checkout', '-b', 'sneaky-other-branch']);
+          fs.writeFileSync(path.join(vault.path, 'Sneaky.md'), '# Must never be pushed\n');
+          git(vault.path, ['add', 'Sneaky.md']);
+          git(vault.path, ['commit', '-m', 'Commit on sneaky branch']);
+          return origPush(cwd, argv);
+        });
+
+      const status = await t.context.notesSync.syncVault(vault.id, 'manual');
+      pushSpy.mockRestore();
+
+      expect(status.state).toBe('idle');
+      expect(capturedPushArgvs).toHaveLength(1);
+      expect(capturedPushArgvs[0]).toEqual(['push', 'origin', `${expectedHeadSha}:refs/heads/main`]);
+      expect(capturedPushArgvs[0]).not.toContain('HEAD');
+
+      // Remote MUST have `main` at `expectedHeadSha`, and MUST NOT have `sneaky-other-branch` or `Sneaky.md`!
+      const remoteHeads = git(fixture.bareRemote, ['for-each-ref', '--format=%(refname)', 'refs/heads']);
+      expect(remoteHeads.split('\n')).toEqual(['refs/heads/main']);
+      expect(git(fixture.bareRemote, ['rev-parse', 'refs/heads/main'])).toBe(expectedHeadSha);
+      expect(git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main'])).not.toContain(
+        'Sneaky.md',
+      );
+
+      // Also verify first push to an empty bare remote (`needsUpstream: true`) uses explicit refspec
+      // AND sets upstream tracking on `main`!
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketagent-r3-empty-'));
+      cleanups.push(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+      const emptyBare = path.join(tmpRoot, 'empty.git');
+      fs.mkdirSync(emptyBare, { recursive: true });
+      git(emptyBare, ['init', '--bare', '--initial-branch=main']);
+
+      const newVaultRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: {
+          mode: 'new',
+          name: 'First Push Explicit',
+          parentDir: t.workspaceRoot,
+          folderName: 'first-push-explicit',
+        },
+      });
+      expect(newVaultRes.statusCode).toBe(201);
+      const v2 = newVaultRes.json<NoteVaultInfo>();
+      configureGitIdentity(v2.path);
+      git(v2.path, ['remote', 'add', 'origin', emptyBare]);
+      fs.writeFileSync(path.join(v2.path, 'Init.md'), '# First\n');
+
+      const firstPushArgvs: string[][] = [];
+      const origPush2 = t.context.notesSync.runSafeGitPush.bind(t.context.notesSync);
+      const pushSpy2 = vi
+        .spyOn(t.context.notesSync, 'runSafeGitPush')
+        .mockImplementation(async (cwd, argv) => {
+          firstPushArgvs.push([...argv]);
+          return origPush2(cwd, argv);
+        });
+
+      const status2 = await t.context.notesSync.syncVault(v2.id, 'manual');
+      pushSpy2.mockRestore();
+
+      const v2Branch = git(v2.path, ['symbolic-ref', '--short', 'HEAD']);
+      expect(status2.state).toBe('idle');
+      expect(firstPushArgvs).toHaveLength(1);
+      expect(firstPushArgvs[0]?.[0]).toBe('push');
+      expect(firstPushArgvs[0]?.[1]).toBe('origin');
+      expect(firstPushArgvs[0]?.[2]).toMatch(new RegExp(`^[0-9a-f]{40}:refs/heads/${v2Branch}$`));
+      expect(firstPushArgvs[0]).not.toContain('HEAD');
+      expect(git(v2.path, ['config', '--get', `branch.${v2Branch}.remote`])).toBe('origin');
+      expect(git(v2.path, ['config', '--get', `branch.${v2Branch}.merge`])).toBe(
+        `refs/heads/${v2Branch}`,
+      );
+    });
+
+    it('preserves agent attribution when a Pocket Agent or coding-agent turn finishes during unlocked git fetch (Round-3 Must-Fix #2)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // Part (a): Pocket Agent turn completes while `git fetch` is in flight.
+      let fetchReady!: () => void;
+      const fetchEntered = new Promise<void>((r) => {
+        fetchReady = r;
+      });
+      let releaseFetch!: () => void;
+
+      const origRunGit = (t.context.notesSync as unknown as {
+        runGit: (cwd: string, argv: string[], opts?: unknown) => Promise<unknown>;
+      }).runGit.bind(t.context.notesSync);
+      let pauseNextFetch = true;
+      const runGitSpy = vi
+        .spyOn(t.context.notesSync as unknown as { runGit: typeof origRunGit }, 'runGit')
+        .mockImplementation(async (cwd, argv, opts) => {
+          if (pauseNextFetch && argv[0] === 'fetch') {
+            pauseNextFetch = false;
+            fetchReady();
+            await new Promise<void>((r) => {
+              releaseFetch = r;
+            });
+          }
+          return origRunGit(cwd, argv, opts);
+        });
+
+      const sync1 = t.context.notesSync.syncVault(vault.id, 'interval');
+      await fetchEntered;
+
+      // Pocket Agent writes a note and finishes its turn during unlocked `fetch`,
+      // triggering post-turn `syncVault` which coalesces into `queuedFollowUp`.
+      fs.writeFileSync(path.join(vault.path, 'AgentDuringFetch.md'), '# Written during fetch\n');
+      void t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'pocket_agent',
+        agentName: 'Notes Assistant',
+        chatId: 'chat-fetch-race',
+        turnId: 'turn-fetch-race',
+        changedFiles: ['AgentDuringFetch.md'],
+      });
+
+      releaseFetch();
+      const status1 = await sync1;
+      expect(status1.state).toBe('idle');
+
+      // AgentDuringFetch.md MUST be committed under Pocket Agent attribution (NOT Stone Human)!
+      const paCommit = git(vault.path, ['log', '-1', '--format=%an|%s', '--', 'AgentDuringFetch.md']);
+      expect(paCommit).toBe(
+        'Pocket Agent (Notes Assistant)|Notes update by Pocket Agent (Notes Assistant) (chat chat-fetch-race)',
+      );
+      expect(git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main'])).toContain(
+        'AgentDuringFetch.md',
+      );
+
+      // Part (b): Coding-agent turn completes while `git fetch` is in flight.
+      let fetch2Ready!: () => void;
+      const fetch2Entered = new Promise<void>((r) => {
+        fetch2Ready = r;
+      });
+      let releaseFetch2!: () => void;
+      runGitSpy.mockImplementation(async (cwd, argv, opts) => {
+        if (argv[0] === 'fetch') {
+          fetch2Ready();
+          await new Promise<void>((r) => {
+            releaseFetch2 = r;
+          });
+        }
+        return origRunGit(cwd, argv, opts);
+      });
+
+      const sync2 = t.context.notesSync.syncVault(vault.id, 'interval');
+      await fetch2Entered;
+
+      fs.writeFileSync(path.join(vault.path, 'CodingDuringFetch.md'), '# Claude during fetch\n');
+      void t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'coding_agent',
+        agentId: 'claude',
+        agentDisplayName: 'Claude',
+        sessionId: 'sess-fetch-race',
+      });
+
+      releaseFetch2();
+      const status2 = await sync2;
+      runGitSpy.mockRestore();
+      expect(status2.state).toBe('idle');
+
+      const codingCommit = git(vault.path, ['log', '-1', '--format=%an|%s', '--', 'CodingDuringFetch.md']);
+      expect(codingCommit).toBe('claude via PocketAgent|Notes update by Claude (session sess-fetch-race)');
+    });
+
+    it('does not hold vaultWriteLock across slow non-shell tools in a vault-attached chat (Round-3 Must-Fix #3)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+      const llmFetch = vi.fn().mockImplementation(async () => {
+        const next = toolCalls.shift();
+        if (next) return fakeToolCallResponse(next.name, next.args, `call_${Date.now()}`);
+        return fakeCompletionResponse('Slow non-shell tool done.');
+      });
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        llmFetch as unknown as typeof fetch,
+      );
+      cleanups.push(t.cleanup);
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://api.example.com' },
+      });
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(t.cookie),
+        payload: { autoApproveEdits: true },
+      });
+
+      // Wrap `export_pdf` (a slow non-shell mutating tool) in `plannerChats.tools` so we can
+      // deterministically pause mid-execution and prove editor saves + quick captures are NOT stalled!
+      const plannerTools = (
+        t.context.plannerChats as unknown as {
+          tools: Array<{ name: string; execute: (...args: unknown[]) => Promise<unknown> }>;
+        }
+      ).tools;
+      const exportPdfTool = plannerTools.find((tool) => tool.name === 'export_pdf');
+      expect(exportPdfTool).toBeTruthy();
+
+      let slowToolStarted!: () => void;
+      const slowToolEntered = new Promise<void>((r) => {
+        slowToolStarted = r;
+      });
+      let releaseSlowTool!: () => void;
+      const origExecute = exportPdfTool!.execute;
+      exportPdfTool!.execute = async () => {
+        slowToolStarted();
+        await new Promise<void>((r) => {
+          releaseSlowTool = r;
+        });
+        return 'Exported mock PDF.';
+      };
+      cleanups.push(() => {
+        exportPdfTool!.execute = origExecute;
+      });
+
+      const chatRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { title: 'Slow Tool Vault Chat', docWorkspaceId: vault.id, modelId: 'gpt-4o' },
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chat = chatRes.json<PlannerChat>();
+
+      fs.writeFileSync(path.join(vault.path, 'report.docx'), 'placeholder');
+      toolCalls.push({
+        name: 'export_pdf',
+        args: { source: 'report.docx', output: 'outputs/report.pdf' },
+      });
+
+      const runWithApprovals = async (
+        stream: AsyncGenerator<{ kind: string; id?: string }>,
+      ): Promise<void> => {
+        for await (const ev of stream) {
+          if (ev.kind === 'permission_request' && ev.id) {
+            await runWithApprovals(
+              t.context.plannerChats.resolveApproval(chat.id, ev.id, 'allow_once'),
+            );
+          }
+        }
+      };
+
+      const turnPromise = runWithApprovals(
+        t.context.plannerChats.sendMessage(chat.id, 'Export Welcome.md to PDF'),
+      );
+
+      await slowToolEntered;
+
+      // While `export_pdf` is blocked in flight:
+      // 1. Sync MUST still defer because the vault-attached turn is active.
+      const syncDuringTool = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(syncDuringTool.waitingForTurn).toBe(true);
+
+      // 2. Editor `PUT /note` MUST complete immediately (lock NOT held across `export_pdf`!).
+      const dailyRes = await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/note?path=Daily.md`,
+        headers: authHeaders(t.cookie),
+      });
+      const saveRes = await t.app.inject({
+        method: 'PUT',
+        url: `/api/notes/vaults/${vault.id}/note`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: 'Daily.md',
+          content: '# Daily\n\n- saved during slow export_pdf\n',
+          baseVersion: dailyRes.json<NoteDocumentResponse>().version,
+        },
+      });
+      expect(saveRes.statusCode).toBe(200);
+
+      // 3. PA-195 quick capture MUST also succeed immediately without `503 lock_timeout`!
+      const captureRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/capture`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          target: 'inbox',
+          text: 'Captured while export_pdf is running',
+        },
+      });
+      expect(captureRes.statusCode).toBe(201);
+
+      releaseSlowTool();
+      await turnPromise;
+    });
+
+    it('coalesces concurrent unlocked git fetch calls between pullBeforeCapture and executeSync (Round-3 Should-Fix #1)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      // Push a new remote commit on Peer B so both pullBeforeCapture and syncVault have something to fetch.
+      fs.writeFileSync(path.join(fixture.peerB, 'RemoteNew.md'), '# From remote\n');
+      git(fixture.peerB, ['add', 'RemoteNew.md']);
+      git(fixture.peerB, ['commit', '-m', 'Remote note']);
+      git(fixture.peerB, ['push']);
+
+      let fetchCount = 0;
+      let fetchReady!: () => void;
+      const fetchEntered = new Promise<void>((r) => {
+        fetchReady = r;
+      });
+      let releaseFetch!: () => void;
+
+      const origRunGit = (t.context.notesSync as unknown as {
+        runGit: (cwd: string, argv: string[], opts?: unknown) => Promise<unknown>;
+      }).runGit.bind(t.context.notesSync);
+      const runGitSpy = vi
+        .spyOn(t.context.notesSync as unknown as { runGit: typeof origRunGit }, 'runGit')
+        .mockImplementation(async (cwd, argv, opts) => {
+          if (argv[0] === 'fetch') {
+            fetchCount += 1;
+            if (fetchCount === 1) {
+              fetchReady();
+              await new Promise<void>((r) => {
+                releaseFetch = r;
+              });
+            }
+          }
+          return origRunGit(cwd, argv, opts);
+        });
+
+      // Start `pullBeforeCapture` first (enters unlocked `git fetch`), then start `syncVault` concurrently!
+      const pullPromise = t.context.notesSync.pullBeforeCapture(vault.id, { timeoutMs: 5_000 });
+      await fetchEntered;
+
+      const syncPromise = t.context.notesSync.syncVault(vault.id, 'manual');
+      await new Promise((r) => setTimeout(r, 60));
+
+      releaseFetch();
+      const [pulled, syncStatus] = await Promise.all([pullPromise, syncPromise]);
+      runGitSpy.mockRestore();
+
+      expect(fetchCount).toBe(1);
+      expect(syncStatus.state).toBe('idle');
+      expect(typeof pulled).toBe('boolean');
+      expect(fs.existsSync(path.join(vault.path, 'RemoteNew.md'))).toBe(true);
+    });
+  });
 });
