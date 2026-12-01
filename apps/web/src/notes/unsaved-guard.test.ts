@@ -522,6 +522,58 @@ describe('unsaved-guard (PA-188)', () => {
     expect(readStashedDraft('v-race-same', 'Notes/Daily.md', storage)).toBeNull();
   });
 
+  it('clears a stale recovery stash unconditionally when a save succeeds while still mounted (Round-5 Should Fix #1)', async () => {
+    const storage = makeMemoryStorage();
+    // 1. Stash "OLD" exists from an earlier conflict/unmount.
+    stashUnsavedDraft(
+      'v-mounted',
+      { path: 'Notes/Daily.md', content: 'OLD', baseVersion: 'v1', reason: 'conflict', savedAt: 10 },
+      storage,
+    );
+
+    // 2. Reopened while mounted: user edits "OLD" -> "OLD+edit" and clicks "Save mine".
+    const saveFollowUp = vi.fn(async () => undefined);
+    const onApiError = vi.fn();
+    const res = await reconcileSettledSaveAfterUnmount({
+      vaultId: 'v-mounted',
+      path: 'Notes/Daily.md',
+      savedContent: 'OLD+edit',
+      savedVersion: 'v2',
+      latestDraft: 'OLD+edit',
+      unmounted: false,
+      storage,
+      saveFollowUp,
+      onApiError,
+    });
+    expect(res).toBe('cleared');
+    expect(saveFollowUp).not.toHaveBeenCalled();
+    expect(onApiError).not.toHaveBeenCalled();
+    // Stale "OLD" stash MUST be gone so reopening later in the same tab cannot raise a false conflict.
+    expect(readStashedDraft('v-mounted', 'Notes/Daily.md', storage)).toBeNull();
+
+    // 3. Even if the user kept typing ("OLD+edit+more") while "OLD+edit" settled on a mounted editor,
+    // clearing the stale "OLD" stash is still right (live in-memory state is authoritative).
+    stashUnsavedDraft(
+      'v-mounted-2',
+      { path: 'Notes/Daily.md', content: 'OLD', baseVersion: 'v1', reason: 'save_failed', savedAt: 20 },
+      storage,
+    );
+    const res2 = await reconcileSettledSaveAfterUnmount({
+      vaultId: 'v-mounted-2',
+      path: 'Notes/Daily.md',
+      savedContent: 'OLD+edit',
+      savedVersion: 'v2',
+      latestDraft: 'OLD+edit+more',
+      unmounted: false,
+      storage,
+      saveFollowUp,
+      onApiError,
+    });
+    expect(res2).toBe('cleared');
+    expect(saveFollowUp).not.toHaveBeenCalled();
+    expect(readStashedDraft('v-mounted-2', 'Notes/Daily.md', storage)).toBeNull();
+  });
+
   it('invokes onStashFailed when sessionStorage throws QuotaExceededError on unmount (Round-4 Nit #2)', async () => {
     const quotaStorage: StorageLike = {
       getItem: () => null,

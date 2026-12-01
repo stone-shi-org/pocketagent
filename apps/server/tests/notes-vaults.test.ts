@@ -939,9 +939,24 @@ describe('Notes Vaults (PA-188)', () => {
     fs.writeFileSync(path.join(vaultB.path, '.worktrees', 'wt1', 'draft.md'), 'CROSS_WS_SECRET_WORKTREE');
     fs.mkdirSync(path.join(vaultB.path, '.pocketagent-internal'), { recursive: true });
     fs.writeFileSync(path.join(vaultB.path, '.pocketagent-internal', 'state.txt'), 'CROSS_WS_SECRET_INTERNAL');
-    fs.writeFileSync(path.join(vaultB.path, '.gitignore'), 'IgnoredDir/\nIgnored-2024-x/\n');
+    fs.writeFileSync(path.join(vaultB.path, '.gitignore'), 'IgnoredDir/\nIgnored-2024-x/\nIgnoredNoSlash\n');
     fs.mkdirSync(path.join(vaultB.path, 'IgnoredDir'), { recursive: true });
     fs.writeFileSync(path.join(vaultB.path, 'IgnoredDir', 'ignored.md'), 'CROSS_WS_SECRET_IGNORED');
+    // Round-5 Nit #1: filenames containing literal newlines inside gitignored dirs
+    // (including one whose suffix collides with a real top-level file `./ok.md` and
+    // a `.gitignore` rule without a trailing slash) must never bypass `grep_files` or `find_files`.
+    fs.writeFileSync(path.join(vaultB.path, 'ok.md'), '# Top-level public ok\n');
+    fs.writeFileSync(path.join(vaultB.path, 'IgnoredDir', 'x\nok.md'), 'CROSS_WS_SECRET_NEWLINE_FILENAME\n');
+    fs.mkdirSync(path.join(vaultB.path, 'IgnoredDir', 'a\n.'), { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultB.path, 'IgnoredDir', 'a\n.', 'ok.md'),
+      'CROSS_WS_SECRET_NEWLINE_COLLISION\n',
+    );
+    fs.mkdirSync(path.join(vaultB.path, 'IgnoredNoSlash'), { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultB.path, 'IgnoredNoSlash', 'y\nz.md'),
+      'CROSS_WS_SECRET_NOSLASH_NL\n',
+    );
     // Round-4 Should Fix #1: folder containing `-<digits>-` must never misparse in `grep_files`.
     fs.mkdirSync(path.join(vaultB.path, 'Ignored-2024-x'), { recursive: true });
     fs.writeFileSync(
@@ -1025,6 +1040,7 @@ describe('Notes Vaults (PA-188)', () => {
     expect(findRes.output).not.toContain('/.obsidian');
     expect(findRes.output).not.toContain('/.worktrees');
     expect(findRes.output).not.toContain('/IgnoredDir');
+    expect(findRes.output).not.toContain('/IgnoredNoSlash');
 
     const grepRes = await runTool('grep_files', { path: vaultB.path, pattern: 'CROSS_WS_', context: 1 }, depsAttachedToA);
     expect(grepRes.isError).toBe(false);
@@ -1039,6 +1055,10 @@ describe('Notes Vaults (PA-188)', () => {
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_IGNORED');
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_DASH_DIGITS');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_NEWLINE_FILENAME');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_NEWLINE_COLLISION');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_NOSLASH_NL');
+    expect(grepRes.output).not.toContain('IgnoredDir/x');
 
     // Regression (Round-3 Must Fix #1): register the parent folder (`rootsDir`) as a project
     // workspace; running `grep_files` or `find_files` from that parent folder with
@@ -1070,6 +1090,10 @@ describe('Notes Vaults (PA-188)', () => {
         expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
         expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_IGNORED');
         expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_DASH_DIGITS');
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_NEWLINE_FILENAME');
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_NEWLINE_COLLISION');
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_NOSLASH_NL');
+        expect(parentGrep.output).not.toContain('IgnoredDir/x');
       }
       const parentFind = await runTool('find_files', { path: rootsDir, namePattern: '*' }, activeDeps);
       expect(parentFind.isError).toBe(false);
@@ -1079,6 +1103,7 @@ describe('Notes Vaults (PA-188)', () => {
       expect(parentFind.output).not.toContain('/.worktrees');
       expect(parentFind.output).not.toContain('/.pocketagent-internal');
       expect(parentFind.output).not.toContain('/IgnoredDir');
+      expect(parentFind.output).not.toContain('/IgnoredNoSlash');
     }
 
     // Exercise the REAL `grep -r` fallback when `rg` is absent from PATH (resetting
@@ -1087,6 +1112,7 @@ describe('Notes Vaults (PA-188)', () => {
     const binWithoutRg = path.join(fixtureDir, 'bin-no-rg');
     fs.mkdirSync(binWithoutRg, { recursive: true });
     const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
+    const findBin = ['/usr/bin/find', '/bin/find'].find((p) => fs.existsSync(p));
     if (grepBin) {
       const grepRanMarker = path.join(fixtureDir, 'grep-fallback-ran.txt');
       fs.writeFileSync(
@@ -1094,6 +1120,9 @@ describe('Notes Vaults (PA-188)', () => {
         `#!/bin/sh\necho ran >> '${grepRanMarker}'\nexec '${grepBin}' "$@"\n`,
         { mode: 0o755 },
       );
+      if (findBin) {
+        fs.symlinkSync(findBin, path.join(binWithoutRg, 'find'));
+      }
       const origPath = process.env.PATH;
       process.env.PATH = binWithoutRg;
       resetExecutableCacheForTests();
@@ -1114,6 +1143,18 @@ describe('Notes Vaults (PA-188)', () => {
           expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
           expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_IGNORED');
           expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_DASH_DIGITS');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_NEWLINE_FILENAME');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_NEWLINE_COLLISION');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_NOSLASH_NL');
+          expect(fallbackGrep.output).not.toContain('IgnoredDir/x');
+          if (findBin) {
+            const fallbackFind = await runTool('find_files', { path: searchRoot, namePattern: '*' }, depsAttachedToA);
+            expect(fallbackFind.isError).toBe(false);
+            expect(fallbackFind.output).toContain('public.md');
+            expect(fallbackFind.output).not.toContain('/IgnoredDir');
+            expect(fallbackFind.output).not.toContain('/IgnoredNoSlash');
+            expect(fallbackFind.output).not.toContain('\0');
+          }
         }
         expect(fs.existsSync(grepRanMarker)).toBe(true);
       } finally {

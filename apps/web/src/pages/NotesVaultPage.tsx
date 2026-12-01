@@ -526,9 +526,10 @@ export function NotesVaultPage({
             baseVersion,
           });
           saveSucceeded = true;
-          // Clear the recovery stash ONLY if it matches `contentToSave` (never
-          // wiping newer edits typed mid-save before an unguarded unmount), and
-          // if the page already unmounted with trailing edits, chain one final save.
+          // While still mounted, clear any stale recovery stash unconditionally
+          // (the in-memory editor is authoritative); if already unmounted, clear
+          // only when matching `contentToSave` and chain one final save for any
+          // trailing edits typed mid-save before unmount.
           void reconcileSettledSaveAfterUnmount({
             vaultId,
             path: targetPath,
@@ -899,7 +900,7 @@ export function NotesVaultPage({
     const isDirty = draftRef.current !== savedContentRef.current || conflictRef.current;
     try {
       const latest = await api.readNote(vaultId, targetPath);
-      if (activePathRef.current !== targetPath) return;
+      if (unmountedRef.current || activePathRef.current !== targetPath) return;
       const reconcile = decideDiskSyncReconcile(
         {
           draft: draftRef.current,
@@ -912,7 +913,7 @@ export function NotesVaultPage({
       if (reconcile.kind === 'unchanged') return;
       if (reconcile.kind === 'mark_saved_matches_disk') {
         cancelDebounce();
-        clearStashedDraftIfMatches(vaultId, targetPath, latest.content);
+        clearStashedDraft(vaultId, targetPath);
         versionRef.current = latest.version;
         savedContentRef.current = latest.content;
         conflictRef.current = false;
@@ -1211,14 +1212,16 @@ export function NotesVaultPage({
           const res = await api.saveNote(vaultId, payload, { keepalive: true });
           // If the page stayed alive in bfcache and the keepalive save committed,
           // keep local refs in sync so returning via `pageshow` never conflicts.
-          if (activePathRef.current === payload.path) {
+          if (!unmountedRef.current && activePathRef.current === payload.path) {
             versionRef.current = res.version;
             if (draftRef.current === payload.content) {
               savedContentRef.current = payload.content;
               setSaveState('saved');
             }
+            clearStashedDraft(vaultId, payload.path);
+          } else {
+            clearStashedDraftIfMatches(vaultId, payload.path, payload.content);
           }
-          clearStashedDraftIfMatches(vaultId, payload.path, payload.content);
           return res;
         },
       });

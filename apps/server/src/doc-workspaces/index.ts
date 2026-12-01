@@ -560,9 +560,10 @@ function compileGitignore(content: string): GitignoreRule[] {
     const anchored = line.includes('/');
     const clean = line.replace(/^\/+/, '');
     const source = globToRegexSource(clean);
+    // Use dotAll (`s`) so `.*` matches even filenames containing literal newlines.
     const regex = anchored
-      ? new RegExp(`^${source}(?:/.*)?$`)
-      : new RegExp(`^(?:.*/)?${source}(?:/.*)?$`);
+      ? new RegExp(`^${source}(?:/.*)?$`, 's')
+      : new RegExp(`^(?:.*/)?${source}(?:/.*)?$`, 's');
     rules.push({ negated, dirOnly, regex });
   }
   return rules;

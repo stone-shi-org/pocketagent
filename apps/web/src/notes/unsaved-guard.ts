@@ -145,12 +145,16 @@ export function clearStashedDraftIfMatches(
 
 /**
  * Called after a `runSave()` HTTP request succeeds:
- * 1. Clears the recovery stash ONLY if it matches `savedContent` (so newer
- *    edits typed while this save was in flight are never wiped).
- * 2. If the component already unmounted while newer edits (`latestDraft !==
- *    savedContent`) existed, chains one final save using `savedVersion` so the
- *    trailing edits persist immediately — leaving the stash intact if that
- *    follow-up save fails.
+ * 1. While the component is still mounted (`!unmounted`), the in-memory editor
+ *    is authoritative (and any subsequent unmount will re-stash the live draft),
+ *    so clear any recovery stash unconditionally — e.g. if the user edited a
+ *    recovered draft `OLD` to `OLD+edit` and clicked "Save mine", `OLD` must not
+ *    survive to trigger a false conflict on next open.
+ * 2. When the component already unmounted (`unmounted`), clear the recovery
+ *    stash ONLY if it matches `savedContent` (so newer edits typed while this
+ *    save was in flight are never wiped), and if `latestDraft !== savedContent`,
+ *    chain one final save using `savedVersion` — leaving the stash intact if
+ *    that follow-up save fails.
  */
 export async function reconcileSettledSaveAfterUnmount(opts: {
   vaultId: string;
@@ -164,9 +168,14 @@ export async function reconcileSettledSaveAfterUnmount(opts: {
   onApiError: (err: unknown) => void;
 }): Promise<'cleared' | 'chained_saved' | 'chained_failed' | 'kept_newer_stash'> {
   const storage = opts.storage === undefined ? defaultSessionStorage() : opts.storage;
+  if (!opts.unmounted) {
+    clearStashedDraft(opts.vaultId, opts.path, storage);
+    return 'cleared';
+  }
+
   clearStashedDraftIfMatches(opts.vaultId, opts.path, opts.savedContent, storage);
 
-  if (!opts.unmounted || opts.latestDraft === opts.savedContent) {
+  if (opts.latestDraft === opts.savedContent) {
     return 'cleared';
   }
 

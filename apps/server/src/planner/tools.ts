@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { BrowserService } from '../browser/service.js';
 import fs from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, lstatSync } from 'node:fs';
 import path from 'node:path';
 import {
   CALL_MCP_TOOL_NAME,
@@ -2242,36 +2242,66 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
 
       // PA-142 / PA-188: Resolve doc workspaces containing OR contained within
-      // `real` once per call (no per-line realpathSync/gitignore reads), split
-      // each line on NUL (`rg --null` / `grep --null`) so filenames containing
-      // `-<digits>-` or `:` never misparse, always strip protected metadata
-      // paths even from a parent folder, and search derived text when searching
-      // inside a document workspace.
+      // `real` once per call (no per-line realpathSync/gitignore reads), parse
+      // the NUL-delimited output stream record-by-record (`<rawFile>\0<rest>\n`
+      // or `--\n`) so filenames containing `-<digits>-`, `:`, or literal `\n`
+      // never misparse or split across records, verify each kept path via
+      // `lstat`, and always strip protected metadata paths even from a parent folder.
       const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
+      const regularFileCache = new Map<string, boolean>();
+      const isRegularFile = (absPath: string): boolean => {
+        const cached = regularFileCache.get(absPath);
+        if (cached !== undefined) return cached;
+        let ok = false;
+        try {
+          ok = lstatSync(absPath).isFile();
+        } catch {
+          ok = false;
+        }
+        regularFileCache.set(absPath, ok);
+        return ok;
+      };
+
       const lines: string[] = [];
-      for (const rawLine of result.stdout.split('\n')) {
-        if (rawLine.length === 0) continue;
-        if (rawLine === '--') {
-          lines.push(rawLine);
+      const rawOut = result.stdout;
+      let pos = 0;
+      while (pos < rawOut.length) {
+        if (rawOut[pos] === '\n') {
+          pos += 1;
           continue;
         }
-        const nulIdx = rawLine.indexOf('\0');
-        if (nulIdx <= 0) {
-          lines.push(rawLine);
+        // Context-group separator `--\n` (match/context records from `.` start with `./`,
+        // never `--\n`, so this cannot collide with filenames containing newlines).
+        if (rawOut.startsWith('--\n', pos) || rawOut.slice(pos) === '--') {
+          if (lines.length > 0 && lines[lines.length - 1] !== '--') {
+            lines.push('--');
+          }
+          pos += rawOut.startsWith('--\n', pos) ? 3 : 2;
           continue;
         }
-        const rawFile = rawLine.slice(0, nulIdx);
-        const rest = rawLine.slice(nulIdx + 1);
+        const nulIdx = rawOut.indexOf('\0', pos);
+        // Drop any malformed/NUL-less trailing fragment rather than passing it through raw.
+        if (nulIdx === -1) break;
+        const rawFile = rawOut.slice(pos, nulIdx);
+        const nlIdx = rawOut.indexOf('\n', nulIdx + 1);
+        const rest = nlIdx === -1 ? rawOut.slice(nulIdx + 1) : rawOut.slice(nulIdx + 1, nlIdx);
+        pos = nlIdx === -1 ? rawOut.length : nlIdx + 1;
+        if (!rawFile) continue;
         const filePart = rawFile.replace(/^\.\//, '');
+        if (!filePart) continue;
         const parts = filePart.split('/');
         if (parts.some((p) => isProtectedMetadataSegment(p))) continue;
-        if (searchFilter?.hasRelevantWorkspaces) {
-          const fullLinePath = path.join(real, filePart);
-          if (searchFilter.shouldExclude(fullLinePath, false)) continue;
+        const fullLinePath = path.join(real, filePart);
+        if (!isContained(real, fullLinePath)) continue;
+        if (searchFilter?.hasRelevantWorkspaces && searchFilter.shouldExclude(fullLinePath, false)) {
+          continue;
         }
+        if (!isRegularFile(fullLinePath)) continue;
         const sep = /^\d+-/.test(rest) ? '-' : ':';
-        lines.push(`${rawFile}${sep}${rest}`);
+        const displayFile = rawFile.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+        lines.push(`${displayFile}${sep}${rest}`);
       }
+      if (lines[lines.length - 1] === '--') lines.pop();
 
       if (deps.docWorkspaces && searchFilter?.containingWorkspace) {
         try {
@@ -2368,6 +2398,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
               '--exclude',
               '.pocketagent*',
               '--color=never',
+              '--print0',
               '--',
               namePattern,
               '.',
@@ -2375,16 +2406,17 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             real,
             SEARCH_TIMEOUT_MS,
           )
-        : await runArgvCommand('find', ['.', '-iname', namePattern], real, SEARCH_TIMEOUT_MS);
+        : await runArgvCommand('find', ['.', '-iname', namePattern, '-print0'], real, SEARCH_TIMEOUT_MS);
       const name = fd ? 'fd' : 'find';
       if (result.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
       if (result.code !== 0) return `${name} failed: ${truncate(result.stderr || result.stdout, 500)}`;
       const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
       const lines = result.stdout
-        .split('\n')
+        .split('\0')
         .filter((l) => l.length > 0)
         .map((l) => path.join(real, l.replace(/^\.\//, '').replace(/^\.$/, '')))
         .filter((fullPath) => {
+          if (!isContained(real, fullPath)) return false;
           const relParts = path.relative(real, fullPath).split(path.sep).filter(Boolean);
           if (relParts.some((p) => isProtectedMetadataSegment(p))) return false;
           if (searchFilter?.hasRelevantWorkspaces) {
