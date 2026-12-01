@@ -350,6 +350,12 @@ export class NotesSyncService {
   private readonly activeVaultLockTokens = new Map<string, symbol>();
   /** Coalesces concurrent unlocked `git fetch` calls (e.g. `pullBeforeCapture` + `executeSync`) per vault. */
   private readonly activeFetches = new Map<string, Promise<void>>();
+  /**
+   * Synchronously recorded coding-agent attributions while `handleCodingSessionTurnComplete`
+   * inspects a vault's git status asynchronously, closing any window where an active sync's
+   * Phase 1 or Phase 3 commits the agent's files as human before `syncVault` is called.
+   */
+  private readonly pendingTurnAttributions = new Map<string, SyncAttribution[]>();
 
   constructor(opts: NotesSyncServiceOptions) {
     this.db = opts.db;
@@ -457,6 +463,7 @@ export class NotesSyncService {
     this.unsubscribes = [];
     this.queuedFollowUp.clear();
     this.deferredUntilIdle.clear();
+    this.pendingTurnAttributions.clear();
 
     const inFlight = [...this.activeOps.values()];
     if (inFlight.length > 0) {
@@ -1764,9 +1771,23 @@ export class NotesSyncService {
         }
 
         if (gitInfo.status.dirtyCount > 0) {
+          const pendingTurnAttrs = this.takePendingTurnAttributions(vaultId);
+          const phase1Attributions = this.mergeAttributions(attributions, pendingTurnAttrs);
+          const phase1Trigger =
+            pendingTurnAttrs.length > 0 && attributions.length === 0 ? 'post_turn' : trigger;
           try {
-            await this.stageAndCommitDirty(vaultId, vaultRealPath, gitInfo.status, trigger, attributions);
+            await this.stageAndCommitDirty(
+              vaultId,
+              vaultRealPath,
+              gitInfo.status,
+              phase1Trigger,
+              phase1Attributions,
+            );
           } catch (err) {
+            if (pendingTurnAttrs.length > 0) {
+              const cur = this.pendingTurnAttributions.get(vaultId) ?? [];
+              this.pendingTurnAttributions.set(vaultId, this.mergeAttributions(pendingTurnAttrs, cur));
+            }
             const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
             return {
               done: true,
@@ -1864,18 +1885,27 @@ export class NotesSyncService {
         lastGitInfo = gitInfo;
 
         // An editor save, quick capture, or agent turn may have completed while
-        // `fetch` ran unlocked. Consume any queued agent attributions so turns
-        // finishing during `fetch` keep their exact agent author rather than
-        // being committed as human edits.
+        // `fetch` ran unlocked. Consume any queued/pending agent attributions so
+        // turns finishing during `fetch` keep their exact agent author rather than
+        // being committed as human edits, while preserving any queued manual
+        // "Sync now" follow-up so it still runs a fresh `fetch`.
         if (gitInfo.status.dirtyCount > 0) {
           const pendingFollowUp = this.queuedFollowUp.get(vaultId);
-          const phase3Attributions = pendingFollowUp?.attributions ?? [];
+          const followUpAttrs = pendingFollowUp?.attributions ?? [];
+          const pendingTurnAttrs = this.takePendingTurnAttributions(vaultId);
+          const phase3Attributions = this.mergeAttributions(followUpAttrs, pendingTurnAttrs);
           const phase3Trigger =
-            phase3Attributions.length > 0 && pendingFollowUp
+            followUpAttrs.length > 0 && pendingFollowUp
               ? pendingFollowUp.trigger
-              : trigger;
-          if (pendingFollowUp && phase3Attributions.length > 0) {
-            this.queuedFollowUp.delete(vaultId);
+              : pendingTurnAttrs.length > 0
+                ? 'post_turn'
+                : trigger;
+          if (pendingFollowUp && followUpAttrs.length > 0) {
+            if (pendingFollowUp.trigger === 'manual') {
+              this.queuedFollowUp.set(vaultId, { trigger: 'manual', attributions: [] });
+            } else {
+              this.queuedFollowUp.delete(vaultId);
+            }
           }
           try {
             await this.stageAndCommitDirty(
@@ -1886,12 +1916,19 @@ export class NotesSyncService {
               phase3Attributions,
             );
           } catch (err) {
-            if (pendingFollowUp && phase3Attributions.length > 0) {
+            if (pendingFollowUp && followUpAttrs.length > 0) {
               const cur = this.queuedFollowUp.get(vaultId);
               this.queuedFollowUp.set(vaultId, {
-                trigger: cur?.trigger === 'manual' ? 'manual' : pendingFollowUp.trigger,
-                attributions: this.mergeAttributions(phase3Attributions, cur?.attributions ?? []),
+                trigger:
+                  cur?.trigger === 'manual' || pendingFollowUp.trigger === 'manual'
+                    ? 'manual'
+                    : pendingFollowUp.trigger,
+                attributions: this.mergeAttributions(followUpAttrs, cur?.attributions ?? []),
               });
+            }
+            if (pendingTurnAttrs.length > 0) {
+              const cur = this.pendingTurnAttributions.get(vaultId) ?? [];
+              this.pendingTurnAttributions.set(vaultId, this.mergeAttributions(pendingTurnAttrs, cur));
             }
             const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
             return {
@@ -2159,12 +2196,19 @@ export class NotesSyncService {
             : { ahead: 1, behind: 0 };
 
           if (ab.ahead > 0 || needsUpstream) {
-            // Capture the exact commit SHA and main branch inside locked Phase 3 and push
-            // an explicit `<headSha>:refs/heads/<branch>` refspec (never bare `HEAD`) so
-            // an unlocked Phase 4 push cannot push a different branch if a session runs
+            // Capture the exact commit SHA and destination branch ref inside locked
+            // Phase 3 (preferring the configured upstream merge ref so e.g. local
+            // `main` tracking `origin/master` pushes to `refs/heads/master`) and push
+            // an explicit `<headSha>:<destRef>` refspec (never bare `HEAD`) so an
+            // unlocked Phase 4 push cannot push a different branch if a session runs
             // `git checkout -b other` concurrently.
+            const destRef = await this.resolvePushDestRef(
+              vaultRealPath,
+              branch,
+              gitInfo.status.hasUpstream,
+            );
             pushPlan = {
-              argv: ['push', remoteName, `${headSha}:refs/heads/${branch}`],
+              argv: ['push', remoteName, `${headSha}:${destRef}`],
               setUpstreamBranch: needsUpstream ? branch : null,
             };
           }
@@ -3015,6 +3059,46 @@ export class NotesSyncService {
     return matches;
   }
 
+  private async resolvePushDestRef(
+    vaultRealPath: string,
+    branch: string,
+    hasUpstream: boolean,
+  ): Promise<string> {
+    if (hasUpstream) {
+      try {
+        const { stdout } = await this.runGit(vaultRealPath, [
+          'config',
+          '--get',
+          `branch.${branch}.merge`,
+        ]);
+        const mergeRef = stdout.trim();
+        if (mergeRef.startsWith('refs/heads/')) {
+          return mergeRef;
+        }
+      } catch {
+        // Fall back to `refs/heads/<branch>` when unset.
+      }
+    }
+    return `refs/heads/${branch}`;
+  }
+
+  private takePendingTurnAttributions(vaultId: string): SyncAttribution[] {
+    const items = this.pendingTurnAttributions.get(vaultId);
+    if (!items || items.length === 0) return [];
+    this.pendingTurnAttributions.delete(vaultId);
+    return items;
+  }
+
+  private removePendingCodingAttribution(vaultId: string, sessionId: string): void {
+    const items = this.pendingTurnAttributions.get(vaultId);
+    if (!items) return;
+    const remaining = items.filter(
+      (item) => !(item.kind === 'coding_agent' && item.sessionId === sessionId),
+    );
+    if (remaining.length === 0) this.pendingTurnAttributions.delete(vaultId);
+    else this.pendingTurnAttributions.set(vaultId, remaining);
+  }
+
   private async handleCodingSessionTurnComplete(sessionId: string): Promise<void> {
     if (this.stopped || !this.sessions) return;
     const session = this.sessions.get(sessionId);
@@ -3032,22 +3116,51 @@ export class NotesSyncService {
       (vault) => !directIds.has(vault.id) && this.deferredUntilIdle.has(vault.id),
     );
 
+    const codingAttribution: SyncAttribution = {
+      kind: 'coding_agent',
+      agentId: session.spec.agent,
+      agentDisplayName: session.spec.agentDisplayName,
+      sessionId: session.id,
+    };
+
+    // Synchronously record/queue the coding-agent attribution BEFORE the first
+    // `await` so an already-in-flight sync returning from unlocked `fetch` (or a
+    // new sync starting during `inspectLocalGit`) cannot beat this callback to
+    // Phase 3/Phase 1 and commit the agent's dirty files under human identity.
+    const activeSyncPromises: Array<Promise<unknown>> = [];
+    const idleDirectVaults: DocWorkspace[] = [];
+    for (const vault of directVaults) {
+      if (this.activeOps.has(vault.id)) {
+        activeSyncPromises.push(
+          this.syncVault(vault.id, 'post_turn', codingAttribution).catch((err) => {
+            this.logger?.debug?.({ err, vaultId: vault.id, sessionId }, 'post-turn coding sync skipped');
+          }),
+        );
+      } else {
+        const prev = this.pendingTurnAttributions.get(vault.id) ?? [];
+        this.pendingTurnAttributions.set(
+          vault.id,
+          this.mergeAttributions(prev, [codingAttribution]),
+        );
+        idleDirectVaults.push(vault);
+      }
+    }
+
     // Fan out per-vault syncs concurrently so one slow remote never delays sibling vaults.
     await Promise.allSettled([
-      ...directVaults.map(async (vault) => {
+      ...activeSyncPromises,
+      ...idleDirectVaults.map(async (vault) => {
         try {
           const vaultReal = await this.resolveValidatedVaultDir(vault);
           if ((await resolveGitDir(vaultReal)) === null) return;
           const gitInfo = await this.inspectLocalGit(vaultReal);
           if (gitInfo.status.dirtyCount === 0 && !this.deferredUntilIdle.has(vault.id)) return;
-          await this.syncVault(vault.id, 'post_turn', {
-            kind: 'coding_agent',
-            agentId: session.spec.agent,
-            agentDisplayName: session.spec.agentDisplayName,
-            sessionId: session.id,
-          });
+          this.removePendingCodingAttribution(vault.id, session.id);
+          await this.syncVault(vault.id, 'post_turn', codingAttribution);
         } catch (err) {
           this.logger?.debug?.({ err, vaultId: vault.id, sessionId }, 'post-turn coding sync skipped');
+        } finally {
+          this.removePendingCodingAttribution(vault.id, session.id);
         }
       }),
       ...deferredChildVaults.map((vault) => this.flushDeferredForVault(vault.id)),

@@ -2511,10 +2511,12 @@ is in `<gitdir>/info/exclude` and filtering out untracked gitignored paths via `
 `executeSync` never contend on remote-ref locks), runs `pull --rebase` (or `--ff-only` when ahead is
 0, or `git merge --no-ff --no-edit <upstream>` when unpushed local history contains a
 conflict-resolution or worktree merge commit so resolved conflicts never re-trigger when the remote
-advances even under global `merge.ff=only`), and pushes the explicit `<headSha>:refs/heads/<branch>`
-refspec captured inside locked Phase 3 (never bare `HEAD` while unlocked) on a configurable per-vault
+advances even under global `merge.ff=only`), and pushes the explicit `<headSha>:<destRef>` refspec
+(using the configured upstream merge ref `branch.<branch>.merge` when set, else `refs/heads/<branch>`)
+captured inside locked Phase 3 (never bare `HEAD` while unlocked) on a configurable per-vault
 interval (default `300 s`, `0` = manual/post-turn only), after coding-agent or Pocket Agent turns
-(attached or unattached) that touched the vault (fanned out concurrently across multiple vaults), and
+(attached or unattached) that touched the vault (recording coding-agent attributions synchronously
+before async status checks and fanning out concurrently across multiple vaults), and
 on manual **Sync now** (`POST /api/notes/vaults/:id/sync`), with a **Pause sync** toggle
 (`PATCH /api/notes/vaults/:id`). Every `git` call is argv-only (`execFile`), prepends
 `SAFE_GIT_CONFIG_ARGS` (`-c core.fsmonitor=false -c core.hooksPath=/dev/null`) plus
@@ -2529,10 +2531,12 @@ unset (Docker default), and re-validates the vault directory via `workspaces.res
 never inherit a released lock) and serializes PocketAgent-managed writers (editor saves, uploads,
 captures, brief/file/version/trash mutations, `PlannerChatService.undoTurn`, and instant direct file
 tools) against local working-tree sync phases (commit, rebase/merge/abort) — while releasing the lock
-across network `git fetch`/`git push` (consuming any `queuedFollowUp` agent attributions into Phase 3
-so turns finishing during `fetch` keep their agent author) and using a brief barrier rather than
-holding the lock across slow/non-file tools (`bash`, `export_pdf`, `sheet_edit`, `doc_edit`,
-`send_telegram_message`, `start_subagent_session`) so slow remotes or tool waits never stall editor
+across network `git fetch`/`git push` (consuming any queued/pending agent attributions into Phase 3
+while keeping a queued manual `"Sync now"` follow-up so it still runs a fresh `fetch`), using a brief
+barrier rather than holding the lock across slow vault-mutating tools (`bash`, `exec_command`,
+`export_pdf`, `sheet_edit`, `doc_edit`, `create_sheet`, `create_doc`), and leaving non-vault tools
+(`send_telegram_message`, `start_subagent_session`, `memory_save`, `update_*`, MCP tools) off
+`vaultWriteLock` altogether so slow remotes or tool waits never stall editor
 saves or trigger `503 lock_timeout` on quick captures (out-of-process external editors or terminal
 sessions writing during an in-place rebase remain an accepted limitation); `await notesSync.stop()`
 waits for in-flight git commands during shutdown. Agent-turn commits attribute the agent (`<agent>
@@ -4623,16 +4627,19 @@ These are load-bearing. Several were bugs first.
   `AsyncLocalStorage`) to serialize PocketAgent-managed writers (editor saves, uploads, captures,
   file/version/trash mutations, `PlannerChatService.undoTurn`, and instant direct file tools)
   against local sync/rebase phases while releasing across coalesced network `fetch`/`push` (consuming
-  any `queuedFollowUp` agent attributions into Phase 3 so turns finishing during `fetch` keep their
-  agent author) and using a brief barrier rather than holding the lock across slow/non-file tools
-  (`bash`, `export_pdf`, `sheet_edit`, `doc_edit`, `send_telegram_message`, `start_subagent_session`);
+  any queued/pending agent attributions into Phase 3 while preserving any queued manual `"Sync now"`
+  follow-up), using a brief barrier rather than holding the lock across slow vault-mutating tools
+  (`bash`, `exec_command`, `export_pdf`, `sheet_edit`, `doc_edit`, `create_sheet`, `create_doc`), and
+  leaving non-vault tools (`send_telegram_message`, `start_subagent_session`, `memory_save`,
+  `update_*`, MCP tools) off `vaultWriteLock` altogether;
   out-of-process external editors or terminal sessions writing concurrently during an in-place
   rebase remain an accepted limitation. Every git invocation runs with `SAFE_GIT_CONFIG_ARGS`
   (`core.fsmonitor=false`, `core.hooksPath=/dev/null`), `-c commit.gpgsign=false` on sync commands,
   and `buildBatchModeGitSshCommand` (preserving user `GIT_SSH_COMMAND` / `core.sshCommand` /
   `GIT_SSH` with `-o BatchMode=yes`). `assertNoForcePushArgv` rejects `-f`/`--force`/
   `--force-with-lease`/`+refspec`/`--all`/`--branches`/`--mirror`, and unlocked Phase 4 pushes only
-  the explicit `<headSha>:refs/heads/<branch>` refspec captured under the Phase 3 lock (never bare
+  the explicit `<headSha>:<destRef>` refspec (using `branch.<branch>.merge` when set, else
+  `refs/heads/<branch>`) captured under the Phase 3 lock (never bare
   `HEAD`, and only on the main vault checkout with `findWorktreeRoot(vaultRealPath) === null`).
   Rebase/merge conflicts abort immediately, pause sync, preserve both sides, and resolve via
   explicit per-file human/agent choices into a 2-parent merge commit (preserved by

@@ -153,15 +153,21 @@ describe('PA-190 (Notes 3): git sync engine, conflicts & opt-in worktrees', () =
 
   describe('pure helpers & hard invariants', () => {
     it('assertNoForcePushArgv rejects every force-push flag and +refspec', () => {
-      expect(() => assertNoForcePushArgv(['push', 'origin', 'HEAD'])).not.toThrow();
-      expect(() => assertNoForcePushArgv(['push', '-u', 'origin', 'HEAD'])).not.toThrow();
+      const sampleSha = '0123456789abcdef0123456789abcdef01234567';
+      expect(() =>
+        assertNoForcePushArgv(['push', 'origin', `${sampleSha}:refs/heads/main`]),
+      ).not.toThrow();
+      expect(() =>
+        assertNoForcePushArgv(['push', 'origin', `${sampleSha}:refs/heads/master`]),
+      ).not.toThrow();
 
       for (const bad of [
-        ['push', '-f', 'origin', 'HEAD'],
-        ['push', '--force', 'origin', 'HEAD'],
-        ['push', '--force-with-lease', 'origin', 'HEAD'],
-        ['push', '--force-with-lease=main:abc', 'origin', 'HEAD'],
-        ['push', '--force-if-includes', 'origin', 'HEAD'],
+        ['push', '-f', 'origin', `${sampleSha}:refs/heads/main`],
+        ['push', '--force', 'origin', `${sampleSha}:refs/heads/main`],
+        ['push', '--force-with-lease', 'origin', `${sampleSha}:refs/heads/main`],
+        ['push', '--force-with-lease=main:abc', 'origin', `${sampleSha}:refs/heads/main`],
+        ['push', '--force-if-includes', 'origin', `${sampleSha}:refs/heads/main`],
+        ['push', 'origin', `+${sampleSha}:refs/heads/main`],
         ['push', 'origin', '+HEAD:main'],
         ['push', '--all', 'origin'],
         ['push', '--branches', 'origin'],
@@ -2714,6 +2720,184 @@ describe('PA-190 (Notes 3): git sync engine, conflicts & opt-in worktrees', () =
       expect(syncStatus.state).toBe('idle');
       expect(typeof pulled).toBe('boolean');
       expect(fs.existsSync(path.join(vault.path, 'RemoteNew.md'))).toBe(true);
+    });
+  });
+
+  describe('round-4 review regressions (synchronous coding-turn attribution, upstream merge-ref push target & preserved manual follow-up)', () => {
+    it('queues coding-agent attribution synchronously inside handleCodingSessionTurnComplete before fetch returns (Round-4 Should-Fix #1)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      let fetchReady!: () => void;
+      const fetchEntered = new Promise<void>((r) => {
+        fetchReady = r;
+      });
+      let releaseFetch!: () => void;
+
+      const origRunGit = (t.context.notesSync as unknown as {
+        runGit: (cwd: string, argv: string[], opts?: unknown) => Promise<unknown>;
+      }).runGit.bind(t.context.notesSync);
+      let pauseFirstFetch = true;
+      const runGitSpy = vi
+        .spyOn(t.context.notesSync as unknown as { runGit: typeof origRunGit }, 'runGit')
+        .mockImplementation(async (cwd, argv, opts) => {
+          if (pauseFirstFetch && argv[0] === 'fetch') {
+            pauseFirstFetch = false;
+            fetchReady();
+            await new Promise<void>((r) => {
+              releaseFetch = r;
+            });
+          }
+          return origRunGit(cwd, argv, opts);
+        });
+
+      const syncPromise = t.context.notesSync.syncVault(vault.id, 'interval');
+      await fetchEntered;
+
+      // Coding session finishes its turn during unlocked `fetch`: invoke the real
+      // `handleCodingSessionTurnComplete` callback AND immediately release `fetch`
+      // on the exact same tick (before any async `git status` could complete!).
+      fs.writeFileSync(path.join(vault.path, 'CodingCallbackRace.md'), '# Written by Claude\n');
+      const getSessionSpy = vi.spyOn(t.context.sessions, 'get').mockReturnValue({
+        id: 'sess-r4-callback',
+        spec: { agent: 'claude', agentDisplayName: 'Claude', cwd: vault.path },
+      } as unknown as ReturnType<typeof t.context.sessions.get>);
+
+      const turnCompletePromise = (
+        t.context.notesSync as unknown as { handleCodingSessionTurnComplete: (id: string) => Promise<void> }
+      ).handleCodingSessionTurnComplete('sess-r4-callback');
+
+      // Release fetch immediately on the same synchronous turn!
+      releaseFetch();
+
+      const [syncStatus] = await Promise.all([syncPromise, turnCompletePromise]);
+      getSessionSpy.mockRestore();
+      runGitSpy.mockRestore();
+
+      expect(syncStatus.state).toBe('idle');
+      const logLine = git(vault.path, ['log', '-1', '--format=%an|%s', '--', 'CodingCallbackRace.md']);
+      expect(logLine).toBe(
+        'claude via PocketAgent|Notes update by Claude (session sess-r4-callback)',
+      );
+      expect(git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main'])).toContain(
+        'CodingCallbackRace.md',
+      );
+    });
+
+    it('pushes to the configured upstream merge ref when local and remote branch names differ (Round-4 Nit #3)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      // Rename local branch to `local-notes` while tracking `origin/main` (`branch.local-notes.merge = refs/heads/main`).
+      git(vault.path, ['branch', '-m', 'main', 'local-notes']);
+      expect(git(vault.path, ['config', '--get', 'branch.local-notes.merge'])).toBe('refs/heads/main');
+
+      const capturedPushArgvs: string[][] = [];
+      const origPush = t.context.notesSync.runSafeGitPush.bind(t.context.notesSync);
+      const pushSpy = vi
+        .spyOn(t.context.notesSync, 'runSafeGitPush')
+        .mockImplementation(async (cwd, argv) => {
+          capturedPushArgvs.push([...argv]);
+          return origPush(cwd, argv);
+        });
+
+      fs.writeFileSync(path.join(vault.path, 'RenamedBranchNote.md'), '# Upstream merge ref\n');
+      const status = await t.context.notesSync.syncVault(vault.id, 'manual');
+      pushSpy.mockRestore();
+
+      expect(status.state).toBe('idle');
+      expect(capturedPushArgvs).toHaveLength(1);
+      expect(capturedPushArgvs[0]?.[2]).toMatch(/^[0-9a-f]{40}:refs\/heads\/main$/);
+
+      // Remote MUST STILL have ONLY `refs/heads/main` (no stray `refs/heads/local-notes` created)!
+      const remoteHeads = git(fixture.bareRemote, ['for-each-ref', '--format=%(refname)', 'refs/heads']);
+      expect(remoteHeads.split('\n')).toEqual(['refs/heads/main']);
+      expect(git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main'])).toContain(
+        'RenamedBranchNote.md',
+      );
+    });
+
+    it('preserves a queued manual Sync now follow-up fetch even when Phase 3 consumes agent attributions (Round-4 Nit #4)', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+      const t = await createTestApp();
+      cleanups.push(t.cleanup);
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+
+      let fetchCalls = 0;
+      let firstFetchReady!: () => void;
+      const firstFetchEntered = new Promise<void>((r) => {
+        firstFetchReady = r;
+      });
+      let releaseFirstFetch!: () => void;
+
+      const origRunGit = (t.context.notesSync as unknown as {
+        runGit: (cwd: string, argv: string[], opts?: unknown) => Promise<unknown>;
+      }).runGit.bind(t.context.notesSync);
+      const runGitSpy = vi
+        .spyOn(t.context.notesSync as unknown as { runGit: typeof origRunGit }, 'runGit')
+        .mockImplementation(async (cwd, argv, opts) => {
+          if (argv[0] === 'fetch') {
+            fetchCalls += 1;
+            if (fetchCalls === 1) {
+              // Run the real first fetch first, THEN pause before returning so a remote commit
+              // pushed while paused is NOT seen by fetch #1 and requires fetch #2!
+              const res = await origRunGit(cwd, argv, opts);
+              firstFetchReady();
+              await new Promise<void>((r) => {
+                releaseFirstFetch = r;
+              });
+              return res;
+            }
+          }
+          return origRunGit(cwd, argv, opts);
+        });
+
+      const sync1 = t.context.notesSync.syncVault(vault.id, 'interval');
+      await firstFetchEntered;
+
+      // During fetch #1:
+      // 1. Agent writes a file and queues a post_turn attribution.
+      // 2. Human ALSO clicks manual "Sync now" (merged into queuedFollowUp with trigger: 'manual').
+      // 3. Peer B pushes a brand-new remote commit `AfterFetch1.md` after fetch #1 already ran!
+      fs.writeFileSync(path.join(vault.path, 'AgentWithManual.md'), '# Agent file\n');
+      void t.context.notesSync.syncVault(vault.id, 'post_turn', {
+        kind: 'pocket_agent',
+        agentName: 'Notes Helper',
+        chatId: 'chat-manual-preserve',
+        changedFiles: ['AgentWithManual.md'],
+      });
+      void t.context.notesSync.syncVault(vault.id, 'manual');
+
+      fs.writeFileSync(path.join(fixture.peerB, 'AfterFetch1.md'), '# Arrived after fetch 1\n');
+      git(fixture.peerB, ['add', 'AfterFetch1.md']);
+      git(fixture.peerB, ['commit', '-m', 'After fetch 1']);
+      git(fixture.peerB, ['push']);
+
+      releaseFirstFetch();
+      await sync1;
+
+      // The preserved manual follow-up MUST execute a second fetch and pull `AfterFetch1.md`!
+      await waitForCondition(
+        () => fetchCalls >= 2 && fs.existsSync(path.join(vault.path, 'AfterFetch1.md')),
+      );
+      runGitSpy.mockRestore();
+
+      expect(fetchCalls).toBeGreaterThanOrEqual(2);
+      const agentCommit = git(vault.path, ['log', '-1', '--format=%an|%s', '--', 'AgentWithManual.md']);
+      expect(agentCommit).toContain('Pocket Agent (Notes Helper)');
+      expect(agentCommit).toContain('chat-manual-preserve');
+      expect(fs.readFileSync(path.join(vault.path, 'AfterFetch1.md'), 'utf8')).toContain(
+        'Arrived after fetch 1',
+      );
     });
   });
 });
