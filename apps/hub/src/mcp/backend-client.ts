@@ -155,6 +155,11 @@ export class BackendMcpClient {
     this.verdicts.delete(hostId);
   }
 
+  /** Whether an era verdict is currently cached for `hostId` (used for read-only stale-verdict retries). */
+  hasCachedVerdict(hostId: string): boolean {
+    return this.verdicts.has(hostId);
+  }
+
   private async connect(target: BackendTarget, signal?: AbortSignal): Promise<Client> {
     const url = new URL(`${target.baseUrl.replace(/\/$/, '')}${MCP_SERVER_PATH}`);
     const transport = new StreamableHTTPClientTransport(url, {

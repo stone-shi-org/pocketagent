@@ -2754,30 +2754,37 @@ fleet note-write capability. On `/mcp`, `fleet_search_notes(query, hosts?, vault
 (`'search_notes'` added to `BACKEND_TOOL_ALLOWLIST` in `apps/hub/src/mcp/backend-client.ts`) using
 the existing PA-134/169 per-host `pam_` dispatch token (`ensureDispatchTokenForIdentity`), governed
 by PA-169's `scopedRegistry` and `hostRefusal` so a host-narrowed client token never dials a
-disallowed host. Each host call runs inside a dedicated, smaller `DispatchLimiter`
+disallowed host. Each host call runs inside a dedicated, FIFO-queued `DispatchLimiter`
 (`notesSearchLimiter`, `HUB_MAX_CONCURRENT_NOTES_SEARCHES = 4`,
-`HUB_MAX_NOTES_SEARCHES_PER_HOST = 2`, isolated from `context.limiter` so multi-host searches never
-starve `dispatch_*`/`wait` or PA-171 webhook dispatches and vice versa) with its own short
-`AbortController` timeout (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS = 5_000`), returning `{ results,
-unsupported, errors, hostsSearched, notice }` so a dead or older host never fails the call:
-`isSearchNotesUnsupportedError` (strictly scoped to the `search_notes` call site so
-`BackendMcpClient` still clears stale era verdicts and preserves original error codes/text for every
-other tool) classifies structured HTTP `404` or MCP unknown-`search_notes` errors (`-32601` /
-`-32602` tool-not-found / `isError` unknown-tool text) as `unsupported` rather than `errors` (the
-PA-70/133 probe-not-version rule). Normalized `[0, 1]` scores (`clampScore`, aligned across
-keyword-only and embedding-enabled vaults via PA-192's `combineCrossVaultScore`) are merged via
-`mergeFleetNoteResults` with a fair per-host cap (`floor(limit/H)` guaranteed share → `ceil(limit/H)`
-score-ordered expansion → unused-slot backfill → final score sort) so one large vault cannot crowd
-out smaller hosts; every hit carries `host`, `hostLabel`, `vaultId`, `vault`, `path`, and a
-Hub-origin deep link `/#/h/<hostId>/notes/<vaultId>/<path>`. On `/mcp`, matching outer backend file
-fences (`<<<FILE …>>>`) are unwrapped from snippets and **every** host-supplied free-text field
-(`snippet`, `location`, `path`, `vault`, `vaultsSearched[].name`, `vaultsSearched[].degradedReason`,
-`errors[].error`, `unsupported[].reason`, `hostsSearched[].reason`) is fenced with
-`fenceHostText(hostId, ...)` plus `FENCE_NOTICE`. For the browser UI, `POST /api/hub/notes/search`
-(`apps/hub/src/routes/notes.ts`, gated strictly by the Hub browser cookie session + CSRF, rejecting
-`phm_` tokens with `401`) fans out to each bound host's `POST /api/notes/search` with its `pah_`
-credential using the same merge, cap, timeout, `notesSearchLimiter`, and 404→`unsupported` rules. On
-the frontend, `HubNotesSearch.tsx`
+`HUB_MAX_NOTES_SEARCHES_PER_HOST = 2`, `HUB_NOTES_SEARCH_MAX_QUEUED = 32`, with each search capped
+at `HUB_NOTES_SEARCH_WORKERS_PER_REQUEST = 2` workers so one multi-host search never occupies every
+global slot, isolated from `context.limiter` so multi-host searches never starve `dispatch_*`/`wait`
+or PA-171 webhook dispatches and vice versa) with its own short `AbortController` timeout
+(`DEFAULT_NOTES_SEARCH_TIMEOUT_MS = 5_000`, reporting a distinct `"Hub notes search is busy"` error
+if a waiter times out before acquiring a slot rather than blaming the host), returning `{ results,
+unsupported, errors, hostsSearched, notice }` so a dead or older host never fails the call: when a
+cached era verdict existed before the call and triggers a protocol/era rejection (`-32601` /
+`-32022` / HTTP 400 `Server not initialized`), read-only `search_notes` retries once after
+`BackendMcpClient` clears the stale verdict before `isSearchNotesUnsupportedError` (strictly scoped
+to the `search_notes` call site so `BackendMcpClient` still clears stale era verdicts and preserves
+original error codes/text for every other tool) classifies structured HTTP `404` or MCP
+unknown-`search_notes` errors (`-32601` / `-32602` tool-not-found / `isError` unknown-tool text) as
+`unsupported` rather than `errors` (the PA-70/133 probe-not-version rule). Normalized `[0, 1]`
+scores (`clampScore`, aligned across keyword-only and embedding-enabled vaults via PA-192's
+`combineCrossVaultScore`) are merged via `mergeFleetNoteResults` with a fair per-host cap
+(`floor(limit/H)` guaranteed share → `ceil(limit/H)` score-ordered expansion → unused-slot backfill
+→ final score sort) so one large vault cannot crowd out smaller hosts; every hit carries `host`,
+`hostLabel`, plain hex `vaultId` (strictly matching `SAFE_VAULT_ID_RE`, documented as the field to
+reuse in follow-up `vaults` filters), `vault`, `path`, and a Hub-origin deep link
+`/#/h/<hostId>/notes/<vaultId>/<path>`. On `/mcp`, matching outer backend file fences
+(`<<<FILE …>>>`) are unwrapped from snippets and **every** host-supplied text field (`snippet`,
+`location`, `path`, `vault`, `deepLink`, non-hex `vaultId`/`vaultsSearched[].id`,
+`vaultsSearched[].name`, `vaultsSearched[].degradedReason`, `errors[].error`,
+`unsupported[].reason`, `hostsSearched[].reason`) is fenced with `fenceHostText(hostId, ...)` plus
+`FENCE_NOTICE`. For the browser UI, `POST /api/hub/notes/search` (`apps/hub/src/routes/notes.ts`,
+gated strictly by the Hub browser cookie session + CSRF, rejecting `phm_` tokens with `401`) fans
+out to each bound host's `POST /api/notes/search` with its `pah_` credential using the same merge,
+cap, timeout, `notesSearchLimiter`, and 404→`unsupported` rules. On the frontend, `HubNotesSearch.tsx`
 powers both the compact search box on the Notes home in Hub mode (`NotesSection` in single-host view,
 shared once above the host groups in all-hosts view, hidden in standalone mode) and the dedicated
 `#/hub/notes` search page (`HubNotesSearchPage.tsx`, reachable from the Hub sidebar, `HubPage`,
@@ -4714,17 +4721,22 @@ These are load-bearing. Several were bugs first.
   host-narrowed client token never dials disallowed hosts. The PA-135 catalog grep in
   `apps/hub/tests/fleet-mcp-tools.test.ts` asserts that no fleet note-write/edit/delete tool or
   write field exists in the Hub `/mcp` catalog or `BACKEND_TOOL_ALLOWLIST`. Every host-supplied
-  free-text field returned over `/mcp` (`snippet`, `location`, `path`, `vault`,
-  `vaultsSearched[].name`, `vaultsSearched[].degradedReason`, `errors[].error`,
-  `unsupported[].reason`, `hostsSearched[].reason`) is fenced with `fenceHostText` (unwrapping any
-  matching outer backend file fence from snippets first); `isSearchNotesUnsupportedError` runs only
-  at the `search_notes` call site (preserving `BackendMcpClient` era-verdict resets and original
-  error messages for every other tool) to classify structured HTTP 404 or MCP unknown-tool responses
-  into `unsupported` rather than `errors` (probe-not-version, PA-70/133); every fan-out runs through
-  a dedicated, smaller `notesSearchLimiter` (`HUB_MAX_CONCURRENT_NOTES_SEARCHES = 4`,
-  `HUB_MAX_NOTES_SEARCHES_PER_HOST = 2`, never consuming Hub `dispatch_*`/`wait` slots) with a short
-  per-host timeout (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS`); and `POST /api/hub/notes/search` is strictly
-  browser-session + CSRF only (rejecting `phm_` tokens with `401`). Asserted in
+  text field returned over `/mcp` (`snippet`, `location`, `path`, `vault`, `deepLink`, non-hex
+  `vaultId`/`vaultsSearched[].id`, `vaultsSearched[].name`, `vaultsSearched[].degradedReason`,
+  `errors[].error`, `unsupported[].reason`, `hostsSearched[].reason`) is fenced with `fenceHostText`
+  (unwrapping any matching outer backend file fence from snippets first; strict hex `dws_…` / UUID
+  `vaultId` stays plain for reuse in follow-up `vaults` filters); read-only `search_notes` retries
+  once after clearing a stale cached era verdict before `isSearchNotesUnsupportedError` (strictly
+  scoped to the `search_notes` call site so `BackendMcpClient` preserves era-verdict resets and
+  original error messages for every other tool) classifies structured HTTP 404 or MCP unknown-tool
+  responses into `unsupported` rather than `errors` (probe-not-version, PA-70/133); every fan-out
+  runs through a dedicated FIFO-queued `notesSearchLimiter` (`HUB_MAX_CONCURRENT_NOTES_SEARCHES = 4`,
+  `HUB_MAX_NOTES_SEARCHES_PER_HOST = 2`, `HUB_NOTES_SEARCH_MAX_QUEUED = 32`, capped at
+  `HUB_NOTES_SEARCH_WORKERS_PER_REQUEST = 2` workers per search so one query never fills every slot,
+  never consuming Hub `dispatch_*`/`wait` slots) with a short per-host timeout
+  (`DEFAULT_NOTES_SEARCH_TIMEOUT_MS`, distinguishing busy-slot timeouts from unreachable hosts); and
+  `POST /api/hub/notes/search` is strictly browser-session + CSRF only (rejecting `phm_` tokens with
+  `401`). Asserted in
   `apps/hub/tests/fleet-notes-search.test.ts`, `apps/hub/tests/fleet-mcp-tools.test.ts`,
   `apps/hub/tests/fleet-mcp-gate.test.ts`, `apps/web/src/hosts/host-status.test.ts`,
   `apps/web/src/hooks/useHashRoute.test.ts`, `apps/web/src/hosts/hub-view.test.ts`,

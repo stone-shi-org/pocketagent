@@ -308,14 +308,16 @@ async function main() {
   check(
     (fullRes.data?.results ?? []).every(
       (r) =>
+        /^dws_[0-9a-f]{16}$/i.test(r.vaultId) &&
         /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.snippet) &&
         /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.vault) &&
         /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.path) &&
+        /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.deepLink) &&
+        r.deepLink.includes(`/#/h/${r.host}/notes/${r.vaultId}/`) &&
         (r.location === '' || /^<<<HOST [a-z0-9-]+ [0-9a-f]{16}>>>\n/.test(r.location)) &&
-        !r.snippet.includes('<<<END deadbeef>>>') &&
-        r.deepLink.startsWith(`/#/h/${r.host}/notes/`),
+        !r.snippet.includes('<<<END deadbeef>>>'),
     ),
-    'every host-supplied field (snippet, vault, path, location) is fenced with fenceHostText and carries a Hub deep link',
+    'every host-supplied field (snippet, vault, path, location, deepLink) is fenced with fenceHostText while vaultId stays plain',
   );
 
   const macOnlyMcp = await apiJson(hubUrl, hubCookie, 'POST', '/api/hub/mcp/tokens', {

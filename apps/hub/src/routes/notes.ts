@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { HubNotesSearchRequest } from '@pocketagent/protocol';
 import {
+  HUB_NOTES_SEARCH_WORKERS_PER_REQUEST,
   HostNotesSearchUnsupportedError,
   runFleetNotesSearch,
   searchHostWithVaultSubset,
@@ -46,7 +47,7 @@ export const hubNotesRoutes: FastifyPluginAsync<{ timeoutMs?: number }> = async 
         vaults: parsed.data.vaults,
         limit: parsed.data.limit,
         timeoutMs: opts.timeoutMs,
-        maxConcurrency: notesSearchLimiter.maxTotal,
+        maxConcurrency: Math.min(HUB_NOTES_SEARCH_WORKERS_PER_REQUEST, notesSearchLimiter.maxTotal),
         signal: abort.signal,
         fenceHostFields: false,
         searchHost: async (row, params, signal) => {

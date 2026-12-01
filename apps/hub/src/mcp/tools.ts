@@ -27,8 +27,11 @@ import {
   DEFAULT_FLEET_NOTES_SEARCH_LIMIT,
   HUB_MAX_CONCURRENT_NOTES_SEARCHES,
   HUB_MAX_NOTES_SEARCHES_PER_HOST,
+  HUB_NOTES_SEARCH_MAX_QUEUED,
+  HUB_NOTES_SEARCH_WORKERS_PER_REQUEST,
   HostNotesSearchUnsupportedError,
   MAX_FLEET_NOTES_SEARCH_LIMIT,
+  isSearchNotesEraRejectionError,
   isSearchNotesUnsupportedError,
   runFleetNotesSearch,
   searchHostWithVaultSubset,
@@ -114,51 +117,135 @@ export interface DispatchLimiterOptions {
   readonly maxTotal?: number;
   readonly maxPerHost?: number;
   readonly kindLabel?: string;
+  /**
+   * When > 0, callers that hit `maxTotal` or `maxPerHost` wait in FIFO order
+   * (bounded by `maxQueued` and optional `signal` abort) instead of failing
+   * immediately. Left at 0 (fail-fast) for Hub dispatch/wait so PA-171's
+   * `remoteCapRefusal` still triggers promptly.
+   */
+  readonly maxQueued?: number;
+}
+
+interface LimiterWaiter {
+  readonly hostId: string;
+  readonly acquire: () => void;
+  readonly abort: (err: Error) => void;
 }
 
 /**
- * Counts work in flight per host and overall. A refusal names the cap, so the
- * model can wait on what it already started instead of retrying blind.
+ * Counts work in flight per host and overall. Fail-fast by default (for
+ * dispatch/wait), or bounded-FIFO-queued when `maxQueued > 0` (for Notes
+ * search fan-out so concurrent searches wait briefly instead of erroring).
  */
 export class DispatchLimiter {
   readonly maxTotal: number;
   readonly maxPerHost: number;
+  readonly maxQueued: number;
   private readonly kindLabel: string;
   private total = 0;
   private readonly perHost = new Map<string, number>();
+  private readonly waiters: LimiterWaiter[] = [];
 
   constructor(opts: DispatchLimiterOptions = {}) {
     this.maxTotal = opts.maxTotal ?? HUB_MAX_CONCURRENT_DISPATCHES;
     this.maxPerHost = opts.maxPerHost ?? HUB_MAX_DISPATCHES_PER_HOST;
+    this.maxQueued = opts.maxQueued ?? 0;
     this.kindLabel = opts.kindLabel ?? 'dispatch or wait';
   }
 
-  async run<T>(hostId: string, fn: () => Promise<T>): Promise<T> {
-    const mine = this.perHost.get(hostId) ?? 0;
-    if (this.total >= this.maxTotal) {
-      throw new Error(
-        `The Hub already has ${this.maxTotal} ${this.kindLabel} calls in flight. Wait for one to finish first.`,
-      );
-    }
-    if (mine >= this.maxPerHost) {
-      throw new Error(
-        `The Hub already has ${this.maxPerHost} ${this.kindLabel} calls in flight to ${hostId}. Wait for one to finish first.`,
-      );
-    }
+  private canAcquire(hostId: string): boolean {
+    return this.total < this.maxTotal && (this.perHost.get(hostId) ?? 0) < this.maxPerHost;
+  }
+
+  private claimSlot(hostId: string): void {
     this.total += 1;
-    this.perHost.set(hostId, mine + 1);
+    this.perHost.set(hostId, (this.perHost.get(hostId) ?? 0) + 1);
+  }
+
+  private releaseSlot(hostId: string): void {
+    this.total -= 1;
+    const left = (this.perHost.get(hostId) ?? 1) - 1;
+    if (left > 0) this.perHost.set(hostId, left);
+    else this.perHost.delete(hostId);
+    this.drainWaiters();
+  }
+
+  private drainWaiters(): void {
+    for (let i = 0; i < this.waiters.length; ) {
+      if (this.total >= this.maxTotal) return;
+      const waiter = this.waiters[i]!;
+      if (this.canAcquire(waiter.hostId)) {
+        this.waiters.splice(i, 1);
+        this.claimSlot(waiter.hostId);
+        waiter.acquire();
+      } else {
+        i += 1;
+      }
+    }
+  }
+
+  async run<T>(hostId: string, fn: () => Promise<T>, opts?: { signal?: AbortSignal }): Promise<T> {
+    if (opts?.signal?.aborted) {
+      throw opts.signal.reason instanceof Error
+        ? opts.signal.reason
+        : new Error(`Hub ${this.kindLabel} was cancelled before starting.`);
+    }
+
+    if (this.canAcquire(hostId)) {
+      this.claimSlot(hostId);
+    } else if (this.maxQueued <= 0) {
+      const mine = this.perHost.get(hostId) ?? 0;
+      if (this.total >= this.maxTotal) {
+        throw new Error(
+          `The Hub already has ${this.maxTotal} ${this.kindLabel} calls in flight. Wait for one to finish first.`,
+        );
+      }
+      throw new Error(
+        `The Hub already has ${mine >= this.maxPerHost ? this.maxPerHost : this.maxTotal} ${this.kindLabel} calls in flight to ${hostId}. Wait for one to finish first.`,
+      );
+    } else {
+      if (this.waiters.length >= this.maxQueued) {
+        throw new Error(
+          `Hub ${this.kindLabel} is busy (${this.maxTotal} in flight, ${this.maxQueued} queued). Try again shortly.`,
+        );
+      }
+      await new Promise<void>((resolve, reject) => {
+        const signal = opts?.signal;
+        const onAbort = (): void => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          const reason = signal?.reason;
+          reject(reason instanceof Error ? reason : new Error(`Hub ${this.kindLabel} is busy. Try again shortly.`));
+        };
+        const waiter: LimiterWaiter = {
+          hostId,
+          acquire: () => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          abort: (err) => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        this.waiters.push(waiter);
+      });
+    }
+
     try {
       return await fn();
     } finally {
-      this.total -= 1;
-      const left = (this.perHost.get(hostId) ?? 1) - 1;
-      if (left > 0) this.perHost.set(hostId, left);
-      else this.perHost.delete(hostId);
+      this.releaseSlot(hostId);
     }
   }
 
   inFlight(): number {
     return this.total;
+  }
+
+  queued(): number {
+    return this.waiters.length;
   }
 }
 
@@ -166,6 +253,7 @@ export function createNotesSearchLimiter(): DispatchLimiter {
   return new DispatchLimiter({
     maxTotal: HUB_MAX_CONCURRENT_NOTES_SEARCHES,
     maxPerHost: HUB_MAX_NOTES_SEARCHES_PER_HOST,
+    maxQueued: HUB_NOTES_SEARCH_MAX_QUEUED,
     kindLabel: 'notes search',
   });
 }
@@ -1156,8 +1244,10 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
     description:
       'Read-only search across Notes vaults on every allowed host behind this Hub (fans out to each host’s ' +
       'search_notes, merges normalized [0,1] scores with a per-host cap so one big vault cannot crowd out the rest, ' +
-      'and returns host, vault, path, Hub deepLink, and fenced untrusted-data snippets). A host without Notes search ' +
-      'is reported under unsupported rather than errors; one dead host never fails the call. Strictly read-only.',
+      'and returns host, plain vaultId, plus <<<HOST …>>>-fenced vault, path, location, snippet, and Hub deepLink). ' +
+      'Reuse the plain vaultId (from results[].vaultId or hostsSearched[].vaultsSearched[].id) in the vaults filter ' +
+      'for follow-up queries. A host without Notes search is reported under unsupported rather than errors; one dead ' +
+      'host never fails the call. Strictly read-only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1177,7 +1267,9 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
           type: 'array',
           items: { type: 'string', minLength: 1, maxLength: 200 },
           maxItems: 50,
-          description: 'Optional subset of vault names or ids to search on each host; omit for all vaults.',
+          description:
+            'Optional subset of vault ids (preferred: reuse plain results[].vaultId or hostsSearched[].vaultsSearched[].id) ' +
+            'or vault names to search on each host; omit for all vaults.',
         },
         limit: {
           type: 'integer',
@@ -1215,7 +1307,7 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
         ...(vaults && vaults.length > 0 ? { vaults } : {}),
         limit,
         timeoutMs: deps.notesSearchTimeoutMs,
-        maxConcurrency: searchLimiter.maxTotal,
+        maxConcurrency: Math.min(HUB_NOTES_SEARCH_WORKERS_PER_REQUEST, searchLimiter.maxTotal),
         signal: ctx.signal,
         fenceHostFields: true,
         searchHost: async (row, params, signal, timeoutMs) => {
@@ -1230,18 +1322,28 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
             throw err;
           }
           return searchHostWithVaultSubset(params, async (subsetVaults) => {
+            const callArgs = {
+              query: params.query,
+              ...(subsetVaults ? { vaults: subsetVaults } : {}),
+              limit: params.limit,
+            };
+            const hadCachedVerdict = deps.client.hasCachedVerdict(target.hostId);
+            const invoke = () => deps.client.call(target, 'search_notes', callArgs, { depth: ctx.depth, signal, timeoutMs });
             try {
-              return await deps.client.call(
-                target,
-                'search_notes',
-                {
-                  query: params.query,
-                  ...(subsetVaults ? { vaults: subsetVaults } : {}),
-                  limit: params.limit,
-                },
-                { depth: ctx.depth, signal, timeoutMs },
-              );
-            } catch (err) {
+              return await invoke();
+            } catch (firstErr) {
+              // Read-only stale-verdict recovery: if a cached era verdict caused a
+              // protocol/era rejection (e.g. -32601 after a backend downgrade or
+              // restart), `BackendMcpClient.call` just cleared that verdict. Retry
+              // once with a fresh probe before classifying as `unsupported`.
+              let err: unknown = firstErr;
+              if (hadCachedVerdict && isSearchNotesEraRejectionError(firstErr) && !signal.aborted) {
+                try {
+                  return await invoke();
+                } catch (retryErr) {
+                  err = retryErr;
+                }
+              }
               if (isSearchNotesUnsupportedError(err)) {
                 throw new HostNotesSearchUnsupportedError(
                   `${row.label} does not support Notes search (upgrade host).`,

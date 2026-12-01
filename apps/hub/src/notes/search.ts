@@ -44,9 +44,16 @@ export const MAX_FLEET_NOTES_SEARCH_LIMIT = 50;
 /** Separate smaller ceiling for Notes search so fan-out never starves dispatch/wait slots. */
 export const HUB_MAX_CONCURRENT_NOTES_SEARCHES = 4;
 export const HUB_MAX_NOTES_SEARCHES_PER_HOST = 2;
+/**
+ * Cap one search's worker pool strictly below `HUB_MAX_CONCURRENT_NOTES_SEARCHES`
+ * so a single search over 4+ hosts never occupies every global search slot at once.
+ */
+export const HUB_NOTES_SEARCH_WORKERS_PER_REQUEST = 2;
+/** Maximum queued per-host search tasks before refusing with a busy notice. */
+export const HUB_NOTES_SEARCH_MAX_QUEUED = 32;
 
 export interface HostDispatchLimiter {
-  run<T>(hostId: string, fn: () => Promise<T>): Promise<T>;
+  run<T>(hostId: string, fn: () => Promise<T>, opts?: { signal?: AbortSignal }): Promise<T>;
 }
 
 /** Raised by a host runner when probing reveals the host lacks Notes search (404 / unknown tool). */
@@ -82,6 +89,31 @@ function isSearchNotesUnknownToolCause(err: unknown, visited = new Set<unknown>(
   if (e.code === -32602 && UNKNOWN_SEARCH_NOTES_TOOL_RE.test(message)) return true;
   if (e.cause && isSearchNotesUnknownToolCause(e.cause, visited)) return true;
   return false;
+}
+
+function isEraRejectionCause(err: unknown, visited = new Set<unknown>()): boolean {
+  if (!err || typeof err !== 'object' || visited.has(err)) return false;
+  visited.add(err);
+  const e = err as { code?: unknown; status?: unknown; data?: { status?: unknown }; cause?: unknown };
+  const message = err instanceof Error ? err.message : String(err);
+  if (e.code === -32601 || e.code === -32022) return true;
+  const status = e.status ?? e.data?.status ?? e.code;
+  if (status === 400 && /server not initialized/i.test(message)) return true;
+  if (/server not initialized/i.test(message)) return true;
+  if (e.cause && isEraRejectionCause(e.cause, visited)) return true;
+  return false;
+}
+
+/**
+ * True when a failed `BackendMcpClient.call` error matches a protocol/era
+ * rejection (`-32601` MethodNotFound, `-32022`, or HTTP 400 `Server not
+ * initialized`). For read-only `search_notes`, when a cached verdict existed
+ * prior to the call (and was just cleared by `BackendMcpClient`), callers retry
+ * once on a fresh probe before classifying the host as `unsupported`.
+ */
+export function isSearchNotesEraRejectionError(err: unknown): boolean {
+  if (!(err instanceof BackendMcpError) || err.code !== 'unreachable') return false;
+  return isEraRejectionCause(err.cause ?? err);
 }
 
 /**
@@ -131,7 +163,7 @@ export interface FleetNotesSearchOptions {
   readonly limit?: number | undefined;
   /** Short per-host timeout in ms (default `DEFAULT_NOTES_SEARCH_TIMEOUT_MS`). */
   readonly timeoutMs?: number | undefined;
-  /** Maximum concurrent host calls in the worker pool (defaults to `HUB_MAX_CONCURRENT_NOTES_SEARCHES`). */
+  /** Maximum concurrent host calls in the worker pool (defaults to `HUB_NOTES_SEARCH_WORKERS_PER_REQUEST`). */
   readonly maxConcurrency?: number | undefined;
   /** Caller abort signal (e.g. client disconnected). */
   readonly signal?: AbortSignal | undefined;
@@ -379,7 +411,14 @@ function selectTargetRows(
   };
 }
 
-const SAFE_OPAQUE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+/**
+ * Strict hex-only vault ID check (`dws_<16hex>` emitted by PocketAgent, or
+ * standard UUID) so word-like prompt-injection strings can never pass through
+ * `vaultId` or `vaultsSearched[].id` unfenced, while genuine vault IDs remain
+ * plain and directly reusable in follow-up `vaults` filters.
+ */
+const SAFE_VAULT_ID_RE =
+  /^(?:dws_[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const SAFE_HEX_VERSION_RE = /^[0-9a-f]{1,128}$/i;
 
 function normalizeHostHits(row: HubHostRow, rawResults: unknown): HubNotesSearchHit[] {
@@ -440,7 +479,7 @@ function normalizeHostHits(row: HubHostRow, rawResults: unknown): HubNotesSearch
 function fenceHitForMcp(hit: HubNotesSearchHit): HubNotesSearchHit {
   return {
     ...hit,
-    vaultId: SAFE_OPAQUE_ID_RE.test(hit.vaultId) ? hit.vaultId : fenceHostText(hit.host, hit.vaultId),
+    vaultId: SAFE_VAULT_ID_RE.test(hit.vaultId) ? hit.vaultId : fenceHostText(hit.host, hit.vaultId),
     vault: fenceHostText(hit.host, hit.vault),
     path: fenceHostText(hit.host, hit.path),
     version:
@@ -449,6 +488,7 @@ function fenceHitForMcp(hit: HubNotesSearchHit): HubNotesSearchHit {
         : fenceHostText(hit.host, hit.version),
     location: hit.location.length > 0 ? fenceHostText(hit.host, hit.location) : '',
     snippet: fenceHostText(hit.host, hit.snippet),
+    deepLink: fenceHostText(hit.host, hit.deepLink),
   };
 }
 
@@ -466,7 +506,7 @@ function normalizeVaultSummaries(
     if (fenceHostFields) {
       out.push({
         ...v,
-        id: SAFE_OPAQUE_ID_RE.test(v.id) ? v.id : fenceHostText(hostId, v.id),
+        id: SAFE_VAULT_ID_RE.test(v.id) ? v.id : fenceHostText(hostId, v.id),
         name: fenceHostText(hostId, v.name),
         degradedReason: v.degradedReason !== null ? fenceHostText(hostId, v.degradedReason) : null,
       });
@@ -481,49 +521,78 @@ function normalizeVaultSummaries(
   return out;
 }
 
-async function runWithHostTimeout<T>(
-  fn: (signal: AbortSignal) => Promise<T>,
-  timeoutMs: number,
-  hostLabel: string,
-  parentSignal?: AbortSignal,
-): Promise<T> {
+async function runHostWithLimiterAndTimeout<T>(opts: {
+  limiter: HostDispatchLimiter;
+  hostId: string;
+  hostLabel: string;
+  timeoutMs: number;
+  parentSignal?: AbortSignal;
+  fn: (signal: AbortSignal) => Promise<T>;
+}): Promise<T> {
   const controller = new AbortController();
   let timedOut = false;
+  let acquired = false;
+  const durationLabel = opts.timeoutMs >= 1000 ? `${opts.timeoutMs / 1000}s` : `${opts.timeoutMs}ms`;
+  const timeoutMessage = (): string =>
+    acquired
+      ? `${opts.hostLabel} did not answer within ${durationLabel}.`
+      : `Hub notes search is busy; ${opts.hostLabel} did not get a slot within ${durationLabel}. Try again shortly.`;
+
   const onParentAbort = (): void => {
-    controller.abort(parentSignal?.reason);
+    controller.abort(opts.parentSignal?.reason);
   };
-  if (parentSignal) {
-    if (parentSignal.aborted) {
-      controller.abort(parentSignal.reason);
+  if (opts.parentSignal) {
+    if (opts.parentSignal.aborted) {
+      controller.abort(opts.parentSignal.reason);
     } else {
-      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      opts.parentSignal.addEventListener('abort', onParentAbort, { once: true });
     }
   }
 
-  let timer: NodeJS.Timeout | undefined;
+  let rejectAbort: ((err: Error) => void) | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  abortPromise.catch(() => undefined);
+
+  const onControllerAbort = (): void => {
+    const reason = controller.signal.reason;
+    rejectAbort?.(reason instanceof Error ? reason : new Error(timeoutMessage()));
+  };
+  if (controller.signal.aborted) {
+    onControllerAbort();
+  } else {
+    controller.signal.addEventListener('abort', onControllerAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(timeoutMessage()));
+  }, opts.timeoutMs);
+  timer.unref?.();
+
   try {
-    return await Promise.race([
-      fn(controller.signal),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          const seconds = timeoutMs >= 1000 ? `${timeoutMs / 1000}s` : `${timeoutMs}ms`;
-          const timeoutErr = new Error(`${hostLabel} did not answer within ${seconds}.`);
-          controller.abort(timeoutErr);
-          reject(timeoutErr);
-        }, timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
+    return await opts.limiter.run(
+      opts.hostId,
+      () => {
+        acquired = true;
+        // Race inside `limiter.run` so `releaseSlot()` always runs before this
+        // helper settles on timeout (preventing transient leaked in-flight counts).
+        const work = opts.fn(controller.signal);
+        work.catch(() => undefined);
+        return Promise.race([work, abortPromise]);
+      },
+      { signal: controller.signal },
+    );
   } catch (err) {
     if (timedOut) {
-      const seconds = timeoutMs >= 1000 ? `${timeoutMs / 1000}s` : `${timeoutMs}ms`;
-      throw new Error(`${hostLabel} did not answer within ${seconds}.`);
+      throw new Error(timeoutMessage());
     }
     throw err;
   } finally {
-    if (timer) clearTimeout(timer);
-    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    clearTimeout(timer);
+    controller.signal.removeEventListener('abort', onControllerAbort);
+    if (opts.parentSignal) opts.parentSignal.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -556,7 +625,7 @@ export async function runFleetNotesSearch(opts: FleetNotesSearchOptions): Promis
 
   const maxConcurrency = Math.max(
     1,
-    Math.min(rows.length || 1, Math.floor(opts.maxConcurrency ?? HUB_MAX_CONCURRENT_NOTES_SEARCHES)),
+    Math.min(rows.length || 1, Math.floor(opts.maxConcurrency ?? HUB_NOTES_SEARCH_WORKERS_PER_REQUEST)),
   );
   let nextIndex = 0;
 
@@ -567,24 +636,24 @@ export async function runFleetNotesSearch(opts: FleetNotesSearchOptions): Promis
       if (idx >= rows.length) return;
       const row = rows[idx]!;
       try {
-        const payload = await opts.limiter.run(row.id, () =>
-          runWithHostTimeout(
-            (signal) =>
-              opts.searchHost(
-                row,
-                {
-                  query,
-                  ...(normalizedVaults ? { vaults: normalizedVaults } : {}),
-                  limit,
-                },
-                signal,
-                timeoutMs,
-              ),
-            timeoutMs,
-            row.label,
-            opts.signal,
-          ),
-        );
+        const payload = await runHostWithLimiterAndTimeout({
+          limiter: opts.limiter,
+          hostId: row.id,
+          hostLabel: row.label,
+          timeoutMs,
+          parentSignal: opts.signal,
+          fn: (signal) =>
+            opts.searchHost(
+              row,
+              {
+                query,
+                ...(normalizedVaults ? { vaults: normalizedVaults } : {}),
+                limit,
+              },
+              signal,
+              timeoutMs,
+            ),
+        });
         const normalizedHits = normalizeHostHits(row, payload.results);
         hitsByHost.set(row.id, normalizedHits);
         const vaultsSearched = normalizeVaultSummaries(row.id, payload.vaultsSearched, opts.fenceHostFields);
