@@ -1,7 +1,8 @@
 /**
  * Pure state-decision and lifecycle helpers for preserving unsaved note edits
  * and conflict drafts across note switches, renames, browser Back/Forward,
- * reloads, pagehide, and tab unmounts (PA-188 / PA-189).
+ * failed saves, reloads, pagehide, bfcache restores, and tab unmounts
+ * (PA-188 / PA-189).
  */
 
 export interface UnsavedEditorSnapshot {
@@ -19,12 +20,109 @@ export interface PendingFlushPayload {
   baseVersion: string;
 }
 
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export type StashedDraftReason = 'conflict' | 'in_flight_save' | 'save_failed';
+
+export interface StashedNoteDraft {
+  path: string;
+  content: string;
+  baseVersion: string | null;
+  reason: StashedDraftReason;
+  savedAt: number;
+}
+
+const DRAFT_RECOVERY_PREFIX = 'pa:notes:draft-recovery:';
+
 /**
  * Chromium/WebKit reject `fetch(..., { keepalive: true })` requests whose body
  * exceeds 64 KiB (65,536 bytes). Leave headroom so `pagehide` only attempts
  * `keepalive` when the serialized JSON fits reliably.
  */
 export const KEEPALIVE_SAFE_PAYLOAD_BYTES = 60_000;
+
+function defaultSessionStorage(): StorageLike | null {
+  try {
+    return typeof window !== 'undefined' && window.sessionStorage ? window.sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function stashedDraftStorageKey(vaultId: string, notePath: string): string {
+  return `${DRAFT_RECOVERY_PREFIX}${encodeURIComponent(vaultId)}:${encodeURIComponent(notePath)}`;
+}
+
+/**
+ * Persists an unflushable local draft (active conflict, interrupted in-flight
+ * save, or failed unmount flush) into `sessionStorage` so reopening the note
+ * recovers the user's edits instead of losing them silently.
+ */
+export function stashUnsavedDraft(
+  vaultId: string,
+  draft: StashedNoteDraft,
+  storage: StorageLike | null = defaultSessionStorage(),
+): boolean {
+  if (!storage || !vaultId || !draft.path) return false;
+  try {
+    storage.setItem(stashedDraftStorageKey(vaultId, draft.path), JSON.stringify(draft));
+    return true;
+  } catch {
+    // QuotaExceededError or restricted storage — best effort only.
+    return false;
+  }
+}
+
+/** Reads a previously stashed recovery draft for `(vaultId, notePath)`, or `null`. */
+export function readStashedDraft(
+  vaultId: string,
+  notePath: string,
+  storage: StorageLike | null = defaultSessionStorage(),
+): StashedNoteDraft | null {
+  if (!storage || !vaultId || !notePath) return null;
+  try {
+    const raw = storage.getItem(stashedDraftStorageKey(vaultId, notePath));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StashedNoteDraft>;
+    if (
+      typeof parsed.path !== 'string' ||
+      typeof parsed.content !== 'string' ||
+      typeof parsed.savedAt !== 'number' ||
+      (parsed.reason !== 'conflict' &&
+        parsed.reason !== 'in_flight_save' &&
+        parsed.reason !== 'save_failed')
+    ) {
+      return null;
+    }
+    return {
+      path: parsed.path,
+      content: parsed.content,
+      baseVersion: typeof parsed.baseVersion === 'string' ? parsed.baseVersion : null,
+      reason: parsed.reason,
+      savedAt: parsed.savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Clears any recovery stash entry for `(vaultId, notePath)`. */
+export function clearStashedDraft(
+  vaultId: string,
+  notePath: string | null | undefined,
+  storage: StorageLike | null = defaultSessionStorage(),
+): void {
+  if (!storage || !vaultId || !notePath) return;
+  try {
+    storage.removeItem(stashedDraftStorageKey(vaultId, notePath));
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
 
 /** True when the open note has unsaved local edits, a conflict draft, or an active save. */
 export function hasUnsavedEditorState(snap: UnsavedEditorSnapshot): boolean {
@@ -43,7 +141,8 @@ export type LeaveNoteAction =
  * Decides what must happen before leaving or replacing the currently open note:
  * - Active conflict draft: never silently discard; ask the user to confirm.
  * - Dirty draft (e.g. inside the 800 ms autosave debounce window) or in-flight
- *   save: flush the save first and proceed only if it succeeds.
+ *   save: flush the save first and proceed only if it succeeds (or let the user
+ *   choose "Discard & leave" if the save fails).
  * - Clean state: proceed immediately.
  */
 export function decideLeaveNoteAction(snap: UnsavedEditorSnapshot): LeaveNoteAction {
@@ -93,8 +192,8 @@ export type ExternalNavigationDecision =
  * - Active conflict banner: never silently discard; bounce back to `prevPath`
  *   and prompt for confirmation.
  * - Dirty draft or in-flight save: flush via normal `runSave()` (no 64 KiB
- *   keepalive limit; 409/network errors surface visibly) and bounce back to
- *   `prevPath` if saving fails.
+ *   keepalive limit; 409/network errors surface visibly), bounce back to
+ *   `prevPath`, and offer "Discard & leave" if saving fails.
  */
 export function decideExternalNavigationAction(
   snap: UnsavedEditorSnapshot,
@@ -108,6 +207,31 @@ export function decideExternalNavigationAction(
     return { kind: 'flush_then_load_or_bounce', prevPath: snap.path };
   }
   return { kind: 'load_next' };
+}
+
+export type DiskSyncReconcileAction =
+  | { kind: 'unchanged' }
+  | { kind: 'mark_saved_matches_disk' }
+  | { kind: 'conflict_modified' }
+  | { kind: 'reload_clean' };
+
+/**
+ * Decides how `syncActiveNoteWithDisk` (called on SSE reconnect, `vault_resync`,
+ * and `pageshow` bfcache restore) reconciles disk state with the open editor.
+ *
+ * When `latest.content === snap.draft` (e.g. a `pagehide` keepalive save
+ * succeeded before bfcache freeze), reconcile cleanly to `saved` instead of
+ * raising a false conflict banner.
+ */
+export function decideDiskSyncReconcile(
+  snap: Pick<UnsavedEditorSnapshot, 'draft' | 'savedContent' | 'version' | 'hasConflict'>,
+  latest: { version: string; content: string },
+): DiskSyncReconcileAction {
+  if (snap.version && latest.version === snap.version) return { kind: 'unchanged' };
+  const isDirty = snap.draft !== snap.savedContent || snap.hasConflict;
+  if (!isDirty) return { kind: 'reload_clean' };
+  if (latest.content === snap.draft) return { kind: 'mark_saved_matches_disk' };
+  return { kind: 'conflict_modified' };
 }
 
 /**
@@ -154,6 +278,7 @@ export interface ExternalNavigationParams {
   clearActive: () => void;
   bounceToPrev: (prevPath: string) => void;
   promptDiscardConflict: (nextPath: string | null) => void;
+  promptDiscardFailedSave?: (nextPath: string | null) => void;
 }
 
 /**
@@ -175,6 +300,7 @@ export async function executeExternalNoteNavigation(
     if (params.isSuperseded()) return 'superseded';
     if (!ok) {
       params.bounceToPrev(decision.prevPath);
+      params.promptDiscardFailedSave?.(params.nextPath);
       return 'bounced_save_failed';
     }
   }
@@ -219,24 +345,87 @@ export function flushPendingDraftOnPageHide(
 }
 
 /**
- * Component-unmount handler used by `NotesVaultPage`: sends a normal (non-
- * `keepalive`) save so large (>64 KiB) edits persist and failures reach
- * `onApiError`.
+ * Component-unmount handler used by `NotesVaultPage`:
+ * - Active conflict draft: preserves the draft in `sessionStorage` recovery stash.
+ * - Active in-flight save with dirty draft: preserves the draft in `sessionStorage`
+ *   so edits aren't lost if the in-flight save fails or more typing occurred; reopening
+ *   the note silently clears the stash if the server already has identical content.
+ * - Pending non-conflicted draft: sends a normal (non-`keepalive`) save so large
+ *   (>64 KiB) edits persist; if the save rejects, stashes the draft for recovery and
+ *   forwards the error to `onApiError`.
  */
 export function flushPendingDraftOnUnmount(
   snap: UnsavedEditorSnapshot,
   opts: {
+    vaultId?: string;
+    storage?: StorageLike | null;
     cancelDebounce: () => void;
     saveNormal: (payload: PendingFlushPayload) => Promise<unknown>;
     onApiError: (err: unknown) => void;
+    onDraftPreserved?: (reason: StashedDraftReason) => void;
   },
 ): Promise<boolean> {
   opts.cancelDebounce();
+  const storage = opts.storage === undefined ? defaultSessionStorage() : opts.storage;
+
+  if (snap.path && snap.hasConflict) {
+    if (opts.vaultId) {
+      stashUnsavedDraft(
+        opts.vaultId,
+        {
+          path: snap.path,
+          content: snap.draft,
+          baseVersion: snap.version,
+          reason: 'conflict',
+          savedAt: Date.now(),
+        },
+        storage,
+      );
+    }
+    opts.onDraftPreserved?.('conflict');
+    return Promise.resolve(false);
+  }
+
+  if (snap.path && snap.inFlightSave && snap.draft !== snap.savedContent) {
+    if (opts.vaultId) {
+      stashUnsavedDraft(
+        opts.vaultId,
+        {
+          path: snap.path,
+          content: snap.draft,
+          baseVersion: snap.version,
+          reason: 'in_flight_save',
+          savedAt: Date.now(),
+        },
+        storage,
+      );
+    }
+    opts.onDraftPreserved?.('in_flight_save');
+    return Promise.resolve(false);
+  }
+
   const payload = unmountFlushPayload(snap);
   if (!payload) return Promise.resolve(false);
   return opts.saveNormal(payload).then(
-    () => true,
+    () => {
+      if (opts.vaultId) clearStashedDraft(opts.vaultId, payload.path, storage);
+      return true;
+    },
     (err) => {
+      if (opts.vaultId) {
+        stashUnsavedDraft(
+          opts.vaultId,
+          {
+            path: payload.path,
+            content: payload.content,
+            baseVersion: payload.baseVersion,
+            reason: 'save_failed',
+            savedAt: Date.now(),
+          },
+          storage,
+        );
+        opts.onDraftPreserved?.('save_failed');
+      }
       opts.onApiError(err);
       return false;
     },

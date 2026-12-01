@@ -281,7 +281,12 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
-  app.post('/api/notes/vaults/:id/note', async (request, reply) => {
+  // Notes up to 5 MiB (`MAX_EDITABLE_NOTE_BYTES`) can be opened and edited; raise
+  // Fastify's JSON body limit above 5 MiB (+ JSON escaping overhead) so saving
+  // large notes never fails with 413.
+  const NOTE_WRITE_BODY_LIMIT = 8 * 1024 * 1024;
+
+  app.post('/api/notes/vaults/:id/note', { bodyLimit: NOTE_WRITE_BODY_LIMIT }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = CreateNoteRequest.safeParse(request.body);
     if (!parsed.success) {
@@ -297,7 +302,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
-  app.put('/api/notes/vaults/:id/note', async (request, reply) => {
+  app.put('/api/notes/vaults/:id/note', { bodyLimit: NOTE_WRITE_BODY_LIMIT }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = SaveNoteRequest.safeParse(request.body);
     if (!parsed.success) {

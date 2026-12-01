@@ -411,16 +411,36 @@ function isDisposableOsMetadataFileName(name: string): boolean {
   return lower === '.ds_store' || lower === 'thumbs.db';
 }
 
+/** Maximum UTF-8 size of a note editable through the Notes read/create/save APIs (5 MiB). */
+export const MAX_EDITABLE_NOTE_BYTES = 5 * 1024 * 1024;
+
 /**
- * True when any path segment in `relPath` is a protected/ignored workspace
- * metadata segment (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`, etc.).
+ * Strictly identifies protected repository/vault/app metadata segments
+ * (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`) that must be hard-refused
+ * across file tools, note routes, and sync. Unlike `isIgnoredEntryName`, this
+ * does NOT refuse normal non-metadata files such as `draft.md~` or `node_modules/`.
+ */
+export function isProtectedMetadataSegment(name: string): boolean {
+  if (!name || name === '.' || name === '..') return false;
+  const lower = name.toLowerCase();
+  return (
+    lower === '.git' ||
+    lower === '.obsidian' ||
+    lower === '.worktrees' ||
+    lower.startsWith('.pocketagent')
+  );
+}
+
+/**
+ * True when any path segment in `relPath` is a protected workspace metadata
+ * segment (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`).
  */
 export function isProtectedWorkspacePath(relPath: string): boolean {
   if (!relPath) return false;
   const normalized = relPath.replace(/\\/g, '/');
   for (const part of normalized.split('/')) {
     if (!part) continue;
-    if (isIgnoredEntryName(part)) return true;
+    if (isProtectedMetadataSegment(part)) return true;
   }
   return false;
 }
@@ -462,6 +482,9 @@ function assertNotHiddenNotePath(relPath: string): void {
   }
   if (isHiddenWorkspacePath(relPath)) {
     throw new DocWorkspaceValidationError(`Access to hidden vault path is not allowed: ${relPath}`);
+  }
+  if (relPath.replace(/\\/g, '/').split('/').some((part) => Boolean(part) && isIgnoredEntryName(part))) {
+    throw new DocWorkspaceValidationError(`Access to ignored vault path is not allowed: ${relPath}`);
   }
 }
 
@@ -959,6 +982,80 @@ export class DocWorkspaceService {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Resolves all registered document workspaces/vaults that either contain
+   * `realSearchRoot` or live inside `realSearchRoot` ONCE per tool invocation,
+   * pre-compiling each workspace's `.gitignore` matcher so `grep_files`,
+   * `find_files`, and `list_dir` avoid per-line `realpathSync`/`.gitignore` I/O
+   * while still protecting vaults even when a search starts in a parent folder.
+   */
+  createSearchFilter(realSearchRoot: string): {
+    containingWorkspace: DocWorkspace | null;
+    hasRelevantWorkspaces: boolean;
+    shouldExclude: (candidateAbsPath: string, isDir?: boolean) => boolean;
+  } {
+    const searchRoot = path.resolve(realSearchRoot);
+    let containingWorkspace: DocWorkspace | null = null;
+    const relevant: Array<{
+      workspace: DocWorkspace;
+      realRoot: string;
+      isGitIgnored: (relPosixPath: string, isDir: boolean) => boolean;
+    }> = [];
+
+    for (const ws of this.list()) {
+      let wsRealRoot: string;
+      try {
+        wsRealRoot = fs.realpathSync(ws.path);
+      } catch {
+        continue;
+      }
+      const searchInsideWs = isContained(wsRealRoot, searchRoot);
+      const wsInsideSearch = !searchInsideWs && isContained(searchRoot, wsRealRoot);
+      if (searchInsideWs && !containingWorkspace) {
+        containingWorkspace = ws;
+      }
+      if (searchInsideWs || wsInsideSearch) {
+        relevant.push({
+          workspace: ws,
+          realRoot: wsRealRoot,
+          isGitIgnored: loadWorkspaceGitignoreMatcher(wsRealRoot),
+        });
+      }
+    }
+
+    return {
+      containingWorkspace,
+      hasRelevantWorkspaces: relevant.length > 0,
+      shouldExclude: (candidateAbsPath: string, isDir?: boolean): boolean => {
+        if (relevant.length === 0) return false;
+        const resolved = path.resolve(candidateAbsPath);
+        for (const entry of relevant) {
+          if (!isContained(entry.realRoot, resolved)) continue;
+          const rel = path.relative(entry.realRoot, resolved).split(path.sep).filter(Boolean).join('/');
+          // The vault/workspace root directory itself stays visible when listing its parent folder.
+          if (!rel) return false;
+          const parts = rel.split('/');
+          if (parts.some((p) => isProtectedMetadataSegment(p) || isIgnoredEntryName(p))) {
+            return true;
+          }
+          let entryIsDir = isDir;
+          if (entryIsDir === undefined) {
+            try {
+              entryIsDir = fs.lstatSync(resolved).isDirectory();
+            } catch {
+              entryIsDir = false;
+            }
+          }
+          if (entry.isGitIgnored(rel, entryIsDir)) {
+            return true;
+          }
+          return false;
+        }
+        return false;
+      },
+    };
   }
 
   /**
@@ -2466,7 +2563,7 @@ export class DocWorkspaceService {
           continue;
         }
         if (!relPath || seenFiles.has(relPath) || seenDirs.has(relPath)) continue;
-        if (isProtectedWorkspacePath(relPath)) continue;
+        if (isProtectedWorkspacePath(relPath) || relPath.split('/').some((p) => isIgnoredEntryName(p))) continue;
         if (ws.kind === 'notes' && isHiddenWorkspacePath(relPath)) continue;
         const absPath = path.join(realRoot, ...relPath.split('/'));
         const relCheck = path.relative(realRoot, absPath);
@@ -4530,9 +4627,8 @@ export class DocWorkspaceService {
     if (!relPath) throw new DocWorkspaceValidationError('File path is required');
     const stat = fs.lstatSync(absPath);
     if (!stat.isFile()) throw new DocWorkspaceValidationError('Requested path is not a file');
-    const maxNoteBytes = 5 * 1024 * 1024;
-    if (stat.size > maxNoteBytes) {
-      throw new DocWorkspaceValidationError(`File exceeds maximum editable size (${maxNoteBytes} bytes)`);
+    if (stat.size > MAX_EDITABLE_NOTE_BYTES) {
+      throw new DocWorkspaceValidationError(`File exceeds maximum editable size (${MAX_EDITABLE_NOTE_BYTES} bytes)`);
     }
 
     const row = await this.ensureFileFresh(workspaceId, relPath);
@@ -4583,6 +4679,9 @@ export class DocWorkspaceService {
     actor: DocMutationActor = 'user',
   ): Promise<NoteDocumentResponse> {
     this.assertVersionStoreAvailable(workspaceId);
+    if (Buffer.byteLength(content, 'utf8') > MAX_EDITABLE_NOTE_BYTES) {
+      throw new DocWorkspaceValidationError(`Note exceeds maximum editable size (${MAX_EDITABLE_NOTE_BYTES} bytes)`);
+    }
     const { absPath, relPath } = this.resolveCreatablePath(workspaceId, relPathRaw);
     return this.withFileLock(workspaceId, relPath, async () => {
       if (fs.existsSync(absPath)) {
@@ -4647,6 +4746,9 @@ export class DocWorkspaceService {
   ): Promise<SaveNoteResponse> {
     const { relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
     if (!relPath) throw new DocWorkspaceValidationError('File path is required');
+    if (Buffer.byteLength(content, 'utf8') > MAX_EDITABLE_NOTE_BYTES) {
+      throw new DocWorkspaceValidationError(`Note exceeds maximum editable size (${MAX_EDITABLE_NOTE_BYTES} bytes)`);
+    }
 
     return this.withFileLock(workspaceId, relPath, async () => {
       // Re-resolve inside the lock in case a concurrent rename/delete occurred while waiting.
@@ -7273,7 +7375,10 @@ export class DocWorkspaceService {
       if (!query || pathIgnored) continue;
 
       const isDisallowedNotePath = (relPath: string): boolean =>
-        isHiddenWorkspacePath(relPath) || isProtectedWorkspacePath(relPath) || isGitIgnored(relPath, false);
+        isHiddenWorkspacePath(relPath) ||
+        isProtectedWorkspacePath(relPath) ||
+        relPath.split('/').some((p) => isIgnoredEntryName(p)) ||
+        isGitIgnored(relPath, false);
 
       const tagPaths = tagFilter
         ? this.findMatchingPathsForTag(ws.id, tagFilter, pathFilter, kindFilter)

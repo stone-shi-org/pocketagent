@@ -44,7 +44,7 @@ import { readMcpOwnedWork } from '../db/index.js';
 import { tmuxSessionScopeSliceProblem, type Config } from '../config/index.js';
 import { findSystemdRun } from '../backends/systemd-scope.js';
 import { isObsidianPath } from '../notes/obsidian-config.js';
-import { isProtectedWorkspacePath } from '../doc-workspaces/index.js';
+import { isProtectedMetadataSegment, isProtectedWorkspacePath } from '../doc-workspaces/index.js';
 import {
   SETTINGS_FIELDS,
   dtoKeyFor,
@@ -76,7 +76,6 @@ import {
 } from '../sheets/runner.js';
 import type { SheetCellEditInput, SheetDiffPayload } from '../sheets/sheet-worker.js';
 import {
-  isIgnoredEntryName,
   wrapUntrustedFileFence,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
@@ -2153,23 +2152,31 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         // build output stop drowning real matches), skips binary files, and
         // much faster on a large tree.
         bin = rg;
-        argv = [
-          '--line-number',
-          '--no-heading',
-          '--color=never',
-          '--hidden',
-          '--glob',
-          '!.git',
-          '--glob',
-          '!.obsidian',
-          '--glob',
-          '!.worktrees',
-          '--glob',
-          '!.pocketagent*',
-        ];
+        argv = ['--line-number', '--no-heading', '--color=never', '--hidden'];
         if (args.caseInsensitive === true) argv.push('--ignore-case');
         if (args.literal === true) argv.push('--fixed-strings');
         if (glob) argv.push('--glob', glob);
+        // Always place metadata exclusions AFTER any user-supplied `filePattern`:
+        // ripgrep evaluates `--glob` rules in order (later rules override earlier
+        // ones), so `filePattern: '*'` must never re-include `.git/` or `.obsidian/`.
+        argv.push(
+          '--glob',
+          '!.git',
+          '--glob',
+          '!.git/**',
+          '--glob',
+          '!.obsidian',
+          '--glob',
+          '!.obsidian/**',
+          '--glob',
+          '!.worktrees',
+          '--glob',
+          '!.worktrees/**',
+          '--glob',
+          '!.pocketagent*',
+          '--glob',
+          '!.pocketagent*/**',
+        );
         if (context > 0) argv.push('--context', String(context));
         argv.push('-e', pattern, '.');
       } else {
@@ -2207,27 +2214,31 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
       let lines = result.stdout.split('\n').filter((l) => l.length > 0);
 
-      // PA-142 / PA-188: When searching inside any registered document workspace
-      // or notes vault (even cross-workspace from another chat), filter out
-      // ignored/protected metadata paths and also search derived document text.
-      const grepDocMatch = deps.docWorkspaces?.findContainingWorkspace(real) ?? null;
-      if (deps.docWorkspaces && grepDocMatch) {
-        lines = lines.filter((line) => {
-          if (line === '--') return true;
-          const m = /^(?:\.\/)?(.+?)(?::\d+:|-\d+-)/.exec(line);
-          let filePart: string | null = m?.[1] ?? null;
-          if (!filePart) {
-            const colonIdx = line.indexOf(':');
-            if (colonIdx > 0) filePart = line.slice(0, colonIdx).replace(/^\.\//, '');
-          }
-          if (!filePart) return true;
-          const parts = filePart.split('/');
-          if (parts.some((p) => isIgnoredEntryName(p))) return false;
+      // PA-142 / PA-188: Resolve doc workspaces containing OR contained within
+      // `real` once per call (no per-line realpathSync/gitignore reads), always
+      // strip protected metadata paths (`.git`, `.obsidian`, `.worktrees`,
+      // `.pocketagent*`) even from a parent folder, and search derived text when
+      // searching inside a document workspace.
+      const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
+      lines = lines.filter((line) => {
+        if (line === '--') return true;
+        const m = /^(?:\.\/)?(.+?)(?::\d+:|-\d+-)/.exec(line);
+        let filePart: string | null = m?.[1] ?? null;
+        if (!filePart) {
+          const colonIdx = line.indexOf(':');
+          if (colonIdx > 0) filePart = line.slice(0, colonIdx).replace(/^\.\//, '');
+        }
+        if (!filePart) return true;
+        const parts = filePart.split('/');
+        if (parts.some((p) => isProtectedMetadataSegment(p))) return false;
+        if (searchFilter?.hasRelevantWorkspaces) {
           const fullLinePath = path.join(real, filePart);
-          if (deps.docWorkspaces!.isProtectedPath(fullLinePath)) return false;
-          if (deps.docWorkspaces!.isIgnoredInWorkspace(fullLinePath)) return false;
-          return true;
-        });
+          if (searchFilter.shouldExclude(fullLinePath, false)) return false;
+        }
+        return true;
+      });
+
+      if (deps.docWorkspaces && searchFilter?.containingWorkspace) {
         try {
           const flags = args.caseInsensitive === true ? 'i' : '';
           const escaped =
@@ -2248,7 +2259,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             searchRegex,
             globMatcher,
             MAX_SEARCH_RESULTS,
-            grepDocMatch.workspace.id,
+            searchFilter.containingWorkspace.id,
           );
           lines.push(...derivedHits);
         } catch {
@@ -2333,19 +2344,18 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const name = fd ? 'fd' : 'find';
       if (result.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
       if (result.code !== 0) return `${name} failed: ${truncate(result.stderr || result.stdout, 500)}`;
-      const inDocWorkspace = Boolean(
-        deps.docWorkspaces && deps.docWorkspaces.findContainingWorkspace(real),
-      );
+      const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
       const lines = result.stdout
         .split('\n')
         .filter((l) => l.length > 0)
         .map((l) => path.join(real, l.replace(/^\.\//, '').replace(/^\.$/, '')))
         .filter((fullPath) => {
-          if (!inDocWorkspace || !deps.docWorkspaces) return true;
           const relParts = path.relative(real, fullPath).split(path.sep).filter(Boolean);
-          if (relParts.some((p) => isIgnoredEntryName(p))) return false;
-          if (deps.docWorkspaces.isProtectedPath(fullPath)) return false;
-          return !deps.docWorkspaces.isIgnoredInWorkspace(fullPath);
+          if (relParts.some((p) => isProtectedMetadataSegment(p))) return false;
+          if (searchFilter?.hasRelevantWorkspaces) {
+            return !searchFilter.shouldExclude(fullPath);
+          }
+          return true;
         });
       if (lines.length === 0) return 'No files found.';
       const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 200;
@@ -2382,16 +2392,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const stat = await fs.stat(real);
       if (!stat.isDirectory()) return { content: `${requested} is not a directory.`, isError: true };
       const rawEntries = await fs.readdir(real, { withFileTypes: true });
-      const inDocWorkspace = Boolean(
-        deps.docWorkspaces && deps.docWorkspaces.findContainingWorkspace(real),
-      );
-      const entries = inDocWorkspace
-        ? rawEntries.filter((e) => {
-            if (isIgnoredEntryName(e.name)) return false;
-            const entryAbs = path.join(real, e.name);
-            if (deps.docWorkspaces?.isProtectedPath(entryAbs)) return false;
-            return !deps.docWorkspaces?.isIgnoredInWorkspace(entryAbs);
-          })
+      const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
+      const entries = searchFilter?.containingWorkspace
+        ? rawEntries.filter((e) => !searchFilter.shouldExclude(path.join(real, e.name), e.isDirectory()))
         : rawEntries;
       if (entries.length === 0) return '(empty directory)';
       const names = entries
@@ -5508,6 +5511,10 @@ function runArgvCommand(
  * installed after boot is picked up after a restart.
  */
 const executableCache = new Map<string, string | null>();
+/** Test-only hook to clear the cached PATH lookup for `rg`/`fd` when tests override `process.env.PATH`. */
+export function resetExecutableCacheForTests(): void {
+  executableCache.clear();
+}
 async function findExecutableOnPath(names: readonly string[]): Promise<string | null> {
   const key = names.join('|');
   if (executableCache.has(key)) return executableCache.get(key)!;

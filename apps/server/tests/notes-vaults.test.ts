@@ -16,6 +16,7 @@ import {
   PLANNER_TOOLS,
   TOOL_INTEGRATION_DISABLED,
   findPlannerTool,
+  resetExecutableCacheForTests,
   type PlannerToolDeps,
 } from '../src/planner/tools.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
@@ -1023,27 +1024,95 @@ describe('Notes Vaults (PA-188)', () => {
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_IGNORED');
 
-    // Also exercise the `grep -r` fallback when `rg` is absent from PATH.
+    // Regression (Round-3 Must Fix #1): register the parent folder (`rootsDir`) as a project
+    // workspace; running `grep_files` or `find_files` from that parent folder with
+    // `filePattern: '*'` (or `filePattern: 'config'`) must NEVER leak Vault B's `.git/config`,
+    // `.obsidian/`, `.worktrees/`, `.pocketagent*`, or gitignored files — for BOTH attached
+    // and unattached chats!
+    await t.context.workspaces.add(rootsDir);
+    const unattachedDeps: PlannerToolDeps = {
+      ...depsAttachedToA,
+      docWorkspaceId: null,
+      docWorkspacePath: null,
+    };
+    for (const activeDeps of [depsAttachedToA, unattachedDeps]) {
+      for (const filePattern of ['*', 'config']) {
+        const parentGrep = await runTool(
+          'grep_files',
+          { path: rootsDir, pattern: 'CROSS_WS_', filePattern },
+          activeDeps,
+        );
+        expect(parentGrep.isError).toBe(false);
+        if (filePattern === '*') {
+          expect(parentGrep.output).toContain('CROSS_WS_PUBLIC_MARKER');
+        }
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_GIT_TOKEN');
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_OBSIDIAN');
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_WORKTREE');
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_IGNORED');
+      }
+      const parentFind = await runTool('find_files', { path: rootsDir, namePattern: '*' }, activeDeps);
+      expect(parentFind.isError).toBe(false);
+      expect(parentFind.output).toContain('public.md');
+      expect(parentFind.output).not.toContain('/.git/');
+      expect(parentFind.output).not.toContain('/.obsidian');
+      expect(parentFind.output).not.toContain('/.worktrees');
+      expect(parentFind.output).not.toContain('/.pocketagent-internal');
+      expect(parentFind.output).not.toContain('/IgnoredDir');
+    }
+
+    // Exercise the REAL `grep -r` fallback when `rg` is absent from PATH (resetting
+    // `executableCache` so cached `rg` is not reused, and asserting the `grep` wrapper
+    // actually executed!).
     const binWithoutRg = path.join(fixtureDir, 'bin-no-rg');
     fs.mkdirSync(binWithoutRg, { recursive: true });
     const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
     if (grepBin) {
-      fs.symlinkSync(grepBin, path.join(binWithoutRg, 'grep'));
+      const grepRanMarker = path.join(fixtureDir, 'grep-fallback-ran.txt');
+      fs.writeFileSync(
+        path.join(binWithoutRg, 'grep'),
+        `#!/bin/sh\necho ran >> '${grepRanMarker}'\nexec '${grepBin}' "$@"\n`,
+        { mode: 0o755 },
+      );
       const origPath = process.env.PATH;
       process.env.PATH = binWithoutRg;
+      resetExecutableCacheForTests();
       try {
-        const fallbackGrep = await runTool('grep_files', { path: vaultB.path, pattern: 'CROSS_WS_' }, depsAttachedToA);
-        expect(fallbackGrep.isError).toBe(false);
-        expect(fallbackGrep.output).toContain('CROSS_WS_PUBLIC_MARKER');
-        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_GIT_TOKEN');
-        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_OBSIDIAN');
-        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_WORKTREE');
-        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
-        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_IGNORED');
+        for (const searchRoot of [vaultB.path, rootsDir]) {
+          const fallbackGrep = await runTool(
+            'grep_files',
+            { path: searchRoot, pattern: 'CROSS_WS_', filePattern: '*' },
+            depsAttachedToA,
+          );
+          expect(fallbackGrep.isError).toBe(false);
+          expect(fallbackGrep.output).toContain('CROSS_WS_PUBLIC_MARKER');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_GIT_TOKEN');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_OBSIDIAN');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_WORKTREE');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_IGNORED');
+        }
+        expect(fs.existsSync(grepRanMarker)).toBe(true);
       } finally {
         process.env.PATH = origPath;
+        resetExecutableCacheForTests();
       }
     }
+
+    // Regression (Round-3 Should Fix #2): non-metadata files (`draft.md~`, `node_modules/n.md`)
+    // in a doc workspace must NOT be falsely refused by `isProtectedWorkspacePath`.
+    fs.writeFileSync(path.join(wsADir, 'draft.md~'), 'backup note\n');
+    fs.mkdirSync(path.join(wsADir, 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(wsADir, 'node_modules', 'n.md'), 'pkg note\n');
+    expect((await runTool('read_file', { path: path.join(wsADir, 'draft.md~') }, depsAttachedToA)).isError).toBe(false);
+    expect((await runTool('read_file', { path: path.join(wsADir, 'node_modules', 'n.md') }, depsAttachedToA)).isError).toBe(
+      false,
+    );
+    expect(
+      (await runTool('write_file', { path: path.join(wsADir, 'draft.md~'), content: 'updated backup\n' }, depsAttachedToA))
+        .isError,
+    ).toBe(false);
 
     // rmdir({ recursive: true }) on a normal subfolder of Vault B from a chat attached to Workspace A
     // must route through Vault B's trash-safe deleteFile rather than raw fs.rm.
@@ -1237,5 +1306,47 @@ describe('Notes Vaults (PA-188)', () => {
       if (origCapture === undefined) delete process.env.PA_TEST_SSH_CAPTURE;
       else process.env.PA_TEST_SSH_CAPTURE = origCapture;
     }
+  });
+
+  it('allows creating and saving notes over 1 MiB (up to the 5 MiB editable cap) without hitting 413', async () => {
+    const createVaultRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Large Note Vault',
+      parentDir: rootsDir,
+      folderName: 'large-note-vault',
+    });
+    expect(createVaultRes.statusCode).toBe(201);
+    const vault = createVaultRes.json<NoteVaultInfo>();
+
+    // Create a ~1.8 MiB note (exceeds Fastify's default 1 MiB bodyLimit).
+    const initialBody = `# Huge Note\n\n${'A'.repeat(1_800_000)}\n`;
+    const createdRes = await post(`/api/notes/vaults/${vault.id}/note`, {
+      path: 'Huge.md',
+      content: initialBody,
+    });
+    expect(createdRes.statusCode).toBe(201);
+    const created = createdRes.json<NoteDocumentResponse>();
+    expect(created.size).toBe(Buffer.byteLength(initialBody, 'utf8'));
+
+    // Edit and save a ~2.2 MiB version over PUT with baseVersion.
+    const updatedBody = `# Huge Note Updated\n\n${'B'.repeat(2_200_000)}\n`;
+    const savedRes = await put(`/api/notes/vaults/${vault.id}/note`, {
+      path: 'Huge.md',
+      content: updatedBody,
+      baseVersion: created.version,
+    });
+    expect(savedRes.statusCode).toBe(200);
+    const saved = savedRes.json<SaveNoteResponse>();
+    expect(saved.size).toBe(Buffer.byteLength(updatedBody, 'utf8'));
+    expect(fs.readFileSync(path.join(vault.path, 'Huge.md'), 'utf8')).toBe(updatedBody);
+
+    // Notes exceeding the 5 MiB editable cap return a clean 400 validation error.
+    const oversizedBody = 'X'.repeat(5 * 1024 * 1024 + 1024);
+    const oversizedRes = await put(`/api/notes/vaults/${vault.id}/note`, {
+      path: 'Huge.md',
+      content: oversizedBody,
+      baseVersion: saved.version,
+    });
+    expect(oversizedRes.statusCode).toBe(400);
   });
 });

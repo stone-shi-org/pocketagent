@@ -70,11 +70,14 @@ import {
 } from '../notes/sync-format.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import {
+  clearStashedDraft,
+  decideDiskSyncReconcile,
   decideLeaveNoteAction,
   executeExternalNoteNavigation,
   flushPendingDraftOnPageHide,
   flushPendingDraftOnUnmount,
   handleBeforeUnloadGuard,
+  readStashedDraft,
   type UnsavedEditorSnapshot,
 } from '../notes/unsaved-guard.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
@@ -110,6 +113,8 @@ interface Props {
   onComposeInVault: (cwd: string) => void;
   onOpenSession?: (sessionId: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
+  /** Desktop tab-strip close guard so closing a vault tab flushes or confirms unsaved/conflict drafts. */
+  onRegisterCloseGuard?: (guard: ((forceClose: () => void, focusTab: () => void) => void) | null) => void;
   onBack: () => void;
   onApiError: (error: unknown) => void;
 }
@@ -156,6 +161,7 @@ export function NotesVaultPage({
   onComposeInVault,
   onOpenSession,
   onOpenPlannerChat,
+  onRegisterCloseGuard,
   onBack,
   onApiError,
 }: Props): JSX.Element {
@@ -219,6 +225,7 @@ export function NotesVaultPage({
   const [treeError, setTreeError] = useState<string | null>(null);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<{
     title: string;
+    body: string;
     run: () => void | Promise<void>;
   } | null>(null);
 
@@ -297,6 +304,7 @@ export function NotesVaultPage({
   const treeRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const backlinksRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const conflictRef = useRef(false);
+  const saveErrorRef = useRef<string | null>(null);
   const compareOpenRef = useRef(false);
   const modeRef = useRef<NoteViewMode>('read');
   const lastEditModeRef = useRef<'live' | 'source'>('live');
@@ -497,6 +505,7 @@ export function NotesVaultPage({
 
       setSaveState('saving');
       setSaveError(null);
+      saveErrorRef.current = null;
 
       const promise = (async (): Promise<boolean> => {
         let saveSucceeded = false;
@@ -508,11 +517,13 @@ export function NotesVaultPage({
             baseVersion,
           });
           saveSucceeded = true;
+          clearStashedDraft(vaultId, targetPath);
           // Only update state if we're still on the same note.
           if (activePathRef.current === targetPath) {
             versionRef.current = res.version;
             savedContentRef.current = contentToSave;
             conflictRef.current = false;
+            saveErrorRef.current = null;
             setConflict(null);
             setCompareOpen(false);
             setCompareDiskContent(null);
@@ -543,7 +554,9 @@ export function NotesVaultPage({
               });
               setSaveState('conflict');
             } else {
-              setSaveError(err instanceof ApiError ? err.message : 'Could not save note.');
+              const msg = err instanceof ApiError ? err.message : 'Could not save note.';
+              saveErrorRef.current = msg;
+              setSaveError(msg);
               setSaveState('error');
             }
           }
@@ -607,11 +620,44 @@ export function NotesVaultPage({
           const loaded = await api.readNote(vaultId, targetPath);
           if (activePathRef.current !== targetPath) return;
           setDoc(loaded);
-          setDraft(loaded.content);
           savedContentRef.current = loaded.content;
           versionRef.current = loaded.version;
-          setSaveState('saved');
-          if (initialMode) setMode(initialMode);
+          const stashed = readStashedDraft(vaultId, targetPath);
+          if (stashed) {
+            if (stashed.content === loaded.content) {
+              // The server already has the exact bytes (e.g. an in-flight save succeeded after unmount).
+              clearStashedDraft(vaultId, targetPath);
+              setDraft(loaded.content);
+              draftRef.current = loaded.content;
+              setSaveState('saved');
+              if (initialMode) setMode(initialMode);
+            } else {
+              // Restore the preserved draft so an interrupted conflict, in-flight save, or
+              // failed unmount save is never silently lost.
+              setDraft(stashed.content);
+              draftRef.current = stashed.content;
+              conflictRef.current = true;
+              setCompareDiskContent(loaded.content);
+              setConflict({
+                kind: 'modified',
+                message:
+                  'Recovered unsaved local draft from a previous tab or interrupted save. Keep editing, Compare, Save mine, or Reload disk version.',
+                detail: {
+                  currentVersion: loaded.version,
+                  actor: loaded.lastActor ?? 'external',
+                  actorLabel: loaded.lastActor ?? 'external',
+                  changedAt: loaded.lastUpdatedAt ?? loaded.mtimeMs,
+                },
+              });
+              setSaveState('conflict');
+              setMode(isDesktopRef.current ? 'live' : 'source');
+            }
+          } else {
+            setDraft(loaded.content);
+            draftRef.current = loaded.content;
+            setSaveState('saved');
+            if (initialMode) setMode(initialMode);
+          }
         } catch (err) {
           onApiError(err);
           if (activePathRef.current === targetPath) {
@@ -724,8 +770,10 @@ export function NotesVaultPage({
       }
 
       cancelDebounce();
+      if (force) clearStashedDraft(vaultId, targetPath);
       deferredActiveEventsRef.current = [];
       conflictRef.current = false;
+      saveErrorRef.current = null;
       setDoc(loaded);
       setDraft(loaded.content);
       draftRef.current = loaded.content;
@@ -821,8 +869,33 @@ export function NotesVaultPage({
     try {
       const latest = await api.readNote(vaultId, targetPath);
       if (activePathRef.current !== targetPath) return;
-      if (versionRef.current && latest.version === versionRef.current) return;
-      if (isDirty) {
+      const reconcile = decideDiskSyncReconcile(
+        {
+          draft: draftRef.current,
+          savedContent: savedContentRef.current,
+          version: versionRef.current,
+          hasConflict: conflictRef.current,
+        },
+        latest,
+      );
+      if (reconcile.kind === 'unchanged') return;
+      if (reconcile.kind === 'mark_saved_matches_disk') {
+        cancelDebounce();
+        clearStashedDraft(vaultId, targetPath);
+        versionRef.current = latest.version;
+        savedContentRef.current = latest.content;
+        conflictRef.current = false;
+        saveErrorRef.current = null;
+        setDoc(latest);
+        setConflict(null);
+        setCompareOpen(false);
+        setCompareDiskContent(null);
+        setDeletedNotice(null);
+        setSaveError(null);
+        setSaveState('saved');
+        return;
+      }
+      if (reconcile.kind === 'conflict_modified') {
         cancelDebounce();
         conflictRef.current = true;
         setCompareDiskContent(latest.content);
@@ -1024,11 +1097,28 @@ export function NotesVaultPage({
     setNoteError(null);
   }, [cancelDebounce]);
 
+  const buildDiscardLeaveDialog = useCallback((defaultTitle: string): { title: string; body: string } => {
+    if (conflictRef.current) {
+      return {
+        title: defaultTitle,
+        body: 'This note has unsaved edits in an active conflict banner. Leaving now will discard those unsaved local edits.',
+      };
+    }
+    const errMsg = saveErrorRef.current;
+    return {
+      title: 'Save failed — discard unsaved edits?',
+      body: errMsg
+        ? `Could not save this note (${errMsg}). Cancel to stay and retry, or discard your unsaved local edits and leave.`
+        : 'Could not save this note. Cancel to stay and retry, or discard your unsaved local edits and leave.',
+    };
+  }, []);
+
   /**
-   * Guards every in-app note leave/switch/rename/Back action:
+   * Guards every in-app note leave/switch/rename/Back/tab-close action:
    * - Clean state: runs `proceed()` immediately.
-   * - Dirty draft / in-flight save: flushes the save first and aborts if a
-   *   conflict or error occurs so edits are never dropped.
+   * - Dirty draft / in-flight save: flushes the save first; if saving fails
+   *   (409, 413, offline, or validation), offers "Discard & leave" in a confirm
+   *   dialog so the user is never trapped on the note.
    * - Active conflict draft: prompts for explicit confirmation before discarding.
    */
   const guardBeforeLeavingNote = useCallback(
@@ -1039,16 +1129,39 @@ export function NotesVaultPage({
         return;
       }
       if (decision.kind === 'confirm_discard_conflict') {
-        setPendingLeaveAction({ title, run: proceed });
+        setPendingLeaveAction({ ...buildDiscardLeaveDialog(title), run: proceed });
         return;
       }
       cancelDebounce();
       const ok = await runSave();
-      if (!ok) return;
+      if (!ok) {
+        setPendingLeaveAction({ ...buildDiscardLeaveDialog(title), run: proceed });
+        return;
+      }
       await proceed();
     },
-    [cancelDebounce, currentUnsavedSnapshot, runSave],
+    [buildDiscardLeaveDialog, cancelDebounce, currentUnsavedSnapshot, runSave],
   );
+
+  // Register a Desktop tab-strip close guard so clicking `×` on a vault tab
+  // flushes dirty edits or confirms before discarding conflict/failed-save drafts.
+  const onRegisterCloseGuardRef = useRef(onRegisterCloseGuard);
+  onRegisterCloseGuardRef.current = onRegisterCloseGuard;
+  const guardBeforeLeavingNoteRef = useRef(guardBeforeLeavingNote);
+  guardBeforeLeavingNoteRef.current = guardBeforeLeavingNote;
+  const currentUnsavedSnapshotRef = useRef(currentUnsavedSnapshot);
+  currentUnsavedSnapshotRef.current = currentUnsavedSnapshot;
+  useEffect(() => {
+    const register = onRegisterCloseGuardRef.current;
+    if (!register) return;
+    register((forceClose, focusTab) => {
+      if (decideLeaveNoteAction(currentUnsavedSnapshotRef.current()).kind !== 'proceed') {
+        focusTab();
+      }
+      void guardBeforeLeavingNoteRef.current('Discard unsaved conflict edits?', forceClose);
+    });
+    return () => register(null);
+  }, []);
 
   // Browser tab close / page reload guard whenever unsaved edits or conflict drafts exist.
   // `beforeunload` ONLY prompts the leave dialog and never fires a raw save (so clicking
@@ -1109,7 +1222,15 @@ export function NotesVaultPage({
       },
       promptDiscardConflict: (targetPath) => {
         setPendingLeaveAction({
-          title: 'Discard unsaved conflict edits?',
+          ...buildDiscardLeaveDialog('Discard unsaved conflict edits?'),
+          run: () => {
+            onSelectNoteRef.current(targetPath ?? undefined);
+          },
+        });
+      },
+      promptDiscardFailedSave: (targetPath) => {
+        setPendingLeaveAction({
+          ...buildDiscardLeaveDialog('Discard unsaved conflict edits?'),
           run: () => {
             onSelectNoteRef.current(targetPath ?? undefined);
           },
@@ -1120,18 +1241,22 @@ export function NotesVaultPage({
     notePath,
     loadActiveFile,
     clearActiveFileState,
+    buildDiscardLeaveDialog,
     cancelDebounce,
     currentUnsavedSnapshot,
     runSave,
   ]);
 
-  // Flush any pending non-conflicted edit on unmount (e.g. closing a desktop vault tab
-  // or navigating back to Home while the SPA stays alive). Uses a normal `fetch` (no
-  // 64 KiB `keepalive` limit) and surfaces failures through `onApiError`.
+  // Flush any pending non-conflicted edit on unmount (e.g. closing a desktop vault tab,
+  // switching hosts, or navigating back to Home while the SPA stays alive). Uses a normal
+  // `fetch` (no 64 KiB `keepalive` limit), surfaces failures through `onApiError`, and
+  // preserves active conflict drafts, interrupted in-flight saves, and failed saves in
+  // `sessionStorage` so reopening the note restores them instead of silently dropping edits.
   const flushOnUnmountRef = useRef<() => void>(() => undefined);
   flushOnUnmountRef.current = () => {
     unmountedRef.current = true;
     void flushPendingDraftOnUnmount(currentUnsavedSnapshot(), {
+      vaultId,
       cancelDebounce,
       saveNormal: (payload) => api.saveNote(vaultId, payload),
       onApiError,
@@ -3066,16 +3191,20 @@ export function NotesVaultPage({
       {pendingLeaveAction && (
         <ConfirmDialog
           title={pendingLeaveAction.title}
-          body="This note has unsaved edits in an active conflict banner. Leaving now will discard those unsaved local edits."
+          body={pendingLeaveAction.body}
           confirmLabel="Discard & leave"
           danger
           onCancel={() => setPendingLeaveAction(null)}
           onConfirm={() => {
             const action = pendingLeaveAction;
             setPendingLeaveAction(null);
+            clearStashedDraft(vaultId, activePathRef.current);
             conflictRef.current = false;
+            saveErrorRef.current = null;
             setConflict(null);
+            setSaveError(null);
             savedContentRef.current = draftRef.current;
+            setSaveState('saved');
             void action.run();
           }}
         />

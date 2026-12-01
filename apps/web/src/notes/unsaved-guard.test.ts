@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   canUseKeepalive,
+  clearStashedDraft,
+  decideDiskSyncReconcile,
   decideExternalNavigationAction,
   decideLeaveNoteAction,
   executeExternalNoteNavigation,
@@ -11,10 +13,26 @@ import {
   KEEPALIVE_SAFE_PAYLOAD_BYTES,
   pageHideFlushPayload,
   pendingFlushPayload,
+  readStashedDraft,
   shouldPromptBeforeUnload,
+  stashUnsavedDraft,
   unmountFlushPayload,
+  type StorageLike,
   type UnsavedEditorSnapshot,
 } from './unsaved-guard.js';
+
+function makeMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => {
+      map.set(k, v);
+    },
+    removeItem: (k) => {
+      map.delete(k);
+    },
+  };
+}
 
 function snap(overrides: Partial<UnsavedEditorSnapshot> = {}): UnsavedEditorSnapshot {
   return {
@@ -99,13 +117,14 @@ describe('unsaved-guard (PA-188)', () => {
     expect(promptDiscardConflict).not.toHaveBeenCalled();
   });
 
-  it('bounces back without loading when external Back/Forward flush hits 409 conflict or network error', async () => {
+  it('bounces back and offers Discard & leave when external Back/Forward flush hits 409 conflict or network error', async () => {
     const cancelDebounce = vi.fn();
     const runSave = vi.fn(async () => false);
     const loadNext = vi.fn();
     const clearActive = vi.fn();
     const bounceToPrev = vi.fn();
     const promptDiscardConflict = vi.fn();
+    const promptDiscardFailedSave = vi.fn();
 
     const outcome = await executeExternalNoteNavigation({
       snapshot: snap({ draft: 'unsaved change hitting 409' }),
@@ -117,11 +136,13 @@ describe('unsaved-guard (PA-188)', () => {
       clearActive,
       bounceToPrev,
       promptDiscardConflict,
+      promptDiscardFailedSave,
     });
 
     expect(outcome).toBe('bounced_save_failed');
     expect(runSave).toHaveBeenCalledTimes(1);
     expect(bounceToPrev).toHaveBeenCalledWith('Notes/Daily.md');
+    expect(promptDiscardFailedSave).toHaveBeenCalledWith('Notes/Other.md');
     expect(loadNext).not.toHaveBeenCalled();
     expect(clearActive).not.toHaveBeenCalled();
   });
@@ -243,10 +264,15 @@ describe('unsaved-guard (PA-188)', () => {
       throw boom;
     });
 
+    const storage = makeMemoryStorage();
+    const onDraftPreserved = vi.fn();
     const ok = await flushPendingDraftOnUnmount(snap({ draft: largeDraft }), {
+      vaultId: 'v-1',
+      storage,
       cancelDebounce,
       saveNormal,
       onApiError,
+      onDraftPreserved,
     });
 
     expect(ok).toBe(false);
@@ -257,5 +283,114 @@ describe('unsaved-guard (PA-188)', () => {
       baseVersion: 'v1',
     });
     expect(onApiError).toHaveBeenCalledWith(boom);
+    expect(onDraftPreserved).toHaveBeenCalledWith('save_failed');
+    expect(readStashedDraft('v-1', 'Notes/Daily.md', storage)).toMatchObject({
+      path: 'Notes/Daily.md',
+      content: largeDraft,
+      baseVersion: 'v1',
+      reason: 'save_failed',
+    });
+
+    // Clearing removes the stashed draft cleanly.
+    clearStashedDraft('v-1', 'Notes/Daily.md', storage);
+    expect(readStashedDraft('v-1', 'Notes/Daily.md', storage)).toBeNull();
+  });
+
+  it('preserves active conflict drafts and interrupted in-flight saves in recovery stash on unmount', async () => {
+    const storage = makeMemoryStorage();
+    const saveNormal = vi.fn(async () => undefined);
+    const onApiError = vi.fn();
+    const onDraftPreserved = vi.fn();
+
+    // 1. Active conflict draft on unmount -> stashed with reason 'conflict'
+    const conflictOk = await flushPendingDraftOnUnmount(
+      snap({ draft: 'conflicted local edit', hasConflict: true }),
+      {
+        vaultId: 'v-1',
+        storage,
+        cancelDebounce: vi.fn(),
+        saveNormal,
+        onApiError,
+        onDraftPreserved,
+      },
+    );
+    expect(conflictOk).toBe(false);
+    expect(saveNormal).not.toHaveBeenCalled();
+    expect(onDraftPreserved).toHaveBeenCalledWith('conflict');
+    expect(readStashedDraft('v-1', 'Notes/Daily.md', storage)).toMatchObject({
+      content: 'conflicted local edit',
+      reason: 'conflict',
+    });
+
+    // 2. Dirty draft with an in-flight save on unmount -> stashed with reason 'in_flight_save'
+    onDraftPreserved.mockClear();
+    const inFlightOk = await flushPendingDraftOnUnmount(
+      snap({ draft: 'typed mid save', inFlightSave: true }),
+      {
+        vaultId: 'v-2',
+        storage,
+        cancelDebounce: vi.fn(),
+        saveNormal,
+        onApiError,
+        onDraftPreserved,
+      },
+    );
+    expect(inFlightOk).toBe(false);
+    expect(saveNormal).not.toHaveBeenCalled();
+    expect(onDraftPreserved).toHaveBeenCalledWith('in_flight_save');
+    expect(readStashedDraft('v-2', 'Notes/Daily.md', storage)).toMatchObject({
+      content: 'typed mid save',
+      reason: 'in_flight_save',
+    });
+
+    // 3. Successful unmount save clears any previous recovery stash
+    stashUnsavedDraft(
+      'v-3',
+      { path: 'Notes/Daily.md', content: 'old', baseVersion: 'v1', reason: 'conflict', savedAt: 1 },
+      storage,
+    );
+    const savedOk = await flushPendingDraftOnUnmount(snap({ draft: 'fresh edit' }), {
+      vaultId: 'v-3',
+      storage,
+      cancelDebounce: vi.fn(),
+      saveNormal,
+      onApiError,
+    });
+    expect(savedOk).toBe(true);
+    expect(readStashedDraft('v-3', 'Notes/Daily.md', storage)).toBeNull();
+  });
+
+  it('reconciles bfcache / disk sync cleanly without false conflict when disk matches local draft', () => {
+    // Version unchanged -> no-op
+    expect(
+      decideDiskSyncReconcile(
+        { draft: 'edited', savedContent: 'old', version: 'v1', hasConflict: false },
+        { version: 'v1', content: 'old' },
+      ),
+    ).toEqual({ kind: 'unchanged' });
+
+    // Disk version advanced AND content matches local draft (e.g. pagehide keepalive succeeded before bfcache) -> mark saved!
+    expect(
+      decideDiskSyncReconcile(
+        { draft: 'saved via pagehide', savedContent: 'old', version: 'v1', hasConflict: false },
+        { version: 'v2', content: 'saved via pagehide' },
+      ),
+    ).toEqual({ kind: 'mark_saved_matches_disk' });
+
+    // Disk version advanced AND content differs -> real conflict
+    expect(
+      decideDiskSyncReconcile(
+        { draft: 'my local edit', savedContent: 'old', version: 'v1', hasConflict: false },
+        { version: 'v2', content: 'someone else edit' },
+      ),
+    ).toEqual({ kind: 'conflict_modified' });
+
+    // Clean editor -> reload in place
+    expect(
+      decideDiskSyncReconcile(
+        { draft: 'old', savedContent: 'old', version: 'v1', hasConflict: false },
+        { version: 'v2', content: 'newer' },
+      ),
+    ).toEqual({ kind: 'reload_clean' });
   });
 });

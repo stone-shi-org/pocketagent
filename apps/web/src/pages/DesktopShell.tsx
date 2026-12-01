@@ -406,9 +406,22 @@ export function DesktopShell({
     [nav],
   );
 
-  /** Removes a tab from the strip only — never an API call, so the session
-      underneath keeps running exactly as it would if the strip did not exist. */
-  const closeTab = useCallback(
+  // Per-tab close guards (used by `NotesVaultPage` to flush unsaved edits or
+  // prompt before discarding a conflict draft when closing a vault tab via `×`).
+  const tabCloseGuardsRef = useRef(
+    new Map<string, (forceClose: () => void, focusTab: () => void) => void>(),
+  );
+
+  const registerTabCloseGuard = useCallback(
+    (tabId: string, guard: ((forceClose: () => void, focusTab: () => void) => void) | null) => {
+      if (guard) tabCloseGuardsRef.current.set(tabId, guard);
+      else tabCloseGuardsRef.current.delete(tabId);
+    },
+    [],
+  );
+
+  /** Removes a tab from the strip immediately without running close guards. */
+  const forceCloseTab = useCallback(
     (id: string) => {
       const current = openTabsRef.current;
       if (!current.some((t) => t.id === id)) return;
@@ -432,6 +445,30 @@ export function DesktopShell({
       }
     },
     [onNavigate, navOn],
+  );
+
+  /** Removes a tab from the strip only — never an API call, so the session
+      underneath keeps running exactly as it would if the strip did not exist.
+      Tabs with an active close guard (e.g. an unsaved/conflicted note) are
+      focused and allowed to flush or confirm before removal. */
+  const closeTab = useCallback(
+    (id: string) => {
+      const guard = tabCloseGuardsRef.current.get(id);
+      if (guard) {
+        const focusTab = (): void => {
+          const targetTab = openTabsRef.current.find((t) => t.id === id);
+          const activeId = isTabRoute(routeRef.current) ? tabIdFor(routeRef.current, hereRef.current) : null;
+          if (targetTab && activeId !== id) {
+            routeRef.current = targetTab.route;
+            navOn(targetTab.hostId, targetTab.route);
+          }
+        };
+        guard(() => forceCloseTab(id), focusTab);
+        return;
+      }
+      forceCloseTab(id);
+    },
+    [forceCloseTab, navOn],
   );
 
   const reorderTabs = useCallback((orderedIds: string[]) => {
@@ -1323,7 +1360,8 @@ export function DesktopShell({
                           onComposeInVault={(cwd) => nav.openOn(tab.hostId, { name: 'compose', cwd })}
                           onOpenSession={(sessionId) => openPermanentTab(tab.hostId, { name: 'terminal', sessionId })}
                           onOpenPlannerChat={(chatId) => openPermanentTab(tab.hostId, { name: 'planner-chat', chatId })}
-                          onBack={() => closeTab(tab.id)}
+                          onRegisterCloseGuard={(guard) => registerTabCloseGuard(tab.id, guard)}
+                          onBack={() => forceCloseTab(tab.id)}
                           onApiError={onApiError}
                         />
                       </Suspense>
