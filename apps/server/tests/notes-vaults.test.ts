@@ -1775,4 +1775,117 @@ describe('Notes Vaults (PA-188)', () => {
       }
     }
   });
+
+  it('never leaks gitignored chmod 000 paths in stderr notes, stops early inside a large single file, and marks truncated CJK lines (Round-8)', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Round8 Search Vault',
+      parentDir: rootsDir,
+      folderName: 'round8-search-vault',
+    });
+    expect(createRes.statusCode).toBe(201);
+    const vault = createRes.json<NoteVaultInfo>();
+    await t.context.workspaces.add(rootsDir);
+
+    fs.writeFileSync(path.join(vault.path, '.gitignore'), 'Private-2024-x/\n');
+    const privateDir = path.join(vault.path, 'Private-2024-x');
+    const lockedSecretFile = path.join(privateDir, 'locked-secret-name');
+    const lockedSecretDir = path.join(privateDir, 'locked-secret-dir');
+    fs.mkdirSync(lockedSecretDir, { recursive: true });
+    fs.writeFileSync(lockedSecretFile, 'R8_NEEDLE secret\n');
+    fs.writeFileSync(path.join(vault.path, 'visible.txt'), 'R8_NEEDLE visible\n');
+    // 200k matching lines in one file (~4.4 MB) to verify per-file `--max-count` / `-m`.
+    fs.writeFileSync(path.join(vault.path, 'huge-matches.log'), 'FAST_STOP_R8 line\n'.repeat(200_000));
+    // Long CJK line (600 3-byte chars) to verify `[line truncated]` & zero U+FFFD on both engines.
+    fs.writeFileSync(path.join(vault.path, 'wide-cjk.txt'), `WIDE_CJK_R8 ${'中'.repeat(600)}\n`);
+
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chat = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Round8 Chat',
+      docWorkspaceId: vault.id,
+    });
+    const toolDeps = depsForVault(t, vault, {
+      workspaceId: plannerWs.id,
+      plannerChatId: chat.id,
+      plannerTurnId: 'turn-r8-1',
+    });
+
+    const assertRound8 = async (): Promise<void> => {
+      // 1. Single large file early stop (`maxResults: 3`).
+      const t0 = Date.now();
+      const fast = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'FAST_STOP_R8', maxResults: 3 },
+        toolDeps,
+      );
+      const elapsedMs = Date.now() - t0;
+      expect(fast.isError).toBe(false);
+      expect(fast.output).toContain('more lines');
+      expect(elapsedMs).toBeLessThan(3_000);
+
+      // 2. Long CJK line always carries `[line truncated]` and never ends in a split-UTF8 U+FFFD.
+      const wide = await runTool('grep_files', { path: vault.path, pattern: 'WIDE_CJK_R8' }, toolDeps);
+      expect(wide.isError).toBe(false);
+      expect(wide.output).toContain('wide-cjk.txt:1:');
+      expect(wide.output).toContain('[line truncated]');
+      expect(wide.output).toContain('long lines were cut to 500 characters');
+      expect(wide.output).not.toContain('\uFFFD');
+
+      // 3. Gitignored chmod 000 entries must NEVER leak into `[some paths could not be read: ...]`.
+      if (process.getuid?.() !== 0) {
+        fs.chmodSync(lockedSecretFile, 0o000);
+        fs.chmodSync(lockedSecretDir, 0o000);
+        try {
+          for (const searchRoot of [vault.path, rootsDir]) {
+            for (const filePattern of ['*', '**']) {
+              const g = await runTool(
+                'grep_files',
+                { path: searchRoot, pattern: 'R8_NEEDLE', filePattern },
+                toolDeps,
+              );
+              expect(g.isError).toBe(false);
+              expect(g.output).toContain('R8_NEEDLE visible');
+              expect(g.output).not.toContain('Private-2024-x');
+              expect(g.output).not.toContain('locked-secret-name');
+              expect(g.output).not.toContain('locked-secret-dir');
+              expect(g.output).not.toContain('some paths could not be read');
+            }
+            const f = await runTool('find_files', { path: searchRoot, namePattern: '*' }, toolDeps);
+            expect(f.isError).toBe(false);
+            expect(f.output).toContain('visible.txt');
+            expect(f.output).not.toContain('Private-2024-x');
+            expect(f.output).not.toContain('locked-secret-name');
+            expect(f.output).not.toContain('locked-secret-dir');
+            expect(f.output).not.toContain('some paths could not be read');
+          }
+        } finally {
+          fs.chmodSync(lockedSecretFile, 0o644);
+          fs.chmodSync(lockedSecretDir, 0o755);
+        }
+      }
+    };
+
+    // Test with default `rg` / `fd`:
+    await assertRound8();
+
+    // Test with `grep` / `find` fallback:
+    const binNoRgFd = path.join(fixtureDir, 'bin-no-rg-fd-r8');
+    fs.mkdirSync(binNoRgFd, { recursive: true });
+    const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
+    const findBin = ['/usr/bin/find', '/bin/find'].find((p) => fs.existsSync(p));
+    if (grepBin && findBin) {
+      fs.symlinkSync(grepBin, path.join(binNoRgFd, 'grep'));
+      fs.symlinkSync(findBin, path.join(binNoRgFd, 'find'));
+      const origPath = process.env.PATH;
+      process.env.PATH = binNoRgFd;
+      resetExecutableCacheForTests();
+      try {
+        await assertRound8();
+      } finally {
+        process.env.PATH = origPath;
+        resetExecutableCacheForTests();
+      }
+    }
+  });
 });

@@ -2168,6 +2168,14 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const glob = typeof args.filePattern === 'string' && args.filePattern.trim() ? args.filePattern.trim() : null;
       // Argv arrays, never a shell string: the pattern and glob are never
       // shell-interpreted, so there is nothing for either to inject into.
+      const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 100;
+      const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
+      // Cap matches per file at `limit + 1` so a single huge file with millions of
+      // matches (e.g. a 14 MB log file) stops immediately inside `rg` / `grep`
+      // without buffering gigabytes before writing stdout, while preserving the
+      // extra match needed to detect `more lines`.
+      const perFileMaxCount = String(limit + 1);
+
       const rg = await findExecutableOnPath(['rg']);
       let bin: string;
       let argv: string[];
@@ -2177,7 +2185,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         // base64 `bytes`) so binary-file warnings, non-UTF-8 filenames, newlines,
         // colons, and `-<digits>-` folders all parse unambiguously without `lstat`.
         bin = rg;
-        argv = ['--json', '--hidden'];
+        argv = ['--json', '--hidden', '--max-count', perFileMaxCount];
         if (args.caseInsensitive === true) argv.push('--ignore-case');
         if (args.literal === true) argv.push('--fixed-strings');
         if (glob) argv.push('--glob', glob);
@@ -2216,6 +2224,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '-n',
           '-I',
           '--null',
+          '-m',
+          perFileMaxCount,
           '--exclude-dir=.git',
           '--exclude-dir=.obsidian',
           '--exclude-dir=.worktrees',
@@ -2229,9 +2239,6 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         if (context > 0) argv.push(`-C${context}`);
         argv.push('--', pattern, '.');
       }
-
-      const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 100;
-      const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
 
       // PA-142 / PA-188: Resolve doc workspaces containing OR contained within
       // `real` once per call (no per-line realpathSync/gitignore reads), always
@@ -2247,6 +2254,20 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const fullLinePath = path.join(real, filePart);
         if (!isContained(real, fullLinePath)) return false;
         if (searchFilter?.hasRelevantWorkspaces && searchFilter.shouldExclude(fullLinePath, false)) {
+          return false;
+        }
+        return true;
+      };
+      const isAllowedStderrPath = (filePart: string): boolean => {
+        if (!filePart) return true;
+        const parts = filePart.split('/');
+        if (parts.some((p) => isProtectedMetadataSegment(p))) return false;
+        const fullLinePath = path.join(real, filePart);
+        if (!isContained(real, fullLinePath)) return false;
+        if (
+          searchFilter?.hasRelevantWorkspaces &&
+          (searchFilter.shouldExclude(fullLinePath, false) || searchFilter.shouldExclude(fullLinePath, true))
+        ) {
           return false;
         }
         return true;
@@ -2273,8 +2294,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
 
       const lines = streamRes.lines;
+      let cutLines = streamRes.cutLines;
       let accessWarningNote: string | null = null;
-      const stderrSummary = summarizeUnreadableStderr(streamRes.stderr);
+      const stderrSummary = summarizeUnreadableStderr(streamRes.stderr, isAllowedStderrPath);
       const stderrIsOnlyAccess = isOnlyAccessErrors(streamRes.stderr);
 
       if (deps.docWorkspaces && searchFilter?.containingWorkspace) {
@@ -2300,7 +2322,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             MAX_SEARCH_RESULTS,
             searchFilter.containingWorkspace.id,
           );
-          lines.push(...derivedHits);
+          for (const hit of derivedHits) {
+            const formatted = truncateGrepDisplayLine(hit);
+            if (formatted.truncated && lines.length < limit) cutLines = true;
+            lines.push(formatted.line);
+          }
         } catch {
           // Invalid regex in derived search is already reported or ignored.
         }
@@ -2324,14 +2350,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (lines.length === 0) {
         return accessWarningNote ? `No matches found.\n[${accessWarningNote}]` : 'No matches found.';
       }
-      let cutLines = false;
-      const sliced = lines.slice(0, limit);
-      if (sliced[sliced.length - 1] === '--') sliced.pop();
-      const shown = sliced.map((l) => {
-        if (l.length <= MAX_GREP_LINE_CHARS) return l;
-        cutLines = true;
-        return `${l.slice(0, MAX_GREP_LINE_CHARS)}… [line truncated]`;
-      });
+      const shown = lines.slice(0, limit);
+      if (shown[shown.length - 1] === '--') shown.pop();
       const notes: string[] = [];
       if (streamRes.stoppedEarly) {
         notes.push('more lines — narrow your search, or raise maxResults');
@@ -2423,7 +2443,21 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         })
         .map((fullPath) => fullPath.replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
 
-      const stderrSummary = summarizeUnreadableStderr(result.stderr);
+      const isAllowedStderrPath = (filePart: string): boolean => {
+        if (!filePart) return true;
+        const parts = filePart.split('/');
+        if (parts.some((p) => isProtectedMetadataSegment(p))) return false;
+        const fullLinePath = path.join(real, filePart);
+        if (!isContained(real, fullLinePath)) return false;
+        if (
+          searchFilter?.hasRelevantWorkspaces &&
+          (searchFilter.shouldExclude(fullLinePath, false) || searchFilter.shouldExclude(fullLinePath, true))
+        ) {
+          return false;
+        }
+        return true;
+      };
+      const stderrSummary = summarizeUnreadableStderr(result.stderr, isAllowedStderrPath);
       const stderrIsOnlyAccess = isOnlyAccessErrors(result.stderr);
       let accessWarningNote: string | null = null;
       if (result.code !== 0) {
@@ -5613,22 +5647,86 @@ function isOnlyAccessErrors(stderr: string): boolean {
   return nonEmpty.length > 0 && nonEmpty.every((l) => ACCESS_ERROR_LINE_RE.test(l));
 }
 
-function summarizeUnreadableStderr(stderr: string): string {
+/**
+ * Extracts the relative path from a `rg`, `grep`, `find`, or `fd` access-error
+ * stderr line (`rg: ./p: Permission denied...`, `find: ‘./p’: Permission denied`).
+ * Returns `null` if the line does not match a known path-bearing format so callers
+ * fail closed and never leak unparsed gitignored or excluded vault paths.
+ */
+function extractStderrPath(line: string): string | null {
+  const strippedPrefix = line.replace(/^(?:\[[^\]]+\]|rg|grep|find|fd|fdfind):\s+/i, '');
+  if (strippedPrefix === line) return null;
+  const errMatch = /^(.*):\s*(?:permission denied|operation not permitted|no such file or directory|cannot open|access is denied).*$/i.exec(
+    strippedPrefix,
+  );
+  if (!errMatch) return null;
+  let rawPath = errMatch[1]!.trim();
+  if (
+    (rawPath.startsWith('‘') && rawPath.endsWith('’')) ||
+    (rawPath.startsWith("'") && rawPath.endsWith("'")) ||
+    (rawPath.startsWith('"') && rawPath.endsWith('"'))
+  ) {
+    rawPath = rawPath.slice(1, -1);
+  }
+  if (!rawPath) return null;
+  const normalized = rawPath === '.' ? '' : rawPath.replace(/^\.\//, '');
+  return normalized;
+}
+
+function summarizeUnreadableStderr(
+  stderr: string,
+  isAllowedPath: (filePart: string) => boolean,
+): string {
   const seen = new Set<string>();
   const kept: string[] = [];
   for (const raw of stderr.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    // Never surface protected metadata paths (e.g. `.git/`, `.obsidian/`) in warning notes.
-    if (/(?:^|[/\\'])(?:\.git|\.obsidian|\.worktrees|\.pocketagent[^/\\'\s]*)(?:[/\\':\s]|$)/i.test(line)) {
-      continue;
-    }
+    const filePart = extractStderrPath(line);
+    if (filePart === null) continue;
+    if (!isAllowedPath(filePart)) continue;
     if (seen.has(line)) continue;
     seen.add(line);
     kept.push(line);
     if (kept.length >= 5) break;
   }
   return truncate(kept.join('; '), 300);
+}
+
+function truncateGrepDisplayLine(
+  rawLine: string,
+  forceTruncated = false,
+): { line: string; truncated: boolean } {
+  if (rawLine.length > MAX_GREP_LINE_CHARS) {
+    return { line: `${rawLine.slice(0, MAX_GREP_LINE_CHARS)}… [line truncated]`, truncated: true };
+  }
+  if (forceTruncated) {
+    return { line: `${rawLine}… [line truncated]`, truncated: true };
+  }
+  return { line: rawLine, truncated: false };
+}
+
+/**
+ * Trims an incomplete trailing UTF-8 multibyte sequence caused by a hard byte
+ * capture cap so decoding to UTF-8 never appends a spurious `\uFFFD`.
+ */
+function trimIncompleteTrailingUtf8(buf: Buffer): Buffer {
+  const len = buf.length;
+  if (len === 0) return buf;
+  let i = len - 1;
+  let contBytes = 0;
+  while (i >= 0 && contBytes < 3 && (buf[i]! & 0xc0) === 0x80) {
+    contBytes += 1;
+    i -= 1;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i]!;
+  let expected = 1;
+  if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  else if ((lead & 0x80) !== 0) return buf; // Not a valid UTF-8 lead byte
+  return len - i < expected ? buf.subarray(0, i) : buf;
 }
 
 const MAX_RG_JSON_LINE_BYTES = 256 * 1024;
@@ -5684,7 +5782,14 @@ function streamRgJsonCommand(
     isAllowedFilePart: (filePart: string) => boolean;
     formatDisplayFile: (rawFile: string) => string;
   },
-): Promise<{ lines: string[]; stoppedEarly: boolean; stderr: string; code: number | null; timedOut: boolean }> {
+): Promise<{
+  lines: string[];
+  cutLines: boolean;
+  stoppedEarly: boolean;
+  stderr: string;
+  code: number | null;
+  timedOut: boolean;
+}> {
   const stderrCap = MAX_TOOL_RESULT_CHARS * 2;
   return new Promise((resolve) => {
     let child;
@@ -5693,6 +5798,7 @@ function streamRgJsonCommand(
     } catch (err) {
       resolve({
         lines: [],
+        cutLines: false,
         stoppedEarly: false,
         stderr: `Could not start ${bin}: ${(err as Error).message}`,
         code: null,
@@ -5702,6 +5808,7 @@ function streamRgJsonCommand(
     }
 
     const lines: string[] = [];
+    let cutLines = false;
     let prevFile: string | null = null;
     let prevLineNo: number | null = null;
     let stoppedEarly = false;
@@ -5739,7 +5846,11 @@ function streamRgJsonCommand(
         lines.push('--');
       }
       const sep = kind === 'context' ? '-' : ':';
-      lines.push(`${opts.formatDisplayFile(rawFile)}${sep}${lineNo ?? ''}${sep}${lineText}`);
+      // Truncate each line at collection time so retaining up to `limit` lines
+      // never buffers hundreds of multi-hundred-KiB strings in memory.
+      const formatted = truncateGrepDisplayLine(`${opts.formatDisplayFile(rawFile)}${sep}${lineNo ?? ''}${sep}${lineText}`);
+      if (formatted.truncated && lines.length < opts.limit) cutLines = true;
+      lines.push(formatted.line);
       prevFile = rawFile;
       prevLineNo = lineNo;
       if (lines.length > opts.limit && !stoppedEarly) {
@@ -5857,6 +5968,7 @@ function streamRgJsonCommand(
       if (lines[lines.length - 1] === '--') lines.pop();
       resolve({
         lines,
+        cutLines,
         stoppedEarly,
         stderr: errText ?? stderr,
         code,
@@ -5870,15 +5982,18 @@ function streamRgJsonCommand(
 }
 
 const MAX_GREP_RAW_FILE_BYTES = 16 * 1024;
-const MAX_GREP_REST_CAPTURE_BYTES = MAX_GREP_LINE_CHARS * 2 + 128;
+// 4 bytes/char + headroom so even 500-char CJK/emoji lines fill the display cap
+// before `restOverflowed` triggers (and `restOverflowed` still forces truncation marker).
+const MAX_GREP_REST_CAPTURE_BYTES = MAX_GREP_LINE_CHARS * 4 + 256;
 
 /**
  * Streams `grep -r -n -I --null` raw stdout bytes record-by-record:
  * - Preserves exact OS filename bytes so non-UTF-8 filenames (`caf\xE9.md`) pass
  *   async `fs.lstat(Buffer)` verification without blocking the event loop.
  * - Bounds per-line matched text capture so a 700 KiB minified line never starves
- *   later files, strips trailing `\r` for CRLF parity with `rg`, and stops `grep`
- *   early once `limit + 1` lines are collected.
+ *   later files, preserves the `[line truncated]` marker on wide-char overflows,
+ *   strips trailing `\r` for CRLF parity with `rg`, and stops `grep` early once
+ *   `limit + 1` lines are collected.
  */
 function streamGrepNullCommand(
   bin: string,
@@ -5890,7 +6005,14 @@ function streamGrepNullCommand(
     isAllowedFilePart: (filePart: string) => boolean;
     formatDisplayFile: (rawFile: string) => string;
   },
-): Promise<{ lines: string[]; stoppedEarly: boolean; stderr: string; code: number | null; timedOut: boolean }> {
+): Promise<{
+  lines: string[];
+  cutLines: boolean;
+  stoppedEarly: boolean;
+  stderr: string;
+  code: number | null;
+  timedOut: boolean;
+}> {
   const stderrCap = MAX_TOOL_RESULT_CHARS * 2;
   const realPrefixBuf = Buffer.from(cwd.endsWith(path.sep) ? cwd : `${cwd}${path.sep}`);
   const regularFileCache = new Map<string, boolean>();
@@ -5918,6 +6040,7 @@ function streamGrepNullCommand(
     } catch (err) {
       resolve({
         lines: [],
+        cutLines: false,
         stoppedEarly: false,
         stderr: `Could not start ${bin}: ${(err as Error).message}`,
         code: null,
@@ -5927,6 +6050,7 @@ function streamGrepNullCommand(
     }
 
     const lines: string[] = [];
+    let cutLines = false;
     let stoppedEarly = false;
     let stderr = '';
     let timedOut = false;
@@ -5942,7 +6066,9 @@ function streamGrepNullCommand(
     let restBytes = 0;
     let restOverflowed = false;
 
-    const pendingRecords: Array<{ kind: 'sep' } | { kind: 'rec'; rawFileBuf: Buffer; restBuf: Buffer }> = [];
+    const pendingRecords: Array<
+      { kind: 'sep' } | { kind: 'rec'; rawFileBuf: Buffer; restBuf: Buffer; overflowed: boolean }
+    > = [];
     let draining = false;
 
     const tryFinish = (): void => {
@@ -5952,6 +6078,7 @@ function streamGrepNullCommand(
       if (lines[lines.length - 1] === '--') lines.pop();
       resolve({
         lines,
+        cutLines,
         stoppedEarly,
         stderr: closeErr ?? stderr,
         code: closeCode,
@@ -5972,7 +6099,7 @@ function streamGrepNullCommand(
             }
             continue;
           }
-          const { rawFileBuf, restBuf } = item;
+          const { rawFileBuf, restBuf, overflowed } = item;
           if (rawFileBuf.length === 0) continue;
 
           // Check the FULL path first so a real file whose name contains `\n`
@@ -6001,9 +6128,12 @@ function streamGrepNullCommand(
           const filePart = resolvedPartBuf.toString('utf8');
           if (!opts.isAllowedFilePart(filePart)) continue;
           const rawFile = resolvedRawBuf.toString('utf8');
-          const rest = restBuf.toString('utf8').replace(/\r$/, '');
+          const safeRestBuf = overflowed ? trimIncompleteTrailingUtf8(restBuf) : restBuf;
+          const rest = safeRestBuf.toString('utf8').replace(/\r$/, '');
           const sep = /^\d+-/.test(rest) ? '-' : ':';
-          lines.push(`${opts.formatDisplayFile(rawFile)}${sep}${rest}`);
+          const formatted = truncateGrepDisplayLine(`${opts.formatDisplayFile(rawFile)}${sep}${rest}`, overflowed);
+          if (formatted.truncated && lines.length < opts.limit) cutLines = true;
+          lines.push(formatted.line);
           if (lines.length > opts.limit && !stoppedEarly) {
             stoppedEarly = true;
             pendingRecords.length = 0;
@@ -6053,6 +6183,7 @@ function streamGrepNullCommand(
     const pushPendingRecord = (): void => {
       const rawFileBuf = fileBytes > 0 ? Buffer.concat(fileChunks, fileBytes) : Buffer.alloc(0);
       const restBuf = restBytes > 0 ? Buffer.concat(restChunks, restBytes) : Buffer.alloc(0);
+      const overflowed = restOverflowed;
       fileChunks = [];
       fileBytes = 0;
       restChunks = [];
@@ -6060,7 +6191,7 @@ function streamGrepNullCommand(
       restOverflowed = false;
       stage = 'file';
       if (rawFileBuf.length > 0) {
-        pendingRecords.push({ kind: 'rec', rawFileBuf, restBuf });
+        pendingRecords.push({ kind: 'rec', rawFileBuf, restBuf, overflowed });
       }
     };
 
