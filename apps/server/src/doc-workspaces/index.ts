@@ -70,7 +70,10 @@ import { buildDocumentChunks, sanitizeLocationLabel, type DocChunkDraft } from '
 import { computeLineDiff, computeXlsxDiff } from './diff.js';
 import {
   DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS,
+  DEFAULT_MAX_WATCH_DEPTH,
+  DEFAULT_NOTES_MAX_WATCH_DEPTH,
   WorkspaceWatcherManager,
+  type WorkspaceWatchPolicy,
   type WorkspaceWatcherManagerOptions,
 } from './watcher.js';
 
@@ -115,8 +118,8 @@ const MAX_PREVIEW_DOCX_BYTES = 25 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 const MAX_WORKSPACE_WALK_ENTRIES = 5_000;
 const MAX_NOTES_WALK_ENTRIES = 50_000;
-const MAX_WORKSPACE_WALK_DEPTH = 16;
-const MAX_NOTES_WALK_DEPTH = 32;
+const MAX_WORKSPACE_WALK_DEPTH = DEFAULT_MAX_WATCH_DEPTH;
+const MAX_NOTES_WALK_DEPTH = DEFAULT_NOTES_MAX_WATCH_DEPTH;
 const SWEEP_INTERVAL_MS = DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS;
 const MAX_BATCH_EVENTS_FANOUT = 500;
 
@@ -894,6 +897,15 @@ export class DocWorkspaceService {
     return { maxEntries: this.maxWalkEntries, maxDepth: MAX_WORKSPACE_WALK_DEPTH, skipHidden: false };
   }
 
+  private watchPolicyForWorkspace(ws?: DocWorkspace | null): WorkspaceWatchPolicy {
+    const walkOpts = this.walkOptionsForWorkspace(ws);
+    return {
+      skipHidden: walkOpts.skipHidden,
+      maxWatchDepth: walkOpts.maxDepth,
+      loadPathIgnoreMatcher: loadWorkspaceGitignoreMatcher,
+    };
+  }
+
   private async withFileLock<T>(workspaceId: string, relPath: string, fn: () => Promise<T>): Promise<T> {
     const key = `${workspaceId}\0${relPath}`;
     const prev = this.fileLocks.get(key) ?? Promise.resolve();
@@ -1085,7 +1097,7 @@ export class DocWorkspaceService {
     if (this.enableWatchers) {
       const current = this.watcherManager.getStatus(ws.id);
       if (current.state !== 'watching') {
-        this.watcherManager.retry(ws.id, ws.path);
+        this.watcherManager.retry(ws.id, ws.path, this.watchPolicyForWorkspace(ws));
       }
     }
     await this.scheduleScan(ws.id, null);
@@ -2288,7 +2300,8 @@ export class DocWorkspaceService {
   // ---- Watcher & Background Extraction Sweep --------------------------------
 
   private startWatcher(workspaceId: string, workspacePath: string): void {
-    this.watcherManager.start(workspaceId, workspacePath);
+    const ws = this.get(workspaceId);
+    this.watcherManager.start(workspaceId, workspacePath, this.watchPolicyForWorkspace(ws));
   }
 
   private stopWatcher(workspaceId: string): void {

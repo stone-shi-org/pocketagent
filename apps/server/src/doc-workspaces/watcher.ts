@@ -7,8 +7,20 @@ export const DEFAULT_WATCH_MAX_WAIT_MS = 750;
 export const DEFAULT_DEGRADED_RESCAN_INTERVAL_MS = 15_000;
 export const DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS = 60_000;
 export const DEFAULT_MAX_WATCH_DEPTH = 16;
+export const DEFAULT_NOTES_MAX_WATCH_DEPTH = 32;
 export const DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE = 5_000;
 const MAX_HINTED_PATHS = 500;
+
+export type WorkspacePathIgnoreMatcher = (relPosix: string, isDir: boolean) => boolean;
+
+export interface WorkspaceWatchPolicy {
+  /** Skip hidden dot-files/dot-directories (aligns with Notes vault walk rules). */
+  skipHidden?: boolean;
+  /** Maximum directory nesting depth watched for this workspace (aligns with walk maxDepth). */
+  maxWatchDepth?: number;
+  /** Factory returning a path ignore predicate (e.g. `.gitignore` rules) for `rootReal`. */
+  loadPathIgnoreMatcher?: (rootReal: string) => WorkspacePathIgnoreMatcher;
+}
 
 export type WatchFn = (
   filename: fs.PathLike,
@@ -45,6 +57,13 @@ interface WatchedWorkspaceEntry {
   workspaceId: string;
   rootPath: string;
   mode: 'recursive' | 'per_dir' | 'polling';
+  skipHidden: boolean;
+  /** Per-workspace configured depth limit (before any manager-wide test override). */
+  configuredMaxWatchDepth?: number;
+  /** Effective max nesting depth for this workspace. */
+  maxWatchDepth: number;
+  loadPathIgnoreMatcher?: (rootReal: string) => WorkspacePathIgnoreMatcher;
+  isIgnoredPath: WorkspacePathIgnoreMatcher;
   /** Map of canonical absDir -> FSWatcher (single root entry in recursive mode; 1 per dir in per_dir mode). */
   dirWatchers: Map<string, fs.FSWatcher>;
   debounceTimer: ReturnType<typeof setTimeout> | null;
@@ -120,7 +139,7 @@ export class WorkspaceWatcherManager {
   private readonly maxWaitMs: number;
   private readonly degradedRescanIntervalMs: number;
   private readonly backstopSweepIntervalMs: number;
-  private readonly maxWatchDepth: number;
+  private readonly maxWatchDepthOverride: number | undefined;
   private readonly maxWatchedDirs: number;
   private readonly usePerDirWatch: boolean;
   private readonly watchFn: WatchFn;
@@ -144,7 +163,8 @@ export class WorkspaceWatcherManager {
       1_000,
       opts.backstopSweepIntervalMs ?? DEFAULT_BACKSTOP_SWEEP_INTERVAL_MS,
     );
-    this.maxWatchDepth = Math.max(1, opts.maxWatchDepth ?? DEFAULT_MAX_WATCH_DEPTH);
+    this.maxWatchDepthOverride =
+      opts.maxWatchDepth !== undefined ? Math.max(1, opts.maxWatchDepth) : undefined;
     this.maxWatchedDirs = Math.max(1, opts.maxWatchedDirs ?? DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE);
     this.usePerDirWatch = opts.forcePerDirWatch ?? process.platform === 'linux';
     this.watchFn = opts.watchFn ?? defaultWatchFn;
@@ -154,7 +174,7 @@ export class WorkspaceWatcherManager {
     this.logger = opts.logger;
   }
 
-  start(workspaceId: string, workspacePath: string): VaultWatcherStatus {
+  start(workspaceId: string, workspacePath: string, policy?: WorkspaceWatchPolicy): VaultWatcherStatus {
     this.stop(workspaceId);
     if (this.closed) {
       return this.stoppedStatus(workspaceId);
@@ -168,10 +188,18 @@ export class WorkspaceWatcherManager {
     }
 
     const mode: 'recursive' | 'per_dir' = this.usePerDirWatch ? 'per_dir' : 'recursive';
+    const loadPathIgnoreMatcher = policy?.loadPathIgnoreMatcher;
+    const effectiveMaxWatchDepth =
+      this.maxWatchDepthOverride ?? Math.max(1, policy?.maxWatchDepth ?? DEFAULT_MAX_WATCH_DEPTH);
     const entry: WatchedWorkspaceEntry = {
       workspaceId,
       rootPath: rootReal,
       mode,
+      skipHidden: policy?.skipHidden ?? false,
+      configuredMaxWatchDepth: policy?.maxWatchDepth,
+      maxWatchDepth: effectiveMaxWatchDepth,
+      loadPathIgnoreMatcher,
+      isIgnoredPath: loadPathIgnoreMatcher ? loadPathIgnoreMatcher(rootReal) : () => false,
       dirWatchers: new Map(),
       debounceTimer: null,
       maxWaitTimer: null,
@@ -208,18 +236,23 @@ export class WorkspaceWatcherManager {
   /**
    * Re-synchronizes watched subdirectories in `per_dir` mode (called after a
    * reconcile scan so directories created mid-burst are guaranteed to be watched
-   * and removed directories have their handles closed).
+   * and removed or newly gitignored directories have their handles closed).
    */
   syncDirectories(workspaceId: string): void {
     if (this.closed) return;
     const entry = this.entries.get(workspaceId);
     if (!entry || entry.status.state !== 'watching' || entry.mode !== 'per_dir') return;
 
-    // Close handles for directories that no longer exist on disk.
+    if (entry.loadPathIgnoreMatcher) {
+      entry.isIgnoredPath = entry.loadPathIgnoreMatcher(entry.rootPath);
+    }
+
+    // Close handles for directories that no longer exist on disk or became ignored (e.g. `.gitignore` edit).
     let changed = false;
     for (const [dirAbs, watcher] of [...entry.dirWatchers.entries()]) {
       if (dirAbs === entry.rootPath) continue;
-      if (!fs.existsSync(dirAbs)) {
+      const relPosix = path.relative(entry.rootPath, dirAbs).split(path.sep).join('/');
+      if (!fs.existsSync(dirAbs) || this.isIgnoredRelPath(entry, relPosix, true)) {
         try {
           watcher.close();
         } catch {
@@ -241,8 +274,18 @@ export class WorkspaceWatcherManager {
   }
 
   /** Re-attempts live watching for a workspace (e.g. after a degraded period). */
-  retry(workspaceId: string, workspacePath: string): VaultWatcherStatus {
-    return this.start(workspaceId, workspacePath);
+  retry(workspaceId: string, workspacePath: string, policy?: WorkspaceWatchPolicy): VaultWatcherStatus {
+    const prev = this.entries.get(workspaceId);
+    const effectivePolicy: WorkspaceWatchPolicy | undefined =
+      policy ??
+      (prev
+        ? {
+            skipHidden: prev.skipHidden,
+            maxWatchDepth: prev.configuredMaxWatchDepth,
+            loadPathIgnoreMatcher: prev.loadPathIgnoreMatcher,
+          }
+        : undefined);
+    return this.start(workspaceId, workspacePath, effectivePolicy);
   }
 
   markScanCompleted(workspaceId: string, now = Date.now()): void {
@@ -287,10 +330,18 @@ export class WorkspaceWatcherManager {
     };
   }
 
-  private isIgnoredRelPath(relPosix: string): boolean {
+  private isIgnoredSegmentPath(entry: WatchedWorkspaceEntry, relPosix: string): boolean {
     if (!relPosix) return false;
     const parts = relPosix.split('/');
-    return parts.some((p) => p.length > 0 && this.isIgnoredName(p));
+    return parts.some(
+      (p) => p.length > 0 && (this.isIgnoredName(p) || (entry.skipHidden && p.startsWith('.'))),
+    );
+  }
+
+  private isIgnoredRelPath(entry: WatchedWorkspaceEntry, relPosix: string, isDir: boolean): boolean {
+    if (!relPosix) return false;
+    if (this.isIgnoredSegmentPath(entry, relPosix)) return true;
+    return entry.isIgnoredPath(relPosix, isDir);
   }
 
   private attachRecursiveRoot(entry: WatchedWorkspaceEntry): void {
@@ -299,7 +350,23 @@ export class WorkspaceWatcherManager {
         if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
         if (entry.status.state !== 'watching') return;
         const relPosix = rawName ? String(rawName).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : '';
-        if (relPosix && this.isIgnoredRelPath(relPosix)) return;
+        if (relPosix === '.gitignore' && entry.loadPathIgnoreMatcher) {
+          entry.isIgnoredPath = entry.loadPathIgnoreMatcher(entry.rootPath);
+          this.recordHintAndSchedule(entry, null);
+          return;
+        }
+        if (relPosix && this.isIgnoredSegmentPath(entry, relPosix)) return;
+        if (relPosix) {
+          let isDir = false;
+          try {
+            const stat = fs.lstatSync(path.join(entry.rootPath, ...relPosix.split('/')));
+            if (stat.isSymbolicLink()) return;
+            isDir = stat.isDirectory();
+          } catch {
+            // Deleted path — evaluate file-level gitignore rules below.
+          }
+          if (entry.isIgnoredPath(relPosix, isDir)) return;
+        }
         this.recordHintAndSchedule(entry, relPosix || null);
       });
       watcher.on('error', (err) => {
@@ -323,11 +390,11 @@ export class WorkspaceWatcherManager {
     depth: number,
   ): void {
     if (this.closed || entry.status.state !== 'watching') return;
-    if (depth > this.maxWatchDepth) {
+    if (depth > entry.maxWatchDepth) {
       this.degrade(
         entry,
         Object.assign(
-          new Error(`Folder nesting exceeds ${this.maxWatchDepth} levels (${relPrefix || dirAbs})`),
+          new Error(`Folder nesting exceeds ${entry.maxWatchDepth} levels (${relPrefix || dirAbs})`),
           { code: 'WATCH_DEPTH_LIMIT' },
         ),
       );
@@ -360,8 +427,11 @@ export class WorkspaceWatcherManager {
     for (const d of dirents) {
       if (entry.status.state !== 'watching') return;
       if (this.isIgnoredName(d.name)) continue;
+      if (entry.skipHidden && d.name.startsWith('.')) continue;
       if (d.isSymbolicLink()) continue;
       if (!d.isDirectory()) continue;
+      const childRel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+      if (entry.isIgnoredPath(childRel, true)) continue;
       const childAbs = path.join(dirAbs, d.name);
       try {
         const stat = fs.lstatSync(childAbs);
@@ -369,7 +439,6 @@ export class WorkspaceWatcherManager {
       } catch {
         continue;
       }
-      const childRel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
       this.attachPerDirTree(entry, childAbs, childRel, depth + 1);
     }
   }
@@ -381,26 +450,45 @@ export class WorkspaceWatcherManager {
         if (entry.status.state !== 'watching') return;
 
         const name = rawName ? String(rawName).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : '';
-        if (name && this.isIgnoredRelPath(name)) return;
-
         const fullRel = name ? (relPrefix ? `${relPrefix}/${name}` : name) : relPrefix;
-        if (fullRel && this.isIgnoredRelPath(fullRel)) return;
 
-        // If a new non-ignored subdirectory appeared here, start watching it immediately.
+        // If root `.gitignore` changed, refresh the path ignore matcher and reconcile
+        // so newly ignored/unignored folders update watches and index state.
+        if (fullRel === '.gitignore' && entry.loadPathIgnoreMatcher) {
+          entry.isIgnoredPath = entry.loadPathIgnoreMatcher(entry.rootPath);
+          this.recordHintAndSchedule(entry, null);
+          return;
+        }
+
+        if (name && this.isIgnoredSegmentPath(entry, name)) return;
+        if (fullRel && this.isIgnoredSegmentPath(entry, fullRel)) return;
+
+        // Inspect disk to distinguish files vs directories (needed both to watch new
+        // subdirs and to evaluate dir-only `.gitignore` rules accurately).
         if (name) {
           const childAbs = path.join(dirAbs, name);
+          let existed = false;
+          let isDir = false;
           try {
             const stat = fs.lstatSync(childAbs);
-            if (!stat.isSymbolicLink() && stat.isDirectory() && !entry.dirWatchers.has(childAbs)) {
-              const depth = fullRel ? fullRel.split('/').length : 1;
-              this.attachPerDirTree(entry, childAbs, fullRel, depth);
-              if (entry.status.state === 'watching') {
-                entry.status = { ...entry.status, watchedDirs: entry.dirWatchers.size };
-              }
-            }
+            existed = true;
+            if (stat.isSymbolicLink()) return;
+            isDir = stat.isDirectory();
           } catch {
             // File or directory was removed; close any stale handle for that subtree.
             this.pruneRemovedDirHandles(entry, childAbs);
+          }
+
+          if (fullRel && entry.isIgnoredPath(fullRel, isDir)) {
+            return;
+          }
+
+          if (existed && isDir && !entry.dirWatchers.has(childAbs)) {
+            const depth = fullRel ? fullRel.split('/').length : 1;
+            this.attachPerDirTree(entry, childAbs, fullRel, depth);
+            if (entry.status.state === 'watching') {
+              entry.status = { ...entry.status, watchedDirs: entry.dirWatchers.size };
+            }
           }
         }
 
@@ -509,7 +597,7 @@ export class WorkspaceWatcherManager {
 
     const errorCode = extractErrorCode(err);
     const message = formatDegradedMessage(err, errorCode, this.degradedRescanIntervalMs, {
-      maxWatchDepth: this.maxWatchDepth,
+      maxWatchDepth: entry.maxWatchDepth,
       maxWatchedDirs: this.maxWatchedDirs,
     });
     const now = Date.now();

@@ -13,6 +13,7 @@ import type {
 } from '@pocketagent/protocol';
 import {
   DEFAULT_MAX_WATCH_DEPTH,
+  DEFAULT_NOTES_MAX_WATCH_DEPTH,
   DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE,
   type WatchFn,
 } from '../src/doc-workspaces/watcher.js';
@@ -891,5 +892,202 @@ describe('Notes 2: File watcher, reindex on outside edits, and live SSE events (
       'note-10.md',
     ]);
     expect(countRows()).toBe(9);
+  });
+
+  it('skips hidden and gitignored folders when attaching watches so .venv/, .trash/, and build/ never burn watches or trigger limits', async () => {
+    const watchedTargets: string[] = [];
+    const spyWatch: WatchFn = (target, options, listener) => {
+      watchedTargets.push(String(target));
+      return fs.watch(target, options, listener);
+    };
+
+    const { t, baseUrl } = await bootListeningApp({
+      docWorkspaceWatcherOptions: {
+        debounceMs: 50,
+        maxWaitMs: 150,
+        degradedRescanIntervalMs: 200,
+        maxWatchDepth: 3,
+        maxWatchedDirs: 4, // root + Notes + generated + generated/sub1 = 4; ignored subtrees exceed BOTH caps if walked
+        forcePerDirWatch: true,
+        watchFn: spyWatch,
+      },
+    });
+
+    const vaultDir = path.join(t.workspaceRoot, 'ignored-dirs-vault');
+    fs.mkdirSync(path.join(vaultDir, 'Notes'), { recursive: true });
+    // Deep & wide hidden directories (exceed both maxWatchDepth=3 and maxWatchedDirs=3)
+    fs.mkdirSync(path.join(vaultDir, '.venv', 'lib', 'python3', 'site-packages', 'pkg1'), { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, '.venv', 'lib', 'python3', 'site-packages', 'pkg2'), { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, '.trash', 'a', 'b', 'c', 'd', 'e'), { recursive: true });
+    // Deep & wide gitignored directories (exceed both maxWatchDepth=3 and maxWatchedDirs=3)
+    fs.mkdirSync(path.join(vaultDir, 'build', 'c1', 'c2', 'c3', 'c4'), { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, 'build', 'x1'), { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, 'build', 'x2'), { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, 'generated', 'sub1'), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, '.gitignore'), 'build/\ngenerated/\n');
+    fs.writeFileSync(path.join(vaultDir, 'Notes', 'hello.md'), '# Hello\n');
+    git(vaultDir, ['init', '-b', 'main']);
+
+    const vault = t.context.docWorkspaces.create({
+      name: 'Ignored Dirs Vault',
+      path: vaultDir,
+      kind: 'notes',
+    });
+    expect(vault.watcherStatus?.state).toBe('watching');
+    expect(vault.watcherStatus?.errorCode).toBeNull();
+    expect(vault.watcherStatus?.watchedDirs).toBe(2); // root + Notes only
+    expect(watchedTargets.some((p) => p.includes('.venv'))).toBe(false);
+    expect(watchedTargets.some((p) => p.includes('.trash'))).toBe(false);
+    expect(watchedTargets.some((p) => p.includes(`${path.sep}build`))).toBe(false);
+    expect(watchedTargets.some((p) => p.includes(`${path.sep}generated`))).toBe(false);
+
+    const sse = await openVaultSse(baseUrl, t.cookie, vault.id);
+    cleanups.push(async () => sse.close());
+    await sse.waitFor((e): e is Extract<NoteVaultEvent, { type: 'connected' }> => e.type === 'connected');
+    await t.context.docWorkspaces.scheduleScan(vault.id, null);
+    const eventsBeforeChurn = sse.events.length;
+
+    // Runtime creation and writes inside hidden and gitignored folders must not degrade or emit events.
+    fs.mkdirSync(path.join(vaultDir, '.hidden-new', 'x', 'y', 'z', 'w'), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, '.hidden-new', 'x', 'y', 'z', 'w', 'note.md'), '# Hidden\n');
+    fs.mkdirSync(path.join(vaultDir, 'build', 'runtime-new', 'a', 'b', 'c'), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, 'build', 'runtime-new', 'out.md'), '# Build artifact\n');
+
+    await new Promise((r) => setTimeout(r, 250));
+    expect(t.context.docWorkspaces.getWatcherStatus(vault.id).state).toBe('watching');
+    const churnEvents = sse.events.slice(eventsBeforeChurn).filter((e) => e.type !== 'watcher_status');
+    expect(churnEvents).toHaveLength(0);
+
+    // Editing `.gitignore` to un-ignore `generated/` causes the watcher to pick it up and live-watch edits there.
+    fs.writeFileSync(path.join(vaultDir, '.gitignore'), 'build/\n');
+    fs.writeFileSync(path.join(vaultDir, 'generated', 'live.md'), '# Unignored\n\nNow visible.\n');
+    const unignoredEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'file_changed' }> =>
+        e.type === 'file_changed' && e.path === 'generated/live.md',
+      3_000,
+    );
+    expect(unignoredEvt.created).toBe(true);
+    expect(t.context.docWorkspaces.getWatcherStatus(vault.id).state).toBe('watching');
+    expect(t.context.docWorkspaces.getWatcherStatus(vault.id).watchedDirs).toBe(4);
+
+    // Re-ignoring `generated/` via `.gitignore` closes its handles on sync.
+    fs.writeFileSync(path.join(vaultDir, '.gitignore'), 'build/\ngenerated/\n');
+    await t.context.docWorkspaces.scheduleScan(vault.id, null);
+    expect(t.context.docWorkspaces.getWatcherStatus(vault.id).watchedDirs).toBe(2);
+  });
+
+  it('aligns Notes vault watch depth with MAX_NOTES_WALK_DEPTH (32) instead of degrading at depth 17', async () => {
+    expect(DEFAULT_MAX_WATCH_DEPTH).toBe(16);
+    expect(DEFAULT_NOTES_MAX_WATCH_DEPTH).toBe(32);
+
+    // No maxWatchDepth override: Notes vault inherits aligned depth limit (32).
+    const { t, baseUrl } = await bootListeningApp({
+      docWorkspaceWatcherOptions: {
+        debounceMs: 60,
+        maxWaitMs: 200,
+        degradedRescanIntervalMs: 200,
+        forcePerDirWatch: true,
+      },
+    });
+
+    const vaultDir = path.join(t.workspaceRoot, 'aligned-depth-vault');
+    const segments20 = Array.from({ length: 20 }, (_, i) => `d${String(i + 1).padStart(2, '0')}`);
+    const dir20 = path.join(vaultDir, ...segments20);
+    fs.mkdirSync(dir20, { recursive: true });
+    const note20Rel = `${segments20.join('/')}/deep20.md`;
+    fs.writeFileSync(path.join(dir20, 'deep20.md'), '# Depth 20\n\nInitial.\n');
+
+    const vault = t.context.docWorkspaces.create({
+      name: 'Aligned Depth Vault',
+      path: vaultDir,
+      kind: 'notes',
+    });
+    expect(vault.watcherStatus?.state).toBe('watching');
+    expect(vault.watcherStatus?.errorCode).toBeNull();
+    expect(vault.watcherStatus?.watchedDirs).toBe(21); // root + 20 nested dirs
+
+    await t.context.docWorkspaces.scheduleScan(vault.id, null);
+
+    const sse = await openVaultSse(baseUrl, t.cookie, vault.id);
+    cleanups.push(async () => sse.close());
+    await sse.waitFor((e): e is Extract<NoteVaultEvent, { type: 'connected' }> => e.type === 'connected');
+
+    // Editing a note at depth 20 triggers live reload immediately (not degraded polling).
+    fs.writeFileSync(path.join(dir20, 'deep20.md'), '# Depth 20\n\nLive edit aligneddepth20token.\n');
+    const liveEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'file_changed' }> =>
+        e.type === 'file_changed' && e.path === note20Rel && !e.created,
+      2_000,
+    );
+    expect(liveEvt.actor).toBe('external');
+
+    const search = await t.context.docWorkspaces.searchDocuments(vault.id, {
+      query: 'aligneddepth20token',
+    });
+    expect(search.hits.some((h) => h.path === note20Rel)).toBe(true);
+
+    // Extending past depth 32 (depth 33) degrades visibly with WATCH_DEPTH_LIMIT mentioning 32, and recovers on rescan.
+    const extraSegments = Array.from({ length: 13 }, (_, i) => `d${String(i + 21).padStart(2, '0')}`);
+    const dir33 = path.join(dir20, ...extraSegments);
+    fs.mkdirSync(dir33, { recursive: true });
+
+    const degradedEvt = await sse.waitFor(
+      (e): e is Extract<NoteVaultEvent, { type: 'watcher_status' }> =>
+        e.type === 'watcher_status' && e.status.state === 'degraded',
+      3_000,
+    );
+    expect(degradedEvt.status.errorCode).toBe('WATCH_DEPTH_LIMIT');
+    expect(degradedEvt.status.message).toContain('32');
+
+    // Removing the depth-33 folder and rescanning recovers back to live watching at depth 32.
+    fs.rmSync(dir33, { recursive: true, force: true });
+    const recoverRes = await fetch(`${baseUrl}/api/notes/vaults/${vault.id}/rescan`, {
+      method: 'POST',
+      headers: { cookie: t.cookie },
+    });
+    expect(recoverRes.status).toBe(200);
+    const recoverBody = (await recoverRes.json()) as RescanVaultResponse;
+    expect(recoverBody.watcherStatus.state).toBe('watching');
+    expect(recoverBody.watcherStatus.errorCode).toBeNull();
+    expect(recoverBody.watcherStatus.watchedDirs).toBe(33); // root + 32 nested dirs
+  });
+
+  it('never emits false file_deleted SSE events or tombstones when a subfolder becomes unreadable', async () => {
+    // chmod 0o000 does not restrict root; skip permission-denial check only if running as uid 0.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+
+    const { t, baseUrl } = await bootListeningApp({
+      docWorkspaceWatcherOptions: { debounceMs: 50, maxWaitMs: 150 },
+    });
+
+    const vaultDir = path.join(t.workspaceRoot, 'unreadable-subdir-vault');
+    const privateDir = path.join(vaultDir, 'Private');
+    fs.mkdirSync(privateDir, { recursive: true });
+    fs.writeFileSync(path.join(privateDir, 'secret.md'), '# Secret\n\nMust not be tombstoned.\n');
+    fs.writeFileSync(path.join(vaultDir, 'Public.md'), '# Public\n\nAlways readable.\n');
+
+    const vault = t.context.docWorkspaces.create({
+      name: 'Unreadable Vault',
+      path: vaultDir,
+      kind: 'notes',
+    });
+    await t.context.docWorkspaces.scheduleScan(vault.id, null);
+
+    const sse = await openVaultSse(baseUrl, t.cookie, vault.id);
+    cleanups.push(async () => sse.close());
+    await sse.waitFor((e): e is Extract<NoteVaultEvent, { type: 'connected' }> => e.type === 'connected');
+
+    fs.chmodSync(privateDir, 0o000);
+    try {
+      await t.context.docWorkspaces.scheduleScan(vault.id, null);
+      expect(sse.events.filter((e) => e.type === 'file_deleted')).toHaveLength(0);
+      expect(t.context.docWorkspaces.listTrash(vault.id).entries).toHaveLength(0);
+      const row = t.context.db
+        .prepare('SELECT rel_path FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
+        .get(vault.id, 'Private/secret.md') as { rel_path: string } | undefined;
+      expect(row?.rel_path).toBe('Private/secret.md');
+    } finally {
+      fs.chmodSync(privateDir, 0o755);
+    }
   });
 });

@@ -2455,16 +2455,20 @@ for every read/write/mkdir/rmdir/rename/delete path (HTTP and Pocket Agent tools
 **Per-vault recursive watcher, reindex on outside edits, and live reload (PA-189).**
 `apps/server/src/doc-workspaces/watcher.ts` (`WorkspaceWatcherManager`) replaces the old single
 recursive `fs.watch` call in `DocWorkspaceService`: on Linux it attaches per-directory non-recursive
-watches only to non-ignored directories (skipping `.git/`, `.obsidian/`, `.worktrees/`,
-`node_modules/`, swap/lock files, and symlinks so `.git/objects/*` never burns 256+ inotify watches),
-while macOS/Windows use a single native recursive handle with segment filtering. Events are
-trailing-debounced (`200 ms`, bounded `maxWaitMs = 750 ms`) with hinted relative paths; triggers
-arriving while a scan is in flight queue one follow-up pass (`pendingRescans`) rather than dropping
-bursts. On `ENOSPC`/`EMFILE`/`EACCES`/`ENOTSUP`, runtime watcher `'error'`, or exceeding the
-per-workspace watch depth (`DEFAULT_MAX_WATCH_DEPTH = 16`, `WATCH_DEPTH_LIMIT`) or watched-folder
-count (`DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE = 5_000`, `WATCH_DIR_LIMIT`) limits, all handles
-close cleanly, `VaultWatcherStatus` transitions to `state: 'degraded'` (`mode: 'polling'`, error
-code + actionable message), a `15 s` periodic rescan timer takes over (never a silent stop), and
+watches using the same per-workspace walk policy (`watchPolicyForWorkspace`) as `walkWorkspaceTree` —
+skipping `.git/`, `.obsidian/`, `.worktrees/`, `node_modules/`, swap/lock files, symlinks, hidden
+dot-directories (`.venv/`, `.trash/`, etc.) in Notes vaults, and `.gitignore`d directories (refreshing
+`.gitignore` rules on root `.gitignore` edits and `syncDirectories`) so unindexed subtrees never burn
+inotify watches or wake the watcher — while macOS/Windows use a single native recursive handle with
+matching segment and `.gitignore` filtering. Events are trailing-debounced (`200 ms`, bounded
+`maxWaitMs = 750 ms`) with hinted relative paths; triggers arriving while a scan is in flight queue
+one follow-up pass (`pendingRescans`) rather than dropping bursts. On `ENOSPC`/`EMFILE`/`EACCES`/
+`ENOTSUP`, runtime watcher `'error'`, or exceeding the per-workspace watch depth (aligned with walk
+depth: `DEFAULT_NOTES_MAX_WATCH_DEPTH = 32` for Notes vaults, `DEFAULT_MAX_WATCH_DEPTH = 16` for
+document workspaces; `WATCH_DEPTH_LIMIT`) or watched-folder count
+(`DEFAULT_MAX_WATCHED_DIRS_PER_WORKSPACE = 5_000`, `WATCH_DIR_LIMIT`) limits, all handles close
+cleanly, `VaultWatcherStatus` transitions to `state: 'degraded'` (`mode: 'polling'`, error code +
+actionable message), a `15 s` periodic rescan timer takes over (never a silent stop), and
 `POST /api/notes/vaults/:id/rescan` triggers an immediate rescan and retries live watching.
 Reconciled changes run through `ensureFileFresh` (reindexing `doc_chunks`/FTS5, scheduling
 embeddings when `indexMode === 'embeddings'`, recording `'external'` versions/moves/tombstones, and
@@ -4536,16 +4540,19 @@ These are load-bearing. Several were bugs first.
   subprocess routes exclusively through `apps/server/src/git/safe-git.ts` (`SAFE_GIT_CONFIG_ARGS`
   always prepended). Asserted in `apps/server/tests/notes-vaults.test.ts`,
   `apps/server/tests/obsidian-config.test.ts`, and `apps/server/tests/safe-git.test.ts`.
-- **Notes vault watchers ignore `.git/`/`.obsidian/`/`.worktrees/`, degrade visibly on Linux
+- **Notes vault watchers apply the same ignore/depth rules as the walk, degrade visibly on Linux
   `inotify` and depth/folder-count limits, never emit false deletes on truncated walks, never
   silently merge unsaved edits or drop events mid-save, and close SSE streams in `preClose`**
   (PA-189). `WorkspaceWatcherManager` (`apps/server/src/doc-workspaces/watcher.ts`) uses
-  per-directory non-recursive watches on Linux so `.git/objects/*` never consumes inotify watches,
-  and transitions to `state: 'degraded'` (`mode: 'polling'`) with a periodic rescan timer and
-  surfaced `VaultWatcherStatus` on `ENOSPC`/`EMFILE`/watch errors as well as depth (`> 16`,
-  `WATCH_DEPTH_LIMIT`) and watched-folder count (`> 5,000`, `WATCH_DIR_LIMIT`) limits rather than
-  silently skipping subfolders; `POST /api/notes/vaults/:id/rescan` recovers to live watching once
-  limits clear. `walkWorkspaceTree` sets `truncated: true` with an explicit `truncationReason`
+  per-directory non-recursive watches on Linux honoring the workspace's walk policy (`skipHidden` for
+  Notes vaults, `.gitignore` rules refreshed on `.gitignore` edits and `syncDirectories`, and aligned
+  depth caps `32` for Notes / `16` for document workspaces) so `.git/objects/*`, `.obsidian/`,
+  `.worktrees/`, `.venv/`, `.trash/`, and gitignored `build/` folders never consume inotify watches
+  or force degradation, and transitions to `state: 'degraded'` (`mode: 'polling'`) with a periodic
+  rescan timer and surfaced `VaultWatcherStatus` on `ENOSPC`/`EMFILE`/watch errors as well as depth
+  (`> 32` for Notes / `> 16` for document workspaces, `WATCH_DEPTH_LIMIT`) and watched-folder count
+  (`> 5,000`, `WATCH_DIR_LIMIT`) limits rather than silently skipping subfolders;
+  `POST /api/notes/vaults/:id/rescan` recovers to live watching once limits clear. `walkWorkspaceTree` sets `truncated: true` with an explicit `truncationReason`
   (`'max_entries' | 'max_depth' | 'read_error'`), including unreadable subfolders (`EACCES`/`EIO`),
   and `runBackgroundScan` skips missing-file pruning when `walked.truncated` is true so large,
   deeply nested, or partially unreadable vaults never suffer false `file_deleted` events or
