@@ -502,14 +502,17 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
             : body;
 
       try {
-        const entry = await runWithVaultLockIfNotes(id, () =>
-          app.pocket.docWorkspaces.uploadFile(
-            id,
-            dir,
-            name,
-            source,
-            LIMITS.maxAttachmentBytes,
-          ),
+        // Stream upload bytes into data-dir staging OUTSIDE the vault write lock,
+        // acquiring the vault lock only for the short atomic commit phase.
+        const entry = await app.pocket.docWorkspaces.uploadFile(
+          id,
+          dir,
+          name,
+          source,
+          LIMITS.maxAttachmentBytes,
+          {
+            withCommitLock: (commit) => runWithVaultLockIfNotes(id, commit),
+          },
         );
         return noStore(reply).code(201).send(entry);
       } catch (err) {

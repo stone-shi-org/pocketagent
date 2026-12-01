@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -29,7 +30,11 @@ import {
   parseNoteContent,
   resolveObsidianLinkTarget,
 } from '../src/notes/link-parser.js';
-import { DocVersionConflictError, DocWorkspacePartialUndoError } from '../src/doc-workspaces/index.js';
+import {
+  DocVersionConflictError,
+  DocWorkspacePartialUndoError,
+  type FileLockToken,
+} from '../src/doc-workspaces/index.js';
 import {
   PARALLEL_SAFE_TOOLS,
   findPlannerTool,
@@ -1064,12 +1069,12 @@ describe('PA-193 review fixes: linear-time parsing, scoped O(1) resolution, atom
     const origSaveTextFile = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
     let saveCalls = 0;
     const concurrentBContent = '# B\n\nConcurrent agent edit still linking [[Target]].\n';
-    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor, opts) => {
       saveCalls++;
       if (relPath === 'B.md') {
         writeVaultFile(vault.path, 'B.md', concurrentBContent);
       }
-      return origSaveTextFile(wsId, relPath, content, baseVersion, actor);
+      return origSaveTextFile(wsId, relPath, content, baseVersion, actor, opts);
     };
 
     try {
@@ -1104,11 +1109,11 @@ describe('PA-193 review fixes: linear-time parsing, scoped O(1) resolution, atom
 
     // Direct service call also throws DocVersionConflictError cleanly.
     const orig2 = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
-    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor, opts) => {
       if (relPath === 'B.md') {
         writeVaultFile(vault.path, 'B.md', '# B\n\nSecond concurrent edit [[Target]].\n');
       }
-      return orig2(wsId, relPath, content, baseVersion, actor);
+      return orig2(wsId, relPath, content, baseVersion, actor, opts);
     };
     try {
       await expect(
@@ -1305,13 +1310,13 @@ describe('PA-193 re-review fixes: safe conflict-preserving rollback, undo occupa
     const agentEditToA = '# A\n\nAgent edited A mid-rename [[Renamed]] plus important new text.\n';
     const concurrentB = '# B\n\nConcurrent edit to B.\n';
     const origSave = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
-    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor, opts) => {
       if (relPath === 'B.md') {
         // Before B fails, simulate an agent edit landing on already-rewritten A.md.
         writeVaultFile(vault.path, 'A.md', agentEditToA);
         writeVaultFile(vault.path, 'B.md', concurrentB);
       }
-      return origSave(wsId, relPath, content, baseVersion, actor);
+      return origSave(wsId, relPath, content, baseVersion, actor, opts);
     };
     try {
       const res = await t.app.inject({
@@ -1344,12 +1349,12 @@ describe('PA-193 re-review fixes: safe conflict-preserving rollback, undo occupa
     const a2Before = fs.readFileSync(path.join(vault.path, 'A2.md'), 'utf8');
     const externalEditToRenamed = '# Renamed2\n\nExternal edit while rename was mid-flight!\n';
 
-    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor, opts) => {
       if (relPath === 'B2.md') {
         writeVaultFile(vault.path, 'Renamed2.md', externalEditToRenamed);
         writeVaultFile(vault.path, 'B2.md', '# B2\n\nConcurrent edit.\n');
       }
-      return origSave(wsId, relPath, content, baseVersion, actor);
+      return origSave(wsId, relPath, content, baseVersion, actor, opts);
     };
     try {
       const res = await t.app.inject({
@@ -1380,12 +1385,12 @@ describe('PA-193 re-review fixes: safe conflict-preserving rollback, undo occupa
     const brandNewTarget3 = '# Brand new unversioned Target3 created mid-rename!\n';
 
     let partialChangeId = '';
-    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor, opts) => {
       if (relPath === 'B3.md') {
         writeVaultFile(vault.path, 'Target3.md', brandNewTarget3);
         writeVaultFile(vault.path, 'B3.md', '# B3\n\nConcurrent edit.\n');
       }
-      return origSave(wsId, relPath, content, baseVersion, actor);
+      return origSave(wsId, relPath, content, baseVersion, actor, opts);
     };
     try {
       const res = await t.app.inject({
@@ -1473,11 +1478,11 @@ describe('PA-193 re-review fixes: safe conflict-preserving rollback, undo occupa
 
     const origSave = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
     const origUndo = t.app.pocket.docWorkspaces.undoWorkspaceChange.bind(t.app.pocket.docWorkspaces);
-    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor, opts) => {
       if (relPath === 'B.md') {
         writeVaultFile(vault.path, 'B.md', '# B\n\nConcurrent edit [[Target]].\n');
       }
-      return origSave(wsId, relPath, content, baseVersion, actor);
+      return origSave(wsId, relPath, content, baseVersion, actor, opts);
     };
     t.app.pocket.docWorkspaces.undoWorkspaceChange = async () => {
       throw new Error('Simulated version store temporarily unavailable');
@@ -1653,7 +1658,7 @@ describe('PA-193 round-3 review fixes: partial Phase-2 undo retry, per-file lock
 
     let savedMissingBlobBytes: Buffer | null = null;
     const origSave = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
-    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor, opts) => {
       if (wsId === vault.id && relPath === 'C.md') {
         // Right before C.md fails (triggering rollback of Target.md, A.md, and B.md),
         // remove B.md's pre-change version blob so Phase 2 throws on track #3 AFTER
@@ -1662,7 +1667,7 @@ describe('PA-193 round-3 review fixes: partial Phase-2 undo retry, per-file lock
         fs.rmSync(bBlobPath, { force: true });
         throw new DocVersionConflictError('Simulated mid-way conflict on C.md');
       }
-      return origSave(wsId, relPath, content, baseVersion, actor);
+      return origSave(wsId, relPath, content, baseVersion, actor, opts);
     };
 
     let partialChangeId = '';
@@ -2375,5 +2380,341 @@ describe('PA-193 round-5 review fixes: executeRename/uploadFile/restoreVersion/u
       .listFileVersions(vault.id, 'Orig.md')
       .versions.filter((v) => v.toolUseId === `undo-displaced:${mv.changeId}` && v.sha256 === origSha);
     expect(displacedRows).toHaveLength(1);
+  });
+});
+
+describe('PA-193 round-6 review fixes: unlocked data-dir upload staging, revocable FileLockToken, folder-rename re-list & ancestor locking, contended rename replan, undoTurn idempotency', () => {
+  let t: TestApp | null = null;
+
+  afterEach(async () => {
+    if (t) {
+      await t.cleanup();
+      t = null;
+    }
+  });
+
+  it('streams Notes vault uploads to data-dir staging outside the vault write lock so concurrent saves to other notes complete immediately', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'UnlockedUpload', 'unlocked-upload');
+    writeVaultFile(vault.path, 'Other.md', '# Other initial\n');
+    gitIn(vault.path, ['add', '-A']);
+    gitIn(vault.path, ['commit', '-m', 'Initial note']);
+
+    const otherBefore = await t.app.pocket.notesVaults.readNote(vault.id, 'Other.md');
+    await t.app.listen({ port: 0, host: '127.0.0.1' });
+    const addr = t.app.server.address() as AddressInfo;
+    const stagingDir = path.join(fs.realpathSync(t.workspaceRoot), 'doc-workspaces', vault.id, 'uploads');
+
+    // Start a real chunked HTTP upload and pause mid-stream after the first chunk lands in staging.
+    let uploadReq: http.ClientRequest | null = null;
+    const uploadResponsePromise = new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: addr.port,
+          method: 'POST',
+          path: `/api/doc-workspaces/${vault.id}/files/upload?name=${encodeURIComponent('Streamed.md')}`,
+          headers: {
+            ...authHeaders(t!.cookie),
+            origin: `http://127.0.0.1:${addr.port}`,
+            'content-type': 'application/octet-stream',
+            'transfer-encoding': 'chunked',
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        },
+      );
+      uploadReq = req;
+      req.on('error', reject);
+      req.write(Buffer.from('# Part 1\n', 'utf8'));
+    });
+
+    try {
+      // Wait until the server has created the staged temp file under `derivedRootDir/<id>/uploads/`.
+      await waitFor(
+        () => fs.existsSync(stagingDir) && fs.readdirSync(stagingDir).some((n) => n.endsWith('.part')),
+        { timeout: 3000 },
+      );
+
+      // Crucial: zero `.part` / `.upload` temp files inside the vault directory while streaming!
+      const vaultEntriesMidStream = fs.readdirSync(vault.path);
+      expect(vaultEntriesMidStream.some((n) => n.includes('.upload.') || n.endsWith('.part'))).toBe(false);
+      expect(fs.existsSync(path.join(vault.path, 'Streamed.md'))).toBe(false);
+
+      // While the upload stream is STILL open and paused, save an unrelated note (`Other.md`).
+      // Because upload streaming no longer holds `withVaultWriteLock`, this PUT MUST complete immediately!
+      const saveRes = await t.app.inject({
+        method: 'PUT',
+        url: `/api/notes/vaults/${vault.id}/note`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: 'Other.md',
+          content: '# Other saved while upload is streaming\n',
+          baseVersion: otherBefore.version,
+        },
+      });
+      expect(saveRes.statusCode).toBe(200);
+      expect(fs.readFileSync(path.join(vault.path, 'Other.md'), 'utf8')).toBe(
+        '# Other saved while upload is streaming\n',
+      );
+
+      // Now finish streaming the upload and verify it commits cleanly under the vault + file lock.
+      uploadReq!.write(Buffer.from('# Part 2\n', 'utf8'));
+      uploadReq!.end();
+      const uploadRes = await uploadResponsePromise;
+      expect(uploadRes.statusCode).toBe(201);
+      expect(fs.readFileSync(path.join(vault.path, 'Streamed.md'), 'utf8')).toBe('# Part 1\n# Part 2\n');
+      // Staging temp file was cleaned up / moved out of the staging directory.
+      expect(fs.readdirSync(stagingDir).filter((n) => n.endsWith('.part'))).toEqual([]);
+    } catch (err) {
+      uploadReq?.destroy();
+      await uploadResponsePromise.catch(() => undefined);
+      throw err;
+    }
+  });
+
+  it('serializes folder rename against concurrent creation of a not-yet-existing child file and re-lists it before moving', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'FolderCreateRace', 'folder-create-race');
+    writeVaultFile(vault.path, 'F/Existing.md', '# Existing\n');
+    writeVaultFile(vault.path, 'Index.md', '# Index\n\nSee [[Existing]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    const newChildAbs = path.join(vault.path, 'F', 'BrandNew.md');
+    expect(fs.existsSync(newChildAbs)).toBe(false);
+
+    const events: string[] = [];
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((r) => {
+      releaseCreate = r;
+    });
+    let markCreateAcq!: () => void;
+    const createAcq = new Promise<void>((r) => {
+      markCreateAcq = r;
+    });
+
+    // Writer acquires lock on a NOT-YET-EXISTING file inside `F/` -> must also lock ancestor `F`.
+    const createPromise = t.app.pocket.docWorkspaces.withFileMutationLock(newChildAbs, vault.id, async () => {
+      events.push('create-lock-start');
+      markCreateAcq();
+      await createGate;
+      writeVaultFile(vault.path, 'F/BrandNew.md', '# Brand New\n\nBack to [[Existing]].\n');
+      events.push('create-lock-done');
+    });
+
+    await createAcq;
+    const renamePromise = t.app.pocket.notesLinks
+      .executeRename(vault.id, 'F', 'G')
+      .then((res) => {
+        events.push('rename-done');
+        return res;
+      });
+
+    await new Promise((r) => setTimeout(r, 30));
+    // Folder rename MUST wait until the writer creating `F/BrandNew.md` releases `F`'s ancestor lock!
+    expect(events).toEqual(['create-lock-start']);
+    releaseCreate();
+
+    const [, renameRes] = await Promise.all([createPromise, renamePromise]);
+    expect(events).toEqual(['create-lock-start', 'create-lock-done', 'rename-done']);
+    expect(renameRes.ok).toBe(true);
+    // `withWorkspaceEntryLocks` re-listed `F/` inside the lock and `executeRename` replanned, so BOTH
+    // files moved cleanly into `G/` and `F/` is completely gone (never orphaned!).
+    expect(renameRes.movedFileCount).toBe(2);
+    expect(fs.existsSync(path.join(vault.path, 'F'))).toBe(false);
+    expect(fs.existsSync(path.join(vault.path, 'G/Existing.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'G/BrandNew.md'))).toBe(true);
+  });
+
+  it('uses explicit revocable FileLockToken so detached timers never inherit locks and revoked tokens cannot bypass later locks', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'RevocableToken', 'revocable-token');
+    writeVaultFile(vault.path, 'Doc.md', '# Initial\n');
+    const docAbs = path.join(vault.path, 'Doc.md');
+
+    const events: string[] = [];
+    let leakedToken: FileLockToken | undefined;
+    let detachedDone!: () => void;
+    const detachedPromise = new Promise<void>((r) => {
+      detachedDone = r;
+    });
+
+    await t.app.pocket.docWorkspaces.withWorkspaceEntryLocks(vault.id, ['Doc.md'], async (token) => {
+      leakedToken = token;
+      events.push('outer-start');
+      expect(t!.app.pocket.docWorkspaces.lockTokenCovers(token, vault.id, ['Doc.md'])).toBe(true);
+
+      // Fire-and-forget timer scheduled inside the locked section MUST NOT inherit the lock!
+      setTimeout(() => {
+        void t!.app.pocket.docWorkspaces
+          .withFileMutationLock(docAbs, vault.id, async () => {
+            events.push('detached-entered');
+          })
+          .finally(() => detachedDone());
+      }, 0);
+
+      await new Promise((r) => setTimeout(r, 40));
+      events.push('outer-end');
+    });
+
+    await detachedPromise;
+    // Detached timer could NOT enter until AFTER `withWorkspaceEntryLocks` released its lock!
+    expect(events).toEqual(['outer-start', 'outer-end', 'detached-entered']);
+
+    // Token was revoked on exit.
+    expect(leakedToken).toBeDefined();
+    expect(t.app.pocket.docWorkspaces.lockTokenCovers(leakedToken, vault.id, ['Doc.md'])).toBe(false);
+
+    // Passing the revoked token later MUST NOT bypass an active lock held by another writer.
+    const docVer = (await t.app.pocket.notesVaults.readNote(vault.id, 'Doc.md')).version;
+    const revokeEvents: string[] = [];
+    let releaseHolder!: () => void;
+    const holderGate = new Promise<void>((r) => {
+      releaseHolder = r;
+    });
+    let markHolderAcq!: () => void;
+    const holderAcq = new Promise<void>((r) => {
+      markHolderAcq = r;
+    });
+
+    const holderPromise = t.app.pocket.docWorkspaces.withFileMutationLock(docAbs, vault.id, async () => {
+      revokeEvents.push('holder-start');
+      markHolderAcq();
+      await holderGate;
+      revokeEvents.push('holder-end');
+    });
+    await holderAcq;
+
+    const saveWithStaleToken = t.app.pocket.docWorkspaces
+      .saveTextFile(vault.id, 'Doc.md', '# Saved after wait\n', docVer, 'user', {
+        fileLockToken: leakedToken,
+      })
+      .then((res) => {
+        revokeEvents.push('save-done');
+        return res;
+      });
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(revokeEvents).toEqual(['holder-start']);
+    releaseHolder();
+
+    await Promise.all([holderPromise, saveWithStaleToken]);
+    expect(revokeEvents).toEqual(['holder-start', 'holder-end', 'save-done']);
+    expect(fs.readFileSync(docAbs, 'utf8')).toBe('# Saved after wait\n');
+  });
+
+  it('recomputes executeRename plan and expands locks when contended so a newly added linker is rewritten too', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'ContendedReplan', 'contended-replan');
+    writeVaultFile(vault.path, 'Target.md', '# Target\n');
+    writeVaultFile(vault.path, 'ExistingLinker.md', '# Existing\n\nSee [[Target]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    const targetAbs = path.join(vault.path, 'Target.md');
+    let releaseLock!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseLock = r;
+    });
+    let markAcq!: () => void;
+    const acq = new Promise<void>((r) => {
+      markAcq = r;
+    });
+
+    const holderPromise = t.app.pocket.docWorkspaces.withFileMutationLock(targetAbs, vault.id, async () => {
+      markAcq();
+      await gate;
+      // While holding Target.md's lock (after executeRename computed its initial plan),
+      // create a brand-new note linking to [[Target]] that wasn't in the initial lock set!
+      writeVaultFile(vault.path, 'LateLinker.md', '# Late Linker\n\nAlso links [[Target]].\n');
+    });
+
+    await acq;
+    const renamePromise = t.app.pocket.notesLinks.executeRename(vault.id, 'Target.md', 'Moved.md');
+    await new Promise((r) => setTimeout(r, 30));
+    releaseLock();
+
+    const [, renameRes] = await Promise.all([holderPromise, renamePromise]);
+    expect(renameRes.ok).toBe(true);
+    expect(renameRes.updatedNotePaths.sort()).toEqual(['ExistingLinker.md', 'LateLinker.md']);
+    expect(fs.readFileSync(path.join(vault.path, 'ExistingLinker.md'), 'utf8')).toContain('[[Moved]]');
+    expect(fs.readFileSync(path.join(vault.path, 'LateLinker.md'), 'utf8')).toContain('[[Moved]]');
+  });
+
+  it('re-checks isTurnUndone inside undoTurn lock and makes forced re-runs of an already-undone turn a zero-row no-op', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'UndoTurnIdempotent', 'undo-turn-idempotent');
+    writeVaultFile(vault.path, 'A.md', '# A v0\n');
+    writeVaultFile(vault.path, 'B.md', '# B v0\n');
+    const aV0 = (await t.app.pocket.notesVaults.readNote(vault.id, 'A.md')).version;
+    const bV0 = (await t.app.pocket.notesVaults.readNote(vault.id, 'B.md')).version;
+
+    const turnId = 'turn_round6_idempotent';
+    await t.app.pocket.docWorkspaces.saveTextFile(vault.id, 'A.md', '# A v1\n', aV0, {
+      actor: 'agent:chat1',
+      chatId: 'chat1',
+      turnId,
+      toolUseId: 'tu-a',
+    });
+    await t.app.pocket.docWorkspaces.saveTextFile(vault.id, 'B.md', '# B v1\n', bV0, {
+      actor: 'agent:chat1',
+      chatId: 'chat1',
+      turnId,
+      toolUseId: 'tu-b',
+    });
+
+    // External edit to B.md triggers a partial Pass 1 followed by forced Pass 2.
+    writeVaultFile(vault.path, 'B.md', '# B external\n');
+
+    const pass1 = await t.app.pocket.docWorkspaces.undoTurn('chat1', turnId, { confirm: false });
+    expect(pass1.ok).toBe(false);
+    expect(pass1.restoredPaths).toEqual(['A.md']);
+    expect(pass1.skippedConflicts.map((c) => c.relPath)).toEqual(['B.md']);
+    expect(t.app.pocket.docWorkspaces.isTurnUndone(turnId)).toBe(false);
+
+    const aVersionsAfterPass1 = t.app.pocket.docWorkspaces.listFileVersions(vault.id, 'A.md').versions.length;
+    const pass2 = await t.app.pocket.docWorkspaces.undoTurn('chat1', turnId, { confirm: true });
+    expect(pass2.ok).toBe(true);
+    // Already-restored A.md was skipped cleanly without inserting a duplicate undo row!
+    expect(pass2.restoredPaths).toEqual(['B.md']);
+    expect(t.app.pocket.docWorkspaces.listFileVersions(vault.id, 'A.md').versions.length).toBe(aVersionsAfterPass1);
+    expect(t.app.pocket.docWorkspaces.isTurnUndone(turnId)).toBe(true);
+
+    const aCountDone = t.app.pocket.docWorkspaces.listFileVersions(vault.id, 'A.md').versions.length;
+    const bCountDone = t.app.pocket.docWorkspaces.listFileVersions(vault.id, 'B.md').versions.length;
+
+    // Pass 3 (forced re-run after complete undo) MUST be a clean no-op with zero new version rows.
+    const pass3 = await t.app.pocket.docWorkspaces.undoTurn('chat1', turnId, { confirm: true });
+    expect(pass3.ok).toBe(false);
+    expect(pass3.restoredPaths).toEqual([]);
+    expect(pass3.versions).toEqual([]);
+    expect(t.app.pocket.docWorkspaces.listFileVersions(vault.id, 'A.md').versions.length).toBe(aCountDone);
+    expect(t.app.pocket.docWorkspaces.listFileVersions(vault.id, 'B.md').versions.length).toBe(bCountDone);
+
+    // Concurrent `undoTurn` calls racing on a fresh turn: exactly one restores, the second observes `isTurnUndone` inside the lock.
+    const turnId2 = 'turn_round6_race';
+    const aCur = (await t.app.pocket.notesVaults.readNote(vault.id, 'A.md')).version;
+    await t.app.pocket.docWorkspaces.saveTextFile(vault.id, 'A.md', '# A v2\n', aCur, {
+      actor: 'agent:chat1',
+      chatId: 'chat1',
+      turnId: turnId2,
+      toolUseId: 'tu-a2',
+    });
+    const [race1, race2] = await Promise.all([
+      t.app.pocket.docWorkspaces.undoTurn('chat1', turnId2, { confirm: true }),
+      t.app.pocket.docWorkspaces.undoTurn('chat1', turnId2, { confirm: true }),
+    ]);
+    const okCount = [race1, race2].filter((r) => r.ok).length;
+    expect(okCount).toBe(1);
+    const loser = race1.ok ? race2 : race1;
+    expect(loser.restoredPaths).toEqual([]);
+    expect(loser.versions).toEqual([]);
   });
 });

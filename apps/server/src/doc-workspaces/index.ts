@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -367,6 +366,18 @@ export class DocWorkspaceAlreadyExistsError extends Error {
     super(message);
     this.name = 'DocWorkspaceAlreadyExistsError';
   }
+}
+
+/**
+ * Opaque, revocable proof token minted by `DocWorkspaceService`'s per-file
+ * locking helpers (`withWorkspaceEntryLocks`, etc.). Passing it to nested
+ * helpers (`saveTextFile`, `undoWorkspaceChange`) authorizes subset re-entry
+ * ONLY while the owning lock scope is still active; the token is revoked in
+ * `finally` on exit so detached timers or fire-and-forget promises can never
+ * bypass locks.
+ */
+export interface FileLockToken {
+  readonly __brand: 'FileLockToken';
 }
 
 export class DocWorkspacePartialUndoError extends DocWorkspaceValidationError {
@@ -781,8 +792,8 @@ export class DocWorkspaceService {
   private maxNotesWalkEntries: number;
   /** Per-file async mutex keyed by canonical physical realpath to serialize all workspace file writers. */
   private readonly fileLocks = new Map<string, Promise<unknown>>();
-  /** Tracks canonical lock keys already held by the current async execution context to allow safe subset re-entry. */
-  private readonly heldFileLockKeys = new AsyncLocalStorage<ReadonlySet<string>>();
+  /** Revocable proof map from active `FileLockToken` instances to the canonical lock keys currently held. */
+  private readonly lockTokenKeys = new WeakMap<FileLockToken, ReadonlySet<string>>();
 
   private readonly watcherManager: WorkspaceWatcherManager;
   private readonly workspaceEventListeners = new Map<string, Set<(event: NoteVaultEvent) => void>>();
@@ -973,7 +984,37 @@ export class DocWorkspaceService {
     return `${workspaceId}\0${relPath}`;
   }
 
-  private async withLockKey<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  private ancestorDirLockKeys(workspaceId: string, relPath: string): string[] {
+    const parts = relPath.split('/').filter(Boolean);
+    const out: string[] = [];
+    for (let i = 1; i < parts.length; i++) {
+      out.push(this.canonicalFileLockKey(workspaceId, parts.slice(0, i).join('/')));
+    }
+    return out;
+  }
+
+  /**
+   * Returns true when `token` is currently active (not revoked) and covers every
+   * canonical lock key for `relPaths` inside `workspaceId`.
+   */
+  lockTokenCovers(token: FileLockToken | undefined, workspaceId: string, relPaths: Iterable<string>): boolean {
+    if (!token) return false;
+    const held = this.lockTokenKeys.get(token);
+    if (!held) return false;
+    for (const rel of relPaths) {
+      if (!rel) continue;
+      if (!held.has(this.canonicalFileLockKey(workspaceId, rel))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async withLockKey<T>(
+    key: string,
+    fn: (hadContention: boolean) => Promise<T>,
+  ): Promise<T> {
+    const hadContention = this.fileLocks.has(key);
     const prev = this.fileLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -983,7 +1024,7 @@ export class DocWorkspaceService {
     this.fileLocks.set(key, tail);
     await prev.catch(() => undefined);
     try {
-      return await fn();
+      return await fn(hadContention);
     } finally {
       release();
       if (this.fileLocks.get(key) === tail) {
@@ -992,60 +1033,95 @@ export class DocWorkspaceService {
     }
   }
 
-  private async withLockKeys<T>(keys: Iterable<string>, fn: () => Promise<T>): Promise<T> {
-    // Acquire only keys not already held by this async execution context, in
-    // deterministic sorted order so concurrent multi-file operations
+  private async withLockKeys<T>(
+    keys: Iterable<string>,
+    fn: (token: FileLockToken, meta: { contended: boolean }) => Promise<T>,
+    heldToken?: FileLockToken | undefined,
+  ): Promise<T> {
+    // Acquire only keys not already covered by an active (non-revoked) `heldToken`,
+    // in strict lexicographical sorted order so concurrent multi-file operations
     // (`executeRename`, `undoWorkspaceChange`, `undoTurn`, `rename`, `deleteFile`,
     // `sheet_edit`, `doc_edit`) and single-file writers (`saveTextFile`,
     // `createTextFile`, `uploadFile`, `restoreVersion`, `write_file`, `edit_file`)
-    // never deadlock or self-deadlock on subset re-entry.
-    const alreadyHeld = this.heldFileLockKeys.getStore();
+    // never deadlock. Explicit tokens are revoked in `finally` on exit so detached
+    // timers or fire-and-forget promises can never bypass locks.
+    const alreadyHeld = heldToken ? this.lockTokenKeys.get(heldToken) : undefined;
     const toAcquire = [...new Set(keys)]
       .filter((k) => Boolean(k) && !alreadyHeld?.has(k))
       .sort((a, b) => a.localeCompare(b));
     if (toAcquire.length === 0) {
-      return fn();
+      if (heldToken && alreadyHeld) {
+        return fn(heldToken, { contended: false });
+      }
+      const emptyToken = {} as FileLockToken;
+      this.lockTokenKeys.set(emptyToken, new Set());
+      try {
+        return await fn(emptyToken, { contended: false });
+      } finally {
+        this.lockTokenKeys.delete(emptyToken);
+      }
     }
     const nextHeld = new Set<string>(alreadyHeld ? [...alreadyHeld, ...toAcquire] : toAcquire);
+    let contended = false;
     const acquireAt = (idx: number): Promise<T> => {
       if (idx >= toAcquire.length) {
-        return this.heldFileLockKeys.run(nextHeld, fn);
+        const token = {} as FileLockToken;
+        this.lockTokenKeys.set(token, nextHeld);
+        return Promise.resolve()
+          .then(() => fn(token, { contended }))
+          .finally(() => {
+            this.lockTokenKeys.delete(token);
+          });
       }
-      return this.withLockKey(toAcquire[idx]!, () => acquireAt(idx + 1));
+      return this.withLockKey(toAcquire[idx]!, (hadWaiter) => {
+        if (hadWaiter) contended = true;
+        return acquireAt(idx + 1);
+      });
     };
     return acquireAt(0);
   }
 
-  private async withFileLock<T>(workspaceId: string, relPath: string, fn: () => Promise<T>): Promise<T> {
-    return this.withLockKeys([this.canonicalFileLockKey(workspaceId, relPath)], fn);
+  private async withFileLock<T>(
+    workspaceId: string,
+    relPath: string,
+    fn: (token: FileLockToken) => Promise<T>,
+    opts?: { fileLockToken?: FileLockToken | undefined; includeAncestors?: boolean | undefined },
+  ): Promise<T> {
+    const keys = [this.canonicalFileLockKey(workspaceId, relPath)];
+    if (opts?.includeAncestors) {
+      keys.push(...this.ancestorDirLockKeys(workspaceId, relPath));
+    }
+    return this.withLockKeys(keys, (token) => fn(token), opts?.fileLockToken);
   }
 
   private async withFileLocks<T>(
     workspaceId: string,
     relPaths: Iterable<string>,
-    fn: () => Promise<T>,
+    fn: (token: FileLockToken) => Promise<T>,
+    heldToken?: FileLockToken | undefined,
   ): Promise<T> {
     const keys: string[] = [];
     for (const rel of relPaths) {
       if (!rel) continue;
       keys.push(this.canonicalFileLockKey(workspaceId, rel));
     }
-    return this.withLockKeys(keys, fn);
+    return this.withLockKeys(keys, (token) => fn(token), heldToken);
   }
 
   /**
    * Acquires canonical per-file locks for one or more workspace entries (for
    * example `[fromRelPath, toRelPath]` on rename or `[relPath]` on delete).
    * When an existing entry is a directory, its contained files (and mapped
-   * rename targets when `mapRenameTo` is given) are also locked in sorted order.
+   * rename targets when `mapRenameTo` is given) are also locked in sorted order,
+   * and re-listed after acquisition so files created while waiting on the folder
+   * key are included before `fn` runs.
    */
   async withWorkspaceEntryLocks<T>(
     workspaceId: string,
     relPathsRaw: readonly string[],
-    fn: () => Promise<T>,
+    fn: (token: FileLockToken, meta: { contended: boolean }) => Promise<T>,
     opts?: { mapRenameTo?: string | undefined },
   ): Promise<T> {
-    const keys: string[] = [];
     let normalizedRenameTo: string | null = null;
     if (opts?.mapRenameTo) {
       try {
@@ -1054,45 +1130,84 @@ export class DocWorkspaceService {
         normalizedRenameTo = null;
       }
     }
-    for (let i = 0; i < relPathsRaw.length; i++) {
-      const raw = relPathsRaw[i]!;
-      let relPath = '';
-      try {
-        relPath = normalizeWorkspaceRelPath(raw);
-      } catch {
-        continue;
-      }
-      if (!relPath) continue;
-      keys.push(this.canonicalFileLockKey(workspaceId, relPath));
-      try {
-        const resolved = this.resolveExistingPath(workspaceId, relPath);
-        if (resolved.relPath && fs.lstatSync(resolved.absPath).isDirectory()) {
-          const subtree = this.listSubtreeDiskFiles(workspaceId, resolved.relPath);
-          const prefix = `${resolved.relPath}/`;
-          for (const item of subtree.items) {
-            if (item.isDir || !item.relPath.startsWith(prefix)) continue;
-            keys.push(this.canonicalFileLockKey(workspaceId, item.relPath));
-            if (i === 0 && normalizedRenameTo) {
-              const destChild = `${normalizedRenameTo}/${item.relPath.slice(prefix.length)}`;
-              keys.push(this.canonicalFileLockKey(workspaceId, destChild));
+
+    const collectKeys = (): string[] => {
+      const keys: string[] = [];
+      for (let i = 0; i < relPathsRaw.length; i++) {
+        const raw = relPathsRaw[i]!;
+        let relPath = '';
+        try {
+          relPath = normalizeWorkspaceRelPath(raw);
+        } catch {
+          continue;
+        }
+        if (!relPath) continue;
+        keys.push(this.canonicalFileLockKey(workspaceId, relPath));
+        try {
+          const resolved = this.resolveExistingPath(workspaceId, relPath);
+          if (resolved.relPath && fs.lstatSync(resolved.absPath).isDirectory()) {
+            const subtree = this.listSubtreeDiskFiles(workspaceId, resolved.relPath);
+            const prefix = `${resolved.relPath}/`;
+            for (const item of subtree.items) {
+              if (!item.relPath.startsWith(prefix)) continue;
+              keys.push(this.canonicalFileLockKey(workspaceId, item.relPath));
+              if (i === 0 && normalizedRenameTo) {
+                const destChild = `${normalizedRenameTo}/${item.relPath.slice(prefix.length)}`;
+                keys.push(this.canonicalFileLockKey(workspaceId, destChild));
+              }
             }
           }
+        } catch {
+          // Non-existent path (e.g. rename destination `Dir/target.md`): also lock
+          // ancestor directory keys inside the workspace so a concurrent folder
+          // rename of `Dir` serializes cleanly against creating `Dir/target.md`.
+          keys.push(...this.ancestorDirLockKeys(workspaceId, relPath));
         }
-      } catch {
-        // Non-existent or invalid path: let `fn()` raise its exact validation error.
       }
+      return keys;
+    };
+
+    let currentKeys = collectKeys();
+    let anyContention = false;
+    const maxRelistPasses = 4;
+    for (let pass = 0; pass < maxRelistPasses; pass++) {
+      const result = await this.withLockKeys<
+        { done: true; value: T } | { done: false; retryKeys: string[] }
+      >(currentKeys, async (token, meta) => {
+        if (meta.contended) anyContention = true;
+        // Re-list existing directories inside the lock to catch any file that finished
+        // being created while we waited for the folder lock.
+        if (pass < maxRelistPasses - 1) {
+          const freshKeys = collectKeys();
+          const held = this.lockTokenKeys.get(token);
+          const missing = freshKeys.filter((k) => !held?.has(k));
+          if (missing.length > 0) {
+            return { done: false, retryKeys: [...currentKeys, ...missing] };
+          }
+        }
+        return { done: true, value: await fn(token, { contended: anyContention }) };
+      });
+      if (result.done) {
+        return result.value;
+      }
+      currentKeys = result.retryKeys;
+      anyContention = true;
     }
-    return this.withLockKeys(keys, fn);
+
+    return this.withLockKeys(currentKeys, (token, meta) =>
+      fn(token, { contended: anyContention || meta.contended }),
+    );
   }
 
   /**
    * PA-195 (Notes 8) / PA-193: Serializes an arbitrary doc-workspace file
    * mutation (e.g. Pocket Agent `edit_file`, `write_file`, `sheet_edit`,
    * `doc_edit`, `create_*`, `export_pdf`, `delete_file`) against
-   * `createTextFile`, `saveTextFile`, and `undoWorkspaceChange` on the file's
-   * canonical physical-path mutex, closing the async TOCTOU window between
-   * `checkBaseVersionAndSnapshot` and the disk write even across nested
-   * workspaces.
+   * `createTextFile`, `saveTextFile`, `executeRename`, and `undoWorkspaceChange`
+   * on the file's canonical physical-path mutex, closing the async TOCTOU window
+   * between `checkBaseVersionAndSnapshot` and the disk write even across nested
+   * workspaces. When creating a not-yet-existing file inside a subfolder, ancestor
+   * folder keys are also locked in sorted order so folder renames wait cleanly.
    */
   async withFileMutationLock<T>(
     absPath: string,
@@ -1115,12 +1230,15 @@ export class DocWorkspaceService {
         (restrictedWorkspaceId ? this.findContainingWorkspaceForTarget(absPath, undefined) : null);
       if (match && match.relPath) {
         keys.push(this.canonicalFileLockKey(match.workspace.id, match.relPath));
+        if (!match.exists) {
+          keys.push(...this.ancestorDirLockKeys(match.workspace.id, match.relPath));
+        }
       }
     }
     if (keys.length === 0) {
       return fn();
     }
-    return this.withLockKeys(keys, fn);
+    return this.withLockKeys(keys, () => fn());
   }
 
   /**
@@ -4008,6 +4126,15 @@ export class DocWorkspaceService {
     fileNameRaw: string,
     source: AsyncIterable<Buffer | Uint8Array> | Iterable<Buffer | Uint8Array>,
     maxBytes = 100 * 1024 * 1024,
+    opts?: {
+      /**
+       * Optional outer commit lock (e.g. `NotesSyncService.withVaultWriteLock`
+       * for Notes vaults) acquired strictly AFTER the network body finishes
+       * streaming into data-dir staging so slow uploads never block saves,
+       * captures, renames, or syncs in the vault.
+       */
+      withCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+    },
   ): Promise<DocFileEntry> {
     this.assertVersionStoreAvailable(workspaceId);
     const relDir = relDirRaw.trim() ? normalizeWorkspaceRelPath(relDirRaw) : '';
@@ -4016,12 +4143,17 @@ export class DocWorkspaceService {
     const targetRel = relDir ? `${relDir}/${subPath}` : subPath;
     const { absPath, relPath } = this.resolveCreatablePath(workspaceId, targetRel);
 
-    // Stream upload bytes to a temp file BEFORE acquiring the per-file lock so
-    // slow network bodies never stall concurrent writers, then acquire the lock
-    // to snapshot the live target and swap atomically.
-    await fsp.mkdir(path.dirname(absPath), { recursive: true });
-    const tmpPath = `${absPath}.part.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
-    const fd = fs.openSync(tmpPath, 'w', 0o644);
+    // Stage upload bytes under `<dataDir>/doc-workspaces/<id>/uploads/` OUTSIDE
+    // both the vault write lock and per-file lock so:
+    // 1. Slow network uploads never stall unrelated saves, captures, or syncs.
+    // 2. Partial `.part` files never appear inside the vault or git working tree.
+    const stagingDir = path.join(this.derivedRootDir, workspaceId, 'uploads');
+    await fsp.mkdir(stagingDir, { recursive: true });
+    const tmpPath = path.join(
+      stagingDir,
+      `upload.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.part`,
+    );
+    const fd = fs.openSync(tmpPath, 'w', 0o600);
     let totalBytes = 0;
     try {
       for await (const chunk of source) {
@@ -4044,76 +4176,104 @@ export class DocWorkspaceService {
     fs.closeSync(fd);
 
     let swapped = false;
-    try {
-      return await this.withFileLock(workspaceId, relPath, async () => {
-        // Re-resolve inside the lock and snapshot the live on-disk file right
-        // before replacing it so edits made while streaming are preserved in history.
-        const lockedTarget = this.resolveCreatablePath(workspaceId, targetRel);
-        const lockedAbs = lockedTarget.absPath;
-        let prevSha256: string | null = null;
-        if (fs.existsSync(lockedAbs) && fs.lstatSync(lockedAbs).isFile()) {
-          await this.ensureFileFresh(workspaceId, lockedTarget.relPath);
-          const prevBlob = this.storeBlobFromFile(workspaceId, lockedAbs);
-          prevSha256 = prevBlob.sha256;
-        }
+    const commitUnderFileLock = (): Promise<DocFileEntry> =>
+      this.withFileLock(
+        workspaceId,
+        relPath,
+        async () => {
+          // Re-resolve inside both locks and snapshot the live on-disk file right
+          // before replacing it so edits made while streaming are preserved in history.
+          const lockedTarget = this.resolveCreatablePath(workspaceId, targetRel);
+          const lockedAbs = lockedTarget.absPath;
+          let prevSha256: string | null = null;
+          if (fs.existsSync(lockedAbs) && fs.lstatSync(lockedAbs).isFile()) {
+            await this.ensureFileFresh(workspaceId, lockedTarget.relPath);
+            const prevBlob = this.storeBlobFromFile(workspaceId, lockedAbs);
+            prevSha256 = prevBlob.sha256;
+          }
 
-        fs.mkdirSync(path.dirname(lockedAbs), { recursive: true });
-        fs.renameSync(tmpPath, lockedAbs);
-        swapped = true;
+          fs.mkdirSync(path.dirname(lockedAbs), { recursive: true });
+          try {
+            fs.renameSync(tmpPath, lockedAbs);
+            swapped = true;
+          } catch (renameErr) {
+            if ((renameErr as NodeJS.ErrnoException).code !== 'EXDEV') {
+              throw renameErr;
+            }
+            // Data dir and vault are on different filesystems: copy inside the
+            // vault + file locks and swap atomically on the target filesystem.
+            const localTmp = `${lockedAbs}.upload.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              fs.copyFileSync(tmpPath, localTmp);
+              fs.renameSync(localTmp, lockedAbs);
+            } catch (copyErr) {
+              try {
+                fs.rmSync(localTmp, { force: true });
+              } catch {
+                // Ignore temp cleanup failure.
+              }
+              throw copyErr;
+            }
+          }
 
-        const row = await this.ensureFileFresh(workspaceId, lockedTarget.relPath, { suppressExternalVersion: true });
-        const stat = fs.statSync(lockedAbs);
-        const kind = row?.kind ?? classifyFileKind(lockedAbs);
-        const newSha256 = row?.sha256 ?? computeFileSha256(lockedAbs);
+          const row = await this.ensureFileFresh(workspaceId, lockedTarget.relPath, { suppressExternalVersion: true });
+          const stat = fs.statSync(lockedAbs);
+          const kind = row?.kind ?? classifyFileKind(lockedAbs);
+          const newSha256 = row?.sha256 ?? computeFileSha256(lockedAbs);
 
-        if (stat.size <= MAX_VERSION_BLOB_BYTES) {
-          this.storeBlobFromFile(workspaceId, lockedAbs, newSha256);
-        }
+          if (stat.size <= MAX_VERSION_BLOB_BYTES) {
+            this.storeBlobFromFile(workspaceId, lockedAbs, newSha256);
+          }
 
-        if (prevSha256 !== null) {
-          const summary = await this.computeVersionSummary(workspaceId, lockedTarget.relPath, prevSha256, newSha256, kind);
-          this.insertVersionRow({
-            workspaceId,
-            relPath: lockedTarget.relPath,
-            sha256: newSha256,
-            prevSha256,
-            fromRelPath: null,
+          if (prevSha256 !== null) {
+            const summary = await this.computeVersionSummary(workspaceId, lockedTarget.relPath, prevSha256, newSha256, kind);
+            this.insertVersionRow({
+              workspaceId,
+              relPath: lockedTarget.relPath,
+              sha256: newSha256,
+              prevSha256,
+              fromRelPath: null,
+              size: stat.size,
+              actor: { kind: 'user' },
+              summary,
+              tombstone: false,
+            });
+          }
+
+          this.emitWorkspaceEvent(workspaceId, {
+            type: 'file_changed',
+            vaultId: workspaceId,
+            path: lockedTarget.relPath,
+            version: newSha256,
             size: stat.size,
-            actor: { kind: 'user' },
-            summary,
-            tombstone: false,
+            mtimeMs: Math.floor(stat.mtimeMs),
+            actor: 'user',
+            actorLabel: 'user',
+            changedAt: Date.now(),
+            ...(prevSha256 === null ? { created: true } : {}),
           });
-        }
 
-        this.emitWorkspaceEvent(workspaceId, {
-          type: 'file_changed',
-          vaultId: workspaceId,
-          path: lockedTarget.relPath,
-          version: newSha256,
-          size: stat.size,
-          mtimeMs: Math.floor(stat.mtimeMs),
-          actor: 'user',
-          actorLabel: 'user',
-          changedAt: Date.now(),
-          ...(prevSha256 === null ? { created: true } : {}),
-        });
+          return {
+            path: lockedTarget.relPath,
+            name: path.basename(lockedTarget.relPath),
+            isDir: false,
+            size: stat.size,
+            mtimeMs: Math.floor(stat.mtimeMs),
+            sha256: newSha256,
+            kind,
+            extractStatus: row?.extract_status ?? 'none',
+            extractError: row?.extract_error ?? null,
+            extractedChars: row?.extracted_chars ?? null,
+            pages: row?.pages ?? null,
+            totalPages: row?.total_pages ?? null,
+            truncated: row ? row.truncated === 1 : false,
+          };
+        },
+        { includeAncestors: !fs.existsSync(absPath) },
+      );
 
-        return {
-          path: lockedTarget.relPath,
-          name: path.basename(lockedTarget.relPath),
-          isDir: false,
-          size: stat.size,
-          mtimeMs: Math.floor(stat.mtimeMs),
-          sha256: newSha256,
-          kind,
-          extractStatus: row?.extract_status ?? 'none',
-          extractError: row?.extract_error ?? null,
-          extractedChars: row?.extracted_chars ?? null,
-          pages: row?.pages ?? null,
-          totalPages: row?.total_pages ?? null,
-          truncated: row ? row.truncated === 1 : false,
-        };
-      });
+    try {
+      return opts?.withCommitLock ? await opts.withCommitLock(commitUnderFileLock) : await commitUnderFileLock();
     } finally {
       if (!swapped) {
         try {
@@ -4879,43 +5039,47 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError(`Note exceeds maximum editable size (${MAX_EDITABLE_NOTE_BYTES} bytes)`);
     }
     const { absPath, relPath } = this.resolveCreatablePath(workspaceId, relPathRaw);
-    return this.withFileLock(workspaceId, relPath, async () => {
-      if (fs.existsSync(absPath)) {
-        throw new DocWorkspaceAlreadyExistsError(`File already exists: ${relPath}`);
-      }
-      fs.mkdirSync(path.dirname(absPath), { recursive: true });
-      try {
-        fs.writeFileSync(absPath, content, { encoding: 'utf8', flag: 'wx' });
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+    return this.withFileLock(
+      workspaceId,
+      relPath,
+      async () => {
+        if (fs.existsSync(absPath)) {
           throw new DocWorkspaceAlreadyExistsError(`File already exists: ${relPath}`);
         }
-        throw err;
-      }
-
-      const version = await this.recordMutationAfterWrite(
-        {
-          workspaceId,
-          relPath,
-          existed: false,
-          prevSha256: null,
-          prevSize: 0,
-        },
-        absPath,
-        actor,
-      );
-      const stat = fs.statSync(absPath);
-      return {
-        path: relPath,
-        name: path.basename(relPath),
-        content,
-        version: version.sha256,
-        size: stat.size,
-        mtimeMs: Math.floor(stat.mtimeMs),
-        lastActor: this.resolveActorLabel(version.actor, version.chatId),
-        lastUpdatedAt: version.createdAt,
-      };
-    });
+        fs.mkdirSync(path.dirname(absPath), { recursive: true });
+        try {
+          fs.writeFileSync(absPath, content, { encoding: 'utf8', flag: 'wx' });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+            throw new DocWorkspaceAlreadyExistsError(`File already exists: ${relPath}`);
+          }
+          throw err;
+        }
+        const version = await this.recordMutationAfterWrite(
+          {
+            workspaceId,
+            relPath,
+            existed: false,
+            prevSha256: null,
+            prevSize: 0,
+          },
+          absPath,
+          actor,
+        );
+        const stat = fs.statSync(absPath);
+        return {
+          path: relPath,
+          name: path.basename(relPath),
+          content,
+          version: version.sha256,
+          size: stat.size,
+          mtimeMs: Math.floor(stat.mtimeMs),
+          lastActor: this.resolveActorLabel(version.actor, version.chatId),
+          lastUpdatedAt: version.createdAt,
+        };
+      },
+      { includeAncestors: true },
+    );
   }
 
   /**
@@ -4939,7 +5103,7 @@ export class DocWorkspaceService {
     content: string,
     baseVersion: string,
     actor: DocMutationActor = 'user',
-    opts?: { alreadyLocked?: boolean | undefined },
+    opts?: { fileLockToken?: FileLockToken | undefined },
   ): Promise<SaveNoteResponse> {
     const { relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
     if (!relPath) throw new DocWorkspaceValidationError('File path is required');
@@ -5019,7 +5183,9 @@ export class DocWorkspaceService {
       };
     };
 
-    return opts?.alreadyLocked ? executeSave() : this.withFileLock(workspaceId, relPath, executeSave);
+    return this.withFileLock(workspaceId, relPath, executeSave, {
+      fileLockToken: opts?.fileLockToken,
+    });
   }
 
   /**
@@ -5299,10 +5465,13 @@ export class DocWorkspaceService {
     this.assertVersionStoreAvailable(workspaceId);
     const targetVersion = this.getVersion(workspaceId, versionId);
     const destRelRaw = opts?.relPath ?? targetVersion.relPath;
-    const { relPath } = this.resolveCreatablePath(workspaceId, destRelRaw);
+    const { absPath: initialCheckAbs, relPath } = this.resolveCreatablePath(workspaceId, destRelRaw);
 
-    return this.withFileLock(workspaceId, relPath, async () => {
-      const { absPath } = this.resolveCreatablePath(workspaceId, relPath);
+    return this.withFileLock(
+      workspaceId,
+      relPath,
+      async () => {
+        const { absPath } = this.resolveCreatablePath(workspaceId, relPath);
 
       let prevSha256: string | null = null;
       let prevSize: number | null = null;
@@ -5377,7 +5546,7 @@ export class DocWorkspaceService {
         relPath,
         version: newVersion,
       };
-    });
+    }, { includeAncestors: !fs.existsSync(initialCheckAbs) });
   }
 
   /**
@@ -5594,6 +5763,16 @@ export class DocWorkspaceService {
       actor?: DocMutationActor | undefined;
     },
   ): Promise<UndoTurnResponse> {
+    if (this.isTurnUndone(turnId)) {
+      return {
+        ok: false,
+        turnId,
+        restoredPaths: [],
+        skippedConflicts: [],
+        versions: [],
+      };
+    }
+
     const rows = this.db
       .prepare(
         `SELECT * FROM doc_file_versions
@@ -5670,22 +5849,58 @@ export class DocWorkspaceService {
     }
 
     return this.withLockKeys(turnLockKeys, async () => {
+      if (this.isTurnUndone(turnId)) {
+        return {
+          ok: false,
+          turnId,
+          restoredPaths: [],
+          skippedConflicts: [],
+          versions: [],
+        };
+      }
+
       const confirmConflicts = Boolean(opts?.confirm || opts?.force || opts?.confirmConflicts);
       const normActor = normalizeMutationActor(opts?.actor ?? 'user', {
         chatId,
-        toolUseId: `undo:${turnId}`,
+        toolUseId: `undo-partial:${turnId}`,
       });
       const undoActor: DocMutationActor = {
         actor: normActor.actorStr,
         chatId: normActor.chatId,
         turnId: null,
-        toolUseId: `undo:${turnId}`,
+        toolUseId: `undo-partial:${turnId}`,
       };
       const restoredPaths: string[] = [];
       const skippedConflicts: UndoTurnConflict[] = [];
       const createdVersions: DocFileVersion[] = [];
+      let alreadyRestoredCount = 0;
+
+      const partialRows = this.db
+        .prepare(
+          `SELECT workspace_id, rel_path, from_rel_path FROM doc_file_versions
+           WHERE tool_use_id = ?`,
+        )
+        .all(`undo-partial:${turnId}`) as Array<{
+        workspace_id: string;
+        rel_path: string;
+        from_rel_path: string | null;
+      }>;
+      const alreadyUndoneKeys = new Set<string>(
+        partialRows.map((r) => `${r.workspace_id}\0${r.rel_path}\0${r.from_rel_path ?? ''}`),
+      );
+      const turnTrackDoneKey = (track: TurnFileTrack): string => {
+        if (track.wasInitiallyCreated || track.initialPrevSha256 === null) {
+          return `${track.workspaceId}\0${track.finalRelPath}\0`;
+        }
+        const fromRel = track.initialRelPath !== track.finalRelPath ? track.finalRelPath : '';
+        return `${track.workspaceId}\0${track.initialRelPath}\0${fromRel}`;
+      };
 
       for (const track of trackedByCurrentPath.values()) {
+        if (alreadyUndoneKeys.has(turnTrackDoneKey(track))) {
+          alreadyRestoredCount++;
+          continue;
+        }
         const { workspaceId, initialRelPath, initialPrevSha256, wasInitiallyCreated, finalRelPath, finalSha256, finalTombstone } = track;
         this.assertVersionStoreAvailable(workspaceId);
         const { absPath: finalAbsPath } = this.resolveCreatablePath(workspaceId, finalRelPath);
@@ -5865,8 +6080,11 @@ export class DocWorkspaceService {
         restoredPaths.push(initialRelPath);
       }
 
-      const ok = skippedConflicts.length === 0 && restoredPaths.length > 0;
+      const ok = skippedConflicts.length === 0 && (restoredPaths.length > 0 || alreadyRestoredCount > 0);
       if (ok) {
+        this.db
+          .prepare('UPDATE doc_file_versions SET tool_use_id = ? WHERE tool_use_id = ?')
+          .run(`undo:${turnId}`, `undo-partial:${turnId}`);
         this.undoneTurns.add(turnId);
       }
 
@@ -5893,7 +6111,7 @@ export class DocWorkspaceService {
     opts?: {
       confirmConflicts?: boolean | undefined;
       actor?: DocMutationActor | undefined;
-      alreadyLocked?: boolean | undefined;
+      fileLockToken?: FileLockToken | undefined;
     },
   ): Promise<{
     ok: boolean;
@@ -6480,7 +6698,7 @@ export class DocWorkspaceService {
       };
     };
 
-    return opts?.alreadyLocked ? runUndo() : this.withFileLocks(workspaceId, allLockPaths, runUndo);
+    return this.withFileLocks(workspaceId, allLockPaths, runUndo, opts?.fileLockToken);
   }
 
   // ---- Retention & Size-Budget Pruning --------------------------------------

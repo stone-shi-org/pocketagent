@@ -2691,15 +2691,22 @@ the server returns HTTP `409` with `code: 'rename_partial_rollback'` and
 `rolledBackPaths`, `skippedRollbackConflicts`, `rollbackError`) so the UI retains the Undo handle
 (with an explicit confirmed **Force undo…** dialog exposing `confirmConflicts: true` when conflicts
 occur, and following restored note paths on partial undo and error refresh only when confirmed by
-the refreshed tree). `executeRename`, `undoWorkspaceChange`, `undoTurn`, `uploadFile` (streaming
-the body to a temp file before locking so network I/O never stalls writers, then snapshotting the
-live target inside the lock), `restoreVersion` / `restoreFromTrash`, all mutating planner tools
+the refreshed tree). `executeRename` (recomputing its plan and expanding locks cleanly when
+contended so concurrent edits, newly created folder children, and newly added linkers are never
+missed), `undoWorkspaceChange`, `undoTurn` (re-checking `isTurnUndone` inside the lock, skipping
+already-undone `undo-partial:` tracks, and promoting to `undo:` only once complete), `uploadFile`
+(staging the incoming stream outside the vault under `<dataDir>/doc-workspaces/<id>/uploads/` with
+no locks held, then acquiring the optional outer `withCommitLock` vault lock -> per-file lock only
+for the atomic swap with `EXDEV` fallback and live-target snapshot), `restoreVersion` /
+`restoreFromTrash`, all mutating planner tools
 (`write_file`/`edit_file`/`sheet_edit`/`doc_edit`/`create_*`/`export_pdf`/`rename_file`/
 `delete_file`/`rmdir`), and `/api/doc-workspaces/:id/files` rename/delete routes all serialize on
 deterministic sorted per-file locks keyed by canonical physical realpath (`withFileLocks` /
 `withFileMutationLocks` / `withWorkspaceEntryLocks`, lowercased on case-insensitive macOS/Windows,
-with `AsyncLocalStorage` subset re-entry tracking so nested `executeRename` saves/rollbacks never
-self-deadlock and nested workspaces always share the same physical-path mutex). `undoWorkspaceChange`
+using explicit revocable `FileLockToken`s rather than `AsyncLocalStorage` so detached timers or
+fire-and-forget promises never inherit locks, locking ancestor directories on not-yet-existing file
+creations while `withWorkspaceEntryLocks` re-lists directories inside the lock, and ensuring nested
+workspaces always share the same physical-path mutex). `undoWorkspaceChange`
 synchronously re-verifies `finalAbsPath` SHA-256 and `initialAbsPath` occupancy right before each
 disk mutation with zero `await`s in between, always stamps per-track rows with `undo-partial:`
 (deduplicated displaced snapshots with `undo-displaced:`) and only promotes `undo-partial:`
@@ -4737,14 +4744,20 @@ These are load-bearing. Several were bugs first.
   rename_partial_rollback` with `changeId`, `partiallyApplied: true`, and actually restored
   `rolledBackPaths` from `DocWorkspacePartialUndoError` whenever rollback skips a conflicted file or
   throws so the UI retains the Undo handle, follows partially undone note paths, and exposes
-  confirmed `confirmConflicts: true`), serialize `executeRename`, `undoWorkspaceChange`, `undoTurn`,
-  `uploadFile` (streaming before locking, then snapshotting live target inside the lock),
-  `restoreVersion`/`restoreFromTrash`, mutating planner tools
-  (`write_file`/`edit_file`/`sheet_edit`/`doc_edit`/`create_*`/`export_pdf`/`rename_file`/
-  `delete_file`/`rmdir`), and `/api/doc-workspaces/:id/files` rename/delete routes under
-  deterministic sorted canonical physical-path locks (`withFileLocks` / `withFileMutationLocks` /
-  `withWorkspaceEntryLocks`, case-normalized on macOS/Windows, with `AsyncLocalStorage` subset
-  re-entry tracking, preventing nested-workspace lock-key splits) with synchronous pre-mutation
+  confirmed `confirmConflicts: true`), serialize `executeRename` (recomputing its plan and
+  expanding locks when contended), `undoWorkspaceChange`, `undoTurn` (re-checking `isTurnUndone`
+  inside the lock and promoting `undo-partial:` -> `undo:` only on completion), `uploadFile`
+  (staging the stream outside the vault under `<dataDir>/doc-workspaces/<id>/uploads/` with no
+  vault/file lock held, then committing under optional `withCommitLock` vault lock -> per-file lock
+  with `EXDEV` fallback and live-target snapshot), `restoreVersion`/`restoreFromTrash`, mutating
+  planner tools (`write_file`/`edit_file`/`sheet_edit`/`doc_edit`/`create_*`/`export_pdf`/
+  `rename_file`/`delete_file`/`rmdir`), and `/api/doc-workspaces/:id/files` rename/delete routes
+  under deterministic sorted canonical physical-path locks (`withFileLocks` /
+  `withFileMutationLocks` / `withWorkspaceEntryLocks`, case-normalized on macOS/Windows, using
+  explicit revocable `FileLockToken`s rather than `AsyncLocalStorage` so detached timers/promises
+  cannot inherit locks, locking ancestor directories on not-yet-existing creations while
+  `withWorkspaceEntryLocks` re-lists directories inside the lock, preventing nested-workspace
+  lock-key splits) with synchronous pre-mutation
   SHA/occupancy re-verification, stamp only `undo-partial:` per track (deduplicated `undo-displaced:`
   for displaced snapshots) and promote to `undo:` strictly after all tracks succeed (gathering every
   `undo-partial:` track path across passes so the finalizing git revert commit leaves `git status`
