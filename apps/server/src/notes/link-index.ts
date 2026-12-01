@@ -26,6 +26,7 @@ import type {
 import {
   DocVersionConflictError,
   DocWorkspaceNotFoundError,
+  DocWorkspacePartialUndoError,
   DocWorkspaceValidationError,
   escapeSqlLikePrefix,
   isHiddenWorkspacePath,
@@ -1454,7 +1455,12 @@ export class NotesLinkIndexService {
     if (!from.relPath) {
       throw new DocWorkspaceValidationError('Cannot rename the vault root.');
     }
-    const to = this.docWorkspaces.resolveCreatablePath(vaultId, toPathRaw);
+    const fromStat = fs.lstatSync(from.absPath);
+    const isDir = fromStat.isDirectory();
+    if (!isDir && !fromStat.isFile()) {
+      throw new DocWorkspaceValidationError('Only regular files and directories can be renamed.');
+    }
+    const to = this.docWorkspaces.resolveCreatablePath(vaultId, toPathRaw, { isDir });
     if (!to.relPath) {
       throw new DocWorkspaceValidationError('Destination path is required.');
     }
@@ -1463,12 +1469,6 @@ export class NotesLinkIndexService {
     }
     if (fs.existsSync(to.absPath)) {
       throw new DocWorkspaceValidationError(`Destination already exists: ${to.relPath}`);
-    }
-
-    const fromStat = fs.lstatSync(from.absPath);
-    const isDir = fromStat.isDirectory();
-    if (!isDir && !fromStat.isFile()) {
-      throw new DocWorkspaceValidationError('Only regular files and directories can be renamed.');
     }
     if (isDir && (to.relPath === from.relPath || to.relPath.startsWith(`${from.relPath}/`))) {
       throw new DocWorkspaceValidationError('Cannot move a folder inside itself.');
@@ -1485,9 +1485,11 @@ export class NotesLinkIndexService {
       const prefix = `${from.relPath}/`;
       for (const f of subtree.items) {
         if (f.isDir || !f.relPath.startsWith(prefix)) continue;
+        const childToPath = `${to.relPath}/${f.relPath.slice(prefix.length)}`;
+        this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(vaultId, childToPath, { isDir: false });
         movedPairs.push({
           fromPath: f.relPath,
-          toPath: `${to.relPath}/${f.relPath.slice(prefix.length)}`,
+          toPath: childToPath,
         });
         if (!allFilePathSet.has(f.relPath)) {
           allFilePathSet.add(f.relPath);
@@ -1738,9 +1740,13 @@ export class NotesLinkIndexService {
             rolledBackPaths = rollbackRes.restoredPaths;
             skippedRollbackConflicts = rollbackRes.skippedConflicts;
           } catch (rollbackErr) {
+            if (rollbackErr instanceof DocWorkspacePartialUndoError) {
+              rolledBackPaths = rollbackErr.restoredPaths;
+              skippedRollbackConflicts = rollbackErr.skippedConflicts;
+            }
             rollbackError = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
             this.logger?.warn(
-              { vaultId, changeId, err: rollbackError },
+              { vaultId, changeId, rolledBackPaths, err: rollbackError },
               'failed to roll back partial vault rename after mid-way error',
             );
           }
@@ -1762,7 +1768,11 @@ export class NotesLinkIndexService {
               `Rename ${plan.fromPath} → ${plan.toPath} failed mid-way (${causeMessage}).`,
             ];
             if (rollbackError) {
-              summaryParts.push(`Automatic rollback failed (${rollbackError}); changes remain partially applied.`);
+              const partialPrefix =
+                rolledBackPaths.length > 0
+                  ? `Rolled back ${rolledBackPaths.length} ${rolledBackPaths.length === 1 ? 'file' : 'files'} before automatic rollback failed`
+                  : 'Automatic rollback failed';
+              summaryParts.push(`${partialPrefix} (${rollbackError}); changes remain partially applied.`);
             } else {
               const skippedNames = skippedRollbackConflicts.map((c) => c.relPath).join(', ');
               summaryParts.push(

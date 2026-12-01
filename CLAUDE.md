@@ -2667,25 +2667,33 @@ and unlinked mentions with context lines), nested `Files | Tags` sidebar view (`
 `#a/b` counts + click-to-filter, plus clickable `#tag` pills in Read mode and the Properties card),
 current-vault `Ctrl/Cmd+O` Quick Switcher (`VaultQuickSwitcher.tsx`, fuzzy over titles, aliases, and
 paths via `fuzzy-match.ts`), and link-updating rename/move (`VaultFileTree.tsx` +
-`NotesVaultPage.tsx`). Renaming or moving a note (using `docWorkspaces.listSubtreeDiskFiles` for
-folder moves so large vaults' entry caps never truncate `movedPairs`) previews affected note/link
-counts and sample rewrites, preserves each link's original syntax (wikilinks stay wikilinks;
-markdown links stay markdown links, keeping `<...>`, extensionless hrefs, titles, and verbatim
-labels; `.obsidian/app.json` `newLinkFormat` governs path format while `useMarkdownLinks` applies
-only to newly created links), leaves frontmatter-alias links untouched when they still resolve
-unambiguously, rebases outgoing relative markdown and relative wikilinks on folder moves, runs under
+`NotesVaultPage.tsx`). Renaming or moving a note (enforcing `{ isDir }` and moved-child
+`.gitignore` checks in both preview and execute via `resolveCreatablePath` /
+`assertNotIgnoredOrHiddenNotePath`, and using `docWorkspaces.listSubtreeDiskFiles` for folder moves
+so large vaults' entry caps never truncate `movedPairs`) previews affected note/link counts and
+sample rewrites, preserves each link's original syntax (wikilinks stay wikilinks; markdown links
+stay markdown links, keeping `<...>`, extensionless hrefs, titles, and verbatim labels;
+`.obsidian/app.json` `newLinkFormat` governs path format while `useMarkdownLinks` applies only to
+newly created links), leaves frontmatter-alias links untouched when they still resolve unambiguously,
+rebases outgoing relative markdown and relative wikilinks on folder moves, runs under
 `notesSync.withVaultWriteLock`, records the move and all link edits under **one** `changeId` in
 `doc_file_versions`, and commits only the affected paths in **one** git commit
 (`NotesSyncService.commitScopedPaths`). If any mid-way save fails, rename rollback calls
 `DocWorkspaceService.undoWorkspaceChange` with `confirmConflicts: false` — rolling back only files
 whose current SHA matches what the rename wrote and never clobbering concurrent edits or a recreated
-file at the old path; if rollback skips any conflicted file or itself fails, the server returns HTTP
-`409` with `code: 'rename_partial_rollback'` and `NoteRenamePartialRollbackDetail` (`changeId`,
-`partiallyApplied: true`, `rolledBackPaths`, `skippedRollbackConflicts`, `rollbackError`) so the UI
-retains the Undo handle. `undoWorkspaceChange` uses two-phase conflict inspection (`undo-partial:` vs
-`undo:` promotion), refuses to overwrite an occupied `initialAbsPath` unless `confirmConflicts: true`
-(always refusing non-files/directories), and snapshots any displaced regular file into the version
-store (`"Pre-undo snapshot of displaced ..."`) before renaming over it. Agents get read-only
+file at the old path; if rollback skips any conflicted file or throws `DocWorkspacePartialUndoError`,
+the server returns HTTP `409` with `code: 'rename_partial_rollback'` and
+`NoteRenamePartialRollbackDetail` (`changeId`, `partiallyApplied: true`, actually restored
+`rolledBackPaths`, `skippedRollbackConflicts`, `rollbackError`) so the UI retains the Undo handle
+(with an explicit confirmed **Force undo…** dialog exposing `confirmConflicts: true` when conflicts
+occur). `undoWorkspaceChange` acquires deterministic sorted per-file locks (`withFileLocks`),
+synchronously re-verifies `finalAbsPath` SHA-256 and `initialAbsPath` occupancy right before each
+disk mutation with zero `await`s in between, always stamps per-track rows with `undo-partial:`
+(displaced snapshots with `undo-displaced:`) and only promotes `undo-partial:` -> `undo:` AFTER all
+tracks succeed with zero errors/conflicts so a mid-way Phase-2 failure never bricks the undo handle,
+refuses to overwrite an occupied `initialAbsPath` unless `confirmConflicts: true` (always refusing
+non-files/directories), and snapshots any displaced regular file into the version store (`"Pre-undo
+snapshot of displaced ..."`) before renaming over it. Agents get read-only
 `get_backlinks` in both Pocket Agent tools (`PARALLEL_SAFE_TOOLS`, `readOnly: true`, nonce-fenced
 snippets) and `/mcp` next to `search_notes` (`NOTES_MCP_TOOL_NAMES = ['list_vaults', 'search_notes',
 'get_backlinks', 'read_note']`, scope `read`, `readOnly: true`, included in auto-attached Claude
@@ -4675,18 +4683,23 @@ These are load-bearing. Several were bugs first.
   `listWorkspaceDiskFiles`'s truncation cap, and clear every per-vault cache on vault deletion
   (`docWorkspaces.onWorkspaceDeleted`). Re-indexing checks `(mtimeMs, sizeBytes)` and
   content-addressed `sha256` (`note_parsed_cache`) so unchanged files are a strict no-op.
-  Link-updating renames/moves walk target folders directly (`listSubtreeDiskFiles`), preserve each
-  link's original syntax (wikilink vs. Markdown, plus `<...>` angle brackets, extensionless hrefs,
-  verbatim Markdown labels, and single/double-quoted titles), leave still-resolving frontmatter-alias
-  links untouched, resolve and rebase relative wikilinks (`[[./x]]`/`[[../x]]`), run under
-  `withVaultWriteLock`, roll back failed mid-way renames via `undoWorkspaceChange` with
-  `confirmConflicts: false` (never clobbering concurrent edits or a recreated file at the old path,
-  and returning `409 rename_partial_rollback` with `changeId` + `partiallyApplied: true` whenever
-  rollback skips a conflicted file or throws so the UI retains the Undo handle), guard plain Undo
-  against overwriting an occupied `initialAbsPath` (refusing unless `confirmConflicts: true`, always
-  refusing non-files/directories, snapshotting any displaced regular file into `doc_file_versions`
-  before rename, and using two-phase `undo-partial:` -> `undo:` tracking), and stage only affected
-  paths into one git commit (`NotesSyncService.commitScopedPaths`). `get_backlinks` is strictly
+  Link-updating renames/moves enforce `{ isDir }` and moved-child `.gitignore` checks on both preview
+  and execute, walk target folders directly (`listSubtreeDiskFiles`), preserve each link's original
+  syntax (wikilink vs. Markdown, plus `<...>` angle brackets, extensionless hrefs, verbatim Markdown
+  labels, and single/double-quoted titles), leave still-resolving frontmatter-alias links untouched,
+  resolve and rebase relative wikilinks (`[[./x]]`/`[[../x]]`), run under `withVaultWriteLock`, roll
+  back failed mid-way renames via `undoWorkspaceChange` with `confirmConflicts: false` (never
+  clobbering concurrent edits or a recreated file at the old path, and returning `409
+  rename_partial_rollback` with `changeId`, `partiallyApplied: true`, and actually restored
+  `rolledBackPaths` from `DocWorkspacePartialUndoError` whenever rollback skips a conflicted file or
+  throws so the UI retains the Undo handle and exposes confirmed `confirmConflicts: true`), serialize
+  `undoWorkspaceChange` under deterministic sorted per-file locks (`withFileLocks`) with synchronous
+  pre-mutation SHA/occupancy re-verification, stamp only `undo-partial:` per track (`undo-displaced:`
+  for displaced snapshots) and promote to `undo:` strictly after all tracks succeed so a mid-way
+  Phase-2 failure never bricks retries, guard plain Undo against overwriting an occupied
+  `initialAbsPath` (refusing unless `confirmConflicts: true`, always refusing non-files/directories,
+  and snapshotting any displaced regular file into `doc_file_versions` before rename), and stage only
+  affected paths into one git commit (`NotesSyncService.commitScopedPaths`). `get_backlinks` is strictly
   `readOnly: true` in Pocket Agent tools and on `/mcp` (scope `read`, part of `NOTES_MCP_TOOL_NAMES`);
   rename/undo routes are excluded from `/mcp` and `isAllowedProvisionRoute`. Asserted in
   `apps/server/tests/notes-link-index.test.ts`, `apps/server/tests/mcp-server.test.ts`,

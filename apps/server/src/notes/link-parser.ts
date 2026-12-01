@@ -1397,11 +1397,17 @@ function scanFrontmatterWikilinksOnLine(
 
 // ---- Obsidian Target Resolution (O(1) Indexed) -----------------------------
 
+interface BucketCaseMatch {
+  path: string;
+  /** Index in the pre-sorted `(depth ASC, localeCompare ASC)` candidate array. */
+  rank: number;
+}
+
 interface BucketSlot {
   depth: number;
   bestPath: string;
   /** First (lexicographically smallest) path at `depth` for each distinct exact-case key. */
-  byCaseKey: Map<string, string>;
+  byCaseKey: Map<string, BucketCaseMatch>;
 }
 
 interface CompiledBucketGroup {
@@ -1450,22 +1456,25 @@ function recordBucketSlot(
   key: string,
   depth: number,
   filePath: string,
+  rank: number,
   caseKeys: readonly string[],
 ): void {
   const slot = map.get(key);
   if (!slot) {
-    const byCaseKey = new Map<string, string>();
+    const byCaseKey = new Map<string, BucketCaseMatch>();
+    const match: BucketCaseMatch = { path: filePath, rank };
     for (const ck of caseKeys) {
-      byCaseKey.set(ck, filePath);
+      byCaseKey.set(ck, match);
     }
     map.set(key, { depth, bestPath: filePath, byCaseKey });
     return;
   }
   // Entries arrive pre-sorted by `(depth ASC, path ASC)`, so deeper entries can never win.
   if (depth !== slot.depth) return;
+  const match: BucketCaseMatch = { path: filePath, rank };
   for (const ck of caseKeys) {
     if (!slot.byCaseKey.has(ck)) {
-      slot.byCaseKey.set(ck, filePath);
+      slot.byCaseKey.set(ck, match);
     }
   }
 }
@@ -1507,9 +1516,10 @@ function buildBucketGroup(
   const byDirLower = new Map<string, BucketSlot>();
   const byPrefixLower = new Map<string, BucketSlot>();
 
-  for (const entry of sorted) {
-    recordBucketSlot(byDirLower, entry.dirLower, entry.depth, entry.path, entry.caseKeys);
-    recordBucketSlot(byPrefixLower, '', entry.depth, entry.path, entry.caseKeys);
+  for (let rank = 0; rank < sorted.length; rank++) {
+    const entry = sorted[rank]!;
+    recordBucketSlot(byDirLower, entry.dirLower, entry.depth, entry.path, rank, entry.caseKeys);
+    recordBucketSlot(byPrefixLower, '', entry.depth, entry.path, rank, entry.caseKeys);
 
     // Record every non-empty ancestor prefix of `entry.dirLower` (`a`, `a/b`, `a/b/c`).
     if (entry.dirLower) {
@@ -1520,11 +1530,12 @@ function buildBucketGroup(
           entry.dirLower.slice(0, slash),
           entry.depth,
           entry.path,
+          rank,
           entry.caseKeys,
         );
         slash = entry.dirLower.indexOf('/', slash + 1);
       }
-      recordBucketSlot(byPrefixLower, entry.dirLower, entry.depth, entry.path, entry.caseKeys);
+      recordBucketSlot(byPrefixLower, entry.dirLower, entry.depth, entry.path, rank, entry.caseKeys);
     }
   }
 
@@ -1550,11 +1561,18 @@ function buildCandidateBucket(
 }
 
 function pickSlotWinner(slot: BucketSlot, wantCaseKeys: readonly string[]): string {
+  // Choose the earliest candidate in pre-sorted `(depth ASC, localeCompare ASC)` order
+  // that matches ANY exact-case key (e.g. for `[[index.md]]`, both `a/index.MD` via
+  // stem `'index'` and `b/index.md` via basename `'index.md'` are exact-case hits,
+  // so the lexicographically earlier `a/index.MD` must win).
+  let best: BucketCaseMatch | undefined;
   for (const want of wantCaseKeys) {
     const exact = slot.byCaseKey.get(want);
-    if (exact !== undefined) return exact;
+    if (exact !== undefined && (best === undefined || exact.rank < best.rank)) {
+      best = exact;
+    }
   }
-  return slot.bestPath;
+  return best !== undefined ? best.path : slot.bestPath;
 }
 
 function pickFromBucketGroup(

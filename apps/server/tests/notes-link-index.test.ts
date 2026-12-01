@@ -29,7 +29,7 @@ import {
   parseNoteContent,
   resolveObsidianLinkTarget,
 } from '../src/notes/link-parser.js';
-import { DocVersionConflictError } from '../src/doc-workspaces/index.js';
+import { DocVersionConflictError, DocWorkspacePartialUndoError } from '../src/doc-workspaces/index.js';
 import {
   PARALLEL_SAFE_TOOLS,
   findPlannerTool,
@@ -1625,5 +1625,340 @@ describe('PA-193 re-review fixes: safe conflict-preserving rollback, undo occupa
     });
     expect(delRes.statusCode).toBe(204);
     expect(t.app.pocket.notesLinks.hasVaultCache(vault.id)).toBe(false);
+  });
+});
+
+describe('PA-193 round-3 review fixes: partial Phase-2 undo retry, per-file lock + sync recheck, folder .gitignore, .MD tie-breaking', () => {
+  let t: TestApp | null = null;
+
+  afterEach(async () => {
+    if (t) {
+      await t.cleanup();
+      t = null;
+    }
+  });
+
+  it('keeps changeId retryable and reports actually restored rolledBackPaths when Phase 2 throws mid-way on a missing blob', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'MidPhase2Fail', 'mid-phase2-fail');
+    writeVaultFile(vault.path, 'Target.md', '# Target\n');
+    writeVaultFile(vault.path, 'A.md', '# A\n\nLink [[Target]].\n');
+    writeVaultFile(vault.path, 'B.md', '# B\n\nLink [[Target]].\n');
+    writeVaultFile(vault.path, 'C.md', '# C\n\nLink [[Target]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    const bBefore = fs.readFileSync(path.join(vault.path, 'B.md'), 'utf8');
+    const bOrigVersion = (await t.app.pocket.notesVaults.readNote(vault.id, 'B.md')).version;
+    const bBlobPath = t.app.pocket.docWorkspaces.versionBlobPath(vault.id, bOrigVersion);
+
+    let savedMissingBlobBytes: Buffer | null = null;
+    const origSave = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+      if (wsId === vault.id && relPath === 'C.md') {
+        // Right before C.md fails (triggering rollback of Target.md, A.md, and B.md),
+        // remove B.md's pre-change version blob so Phase 2 throws on track #3 AFTER
+        // restoring Target.md and A.md!
+        savedMissingBlobBytes = fs.readFileSync(bBlobPath);
+        fs.rmSync(bBlobPath, { force: true });
+        throw new DocVersionConflictError('Simulated mid-way conflict on C.md');
+      }
+      return origSave(wsId, relPath, content, baseVersion, actor);
+    };
+
+    let partialChangeId = '';
+    try {
+      const res = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/rename`,
+        headers: authHeaders(t.cookie),
+        payload: { fromPath: 'Target.md', toPath: 'Renamed.md', updateLinks: true },
+      });
+      expect(res.statusCode).toBe(409);
+      const body = res.json<{
+        error: {
+          code: string;
+          changeId: string;
+          partiallyApplied: boolean;
+          rolledBackPaths: string[];
+          rollbackError: string | null;
+        };
+      }>();
+      expect(body.error.code).toBe('rename_partial_rollback');
+      expect(body.error.partiallyApplied).toBe(true);
+      expect(body.error.changeId).toMatch(/^rename_/);
+      expect(body.error.rollbackError).toMatch(/missing on disk/i);
+      // Must report the tracks actually restored BEFORE track #3 threw (NOT `[]`!).
+      expect(body.error.rolledBackPaths).toContain('Target.md');
+      expect(body.error.rolledBackPaths).toContain('A.md');
+      expect(body.error.rolledBackPaths).not.toContain('B.md');
+      partialChangeId = body.error.changeId;
+    } finally {
+      t.app.pocket.docWorkspaces.saveTextFile = origSave;
+    }
+
+    // Track 1 (`Target.md`) and Track 2 (`A.md`) were restored; Track 3 (`B.md`) still has `[[Renamed]]`.
+    expect(fs.existsSync(path.join(vault.path, 'Target.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'Renamed.md'))).toBe(false);
+    expect(fs.readFileSync(path.join(vault.path, 'A.md'), 'utf8')).toContain('[[Target]]');
+    expect(fs.readFileSync(path.join(vault.path, 'B.md'), 'utf8')).toContain('[[Renamed]]');
+    // Crucial: the undo handle is NOT bricked (`isTurnUndone` stays false).
+    expect(t.app.pocket.docWorkspaces.isTurnUndone(partialChangeId, vault.id)).toBe(false);
+
+    // Restore the missing blob and retry Undo via HTTP — resumes remaining track (`B.md`) cleanly!
+    expect(savedMissingBlobBytes).not.toBeNull();
+    fs.writeFileSync(bBlobPath, savedMissingBlobBytes!);
+
+    const retryRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/changes/${partialChangeId}/undo`,
+      headers: authHeaders(t.cookie),
+      payload: {},
+    });
+    expect(retryRes.statusCode).toBe(200);
+    const retryBody = retryRes.json<UndoVaultChangeResponse>();
+    expect(retryBody.ok).toBe(true);
+    expect(retryBody.restoredPaths).toEqual(['B.md']);
+    expect(retryBody.skippedConflicts).toEqual([]);
+    expect(fs.readFileSync(path.join(vault.path, 'B.md'), 'utf8')).toBe(bBefore);
+    expect(t.app.pocket.docWorkspaces.isTurnUndone(partialChangeId, vault.id)).toBe(true);
+
+    // Subsequent duplicate Undo now sees finalized `undo:<changeId>` and is a clean no-op.
+    const dupRes = await t.app.pocket.notesLinks.undoChange(vault.id, partialChangeId);
+    expect(dupRes.ok).toBe(false);
+    expect(dupRes.restoredPaths).toEqual([]);
+
+    // Also verify direct `undoWorkspaceChange` throws `DocWorkspacePartialUndoError` with restoredPaths and retries cleanly.
+    const secondRename = await t.app.pocket.notesLinks.executeRename(vault.id, 'Target.md', 'Renamed2.md');
+    expect(secondRename.ok).toBe(true);
+    const savedBlob2 = fs.readFileSync(bBlobPath);
+    fs.rmSync(bBlobPath, { force: true });
+    let caughtErr: unknown = null;
+    try {
+      await t.app.pocket.docWorkspaces.undoWorkspaceChange(vault.id, secondRename.changeId);
+    } catch (e) {
+      caughtErr = e;
+    }
+    expect(caughtErr).toBeInstanceOf(DocWorkspacePartialUndoError);
+    const partialErr = caughtErr as DocWorkspacePartialUndoError;
+    expect(partialErr.restoredPaths).toContain('Target.md');
+    expect(partialErr.restoredPaths).toContain('A.md');
+    expect(t.app.pocket.docWorkspaces.isTurnUndone(secondRename.changeId, vault.id)).toBe(false);
+
+    fs.writeFileSync(bBlobPath, savedBlob2);
+    const finished = await t.app.pocket.notesLinks.undoChange(vault.id, secondRename.changeId);
+    expect(finished.ok).toBe(true);
+    expect(finished.restoredPaths).toEqual(['B.md', 'C.md']);
+    expect(fs.readFileSync(path.join(vault.path, 'B.md'), 'utf8')).toBe(bBefore);
+  });
+
+  it('guards undoWorkspaceChange against concurrent edits and recreated original paths in the Phase-1-to-Phase-2 window', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'UndoRaceGuard', 'undo-race-guard');
+    writeVaultFile(vault.path, 'Target.md', '# Target original\n');
+    writeVaultFile(vault.path, 'A.md', '# A\n\nLink [[Target]].\n');
+    writeVaultFile(vault.path, 'B.md', '# B\n\nLink [[Target]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    const renamed = await t.app.pocket.notesLinks.executeRename(vault.id, 'Target.md', 'Moved.md');
+    expect(renamed.ok).toBe(true);
+
+    // (a) Simulate an external edit to B.md AND an unversioned file recreated at Target.md
+    //     right after Phase 1 checks `ensureFileFresh` (the exact window between Phase 1 and Phase 2).
+    const origEnsureFresh = t.app.pocket.docWorkspaces.ensureFileFresh.bind(t.app.pocket.docWorkspaces);
+    const concurrentBEdit = '# B\n\nConcurrent edit during undo window!\n';
+    const recreatedTarget = '# Brand new unversioned Target created mid-undo!\n';
+    let injectedRace = false;
+
+    t.app.pocket.docWorkspaces.ensureFileFresh = async (wsId, relPath, opts) => {
+      const out = await origEnsureFresh(wsId, relPath, opts);
+      // Fire right after Phase 1 finishes checking the last file (`B.md`) and before Phase 2 starts.
+      if (!injectedRace && wsId === vault.id && relPath === 'B.md' && !opts?.suppressExternalVersion) {
+        injectedRace = true;
+        writeVaultFile(vault.path, 'B.md', concurrentBEdit);
+        writeVaultFile(vault.path, 'Target.md', recreatedTarget);
+      }
+      return out;
+    };
+
+    try {
+      const undoPass1 = await t.app.pocket.docWorkspaces.undoWorkspaceChange(vault.id, renamed.changeId, {
+        confirmConflicts: false,
+      });
+      expect(injectedRace).toBe(true);
+      expect(undoPass1.ok).toBe(false);
+      // A.md was unaffected and restored; both B.md (concurrently edited) and Target.md (recreated) were spared!
+      expect(undoPass1.restoredPaths).toEqual(['A.md']);
+      const skippedRels = undoPass1.skippedConflicts.map((c) => c.relPath);
+      expect(skippedRels).toContain('B.md');
+      expect(skippedRels).toContain('Target.md');
+      expect(fs.readFileSync(path.join(vault.path, 'A.md'), 'utf8')).toContain('[[Target]]');
+      expect(fs.readFileSync(path.join(vault.path, 'B.md'), 'utf8')).toBe(concurrentBEdit);
+      expect(fs.readFileSync(path.join(vault.path, 'Target.md'), 'utf8')).toBe(recreatedTarget);
+      expect(fs.existsSync(path.join(vault.path, 'Moved.md'))).toBe(true);
+      expect(t.app.pocket.docWorkspaces.isTurnUndone(renamed.changeId, vault.id)).toBe(false);
+    } finally {
+      t.app.pocket.docWorkspaces.ensureFileFresh = origEnsureFresh;
+    }
+
+    // (b) Now simulate `Target.md` being recreated AGAIN right before Phase 2 under `confirmConflicts: true`:
+    //     Phase 2 must snapshot the newly recreated file into `doc_file_versions` before `renameSync`!
+    fs.rmSync(path.join(vault.path, 'Target.md'), { force: true });
+    const recreatedOnConfirmed = '# Recreated right before confirmed Phase 2 renameSync!\n';
+    let injectedConfirmedRace = false;
+
+    t.app.pocket.docWorkspaces.ensureFileFresh = async (wsId, relPath, opts) => {
+      const out = await origEnsureFresh(wsId, relPath, opts);
+      if (!injectedConfirmedRace && wsId === vault.id && relPath === 'B.md' && !opts?.suppressExternalVersion) {
+        injectedConfirmedRace = true;
+        writeVaultFile(vault.path, 'Target.md', recreatedOnConfirmed);
+      }
+      return out;
+    };
+
+    try {
+      const confirmed = await t.app.pocket.docWorkspaces.undoWorkspaceChange(vault.id, renamed.changeId, {
+        confirmConflicts: true,
+      });
+      expect(injectedConfirmedRace).toBe(true);
+      expect(confirmed.ok).toBe(true);
+      expect(confirmed.skippedConflicts).toEqual([]);
+      expect(confirmed.restoredPaths).toContain('Target.md');
+      expect(confirmed.restoredPaths).toContain('B.md');
+      expect(fs.readFileSync(path.join(vault.path, 'Target.md'), 'utf8')).toBe('# Target original\n');
+      expect(fs.existsSync(path.join(vault.path, 'Moved.md'))).toBe(false);
+
+      // Verify the file recreated mid-undo was snapshotted into version history before overwrite!
+      const versionsResp = t.app.pocket.docWorkspaces.listFileVersions(vault.id, 'Target.md');
+      const displacedSnapshot = versionsResp.versions.find((v) => v.summary.includes('Pre-undo snapshot'));
+      expect(displacedSnapshot).toBeDefined();
+      const blob = t.app.pocket.docWorkspaces.readVersionBlob(vault.id, displacedSnapshot!.id);
+      expect(fs.readFileSync(blob.blobPath, 'utf8')).toBe(recreatedOnConfirmed);
+    } finally {
+      t.app.pocket.docWorkspaces.ensureFileFresh = origEnsureFresh;
+    }
+
+    // (c) Verify in-process per-file lock serialization (`withFileMutationLock` vs `undoWorkspaceChange`).
+    const renamed2 = await t.app.pocket.notesLinks.executeRename(vault.id, 'Target.md', 'Moved2.md');
+    expect(renamed2.ok).toBe(true);
+    const bAbsPath = path.join(vault.path, 'B.md');
+    const bAfterRename = fs.readFileSync(bAbsPath, 'utf8');
+    const events: string[] = [];
+
+    let releaseLockHolder!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLockHolder = resolve;
+    });
+    let markLockAcquired!: () => void;
+    const lockAcquired = new Promise<void>((resolve) => {
+      markLockAcquired = resolve;
+    });
+
+    const agentEditPromise = t.app.pocket.docWorkspaces.withFileMutationLock(bAbsPath, vault.id, async () => {
+      events.push('agent-start');
+      markLockAcquired();
+      await lockHeld;
+      writeVaultFile(vault.path, 'B.md', `${bAfterRename}\nAgent appended line.\n`);
+      events.push('agent-done');
+    });
+
+    await lockAcquired;
+    const undoPromise = t.app.pocket.docWorkspaces
+      .undoWorkspaceChange(vault.id, renamed2.changeId, { confirmConflicts: false })
+      .then((res) => {
+        events.push('undo-done');
+        return res;
+      });
+
+    // Give undo a tick to queue behind `withFileLocks` before releasing the agent edit lock.
+    await new Promise((r) => setTimeout(r, 25));
+    expect(events).toEqual(['agent-start']);
+    releaseLockHolder();
+
+    const [, undoResult] = await Promise.all([agentEditPromise, undoPromise]);
+    expect(events).toEqual(['agent-start', 'agent-done', 'undo-done']);
+    // Because undo waited on the per-file lock, it observed the agent's edit and refused to overwrite B.md!
+    expect(undoResult.ok).toBe(false);
+    expect(undoResult.skippedConflicts.some((c) => c.relPath === 'B.md')).toBe(true);
+    expect(fs.readFileSync(bAbsPath, 'utf8')).toContain('Agent appended line.');
+  });
+
+  it('refuses folder rename and preview onto folder-only .gitignore rules (touches PA-192)', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'GitignoreFolderRename', 'gitignore-folder-rename');
+    writeVaultFile(vault.path, '.gitignore', 'ignored-dir/\nArchive/secret-sub/\n');
+    writeVaultFile(vault.path, 'NormalDir/Note.md', '# Inside NormalDir\n');
+    writeVaultFile(vault.path, 'NormalDir/secret-sub/Hidden.md', '# Nested\n');
+    writeVaultFile(vault.path, 'Index.md', '# Index\n\nSee [[Note]].\n');
+    gitIn(vault.path, ['add', '-A']);
+    gitIn(vault.path, ['commit', '-m', 'Initial commit']);
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    // 1. Both preview AND execute must refuse renaming `NormalDir` -> `ignored-dir` (folder-only `.gitignore` rule).
+    const previewRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/rename/preview`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'NormalDir', toPath: 'ignored-dir' },
+    });
+    expect(previewRes.statusCode).toBe(400);
+    expect(previewRes.json<{ error: { message: string } }>().error.message).toMatch(/ignored vault path/i);
+
+    const renameRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/rename`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'NormalDir', toPath: 'ignored-dir', updateLinks: true },
+    });
+    expect(renameRes.statusCode).toBe(400);
+    expect(renameRes.json<{ error: { message: string } }>().error.message).toMatch(/ignored vault path/i);
+
+    // 2. Nested folder-only rule (`Archive/secret-sub/`): renaming `NormalDir` -> `Archive` must ALSO be refused
+    //    because `NormalDir/secret-sub/Hidden.md` would land inside an ignored directory!
+    const nestedPreview = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/rename/preview`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'NormalDir', toPath: 'Archive' },
+    });
+    expect(nestedPreview.statusCode).toBe(400);
+
+    const nestedRename = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/rename`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'NormalDir', toPath: 'Archive', updateLinks: true },
+    });
+    expect(nestedRename.statusCode).toBe(400);
+
+    // Original folder and note remain completely intact and readable.
+    expect(fs.existsSync(path.join(vault.path, 'NormalDir/Note.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'ignored-dir'))).toBe(false);
+    expect(fs.existsSync(path.join(vault.path, 'Archive'))).toBe(false);
+  });
+
+  it('preserves uppercase .MD basename tie-breaking parity for [[index.md]]', () => {
+    const files = ['a/index.MD', 'aa/index.md', 'b/index.md', 'a/b/index.md', 'other/note.md'];
+    const index = compileVaultResolutionIndex(files, new Map());
+
+    // Equal depth (`a/index.MD` vs `aa/index.md` vs `b/index.md`): both stem `'index'` and
+    // basename `'index.md'` are exact-case matches, so the lexicographically earlier / shorter-path
+    // `a/index.MD` wins over `aa/index.md` and `b/index.md` (matching pre-bucket `pickBestPath`).
+    expect(
+      resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: 'index.md', heading: null, blockRef: null },
+        'other/note.md',
+        index,
+      )?.targetPath,
+    ).toBe('a/index.MD');
+
+    // Shallower depth `index.MD` at root beats deeper `sub/index.md`.
+    const rootIndex = compileVaultResolutionIndex(['index.MD', 'sub/index.md', 'other/note.md'], new Map());
+    expect(
+      resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: 'index.md', heading: null, blockRef: null },
+        'other/note.md',
+        rootIndex,
+      )?.targetPath,
+    ).toBe('index.MD');
   });
 });

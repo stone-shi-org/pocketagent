@@ -287,8 +287,10 @@ export function NotesVaultPage({
     linkCount: number;
     partiallyApplied?: boolean;
     partialDetail?: string;
+    skippedConflicts?: Array<{ relPath: string; reason: string }>;
   } | null>(null);
   const [undoingRename, setUndoingRename] = useState(false);
+  const [confirmForceUndoOpen, setConfirmForceUndoOpen] = useState(false);
 
   // Refs for serialized debounced autosave (prevents self-conflicts when typing fast)
   const versionRef = useRef<string | null>(null);
@@ -1651,6 +1653,10 @@ export function NotesVaultPage({
           linkCount: 0,
           partiallyApplied: true,
           partialDetail: err.message,
+          skippedConflicts: err.partialRename.skippedRollbackConflicts.map((c) => ({
+            relPath: c.relPath,
+            reason: c.reason,
+          })),
         });
         await Promise.all([loadTree(), loadLinkIndexData()]);
         scheduleBacklinksRefresh();
@@ -1679,17 +1685,34 @@ export function NotesVaultPage({
     scheduleBacklinksRefresh();
   };
 
-  const handleUndoLastRename = async (): Promise<void> => {
+  const handleUndoLastRename = async (confirmConflicts = false): Promise<void> => {
     if (!lastRenameUndo || undoingRename) return;
     setUndoingRename(true);
+    setConfirmForceUndoOpen(false);
     try {
       const target = lastRenameUndo;
-      const res = await api.undoVaultChange(vaultId, target.changeId);
+      const res = await api.undoVaultChange(vaultId, target.changeId, { confirmConflicts });
       if (!res.ok) {
+        if (res.restoredPaths.length > 0) {
+          await Promise.all([loadTree(), loadLinkIndexData()]);
+          scheduleBacklinksRefresh();
+        }
         if (res.skippedConflicts.length > 0) {
-          setNoteError(
-            `Could not undo automatically: ${res.skippedConflicts.map((c) => c.reason).join('; ')}`,
+          const detail = `Skipped ${res.skippedConflicts.length} conflicted ${res.skippedConflicts.length === 1 ? 'path' : 'paths'}: ${res.skippedConflicts.map((c) => c.reason).join('; ')}`;
+          setLastRenameUndo((prev) =>
+            prev && prev.changeId === target.changeId
+              ? {
+                  ...prev,
+                  partiallyApplied: true,
+                  partialDetail: detail,
+                  skippedConflicts: res.skippedConflicts.map((c) => ({
+                    relPath: c.relPath,
+                    reason: c.reason,
+                  })),
+                }
+              : prev,
           );
+          setNoteError(`Could not undo automatically: ${res.skippedConflicts.map((c) => c.reason).join('; ')}`);
         } else {
           setNoteError('This rename was already undone or has no restorable versions.');
         }
@@ -2689,15 +2712,28 @@ export function NotesVaultPage({
               type="button"
               className="notes-btn small primary"
               disabled={undoingRename}
-              onClick={() => void handleUndoLastRename()}
+              onClick={() => void handleUndoLastRename(false)}
             >
               <Icon name="rotate" size={14} />
-              <span>{undoingRename ? 'Undoing…' : 'Undo'}</span>
+              <span>{undoingRename ? 'Undoing…' : lastRenameUndo.partiallyApplied ? 'Undo remaining' : 'Undo'}</span>
             </button>
+            {(lastRenameUndo.skippedConflicts?.length ?? 0) > 0 && (
+              <button
+                type="button"
+                className="notes-btn small danger"
+                disabled={undoingRename}
+                onClick={() => setConfirmForceUndoOpen(true)}
+              >
+                <span>Force undo…</span>
+              </button>
+            )}
             <button
               type="button"
               className="round-btn plain"
-              onClick={() => setLastRenameUndo(null)}
+              onClick={() => {
+                setConfirmForceUndoOpen(false);
+                setLastRenameUndo(null);
+              }}
               aria-label="Dismiss rename notice"
             >
               <Icon name="close" size={16} />
@@ -3372,6 +3408,23 @@ export function NotesVaultPage({
           busy={updatingIndexMode}
           onConfirm={() => void applyVaultIndexMode('embeddings')}
           onCancel={() => setPendingEmbeddingsDisclosure(false)}
+        />
+      )}
+
+      {confirmForceUndoOpen && lastRenameUndo && (
+        <ConfirmDialog
+          title="Force undo conflicting files?"
+          body={
+            `Continuing will restore the pre-rename state for ${lastRenameUndo.fromPath} → ${lastRenameUndo.toPath}. ` +
+            `Any concurrently modified or displaced regular files will be snapshotted into version history first so nothing is lost ` +
+            `(directories or non-files at the original path are still refused):\n\n` +
+            (lastRenameUndo.skippedConflicts ?? []).map((c) => `• ${c.relPath}: ${c.reason}`).join('\n')
+          }
+          confirmLabel={undoingRename ? 'Undoing…' : 'Snapshot & force undo'}
+          danger
+          busy={undoingRename}
+          onConfirm={() => void handleUndoLastRename(true)}
+          onCancel={() => setConfirmForceUndoOpen(false)}
         />
       )}
 
