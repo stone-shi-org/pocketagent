@@ -21,6 +21,20 @@ import {
 } from '../src/planner/tools.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
 
+function hasExecutableOnPath(names: readonly string[]): boolean {
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    for (const name of names) {
+      try {
+        fs.accessSync(path.join(dir, name), fs.constants.X_OK);
+        return true;
+      } catch {
+        // Not present or not executable in this PATH entry.
+      }
+    }
+  }
+  return false;
+}
+
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, {
     cwd,
@@ -1712,7 +1726,58 @@ describe('Notes Vaults (PA-188)', () => {
       expect(badRegex.output).toMatch(/failed:/);
     };
 
-    await assertLongLineAndLimit('rg');
+    const hasRg = hasExecutableOnPath(['rg']);
+    const hasFd = hasExecutableOnPath(['fd', 'fdfind']);
+    await assertLongLineAndLimit(hasRg ? 'rg' : 'grep');
+
+    if (!hasRg && process.platform !== 'win32') {
+      // Exercise `streamRgJsonCommand`'s >256 KiB JSON line recovery even on hosts
+      // without `rg` installed (such as CI runners).
+      const binFakeRg = path.join(fixtureDir, 'bin-fake-rg-r7');
+      fs.mkdirSync(binFakeRg, { recursive: true });
+      const fakeRgScript = path.join(binFakeRg, 'fake-rg.mjs');
+      fs.writeFileSync(
+        fakeRgScript,
+        [
+          'const big = "x".repeat(700_000) + "HUGE_LINE_NEEDLE" + "y".repeat(20_000) + "\\n";',
+          'const emit = (p, l) => process.stdout.write(JSON.stringify({',
+          '  type: "match",',
+          '  data: { path: { text: p }, lines: { text: l }, line_number: 1, absolute_offset: 0 },',
+          '}) + "\\n");',
+          'emit("./IgnoredHuge/secret.min.js", big);',
+          'emit("./huge.min.js", big);',
+          'emit("./small0.txt", "HUGE_LINE_NEEDLE in small0\\n");',
+          'emit("./crlf.txt", "HUGE_LINE_NEEDLE crlf\\r\\n");',
+          'process.stdout.end();',
+          '',
+        ].join('\n'),
+      );
+      const shQuote = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
+      fs.writeFileSync(
+        path.join(binFakeRg, 'rg'),
+        `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(fakeRgScript)}\n`,
+        { mode: 0o755 },
+      );
+      const origPath = process.env.PATH;
+      process.env.PATH = binFakeRg;
+      resetExecutableCacheForTests();
+      try {
+        const res = await runTool(
+          'grep_files',
+          { path: vault.path, pattern: 'HUGE_LINE_NEEDLE', filePattern: '*' },
+          toolDeps,
+        );
+        expect(res.isError).toBe(false);
+        expect(res.output).toContain('huge.min.js:1:[line too long]');
+        expect(res.output).toContain('HUGE_LINE_NEEDLE in small0');
+        expect(res.output).toContain('HUGE_LINE_NEEDLE crlf');
+        expect(res.output).not.toContain('\r');
+        expect(res.output).not.toContain('IgnoredHuge');
+      } finally {
+        process.env.PATH = origPath;
+        resetExecutableCacheForTests();
+      }
+    }
 
     // 2. Unreadable file and directory (`chmod 000`) must NOT discard readable matches or fail `find_files`.
     const unreadableFile = path.join(vault.path, 'unreadable.md');
@@ -1753,7 +1818,7 @@ describe('Notes Vaults (PA-188)', () => {
       }
     };
 
-    await runWithUnreadable(false);
+    await runWithUnreadable(!hasFd);
 
     // Repeat all assertions under the `grep --null` / `find -print0` fallback!
     const binNoRgFd = path.join(fixtureDir, 'bin-no-rg-fd-r7');
@@ -2209,11 +2274,35 @@ describe('Notes Vaults (PA-188)', () => {
       expect(badFindGlob.output).toMatch(/failed:/);
     };
 
-    // Test with default `rg` / `fd`:
+    // Test with default engine (`rg` / `fd` when installed, otherwise `grep` / `find`):
     await assertRound10();
-    // Nit #2: regex error on `./(` preserves indented pattern context line under `rg`:
-    const rgPatErr = await runTool('grep_files', { path: vault.path, pattern: './(' }, toolDeps);
-    expect(rgPatErr.output).toContain('./(');
+    // Nit #2: regex error on `./(` preserves indented pattern context line under `rg`
+    // while redacting tool-prefixed `./` path lines. On hosts without `rg`, exercise
+    // the exact `sanitizeFailureStderr` path with a stub `rg` binary.
+    if (hasExecutableOnPath(['rg'])) {
+      const rgPatErr = await runTool('grep_files', { path: vault.path, pattern: './(' }, toolDeps);
+      expect(rgPatErr.output).toContain('./(');
+    } else if (process.platform !== 'win32') {
+      const binFakeRg = path.join(fixtureDir, 'bin-fake-rg-r10');
+      fs.mkdirSync(binFakeRg, { recursive: true });
+      fs.writeFileSync(
+        path.join(binFakeRg, 'rg'),
+        "#!/bin/sh\nprintf 'rg: regex parse error:\\n    (?:./()\\n    ^\\nerror: unclosed group\\nrg: ./Private/leak.md: unexpected error\\n' >&2\nexit 2\n",
+        { mode: 0o755 },
+      );
+      const origPath = process.env.PATH;
+      process.env.PATH = binFakeRg;
+      resetExecutableCacheForTests();
+      try {
+        const rgPatErr = await runTool('grep_files', { path: vault.path, pattern: './(' }, toolDeps);
+        expect(rgPatErr.output).toContain('ripgrep failed:');
+        expect(rgPatErr.output).toContain('./(');
+        expect(rgPatErr.output).not.toContain('Private/leak.md');
+      } finally {
+        process.env.PATH = origPath;
+        resetExecutableCacheForTests();
+      }
+    }
 
     // Test with `grep` / `find` fallback (Docker production path!):
     const binNoRgFd = path.join(fixtureDir, 'bin-no-rg-fd-r10');
