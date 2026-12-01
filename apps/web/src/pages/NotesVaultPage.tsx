@@ -278,6 +278,8 @@ export function NotesVaultPage({
     isDir: boolean;
     affectedCount: number;
     linkCount: number;
+    partiallyApplied?: boolean;
+    partialDetail?: string;
   } | null>(null);
   const [undoingRename, setUndoingRename] = useState(false);
 
@@ -1510,7 +1512,26 @@ export function NotesVaultPage({
       if (!ok) return;
     }
 
-    const res = await api.renameVaultEntry(vaultId, { fromPath, toPath, updateLinks });
+    let res;
+    try {
+      res = await api.renameVaultEntry(vaultId, { fromPath, toPath, updateLinks });
+    } catch (err) {
+      if (err instanceof ApiError && err.partialRename) {
+        setLastRenameUndo({
+          changeId: err.partialRename.changeId,
+          fromPath: err.partialRename.fromPath,
+          toPath: err.partialRename.toPath,
+          isDir: err.partialRename.isDir,
+          affectedCount: err.partialRename.rolledBackPaths.length,
+          linkCount: 0,
+          partiallyApplied: true,
+          partialDetail: err.message,
+        });
+        await Promise.all([loadTree(), loadLinkIndexData()]);
+        scheduleBacklinksRefresh();
+      }
+      throw err;
+    }
     setLastRenameUndo({
       changeId: res.changeId,
       fromPath: res.fromPath,
@@ -2527,12 +2548,15 @@ export function NotesVaultPage({
         <div className="notes-watcher-banner notes-rename-undo-banner" role="status">
           <div className="notes-watcher-banner-text">
             <strong>
-              Renamed <code>{lastRenameUndo.fromPath}</code> → <code>{lastRenameUndo.toPath}</code>
+              {lastRenameUndo.partiallyApplied ? 'Rename partially applied: ' : 'Renamed '}
+              <code>{lastRenameUndo.fromPath}</code> → <code>{lastRenameUndo.toPath}</code>
             </strong>
             <span>
-              {lastRenameUndo.linkCount > 0
-                ? `Updated ${lastRenameUndo.linkCount} ${lastRenameUndo.linkCount === 1 ? 'link' : 'links'} across ${lastRenameUndo.affectedCount} ${lastRenameUndo.affectedCount === 1 ? 'note' : 'notes'}.`
-                : 'No inbound links needed updating.'}
+              {lastRenameUndo.partiallyApplied && lastRenameUndo.partialDetail
+                ? lastRenameUndo.partialDetail
+                : lastRenameUndo.linkCount > 0
+                  ? `Updated ${lastRenameUndo.linkCount} ${lastRenameUndo.linkCount === 1 ? 'link' : 'links'} across ${lastRenameUndo.affectedCount} ${lastRenameUndo.affectedCount === 1 ? 'note' : 'notes'}.`
+                  : 'No inbound links needed updating.'}
             </span>
           </div>
           <div className="notes-sync-banner-actions">

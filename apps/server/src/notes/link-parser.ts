@@ -69,6 +69,8 @@ export interface ParsedRawLink {
   markdownTitle: string | null;
   /** Original quote delimiter (`"` or `'`) for `markdownTitle` so single-quoted titles containing `"` stay valid. */
   markdownTitleQuote?: '"' | "'" | null;
+  /** True when a Markdown link destination used angle brackets `[text](<path with spaces.md>)`. */
+  markdownAngleBrackets?: boolean;
 }
 
 export interface ParsedNoteContent {
@@ -796,6 +798,7 @@ function parseMarkdownLinkAt(
   blockRef: string | null;
   markdownTitle: string | null;
   markdownTitleQuote: '"' | "'" | null;
+  markdownAngleBrackets: boolean;
   endOffset: number;
 } | null {
   const len = source.length;
@@ -872,7 +875,9 @@ function parseMarkdownLinkAt(
 
   const destLimit = Math.min(len, j + MAX_MD_LINK_DEST_CHARS);
   let rawDest = '';
+  let markdownAngleBrackets = false;
   if (source[j] === '<') {
+    markdownAngleBrackets = true;
     j++;
     const destStart = j;
     while (j < destLimit && source[j] !== '>' && source[j] !== '\n' && source[j] !== '\r') {
@@ -965,6 +970,7 @@ function parseMarkdownLinkAt(
     blockRef,
     markdownTitle,
     markdownTitleQuote,
+    markdownAngleBrackets,
     endOffset,
   };
 }
@@ -1153,6 +1159,7 @@ export function parseNoteContent(source: string): ParsedNoteContent {
             escapedPipe: false,
             markdownTitle: mdLink.markdownTitle,
             markdownTitleQuote: mdLink.markdownTitleQuote,
+            markdownAngleBrackets: mdLink.markdownAngleBrackets,
           });
           linkSpans.push({ start: i, end: mdLink.endOffset });
           i = mdLink.endOffset;
@@ -1208,6 +1215,7 @@ export function parseNoteContent(source: string): ParsedNoteContent {
             escapedPipe: false,
             markdownTitle: mdLink.markdownTitle,
             markdownTitleQuote: mdLink.markdownTitleQuote,
+            markdownAngleBrackets: mdLink.markdownAngleBrackets,
           });
           linkSpans.push({ start: i, end: mdLink.endOffset });
           i = mdLink.endOffset;
@@ -1389,6 +1397,25 @@ function scanFrontmatterWikilinksOnLine(
 
 // ---- Obsidian Target Resolution (O(1) Indexed) -----------------------------
 
+interface BucketSlot {
+  depth: number;
+  bestPath: string;
+  /** First (lexicographically smallest) path at `depth` for each distinct exact-case key. */
+  byCaseKey: Map<string, string>;
+}
+
+interface CompiledBucketGroup {
+  /** Exact `parentDirOf(filePath).toLowerCase()` -> winning slot for `sameFolder` hits. */
+  byDirLower: Map<string, BucketSlot>;
+  /** Ancestor directory prefix (including `""` for vault root) -> shallowest winning slot. */
+  byPrefixLower: Map<string, BucketSlot>;
+}
+
+interface CompiledCandidateBucket {
+  md: CompiledBucketGroup | null;
+  nonMd: CompiledBucketGroup | null;
+}
+
 interface CompiledVaultIndex {
   byExactPathLower: Map<string, string[]>;
   byNoExtPathLower: Map<string, string[]>;
@@ -1399,6 +1426,12 @@ interface CompiledVaultIndex {
   byAliasLower: Map<string, Array<{ path: string; alias: string }>>;
   /** Count of files matching each lowercased display suffix (for O(1) shortest-unique-path). */
   displaySuffixCountLower: Map<string, number>;
+  /**
+   * Lazily compiled O(sourceDepth) ancestor-prefix buckets for keys with >1
+   * colliding candidate (e.g. 5,000 `index.md` folder notes). Pre-sorted once
+   * per key so every lookup avoids O(k log k) `localeCompare` sorting.
+   */
+  bucketCache: Map<string, CompiledCandidateBucket>;
 }
 
 const compiledIndexCache = new WeakMap<VaultResolutionIndex, CompiledVaultIndex>();
@@ -1410,6 +1443,164 @@ function pushMapArray<K, V>(map: Map<K, V[]>, key: K, value: V): void {
     map.set(key, arr);
   }
   arr.push(value);
+}
+
+function recordBucketSlot(
+  map: Map<string, BucketSlot>,
+  key: string,
+  depth: number,
+  filePath: string,
+  caseKeys: readonly string[],
+): void {
+  const slot = map.get(key);
+  if (!slot) {
+    const byCaseKey = new Map<string, string>();
+    for (const ck of caseKeys) {
+      byCaseKey.set(ck, filePath);
+    }
+    map.set(key, { depth, bestPath: filePath, byCaseKey });
+    return;
+  }
+  // Entries arrive pre-sorted by `(depth ASC, path ASC)`, so deeper entries can never win.
+  if (depth !== slot.depth) return;
+  for (const ck of caseKeys) {
+    if (!slot.byCaseKey.has(ck)) {
+      slot.byCaseKey.set(ck, filePath);
+    }
+  }
+}
+
+function buildBucketGroup(
+  items: Array<{ path: string; caseKeys: string[] }>,
+): CompiledBucketGroup | null {
+  if (items.length === 0) return null;
+
+  // Deduplicate by path (combining caseKeys if same path matched via multiple entries, e.g. aliases).
+  const byPath = new Map<string, string[]>();
+  for (const it of items) {
+    const existing = byPath.get(it.path);
+    if (!existing) {
+      byPath.set(it.path, [...it.caseKeys]);
+    } else {
+      for (const ck of it.caseKeys) {
+        if (!existing.includes(ck)) existing.push(ck);
+      }
+    }
+  }
+
+  const sorted = [...byPath.entries()].map(([filePath, caseKeys]) => {
+    let slashes = 0;
+    for (let i = 0; i < filePath.length; i++) {
+      if (filePath.charCodeAt(i) === 47 /* / */) slashes++;
+    }
+    return {
+      path: filePath,
+      depth: slashes + 1,
+      dirLower: parentDirOf(filePath).toLowerCase(),
+      caseKeys,
+    };
+  });
+
+  // Pre-sort ONCE by static order `(depth ASC, localeCompare ASC)`.
+  sorted.sort((a, b) => a.depth - b.depth || a.path.localeCompare(b.path));
+
+  const byDirLower = new Map<string, BucketSlot>();
+  const byPrefixLower = new Map<string, BucketSlot>();
+
+  for (const entry of sorted) {
+    recordBucketSlot(byDirLower, entry.dirLower, entry.depth, entry.path, entry.caseKeys);
+    recordBucketSlot(byPrefixLower, '', entry.depth, entry.path, entry.caseKeys);
+
+    // Record every non-empty ancestor prefix of `entry.dirLower` (`a`, `a/b`, `a/b/c`).
+    if (entry.dirLower) {
+      let slash = entry.dirLower.indexOf('/');
+      while (slash >= 0) {
+        recordBucketSlot(
+          byPrefixLower,
+          entry.dirLower.slice(0, slash),
+          entry.depth,
+          entry.path,
+          entry.caseKeys,
+        );
+        slash = entry.dirLower.indexOf('/', slash + 1);
+      }
+      recordBucketSlot(byPrefixLower, entry.dirLower, entry.depth, entry.path, entry.caseKeys);
+    }
+  }
+
+  return { byDirLower, byPrefixLower };
+}
+
+function buildCandidateBucket(
+  items: Array<{ path: string; caseKeys: string[] }>,
+): CompiledCandidateBucket {
+  const mdItems: Array<{ path: string; caseKeys: string[] }> = [];
+  const nonMdItems: Array<{ path: string; caseKeys: string[] }> = [];
+  for (const it of items) {
+    if (isMarkdownPath(it.path)) {
+      mdItems.push(it);
+    } else {
+      nonMdItems.push(it);
+    }
+  }
+  return {
+    md: buildBucketGroup(mdItems),
+    nonMd: buildBucketGroup(nonMdItems),
+  };
+}
+
+function pickSlotWinner(slot: BucketSlot, wantCaseKeys: readonly string[]): string {
+  for (const want of wantCaseKeys) {
+    const exact = slot.byCaseKey.get(want);
+    if (exact !== undefined) return exact;
+  }
+  return slot.bestPath;
+}
+
+function pickFromBucketGroup(
+  group: CompiledBucketGroup,
+  sourceDirLower: string,
+  wantCaseKeys: readonly string[],
+): string | null {
+  // 1. Exact same folder (`sameFolder === true`, maximal `sharedAncestor`).
+  const sameDirSlot = group.byDirLower.get(sourceDirLower);
+  if (sameDirSlot) {
+    return pickSlotWinner(sameDirSlot, wantCaseKeys);
+  }
+
+  // 2. Deepest shared ancestor prefix (`sourceDirLower` -> parent -> ... -> root).
+  //    Starting at `sourceDirLower` captures descendants inside `sourceDirLower/...`
+  //    (sharedAncestor = depth(sourceDir)) before checking siblings under parent folders.
+  if (sourceDirLower) {
+    let prefix = sourceDirLower;
+    while (prefix) {
+      const slot = group.byPrefixLower.get(prefix);
+      if (slot) {
+        return pickSlotWinner(slot, wantCaseKeys);
+      }
+      const lastSlash = prefix.lastIndexOf('/');
+      prefix = lastSlash >= 0 ? prefix.slice(0, lastSlash) : '';
+    }
+  }
+
+  // 3. No shared ancestor (`sharedAncestor === 0`): shallowest lexicographically-first file.
+  const rootSlot = group.byPrefixLower.get('');
+  return rootSlot ? pickSlotWinner(rootSlot, wantCaseKeys) : null;
+}
+
+function pickFromCandidateBucket(
+  bucket: CompiledCandidateBucket,
+  sourceDirLower: string,
+  wantCaseKeys: readonly string[],
+): string | null {
+  if (bucket.md) {
+    const hit = pickFromBucketGroup(bucket.md, sourceDirLower, wantCaseKeys);
+    if (hit !== null) return hit;
+  }
+  if (bucket.nonMd) {
+    return pickFromBucketGroup(bucket.nonMd, sourceDirLower, wantCaseKeys);
+  }
+  return null;
 }
 
 function buildCompiledIndex(index: VaultResolutionIndex): CompiledVaultIndex {
@@ -1481,6 +1672,7 @@ function buildCompiledIndex(index: VaultResolutionIndex): CompiledVaultIndex {
     byBaseNoExtLower,
     byAliasLower,
     displaySuffixCountLower,
+    bucketCache: new Map(),
   };
 }
 
@@ -1514,17 +1706,6 @@ function normalizeTargetPath(raw: string): string {
     .replace(/^\.\/+/, '')
     .replace(/^\/+/, '')
     .replace(/\/+$/, '');
-}
-
-function commonPrefixDepth(dirA: string, dirB: string): number {
-  if (!dirA || !dirB) return 0;
-  const a = dirA.split('/');
-  const b = dirB.split('/');
-  let n = 0;
-  while (n < a.length && n < b.length && a[n]!.toLowerCase() === b[n]!.toLowerCase()) {
-    n++;
-  }
-  return n;
 }
 
 function resolveRelativePosixPath(sourceDir: string, relHref: string): string | null {
@@ -1571,7 +1752,8 @@ function findExactPathMatchIndexed(candidate: string, compiled: CompiledVaultInd
 /**
  * Resolves an Obsidian wikilink or Markdown link against a vault's file list
  * and frontmatter aliases, following Obsidian's shortest-unique-path, relative
- * (`[[./x]]` / `[[../x]]`), and alias rules in O(1) amortized time per lookup.
+ * (`[[./x]]` / `[[../x]]`), and alias rules in O(sourceDepth) amortized time
+ * even when thousands of files share the same basename (e.g. `index.md`).
  */
 export function resolveObsidianLinkTarget(
   link: { syntax: NoteBacklinkSyntax; rawTarget: string; heading: string | null; blockRef: string | null },
@@ -1588,6 +1770,7 @@ export function resolveObsidianLinkTarget(
 
   const compiled = getCompiledIndex(index);
   const sourceDir = parentDirOf(sourcePath);
+  const sourceDirLower = sourceDir.toLowerCase();
   const normalizedRaw = rawTrimmed.replace(/\\/g, '/');
   const isExplicitRelative = normalizedRaw.startsWith('./') || normalizedRaw.startsWith('../');
 
@@ -1616,128 +1799,149 @@ export function resolveObsidianLinkTarget(
   const targetNoExt = targetHasExplicitNonMdExt ? target : stripMarkdownExt(target);
   const targetNoExtLower = targetNoExt.toLowerCase();
   const targetHasSlash = target.includes('/');
+  const wantCaseKeys = targetNoExt !== target ? [target, targetNoExt] : [target];
 
-  const pickBestPath = (
-    paths: readonly string[],
-    exactCaseFn: (filePath: string) => boolean,
+  const resolveFromCachedBucket = (
+    cacheKey: string,
+    buildItems: () => Array<{ path: string; caseKeys: string[] }>,
+    matchedByAlias: boolean,
   ): ResolvedLinkTarget | null => {
-    if (paths.length === 0) return null;
-    if (paths.length === 1) {
-      return { targetPath: paths[0]!, matchedByAlias: false };
+    let bucket = compiled.bucketCache.get(cacheKey);
+    if (!bucket) {
+      bucket = buildCandidateBucket(buildItems());
+      compiled.bucketCache.set(cacheKey, bucket);
     }
-    const sourceDirLower = sourceDir.toLowerCase();
-    const dedup = new Set(paths);
-    const scored = [...dedup].map((filePath) => {
-      const entryDir = parentDirOf(filePath);
-      return {
-        path: filePath,
-        isNonMd: isMarkdownPath(filePath) ? 0 : 1,
-        sameFolder: entryDir.toLowerCase() === sourceDirLower,
-        sharedAncestor: commonPrefixDepth(entryDir, sourceDir),
-        depth: filePath.split('/').length,
-        exactCase: exactCaseFn(filePath),
-      };
-    });
-    scored.sort((a, b) => {
-      if (a.isNonMd !== b.isNonMd) return a.isNonMd - b.isNonMd;
-      if (a.sameFolder !== b.sameFolder) return a.sameFolder ? -1 : 1;
-      if (a.sharedAncestor !== b.sharedAncestor) return b.sharedAncestor - a.sharedAncestor;
-      if (a.depth !== b.depth) return a.depth - b.depth;
-      if (a.exactCase !== b.exactCase) return a.exactCase ? -1 : 1;
-      return a.path.localeCompare(b.path);
-    });
-    return { targetPath: scored[0]!.path, matchedByAlias: false };
+    const winner = pickFromCandidateBucket(bucket, sourceDirLower, wantCaseKeys);
+    return winner ? { targetPath: winner, matchedByAlias } : null;
   };
 
   // Tier 0: exact vault-relative path match
-  const exactMatches: string[] = [];
   const exactFull = compiled.byExactPathLower.get(targetLower);
-  if (exactFull) exactMatches.push(...exactFull);
-  if (!targetHasExplicitNonMdExt) {
-    const exactNoExt = compiled.byNoExtPathLower.get(targetNoExtLower);
-    if (exactNoExt) exactMatches.push(...exactNoExt);
+  const exactNoExt = !targetHasExplicitNonMdExt ? compiled.byNoExtPathLower.get(targetNoExtLower) : undefined;
+  const exactCount = (exactFull?.length ?? 0) + (exactNoExt?.length ?? 0);
+  if (exactCount === 1) {
+    return { targetPath: (exactFull?.[0] ?? exactNoExt?.[0])!, matchedByAlias: false };
   }
-  if (exactMatches.length > 0) {
-    return pickBestPath(
-      exactMatches,
-      (filePath) => filePath === target || (isMarkdownPath(filePath) && stripMarkdownExt(filePath) === targetNoExt),
+  if (exactCount > 1) {
+    const cacheKey = targetHasExplicitNonMdExt ? `0e:${targetLower}` : `0:${targetLower}\0${targetNoExtLower}`;
+    return resolveFromCachedBucket(
+      cacheKey,
+      () => {
+        const items: Array<{ path: string; caseKeys: string[] }> = [];
+        if (exactFull) {
+          for (const p of exactFull) {
+            items.push({ path: p, caseKeys: isMarkdownPath(p) ? [p, stripMarkdownExt(p)] : [p] });
+          }
+        }
+        if (exactNoExt) {
+          for (const p of exactNoExt) {
+            items.push({ path: p, caseKeys: [p, stripMarkdownExt(p)] });
+          }
+        }
+        return items;
+      },
+      false,
     );
   }
 
   // Tier 1: path suffix match (when target contains `/`)
   if (targetHasSlash) {
-    const suffixMatches: string[] = [];
     const suffixFull = compiled.bySuffixPathLower.get(targetLower);
-    if (suffixFull) suffixMatches.push(...suffixFull);
-    if (!targetHasExplicitNonMdExt) {
-      const suffixNoExt = compiled.bySuffixNoExtPathLower.get(targetNoExtLower);
-      if (suffixNoExt) suffixMatches.push(...suffixNoExt);
+    const suffixNoExt = !targetHasExplicitNonMdExt ? compiled.bySuffixNoExtPathLower.get(targetNoExtLower) : undefined;
+    const suffixCount = (suffixFull?.length ?? 0) + (suffixNoExt?.length ?? 0);
+    if (suffixCount === 1) {
+      return { targetPath: (suffixFull?.[0] ?? suffixNoExt?.[0])!, matchedByAlias: false };
     }
-    if (suffixMatches.length > 0) {
-      return pickBestPath(
-        suffixMatches,
-        (filePath) =>
-          filePath.endsWith(`/${target}`) ||
-          (isMarkdownPath(filePath) && stripMarkdownExt(filePath).endsWith(`/${targetNoExt}`)),
+    if (suffixCount > 1) {
+      const cacheKey = targetHasExplicitNonMdExt ? `1e:${targetLower}` : `1:${targetLower}\0${targetNoExtLower}`;
+      const suffixFullLen = targetLower.length;
+      const suffixNoExtLen = targetNoExtLower.length;
+      return resolveFromCachedBucket(
+        cacheKey,
+        () => {
+          const items: Array<{ path: string; caseKeys: string[] }> = [];
+          if (suffixFull) {
+            for (const p of suffixFull) {
+              const keys = [p.slice(p.length - suffixFullLen)];
+              if (isMarkdownPath(p)) {
+                const ne = stripMarkdownExt(p);
+                if (ne.length >= suffixNoExtLen) keys.push(ne.slice(ne.length - suffixNoExtLen));
+              }
+              items.push({ path: p, caseKeys: keys });
+            }
+          }
+          if (suffixNoExt) {
+            for (const p of suffixNoExt) {
+              const ne = stripMarkdownExt(p);
+              const keys: string[] = [];
+              if (p.length >= suffixFullLen) keys.push(p.slice(p.length - suffixFullLen));
+              if (ne.length >= suffixNoExtLen) keys.push(ne.slice(ne.length - suffixNoExtLen));
+              items.push({ path: p, caseKeys: keys });
+            }
+          }
+          return items;
+        },
+        false,
       );
     }
     return null;
   }
 
   // Tier 2: basename match (when target has no `/`)
-  const baseMatches: string[] = [];
   const baseFull = compiled.byBaseNameLower.get(targetLower);
-  if (baseFull) baseMatches.push(...baseFull);
-  if (!targetHasExplicitNonMdExt) {
-    const baseNoExt = compiled.byBaseNoExtLower.get(targetNoExtLower);
-    if (baseNoExt) baseMatches.push(...baseNoExt);
+  const baseNoExt = !targetHasExplicitNonMdExt ? compiled.byBaseNoExtLower.get(targetNoExtLower) : undefined;
+  const baseCount = (baseFull?.length ?? 0) + (baseNoExt?.length ?? 0);
+  if (baseCount === 1) {
+    return { targetPath: (baseFull?.[0] ?? baseNoExt?.[0])!, matchedByAlias: false };
   }
-  if (baseMatches.length > 0) {
-    return pickBestPath(baseMatches, (filePath) => {
-      const base = baseNameOf(filePath);
-      return base === target || (isMarkdownPath(filePath) && stripMarkdownExt(base) === targetNoExt);
-    });
+  if (baseCount > 1) {
+    const cacheKey = targetHasExplicitNonMdExt ? `2e:${targetLower}` : `2:${targetLower}\0${targetNoExtLower}`;
+    return resolveFromCachedBucket(
+      cacheKey,
+      () => {
+        const items: Array<{ path: string; caseKeys: string[] }> = [];
+        if (baseFull) {
+          for (const p of baseFull) {
+            const b = baseNameOf(p);
+            items.push({ path: p, caseKeys: isMarkdownPath(p) ? [b, stripMarkdownExt(b)] : [b] });
+          }
+        }
+        if (baseNoExt) {
+          for (const p of baseNoExt) {
+            const b = baseNameOf(p);
+            items.push({ path: p, caseKeys: [b, stripMarkdownExt(b)] });
+          }
+        }
+        return items;
+      },
+      false,
+    );
   }
 
   // Tier 3 fallback: frontmatter `aliases:` when no file path/basename matched.
   if (!targetHasExplicitNonMdExt) {
-    const aliasHits: Array<{ path: string; alias: string }> = [];
     const a1 = compiled.byAliasLower.get(targetLower);
-    if (a1) aliasHits.push(...a1);
-    if (targetNoExtLower !== targetLower) {
-      const a2 = compiled.byAliasLower.get(targetNoExtLower);
-      if (a2) aliasHits.push(...a2);
+    const a2 = targetNoExtLower !== targetLower ? compiled.byAliasLower.get(targetNoExtLower) : undefined;
+    const aliasCount = (a1?.length ?? 0) + (a2?.length ?? 0);
+    if (aliasCount === 1) {
+      return { targetPath: (a1?.[0] ?? a2?.[0])!.path, matchedByAlias: true };
     }
-    if (aliasHits.length === 1) {
-      return { targetPath: aliasHits[0]!.path, matchedByAlias: true };
-    }
-    if (aliasHits.length > 1) {
-      const sourceDirLower = sourceDir.toLowerCase();
-      const byPath = new Map<string, boolean>();
-      for (const hit of aliasHits) {
-        const exact = hit.alias === target || hit.alias === targetNoExt;
-        byPath.set(hit.path, (byPath.get(hit.path) ?? false) || exact);
-      }
-      const scored = [...byPath.entries()].map(([filePath, exactCase]) => {
-        const entryDir = parentDirOf(filePath);
-        return {
-          path: filePath,
-          isNonMd: isMarkdownPath(filePath) ? 0 : 1,
-          sameFolder: entryDir.toLowerCase() === sourceDirLower,
-          sharedAncestor: commonPrefixDepth(entryDir, sourceDir),
-          depth: filePath.split('/').length,
-          exactCase,
-        };
-      });
-      scored.sort((a, b) => {
-        if (a.isNonMd !== b.isNonMd) return a.isNonMd - b.isNonMd;
-        if (a.sameFolder !== b.sameFolder) return a.sameFolder ? -1 : 1;
-        if (a.sharedAncestor !== b.sharedAncestor) return b.sharedAncestor - a.sharedAncestor;
-        if (a.depth !== b.depth) return a.depth - b.depth;
-        if (a.exactCase !== b.exactCase) return a.exactCase ? -1 : 1;
-        return a.path.localeCompare(b.path);
-      });
-      return { targetPath: scored[0]!.path, matchedByAlias: true };
+    if (aliasCount > 1) {
+      const cacheKey = `3:${targetLower}\0${targetNoExtLower}`;
+      return resolveFromCachedBucket(
+        cacheKey,
+        () => {
+          const items: Array<{ path: string; caseKeys: string[] }> = [];
+          if (a1) {
+            for (const hit of a1) items.push({ path: hit.path, caseKeys: [hit.alias] });
+          }
+          if (a2) {
+            for (const hit of a2) items.push({ path: hit.path, caseKeys: [hit.alias] });
+          }
+          return items;
+        },
+        true,
+      );
     }
   }
 
@@ -2011,8 +2215,6 @@ export function computeRewrittenLink(opts: LinkRewriteOptions): string {
 
   const embedPrefix = link.isEmbed ? '!' : '';
   const subpath = link.blockRef ? `#^${link.blockRef}` : link.heading ? `#${link.heading}` : '';
-  const oldTitle = noteTitleFromPath(oldTargetPath);
-  const oldBase = baseNameOf(oldTargetPath);
   const newTitle = noteTitleFromPath(newTargetPath);
   const originalNormalized = link.rawTarget.trim().replace(/\\/g, '/');
   const originalHadDotSlash = originalNormalized.startsWith('./');
@@ -2070,25 +2272,31 @@ export function computeRewrittenLink(opts: LinkRewriteOptions): string {
     }
   }
 
-  const encodedPath = encodeMarkdownPath(hrefPath);
-  const encodedSubpath = link.blockRef
-    ? `#^${encodeMarkdownFragment(link.blockRef)}`
-    : link.heading
-      ? `#${encodeMarkdownFragment(link.heading)}`
-      : '';
+  // Preserve extensionless Markdown hrefs (`[x](T)` stays `[x](Renamed)` instead of gaining `.md`).
+  if (isMarkdownPath(oldTargetPath) && isMarkdownPath(newTargetPath) && !isMarkdownPath(originalNormalized)) {
+    hrefPath = stripMarkdownExt(hrefPath);
+  }
 
+  let destExpr: string;
+  if (link.markdownAngleBrackets) {
+    // Preserve `<...>` angle brackets (CommonMark allows literal spaces inside `<...>`).
+    const safeHref = hrefPath.replace(/[<>]/g, (ch) => encodeURIComponent(ch));
+    const safeSubpath = link.blockRef ? `#^${link.blockRef}` : link.heading ? `#${link.heading}` : '';
+    destExpr = `<${safeHref}${safeSubpath}>`;
+  } else {
+    const encodedPath = encodeMarkdownPath(hrefPath);
+    const encodedSubpath = link.blockRef
+      ? `#^${encodeMarkdownFragment(link.blockRef)}`
+      : link.heading
+        ? `#${encodeMarkdownFragment(link.heading)}`
+        : '';
+    destExpr = `${encodedPath}${encodedSubpath}`;
+  }
+
+  // Preserve the user's visible Markdown link text verbatim (matching Obsidian).
   let label: string;
   if (link.displayText !== null) {
-    const disp = link.displayText;
-    if (
-      disp.toLowerCase() === oldTitle.toLowerCase() ||
-      disp.toLowerCase() === oldBase.toLowerCase() ||
-      disp.toLowerCase() === oldTargetPath.toLowerCase()
-    ) {
-      label = newTitle;
-    } else {
-      label = disp;
-    }
+    label = link.displayText;
   } else if (matchedByAlias && link.rawTarget) {
     label = link.rawTarget;
   } else if (link.isEmbed && !isMarkdownPath(newTargetPath)) {
@@ -2102,7 +2310,7 @@ export function computeRewrittenLink(opts: LinkRewriteOptions): string {
     const q = link.markdownTitleQuote ?? '"';
     titleSuffix = ` ${q}${escapeMarkdownTitleForQuote(link.markdownTitle, q)}${q}`;
   }
-  return `${embedPrefix}[${label}](${encodedPath}${encodedSubpath}${titleSuffix})`;
+  return `${embedPrefix}[${label}](${destExpr}${titleSuffix})`;
 }
 
 export interface TextEdit {

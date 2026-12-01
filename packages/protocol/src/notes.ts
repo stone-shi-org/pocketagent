@@ -728,6 +728,21 @@ export const NoteRenameResponse = z.object({
 });
 export type NoteRenameResponse = z.infer<typeof NoteRenameResponse>;
 
+export const NoteRenamePartialRollbackDetail = z.object({
+  changeId: z.string(),
+  partiallyApplied: z.literal(true),
+  fromPath: z.string(),
+  toPath: z.string(),
+  isDir: z.boolean(),
+  rolledBackPaths: z.array(z.string()),
+  skippedRollbackConflicts: z.array(UndoTurnConflict),
+  rollbackError: z.string().nullable(),
+  causeCode: z.string(),
+  causeMessage: z.string(),
+  conflict: NoteVersionConflictDetail.optional(),
+});
+export type NoteRenamePartialRollbackDetail = z.infer<typeof NoteRenamePartialRollbackDetail>;
+
 export const UndoVaultChangeRequest = z.object({
   confirmConflicts: z.boolean().optional(),
 });

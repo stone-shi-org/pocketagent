@@ -9,11 +9,14 @@ import type {
   NoteBacklinksResponse,
   NoteBacklinkSyntax,
   NoteRenameAffectedNotePreview,
+  NoteRenamePartialRollbackDetail,
   NoteRenamePreviewResponse,
   NoteRenameResponse,
   NoteUnlinkedMentionFileGroup,
   NoteVaultEvent,
+  NoteVersionConflictDetail,
   ObsidianLinkStyle,
+  UndoTurnConflict,
   UndoVaultChangeResponse,
   VaultIndexNoteItem,
   VaultIndexNotesResponse,
@@ -21,6 +24,7 @@ import type {
   VaultTagsResponse,
 } from '@pocketagent/protocol';
 import {
+  DocVersionConflictError,
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
   escapeSqlLikePrefix,
@@ -75,6 +79,39 @@ export interface LinkIndexStats {
   skippedUnchanged: number;
   dbWrites: number;
   linksReResolved: number;
+  diskWalks: number;
+  indexBuilds: number;
+}
+
+/**
+ * Thrown when `executeRename` encounters a mid-way error AND rollback could not
+ * cleanly revert every file — either because a concurrent edit/recreation caused
+ * rollback to skip a conflicting file (preserving it unharmed), or because the
+ * rollback call itself failed. Always exposes `changeId` and `partiallyApplied: true`
+ * so the caller retains an Undo handle instead of losing it on a plain 409.
+ */
+export class NoteRenamePartialRollbackError extends Error {
+  readonly code = 'rename_partial_rollback' as const;
+  readonly detail: NoteRenamePartialRollbackDetail;
+
+  constructor(message: string, detail: NoteRenamePartialRollbackDetail) {
+    super(message);
+    this.name = 'NoteRenamePartialRollbackError';
+    this.detail = detail;
+  }
+}
+
+interface CachedVaultFile {
+  relPath: string;
+  absPath: string;
+  size: number;
+  mtimeMs: number;
+}
+
+interface CachedVaultFiles {
+  realRoot: string;
+  byRelPath: Map<string, CachedVaultFile>;
+  truncated: boolean;
 }
 
 export interface NotesLinkIndexServiceOptions {
@@ -171,6 +208,7 @@ export class NotesLinkIndexService {
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   private notesSync: NotesSyncService | null = null;
   private readonly unsubscribeEvents: () => void;
+  private readonly unsubscribeDeleted: () => void;
 
   /** Bounded in-memory LRU cache (`sha256` -> UTF-8 markdown text) for fast unlinked-mention scans. */
   private readonly contentCache = new Map<string, string>();
@@ -182,6 +220,12 @@ export class NotesLinkIndexService {
   /** Tracks last-seen non-Markdown paths per vault so `ensureVaultIndexed` detects attachment additions/removals incrementally. */
   private readonly knownNonMdFiles = new Map<string, Set<string>>();
 
+  /** Per-vault cached file list kept live from Notes 2 watcher & explicit mutation events. */
+  private readonly vaultFilesCache = new Map<string, CachedVaultFiles>();
+
+  /** Per-vault cached compiled resolution index invalidated only on file/alias structural changes. */
+  private readonly resolutionIndexCache = new Map<string, VaultResolutionIndex>();
+
   /** Observable counters so tests can prove unchanged files perform zero parses and zero DB writes. */
   readonly stats: LinkIndexStats = {
     filesParsed: 0,
@@ -189,6 +233,8 @@ export class NotesLinkIndexService {
     skippedUnchanged: 0,
     dbWrites: 0,
     linksReResolved: 0,
+    diskWalks: 0,
+    indexBuilds: 0,
   };
 
   constructor(opts: NotesLinkIndexServiceOptions) {
@@ -199,6 +245,11 @@ export class NotesLinkIndexService {
     // Live incremental updates from Notes 2 watcher and all explicit DocWorkspaceService mutations.
     this.unsubscribeEvents = this.docWorkspaces.onWorkspaceEvents((event) => {
       this.handleWorkspaceEvent(event);
+    });
+
+    // Release per-vault in-memory caches whenever a vault is removed.
+    this.unsubscribeDeleted = this.docWorkspaces.onWorkspaceDeleted((workspaceId) => {
+      this.clearVaultCache(workspaceId);
     });
 
     // Back Notes 5 `searchNotes(..., { tag })` with the persistent SQLite `note_tags` index.
@@ -214,12 +265,33 @@ export class NotesLinkIndexService {
     this.notesSync = notesSync;
   }
 
+  clearVaultCache(vaultId: string): void {
+    this.resolvedVaults.delete(vaultId);
+    this.knownNonMdFiles.delete(vaultId);
+    this.vaultFilesCache.delete(vaultId);
+    this.resolutionIndexCache.delete(vaultId);
+  }
+
+  /** Exposed for tests to verify vault removal releases all per-vault cache entries. */
+  hasVaultCache(vaultId: string): boolean {
+    return (
+      this.resolvedVaults.has(vaultId) ||
+      this.knownNonMdFiles.has(vaultId) ||
+      this.vaultFilesCache.has(vaultId) ||
+      this.resolutionIndexCache.has(vaultId)
+    );
+  }
+
   close(): void {
     this.unsubscribeEvents();
+    this.unsubscribeDeleted();
     this.docWorkspaces.setTagPathResolver(null);
     this.contentCache.clear();
     this.contentCacheChars = 0;
+    this.resolvedVaults.clear();
     this.knownNonMdFiles.clear();
+    this.vaultFilesCache.clear();
+    this.resolutionIndexCache.clear();
   }
 
   resetStats(): void {
@@ -228,6 +300,8 @@ export class NotesLinkIndexService {
     this.stats.skippedUnchanged = 0;
     this.stats.dbWrites = 0;
     this.stats.linksReResolved = 0;
+    this.stats.diskWalks = 0;
+    this.stats.indexBuilds = 0;
   }
 
   private requireNotesVault(vaultId: string): DocWorkspace {
@@ -294,12 +368,26 @@ export class NotesLinkIndexService {
     try {
       switch (event.type) {
         case 'file_changed': {
+          const cached = this.vaultFilesCache.get(event.vaultId);
+          const wasPresent = cached ? cached.byRelPath.has(event.path) : undefined;
+          if (cached) {
+            cached.byRelPath.set(event.path, {
+              relPath: event.path,
+              absPath: path.join(cached.realRoot, event.path),
+              size: event.size,
+              mtimeMs: event.mtimeMs,
+            });
+          }
           if (isMarkdownPath(event.path)) {
             const prevAliases = this.getIndexedAliases(event.vaultId, event.path);
             const res = this.indexFile(event.vaultId, event.path, {
               knownSha256: event.version,
               reResolveTargets: false,
             });
+            const structureChanged = Boolean(event.created) || wasPresent === false || res.aliasesChanged;
+            if (structureChanged) {
+              this.resolutionIndexCache.delete(event.vaultId);
+            }
             if (res.changed) {
               const targetKeys = new Set<string>();
               const targetPaths: string[] = [];
@@ -321,6 +409,7 @@ export class NotesLinkIndexService {
           } else if (event.created) {
             // New non-markdown attachment (e.g. pasted image) can only resolve links
             // whose target name matches its basename — never re-resolve unrelated links.
+            this.resolutionIndexCache.delete(event.vaultId);
             const nonMdSet = this.knownNonMdFiles.get(event.vaultId);
             if (nonMdSet) nonMdSet.add(event.path);
             const targetKeys = fileTargetKeys(event.path);
@@ -331,6 +420,9 @@ export class NotesLinkIndexService {
           break;
         }
         case 'file_deleted': {
+          const cached = this.vaultFilesCache.get(event.vaultId);
+          if (cached) cached.byRelPath.delete(event.path);
+          this.resolutionIndexCache.delete(event.vaultId);
           const prevAliases = this.getIndexedAliases(event.vaultId, event.path);
           const hadMeta = this.deleteIndexedFileRows(event.vaultId, event.path);
           const nonMdSet = this.knownNonMdFiles.get(event.vaultId);
@@ -345,6 +437,17 @@ export class NotesLinkIndexService {
           break;
         }
         case 'file_renamed': {
+          const cached = this.vaultFilesCache.get(event.vaultId);
+          if (cached) {
+            cached.byRelPath.delete(event.fromPath);
+            cached.byRelPath.set(event.toPath, {
+              relPath: event.toPath,
+              absPath: path.join(cached.realRoot, event.toPath),
+              size: event.size,
+              mtimeMs: event.mtimeMs,
+            });
+          }
+          this.resolutionIndexCache.delete(event.vaultId);
           const prevAliases = this.getIndexedAliases(event.vaultId, event.fromPath);
           this.deleteIndexedFileRows(event.vaultId, event.fromPath);
           const nonMdSet = this.knownNonMdFiles.get(event.vaultId);
@@ -373,7 +476,21 @@ export class NotesLinkIndexService {
           });
           break;
         }
+        case 'tree_changed': {
+          this.vaultFilesCache.delete(event.vaultId);
+          this.resolutionIndexCache.delete(event.vaultId);
+          break;
+        }
+        case 'watcher_status': {
+          if (event.status.state !== 'watching') {
+            this.vaultFilesCache.delete(event.vaultId);
+            this.resolutionIndexCache.delete(event.vaultId);
+          }
+          break;
+        }
         case 'vault_resync': {
+          this.vaultFilesCache.delete(event.vaultId);
+          this.resolutionIndexCache.delete(event.vaultId);
           this.ensureVaultIndexed(event.vaultId, { forceResolve: true });
           break;
         }
@@ -389,9 +506,48 @@ export class NotesLinkIndexService {
   }
 
   private listCurrentVaultFilePaths(vaultId: string): string[] {
+    const cached = this.vaultFilesCache.get(vaultId);
+    if (cached) {
+      return [...cached.byRelPath.keys()];
+    }
     try {
-      const { items } = this.docWorkspaces.listWorkspaceDiskFiles(vaultId);
-      return items.filter((item) => !item.isDir).map((item) => item.relPath);
+      this.stats.diskWalks++;
+      const { realRoot, items, truncated } = this.docWorkspaces.listWorkspaceDiskFiles(vaultId);
+      const byRelPath = new Map<string, CachedVaultFile>();
+      for (const item of items) {
+        if (item.isDir) continue;
+        byRelPath.set(item.relPath, {
+          relPath: item.relPath,
+          absPath: item.absPath,
+          size: item.size,
+          mtimeMs: item.mtimeMs,
+        });
+      }
+      if (truncated) {
+        // Keep previously indexed files that still exist beyond the walk cap so links don't break.
+        const indexedRows = this.db
+          .prepare('SELECT rel_path FROM note_file_meta WHERE workspace_id = ?')
+          .all(vaultId) as Array<{ rel_path: string }>;
+        for (const r of indexedRows) {
+          if (byRelPath.has(r.rel_path)) continue;
+          const abs = path.join(realRoot, r.rel_path);
+          try {
+            const st = fs.lstatSync(abs);
+            if (st.isFile() && !st.isSymbolicLink()) {
+              byRelPath.set(r.rel_path, {
+                relPath: r.rel_path,
+                absPath: abs,
+                size: st.size,
+                mtimeMs: Math.floor(st.mtimeMs),
+              });
+            }
+          } catch {
+            // File no longer on disk.
+          }
+        }
+      }
+      this.vaultFilesCache.set(vaultId, { realRoot, byRelPath, truncated });
+      return [...byRelPath.keys()];
     } catch {
       return [];
     }
@@ -625,6 +781,9 @@ export class NotesLinkIndexService {
     this.stats.dbWrites++;
 
     if (opts?.reResolveTargets !== false && ws.id) {
+      if (aliasesChanged || !existingMeta) {
+        this.resolutionIndexCache.delete(vaultId);
+      }
       const targetKeys =
         aliasesChanged || !existingMeta
           ? fileTargetKeys(relPath, [...prevAliases, ...parsed.aliases])
@@ -641,20 +800,52 @@ export class NotesLinkIndexService {
 
   /**
    * Reconciles the link & tag index for `vaultId` incrementally against disk.
-   * Unchanged files are skipped without reading or parsing.
+   * Unchanged files are skipped without reading or parsing. When the vault's
+   * live watcher is actively watching and no force flag is requested, reuses
+   * the event-maintained file cache with zero disk walk.
    */
   ensureVaultIndexed(
     vaultId: string,
-    opts?: { forceResolve?: boolean | undefined; forceHashCheck?: boolean | undefined },
+    opts?: { forceResolve?: boolean | undefined; forceHashCheck?: boolean | undefined; forceDiskWalk?: boolean | undefined },
   ): {
     workspace: DocWorkspace;
     realRoot: string;
     allFiles: Array<{ relPath: string; absPath: string; size: number; mtimeMs: number }>;
+    truncated: boolean;
   } {
     const ws = this.requireNotesVault(vaultId);
-    const { realRoot, items } = this.docWorkspaces.listWorkspaceDiskFiles(vaultId);
+    const watcherActive = this.docWorkspaces.getWatcherStatus(vaultId).state === 'watching';
+    const cachedFiles = this.vaultFilesCache.get(vaultId);
+
+    if (
+      watcherActive &&
+      cachedFiles &&
+      this.resolvedVaults.has(vaultId) &&
+      !opts?.forceResolve &&
+      !opts?.forceHashCheck &&
+      !opts?.forceDiskWalk
+    ) {
+      return {
+        workspace: ws,
+        realRoot: cachedFiles.realRoot,
+        allFiles: [...cachedFiles.byRelPath.values()],
+        truncated: cachedFiles.truncated,
+      };
+    }
+
+    this.stats.diskWalks++;
+    const { realRoot, items, truncated } = this.docWorkspaces.listWorkspaceDiskFiles(vaultId);
     const fileItems = items.filter((item) => !item.isDir);
-    const allFilePaths = fileItems.map((item) => item.relPath);
+    const byRelPath = new Map<string, CachedVaultFile>();
+    for (const item of fileItems) {
+      byRelPath.set(item.relPath, {
+        relPath: item.relPath,
+        absPath: item.absPath,
+        size: item.size,
+        mtimeMs: item.mtimeMs,
+      });
+    }
+
     const seenMdPaths = new Set<string>();
     const currentNonMdPaths = new Set<string>();
 
@@ -671,6 +862,7 @@ export class NotesLinkIndexService {
     const changedSources: string[] = [];
     const affectedTargetKeys = new Set<string>();
     const affectedTargetPaths = new Set<string>();
+    let structureOrAliasChanged = false;
     const now = Date.now();
 
     for (const item of fileItems) {
@@ -706,6 +898,7 @@ export class NotesLinkIndexService {
       if (res.changed) {
         changedSources.push(item.relPath);
         if (!existedBefore || res.aliasesChanged) {
+          structureOrAliasChanged = true;
           const nextAliases = this.getIndexedAliases(vaultId, item.relPath);
           for (const k of fileTargetKeys(item.relPath, [...prevAliases, ...nextAliases])) {
             affectedTargetKeys.add(k);
@@ -717,15 +910,34 @@ export class NotesLinkIndexService {
       }
     }
 
-    // Prune deleted Markdown files.
+    // Prune deleted Markdown files. When the disk walk hit the vault entry cap
+    // (`truncated === true`), never prune indexed files that still exist beyond
+    // the walk cap — verify existence on disk and preserve them in `byRelPath`.
     for (const oldMeta of existingMetas) {
-      if (!seenMdPaths.has(oldMeta.rel_path)) {
-        const prevAliases = parseJsonArray<string>(oldMeta.aliases_json);
-        this.deleteIndexedFileRows(vaultId, oldMeta.rel_path);
-        affectedTargetPaths.add(oldMeta.rel_path);
-        for (const k of fileTargetKeys(oldMeta.rel_path, prevAliases)) {
-          affectedTargetKeys.add(k);
+      if (seenMdPaths.has(oldMeta.rel_path)) continue;
+      if (truncated) {
+        const abs = path.join(realRoot, oldMeta.rel_path);
+        try {
+          const st = fs.lstatSync(abs);
+          if (st.isFile() && !st.isSymbolicLink()) {
+            byRelPath.set(oldMeta.rel_path, {
+              relPath: oldMeta.rel_path,
+              absPath: abs,
+              size: st.size,
+              mtimeMs: Math.floor(st.mtimeMs),
+            });
+            continue;
+          }
+        } catch {
+          // Confirmed deleted on disk — fall through to prune.
         }
+      }
+      const prevAliases = parseJsonArray<string>(oldMeta.aliases_json);
+      this.deleteIndexedFileRows(vaultId, oldMeta.rel_path);
+      structureOrAliasChanged = true;
+      affectedTargetPaths.add(oldMeta.rel_path);
+      for (const k of fileTargetKeys(oldMeta.rel_path, prevAliases)) {
+        affectedTargetKeys.add(k);
       }
     }
 
@@ -734,11 +946,31 @@ export class NotesLinkIndexService {
     if (prevNonMdPaths) {
       for (const p of currentNonMdPaths) {
         if (!prevNonMdPaths.has(p)) {
+          structureOrAliasChanged = true;
           for (const k of fileTargetKeys(p)) affectedTargetKeys.add(k);
         }
       }
       for (const p of prevNonMdPaths) {
         if (!currentNonMdPaths.has(p)) {
+          if (truncated) {
+            const abs = path.join(realRoot, p);
+            try {
+              const st = fs.lstatSync(abs);
+              if (st.isFile() && !st.isSymbolicLink()) {
+                currentNonMdPaths.add(p);
+                byRelPath.set(p, {
+                  relPath: p,
+                  absPath: abs,
+                  size: st.size,
+                  mtimeMs: Math.floor(st.mtimeMs),
+                });
+                continue;
+              }
+            } catch {
+              // Confirmed deleted on disk.
+            }
+          }
+          structureOrAliasChanged = true;
           affectedTargetPaths.add(p);
           for (const k of fileTargetKeys(p)) affectedTargetKeys.add(k);
         }
@@ -746,6 +978,13 @@ export class NotesLinkIndexService {
     }
     this.knownNonMdFiles.set(vaultId, currentNonMdPaths);
 
+    const prevCached = this.vaultFilesCache.get(vaultId);
+    if (!prevCached || prevCached.byRelPath.size !== byRelPath.size || structureOrAliasChanged) {
+      this.resolutionIndexCache.delete(vaultId);
+    }
+    this.vaultFilesCache.set(vaultId, { realRoot, byRelPath, truncated });
+
+    const allFilePaths = [...byRelPath.keys()];
     if (opts?.forceResolve || !this.resolvedVaults.has(vaultId)) {
       this.recomputeLinkTargets(vaultId, allFilePaths);
       this.resolvedVaults.add(vaultId);
@@ -760,16 +999,18 @@ export class NotesLinkIndexService {
     return {
       workspace: ws,
       realRoot,
-      allFiles: fileItems.map((i) => ({
-        relPath: i.relPath,
-        absPath: i.absPath,
-        size: i.size,
-        mtimeMs: i.mtimeMs,
-      })),
+      allFiles: [...byRelPath.values()],
+      truncated,
     };
   }
 
-  private buildResolutionIndex(vaultId: string, allFilePaths: readonly string[]): VaultResolutionIndex {
+  private getOrBuildResolutionIndex(vaultId: string, allFilePaths?: readonly string[] | null): VaultResolutionIndex {
+    const cached = this.resolutionIndexCache.get(vaultId);
+    if (cached) {
+      return cached;
+    }
+    const files = allFilePaths ?? this.listCurrentVaultFilePaths(vaultId);
+    this.stats.indexBuilds++;
     const aliasRows = this.db
       .prepare("SELECT rel_path, aliases_json FROM note_file_meta WHERE workspace_id = ? AND aliases_json != '[]'")
       .all(vaultId) as Array<{ rel_path: string; aliases_json: string }>;
@@ -780,7 +1021,13 @@ export class NotesLinkIndexService {
         aliasesByPath.set(r.rel_path, list);
       }
     }
-    return compileVaultResolutionIndex(allFilePaths, aliasesByPath);
+    const compiled = compileVaultResolutionIndex(files, aliasesByPath);
+    this.resolutionIndexCache.set(vaultId, compiled);
+    return compiled;
+  }
+
+  private buildResolutionIndex(vaultId: string, allFilePaths: readonly string[]): VaultResolutionIndex {
+    return this.getOrBuildResolutionIndex(vaultId, allFilePaths);
   }
 
   /**
@@ -857,8 +1104,7 @@ export class NotesLinkIndexService {
       }
     }
 
-    const files = allFilePaths ?? this.listCurrentVaultFilePaths(vaultId);
-    const index = this.buildResolutionIndex(vaultId, files);
+    const index = this.getOrBuildResolutionIndex(vaultId, allFilePaths);
 
     const updates: Array<{ id: number; targetPath: string | null; targetKey: string | null }> = [];
     for (const row of rows) {
@@ -1222,14 +1468,23 @@ export class NotesLinkIndexService {
     }
 
     const movedPairs: Array<{ fromPath: string; toPath: string }> = [];
+    const fileAbsByRel = new Map(allFiles.map((f) => [f.relPath, f.absPath]));
+    const allFilePathSet = new Set(allFiles.map((f) => f.relPath));
+
     if (isDir) {
+      // Walk the moved folder directly so vaults over the tree-walk entry cap
+      // never miss files inside `from.relPath`.
+      const subtree = this.docWorkspaces.listSubtreeDiskFiles(vaultId, from.relPath);
       const prefix = `${from.relPath}/`;
-      for (const f of allFiles) {
-        if (f.relPath.startsWith(prefix)) {
-          movedPairs.push({
-            fromPath: f.relPath,
-            toPath: `${to.relPath}/${f.relPath.slice(prefix.length)}`,
-          });
+      for (const f of subtree.items) {
+        if (f.isDir || !f.relPath.startsWith(prefix)) continue;
+        movedPairs.push({
+          fromPath: f.relPath,
+          toPath: `${to.relPath}/${f.relPath.slice(prefix.length)}`,
+        });
+        if (!allFilePathSet.has(f.relPath)) {
+          allFilePathSet.add(f.relPath);
+          fileAbsByRel.set(f.relPath, f.absPath);
         }
       }
     } else {
@@ -1253,9 +1508,11 @@ export class NotesLinkIndexService {
     }
 
     const movedMap = new Map(movedPairs.map((p) => [p.fromPath, p.toPath]));
-    const allFilePaths = allFiles.map((f) => f.relPath);
-    const fileAbsByRel = new Map(allFiles.map((f) => [f.relPath, f.absPath]));
-    const preIndex = this.buildResolutionIndex(vaultId, allFilePaths);
+    const allFilePaths = [...allFilePathSet];
+    const preIndex =
+      allFilePaths.length === allFiles.length
+        ? this.buildResolutionIndex(vaultId, allFilePaths)
+        : compileVaultResolutionIndex(allFilePaths, this.buildResolutionIndex(vaultId, allFiles.map((f) => f.relPath)).aliasesByPath);
     const postRenameFiles = allFilePaths.map((p) => movedMap.get(p) ?? p);
     const postAliasesByPath = new Map<string, readonly string[]>();
     for (const [p, aliasList] of preIndex.aliasesByPath.entries()) {
@@ -1458,31 +1715,75 @@ export class NotesLinkIndexService {
         }
       } catch (err) {
         if (renameCompleted) {
+          // Roll back ONLY files whose current sha still equals what this rename
+          // wrote and whose original path is unoccupied (`confirmConflicts: false`).
+          // Never overwrite a concurrent agent/external edit or an unversioned file
+          // newly created at the old path.
+          let rolledBackPaths: string[] = [];
+          let skippedRollbackConflicts: UndoTurnConflict[] = [];
+          let rollbackError: string | null = null;
+
           try {
-            await this.docWorkspaces.undoWorkspaceChange(vaultId, changeId, {
-              confirmConflicts: true,
+            const rollbackRes = await this.docWorkspaces.undoWorkspaceChange(vaultId, changeId, {
+              confirmConflicts: false,
               actor: 'user',
             });
+            rolledBackPaths = rollbackRes.restoredPaths;
+            skippedRollbackConflicts = rollbackRes.skippedConflicts;
           } catch (rollbackErr) {
+            rollbackError = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
             this.logger?.warn(
-              {
-                vaultId,
-                changeId,
-                err: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
-              },
+              { vaultId, changeId, err: rollbackError },
               'failed to roll back partial vault rename after mid-way error',
             );
           }
+
           try {
+            this.vaultFilesCache.delete(vaultId);
+            this.resolutionIndexCache.delete(vaultId);
             this.ensureVaultIndexed(vaultId, { forceResolve: true });
           } catch {
-            // Best-effort index refresh before propagating the original error.
+            // Best-effort index refresh before propagating error.
+          }
+
+          if (skippedRollbackConflicts.length > 0 || rollbackError !== null) {
+            const causeMessage = err instanceof Error ? err.message : String(err);
+            const causeCode = err instanceof DocVersionConflictError ? 'version_conflict' : 'rename_failed';
+            const conflict: NoteVersionConflictDetail | undefined =
+              err instanceof DocVersionConflictError ? err.conflict : undefined;
+            const summaryParts: string[] = [
+              `Rename ${plan.fromPath} → ${plan.toPath} failed mid-way (${causeMessage}).`,
+            ];
+            if (rollbackError) {
+              summaryParts.push(`Automatic rollback failed (${rollbackError}); changes remain partially applied.`);
+            } else {
+              const skippedNames = skippedRollbackConflicts.map((c) => c.relPath).join(', ');
+              summaryParts.push(
+                `Rolled back ${rolledBackPaths.length} unchanged ${rolledBackPaths.length === 1 ? 'file' : 'files'}; preserved ${skippedRollbackConflicts.length} concurrently modified or occupied ${skippedRollbackConflicts.length === 1 ? 'path' : 'paths'} (${skippedNames}).`,
+              );
+            }
+            summaryParts.push(`Use change id ${changeId} to review or undo remaining changes.`);
+            throw new NoteRenamePartialRollbackError(summaryParts.join(' '), {
+              changeId,
+              partiallyApplied: true,
+              fromPath: plan.fromPath,
+              toPath: plan.toPath,
+              isDir: plan.isDir,
+              rolledBackPaths,
+              skippedRollbackConflicts,
+              rollbackError,
+              causeCode,
+              causeMessage,
+              ...(conflict ? { conflict } : {}),
+            });
           }
         }
         throw err;
       }
 
       // 3. Immediately refresh the link index so subsequent backlinks/tags queries reflect the rename.
+      this.vaultFilesCache.delete(vaultId);
+      this.resolutionIndexCache.delete(vaultId);
       this.ensureVaultIndexed(vaultId, { forceResolve: true });
 
       // 4. Create ONE scoped git commit containing only the renamed path(s) and updated notes.
@@ -1542,6 +1843,8 @@ export class NotesLinkIndexService {
         actor: 'user',
       });
 
+      this.vaultFilesCache.delete(vaultId);
+      this.resolutionIndexCache.delete(vaultId);
       this.ensureVaultIndexed(vaultId, { forceResolve: true });
 
       let commitSha: string | null = null;

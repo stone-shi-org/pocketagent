@@ -27,6 +27,7 @@ import {
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
 } from '../doc-workspaces/index.js';
+import { NoteRenamePartialRollbackError } from '../notes/link-index.js';
 import { NotesSyncError } from '../notes/sync.js';
 import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
@@ -47,6 +48,15 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
   }
   if (err instanceof DocWorkspaceAlreadyExistsError) {
     return reply.code(409).send({ error: { code: 'already_exists', message: err.message } });
+  }
+  if (err instanceof NoteRenamePartialRollbackError) {
+    return reply.code(409).send({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...err.detail,
+      },
+    });
   }
   if (err instanceof DocVersionConflictError) {
     return reply.code(409).send({

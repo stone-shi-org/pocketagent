@@ -787,7 +787,8 @@ describe('PA-193 (Notes 6): link-updating rename/move, vault link styles, one gi
     expect(indexAfter).toContain('Read [My Guide](Archive/New%20Guide.md) and [[Archive/New Guide]].');
 
     const siblingAfter = fs.readFileSync(path.join(vault.path, 'Topics/Sibling.md'), 'utf8');
-    expect(siblingAfter).toContain('Points to [New Guide](../Archive/New%20Guide.md#Intro).');
+    // Markdown link text `[Guide]` is preserved verbatim (matching Obsidian) while href updates.
+    expect(siblingAfter).toContain('Points to [Guide](../Archive/New%20Guide.md#Intro).');
 
     // Outgoing relative markdown link inside the moved note rebased automatically!
     const guideAfter = fs.readFileSync(path.join(vault.path, 'Archive/New Guide.md'), 'utf8');
@@ -1136,6 +1137,8 @@ describe('PA-193 review fixes: linear-time parsing, scoped O(1) resolution, atom
         '# Hub',
         'Markdown custom label: [the doc](Topics/Foo.md)',
         'Markdown matching title: [Foo](Topics/Foo.md#Intro)',
+        'Markdown angle brackets: [angled](<Topics/Foo.md>)',
+        'Markdown extensionless: [noext](Topics/Foo)',
         `Markdown single-quoted title with double quotes: [quoted](Topics/Foo.md 'Say "hello"')`,
         `Markdown double-quoted title: [dbl](Topics/Foo.md "It's \\"fine\\"")`,
         'Wikilink: [[Foo]]',
@@ -1154,12 +1157,14 @@ describe('PA-193 review fixes: linear-time parsing, scoped O(1) resolution, atom
     });
     expect(res.statusCode).toBe(200);
     const body = res.json() as NoteRenameResponse;
-    expect(body.totalLinkUpdates).toBe(5); // 4 markdown links + 1 wikilink; alias link left untouched!
+    expect(body.totalLinkUpdates).toBe(7); // 6 markdown links + 1 wikilink; alias link left untouched!
 
     const hubAfter = fs.readFileSync(path.join(vault.path, 'Hub.md'), 'utf8');
-    // Markdown links stay Markdown links (never converted to [[Bar Baz|the doc]]).
+    // Markdown links stay Markdown links and preserve user's visible label, angle brackets, and extensionless hrefs.
     expect(hubAfter).toContain('Markdown custom label: [the doc](Topics/Bar%20Baz.md)');
-    expect(hubAfter).toContain('Markdown matching title: [Bar Baz](Topics/Bar%20Baz.md#Intro)');
+    expect(hubAfter).toContain('Markdown matching title: [Foo](Topics/Bar%20Baz.md#Intro)');
+    expect(hubAfter).toContain('Markdown angle brackets: [angled](<Topics/Bar Baz.md>)');
+    expect(hubAfter).toContain('Markdown extensionless: [noext](Topics/Bar%20Baz)');
     // Single-quoted title containing `"` stays valid single-quoted Markdown!
     expect(hubAfter).toContain(
       `Markdown single-quoted title with double quotes: [quoted](Topics/Bar%20Baz.md 'Say "hello"')`,
@@ -1172,7 +1177,7 @@ describe('PA-193 review fixes: linear-time parsing, scoped O(1) resolution, atom
 
     // Re-parsing the rewritten note parses every single link cleanly (including the single-quoted title).
     const reparsed = parseNoteContent(hubAfter);
-    expect(reparsed.links).toHaveLength(6);
+    expect(reparsed.links).toHaveLength(8);
     const quotedLink = reparsed.links.find((l) => l.displayText === 'quoted');
     expect(quotedLink?.markdownTitle).toBe('Say "hello"');
     expect(quotedLink?.markdownTitleQuote).toBe("'");
@@ -1189,9 +1194,9 @@ describe('PA-193 review fixes: linear-time parsing, scoped O(1) resolution, atom
     });
     expect(directRewrite).toBe('[quoted](Topics/Qux.md "Say \\"hello\\"")');
 
-    // All 6 inbound links still resolve as backlinks on `Topics/Bar Baz.md`.
+    // All 8 inbound links still resolve as backlinks on `Topics/Bar Baz.md`.
     const bl = t.app.pocket.notesLinks.getBacklinks(vault.id, 'Topics/Bar Baz.md');
-    expect(bl.linkedCount).toBe(6);
+    expect(bl.linkedCount).toBe(8);
 
     // Single undo restores everything verbatim.
     const undoRes = await t.app.inject({
@@ -1283,5 +1288,342 @@ describe('PA-193 review fixes: linear-time parsing, scoped O(1) resolution, atom
     const undone = await t.app.pocket.notesLinks.undoChange(vault.id, r2.changeId);
     expect(undone.ok).toBe(true);
     expect(fs.readFileSync(path.join(vault.path, 'Topics/Sub/Child.md'), 'utf8')).toBe(childBeforeMove);
+  });
+});
+
+describe('PA-193 re-review fixes: safe conflict-preserving rollback, undo occupancy guard, basename-collision scale, caching, truncation, cleanup', () => {
+  it('preserves concurrent edits to already-rewritten notes, renamed files, and recreated old paths during rollback and surfaces changeId', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'SafeRollback', 'safe-rollback');
+
+    // Case (a): Agent edits already-rewritten `A.md` before `B.md` conflicts.
+    writeVaultFile(vault.path, 'Target.md', '# Target\n');
+    writeVaultFile(vault.path, 'A.md', '# A\n\nLinks to [[Target]].\n');
+    writeVaultFile(vault.path, 'B.md', '# B\n\nLinks to [[Target]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    const agentEditToA = '# A\n\nAgent edited A mid-rename [[Renamed]] plus important new text.\n';
+    const concurrentB = '# B\n\nConcurrent edit to B.\n';
+    const origSave = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+      if (relPath === 'B.md') {
+        // Before B fails, simulate an agent edit landing on already-rewritten A.md.
+        writeVaultFile(vault.path, 'A.md', agentEditToA);
+        writeVaultFile(vault.path, 'B.md', concurrentB);
+      }
+      return origSave(wsId, relPath, content, baseVersion, actor);
+    };
+    try {
+      const res = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/rename`,
+        headers: authHeaders(t.cookie),
+        payload: { fromPath: 'Target.md', toPath: 'Renamed.md' },
+      });
+      expect(res.statusCode).toBe(409);
+      const err = (res.json() as { error: Record<string, unknown> }).error;
+      expect(err.code).toBe('rename_partial_rollback');
+      expect(err.partiallyApplied).toBe(true);
+      expect(typeof err.changeId).toBe('string');
+      expect(err.rolledBackPaths).toEqual(['Target.md']);
+      expect((err.skippedRollbackConflicts as Array<{ relPath: string }>).map((c) => c.relPath)).toEqual(['A.md']);
+      expect(err.rollbackError).toBeNull();
+    } finally {
+      t.app.pocket.docWorkspaces.saveTextFile = origSave;
+    }
+    // Agent's edit to A.md was NOT overwritten; Target.md was safely restored!
+    expect(fs.readFileSync(path.join(vault.path, 'A.md'), 'utf8')).toBe(agentEditToA);
+    expect(fs.existsSync(path.join(vault.path, 'Target.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'Renamed.md'))).toBe(false);
+
+    // Case (b): External edit to the renamed file `Renamed2.md` before `B.md` conflicts.
+    writeVaultFile(vault.path, 'Target2.md', '# Target2\n');
+    writeVaultFile(vault.path, 'A2.md', '# A2\n\nLinks to [[Target2]].\n');
+    writeVaultFile(vault.path, 'B2.md', '# B2\n\nLinks to [[Target2]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+    const a2Before = fs.readFileSync(path.join(vault.path, 'A2.md'), 'utf8');
+    const externalEditToRenamed = '# Renamed2\n\nExternal edit while rename was mid-flight!\n';
+
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+      if (relPath === 'B2.md') {
+        writeVaultFile(vault.path, 'Renamed2.md', externalEditToRenamed);
+        writeVaultFile(vault.path, 'B2.md', '# B2\n\nConcurrent edit.\n');
+      }
+      return origSave(wsId, relPath, content, baseVersion, actor);
+    };
+    try {
+      const res = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/rename`,
+        headers: authHeaders(t.cookie),
+        payload: { fromPath: 'Target2.md', toPath: 'Renamed2.md' },
+      });
+      expect(res.statusCode).toBe(409);
+      const err = (res.json() as { error: Record<string, unknown> }).error;
+      expect(err.code).toBe('rename_partial_rollback');
+      expect(err.partiallyApplied).toBe(true);
+      expect(err.rolledBackPaths).toEqual(['A2.md']);
+      expect((err.skippedRollbackConflicts as Array<{ relPath: string }>).map((c) => c.relPath)).toEqual(['Renamed2.md']);
+    } finally {
+      t.app.pocket.docWorkspaces.saveTextFile = origSave;
+    }
+    // External edit on Renamed2.md survived untouched, while A2.md rolled back cleanly!
+    expect(fs.readFileSync(path.join(vault.path, 'Renamed2.md'), 'utf8')).toBe(externalEditToRenamed);
+    expect(fs.readFileSync(path.join(vault.path, 'A2.md'), 'utf8')).toBe(a2Before);
+
+    // Case (c): Someone recreates the old path `Target3.md` mid-rename before `B3.md` conflicts.
+    writeVaultFile(vault.path, 'Target3.md', '# Target3 original\n');
+    writeVaultFile(vault.path, 'A3.md', '# A3\n\nLinks to [[Target3]].\n');
+    writeVaultFile(vault.path, 'B3.md', '# B3\n\nLinks to [[Target3]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+    const a3Before = fs.readFileSync(path.join(vault.path, 'A3.md'), 'utf8');
+    const brandNewTarget3 = '# Brand new unversioned Target3 created mid-rename!\n';
+
+    let partialChangeId = '';
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+      if (relPath === 'B3.md') {
+        writeVaultFile(vault.path, 'Target3.md', brandNewTarget3);
+        writeVaultFile(vault.path, 'B3.md', '# B3\n\nConcurrent edit.\n');
+      }
+      return origSave(wsId, relPath, content, baseVersion, actor);
+    };
+    try {
+      const res = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/rename`,
+        headers: authHeaders(t.cookie),
+        payload: { fromPath: 'Target3.md', toPath: 'Renamed3.md' },
+      });
+      expect(res.statusCode).toBe(409);
+      const err = (res.json() as { error: Record<string, unknown> }).error;
+      expect(err.code).toBe('rename_partial_rollback');
+      expect(err.partiallyApplied).toBe(true);
+      partialChangeId = String(err.changeId);
+      expect(err.rolledBackPaths).toEqual(['A3.md']);
+      expect((err.skippedRollbackConflicts as Array<{ relPath: string }>).map((c) => c.relPath)).toEqual(['Target3.md']);
+    } finally {
+      t.app.pocket.docWorkspaces.saveTextFile = origSave;
+    }
+    // Newly created unversioned `Target3.md` was NEVER overwritten; `Renamed3.md` stays on disk; `A3.md` rolled back!
+    expect(fs.readFileSync(path.join(vault.path, 'Target3.md'), 'utf8')).toBe(brandNewTarget3);
+    expect(fs.readFileSync(path.join(vault.path, 'Renamed3.md'), 'utf8')).toBe('# Target3 original\n');
+    expect(fs.readFileSync(path.join(vault.path, 'A3.md'), 'utf8')).toBe(a3Before);
+
+    // After the user removes the blocking Target3.md, follow-up Undo with the returned `changeId` succeeds cleanly!
+    fs.rmSync(path.join(vault.path, 'Target3.md'));
+    const followUpUndo = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/changes/${encodeURIComponent(partialChangeId)}/undo`,
+      headers: authHeaders(t.cookie),
+      payload: {},
+    });
+    expect(followUpUndo.statusCode).toBe(200);
+    const followUpBody = followUpUndo.json() as UndoVaultChangeResponse;
+    expect(followUpBody.ok).toBe(true);
+    expect(followUpBody.skippedConflicts).toEqual([]);
+    expect(fs.readFileSync(path.join(vault.path, 'Target3.md'), 'utf8')).toBe('# Target3 original\n');
+    expect(fs.existsSync(path.join(vault.path, 'Renamed3.md'))).toBe(false);
+  });
+
+  it('refuses plain Undo when a new file occupies the original path, and snapshots it into version history when confirmed', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'UndoOccupied', 'undo-occupied');
+    writeVaultFile(vault.path, 'Original.md', '# Original content\n');
+    writeVaultFile(vault.path, 'Ref.md', '# Ref\n\nSee [[Original]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    const renamed = await t.app.pocket.notesLinks.executeRename(vault.id, 'Original.md', 'Moved.md');
+    expect(renamed.ok).toBe(true);
+
+    // Create a brand-new unversioned file at `Original.md`.
+    const newUnversioned = '# Brand new file written at Original.md\n';
+    writeVaultFile(vault.path, 'Original.md', newUnversioned);
+
+    // Default Undo refuses to overwrite `Original.md` and leaves both files untouched.
+    const refused = await t.app.pocket.notesLinks.undoChange(vault.id, renamed.changeId);
+    expect(refused.ok).toBe(false);
+    expect(refused.skippedConflicts.some((c) => c.relPath === 'Original.md')).toBe(true);
+    expect(fs.readFileSync(path.join(vault.path, 'Original.md'), 'utf8')).toBe(newUnversioned);
+    expect(fs.readFileSync(path.join(vault.path, 'Moved.md'), 'utf8')).toBe('# Original content\n');
+
+    // Confirmed Undo restores Original.md AND snapshots the displaced file into version history so nothing is lost!
+    const confirmed = await t.app.pocket.notesLinks.undoChange(vault.id, renamed.changeId, {
+      confirmConflicts: true,
+    });
+    expect(confirmed.ok).toBe(true);
+    expect(fs.readFileSync(path.join(vault.path, 'Original.md'), 'utf8')).toBe('# Original content\n');
+    expect(fs.existsSync(path.join(vault.path, 'Moved.md'))).toBe(false);
+
+    // Verify a version snapshot of the displaced file exists in `doc_file_versions` and its blob is on disk.
+    const versionsResp = t.app.pocket.docWorkspaces.listFileVersions(vault.id, 'Original.md');
+    const displacedSnapshot = versionsResp.versions.find((v) => v.summary.includes('Pre-undo snapshot'));
+    expect(displacedSnapshot).toBeDefined();
+    const displacedBlob = t.app.pocket.docWorkspaces.readVersionBlob(vault.id, displacedSnapshot!.id);
+    expect(fs.readFileSync(displacedBlob.blobPath, 'utf8')).toBe(newUnversioned);
+  });
+
+  it('surfaces changeId and partiallyApplied when rollback itself throws, allowing subsequent undo once recovered', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'FailedRollback', 'failed-rollback');
+    writeVaultFile(vault.path, 'Target.md', '# Target\n');
+    writeVaultFile(vault.path, 'A.md', '# A\n\n[[Target]]\n');
+    writeVaultFile(vault.path, 'B.md', '# B\n\n[[Target]]\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+    const aBefore = fs.readFileSync(path.join(vault.path, 'A.md'), 'utf8');
+
+    const origSave = t.app.pocket.docWorkspaces.saveTextFile.bind(t.app.pocket.docWorkspaces);
+    const origUndo = t.app.pocket.docWorkspaces.undoWorkspaceChange.bind(t.app.pocket.docWorkspaces);
+    t.app.pocket.docWorkspaces.saveTextFile = async (wsId, relPath, content, baseVersion, actor) => {
+      if (relPath === 'B.md') {
+        writeVaultFile(vault.path, 'B.md', '# B\n\nConcurrent edit [[Target]].\n');
+      }
+      return origSave(wsId, relPath, content, baseVersion, actor);
+    };
+    t.app.pocket.docWorkspaces.undoWorkspaceChange = async () => {
+      throw new Error('Simulated version store temporarily unavailable');
+    };
+
+    let returnedChangeId = '';
+    try {
+      const res = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/rename`,
+        headers: authHeaders(t.cookie),
+        payload: { fromPath: 'Target.md', toPath: 'Renamed.md' },
+      });
+      expect(res.statusCode).toBe(409);
+      const err = (res.json() as { error: Record<string, unknown> }).error;
+      expect(err.code).toBe('rename_partial_rollback');
+      expect(err.partiallyApplied).toBe(true);
+      expect(typeof err.changeId).toBe('string');
+      expect(err.rollbackError).toContain('Simulated version store temporarily unavailable');
+      returnedChangeId = String(err.changeId);
+    } finally {
+      t.app.pocket.docWorkspaces.saveTextFile = origSave;
+      t.app.pocket.docWorkspaces.undoWorkspaceChange = origUndo;
+    }
+
+    // Half-applied rename can still be undone cleanly using the returned `changeId`!
+    expect(fs.existsSync(path.join(vault.path, 'Renamed.md'))).toBe(true);
+    const undoRes = await t.app.pocket.notesLinks.undoChange(vault.id, returnedChangeId);
+    expect(undoRes.ok).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'Target.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'Renamed.md'))).toBe(false);
+    expect(fs.readFileSync(path.join(vault.path, 'A.md'), 'utf8')).toBe(aBefore);
+  });
+
+  it('resolves 50,000 lookups over 5,000 colliding index.md basenames in O(sourceDepth) with exact tie-breaking', () => {
+    const files = Array.from({ length: 5_000 }, (_, i) => `Dir${Math.floor(i / 50)}/Sub${i % 50}/index.md`);
+    // Also include a deeper descendant and a root-level tie-break edge case.
+    files.push('Dir0/Sub0/Deep/index.md', 'Dir0/Sub0/Deep/Deeper/index.md', 'A/Index.md', 'A/index.md');
+
+    const t0 = performance.now();
+    const compiled = compileVaultResolutionIndex(files, new Map());
+
+    let sameFolderHits = 0;
+    let ancestorHits = 0;
+    for (let i = 0; i < 50_000; i++) {
+      const f = files[i % 5_000]!;
+      const src =
+        i % 2 === 0
+          ? f.replace('index.md', 'note.md')
+          : `Dir${Math.floor((i % 5_000) / 50)}/OtherSub/note.md`;
+      const hit = resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: 'index', heading: null, blockRef: null },
+        src,
+        compiled,
+      );
+      expect(hit).not.toBeNull();
+      if (i % 2 === 0) {
+        if (hit!.targetPath === f) sameFolderHits++;
+      } else if (hit!.targetPath.startsWith(`Dir${Math.floor((i % 5_000) / 50)}/`)) {
+        ancestorHits++;
+      }
+    }
+    const elapsedMs = performance.now() - t0;
+    expect(sameFolderHits).toBe(25_000);
+    expect(ancestorHits).toBe(25_000);
+    expect(elapsedMs, `50,000 colliding basename lookups took ${elapsedMs.toFixed(1)}ms`).toBeLessThan(1_500);
+
+    // Verify exact tie-breaking: descendant under sourceDir beats sibling under parent; exactCase wins in same folder.
+    const descIdx = compileVaultResolutionIndex(
+      ['a/b/c/sub/index.md', 'a/b/index.md', 'a/Index.md', 'a/index.md'],
+      new Map(),
+    );
+    expect(
+      resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: 'index', heading: null, blockRef: null },
+        'a/b/c/note.md',
+        descIdx,
+      ),
+    ).toEqual({ targetPath: 'a/b/c/sub/index.md', matchedByAlias: false });
+    expect(
+      resolveObsidianLinkTarget(
+        { syntax: 'wikilink', rawTarget: 'Index', heading: null, blockRef: null },
+        'a/other.md',
+        descIdx,
+      ),
+    ).toEqual({ targetPath: 'a/Index.md', matchedByAlias: false });
+  });
+
+  it('caches vault file list & resolution index across saves and watched backlinks, handles truncated walks, and clears cache on vault removal', async () => {
+    t = await createTestAppWithNotes({ enableWatchers: true, debounceMs: 40, maxWaitMs: 120 });
+    const vault = await createVault(t, 'CacheVault', 'cache-vault');
+    writeVaultFile(vault.path, 'Alpha.md', '# Alpha\n');
+    writeVaultFile(vault.path, 'Beta.md', '# Beta\n\nSee [[Alpha]].\n');
+    writeVaultFile(vault.path, 'Folder/DeepNote.md', '# DeepNote\n');
+    writeVaultFile(vault.path, 'Linker.md', '# Linker\n\nRef [Deep](Folder/DeepNote.md).\n');
+    await t.app.pocket.docWorkspaces.rescanAndRetryWatcher(vault.id);
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    // 1. With live watcher active, editing an existing note with links and reading backlinks
+    //    both perform ZERO disk walks and ZERO resolution index rebuilds.
+    const betaRead = await t.app.pocket.notesVaults.readNote(vault.id, 'Beta.md');
+    t.app.pocket.notesLinks.resetStats();
+    await t.app.pocket.notesVaults.saveNote(vault.id, 'Beta.md', '# Beta\n\nUpdated link [[Alpha]].\n', betaRead.version);
+    expect(t.app.pocket.notesLinks.stats.diskWalks).toBe(0);
+    expect(t.app.pocket.notesLinks.stats.indexBuilds).toBe(0);
+
+    const bl = t.app.pocket.notesLinks.getBacklinks(vault.id, 'Alpha.md');
+    expect(bl.linkedCount).toBe(1);
+    expect(t.app.pocket.notesLinks.stats.diskWalks).toBe(0);
+
+    // 2. Truncated walk guard: simulate a truncated vault walk omitting `Folder/DeepNote.md`.
+    //    `ensureVaultIndexed` must NOT prune `Folder/DeepNote.md`, and renaming `Folder` -> `MovedFolder`
+    //    must still discover `Folder/DeepNote.md` and rewrite `Linker.md`!
+    const origListDisk = t.app.pocket.docWorkspaces.listWorkspaceDiskFiles.bind(t.app.pocket.docWorkspaces);
+    t.app.pocket.docWorkspaces.listWorkspaceDiskFiles = (wsId) => {
+      const full = origListDisk(wsId);
+      return {
+        ...full,
+        items: full.items.filter((it) => it.relPath !== 'Folder/DeepNote.md'),
+        truncated: true,
+      };
+    };
+    try {
+      t.app.pocket.notesLinks.ensureVaultIndexed(vault.id, { forceDiskWalk: true });
+      // `Folder/DeepNote.md` was NOT pruned from the index despite being omitted by the truncated walk!
+      expect(t.app.pocket.notesLinks.getBacklinks(vault.id, 'Folder/DeepNote.md').linkedCount).toBe(1);
+
+      // Folder rename still discovers `Folder/DeepNote.md` via `listSubtreeDiskFiles` and updates `Linker.md`!
+      const folderRename = await t.app.pocket.notesLinks.executeRename(vault.id, 'Folder', 'MovedFolder');
+      expect(folderRename.ok).toBe(true);
+      expect(folderRename.movedFileCount).toBe(1);
+      expect(folderRename.updatedNotePaths).toEqual(['Linker.md']);
+      expect(fs.existsSync(path.join(vault.path, 'MovedFolder/DeepNote.md'))).toBe(true);
+      expect(fs.readFileSync(path.join(vault.path, 'Linker.md'), 'utf8')).toContain('[Deep](MovedFolder/DeepNote.md)');
+    } finally {
+      t.app.pocket.docWorkspaces.listWorkspaceDiskFiles = origListDisk;
+    }
+
+    // 3. Removing a vault clears all per-vault in-memory caches (`resolvedVaults`, `knownNonMdFiles`, etc.).
+    expect(t.app.pocket.notesLinks.hasVaultCache(vault.id)).toBe(true);
+    const delRes = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/notes/vaults/${vault.id}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(delRes.statusCode).toBe(204);
+    expect(t.app.pocket.notesLinks.hasVaultCache(vault.id)).toBe(false);
   });
 });

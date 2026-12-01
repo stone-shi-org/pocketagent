@@ -191,6 +191,7 @@ import type {
   NoteRenamePreviewResponse,
   NoteRenameRequest,
   NoteRenameResponse,
+  NoteRenamePartialRollbackDetail,
   UndoVaultChangeRequest,
   UndoVaultChangeResponse,
   NoteAttachmentUploadResponse,
@@ -223,6 +224,7 @@ export class ApiError extends Error {
     readonly code: string,
     readonly blockers?: DrainStateResponse['blockers'],
     readonly conflict?: NoteVersionConflictDetail,
+    readonly partialRename?: NoteRenamePartialRollbackDetail,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -257,16 +259,53 @@ async function requestAt<T>(
 
   if (!response.ok) {
     const parsed = body as {
-      error?: { code?: string; message?: string; conflict?: NoteVersionConflictDetail };
+      error?: {
+        code?: string;
+        message?: string;
+        conflict?: NoteVersionConflictDetail;
+        changeId?: string;
+        partiallyApplied?: boolean;
+        fromPath?: string;
+        toPath?: string;
+        isDir?: boolean;
+        rolledBackPaths?: string[];
+        skippedRollbackConflicts?: NoteRenamePartialRollbackDetail['skippedRollbackConflicts'];
+        rollbackError?: string | null;
+        causeCode?: string;
+        causeMessage?: string;
+      };
       blockers?: DrainStateResponse['blockers'];
     };
     const err = parsed.error;
+    const partialRename: NoteRenamePartialRollbackDetail | undefined =
+      err?.code === 'rename_partial_rollback' &&
+      err.partiallyApplied === true &&
+      typeof err.changeId === 'string' &&
+      typeof err.fromPath === 'string' &&
+      typeof err.toPath === 'string'
+        ? {
+            changeId: err.changeId,
+            partiallyApplied: true,
+            fromPath: err.fromPath,
+            toPath: err.toPath,
+            isDir: Boolean(err.isDir),
+            rolledBackPaths: Array.isArray(err.rolledBackPaths) ? err.rolledBackPaths : [],
+            skippedRollbackConflicts: Array.isArray(err.skippedRollbackConflicts)
+              ? err.skippedRollbackConflicts
+              : [],
+            rollbackError: err.rollbackError ?? null,
+            causeCode: err.causeCode ?? 'rename_failed',
+            causeMessage: err.causeMessage ?? err.message ?? '',
+            ...(err.conflict ? { conflict: err.conflict } : {}),
+          }
+        : undefined;
     throw new ApiError(
       err?.message ?? `Request failed (${response.status}).`,
       response.status,
       err?.code ?? 'unknown',
       Array.isArray(parsed.blockers) ? parsed.blockers : undefined,
       err?.conflict,
+      partialRename,
     );
   }
 

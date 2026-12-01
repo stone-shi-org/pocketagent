@@ -2625,37 +2625,52 @@ mechanism.
 in SQLite (`note_file_meta`, `note_tags`, `note_links` with indexed `target_key`, `note_parsed_cache`
 — never written into the vault or `.obsidian/`). Indexing short-circuits on unchanged `(mtimeMs,
 sizeBytes)` and reuses `note_parsed_cache` on matching `sha256` so re-indexing an unchanged file is
-strictly a no-op; live updates subscribe to Notes 2 `docWorkspaces.onWorkspaceEvents` (scoping
-re-resolution via `note_links.target_key` to only links matching the changed file's basename or
-aliases, backed by O(1) compiled basename/path-suffix/alias maps in `compileVaultResolutionIndex`)
-and back Notes 5 `searchNotes` tag filtering via `DocWorkspaceService.setTagPathResolver`. The parser
-is strictly linear-time (CommonMark 999-char link label cap, bounded destination/title/nesting scans
-with O(1) `]`/`)` lookahead caches, and O(n) unclosed-backtick memoization) and covers wikilinks
-(`[[target]]`, `[[./rel]]`/`[[../rel]]`, `[[target|alias]]`, `[[target#heading]]`,
-`[[target#^block]]`, escaped table `\|`), embeds (`![[...]]`), markdown links/embeds (preserving
-single- and double-quoted titles), inline `#tags`, and YAML frontmatter `tags:` / `aliases:` /
-wikilinks, skipping fenced code blocks and inline code, and resolving targets under Obsidian's rules
-(relative paths, shortest unique path, case-insensitive stem, aliases, and non-markdown assets). Six
-routes under `/api/notes/vaults/:id/*` (`GET backlinks`, `GET tags`, `GET index/notes`, `POST
-rename/preview`, `POST rename`, `POST changes/:changeId/undo`, zero `PROTOCOL_VERSION` bump) power
-the collapsible Backlinks panel (`VaultBacklinksPanel.tsx`, linked and unlinked mentions with context
-lines), nested `Files | Tags` sidebar view (`VaultTagsView.tsx`, `#a/b` counts + click-to-filter,
-plus clickable `#tag` pills in Read mode and the Properties card), current-vault `Ctrl/Cmd+O` Quick
-Switcher (`VaultQuickSwitcher.tsx`, fuzzy over titles, aliases, and paths via `fuzzy-match.ts`), and
-link-updating rename/move (`VaultFileTree.tsx` + `NotesVaultPage.tsx`). Renaming or moving a note
-previews affected note/link counts and sample rewrites, preserves each link's original syntax
-(wikilinks stay wikilinks, markdown links stay markdown links; `.obsidian/app.json` `newLinkFormat`
-governs path format while `useMarkdownLinks` applies only to newly created links), leaves
-frontmatter-alias links untouched when they still resolve unambiguously, rebases outgoing relative
-markdown and relative wikilinks on folder moves, runs under `notesSync.withVaultWriteLock`, records
-the move and all link edits under **one** `changeId` in `doc_file_versions` (rolling back the entire
-`changeId` atomically via `DocWorkspaceService.undoWorkspaceChange` if any mid-way save fails, and
-undoable in one click afterwards), and commits only the affected paths in **one** git commit
-(`NotesSyncService.commitScopedPaths`). Agents get read-only `get_backlinks` in both Pocket Agent
-tools (`PARALLEL_SAFE_TOOLS`, `readOnly: true`, nonce-fenced snippets) and `/mcp` next to
-`search_notes` (`NOTES_MCP_TOOL_NAMES = ['list_vaults', 'search_notes', 'get_backlinks',
-'read_note']`, scope `read`, `readOnly: true`, included in auto-attached Claude vault sessions),
-with zero MCP write/rename/undo tools.
+strictly a no-op; live updates subscribe to Notes 2 `docWorkspaces.onWorkspaceEvents` (maintaining
+an event-invalidated per-vault file-list cache and compiled resolution index so saves and watched
+`GET /backlinks` perform zero full-vault disk walks, scoping re-resolution via `note_links.target_key`
+to only links matching the changed file's basename or aliases, and preserving indexed paths beyond
+`listWorkspaceDiskFiles`'s entry cap when a walk is truncated; `docWorkspaces.onWorkspaceDeleted`
+clears every per-vault cache on vault removal). `compileVaultResolutionIndex` builds O(1) basename,
+path-suffix, and alias maps with lazily pre-sorted per-key candidate buckets (`CompiledCandidateBucket`)
+and ancestor-prefix lookup so even 5,000 colliding basenames (e.g. `index.md`) resolve in
+O(sourceDepth) with exact tie-breaking. The parser is strictly linear-time (CommonMark 999-char link
+label cap, bounded destination/title/nesting scans with O(1) `]`/`)` lookahead caches, and O(n)
+unclosed-backtick memoization) and covers wikilinks (`[[target]]`, `[[./rel]]`/`[[../rel]]`,
+`[[target|alias]]`, `[[target#heading]]`, `[[target#^block]]`, escaped table `\|`), embeds
+(`![[...]]`), markdown links/embeds (preserving angle-bracket `<...>` hrefs, extensionless hrefs,
+verbatim display labels, and single-/double-quoted titles), inline `#tags`, and YAML frontmatter
+`tags:` / `aliases:` / wikilinks, skipping fenced code blocks and inline code, and resolving targets
+under Obsidian's rules (relative paths, shortest unique path, case-insensitive stem, aliases, and
+non-markdown assets). Six routes under `/api/notes/vaults/:id/*` (`GET backlinks`, `GET tags`,
+`GET index/notes`, `POST rename/preview`, `POST rename`, `POST changes/:changeId/undo`, zero
+`PROTOCOL_VERSION` bump) power the collapsible Backlinks panel (`VaultBacklinksPanel.tsx`, linked
+and unlinked mentions with context lines), nested `Files | Tags` sidebar view (`VaultTagsView.tsx`,
+`#a/b` counts + click-to-filter, plus clickable `#tag` pills in Read mode and the Properties card),
+current-vault `Ctrl/Cmd+O` Quick Switcher (`VaultQuickSwitcher.tsx`, fuzzy over titles, aliases, and
+paths via `fuzzy-match.ts`), and link-updating rename/move (`VaultFileTree.tsx` +
+`NotesVaultPage.tsx`). Renaming or moving a note (using `docWorkspaces.listSubtreeDiskFiles` for
+folder moves so large vaults' entry caps never truncate `movedPairs`) previews affected note/link
+counts and sample rewrites, preserves each link's original syntax (wikilinks stay wikilinks;
+markdown links stay markdown links, keeping `<...>`, extensionless hrefs, titles, and verbatim
+labels; `.obsidian/app.json` `newLinkFormat` governs path format while `useMarkdownLinks` applies
+only to newly created links), leaves frontmatter-alias links untouched when they still resolve
+unambiguously, rebases outgoing relative markdown and relative wikilinks on folder moves, runs under
+`notesSync.withVaultWriteLock`, records the move and all link edits under **one** `changeId` in
+`doc_file_versions`, and commits only the affected paths in **one** git commit
+(`NotesSyncService.commitScopedPaths`). If any mid-way save fails, rename rollback calls
+`DocWorkspaceService.undoWorkspaceChange` with `confirmConflicts: false` — rolling back only files
+whose current SHA matches what the rename wrote and never clobbering concurrent edits or a recreated
+file at the old path; if rollback skips any conflicted file or itself fails, the server returns HTTP
+`409` with `code: 'rename_partial_rollback'` and `NoteRenamePartialRollbackDetail` (`changeId`,
+`partiallyApplied: true`, `rolledBackPaths`, `skippedRollbackConflicts`, `rollbackError`) so the UI
+retains the Undo handle. `undoWorkspaceChange` uses two-phase conflict inspection (`undo-partial:` vs
+`undo:` promotion), refuses to overwrite an occupied `initialAbsPath` unless `confirmConflicts: true`
+(always refusing non-files/directories), and snapshots any displaced regular file into the version
+store (`"Pre-undo snapshot of displaced ..."`) before renaming over it. Agents get read-only
+`get_backlinks` in both Pocket Agent tools (`PARALLEL_SAFE_TOOLS`, `readOnly: true`, nonce-fenced
+snippets) and `/mcp` next to `search_notes` (`NOTES_MCP_TOOL_NAMES = ['list_vaults', 'search_notes',
+'get_backlinks', 'read_note']`, scope `read`, `readOnly: true`, included in auto-attached Claude
+vault sessions), with zero MCP write/rename/undo tools.
 
 **Desktop Obsidian-style Live Preview editor (CodeMirror 6, PA-194).** Editing uses CodeMirror 6
 with decorations rather than a WYSIWYG/ProseMirror document tree so file bytes stay verbatim (no
@@ -4589,25 +4604,37 @@ These are load-bearing. Several were bugs first.
   session exit/kill, and disclosed on every visit via `SessionInfo.notesMcpAttached`. Asserted in
   `apps/server/tests/notes-search.test.ts`, `apps/server/tests/mcp-server.test.ts`,
   `apps/hub/tests/proxy-allowlist.test.ts`, and `apps/web/src/components/TopbarDisclosureBadge.test.tsx`.
-- **Notes link/tag index stays derived in SQLite, parses in linear time with O(1) scoped resolution,
-  performs link-updating renames atomically (with full rollback on failure + single undo + one scoped
-  git commit), and exposes only read-only `get_backlinks` to agents** (PA-193). Derived index tables
-  (`note_file_meta`, `note_tags`, `note_links` with indexed `target_key`, `note_parsed_cache`) live
-  exclusively in `pocketagent.db` (never inside any vault or `.obsidian/`). `parseNoteContent` caps
-  Markdown link label/destination/title/nesting scans and memoizes unclosed backticks so adversarial
-  notes stay linear-time; `compileVaultResolutionIndex` builds O(1) basename/suffix/alias maps and
+- **Notes link/tag index stays derived in SQLite, parses in linear time with O(sourceDepth)
+  pre-sorted resolution and event-invalidated caching, performs link-updating renames safely
+  (conflict-preserving rollback + partial-rollback Undo handle + Undo original-path occupancy guard +
+  single scoped git commit), and exposes only read-only `get_backlinks` to agents** (PA-193). Derived
+  index tables (`note_file_meta`, `note_tags`, `note_links` with indexed `target_key`,
+  `note_parsed_cache`) live exclusively in `pocketagent.db` (never inside any vault or `.obsidian/`).
+  `parseNoteContent` caps Markdown link label/destination/title/nesting scans and memoizes unclosed
+  backticks so adversarial notes stay linear-time; `compileVaultResolutionIndex` builds O(1)
+  basename/suffix/alias maps with lazily pre-sorted `CompiledCandidateBucket` ancestor-prefix lookup
+  so even 5,000 colliding basenames (`index.md`) resolve in O(sourceDepth) with exact tie-breaking;
   live file-creation events only re-resolve links matching the affected `target_key` (0 links on
-  unrelated image pastes). Re-indexing checks `(mtimeMs, sizeBytes)` and content-addressed `sha256`
-  (`note_parsed_cache`) so unchanged files are a strict no-op. Link-updating renames/moves preserve
-  each link's original syntax (wikilink vs. Markdown, plus single/double-quoted Markdown titles),
-  leave still-resolving frontmatter-alias links untouched, resolve and rebase relative wikilinks
-  (`[[./x]]`/`[[../x]]`), run under `withVaultWriteLock`, roll back all writes under `changeId` via
-  `undoWorkspaceChange` if any mid-way save fails (leaving zero half-applied renames or broken
-  links), are undone atomically via `POST /api/notes/vaults/:id/changes/:changeId/undo`, and stage
-  only affected paths into one git commit (`NotesSyncService.commitScopedPaths`). `get_backlinks` is
-  strictly `readOnly: true` in Pocket Agent tools and on `/mcp` (scope `read`, part of
-  `NOTES_MCP_TOOL_NAMES`); rename/undo routes are excluded from `/mcp` and `isAllowedProvisionRoute`.
-  Asserted in `apps/server/tests/notes-link-index.test.ts`, `apps/server/tests/mcp-server.test.ts`,
+  unrelated image pastes), maintain event-invalidated per-vault file-list and resolution caches (0
+  full-vault disk walks on watched saves/backlinks), preserve indexed paths beyond
+  `listWorkspaceDiskFiles`'s truncation cap, and clear every per-vault cache on vault deletion
+  (`docWorkspaces.onWorkspaceDeleted`). Re-indexing checks `(mtimeMs, sizeBytes)` and
+  content-addressed `sha256` (`note_parsed_cache`) so unchanged files are a strict no-op.
+  Link-updating renames/moves walk target folders directly (`listSubtreeDiskFiles`), preserve each
+  link's original syntax (wikilink vs. Markdown, plus `<...>` angle brackets, extensionless hrefs,
+  verbatim Markdown labels, and single/double-quoted titles), leave still-resolving frontmatter-alias
+  links untouched, resolve and rebase relative wikilinks (`[[./x]]`/`[[../x]]`), run under
+  `withVaultWriteLock`, roll back failed mid-way renames via `undoWorkspaceChange` with
+  `confirmConflicts: false` (never clobbering concurrent edits or a recreated file at the old path,
+  and returning `409 rename_partial_rollback` with `changeId` + `partiallyApplied: true` whenever
+  rollback skips a conflicted file or throws so the UI retains the Undo handle), guard plain Undo
+  against overwriting an occupied `initialAbsPath` (refusing unless `confirmConflicts: true`, always
+  refusing non-files/directories, snapshotting any displaced regular file into `doc_file_versions`
+  before rename, and using two-phase `undo-partial:` -> `undo:` tracking), and stage only affected
+  paths into one git commit (`NotesSyncService.commitScopedPaths`). `get_backlinks` is strictly
+  `readOnly: true` in Pocket Agent tools and on `/mcp` (scope `read`, part of `NOTES_MCP_TOOL_NAMES`);
+  rename/undo routes are excluded from `/mcp` and `isAllowedProvisionRoute`. Asserted in
+  `apps/server/tests/notes-link-index.test.ts`, `apps/server/tests/mcp-server.test.ts`,
   `apps/server/tests/planner-tools.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
   `apps/web/src/notes/fuzzy-match.test.ts`, `apps/web/src/notes/tag-tree.test.ts`, and
   `apps/web/src/notes/wikilink-resolver.test.ts`.
