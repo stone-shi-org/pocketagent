@@ -317,6 +317,74 @@ describe('AgySession (ACP)', () => {
     expect(idleEmitted).toBe(1);
   });
 
+  describe('ask_question (agy acp has no interactive channel for it)', () => {
+    async function asked() {
+      session = new AgySession(makeSpec());
+      await session.start();
+      const events = collect(session);
+      session.prompt('ASK_QUESTION');
+      await waitFor(() => session!.pendingPermissions().length === 1);
+      // Let the echo chunks and end_turn arrive.
+      await new Promise((r) => setTimeout(r, 150));
+      return { s: session, events };
+    }
+
+    it('raises the question card instead of leaving agy\'s plain-text list, and holds the turn', async () => {
+      const { s, events } = await asked();
+      const [req] = s.pendingPermissions();
+      expect(req!.toolName).toBe('ask_question');
+      expect(req!.questions).toEqual([
+        { question: 'Which color?', header: 'Question 1 of 2', options: [{ label: 'Red', description: '' }, { label: 'Blue', description: '' }], multiSelect: false },
+        { question: 'Which sizes?', header: 'Question 2 of 2', options: [{ label: 'Small', description: '' }, { label: 'Large', description: '' }], multiSelect: true },
+      ]);
+      // agy's own text rendering of the questions is hidden behind the card.
+      const shown = events
+        .filter((e) => e.kind === 'text' || e.kind === 'text_delta')
+        .map((e) => (e as { text: string }).text)
+        .join('');
+      expect(shown).not.toContain('- [1]');
+      // Waiting on a person: busy, and no turn_complete for a run to settle on.
+      expect(s.busy).toBe(true);
+      expect(events.some((e) => e.kind === 'turn_complete')).toBe(false);
+    });
+
+    it('sends the card\'s answer as the next prompt and completes only after agy replies', async () => {
+      const { s, events } = await asked();
+      const [req] = s.pendingPermissions();
+      expect(
+        s.resolvePermission(req!.id, 'allow', undefined, {
+          answers: { 'Which color?': 'Blue', 'Which sizes?': 'Small, Large' },
+        }),
+      ).toBe(true);
+      expect(s.pendingPermissions()).toEqual([]);
+      const prompt = events.filter((e) => e.kind === 'user_prompt').at(-1) as { text: string } | undefined;
+      expect(prompt?.text).toBe('Which color?\n→ Blue\n\nWhich sizes?\n→ Small, Large');
+      expect(events).toContainEqual(
+        expect.objectContaining({ kind: 'permission_resolved', id: req!.id, decision: 'allow' }),
+      );
+      await waitFor(() => events.some((e) => e.kind === 'text' && e.text.startsWith('Got: Which color?')));
+      await waitFor(() => s.busy === false);
+      expect(events.filter((e) => e.kind === 'turn_complete')).toHaveLength(1);
+    });
+
+    it('a message typed into the chat answers it too', async () => {
+      const { s, events } = await asked();
+      s.prompt('Red, and both sizes');
+      expect(s.pendingPermissions()).toEqual([]);
+      await waitFor(() => events.some((e) => e.kind === 'text' && e.text === 'Got: Red, and both sizes'));
+      await waitFor(() => s.busy === false);
+      expect(events.filter((e) => e.kind === 'turn_complete')).toHaveLength(1);
+    });
+
+    it('interrupt clears the question and releases the held turn_complete', async () => {
+      const { s, events } = await asked();
+      await s.interrupt();
+      expect(s.pendingPermissions()).toEqual([]);
+      await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+      await waitFor(() => s.busy === false);
+    });
+  });
+
   it('stays busy when a background task finishes mid-step and the reacting step starts after the settle window (prod race, 2026-11-30)', async () => {
     // Reproduces nL1vy9VTsPJP: completion → stale "Waiting for results..." +
     // usage_update → >settle-window silence while agy consumes the wake → the

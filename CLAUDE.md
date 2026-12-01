@@ -4275,6 +4275,27 @@ These are load-bearing. Several were bugs first.
        surfaces the in-flight `execute` command title(s) on `SessionInfo.backgroundCommands` (shown
        on `AgentPage` with a direct Interrupt button) and on `DrainBlocker.detail`, so a human can
        see what is holding the session and interrupt it knowingly.
+  2a. **agy's `ask_question` becomes the same question card as Claude's `AskUserQuestion`.**
+     Measured against agy acp 1.5.20, with and without `--dangerously-skip-permissions`, and with
+     elicitation advertised, ACP has no interactive channel for it. The call is left `pending`, the
+     questions are streamed as plain text (`\n<question>\n- [n] <option>\n`…), and `session/prompt`
+     ends `end_turn`. The **next prompt is the answer**: agy marks the call completed and carries
+     on. Seen on prod as a session asking in plain text (`HZipfqGGd73f`, 2026-11-30).
+     - `AgySession.raiseQuestion` raises a `permission_request` with `questions` (and no RPC id),
+       right after the call's `tool_use`. The existing card, the amber status dot, the push and
+       MCP's `awaiting_approval` all follow with no web or protocol change.
+     - agy's own text echo is matched exactly (`renderAgyQuestionEcho`) and hidden. Anything that
+       does not match is shown.
+     - The session stays busy and holds its tree while it waits, with no timeout, like any approval.
+       The turn's `turn_complete` is held, so a webhook or cron run does not settle on a question
+       nobody answered.
+     - The card's answer is sent as the next prompt (`Question\n→ Answer`, visible in the
+       transcript as the person's message). A message typed into the chat answers it just the same.
+       Either way the held `turn_complete` is dropped, because the answer's turn continues the asking
+       one. Interrupt, exit or a respawn release it.
+     - An input shape other than the measured one raises no card and leaves agy's text visible.
+
+     Asserted in `agy-session.test.ts` (`ASK_QUESTION` in `fake-agy.mjs` replays the real frames).
   3. **Bounded handshake and no leaked children:** `initialize` and `session/new` / `session/resume`
      are bounded by `handshakeTimeoutMs` (default 15s), and any failed or timed-out handshake
      immediately kills the spawned child process.

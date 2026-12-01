@@ -55,6 +55,8 @@ function runAcpServer() {
   let systemPromptAppend = null;
   let serverReqId = 1;
   let turnCounter = 0;
+  /** An `ask_question` call left pending; the next prompt is its answer (real agy acp 1.5.20). */
+  let pendingQuestion = null;
 
   /** Map of server-initiated request id -> resolve(result) */
   const pendingClientReplies = new Map();
@@ -273,6 +275,37 @@ function runAcpServer() {
 
   async function handlePrompt(rpcId, text) {
     turnCounter++;
+
+    if (pendingQuestion) {
+      // Mirrors agy acp 1.5.20: the prompt after an `ask_question` is its
+      // answer — the pending call flips to completed and the model carries on.
+      const q = pendingQuestion;
+      pendingQuestion = null;
+      notifyUpdate({ sessionUpdate: 'tool_call_update', toolCallId: q.toolCallId, name: 'ask_question', status: 'in_progress', kind: 'other', rawInput: q.rawInput });
+      notifyUpdate({ sessionUpdate: 'tool_call_update', toolCallId: q.toolCallId, name: 'ask_question', status: 'completed', kind: 'other', rawInput: q.rawInput });
+      notifyUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Got: ${text}` } });
+      notifyUpdate({ sessionUpdate: 'usage_update', used: 11000, size: 1048576 });
+      send({ jsonrpc: '2.0', id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2 } } });
+      return;
+    }
+
+    if (text === 'ASK_QUESTION') {
+      // The exact frames real agy acp 1.5.20 sends for `ask_question`.
+      const toolCallId = `call_ask_${turnCounter}`;
+      const rawInput = {
+        questions: [
+          { is_multi_select: false, options: ['Red', 'Blue'], question: 'Which color?' },
+          { is_multi_select: true, options: ['Small', 'Large'], question: 'Which sizes?' },
+        ],
+      };
+      notifyUpdate({ sessionUpdate: 'tool_call', toolCallId, name: 'ask_question', args: rawInput, status: 'in_progress', kind: 'other', title: 'Run ask_question', rawInput });
+      notifyUpdate({ sessionUpdate: 'tool_call_update', toolCallId, name: 'ask_question', args: rawInput, status: 'pending', kind: 'other', title: 'Run ask_question', rawInput });
+      notifyUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\nWhich color?\n- [1] Red\n- [2] Blue\n' } });
+      notifyUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\nWhich sizes?\n- [1] Small\n- [2] Large\n' } });
+      pendingQuestion = { toolCallId, rawInput };
+      send({ jsonrpc: '2.0', id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2 } } });
+      return;
+    }
 
     if (text === 'CRASH') {
       process.stderr.write('simulated crash\n');

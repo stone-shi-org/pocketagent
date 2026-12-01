@@ -8,6 +8,8 @@ import {
   isAutoApprovingAgentMode,
   type AgentEvent,
   type AgentModeInfo,
+  type AskUserQuestionAnswer,
+  type AskUserQuestionItem,
   type PermissionDecision,
   type PermissionRequestEvent,
   type PromptImage,
@@ -123,8 +125,68 @@ interface AcpPermissionOption {
 
 interface PendingAcpPermission {
   event: PermissionRequestEvent;
-  rpcId: string | number;
+  /** The ACP request to answer; null for an `ask_question` (see `raiseQuestion`). */
+  rpcId: string | number | null;
   options: AcpPermissionOption[];
+  /** Set for an agy `ask_question`, which is answered by the next prompt, not an RPC reply. */
+  question?: { toolCallId: string; items: AskUserQuestionItem[] };
+}
+
+/**
+ * agy's `ask_question` input → the `AskUserQuestion` shape the question card
+ * renders. Defensive: null (no card, agy's own text stays visible) for any
+ * shape this was not measured against.
+ */
+function parseAgyQuestions(input: Record<string, unknown>): AskUserQuestionItem[] | null {
+  if (!Array.isArray(input.questions) || input.questions.length === 0) return null;
+  const items: AskUserQuestionItem[] = [];
+  const total = input.questions.length;
+  for (const raw of input.questions) {
+    if (!isRecord(raw) || typeof raw.question !== 'string' || !raw.question.trim()) return null;
+    const options = Array.isArray(raw.options) ? raw.options : [];
+    if (!options.every((o) => typeof o === 'string')) return null;
+    items.push({
+      question: raw.question,
+      // agy has no header; the card shows one as a chip above each question.
+      header: total > 1 ? `Question ${items.length + 1} of ${total}` : 'Question',
+      options: (options as string[]).map((label) => ({ label, description: '' })),
+      multiSelect: raw.is_multi_select === true,
+    });
+  }
+  return items;
+}
+
+/**
+ * The plain text agy itself streams for an `ask_question` right after the call
+ * (measured, agy acp 1.5.20): per question, "\n<question>\n" then one
+ * "- [n] <option>\n" line per option. Matched exactly so only that echo is
+ * hidden behind the card; anything else the model writes is shown.
+ */
+function renderAgyQuestionEcho(items: AskUserQuestionItem[]): string {
+  return items
+    .map((q) => `\n${q.question}\n${q.options.map((o, i) => `- [${i + 1}] ${o.label}\n`).join('')}`)
+    .join('');
+}
+
+/** A card's answer, as the next prompt agy reads as the `ask_question` result. */
+function formatAgyQuestionAnswer(
+  items: AskUserQuestionItem[],
+  decision: PermissionDecision,
+  message?: string,
+  answer?: AskUserQuestionAnswer,
+): string {
+  if (decision === 'deny') {
+    const why = message?.trim();
+    return why ? `I'd rather not answer that: ${why}` : "I'd rather not answer that. Carry on with your best judgement.";
+  }
+  const lines: string[] = [];
+  for (const q of items) {
+    const a = answer?.answers[q.question];
+    if (a) lines.push(`${q.question}\n→ ${a}`);
+  }
+  const response = answer?.response?.trim();
+  if (response) lines.push(response);
+  return lines.length > 0 ? lines.join('\n\n') : 'Go ahead with your recommended option.';
 }
 
 interface PendingRpc {
@@ -214,6 +276,19 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   private nextRpcId = 1;
   private readonly pendingRpc = new Map<number, PendingRpc>();
   private readonly pending = new Map<string, PendingAcpPermission>();
+  /**
+   * The text agy streams for an `ask_question` (`renderAgyQuestionEcho`), still
+   * being matched chunk by chunk so it can be hidden behind the question card.
+   */
+  private questionEcho: { expected: string; consumed: string } | null = null;
+  /**
+   * A `turn_complete` that arrived while a question waited for its answer. The
+   * turn is not over in any sense a run cares about — agy is waiting on a
+   * person, as Claude is inside `AskUserQuestion` — so it is held and dropped
+   * when the answer's own turn starts, or released if the question is cleared
+   * any other way (interrupt, exit).
+   */
+  private heldQuestionTurnComplete: AgentEvent | null = null;
   private stderrTail = '';
 
   private readonly queue: QueuedPrompt[] = [];
@@ -871,6 +946,10 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   }
 
   private emitEvent(event: AgentEvent): void {
+    if (event.kind === 'turn_complete' && this.hasPendingQuestion()) {
+      this.heldQuestionTurnComplete = event;
+      return;
+    }
     const entry = this.buffer.append(event);
     this.emit('event', entry.seq, entry.event);
   }
@@ -994,6 +1073,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
 
   private handleSessionUpdate(update: unknown): void {
     if (!isRecord(update)) return;
+    let askedQuestion: { callId: string; rawInput: Record<string, unknown> } | null = null;
     // Any frame is evidence agy is working; restart the owed-reaction bound.
     this.reactionOwedSince = null;
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
@@ -1044,6 +1124,9 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
         this.emitBackgroundCommandsIfChanged();
       }
       this.updateBusy();
+      // Raised after this update's own `tool_use` is out (below), the order a
+      // Claude `AskUserQuestion` arrives in.
+      if (toolName === 'ask_question' && callId) askedQuestion = { callId, rawInput };
     } else if (kind === 'tool_call_update') {
       const callId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
       const status = typeof update.status === 'string' ? update.status : '';
@@ -1085,10 +1168,23 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     try {
       events = normalizeAgyAcpUpdate(update, { messageId, thoughtId });
     } catch {
+      if (askedQuestion) this.raiseQuestion(askedQuestion.callId, askedQuestion.rawInput);
       return;
     }
 
-    for (const event of events) {
+    for (let event of events) {
+      if (event.kind === 'text_delta' && this.questionEcho) {
+        const echo = this.questionEcho;
+        const next = echo.consumed + event.text;
+        if (echo.expected.startsWith(next)) {
+          echo.consumed = next;
+          if (next === echo.expected) this.questionEcho = null;
+          continue;
+        }
+        // Not the echo after all: show everything that was held back.
+        this.questionEcho = null;
+        event = { ...event, text: next };
+      }
       if (event.kind === 'thinking_delta') {
         this.streamedThought += event.text;
         if (!this.activeTurn && this.inFlightToolCalls.size === 0 && this.pending.size === 0) {
@@ -1123,6 +1219,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       }
       this.emitEvent(event);
     }
+    if (askedQuestion) this.raiseQuestion(askedQuestion.callId, askedQuestion.rawInput);
   }
 
   private enterAwaitingLlm(): void {
@@ -1299,6 +1396,21 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   prompt(text: string, image?: PromptImage): boolean {
     if (!this.isAlive()) return false;
     this._lastActivityAt = Date.now();
+    // agy reads the next prompt as the answer to a pending `ask_question`, so
+    // a message typed into the chat answers it as surely as the card does.
+    // The turn that asked is continued by this one, not finished: drop its
+    // held `turn_complete` (and any deferred one) rather than settle a run on it.
+    if (this.hasPendingQuestion()) {
+      for (const [id, entry] of [...this.pending]) {
+        if (!entry.question) continue;
+        this.pending.delete(id);
+        this.emitEvent({ kind: 'permission_resolved', id, decision: 'allow', message: null });
+      }
+      this.questionEcho = null;
+      this.heldQuestionTurnComplete = null;
+      this.pendingTurnComplete = null;
+      this.emit('permission', this.pendingPermissions());
+    }
     this.setBusy(true);
 
     this.clearReactiveTimer();
@@ -1605,14 +1717,16 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     // Cancel any parked permission requests and close their transcript cards cleanly.
     for (const [id, entry] of [...this.pending]) {
       this.pending.delete(id);
-      try {
-        this.writeJson({
-          jsonrpc: '2.0',
-          id: entry.rpcId,
-          result: { outcome: { outcome: 'cancelled' } },
-        });
-      } catch {
-        /* pipe already closed */
+      if (entry.rpcId !== null) {
+        try {
+          this.writeJson({
+            jsonrpc: '2.0',
+            id: entry.rpcId,
+            result: { outcome: { outcome: 'cancelled' } },
+          });
+        } catch {
+          /* pipe already closed */
+        }
       }
       this.emitEvent({
         kind: 'permission_resolved',
@@ -1622,6 +1736,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       });
     }
     this.emit('permission', this.pendingPermissions());
+    this.questionEcho = null;
+    this.releaseHeldQuestionTurnComplete();
 
     try {
       this.writeJson({
@@ -1718,9 +1834,19 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   }
 
   /** Answer a pending approval. Returns false if the id is unknown or stale. */
-  resolvePermission(id: string, decision: PermissionDecision, message?: string): boolean {
+  resolvePermission(
+    id: string,
+    decision: PermissionDecision,
+    message?: string,
+    answer?: AskUserQuestionAnswer,
+  ): boolean {
     const entry = this.pending.get(id);
     if (!entry) return false;
+    if (entry.question) {
+      // An agy question has no RPC to answer: the answer is the next prompt,
+      // shown in the transcript as the person's own message.
+      return this.prompt(formatAgyQuestionAnswer(entry.question.items, decision, message, answer));
+    }
     this.pending.delete(id);
     this._lastActivityAt = Date.now();
     if (
@@ -1738,7 +1864,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     try {
       this.writeJson({
         jsonrpc: '2.0',
-        id: entry.rpcId,
+        id: entry.rpcId as string | number,
         result: { outcome },
       });
     } catch {
@@ -1758,7 +1884,62 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   private clearPendingPermissions(): void {
     if (this.pending.size === 0) return;
     this.pending.clear();
+    this.questionEcho = null;
     this.emit('permission', []);
+    this.releaseHeldQuestionTurnComplete();
+  }
+
+  private hasPendingQuestion(): boolean {
+    for (const entry of this.pending.values()) if (entry.question) return true;
+    return false;
+  }
+
+  private releaseHeldQuestionTurnComplete(): void {
+    const held = this.heldQuestionTurnComplete;
+    if (!held || this.hasPendingQuestion()) return;
+    this.heldQuestionTurnComplete = null;
+    this.emitEvent(held);
+  }
+
+  /**
+   * agy's `ask_question` has no interactive channel over ACP (measured, agy
+   * acp 1.5.20, with and without --dangerously-skip-permissions, and with
+   * elicitation advertised): the call is left `pending`, the questions are
+   * streamed as plain text, and `session/prompt` ends. The next prompt is the
+   * answer — agy then marks the call completed and carries on. So the question
+   * is raised here as the same `permission_request` with `questions` that
+   * Claude's `AskUserQuestion` produces: the existing question card, the amber
+   * status dot, the "needs you" push and `awaiting_approval` for MCP all follow
+   * unchanged, and the session holds its tree while it waits, with no timeout.
+   */
+  private raiseQuestion(toolCallId: string, input: Record<string, unknown>): void {
+    const items = parseAgyQuestions(input);
+    if (!items) return;
+    for (const entry of this.pending.values()) {
+      if (entry.question?.toolCallId === toolCallId) return;
+    }
+    const id = crypto.randomBytes(8).toString('base64url');
+    const event: PermissionRequestEvent = {
+      kind: 'permission_request',
+      id,
+      toolName: 'ask_question',
+      input,
+      title:
+        items.length > 1
+          ? `${this.spec.agentDisplayName} has ${items.length} questions`
+          : items[0]!.question,
+      displayName: null,
+      filePath: null,
+      reason: null,
+      canAllowForSession: false,
+      questions: items,
+    };
+    this.pending.set(id, { event, rpcId: null, options: [], question: { toolCallId, items } });
+    this.questionEcho = { expected: renderAgyQuestionEcho(items), consumed: '' };
+    if (!this.activeTurn) this.clearReactiveTimer();
+    this.updateBusy();
+    this.emitEvent(event);
+    this.emit('permission', this.pendingPermissions());
   }
 
   // ---- Teardown -------------------------------------------------------------
