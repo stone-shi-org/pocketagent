@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { BrowserService } from '../browser/service.js';
 import fs from 'node:fs/promises';
-import { constants as fsConstants, lstatSync } from 'node:fs';
+import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import {
   CALL_MCP_TOOL_NAME,
@@ -2172,12 +2172,12 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       let bin: string;
       let argv: string[];
       if (rg) {
-        // PA-121: ripgrep, as pi uses — .gitignore-aware (so node_modules and
-        // build output stop drowning real matches), skips binary files, and
-        // much faster on a large tree. `--null` separates path from line:text
-        // with NUL so folders containing `-<digits>-` or `:` parse unambiguously.
+        // PA-121 / PA-188: ripgrep in structured `--json` mode — .gitignore-aware,
+        // skips binary files, and emits exact JSON path/line records (`text` or
+        // base64 `bytes`) so binary-file warnings, non-UTF-8 filenames, newlines,
+        // colons, and `-<digits>-` folders all parse unambiguously without `lstat`.
         bin = rg;
-        argv = ['--line-number', '--no-heading', '--color=never', '--null', '--hidden'];
+        argv = ['--json', '--hidden'];
         if (args.caseInsensitive === true) argv.push('--ignore-case');
         if (args.literal === true) argv.push('--fixed-strings');
         if (glob) argv.push('--glob', glob);
@@ -2209,7 +2209,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         // never something an LLM can usefully act on, and it risks smuggling
         // non-UTF8 bytes into the tool result. `--null` (rather than `-Z`, which
         // means `--decompress` on BSD/macOS grep) emits NUL after the filename
-        // so folders containing `-<digits>-` or `:` parse unambiguously.
+        // so folders containing `-<digits>-`, `:`, or `\n` parse unambiguously.
         bin = 'grep';
         argv = [
           '-r',
@@ -2230,7 +2230,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         argv.push('--', pattern, '.');
       }
 
-      const result = await runArgvCommand(bin, argv, real, SEARCH_TIMEOUT_MS);
+      // `--json` adds per-event envelope overhead, so allow a larger stdout capture cap for `rg`.
+      const captureCap = rg ? 512 * 1024 : MAX_TOOL_RESULT_CHARS * 2;
+      const result = await runArgvCommand(bin, argv, real, SEARCH_TIMEOUT_MS, captureCap);
       const name = rg ? 'ripgrep' : 'grep';
       if (result.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
       // Both tools' exit codes: 0 = matches found, 1 = none found (not an
@@ -2242,66 +2244,156 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
 
       // PA-142 / PA-188: Resolve doc workspaces containing OR contained within
-      // `real` once per call (no per-line realpathSync/gitignore reads), parse
-      // the NUL-delimited output stream record-by-record (`<rawFile>\0<rest>\n`
-      // or `--\n`) so filenames containing `-<digits>-`, `:`, or literal `\n`
-      // never misparse or split across records, verify each kept path via
-      // `lstat`, and always strip protected metadata paths even from a parent folder.
+      // `real` once per call (no per-line realpathSync/gitignore reads), always
+      // strip protected metadata paths even from a parent folder, and parse
+      // structured `rg --json` events (or raw-Buffer `grep --null` records with
+      // async `fs.lstat` verification on fallback).
       const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
-      const regularFileCache = new Map<string, boolean>();
-      const isRegularFile = (absPath: string): boolean => {
-        const cached = regularFileCache.get(absPath);
-        if (cached !== undefined) return cached;
-        let ok = false;
-        try {
-          ok = lstatSync(absPath).isFile();
-        } catch {
-          ok = false;
+      const isAllowedFilePart = (filePart: string): boolean => {
+        if (!filePart) return false;
+        const parts = filePart.split('/');
+        if (parts.some((p) => isProtectedMetadataSegment(p))) return false;
+        const fullLinePath = path.join(real, filePart);
+        if (!isContained(real, fullLinePath)) return false;
+        if (searchFilter?.hasRelevantWorkspaces && searchFilter.shouldExclude(fullLinePath, false)) {
+          return false;
         }
-        regularFileCache.set(absPath, ok);
-        return ok;
+        return true;
       };
+      const formatDisplayFile = (rawFile: string): string =>
+        rawFile.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
 
       const lines: string[] = [];
-      const rawOut = result.stdout;
-      let pos = 0;
-      while (pos < rawOut.length) {
-        if (rawOut[pos] === '\n') {
-          pos += 1;
-          continue;
-        }
-        // Context-group separator `--\n` (match/context records from `.` start with `./`,
-        // never `--\n`, so this cannot collide with filenames containing newlines).
-        if (rawOut.startsWith('--\n', pos) || rawOut.slice(pos) === '--') {
-          if (lines.length > 0 && lines[lines.length - 1] !== '--') {
+      if (rg) {
+        const decodeRgField = (field?: { text?: unknown; bytes?: unknown }): string | null => {
+          if (!field) return null;
+          if (typeof field.text === 'string') return field.text;
+          if (typeof field.bytes === 'string') return Buffer.from(field.bytes, 'base64').toString('utf8');
+          return null;
+        };
+        let prevFile: string | null = null;
+        let prevLineNo: number | null = null;
+        for (const jsonLine of result.stdout.split('\n')) {
+          if (!jsonLine) continue;
+          let parsed: {
+            type?: unknown;
+            data?: {
+              path?: { text?: unknown; bytes?: unknown };
+              lines?: { text?: unknown; bytes?: unknown };
+              line_number?: unknown;
+            };
+          };
+          try {
+            parsed = JSON.parse(jsonLine) as typeof parsed;
+          } catch {
+            // Truncated final JSON line at capture cap — ignore cleanly.
+            continue;
+          }
+          if (parsed.type !== 'match' && parsed.type !== 'context') continue;
+          const rawFile = decodeRgField(parsed.data?.path);
+          const rawLineText = decodeRgField(parsed.data?.lines);
+          if (!rawFile || rawLineText === null) continue;
+          const filePart = rawFile.replace(/^\.\//, '');
+          if (!isAllowedFilePart(filePart)) continue;
+          const lineNo = typeof parsed.data?.line_number === 'number' ? parsed.data.line_number : null;
+          if (
+            context > 0 &&
+            prevFile !== null &&
+            (rawFile !== prevFile || (lineNo !== null && prevLineNo !== null && lineNo > prevLineNo + 1))
+          ) {
             lines.push('--');
           }
-          pos += rawOut.startsWith('--\n', pos) ? 3 : 2;
-          continue;
+          const sep = parsed.type === 'context' ? '-' : ':';
+          const lineText = rawLineText.replace(/\r?\n$/, '');
+          lines.push(`${formatDisplayFile(rawFile)}${sep}${lineNo ?? ''}${sep}${lineText}`);
+          prevFile = rawFile;
+          prevLineNo = lineNo;
         }
-        const nulIdx = rawOut.indexOf('\0', pos);
-        // Drop any malformed/NUL-less trailing fragment rather than passing it through raw.
-        if (nulIdx === -1) break;
-        const rawFile = rawOut.slice(pos, nulIdx);
-        const nlIdx = rawOut.indexOf('\n', nulIdx + 1);
-        const rest = nlIdx === -1 ? rawOut.slice(nulIdx + 1) : rawOut.slice(nulIdx + 1, nlIdx);
-        pos = nlIdx === -1 ? rawOut.length : nlIdx + 1;
-        if (!rawFile) continue;
-        const filePart = rawFile.replace(/^\.\//, '');
-        if (!filePart) continue;
-        const parts = filePart.split('/');
-        if (parts.some((p) => isProtectedMetadataSegment(p))) continue;
-        const fullLinePath = path.join(real, filePart);
-        if (!isContained(real, fullLinePath)) continue;
-        if (searchFilter?.hasRelevantWorkspaces && searchFilter.shouldExclude(fullLinePath, false)) {
-          continue;
+      } else {
+        // Fallback `grep --null`: parse raw stdout bytes so non-UTF-8 filenames
+        // (`caf\xE9.md`) pass exact OS bytes to async `fs.lstat(Buffer)` and
+        // filenames with literal newlines never split into forged paths.
+        const realPrefixBuf = Buffer.from(real.endsWith(path.sep) ? real : `${real}${path.sep}`);
+        const regularFileCache = new Map<string, boolean>();
+        const isRegularFileBuf = async (filePartBuf: Buffer): Promise<boolean> => {
+          const cacheKey = filePartBuf.toString('base64');
+          const cached = regularFileCache.get(cacheKey);
+          if (cached !== undefined) return cached;
+          let ok = false;
+          try {
+            const st = await fs.lstat(Buffer.concat([realPrefixBuf, filePartBuf]));
+            ok = st.isFile();
+          } catch {
+            ok = false;
+          }
+          regularFileCache.set(cacheKey, ok);
+          return ok;
+        };
+        const stripLeadingDotSlash = (buf: Buffer): Buffer =>
+          buf.length >= 2 && buf[0] === 0x2e && buf[1] === 0x2f ? buf.subarray(2) : buf;
+
+        const rawBuf = result.stdoutBuf;
+        let pos = 0;
+        while (pos < rawBuf.length) {
+          if (rawBuf[pos] === 0x0a) {
+            pos += 1;
+            continue;
+          }
+          const isDashSep =
+            pos + 2 <= rawBuf.length &&
+            rawBuf[pos] === 0x2d &&
+            rawBuf[pos + 1] === 0x2d &&
+            (pos + 2 === rawBuf.length || rawBuf[pos + 2] === 0x0a);
+          if (isDashSep) {
+            if (lines.length > 0 && lines[lines.length - 1] !== '--') {
+              lines.push('--');
+            }
+            pos += pos + 2 < rawBuf.length ? 3 : 2;
+            continue;
+          }
+          const nulIdx = rawBuf.indexOf(0x00, pos);
+          // Drop any malformed/NUL-less trailing fragment rather than passing it through raw.
+          if (nulIdx === -1) break;
+          const rawFileBuf = rawBuf.subarray(pos, nulIdx);
+          const nlIdx = rawBuf.indexOf(0x0a, nulIdx + 1);
+          const restBuf = nlIdx === -1 ? rawBuf.subarray(nulIdx + 1) : rawBuf.subarray(nulIdx + 1, nlIdx);
+          pos = nlIdx === -1 ? rawBuf.length : nlIdx + 1;
+          if (rawFileBuf.length === 0) continue;
+
+          // Check the FULL path first so a real file whose name contains `\n`
+          // (e.g. `Private/a\n./ok.md`) is always evaluated under its true full
+          // path rather than falling through to a shorter suffix. Only if the
+          // full path does not exist (e.g. a non-NUL warning line preceded the
+          // next record) do we test newline-separated suffixes longest-first.
+          let resolvedRawBuf: Buffer | null = null;
+          let resolvedPartBuf: Buffer | null = null;
+          const fullPartBuf = stripLeadingDotSlash(rawFileBuf);
+          if (fullPartBuf.length > 0 && (await isRegularFileBuf(fullPartBuf))) {
+            resolvedRawBuf = rawFileBuf;
+            resolvedPartBuf = fullPartBuf;
+          } else {
+            let nlSearch = rawFileBuf.indexOf(0x0a);
+            while (nlSearch !== -1) {
+              const suffixBuf = rawFileBuf.subarray(nlSearch + 1);
+              const suffixPartBuf = stripLeadingDotSlash(suffixBuf);
+              if (suffixPartBuf.length > 0 && (await isRegularFileBuf(suffixPartBuf))) {
+                resolvedRawBuf = suffixBuf;
+                resolvedPartBuf = suffixPartBuf;
+                break;
+              }
+              nlSearch = rawFileBuf.indexOf(0x0a, nlSearch + 1);
+            }
+          }
+          if (!resolvedRawBuf || !resolvedPartBuf) continue;
+          const filePart = resolvedPartBuf.toString('utf8');
+          if (!isAllowedFilePart(filePart)) continue;
+          const rawFile = resolvedRawBuf.toString('utf8');
+          const rest = restBuf.toString('utf8');
+          const sep = /^\d+-/.test(rest) ? '-' : ':';
+          lines.push(`${formatDisplayFile(rawFile)}${sep}${rest}`);
         }
-        if (!isRegularFile(fullLinePath)) continue;
-        const sep = /^\d+-/.test(rest) ? '-' : ':';
-        const displayFile = rawFile.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
-        lines.push(`${displayFile}${sep}${rest}`);
+        if (lines[lines.length - 1] === '--') lines.pop();
       }
-      if (lines[lines.length - 1] === '--') lines.pop();
 
       if (deps.docWorkspaces && searchFilter?.containingWorkspace) {
         try {
@@ -2423,7 +2515,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             return !searchFilter.shouldExclude(fullPath);
           }
           return true;
-        });
+        })
+        .map((fullPath) => fullPath.replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
       if (lines.length === 0) return 'No files found.';
       const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 200;
       const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
@@ -5586,25 +5679,38 @@ function runArgvCommand(
   args: string[],
   cwd: string,
   timeoutMs: number,
-): Promise<{ stdout: string; stderr: string; code: number | null; timedOut: boolean }> {
-  const CAPTURE_CAP = MAX_TOOL_RESULT_CHARS * 2;
+  captureCap = MAX_TOOL_RESULT_CHARS * 2,
+): Promise<{ stdout: string; stdoutBuf: Buffer; stderr: string; code: number | null; timedOut: boolean }> {
+  const stderrCap = MAX_TOOL_RESULT_CHARS * 2;
   return new Promise((resolve) => {
     let child;
     try {
       child = spawn(bin, args, { cwd, env: buildChildEnv({ cwd }) });
     } catch (err) {
-      resolve({ stdout: '', stderr: `Could not start ${bin}: ${(err as Error).message}`, code: null, timedOut: false });
+      resolve({
+        stdout: '',
+        stdoutBuf: Buffer.alloc(0),
+        stderr: `Could not start ${bin}: ${(err as Error).message}`,
+        code: null,
+        timedOut: false,
+      });
       return;
     }
 
-    let stdout = '';
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
     let stderr = '';
     let timedOut = false;
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdout.length < CAPTURE_CAP) stdout += chunk.toString('utf8');
+      if (stdoutBytes < captureCap) {
+        const remaining = captureCap - stdoutBytes;
+        const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+        stdoutChunks.push(slice);
+        stdoutBytes += slice.length;
+      }
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length < CAPTURE_CAP) stderr += chunk.toString('utf8');
+      if (stderr.length < stderrCap) stderr += chunk.toString('utf8');
     });
 
     const timer = setTimeout(() => {
@@ -5612,13 +5718,23 @@ function runArgvCommand(
       child.kill('SIGKILL');
     }, timeoutMs);
 
-    child.on('error', (err) => {
+    const finalize = (code: number | null, errText?: string): void => {
       clearTimeout(timer);
-      resolve({ stdout, stderr: stderr || err.message, code: null, timedOut });
+      const stdoutBuf = stdoutChunks.length > 0 ? Buffer.concat(stdoutChunks, stdoutBytes) : Buffer.alloc(0);
+      resolve({
+        stdout: stdoutBuf.toString('utf8'),
+        stdoutBuf,
+        stderr: errText ?? stderr,
+        code,
+        timedOut,
+      });
+    };
+
+    child.on('error', (err) => {
+      finalize(null, stderr || err.message);
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ stdout, stderr, code, timedOut });
+      finalize(code);
     });
   });
 }

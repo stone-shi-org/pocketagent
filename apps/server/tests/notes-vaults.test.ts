@@ -1506,4 +1506,136 @@ describe('Notes Vaults (PA-188)', () => {
       expect(findRes.output).not.toContain('Private-2024-1');
     }
   });
+
+  it('keeps all text hits alongside late-NUL binary files, preserves non-UTF-8 filenames, and escapes newline paths in find_files (Round-6)', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Round6 Search Vault',
+      parentDir: rootsDir,
+      folderName: 'round6-search-vault',
+    });
+    expect(createRes.statusCode).toBe(201);
+    const vault = createRes.json<NoteVaultInfo>();
+
+    // 1. Round-6 Should Fix #1: 30 binary files that match BEFORE their first NUL
+    // (past ripgrep's initial 64 KiB binary sniff window) plus 30 single-match text files.
+    const lateBinSuffix = Buffer.concat([Buffer.alloc(130_000, 0x61), Buffer.from([0, 0, 0])]);
+    for (let i = 0; i < 30; i++) {
+      const idx = String(i).padStart(2, '0');
+      fs.writeFileSync(
+        path.join(vault.path, `late${idx}.bin`),
+        Buffer.concat([Buffer.from(`BIN_MIX_NEEDLE in bin ${idx}\n`), lateBinSuffix]),
+      );
+      fs.writeFileSync(path.join(vault.path, `t${idx}.txt`), `BIN_MIX_NEEDLE in text ${idx}\n`);
+    }
+
+    // 2. Round-6 Nit #1: non-UTF-8 filename (`caf\xE9.md`) in public vs gitignored folder.
+    fs.writeFileSync(path.join(vault.path, '.gitignore'), 'SecretNonUtf8/\n');
+    fs.mkdirSync(path.join(vault.path, 'SecretNonUtf8'), { recursive: true });
+    let nonUtf8Created = false;
+    try {
+      const pubNonUtf8 = Buffer.concat([Buffer.from(`${vault.path}/caf`), Buffer.from([0xe9]), Buffer.from('.md')]);
+      const secNonUtf8 = Buffer.concat([
+        Buffer.from(`${vault.path}/SecretNonUtf8/caf`),
+        Buffer.from([0xe9]),
+        Buffer.from('.md'),
+      ]);
+      fs.writeFileSync(pubNonUtf8, 'NON_UTF8_NEEDLE_PUBLIC\n');
+      fs.writeFileSync(secNonUtf8, 'NON_UTF8_NEEDLE_SECRET\n');
+      nonUtf8Created = true;
+    } catch {
+      // macOS APFS enforces UTF-8 filenames; Linux ext4/tmpfs allows arbitrary non-NUL bytes.
+    }
+
+    // 3. Round-6 Nit #2: visible filename containing a newline (`x\n/etc/passwd`) must be escaped on one line in `find_files`.
+    const nlDir = path.join(vault.path, 'x\n', 'etc');
+    fs.mkdirSync(nlDir, { recursive: true });
+    fs.writeFileSync(path.join(nlDir, 'passwd'), 'not real passwd\n');
+
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chat = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Round6 Chat',
+      docWorkspaceId: vault.id,
+    });
+    const toolDeps = depsForVault(t, vault, {
+      workspaceId: plannerWs.id,
+      plannerChatId: chat.id,
+      plannerTurnId: 'turn-r6-1',
+    });
+
+    const assertAll30TextHits = (output: string): void => {
+      for (let i = 0; i < 30; i++) {
+        const idx = String(i).padStart(2, '0');
+        expect(output).toContain(`BIN_MIX_NEEDLE in text ${idx}`);
+      }
+    };
+
+    // Default engine (`rg --json` / `fd --print0` when installed):
+    const rgBinMix = await runTool(
+      'grep_files',
+      { path: vault.path, pattern: 'BIN_MIX_NEEDLE', maxResults: 100 },
+      toolDeps,
+    );
+    expect(rgBinMix.isError).toBe(false);
+    assertAll30TextHits(rgBinMix.output);
+
+    if (nonUtf8Created) {
+      const rgNonUtf8 = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'NON_UTF8_NEEDLE_', filePattern: '*' },
+        toolDeps,
+      );
+      expect(rgNonUtf8.isError).toBe(false);
+      expect(rgNonUtf8.output).toContain('NON_UTF8_NEEDLE_PUBLIC');
+      expect(rgNonUtf8.output).not.toContain('NON_UTF8_NEEDLE_SECRET');
+    }
+
+    const fdFind = await runTool('find_files', { path: vault.path, namePattern: 'passwd' }, toolDeps);
+    expect(fdFind.isError).toBe(false);
+    const fdLines = fdFind.output.split('\n');
+    expect(fdLines.some((l) => l.trim() === '/etc/passwd')).toBe(false);
+    expect(fdFind.output).toContain('x\\n/etc/passwd');
+
+    // Fallback engine (`grep --null` / `find -print0` with `rg` and `fd` absent from PATH):
+    const binNoRgFd = path.join(fixtureDir, 'bin-no-rg-fd-r6');
+    fs.mkdirSync(binNoRgFd, { recursive: true });
+    const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
+    const findBin = ['/usr/bin/find', '/bin/find'].find((p) => fs.existsSync(p));
+    if (grepBin && findBin) {
+      fs.symlinkSync(grepBin, path.join(binNoRgFd, 'grep'));
+      fs.symlinkSync(findBin, path.join(binNoRgFd, 'find'));
+      const origPath = process.env.PATH;
+      process.env.PATH = binNoRgFd;
+      resetExecutableCacheForTests();
+      try {
+        const grepBinMix = await runTool(
+          'grep_files',
+          { path: vault.path, pattern: 'BIN_MIX_NEEDLE', maxResults: 100 },
+          toolDeps,
+        );
+        expect(grepBinMix.isError).toBe(false);
+        assertAll30TextHits(grepBinMix.output);
+
+        if (nonUtf8Created) {
+          const grepNonUtf8 = await runTool(
+            'grep_files',
+            { path: vault.path, pattern: 'NON_UTF8_NEEDLE_', filePattern: '*' },
+            toolDeps,
+          );
+          expect(grepNonUtf8.isError).toBe(false);
+          expect(grepNonUtf8.output).toContain('NON_UTF8_NEEDLE_PUBLIC');
+          expect(grepNonUtf8.output).not.toContain('NON_UTF8_NEEDLE_SECRET');
+        }
+
+        const fallbackFind = await runTool('find_files', { path: vault.path, namePattern: 'passwd' }, toolDeps);
+        expect(fallbackFind.isError).toBe(false);
+        expect(fallbackFind.output.split('\n').some((l) => l.trim() === '/etc/passwd')).toBe(false);
+        expect(fallbackFind.output).toContain('x\\n/etc/passwd');
+      } finally {
+        process.env.PATH = origPath;
+        resetExecutableCacheForTests();
+      }
+    }
+  });
 });
