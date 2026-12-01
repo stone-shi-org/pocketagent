@@ -1,7 +1,8 @@
 import {
   buildInboxCaptureRelPath,
-  resolveDailyNoteRelPath,
   resolveLocalDateParts,
+  validateDailyNoteDestination,
+  validateInboxCaptureFolder,
   type NoteCaptureTarget,
   type NoteVaultInfo,
   type VaultSyncStatus,
@@ -74,10 +75,48 @@ export function resolveInitialCaptureVault(
   return vaults[0]?.id ?? '';
 }
 
+export type CaptureDestinationPreview =
+  | { ok: true; path: string }
+  | { ok: false; error: string };
+
+/**
+ * Resolves the live vault-relative destination preview (or the exact server
+ * refusal reason when `.obsidian/daily-notes.json` or `inboxDir` configures a
+ * hidden, protected, or empty-sanitizing folder/format) using the exact same
+ * `@pocketagent/protocol` validators the server uses.
+ */
+export function resolveCaptureDestinationPreview(
+  vault: Pick<NoteVaultInfo, 'inboxDir' | 'obsidianConfig'> | undefined,
+  target: NoteCaptureTarget,
+  title = '',
+  now: Date = new Date(),
+): CaptureDestinationPreview | null {
+  if (!vault) return null;
+  const parts = resolveLocalDateParts(now);
+  if (target === 'daily') {
+    const daily = validateDailyNoteDestination(vault.obsidianConfig.dailyNotes, parts);
+    if (!daily.ok) {
+      return { ok: false, error: daily.error };
+    }
+    return { ok: true, path: daily.resolved.relPath };
+  }
+  const inbox = validateInboxCaptureFolder(vault.inboxDir);
+  if (!inbox.ok) {
+    return { ok: false, error: inbox.error };
+  }
+  return {
+    ok: true,
+    path: buildInboxCaptureRelPath(vault.inboxDir, {
+      title: title.trim() || undefined,
+      parts,
+    }),
+  };
+}
+
 /**
  * Computes the live vault-relative destination preview shown beneath the
  * `Today's daily note | Inbox` toggle using the exact same `@pocketagent/protocol`
- * functions the server uses.
+ * functions the server uses (returning the refusal message when invalid).
  */
 export function formatCaptureDestinationPreview(
   vault: Pick<NoteVaultInfo, 'inboxDir' | 'obsidianConfig'> | undefined,
@@ -85,15 +124,9 @@ export function formatCaptureDestinationPreview(
   title = '',
   now: Date = new Date(),
 ): string {
-  if (!vault) return '';
-  const parts = resolveLocalDateParts(now);
-  if (target === 'daily') {
-    return resolveDailyNoteRelPath(vault.obsidianConfig.dailyNotes, parts).relPath;
-  }
-  return buildInboxCaptureRelPath(vault.inboxDir, {
-    title: title.trim() || undefined,
-    parts,
-  });
+  const resolved = resolveCaptureDestinationPreview(vault, target, title, now);
+  if (!resolved) return '';
+  return resolved.ok ? resolved.path : resolved.error;
 }
 
 /**

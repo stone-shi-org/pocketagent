@@ -6,6 +6,7 @@ import {
   formatCaptureDestinationPreview,
   loadCapturePref,
   mergeDictatedText,
+  resolveCaptureDestinationPreview,
   resolveInitialCaptureVault,
   saveCapturePref,
 } from './capture-pref.js';
@@ -107,6 +108,47 @@ describe('PA-195 (Notes 8): capture-pref helpers', () => {
     expect(formatCaptureDestinationPreview(vault, 'daily', '', afterMidnight)).toBe(
       'Journal/2026/12/2026-12-01.md',
     );
+  });
+
+  it('surfaces server-matching refusal errors in preview for hidden or invalid daily/inbox folders', () => {
+    const fixed = new Date(2026, 10, 30, 14, 22, 5);
+
+    const dotDailyFromServer = makeVault({
+      obsidianConfig: {
+        newFileLocation: 'root',
+        newFileFolderPath: '',
+        attachmentFolderPath: '',
+        linkStyle: 'wikilink',
+        dailyNotes: { folder: '', format: 'YYYY-MM-DD', template: '', invalidFolder: '.daily' },
+      },
+    });
+    const dotDailyRes = resolveCaptureDestinationPreview(dotDailyFromServer, 'daily', '', fixed);
+    expect(dotDailyRes?.ok).toBe(false);
+    if (dotDailyRes && !dotDailyRes.ok) expect(dotDailyRes.error).toMatch(/\.daily/);
+    expect(formatCaptureDestinationPreview(dotDailyFromServer, 'daily', '', fixed)).toMatch(/\.daily/);
+
+    const hiddenFormatVault = makeVault({
+      obsidianConfig: {
+        newFileLocation: 'root',
+        newFileFolderPath: '',
+        attachmentFolderPath: '',
+        linkStyle: 'wikilink',
+        dailyNotes: { folder: 'Daily', format: '[.journal]/YYYY-MM-DD', template: '' },
+      },
+    });
+    const hiddenFormatRes = resolveCaptureDestinationPreview(hiddenFormatVault, 'daily', '', fixed);
+    expect(hiddenFormatRes?.ok).toBe(false);
+    if (hiddenFormatRes && !hiddenFormatRes.ok) expect(hiddenFormatRes.error).toMatch(/\.journal/);
+
+    const dotInboxVault = makeVault({ inboxDir: '.inbox' });
+    const dotInboxRes = resolveCaptureDestinationPreview(dotInboxVault, 'inbox', 'Idea', fixed);
+    expect(dotInboxRes?.ok).toBe(false);
+    if (dotInboxRes && !dotInboxRes.ok) expect(dotInboxRes.error).toMatch(/\.inbox/);
+
+    const starsInboxVault = makeVault({ inboxDir: '***' });
+    const starsInboxRes = resolveCaptureDestinationPreview(starsInboxVault, 'inbox', 'Idea', fixed);
+    expect(starsInboxRes?.ok).toBe(false);
+    if (starsInboxRes && !starsInboxRes.ok) expect(starsInboxRes.error).toMatch(/valid folder name/);
   });
 
   it('generates distinct client capture IDs meeting protocol length constraints', () => {

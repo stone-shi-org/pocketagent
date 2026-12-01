@@ -2744,16 +2744,19 @@ destination preview refreshed across midnight and focus/visibility wake, and cli
 `captureId` kept stable across unchanged draft retries). Vault and target preferences (`daily` | `inbox`)
 persist per host in `apps/web/src/notes/capture-pref.ts`. Pure daily-note Moment.js path resolution
 (including ISO and locale week tokens `GGGG`/`WW` vs `gggg`/`ww`, expanded `YYYYYY` and era `N`..`NNNNN`,
-ordinals `Mo`/`DDDo`/`Wo`/`Qo`, localized `LL`..`LLLL`, Unix `X`/`x`, timezone `Z`/`ZZ`, explicit hidden
-dot-folder refusal via `findDisallowedFolderSegment`, and Windows reserved-name sanitization including
-`CONIN$`/`CONOUT$`), client-timezone date parts (`timeZone` / `timezoneOffsetMinutes` with `hourCycle: 'h23'`),
+ordinals `Mo`/`DDDo`/`Wo`/`Qo`, localized `LL`..`LLLL`, Unix `X`/`x`, timezone `Z`/`ZZ`, shared hidden
+and empty-sanitizing folder/format validation via `validateCaptureFolderPath`,
+`validateDailyNoteDestination`, and `validateInboxCaptureFolder`, and Windows reserved-name sanitization
+including `CONIN$`/`CONOUT$`), client-timezone date parts (`timeZone` / `timezoneOffsetMinutes` with `hourCycle: 'h23'`),
 Obsidian template variable expansion (`{{title}}`, `{{date}}`, `{{date:FORMAT}}`, `{{time}}`,
 `{{time:FORMAT}}`), BOM/LF/CRLF-preserving timestamped append (`## HH:mm`), and unified inbox folder
 resolution (`resolveInboxCaptureFolder`, shared between note creation and relative attachment landing)
 live in `packages/protocol/src/notes-daily.ts`, shared between the browser's live destination preview
-and the server's `POST /api/notes/vaults/:id/capture` (`NotesVaultService.captureNote`, zero
-`PROTOCOL_VERSION` bump). Hidden dot-folders (e.g. `.daily` in `.obsidian/daily-notes.json` or `.inbox`
-in `inboxDir`) are refused explicitly with `400` rather than silently redirected. Client `captureId`
+(`resolveCaptureDestinationPreview`, using optional `ObsidianDailyNotesConfig.invalidFolder` on
+`NoteVaultInfo` so the sheet preview shows the exact refusal instead of a bogus path) and the server's
+`POST /api/notes/vaults/:id/capture` (`NotesVaultService.captureNote`, zero `PROTOCOL_VERSION` bump).
+Hidden dot-folders and empty-sanitizing segments (e.g. `.daily`, `format: "[.journal]/YYYY-MM-DD"`,
+`.inbox`, or `***`) are refused explicitly with `400` rather than silently redirected. Client `captureId`
 idempotency is persisted in SQLite (`note_captures`) and deduplicated in-flight before attachment staging
 or pre-pull, keyed by `(vault_id, capture_id)` with a SHA-256 `request_fingerprint` of `(target, text,
 title, attachmentIds)`: matching retries replay the original result (`deduplicated: true`) without
@@ -2762,22 +2765,25 @@ parameters returns `409 capture_id_conflict`. *Short-lived SQLite content-persis
 the metadata-only note tables, `note_captures` intentionally persists `capture_block_json` (daily capture
 text, embed lines, and local expanded `templatePrefix`) and `response_json` in `pocketagent.db` so
 timeout retries survive restarts and offline daily-capture conflicts can be verified/merged; retention is
-strictly bounded to **7 days and at most 500 rows per vault** (pruned on every insert) and rows cascade-delete
-(`ON DELETE CASCADE`) when a vault is removed. Before creating or appending today's daily note on a vault
-with a git remote, `NotesSyncService.pullBeforeCapture` performs a bounded unlocked `git fetch` + locked
-`--ff-only` fast-forward so desktop's already-pushed daily note is present before writing; if a remote
-daily-note conflict still occurs (e.g. offline capture or concurrent desktop push),
+strictly bounded to **7 days and at most 500 rows per vault** (`pruneNoteCaptures`, enforced on insert,
+at boot in `openDatabase`, and periodically during `NotesSyncService.sweepDueVaults`) and rows
+cascade-delete (`ON DELETE CASCADE`) when a vault is removed. Before creating or appending today's daily
+note on a vault with a git remote, `NotesSyncService.pullBeforeCapture` performs a bounded unlocked
+`git fetch` + locked `--ff-only` fast-forward so desktop's already-pushed daily note is present before
+writing; if a remote daily-note conflict still occurs (e.g. offline capture or concurrent desktop push),
 `NotesSyncService.tryAutoMergeDailyCaptureConflict` auto-merges ONLY when a single conflicted file is
 strictly valid UTF-8 (round-trip byte check preventing silent `U+FFFD` replacement), its `note_captures`
 SHA-256 chain cryptographically proves zero non-capture local edits exist, and on add/add any non-empty
-local expanded `templatePrefix` already matches the start of the remote note (writing the merged result
-under `DocWorkspaceService.withFileMutationLock`; otherwise PA-190's conflict-pause path runs unchanged).
+local expanded `templatePrefix` already matches the start of the remote note byte-for-byte verbatim (no
+CRLF normalization or trailing-whitespace stripping, writing the merged result under
+`DocWorkspaceService.withFileMutationLock`; otherwise PA-190's conflict-pause path runs unchanged).
 Optional photos and files stage first through PA-136 (`POST /api/attachments`) so dismissing or switching
 vaults writes zero bytes to any vault, then claim atomically under the bounded `withVaultWriteLock`
 (`503 lock_timeout` with `Retry-After` if exceeded) and land into `.obsidian/app.json`'s
 `attachmentFolderPath` via `landAttachment` (no `.gitignore` written, embedded with `![[...]]` or markdown
-links; pre-write failures roll back strictly inside `withVaultWriteLock` — never unlocked — while
-post-write errors never roll back committed attachments). Push-to-talk dictation reuses `<MicButton>`
+links; pre-write failures roll back strictly inside `withVaultWriteLock` with a bounded wait, scheduling
+a background locked rollback if the holder stays wedged so `503` returns promptly without ever mutating
+unlocked, while post-write errors never roll back committed attachments). Push-to-talk dictation reuses `<MicButton>`
 against sessionless `POST /api/voice/transcribe` (sharing `routes/voice.ts`'s `live-stt` handler). Every
 capture write runs under PA-190's `NotesSyncService.withVaultWriteLock` and `DocWorkspaceService`'s
 per-file mutex (`withFileLock` / `withFileMutationLock`, also wrapping Pocket Agent `write_file` /
@@ -4762,30 +4768,33 @@ These are load-bearing. Several were bugs first.
   retries versioned appends, stages attachments before landing, and stays off `/mcp`** (PA-195).
   `NotesVaultService.captureNote` (`POST /api/notes/vaults/:id/capture`) deduplicates client-keyed
   `captureId` requests both in-flight and in SQLite (`note_captures`, bounded to 7 days / 500 rows per
-  vault and cascade-deleted on vault removal — an explicit short-lived exception to the metadata-only
-  SQLite rule storing `capture_block_json` and `response_json` for restart-safe replay and offline
-  daily-capture merge verification) before staging or pre-pull, checking a SHA-256 `request_fingerprint`
-  of `(target, text, title, attachmentIds)` so matching retries replay cleanly while mismatched
-  `captureId` reuse returns `409 capture_id_conflict`. File mutations run under a bounded
-  `NotesSyncService.withVaultWriteLock` (`503 lock_timeout` with `Retry-After` if exceeded) so an
-  in-flight `git rebase --abort` can never wipe a capture, and `DocWorkspaceService` serializes
-  `createTextFile`, `saveTextFile`, and Pocket Agent `write_file` / `edit_file` (`withFileMutationLock`)
-  on the same per-file mutex (with a synchronous pre-truncate `sha256` re-check in `saveTextFile`
-  against out-of-process writers). Daily-note captures run a bounded unlocked `pullBeforeCapture` first,
-  always pass `baseVersion` and retry up to 8 times on `DocVersionConflictError` / concurrent creation
-  `EEXIST`, and if a remote daily-note conflict still occurs, `tryAutoMergeDailyCaptureConflict`
-  auto-merges ONLY when the single conflicted file passes strict UTF-8 round-trip validation, its
-  `note_captures` SHA-256 chain proves zero manual or agent edits exist locally, and on add/add any
-  non-empty local expanded `templatePrefix` already matches the start of the remote note (writing under
+  vault via `pruneNoteCaptures` on insert, boot, and periodic sync sweep, and cascade-deleted on vault
+  removal — an explicit short-lived exception to the metadata-only SQLite rule storing
+  `capture_block_json` and `response_json` for restart-safe replay and offline daily-capture merge
+  verification) before staging or pre-pull, checking a SHA-256 `request_fingerprint` of `(target, text,
+  title, attachmentIds)` so matching retries replay cleanly while mismatched `captureId` reuse returns
+  `409 capture_id_conflict`. File mutations run under a bounded `NotesSyncService.withVaultWriteLock`
+  (`503 lock_timeout` with `Retry-After` if exceeded) so an in-flight `git rebase --abort` can never wipe
+  a capture, and `DocWorkspaceService` serializes `createTextFile`, `saveTextFile`, and Pocket Agent
+  `write_file` / `edit_file` (`withFileMutationLock`) on the same per-file mutex (with a synchronous
+  pre-truncate `sha256` re-check in `saveTextFile` against out-of-process writers). Daily-note captures
+  run a bounded unlocked `pullBeforeCapture` first, always pass `baseVersion` and retry up to 8 times on
+  `DocVersionConflictError` / concurrent creation `EEXIST`, and if a remote daily-note conflict still
+  occurs, `tryAutoMergeDailyCaptureConflict` auto-merges ONLY when the single conflicted file passes
+  strict UTF-8 round-trip validation, its `note_captures` SHA-256 chain proves zero manual or agent edits
+  exist locally, and on add/add any non-empty local expanded `templatePrefix` already matches the start
+  of the remote note byte-for-byte verbatim (no CRLF or trailing-whitespace normalization; writing under
   `withFileMutationLock`; otherwise PA-190's conflict-pause holds). Templates are read strictly inside
   the vault via `lstat`-walked `O_RDONLY | O_NOFOLLOW` (refusing symlinks, `.obsidian/`, and protected
-  metadata); hidden dot-folders (`.daily`, `.inbox`) are refused explicitly with `400`; inbox notes and
-  relative attachments share `resolveInboxCaptureFolder` and sanitize Windows reserved names (including
-  `CONIN$`/`CONOUT$`); BOM-only and blank-line notes preserve prior bytes; photos/files stage first via
-  PA-136 `POST /api/attachments` and land only on submit into `.obsidian/app.json`'s
-  `attachmentFolderPath` via `landAttachment` (pre-write failures roll back strictly inside
-  `withVaultWriteLock` — never unlocked — while post-write errors never roll back already-committed
-  attachments); post-capture sync (`SyncTrigger = 'capture'`) respects `paused`, `conflict`, and
+  metadata); hidden dot-folders and empty-sanitizing folders or daily-note formats (`.daily`,
+  `[.journal]/YYYY-MM-DD`, `.inbox`, `***`) are refused explicitly with `400` and surfaced identically
+  in the web sheet preview; inbox notes and relative attachments share `resolveInboxCaptureFolder` and
+  sanitize Windows reserved names (including `CONIN$`/`CONOUT$`); BOM-only and blank-line notes preserve
+  prior bytes; photos/files stage first via PA-136 `POST /api/attachments` and land only on submit into
+  `.obsidian/app.json`'s `attachmentFolderPath` via `landAttachment` (pre-write failures roll back
+  strictly inside `withVaultWriteLock` with a bounded wait, deferring locked rollback to the background
+  if the lock remains held so `503` returns promptly without ever mutating unlocked, while post-write
+  errors never roll back already-committed attachments); post-capture sync (`SyncTrigger = 'capture'`) respects `paused`, `conflict`, and
   active-turn deferral; and neither `POST /api/notes/vaults/:id/capture` nor `POST /api/voice/transcribe`
   is reachable from `/mcp` or `isAllowedProvisionRoute`. Asserted in `apps/server/tests/notes-daily.test.ts`,
   `apps/server/tests/notes-capture.test.ts`, `apps/web/src/notes/capture-pref.test.ts`,

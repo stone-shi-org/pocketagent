@@ -417,6 +417,8 @@ export const NOTE_CAPTURES_DDL = `
     ON note_captures (vault_id, rel_path, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_note_captures_vault_created
     ON note_captures (vault_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_note_captures_created_at
+    ON note_captures (created_at);
 `;
 
 export const DOC_WORKSPACES_DDL = `
@@ -2545,6 +2547,10 @@ export function openDatabase(databasePath: string): Db {
   if (noteCaptureColumns.size > 0 && !noteCaptureColumns.has('request_fingerprint')) {
     db.exec('ALTER TABLE note_captures ADD COLUMN request_fingerprint TEXT');
   }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_note_captures_created_at ON note_captures (created_at)');
+  // Prune expired or over-cap `note_captures` rows on boot so vaults that stop
+  // capturing do not retain capture text / template prefixes past 7 days.
+  pruneNoteCaptures(db);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');
@@ -4307,6 +4313,61 @@ export function readNoteCapture(db: Db, vaultId: string, captureId: string): Not
   return row ?? null;
 }
 
+/**
+ * PA-195 (Notes 8): Enforces the bounded retention window on `note_captures`
+ * (7 days max age and 500 rows max per vault) so capture text and expanded
+ * template prefixes do not linger indefinitely when a vault stops capturing.
+ * Called on insert, on database open (boot), and periodically on the sync sweep.
+ */
+export function pruneNoteCaptures(db: Db, now = Date.now(), vaultId?: string): number {
+  const cutoff = now - NOTE_CAPTURES_RETENTION_MS;
+  if (vaultId !== undefined) {
+    const info = db
+      .prepare(
+        `DELETE FROM note_captures
+          WHERE vault_id = ?
+            AND (
+              created_at < ?
+              OR capture_id NOT IN (
+                SELECT capture_id FROM note_captures
+                 WHERE vault_id = ?
+                 ORDER BY created_at DESC
+                 LIMIT ?
+              )
+            )`,
+      )
+      .run(vaultId, cutoff, vaultId, NOTE_CAPTURES_MAX_PER_VAULT);
+    return info.changes;
+  }
+
+  let deleted = db
+    .prepare('DELETE FROM note_captures WHERE created_at < ?')
+    .run(cutoff).changes;
+
+  const overCapVaults = db
+    .prepare(
+      `SELECT vault_id FROM note_captures
+        GROUP BY vault_id
+       HAVING COUNT(*) > ?`,
+    )
+    .all(NOTE_CAPTURES_MAX_PER_VAULT) as Array<{ vault_id: string }>;
+  for (const row of overCapVaults) {
+    deleted += db
+      .prepare(
+        `DELETE FROM note_captures
+          WHERE vault_id = ?
+            AND capture_id NOT IN (
+              SELECT capture_id FROM note_captures
+               WHERE vault_id = ?
+               ORDER BY created_at DESC
+               LIMIT ?
+            )`,
+      )
+      .run(row.vault_id, row.vault_id, NOTE_CAPTURES_MAX_PER_VAULT).changes;
+  }
+  return deleted;
+}
+
 export function insertNoteCapture(db: Db, row: NoteCaptureRow): void {
   db.prepare(
     `INSERT OR REPLACE INTO note_captures (
@@ -4321,20 +4382,7 @@ export function insertNoteCapture(db: Db, row: NoteCaptureRow): void {
   ).run(row);
 
   // Best-effort bounded retention per vault so idempotency history stays small.
-  const cutoff = row.created_at - NOTE_CAPTURES_RETENTION_MS;
-  db.prepare(
-    `DELETE FROM note_captures
-      WHERE vault_id = ?
-        AND (
-          created_at < ?
-          OR capture_id NOT IN (
-            SELECT capture_id FROM note_captures
-             WHERE vault_id = ?
-             ORDER BY created_at DESC
-             LIMIT ?
-          )
-        )`,
-  ).run(row.vault_id, cutoff, row.vault_id, NOTE_CAPTURES_MAX_PER_VAULT);
+  pruneNoteCaptures(db, row.created_at, row.vault_id);
 }
 
 export function listDailyNoteCapturesForPath(

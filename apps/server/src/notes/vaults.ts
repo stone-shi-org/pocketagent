@@ -7,12 +7,12 @@ import {
   buildInboxCaptureContent,
   buildInboxCaptureRelPath,
   expandObsidianTemplate,
-  findDisallowedFolderSegment,
   formatMomentDate,
   LIMITS,
-  resolveDailyNoteRelPath,
-  resolveInboxCaptureFolder,
   resolveLocalDateParts,
+  validateCaptureFolderPath,
+  validateDailyNoteDestination,
+  validateInboxCaptureFolder,
   type CloneVaultRequest,
   type CreateNewVaultRequest,
   type DocWorkspace,
@@ -28,6 +28,7 @@ import {
   type NoteVaultInfo,
   type NoteVaultTreeResponse,
   type PlannerChat,
+  type ResolvedDailyNotePath,
   type SaveNoteResponse,
   type TimestampedCaptureBlock,
   type UpdateVaultRequest,
@@ -72,7 +73,7 @@ import {
   readRawObsidianDailyNotesFolder,
   type ObsidianNewLinkFormat,
 } from './obsidian-config.js';
-import type { NotesSyncService } from './sync.js';
+import { NotesSyncError, type NotesSyncService } from './sync.js';
 import type { NotesWorktreeService } from './worktrees.js';
 
 const GIT_CLONE_TIMEOUT_MS = 120_000;
@@ -80,6 +81,7 @@ const GIT_INIT_TIMEOUT_MS = 15_000;
 const DEFAULT_CAPTURE_SYNC_WAIT_MS = 2_000;
 const DEFAULT_CAPTURE_PRE_PULL_WAIT_MS = 2_000;
 const DEFAULT_CAPTURE_LOCK_TIMEOUT_MS = 15_000;
+const DEFAULT_CAPTURE_ROLLBACK_LOCK_TIMEOUT_MS = 5_000;
 const MAX_CAPTURE_APPEND_RETRIES = 8;
 const MAX_INBOX_NAME_ATTEMPTS = 16;
 const MAX_DAILY_TEMPLATE_BYTES = 1024 * 1024;
@@ -113,6 +115,8 @@ export interface NotesVaultServiceOptions {
   capturePrePullWaitMs?: number;
   /** Bounded wait to acquire the vault write lock before returning 503 retryable (default 15000ms). */
   captureLockTimeoutMs?: number;
+  /** Bounded wait to roll back landed attachments under the vault lock before scheduling background rollback (default 5000ms). */
+  captureRollbackLockTimeoutMs?: number;
   /** Clock provider (test seam for deterministic daily-note timestamps). */
   now?: () => Date;
 }
@@ -125,6 +129,8 @@ export interface CaptureNoteOptions {
   prePullWaitMs?: number | undefined;
   /** Override vault write lock timeout in ms (test seam for lock-wait timeout handling). */
   lockTimeoutMs?: number | undefined;
+  /** Override bounded rollback lock timeout in ms before deferring rollback to the background. */
+  rollbackLockTimeoutMs?: number | undefined;
   /** Test seam invoked right before each daily-note create/save write attempt. */
   onBeforeSave?:
     | ((attempt: number, info: { relPath: string; baseVersion: string | null }) => void | Promise<void>)
@@ -220,6 +226,7 @@ export class NotesVaultService {
   private readonly captureSyncWaitMs: number;
   private readonly capturePrePullWaitMs: number;
   private readonly captureLockTimeoutMs: number;
+  private readonly captureRollbackLockTimeoutMs: number;
   private readonly now: () => Date;
   private sync: NotesSyncService | null = null;
   private vaultWorktrees: NotesWorktreeService | null = null;
@@ -238,6 +245,8 @@ export class NotesVaultService {
     string,
     { fingerprint: string; response: NoteCaptureResponse }
   >();
+  /** Deferred locked rollbacks scheduled when synchronous rollback timed out behind a stuck lock holder. */
+  private readonly pendingBackgroundRollbacks = new Set<Promise<void>>();
 
   constructor(opts: NotesVaultServiceOptions) {
     this.db = opts.db;
@@ -256,7 +265,29 @@ export class NotesVaultService {
     this.captureSyncWaitMs = opts.captureSyncWaitMs ?? DEFAULT_CAPTURE_SYNC_WAIT_MS;
     this.capturePrePullWaitMs = opts.capturePrePullWaitMs ?? DEFAULT_CAPTURE_PRE_PULL_WAIT_MS;
     this.captureLockTimeoutMs = opts.captureLockTimeoutMs ?? DEFAULT_CAPTURE_LOCK_TIMEOUT_MS;
+    this.captureRollbackLockTimeoutMs =
+      opts.captureRollbackLockTimeoutMs ?? DEFAULT_CAPTURE_ROLLBACK_LOCK_TIMEOUT_MS;
     this.now = opts.now ?? (() => new Date());
+  }
+
+  /** Test / shutdown helper: awaits any deferred background capture attachment rollbacks. */
+  async waitForPendingRollbacks(): Promise<void> {
+    if (this.pendingBackgroundRollbacks.size === 0) return;
+    await Promise.allSettled([...this.pendingBackgroundRollbacks]);
+  }
+
+  private scheduleBackgroundRollback(vaultId: string, rollbackFn: () => Promise<void>): void {
+    const task = this.runUnderSyncLock(vaultId, rollbackFn)
+      .catch((bgErr) => {
+        this.logger?.warn(
+          { err: bgErr, vaultId },
+          'background rollback of landed capture attachments failed',
+        );
+      })
+      .finally(() => {
+        this.pendingBackgroundRollbacks.delete(task);
+      });
+    this.pendingBackgroundRollbacks.add(task);
   }
 
   /** PA-190: Attach git sync and worktree services once `RunQueue` and `PlannerChatService` exist. */
@@ -303,6 +334,15 @@ export class NotesVaultService {
     const gitBranch = isRepo ? await readGitBranch(realPath) : null;
     const gitStatus = isRepo ? await this.gitStatus.get(realPath) : null;
     const obsidianConfig = readObsidianVaultConfig(realPath);
+    if (obsidianConfig.dailyNotes) {
+      const rawDailyFolder = readRawObsidianDailyNotesFolder(realPath);
+      if (rawDailyFolder && !validateCaptureFolderPath(rawDailyFolder, { allowEmpty: true }).ok) {
+        obsidianConfig.dailyNotes = {
+          ...obsidianConfig.dailyNotes,
+          invalidFolder: rawDailyFolder,
+        };
+      }
+    }
     const syncStatus = this.sync ? this.sync.getSyncStatusSnapshot(ws.id) : undefined;
     const worktreeCount =
       isRepo && this.vaultWorktrees
@@ -532,11 +572,9 @@ export class NotesVaultService {
   ): Promise<NoteVaultInfo> {
     this.requireVaultDocWorkspace(id);
     if (patch.inboxDir !== undefined) {
-      const badSegment = findDisallowedFolderSegment(patch.inboxDir);
-      if (badSegment) {
-        throw new DocWorkspaceValidationError(
-          `Inbox folder "${patch.inboxDir}" contains a hidden or protected segment ("${badSegment}") and cannot be used.`,
-        );
+      const inboxCheck = validateInboxCaptureFolder(patch.inboxDir);
+      if (!inboxCheck.ok) {
+        throw new DocWorkspaceValidationError(inboxCheck.error);
       }
     }
     const updated = this.docWorkspaces.update(
@@ -1027,23 +1065,6 @@ export class NotesVaultService {
     inFlightKey: string | undefined,
     requestFingerprint: string,
   ): Promise<NoteCaptureResponse> {
-    if (input.target === 'daily') {
-      const rawDailyFolder = readRawObsidianDailyNotesFolder(vaultReal);
-      const badDailySegment = rawDailyFolder ? findDisallowedFolderSegment(rawDailyFolder) : null;
-      if (badDailySegment) {
-        throw new DocWorkspaceValidationError(
-          `Cannot capture to daily note: .obsidian/daily-notes.json configures a hidden or protected folder ("${rawDailyFolder}").`,
-        );
-      }
-    } else {
-      const badInboxSegment = findDisallowedFolderSegment(ws.inboxDir);
-      if (badInboxSegment) {
-        throw new DocWorkspaceValidationError(
-          `Cannot capture to inbox: configured inbox folder ("${ws.inboxDir}") contains a hidden or protected segment ("${badInboxSegment}").`,
-        );
-      }
-    }
-
     const obsidianConfig = readObsidianVaultConfig(vaultReal);
     const linkFormat = readObsidianLinkFormat(vaultReal);
     const now = opts.now ?? this.now();
@@ -1053,18 +1074,30 @@ export class NotesVaultService {
     });
     const timestampLabel = formatMomentDate('HH:mm', parts);
 
-    const dailyResolved =
-      input.target === 'daily' ? resolveDailyNoteRelPath(obsidianConfig.dailyNotes, parts) : null;
-    // Use the exact same folder resolver for both the note path and relative
-    // attachment landing (`./assets`, `.`) so unusual `inboxDir` values (e.g.
-    // `Inbox: phone`) never diverge between the note and its embeds.
-    const targetDir =
-      input.target === 'daily'
-        ? (dailyResolved?.folder ?? '')
-        : resolveInboxCaptureFolder(ws.inboxDir);
-
-    if (dailyResolved) {
+    let dailyResolved: ResolvedDailyNotePath | null = null;
+    let targetDir = '';
+    if (input.target === 'daily') {
+      const rawDailyFolder = readRawObsidianDailyNotesFolder(vaultReal);
+      const dailyCheck = validateDailyNoteDestination(
+        obsidianConfig.dailyNotes,
+        parts,
+        rawDailyFolder,
+      );
+      if (!dailyCheck.ok) {
+        throw new DocWorkspaceValidationError(dailyCheck.error);
+      }
+      dailyResolved = dailyCheck.resolved;
+      targetDir = dailyResolved.folder;
       assertSafeNotePath(dailyResolved.relPath);
+    } else {
+      const inboxCheck = validateInboxCaptureFolder(ws.inboxDir);
+      if (!inboxCheck.ok) {
+        throw new DocWorkspaceValidationError(inboxCheck.error);
+      }
+      // Use the exact same validated folder resolver for both the note path and
+      // relative attachment landing (`./assets`, `.`) so unusual `inboxDir`
+      // values (e.g. `Inbox: phone`) never diverge between the note and embeds.
+      targetDir = inboxCheck.folder;
     }
 
     const attachmentIds = input.attachmentIds ?? [];
@@ -1074,6 +1107,11 @@ export class NotesVaultService {
 
     const prePullWaitMs = opts.prePullWaitMs ?? this.capturePrePullWaitMs;
     const lockTimeoutMs = opts.lockTimeoutMs ?? this.captureLockTimeoutMs;
+    const rollbackLockTimeoutMs =
+      opts.rollbackLockTimeoutMs ??
+      (opts.lockTimeoutMs !== undefined
+        ? Math.min(this.captureRollbackLockTimeoutMs, Math.max(opts.lockTimeoutMs, 50))
+        : this.captureRollbackLockTimeoutMs);
 
     // Layer 1 (Prevention): before creating or appending today's daily note,
     // pull fast-forward remote commits (unlocked fetch + locked `--ff-only`) so
@@ -1443,17 +1481,28 @@ export class NotesVaultService {
         }
       } catch (err) {
         // If attachments were landed on an earlier attempt before retries
-        // exhausted or a later lock wait timed out, roll back strictly inside
-        // the vault lock (never unlocked, and never if the note write already
-        // committed).
+        // exhausted or a later lock wait timed out, try to roll back under the
+        // vault lock with a bounded wait. If the holder is wedged beyond that
+        // budget, schedule the locked rollback in the background so the caller
+        // receives its retryable 503 promptly without mutating unlocked.
         if (!noteCommitted && stagedTaken && !attachmentsRolledBack) {
           try {
-            await this.runUnderSyncLock(ws.id, () => rollbackAttachmentsLocked());
+            await this.runUnderSyncLock(ws.id, () => rollbackAttachmentsLocked(), {
+              timeoutMs: rollbackLockTimeoutMs,
+            });
           } catch (rollbackErr) {
-            this.logger?.warn(
-              { err: rollbackErr, vaultId: ws.id },
-              'failed to roll back landed attachments under vault lock',
-            );
+            if (rollbackErr instanceof NotesSyncError && rollbackErr.code === 'lock_timeout') {
+              this.logger?.warn(
+                { err: rollbackErr, vaultId: ws.id, waitMs: rollbackLockTimeoutMs },
+                'timed out waiting for vault lock to roll back landed attachments; scheduling background rollback',
+              );
+              this.scheduleBackgroundRollback(ws.id, rollbackAttachmentsLocked);
+            } else {
+              this.logger?.warn(
+                { err: rollbackErr, vaultId: ws.id },
+                'failed to roll back landed attachments under vault lock',
+              );
+            }
           }
         }
         throw err;

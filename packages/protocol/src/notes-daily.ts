@@ -458,6 +458,15 @@ function isProtectedSegment(segment: string): boolean {
 const WINDOWS_RESERVED_STEM_RE = /^(?:con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i;
 
 /**
+ * Characters that carry no valid filename/folder identity on their own:
+ * control bytes, OS-forbidden filename characters (`/ \ : * ? " < > |`),
+ * dots, and whitespace. A segment made exclusively of these (e.g. `***`,
+ * `???`, control bytes) must sanitize to empty rather than turning into
+ * placeholder hyphens or silently redirecting a capture folder.
+ */
+const STRIPPABLE_SEGMENT_CHARS_RE = /[\u0000-\u001F\u007F-\u009F/\\:*?"<>|.\s]/g;
+
+/**
  * Returns the first hidden/protected/traversal segment in a configured vault
  * folder path (e.g. `.daily`, `.inbox`, `.obsidian`, `.git`, `..`), or `null`
  * if every segment is permitted. Bare `""`, `"/"`, and `"."` denote vault root.
@@ -481,8 +490,9 @@ export function findDisallowedFolderSegment(raw: string): string | null {
  * spaces and Unicode text.
  */
 export function sanitizeNoteFilenameSegment(raw: string, maxChars = 100): string {
-  const cleaned = raw
-    .normalize('NFC')
+  const nfc = raw.normalize('NFC');
+  if (!nfc.replace(STRIPPABLE_SEGMENT_CHARS_RE, '')) return '';
+  const cleaned = nfc
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
     .replace(/[/\\:*?"<>|]/g, '-')
     .replace(/\s+/g, ' ')
@@ -501,6 +511,179 @@ export function sanitizeNoteFilenameSegment(raw: string, maxChars = 100): string
     out = `${safeStem}${suffix}`.slice(0, maxChars).replace(/\.+$/, '').trim();
   }
   return out;
+}
+
+export type CaptureFolderValidationResult =
+  | { ok: true; segments: string[]; folder: string }
+  | { ok: false; reason: 'disallowed_segment' | 'empty_segment' | 'empty_folder'; segment: string };
+
+/**
+ * Validates a configured capture folder path (`inboxDir` or daily-note `folder`).
+ * Refuses hidden/protected segments (`.daily`, `.inbox`, `.obsidian`, `.git`, `..`)
+ * AND segments that sanitize to nothing (e.g. `***`, `???`, control bytes) so
+ * captures never silently redirect to vault root or `inbox/`.
+ */
+export function validateCaptureFolderPath(
+  raw: string,
+  opts: { allowEmpty?: boolean } = {},
+): CaptureFolderValidationResult {
+  const trimmed = raw.trim().replace(/\\/g, '/');
+  if (!trimmed || trimmed === '/' || trimmed === '.' || trimmed === './') {
+    if (opts.allowEmpty) {
+      return { ok: true, segments: [], folder: '' };
+    }
+    return { ok: false, reason: 'empty_folder', segment: trimmed || raw };
+  }
+
+  const inner = trimmed.replace(/^\/+|\/+$/g, '');
+  if (!inner) {
+    if (opts.allowEmpty) {
+      return { ok: true, segments: [], folder: '' };
+    }
+    return { ok: false, reason: 'empty_folder', segment: trimmed };
+  }
+
+  const segments: string[] = [];
+  for (const part of inner.split('/')) {
+    if (part === '') continue;
+    const seg = part.trim();
+    if (!seg) {
+      return { ok: false, reason: 'empty_segment', segment: part };
+    }
+    if (seg.startsWith('.') || isProtectedSegment(seg)) {
+      return { ok: false, reason: 'disallowed_segment', segment: seg };
+    }
+    const safe = sanitizeNoteFilenameSegment(seg, 120);
+    if (!safe || isProtectedSegment(safe)) {
+      return { ok: false, reason: 'empty_segment', segment: seg };
+    }
+    segments.push(safe);
+  }
+
+  if (segments.length === 0) {
+    if (opts.allowEmpty) {
+      return { ok: true, segments: [], folder: '' };
+    }
+    return { ok: false, reason: 'empty_folder', segment: trimmed };
+  }
+  return { ok: true, segments, folder: segments.join('/') };
+}
+
+export type CaptureInboxValidationResult =
+  | { ok: true; folder: string }
+  | { ok: false; error: string };
+
+/**
+ * Validates an inbox capture folder (`doc_workspaces.inbox_dir`) so both server
+ * capture/PATCH validation and the web quick-capture preview produce the exact
+ * same refusal message instead of silently redirecting to `inbox/`.
+ */
+export function validateInboxCaptureFolder(inboxDir: string): CaptureInboxValidationResult {
+  const res = validateCaptureFolderPath(inboxDir, { allowEmpty: false });
+  if (res.ok) {
+    return { ok: true, folder: res.folder };
+  }
+  if (res.reason === 'disallowed_segment') {
+    return {
+      ok: false,
+      error: `Cannot capture to inbox: configured inbox folder ("${inboxDir}") contains a hidden or protected segment ("${res.segment}").`,
+    };
+  }
+  return {
+    ok: false,
+    error: `Cannot capture to inbox: configured inbox folder ("${inboxDir}") does not contain a valid folder name.`,
+  };
+}
+
+export type CaptureDailyValidationResult =
+  | { ok: true; resolved: ResolvedDailyNotePath }
+  | { ok: false; error: string };
+
+/**
+ * Validates BOTH `.obsidian/daily-notes.json`'s `folder` AND its expanded
+ * `format` path (refusing hidden/protected segments like `folder: ".daily"` or
+ * `format: "[.journal]/YYYY-MM-DD"` as well as segments that sanitize to
+ * nothing like `folder: "***"` or `format: "[***]/YYYY-MM-DD"`). Shared by
+ * server capture and the web quick-capture preview so both always agree.
+ */
+export function validateDailyNoteDestination(
+  dailyNotes: ObsidianDailyNotesConfig | null | undefined,
+  parts: LocalDateParts,
+  rawFolderOverride?: string | null,
+): CaptureDailyValidationResult {
+  const rawFolder =
+    rawFolderOverride !== undefined
+      ? (rawFolderOverride ?? '')
+      : (dailyNotes?.invalidFolder ?? dailyNotes?.folder ?? '');
+
+  const folderCheck = validateCaptureFolderPath(rawFolder, { allowEmpty: true });
+  if (!folderCheck.ok) {
+    if (folderCheck.reason === 'disallowed_segment') {
+      return {
+        ok: false,
+        error: `Cannot capture to daily note: .obsidian/daily-notes.json configures a hidden or protected folder ("${rawFolder}").`,
+      };
+    }
+    return {
+      ok: false,
+      error: `Cannot capture to daily note: .obsidian/daily-notes.json configures an invalid folder ("${rawFolder}").`,
+    };
+  }
+
+  const rawFormat = dailyNotes?.format?.trim() || DEFAULT_DAILY_NOTE_FORMAT;
+  const formattedRaw = formatMomentDate(rawFormat, parts);
+  const trimmedFmt = formattedRaw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!trimmedFmt) {
+    return {
+      ok: false,
+      error: `Cannot capture to daily note: .obsidian/daily-notes.json format ("${rawFormat}") resolves to an empty path.`,
+    };
+  }
+
+  const rawParts = trimmedFmt.split('/').filter((part) => part !== '');
+  if (rawParts.length === 0) {
+    return {
+      ok: false,
+      error: `Cannot capture to daily note: .obsidian/daily-notes.json format ("${rawFormat}") resolves to an empty path.`,
+    };
+  }
+
+  for (let i = 0; i < rawParts.length; i++) {
+    const seg = rawParts[i]!.trim();
+    if (!seg) {
+      return {
+        ok: false,
+        error: `Cannot capture to daily note: .obsidian/daily-notes.json format ("${rawFormat}") resolves to an invalid path segment.`,
+      };
+    }
+    if (seg.startsWith('.') || isProtectedSegment(seg)) {
+      return {
+        ok: false,
+        error: `Cannot capture to daily note: .obsidian/daily-notes.json format ("${rawFormat}") resolves to a hidden or protected path segment ("${seg}").`,
+      };
+    }
+    const isLast = i === rawParts.length - 1;
+    const candidate = isLast && seg.toLowerCase().endsWith('.md') ? seg.slice(0, -3) : seg;
+    const safe = sanitizeNoteFilenameSegment(candidate, 120);
+    if (!safe || isProtectedSegment(safe)) {
+      return {
+        ok: false,
+        error: `Cannot capture to daily note: .obsidian/daily-notes.json format ("${rawFormat}") resolves to an invalid path segment ("${seg}").`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    resolved: resolveDailyNoteRelPath(
+      {
+        folder: folderCheck.folder,
+        format: rawFormat,
+        template: dailyNotes?.template ?? '',
+      },
+      parts,
+    ),
+  };
 }
 
 function sanitizeRelativeSegments(raw: string): string[] | null {

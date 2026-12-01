@@ -39,6 +39,12 @@ export const ObsidianDailyNotesConfig = z.object({
   folder: z.string(),
   format: z.string(),
   template: z.string(),
+  /**
+   * Optional raw folder value from `.obsidian/daily-notes.json` populated only
+   * when it fails capture validation (e.g. `.daily` or `***`) so the web sheet
+   * preview matches server-side capture refusal instead of showing vault root.
+   */
+  invalidFolder: z.string().optional(),
 });
 export type ObsidianDailyNotesConfig = z.infer<typeof ObsidianDailyNotesConfig>;
 

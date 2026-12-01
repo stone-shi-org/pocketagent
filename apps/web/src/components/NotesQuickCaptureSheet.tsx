@@ -27,9 +27,9 @@ import { useAudioInputDevices } from '../audio/devices.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
   createCaptureId,
-  formatCaptureDestinationPreview,
   loadCapturePref,
   mergeDictatedText,
+  resolveCaptureDestinationPreview,
   resolveInitialCaptureVault,
   saveCapturePref,
 } from '../notes/capture-pref.js';
@@ -205,7 +205,7 @@ export function NotesQuickCaptureSheet({
   );
 
   const destinationPreview = useMemo(
-    () => formatCaptureDestinationPreview(selectedVault, target, title, new Date(previewNow)),
+    () => resolveCaptureDestinationPreview(selectedVault, target, title, new Date(previewNow)),
     [selectedVault, target, title, previewNow],
   );
 
@@ -221,8 +221,10 @@ export function NotesQuickCaptureSheet({
   }
   draftFingerprintRef.current = draftFingerprint;
   const hasContent = text.trim().length > 0 || readyIds.length > 0;
+  const destinationBlocked = destinationPreview !== null && !destinationPreview.ok;
   const canSubmit =
     Boolean(selectedVault) &&
+    !destinationBlocked &&
     hasContent &&
     fileBlock === null &&
     !submitting &&
@@ -370,6 +372,10 @@ export function NotesQuickCaptureSheet({
 
   const handleSubmit = async (): Promise<void> => {
     if (!selectedVault || submitting) return;
+    if (destinationPreview && !destinationPreview.ok) {
+      setError(destinationPreview.error);
+      return;
+    }
     if (fileBlock === 'uploading') {
       setError('Still uploading an attachment — wait a moment before capturing.');
       return;
@@ -500,12 +506,24 @@ export function NotesQuickCaptureSheet({
             </button>
           </div>
 
-          {destinationPreview && (
-            <div className="notes-capture-dest" title={destinationPreview}>
+          {destinationPreview && destinationPreview.ok && (
+            <div className="notes-capture-dest" title={destinationPreview.path}>
               <Icon name="file" size={13} />
               <span className="notes-capture-dest-path">
-                {target === 'daily' ? `Append to ${destinationPreview}` : `New note: ${destinationPreview}`}
+                {target === 'daily'
+                  ? `Append to ${destinationPreview.path}`
+                  : `New note: ${destinationPreview.path}`}
               </span>
+            </div>
+          )}
+          {destinationPreview && !destinationPreview.ok && (
+            <div
+              className="notes-capture-dest notes-capture-dest-error"
+              role="status"
+              title={destinationPreview.error}
+            >
+              <Icon name="info" size={13} />
+              <span className="notes-capture-dest-error-text">{destinationPreview.error}</span>
             </div>
           )}
         </div>

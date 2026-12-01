@@ -16,6 +16,7 @@ import {
   findPlannerTool,
   type PlannerToolDeps,
 } from '../src/planner/tools.js';
+import { openDatabase, readNoteCapture } from '../src/db/index.js';
 import { treeRootOf } from '../src/git/worktree-paths.js';
 import { NotesSyncError } from '../src/notes/sync.js';
 import { NotesVaultService } from '../src/notes/vaults.js';
@@ -1578,12 +1579,21 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     cleanups.push(() => testApp.cleanup());
     const vault = await createVault(testApp);
 
-    // 1) `.obsidian/daily-notes.json` configured with hidden `.daily` folder -> HTTP 400 (never writes at vault root).
+    // 1) `.obsidian/daily-notes.json` configured with hidden `.daily` folder -> HTTP 400 (never writes at vault root)
+    //    AND vault DTO surfaces `invalidFolder` so web preview shows the refusal too.
     writeObsidianJson(vault.path, 'daily-notes.json', {
       folder: '.daily',
       format: 'YYYY-MM-DD',
       template: '',
     });
+    const vaultDtoRes = await testApp.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${vault.id}`,
+      headers: authHeaders(testApp.cookie),
+    });
+    expect(vaultDtoRes.statusCode).toBe(200);
+    expect(vaultDtoRes.json<NoteVaultInfo>().obsidianConfig.dailyNotes?.invalidFolder).toBe('.daily');
+
     const dailyRes = await testApp.app.inject({
       method: 'POST',
       url: `/api/notes/vaults/${vault.id}/capture`,
@@ -1594,26 +1604,286 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     expect(dailyRes.json<{ error: { message: string } }>().error.message).toMatch(/\.daily/);
     expect(fs.readdirSync(vault.path).filter((f) => f.endsWith('.md'))).toEqual([]);
 
-    // 2) Updating `inboxDir` to `.inbox` via PATCH is refused with HTTP 400.
-    const patchRes = await testApp.app.inject({
-      method: 'PATCH',
-      url: `/api/notes/vaults/${vault.id}`,
-      headers: authHeaders(testApp.cookie),
-      payload: { inboxDir: '.inbox' },
+    // 1b) Hidden folder inside `.obsidian/daily-notes.json` `format` (e.g. `[.journal]/YYYY-MM-DD`) -> HTTP 400 (never writes Daily/2026-11-30.md).
+    writeObsidianJson(vault.path, 'daily-notes.json', {
+      folder: 'Daily',
+      format: '[.journal]/YYYY-MM-DD',
+      template: '',
     });
-    expect(patchRes.statusCode).toBe(400);
-    expect(patchRes.json<{ error: { message: string } }>().error.message).toMatch(/\.inbox/);
-
-    // 3) Even if a legacy DB row already had `inbox_dir = '.inbox'`, capture refuses explicitly instead of writing `inbox/`.
-    testApp.db.prepare('UPDATE doc_workspaces SET inbox_dir = ? WHERE id = ?').run('.inbox', vault.id);
-    const inboxRes = await testApp.app.inject({
+    const hiddenFormatRes = await testApp.app.inject({
       method: 'POST',
       url: `/api/notes/vaults/${vault.id}/capture`,
       headers: authHeaders(testApp.cookie),
-      payload: { target: 'inbox', text: 'Should not silently redirect to inbox/' },
+      payload: { target: 'daily', text: 'Should refuse hidden format folder', timeZone: 'UTC' },
     });
-    expect(inboxRes.statusCode).toBe(400);
-    expect(inboxRes.json<{ error: { message: string } }>().error.message).toMatch(/\.inbox/);
-    expect(fs.existsSync(path.join(vault.path, 'inbox'))).toBe(false);
+    expect(hiddenFormatRes.statusCode).toBe(400);
+    expect(hiddenFormatRes.json<{ error: { message: string } }>().error.message).toMatch(/\.journal/);
+    expect(fs.existsSync(path.join(vault.path, 'Daily'))).toBe(false);
+
+    // 1c) Empty-sanitizing daily folder (`***`) and format (`[***]/YYYY-MM-DD`) -> HTTP 400.
+    writeObsidianJson(vault.path, 'daily-notes.json', {
+      folder: '***',
+      format: 'YYYY-MM-DD',
+      template: '',
+    });
+    const starsFolderDto = await testApp.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${vault.id}`,
+      headers: authHeaders(testApp.cookie),
+    });
+    expect(starsFolderDto.json<NoteVaultInfo>().obsidianConfig.dailyNotes?.invalidFolder).toBe('***');
+    const starsDailyRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { target: 'daily', text: 'Should refuse empty-sanitizing daily folder', timeZone: 'UTC' },
+    });
+    expect(starsDailyRes.statusCode).toBe(400);
+
+    writeObsidianJson(vault.path, 'daily-notes.json', {
+      folder: 'Daily',
+      format: '[***]/YYYY-MM-DD',
+      template: '',
+    });
+    const starsFormatRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { target: 'daily', text: 'Should refuse empty-sanitizing daily format', timeZone: 'UTC' },
+    });
+    expect(starsFormatRes.statusCode).toBe(400);
+
+    // 2) Updating `inboxDir` to `.inbox`, `***`, or `/` via PATCH is refused with HTTP 400.
+    for (const badInbox of ['.inbox', '***', '/']) {
+      const patchRes = await testApp.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(testApp.cookie),
+        payload: { inboxDir: badInbox },
+      });
+      expect(patchRes.statusCode).toBe(400);
+    }
+
+    // 3) Even if a legacy DB row already had `inbox_dir = '.inbox'` or `'***'`, capture refuses explicitly instead of writing `inbox/`.
+    for (const badInbox of ['.inbox', '***']) {
+      testApp.db.prepare('UPDATE doc_workspaces SET inbox_dir = ? WHERE id = ?').run(badInbox, vault.id);
+      const inboxRes = await testApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/capture`,
+        headers: authHeaders(testApp.cookie),
+        payload: { target: 'inbox', text: 'Should not silently redirect to inbox/' },
+      });
+      expect(inboxRes.statusCode).toBe(400);
+      expect(fs.existsSync(path.join(vault.path, 'inbox'))).toBe(false);
+    }
+  });
+
+  it('bounded rollback on lock_timeout returns 503 promptly and completes locked rollback in background once holder releases', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+    writeObsidianJson(vault.path, 'app.json', { attachmentFolderPath: 'Assets' });
+
+    const fixed = new Date('2026-11-30T14:00:00.000Z');
+    const dailyRel = '2026-11-30.md';
+    fs.writeFileSync(path.join(vault.path, dailyRel), '# 2026-11-30\n\nExisting\n', 'utf8');
+
+    const staged = await stageAttachment(testApp, 'stuck-lock.png', PNG_BYTES, 'image/png');
+
+    let releaseStuckHolder!: () => void;
+    const stuckGate = new Promise<void>((r) => {
+      releaseStuckHolder = r;
+    });
+    let stuckHolderPromise: Promise<void> | null = null;
+    let stuckHolderAcquired!: () => void;
+    const stuckHolderReady = new Promise<void>((r) => {
+      stuckHolderAcquired = r;
+    });
+
+    const startedAt = Date.now();
+    await expect(
+      testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        {
+          target: 'daily',
+          text: 'Will time out after landing attachment',
+          attachmentIds: [staged.attachmentId],
+          timeZone: 'UTC',
+        },
+        {
+          now: fixed,
+          prePullWaitMs: 0,
+          lockTimeoutMs: 80,
+          rollbackLockTimeoutMs: 60,
+          attachmentStaging: testApp.app.pocket.attachmentStaging,
+          principal: 'session',
+          onBeforeSave: async (attempt) => {
+            if (attempt === 0) {
+              // Mutate the file out-of-band so attempt 0 hits DocVersionConflictError
+              // AFTER the attachment has already been landed into `Assets/`, AND queue
+              // a stuck lock holder right behind attempt 0 so attempt 1 hits `lock_timeout`.
+              fs.writeFileSync(
+                path.join(vault.path, dailyRel),
+                '# 2026-11-30\n\nExisting\nExternal edit\n',
+                'utf8',
+              );
+              stuckHolderPromise = testApp.app.pocket.notesSync.withVaultWriteLock(
+                vault.id,
+                async () => {
+                  stuckHolderAcquired();
+                  await stuckGate;
+                },
+              );
+            }
+          },
+        },
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof NotesSyncError && err.code === 'lock_timeout',
+    );
+    const elapsedMs = Date.now() - startedAt;
+    // Must return promptly after lockTimeoutMs + rollbackLockTimeoutMs without hanging on the stuck holder.
+    expect(elapsedMs).toBeLessThan(1500);
+
+    // Wait until stuck holder definitely holds the lock; verify rollback did NOT mutate unlocked.
+    await stuckHolderReady;
+    const assetsDir = path.join(vault.path, 'Assets');
+    expect(fs.existsSync(assetsDir)).toBe(true);
+    expect(fs.readdirSync(assetsDir).length).toBe(1);
+
+    // Release the stuck holder -> background locked rollback executes, removes landed file, and restores staged upload!
+    releaseStuckHolder();
+    await stuckHolderPromise;
+    await testApp.app.pocket.notesVaults.waitForPendingRollbacks();
+
+    expect(fs.readdirSync(assetsDir)).toEqual([]);
+
+    // Now retrying the capture with the SAME staged attachmentId succeeds cleanly!
+    const retryRes = await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      {
+        target: 'daily',
+        text: 'Retry after background rollback succeeded',
+        attachmentIds: [staged.attachmentId],
+        timeZone: 'UTC',
+      },
+      {
+        now: fixed,
+        prePullWaitMs: 0,
+        attachmentStaging: testApp.app.pocket.attachmentStaging,
+        principal: 'session',
+      },
+    );
+    expect(retryRes.ok).toBe(true);
+    expect(retryRes.attachments).toHaveLength(1);
+    expect(fs.readdirSync(assetsDir).length).toBe(1);
+  });
+
+  it('add/add auto-merge compares raw template bytes verbatim (CRLF vs LF and trailing blank lines pause instead of dropping whitespace)', async () => {
+    const fixed = new Date('2026-11-30T19:00:00.000Z');
+
+    // 1) Local CRLF template vs remote LF file -> must pause in conflict (never silently drop CRLF).
+    {
+      const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+        templateContent: '# {{title}}\r\n\r\n## Log\r\n',
+      });
+      const desktopDailyAbs = path.join(obsidianDesktop, 'Daily', '2026-11-30.md');
+      fs.mkdirSync(path.dirname(desktopDailyAbs), { recursive: true });
+      fs.writeFileSync(desktopDailyAbs, '# 2026-11-30\n\n## Log\n\n- Desktop LF note\n', 'utf8');
+      git(obsidianDesktop, ['add', '-A']);
+      git(obsidianDesktop, ['commit', '-m', 'Desktop created LF daily note']);
+      git(obsidianDesktop, ['push', 'origin', 'main']);
+
+      const captured = await testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        { target: 'daily', text: 'Phone capture with CRLF template', timeZone: 'UTC' },
+        { now: fixed, prePullWaitMs: 0 },
+      );
+      expect(captured.syncStatus?.state).toBe('conflict');
+    }
+
+    // 2) Local template with extra trailing blank lines vs remote without them -> must pause in conflict.
+    {
+      const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+        templateContent: '# {{title}}\n\n\n',
+      });
+      const desktopDailyAbs = path.join(obsidianDesktop, 'Daily', '2026-11-30.md');
+      fs.mkdirSync(path.dirname(desktopDailyAbs), { recursive: true });
+      fs.writeFileSync(desktopDailyAbs, '# 2026-11-30\nDesktop body\n', 'utf8');
+      git(obsidianDesktop, ['add', '-A']);
+      git(obsidianDesktop, ['commit', '-m', 'Desktop created note without extra blank lines']);
+      git(obsidianDesktop, ['push', 'origin', 'main']);
+
+      const captured = await testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        { target: 'daily', text: 'Phone capture with extra template blank lines', timeZone: 'UTC' },
+        { now: fixed, prePullWaitMs: 0 },
+      );
+      expect(captured.syncStatus?.state).toBe('conflict');
+    }
+  });
+
+  it('prunes expired note_captures rows during sync sweep and on database boot (not only on insert)', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+
+    const nowMs = Date.now();
+    const expiredMs = nowMs - 8 * 24 * 60 * 60 * 1000;
+    const insertRaw = (captureId: string, createdAt: number): void => {
+      testApp.db
+        .prepare(
+          `INSERT INTO note_captures (
+            vault_id, capture_id, request_fingerprint, target, rel_path, created_locally,
+            prev_content_sha256, next_content_sha256, capture_block_json, response_json, created_at
+          ) VALUES (?, ?, ?, 'daily', '2026-11-30.md', 1, NULL, 'sha', '{"timestampLabel":"09:00","text":"old"}', '{}', ?)`,
+        )
+        .run(vault.id, captureId, 'fp', createdAt);
+    };
+
+    // 1) Periodic sync sweep prunes expired rows even when no new capture is inserted.
+    insertRaw('client:expired-sweep', expiredMs);
+    insertRaw('client:fresh-sweep', nowMs);
+    await testApp.app.pocket.notesSync.sweepDueVaults(nowMs + 2 * 60 * 60 * 1000);
+    expect(readNoteCapture(testApp.db, vault.id, 'client:expired-sweep')).toBeNull();
+    expect(readNoteCapture(testApp.db, vault.id, 'client:fresh-sweep')).not.toBeNull();
+
+    // 2) Boot-time `openDatabase` prunes expired rows immediately on restart.
+    const dbTmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-capture-prune-')));
+    cleanups.push(() => fs.rmSync(dbTmpDir, { recursive: true, force: true }));
+    const dbPath = path.join(dbTmpDir, 'pocketagent.db');
+    const firstOpen = openDatabase(dbPath);
+    try {
+      firstOpen
+        .prepare(
+          `INSERT INTO doc_workspaces (id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir)
+           VALUES ('vault-boot', 'Boot Vault', '/tmp/boot-vault', ?, 'notes', 1, 0, 'inbox')`,
+        )
+        .run(nowMs);
+      for (const [cid, ts] of [
+        ['client:expired-boot', expiredMs],
+        ['client:fresh-boot', nowMs],
+      ] as const) {
+        firstOpen
+          .prepare(
+            `INSERT INTO note_captures (
+              vault_id, capture_id, request_fingerprint, target, rel_path, created_locally,
+              prev_content_sha256, next_content_sha256, capture_block_json, response_json, created_at
+            ) VALUES ('vault-boot', ?, 'fp', 'daily', '2026-11-30.md', 1, NULL, 'sha', '{"timestampLabel":"09:00","text":"boot"}', '{}', ?)`,
+          )
+          .run(cid, ts);
+      }
+      expect(readNoteCapture(firstOpen, 'vault-boot', 'client:expired-boot')).not.toBeNull();
+    } finally {
+      firstOpen.close();
+    }
+
+    const reopened = openDatabase(dbPath);
+    try {
+      expect(readNoteCapture(reopened, 'vault-boot', 'client:expired-boot')).toBeNull();
+      expect(readNoteCapture(reopened, 'vault-boot', 'client:fresh-boot')).not.toBeNull();
+    } finally {
+      reopened.close();
+    }
   });
 });

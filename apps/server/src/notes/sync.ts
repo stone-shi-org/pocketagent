@@ -16,6 +16,7 @@ import {
 } from '@pocketagent/protocol';
 import {
   listDailyNoteCapturesForPath,
+  pruneNoteCaptures,
   readNoteVaultSync,
   updateNoteVaultSyncSettings,
   upsertNoteVaultSync,
@@ -45,6 +46,7 @@ import { isObsidianPath } from './obsidian-config.js';
 
 export const DEFAULT_SYNC_INTERVAL_SECONDS = 300;
 const DEFAULT_SWEEP_TICK_MS = 15_000;
+const CAPTURE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const GIT_LOCAL_TIMEOUT_MS = 30_000;
 const GIT_NETWORK_TIMEOUT_MS = 120_000;
 const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -329,6 +331,7 @@ export class NotesSyncService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private unsubscribes: Array<() => void> = [];
   private stopped = false;
+  private lastCapturePruneAt = 0;
 
   /** Active single-flight sync/merge promise per vault id. */
   private readonly activeOps = new Map<string, Promise<VaultSyncStatus>>();
@@ -1076,6 +1079,14 @@ export class NotesSyncService {
   /** Sweep every registered Notes vault and sync any whose interval is due (and retry deferred vaults when idle). */
   async sweepDueVaults(now = Date.now()): Promise<void> {
     if (this.stopped) return;
+    if (now - this.lastCapturePruneAt >= CAPTURE_PRUNE_INTERVAL_MS) {
+      this.lastCapturePruneAt = now;
+      try {
+        pruneNoteCaptures(this.db, now);
+      } catch (err) {
+        this.logger?.debug?.({ err }, 'periodic note_captures retention prune failed');
+      }
+    }
     const vaults = this.docWorkspaces.list('notes');
     for (const ws of vaults) {
       if (this.stopped) return;
@@ -2782,15 +2793,19 @@ export class NotesSyncService {
     if (!chain || chain.blocks.length === 0) return false;
 
     // On add/add, verify that discarding local's template header cannot lose any
-    // differing template bytes (e.g. `{{time}}` or a divergent template): every
-    // non-empty local template prefix must already match the start of `remoteText`.
+    // differing template bytes (including CRLF vs LF, BOM, or trailing blank
+    // lines): every raw byte of any non-empty local template prefix must already
+    // appear verbatim at the start of `remoteText`.
     if (baseSha256 === null) {
       if (chain.localTemplatePrefix !== null) {
-        const localTplNorm = chain.localTemplatePrefix.replace(/\r\n?/g, '\n').trimEnd();
-        if (localTplNorm.length > 0) {
-          const remoteNorm = remoteText.replace(/\r\n?/g, '\n');
-          const prefixMatches =
-            remoteNorm === localTplNorm || remoteNorm.startsWith(`${localTplNorm}\n`);
+        const localTpl = chain.localTemplatePrefix;
+        if (localTpl.length > 0) {
+          const endsWithLineBreak = localTpl.endsWith('\n') || localTpl.endsWith('\r');
+          const prefixMatches = endsWithLineBreak
+            ? remoteText.startsWith(localTpl)
+            : remoteText === localTpl ||
+              remoteText.startsWith(`${localTpl}\n`) ||
+              remoteText.startsWith(`${localTpl}\r\n`);
           if (!prefixMatches) {
             return false;
           }

@@ -10,6 +10,9 @@ import {
   resolveInboxCaptureFolder,
   resolveLocalDateParts,
   sanitizeNoteFilenameSegment,
+  validateCaptureFolderPath,
+  validateDailyNoteDestination,
+  validateInboxCaptureFolder,
   type LocalDateParts,
 } from '@pocketagent/protocol';
 
@@ -307,6 +310,48 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
       expect(findDisallowedFolderSegment('/')).toBeNull();
       expect(findDisallowedFolderSegment('.')).toBeNull();
       expect(findDisallowedFolderSegment('Inbox: phone')).toBeNull();
+
+      // Segments consisting solely of OS-forbidden/control/dot/whitespace chars sanitize to empty.
+      expect(sanitizeNoteFilenameSegment('***')).toBe('');
+      expect(sanitizeNoteFilenameSegment('???')).toBe('');
+      expect(sanitizeNoteFilenameSegment('\u0001\u0002')).toBe('');
+      expect(sanitizeNoteFilenameSegment('---')).toBe('---');
+      expect(sanitizeNoteFilenameSegment('Inbox: phone')).toBe('Inbox- phone');
+
+      // Shared folder and daily-format validators refuse hidden segments AND empty-sanitizing names.
+      expect(validateCaptureFolderPath('***', { allowEmpty: false })).toEqual({
+        ok: false,
+        reason: 'empty_segment',
+        segment: '***',
+      });
+      expect(validateCaptureFolderPath('/', { allowEmpty: true })).toEqual({
+        ok: true,
+        segments: [],
+        folder: '',
+      });
+      expect(validateInboxCaptureFolder('***').ok).toBe(false);
+      expect(validateInboxCaptureFolder('.inbox').ok).toBe(false);
+      expect(validateInboxCaptureFolder('/').ok).toBe(false);
+      expect(validateInboxCaptureFolder('Inbox: phone')).toEqual({ ok: true, folder: 'Inbox- phone' });
+
+      const hiddenFormat = validateDailyNoteDestination(
+        { folder: 'Daily', format: '[.journal]/YYYY-MM-DD', template: '' },
+        sampleParts,
+      );
+      expect(hiddenFormat.ok).toBe(false);
+      if (!hiddenFormat.ok) expect(hiddenFormat.error).toMatch(/\.journal/);
+
+      const emptyFormatSeg = validateDailyNoteDestination(
+        { folder: 'Daily', format: '[***]/YYYY-MM-DD', template: '' },
+        sampleParts,
+      );
+      expect(emptyFormatSeg.ok).toBe(false);
+
+      const emptyDailyFolder = validateDailyNoteDestination(
+        { folder: '***', format: 'YYYY-MM-DD', template: '' },
+        sampleParts,
+      );
+      expect(emptyDailyFolder.ok).toBe(false);
     });
 
     it('formats inbox note content cleanly for text + embeds', () => {
