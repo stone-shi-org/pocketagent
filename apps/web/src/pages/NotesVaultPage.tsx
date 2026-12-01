@@ -71,6 +71,7 @@ import {
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import {
   clearStashedDraft,
+  clearStashedDraftIfMatches,
   decideDiskSyncReconcile,
   decideLeaveNoteAction,
   executeExternalNoteNavigation,
@@ -78,6 +79,7 @@ import {
   flushPendingDraftOnUnmount,
   handleBeforeUnloadGuard,
   readStashedDraft,
+  reconcileSettledSaveAfterUnmount,
   type UnsavedEditorSnapshot,
 } from '../notes/unsaved-guard.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
@@ -114,7 +116,9 @@ interface Props {
   onOpenSession?: (sessionId: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
   /** Desktop tab-strip close guard so closing a vault tab flushes or confirms unsaved/conflict drafts. */
-  onRegisterCloseGuard?: (guard: ((forceClose: () => void, focusTab: () => void) => void) | null) => void;
+  onRegisterCloseGuard?: (
+    guard: ((forceClose: () => void, focusTab: () => void) => Promise<boolean>) | null,
+  ) => void;
   onBack: () => void;
   onApiError: (error: unknown) => void;
 }
@@ -319,6 +323,7 @@ export function NotesVaultPage({
   onSelectNoteRef.current = onSelectNote;
   const externalNavSeqRef = useRef(0);
   const unmountedRef = useRef(false);
+  const pageHideFlushPromiseRef = useRef<Promise<unknown> | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -519,9 +524,21 @@ export function NotesVaultPage({
             baseVersion,
           });
           saveSucceeded = true;
-          clearStashedDraft(vaultId, targetPath);
-          // Only update state if we're still on the same note.
-          if (activePathRef.current === targetPath) {
+          // Clear the recovery stash ONLY if it matches `contentToSave` (never
+          // wiping newer edits typed mid-save before an unguarded unmount), and
+          // if the page already unmounted with trailing edits, chain one final save.
+          void reconcileSettledSaveAfterUnmount({
+            vaultId,
+            path: targetPath,
+            savedContent: contentToSave,
+            savedVersion: res.version,
+            latestDraft: draftRef.current,
+            unmounted: unmountedRef.current,
+            saveFollowUp: (payload) => api.saveNote(vaultId, payload),
+            onApiError,
+          });
+          // Only update state if we're still on the same note and still mounted.
+          if (!unmountedRef.current && activePathRef.current === targetPath) {
             versionRef.current = res.version;
             savedContentRef.current = contentToSave;
             conflictRef.current = false;
@@ -858,6 +875,16 @@ export function NotesVaultPage({
   const syncActiveNoteWithDisk = useCallback(async () => {
     const targetPath = activePathRef.current;
     if (!targetPath || !isMarkdownPath(targetPath)) return;
+    // Wait briefly for any in-flight `pagehide` keepalive save to commit before
+    // reading disk on bfcache restore, preventing a false conflict race.
+    const pendingPageHide = pageHideFlushPromiseRef.current;
+    if (pendingPageHide) {
+      await Promise.race([
+        pendingPageHide.catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 2_000)),
+      ]);
+      if (activePathRef.current !== targetPath) return;
+    }
     if (inFlightSaveRef.current) {
       deferredActiveEventsRef.current.push({
         type: 'vault_resync',
@@ -883,7 +910,7 @@ export function NotesVaultPage({
       if (reconcile.kind === 'unchanged') return;
       if (reconcile.kind === 'mark_saved_matches_disk') {
         cancelDebounce();
-        clearStashedDraft(vaultId, targetPath);
+        clearStashedDraftIfMatches(vaultId, targetPath, latest.content);
         versionRef.current = latest.version;
         savedContentRef.current = latest.content;
         conflictRef.current = false;
@@ -1124,23 +1151,24 @@ export function NotesVaultPage({
    * - Active conflict draft: prompts for explicit confirmation before discarding.
    */
   const guardBeforeLeavingNote = useCallback(
-    async (title: string, proceed: () => void | Promise<void>): Promise<void> => {
+    async (title: string, proceed: () => void | Promise<void>): Promise<boolean> => {
       const decision = decideLeaveNoteAction(currentUnsavedSnapshot());
       if (decision.kind === 'proceed') {
         await proceed();
-        return;
+        return true;
       }
       if (decision.kind === 'confirm_discard_conflict') {
         setPendingLeaveAction({ ...buildDiscardLeaveDialog(title), run: proceed });
-        return;
+        return false;
       }
       cancelDebounce();
       const ok = await runSave();
       if (!ok) {
         setPendingLeaveAction({ ...buildDiscardLeaveDialog(title), run: proceed });
-        return;
+        return false;
       }
       await proceed();
+      return true;
     },
     [buildDiscardLeaveDialog, cancelDebounce, currentUnsavedSnapshot, runSave],
   );
@@ -1160,7 +1188,7 @@ export function NotesVaultPage({
       if (decideLeaveNoteAction(currentUnsavedSnapshotRef.current()).kind !== 'proceed') {
         focusTab();
       }
-      void guardBeforeLeavingNoteRef.current('Discard unsaved conflict edits?', forceClose);
+      return guardBeforeLeavingNoteRef.current('Discard unsaved conflict edits?', forceClose);
     });
     return () => register(null);
   }, []);
@@ -1175,10 +1203,31 @@ export function NotesVaultPage({
       handleBeforeUnloadGuard(currentUnsavedSnapshot(), e);
     };
     const onPageHide = (): void => {
-      flushPendingDraftOnPageHide(currentUnsavedSnapshot(), {
+      const pending = flushPendingDraftOnPageHide(currentUnsavedSnapshot(), {
         cancelDebounce,
-        saveKeepalive: (payload) => api.saveNote(vaultId, payload, { keepalive: true }),
+        saveKeepalive: async (payload) => {
+          const res = await api.saveNote(vaultId, payload, { keepalive: true });
+          // If the page stayed alive in bfcache and the keepalive save committed,
+          // keep local refs in sync so returning via `pageshow` never conflicts.
+          if (activePathRef.current === payload.path) {
+            versionRef.current = res.version;
+            if (draftRef.current === payload.content) {
+              savedContentRef.current = payload.content;
+              setSaveState('saved');
+            }
+          }
+          clearStashedDraftIfMatches(vaultId, payload.path, payload.content);
+          return res;
+        },
       });
+      if (pending) {
+        pageHideFlushPromiseRef.current = pending;
+        void pending.finally(() => {
+          if (pageHideFlushPromiseRef.current === pending) {
+            pageHideFlushPromiseRef.current = null;
+          }
+        });
+      }
     };
     const onPageShow = (e: PageTransitionEvent): void => {
       if (e.persisted) {
@@ -1262,6 +1311,14 @@ export function NotesVaultPage({
       cancelDebounce,
       saveNormal: (payload) => api.saveNote(vaultId, payload),
       onApiError,
+      onDraftPreserved: (reason) => {
+        console.warn(`[NotesVaultPage] Preserved unsaved draft in sessionStorage (${reason}).`);
+      },
+      onStashFailed: (reason) => {
+        console.warn(
+          `[NotesVaultPage] Could not preserve unsaved draft in sessionStorage (${reason}); browser storage quota may be full.`,
+        );
+      },
     });
   };
   useEffect(() => {

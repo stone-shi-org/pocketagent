@@ -4583,7 +4583,13 @@ These are load-bearing. Several were bugs first.
   `409 version_conflict` with structured `conflict.actorLabel`. Folder deletes allow disposable
   OS metadata regular files (`.DS_Store`, `Thumbs.db`), snapshot every regular file before
   unlinking only the inspected files, and remove subdirectories bottom-up with non-recursive
-  `fs.rmdirSync` so concurrently created files are never silently destroyed. Every server `git`
+  `fs.rmdirSync` so concurrently created files are never silently destroyed. Protected-metadata
+  hard-refusal (`.git/`, `.obsidian/`, `.worktrees/`, `.pocketagent*`) applies across all
+  registered document workspaces and Notes vaults (from any chat and from any parent-folder
+  search); plain code project folders (not registered as a doc workspace or Notes vault) still
+  permit direct `read_file`/`list_dir`/`grep_files` targeting their own `.git/` when working on a
+  code repo, while recursive `grep_files`/`find_files` exclude `.git/` by default to keep search
+  output focused on source files. Every server `git`
   subprocess routes exclusively through `apps/server/src/git/safe-git.ts` (`SAFE_GIT_CONFIG_ARGS`
   always prepended). Asserted in `apps/server/tests/notes-vaults.test.ts`,
   `apps/server/tests/obsidian-config.test.ts`, and `apps/server/tests/safe-git.test.ts`.

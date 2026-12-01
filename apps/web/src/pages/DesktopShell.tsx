@@ -408,12 +408,16 @@ export function DesktopShell({
 
   // Per-tab close guards (used by `NotesVaultPage` to flush unsaved edits or
   // prompt before discarding a conflict draft when closing a vault tab via `×`).
+  // Returns `true` if the tab closed, or `false` if paused on a confirmation dialog.
   const tabCloseGuardsRef = useRef(
-    new Map<string, (forceClose: () => void, focusTab: () => void) => void>(),
+    new Map<string, (forceClose: () => void, focusTab: () => void) => Promise<boolean>>(),
   );
 
   const registerTabCloseGuard = useCallback(
-    (tabId: string, guard: ((forceClose: () => void, focusTab: () => void) => void) | null) => {
+    (
+      tabId: string,
+      guard: ((forceClose: () => void, focusTab: () => void) => Promise<boolean>) | null,
+    ) => {
       if (guard) tabCloseGuardsRef.current.set(tabId, guard);
       else tabCloseGuardsRef.current.delete(tabId);
     },
@@ -447,12 +451,10 @@ export function DesktopShell({
     [onNavigate, navOn],
   );
 
-  /** Removes a tab from the strip only — never an API call, so the session
-      underneath keeps running exactly as it would if the strip did not exist.
-      Tabs with an active close guard (e.g. an unsaved/conflicted note) are
-      focused and allowed to flush or confirm before removal. */
-  const closeTab = useCallback(
-    (id: string) => {
+  /** Closes one tab, awaiting its close guard when present and returning whether
+      the tab actually closed (false when paused on a Discard confirmation dialog). */
+  const closeTabAsync = useCallback(
+    async (id: string): Promise<boolean> => {
       const guard = tabCloseGuardsRef.current.get(id);
       if (guard) {
         const focusTab = (): void => {
@@ -463,12 +465,23 @@ export function DesktopShell({
             navOn(targetTab.hostId, targetTab.route);
           }
         };
-        guard(() => forceCloseTab(id), focusTab);
-        return;
+        return guard(() => forceCloseTab(id), focusTab);
       }
       forceCloseTab(id);
+      return true;
     },
     [forceCloseTab, navOn],
+  );
+
+  /** Removes a tab from the strip only — never an API call, so the session
+      underneath keeps running exactly as it would if the strip did not exist.
+      Tabs with an active close guard (e.g. an unsaved/conflicted note) are
+      focused and allowed to flush or confirm before removal. */
+  const closeTab = useCallback(
+    (id: string) => {
+      void closeTabAsync(id);
+    },
+    [closeTabAsync],
   );
 
   const reorderTabs = useCallback((orderedIds: string[]) => {
@@ -476,29 +489,33 @@ export function DesktopShell({
     dispatch({ type: 'reorder', orderedIds });
   }, []);
 
-  /** Closes every open tab. A plain loop over `closeTab` is safe to call
-      repeatedly in the same tick: each call reads and writes `openTabsRef`/
-      `routeRef` synchronously, so it always sees the previous call's result
-      rather than a stale render (see `closeTab`'s own comment). Snapshotting
-      `openTabsRef.current` once, up front, means the loop closes exactly the
-      tabs open when the menu action fired, not whatever `closeTab` leaves
-      behind as it goes. */
+  /** Closes every open tab sequentially. Stops at the first guarded tab that
+      pauses on a Discard confirmation dialog so that tab stays focused with its
+      prompt visible rather than being hidden behind a later tab. */
   const closeAllTabs = useCallback(() => {
-    for (const tab of openTabsRef.current) closeTab(tab.id);
-  }, [closeTab]);
+    const snapshot = [...openTabsRef.current];
+    void (async () => {
+      for (const tab of snapshot) {
+        const closed = await closeTabAsync(tab.id);
+        if (!closed) break;
+      }
+    })();
+  }, [closeTabAsync]);
 
-  /** Closes every open tab except `keepId`. No special-cased navigation
-      needed: `closeTab`'s own "fall back to a neighbor" behavior cascades
-      the active tab forward through the list as each one closes, and since
-      `keepId` is never among the ids closed here, it's always the tab left
-      standing by the time the loop finishes. */
+  /** Closes every open tab except `keepId`, stopping if a guarded tab pauses
+      on a Discard confirmation dialog so that prompt stays visible. */
   const closeOtherTabs = useCallback(
     (keepId: string) => {
-      for (const tab of openTabsRef.current) {
-        if (tab.id !== keepId) closeTab(tab.id);
-      }
+      const snapshot = [...openTabsRef.current];
+      void (async () => {
+        for (const tab of snapshot) {
+          if (tab.id === keepId) continue;
+          const closed = await closeTabAsync(tab.id);
+          if (!closed) break;
+        }
+      })();
     },
-    [closeTab],
+    [closeTabAsync],
   );
 
   /** A single click on a project-tree row: shows the chat without

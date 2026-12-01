@@ -939,9 +939,20 @@ describe('Notes Vaults (PA-188)', () => {
     fs.writeFileSync(path.join(vaultB.path, '.worktrees', 'wt1', 'draft.md'), 'CROSS_WS_SECRET_WORKTREE');
     fs.mkdirSync(path.join(vaultB.path, '.pocketagent-internal'), { recursive: true });
     fs.writeFileSync(path.join(vaultB.path, '.pocketagent-internal', 'state.txt'), 'CROSS_WS_SECRET_INTERNAL');
-    fs.writeFileSync(path.join(vaultB.path, '.gitignore'), 'IgnoredDir/\n');
+    fs.writeFileSync(path.join(vaultB.path, '.gitignore'), 'IgnoredDir/\nIgnored-2024-x/\n');
     fs.mkdirSync(path.join(vaultB.path, 'IgnoredDir'), { recursive: true });
     fs.writeFileSync(path.join(vaultB.path, 'IgnoredDir', 'ignored.md'), 'CROSS_WS_SECRET_IGNORED');
+    // Round-4 Should Fix #1: folder containing `-<digits>-` must never misparse in `grep_files`.
+    fs.mkdirSync(path.join(vaultB.path, 'Ignored-2024-x'), { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultB.path, 'Ignored-2024-x', 'secret.md'),
+      'line1\nCROSS_WS_SECRET_DASH_DIGITS\nline3\n',
+    );
+    fs.mkdirSync(path.join(vaultB.path, 'Notes-2024-x'), { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultB.path, 'Notes-2024-x', 'visible.md'),
+      'before context\nCROSS_WS_PUBLIC_DASH_DIGITS\nafter context\n',
+    );
     fs.mkdirSync(path.join(vaultB.path, 'NotesFolder'), { recursive: true });
     fs.writeFileSync(path.join(vaultB.path, 'NotesFolder', 'public.md'), '# Public CROSS_WS_PUBLIC_MARKER\n');
 
@@ -1015,14 +1026,19 @@ describe('Notes Vaults (PA-188)', () => {
     expect(findRes.output).not.toContain('/.worktrees');
     expect(findRes.output).not.toContain('/IgnoredDir');
 
-    const grepRes = await runTool('grep_files', { path: vaultB.path, pattern: 'CROSS_WS_' }, depsAttachedToA);
+    const grepRes = await runTool('grep_files', { path: vaultB.path, pattern: 'CROSS_WS_', context: 1 }, depsAttachedToA);
     expect(grepRes.isError).toBe(false);
     expect(grepRes.output).toContain('CROSS_WS_PUBLIC_MARKER');
+    expect(grepRes.output).toContain('CROSS_WS_PUBLIC_DASH_DIGITS');
+    expect(grepRes.output).toContain('Notes-2024-x/visible.md:2:CROSS_WS_PUBLIC_DASH_DIGITS');
+    expect(grepRes.output).toContain('Notes-2024-x/visible.md-1-before context');
+    expect(grepRes.output).not.toContain('\0');
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_GIT_TOKEN');
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_OBSIDIAN');
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_WORKTREE');
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
     expect(grepRes.output).not.toContain('CROSS_WS_SECRET_IGNORED');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_DASH_DIGITS');
 
     // Regression (Round-3 Must Fix #1): register the parent folder (`rootsDir`) as a project
     // workspace; running `grep_files` or `find_files` from that parent folder with
@@ -1045,12 +1061,15 @@ describe('Notes Vaults (PA-188)', () => {
         expect(parentGrep.isError).toBe(false);
         if (filePattern === '*') {
           expect(parentGrep.output).toContain('CROSS_WS_PUBLIC_MARKER');
+          expect(parentGrep.output).toContain('CROSS_WS_PUBLIC_DASH_DIGITS');
         }
+        expect(parentGrep.output).not.toContain('\0');
         expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_GIT_TOKEN');
         expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_OBSIDIAN');
         expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_WORKTREE');
         expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
         expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_IGNORED');
+        expect(parentGrep.output).not.toContain('CROSS_WS_SECRET_DASH_DIGITS');
       }
       const parentFind = await runTool('find_files', { path: rootsDir, namePattern: '*' }, activeDeps);
       expect(parentFind.isError).toBe(false);
@@ -1082,16 +1101,19 @@ describe('Notes Vaults (PA-188)', () => {
         for (const searchRoot of [vaultB.path, rootsDir]) {
           const fallbackGrep = await runTool(
             'grep_files',
-            { path: searchRoot, pattern: 'CROSS_WS_', filePattern: '*' },
+            { path: searchRoot, pattern: 'CROSS_WS_', filePattern: '*', context: 1 },
             depsAttachedToA,
           );
           expect(fallbackGrep.isError).toBe(false);
           expect(fallbackGrep.output).toContain('CROSS_WS_PUBLIC_MARKER');
+          expect(fallbackGrep.output).toContain('CROSS_WS_PUBLIC_DASH_DIGITS');
+          expect(fallbackGrep.output).not.toContain('\0');
           expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_GIT_TOKEN');
           expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_OBSIDIAN');
           expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_WORKTREE');
           expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
           expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_IGNORED');
+          expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_DASH_DIGITS');
         }
         expect(fs.existsSync(grepRanMarker)).toBe(true);
       } finally {
@@ -1340,13 +1362,107 @@ describe('Notes Vaults (PA-188)', () => {
     expect(saved.size).toBe(Buffer.byteLength(updatedBody, 'utf8'));
     expect(fs.readFileSync(path.join(vault.path, 'Huge.md'), 'utf8')).toBe(updatedBody);
 
+    // Round-4 Nit #1: A ~4.5 MiB note dense with `\n` expands to ~9 MiB in JSON escaping;
+    // must still succeed under the 12 MiB Fastify bodyLimit.
+    const escapedHeavyBody = '\n'.repeat(4_500_000);
+    const escapedHeavyRes = await put(`/api/notes/vaults/${vault.id}/note`, {
+      path: 'Huge.md',
+      content: escapedHeavyBody,
+      baseVersion: saved.version,
+    });
+    expect(escapedHeavyRes.statusCode).toBe(200);
+    const savedHeavy = escapedHeavyRes.json<SaveNoteResponse>();
+    expect(savedHeavy.size).toBe(Buffer.byteLength(escapedHeavyBody, 'utf8'));
+    expect(fs.readFileSync(path.join(vault.path, 'Huge.md'), 'utf8')).toBe(escapedHeavyBody);
+
     // Notes exceeding the 5 MiB editable cap return a clean 400 validation error.
     const oversizedBody = 'X'.repeat(5 * 1024 * 1024 + 1024);
     const oversizedRes = await put(`/api/notes/vaults/${vault.id}/note`, {
       path: 'Huge.md',
       content: oversizedBody,
-      baseVersion: saved.version,
+      baseVersion: savedHeavy.version,
     });
     expect(oversizedRes.statusCode).toBe(400);
+  });
+
+  it('checks all containing workspaces in createSearchFilter when a vault is nested inside an earlier outer doc workspace (Round-4 Should Fix #2)', async () => {
+    // Register the outer doc workspace FIRST so it precedes the inner vault in `list()`.
+    const outerDir = path.join(rootsDir, 'outer-doc-ws');
+    fs.mkdirSync(outerDir, { recursive: true });
+    fs.writeFileSync(path.join(outerDir, 'outer.md'), '# Outer NESTED_OUTER_PUBLIC\n');
+    const outerWs = t.context.docWorkspaces.create({ name: 'Outer Docs', path: outerDir });
+    await t.context.workspaces.add(outerDir);
+
+    // Create a Notes vault NESTED inside the outer doc workspace.
+    const innerVaultRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Inner Nested Vault',
+      parentDir: outerDir,
+      folderName: 'inner-vault',
+    });
+    expect(innerVaultRes.statusCode).toBe(201);
+    const innerVault = innerVaultRes.json<NoteVaultInfo>();
+
+    fs.appendFileSync(path.join(innerVault.path, '.git', 'config'), '\n# NESTED_VAULT_SECRET_GIT\n');
+    fs.writeFileSync(path.join(innerVault.path, '.gitignore'), 'Private-2024-1/\n');
+    fs.mkdirSync(path.join(innerVault.path, 'Private-2024-1'), { recursive: true });
+    fs.writeFileSync(
+      path.join(innerVault.path, 'Private-2024-1', 'secret.md'),
+      'NESTED_VAULT_SECRET_GITIGNORED\n',
+    );
+    fs.writeFileSync(path.join(innerVault.path, 'Public.md'), '# Public NESTED_VAULT_PUBLIC_OK\n');
+
+    // `findContainingWorkspace` must resolve files inside `inner-vault` to the deepest workspace (`innerVault`).
+    const contained = t.context.docWorkspaces.findContainingWorkspace(path.join(innerVault.path, 'Public.md'));
+    expect(contained?.workspace.id).toBe(innerVault.id);
+
+    // `createSearchFilter` from outerDir must check BOTH outerWs and innerVault (not short-circuit on outerWs).
+    const filter = t.context.docWorkspaces.createSearchFilter(outerDir);
+    expect(filter.containingWorkspace?.id).toBe(outerWs.id);
+    expect(filter.shouldExclude(path.join(innerVault.path, 'Private-2024-1', 'secret.md'), false)).toBe(true);
+    expect(filter.shouldExclude(path.join(innerVault.path, 'Public.md'), false)).toBe(false);
+
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chat = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Outer Chat',
+      docWorkspaceId: outerWs.id,
+    });
+    const outerDeps: PlannerToolDeps = {
+      sessions: t.context.sessions,
+      agents: t.context.agents,
+      workspaces: t.context.workspaces,
+      plannerWorkspaces: t.context.plannerWorkspaces,
+      docWorkspaces: t.context.docWorkspaces,
+      memory: t.context.memory,
+      historyDeps: t.context.historyDeps,
+      workspaceId: plannerWs.id,
+      workspacePath: plannerWs.path,
+      docWorkspaceId: outerWs.id,
+      docWorkspacePath: outerWs.path,
+      plannerChatId: chat.id,
+      plannerTurnId: 'turn-nested-1',
+      searchIntegration: TOOL_INTEGRATION_DISABLED,
+      fetchIntegration: TOOL_INTEGRATION_DISABLED,
+      jiraIntegration: TOOL_INTEGRATION_DISABLED,
+      confluenceIntegration: TOOL_INTEGRATION_DISABLED,
+    };
+
+    for (const root of [outerDir, innerVault.path]) {
+      const grepRes = await runTool(
+        'grep_files',
+        { path: root, pattern: 'NESTED_', filePattern: '*' },
+        outerDeps,
+      );
+      expect(grepRes.isError).toBe(false);
+      expect(grepRes.output).toContain('NESTED_VAULT_PUBLIC_OK');
+      expect(grepRes.output).not.toContain('NESTED_VAULT_SECRET_GITIGNORED');
+      expect(grepRes.output).not.toContain('NESTED_VAULT_SECRET_GIT');
+
+      const findRes = await runTool('find_files', { path: root, namePattern: '*' }, outerDeps);
+      expect(findRes.isError).toBe(false);
+      expect(findRes.output).toContain('Public.md');
+      expect(findRes.output).not.toContain('Private-2024-1');
+    }
   });
 });

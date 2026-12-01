@@ -1032,6 +1032,7 @@ export class DocWorkspaceService {
   } {
     const searchRoot = path.resolve(realSearchRoot);
     let containingWorkspace: DocWorkspace | null = null;
+    let containingWorkspaceDepth = -1;
     const relevant: Array<{
       workspace: DocWorkspace;
       realRoot: string;
@@ -1047,8 +1048,9 @@ export class DocWorkspaceService {
       }
       const searchInsideWs = isContained(wsRealRoot, searchRoot);
       const wsInsideSearch = !searchInsideWs && isContained(searchRoot, wsRealRoot);
-      if (searchInsideWs && !containingWorkspace) {
+      if (searchInsideWs && wsRealRoot.length > containingWorkspaceDepth) {
         containingWorkspace = ws;
+        containingWorkspaceDepth = wsRealRoot.length;
       }
       if (searchInsideWs || wsInsideSearch) {
         relevant.push({
@@ -1058,6 +1060,8 @@ export class DocWorkspaceService {
         });
       }
     }
+    // Check deepest workspace roots first (e.g. a vault nested inside an outer doc workspace).
+    relevant.sort((a, b) => b.realRoot.length - a.realRoot.length);
 
     return {
       containingWorkspace,
@@ -1065,27 +1069,27 @@ export class DocWorkspaceService {
       shouldExclude: (candidateAbsPath: string, isDir?: boolean): boolean => {
         if (relevant.length === 0) return false;
         const resolved = path.resolve(candidateAbsPath);
+        let resolvedIsDir = isDir;
         for (const entry of relevant) {
           if (!isContained(entry.realRoot, resolved)) continue;
           const rel = path.relative(entry.realRoot, resolved).split(path.sep).filter(Boolean).join('/');
-          // The vault/workspace root directory itself stays visible when listing its parent folder.
-          if (!rel) return false;
+          // The vault/workspace root directory itself stays visible when listing its parent folder,
+          // unless an outer containing workspace ignores it.
+          if (!rel) continue;
           const parts = rel.split('/');
           if (parts.some((p) => isProtectedMetadataSegment(p) || isIgnoredEntryName(p))) {
             return true;
           }
-          let entryIsDir = isDir;
-          if (entryIsDir === undefined) {
+          if (resolvedIsDir === undefined) {
             try {
-              entryIsDir = fs.lstatSync(resolved).isDirectory();
+              resolvedIsDir = fs.lstatSync(resolved).isDirectory();
             } catch {
-              entryIsDir = false;
+              resolvedIsDir = false;
             }
           }
-          if (entry.isGitIgnored(rel, entryIsDir)) {
+          if (entry.isGitIgnored(rel, resolvedIsDir)) {
             return true;
           }
-          return false;
         }
         return false;
       },
@@ -1698,6 +1702,7 @@ export class DocWorkspaceService {
     const candidates = restrictedWorkspaceId
       ? [this.get(restrictedWorkspaceId)].filter((w): w is DocWorkspace => w !== null)
       : this.list();
+    let best: { workspace: DocWorkspace; realRoot: string; relPath: string; realTarget: string } | null = null;
     for (const ws of candidates) {
       let realRoot: string;
       try {
@@ -1705,12 +1710,12 @@ export class DocWorkspaceService {
       } catch {
         continue;
       }
-      if (isContained(realRoot, realTarget)) {
+      if (isContained(realRoot, realTarget) && (!best || realRoot.length > best.realRoot.length)) {
         const relPath = path.relative(realRoot, realTarget).split(path.sep).filter(Boolean).join('/');
-        return { workspace: ws, realRoot, relPath, realTarget };
+        best = { workspace: ws, realRoot, relPath, realTarget };
       }
     }
-    return null;
+    return best;
   }
 
   /**
@@ -1743,6 +1748,13 @@ export class DocWorkspaceService {
     const candidates = restrictedWorkspaceId
       ? [this.get(restrictedWorkspaceId)].filter((w): w is DocWorkspace => w !== null)
       : this.list();
+    let best: {
+      workspace: DocWorkspace;
+      realRoot: string;
+      relPath: string;
+      realTarget: string;
+      exists: boolean;
+    } | null = null;
     for (const ws of candidates) {
       let realRoot: string;
       try {
@@ -1750,13 +1762,17 @@ export class DocWorkspaceService {
       } catch {
         continue;
       }
-      if (isContained(realRoot, realAncestor) && isContained(realRoot, candidateTarget)) {
+      if (
+        isContained(realRoot, realAncestor) &&
+        isContained(realRoot, candidateTarget) &&
+        (!best || realRoot.length > best.realRoot.length)
+      ) {
         const relPath = path.relative(realRoot, candidateTarget).split(path.sep).filter(Boolean).join('/');
         if (!relPath) continue;
-        return { workspace: ws, realRoot, relPath, realTarget: candidateTarget, exists: fs.existsSync(candidateTarget) };
+        best = { workspace: ws, realRoot, relPath, realTarget: candidateTarget, exists: fs.existsSync(candidateTarget) };
       }
     }
-    return null;
+    return best;
   }
 
   // ---- Version Blob Store & Availability (PA-143) ---------------------------

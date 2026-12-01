@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   canUseKeepalive,
   clearStashedDraft,
+  clearStashedDraftIfMatches,
   decideDiskSyncReconcile,
   decideExternalNavigationAction,
   decideLeaveNoteAction,
@@ -14,6 +15,7 @@ import {
   pageHideFlushPayload,
   pendingFlushPayload,
   readStashedDraft,
+  reconcileSettledSaveAfterUnmount,
   shouldPromptBeforeUnload,
   stashUnsavedDraft,
   unmountFlushPayload,
@@ -213,23 +215,47 @@ describe('unsaved-guard (PA-188)', () => {
     });
   });
 
-  it('pagehide sends keepalive only on actual unload when non-conflicted, idle, and <= 60 KiB', () => {
-    const saveKeepalive = vi.fn(async () => undefined);
+  it('pagehide sends keepalive only on actual unload when non-conflicted, idle, and <= 60 KiB and returns its promise', async () => {
+    let resolveKeepalive!: () => void;
+    let settled = false;
+    const saveKeepalive = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveKeepalive = () => {
+            settled = true;
+            resolve();
+          };
+        }),
+    );
     const cancelDebounce = vi.fn();
 
-    // Under 60 KiB: fires keepalive
-    expect(
-      flushPendingDraftOnPageHide(snap({ draft: 'small edit' }), {
-        cancelDebounce,
-        saveKeepalive,
-      }),
-    ).toBe(true);
+    // Under 60 KiB: fires keepalive and returns an awaitable promise so bfcache pageshow can wait on it
+    const pending = flushPendingDraftOnPageHide(snap({ draft: 'small edit' }), {
+      cancelDebounce,
+      saveKeepalive,
+    });
+    expect(pending).not.toBeNull();
+    expect(settled).toBe(false);
     expect(saveKeepalive).toHaveBeenCalledTimes(1);
     expect(saveKeepalive).toHaveBeenCalledWith({
       path: 'Notes/Daily.md',
       content: 'small edit',
       baseVersion: 'v1',
     });
+    resolveKeepalive();
+    await pending;
+    expect(settled).toBe(true);
+
+    // Rejected keepalive still resolves cleanly without unhandled rejection
+    const failingSave = vi.fn(async () => {
+      throw new Error('network closed');
+    });
+    const failedPending = flushPendingDraftOnPageHide(snap({ draft: 'small edit' }), {
+      cancelDebounce,
+      saveKeepalive: failingSave,
+    });
+    expect(failedPending).not.toBeNull();
+    await expect(failedPending).resolves.toBeUndefined();
 
     // Over 60 KiB: skipped rather than silently rejected by Chromium's 64 KiB cap
     saveKeepalive.mockClear();
@@ -241,7 +267,7 @@ describe('unsaved-guard (PA-188)', () => {
         cancelDebounce,
         saveKeepalive,
       }),
-    ).toBe(false);
+    ).toBeNull();
     expect(saveKeepalive).not.toHaveBeenCalled();
 
     // In-flight save or conflict: skipped
@@ -392,5 +418,158 @@ describe('unsaved-guard (PA-188)', () => {
         { version: 'v2', content: 'newer' },
       ),
     ).toEqual({ kind: 'reload_clean' });
+  });
+
+  it('never loses edits typed during an in-flight save when unmounting before the save settles (Round-4 Must Fix #1)', async () => {
+    const storage = makeMemoryStorage();
+
+    // Step 1: Save of "A" is in flight; user types "B" ("AB") and unmounts immediately.
+    const onDraftPreserved = vi.fn();
+    await flushPendingDraftOnUnmount(
+      snap({ draft: 'AB', savedContent: 'hello', version: 'v1', inFlightSave: true }),
+      {
+        vaultId: 'v-race',
+        storage,
+        cancelDebounce: vi.fn(),
+        saveNormal: vi.fn(async () => undefined),
+        onApiError: vi.fn(),
+        onDraftPreserved,
+      },
+    );
+    expect(onDraftPreserved).toHaveBeenCalledWith('in_flight_save');
+    expect(readStashedDraft('v-race', 'Notes/Daily.md', storage)?.content).toBe('AB');
+
+    // Step 2: Earlier save "A" settles with version "v2".
+    // `clearStashedDraftIfMatches(..., 'A')` MUST NOT wipe the newer stashed draft "AB"!
+    expect(clearStashedDraftIfMatches('v-race', 'Notes/Daily.md', 'A', storage)).toBe(false);
+    expect(readStashedDraft('v-race', 'Notes/Daily.md', storage)?.content).toBe('AB');
+
+    // Case A: Chained follow-up save for "AB" succeeds -> persists "AB" with baseVersion "v2" and clears stash.
+    const saveFollowUp = vi.fn(async () => undefined);
+    const onApiError = vi.fn();
+    const okOutcome = await reconcileSettledSaveAfterUnmount({
+      vaultId: 'v-race',
+      path: 'Notes/Daily.md',
+      savedContent: 'A',
+      savedVersion: 'v2',
+      latestDraft: 'AB',
+      unmounted: true,
+      storage,
+      saveFollowUp,
+      onApiError,
+    });
+    expect(okOutcome).toBe('chained_saved');
+    expect(saveFollowUp).toHaveBeenCalledTimes(1);
+    expect(saveFollowUp).toHaveBeenCalledWith({
+      path: 'Notes/Daily.md',
+      content: 'AB',
+      baseVersion: 'v2',
+    });
+    expect(onApiError).not.toHaveBeenCalled();
+    expect(readStashedDraft('v-race', 'Notes/Daily.md', storage)).toBeNull();
+
+    // Case B: Chained follow-up save fails (409 / network error) -> keeps "AB" in stash with baseVersion "v2".
+    stashUnsavedDraft(
+      'v-race-fail',
+      { path: 'Notes/Daily.md', content: 'AB', baseVersion: 'v1', reason: 'in_flight_save', savedAt: 10 },
+      storage,
+    );
+    const err = new Error('409 version_conflict');
+    const failingFollowUp = vi.fn(async () => {
+      throw err;
+    });
+    const onFailErr = vi.fn();
+    const failOutcome = await reconcileSettledSaveAfterUnmount({
+      vaultId: 'v-race-fail',
+      path: 'Notes/Daily.md',
+      savedContent: 'A',
+      savedVersion: 'v2',
+      latestDraft: 'AB',
+      unmounted: true,
+      storage,
+      saveFollowUp: failingFollowUp,
+      onApiError: onFailErr,
+    });
+    expect(failOutcome).toBe('chained_failed');
+    expect(onFailErr).toHaveBeenCalledWith(err);
+    expect(readStashedDraft('v-race-fail', 'Notes/Daily.md', storage)).toMatchObject({
+      path: 'Notes/Daily.md',
+      content: 'AB',
+      baseVersion: 'v2',
+      reason: 'save_failed',
+    });
+
+    // Case C: Unmounted with NO newer edits (`latestDraft === savedContent === 'A'`) -> clears matching stash, no follow-up save.
+    stashUnsavedDraft(
+      'v-race-same',
+      { path: 'Notes/Daily.md', content: 'A', baseVersion: 'v1', reason: 'in_flight_save', savedAt: 10 },
+      storage,
+    );
+    const noopFollowUp = vi.fn(async () => undefined);
+    const sameOutcome = await reconcileSettledSaveAfterUnmount({
+      vaultId: 'v-race-same',
+      path: 'Notes/Daily.md',
+      savedContent: 'A',
+      savedVersion: 'v2',
+      latestDraft: 'A',
+      unmounted: true,
+      storage,
+      saveFollowUp: noopFollowUp,
+      onApiError: vi.fn(),
+    });
+    expect(sameOutcome).toBe('cleared');
+    expect(noopFollowUp).not.toHaveBeenCalled();
+    expect(readStashedDraft('v-race-same', 'Notes/Daily.md', storage)).toBeNull();
+  });
+
+  it('invokes onStashFailed when sessionStorage throws QuotaExceededError on unmount (Round-4 Nit #2)', async () => {
+    const quotaStorage: StorageLike = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: () => undefined,
+    };
+
+    const onPreserved = vi.fn();
+    const onFailed = vi.fn();
+
+    await flushPendingDraftOnUnmount(snap({ draft: 'conflict edit', hasConflict: true }), {
+      vaultId: 'v-q',
+      storage: quotaStorage,
+      cancelDebounce: vi.fn(),
+      saveNormal: vi.fn(async () => undefined),
+      onApiError: vi.fn(),
+      onDraftPreserved: onPreserved,
+      onStashFailed: onFailed,
+    });
+    expect(onPreserved).not.toHaveBeenCalled();
+    expect(onFailed).toHaveBeenCalledWith('conflict');
+
+    onFailed.mockClear();
+    await flushPendingDraftOnUnmount(snap({ draft: 'mid save', inFlightSave: true }), {
+      vaultId: 'v-q',
+      storage: quotaStorage,
+      cancelDebounce: vi.fn(),
+      saveNormal: vi.fn(async () => undefined),
+      onApiError: vi.fn(),
+      onDraftPreserved: onPreserved,
+      onStashFailed: onFailed,
+    });
+    expect(onFailed).toHaveBeenCalledWith('in_flight_save');
+
+    onFailed.mockClear();
+    await flushPendingDraftOnUnmount(snap({ draft: 'unmount fail' }), {
+      vaultId: 'v-q',
+      storage: quotaStorage,
+      cancelDebounce: vi.fn(),
+      saveNormal: vi.fn(async () => {
+        throw new Error('offline');
+      }),
+      onApiError: vi.fn(),
+      onDraftPreserved: onPreserved,
+      onStashFailed: onFailed,
+    });
+    expect(onFailed).toHaveBeenCalledWith('save_failed');
   });
 });

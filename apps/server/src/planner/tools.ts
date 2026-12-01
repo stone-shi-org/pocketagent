@@ -2150,9 +2150,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (rg) {
         // PA-121: ripgrep, as pi uses — .gitignore-aware (so node_modules and
         // build output stop drowning real matches), skips binary files, and
-        // much faster on a large tree.
+        // much faster on a large tree. `--null` separates path from line:text
+        // with NUL so folders containing `-<digits>-` or `:` parse unambiguously.
         bin = rg;
-        argv = ['--line-number', '--no-heading', '--color=never', '--hidden'];
+        argv = ['--line-number', '--no-heading', '--color=never', '--null', '--hidden'];
         if (args.caseInsensitive === true) argv.push('--ignore-case');
         if (args.literal === true) argv.push('--fixed-strings');
         if (glob) argv.push('--glob', glob);
@@ -2182,12 +2183,15 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       } else {
         // `-I` skips binary files (grep's own heuristic) — a binary match is
         // never something an LLM can usefully act on, and it risks smuggling
-        // non-UTF8 bytes into the tool result.
+        // non-UTF8 bytes into the tool result. `--null` (rather than `-Z`, which
+        // means `--decompress` on BSD/macOS grep) emits NUL after the filename
+        // so folders containing `-<digits>-` or `:` parse unambiguously.
         bin = 'grep';
         argv = [
           '-r',
           '-n',
           '-I',
+          '--null',
           '--exclude-dir=.git',
           '--exclude-dir=.obsidian',
           '--exclude-dir=.worktrees',
@@ -2212,31 +2216,38 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
       const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 100;
       const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
-      let lines = result.stdout.split('\n').filter((l) => l.length > 0);
 
       // PA-142 / PA-188: Resolve doc workspaces containing OR contained within
-      // `real` once per call (no per-line realpathSync/gitignore reads), always
-      // strip protected metadata paths (`.git`, `.obsidian`, `.worktrees`,
-      // `.pocketagent*`) even from a parent folder, and search derived text when
-      // searching inside a document workspace.
+      // `real` once per call (no per-line realpathSync/gitignore reads), split
+      // each line on NUL (`rg --null` / `grep --null`) so filenames containing
+      // `-<digits>-` or `:` never misparse, always strip protected metadata
+      // paths even from a parent folder, and search derived text when searching
+      // inside a document workspace.
       const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
-      lines = lines.filter((line) => {
-        if (line === '--') return true;
-        const m = /^(?:\.\/)?(.+?)(?::\d+:|-\d+-)/.exec(line);
-        let filePart: string | null = m?.[1] ?? null;
-        if (!filePart) {
-          const colonIdx = line.indexOf(':');
-          if (colonIdx > 0) filePart = line.slice(0, colonIdx).replace(/^\.\//, '');
+      const lines: string[] = [];
+      for (const rawLine of result.stdout.split('\n')) {
+        if (rawLine.length === 0) continue;
+        if (rawLine === '--') {
+          lines.push(rawLine);
+          continue;
         }
-        if (!filePart) return true;
+        const nulIdx = rawLine.indexOf('\0');
+        if (nulIdx <= 0) {
+          lines.push(rawLine);
+          continue;
+        }
+        const rawFile = rawLine.slice(0, nulIdx);
+        const rest = rawLine.slice(nulIdx + 1);
+        const filePart = rawFile.replace(/^\.\//, '');
         const parts = filePart.split('/');
-        if (parts.some((p) => isProtectedMetadataSegment(p))) return false;
+        if (parts.some((p) => isProtectedMetadataSegment(p))) continue;
         if (searchFilter?.hasRelevantWorkspaces) {
           const fullLinePath = path.join(real, filePart);
-          if (searchFilter.shouldExclude(fullLinePath, false)) return false;
+          if (searchFilter.shouldExclude(fullLinePath, false)) continue;
         }
-        return true;
-      });
+        const sep = /^\d+-/.test(rest) ? '-' : ':';
+        lines.push(`${rawFile}${sep}${rest}`);
+      }
 
       if (deps.docWorkspaces && searchFilter?.containingWorkspace) {
         try {

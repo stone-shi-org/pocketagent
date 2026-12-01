@@ -124,6 +124,80 @@ export function clearStashedDraft(
   }
 }
 
+/**
+ * Clears a stashed recovery draft ONLY when its stored content matches
+ * `savedContent`. Prevents an earlier in-flight save (`"A"`) that settles after
+ * unmount from wiping a newer stashed draft (`"AB"`) typed before unmount.
+ */
+export function clearStashedDraftIfMatches(
+  vaultId: string,
+  notePath: string | null | undefined,
+  savedContent: string,
+  storage: StorageLike | null = defaultSessionStorage(),
+): boolean {
+  if (!storage || !vaultId || !notePath) return false;
+  const stashed = readStashedDraft(vaultId, notePath, storage);
+  if (!stashed) return false;
+  if (stashed.content !== savedContent) return false;
+  clearStashedDraft(vaultId, notePath, storage);
+  return true;
+}
+
+/**
+ * Called after a `runSave()` HTTP request succeeds:
+ * 1. Clears the recovery stash ONLY if it matches `savedContent` (so newer
+ *    edits typed while this save was in flight are never wiped).
+ * 2. If the component already unmounted while newer edits (`latestDraft !==
+ *    savedContent`) existed, chains one final save using `savedVersion` so the
+ *    trailing edits persist immediately — leaving the stash intact if that
+ *    follow-up save fails.
+ */
+export async function reconcileSettledSaveAfterUnmount(opts: {
+  vaultId: string;
+  path: string;
+  savedContent: string;
+  savedVersion: string;
+  latestDraft: string;
+  unmounted: boolean;
+  storage?: StorageLike | null;
+  saveFollowUp: (payload: PendingFlushPayload) => Promise<unknown>;
+  onApiError: (err: unknown) => void;
+}): Promise<'cleared' | 'chained_saved' | 'chained_failed' | 'kept_newer_stash'> {
+  const storage = opts.storage === undefined ? defaultSessionStorage() : opts.storage;
+  clearStashedDraftIfMatches(opts.vaultId, opts.path, opts.savedContent, storage);
+
+  if (!opts.unmounted || opts.latestDraft === opts.savedContent) {
+    return 'cleared';
+  }
+
+  // User typed more edits while this save was in flight and then unmounted:
+  // chain one normal save with the freshly returned `savedVersion`.
+  try {
+    await opts.saveFollowUp({
+      path: opts.path,
+      content: opts.latestDraft,
+      baseVersion: opts.savedVersion,
+    });
+    clearStashedDraftIfMatches(opts.vaultId, opts.path, opts.latestDraft, storage);
+    return 'chained_saved';
+  } catch (err) {
+    // Keep (or refresh) the stash so reopening the note still recovers `latestDraft`.
+    stashUnsavedDraft(
+      opts.vaultId,
+      {
+        path: opts.path,
+        content: opts.latestDraft,
+        baseVersion: opts.savedVersion,
+        reason: 'save_failed',
+        savedAt: Date.now(),
+      },
+      storage,
+    );
+    opts.onApiError(err);
+    return 'chained_failed';
+  }
+}
+
 /** True when the open note has unsaved local edits, a conflict draft, or an active save. */
 export function hasUnsavedEditorState(snap: UnsavedEditorSnapshot): boolean {
   return (
@@ -328,7 +402,9 @@ export function handleBeforeUnloadGuard(
 
 /**
  * `pagehide` handler used by `NotesVaultPage`: sends a best-effort `keepalive`
- * save only on actual unload and only when under the 60 KiB cap.
+ * save only on actual unload and only when under the 60 KiB cap. Returns the
+ * in-flight promise (or `null` if skipped) so a subsequent bfcache `pageshow`
+ * restore can wait for it to settle before reading disk.
  */
 export function flushPendingDraftOnPageHide(
   snap: UnsavedEditorSnapshot,
@@ -336,12 +412,11 @@ export function flushPendingDraftOnPageHide(
     cancelDebounce: () => void;
     saveKeepalive: (payload: PendingFlushPayload) => Promise<unknown>;
   },
-): boolean {
+): Promise<unknown> | null {
   opts.cancelDebounce();
   const payload = pageHideFlushPayload(snap);
-  if (!payload) return false;
-  void opts.saveKeepalive(payload).catch(() => undefined);
-  return true;
+  if (!payload) return null;
+  return opts.saveKeepalive(payload).catch(() => undefined);
 }
 
 /**
@@ -353,6 +428,8 @@ export function flushPendingDraftOnPageHide(
  * - Pending non-conflicted draft: sends a normal (non-`keepalive`) save so large
  *   (>64 KiB) edits persist; if the save rejects, stashes the draft for recovery and
  *   forwards the error to `onApiError`.
+ * Calls `onStashFailed` whenever `sessionStorage` cannot persist the recovery stash
+ * (e.g. `QuotaExceededError`) so failure is never silent.
  */
 export function flushPendingDraftOnUnmount(
   snap: UnsavedEditorSnapshot,
@@ -363,6 +440,7 @@ export function flushPendingDraftOnUnmount(
     saveNormal: (payload: PendingFlushPayload) => Promise<unknown>;
     onApiError: (err: unknown) => void;
     onDraftPreserved?: (reason: StashedDraftReason) => void;
+    onStashFailed?: (reason: StashedDraftReason) => void;
   },
 ): Promise<boolean> {
   opts.cancelDebounce();
@@ -370,7 +448,7 @@ export function flushPendingDraftOnUnmount(
 
   if (snap.path && snap.hasConflict) {
     if (opts.vaultId) {
-      stashUnsavedDraft(
+      const ok = stashUnsavedDraft(
         opts.vaultId,
         {
           path: snap.path,
@@ -381,14 +459,17 @@ export function flushPendingDraftOnUnmount(
         },
         storage,
       );
+      if (ok) opts.onDraftPreserved?.('conflict');
+      else opts.onStashFailed?.('conflict');
+    } else {
+      opts.onDraftPreserved?.('conflict');
     }
-    opts.onDraftPreserved?.('conflict');
     return Promise.resolve(false);
   }
 
   if (snap.path && snap.inFlightSave && snap.draft !== snap.savedContent) {
     if (opts.vaultId) {
-      stashUnsavedDraft(
+      const ok = stashUnsavedDraft(
         opts.vaultId,
         {
           path: snap.path,
@@ -399,21 +480,30 @@ export function flushPendingDraftOnUnmount(
         },
         storage,
       );
+      if (ok) opts.onDraftPreserved?.('in_flight_save');
+      else opts.onStashFailed?.('in_flight_save');
+    } else {
+      opts.onDraftPreserved?.('in_flight_save');
     }
-    opts.onDraftPreserved?.('in_flight_save');
     return Promise.resolve(false);
   }
 
   const payload = unmountFlushPayload(snap);
   if (!payload) return Promise.resolve(false);
+  const unmountStartedAt = Date.now();
   return opts.saveNormal(payload).then(
     () => {
-      if (opts.vaultId) clearStashedDraft(opts.vaultId, payload.path, storage);
+      if (opts.vaultId) {
+        const stashed = readStashedDraft(opts.vaultId, payload.path, storage);
+        if (stashed && (stashed.content === payload.content || stashed.savedAt <= unmountStartedAt)) {
+          clearStashedDraft(opts.vaultId, payload.path, storage);
+        }
+      }
       return true;
     },
     (err) => {
       if (opts.vaultId) {
-        stashUnsavedDraft(
+        const ok = stashUnsavedDraft(
           opts.vaultId,
           {
             path: payload.path,
@@ -424,7 +514,8 @@ export function flushPendingDraftOnUnmount(
           },
           storage,
         );
-        opts.onDraftPreserved?.('save_failed');
+        if (ok) opts.onDraftPreserved?.('save_failed');
+        else opts.onStashFailed?.('save_failed');
       }
       opts.onApiError(err);
       return false;
