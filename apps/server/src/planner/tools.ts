@@ -2010,8 +2010,20 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       let vaultWs = null;
       const rawVault = typeof args.vault === 'string' && args.vault.trim() ? args.vault.trim() : null;
       if (rawVault) {
+        if (rawVault === '*') {
+          return {
+            content: 'A specific vault name or id is required ("*" wildcard is not allowed).',
+            isError: true,
+          };
+        }
         try {
           const matches = deps.docWorkspaces.resolveNotesVaults([rawVault]);
+          if (matches.length > 1) {
+            return {
+              content: `Ambiguous Notes vault name "${rawVault}" (matches ids: ${matches.map((v) => v.id).join(', ')}). Specify the vault id instead.`,
+              isError: true,
+            };
+          }
           vaultWs = matches[0] ?? null;
         } catch (err) {
           return { content: (err as Error).message, isError: true };

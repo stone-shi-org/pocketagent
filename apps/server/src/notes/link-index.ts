@@ -28,6 +28,8 @@ import {
   DocWorkspaceNotFoundError,
   DocWorkspaceValidationError,
   escapeSqlLikePrefix,
+  isHiddenWorkspacePath,
+  isProtectedWorkspacePath,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
 import {
@@ -1160,7 +1162,12 @@ export class NotesLinkIndexService {
     const index = this.buildResolutionIndex(vaultId, allFilePaths);
 
     const cleanedTarget = normalizeRelInput(targetPathRaw);
-    if (!cleanedTarget || isObsidianPath(cleanedTarget)) {
+    if (
+      !cleanedTarget ||
+      isObsidianPath(cleanedTarget) ||
+      isProtectedWorkspacePath(cleanedTarget) ||
+      isHiddenWorkspacePath(cleanedTarget)
+    ) {
       throw new DocWorkspaceValidationError(`Invalid note path: "${targetPathRaw}".`);
     }
 

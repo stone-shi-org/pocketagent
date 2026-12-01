@@ -697,8 +697,13 @@ export class NotesVaultService {
       );
     }
     const matches = this.docWorkspaces.resolveNotesVaults([trimmed]);
-    if (matches.length !== 1) {
+    if (matches.length === 0) {
       throw new DocWorkspaceNotFoundError(trimmed);
+    }
+    if (matches.length > 1) {
+      throw new DocWorkspaceValidationError(
+        `Ambiguous Notes vault name "${trimmed}" (matches ids: ${matches.map((v) => v.id).join(', ')}). Specify the vault id instead.`,
+      );
     }
     return matches[0]!;
   }
@@ -781,6 +786,11 @@ export class NotesVaultService {
       sanitizeNoteAttachmentName(opts.rawName.trim() || 'pasted-image'),
       opts.contentType,
     );
+    if (landingDir) {
+      this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(ws.id, landingDir, { isDir: true });
+    }
+    const candidateRel = landingDir ? `${landingDir}/${safeName}` : safeName;
+    this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(ws.id, candidateRel, { isDir: false });
     const maxBytes = opts.maxBytes ?? LIMITS.maxAttachmentBytes;
 
     const { fd, absPath, relPath } = openExclusiveAttachment(
@@ -791,6 +801,7 @@ export class NotesVaultService {
     let totalBytes = 0;
     let closed = false;
     try {
+      this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(ws.id, relPath, { isDir: false });
       for await (const chunk of opts.source) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         totalBytes += buf.length;
@@ -1038,17 +1049,23 @@ export class NotesVaultService {
       const landingDir = resolveNoteAttachmentLandingDir(obsidianConfig.attachmentFolderPath, targetDir);
       const rawLanded: Array<{ staged: StagedAttachment; absPath: string; relPath: string }> = [];
       try {
+        if (landingDir) {
+          this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(ws.id, landingDir, { isDir: true });
+        }
         for (const entry of staged) {
           const safeName = ensureFileExtension(
             sanitizeNoteAttachmentName(entry.name || 'attachment'),
             entry.mediaType,
           );
+          const candidateRel = landingDir ? `${landingDir}/${safeName}` : safeName;
+          this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(ws.id, candidateRel, { isDir: false });
           const { absPath, relPath } = landAttachment(
             { root: vaultReal, dir: landingDir },
             { kind: 'file', path: entry.stagedPath },
             () => uniqueAttachmentName(safeName),
           );
           rawLanded.push({ staged: entry, absPath, relPath });
+          this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(ws.id, relPath, { isDir: false });
         }
       } catch (err) {
         attachmentsRolledBack = true;

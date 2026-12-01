@@ -993,26 +993,27 @@ describe('Every agent surface returns labelled results from multiple vaults (PA-
 
     writeVaultNote(work, 'Visible.md', '# Visible Note\n\nPublic roadmap note.\n');
 
-    // Plant credentials / secrets in hidden, protected, and .gitignore-ignored paths inside Work
+    // Plant credentials / secrets (pure alphanumeric sentinels so FTS5 would match if indexed)
+    // in hidden, protected, and .gitignore-ignored paths inside Work
     fs.appendFileSync(
       path.join(work.path, '.git', 'config'),
-      '\n[remote "origin"]\n\turl = https://user:SUPER_GIT_CREDENTIAL_XYZ@example.com/vault.git\n',
+      '\n[remote "origin"]\n\turl = https://user:supergitcredentialxyz@example.com/vault.git\n',
       'utf8',
     );
     fs.mkdirSync(path.join(work.path, '.obsidian'), { recursive: true });
-    fs.writeFileSync(path.join(work.path, '.obsidian', 'app.json'), '{"token":"OBSIDIAN_SECRET_TOKEN_XYZ"}', 'utf8');
-    fs.writeFileSync(path.join(work.path, '.env'), 'API_KEY=ENV_API_SECRET_XYZ\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, '.obsidian', 'app.json'), '{"token":"obsidiansecrettokenxyz"}', 'utf8');
+    fs.writeFileSync(path.join(work.path, '.env'), 'API_KEY=envapisecretxyz\n', 'utf8');
     fs.mkdirSync(path.join(work.path, '.hidden'), { recursive: true });
-    fs.writeFileSync(path.join(work.path, '.hidden', 'secret.md'), '# Hidden\n\nHIDDEN_DIR_SECRET_XYZ\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, '.hidden', 'secret.md'), '# Hidden\n\nhiddendirsecretxyz\n', 'utf8');
     fs.mkdirSync(path.join(work.path, '.worktrees', 'wt1'), { recursive: true });
-    fs.writeFileSync(path.join(work.path, '.worktrees', 'wt1', 'secret.md'), 'WORKTREE_SECRET_XYZ\n', 'utf8');
-    fs.writeFileSync(path.join(work.path, '.pocketagent-secret'), 'POCKETAGENT_META_SECRET_XYZ\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, '.worktrees', 'wt1', 'secret.md'), 'worktreesecretxyz\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, '.pocketagent-secret'), 'pocketagentmetasecretxyz\n', 'utf8');
     fs.mkdirSync(path.join(work.path, 'node_modules', 'pkg'), { recursive: true });
-    fs.writeFileSync(path.join(work.path, 'node_modules', 'pkg', 'readme.md'), 'NODE_MODULES_SECRET_XYZ\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, 'node_modules', 'pkg', 'readme.md'), 'nodemodulessecretxyz\n', 'utf8');
     fs.writeFileSync(path.join(work.path, '.gitignore'), 'ignored-dir/\n*.ignored.md\n', 'utf8');
     fs.mkdirSync(path.join(work.path, 'ignored-dir'), { recursive: true });
-    fs.writeFileSync(path.join(work.path, 'ignored-dir', 'secret.md'), '# Ignored\n\nGITIGNORED_DIR_SECRET_XYZ\n', 'utf8');
-    fs.writeFileSync(path.join(work.path, 'private.ignored.md'), '# Ignored File\n\nGITIGNORED_FILE_SECRET_XYZ\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, 'ignored-dir', 'secret.md'), '# Ignored\n\ngitignoreddirsecretxyz\n', 'utf8');
+    fs.writeFileSync(path.join(work.path, 'private.ignored.md'), '# Ignored File\n\ngitignoredfilesecretxyz\n', 'utf8');
     fs.symlinkSync(path.join(work.path, '.env'), path.join(work.path, 'sneaky-env.md'));
     fs.symlinkSync(path.join(work.path, 'ignored-dir', 'secret.md'), path.join(work.path, 'sneaky-ignored.md'));
 
@@ -1051,15 +1052,15 @@ describe('Every agent surface returns labelled results from multiple vaults (PA-
     ];
 
     const secretSentinels = [
-      'SUPER_GIT_CREDENTIAL_XYZ',
-      'OBSIDIAN_SECRET_TOKEN_XYZ',
-      'ENV_API_SECRET_XYZ',
-      'HIDDEN_DIR_SECRET_XYZ',
-      'WORKTREE_SECRET_XYZ',
-      'POCKETAGENT_META_SECRET_XYZ',
-      'NODE_MODULES_SECRET_XYZ',
-      'GITIGNORED_DIR_SECRET_XYZ',
-      'GITIGNORED_FILE_SECRET_XYZ',
+      'supergitcredentialxyz',
+      'obsidiansecrettokenxyz',
+      'envapisecretxyz',
+      'hiddendirsecretxyz',
+      'worktreesecretxyz',
+      'pocketagentmetasecretxyz',
+      'nodemodulessecretxyz',
+      'gitignoreddirsecretxyz',
+      'gitignoredfilesecretxyz',
     ];
 
     const blockedSearchPaths = [
@@ -1259,5 +1260,272 @@ describe('Every agent surface returns labelled results from multiple vaults (PA-
       issueSpy.mockRestore();
       t.db.exec('DROP TRIGGER IF EXISTS fail_session_insert_test');
     }
+  });
+
+  it('refuses creating, renaming, mkdir, and landing attachments into .gitignore-ignored paths', async () => {
+    t = await createTestApp({ MAX_SESSIONS: '20' });
+    const vault = await createVault(t, 'GitignoreCreateVault', 'gitignore-create-vault');
+
+    writeVaultNote(vault, 'Visible.md', '# Visible\n\nExisting visible note.\n');
+    fs.mkdirSync(path.join(vault.path, 'NormalDir'), { recursive: true });
+    writeVaultNote(vault, 'NormalDir/Inside.md', '# Inside\n');
+    fs.writeFileSync(
+      path.join(vault.path, '.gitignore'),
+      'ignored-dir/\n*.ignored.md\nignored-attachments/\n*.blocked.png\n',
+      'utf8',
+    );
+    fs.mkdirSync(path.join(vault.path, '.obsidian'), { recursive: true });
+    fs.writeFileSync(
+      path.join(vault.path, '.obsidian', 'app.json'),
+      JSON.stringify({ attachmentFolderPath: 'ignored-attachments' }),
+      'utf8',
+    );
+
+    // 1. Creating a note in a gitignored folder or matching a gitignored glob is refused (400) and writes nothing
+    const createInIgnoredDir = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/note`,
+      headers: authHeaders(t.cookie),
+      payload: { path: 'ignored-dir/New.md', content: '# Should fail\n' },
+    });
+    expect(createInIgnoredDir.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'ignored-dir', 'New.md'))).toBe(false);
+
+    const createIgnoredGlob = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/note`,
+      headers: authHeaders(t.cookie),
+      payload: { path: 'secret.ignored.md', content: '# Should fail\n' },
+    });
+    expect(createIgnoredGlob.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'secret.ignored.md'))).toBe(false);
+
+    // 2. mkdir on a gitignored directory or subdirectory is refused (400)
+    const mkdirIgnored = await t.app.inject({
+      method: 'POST',
+      url: `/api/doc-workspaces/${vault.id}/files/mkdir`,
+      headers: authHeaders(t.cookie),
+      payload: { path: 'ignored-dir' },
+    });
+    expect(mkdirIgnored.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'ignored-dir'))).toBe(false);
+
+    const mkdirNestedIgnored = await t.app.inject({
+      method: 'POST',
+      url: `/api/doc-workspaces/${vault.id}/files/mkdir`,
+      headers: authHeaders(t.cookie),
+      payload: { path: 'ignored-dir/sub' },
+    });
+    expect(mkdirNestedIgnored.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'ignored-dir'))).toBe(false);
+
+    // 3. Renaming a note or folder into a gitignored destination is refused (400) across both rename endpoints
+    const renameDocToIgnored = await t.app.inject({
+      method: 'POST',
+      url: `/api/doc-workspaces/${vault.id}/files/rename`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'Visible.md', toPath: 'ignored-dir/Visible.md' },
+    });
+    expect(renameDocToIgnored.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'Visible.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'ignored-dir', 'Visible.md'))).toBe(false);
+
+    const renameDirToIgnored = await t.app.inject({
+      method: 'POST',
+      url: `/api/doc-workspaces/${vault.id}/files/rename`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'NormalDir', toPath: 'ignored-dir' },
+    });
+    expect(renameDirToIgnored.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'NormalDir', 'Inside.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'ignored-dir'))).toBe(false);
+
+    const linkRenameToIgnored = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/rename`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'Visible.md', toPath: 'moved.ignored.md' },
+    });
+    expect(linkRenameToIgnored.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'Visible.md'))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'moved.ignored.md'))).toBe(false);
+
+    // 4. Landing an attachment into a gitignored attachmentFolderPath is refused (400) and leaves no file on disk
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const attachDirRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/attachments?name=${encodeURIComponent('shot.png')}`,
+      headers: {
+        ...authHeaders(t.cookie),
+        'content-type': 'image/png',
+      },
+      payload: pngBytes,
+    });
+    expect(attachDirRes.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'ignored-attachments'))).toBe(false);
+
+    // Switching attachmentFolderPath to a visible folder still refuses files matching a gitignored filename pattern
+    fs.writeFileSync(
+      path.join(vault.path, '.obsidian', 'app.json'),
+      JSON.stringify({ attachmentFolderPath: 'Assets' }),
+      'utf8',
+    );
+    const attachPatternRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/attachments?name=${encodeURIComponent('photo.blocked.png')}`,
+      headers: {
+        ...authHeaders(t.cookie),
+        'content-type': 'image/png',
+      },
+      payload: pngBytes,
+    });
+    expect(attachPatternRes.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'Assets'))).toBe(false);
+
+    // 5. Quick capture with a staged attachment into a gitignored attachmentFolderPath is refused (400)
+    fs.writeFileSync(
+      path.join(vault.path, '.obsidian', 'app.json'),
+      JSON.stringify({ attachmentFolderPath: 'ignored-attachments' }),
+      'utf8',
+    );
+    const stageRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/attachments?name=${encodeURIComponent('capture.png')}`,
+      headers: {
+        ...authHeaders(t.cookie),
+        'content-type': 'image/png',
+      },
+      payload: pngBytes,
+    });
+    expect(stageRes.statusCode, stageRes.body).toBe(200);
+    const stagedId = (stageRes.json() as { attachmentId: string }).attachmentId;
+
+    const captureRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        target: 'inbox',
+        text: 'Quick thought with ignored attachment',
+        attachmentIds: [stagedId],
+      },
+    });
+    expect(captureRes.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'ignored-attachments'))).toBe(false);
+  });
+
+  it('refuses get_backlinks on hidden/ignored targets, prunes stale hidden/ignored chunks, and reports ambiguous vault names clearly', async () => {
+    t = await createTestApp({ MAX_SESSIONS: '20' });
+    await t.app.listen({ port: 0, host: '127.0.0.1' });
+    const baseUrl = `http://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
+
+    const vaultA = await createVault(t, 'Shared', 'shared-a');
+    const vaultB = await createVault(t, 'Shared', 'shared-b');
+
+    // Note linking to hidden & gitignored files inside vaultA
+    writeVaultNote(
+      vaultA,
+      'Hub.md',
+      '# Hub\n\nLinks: [[.env]], [[.hidden/secret]], [[ignored-dir/secret]], [[private.ignored]].\n',
+    );
+    writeVaultNote(vaultA, 'LaterIgnored.md', '# Later\n\nlaterignoredsentinel777.\n');
+    fs.writeFileSync(path.join(vaultA.path, '.env'), 'staleenvsecret777=1\n', 'utf8');
+    fs.mkdirSync(path.join(vaultA.path, '.hidden'), { recursive: true });
+    fs.writeFileSync(path.join(vaultA.path, '.hidden', 'secret.md'), '# Secret\n\nstalehiddensecret777\n', 'utf8');
+    fs.writeFileSync(path.join(vaultA.path, '.gitignore'), 'ignored-dir/\n*.ignored.md\n', 'utf8');
+    fs.mkdirSync(path.join(vaultA.path, 'ignored-dir'), { recursive: true });
+    fs.writeFileSync(path.join(vaultA.path, 'ignored-dir', 'secret.md'), '# Ignored\n\nignoredtarget777\n', 'utf8');
+    fs.writeFileSync(path.join(vaultA.path, 'private.ignored.md'), '# Ignored File\n', 'utf8');
+
+    await t.context.docWorkspaces.waitForIndexing(vaultA.id);
+
+    // 1. Seed stale hidden-file rows directly into SQLite (simulating an index built before hidden-file filtering):
+    //    - `.env` in both `doc_files` and `doc_chunks`
+    //    - `.hidden/secret.md` as an orphaned `doc_chunks` row without a `doc_files` row
+    const now = Date.now();
+    t.db
+      .prepare(
+        `INSERT INTO doc_files (
+           workspace_id, rel_path, size, mtime_ms, sha256, kind,
+           extract_status, extract_error, extracted_chars, pages, total_pages,
+           truncated, truncated_reason, stopped_at, derived_paths_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'text', 'none', NULL, 0, NULL, NULL, 0, NULL, NULL, '[]', ?)`,
+      )
+      .run(vaultA.id, '.env', 24, now, 'a'.repeat(64), now);
+    t.db
+      .prepare(
+        `INSERT INTO doc_chunks (
+           workspace_id, rel_path, kind, sha256, ordinal, location, content, updated_at
+         ) VALUES (?, ?, 'text', ?, 0, '§chunk 1', ?, ?)`,
+      )
+      .run(vaultA.id, '.env', 'a'.repeat(64), 'staleenvsecret777', now);
+    t.db
+      .prepare(
+        `INSERT INTO doc_chunks (
+           workspace_id, rel_path, kind, sha256, ordinal, location, content, updated_at
+         ) VALUES (?, ?, 'text', ?, 0, '§Secret', ?, ?)`,
+      )
+      .run(vaultA.id, '.hidden/secret.md', 'b'.repeat(64), 'stalehiddensecret777', now);
+
+    // Also confirm `LaterIgnored.md` IS currently indexed, then add it to `.gitignore`
+    const beforeIgnore = await t.context.notesVaults.searchNotes({
+      query: 'laterignoredsentinel777',
+      vaults: [vaultA.id],
+    });
+    expect(beforeIgnore.results).toHaveLength(1);
+    fs.appendFileSync(path.join(vaultA.path, '.gitignore'), 'LaterIgnored.md\n', 'utf8');
+
+    // Trigger search/walk: stale hidden rows and newly-gitignored rows must NOT match AND must be pruned from SQLite!
+    for (const sentinel of ['staleenvsecret777', 'stalehiddensecret777', 'laterignoredsentinel777']) {
+      const res = await t.context.notesVaults.searchNotes({ query: sentinel, vaults: [vaultA.id] });
+      expect(res.results, `stale sentinel ${sentinel} should not match`).toEqual([]);
+    }
+    const remainingChunkCount = (
+      t.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM doc_chunks
+           WHERE workspace_id = ? AND rel_path IN ('.env', '.hidden/secret.md', 'LaterIgnored.md')`,
+        )
+        .get(vaultA.id) as { cnt: number }
+    ).cnt;
+    expect(remainingChunkCount).toBe(0);
+    const remainingFileCount = (
+      t.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM doc_files
+           WHERE workspace_id = ? AND rel_path IN ('.env', '.hidden/secret.md', 'LaterIgnored.md')`,
+        )
+        .get(vaultA.id) as { cnt: number }
+    ).cnt;
+    expect(remainingFileCount).toBe(0);
+
+    // 2. MCP `get_backlinks` refuses hidden and ignored targets
+    const readToken = await mintMcpToken(t, ['read'], 're-review-reader');
+    const client = await connectMcp(`${baseUrl}/mcp`, { authorization: `Bearer ${readToken}` }, 'legacy');
+
+    for (const target of [
+      '.git/config',
+      '.obsidian/app.json',
+      '.env',
+      '.hidden/secret.md',
+      'ignored-dir/secret.md',
+      'private.ignored.md',
+      'LaterIgnored.md',
+    ]) {
+      const res = await callMcpTool(client, 'get_backlinks', { vault: vaultA.id, path: target });
+      expect(res.isError, `get_backlinks(${target}) should fail`).toBe(true);
+    }
+
+    // 3. Ambiguous vault name reports "ambiguous" + "id" (never "not found") across service, MCP, and planner tool
+    expect(() => t.context.notesVaults.resolveVault('Shared')).toThrow(/ambiguous.*id/i);
+    expect(() => t.context.notesVaults.resolveVault('Shared')).not.toThrow(/not found/i);
+    expect(vaultB.id).not.toBe(vaultA.id);
+
+    const ambigRead = await callMcpTool(client, 'read_note', { vault: 'Shared', path: 'Hub.md' });
+    expect(ambigRead.isError).toBe(true);
+    expect(ambigRead.text).toMatch(/ambiguous/i);
+    expect(ambigRead.text).toContain(vaultA.id);
+    expect(ambigRead.text).toContain(vaultB.id);
+    expect(ambigRead.text).not.toMatch(/not found/i);
   });
 });

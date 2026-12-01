@@ -489,7 +489,7 @@ function globToRegexSource(pattern: string): string {
       }
     } else if (ch === '?') {
       out += '[^/]';
-    } else if ('+^$()[]{}|\\'.includes(ch)) {
+    } else if ('.+^$()[]{}|\\'.includes(ch)) {
       out += `\\${ch}`;
     } else {
       out += ch;
@@ -1469,7 +1469,11 @@ export class DocWorkspaceService {
    * Resolves a path to be created inside `workspaceId`, verifying that the
    * deepest existing ancestor resolves inside the workspace root.
    */
-  resolveCreatablePath(workspaceId: string, relPathRaw: string): { workspace: DocWorkspace; realRoot: string; absPath: string; relPath: string } {
+  resolveCreatablePath(
+    workspaceId: string,
+    relPathRaw: string,
+    opts?: { isDir?: boolean },
+  ): { workspace: DocWorkspace; realRoot: string; absPath: string; relPath: string } {
     const workspace = this.require(workspaceId);
     let realRoot: string;
     try {
@@ -1509,8 +1513,41 @@ export class DocWorkspaceService {
     assertNotProtectedWorkspacePath(canonicalRel);
     if (workspace.kind === 'notes') {
       assertNotHiddenNotePath(canonicalRel);
+      const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
+      if (isGitIgnored(canonicalRel, opts?.isDir ?? false)) {
+        throw new DocWorkspaceValidationError(`Access to ignored vault path is not allowed: ${canonicalRel}`);
+      }
     }
     return { workspace, realRoot, absPath, relPath: canonicalRel };
+  }
+
+  /**
+   * Validates that a relative target path inside a Notes vault is neither
+   * hidden (`.git`, `.obsidian`, `.env`, etc.), protected, nor matched by the
+   * vault's `.gitignore`, without duplicating symlink-escape checks that
+   * `openExclusiveAttachment`/`landAttachment` report as HTTP 403.
+   */
+  assertNotIgnoredOrHiddenNotePath(
+    workspaceId: string,
+    relPathRaw: string,
+    opts?: { isDir?: boolean },
+  ): void {
+    const workspace = this.require(workspaceId);
+    if (workspace.kind !== 'notes') return;
+    const relPath = normalizeWorkspaceRelPath(relPathRaw);
+    if (!relPath) return;
+    assertNotProtectedWorkspacePath(relPath);
+    assertNotHiddenNotePath(relPath);
+    let realRoot = workspace.path;
+    try {
+      realRoot = fs.realpathSync(workspace.path);
+    } catch {
+      realRoot = workspace.path;
+    }
+    const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
+    if (isGitIgnored(relPath, opts?.isDir ?? false)) {
+      throw new DocWorkspaceValidationError(`Access to ignored vault path is not allowed: ${relPath}`);
+    }
   }
 
   /**
@@ -3265,7 +3302,7 @@ export class DocWorkspaceService {
   // ---- Workspace Panel File Operations --------------------------------------
 
   mkdir(workspaceId: string, relPathRaw: string): { path: string } {
-    const { absPath, relPath } = this.resolveCreatablePath(workspaceId, relPathRaw);
+    const { absPath, relPath } = this.resolveCreatablePath(workspaceId, relPathRaw, { isDir: true });
     fs.mkdirSync(absPath, { recursive: true });
     this.watcherManager.syncDirectories(workspaceId);
     this.emitWorkspaceEvent(workspaceId, {
@@ -3291,12 +3328,12 @@ export class DocWorkspaceService {
     this.assertVersionStoreAvailable(workspaceId);
     const from = this.resolveExistingPath(workspaceId, fromRelPathRaw);
     if (!from.relPath) throw new DocWorkspaceValidationError('Cannot rename the workspace root');
-    const to = this.resolveCreatablePath(workspaceId, toRelPathRaw);
+    const fromStat = fs.lstatSync(from.absPath);
+    const to = this.resolveCreatablePath(workspaceId, toRelPathRaw, { isDir: fromStat.isDirectory() });
     if (fs.existsSync(to.absPath)) {
       throw new DocWorkspaceValidationError(`Destination already exists: ${to.relPath}`);
     }
 
-    const fromStat = fs.lstatSync(from.absPath);
     const normActor = normalizeMutationActor(opts?.actor, opts);
     const actor: DocMutationActor = {
       actor: normActor.actorStr,
@@ -6536,6 +6573,13 @@ export class DocWorkspaceService {
               .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
               .run(workspaceId, oldRow.rel_path);
           }
+        }
+      }
+      for (const chunkRel of chunkShaByPath.keys()) {
+        if (!seenPaths.has(chunkRel)) {
+          this.db
+            .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?')
+            .run(workspaceId, chunkRel);
         }
       }
     }
