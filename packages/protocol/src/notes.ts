@@ -858,6 +858,13 @@ export type NoteCaptureTarget = z.infer<typeof NoteCaptureTarget>;
 export const NoteCaptureRequest = z
   .object({
     target: NoteCaptureTarget,
+    /**
+     * Optional client-generated idempotency key (e.g. UUID). When supplied,
+     * retrying the same capture after a timeout returns the original result
+     * without duplicating the append or failing on already-consumed staged
+     * attachment IDs.
+     */
+    captureId: z.string().trim().min(8).max(128).optional(),
     /** Captured markdown/plain text body (may be empty if at least one attachment is provided). */
     text: z.string().max(LIMITS.maxInputChars).default(''),
     /** Optional note title for `inbox` captures; ignored for `daily` captures. */
@@ -904,5 +911,7 @@ export const NoteCaptureResponse = z.object({
   attachments: z.array(NoteCaptureLandedAttachment),
   /** Snapshot of the vault's sync status after triggering post-capture sync (when available). */
   syncStatus: VaultSyncStatus.optional(),
+  /** True when this response was replayed from a previously completed capture with the same `captureId`. */
+  deduplicated: z.boolean().optional(),
 });
 export type NoteCaptureResponse = z.infer<typeof NoteCaptureResponse>;

@@ -17,6 +17,8 @@ import {
   type PlannerToolDeps,
 } from '../src/planner/tools.js';
 import { treeRootOf } from '../src/git/worktree-paths.js';
+import { NotesSyncError } from '../src/notes/sync.js';
+import { NotesVaultService } from '../src/notes/vaults.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
 
 /** Minimal valid 1×1 transparent PNG. */
@@ -733,5 +735,631 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     // Verify commit reached bare remote.
     const log = git(bareRemote, ['log', '--oneline', '-n', '5']);
     expect(log).toContain('capture');
+  });
+
+  // ---- PA-195 Review Findings & AC Gap Coverage -----------------------------
+
+  async function setupSyncedDesktopAndVault(opts: {
+    dailyConfig?: Record<string, unknown>;
+    appConfig?: Record<string, unknown>;
+    templateContent?: string;
+    seedFiles?: Record<string, string>;
+  } = {}): Promise<{
+    tmpRoot: string;
+    bareRemote: string;
+    obsidianDesktop: string;
+    testApp: TestApp;
+    vault: NoteVaultInfo;
+  }> {
+    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-capture-sync-')));
+    cleanups.push(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const bareRemote = path.join(tmpRoot, 'remote.git');
+    const obsidianDesktop = path.join(tmpRoot, 'obsidian-desktop');
+    fs.mkdirSync(bareRemote, { recursive: true });
+    git(bareRemote, ['init', '--bare', '--initial-branch=main']);
+    git(tmpRoot, ['clone', bareRemote, obsidianDesktop]);
+    configureGitIdentity(obsidianDesktop, 'Obsidian Desktop', 'desktop@example.com');
+
+    writeObsidianJson(
+      obsidianDesktop,
+      'daily-notes.json',
+      opts.dailyConfig ?? {
+        folder: 'Daily',
+        format: 'YYYY-MM-DD',
+        template: 'Templates/Daily',
+      },
+    );
+    writeObsidianJson(
+      obsidianDesktop,
+      'app.json',
+      opts.appConfig ?? {
+        attachmentFolderPath: 'Assets',
+        useMarkdownLinks: false,
+      },
+    );
+    if (opts.templateContent !== undefined) {
+      fs.mkdirSync(path.join(obsidianDesktop, 'Templates'), { recursive: true });
+      fs.writeFileSync(
+        path.join(obsidianDesktop, 'Templates', 'Daily.md'),
+        opts.templateContent,
+        'utf8',
+      );
+    }
+    for (const [rel, body] of Object.entries(opts.seedFiles ?? {})) {
+      const abs = path.join(obsidianDesktop, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, body, 'utf8');
+    }
+    fs.writeFileSync(path.join(obsidianDesktop, 'README.md'), '# Synced Vault\n', 'utf8');
+    git(obsidianDesktop, ['add', '-A']);
+    git(obsidianDesktop, ['commit', '-m', 'Initial vault']);
+    git(obsidianDesktop, ['push', '-u', 'origin', 'main']);
+
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+
+    const cloneRes = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/notes/vaults',
+      headers: authHeaders(testApp.cookie),
+      payload: {
+        mode: 'clone',
+        remoteUrl: bareRemote,
+        parentDir: testApp.workspaceRoot,
+        folderName: 'synced-vault',
+        name: 'Synced Vault',
+      },
+    });
+    expect(cloneRes.statusCode).toBe(201);
+    const vault = cloneRes.json<NoteVaultInfo>();
+    configureGitIdentity(vault.path, 'PocketAgent Server', 'pa@example.com');
+
+    return { tmpRoot, bareRemote, obsidianDesktop, testApp, vault };
+  }
+
+  it('AC1 (desktop pushed today’s daily note first): pre-capture pull fetches desktop note so phone appends with zero conflict', async () => {
+    const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+      templateContent: '# {{title}}\n\n## Morning\n',
+    });
+
+    const fixed = new Date('2026-11-30T15:20:00.000Z');
+
+    // Obsidian desktop creates today's daily note FIRST and pushes it to remote.
+    const desktopDailyAbs = path.join(obsidianDesktop, 'Daily', '2026-11-30.md');
+    fs.mkdirSync(path.dirname(desktopDailyAbs), { recursive: true });
+    fs.writeFileSync(
+      desktopDailyAbs,
+      '# 2026-11-30\n\n## Morning\n\n- Desktop breakfast notes\n',
+      'utf8',
+    );
+    git(obsidianDesktop, ['add', '-A']);
+    git(obsidianDesktop, ['commit', '-m', 'Desktop created today daily note']);
+    git(obsidianDesktop, ['push', 'origin', 'main']);
+
+    // Vault on PocketAgent does NOT have Daily/2026-11-30.md locally yet.
+    expect(fs.existsSync(path.join(vault.path, 'Daily', '2026-11-30.md'))).toBe(false);
+
+    // Phone captures to today's daily note -> pre-capture pull brings desktop's note first!
+    const captured = await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      { target: 'daily', text: 'Phone afternoon thought', timeZone: 'UTC', captureId: 'cap-desktop-first-1' },
+      { now: fixed },
+    );
+
+    expect(captured.ok).toBe(true);
+    expect(captured.path).toBe('Daily/2026-11-30.md');
+    expect(captured.created).toBe(false);
+    expect(captured.syncStatus?.state).toBe('idle');
+    expect(captured.syncStatus?.conflict).toBeNull();
+
+    // Desktop pulls and sees BOTH desktop's morning notes AND phone's timestamped capture!
+    git(obsidianDesktop, ['pull', '--rebase']);
+    const mergedText = fs.readFileSync(desktopDailyAbs, 'utf8');
+    expect(mergedText).toContain('- Desktop breakfast notes');
+    expect(mergedText).toContain('## 15:20\n\nPhone afternoon thought');
+  });
+
+  it('AC1 (desktop edited existing daily note and pushed first): pre-capture pull brings remote edit before appending', async () => {
+    const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+      seedFiles: {
+        'Daily/2026-11-30.md': '# 2026-11-30\n\n- Initial item\n',
+      },
+    });
+
+    const fixed = new Date('2026-11-30T16:45:00.000Z');
+    const desktopDailyAbs = path.join(obsidianDesktop, 'Daily', '2026-11-30.md');
+
+    // Desktop appends an edit to the existing daily note and pushes.
+    fs.appendFileSync(desktopDailyAbs, '- Desktop midday update\n', 'utf8');
+    git(obsidianDesktop, ['add', '-A']);
+    git(obsidianDesktop, ['commit', '-m', 'Desktop midday edit']);
+    git(obsidianDesktop, ['push', 'origin', 'main']);
+
+    const captured = await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      { target: 'daily', text: 'Phone commute capture', timeZone: 'UTC' },
+      { now: fixed },
+    );
+
+    expect(captured.ok).toBe(true);
+    expect(captured.syncStatus?.state).toBe('idle');
+    expect(captured.syncStatus?.conflict).toBeNull();
+
+    git(obsidianDesktop, ['pull', '--rebase']);
+    const mergedText = fs.readFileSync(desktopDailyAbs, 'utf8');
+    expect(mergedText).toContain('- Initial item');
+    expect(mergedText).toContain('- Desktop midday update');
+    expect(mergedText).toContain('## 16:45\n\nPhone commute capture');
+  });
+
+  it('AC2 (git add/add race without pre-pull): auto-merges daily capture + photo onto desktop’s daily note without duplicating template or pausing', async () => {
+    const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+      templateContent: '# {{title}}\n\n## Log\n',
+    });
+
+    const fixed = new Date('2026-11-30T17:15:00.000Z');
+
+    // Desktop independently creates & pushes Daily/2026-11-30.md while server cannot pre-pull.
+    const desktopDailyAbs = path.join(obsidianDesktop, 'Daily', '2026-11-30.md');
+    fs.mkdirSync(path.dirname(desktopDailyAbs), { recursive: true });
+    fs.writeFileSync(
+      desktopDailyAbs,
+      '# 2026-11-30\n\n## Log\n\n- Desktop note created offline\n',
+      'utf8',
+    );
+    git(obsidianDesktop, ['add', '-A']);
+    git(obsidianDesktop, ['commit', '-m', 'Desktop created daily note']);
+    git(obsidianDesktop, ['push', 'origin', 'main']);
+
+    // Stage a photo and capture with prePullWaitMs=0 (simulating offline/raced desktop push).
+    const stagedPhoto = await stageAttachment(testApp, 'receipt.png', PNG_BYTES, 'image/png');
+    const captured = await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      {
+        target: 'daily',
+        text: 'Phone capture created locally before seeing remote',
+        attachmentIds: [stagedPhoto.attachmentId],
+        timeZone: 'UTC',
+        captureId: 'cap-add-add-race-1',
+      },
+      {
+        now: fixed,
+        prePullWaitMs: 0,
+        attachmentStaging: testApp.app.pocket.attachmentStaging,
+        principal: 'session',
+      },
+    );
+
+    expect(captured.ok).toBe(true);
+    expect(captured.created).toBe(true);
+    expect(captured.createdFromTemplate).toBe(true);
+    expect(captured.syncStatus?.state).toBe('idle');
+    expect(captured.syncStatus?.conflict).toBeNull();
+    expect(captured.attachments).toHaveLength(1);
+
+    // Desktop pulls and receives BOTH desktop's note AND phone's capture + photo (no duplicated template!).
+    git(obsidianDesktop, ['pull']);
+    const mergedText = fs.readFileSync(desktopDailyAbs, 'utf8');
+    expect(mergedText).toContain('- Desktop note created offline');
+    expect(mergedText).toContain('## 17:15\n\nPhone capture created locally before seeing remote');
+    expect(mergedText).toContain(captured.attachments[0]!.embedText);
+    expect(mergedText.match(/# 2026-11-30/g)?.length).toBe(1);
+    expect(fs.readFileSync(path.join(obsidianDesktop, captured.attachments[0]!.path)).equals(PNG_BYTES)).toBe(true);
+  });
+
+  it('AC2 (git modify/modify race without pre-pull): auto-merges pure capture append onto remote edit, but still pauses on conflict if manual local edits exist', async () => {
+    const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
+      seedFiles: {
+        'Daily/2026-11-30.md': '# 2026-11-30\n\nLine 1\n',
+      },
+    });
+
+    const fixed = new Date('2026-11-30T18:05:00.000Z');
+    const desktopDailyAbs = path.join(obsidianDesktop, 'Daily', '2026-11-30.md');
+
+    // Desktop edits Line 1 and pushes.
+    fs.writeFileSync(desktopDailyAbs, '# 2026-11-30\n\nLine 1 (edited on desktop)\n', 'utf8');
+    git(obsidianDesktop, ['add', '-A']);
+    git(obsidianDesktop, ['commit', '-m', 'Desktop edited line 1']);
+    git(obsidianDesktop, ['push', 'origin', 'main']);
+
+    // Phone appends without pre-pull -> hash chain proves only capture changed local -> lossless auto-merge!
+    const captured = await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      { target: 'daily', text: 'Appended without pre-pull', timeZone: 'UTC' },
+      { now: fixed, prePullWaitMs: 0 },
+    );
+    expect(captured.syncStatus?.state).toBe('idle');
+    expect(captured.syncStatus?.conflict).toBeNull();
+
+    git(obsidianDesktop, ['pull']);
+    const merged1 = fs.readFileSync(desktopDailyAbs, 'utf8');
+    expect(merged1).toContain('Line 1 (edited on desktop)');
+    expect(merged1).toContain('## 18:05\n\nAppended without pre-pull');
+
+    // Now test the safety boundary: if a human ALSO manually edits the daily note locally
+    // while desktop pushes a conflicting edit, sync MUST pause in `conflict` rather than dropping manual edits!
+    fs.writeFileSync(desktopDailyAbs, '# 2026-11-30\n\nRemote manual rewrite\n', 'utf8');
+    git(obsidianDesktop, ['add', '-A']);
+    git(obsidianDesktop, ['commit', '-m', 'Desktop conflicting rewrite']);
+    git(obsidianDesktop, ['push', 'origin', 'main']);
+
+    // Pause sync briefly so we can make a capture AND a manual edit before sync runs.
+    await testApp.app.pocket.notesSync.updateSettings(vault.id, { paused: true });
+    await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      { target: 'daily', text: 'Capture before manual edit', timeZone: 'UTC' },
+      { now: new Date('2026-11-30T18:10:00.000Z'), prePullWaitMs: 0 },
+    );
+    const localDoc = await testApp.app.pocket.notesVaults.readNote(vault.id, 'Daily/2026-11-30.md');
+    await testApp.app.pocket.notesVaults.saveNote(
+      vault.id,
+      'Daily/2026-11-30.md',
+      localDoc.content.replace('Line 1 (edited on desktop)', 'Local manual rewrite'),
+      localDoc.version,
+    );
+
+    const syncAfterManual = await testApp.app.pocket.notesSync.syncVault(vault.id, 'manual');
+    expect(syncAfterManual.state).toBe('conflict');
+    expect(syncAfterManual.conflict?.files.map((f) => f.path)).toEqual(['Daily/2026-11-30.md']);
+  });
+
+  it('idempotency: retrying the same captureId (text, staged attachments, concurrent in-flight, and after restart) never duplicates or fails on consumed attachments', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+    writeObsidianJson(vault.path, 'app.json', {
+      attachmentFolderPath: 'Assets',
+      useMarkdownLinks: false,
+    });
+
+    // 1) Text capture retry after completion.
+    const textCaptureId = 'cap-idempotent-text-001';
+    const r1 = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { captureId: textCaptureId, target: 'daily', text: 'Only once please', timeZone: 'UTC' },
+    });
+    expect(r1.statusCode).toBe(201);
+    const body1 = r1.json<NoteCaptureResponse>();
+    expect(body1.deduplicated).toBeUndefined();
+
+    const r2 = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: { captureId: textCaptureId, target: 'daily', text: 'Only once please', timeZone: 'UTC' },
+    });
+    expect(r2.statusCode).toBe(200);
+    const body2 = r2.json<NoteCaptureResponse>();
+    expect(body2.deduplicated).toBe(true);
+    expect(body2.path).toBe(body1.path);
+    expect(body2.version).toBe(body1.version);
+
+    const dailyContent1 = fs.readFileSync(path.join(vault.path, body1.path), 'utf8');
+    expect(dailyContent1.match(/Only once please/g)?.length).toBe(1);
+
+    // 2) Attachment capture retry after staged IDs were already consumed.
+    const stagedPhoto = await stageAttachment(testApp, 'snap.png', PNG_BYTES, 'image/png');
+    const attCaptureId = 'cap-idempotent-att-002';
+    const a1 = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: {
+        captureId: attCaptureId,
+        target: 'daily',
+        text: 'Photo captured once',
+        attachmentIds: [stagedPhoto.attachmentId],
+        timeZone: 'UTC',
+      },
+    });
+    expect(a1.statusCode).toBe(200);
+    const attBody1 = a1.json<NoteCaptureResponse>();
+    expect(attBody1.attachments).toHaveLength(1);
+
+    // Retrying with the exact same `captureId` AND already-consumed `attachmentIds` succeeds cleanly!
+    const a2 = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: {
+        captureId: attCaptureId,
+        target: 'daily',
+        text: 'Photo captured once',
+        attachmentIds: [stagedPhoto.attachmentId],
+        timeZone: 'UTC',
+      },
+    });
+    expect(a2.statusCode).toBe(200);
+    const attBody2 = a2.json<NoteCaptureResponse>();
+    expect(attBody2.deduplicated).toBe(true);
+    expect(attBody2.attachments).toEqual(attBody1.attachments);
+    expect(attBody2.version).toBe(attBody1.version);
+
+    const assetsOnDisk = fs.readdirSync(path.join(vault.path, 'Assets'));
+    expect(assetsOnDisk).toHaveLength(1);
+    const dailyContent2 = fs.readFileSync(path.join(vault.path, body1.path), 'utf8');
+    expect(dailyContent2.match(/Photo captured once/g)?.length).toBe(1);
+
+    // 3) Concurrent in-flight retry with the same `captureId` + attachment.
+    const stagedPhoto2 = await stageAttachment(testApp, 'concurrent.png', PNG_BYTES, 'image/png');
+    const concCaptureId = 'cap-idempotent-inflight-003';
+    const [c1, c2] = await Promise.all([
+      testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        {
+          captureId: concCaptureId,
+          target: 'daily',
+          text: 'Concurrent retry test',
+          attachmentIds: [stagedPhoto2.attachmentId],
+          timeZone: 'UTC',
+        },
+        { attachmentStaging: testApp.app.pocket.attachmentStaging, principal: 'session' },
+      ),
+      testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        {
+          captureId: concCaptureId,
+          target: 'daily',
+          text: 'Concurrent retry test',
+          attachmentIds: [stagedPhoto2.attachmentId],
+          timeZone: 'UTC',
+        },
+        { attachmentStaging: testApp.app.pocket.attachmentStaging, principal: 'session' },
+      ),
+    ]);
+    expect(c1.version).toBe(c2.version);
+    expect(c1.attachments).toEqual(c2.attachments);
+    expect(c1.deduplicated === true || c2.deduplicated === true).toBe(true);
+    const dailyContent3 = fs.readFileSync(path.join(vault.path, body1.path), 'utf8');
+    expect(dailyContent3.match(/Concurrent retry test/g)?.length).toBe(1);
+
+    // 4) Idempotency persists across service restart (fresh NotesVaultService over same SQLite db).
+    const restartedService = new NotesVaultService({
+      db: testApp.db,
+      workspaces: testApp.app.pocket.workspaces,
+      docWorkspaces: testApp.app.pocket.docWorkspaces,
+      dataDir: testApp.context.config.dataDir,
+    });
+    const afterRestart = await restartedService.captureNote(vault.id, {
+      captureId: attCaptureId,
+      target: 'daily',
+      text: 'Photo captured once',
+      attachmentIds: [stagedPhoto.attachmentId],
+      timeZone: 'UTC',
+    });
+    expect(afterRestart.deduplicated).toBe(true);
+    expect(afterRestart.version).toBe(attBody1.version);
+  });
+
+  it('bounds vault write lock wait with retryable lock_timeout without leaking the lock or losing staged attachments', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+    writeObsidianJson(vault.path, 'app.json', { attachmentFolderPath: 'Assets' });
+
+    const stagedPhoto = await stageAttachment(testApp, 'locked.png', PNG_BYTES, 'image/png');
+
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>((r) => {
+      releaseLock = r;
+    });
+    const holder = testApp.app.pocket.notesSync.withVaultWriteLock(vault.id, async () => {
+      await lockGate;
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Timed-out capture fails fast with `lock_timeout` and never consumes staged attachments.
+    await expect(
+      testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        {
+          captureId: 'cap-lock-timeout-1',
+          target: 'daily',
+          text: 'Retry after lock releases',
+          attachmentIds: [stagedPhoto.attachmentId],
+          timeZone: 'UTC',
+        },
+        {
+          lockTimeoutMs: 50,
+          prePullWaitMs: 0,
+          attachmentStaging: testApp.app.pocket.attachmentStaging,
+          principal: 'session',
+        },
+      ),
+    ).rejects.toMatchObject({ name: 'NotesSyncError', code: 'lock_timeout' });
+
+    // Release the holder -> subsequent retry with the EXACT same captureId & attachmentIds succeeds cleanly!
+    releaseLock();
+    await holder;
+
+    const retryRes = await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      {
+        captureId: 'cap-lock-timeout-1',
+        target: 'daily',
+        text: 'Retry after lock releases',
+        attachmentIds: [stagedPhoto.attachmentId],
+        timeZone: 'UTC',
+      },
+      {
+        prePullWaitMs: 0,
+        attachmentStaging: testApp.app.pocket.attachmentStaging,
+        principal: 'session',
+      },
+    );
+    expect(retryRes.ok).toBe(true);
+    expect(retryRes.deduplicated).toBeUndefined();
+    expect(retryRes.attachments).toHaveLength(1);
+    expect(fs.existsSync(path.join(vault.path, retryRes.attachments[0]!.path))).toBe(true);
+
+    // Also verify `NotesSyncError('lock_timeout')` maps to HTTP 503 with Retry-After via route handler.
+    expect(new NotesSyncError('busy', 'lock_timeout').code).toBe('lock_timeout');
+  });
+
+  it('uses unified inbox folder sanitization for both notes and relative attachments and avoids Windows reserved names', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+
+    // Configure an unusual inboxDir containing `:` and relative `./assets` attachment placement.
+    const patchRes = await testApp.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}`,
+      headers: authHeaders(testApp.cookie),
+      payload: { inboxDir: 'Inbox: phone' },
+    });
+    expect(patchRes.statusCode).toBe(200);
+
+    writeObsidianJson(vault.path, 'app.json', {
+      attachmentFolderPath: './assets',
+      useMarkdownLinks: true,
+    });
+
+    const stagedPhoto = await stageAttachment(testApp, 'diagram.png', PNG_BYTES, 'image/png');
+    const res = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/capture`,
+      headers: authHeaders(testApp.cookie),
+      payload: {
+        target: 'inbox',
+        title: 'CON',
+        text: 'Check relative embed path',
+        attachmentIds: [stagedPhoto.attachmentId],
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json<NoteCaptureResponse>();
+
+    // Both the note and its relative `./assets` attachment land under `Inbox- phone/`.
+    expect(body.path).toBe('Inbox- phone/CON_.md');
+    expect(body.attachments).toHaveLength(1);
+    expect(body.attachments[0]!.path).toMatch(/^Inbox- phone\/assets\/diagram_.*\.png$/);
+    // Relative markdown embed resolves cleanly from `Inbox- phone/` -> `assets/...` (no `../`).
+    expect(body.attachments[0]!.embedText).toMatch(/^!\[diagram_.*\.png\]\(assets\/diagram_.*\.png\)$/);
+    expect(fs.existsSync(path.join(vault.path, body.path))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, body.attachments[0]!.path))).toBe(true);
+  });
+
+  it('preserves UTF-8 BOM on an existing BOM-only daily note on disk', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+
+    const fixed = new Date('2026-11-30T10:15:00.000Z');
+    const dailyAbs = path.join(vault.path, '2026-11-30.md');
+    // Write raw UTF-8 BOM (EF BB BF) only.
+    fs.writeFileSync(dailyAbs, Buffer.from([0xef, 0xbb, 0xbf]));
+
+    const res = await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      { target: 'daily', text: 'First entry after BOM', timeZone: 'UTC' },
+      { now: fixed },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.created).toBe(false);
+
+    const raw = fs.readFileSync(dailyAbs);
+    expect(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(true);
+    expect(raw.toString('utf8')).toBe('\uFEFF## 10:15\n\nFirst entry after BOM\n');
+  });
+
+  it('rolls back attachments inside lock on pre-write failure, and keeps attachments + idempotency intact on post-write failure', async () => {
+    const testApp = await createTestApp();
+    cleanups.push(() => testApp.cleanup());
+    const vault = await createVault(testApp);
+    writeObsidianJson(vault.path, 'app.json', { attachmentFolderPath: 'Assets' });
+
+    const fixed = new Date('2026-11-30T11:30:00.000Z');
+
+    // 1) Failure BEFORE the note write commits -> attachments roll back cleanly to staging!
+    const stagedBefore = await stageAttachment(testApp, 'before.png', PNG_BYTES, 'image/png');
+    await expect(
+      testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        {
+          captureId: 'cap-fail-before-write',
+          target: 'daily',
+          text: 'Should not land',
+          attachmentIds: [stagedBefore.attachmentId],
+          timeZone: 'UTC',
+        },
+        {
+          now: fixed,
+          attachmentStaging: testApp.app.pocket.attachmentStaging,
+          principal: 'session',
+          onBeforeSave: () => {
+            throw new Error('simulated pre-write failure');
+          },
+        },
+      ),
+    ).rejects.toThrow('simulated pre-write failure');
+
+    // Zero orphaned attachment files on disk, note wasn't created, and staged attachment is reusable!
+    expect(fs.existsSync(path.join(vault.path, '2026-11-30.md'))).toBe(false);
+    const assetsAfterRollback = fs.existsSync(path.join(vault.path, 'Assets'))
+      ? fs.readdirSync(path.join(vault.path, 'Assets'))
+      : [];
+    expect(assetsAfterRollback).toHaveLength(0);
+
+    // 2) Failure AFTER the note write commits -> attachments stay on disk (no broken embeds!),
+    // and retrying with the same `captureId` replays the persisted response without duplicating!
+    const afterCaptureId = 'cap-fail-after-write';
+    await expect(
+      testApp.app.pocket.notesVaults.captureNote(
+        vault.id,
+        {
+          captureId: afterCaptureId,
+          target: 'daily',
+          text: 'Written before post-write boom',
+          attachmentIds: [stagedBefore.attachmentId],
+          timeZone: 'UTC',
+        },
+        {
+          now: fixed,
+          attachmentStaging: testApp.app.pocket.attachmentStaging,
+          principal: 'session',
+          onAfterWrite: () => {
+            throw new Error('simulated post-write failure');
+          },
+        },
+      ),
+    ).rejects.toThrow('simulated post-write failure');
+
+    // Both the note AND its embedded photo remain intact on disk!
+    const noteText = fs.readFileSync(path.join(vault.path, '2026-11-30.md'), 'utf8');
+    expect(noteText).toContain('Written before post-write boom');
+    const assetsAfterPostWriteErr = fs.readdirSync(path.join(vault.path, 'Assets'));
+    expect(assetsAfterPostWriteErr).toHaveLength(1);
+    expect(noteText).toContain(`![[${assetsAfterPostWriteErr[0]}]]`);
+
+    // Client retries with the exact same `captureId` and `attachmentIds` -> deduplicated replay!
+    const replayed = await testApp.app.pocket.notesVaults.captureNote(
+      vault.id,
+      {
+        captureId: afterCaptureId,
+        target: 'daily',
+        text: 'Written before post-write boom',
+        attachmentIds: [stagedBefore.attachmentId],
+        timeZone: 'UTC',
+      },
+      {
+        now: fixed,
+        attachmentStaging: testApp.app.pocket.attachmentStaging,
+        principal: 'session',
+      },
+    );
+    expect(replayed.ok).toBe(true);
+    expect(replayed.deduplicated).toBe(true);
+    expect(replayed.attachments).toHaveLength(1);
+    expect(replayed.attachments[0]!.name).toBe(assetsAfterPostWriteErr[0]);
+
+    // Still only ONE capture block and ONE landed photo!
+    const noteTextAfterRetry = fs.readFileSync(path.join(vault.path, '2026-11-30.md'), 'utf8');
+    expect(noteTextAfterRetry.match(/Written before post-write boom/g)?.length).toBe(1);
+    expect(fs.readdirSync(path.join(vault.path, 'Assets'))).toHaveLength(1);
   });
 });

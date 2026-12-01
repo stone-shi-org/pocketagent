@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { NoteVaultInfo } from '@pocketagent/protocol';
 import {
+  createCaptureId,
   describeCaptureSyncOutcome,
   formatCaptureDestinationPreview,
   loadCapturePref,
@@ -97,6 +98,23 @@ describe('PA-195 (Notes 8): capture-pref helpers', () => {
     expect(formatCaptureDestinationPreview(vault, 'inbox', 'Quick idea', fixed)).toBe(
       '00 Inbox/Quick idea.md',
     );
+    // Rolls over across midnight when the preview clock ticks into the next day.
+    const beforeMidnight = new Date(2026, 10, 30, 23, 59, 59);
+    const afterMidnight = new Date(2026, 11, 1, 0, 0, 1);
+    expect(formatCaptureDestinationPreview(vault, 'daily', '', beforeMidnight)).toBe(
+      'Journal/2026/11/2026-11-30.md',
+    );
+    expect(formatCaptureDestinationPreview(vault, 'daily', '', afterMidnight)).toBe(
+      'Journal/2026/12/2026-12-01.md',
+    );
+  });
+
+  it('generates distinct client capture IDs meeting protocol length constraints', () => {
+    const a = createCaptureId();
+    const b = createCaptureId();
+    expect(a.length).toBeGreaterThanOrEqual(8);
+    expect(a.length).toBeLessThanOrEqual(128);
+    expect(a).not.toBe(b);
   });
 
   it('merges dictated speech cleanly onto existing draft text', () => {

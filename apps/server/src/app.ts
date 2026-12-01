@@ -648,6 +648,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   const notesVaults = new NotesVaultService({
+    db,
     workspaces,
     docWorkspaces,
     dataDir: config.dataDir,

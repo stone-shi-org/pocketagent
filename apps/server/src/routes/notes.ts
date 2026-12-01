@@ -84,6 +84,14 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
     return reply.code(status).send({ error: { code: err.code, message: err.message } });
   }
   if (err instanceof NotesSyncError) {
+    if (err.code === 'lock_timeout') {
+      return reply
+        .header('retry-after', '2')
+        .code(503)
+        .send({
+          error: { code: err.code, message: err.message, ...(err.details ?? {}) },
+        });
+    }
     const status =
       err.code === 'not_found'
         ? 404
@@ -329,7 +337,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         attachmentStaging: app.pocket.attachmentStaging,
         principal: attachmentPrincipal(request),
       });
-      return noStore(reply).code(result.created ? 201 : 200).send(result);
+      return noStore(reply).code(result.created && !result.deduplicated ? 201 : 200).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
     }

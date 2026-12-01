@@ -6,7 +6,9 @@ import {
   expandObsidianTemplate,
   formatMomentDate,
   resolveDailyNoteRelPath,
+  resolveInboxCaptureFolder,
   resolveLocalDateParts,
+  sanitizeNoteFilenameSegment,
   type LocalDateParts,
 } from '@pocketagent/protocol';
 
@@ -19,6 +21,8 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
     minute: 5,
     second: 42,
     dayOfWeek: 2, // Tuesday
+    epochMs: Date.UTC(2026, 10, 3, 17, 5, 42, 789), // 09:05:42.789 UTC-8
+    offsetMinutes: -480,
   };
 
   describe('resolveLocalDateParts', () => {
@@ -38,6 +42,8 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
         minute: 5,
         second: 12,
         dayOfWeek: 1, // Monday
+        epochMs: instant.getTime(),
+        offsetMinutes: -480,
       });
 
       const honolulu = resolveLocalDateParts(instant, { timeZone: 'Pacific/Honolulu' });
@@ -49,6 +55,8 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
         minute: 5,
         second: 12,
         dayOfWeek: 0, // Sunday
+        epochMs: instant.getTime(),
+        offsetMinutes: -600,
       });
     });
 
@@ -67,6 +75,8 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
         minute: 30,
         second: 0,
         dayOfWeek: 0,
+        epochMs: instant.getTime(),
+        offsetMinutes: -480,
       });
     });
   });
@@ -84,6 +94,28 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
       expect(formatMomentDate('HH:mm:ss hh:mm A a', sampleParts)).toBe('09:05:42 09:05 AM am');
       expect(formatMomentDate('GGGG-[W]WW [literal YYYY]', sampleParts)).toBe('2026-W45 literal YYYY');
       expect(formatMomentDate('DDDD DDD', sampleParts)).toBe('307 307');
+    });
+
+    it('formats extended Moment tokens (gggg, ww, Mo, DDDo, Wo, Qo, LL, X, x, Z, ZZ, kk, SSS)', () => {
+      expect(formatMomentDate('gggg-[W]ww (wo/w) gg', sampleParts)).toBe('2026-W45 (45th/45) 26');
+      expect(formatMomentDate('Mo DDDo Wo Qo do e', sampleParts)).toBe('11th 307th 45th 4th 2nd 2');
+      expect(formatMomentDate('LL', sampleParts)).toBe('November 3, 2026');
+      expect(formatMomentDate('ll', sampleParts)).toBe('Nov 3, 2026');
+      expect(formatMomentDate('LLL', sampleParts)).toBe('November 3, 2026 9:05 AM');
+      expect(formatMomentDate('LLLL', sampleParts)).toBe('Tuesday, November 3, 2026 9:05 AM');
+      expect(formatMomentDate('L l LT LTS', sampleParts)).toBe('11/03/2026 11/3/2026 9:05 AM 9:05:42 AM');
+      expect(formatMomentDate('X x', sampleParts)).toBe(
+        `${Math.floor(sampleParts.epochMs! / 1000)} ${sampleParts.epochMs}`,
+      );
+      expect(formatMomentDate('Z ZZ kk k SSS SS S', sampleParts)).toBe('-08:00 -0800 09 9 789 78 7');
+      // Midnight `kk`/`k` is 24 in Moment.js.
+      expect(formatMomentDate('kk k', { ...sampleParts, hour: 0 })).toBe('24 24');
+
+      // Year-boundary difference between Moment `en` locale week (`gggg-[W]ww`, Sunday start, Jan 1 in week 1)
+      // and ISO week (`GGGG-[W]WW`, Monday start, Jan 4 in week 1) on Thu Dec 31, 2026:
+      const dec31 = resolveLocalDateParts(new Date('2026-12-31T12:00:00.000Z'), { timeZone: 'UTC' });
+      expect(formatMomentDate('gggg-[W]ww', dec31)).toBe('2027-W01');
+      expect(formatMomentDate('GGGG-[W]WW', dec31)).toBe('2026-W53');
     });
 
     it('formats ordinal edge cases (1st, 2nd, 3rd, 11th, 12th, 13th, 21st, 31st)', () => {
@@ -123,13 +155,20 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
       });
     });
 
-    it('sanitizes traversal or protected segments and falls back safely', () => {
+    it('sanitizes traversal, protected, and hidden dot-folder segments without rewriting .daily to daily/', () => {
       const res = resolveDailyNoteRelPath(
         { folder: '../.obsidian', format: '.git/YYYY-MM-DD', template: '' },
         sampleParts,
       );
       expect(res.relPath).toBe('2026-11-03.md');
       expect(res.folder).toBe('');
+
+      const dotFolder = resolveDailyNoteRelPath(
+        { folder: '.daily', format: 'YYYY-MM-DD', template: '' },
+        sampleParts,
+      );
+      expect(dotFolder.folder).toBe('');
+      expect(dotFolder.relPath).toBe('2026-11-03.md');
     });
   });
 
@@ -180,10 +219,38 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
         }),
       ).toBe('# 2026-11-03\r\n\r\n## 18:00\r\n\r\n![[whiteboard.png]]\r\n');
     });
+    it('preserves BOM-only and blank-line notes verbatim when appending', () => {
+      const bomOnly = '\uFEFF';
+      const afterBom = appendTimestampedCapture(bomOnly, {
+        timestampLabel: '09:05',
+        text: 'After BOM',
+      });
+      expect(afterBom).toBe('\uFEFF## 09:05\n\nAfter BOM\n');
+      expect(afterBom.startsWith(bomOnly)).toBe(true);
+
+      const bomCrlf = '\uFEFF\r\n';
+      const afterBomCrlf = appendTimestampedCapture(bomCrlf, {
+        timestampLabel: '09:05',
+        text: 'Windows BOM',
+      });
+      expect(afterBomCrlf).toBe('\uFEFF\r\n\r\n## 09:05\r\n\r\nWindows BOM\r\n');
+      expect(afterBomCrlf.startsWith(bomCrlf)).toBe(true);
+
+      const blankLines = '\n\n';
+      const afterBlank = appendTimestampedCapture(blankLines, {
+        timestampLabel: '09:05',
+        text: 'Keep leading lines',
+      });
+      expect(afterBlank).toBe('\n\n## 09:05\n\nKeep leading lines\n');
+      expect(afterBlank.startsWith(blankLines)).toBe(true);
+    });
   });
 
   describe('inbox capture helpers', () => {
-    it('builds timestamped or titled paths inside inboxDir and rejects traversal', () => {
+    it('builds timestamped or titled paths inside inboxDir using unified folder sanitization and rejects traversal', () => {
+      expect(resolveInboxCaptureFolder('Inbox: phone')).toBe('Inbox- phone');
+      expect(resolveInboxCaptureFolder('.hidden-inbox')).toBe('inbox');
+
       expect(buildInboxCaptureRelPath('inbox', { parts: sampleParts })).toBe(
         'inbox/2026-11-03 09-05-42.md',
       );
@@ -194,9 +261,31 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
           disambiguator: '2',
         }),
       ).toBe('00 Inbox/Mobile/Project- Alpha-Beta- 2.md');
+      expect(
+        buildInboxCaptureRelPath('Inbox: phone', {
+          title: 'Quick idea',
+          parts: sampleParts,
+        }),
+      ).toBe('Inbox- phone/Quick idea.md');
       expect(buildInboxCaptureRelPath('../.obsidian', { parts: sampleParts })).toBe(
         'inbox/2026-11-03 09-05-42.md',
       );
+    });
+
+    it('avoids Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)', () => {
+      for (const reserved of ['CON', 'prn', 'AUX', 'Nul', 'COM1', 'LPT9']) {
+        const seg = sanitizeNoteFilenameSegment(reserved);
+        expect(seg).toBe(`${reserved}_`);
+        expect(
+          buildInboxCaptureRelPath('inbox', { title: reserved, parts: sampleParts }),
+        ).toBe(`inbox/${reserved}_.md`);
+      }
+      expect(
+        buildInboxCaptureRelPath('inbox', { title: 'con.notes', parts: sampleParts }),
+      ).toBe('inbox/con_.notes.md');
+      expect(
+        buildInboxCaptureRelPath('inbox', { title: 'Conference', parts: sampleParts }),
+      ).toBe('inbox/Conference.md');
     });
 
     it('formats inbox note content cleanly for text + embeds', () => {

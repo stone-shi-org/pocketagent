@@ -2701,25 +2701,39 @@ selection chips stay intact.
 **Phone quick capture to daily note or inbox (PA-195).** `NotesSection.tsx` adds a one-tap **Capture**
 button on Notes home (both phone `ProjectsPage` and desktop `DesktopShell`, usable even when Notes
 is collapsed without opening a vault first) opening `NotesQuickCaptureSheet.tsx` (responsive `.sheet`
-bottom sheet on phone, centered modal on desktop; strictly `useHostApi()` / `useHostEndpoint()`).
-Vault and target preferences (`daily` | `inbox`) persist per host in `apps/web/src/notes/capture-pref.ts`.
-Pure daily-note Moment.js path resolution, client-timezone date parts (`timeZone` / `timezoneOffsetMinutes`
-with `hourCycle: 'h23'`), Obsidian template variable expansion (`{{title}}`, `{{date}}`, `{{date:FORMAT}}`,
-`{{time}}`, `{{time:FORMAT}}`), LF/CRLF-preserving timestamped append (`## HH:mm`), and collision-safe
-inbox paths live in `packages/protocol/src/notes-daily.ts`, shared between the browser's live destination
-preview and the server's `POST /api/notes/vaults/:id/capture` (`NotesVaultService.captureNote`, zero
-`PROTOCOL_VERSION` bump). Optional photos and files stage first through PA-136 (`POST /api/attachments`)
-so dismissing or switching vaults writes zero bytes to any vault, then claim atomically on submit and
-land into `.obsidian/app.json`'s `attachmentFolderPath` via `landAttachment` (no `.gitignore` written,
-embedded with `![[...]]` or markdown links). Push-to-talk dictation reuses `<MicButton>` against
-sessionless `POST /api/voice/transcribe` (sharing `routes/voice.ts`'s `live-stt` handler). Every
-capture write runs under PA-190's `NotesSyncService.withVaultWriteLock` (so a concurrent sync's
-`git rebase --abort` can never wipe it) and `DocWorkspaceService`'s per-file mutex (`withFileLock` /
-`withFileMutationLock`, also wrapping Pocket Agent `write_file` / `edit_file` in `planner/tools.ts`,
-plus a synchronous pre-truncate `sha256` re-check in `saveTextFile`). Daily-note appends use mandatory
-`baseVersion` and retry up to 8 times on `DocVersionConflictError` or concurrent `EEXIST`, then
-trigger `NotesSyncService.syncVault(id, 'capture')` (respecting `paused`, `conflict`, and mid-turn
-occupancy deferral) with a bounded 2 s wait.
+bottom sheet on phone, centered modal on desktop; strictly `useHostApi()` / `useHostEndpoint()`, live
+destination preview refreshed across midnight and focus/visibility wake, and client-generated
+`captureId` kept stable across unchanged draft retries). Vault and target preferences (`daily` | `inbox`)
+persist per host in `apps/web/src/notes/capture-pref.ts`. Pure daily-note Moment.js path resolution
+(including ISO and locale week tokens `GGGG`/`WW` vs `gggg`/`ww`, ordinals `Mo`/`DDDo`/`Wo`/`Qo`,
+localized `LL`..`LLLL`, Unix `X`/`x`, timezone `Z`/`ZZ`, dot-folder rejection, and Windows reserved-name
+sanitization), client-timezone date parts (`timeZone` / `timezoneOffsetMinutes` with `hourCycle: 'h23'`),
+Obsidian template variable expansion (`{{title}}`, `{{date}}`, `{{date:FORMAT}}`, `{{time}}`,
+`{{time:FORMAT}}`), BOM/LF/CRLF-preserving timestamped append (`## HH:mm`), and unified inbox folder
+resolution (`resolveInboxCaptureFolder`, shared between note creation and relative attachment landing)
+live in `packages/protocol/src/notes-daily.ts`, shared between the browser's live destination preview
+and the server's `POST /api/notes/vaults/:id/capture` (`NotesVaultService.captureNote`, zero
+`PROTOCOL_VERSION` bump). Client `captureId` idempotency is persisted in SQLite (`note_captures`) and
+deduplicated in-flight before attachment staging or pre-pull so retries after timeouts replay the
+original result (`deduplicated: true`) without duplicating appends or failing on consumed staged IDs.
+Before creating or appending today's daily note on a vault with a git remote, `NotesSyncService.pullBeforeCapture`
+performs a bounded unlocked `git fetch` + locked `--ff-only` fast-forward so desktop's already-pushed
+daily note is present before writing; if a remote daily-note conflict still occurs (e.g. offline capture
+or concurrent desktop push), `NotesSyncService.tryAutoMergeDailyCaptureConflict` auto-merges ONLY when
+a single conflicted file's SHA-256 chain in `note_captures` cryptographically proves zero non-capture
+local edits exist (otherwise PA-190's conflict-pause path runs unchanged). Optional photos and files
+stage first through PA-136 (`POST /api/attachments`) so dismissing or switching vaults writes zero bytes
+to any vault, then claim atomically under the bounded `withVaultWriteLock` (`503 lock_timeout` with
+`Retry-After` if exceeded) and land into `.obsidian/app.json`'s `attachmentFolderPath` via `landAttachment`
+(no `.gitignore` written, embedded with `![[...]]` or markdown links; pre-write failures roll back inside
+the vault lock while post-write errors never roll back committed attachments). Push-to-talk dictation
+reuses `<MicButton>` against sessionless `POST /api/voice/transcribe` (sharing `routes/voice.ts`'s
+`live-stt` handler). Every capture write runs under PA-190's `NotesSyncService.withVaultWriteLock` and
+`DocWorkspaceService`'s per-file mutex (`withFileLock` / `withFileMutationLock`, also wrapping Pocket
+Agent `write_file` / `edit_file` in `planner/tools.ts`, plus a synchronous pre-truncate `sha256` re-check
+in `saveTextFile`). Daily-note appends use mandatory `baseVersion` and retry up to 8 times on
+`DocVersionConflictError` or concurrent `EEXIST`, then trigger `NotesSyncService.syncVault(id, 'capture')`
+(respecting `paused`, `conflict`, and mid-turn occupancy deferral) with a bounded 2 s wait.
 
 **Hub search across machines (PA-196).** `apps/hub/src/notes/search.ts` adds read-only cross-host
 notes search over both the Hub's `/mcp` endpoint and the Hub browser UI without introducing any
@@ -4651,25 +4665,32 @@ These are load-bearing. Several were bugs first.
   size cap). Asserted in `apps/web/src/notes/cm-live-preview.test.ts`,
   `apps/server/tests/notes-live-preview.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`, and end
   to end in real Chrome by `pnpm demo:notes-ui`.
-- **Notes quick capture serializes through vault & file locks, retries versioned appends, stages
-  attachments before landing, and stays off `/mcp`** (PA-195). `NotesVaultService.captureNote`
-  (`POST /api/notes/vaults/:id/capture`) runs file mutations under `NotesSyncService.withVaultWriteLock`
+- **Notes quick capture is idempotent, serializes through bounded vault & file locks, pre-pulls and
+  retries versioned appends, stages attachments before landing, and stays off `/mcp`** (PA-195).
+  `NotesVaultService.captureNote` (`POST /api/notes/vaults/:id/capture`) deduplicates client-keyed
+  `captureId` requests both in-flight and in SQLite (`note_captures`) before staging or pre-pull so
+  timeout retries never append twice or fail on consumed attachment IDs. File mutations run under a
+  bounded `NotesSyncService.withVaultWriteLock` (`503 lock_timeout` with `Retry-After` if exceeded)
   so an in-flight `git rebase --abort` can never wipe a capture, and `DocWorkspaceService` serializes
   `createTextFile`, `saveTextFile`, and Pocket Agent `write_file` / `edit_file` (`withFileMutationLock`)
   on the same per-file mutex (with a synchronous pre-truncate `sha256` re-check in `saveTextFile`
-  against out-of-process writers). Daily-note appends always pass `baseVersion` and retry on
-  `DocVersionConflictError` / concurrent creation `EEXIST`, so a capture racing an agent edit of the
-  same daily note loses neither edit. Templates are read strictly inside the vault via `lstat`-walked
-  `O_RDONLY | O_NOFOLLOW` (refusing symlinks, `.obsidian/`, and protected metadata); photos/files
-  stage first via PA-136 `POST /api/attachments` and land only on submit into `.obsidian/app.json`'s
-  `attachmentFolderPath` via `landAttachment` (with full rollback on failure); post-capture sync
-  (`SyncTrigger = 'capture'`) respects `paused`, `conflict`, and active-turn deferral; and neither
-  `POST /api/notes/vaults/:id/capture` nor `POST /api/voice/transcribe` is reachable from `/mcp` or
-  `isAllowedProvisionRoute`. Asserted in `apps/server/tests/notes-daily.test.ts`,
-  `apps/server/tests/notes-capture.test.ts`, `apps/web/src/notes/capture-pref.test.ts`,
-  `apps/server/tests/mcp-server.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
-  `apps/web/src/hosts/host-scoping.test.ts`, and end to end in real Chrome by
-  `pnpm demo:notes-capture-ui`.
+  against out-of-process writers). Daily-note captures run a bounded unlocked `pullBeforeCapture` first,
+  always pass `baseVersion` and retry up to 8 times on `DocVersionConflictError` / concurrent creation
+  `EEXIST`, and if a remote daily-note conflict still occurs, `tryAutoMergeDailyCaptureConflict`
+  auto-merges ONLY when the single conflicted file's `note_captures` SHA-256 chain proves zero manual or
+  agent edits exist locally (otherwise PA-190's conflict-pause holds). Templates are read strictly inside
+  the vault via `lstat`-walked `O_RDONLY | O_NOFOLLOW` (refusing symlinks, `.obsidian/`, and protected
+  metadata); inbox notes and relative attachments share `resolveInboxCaptureFolder` and sanitize Windows
+  reserved names; BOM-only and blank-line notes preserve prior bytes; photos/files stage first via PA-136
+  `POST /api/attachments` and land only on submit into `.obsidian/app.json`'s `attachmentFolderPath` via
+  `landAttachment` (pre-write failures roll back inside the vault lock; post-write errors never roll back
+  already-committed attachments); post-capture sync (`SyncTrigger = 'capture'`) respects `paused`,
+  `conflict`, and active-turn deferral; and neither `POST /api/notes/vaults/:id/capture` nor
+  `POST /api/voice/transcribe` is reachable from `/mcp` or `isAllowedProvisionRoute`. Asserted in
+  `apps/server/tests/notes-daily.test.ts`, `apps/server/tests/notes-capture.test.ts`,
+  `apps/web/src/notes/capture-pref.test.ts`, `apps/server/tests/mcp-server.test.ts`,
+  `apps/hub/tests/proxy-allowlist.test.ts`, `apps/web/src/hosts/host-scoping.test.ts`, and end to end in
+  real Chrome by `pnpm demo:notes-capture-ui`.
 - **Hub notes search is strictly read-only, scoped to allowed hosts, fenced, rate-limited, and uses
   probe-not-version for older backends** (PA-196). `fleet_search_notes` (`scope: 'read'`,
   `readOnlyHint: true`) fans out only to `'search_notes'` in `BACKEND_TOOL_ALLOWLIST` with the

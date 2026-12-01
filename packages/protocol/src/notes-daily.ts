@@ -20,6 +20,10 @@ export interface LocalDateParts {
   second: number;
   /** 0 (Sunday)..6 (Saturday) */
   dayOfWeek: number;
+  /** Optional Unix epoch milliseconds of the instant (populated by `resolveLocalDateParts`). */
+  epochMs?: number;
+  /** Optional UTC offset in minutes east of UTC (e.g. -480 for UTC-8). */
+  offsetMinutes?: number;
 }
 
 export interface LocalDateOptions {
@@ -84,18 +88,19 @@ function pad4(n: number): string {
   return String(n).padStart(4, '0');
 }
 
-function ordinalDay(day: number): string {
-  const mod100 = day % 100;
-  if (mod100 >= 11 && mod100 <= 13) return `${day}th`;
-  switch (day % 10) {
+function ordinal(n: number): string {
+  const abs = Math.abs(Math.trunc(n));
+  const mod100 = abs % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  switch (abs % 10) {
     case 1:
-      return `${day}st`;
+      return `${n}st`;
     case 2:
-      return `${day}nd`;
+      return `${n}nd`;
     case 3:
-      return `${day}rd`;
+      return `${n}rd`;
     default:
-      return `${day}th`;
+      return `${n}th`;
   }
 }
 
@@ -106,6 +111,7 @@ function ordinalDay(day: number): string {
  * `0` rather than `'24'`.
  */
 export function resolveLocalDateParts(now: Date = new Date(), opts?: LocalDateOptions): LocalDateParts {
+  const epochMs = now.getTime();
   const tz = opts?.timeZone?.trim();
   if (tz) {
     try {
@@ -140,15 +146,20 @@ export function resolveLocalDateParts(now: Date = new Date(), opts?: LocalDateOp
         minute !== null &&
         second !== null
       ) {
+        const normalizedHour = hour % 24;
         const dayOfWeek = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+        const wallAsUtcMs = Date.UTC(year, month - 1, day, normalizedHour, minute, second);
+        const offsetMinutes = Math.round((wallAsUtcMs - Math.floor(epochMs / 1000) * 1000) / 60_000);
         return {
           year,
           month,
           day,
-          hour: hour % 24,
+          hour: normalizedHour,
           minute,
           second,
           dayOfWeek,
+          epochMs,
+          offsetMinutes,
         };
       }
     } catch {
@@ -162,7 +173,8 @@ export function resolveLocalDateParts(now: Date = new Date(), opts?: LocalDateOp
     opts.timezoneOffsetMinutes >= -840 &&
     opts.timezoneOffsetMinutes <= 840
   ) {
-    const shifted = new Date(now.getTime() + Math.trunc(opts.timezoneOffsetMinutes) * 60_000);
+    const offsetMinutes = Math.trunc(opts.timezoneOffsetMinutes);
+    const shifted = new Date(epochMs + offsetMinutes * 60_000);
     return {
       year: shifted.getUTCFullYear(),
       month: shifted.getUTCMonth() + 1,
@@ -171,6 +183,8 @@ export function resolveLocalDateParts(now: Date = new Date(), opts?: LocalDateOp
       minute: shifted.getUTCMinutes(),
       second: shifted.getUTCSeconds(),
       dayOfWeek: shifted.getUTCDay(),
+      epochMs,
+      offsetMinutes,
     };
   }
 
@@ -182,7 +196,17 @@ export function resolveLocalDateParts(now: Date = new Date(), opts?: LocalDateOp
     minute: now.getMinutes(),
     second: now.getSeconds(),
     dayOfWeek: now.getDay(),
+    epochMs,
+    offsetMinutes: -now.getTimezoneOffset(),
   };
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInYear(year: number): number {
+  return isLeapYear(year) ? 366 : 365;
 }
 
 function dayOfYear(year: number, month: number, day: number): number {
@@ -191,50 +215,126 @@ function dayOfYear(year: number, month: number, day: number): number {
   return Math.floor((current - start) / 86_400_000) + 1;
 }
 
-function isoWeekInfo(year: number, month: number, day: number): { weekYear: number; week: number } {
-  const d = new Date(Date.UTC(year, month - 1, day));
-  const isoDay = d.getUTCDay() || 7;
-  // Move to nearest Thursday: ISO week year is the year containing that Thursday.
-  d.setUTCDate(d.getUTCDate() + 4 - isoDay);
-  const weekYear = d.getUTCFullYear();
-  const yearStart = Date.UTC(weekYear, 0, 1);
-  const week = Math.ceil(((d.getTime() - yearStart) / 86_400_000 + 1) / 7);
-  return { weekYear, week };
+/**
+ * Exact Moment.js `weekOfYear` algorithm (`src/lib/units/week-calendar-utils.js`),
+ * parameterized by `(dow, doy)`:
+ * - ISO week (`GGGG`/`WW`/`Wo`/`W`): `dow = 1` (Monday), `doy = 4` (Jan 4 in week 1)
+ * - Moment `en` locale week (`gggg`/`ww`/`wo`/`w`): `dow = 0` (Sunday), `doy = 6` (Jan 1 in week 1)
+ */
+function firstWeekOffset(year: number, dow: number, doy: number): number {
+  const fwd = 7 + dow - doy;
+  const fwdlw = (7 + new Date(Date.UTC(year, 0, fwd)).getUTCDay() - dow) % 7;
+  return -fwdlw + fwd - 1;
 }
+
+function weeksInYear(year: number, dow: number, doy: number): number {
+  const weekOffset = firstWeekOffset(year, dow, doy);
+  const weekOffsetNext = firstWeekOffset(year + 1, dow, doy);
+  return (daysInYear(year) - weekOffset + weekOffsetNext) / 7;
+}
+
+function weekOfYear(
+  year: number,
+  month: number,
+  day: number,
+  dow: number,
+  doy: number,
+): { weekYear: number; week: number } {
+  const doyVal = dayOfYear(year, month, day);
+  const weekOffset = firstWeekOffset(year, dow, doy);
+  const week = Math.floor((doyVal - weekOffset - 1) / 7) + 1;
+  if (week < 1) {
+    const resYear = year - 1;
+    return { weekYear: resYear, week: week + weeksInYear(resYear, dow, doy) };
+  }
+  const totalWeeks = weeksInYear(year, dow, doy);
+  if (week > totalWeeks) {
+    return { weekYear: year + 1, week: week - totalWeeks };
+  }
+  return { weekYear: year, week };
+}
+
+/** Moment.js `en` localized format shortcuts used by Obsidian Daily Notes / Templates. */
+const MOMENT_LOCALIZED_FORMATS: Record<string, string> = {
+  LLLL: 'dddd, MMMM D, YYYY h:mm A',
+  LLL: 'MMMM D, YYYY h:mm A',
+  LL: 'MMMM D, YYYY',
+  LTS: 'h:mm:ss A',
+  LT: 'h:mm A',
+  L: 'MM/DD/YYYY',
+  llll: 'ddd, MMM D, YYYY h:mm A',
+  lll: 'MMM D, YYYY h:mm A',
+  ll: 'MMM D, YYYY',
+  l: 'M/D/YYYY',
+};
 
 /**
  * Regex matching Moment.js escaped `[literals]` and formatting tokens used by
  * Obsidian's Daily Notes and Templates core plugins (longest tokens first).
  */
 const MOMENT_TOKEN_RE =
-  /\[([^\]]*)\]|YYYY|YY|GGGG|GG|MMMM|MMM|MM|M|DDDD|DDD|DD|Do|D|dddd|ddd|dd|d|E|WW|W|Q|HH|H|hh|h|mm|m|ss|s|A|a/g;
+  /\[([^\]]*)\]|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|YYYY|YY|Y|GGGG|GG|gggg|gg|Qo|Q|MMMM|MMM|MM|Mo|M|DDDD|DDDo|DDD|DD|Do|D|dddd|ddd|dd|do|d|WW|Wo|W|ww|wo|w|HH|H|hh|h|kk|k|mm|m|ss|s|SSS|SS|S|ZZ|Z|E|e|A|a|X|x/g;
 
 /**
  * Formats `parts` with a Moment.js format string (e.g. `YYYY-MM-DD`,
- * `YYYY/MM/YYYY-MM-DD`, `YYYY-[W]WW`, `HH:mm`).
+ * `YYYY/MM/YYYY-MM-DD`, `YYYY-[W]WW`, `gggg-[W]ww`, `LL`, `HH:mm`).
  */
 export function formatMomentDate(format: string, parts: LocalDateParts): string {
   const isoDay = parts.dayOfWeek === 0 ? 7 : parts.dayOfWeek;
   const hour12 = parts.hour % 12 === 0 ? 12 : parts.hour % 12;
+  const hour24k = parts.hour === 0 ? 24 : parts.hour;
+  const epochMs =
+    parts.epochMs ?? Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  const subMs = ((Math.trunc(epochMs) % 1000) + 1000) % 1000;
+  const offsetMinutes = Math.trunc(parts.offsetMinutes ?? 0);
+
   let cachedIsoWeek: { weekYear: number; week: number } | null = null;
   const getIsoWeek = (): { weekYear: number; week: number } => {
     if (!cachedIsoWeek) {
-      cachedIsoWeek = isoWeekInfo(parts.year, parts.month, parts.day);
+      cachedIsoWeek = weekOfYear(parts.year, parts.month, parts.day, 1, 4);
     }
     return cachedIsoWeek;
   };
 
+  let cachedLocaleWeek: { weekYear: number; week: number } | null = null;
+  const getLocaleWeek = (): { weekYear: number; week: number } => {
+    if (!cachedLocaleWeek) {
+      cachedLocaleWeek = weekOfYear(parts.year, parts.month, parts.day, 0, 6);
+    }
+    return cachedLocaleWeek;
+  };
+
+  const formatOffset = (withColon: boolean): string => {
+    const sign = offsetMinutes < 0 ? '-' : '+';
+    const abs = Math.abs(offsetMinutes);
+    const oh = pad2(Math.floor(abs / 60));
+    const om = pad2(abs % 60);
+    return withColon ? `${sign}${oh}:${om}` : `${sign}${oh}${om}`;
+  };
+
   return format.replace(MOMENT_TOKEN_RE, (match, escaped: string | undefined) => {
     if (escaped !== undefined) return escaped;
+    const localized = MOMENT_LOCALIZED_FORMATS[match];
+    if (localized !== undefined) {
+      return formatMomentDate(localized, parts);
+    }
     switch (match) {
       case 'YYYY':
         return pad4(parts.year);
       case 'YY':
         return pad2(parts.year % 100);
+      case 'Y':
+        return String(parts.year);
       case 'GGGG':
         return pad4(getIsoWeek().weekYear);
       case 'GG':
         return pad2(getIsoWeek().weekYear % 100);
+      case 'gggg':
+        return pad4(getLocaleWeek().weekYear);
+      case 'gg':
+        return pad2(getLocaleWeek().weekYear % 100);
+      case 'Qo':
+        return ordinal(Math.floor((parts.month - 1) / 3) + 1);
       case 'Q':
         return String(Math.floor((parts.month - 1) / 3) + 1);
       case 'MMMM':
@@ -243,16 +343,20 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
         return MONTH_SHORT[parts.month - 1] ?? '';
       case 'MM':
         return pad2(parts.month);
+      case 'Mo':
+        return ordinal(parts.month);
       case 'M':
         return String(parts.month);
       case 'DDDD':
         return pad3(dayOfYear(parts.year, parts.month, parts.day));
+      case 'DDDo':
+        return ordinal(dayOfYear(parts.year, parts.month, parts.day));
       case 'DDD':
         return String(dayOfYear(parts.year, parts.month, parts.day));
       case 'DD':
         return pad2(parts.day);
       case 'Do':
-        return ordinalDay(parts.day);
+        return ordinal(parts.day);
       case 'D':
         return String(parts.day);
       case 'dddd':
@@ -261,14 +365,25 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
         return WEEKDAY_SHORT[parts.dayOfWeek] ?? '';
       case 'dd':
         return WEEKDAY_MIN[parts.dayOfWeek] ?? '';
+      case 'do':
+        return ordinal(parts.dayOfWeek);
       case 'd':
+      case 'e':
         return String(parts.dayOfWeek);
       case 'E':
         return String(isoDay);
       case 'WW':
         return pad2(getIsoWeek().week);
+      case 'Wo':
+        return ordinal(getIsoWeek().week);
       case 'W':
         return String(getIsoWeek().week);
+      case 'ww':
+        return pad2(getLocaleWeek().week);
+      case 'wo':
+        return ordinal(getLocaleWeek().week);
+      case 'w':
+        return String(getLocaleWeek().week);
       case 'HH':
         return pad2(parts.hour);
       case 'H':
@@ -277,6 +392,10 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
         return pad2(hour12);
       case 'h':
         return String(hour12);
+      case 'kk':
+        return pad2(hour24k);
+      case 'k':
+        return String(hour24k);
       case 'mm':
         return pad2(parts.minute);
       case 'm':
@@ -285,10 +404,24 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
         return pad2(parts.second);
       case 's':
         return String(parts.second);
+      case 'SSS':
+        return pad3(subMs);
+      case 'SS':
+        return pad2(Math.floor(subMs / 10));
+      case 'S':
+        return String(Math.floor(subMs / 100));
       case 'A':
         return parts.hour >= 12 ? 'PM' : 'AM';
       case 'a':
         return parts.hour >= 12 ? 'pm' : 'am';
+      case 'X':
+        return String(Math.floor(epochMs / 1000));
+      case 'x':
+        return String(Math.trunc(epochMs));
+      case 'Z':
+        return formatOffset(true);
+      case 'ZZ':
+        return formatOffset(false);
       default:
         return match;
     }
@@ -308,8 +441,15 @@ function isProtectedSegment(segment: string): boolean {
 }
 
 /**
+ * Windows NTFS / Win32 reserved device names (case-insensitive, even when
+ * followed by `.md` or another extension) that break git checkout on Windows.
+ */
+const WINDOWS_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i;
+
+/**
  * Sanitizes a single note/folder path segment against OS-forbidden filename
- * characters and control bytes while preserving spaces and Unicode text.
+ * characters, control bytes, and Windows reserved device names while preserving
+ * spaces and Unicode text.
  */
 export function sanitizeNoteFilenameSegment(raw: string, maxChars = 100): string {
   const cleaned = raw
@@ -322,7 +462,16 @@ export function sanitizeNoteFilenameSegment(raw: string, maxChars = 100): string
     .replace(/\.+$/, '')
     .trim();
   if (!cleaned || isProtectedSegment(cleaned)) return '';
-  return cleaned.slice(0, maxChars).replace(/\.+$/, '').trim();
+  let out = cleaned.slice(0, maxChars).replace(/\.+$/, '').trim();
+  if (!out || isProtectedSegment(out)) return '';
+  const firstDot = out.indexOf('.');
+  const stem = (firstDot >= 0 ? out.slice(0, firstDot) : out).trim();
+  if (WINDOWS_RESERVED_STEM_RE.test(stem)) {
+    const suffix = firstDot >= 0 ? out.slice(firstDot) : '';
+    const safeStem = `${stem}_`;
+    out = `${safeStem}${suffix}`.slice(0, maxChars).replace(/\.+$/, '').trim();
+  }
+  return out;
 }
 
 function sanitizeRelativeSegments(raw: string): string[] | null {
@@ -332,7 +481,9 @@ function sanitizeRelativeSegments(raw: string): string[] | null {
   for (const part of normalized.split('/')) {
     if (!part) continue;
     const trimmed = part.trim();
-    if (isProtectedSegment(trimmed)) return null;
+    // Reject hidden dot-folders (`.daily`, `.obsidian`, `.git`, `.`, `..`) rather
+    // than stripping the leading dot into a different folder name.
+    if (trimmed.startsWith('.') || isProtectedSegment(trimmed)) return null;
     const safe = sanitizeNoteFilenameSegment(trimmed, 120);
     if (!safe || isProtectedSegment(safe)) return null;
     out.push(safe);
@@ -435,17 +586,19 @@ export function buildInboxCaptureContent(opts: {
   return parts.length > 0 ? `${parts.join('\n\n')}\n` : '';
 }
 
+export interface TimestampedCaptureBlock {
+  timestampLabel: string;
+  text: string;
+  embedLines?: readonly string[];
+}
+
 /**
  * Appends a timestamped quick-capture entry (`## HH:mm`) to an existing note
  * without modifying any prior bytes and while preserving LF vs CRLF line endings.
  */
 export function appendTimestampedCapture(
   existingContent: string,
-  opts: {
-    timestampLabel: string;
-    text: string;
-    embedLines?: readonly string[];
-  },
+  opts: TimestampedCaptureBlock,
 ): string {
   const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
   const normalizedText = opts.text.replace(/\r\n?/g, '\n').trim().replace(/\n/g, eol);
@@ -456,8 +609,14 @@ export function appendTimestampedCapture(
   if (embeds.length > 0) sections.push(embeds.join(eol));
   const entry = `${sections.join(`${eol}${eol}`)}${eol}`;
 
-  if (existingContent.trim().length === 0) {
+  if (existingContent.length === 0) {
     return entry;
+  }
+
+  // Preserve a lone UTF-8 BOM without inserting stray blank lines before the
+  // heading, while never stripping U+FEFF or pre-existing blank lines.
+  if (existingContent === '\uFEFF') {
+    return `\uFEFF${entry}`;
   }
 
   if (existingContent.endsWith(`${eol}${eol}`)) {
@@ -467,6 +626,17 @@ export function appendTimestampedCapture(
     return `${existingContent}${eol}${entry}`;
   }
   return `${existingContent}${eol}${eol}${entry}`;
+}
+
+/**
+ * Resolves the sanitized vault-relative POSIX folder path for `inbox` captures
+ * (from `doc_workspaces.inbox_dir`). Shared by `buildInboxCaptureRelPath` and
+ * attachment landing so notes and relative attachments (`./assets`, `.`) always
+ * agree on the exact same sanitized folder path.
+ */
+export function resolveInboxCaptureFolder(inboxDir: string): string {
+  const dirSegments = sanitizeRelativeSegments(inboxDir) ?? [];
+  return dirSegments.length > 0 ? dirSegments.join('/') : 'inbox';
 }
 
 /**
@@ -482,8 +652,7 @@ export function buildInboxCaptureRelPath(
     disambiguator?: string | undefined;
   },
 ): string {
-  const dirSegments = sanitizeRelativeSegments(inboxDir) ?? [];
-  const safeDir = dirSegments.length > 0 ? dirSegments.join('/') : 'inbox';
+  const safeDir = resolveInboxCaptureFolder(inboxDir);
 
   const rawTitle = opts.title?.trim() ?? '';
   const strippedMd = rawTitle.toLowerCase().endsWith('.md') ? rawTitle.slice(0, -3) : rawTitle;

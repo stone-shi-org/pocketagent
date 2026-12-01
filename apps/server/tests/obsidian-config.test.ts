@@ -136,6 +136,17 @@ describe('obsidian-config (PA-188)', () => {
           template: '',
         },
       });
+
+      // Hidden dot-folders (e.g. `.daily`) are rejected rather than stripped to `daily`.
+      fs.writeFileSync(
+        path.join(obsDir, 'daily-notes.json'),
+        JSON.stringify({
+          folder: '.daily',
+          format: 'YYYY-MM-DD',
+          template: '',
+        }),
+      );
+      expect(readObsidianVaultConfig(tmpDir).dailyNotes?.folder).toBe('');
     });
 
     it('falls back to defaults on malformed JSON or symlinked app.json', () => {

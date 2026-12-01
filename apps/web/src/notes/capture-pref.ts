@@ -109,6 +109,21 @@ export function mergeDictatedText(existingText: string, transcript: string): str
 }
 
 /**
+ * Generates a client-side idempotency key for a Quick Capture draft so retrying
+ * the exact same draft after a network or lock timeout replays the original
+ * capture response instead of appending twice or failing on consumed staged
+ * attachment IDs.
+ */
+export function createCaptureId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const rand = Math.random().toString(36).slice(2, 12);
+  const rand2 = Math.random().toString(36).slice(2, 12);
+  return `cap_${Date.now().toString(36)}_${rand}${rand2}`;
+}
+
+/**
  * Concise status phrase summarizing the post-capture git sync outcome for the
  * Notes home confirmation banner.
  */

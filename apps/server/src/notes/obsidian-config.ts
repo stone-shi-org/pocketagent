@@ -38,6 +38,7 @@ function isDisallowedObsidianSegment(part: string): boolean {
     !part ||
     part === '.' ||
     part === '..' ||
+    part.startsWith('.') ||
     lower === '.obsidian' ||
     lower === '.git' ||
     lower === '.worktrees' ||

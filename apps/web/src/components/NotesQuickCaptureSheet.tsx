@@ -26,6 +26,7 @@ import type { RecordedUtterance } from '../audio/capture.js';
 import { useAudioInputDevices } from '../audio/devices.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
+  createCaptureId,
   formatCaptureDestinationPreview,
   loadCapturePref,
   mergeDictatedText,
@@ -97,9 +98,12 @@ export function NotesQuickCaptureSheet({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [previewNow, setPreviewNow] = useState<number>(() => Date.now());
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const micRef = useRef<MicButtonHandle>(null);
+  const captureIdRef = useRef<string>(createCaptureId());
+  const draftFingerprintRef = useRef<string>('');
   const pendingFilesRef = useRef<PendingFile[]>(pendingFiles);
   pendingFilesRef.current = pendingFiles;
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -177,18 +181,45 @@ export function NotesQuickCaptureSheet({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isRecording, micPickerOpen, submitting, onClose]);
 
+  // Keep the live destination preview fresh across midnight boundaries,
+  // untitled inbox timestamps, and phone screen wake / tab resume events.
+  useEffect(() => {
+    const refreshClock = (): void => setPreviewNow(Date.now());
+    const intervalMs = target === 'inbox' && title.trim().length === 0 ? 1_000 : 15_000;
+    const id = window.setInterval(refreshClock, intervalMs);
+    const onVisibility = (): void => {
+      if (!document.hidden) refreshClock();
+    };
+    window.addEventListener('focus', refreshClock);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', refreshClock);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [target, title]);
+
   const selectedVault = useMemo(
     () => vaults.find((v) => v.id === vaultId) ?? vaults[0],
     [vaults, vaultId],
   );
 
   const destinationPreview = useMemo(
-    () => formatCaptureDestinationPreview(selectedVault, target, title),
-    [selectedVault, target, title],
+    () => formatCaptureDestinationPreview(selectedVault, target, title, new Date(previewNow)),
+    [selectedVault, target, title, previewNow],
   );
 
   const fileBlock = filesBlockSend(pendingFiles);
   const readyIds = readyAttachmentIds(pendingFiles);
+  const readyIdsKey = readyIds.join(',');
+  // Keep the exact same client `captureId` when retrying an unchanged draft
+  // (e.g. after a network timeout or 503 lock wait), and rotate it whenever the
+  // user edits the draft content, destination, or attachments.
+  const draftFingerprint = `${selectedVault?.id ?? ''}\0${target}\0${target === 'inbox' ? title.trim() : ''}\0${text}\0${readyIdsKey}`;
+  if (draftFingerprintRef.current !== '' && draftFingerprintRef.current !== draftFingerprint) {
+    captureIdRef.current = createCaptureId();
+  }
+  draftFingerprintRef.current = draftFingerprint;
   const hasContent = text.trim().length > 0 || readyIds.length > 0;
   const canSubmit =
     Boolean(selectedVault) &&
@@ -363,6 +394,7 @@ export function NotesQuickCaptureSheet({
       }
       const timezoneOffsetMinutes = -new Date().getTimezoneOffset();
       const result = await api.captureNote(selectedVault.id, {
+        captureId: captureIdRef.current,
         target,
         text,
         ...(target === 'inbox' && title.trim() ? { title: title.trim() } : {}),

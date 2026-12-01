@@ -384,6 +384,40 @@ export const NOTE_LINK_INDEX_DDL = `
   );
 `;
 
+/**
+ * PA-195 (Notes 8): Persisted quick-capture idempotency ledger and daily-note
+ * append hash chain.
+ *
+ * - Client-keyed rows (`capture_id = 'client:<key>'`) replay the original
+ *   `NoteCaptureResponse` on timeout retries without duplicating the append or
+ *   failing on already-consumed staged attachments.
+ * - Daily-note capture rows (`target = 'daily'`, including server-generated
+ *   `'auto:<uuid>'` keys for unkeyed callers) record the SHA-256 chain
+ *   (`prev_content_sha256 -> next_content_sha256`) and exact capture block so
+ *   `NotesSyncService` can perform provably lossless auto-merge ONLY when a
+ *   single-file conflict on today's daily note contains zero non-capture local
+ *   edits.
+ */
+export const NOTE_CAPTURES_DDL = `
+  CREATE TABLE IF NOT EXISTS note_captures (
+    vault_id            TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    capture_id          TEXT NOT NULL,
+    target              TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    created_locally     INTEGER NOT NULL DEFAULT 0,
+    prev_content_sha256 TEXT,
+    next_content_sha256 TEXT NOT NULL,
+    capture_block_json  TEXT,
+    response_json       TEXT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, capture_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_captures_vault_path
+    ON note_captures (vault_id, rel_path, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_note_captures_vault_created
+    ON note_captures (vault_id, created_at DESC);
+`;
+
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -1897,6 +1931,9 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX IF NOT EXISTS idx_note_links_ws_target_key
     ON note_links (workspace_id, target_key);
   `,
+
+  // PA-195 (Notes 8): quick-capture idempotency ledger & lossless daily-note merge chain.
+  NOTE_CAPTURES_DDL,
 ];
 
 /**
@@ -2496,6 +2533,8 @@ export function openDatabase(databasePath: string): Db {
     db.exec("ALTER TABLE note_links ADD COLUMN target_key TEXT NOT NULL DEFAULT ''");
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_note_links_ws_target_key ON note_links (workspace_id, target_key)');
+  // PA-195 (Notes 8), same positional-migration hazard: ensure `note_captures` exists.
+  db.exec(NOTE_CAPTURES_DDL);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');
@@ -4232,4 +4271,73 @@ export function updateNoteVaultSyncSettings(
   };
   upsertNoteVaultSync(db, next);
   return next;
+}
+
+export interface NoteCaptureRow {
+  vault_id: string;
+  capture_id: string;
+  target: string;
+  rel_path: string;
+  created_locally: number;
+  prev_content_sha256: string | null;
+  next_content_sha256: string;
+  capture_block_json: string | null;
+  response_json: string;
+  created_at: number;
+}
+
+const NOTE_CAPTURES_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const NOTE_CAPTURES_MAX_PER_VAULT = 500;
+
+export function readNoteCapture(db: Db, vaultId: string, captureId: string): NoteCaptureRow | null {
+  const row = db
+    .prepare('SELECT * FROM note_captures WHERE vault_id = ? AND capture_id = ?')
+    .get(vaultId, captureId) as NoteCaptureRow | undefined;
+  return row ?? null;
+}
+
+export function insertNoteCapture(db: Db, row: NoteCaptureRow): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO note_captures (
+      vault_id, capture_id, target, rel_path, created_locally,
+      prev_content_sha256, next_content_sha256, capture_block_json,
+      response_json, created_at
+    ) VALUES (
+      @vault_id, @capture_id, @target, @rel_path, @created_locally,
+      @prev_content_sha256, @next_content_sha256, @capture_block_json,
+      @response_json, @created_at
+    )`,
+  ).run(row);
+
+  // Best-effort bounded retention per vault so idempotency history stays small.
+  const cutoff = row.created_at - NOTE_CAPTURES_RETENTION_MS;
+  db.prepare(
+    `DELETE FROM note_captures
+      WHERE vault_id = ?
+        AND (
+          created_at < ?
+          OR capture_id NOT IN (
+            SELECT capture_id FROM note_captures
+             WHERE vault_id = ?
+             ORDER BY created_at DESC
+             LIMIT ?
+          )
+        )`,
+  ).run(row.vault_id, cutoff, row.vault_id, NOTE_CAPTURES_MAX_PER_VAULT);
+}
+
+export function listDailyNoteCapturesForPath(
+  db: Db,
+  vaultId: string,
+  relPath: string,
+  limit = 64,
+): NoteCaptureRow[] {
+  return db
+    .prepare(
+      `SELECT * FROM note_captures
+        WHERE vault_id = ? AND rel_path = ? AND target = 'daily' AND capture_block_json IS NOT NULL
+        ORDER BY created_at DESC
+        LIMIT ?`,
+    )
+    .all(vaultId, relPath, limit) as NoteCaptureRow[];
 }

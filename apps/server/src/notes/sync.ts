@@ -2,17 +2,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import type {
-  DocWorkspace,
-  ResolveVaultSyncConflictsRequest,
-  VaultSyncConflictFileDetail,
-  VaultSyncConflictFileStatus,
-  VaultSyncConflictFileSummary,
-  VaultSyncConflictSummary,
-  VaultSyncState,
-  VaultSyncStatus,
+import {
+  appendTimestampedCapture,
+  type DocWorkspace,
+  type ResolveVaultSyncConflictsRequest,
+  type TimestampedCaptureBlock,
+  type VaultSyncConflictFileDetail,
+  type VaultSyncConflictFileStatus,
+  type VaultSyncConflictFileSummary,
+  type VaultSyncConflictSummary,
+  type VaultSyncState,
+  type VaultSyncStatus,
 } from '@pocketagent/protocol';
 import {
+  listDailyNoteCapturesForPath,
   readNoteVaultSync,
   updateNoteVaultSyncSettings,
   upsertNoteVaultSync,
@@ -86,6 +89,7 @@ export class NotesSyncError extends Error {
       | 'forbidden'
       | 'not_found'
       | 'vault_busy'
+      | 'lock_timeout'
       | 'no_conflict'
       | 'conflict'
       | 'git_failed',
@@ -702,6 +706,7 @@ export class NotesSyncService {
     vaultId: string,
     fn: (lockToken: VaultWriteLockToken) => Promise<T>,
     heldToken?: VaultWriteLockToken,
+    opts?: { timeoutMs?: number },
   ): Promise<T> {
     if (
       heldToken &&
@@ -717,7 +722,37 @@ export class NotesSyncService {
     });
     const tail = prev.catch(() => undefined).then(() => gate);
     this.vaultWriteLocks.set(vaultId, tail);
-    await prev.catch(() => undefined);
+
+    const timeoutMs = opts?.timeoutMs;
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const acquired = await Promise.race([
+        prev.catch(() => undefined).then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer !== null) clearTimeout(timer);
+      if (!acquired) {
+        // Resolve our gate immediately so subsequent waiters pass right through
+        // once `prev` finishes, and clean up the tail map entry when it settles.
+        release();
+        void tail.finally(() => {
+          if (this.vaultWriteLocks.get(vaultId) === tail) {
+            this.vaultWriteLocks.delete(vaultId);
+          }
+        });
+        throw new NotesSyncError(
+          'Timed out waiting for another vault operation to finish; please retry.',
+          'lock_timeout',
+          { retryable: true, waitMs: timeoutMs },
+        );
+      }
+    } else {
+      await prev.catch(() => undefined);
+    }
+
     const tokenSym = Symbol(`vault-lock:${vaultId}`);
     const lockToken: VaultWriteLockToken = { vaultId, _token: tokenSym };
     this.activeVaultLockTokens.set(vaultId, tokenSym);
@@ -731,6 +766,140 @@ export class NotesSyncService {
       if (this.vaultWriteLocks.get(vaultId) === tail) {
         this.vaultWriteLocks.delete(vaultId);
       }
+    }
+  }
+
+  /**
+   * PA-195 (Notes 8): Bounded pre-capture pull for daily notes.
+   *
+   * When a vault has a git remote and sync is active (not paused, no conflict,
+   * no agent mid-turn), fetches unlocked and fast-forwards (`merge --ff-only`)
+   * under the vault write lock before creating or appending today's daily note.
+   * If Obsidian desktop already created or edited today's note and pushed it,
+   * pulling first lets quick capture append directly with linear history and
+   * zero conflict. Any network/offline/busy/timeout condition degrades quietly
+   * to `false` so local capture is never blocked.
+   */
+  async pullBeforeCapture(vaultId: string, opts: { timeoutMs?: number } = {}): Promise<boolean> {
+    if (this.stopped) return false;
+    const timeoutMs = opts.timeoutMs ?? 2_000;
+    if (timeoutMs <= 0) return false;
+
+    const deadline = Date.now() + timeoutMs;
+    try {
+      const ws = this.docWorkspaces.get(vaultId);
+      if (!ws || ws.kind !== 'notes') return false;
+
+      const existingRow = readNoteVaultSync(this.db, vaultId);
+      if ((existingRow?.paused ?? 0) === 1) return false;
+      if (parseConflictJson(existingRow?.conflict_json ?? null)) return false;
+
+      // If a full sync is already running, wait up to our budget for it to land
+      // remote commits before reading today's daily note.
+      const existingOp = this.activeOps.get(vaultId);
+      if (existingOp) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            existingOp.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, timeoutMs);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+        return false;
+      }
+
+      const vaultRealPath = await this.resolveValidatedVaultDir(ws);
+      if ((await resolveGitDir(vaultRealPath)) === null) return false;
+      if (this.isVaultOccupied(vaultId, vaultRealPath)) return false;
+
+      const initialInfo = await this.inspectLocalGit(vaultRealPath);
+      if (!initialInfo.hasRemote || !initialInfo.remoteName) return false;
+      const remoteName = initialInfo.remoteName;
+
+      const fetchBudget = Math.max(200, deadline - Date.now());
+      await this.runGit(vaultRealPath, ['fetch', remoteName], {
+        timeoutMs: Math.min(fetchBudget, GIT_NETWORK_TIMEOUT_MS),
+        network: true,
+      });
+
+      const lockBudget = Math.max(200, deadline - Date.now());
+      if (this.isVaultOccupied(vaultId, vaultRealPath)) return false;
+
+      const treeKey = treeRootOf(vaultRealPath);
+      const claimId = `notes-sync:${vaultId}:prepull:${crypto.randomBytes(4).toString('hex')}`;
+      if (this.runQueue) {
+        const grant = this.runQueue.tryAcquire(treeKey, claimId);
+        if (!grant.granted) return false;
+      }
+      try {
+        return await this.withVaultWriteLock(
+          vaultId,
+          async () => {
+            if (this.isVaultOccupied(vaultId, vaultRealPath)) return false;
+            if ((await this.detectInterruptedGitOp(vaultRealPath)) !== null) return false;
+
+            const gitInfo = await this.inspectLocalGit(vaultRealPath);
+            const upstreamRef =
+              gitInfo.upstreamRef ??
+              (gitInfo.status.branch &&
+              (await this.refExists(vaultRealPath, `refs/remotes/${remoteName}/${gitInfo.status.branch}`))
+                ? `${remoteName}/${gitInfo.status.branch}`
+                : null);
+            if (!upstreamRef) return false;
+
+            const { ahead, behind } = await this.computeAheadBehind(
+              vaultRealPath,
+              gitInfo.status.headOid,
+              upstreamRef,
+            );
+            if (behind <= 0 || (ahead > 0 && gitInfo.status.headOid !== null)) {
+              return false;
+            }
+
+            try {
+              await this.runGit(vaultRealPath, ['merge', '--ff-only', upstreamRef]);
+            } catch {
+              // Dirty working tree overlapping remote path or non-ff: leave clean for Layer 2.
+              return false;
+            }
+
+            this.onGitChanged?.(vaultRealPath);
+            await this.docWorkspaces.rescanAndRetryWatcher(vaultId).catch(() => undefined);
+
+            const afterInfo = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
+            const latestRow = readNoteVaultSync(this.db, vaultId);
+            upsertNoteVaultSync(this.db, {
+              vault_id: vaultId,
+              paused: latestRow?.paused ?? 0,
+              interval_seconds: latestRow?.interval_seconds ?? DEFAULT_SYNC_INTERVAL_SECONDS,
+              state: latestRow?.state === 'no_remote' ? 'idle' : (latestRow?.state ?? 'idle'),
+              last_sync_at: latestRow?.last_sync_at ?? null,
+              last_attempt_at: latestRow?.last_attempt_at ?? null,
+              last_error: latestRow?.last_error ?? null,
+              ahead: afterInfo.status.ahead,
+              behind: afterInfo.status.behind,
+              dirty_count: afterInfo.status.dirtyCount,
+              remote_name: afterInfo.remoteName ?? remoteName,
+              upstream_ref: afterInfo.upstreamRef ?? upstreamRef,
+              conflict_json: latestRow?.conflict_json ?? null,
+              updated_at: Date.now(),
+            });
+            return true;
+          },
+          undefined,
+          { timeoutMs: lockBudget },
+        );
+      } finally {
+        this.runQueue?.release(treeKey, claimId);
+      }
+    } catch (err) {
+      this.logger?.debug?.({ err: cleanGitError(err), vaultId }, 'pre-capture daily pull skipped');
+      return false;
     }
   }
 
@@ -1714,59 +1883,73 @@ export class NotesSyncService {
                   const inMerge = gitDir !== null && (await pathExists(path.join(gitDir, 'MERGE_HEAD')));
                   const unmerged = inMerge ? await this.listUnmergedPaths(vaultRealPath) : [];
                   if (inMerge && unmerged.length > 0 && remoteSha) {
-                    const conflictFiles = await this.classifyConflictFiles(
+                    const sortedPaths = [...unmerged].sort();
+                    const autoMerged = await this.tryAutoMergeDailyCaptureConflict(
+                      vaultId,
                       vaultRealPath,
-                      [...unmerged].sort(),
+                      gitDir,
+                      'merge',
+                      sortedPaths,
                       localHeadSha,
                       remoteSha,
                       baseSha,
                     );
-                    await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
+                    if (!autoMerged) {
+                      const conflictFiles = await this.classifyConflictFiles(
+                        vaultRealPath,
+                        sortedPaths,
+                        localHeadSha,
+                        remoteSha,
+                        baseSha,
+                      );
+                      await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
 
-                    const conflictSummary: VaultSyncConflictSummary = {
-                      detectedAt: Date.now(),
-                      branch: gitInfo.status.branch ?? 'HEAD',
-                      upstream: upstreamRef,
-                      localHeadSha,
-                      remoteSha,
-                      baseSha,
-                      files: conflictFiles,
-                    };
-                    const afterAbort = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
-                    const ab = await this.computeAheadBehind(
-                      vaultRealPath,
-                      afterAbort.status.headOid,
-                      upstreamRef,
-                    );
-                    this.onGitChanged?.(vaultRealPath);
+                      const conflictSummary: VaultSyncConflictSummary = {
+                        detectedAt: Date.now(),
+                        branch: gitInfo.status.branch ?? 'HEAD',
+                        upstream: upstreamRef,
+                        localHeadSha,
+                        remoteSha,
+                        baseSha,
+                        files: conflictFiles,
+                      };
+                      const afterAbort = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
+                      const ab = await this.computeAheadBehind(
+                        vaultRealPath,
+                        afterAbort.status.headOid,
+                        upstreamRef,
+                      );
+                      this.onGitChanged?.(vaultRealPath);
+                      return {
+                        done: true,
+                        status: this.persistAndEmit(vaultId, {
+                          vault_id: vaultId,
+                          paused: 1,
+                          interval_seconds: intervalSeconds,
+                          state: 'conflict',
+                          last_sync_at: existingRow?.last_sync_at ?? null,
+                          last_attempt_at: Date.now(),
+                          last_error: `Sync conflict in ${conflictFiles.length} ${conflictFiles.length === 1 ? 'file' : 'files'}; merge aborted and sync paused.`,
+                          ahead: ab.ahead,
+                          behind: ab.behind,
+                          dirty_count: afterAbort.status.dirtyCount,
+                          remote_name: remoteName,
+                          upstream_ref: upstreamRef,
+                          conflict_json: JSON.stringify(conflictSummary),
+                          updated_at: Date.now(),
+                        }),
+                      };
+                    }
+                  } else {
+                    if (inMerge) {
+                      await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
+                    }
+                    const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
                     return {
                       done: true,
-                      status: this.persistAndEmit(vaultId, {
-                        vault_id: vaultId,
-                        paused: 1,
-                        interval_seconds: intervalSeconds,
-                        state: 'conflict',
-                        last_sync_at: existingRow?.last_sync_at ?? null,
-                        last_attempt_at: Date.now(),
-                        last_error: `Sync conflict in ${conflictFiles.length} ${conflictFiles.length === 1 ? 'file' : 'files'}; merge aborted and sync paused.`,
-                        ahead: ab.ahead,
-                        behind: ab.behind,
-                        dirty_count: afterAbort.status.dirtyCount,
-                        remote_name: remoteName,
-                        upstream_ref: upstreamRef,
-                        conflict_json: JSON.stringify(conflictSummary),
-                        updated_at: Date.now(),
-                      }),
+                      status: this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds),
                     };
                   }
-                  if (inMerge) {
-                    await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
-                  }
-                  const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
-                  return {
-                    done: true,
-                    status: this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds),
-                  };
                 }
               } else {
                 // Linear divergence: run `git rebase <upstreamRef>`; on conflict, capture both sides and abort.
@@ -1787,62 +1970,74 @@ export class NotesSyncService {
                       remoteSha,
                     );
                     const allPaths = [...new Set([...unmerged, ...extraPaths])].sort();
-                    const conflictFiles = await this.classifyConflictFiles(
+                    const autoMerged = await this.tryAutoMergeDailyCaptureConflict(
+                      vaultId,
                       vaultRealPath,
+                      gitDir,
+                      'rebase',
                       allPaths,
                       localHeadSha,
                       remoteSha,
                       baseSha,
                     );
+                    if (!autoMerged) {
+                      const conflictFiles = await this.classifyConflictFiles(
+                        vaultRealPath,
+                        allPaths,
+                        localHeadSha,
+                        remoteSha,
+                        baseSha,
+                      );
 
-                    // Abort rebase immediately so working tree stays clean at `localHeadSha`.
-                    await this.runGit(vaultRealPath, ['rebase', '--abort']).catch(() => undefined);
+                      // Abort rebase immediately so working tree stays clean at `localHeadSha`.
+                      await this.runGit(vaultRealPath, ['rebase', '--abort']).catch(() => undefined);
 
-                    const conflictSummary: VaultSyncConflictSummary = {
-                      detectedAt: Date.now(),
-                      branch: gitInfo.status.branch ?? 'HEAD',
-                      upstream: upstreamRef,
-                      localHeadSha,
-                      remoteSha,
-                      baseSha,
-                      files: conflictFiles,
-                    };
-                    const afterAbort = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
-                    const ab = await this.computeAheadBehind(
-                      vaultRealPath,
-                      afterAbort.status.headOid,
-                      upstreamRef,
-                    );
-                    this.onGitChanged?.(vaultRealPath);
+                      const conflictSummary: VaultSyncConflictSummary = {
+                        detectedAt: Date.now(),
+                        branch: gitInfo.status.branch ?? 'HEAD',
+                        upstream: upstreamRef,
+                        localHeadSha,
+                        remoteSha,
+                        baseSha,
+                        files: conflictFiles,
+                      };
+                      const afterAbort = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
+                      const ab = await this.computeAheadBehind(
+                        vaultRealPath,
+                        afterAbort.status.headOid,
+                        upstreamRef,
+                      );
+                      this.onGitChanged?.(vaultRealPath);
+                      return {
+                        done: true,
+                        status: this.persistAndEmit(vaultId, {
+                          vault_id: vaultId,
+                          paused: 1,
+                          interval_seconds: intervalSeconds,
+                          state: 'conflict',
+                          last_sync_at: existingRow?.last_sync_at ?? null,
+                          last_attempt_at: Date.now(),
+                          last_error: `Sync conflict in ${conflictFiles.length} ${conflictFiles.length === 1 ? 'file' : 'files'}; rebase aborted and sync paused.`,
+                          ahead: ab.ahead,
+                          behind: ab.behind,
+                          dirty_count: afterAbort.status.dirtyCount,
+                          remote_name: remoteName,
+                          upstream_ref: upstreamRef,
+                          conflict_json: JSON.stringify(conflictSummary),
+                          updated_at: Date.now(),
+                        }),
+                      };
+                    }
+                  } else {
+                    if (inRebase) {
+                      await this.runGit(vaultRealPath, ['rebase', '--abort']).catch(() => undefined);
+                    }
+                    const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
                     return {
                       done: true,
-                      status: this.persistAndEmit(vaultId, {
-                        vault_id: vaultId,
-                        paused: 1,
-                        interval_seconds: intervalSeconds,
-                        state: 'conflict',
-                        last_sync_at: existingRow?.last_sync_at ?? null,
-                        last_attempt_at: Date.now(),
-                        last_error: `Sync conflict in ${conflictFiles.length} ${conflictFiles.length === 1 ? 'file' : 'files'}; rebase aborted and sync paused.`,
-                        ahead: ab.ahead,
-                        behind: ab.behind,
-                        dirty_count: afterAbort.status.dirtyCount,
-                        remote_name: remoteName,
-                        upstream_ref: upstreamRef,
-                        conflict_json: JSON.stringify(conflictSummary),
-                        updated_at: Date.now(),
-                      }),
+                      status: this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds),
                     };
                   }
-
-                  if (inRebase) {
-                    await this.runGit(vaultRealPath, ['rebase', '--abort']).catch(() => undefined);
-                  }
-                  const refreshed = await this.inspectLocalGit(vaultRealPath).catch(() => gitInfo);
-                  return {
-                    done: true,
-                    status: this.persistError(vaultId, existingRow, refreshed, cleanGitError(err), paused, intervalSeconds),
-                  };
                 }
               }
             }
@@ -2297,6 +2492,164 @@ export class NotesSyncService {
       // Skip first line (tree SHA).
       if (lines.length <= 1 || !/^[0-9a-f]{40}$/i.test(lines[0] ?? '')) return [];
       return lines.slice(1);
+    }
+  }
+
+  /**
+   * PA-195 (Notes 8): Walks the persisted `note_captures` SHA-256 chain
+   * backwards from `localSha256` to prove that EVERY byte change on `relPath`
+   * since `baseSha256` (or since local creation when `baseSha256 === null`) came
+   * exclusively from daily quick-capture appends. Any manual/agent edit breaks
+   * the chain and returns `null`, preserving PA-190's no-auto-resolve invariant.
+   */
+  private resolveDailyCaptureBlockChain(
+    vaultId: string,
+    relPath: string,
+    localSha256: string,
+    baseSha256: string | null,
+  ): TimestampedCaptureBlock[] | null {
+    const rows = listDailyNoteCapturesForPath(this.db, vaultId, relPath, 64);
+    if (rows.length === 0) return null;
+
+    const byNextSha = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) {
+      if (!byNextSha.has(row.next_content_sha256)) {
+        byNextSha.set(row.next_content_sha256, row);
+      }
+    }
+
+    const blocksReversed: TimestampedCaptureBlock[] = [];
+    const visited = new Set<string>();
+    let cursor: string | null = localSha256;
+
+    for (let steps = 0; steps < 32 && cursor !== null; steps++) {
+      if (visited.has(cursor)) return null;
+      visited.add(cursor);
+
+      const row = byNextSha.get(cursor);
+      if (!row || !row.capture_block_json) return null;
+
+      let block: TimestampedCaptureBlock;
+      try {
+        const parsed = JSON.parse(row.capture_block_json) as TimestampedCaptureBlock;
+        if (!parsed || typeof parsed.timestampLabel !== 'string' || typeof parsed.text !== 'string') {
+          return null;
+        }
+        block = parsed;
+      } catch {
+        return null;
+      }
+
+      blocksReversed.push(block);
+
+      if (baseSha256 === null) {
+        if (row.created_locally === 1 && row.prev_content_sha256 === null) {
+          return blocksReversed.reverse();
+        }
+        cursor = row.prev_content_sha256;
+        continue;
+      }
+
+      if (row.prev_content_sha256 === baseSha256) {
+        return blocksReversed.reverse();
+      }
+      cursor = row.prev_content_sha256;
+    }
+
+    return null;
+  }
+
+  /**
+   * PA-195 (Notes 8): Narrow, provably lossless fallback when pre-capture pull
+   * could not prevent a remote daily-note conflict (e.g. offline capture or
+   * desktop pushed concurrently). Auto-merges ONLY when:
+   * - Exactly one path conflicted (`allPaths.length === 1`) and it is non-binary
+   *   and non-protected, AND
+   * - `resolveDailyCaptureBlockChain` cryptographically verifies via SHA-256
+   *   that local's entire delta on `relPath` consists solely of quick-capture
+   *   block(s) (add/add or modify/modify with zero manual/agent edits).
+   *
+   * Appends the captured block(s) onto `remoteSha`'s version and records a clean
+   * 2-parent merge commit (never force-pushing). Returns `false` on any mismatch
+   * or unexpected error so PA-190's normal conflict-pause path runs instead.
+   */
+  private async tryAutoMergeDailyCaptureConflict(
+    vaultId: string,
+    vaultRealPath: string,
+    gitDir: string | null,
+    inProgressOp: 'rebase' | 'merge',
+    allPaths: readonly string[],
+    localHeadSha: string,
+    remoteSha: string,
+    baseSha: string | null,
+  ): Promise<boolean> {
+    if (allPaths.length !== 1) return false;
+    const relPath = allPaths[0]!;
+    if (isObsidianPath(relPath) || isProtectedWorkspacePath(relPath)) return false;
+
+    const localBuf = await this.readGitBlob(vaultRealPath, localHeadSha, relPath);
+    const remoteBuf = await this.readGitBlob(vaultRealPath, remoteSha, relPath);
+    if (localBuf === null || remoteBuf === null) return false;
+    if (isBinaryBuffer(localBuf) || isBinaryBuffer(remoteBuf)) return false;
+
+    const baseBuf = baseSha ? await this.readGitBlob(vaultRealPath, baseSha, relPath) : null;
+    const localSha256 = crypto.createHash('sha256').update(localBuf).digest('hex');
+    const baseSha256 = baseBuf ? crypto.createHash('sha256').update(baseBuf).digest('hex') : null;
+
+    const blocks = this.resolveDailyCaptureBlockChain(vaultId, relPath, localSha256, baseSha256);
+    if (!blocks || blocks.length === 0) return false;
+
+    let mergedContent = remoteBuf.toString('utf8');
+    for (const block of blocks) {
+      mergedContent = appendTimestampedCapture(mergedContent, block);
+    }
+
+    // Abort the failed rebase/merge back to clean `localHeadSha`, then record a
+    // clean 2-parent merge commit with `remoteSha` applying the lossless result.
+    await this.runGit(vaultRealPath, [inProgressOp, '--abort']).catch(() => undefined);
+
+    const identityArgs = await this.humanGitIdentityArgs(vaultRealPath);
+    let mergeStarted = false;
+    try {
+      try {
+        await this.runGit(vaultRealPath, [...identityArgs, 'merge', '--no-commit', '--no-ff', remoteSha]);
+        mergeStarted = true;
+      } catch {
+        mergeStarted = gitDir !== null && (await pathExists(path.join(gitDir, 'MERGE_HEAD')));
+        if (!mergeStarted) {
+          return false;
+        }
+      }
+
+      const abs = this.assertContainedRelPath(vaultRealPath, relPath);
+      await fsp.mkdir(path.dirname(abs), { recursive: true });
+      await fsp.writeFile(abs, mergedContent, 'utf8');
+      await this.runGit(vaultRealPath, ['add', '--', relPath]);
+
+      const remaining = await this.listUnmergedPaths(vaultRealPath);
+      if (remaining.length > 0) {
+        await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
+        return false;
+      }
+
+      await this.commitChanges(
+        vaultRealPath,
+        'Vault sync: merge remote daily note with quick capture',
+      );
+      this.logger?.info?.(
+        { vaultId, relPath, blocksMerged: blocks.length },
+        'auto-merged lossless daily quick-capture conflict with remote',
+      );
+      return true;
+    } catch (err) {
+      if (mergeStarted || (gitDir !== null && (await pathExists(path.join(gitDir, 'MERGE_HEAD'))))) {
+        await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
+      }
+      this.logger?.debug?.(
+        { err: cleanGitError(err), vaultId, relPath },
+        'daily quick-capture auto-merge fell back to manual conflict resolution',
+      );
+      return false;
     }
   }
 
