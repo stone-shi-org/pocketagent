@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JIRA_SAMPLE_PAYLOAD, MCP_ATLASSIAN_UPLOAD_INSTRUCTIONS } from '@pocketagent/protocol';
 import { REDACT_PATHS } from '../src/app.js';
 import {
+  insertWebhookDelivery,
   openDatabase,
   pruneOldWebhookDeliveries,
   pruneOldWebhookHits,
@@ -703,20 +704,49 @@ describe('webhook delivery: filtering', () => {
     );
   });
 
-  it('excludes a listed actor — the deterministic way to stop an agent-comment loop', async () => {
-    // The scenario this exists for: the agent comments on the issue it was
-    // triggered by, and that comment_created event must not re-trigger the
-    // same webhook. `payloadFor()`'s default actor is 'Ada Lovelace'.
-    const hook = await withFilter({ excludeActors: ['ada lovelace'] });
-    const res = await deliver(SLUG, payloadFor(), { secret: hook.secret });
-    expect(res.json().status).toBe('filtered');
+  it('blocks a listed agent actor as a self-echo while a run for the same issue is open', async () => {
+    // PA-197: listing the shared agent account in `excludeActors` blocks
+    // self-echoes while a run for the same issue is open or recently settled,
+    // without blocking unrelated human actors.
+    const hook = await createWebhook({
+      overlapPolicy: 'allow',
+      directoryPolicy: 'allow',
+      maxConcurrent: 5,
+      config: { type: 'jira', filter: { excludeActors: ['bamboozen'] } },
+    });
 
+    // Human event starts a run for PA-123 (stays open).
+    const first = await deliver(
+      SLUG,
+      payloadFor({ user: { displayName: 'Grace Hopper' }, timestamp: Date.now() }),
+      { secret: hook.secret },
+    );
+    expect(first.json().status).toBe('running');
+
+    // Bot comment on PA-123 while that delivery is open is filtered as echo.
+    const botEcho = await deliver(
+      SLUG,
+      payloadFor({
+        webhookEvent: 'comment_created',
+        user: { displayName: 'Bamboozen' },
+        comment: { author: { displayName: 'Bamboozen' }, body: 'Summary of changes' },
+        timestamp: Date.now() + 1,
+      }),
+      { secret: hook.secret },
+    );
+    expect(botEcho.json().status).toBe('filtered');
     const rows = readWebhookDeliveries(ctx.db, { webhookId: hook.id, limit: 10 });
-    expect(rows[0]?.reason).toMatch(/Actor Ada Lovelace is excluded/);
+    expect(rows[0]?.reason).toBe(
+      'Actor Bamboozen is an agent account and a run for PA-123 is still in progress (echo).',
+    );
 
-    // A different actor is unaffected.
-    const other = payloadFor({ user: { displayName: 'Grace Hopper' } });
-    expect((await deliver(SLUG, other, { secret: hook.secret })).json().status).toBe('running');
+    // A human actor is unaffected even while the run is open.
+    const human = await deliver(
+      SLUG,
+      payloadFor({ user: { displayName: 'Ada Lovelace' }, timestamp: Date.now() + 2 }),
+      { secret: hook.secret },
+    );
+    expect(human.json().status).toBe('running');
   });
 
   it('does not count filtered deliveries as errors on the webhook row', async () => {
@@ -737,6 +767,453 @@ describe('webhook delivery: filtering', () => {
 
     const quiet = (await get(`/api/webhooks/${hook.id}/deliveries?noise=false`)).json();
     expect(quiet.deliveries).toHaveLength(0);
+  });
+});
+
+describe('webhook delivery: self-echo suppression for agent accounts (PA-197)', () => {
+  const botCommentFor = (
+    issueKey: string,
+    opts: { labels?: string[]; actor?: string; body?: string; seq?: number } = {},
+  ): string => {
+    const actor = opts.actor ?? 'Bamboozen';
+    return JSON.stringify({
+      ...(JIRA_SAMPLE_PAYLOAD as object),
+      webhookEvent: 'comment_created',
+      timestamp: Date.now() + (opts.seq ?? 0),
+      user: { displayName: actor, name: 'svc-bamboozen-ai' },
+      comment: {
+        author: { displayName: actor, name: 'svc-bamboozen-ai' },
+        body: opts.body ?? `Review comment #${opts.seq ?? 0}`,
+      },
+      issue: {
+        key: issueKey,
+        fields: {
+          summary: `Issue ${issueKey}`,
+          issuetype: { name: 'Task' },
+          project: { key: issueKey.split('-')[0] ?? 'PA' },
+          labels: opts.labels ?? ['agent-ready'],
+        },
+      },
+    });
+  };
+
+  it('filters a bot comment within the grace period after a delivery settles, naming how long ago it settled', async () => {
+    const hook = await createWebhook({
+      overlapPolicy: 'allow',
+      directoryPolicy: 'allow',
+      maxConcurrent: 5,
+      config: {
+        type: 'jira',
+        filter: { labels: ['agent-ready'], excludeActors: ['Bamboozen'] },
+      },
+    });
+
+    const first = await deliver(
+      SLUG,
+      payloadFor({
+        user: { displayName: 'Stone Shi' },
+        issue: { key: 'PA-123', fields: { project: { key: 'PA' }, labels: ['agent-ready'] } },
+      }),
+      { secret: hook.secret },
+    );
+    expect(first.json().status).toBe('running');
+    const firstId = first.json().deliveryId as string;
+
+    // Settle the delivery 40s ago (inside the default 120s grace period).
+    updateWebhookDelivery(ctx.db, firstId, {
+      status: 'succeeded',
+      finished_at: Date.now() - 40_000,
+    });
+
+    const echo = await deliver(SLUG, botCommentFor('PA-123', { seq: 1 }), { secret: hook.secret });
+    expect(echo.json().status).toBe('filtered');
+    expect(echo.json().reason).toMatch(
+      /^Actor Bamboozen is an agent account and a run for PA-123 settled (39|40|41)s ago \(echo\)\.$/,
+    );
+
+    // Human-actor event within the same grace period is unaffected.
+    const human = await deliver(
+      SLUG,
+      botCommentFor('PA-123', { actor: 'Stone Shi', seq: 2 }),
+      { secret: hook.secret },
+    );
+    expect(human.json().status).toBe('running');
+  });
+
+  it('allows a bot comment after the grace period with agent-ready and resumes the per-issue conversation', async () => {
+    const hook = await createWebhook({
+      conversationMode: 'per-issue',
+      overlapPolicy: 'allow',
+      directoryPolicy: 'allow',
+      maxConcurrent: 5,
+      config: {
+        type: 'jira',
+        filter: { labels: ['agent-ready'], excludeActors: ['Bamboozen'] },
+      },
+    });
+
+    // Human event starts the first per-issue run.
+    const first = await deliver(
+      SLUG,
+      payloadFor({
+        user: { displayName: 'Stone Shi' },
+        issue: { key: 'PA-123', fields: { project: { key: 'PA' }, labels: ['agent-ready'] } },
+      }),
+      { secret: hook.secret },
+    );
+    expect(first.json().status).toBe('running');
+    const firstId = first.json().deliveryId as string;
+    const firstSessionId = first.json().sessionId as string;
+
+    // Simulate the first run finishing 3 minutes ago (past the 120s grace
+    // period) and its session having ended with a cached agentSessionId.
+    upsertWebhookIssueSession(ctx.db, {
+      webhook_id: hook.id,
+      issue_key: 'PA-123',
+      agent_session_id: 'cached-agent-session-123',
+      session_id: firstSessionId,
+      planner_chat_id: null,
+      agent: 'claude',
+      cwd: ctx.projectDir,
+      created_at: Date.now() - 240_000,
+      updated_at: Date.now() - 180_000,
+    });
+    await ctx.context.sessions.terminate(firstSessionId);
+    updateWebhookDelivery(ctx.db, firstId, {
+      status: 'succeeded',
+      agent_session_id: 'cached-agent-session-123',
+      finished_at: Date.now() - 180_000,
+    });
+
+    // Bot posts a review comment after the grace period, with agent-ready present.
+    const review = await deliver(
+      SLUG,
+      botCommentFor('PA-123', { body: 'Please handle null input in edge case.', seq: 3 }),
+      { secret: hook.secret },
+    );
+    expect(review.json().status).toBe('running');
+    const resumedSession = ctx.context.sessions.get(review.json().sessionId);
+    expect(resumedSession?.spec.resumeAgentSessionId).toBe('cached-agent-session-123');
+    expect(resumedSession?.spec.cwd).toBe(ctx.projectDir);
+  });
+
+  it('keeps the required-label fail-safe intact for a bot comment after the grace period', async () => {
+    const hook = await createWebhook({
+      config: {
+        type: 'jira',
+        filter: { labels: ['agent-ready'], excludeActors: ['Bamboozen'] },
+      },
+    });
+
+    // No open/recent run, but `agent-ready` is absent -> filtered by label rule.
+    const res = await deliver(
+      SLUG,
+      botCommentFor('PA-123', { labels: [], seq: 4 }),
+      { secret: hook.secret },
+    );
+    expect(res.json().status).toBe('filtered');
+    expect(res.json().reason).toMatch(/does not include one of "agent-ready"/);
+    expect(res.json().reason).not.toMatch(/echo/);
+  });
+
+  it('supports a configurable echoGraceSeconds per webhook (including 0)', async () => {
+    const hook = await createWebhook({
+      overlapPolicy: 'allow',
+      directoryPolicy: 'allow',
+      maxConcurrent: 5,
+      config: {
+        type: 'jira',
+        filter: {
+          labels: ['agent-ready'],
+          excludeActors: ['Bamboozen'],
+          echoGraceSeconds: 30,
+        },
+      },
+    });
+
+    const dto = (await get(`/api/webhooks/${hook.id}`)).json();
+    expect(dto.config.filter.echoGraceSeconds).toBe(30);
+
+    const first = await deliver(
+      SLUG,
+      payloadFor({
+        user: { displayName: 'Stone Shi' },
+        issue: { key: 'PA-123', fields: { project: { key: 'PA' }, labels: ['agent-ready'] } },
+      }),
+      { secret: hook.secret },
+    );
+    const firstId = first.json().deliveryId as string;
+
+    // 15s ago is within 30s -> filtered.
+    updateWebhookDelivery(ctx.db, firstId, {
+      status: 'succeeded',
+      finished_at: Date.now() - 15_000,
+    });
+    const blocked = await deliver(SLUG, botCommentFor('PA-123', { seq: 10 }), { secret: hook.secret });
+    expect(blocked.json().status).toBe('filtered');
+    expect(blocked.json().reason).toMatch(/\(echo\)/);
+
+    // 45s ago is outside 30s -> passes.
+    updateWebhookDelivery(ctx.db, firstId, {
+      status: 'succeeded',
+      finished_at: Date.now() - 45_000,
+    });
+    const passed = await deliver(SLUG, botCommentFor('PA-123', { seq: 11 }), { secret: hook.secret });
+    expect(passed.json().status).toBe('running');
+
+    // Update grace period to 0s: settled runs no longer block, but an open run still does.
+    const patchRes = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/webhooks/${hook.id}`,
+      headers: authHeaders(ctx.cookie),
+      payload: {
+        config: {
+          type: 'jira',
+          filter: {
+            labels: ['agent-ready'],
+            excludeActors: ['Bamboozen'],
+            echoGraceSeconds: 0,
+          },
+        },
+      },
+    });
+    expect(patchRes.statusCode).toBe(200);
+
+    // `passed` is still open -> blocked as echo.
+    const whileOpen = await deliver(SLUG, botCommentFor('PA-123', { seq: 12 }), { secret: hook.secret });
+    expect(whileOpen.json().status).toBe('filtered');
+    expect(whileOpen.json().reason).toMatch(/still in progress \(echo\)/);
+
+    // Settle `passed` 1s ago -> with grace 0, immediately allowed.
+    updateWebhookDelivery(ctx.db, passed.json().deliveryId, {
+      status: 'succeeded',
+      finished_at: Date.now() - 1_000,
+    });
+    const afterSettle = await deliver(SLUG, botCommentFor('PA-123', { seq: 13 }), { secret: hook.secret });
+    expect(afterSettle.json().status).toBe('running');
+  });
+
+  it('checks open and recently settled deliveries across every webhook on this server, scoped to the same issue', async () => {
+    const hookA = await createWebhook({
+      slug: 'hook-a',
+      overlapPolicy: 'allow',
+      directoryPolicy: 'allow',
+      maxConcurrent: 5,
+      config: {
+        type: 'jira',
+        filter: { labels: ['agent-ready'], excludeActors: ['Bamboozen'] },
+      },
+    });
+    const hookB = await createWebhook({
+      slug: 'hook-b',
+      overlapPolicy: 'allow',
+      directoryPolicy: 'allow',
+      maxConcurrent: 5,
+      config: { type: 'jira', filter: { labels: ['agent-ready'] } },
+    });
+
+    // Webhook B runs on PA-200.
+    const runOnB = await deliver(
+      hookB.slug,
+      payloadFor({
+        user: { displayName: 'Stone Shi' },
+        issue: { key: 'PA-200', fields: { project: { key: 'PA' }, labels: ['agent-ready'] } },
+      }),
+      { secret: hookB.secret },
+    );
+    expect(runOnB.json().status).toBe('running');
+
+    // Webhook A receives a bot comment on PA-200 -> blocked as echo of hook B's open run.
+    const blockedOpen = await deliver(hookA.slug, botCommentFor('PA-200', { seq: 20 }), {
+      secret: hookA.secret,
+    });
+    expect(blockedOpen.json().status).toBe('filtered');
+    expect(blockedOpen.json().reason).toMatch(/still in progress \(echo\)/);
+
+    // Webhook A receives a bot comment on a *different* issue PA-201 -> passes!
+    const otherIssue = await deliver(hookA.slug, botCommentFor('PA-201', { seq: 21 }), {
+      secret: hookA.secret,
+    });
+    expect(otherIssue.json().status).toBe('running');
+
+    // Webhook B's run on PA-200 settles 30s ago -> still blocks webhook A as echo.
+    updateWebhookDelivery(ctx.db, runOnB.json().deliveryId, {
+      status: 'succeeded',
+      finished_at: Date.now() - 30_000,
+    });
+    const blockedGrace = await deliver(hookA.slug, botCommentFor('PA-200', { seq: 22 }), {
+      secret: hookA.secret,
+    });
+    expect(blockedGrace.json().status).toBe('filtered');
+    expect(blockedGrace.json().reason).toMatch(/settled (29|30|31)s ago \(echo\)/);
+  });
+
+  it('counts open remote runs (PA-171) as echo sources via remote_ref, and ignores noise or pre-start failures', async () => {
+    const hook = await createWebhook({
+      overlapPolicy: 'allow',
+      directoryPolicy: 'allow',
+      maxConcurrent: 5,
+      config: {
+        type: 'jira',
+        filter: { labels: ['agent-ready'], excludeActors: ['Bamboozen'] },
+      },
+    });
+    const now = Date.now();
+
+    // A recent filtered noise row and a pre-start failed row (no session/chat/remote_ref)
+    // must NOT suppress a legitimate bot comment.
+    insertWebhookDelivery(ctx.db, {
+      id: 'noise-row',
+      webhook_id: hook.id,
+      webhook_name: 'Triage new bugs',
+      agent: 'claude',
+      status: 'filtered',
+      trigger: 'delivery',
+      body_hash: null,
+      delivery_header: null,
+      event: 'comment_created',
+      event_type: null,
+      issue_key: 'PA-300',
+      project_key: 'PA',
+      actor: 'Bamboozen',
+      signature_state: 'valid',
+      skip_permissions_enabled: 0,
+      queue_skipped_by_label: 0,
+      payload_json: null,
+      payload_bytes: 0,
+      payload_truncated: 0,
+      rendered_prompt: null,
+      reason: 'filtered earlier',
+      received_at: now - 15_000,
+      started_at: null,
+      finished_at: now - 15_000,
+      session_id: null,
+      agent_session_id: null,
+      planner_chat_id: null,
+      cwd: null,
+      error: null,
+      queue_key: null,
+      queued_at: null,
+      queued_spec_json: null,
+    });
+    insertWebhookDelivery(ctx.db, {
+      id: 'prestart-fail-row',
+      webhook_id: hook.id,
+      webhook_name: 'Triage new bugs',
+      agent: 'claude',
+      status: 'failed',
+      trigger: 'delivery',
+      body_hash: null,
+      delivery_header: null,
+      event: 'jira:issue_updated',
+      event_type: null,
+      issue_key: 'PA-300',
+      project_key: 'PA',
+      actor: 'Stone Shi',
+      signature_state: 'valid',
+      skip_permissions_enabled: 0,
+      queue_skipped_by_label: 0,
+      payload_json: null,
+      payload_bytes: 0,
+      payload_truncated: 0,
+      rendered_prompt: null,
+      reason: null,
+      received_at: now - 10_000,
+      started_at: now - 10_000,
+      finished_at: now - 10_000,
+      session_id: null,
+      agent_session_id: null,
+      planner_chat_id: null,
+      cwd: null,
+      error: 'Remote host unreachable',
+      queue_key: null,
+      queued_at: null,
+      queued_spec_json: null,
+      remote_host_id: 'mac01',
+      remote_ref: null,
+      remote_state: null,
+    });
+
+    const passesNoise = await deliver(SLUG, botCommentFor('PA-300', { seq: 30 }), {
+      secret: hook.secret,
+    });
+    expect(passesNoise.json().status).toBe('running');
+
+    // Now simulate an open remote run for PA-301 (with remote_ref set).
+    insertWebhookDelivery(ctx.db, {
+      id: 'remote-open-row',
+      webhook_id: hook.id,
+      webhook_name: 'Triage new bugs',
+      agent: 'claude',
+      status: 'running',
+      trigger: 'delivery',
+      body_hash: null,
+      delivery_header: null,
+      event: 'jira:issue_updated',
+      event_type: null,
+      issue_key: 'PA-301',
+      project_key: 'PA',
+      actor: 'Stone Shi',
+      signature_state: 'valid',
+      skip_permissions_enabled: 0,
+      queue_skipped_by_label: 0,
+      payload_json: null,
+      payload_bytes: 0,
+      payload_truncated: 0,
+      rendered_prompt: null,
+      reason: null,
+      received_at: now - 5_000,
+      started_at: now - 5_000,
+      finished_at: null,
+      session_id: 'remote-sess-1',
+      agent_session_id: null,
+      planner_chat_id: null,
+      cwd: '/repo/project',
+      error: null,
+      queue_key: null,
+      queued_at: null,
+      queued_spec_json: null,
+      remote_host_id: 'mac01',
+      remote_ref: 'session:remote-sess-1',
+      remote_state: 'awaiting_approval',
+    });
+
+    const blockedRemote = await deliver(SLUG, botCommentFor('PA-301', { seq: 31 }), {
+      secret: hook.secret,
+    });
+    expect(blockedRemote.json().status).toBe('filtered');
+    expect(blockedRemote.json().reason).toMatch(/PA-301 is still in progress \(echo\)/);
+
+    // Preview reflects the same live echo state.
+    const previewBlocked = (
+      await post(`/api/webhooks/${hook.id}/preview`, {
+        payload: botCommentFor('PA-301', { seq: 32 }),
+      })
+    ).json();
+    expect(previewBlocked.filteredReason).toMatch(/PA-301 is still in progress \(echo\)/);
+
+    // A remote run that failed *after* starting (remote_ref set) still triggers the grace period.
+    updateWebhookDelivery(ctx.db, 'remote-open-row', {
+      status: 'failed',
+      finished_at: now - 20_000,
+      remote_state: null,
+    });
+    const blockedAfterRemoteFail = await deliver(SLUG, botCommentFor('PA-301', { seq: 33 }), {
+      secret: hook.secret,
+    });
+    expect(blockedAfterRemoteFail.json().status).toBe('filtered');
+    expect(blockedAfterRemoteFail.json().reason).toMatch(/settled (19|20|21)s ago \(echo\)/);
+
+    // Past grace period -> preview and delivery both pass.
+    updateWebhookDelivery(ctx.db, 'remote-open-row', {
+      finished_at: now - 180_000,
+    });
+    const previewClear = (
+      await post(`/api/webhooks/${hook.id}/preview`, {
+        payload: botCommentFor('PA-301', { seq: 34 }),
+      })
+    ).json();
+    expect(previewClear.filteredReason).toBeNull();
   });
 });
 

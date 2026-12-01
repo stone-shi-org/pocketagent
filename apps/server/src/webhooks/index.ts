@@ -65,6 +65,8 @@ import {
   readActiveWebhookDeliveries,
   readAgentDefaults,
   readLastRunAgentForIssue,
+  readLastSettledWebhookDeliveryAtForIssue,
+  readOpenWebhookDeliveriesForIssue,
   readQueuedWebhookDeliveries,
   readWebhook,
   readWebhookBySlug,
@@ -104,7 +106,7 @@ import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import type { QueueStore, QueuedItem } from '../runs/queue.js';
 import { RunQueue } from '../runs/queue.js';
 import { treeRootOf, worktreePathFor } from '../git/worktree-paths.js';
-import type { JiraEventFacts } from './jira.js';
+import type { JiraEventFacts, JiraIssueRunActivity } from './jira.js';
 import {
   evaluateJiraFilter,
   hasSkipQueueLabel,
@@ -756,7 +758,15 @@ export class WebhookService {
     const verdict =
       type === 'bamboo'
         ? evaluateBambooFilter(this.filterFor(hook) as BambooWebhookFilter, facts as BambooEventFacts)
-        : evaluateJiraFilter(this.filterFor(hook) as JiraWebhookFilter, facts as JiraEventFacts);
+        : (() => {
+            const filter = this.filterFor(hook) as JiraWebhookFilter;
+            const jiraFacts = facts as JiraEventFacts;
+            const activity =
+              (filter.excludeActors?.length ?? 0) > 0
+                ? this.issueRunActivityFor(jiraFacts.issueKey, deliveryId)
+                : undefined;
+            return evaluateJiraFilter(filter, jiraFacts, activity);
+          })();
     if (!verdict.matched) {
       this.closeDelivery(hook, deliveryId, 'filtered', verdict.reason);
       return accepted('filtered', deliveryId, verdict.reason);
@@ -2387,9 +2397,10 @@ export class WebhookService {
    */
   private isRunActive(row: WebhookDeliveryRow): boolean {
     // PA-171: a remote run is active for as long as its row is open — that is
-    // what lets it count against this webhook's own cap. Its liveness is the
-    // target's to report, through the wait loop, never inferred here.
-    if ((row.remote_host_id ?? null) !== null) return true;
+    // what lets it count against this webhook's own cap and echo detection.
+    // Its liveness is the target's to report, through the wait loop, never
+    // inferred here.
+    if ((row.remote_host_id ?? null) !== null || (row.remote_ref ?? null) !== null) return true;
     // PA-10: a pocket run has no session, so the "no session yet" shortcut
     // below would make one look active forever — including one parked on an
     // approval that nobody will ever answer after a restart. Liveness for a
@@ -2397,6 +2408,28 @@ export class WebhookService {
     // discipline (ask, never time out), just of the only thing there is to ask.
     if (row.planner_chat_id !== null) return this.executor.isPocketRunAlive(row.id);
     return row.session_id === null || this.executor.isAlive(row.session_id);
+  }
+
+  /**
+   * PA-197: summarise open and recently settled webhook runs for `issueKey`
+   * across *every* webhook on this server, excluding the delivery currently
+   * being evaluated (`selfId`).
+   *
+   * Any webhook's run on the same issue can post comments under the shared
+   * agent Jira account, so echo detection checks server-wide rather than only
+   * the receiving webhook.
+   */
+  private issueRunActivityFor(issueKey: string, selfId: string | null): JiraIssueRunActivity {
+    const openRows = readOpenWebhookDeliveriesForIssue(this.db, issueKey, selfId);
+    const hasOpenDelivery = openRows.some((row) => this.isRunActive(row));
+    const lastSettledAt = hasOpenDelivery
+      ? null
+      : readLastSettledWebhookDeliveryAtForIssue(this.db, issueKey, selfId);
+    return {
+      hasOpenDelivery,
+      lastSettledAt,
+      now: this.now(),
+    };
   }
 
   /**
@@ -2991,7 +3024,12 @@ export class WebhookService {
     const filteredReason = !parsed.ok
       ? parsed.reason
       : (() => {
-          const v = evaluateJiraFilter(this.filterFor(hook) as JiraWebhookFilter, parsed.facts);
+          const filter = this.filterFor(hook) as JiraWebhookFilter;
+          const activity =
+            (filter.excludeActors?.length ?? 0) > 0
+              ? this.issueRunActivityFor(parsed.facts.issueKey, null)
+              : undefined;
+          const v = evaluateJiraFilter(filter, parsed.facts, activity);
           if (!v.matched) return v.reason;
           const r = resolveProjectRoute(
             this.routeMapFor(hook) as { projectKey: string; cwd: string }[],

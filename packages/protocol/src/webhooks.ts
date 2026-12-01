@@ -187,6 +187,17 @@ export const WEBHOOK_RESERVED_SLUGS: readonly string[] = [
 const Name = z.string().min(1).max(64);
 
 /**
+ * PA-197: default window (seconds) after a webhook run for an issue settles
+ * during which events from a listed `excludeActors` agent account on that same
+ * issue are still dropped as self-echoes, covering Jira's delivery latency for
+ * comments posted near the end of a turn.
+ */
+export const DEFAULT_ECHO_GRACE_SECONDS = 120;
+
+/** Upper bound for `JiraWebhookFilter.echoGraceSeconds` (1 hour). */
+export const MAX_ECHO_GRACE_SECONDS = 3600;
+
+/**
  * Which deliveries actually run.
  *
  * Every field means "no constraint" when absent or empty, which is the footgun
@@ -202,9 +213,9 @@ const Name = z.string().min(1).max(64);
  * the classic surprise, so the non-match is the documented behaviour rather
  * than a special case.
  *
- * No `.default()` on `labelMode`: this schema is reached through `.partial()`
- * for updates, and `.partial()` does not strip a default — it would silently
- * reset the mode on any PATCH that omitted it.
+ * No `.default()` on `labelMode` or `echoGraceSeconds`: this schema is reached
+ * through `.partial()` for updates, and `.partial()` does not strip a default
+ * — it would silently reset the field on any PATCH that omitted it.
  */
 export const JiraWebhookFilter = z.object({
   events: z.array(z.string().min(1).max(64)).max(20).optional(),
@@ -230,20 +241,34 @@ export const JiraWebhookFilter = z.object({
   labels: z.array(Name).max(30).optional(),
   labelMode: z.enum(['any', 'all']).optional(),
   /**
-   * The one field in this schema that inverts the whole file's semantics: every
-   * other field is an allow-list ("must be one of these"), and this is a
-   * block-list ("must not be any of these"). It exists for one concrete
-   * problem — an agent that comments on the issue it was triggered by re-fires
-   * `comment_created` for its own comment, and without something deterministic
-   * here the only thing stopping a loop is the agent itself *noticing* and
-   * choosing not to act again, which is a judgment call, not a guarantee.
-   * Listing the agent's own Jira account display name here makes the refusal
-   * structural instead. Matched against `actor` case-insensitively, like every
-   * other name field; a `null` actor (a payload shape that omits `user`) is
-   * never excluded, since there is nothing to compare against — the same
-   * "cannot prove a negative" posture `eq()` already has everywhere else.
+   * Shared agent/bot Jira account names whose **self-echoes** should be
+   * dropped (PA-197).
+   *
+   * Originally an unconditional block-list to stop a webhook run that comments
+   * on its own issue from re-triggering itself. That also dropped legitimate
+   * events posted by the same shared bot account from a *different*,
+   * human-started session (e.g. a review comment on an already-settled issue).
+   * Now an event from a listed actor on issue X is blocked only when a webhook
+   * delivery for X (across *any* webhook on this server) is currently open
+   * (running or parked on an approval) or settled within `echoGraceSeconds`
+   * (default `DEFAULT_ECHO_GRACE_SECONDS`, 120 s). Outside that echo window
+   * the event proceeds through the rest of the filter — keeping `labels`
+   * (e.g. `agent-ready`) intact as the fail-safe.
+   *
+   * Matched case-insensitively against all candidate actor identifiers
+   * (`displayName`, username, key, email, `accountId`), like every other name
+   * field; a `null` actor (a payload shape that omits `user` and `comment`) is
+   * never treated as a listed actor.
    */
   excludeActors: z.array(Name).max(30).optional(),
+  /**
+   * PA-197: how many seconds after a webhook run for an issue settles that
+   * events from an `excludeActors` account on that same issue are still
+   * blocked as echoes (covering Jira delivery latency for comments posted near
+   * turn end). Absent means `DEFAULT_ECHO_GRACE_SECONDS` (120 s); `0` blocks
+   * only while a delivery for the issue is open.
+   */
+  echoGraceSeconds: z.number().int().min(0).max(MAX_ECHO_GRACE_SECONDS).optional(),
 });
 export type JiraWebhookFilter = z.infer<typeof JiraWebhookFilter>;
 

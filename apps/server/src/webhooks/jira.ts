@@ -1,6 +1,7 @@
 import type { JiraWebhookFilter } from '@pocketagent/protocol';
 import {
   CUSTOM_PROVIDER_LABEL_PREFIX,
+  DEFAULT_ECHO_GRACE_SECONDS,
   JIRA_ISSUE_KEY_RE,
   JIRA_SKIP_QUEUE_LABEL,
   POCKET_AGENT_LABEL_PREFIX,
@@ -158,6 +159,20 @@ export function parseJiraEvent(payload: unknown): JiraParseResult {
 export type FilterVerdict = { matched: true } | { matched: false; reason: string };
 
 /**
+ * PA-197: recent webhook-run activity for `facts.issueKey` across every
+ * webhook on this server, passed in by `WebhookService` so filter evaluation
+ * stays pure and testable without a database.
+ */
+export interface JiraIssueRunActivity {
+  /** Whether another webhook delivery for this issue is currently open (running or parked on an approval). */
+  hasOpenDelivery: boolean;
+  /** Epoch ms when the most recent settled run for this issue finished, or `null` if none. */
+  lastSettledAt: number | null;
+  /** Current wall-clock epoch ms, compared against `lastSettledAt` and `filter.echoGraceSeconds`. */
+  now: number;
+}
+
+/**
  * Decide whether a delivery runs.
  *
  * Semantics, and each one is a decision rather than an accident:
@@ -171,6 +186,9 @@ export type FilterVerdict = { matched: true } | { matched: false; reason: string
  * - `changedFields` cannot match an event with no changelog, which is every
  *   creation. "Run when status changes" firing on creation is the classic
  *   surprise, so this is stated in the reason string rather than special-cased.
+ * - `excludeActors` (PA-197) blocks self-echoes from shared agent accounts: an
+ *   event from a listed actor is filtered only while a webhook delivery for the
+ *   same issue is open or settled within `echoGraceSeconds` (default 120 s).
  *
  * Every non-match returns a reason written for a human reading the delivery
  * list. "My webhook isn't doing anything" is the only support question this
@@ -179,6 +197,7 @@ export type FilterVerdict = { matched: true } | { matched: false; reason: string
 export function evaluateJiraFilter(
   filter: JiraWebhookFilter,
   facts: JiraEventFacts,
+  activity?: JiraIssueRunActivity,
 ): FilterVerdict {
   if (nonEmpty(filter.events) && !filter.events.some((e) => eq(e, facts.event))) {
     return {
@@ -246,9 +265,11 @@ export function evaluateJiraFilter(
     }
   }
 
-  // The one block-list. Checked last on purpose: it is a veto rather than a
-  // requirement, and reads that way — every check above asks "does this
-  // qualify", this one asks "is this specifically excluded regardless".
+  // PA-197: self-echo suppression for shared agent accounts. Checked last on
+  // purpose: every check above asks "does this qualify" (keeping `labels` such
+  // as `agent-ready` intact as the fail-safe), and this asks whether a listed
+  // agent account's event is an echo of an open or recently settled webhook
+  // run on the same issue.
   if (nonEmpty(filter.excludeActors)) {
     const candidates = [
       ...(Array.isArray(facts.actorNames) ? facts.actorNames : []),
@@ -259,10 +280,28 @@ export function evaluateJiraFilter(
         candidates.some((got) => eq(want, got)),
       );
       if (hit) {
-        return {
-          matched: false,
-          reason: `Actor ${facts.actor ?? candidates[0]} is excluded.`,
-        };
+        const actorLabel = facts.actor ?? candidates[0];
+        if (activity?.hasOpenDelivery) {
+          return {
+            matched: false,
+            reason: `Actor ${actorLabel} is an agent account and a run for ${facts.issueKey} is still in progress (echo).`,
+          };
+        }
+        const graceSeconds = filter.echoGraceSeconds ?? DEFAULT_ECHO_GRACE_SECONDS;
+        if (
+          graceSeconds > 0 &&
+          activity !== undefined &&
+          activity.lastSettledAt !== null
+        ) {
+          const elapsedMs = activity.now - activity.lastSettledAt;
+          if (elapsedMs < graceSeconds * 1000) {
+            const ageSeconds = Math.max(0, Math.round(elapsedMs / 1000));
+            return {
+              matched: false,
+              reason: `Actor ${actorLabel} is an agent account and a run for ${facts.issueKey} settled ${ageSeconds}s ago (echo).`,
+            };
+          }
+        }
       }
     }
   }
@@ -623,7 +662,7 @@ export function describeJiraFilter(filter: JiraWebhookFilter): string {
     parts.push(`${filter.labelMode === 'all' ? 'all labels' : 'label'} ${filter.labels.join(', ')}`);
   }
   if (nonEmpty(filter.changedFields)) parts.push(`${filter.changedFields.join('/')} changed`);
-  if (nonEmpty(filter.excludeActors)) parts.push(`not ${filter.excludeActors.join(', ')}`);
+  if (nonEmpty(filter.excludeActors)) parts.push(`no echo from ${filter.excludeActors.join(', ')}`);
   return parts.length > 0 ? `Jira · ${parts.join(' · ')}` : 'Jira issue events · everything';
 }
 

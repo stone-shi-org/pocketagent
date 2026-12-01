@@ -695,6 +695,22 @@ feature and is why the editor warns rather than the code choosing a different de
 non-match records a human-readable reason; "why isn't my webhook firing" is the only support
 question this feature generates, and that string is the answer.
 
+**Self-echo suppression for shared agent accounts (PA-197).** `JiraWebhookFilter.excludeActors`
+used to be an unconditional block-list to stop a webhook run from re-triggering itself when it
+comments on its own issue — which also dropped legitimate comments posted under the same shared
+bot account by a *different*, human-started session (e.g. a review comment meant to resume the
+issue's `per-issue` conversation). Its semantics are now **echo-scoped** in place (so existing
+webhooks keep working with no migration): an event from a listed actor on issue X is filtered
+only when a webhook delivery for X is currently open (running or parked on an approval, including
+a remote run via `remote_ref`) or settled within `echoGraceSeconds` (default
+`DEFAULT_ECHO_GRACE_SECONDS`, 120 s; configurable per webhook, with `0` disabling the post-settle
+window). `WebhookService.issueRunActivityFor` queries `webhook_deliveries` for X across *every*
+webhook on this server — excluding the current delivery's own `starting` row, noise rows,
+`queued` rows, and pre-start failures that never launched an agent — and passes that
+`JiraIssueRunActivity` snapshot into `evaluateJiraFilter` so filter evaluation stays pure.
+Outside the echo window the event runs through the normal filter, leaving `labels` (e.g.
+`agent-ready`) intact as the fail-safe; human actors are unaffected.
+
 **The prompt renderer lives in `packages/protocol/src/webhook-template.ts`**, not in the
 server, for the same reason `cron-expr.ts` does: the server renders the prompt that runs and the
 editor previews it, and duplicating the renderer in `apps/web` guarantees the preview eventually

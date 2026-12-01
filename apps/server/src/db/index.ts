@@ -1776,6 +1776,14 @@ export const MIGRATIONS: readonly string[] = [
   // `minted_by_hub_id`, "not minted by a Hub"), so upgrading changes nothing
   // about an existing webhook, delivery, per-issue conversation or token.
   PA171_REMOTE_WEBHOOK_COLUMNS.map((c) => `ALTER TABLE ${c.table} ADD COLUMN ${c.column} TEXT;`).join('\n'),
+
+  // PA-197: cross-webhook echo detection looks up open and recently settled
+  // deliveries by `issue_key` across *every* webhook on this server, where the
+  // existing `(webhook_id, issue_key, received_at DESC)` index cannot lead.
+  `
+  CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject
+    ON webhook_deliveries (issue_key, status, finished_at DESC);
+  `,
 ];
 
 /**
@@ -2390,6 +2398,11 @@ export function openDatabase(databasePath: string): Db {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
     }
   }
+  // PA-197, same positional-migration hazard: ensure the cross-webhook subject
+  // index exists for echo suppression queries.
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject ON webhook_deliveries (issue_key, status, finished_at DESC)',
+  );
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;
@@ -3457,6 +3470,75 @@ export function readActiveWebhookDeliveries(db: Db, webhookId?: string): Webhook
   return db
     .prepare(`SELECT * FROM webhook_deliveries WHERE ${OPEN_DELIVERY}`)
     .all() as WebhookDeliveryRow[];
+}
+
+/**
+ * PA-197: open deliveries for one subject key across *every* webhook on this
+ * server, excluding the delivery currently being evaluated (`excludeId`).
+ *
+ * Any webhook's run on the same issue can post comments under the shared agent
+ * Jira account, so echo suppression asks across all webhooks rather than only
+ * the receiving one.
+ */
+export function readOpenWebhookDeliveriesForIssue(
+  db: Db,
+  issueKey: string,
+  excludeId?: string | null,
+): WebhookDeliveryRow[] {
+  if (excludeId !== undefined && excludeId !== null) {
+    return db
+      .prepare(
+        `SELECT * FROM webhook_deliveries
+          WHERE issue_key = ?
+            AND ${OPEN_DELIVERY}
+            AND id != ?`,
+      )
+      .all(issueKey, excludeId) as WebhookDeliveryRow[];
+  }
+  return db
+    .prepare(
+      `SELECT * FROM webhook_deliveries
+        WHERE issue_key = ?
+          AND ${OPEN_DELIVERY}`,
+    )
+    .all(issueKey) as WebhookDeliveryRow[];
+}
+
+/**
+ * PA-197: when the most recent webhook *run* for `issueKey` settled across
+ * every webhook on this server, or `null` if none has settled.
+ *
+ * Noise rows (`filtered`, `skipped`, `throttled`, `rejected`, `invalid`,
+ * `duplicate`) and `queued` rows never ran an agent, so they cannot produce
+ * Jira echoes. A `failed` row counts only when it actually started a local
+ * session, a Pocket Agent chat, or a remote run — a pre-start failure (e.g.
+ * missing folder or unreachable remote host) never invoked an agent.
+ */
+export function readLastSettledWebhookDeliveryAtForIssue(
+  db: Db,
+  issueKey: string,
+  excludeId?: string | null,
+): number | null {
+  const excludeClause = excludeId !== undefined && excludeId !== null ? 'AND id != ?' : '';
+  const params: unknown[] =
+    excludeId !== undefined && excludeId !== null ? [issueKey, excludeId] : [issueKey];
+  const row = db
+    .prepare(
+      `SELECT MAX(finished_at) AS last_settled_at
+         FROM webhook_deliveries
+        WHERE issue_key = ?
+          ${excludeClause}
+          AND finished_at IS NOT NULL
+          AND (
+            status = 'succeeded'
+            OR (
+              status = 'failed'
+              AND (session_id IS NOT NULL OR planner_chat_id IS NOT NULL OR remote_ref IS NOT NULL)
+            )
+          )`,
+    )
+    .get(...params) as { last_settled_at: number | null } | undefined;
+  return row?.last_settled_at ?? null;
 }
 
 /** How many deliveries are mid-run right now, across every webhook. */

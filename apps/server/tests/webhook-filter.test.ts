@@ -175,27 +175,126 @@ describe('evaluateJiraFilter', () => {
     expect(no.matched === false && no.reason).toMatch(/\(unassigned\)/);
   });
 
-  it('excludes a listed actor, case-insensitively — the one block-list field', () => {
+  it('blocks a listed agent actor while a delivery for the issue is open (PA-197)', () => {
     const bot = facts({ actor: 'Agent Bot', actorNames: ['Agent Bot', 'agent-username', 'bot@example.com'] });
-    const no = evaluateJiraFilter({ excludeActors: ['agent bot'] }, bot);
+    const open = { hasOpenDelivery: true, lastSettledAt: null, now: 1_000_000 };
+    const no = evaluateJiraFilter({ excludeActors: ['agent bot'] }, bot, open);
     expect(no.matched).toBe(false);
-    expect(no.matched === false && no.reason).toMatch(/Agent Bot is excluded/);
+    expect(no.matched === false && no.reason).toBe(
+      'Actor Agent Bot is an agent account and a run for PA-1 is still in progress (echo).',
+    );
     // Also matches by username/identifier
-    const noByUsername = evaluateJiraFilter({ excludeActors: ['agent-username'] }, bot);
+    const noByUsername = evaluateJiraFilter({ excludeActors: ['agent-username'] }, bot, open);
     expect(noByUsername.matched).toBe(false);
-    expect(evaluateJiraFilter({ excludeActors: ['agent bot'] }, facts()).matched).toBe(true);
+    // A human actor is unaffected even while a run is open.
+    expect(evaluateJiraFilter({ excludeActors: ['agent bot'] }, facts(), open).matched).toBe(true);
   });
 
-  it('never excludes a null actor — nothing to compare against', () => {
+  it('blocks a listed agent actor within the echo grace period and lets it pass after (PA-197)', () => {
+    const bot = facts({ actor: 'Agent Bot', actorNames: ['Agent Bot'] });
+    const now = 1_000_000;
+    // Within default 120s grace period (40s ago) -> filtered as echo.
+    const withinDefault = evaluateJiraFilter(
+      { excludeActors: ['Agent Bot'] },
+      bot,
+      { hasOpenDelivery: false, lastSettledAt: now - 40_000, now },
+    );
+    expect(withinDefault.matched).toBe(false);
+    expect(withinDefault.matched === false && withinDefault.reason).toBe(
+      'Actor Agent Bot is an agent account and a run for PA-1 settled 40s ago (echo).',
+    );
+
+    // At or past default 120s grace period -> passes.
     expect(
-      evaluateJiraFilter({ excludeActors: ['Agent Bot'] }, facts({ actor: null, actorNames: [] })).matched,
+      evaluateJiraFilter(
+        { excludeActors: ['Agent Bot'] },
+        bot,
+        { hasOpenDelivery: false, lastSettledAt: now - 120_000, now },
+      ).matched,
+    ).toBe(true);
+
+    // No prior run on this issue (or omitted activity) -> passes.
+    expect(
+      evaluateJiraFilter(
+        { excludeActors: ['Agent Bot'] },
+        bot,
+        { hasOpenDelivery: false, lastSettledAt: null, now },
+      ).matched,
+    ).toBe(true);
+    expect(evaluateJiraFilter({ excludeActors: ['Agent Bot'] }, bot).matched).toBe(true);
+
+    // Custom echoGraceSeconds overrides the 120s default.
+    expect(
+      evaluateJiraFilter(
+        { excludeActors: ['Agent Bot'], echoGraceSeconds: 30 },
+        bot,
+        { hasOpenDelivery: false, lastSettledAt: now - 20_000, now },
+      ).matched,
+    ).toBe(false);
+    expect(
+      evaluateJiraFilter(
+        { excludeActors: ['Agent Bot'], echoGraceSeconds: 30 },
+        bot,
+        { hasOpenDelivery: false, lastSettledAt: now - 30_000, now },
+      ).matched,
+    ).toBe(true);
+
+    // echoGraceSeconds: 0 disables post-settle grace while still blocking open runs.
+    expect(
+      evaluateJiraFilter(
+        { excludeActors: ['Agent Bot'], echoGraceSeconds: 0 },
+        bot,
+        { hasOpenDelivery: false, lastSettledAt: now - 1_000, now },
+      ).matched,
+    ).toBe(true);
+    expect(
+      evaluateJiraFilter(
+        { excludeActors: ['Agent Bot'], echoGraceSeconds: 0 },
+        bot,
+        { hasOpenDelivery: true, lastSettledAt: null, now },
+      ).matched,
+    ).toBe(false);
+
+    // Human actor within grace period is unaffected.
+    expect(
+      evaluateJiraFilter(
+        { excludeActors: ['Agent Bot'] },
+        facts(),
+        { hasOpenDelivery: false, lastSettledAt: now - 10_000, now },
+      ).matched,
     ).toBe(true);
   });
 
-  it('excludeActors combines with an allow-list: matches the allow-list but still excluded', () => {
-    const bot = facts({ actor: 'Agent Bot', issueType: 'Bug' });
-    const v = evaluateJiraFilter({ issueTypes: ['Bug'], excludeActors: ['Agent Bot'] }, bot);
-    expect(v.matched).toBe(false);
+  it('never treats a null actor as an agent actor — nothing to compare against', () => {
+    expect(
+      evaluateJiraFilter(
+        { excludeActors: ['Agent Bot'] },
+        facts({ actor: null, actorNames: [] }),
+        { hasOpenDelivery: true, lastSettledAt: null, now: 1_000_000 },
+      ).matched,
+    ).toBe(true);
+  });
+
+  it('excludeActors combines with allow-lists: label fail-safe applies when echo window has passed', () => {
+    const bot = facts({ actor: 'Agent Bot', issueType: 'Bug', labels: [] });
+    const now = 1_000_000;
+    const missingLabel = evaluateJiraFilter(
+      { issueTypes: ['Bug'], labels: ['agent-ready'], excludeActors: ['Agent Bot'] },
+      bot,
+      { hasOpenDelivery: false, lastSettledAt: now - 300_000, now },
+    );
+    expect(missingLabel.matched).toBe(false);
+    expect(missingLabel.matched === false && missingLabel.reason).toMatch(/agent-ready/);
+
+    // With the label present, still blocked while a delivery is open.
+    const withLabel = facts({ actor: 'Agent Bot', issueType: 'Bug', labels: ['agent-ready'] });
+    const echo = evaluateJiraFilter(
+      { issueTypes: ['Bug'], labels: ['agent-ready'], excludeActors: ['Agent Bot'] },
+      withLabel,
+      { hasOpenDelivery: true, lastSettledAt: null, now },
+    );
+    expect(echo.matched).toBe(false);
+    expect(echo.matched === false && echo.reason).toMatch(/\(echo\)/);
   });
 
   it('gates on a changed field', () => {
@@ -254,8 +353,9 @@ describe('evaluateJiraFilter', () => {
       { labels: ['x'] },
       { excludeActors: ['Ada'] },
     ];
+    const open = { hasOpenDelivery: true, lastSettledAt: null, now: 1_000_000 };
     for (const f of cases) {
-      const v = evaluateJiraFilter(f, facts());
+      const v = evaluateJiraFilter(f, facts(), open);
       expect(v.matched).toBe(false);
       expect(v.matched === false && v.reason.length, JSON.stringify(f)).toBeGreaterThan(10);
     }
@@ -317,7 +417,7 @@ describe('describeJiraFilter', () => {
     expect(label).toContain('PA');
     expect(label).toContain('Grace Hopper');
     expect(label).toContain('agent-ready');
-    expect(label).toContain('Agent Bot');
+    expect(label).toContain('no echo from Agent Bot');
   });
 });
 

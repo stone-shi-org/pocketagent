@@ -24,9 +24,11 @@ import {
   BAMBOO_PROMPT_TEMPLATES,
   BAMBOO_TEMPLATE_VARS,
   DEFAULT_BAMBOO_PROMPT_TEMPLATE,
+  DEFAULT_ECHO_GRACE_SECONDS,
   DEFAULT_JIRA_PROMPT_TEMPLATE,
   JIRA_PROMPT_TEMPLATES,
   JIRA_TEMPLATE_VARS,
+  MAX_ECHO_GRACE_SECONDS,
   WEBHOOK_SLUG_RE,
   jiraPresetForIssueType,
   parsePocketAgentId,
@@ -240,6 +242,7 @@ export function WebhookEditorPage({
   const [labels, setLabels] = useState('');
   const [labelMode, setLabelMode] = useState<'any' | 'all'>('any');
   const [excludeActors, setExcludeActors] = useState('');
+  const [echoGraceSeconds, setEchoGraceSeconds] = useState(DEFAULT_ECHO_GRACE_SECONDS);
 
   // ---- The Bamboo filter -----------------------------------------------------
   const [planKeys, setPlanKeys] = useState('');
@@ -401,6 +404,7 @@ export function WebhookEditorPage({
       setLabels((f.labels ?? []).join(', '));
       setLabelMode(f.labelMode ?? 'any');
       setExcludeActors((f.excludeActors ?? []).join(', '));
+      setEchoGraceSeconds(f.echoGraceSeconds ?? DEFAULT_ECHO_GRACE_SECONDS);
       setProjectMap(
         hook.config.projectMap.map((e) => ({
           id: crypto.randomUUID(),
@@ -543,19 +547,35 @@ export function WebhookEditorPage({
       f.labelMode = labelMode;
     }
     const ex = csvToList(excludeActors);
-    if (ex.length > 0) f.excludeActors = ex;
+    if (ex.length > 0) {
+      f.excludeActors = ex;
+      if (echoGraceSeconds !== DEFAULT_ECHO_GRACE_SECONDS) {
+        f.echoGraceSeconds = echoGraceSeconds;
+      }
+    }
     return f;
-  }, [events, projectKeys, issueTypes, assignees, changedFields, labels, labelMode, excludeActors]);
+  }, [
+    events,
+    projectKeys,
+    issueTypes,
+    assignees,
+    changedFields,
+    labels,
+    labelMode,
+    excludeActors,
+    echoGraceSeconds,
+  ]);
 
   /**
    * Empty means "match everything", which is the footgun of the whole form.
-   * `excludeActors` is deliberately not counted here: it narrows out one
-   * account, not the trigger population the warning is about — a webhook with
-   * only an actor exclusion set still starts an agent for every issue event in
-   * every project the Jira user can see, minus that one account's own actions.
+   * `excludeActors` and `echoGraceSeconds` are deliberately not counted here:
+   * they suppress self-echoes from shared agent accounts, not the trigger
+   * population the warning is about — a webhook with only echo suppression set
+   * still starts an agent for every issue event in every project the Jira user
+   * can see.
    */
   const filterIsEmpty =
-    Object.keys(filter).filter((k) => k !== 'excludeActors').length === 0;
+    Object.keys(filter).filter((k) => k !== 'excludeActors' && k !== 'echoGraceSeconds').length === 0;
 
   const bambooFilter = useMemo((): BambooWebhookFilter => {
     const f: BambooWebhookFilter = {};
@@ -1263,6 +1283,7 @@ export function WebhookEditorPage({
           if (imported.config.filter?.labels) setLabels(imported.config.filter.labels.join(', '));
           if (imported.config.filter?.labelMode) setLabelMode(imported.config.filter.labelMode);
           if (imported.config.filter?.excludeActors) setExcludeActors(imported.config.filter.excludeActors.join(', '));
+          setEchoGraceSeconds(imported.config.filter?.echoGraceSeconds ?? DEFAULT_ECHO_GRACE_SECONDS);
           if (imported.config.projectMap && imported.config.projectMap.length > 0) {
             setDirectoryMode('auto-map');
             setProjectMap(imported.config.projectMap.map((m) => ({ id: crypto.randomUUID(), ...m })));
@@ -1676,13 +1697,25 @@ export function WebhookEditorPage({
             />
           )}
           <TextRow
-            label="Ignore actor"
+            label="Agent actors"
             value={excludeActors}
             busy={busy}
             placeholder="Agent Bot"
-            help="Comma-separated display names. The one field above that excludes rather than requires — list the account this agent comments as, so its own comment on a ticket doesn’t re-trigger this webhook."
+            help="Comma-separated display names or usernames of the shared agent Jira account(s). Events from these accounts are blocked as self-echoes while a webhook run for the same issue is open or within the grace period after it settles; events after that pass through the normal filter so a review comment from another session can resume the issue."
             onChange={setExcludeActors}
           />
+          {csvToList(excludeActors).length > 0 && (
+            <NumberRow
+              label="Echo grace period"
+              unit="seconds"
+              value={echoGraceSeconds}
+              min={0}
+              max={MAX_ECHO_GRACE_SECONDS}
+              busy={busy}
+              help="How long after a webhook run for an issue settles that events from an agent actor on that issue are still dropped as echoes, covering Jira’s delivery latency. Set to 0 to block only while a run is open."
+              onChange={setEchoGraceSeconds}
+            />
+          )}
           {filterIsEmpty && (
             <div className="warn-callout" role="alert">
               Nothing is filtered. This will start an agent for every issue event in every project
