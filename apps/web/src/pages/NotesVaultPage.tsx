@@ -345,7 +345,7 @@ export function NotesVaultPage({
     }
   }, [api, vaultId]);
 
-  const loadTree = useCallback(async () => {
+  const loadTree = useCallback(async (): Promise<DocFileEntry[] | null> => {
     try {
       const [treeRes, trashRes] = await Promise.all([
         api.getVaultTree(vaultId),
@@ -364,13 +364,15 @@ export function NotesVaultPage({
       setTreeMaxEntries(treeRes.maxEntries ?? null);
       setTrashEntries(trashRes.entries);
       setTreeError(null);
+      return treeRes.entries;
     } catch (err) {
       onApiError(err);
       if (err instanceof ApiError && err.status === 404) {
         onBack();
-        return;
+        return null;
       }
       setTreeError(err instanceof ApiError ? err.message : 'Could not load vault.');
+      return null;
     } finally {
       setLoadingTree(false);
     }
@@ -1715,7 +1717,22 @@ export function NotesVaultPage({
             reason: c.reason,
           })),
         });
-        await Promise.all([loadTree(), loadLinkIndexData()]);
+        const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]);
+        if (freshEntries && notePath) {
+          const entryPaths = new Set(freshEntries.map((e) => e.path));
+          if (notePath === err.partialRename.fromPath && !entryPaths.has(notePath) && entryPaths.has(err.partialRename.toPath)) {
+            activePathRef.current = err.partialRename.toPath;
+            onSelectNote(err.partialRename.toPath);
+          } else if (notePath.startsWith(`${err.partialRename.fromPath}/`)) {
+            const nextNote = `${err.partialRename.toPath}/${notePath.slice(err.partialRename.fromPath.length + 1)}`;
+            if (!entryPaths.has(notePath) && entryPaths.has(nextNote)) {
+              activePathRef.current = nextNote;
+              onSelectNote(nextNote);
+            }
+          } else if (entryPaths.has(notePath)) {
+            await reloadActiveNoteInPlace(notePath, false).catch(() => undefined);
+          }
+        }
         scheduleBacklinksRefresh();
       }
       throw err;
@@ -1746,12 +1763,53 @@ export function NotesVaultPage({
     if (!lastRenameUndo || undoingRename) return;
     setUndoingRename(true);
     setConfirmForceUndoOpen(false);
+    const target = lastRenameUndo;
+
+    const followUndoneNote = async (
+      restoredSet: ReadonlySet<string> | null,
+      freshEntries: DocFileEntry[] | null,
+    ): Promise<void> => {
+      const entryPaths = freshEntries ? new Set(freshEntries.map((e) => e.path)) : null;
+      if (notePath === target.toPath) {
+        const restored =
+          restoredSet !== null
+            ? restoredSet.has(target.fromPath)
+            : entryPaths !== null
+              ? !entryPaths.has(target.toPath) && entryPaths.has(target.fromPath)
+              : true;
+        if (restored) {
+          activePathRef.current = target.fromPath;
+          onSelectNote(target.fromPath);
+        }
+      } else if (notePath && notePath.startsWith(`${target.toPath}/`)) {
+        const restoredPath = `${target.fromPath}/${notePath.slice(target.toPath.length + 1)}`;
+        const restored =
+          restoredSet !== null
+            ? restoredSet.has(restoredPath)
+            : entryPaths !== null
+              ? !entryPaths.has(notePath) && entryPaths.has(restoredPath)
+              : true;
+        if (restored) {
+          activePathRef.current = restoredPath;
+          onSelectNote(restoredPath);
+        }
+      } else if (notePath) {
+        const shouldReload =
+          restoredSet !== null
+            ? restoredSet.has(notePath)
+            : entryPaths === null || entryPaths.has(notePath);
+        if (shouldReload) {
+          await reloadActiveNoteInPlace(notePath, false).catch(() => undefined);
+        }
+      }
+    };
+
     try {
-      const target = lastRenameUndo;
       const res = await api.undoVaultChange(vaultId, target.changeId, { confirmConflicts });
       if (!res.ok) {
         if (res.restoredPaths.length > 0) {
-          await Promise.all([loadTree(), loadLinkIndexData()]);
+          const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]);
+          await followUndoneNote(new Set(res.restoredPaths), freshEntries);
           scheduleBacklinksRefresh();
         }
         if (res.skippedConflicts.length > 0) {
@@ -1776,18 +1834,19 @@ export function NotesVaultPage({
         return;
       }
       setLastRenameUndo(null);
-      await Promise.all([loadTree(), loadLinkIndexData()]);
-      if (notePath === target.toPath) {
-        onSelectNote(target.fromPath);
-      } else if (notePath && notePath.startsWith(`${target.toPath}/`)) {
-        onSelectNote(`${target.fromPath}/${notePath.slice(target.toPath.length + 1)}`);
-      } else if (notePath) {
-        await reloadActiveNoteInPlace(notePath, false);
-      }
+      const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]);
+      await followUndoneNote(null, freshEntries);
       scheduleBacklinksRefresh();
     } catch (err) {
       onApiError(err);
       setNoteError(err instanceof ApiError ? err.message : 'Could not undo rename.');
+      // A mid-way Phase-2 failure (DocWorkspacePartialUndoError) may have already
+      // restored earlier tracks on disk; refresh the tree/index and follow any moved note.
+      const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]).catch(
+        () => [null, undefined] as const,
+      );
+      await followUndoneNote(null, freshEntries);
+      scheduleBacklinksRefresh();
     } finally {
       setUndoingRename(false);
     }

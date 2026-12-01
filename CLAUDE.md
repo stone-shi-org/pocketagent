@@ -2690,12 +2690,19 @@ the server returns HTTP `409` with `code: 'rename_partial_rollback'` and
 `NoteRenamePartialRollbackDetail` (`changeId`, `partiallyApplied: true`, actually restored
 `rolledBackPaths`, `skippedRollbackConflicts`, `rollbackError`) so the UI retains the Undo handle
 (with an explicit confirmed **Force undo…** dialog exposing `confirmConflicts: true` when conflicts
-occur). `undoWorkspaceChange` acquires deterministic sorted per-file locks (`withFileLocks`),
-synchronously re-verifies `finalAbsPath` SHA-256 and `initialAbsPath` occupancy right before each
-disk mutation with zero `await`s in between, always stamps per-track rows with `undo-partial:`
-(displaced snapshots with `undo-displaced:`) and only promotes `undo-partial:` -> `undo:` AFTER all
-tracks succeed with zero errors/conflicts so a mid-way Phase-2 failure never bricks the undo handle,
-refuses to overwrite an occupied `initialAbsPath` unless `confirmConflicts: true` (always refusing
+occur, and following restored note paths on partial undo and error refresh). `undoWorkspaceChange`
+acquires deterministic sorted per-file locks keyed by canonical physical realpath (`withFileLocks` /
+`withFileMutationLocks` / `withWorkspaceEntryLocks`, shared across all mutating planner tools
+`write_file`/`edit_file`/`sheet_edit`/`doc_edit`/`create_*`/`export_pdf`/`rename_file`/`delete_file`/
+`rmdir` and `/api/doc-workspaces/:id/files` rename/delete routes so nested workspaces always share
+the same physical-path mutex), synchronously re-verifies `finalAbsPath` SHA-256 and `initialAbsPath`
+occupancy right before each disk mutation with zero `await`s in between, always stamps per-track rows
+with `undo-partial:` (displaced snapshots with `undo-displaced:`) and only promotes `undo-partial:`
+-> `undo:` AFTER all tracks succeed with zero errors/conflicts so a mid-way Phase-2 failure never
+bricks the undo handle, gathers all `undo-partial:` track paths across prior partial passes before
+promotion so the finalizing revert commit stages every restored file cleanly (while `undoChange`
+always refreshes the derived link index in `finally` even on `DocWorkspacePartialUndoError`), refuses
+to overwrite an occupied `initialAbsPath` unless `confirmConflicts: true` (always refusing
 non-files/directories), and snapshots any displaced regular file into the version store (`"Pre-undo
 snapshot of displaced ..."`) before renaming over it. Agents get read-only
 `get_backlinks` in both Pocket Agent tools (`PARALLEL_SAFE_TOOLS`, `readOnly: true`, nonce-fenced
@@ -4718,11 +4725,17 @@ These are load-bearing. Several were bugs first.
   clobbering concurrent edits or a recreated file at the old path, and returning `409
   rename_partial_rollback` with `changeId`, `partiallyApplied: true`, and actually restored
   `rolledBackPaths` from `DocWorkspacePartialUndoError` whenever rollback skips a conflicted file or
-  throws so the UI retains the Undo handle and exposes confirmed `confirmConflicts: true`), serialize
-  `undoWorkspaceChange` under deterministic sorted per-file locks (`withFileLocks`) with synchronous
+  throws so the UI retains the Undo handle, follows partially undone note paths, and exposes
+  confirmed `confirmConflicts: true`), serialize `undoWorkspaceChange`, mutating planner tools
+  (`write_file`/`edit_file`/`sheet_edit`/`doc_edit`/`create_*`/`export_pdf`/`rename_file`/
+  `delete_file`/`rmdir`), and `/api/doc-workspaces/:id/files` rename/delete routes under
+  deterministic sorted canonical physical-path locks (`withFileLocks` / `withFileMutationLocks` /
+  `withWorkspaceEntryLocks`, preventing nested-workspace lock-key splits) with synchronous
   pre-mutation SHA/occupancy re-verification, stamp only `undo-partial:` per track (`undo-displaced:`
-  for displaced snapshots) and promote to `undo:` strictly after all tracks succeed so a mid-way
-  Phase-2 failure never bricks retries, guard plain Undo against overwriting an occupied
+  for displaced snapshots) and promote to `undo:` strictly after all tracks succeed (gathering every
+  `undo-partial:` track path across passes so the finalizing git revert commit leaves `git status`
+  clean, and refreshing the derived link index in `finally` even on `DocWorkspacePartialUndoError`)
+  so a mid-way Phase-2 failure never bricks retries, guard plain Undo against overwriting an occupied
   `initialAbsPath` (refusing unless `confirmConflicts: true`, always refusing non-files/directories,
   and snapshotting any displaced regular file into `doc_file_versions` before rename), and stage only
   affected paths into one git commit (`NotesSyncService.commitScopedPaths`). `get_backlinks` is strictly

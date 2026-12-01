@@ -947,8 +947,26 @@ export class DocWorkspaceService {
     };
   }
 
-  private async withFileLock<T>(workspaceId: string, relPath: string, fn: () => Promise<T>): Promise<T> {
-    const key = `${workspaceId}\0${relPath}`;
+  /**
+   * Resolves a canonical physical-path mutex key for `(workspaceId, relPath)`
+   * so that nested workspaces (e.g. a Notes vault inside a parent document
+   * workspace) always serialize on the exact same lock key for the same file.
+   */
+  private canonicalFileLockKey(workspaceId: string, relPath: string): string {
+    const ws = this.get(workspaceId);
+    if (ws) {
+      try {
+        const realRoot = fs.realpathSync(ws.path);
+        const parts = relPath.split('/').filter(Boolean);
+        return parts.length > 0 ? path.resolve(realRoot, ...parts) : realRoot;
+      } catch {
+        // Fall through when root is inaccessible.
+      }
+    }
+    return `${workspaceId}\0${relPath}`;
+  }
+
+  private async withLockKey<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.fileLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -967,38 +985,124 @@ export class DocWorkspaceService {
     }
   }
 
+  private async withLockKeys<T>(keys: Iterable<string>, fn: () => Promise<T>): Promise<T> {
+    // Acquire in deterministic sorted order so concurrent multi-file operations
+    // (`undoWorkspaceChange`, `rename`, `deleteFile`, `sheet_edit`, `doc_edit`)
+    // and single-file writers (`saveTextFile`, `createTextFile`, `write_file`,
+    // `edit_file`) can never deadlock.
+    const uniqueSorted = [...new Set(keys)].filter(Boolean).sort((a, b) => a.localeCompare(b));
+    const acquireAt = (idx: number): Promise<T> => {
+      if (idx >= uniqueSorted.length) return fn();
+      return this.withLockKey(uniqueSorted[idx]!, () => acquireAt(idx + 1));
+    };
+    return acquireAt(0);
+  }
+
+  private async withFileLock<T>(workspaceId: string, relPath: string, fn: () => Promise<T>): Promise<T> {
+    return this.withLockKey(this.canonicalFileLockKey(workspaceId, relPath), fn);
+  }
+
   private async withFileLocks<T>(
     workspaceId: string,
     relPaths: Iterable<string>,
     fn: () => Promise<T>,
   ): Promise<T> {
-    // Acquire in deterministic sorted order so concurrent multi-file undos and
-    // single-file writers (`saveTextFile`, `createTextFile`, `withFileMutationLock`)
-    // can never deadlock.
-    const uniqueSorted = [...new Set(relPaths)].filter(Boolean).sort((a, b) => a.localeCompare(b));
-    const acquireAt = (idx: number): Promise<T> => {
-      if (idx >= uniqueSorted.length) return fn();
-      return this.withFileLock(workspaceId, uniqueSorted[idx]!, () => acquireAt(idx + 1));
-    };
-    return acquireAt(0);
+    const keys: string[] = [];
+    for (const rel of relPaths) {
+      if (!rel) continue;
+      keys.push(this.canonicalFileLockKey(workspaceId, rel));
+    }
+    return this.withLockKeys(keys, fn);
   }
 
   /**
-   * PA-195 (Notes 8): Serializes an arbitrary doc-workspace file mutation (e.g.
-   * Pocket Agent `edit_file` / `write_file`) against `createTextFile` /
-   * `saveTextFile` on the same `(workspaceId, relPath)` mutex, closing the async
-   * TOCTOU window between `checkBaseVersionAndSnapshot` and the disk write.
+   * Acquires canonical per-file locks for one or more workspace entries (for
+   * example `[fromRelPath, toRelPath]` on rename or `[relPath]` on delete).
+   * When an existing entry is a directory, its contained files (and mapped
+   * rename targets when `mapRenameTo` is given) are also locked in sorted order.
+   */
+  async withWorkspaceEntryLocks<T>(
+    workspaceId: string,
+    relPathsRaw: readonly string[],
+    fn: () => Promise<T>,
+    opts?: { mapRenameTo?: string | undefined },
+  ): Promise<T> {
+    const keys: string[] = [];
+    let normalizedRenameTo: string | null = null;
+    if (opts?.mapRenameTo) {
+      try {
+        normalizedRenameTo = normalizeWorkspaceRelPath(opts.mapRenameTo);
+      } catch {
+        normalizedRenameTo = null;
+      }
+    }
+    for (let i = 0; i < relPathsRaw.length; i++) {
+      const raw = relPathsRaw[i]!;
+      let relPath = '';
+      try {
+        relPath = normalizeWorkspaceRelPath(raw);
+      } catch {
+        continue;
+      }
+      if (!relPath) continue;
+      keys.push(this.canonicalFileLockKey(workspaceId, relPath));
+      try {
+        const resolved = this.resolveExistingPath(workspaceId, relPath);
+        if (resolved.relPath && fs.lstatSync(resolved.absPath).isDirectory()) {
+          const subtree = this.listSubtreeDiskFiles(workspaceId, resolved.relPath);
+          const prefix = `${resolved.relPath}/`;
+          for (const item of subtree.items) {
+            if (item.isDir || !item.relPath.startsWith(prefix)) continue;
+            keys.push(this.canonicalFileLockKey(workspaceId, item.relPath));
+            if (i === 0 && normalizedRenameTo) {
+              const destChild = `${normalizedRenameTo}/${item.relPath.slice(prefix.length)}`;
+              keys.push(this.canonicalFileLockKey(workspaceId, destChild));
+            }
+          }
+        }
+      } catch {
+        // Non-existent or invalid path: let `fn()` raise its exact validation error.
+      }
+    }
+    return this.withLockKeys(keys, fn);
+  }
+
+  /**
+   * PA-195 (Notes 8) / PA-193: Serializes an arbitrary doc-workspace file
+   * mutation (e.g. Pocket Agent `edit_file`, `write_file`, `sheet_edit`,
+   * `doc_edit`, `create_*`, `export_pdf`, `delete_file`) against
+   * `createTextFile`, `saveTextFile`, and `undoWorkspaceChange` on the file's
+   * canonical physical-path mutex, closing the async TOCTOU window between
+   * `checkBaseVersionAndSnapshot` and the disk write even across nested
+   * workspaces.
    */
   async withFileMutationLock<T>(
     absPath: string,
     restrictedWorkspaceId: string | null | undefined,
     fn: () => Promise<T>,
   ): Promise<T> {
-    const match = this.findContainingWorkspaceForTarget(absPath, restrictedWorkspaceId);
-    if (!match || !match.relPath) {
+    return this.withFileMutationLocks([absPath], restrictedWorkspaceId, fn);
+  }
+
+  async withFileMutationLocks<T>(
+    absPaths: Iterable<string>,
+    restrictedWorkspaceId: string | null | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const keys: string[] = [];
+    for (const absPath of absPaths) {
+      if (!absPath) continue;
+      const match =
+        this.findContainingWorkspaceForTarget(absPath, restrictedWorkspaceId) ??
+        (restrictedWorkspaceId ? this.findContainingWorkspaceForTarget(absPath, undefined) : null);
+      if (match && match.relPath) {
+        keys.push(this.canonicalFileLockKey(match.workspace.id, match.relPath));
+      }
+    }
+    if (keys.length === 0) {
       return fn();
     }
-    return this.withFileLock(match.workspace.id, match.relPath, fn);
+    return this.withLockKeys(keys, fn);
   }
 
   /**
@@ -5718,6 +5822,7 @@ export class DocWorkspaceService {
     ok: boolean;
     changeId: string;
     restoredPaths: string[];
+    totalRestoredCount: number;
     touchedPaths: string[];
     skippedConflicts: UndoTurnConflict[];
     versions: DocFileVersion[];
@@ -5730,6 +5835,7 @@ export class DocWorkspaceService {
         ok: false,
         changeId,
         restoredPaths: [],
+        totalRestoredCount: 0,
         touchedPaths: [],
         skippedConflicts: [],
         versions: [],
@@ -5749,6 +5855,7 @@ export class DocWorkspaceService {
         ok: false,
         changeId,
         restoredPaths: [],
+        totalRestoredCount: 0,
         touchedPaths: [],
         skippedConflicts: [],
         versions: [],
@@ -5810,6 +5917,7 @@ export class DocWorkspaceService {
           ok: false,
           changeId,
           restoredPaths: [],
+          totalRestoredCount: 0,
           touchedPaths: [],
           skippedConflicts: [],
           versions: [],
@@ -6240,7 +6348,27 @@ export class DocWorkspaceService {
       }
 
       const ok = skippedConflicts.length === 0 && (restoredPaths.length > 0 || alreadyRestoredCount > 0);
+      let totalRestoredCount = restoredPaths.length;
       if (ok) {
+        // Include EVERY path restored across earlier partial passes as well as this
+        // finalizing pass BEFORE promoting `undo-partial:<changeId>` -> `undo:<changeId>`,
+        // so the caller's single scoped git commit stages all reverted files cleanly.
+        const allPartialRows = this.db
+          .prepare(
+            `SELECT rel_path, from_rel_path FROM doc_file_versions
+             WHERE workspace_id = ? AND tool_use_id = ?`,
+          )
+          .all(workspaceId, `undo-partial:${changeId}`) as Array<{
+          rel_path: string;
+          from_rel_path: string | null;
+        }>;
+        for (const r of allPartialRows) {
+          touchedSet.add(r.rel_path);
+          if (r.from_rel_path) touchedSet.add(r.from_rel_path);
+        }
+        if (allPartialRows.length > totalRestoredCount) {
+          totalRestoredCount = allPartialRows.length;
+        }
         this.db
           .prepare('UPDATE doc_file_versions SET tool_use_id = ? WHERE workspace_id = ? AND tool_use_id = ?')
           .run(`undo:${changeId}`, workspaceId, `undo-partial:${changeId}`);
@@ -6251,6 +6379,7 @@ export class DocWorkspaceService {
         ok,
         changeId,
         restoredPaths,
+        totalRestoredCount,
         touchedPaths: [...touchedSet],
         skippedConflicts,
         versions: createdVersions,

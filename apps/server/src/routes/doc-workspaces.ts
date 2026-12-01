@@ -231,10 +231,16 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = await runWithVaultLockIfNotes(id, () =>
-        app.pocket.docWorkspaces.rename(id, parsed.data.fromPath, parsed.data.toPath, {
-          actor: 'user',
-          baseVersion: parsed.data.baseVersion,
-        }),
+        app.pocket.docWorkspaces.withWorkspaceEntryLocks(
+          id,
+          [parsed.data.fromPath, parsed.data.toPath],
+          async () =>
+            app.pocket.docWorkspaces.rename(id, parsed.data.fromPath, parsed.data.toPath, {
+              actor: 'user',
+              baseVersion: parsed.data.baseVersion,
+            }),
+          { mapRenameTo: parsed.data.toPath },
+        ),
       );
       return noStore(reply).send({ ok: true, ...result });
     } catch (err) {
@@ -250,10 +256,12 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = await runWithVaultLockIfNotes(id, () =>
-        app.pocket.docWorkspaces.deleteFile(id, query.path!, {
-          actor: 'user',
-          baseVersion: query.baseVersion,
-        }),
+        app.pocket.docWorkspaces.withWorkspaceEntryLocks(id, [query.path!], async () =>
+          app.pocket.docWorkspaces.deleteFile(id, query.path!, {
+            actor: 'user',
+            baseVersion: query.baseVersion,
+          }),
+        ),
       );
       return noStore(reply).send({ ok: true, path: result.path });
     } catch (err) {

@@ -1855,21 +1855,31 @@ export class NotesLinkIndexService {
         throw new DocWorkspaceValidationError('Change id is required.');
       }
 
-      const res = await this.docWorkspaces.undoWorkspaceChange(vaultId, trimmedId, {
-        confirmConflicts: opts?.confirmConflicts,
-        actor: 'user',
-      });
-
-      this.vaultFilesCache.delete(vaultId);
-      this.resolutionIndexCache.delete(vaultId);
-      this.ensureVaultIndexed(vaultId, { forceResolve: true });
+      let res;
+      try {
+        res = await this.docWorkspaces.undoWorkspaceChange(vaultId, trimmedId, {
+          confirmConflicts: opts?.confirmConflicts,
+          actor: 'user',
+        });
+      } finally {
+        // Refresh the derived link index even when `undoWorkspaceChange` throws
+        // `DocWorkspacePartialUndoError` mid-way so earlier restored files stay in sync.
+        this.vaultFilesCache.delete(vaultId);
+        this.resolutionIndexCache.delete(vaultId);
+        try {
+          this.ensureVaultIndexed(vaultId, { forceResolve: true });
+        } catch {
+          // Best-effort index refresh on error exit.
+        }
+      }
 
       let commitSha: string | null = null;
       if (res.ok && res.touchedPaths.length > 0 && this.notesSync) {
+        const count = res.totalRestoredCount > 0 ? res.totalRestoredCount : res.restoredPaths.length;
         commitSha = await this.notesSync.commitScopedPaths(
           vaultId,
           res.touchedPaths,
-          `Undo vault rename (${res.restoredPaths.length} ${res.restoredPaths.length === 1 ? 'file' : 'files'} restored)`,
+          `Undo vault rename (${count} ${count === 1 ? 'file' : 'files'} restored)`,
           lockToken,
         );
       }

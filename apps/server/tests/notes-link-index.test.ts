@@ -1962,3 +1962,192 @@ describe('PA-193 round-3 review fixes: partial Phase-2 undo retry, per-file lock
     ).toBe('index.MD');
   });
 });
+
+describe('PA-193 round-4 review fixes: partial undo full git commit + error index refresh, canonical nested-workspace locks, route locking', () => {
+  let t: TestApp | null = null;
+
+  afterEach(async () => {
+    if (t) {
+      await t.cleanup();
+      t = null;
+    }
+  });
+
+  it('commits all restored tracks on partial undo -> force undo (leaving clean git status) and refreshes index on thrown partial undo', async () => {
+    t = await createTestAppWithNotes();
+    const vault = await createVault(t, 'PartialUndoGit', 'partial-undo-git');
+    writeVaultFile(vault.path, 'Target.md', '# Target\n');
+    writeVaultFile(vault.path, 'A.md', '# A\n\nSee [[Target]].\n');
+    writeVaultFile(vault.path, 'B.md', '# B\n\nSee [[Target]].\n');
+    gitIn(vault.path, ['add', '-A']);
+    gitIn(vault.path, ['commit', '-m', 'Initial notes']);
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    // 1. Execute rename (creates 1 git commit with Moved.md, A.md, B.md).
+    const renamed = await t.app.pocket.notesLinks.executeRename(vault.id, 'Target.md', 'Moved.md');
+    expect(renamed.ok).toBe(true);
+    expect(renamed.commitSha).toBeTruthy();
+    expect(gitIn(vault.path, ['status', '--porcelain']).trim()).toBe('');
+
+    // 2. Externally edit B.md so plain Undo restores Target.md + A.md and skips B.md.
+    writeVaultFile(vault.path, 'B.md', '# B\n\nSee [[Moved]] — external edit.\n');
+
+    const pass1 = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/changes/${renamed.changeId}/undo`,
+      headers: authHeaders(t.cookie),
+      payload: { confirmConflicts: false },
+    });
+    expect(pass1.statusCode).toBe(200);
+    const body1 = pass1.json<UndoVaultChangeResponse>();
+    expect(body1.ok).toBe(false);
+    expect(body1.commitSha).toBeNull();
+    expect(body1.restoredPaths).toContain('Target.md');
+    expect(body1.restoredPaths).toContain('A.md');
+    expect(body1.skippedConflicts.map((c) => c.relPath)).toEqual(['B.md']);
+
+    // 3. Force undo finishes B.md and MUST commit ALL tracks (Target.md, Moved.md, A.md, B.md)
+    //    in one clean revert commit, leaving `git status --porcelain` completely empty!
+    const pass2 = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/changes/${renamed.changeId}/undo`,
+      headers: authHeaders(t.cookie),
+      payload: { confirmConflicts: true },
+    });
+    expect(pass2.statusCode).toBe(200);
+    const body2 = pass2.json<UndoVaultChangeResponse>();
+    expect(body2.ok).toBe(true);
+    expect(body2.restoredPaths).toEqual(['B.md']);
+    expect(body2.skippedConflicts).toEqual([]);
+    expect(body2.commitSha).toBeTruthy();
+    expect(gitIn(vault.path, ['status', '--porcelain']).trim()).toBe('');
+    expect(gitIn(vault.path, ['log', '-1', '--pretty=%s']).trim()).toBe('Undo vault rename (3 files restored)');
+
+    // 4. Thrown `DocWorkspacePartialUndoError` in `undoChange` must STILL refresh the derived
+    //    link index for already-restored tracks, and retrying after fixing the blob must commit
+    //    every track cleanly with an empty `git status`.
+    const bOrigVersion = (await t.app.pocket.notesVaults.readNote(vault.id, 'B.md')).version;
+    const bBlobPath = t.app.pocket.docWorkspaces.versionBlobPath(vault.id, bOrigVersion);
+    const renamed2 = await t.app.pocket.notesLinks.executeRename(vault.id, 'Target.md', 'Moved2.md');
+    expect(renamed2.ok).toBe(true);
+    expect(gitIn(vault.path, ['status', '--porcelain']).trim()).toBe('');
+
+    const savedBlob = fs.readFileSync(bBlobPath);
+    fs.rmSync(bBlobPath, { force: true });
+    await expect(t.app.pocket.notesLinks.undoChange(vault.id, renamed2.changeId)).rejects.toThrow(
+      DocWorkspacePartialUndoError,
+    );
+    // Index was refreshed in `finally` even though undoChange threw!
+    const blMid = t.app.pocket.notesLinks.getBacklinks(vault.id, 'Target.md');
+    expect(blMid.linked.some((g) => g.sourcePath === 'A.md')).toBe(true);
+
+    // Restore missing blob and retry: commits ALL tracks cleanly, zero unstaged changes left.
+    fs.writeFileSync(bBlobPath, savedBlob);
+    const retryDone = await t.app.pocket.notesLinks.undoChange(vault.id, renamed2.changeId);
+    expect(retryDone.ok).toBe(true);
+    expect(retryDone.commitSha).toBeTruthy();
+    expect(gitIn(vault.path, ['status', '--porcelain']).trim()).toBe('');
+  });
+
+  it('serializes per-file locks by canonical physical path across nested workspaces and doc-workspace delete/rename routes', async () => {
+    t = await createTestAppWithNotes();
+    // Register a parent doc workspace at `t.workspaceRoot` and a nested Notes vault inside it.
+    const parentWs = t.app.pocket.docWorkspaces.create({
+      name: 'ParentDocs',
+      path: t.workspaceRoot,
+      kind: 'docs',
+    });
+    const vault = await createVault(t, 'NestedVault', 'nested-vault');
+    writeVaultFile(vault.path, 'Target.md', '# Target\n');
+    writeVaultFile(vault.path, 'A.md', '# A\n\nLink [[Target]].\n');
+    t.app.pocket.notesLinks.ensureVaultIndexed(vault.id);
+
+    const renamed = await t.app.pocket.notesLinks.executeRename(vault.id, 'Target.md', 'Moved.md');
+    expect(renamed.ok).toBe(true);
+
+    // Hold lock on `A.md` using the PARENT workspace ID while `undoWorkspaceChange` locks via the NESTED vault ID!
+    const aAbsPath = path.join(vault.path, 'A.md');
+    const aAfterRename = fs.readFileSync(aAbsPath, 'utf8');
+    const events: string[] = [];
+    let releaseParentLock!: () => void;
+    const parentHold = new Promise<void>((resolve) => {
+      releaseParentLock = resolve;
+    });
+    let markAcquired!: () => void;
+    const acquired = new Promise<void>((resolve) => {
+      markAcquired = resolve;
+    });
+
+    const parentEditPromise = t.app.pocket.docWorkspaces.withFileMutationLock(
+      aAbsPath,
+      parentWs.id,
+      async () => {
+        events.push('parent-lock-start');
+        markAcquired();
+        await parentHold;
+        writeVaultFile(vault.path, 'A.md', `${aAfterRename}\nParent-workspace edit.\n`);
+        events.push('parent-lock-done');
+      },
+    );
+
+    await acquired;
+    const undoPromise = t.app.pocket.docWorkspaces
+      .undoWorkspaceChange(vault.id, renamed.changeId, { confirmConflicts: false })
+      .then((res) => {
+        events.push('nested-undo-done');
+        return res;
+      });
+
+    await new Promise((r) => setTimeout(r, 25));
+    // Nested undo MUST wait for parent workspace's lock on the exact same physical file!
+    expect(events).toEqual(['parent-lock-start']);
+    releaseParentLock();
+
+    const [, undoRes] = await Promise.all([parentEditPromise, undoPromise]);
+    expect(events).toEqual(['parent-lock-start', 'parent-lock-done', 'nested-undo-done']);
+    expect(undoRes.ok).toBe(false);
+    expect(undoRes.skippedConflicts.some((c) => c.relPath === 'A.md')).toBe(true);
+    expect(fs.readFileSync(aAbsPath, 'utf8')).toContain('Parent-workspace edit.');
+
+    // Also verify generic `/api/doc-workspaces/:id/files` DELETE route waits behind `withFileMutationLock`.
+    writeVaultFile(vault.path, 'DeleteMe.md', '# Delete me\n');
+    const delAbsPath = path.join(vault.path, 'DeleteMe.md');
+    const delEvents: string[] = [];
+    let releaseDelHold!: () => void;
+    const delHold = new Promise<void>((resolve) => {
+      releaseDelHold = resolve;
+    });
+    let markDelAcq!: () => void;
+    const delAcq = new Promise<void>((resolve) => {
+      markDelAcq = resolve;
+    });
+
+    const holdPromise = t.app.pocket.docWorkspaces.withFileMutationLock(delAbsPath, vault.id, async () => {
+      delEvents.push('hold-start');
+      markDelAcq();
+      await delHold;
+      delEvents.push('hold-done');
+    });
+
+    await delAcq;
+    const deleteRoutePromise = t.app
+      .inject({
+        method: 'DELETE',
+        url: `/api/doc-workspaces/${vault.id}/files?path=${encodeURIComponent('DeleteMe.md')}`,
+        headers: authHeaders(t.cookie),
+      })
+      .then((res) => {
+        delEvents.push('delete-done');
+        return res;
+      });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(delEvents).toEqual(['hold-start']);
+    releaseDelHold();
+
+    const [, delRes] = await Promise.all([holdPromise, deleteRoutePromise]);
+    expect(delEvents).toEqual(['hold-start', 'hold-done', 'delete-done']);
+    expect(delRes.statusCode).toBe(200);
+    expect(fs.existsSync(delAbsPath)).toBe(false);
+  });
+});

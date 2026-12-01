@@ -1168,32 +1168,40 @@ export async function prepareSheetEditApproval(
     deps.docWorkspaces &&
       deps.docWorkspaces.findContainingWorkspaceForTarget(targetOutputPath, deps.docWorkspaceId),
   );
-  if (targetInDocWs && deps.docWorkspaces) {
-    try {
-      await deps.docWorkspaces.checkBaseVersionAndSnapshot(realPath, {
-        chatId: deps.plannerChatId ?? undefined,
-        baseVersion: typeof args.baseVersion === 'string' ? args.baseVersion : undefined,
-        restrictedWorkspaceId: deps.docWorkspaceId,
-        requireBaseVersion: true,
-      });
-    } catch (err) {
-      return { ok: false, error: (err as Error).message };
+  const runPreview = async (): Promise<
+    | { ok: true; diff: SheetDiffPayload; lockWarning?: string }
+    | { ok: false; error: string }
+  > => {
+    if (targetInDocWs && deps.docWorkspaces) {
+      try {
+        await deps.docWorkspaces.checkBaseVersionAndSnapshot(realPath, {
+          chatId: deps.plannerChatId ?? undefined,
+          baseVersion: typeof args.baseVersion === 'string' ? args.baseVersion : undefined,
+          restrictedWorkspaceId: deps.docWorkspaceId,
+          requireBaseVersion: true,
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
     }
-  }
 
-  const res = await previewSheetEdit(realPath, targetOutputPath, edits, {
-    ...deps.sheetLimits,
-    ...(targetInDocWs ? { allowOverwrite: true } : {}),
-  });
-  if (!res.ok) {
-    return { ok: false, error: res.error };
-  }
-  const lockInfo = detectOfficeLockFile(realPath);
-  return {
-    ok: true,
-    diff: res.diff ?? { before: '', after: '', lines: [] },
-    ...(lockInfo ? { lockWarning: lockInfo.message } : {}),
+    const res = await previewSheetEdit(realPath, targetOutputPath, edits, {
+      ...deps.sheetLimits,
+      ...(targetInDocWs ? { allowOverwrite: true } : {}),
+    });
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    const lockInfo = detectOfficeLockFile(realPath);
+    return {
+      ok: true,
+      diff: res.diff ?? { before: '', after: '', lines: [] },
+      ...(lockInfo ? { lockWarning: lockInfo.message } : {}),
+    };
   };
+  return deps.docWorkspaces
+    ? deps.docWorkspaces.withFileMutationLocks([realPath, targetOutputPath], deps.docWorkspaceId, runPreview)
+    : runPreview();
 }
 
 /**
@@ -1254,40 +1262,54 @@ export async function prepareDocEditApproval(
       };
     }
   }
-  if (sourceInDocWs && deps.docWorkspaces) {
-    try {
-      await deps.docWorkspaces.checkBaseVersionAndSnapshot(realPath, {
-        chatId: deps.plannerChatId ?? undefined,
-        baseVersion: typeof args.baseVersion === 'string' ? args.baseVersion : undefined,
-        restrictedWorkspaceId: deps.docWorkspaceId,
-        requireBaseVersion: true,
-      });
-    } catch (err) {
-      return { ok: false, error: (err as Error).message };
+  const runPreview = async (): Promise<
+    | {
+        ok: true;
+        diff: SheetDiffPayload;
+        redlineBlocks: DocxRedlineBlock[];
+        summary: string;
+        lockWarning?: string;
+      }
+    | { ok: false; error: string }
+  > => {
+    if (sourceInDocWs && deps.docWorkspaces) {
+      try {
+        await deps.docWorkspaces.checkBaseVersionAndSnapshot(realPath, {
+          chatId: deps.plannerChatId ?? undefined,
+          baseVersion: typeof args.baseVersion === 'string' ? args.baseVersion : undefined,
+          restrictedWorkspaceId: deps.docWorkspaceId,
+          requireBaseVersion: true,
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
     }
-  }
 
-  let rawBytes: Buffer;
-  try {
-    rawBytes = await fs.readFile(realPath);
-  } catch (err) {
-    return { ok: false, error: `Could not read ${requestedPath}: ${(err as Error).message}` };
-  }
+    let rawBytes: Buffer;
+    try {
+      rawBytes = await fs.readFile(realPath);
+    } catch (err) {
+      return { ok: false, error: `Could not read ${requestedPath}: ${(err as Error).message}` };
+    }
 
-  const author = `Pocket Agent (${resolveAgentDisplayName(deps)})`;
-  const preview = await previewAndApplyDocxEdits(rawBytes, edits, { mode, author });
-  if (!preview.ok) {
-    return { ok: false, error: preview.error };
-  }
+    const author = `Pocket Agent (${resolveAgentDisplayName(deps)})`;
+    const preview = await previewAndApplyDocxEdits(rawBytes, edits, { mode, author });
+    if (!preview.ok) {
+      return { ok: false, error: preview.error };
+    }
 
-  const lockInfo = detectOfficeLockFile(realPath);
-  return {
-    ok: true,
-    diff: preview.diff,
-    redlineBlocks: preview.redlineBlocks,
-    summary: preview.summary,
-    ...(lockInfo ? { lockWarning: lockInfo.message } : {}),
+    const lockInfo = detectOfficeLockFile(realPath);
+    return {
+      ok: true,
+      diff: preview.diff,
+      redlineBlocks: preview.redlineBlocks,
+      summary: preview.summary,
+      ...(lockInfo ? { lockWarning: lockInfo.message } : {}),
+    };
   };
+  return deps.docWorkspaces
+    ? deps.docWorkspaces.withFileMutationLocks([realPath, targetOutputPath], deps.docWorkspaceId, runPreview)
+    : runPreview();
 }
 
 /**
@@ -1366,11 +1388,13 @@ export async function prepareArtifactCreateApproval(
     }
     if (inDocWs && deps.docWorkspaces) {
       try {
-        await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetAbs, {
-          chatId: deps.plannerChatId ?? undefined,
-          baseVersion,
-          restrictedWorkspaceId: deps.docWorkspaceId,
-          requireBaseVersion: true,
+        await deps.docWorkspaces.withFileMutationLock(targetAbs, deps.docWorkspaceId, async () => {
+          await deps.docWorkspaces!.checkBaseVersionAndSnapshot(targetAbs, {
+            chatId: deps.plannerChatId ?? undefined,
+            baseVersion,
+            restrictedWorkspaceId: deps.docWorkspaceId,
+            requireBaseVersion: true,
+          });
         });
       } catch (err) {
         return { ok: false, error: (err as Error).message };
@@ -3055,7 +3079,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       };
       try {
         return deps.docWorkspaces
-          ? await deps.docWorkspaces.withFileMutationLock(target, undefined, runWrite)
+          ? await deps.docWorkspaces.withFileMutationLock(target, deps.docWorkspaceId, runWrite)
           : await runWrite();
       } catch (err) {
         if (err instanceof Error && err.name === 'DocWorkspaceConflictError') {
@@ -3158,7 +3182,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return `Replaced ${outcome.replaced} block${outcome.replaced === 1 ? '' : 's'} in ${requested} (first change at line ${outcome.firstChangedLine}).`;
       };
       return deps.docWorkspaces
-        ? deps.docWorkspaces.withFileMutationLock(real, undefined, runEdit)
+        ? deps.docWorkspaces.withFileMutationLock(real, deps.docWorkspaceId, runEdit)
         : runEdit();
     },
   },
@@ -3445,53 +3469,58 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       // Check for Office lock files (~$book.xlsx) before writing — warn in the result without refusing.
       const lockInfo = detectOfficeLockFile(realPath);
 
-      // Optimistic concurrency check on the source workbook (when in a document workspace)
-      // and on the target workbook if overwriting an existing file.
-      let targetSnapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
-      try {
-        if (sourceMatch && deps.docWorkspaces) {
-          const srcSnap = await deps.docWorkspaces.checkBaseVersionAndSnapshot(realPath, {
-            chatId: deps.plannerChatId,
-            baseVersion,
-            restrictedWorkspaceId: deps.docWorkspaceId,
-            requireBaseVersion: true,
-          });
-          if (targetOutputPath === realPath) {
-            targetSnapshot = srcSnap;
+      const runSheetEdit = async (): Promise<string | { content: string; isError: boolean }> => {
+        // Optimistic concurrency check on the source workbook (when in a document workspace)
+        // and on the target workbook if overwriting an existing file.
+        let targetSnapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
+        try {
+          if (sourceMatch && deps.docWorkspaces) {
+            const srcSnap = await deps.docWorkspaces.checkBaseVersionAndSnapshot(realPath, {
+              chatId: deps.plannerChatId,
+              baseVersion,
+              restrictedWorkspaceId: deps.docWorkspaceId,
+              requireBaseVersion: true,
+            });
+            if (targetOutputPath === realPath) {
+              targetSnapshot = srcSnap;
+            }
           }
+          if (targetMatch && deps.docWorkspaces && targetOutputPath !== realPath) {
+            targetSnapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetOutputPath, {
+              chatId: deps.plannerChatId,
+              baseVersion,
+              restrictedWorkspaceId: deps.docWorkspaceId,
+              requireBaseVersion: true,
+            });
+          }
+        } catch (err) {
+          return { content: (err as Error).message, isError: true };
         }
-        if (targetMatch && deps.docWorkspaces && targetOutputPath !== realPath) {
-          targetSnapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetOutputPath, {
-            chatId: deps.plannerChatId,
-            baseVersion,
-            restrictedWorkspaceId: deps.docWorkspaceId,
-            requireBaseVersion: true,
-          });
-        }
-      } catch (err) {
-        return { content: (err as Error).message, isError: true };
-      }
 
-      const allowOverwrite = Boolean(targetMatch && targetMatch.relPath);
-      const res = await executeSheetEdit(
-        realPath,
-        targetOutputPath,
-        requestedOutputPath,
-        edits,
-        { ...deps.sheetLimits, allowOverwrite },
-      );
-      if (!res.ok) return { content: res.error, isError: true };
-      const lockPrefix = lockInfo ? `[${lockInfo.message}]\n` : '';
-      if (targetSnapshot && deps.docWorkspaces) {
-        const rec = await deps.docWorkspaces.recordMutationAfterWrite(targetSnapshot, targetOutputPath, {
-          actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
-          chatId: deps.plannerChatId,
-          turnId: deps.plannerTurnId,
-          toolUseId: deps.plannerToolUseId,
-        });
-        return `${lockPrefix}${res.text}\nVersion: ${rec.sha256}`;
-      }
-      return `${lockPrefix}${res.text}`;
+        const allowOverwrite = Boolean(targetMatch && targetMatch.relPath);
+        const res = await executeSheetEdit(
+          realPath,
+          targetOutputPath,
+          requestedOutputPath,
+          edits,
+          { ...deps.sheetLimits, allowOverwrite },
+        );
+        if (!res.ok) return { content: res.error, isError: true };
+        const lockPrefix = lockInfo ? `[${lockInfo.message}]\n` : '';
+        if (targetSnapshot && deps.docWorkspaces) {
+          const rec = await deps.docWorkspaces.recordMutationAfterWrite(targetSnapshot, targetOutputPath, {
+            actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
+            chatId: deps.plannerChatId,
+            turnId: deps.plannerTurnId,
+            toolUseId: deps.plannerToolUseId,
+          });
+          return `${lockPrefix}${res.text}\nVersion: ${rec.sha256}`;
+        }
+        return `${lockPrefix}${res.text}`;
+      };
+      return deps.docWorkspaces
+        ? deps.docWorkspaces.withFileMutationLocks([realPath, targetOutputPath], deps.docWorkspaceId, runSheetEdit)
+        : runSheetEdit();
     },
   },
   // ---- PA-145: Word documents (doc_read / doc_edit) & Artifact Creation -----
@@ -3658,68 +3687,73 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
 
       const lockInfo = detectOfficeLockFile(realPath);
 
-      let targetSnapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
-      try {
-        if (sourceMatch && deps.docWorkspaces) {
-          const srcSnap = await deps.docWorkspaces.checkBaseVersionAndSnapshot(realPath, {
-            chatId: deps.plannerChatId,
-            baseVersion,
-            restrictedWorkspaceId: deps.docWorkspaceId,
-            requireBaseVersion: true,
-          });
-          if (targetOutputPath === realPath) {
-            targetSnapshot = srcSnap;
+      const runDocEdit = async (): Promise<string | { content: string; isError: boolean }> => {
+        let targetSnapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
+        try {
+          if (sourceMatch && deps.docWorkspaces) {
+            const srcSnap = await deps.docWorkspaces.checkBaseVersionAndSnapshot(realPath, {
+              chatId: deps.plannerChatId,
+              baseVersion,
+              restrictedWorkspaceId: deps.docWorkspaceId,
+              requireBaseVersion: true,
+            });
+            if (targetOutputPath === realPath) {
+              targetSnapshot = srcSnap;
+            }
           }
+          if (targetMatch && deps.docWorkspaces && targetOutputPath !== realPath) {
+            targetSnapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetOutputPath, {
+              chatId: deps.plannerChatId,
+              baseVersion,
+              restrictedWorkspaceId: deps.docWorkspaceId,
+              requireBaseVersion: true,
+            });
+          }
+        } catch (err) {
+          return { content: (err as Error).message, isError: true };
         }
-        if (targetMatch && deps.docWorkspaces && targetOutputPath !== realPath) {
-          targetSnapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetOutputPath, {
+
+        let rawBytes: Buffer;
+        try {
+          rawBytes = await fs.readFile(realPath);
+        } catch (err) {
+          return { content: `Could not read ${requestedPath}: ${(err as Error).message}`, isError: true };
+        }
+
+        const author = `Pocket Agent (${resolveAgentDisplayName(deps)})`;
+        const outcome = await previewAndApplyDocxEdits(rawBytes, edits, { mode, author });
+        if (!outcome.ok) {
+          return { content: outcome.error, isError: true };
+        }
+        if (!outcome.patchedZipBytes) {
+          return { content: 'Internal error: docx patch produced no output bytes.', isError: true };
+        }
+
+        try {
+          await fs.mkdir(path.dirname(targetOutputPath), { recursive: true });
+          const tmpPath = `${targetOutputPath}.tmp.${process.pid}.${Date.now()}`;
+          await fs.writeFile(tmpPath, Buffer.from(outcome.patchedZipBytes));
+          await fs.rename(tmpPath, targetOutputPath);
+        } catch (err) {
+          return { content: `Could not write ${targetOutputPath}: ${(err as Error).message}`, isError: true };
+        }
+
+        const lockPrefix = lockInfo ? `[${lockInfo.message}]\n` : '';
+        const modeLabel = mode === 'tracked' ? `tracked changes (author: "${author}")` : 'direct mode';
+        if (targetSnapshot && deps.docWorkspaces) {
+          const rec = await deps.docWorkspaces.recordMutationAfterWrite(targetSnapshot, targetOutputPath, {
+            actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
             chatId: deps.plannerChatId,
-            baseVersion,
-            restrictedWorkspaceId: deps.docWorkspaceId,
-            requireBaseVersion: true,
+            turnId: deps.plannerTurnId,
+            toolUseId: deps.plannerToolUseId,
           });
+          return `${lockPrefix}Applied ${outcome.appliedCount} edit(s) to ${targetMatch?.relPath ?? requestedPath} in ${modeLabel} (${outcome.summary}).\nVersion: ${rec.sha256}`;
         }
-      } catch (err) {
-        return { content: (err as Error).message, isError: true };
-      }
-
-      let rawBytes: Buffer;
-      try {
-        rawBytes = await fs.readFile(realPath);
-      } catch (err) {
-        return { content: `Could not read ${requestedPath}: ${(err as Error).message}`, isError: true };
-      }
-
-      const author = `Pocket Agent (${resolveAgentDisplayName(deps)})`;
-      const outcome = await previewAndApplyDocxEdits(rawBytes, edits, { mode, author });
-      if (!outcome.ok) {
-        return { content: outcome.error, isError: true };
-      }
-      if (!outcome.patchedZipBytes) {
-        return { content: 'Internal error: docx patch produced no output bytes.', isError: true };
-      }
-
-      try {
-        await fs.mkdir(path.dirname(targetOutputPath), { recursive: true });
-        const tmpPath = `${targetOutputPath}.tmp.${process.pid}.${Date.now()}`;
-        await fs.writeFile(tmpPath, Buffer.from(outcome.patchedZipBytes));
-        await fs.rename(tmpPath, targetOutputPath);
-      } catch (err) {
-        return { content: `Could not write ${targetOutputPath}: ${(err as Error).message}`, isError: true };
-      }
-
-      const lockPrefix = lockInfo ? `[${lockInfo.message}]\n` : '';
-      const modeLabel = mode === 'tracked' ? `tracked changes (author: "${author}")` : 'direct mode';
-      if (targetSnapshot && deps.docWorkspaces) {
-        const rec = await deps.docWorkspaces.recordMutationAfterWrite(targetSnapshot, targetOutputPath, {
-          actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
-          chatId: deps.plannerChatId,
-          turnId: deps.plannerTurnId,
-          toolUseId: deps.plannerToolUseId,
-        });
-        return `${lockPrefix}Applied ${outcome.appliedCount} edit(s) to ${targetMatch?.relPath ?? requestedPath} in ${modeLabel} (${outcome.summary}).\nVersion: ${rec.sha256}`;
-      }
-      return `${lockPrefix}Applied ${outcome.appliedCount} edit(s) to ${rawOutputPath || requestedPath} in ${modeLabel} (${outcome.summary}).`;
+        return `${lockPrefix}Applied ${outcome.appliedCount} edit(s) to ${rawOutputPath || requestedPath} in ${modeLabel} (${outcome.summary}).`;
+      };
+      return deps.docWorkspaces
+        ? deps.docWorkspaces.withFileMutationLocks([realPath, targetOutputPath], deps.docWorkspaceId, runDocEdit)
+        : runDocEdit();
     },
   },
   {
@@ -3810,75 +3844,84 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const targetMatch =
         deps.docWorkspaces?.findContainingWorkspaceForTarget(targetAbs, deps.docWorkspaceId) ?? null;
 
-      if (existing && !overwrite) {
-        return {
-          content: `Refusing: "${displayPath}" already exists. Pass overwrite: true with baseVersion to replace it, or choose a new path.`,
-          isError: true,
-        };
-      }
-      if (existing && overwrite && targetMatch && !baseVersion) {
-        return {
-          content: `Refusing: overwriting existing workspace file "${displayPath}" requires baseVersion.`,
-          isError: true,
-        };
-      }
+      const runCreateSheet = async (): Promise<string | { content: string; isError: boolean }> => {
+        const curExisting = await fs.stat(targetAbs).catch(() => null);
+        if (curExisting?.isDirectory()) {
+          return { content: `${displayPath} is a directory, not a file.`, isError: true };
+        }
+        if (curExisting && !overwrite) {
+          return {
+            content: `Refusing: "${displayPath}" already exists. Pass overwrite: true with baseVersion to replace it, or choose a new path.`,
+            isError: true,
+          };
+        }
+        if (curExisting && overwrite && targetMatch && !baseVersion) {
+          return {
+            content: `Refusing: overwriting existing workspace file "${displayPath}" requires baseVersion.`,
+            isError: true,
+          };
+        }
 
-      let snapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
-      if (targetMatch && deps.docWorkspaces) {
+        let snapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
+        if (targetMatch && deps.docWorkspaces) {
+          try {
+            snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetAbs, {
+              chatId: deps.plannerChatId,
+              baseVersion,
+              restrictedWorkspaceId: deps.docWorkspaceId,
+              requireBaseVersion: Boolean(curExisting),
+            });
+          } catch (err) {
+            return { content: (err as Error).message, isError: true };
+          }
+        }
+
+        let xlsxResult: Awaited<ReturnType<typeof buildXlsxFromSheetsSpec>>;
         try {
-          snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetAbs, {
-            chatId: deps.plannerChatId,
-            baseVersion,
-            restrictedWorkspaceId: deps.docWorkspaceId,
-            requireBaseVersion: Boolean(existing),
-          });
+          xlsxResult = await buildXlsxFromSheetsSpec(sheets);
         } catch (err) {
-          return { content: (err as Error).message, isError: true };
+          return { content: `Could not build workbook: ${(err as Error).message}`, isError: true };
         }
-      }
 
-      let xlsxResult: Awaited<ReturnType<typeof buildXlsxFromSheetsSpec>>;
-      try {
-        xlsxResult = await buildXlsxFromSheetsSpec(sheets);
-      } catch (err) {
-        return { content: `Could not build workbook: ${(err as Error).message}`, isError: true };
-      }
+        const finalBytes = xlsxResult.buffer;
+        let checkNote = 'LibreOffice not installed (skipped formula recalculation and sheet_check).';
+        const binOverride = deps.sheetLimits?.sofficeBin !== undefined ? deps.sheetLimits.sofficeBin : deps.sheetLimits?.libreOfficeBin;
+        const sofficeBin = resolveLibreOfficeExecutable(binOverride);
 
-      const finalBytes = xlsxResult.buffer;
-      let checkNote = 'LibreOffice not installed (skipped formula recalculation and sheet_check).';
-      const binOverride = deps.sheetLimits?.sofficeBin !== undefined ? deps.sheetLimits.sofficeBin : deps.sheetLimits?.libreOfficeBin;
-      const sofficeBin = resolveLibreOfficeExecutable(binOverride);
-
-      try {
-        await fs.mkdir(path.dirname(targetAbs), { recursive: true });
-        if (existing && overwrite) {
-          const tmp = `${targetAbs}.tmp.${process.pid}.${Date.now()}`;
-          await fs.writeFile(tmp, finalBytes);
-          await fs.rename(tmp, targetAbs);
-        } else {
-          await fs.writeFile(targetAbs, finalBytes, { flag: 'wx' });
+        try {
+          await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+          if (curExisting && overwrite) {
+            const tmp = `${targetAbs}.tmp.${process.pid}.${Date.now()}`;
+            await fs.writeFile(tmp, finalBytes);
+            await fs.rename(tmp, targetAbs);
+          } else {
+            await fs.writeFile(targetAbs, finalBytes, { flag: 'wx' });
+          }
+        } catch (err) {
+          return { content: `Could not write ${displayPath}: ${(err as Error).message}`, isError: true };
         }
-      } catch (err) {
-        return { content: `Could not write ${displayPath}: ${(err as Error).message}`, isError: true };
-      }
 
-      if (sofficeBin) {
-        const checkRes = await executeSheetCheck(targetAbs, deps.sheetLimits);
-        if (checkRes.ok) {
-          checkNote = checkRes.text;
+        if (sofficeBin) {
+          const checkRes = await executeSheetCheck(targetAbs, deps.sheetLimits);
+          if (checkRes.ok) {
+            checkNote = checkRes.text;
+          }
         }
-      }
 
-      if (snapshot && deps.docWorkspaces) {
-        const rec = await deps.docWorkspaces.recordMutationAfterWrite(snapshot, targetAbs, {
-          actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
-          chatId: deps.plannerChatId,
-          turnId: deps.plannerTurnId,
-          toolUseId: deps.plannerToolUseId,
-        });
-        return `Created workbook ${displayPath} (${xlsxResult.sheetCount} sheet(s), ${xlsxResult.cellCount} cell(s), ${xlsxResult.formulaCount} formula(s)).\n${checkNote}\nVersion: ${rec.sha256}`;
-      }
-      return `Created workbook ${displayPath} (${xlsxResult.sheetCount} sheet(s), ${xlsxResult.cellCount} cell(s), ${xlsxResult.formulaCount} formula(s)).\n${checkNote}`;
+        if (snapshot && deps.docWorkspaces) {
+          const rec = await deps.docWorkspaces.recordMutationAfterWrite(snapshot, targetAbs, {
+            actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
+            chatId: deps.plannerChatId,
+            turnId: deps.plannerTurnId,
+            toolUseId: deps.plannerToolUseId,
+          });
+          return `Created workbook ${displayPath} (${xlsxResult.sheetCount} sheet(s), ${xlsxResult.cellCount} cell(s), ${xlsxResult.formulaCount} formula(s)).\n${checkNote}\nVersion: ${rec.sha256}`;
+        }
+        return `Created workbook ${displayPath} (${xlsxResult.sheetCount} sheet(s), ${xlsxResult.cellCount} cell(s), ${xlsxResult.formulaCount} formula(s)).\n${checkNote}`;
+      };
+      return deps.docWorkspaces
+        ? deps.docWorkspaces.withFileMutationLock(targetAbs, deps.docWorkspaceId, runCreateSheet)
+        : runCreateSheet();
     },
   },
   {
@@ -3957,69 +4000,78 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const targetMatch =
         deps.docWorkspaces?.findContainingWorkspaceForTarget(targetAbs, deps.docWorkspaceId) ?? null;
 
-      if (existing && !overwrite) {
-        return {
-          content: `Refusing: "${displayPath}" already exists. Pass overwrite: true with baseVersion to replace it, or choose a new path.`,
-          isError: true,
-        };
-      }
-      if (existing && overwrite && targetMatch && !baseVersion) {
-        return {
-          content: `Refusing: overwriting existing workspace file "${displayPath}" requires baseVersion.`,
-          isError: true,
-        };
-      }
+      const runCreateDoc = async (): Promise<string | { content: string; isError: boolean }> => {
+        const curExisting = await fs.stat(targetAbs).catch(() => null);
+        if (curExisting?.isDirectory()) {
+          return { content: `${displayPath} is a directory, not a file.`, isError: true };
+        }
+        if (curExisting && !overwrite) {
+          return {
+            content: `Refusing: "${displayPath}" already exists. Pass overwrite: true with baseVersion to replace it, or choose a new path.`,
+            isError: true,
+          };
+        }
+        if (curExisting && overwrite && targetMatch && !baseVersion) {
+          return {
+            content: `Refusing: overwriting existing workspace file "${displayPath}" requires baseVersion.`,
+            isError: true,
+          };
+        }
 
-      let snapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
-      if (targetMatch && deps.docWorkspaces) {
+        let snapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
+        if (targetMatch && deps.docWorkspaces) {
+          try {
+            snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetAbs, {
+              chatId: deps.plannerChatId,
+              baseVersion,
+              restrictedWorkspaceId: deps.docWorkspaceId,
+              requireBaseVersion: Boolean(curExisting),
+            });
+          } catch (err) {
+            return { content: (err as Error).message, isError: true };
+          }
+        }
+
+        let docResult: Awaited<ReturnType<typeof createDocxFromMarkdown>>;
         try {
-          snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetAbs, {
-            chatId: deps.plannerChatId,
-            baseVersion,
-            restrictedWorkspaceId: deps.docWorkspaceId,
-            requireBaseVersion: Boolean(existing),
+          docResult = await createDocxFromMarkdown({
+            markdown,
+            templateBytes,
+            title: path.basename(targetAbs, path.extname(targetAbs)),
+            author: `Pocket Agent (${resolveAgentDisplayName(deps)})`,
           });
         } catch (err) {
-          return { content: (err as Error).message, isError: true };
+          return { content: `Could not build .docx from markdown: ${(err as Error).message}`, isError: true };
         }
-      }
 
-      let docResult: Awaited<ReturnType<typeof createDocxFromMarkdown>>;
-      try {
-        docResult = await createDocxFromMarkdown({
-          markdown,
-          templateBytes,
-          title: path.basename(targetAbs, path.extname(targetAbs)),
-          author: `Pocket Agent (${resolveAgentDisplayName(deps)})`,
-        });
-      } catch (err) {
-        return { content: `Could not build .docx from markdown: ${(err as Error).message}`, isError: true };
-      }
-
-      try {
-        await fs.mkdir(path.dirname(targetAbs), { recursive: true });
-        if (existing && overwrite) {
-          const tmp = `${targetAbs}.tmp.${process.pid}.${Date.now()}`;
-          await fs.writeFile(tmp, Buffer.from(docResult.zipBytes));
-          await fs.rename(tmp, targetAbs);
-        } else {
-          await fs.writeFile(targetAbs, Buffer.from(docResult.zipBytes), { flag: 'wx' });
+        try {
+          await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+          if (curExisting && overwrite) {
+            const tmp = `${targetAbs}.tmp.${process.pid}.${Date.now()}`;
+            await fs.writeFile(tmp, Buffer.from(docResult.zipBytes));
+            await fs.rename(tmp, targetAbs);
+          } else {
+            await fs.writeFile(targetAbs, Buffer.from(docResult.zipBytes), { flag: 'wx' });
+          }
+        } catch (err) {
+          return { content: `Could not write ${displayPath}: ${(err as Error).message}`, isError: true };
         }
-      } catch (err) {
-        return { content: `Could not write ${displayPath}: ${(err as Error).message}`, isError: true };
-      }
 
-      const details = `${docResult.paragraphCount} paragraph(s), ${docResult.headingCount} heading(s), ${docResult.tableCount} table(s)${docResult.reusedTemplateStyles ? `, reused styles from ${templateRaw}` : ''}`;
-      if (snapshot && deps.docWorkspaces) {
-        const rec = await deps.docWorkspaces.recordMutationAfterWrite(snapshot, targetAbs, {
-          actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
-          chatId: deps.plannerChatId,
-          turnId: deps.plannerTurnId,
-          toolUseId: deps.plannerToolUseId,
-        });
-        return `Created Word document ${displayPath} (${details}).\nVersion: ${rec.sha256}`;
-      }
-      return `Created Word document ${displayPath} (${details}).`;
+        const details = `${docResult.paragraphCount} paragraph(s), ${docResult.headingCount} heading(s), ${docResult.tableCount} table(s)${docResult.reusedTemplateStyles ? `, reused styles from ${templateRaw}` : ''}`;
+        if (snapshot && deps.docWorkspaces) {
+          const rec = await deps.docWorkspaces.recordMutationAfterWrite(snapshot, targetAbs, {
+            actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
+            chatId: deps.plannerChatId,
+            turnId: deps.plannerTurnId,
+            toolUseId: deps.plannerToolUseId,
+          });
+          return `Created Word document ${displayPath} (${details}).\nVersion: ${rec.sha256}`;
+        }
+        return `Created Word document ${displayPath} (${details}).`;
+      };
+      return deps.docWorkspaces
+        ? deps.docWorkspaces.withFileMutationLock(targetAbs, deps.docWorkspaceId, runCreateDoc)
+        : runCreateDoc();
     },
   },
   {
@@ -4099,52 +4151,61 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const targetMatch =
         deps.docWorkspaces?.findContainingWorkspaceForTarget(targetAbs, deps.docWorkspaceId) ?? null;
 
-      if (existing && !overwrite) {
-        return {
-          content: `Refusing: "${displayPath}" already exists. Pass overwrite: true with baseVersion to replace it, or choose a new path.`,
-          isError: true,
-        };
-      }
-      if (existing && overwrite && targetMatch && !baseVersion) {
-        return {
-          content: `Refusing: overwriting existing workspace file "${displayPath}" requires baseVersion.`,
-          isError: true,
-        };
-      }
-
-      let snapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
-      if (targetMatch && deps.docWorkspaces) {
-        try {
-          snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetAbs, {
-            chatId: deps.plannerChatId,
-            baseVersion,
-            restrictedWorkspaceId: deps.docWorkspaceId,
-            requireBaseVersion: Boolean(existing),
-          });
-        } catch (err) {
-          return { content: (err as Error).message, isError: true };
+      const runExportPdf = async (): Promise<string | { content: string; isError: boolean }> => {
+        const curExisting = await fs.stat(targetAbs).catch(() => null);
+        if (curExisting?.isDirectory()) {
+          return { content: `${displayPath} is a directory, not a file.`, isError: true };
         }
-      }
+        if (curExisting && !overwrite) {
+          return {
+            content: `Refusing: "${displayPath}" already exists. Pass overwrite: true with baseVersion to replace it, or choose a new path.`,
+            isError: true,
+          };
+        }
+        if (curExisting && overwrite && targetMatch && !baseVersion) {
+          return {
+            content: `Refusing: overwriting existing workspace file "${displayPath}" requires baseVersion.`,
+            isError: true,
+          };
+        }
 
-      await fs.mkdir(path.dirname(targetAbs), { recursive: true });
-      const exported = await exportDocumentToPdf(realSource, targetAbs, {
-        libreOfficeBin: deps.sheetLimits?.libreOfficeBin,
-        timeoutMs: deps.sheetLimits?.libreOfficeTimeoutMs,
-      });
-      if (!exported.ok) {
-        return { content: exported.error, isError: true };
-      }
+        let snapshot: Awaited<ReturnType<NonNullable<typeof deps.docWorkspaces>['checkBaseVersionAndSnapshot']>> = null;
+        if (targetMatch && deps.docWorkspaces) {
+          try {
+            snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(targetAbs, {
+              chatId: deps.plannerChatId,
+              baseVersion,
+              restrictedWorkspaceId: deps.docWorkspaceId,
+              requireBaseVersion: Boolean(curExisting),
+            });
+          } catch (err) {
+            return { content: (err as Error).message, isError: true };
+          }
+        }
 
-      if (snapshot && deps.docWorkspaces) {
-        const rec = await deps.docWorkspaces.recordMutationAfterWrite(snapshot, targetAbs, {
-          actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
-          chatId: deps.plannerChatId,
-          turnId: deps.plannerTurnId,
-          toolUseId: deps.plannerToolUseId,
+        await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+        const exported = await exportDocumentToPdf(realSource, targetAbs, {
+          libreOfficeBin: deps.sheetLimits?.libreOfficeBin,
+          timeoutMs: deps.sheetLimits?.libreOfficeTimeoutMs,
         });
-        return `Exported ${sourceRaw} to PDF at ${displayPath} (${exported.size} bytes).\nVersion: ${rec.sha256}`;
-      }
-      return `Exported ${sourceRaw} to PDF at ${displayPath} (${exported.size} bytes).`;
+        if (!exported.ok) {
+          return { content: exported.error, isError: true };
+        }
+
+        if (snapshot && deps.docWorkspaces) {
+          const rec = await deps.docWorkspaces.recordMutationAfterWrite(snapshot, targetAbs, {
+            actor: deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user',
+            chatId: deps.plannerChatId,
+            turnId: deps.plannerTurnId,
+            toolUseId: deps.plannerToolUseId,
+          });
+          return `Exported ${sourceRaw} to PDF at ${displayPath} (${exported.size} bytes).\nVersion: ${rec.sha256}`;
+        }
+        return `Exported ${sourceRaw} to PDF at ${displayPath} (${exported.size} bytes).`;
+      };
+      return deps.docWorkspaces
+        ? deps.docWorkspaces.withFileMutationLocks([realSource, targetAbs], deps.docWorkspaceId, runExportPdf)
+        : runExportPdf();
     },
   },
   {
@@ -4189,13 +4250,20 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
         try {
           const actor = deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user';
-          await deps.docWorkspaces!.rename(srcMatch.workspace.id, srcMatch.relPath, dstMatch.relPath, {
-            actor,
-            turnId: deps.plannerTurnId,
-            toolUseId: deps.plannerToolUseId,
-            chatId: deps.plannerChatId,
-            baseVersion,
-          });
+          await deps.docWorkspaces!.withWorkspaceEntryLocks(
+            srcMatch.workspace.id,
+            [srcMatch.relPath, dstMatch.relPath],
+            async () => {
+              deps.docWorkspaces!.rename(srcMatch.workspace.id, srcMatch.relPath, dstMatch.relPath, {
+                actor,
+                turnId: deps.plannerTurnId,
+                toolUseId: deps.plannerToolUseId,
+                chatId: deps.plannerChatId,
+                baseVersion,
+              });
+            },
+            { mapRenameTo: dstMatch.relPath },
+          );
           return `Renamed ${requested} to ${requestedNew}.`;
         } catch (err) {
           return { content: (err as Error).message, isError: true };
@@ -4243,16 +4311,18 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (stat.isDirectory()) {
         return { content: `${requested} is a directory; use rmdir instead.`, isError: true };
       }
-      const match = deps.docWorkspaces?.findContainingWorkspace(real) ?? null;
+      const match = deps.docWorkspaces?.findContainingWorkspace(real, deps.docWorkspaceId) ?? null;
       if (match && match.relPath && deps.docWorkspaces) {
         try {
           const actor = deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user';
-          await deps.docWorkspaces.deleteFile(match.workspace.id, match.relPath, {
-            actor,
-            turnId: deps.plannerTurnId,
-            toolUseId: deps.plannerToolUseId,
-            chatId: deps.plannerChatId,
-            baseVersion,
+          await deps.docWorkspaces.withFileMutationLock(real, deps.docWorkspaceId, async () => {
+            deps.docWorkspaces!.deleteFile(match.workspace.id, match.relPath, {
+              actor,
+              turnId: deps.plannerTurnId,
+              toolUseId: deps.plannerToolUseId,
+              chatId: deps.plannerChatId,
+              baseVersion,
+            });
           });
           return `Moved ${requested} to workspace trash (restorable from history).`;
         } catch (err) {
@@ -4365,12 +4435,18 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         if (recursive) {
           if (docMatch && docMatch.relPath && deps.docWorkspaces) {
             const actor = deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user';
-            await deps.docWorkspaces.deleteFile(docMatch.workspace.id, docMatch.relPath, {
-              actor,
-              turnId: deps.plannerTurnId,
-              toolUseId: deps.plannerToolUseId,
-              chatId: deps.plannerChatId,
-            });
+            await deps.docWorkspaces.withWorkspaceEntryLocks(
+              docMatch.workspace.id,
+              [docMatch.relPath],
+              async () => {
+                deps.docWorkspaces!.deleteFile(docMatch.workspace.id, docMatch.relPath, {
+                  actor,
+                  turnId: deps.plannerTurnId,
+                  toolUseId: deps.plannerToolUseId,
+                  chatId: deps.plannerChatId,
+                });
+              },
+            );
             return `Removed ${requested} (files moved to workspace trash).`;
           }
           await fs.rm(real, { recursive: true, force: false });
