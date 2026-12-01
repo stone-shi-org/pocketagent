@@ -1888,4 +1888,174 @@ describe('Notes Vaults (PA-188)', () => {
       }
     }
   });
+
+  it('fails closed on zero-match/newline/LC_ALL=C stderr, honors filePattern in grep fallback, and avoids lone surrogates at 500 chars (Round-9)', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Round9 Search Vault',
+      parentDir: rootsDir,
+      folderName: 'round9-search-vault',
+    });
+    expect(createRes.statusCode).toBe(201);
+    const vault = createRes.json<NoteVaultInfo>();
+    await t.context.workspaces.add(rootsDir);
+
+    fs.writeFileSync(
+      path.join(vault.path, '.gitignore'),
+      "Private-2024-x/\nPrivé-secret/\nQ'uote-secret/\n",
+    );
+    const privateDir = path.join(vault.path, 'Private-2024-x');
+    const nlHidden = path.join(privateDir, 'dnl\nhidden-tail');
+    const nlSpoofMissing = path.join(privateDir, 'nl\nrg: ./five.txt');
+    const nlSpoofSub = path.join(privateDir, 'nl2\nrg: ./five.txt');
+    const lockedSecret = path.join(privateDir, 'locked-secret-name');
+    const utf8LockedDir = path.join(vault.path, 'Privé-secret', 'inner');
+    const quoteLockedDir = path.join(vault.path, "Q'uote-secret", 'inner');
+    fs.mkdirSync(path.dirname(nlSpoofMissing), { recursive: true });
+    fs.mkdirSync(nlSpoofSub, { recursive: true });
+    fs.mkdirSync(utf8LockedDir, { recursive: true });
+    fs.mkdirSync(quoteLockedDir, { recursive: true });
+    fs.writeFileSync(nlHidden, 'R9_SECRET\n');
+    fs.writeFileSync(nlSpoofMissing, 'R9_SECRET\n');
+    fs.writeFileSync(path.join(nlSpoofSub, 'f'), 'R9_SECRET\n');
+    fs.writeFileSync(lockedSecret, 'R9_SECRET\n');
+
+    // filePattern + `.pocketagent*` exclusion files:
+    fs.writeFileSync(path.join(vault.path, 'five.txt'), 'FP_TEST_R9 five\n');
+    fs.writeFileSync(path.join(vault.path, 'other.txt'), 'FP_TEST_R9 other\n');
+    fs.writeFileSync(path.join(vault.path, '.pocketagent-hide'), 'FP_TEST_R9 pa\n');
+
+    // Emoji lines with both even and odd prefix offsets so one guarantees straddling UTF-16 index 500:
+    fs.writeFileSync(path.join(vault.path, 'emoji-a.txt'), `EMOJI_R9 ${'😀'.repeat(300)}\n`);
+    fs.writeFileSync(path.join(vault.path, 'emoji-bb.txt'), `EMOJI_R9 x${'😀'.repeat(300)}\n`);
+
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chat = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Round9 Chat',
+      docWorkspaceId: vault.id,
+    });
+    const toolDeps = depsForVault(t, vault, {
+      workspaceId: plannerWs.id,
+      plannerChatId: chat.id,
+      plannerTurnId: 'turn-r9-1',
+    });
+
+    const hasLoneSurrogate = (s: string): boolean => {
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const assertRound9 = async (): Promise<void> => {
+      // 1. Should Fix #3: `filePattern` filters files accurately while still excluding `.pocketagent*`.
+      const fpFive = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'FP_TEST_R9', filePattern: 'five.txt' },
+        toolDeps,
+      );
+      expect(fpFive.isError).toBe(false);
+      expect(fpFive.output).toContain('FP_TEST_R9 five');
+      expect(fpFive.output).not.toContain('FP_TEST_R9 other');
+      expect(fpFive.output).not.toContain('FP_TEST_R9 pa');
+
+      const fpStar = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'FP_TEST_R9', filePattern: '*' },
+        toolDeps,
+      );
+      expect(fpStar.isError).toBe(false);
+      expect(fpStar.output).toContain('FP_TEST_R9 five');
+      expect(fpStar.output).toContain('FP_TEST_R9 other');
+      expect(fpStar.output).not.toContain('FP_TEST_R9 pa');
+
+      // 2. Nit #1: Emoji straddling the 500-char boundary never produces a lone surrogate.
+      const emojiRes = await runTool('grep_files', { path: vault.path, pattern: 'EMOJI_R9' }, toolDeps);
+      expect(emojiRes.isError).toBe(false);
+      expect(emojiRes.output).toContain('[line truncated]');
+      expect(hasLoneSurrogate(emojiRes.output)).toBe(false);
+
+      // 3. Should Fix #1 & #2: Zero-match + newline/spoofed + LC_ALL=C escaped gitignored unreadable entries never leak.
+      if (process.getuid?.() !== 0) {
+        fs.chmodSync(nlHidden, 0o000);
+        fs.chmodSync(nlSpoofMissing, 0o000);
+        fs.chmodSync(path.join(nlSpoofSub, 'f'), 0o000);
+        fs.chmodSync(lockedSecret, 0o000);
+        fs.chmodSync(utf8LockedDir, 0o000);
+        fs.chmodSync(quoteLockedDir, 0o000);
+        const origLcAll = process.env.LC_ALL;
+        process.env.LC_ALL = 'C';
+        try {
+          for (const searchRoot of [vault.path, rootsDir]) {
+            for (const filePattern of ['*', '**']) {
+              const zeroGrep = await runTool(
+                'grep_files',
+                { path: searchRoot, pattern: 'ZERO_MATCH_PATTERN_R9', filePattern },
+                toolDeps,
+              );
+              expect(zeroGrep.output).toBe('No matches found.');
+              expect(zeroGrep.output).not.toContain('hidden-tail');
+              expect(zeroGrep.output).not.toContain('locked-secret-name');
+              expect(zeroGrep.output).not.toContain('Private-2024-x');
+              expect(zeroGrep.output).not.toContain('five.txt');
+            }
+            const zeroFind = await runTool(
+              'find_files',
+              { path: searchRoot, namePattern: '*.never-exists-r9' },
+              toolDeps,
+            );
+            expect(zeroFind.output).toBe('No files found.');
+
+            const starFind = await runTool('find_files', { path: searchRoot, namePattern: '*' }, toolDeps);
+            expect(starFind.isError).toBe(false);
+            expect(starFind.output).toContain('five.txt');
+            expect(starFind.output).not.toContain('Priv');
+            expect(starFind.output).not.toContain('303');
+            expect(starFind.output).not.toContain('uote-secret');
+            expect(starFind.output).not.toContain('Private-2024-x');
+            expect(starFind.output).not.toContain('some paths could not be read');
+          }
+        } finally {
+          if (origLcAll === undefined) delete process.env.LC_ALL;
+          else process.env.LC_ALL = origLcAll;
+          fs.chmodSync(nlHidden, 0o644);
+          fs.chmodSync(nlSpoofMissing, 0o644);
+          fs.chmodSync(path.join(nlSpoofSub, 'f'), 0o644);
+          fs.chmodSync(lockedSecret, 0o644);
+          fs.chmodSync(utf8LockedDir, 0o755);
+          fs.chmodSync(quoteLockedDir, 0o755);
+        }
+      }
+    };
+
+    // Test with default `rg` / `fd`:
+    await assertRound9();
+
+    // Test with `grep` / `find` fallback:
+    const binNoRgFd = path.join(fixtureDir, 'bin-no-rg-fd-r9');
+    fs.mkdirSync(binNoRgFd, { recursive: true });
+    const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
+    const findBin = ['/usr/bin/find', '/bin/find'].find((p) => fs.existsSync(p));
+    if (grepBin && findBin) {
+      fs.symlinkSync(grepBin, path.join(binNoRgFd, 'grep'));
+      fs.symlinkSync(findBin, path.join(binNoRgFd, 'find'));
+      const origPath = process.env.PATH;
+      process.env.PATH = binNoRgFd;
+      resetExecutableCacheForTests();
+      try {
+        await assertRound9();
+      } finally {
+        process.env.PATH = origPath;
+        resetExecutableCacheForTests();
+      }
+    }
+  });
 });

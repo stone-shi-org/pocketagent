@@ -2219,23 +2219,21 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         // means `--decompress` on BSD/macOS grep) emits NUL after the filename
         // so folders containing `-<digits>-`, `:`, or `\n` parse unambiguously.
         bin = 'grep';
-        argv = [
-          '-r',
-          '-n',
-          '-I',
-          '--null',
-          '-m',
-          perFileMaxCount,
+        argv = ['-r', '-n', '-I', '--null', '-m', perFileMaxCount];
+        if (args.caseInsensitive === true) argv.push('-i');
+        if (args.literal === true) argv.push('-F');
+        // GNU grep ignores `--include` unless it appears BEFORE any `--exclude` file
+        // pattern (otherwise `--exclude` switches default policy to include-all).
+        // Placing `--exclude=.pocketagent*` after `--include` still excludes `.pocketagent*`.
+        if (glob) argv.push(`--include=${glob}`);
+        argv.push(
           '--exclude-dir=.git',
           '--exclude-dir=.obsidian',
           '--exclude-dir=.worktrees',
           '--exclude-dir=.pocketagent*',
           '--exclude-dir=node_modules',
           '--exclude=.pocketagent*',
-        ];
-        if (args.caseInsensitive === true) argv.push('-i');
-        if (args.literal === true) argv.push('-F');
-        if (glob) argv.push(`--include=${glob}`);
+        );
         if (context > 0) argv.push(`-C${context}`);
         argv.push('--', pattern, '.');
       }
@@ -2296,8 +2294,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const lines = streamRes.lines;
       let cutLines = streamRes.cutLines;
       let accessWarningNote: string | null = null;
-      const stderrSummary = summarizeUnreadableStderr(streamRes.stderr, isAllowedStderrPath);
-      const stderrIsOnlyAccess = isOnlyAccessErrors(streamRes.stderr);
+      const stderrSummary = await summarizeUnreadableStderr(streamRes.stderr, real, isAllowedStderrPath);
+      const hasAccessErr = hasAnyAccessError(streamRes.stderr);
 
       if (deps.docWorkspaces && searchFilter?.containingWorkspace) {
         try {
@@ -2333,17 +2331,18 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
 
       // Both tools exit 0 = matches found, 1 = none found, 2+ = read/permission or
-      // syntax error. On exit 2+ with matches already collected (e.g. one `chmod 000`
-      // file in the tree), return the results plus a concise note rather than failing
-      // the whole search.
+      // syntax error. Never fail open with raw stderr when access errors occurred
+      // (a gitignored newline filename can leave unparsable fragments in stderr);
+      // only surface filtered, verified unreadable-path notes.
       if (streamRes.code !== null && streamRes.code > 1 && !streamRes.stoppedEarly) {
-        if (lines.length === 0 && !stderrIsOnlyAccess) {
-          return `${name} failed: ${truncate(streamRes.stderr || 'unknown error', 500)}`;
+        if (lines.length === 0 && !hasAccessErr) {
+          const safeErr = sanitizeFailureStderr(streamRes.stderr, searchFilter?.hasRelevantWorkspaces ?? false);
+          return `${name} failed: ${truncate(safeErr || 'search error', 500)}`;
         }
         if (stderrSummary) {
           accessWarningNote = `some paths could not be read: ${stderrSummary}`;
         }
-      } else if (stderrIsOnlyAccess && stderrSummary) {
+      } else if (hasAccessErr && stderrSummary) {
         accessWarningNote = `some paths could not be read: ${stderrSummary}`;
       }
 
@@ -2457,17 +2456,18 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
         return true;
       };
-      const stderrSummary = summarizeUnreadableStderr(result.stderr, isAllowedStderrPath);
-      const stderrIsOnlyAccess = isOnlyAccessErrors(result.stderr);
+      const stderrSummary = await summarizeUnreadableStderr(result.stderr, real, isAllowedStderrPath);
+      const hasAccessErr = hasAnyAccessError(result.stderr);
       let accessWarningNote: string | null = null;
       if (result.code !== 0) {
-        if (lines.length === 0 && !stderrIsOnlyAccess) {
-          return `${name} failed: ${truncate(result.stderr || result.stdout, 500)}`;
+        if (lines.length === 0 && !hasAccessErr) {
+          const safeErr = sanitizeFailureStderr(result.stderr || result.stdout, searchFilter?.hasRelevantWorkspaces ?? false);
+          return `${name} failed: ${truncate(safeErr || 'search error', 500)}`;
         }
         if (stderrSummary) {
           accessWarningNote = `some paths could not be read: ${stderrSummary}`;
         }
-      } else if (stderrIsOnlyAccess && stderrSummary) {
+      } else if (hasAccessErr && stderrSummary) {
         accessWarningNote = `some paths could not be read: ${stderrSummary}`;
       }
 
@@ -5639,19 +5639,30 @@ async function saveFullOutput(output: Buffer, workspacePath: string | null): Pro
 const ACCESS_ERROR_LINE_RE =
   /permission denied|operation not permitted|no such file or directory|cannot open|access is denied|os error 13/i;
 
-function isOnlyAccessErrors(stderr: string): boolean {
-  const nonEmpty = stderr
+function hasAnyAccessError(stderr: string): boolean {
+  return ACCESS_ERROR_LINE_RE.test(stderr);
+}
+
+/**
+ * Sanitizes non-access failure stderr (e.g. invalid regex / glob syntax) so that
+ * when a registered workspace/vault is in scope, no raw filesystem path line can
+ * ever leak through a failure message.
+ */
+function sanitizeFailureStderr(stderr: string, redactWorkspacePaths: boolean): string {
+  const trimmed = stderr.trim();
+  if (!redactWorkspacePaths || !trimmed) return trimmed;
+  const kept = trimmed
     .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  return nonEmpty.length > 0 && nonEmpty.every((l) => ACCESS_ERROR_LINE_RE.test(l));
+    .filter((line) => !line.includes('./') && extractStderrPath(line.trim()) === null);
+  return kept.join('\n').trim();
 }
 
 /**
  * Extracts the relative path from a `rg`, `grep`, `find`, or `fd` access-error
  * stderr line (`rg: ./p: Permission denied...`, `find: ‘./p’: Permission denied`).
- * Returns `null` if the line does not match a known path-bearing format so callers
- * fail closed and never leak unparsed gitignored or excluded vault paths.
+ * Returns `null` if the line does not match a known path-bearing format OR if the
+ * path uses C-locale/POSIX escaping (`\`, embedded quotes) so callers fail closed
+ * and never leak gitignored or excluded vault paths.
  */
 function extractStderrPath(line: string): string | null {
   const strippedPrefix = line.replace(/^(?:\[[^\]]+\]|rg|grep|find|fd|fdfind):\s+/i, '');
@@ -5661,22 +5672,33 @@ function extractStderrPath(line: string): string | null {
   );
   if (!errMatch) return null;
   let rawPath = errMatch[1]!.trim();
-  if (
-    (rawPath.startsWith('‘') && rawPath.endsWith('’')) ||
-    (rawPath.startsWith("'") && rawPath.endsWith("'")) ||
-    (rawPath.startsWith('"') && rawPath.endsWith('"'))
-  ) {
+  let strippedQuote: string | null = null;
+  if (rawPath.startsWith('‘') && rawPath.endsWith('’')) {
     rawPath = rawPath.slice(1, -1);
+    strippedQuote = '’';
+  } else if (rawPath.startsWith("'") && rawPath.endsWith("'")) {
+    rawPath = rawPath.slice(1, -1);
+    strippedQuote = "'";
+  } else if (rawPath.startsWith('"') && rawPath.endsWith('"')) {
+    rawPath = rawPath.slice(1, -1);
+    strippedQuote = '"';
   }
   if (!rawPath) return null;
+  // Fail closed on C-locale/POSIX backslash escapes (e.g. `find`'s `'./Priv\303\251-secret'`
+  // or `'./Q\'uote-secret'`), embedded matching quotes, or control chars.
+  if (rawPath.includes('\\') || /[\r\n\0]/.test(rawPath)) return null;
+  if (strippedQuote && (rawPath.includes(strippedQuote) || (strippedQuote === '’' && rawPath.includes('‘')))) {
+    return null;
+  }
   const normalized = rawPath === '.' ? '' : rawPath.replace(/^\.\//, '');
   return normalized;
 }
 
-function summarizeUnreadableStderr(
+async function summarizeUnreadableStderr(
   stderr: string,
+  real: string,
   isAllowedPath: (filePart: string) => boolean,
-): string {
+): Promise<string> {
   const seen = new Set<string>();
   const kept: string[] = [];
   for (const raw of stderr.split(/\r?\n/)) {
@@ -5685,6 +5707,25 @@ function summarizeUnreadableStderr(
     const filePart = extractStderrPath(line);
     if (filePart === null) continue;
     if (!isAllowedPath(filePart)) continue;
+    // Verify the reported path actually exists on disk and is unreadable, blocking
+    // spoofed stderr lines injected via newline-containing filenames.
+    if (filePart) {
+      const fullPath = path.join(real, filePart);
+      try {
+        const st = await fs.lstat(fullPath);
+        const mode = st.isDirectory() ? fsConstants.R_OK | fsConstants.X_OK : fsConstants.R_OK;
+        let isReadable = false;
+        try {
+          await fs.access(fullPath, mode);
+          isReadable = true;
+        } catch {
+          isReadable = false;
+        }
+        if (isReadable) continue;
+      } catch {
+        continue;
+      }
+    }
     if (seen.has(line)) continue;
     seen.add(line);
     kept.push(line);
@@ -5698,7 +5739,14 @@ function truncateGrepDisplayLine(
   forceTruncated = false,
 ): { line: string; truncated: boolean } {
   if (rawLine.length > MAX_GREP_LINE_CHARS) {
-    return { line: `${rawLine.slice(0, MAX_GREP_LINE_CHARS)}… [line truncated]`, truncated: true };
+    let end = MAX_GREP_LINE_CHARS;
+    // Back up one UTF-16 code unit if the cut lands between a surrogate pair
+    // (e.g. an emoji straddling position 500) so we never emit a lone high surrogate.
+    const lastCode = rawLine.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+    return { line: `${rawLine.slice(0, end)}… [line truncated]`, truncated: true };
   }
   if (forceTruncated) {
     return { line: `${rawLine}… [line truncated]`, truncated: true };
