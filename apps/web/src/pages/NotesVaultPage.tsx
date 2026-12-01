@@ -1768,6 +1768,7 @@ export function NotesVaultPage({
     const followUndoneNote = async (
       restoredSet: ReadonlySet<string> | null,
       freshEntries: DocFileEntry[] | null,
+      assumeRestoredIfUnknown: boolean,
     ): Promise<void> => {
       const entryPaths = freshEntries ? new Set(freshEntries.map((e) => e.path)) : null;
       if (notePath === target.toPath) {
@@ -1776,7 +1777,7 @@ export function NotesVaultPage({
             ? restoredSet.has(target.fromPath)
             : entryPaths !== null
               ? !entryPaths.has(target.toPath) && entryPaths.has(target.fromPath)
-              : true;
+              : assumeRestoredIfUnknown;
         if (restored) {
           activePathRef.current = target.fromPath;
           onSelectNote(target.fromPath);
@@ -1788,7 +1789,7 @@ export function NotesVaultPage({
             ? restoredSet.has(restoredPath)
             : entryPaths !== null
               ? !entryPaths.has(notePath) && entryPaths.has(restoredPath)
-              : true;
+              : assumeRestoredIfUnknown;
         if (restored) {
           activePathRef.current = restoredPath;
           onSelectNote(restoredPath);
@@ -1797,7 +1798,9 @@ export function NotesVaultPage({
         const shouldReload =
           restoredSet !== null
             ? restoredSet.has(notePath)
-            : entryPaths === null || entryPaths.has(notePath);
+            : entryPaths !== null
+              ? entryPaths.has(notePath)
+              : assumeRestoredIfUnknown;
         if (shouldReload) {
           await reloadActiveNoteInPlace(notePath, false).catch(() => undefined);
         }
@@ -1809,7 +1812,7 @@ export function NotesVaultPage({
       if (!res.ok) {
         if (res.restoredPaths.length > 0) {
           const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]);
-          await followUndoneNote(new Set(res.restoredPaths), freshEntries);
+          await followUndoneNote(new Set(res.restoredPaths), freshEntries, false);
           scheduleBacklinksRefresh();
         }
         if (res.skippedConflicts.length > 0) {
@@ -1835,17 +1838,18 @@ export function NotesVaultPage({
       }
       setLastRenameUndo(null);
       const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]);
-      await followUndoneNote(null, freshEntries);
+      await followUndoneNote(null, freshEntries, true);
       scheduleBacklinksRefresh();
     } catch (err) {
       onApiError(err);
       setNoteError(err instanceof ApiError ? err.message : 'Could not undo rename.');
       // A mid-way Phase-2 failure (DocWorkspacePartialUndoError) may have already
-      // restored earlier tracks on disk; refresh the tree/index and follow any moved note.
+      // restored earlier tracks on disk; refresh the tree/index and follow any moved note
+      // only when the refreshed tree confirms it actually moved.
       const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]).catch(
         () => [null, undefined] as const,
       );
-      await followUndoneNote(null, freshEntries);
+      await followUndoneNote(null, freshEntries, false);
       scheduleBacklinksRefresh();
     } finally {
       setUndoingRename(false);

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -777,8 +778,10 @@ export class DocWorkspaceService {
   private readonly embeddingTimeoutMs: number;
   private maxWalkEntries: number;
   private maxNotesWalkEntries: number;
-  /** Per-file async mutex keyed by `${workspaceId}\0${relPath}` to serialize save/create operations. */
+  /** Per-file async mutex keyed by canonical physical realpath to serialize all workspace file writers. */
   private readonly fileLocks = new Map<string, Promise<unknown>>();
+  /** Tracks canonical lock keys already held by the current async execution context to allow safe subset re-entry. */
+  private readonly heldFileLockKeys = new AsyncLocalStorage<ReadonlySet<string>>();
 
   private readonly watcherManager: WorkspaceWatcherManager;
   private readonly workspaceEventListeners = new Map<string, Set<(event: NoteVaultEvent) => void>>();
@@ -958,7 +961,10 @@ export class DocWorkspaceService {
       try {
         const realRoot = fs.realpathSync(ws.path);
         const parts = relPath.split('/').filter(Boolean);
-        return parts.length > 0 ? path.resolve(realRoot, ...parts) : realRoot;
+        const canonical = parts.length > 0 ? path.resolve(realRoot, ...parts) : realRoot;
+        return process.platform === 'darwin' || process.platform === 'win32'
+          ? canonical.toLowerCase()
+          : canonical;
       } catch {
         // Fall through when root is inaccessible.
       }
@@ -986,20 +992,31 @@ export class DocWorkspaceService {
   }
 
   private async withLockKeys<T>(keys: Iterable<string>, fn: () => Promise<T>): Promise<T> {
-    // Acquire in deterministic sorted order so concurrent multi-file operations
-    // (`undoWorkspaceChange`, `rename`, `deleteFile`, `sheet_edit`, `doc_edit`)
-    // and single-file writers (`saveTextFile`, `createTextFile`, `write_file`,
-    // `edit_file`) can never deadlock.
-    const uniqueSorted = [...new Set(keys)].filter(Boolean).sort((a, b) => a.localeCompare(b));
+    // Acquire only keys not already held by this async execution context, in
+    // deterministic sorted order so concurrent multi-file operations
+    // (`executeRename`, `undoWorkspaceChange`, `undoTurn`, `rename`, `deleteFile`,
+    // `sheet_edit`, `doc_edit`) and single-file writers (`saveTextFile`,
+    // `createTextFile`, `uploadFile`, `restoreVersion`, `write_file`, `edit_file`)
+    // never deadlock or self-deadlock on subset re-entry.
+    const alreadyHeld = this.heldFileLockKeys.getStore();
+    const toAcquire = [...new Set(keys)]
+      .filter((k) => Boolean(k) && !alreadyHeld?.has(k))
+      .sort((a, b) => a.localeCompare(b));
+    if (toAcquire.length === 0) {
+      return fn();
+    }
+    const nextHeld = new Set<string>(alreadyHeld ? [...alreadyHeld, ...toAcquire] : toAcquire);
     const acquireAt = (idx: number): Promise<T> => {
-      if (idx >= uniqueSorted.length) return fn();
-      return this.withLockKey(uniqueSorted[idx]!, () => acquireAt(idx + 1));
+      if (idx >= toAcquire.length) {
+        return this.heldFileLockKeys.run(nextHeld, fn);
+      }
+      return this.withLockKey(toAcquire[idx]!, () => acquireAt(idx + 1));
     };
     return acquireAt(0);
   }
 
   private async withFileLock<T>(workspaceId: string, relPath: string, fn: () => Promise<T>): Promise<T> {
-    return this.withLockKey(this.canonicalFileLockKey(workspaceId, relPath), fn);
+    return this.withLockKeys([this.canonicalFileLockKey(workspaceId, relPath)], fn);
   }
 
   private async withFileLocks<T>(
@@ -3998,15 +4015,11 @@ export class DocWorkspaceService {
     const targetRel = relDir ? `${relDir}/${subPath}` : subPath;
     const { absPath, relPath } = this.resolveCreatablePath(workspaceId, targetRel);
 
-    let prevSha256: string | null = null;
-    if (fs.existsSync(absPath) && fs.lstatSync(absPath).isFile()) {
-      await this.ensureFileFresh(workspaceId, relPath);
-      const prevBlob = this.storeBlobFromFile(workspaceId, absPath);
-      prevSha256 = prevBlob.sha256;
-    }
-
+    // Stream upload bytes to a temp file BEFORE acquiring the per-file lock so
+    // slow network bodies never stall concurrent writers, then acquire the lock
+    // to snapshot the live target and swap atomically.
     await fsp.mkdir(path.dirname(absPath), { recursive: true });
-    const tmpPath = `${absPath}.part.${process.pid}.${Date.now()}`;
+    const tmpPath = `${absPath}.part.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
     const fd = fs.openSync(tmpPath, 'w', 0o644);
     let totalBytes = 0;
     try {
@@ -4028,60 +4041,87 @@ export class DocWorkspaceService {
       throw err;
     }
     fs.closeSync(fd);
-    fs.renameSync(tmpPath, absPath);
 
-    const row = await this.ensureFileFresh(workspaceId, relPath, { suppressExternalVersion: true });
-    const stat = fs.statSync(absPath);
-    const kind = row?.kind ?? classifyFileKind(absPath);
-    const newSha256 = row?.sha256 ?? computeFileSha256(absPath);
+    let swapped = false;
+    try {
+      return await this.withFileLock(workspaceId, relPath, async () => {
+        // Re-resolve inside the lock and snapshot the live on-disk file right
+        // before replacing it so edits made while streaming are preserved in history.
+        const lockedTarget = this.resolveCreatablePath(workspaceId, targetRel);
+        const lockedAbs = lockedTarget.absPath;
+        let prevSha256: string | null = null;
+        if (fs.existsSync(lockedAbs) && fs.lstatSync(lockedAbs).isFile()) {
+          await this.ensureFileFresh(workspaceId, lockedTarget.relPath);
+          const prevBlob = this.storeBlobFromFile(workspaceId, lockedAbs);
+          prevSha256 = prevBlob.sha256;
+        }
 
-    if (stat.size <= MAX_VERSION_BLOB_BYTES) {
-      this.storeBlobFromFile(workspaceId, absPath, newSha256);
-    }
+        fs.mkdirSync(path.dirname(lockedAbs), { recursive: true });
+        fs.renameSync(tmpPath, lockedAbs);
+        swapped = true;
 
-    if (prevSha256 !== null) {
-      const summary = await this.computeVersionSummary(workspaceId, relPath, prevSha256, newSha256, kind);
-      this.insertVersionRow({
-        workspaceId,
-        relPath,
-        sha256: newSha256,
-        prevSha256,
-        fromRelPath: null,
-        size: stat.size,
-        actor: { kind: 'user' },
-        summary,
-        tombstone: false,
+        const row = await this.ensureFileFresh(workspaceId, lockedTarget.relPath, { suppressExternalVersion: true });
+        const stat = fs.statSync(lockedAbs);
+        const kind = row?.kind ?? classifyFileKind(lockedAbs);
+        const newSha256 = row?.sha256 ?? computeFileSha256(lockedAbs);
+
+        if (stat.size <= MAX_VERSION_BLOB_BYTES) {
+          this.storeBlobFromFile(workspaceId, lockedAbs, newSha256);
+        }
+
+        if (prevSha256 !== null) {
+          const summary = await this.computeVersionSummary(workspaceId, lockedTarget.relPath, prevSha256, newSha256, kind);
+          this.insertVersionRow({
+            workspaceId,
+            relPath: lockedTarget.relPath,
+            sha256: newSha256,
+            prevSha256,
+            fromRelPath: null,
+            size: stat.size,
+            actor: { kind: 'user' },
+            summary,
+            tombstone: false,
+          });
+        }
+
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'file_changed',
+          vaultId: workspaceId,
+          path: lockedTarget.relPath,
+          version: newSha256,
+          size: stat.size,
+          mtimeMs: Math.floor(stat.mtimeMs),
+          actor: 'user',
+          actorLabel: 'user',
+          changedAt: Date.now(),
+          ...(prevSha256 === null ? { created: true } : {}),
+        });
+
+        return {
+          path: lockedTarget.relPath,
+          name: path.basename(lockedTarget.relPath),
+          isDir: false,
+          size: stat.size,
+          mtimeMs: Math.floor(stat.mtimeMs),
+          sha256: newSha256,
+          kind,
+          extractStatus: row?.extract_status ?? 'none',
+          extractError: row?.extract_error ?? null,
+          extractedChars: row?.extracted_chars ?? null,
+          pages: row?.pages ?? null,
+          totalPages: row?.total_pages ?? null,
+          truncated: row ? row.truncated === 1 : false,
+        };
       });
+    } finally {
+      if (!swapped) {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // Ignore temp cleanup failure.
+        }
+      }
     }
-
-    this.emitWorkspaceEvent(workspaceId, {
-      type: 'file_changed',
-      vaultId: workspaceId,
-      path: relPath,
-      version: newSha256,
-      size: stat.size,
-      mtimeMs: Math.floor(stat.mtimeMs),
-      actor: 'user',
-      actorLabel: 'user',
-      changedAt: Date.now(),
-      ...(prevSha256 === null ? { created: true } : {}),
-    });
-
-    return {
-      path: relPath,
-      name: path.basename(relPath),
-      isDir: false,
-      size: stat.size,
-      mtimeMs: Math.floor(stat.mtimeMs),
-      sha256: newSha256,
-      kind,
-      extractStatus: row?.extract_status ?? 'none',
-      extractError: row?.extract_error ?? null,
-      extractedChars: row?.extracted_chars ?? null,
-      pages: row?.pages ?? null,
-      totalPages: row?.total_pages ?? null,
-      truncated: row ? row.truncated === 1 : false,
-    };
   }
 
   /**
@@ -4898,6 +4938,7 @@ export class DocWorkspaceService {
     content: string,
     baseVersion: string,
     actor: DocMutationActor = 'user',
+    opts?: { alreadyLocked?: boolean | undefined },
   ): Promise<SaveNoteResponse> {
     const { relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
     if (!relPath) throw new DocWorkspaceValidationError('File path is required');
@@ -4905,7 +4946,7 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError(`Note exceeds maximum editable size (${MAX_EDITABLE_NOTE_BYTES} bytes)`);
     }
 
-    return this.withFileLock(workspaceId, relPath, async () => {
+    const executeSave = async (): Promise<SaveNoteResponse> => {
       // Re-resolve inside the lock in case a concurrent rename/delete occurred while waiting.
       const resolved = this.resolveExistingPath(workspaceId, relPath);
       const absPath = resolved.absPath;
@@ -4975,7 +5016,9 @@ export class DocWorkspaceService {
         mtimeMs: Math.floor(statAfter.mtimeMs),
         versionId: recorded.id,
       };
-    });
+    };
+
+    return opts?.alreadyLocked ? executeSave() : this.withFileLock(workspaceId, relPath, executeSave);
   }
 
   /**
@@ -5255,72 +5298,85 @@ export class DocWorkspaceService {
     this.assertVersionStoreAvailable(workspaceId);
     const targetVersion = this.getVersion(workspaceId, versionId);
     const destRelRaw = opts?.relPath ?? targetVersion.relPath;
-    const { absPath, relPath } = this.resolveCreatablePath(workspaceId, destRelRaw);
+    const { relPath } = this.resolveCreatablePath(workspaceId, destRelRaw);
 
-    let prevSha256: string | null = null;
-    let prevSize: number | null = null;
-    if (fs.existsSync(absPath) && fs.lstatSync(absPath).isFile()) {
-      await this.ensureFileFresh(workspaceId, relPath);
-      const currentBlob = this.storeBlobFromFile(workspaceId, absPath);
-      prevSha256 = currentBlob.sha256;
-      prevSize = currentBlob.size;
-    }
+    return this.withFileLock(workspaceId, relPath, async () => {
+      const { absPath } = this.resolveCreatablePath(workspaceId, relPath);
 
-    let restoreSha256 = targetVersion.sha256;
-    if (opts?.target === 'previous' && targetVersion.prevSha256) {
-      restoreSha256 = targetVersion.prevSha256;
-    } else if (
-      !opts?.target &&
-      prevSha256 !== null &&
-      prevSha256 === targetVersion.sha256 &&
-      targetVersion.prevSha256 &&
-      !targetVersion.tombstone
-    ) {
-      restoreSha256 = targetVersion.prevSha256;
-    }
+      let prevSha256: string | null = null;
+      let prevSize: number | null = null;
+      if (fs.existsSync(absPath) && fs.lstatSync(absPath).isFile()) {
+        await this.ensureFileFresh(workspaceId, relPath);
+        const currentBlob = this.storeBlobFromFile(workspaceId, absPath);
+        prevSha256 = currentBlob.sha256;
+        prevSize = currentBlob.size;
+      }
 
-    const blobPath = this.versionBlobPath(workspaceId, restoreSha256);
-    if (!fs.existsSync(blobPath)) {
-      throw new DocWorkspaceValidationError(`Version blob is missing on disk: ${restoreSha256}`);
-    }
+      let restoreSha256 = targetVersion.sha256;
+      if (opts?.target === 'previous' && targetVersion.prevSha256) {
+        restoreSha256 = targetVersion.prevSha256;
+      } else if (
+        !opts?.target &&
+        prevSha256 !== null &&
+        prevSha256 === targetVersion.sha256 &&
+        targetVersion.prevSha256 &&
+        !targetVersion.tombstone
+      ) {
+        restoreSha256 = targetVersion.prevSha256;
+      }
 
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    const tmpPath = `${absPath}.restore.${process.pid}.${Date.now()}`;
-    fs.copyFileSync(blobPath, tmpPath);
-    fs.renameSync(tmpPath, absPath);
+      const blobPath = this.versionBlobPath(workspaceId, restoreSha256);
+      if (!fs.existsSync(blobPath)) {
+        throw new DocWorkspaceValidationError(`Version blob is missing on disk: ${restoreSha256}`);
+      }
 
-    await this.ensureFileFresh(workspaceId, relPath, { suppressExternalVersion: true });
-    const stat = fs.statSync(absPath);
-    const newVersion = this.insertVersionRow({
-      workspaceId,
-      relPath,
-      sha256: restoreSha256,
-      prevSha256,
-      fromRelPath: null,
-      size: stat.size,
-      prevSize,
-      actor: opts?.actor ?? 'user',
-      summary: `Restored ${relPath} to version ${versionId.slice(0, 10)} (${restoreSha256.slice(0, 8)})`,
-      tombstone: false,
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      const tmpPath = `${absPath}.restore.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        fs.copyFileSync(blobPath, tmpPath);
+        fs.renameSync(tmpPath, absPath);
+      } catch (ioErr) {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // Ignore temp cleanup failure.
+        }
+        throw ioErr;
+      }
+
+      await this.ensureFileFresh(workspaceId, relPath, { suppressExternalVersion: true });
+      const stat = fs.statSync(absPath);
+      const newVersion = this.insertVersionRow({
+        workspaceId,
+        relPath,
+        sha256: restoreSha256,
+        prevSha256,
+        fromRelPath: null,
+        size: stat.size,
+        prevSize,
+        actor: opts?.actor ?? 'user',
+        summary: `Restored ${relPath} to version ${versionId.slice(0, 10)} (${restoreSha256.slice(0, 8)})`,
+        tombstone: false,
+      });
+      this.emitWorkspaceEvent(workspaceId, {
+        type: 'file_changed',
+        vaultId: workspaceId,
+        path: relPath,
+        version: restoreSha256,
+        size: stat.size,
+        mtimeMs: Math.floor(stat.mtimeMs),
+        actor: newVersion.actor,
+        actorLabel: this.resolveActorLabel(newVersion.actor, newVersion.chatId),
+        changedAt: newVersion.createdAt,
+        ...(prevSha256 === null ? { created: true } : {}),
+      });
+
+      return {
+        ok: true,
+        relPath,
+        version: newVersion,
+      };
     });
-    this.emitWorkspaceEvent(workspaceId, {
-      type: 'file_changed',
-      vaultId: workspaceId,
-      path: relPath,
-      version: restoreSha256,
-      size: stat.size,
-      mtimeMs: Math.floor(stat.mtimeMs),
-      actor: newVersion.actor,
-      actorLabel: this.resolveActorLabel(newVersion.actor, newVersion.chatId),
-      changedAt: newVersion.createdAt,
-      ...(prevSha256 === null ? { created: true } : {}),
-    });
-
-    return {
-      ok: true,
-      relPath,
-      version: newVersion,
-    };
   }
 
   /**
@@ -5604,204 +5660,223 @@ export class DocWorkspaceService {
       }
     }
 
-    const confirmConflicts = Boolean(opts?.confirm || opts?.force || opts?.confirmConflicts);
-    const normActor = normalizeMutationActor(opts?.actor ?? 'user', {
-      chatId,
-      toolUseId: `undo:${turnId}`,
-    });
-    const undoActor: DocMutationActor = {
-      actor: normActor.actorStr,
-      chatId: normActor.chatId,
-      turnId: null,
-      toolUseId: `undo:${turnId}`,
-    };
-    const restoredPaths: string[] = [];
-    const skippedConflicts: UndoTurnConflict[] = [];
-    const createdVersions: DocFileVersion[] = [];
-
+    const turnLockKeys: string[] = [];
     for (const track of trackedByCurrentPath.values()) {
-      const { workspaceId, initialRelPath, initialPrevSha256, wasInitiallyCreated, finalRelPath, finalSha256, finalTombstone } = track;
-      this.assertVersionStoreAvailable(workspaceId);
-      const { absPath: finalAbsPath } = this.resolveCreatablePath(workspaceId, finalRelPath);
-      const { absPath: initialAbsPath } = this.resolveCreatablePath(workspaceId, initialRelPath);
-
-      // Refresh live disk state so any external change since the turn is captured first.
-      if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
-        await this.ensureFileFresh(workspaceId, finalRelPath);
+      turnLockKeys.push(this.canonicalFileLockKey(track.workspaceId, track.finalRelPath));
+      if (track.initialRelPath !== track.finalRelPath) {
+        turnLockKeys.push(this.canonicalFileLockKey(track.workspaceId, track.initialRelPath));
       }
+    }
 
-      // Check if someone else modified the file after this turn.
-      let conflict: UndoTurnConflict | null = null;
-      const laterRow = this.db
-        .prepare(
-          `SELECT actor, created_at, sha256, tombstone FROM doc_file_versions
-           WHERE workspace_id = ? AND rel_path = ? AND created_at >= ? AND (turn_id IS NULL OR turn_id != ?)
-           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-        )
-        .get(workspaceId, finalRelPath, track.lastCreatedAt, turnId) as
-        | { actor: string; created_at: number; sha256: string; tombstone: number }
-        | undefined;
+    return this.withLockKeys(turnLockKeys, async () => {
+      const confirmConflicts = Boolean(opts?.confirm || opts?.force || opts?.confirmConflicts);
+      const normActor = normalizeMutationActor(opts?.actor ?? 'user', {
+        chatId,
+        toolUseId: `undo:${turnId}`,
+      });
+      const undoActor: DocMutationActor = {
+        actor: normActor.actorStr,
+        chatId: normActor.chatId,
+        turnId: null,
+        toolUseId: `undo:${turnId}`,
+      };
+      const restoredPaths: string[] = [];
+      const skippedConflicts: UndoTurnConflict[] = [];
+      const createdVersions: DocFileVersion[] = [];
 
-      if (finalTombstone) {
-        if (fs.existsSync(finalAbsPath)) {
-          const stat = fs.lstatSync(finalAbsPath);
-          conflict = {
-            relPath: finalRelPath,
-            currentActor: laterRow?.actor ?? 'external',
-            changedAt: laterRow?.created_at ?? Math.floor(stat.mtimeMs),
-            reason: `${path.basename(finalRelPath)} was recreated after this turn (by ${laterRow?.actor ?? 'external'})`,
-          };
+      for (const track of trackedByCurrentPath.values()) {
+        const { workspaceId, initialRelPath, initialPrevSha256, wasInitiallyCreated, finalRelPath, finalSha256, finalTombstone } = track;
+        this.assertVersionStoreAvailable(workspaceId);
+        const { absPath: finalAbsPath } = this.resolveCreatablePath(workspaceId, finalRelPath);
+        const { absPath: initialAbsPath } = this.resolveCreatablePath(workspaceId, initialRelPath);
+
+        // Refresh live disk state so any external change since the turn is captured first.
+        if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
+          await this.ensureFileFresh(workspaceId, finalRelPath);
         }
-      } else {
-        if (!fs.existsSync(finalAbsPath)) {
-          conflict = {
-            relPath: finalRelPath,
-            currentActor: laterRow?.actor ?? 'external',
-            changedAt: laterRow?.created_at ?? Date.now(),
-            reason: `${path.basename(finalRelPath)} was deleted after this turn (by ${laterRow?.actor ?? 'external'})`,
-          };
-        } else {
-          const diskSha256 = computeFileSha256(finalAbsPath);
-          if (diskSha256 !== finalSha256) {
+
+        // Check if someone else modified the file after this turn.
+        let conflict: UndoTurnConflict | null = null;
+        const laterRow = this.db
+          .prepare(
+            `SELECT actor, created_at, sha256, tombstone FROM doc_file_versions
+             WHERE workspace_id = ? AND rel_path = ? AND created_at >= ? AND (turn_id IS NULL OR turn_id != ?)
+             ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+          )
+          .get(workspaceId, finalRelPath, track.lastCreatedAt, turnId) as
+          | { actor: string; created_at: number; sha256: string; tombstone: number }
+          | undefined;
+
+        if (finalTombstone) {
+          if (fs.existsSync(finalAbsPath)) {
             const stat = fs.lstatSync(finalAbsPath);
             conflict = {
               relPath: finalRelPath,
               currentActor: laterRow?.actor ?? 'external',
               changedAt: laterRow?.created_at ?? Math.floor(stat.mtimeMs),
-              reason: `${path.basename(finalRelPath)} was modified since this turn (by ${laterRow?.actor ?? 'external'} at ${formatHHMM(laterRow?.created_at ?? stat.mtimeMs)})`,
+              reason: `${path.basename(finalRelPath)} was recreated after this turn (by ${laterRow?.actor ?? 'external'})`,
             };
           }
+        } else {
+          if (!fs.existsSync(finalAbsPath)) {
+            conflict = {
+              relPath: finalRelPath,
+              currentActor: laterRow?.actor ?? 'external',
+              changedAt: laterRow?.created_at ?? Date.now(),
+              reason: `${path.basename(finalRelPath)} was deleted after this turn (by ${laterRow?.actor ?? 'external'})`,
+            };
+          } else {
+            const diskSha256 = computeFileSha256(finalAbsPath);
+            if (diskSha256 !== finalSha256) {
+              const stat = fs.lstatSync(finalAbsPath);
+              conflict = {
+                relPath: finalRelPath,
+                currentActor: laterRow?.actor ?? 'external',
+                changedAt: laterRow?.created_at ?? Math.floor(stat.mtimeMs),
+                reason: `${path.basename(finalRelPath)} was modified since this turn (by ${laterRow?.actor ?? 'external'} at ${formatHHMM(laterRow?.created_at ?? stat.mtimeMs)})`,
+              };
+            }
+          }
         }
-      }
 
-      if (conflict && !confirmConflicts) {
-        skippedConflicts.push(conflict);
-        continue;
-      }
+        if (conflict && !confirmConflicts) {
+          skippedConflicts.push(conflict);
+          continue;
+        }
 
-      if (wasInitiallyCreated || initialPrevSha256 === null) {
-        // File did not exist before the turn: move it to trash if it still exists.
+        if (wasInitiallyCreated || initialPrevSha256 === null) {
+          // File did not exist before the turn: move it to trash if it still exists.
+          if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
+            const blob = this.storeBlobFromFile(workspaceId, finalAbsPath);
+            fs.rmSync(finalAbsPath, { force: true });
+            this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
+            this.db.prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
+            const v = this.insertVersionRow({
+              workspaceId,
+              relPath: finalRelPath,
+              sha256: blob.sha256,
+              prevSha256: blob.sha256,
+              fromRelPath: null,
+              size: blob.size,
+              prevSize: blob.size,
+              actor: undoActor,
+              summary: `Undo turn: moved created file ${finalRelPath} to trash`,
+              tombstone: true,
+            });
+            createdVersions.push(v);
+            this.emitWorkspaceEvent(workspaceId, {
+              type: 'file_deleted',
+              vaultId: workspaceId,
+              path: finalRelPath,
+              actor: v.actor,
+              actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+              changedAt: v.createdAt,
+            });
+          }
+          restoredPaths.push(finalRelPath);
+          continue;
+        }
+
+        // Restore pre-turn blob to `initialRelPath`.
+        const preTurnBlobPath = this.versionBlobPath(workspaceId, initialPrevSha256);
+        if (!fs.existsSync(preTurnBlobPath)) {
+          throw new DocWorkspaceValidationError(`Pre-turn version blob is missing on disk: ${initialPrevSha256}`);
+        }
+
+        let currentFinalSha: string | null = null;
+        let currentFinalSize: number | null = null;
         if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
-          const blob = this.storeBlobFromFile(workspaceId, finalAbsPath);
+          const stored = this.storeBlobFromFile(workspaceId, finalAbsPath);
+          currentFinalSha = stored.sha256;
+          currentFinalSize = stored.size;
+        }
+
+        if (initialRelPath !== finalRelPath && fs.existsSync(finalAbsPath)) {
           fs.rmSync(finalAbsPath, { force: true });
           this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
           this.db.prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
-          const v = this.insertVersionRow({
-            workspaceId,
-            relPath: finalRelPath,
-            sha256: blob.sha256,
-            prevSha256: blob.sha256,
-            fromRelPath: null,
-            size: blob.size,
-            prevSize: blob.size,
-            actor: undoActor,
-            summary: `Undo turn: moved created file ${finalRelPath} to trash`,
-            tombstone: true,
-          });
-          createdVersions.push(v);
+        }
+
+        fs.mkdirSync(path.dirname(initialAbsPath), { recursive: true });
+        const tmpPath = `${initialAbsPath}.undo.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+        try {
+          fs.copyFileSync(preTurnBlobPath, tmpPath);
+          fs.renameSync(tmpPath, initialAbsPath);
+        } catch (ioErr) {
+          try {
+            fs.rmSync(tmpPath, { force: true });
+          } catch {
+            // Ignore temp cleanup failure.
+          }
+          throw ioErr;
+        }
+
+        await this.ensureFileFresh(workspaceId, initialRelPath, { suppressExternalVersion: true });
+        const restoredStat = fs.statSync(initialAbsPath);
+        const v = this.insertVersionRow({
+          workspaceId,
+          relPath: initialRelPath,
+          sha256: initialPrevSha256,
+          prevSha256: currentFinalSha,
+          fromRelPath: initialRelPath !== finalRelPath ? finalRelPath : null,
+          size: restoredStat.size,
+          prevSize: currentFinalSize,
+          actor: undoActor,
+          summary:
+            initialRelPath !== finalRelPath
+              ? `Undo turn: moved ${finalRelPath} → ${initialRelPath}`
+              : finalTombstone
+                ? `Undo turn: restored deleted ${initialRelPath}`
+                : `Undo turn: restored ${initialRelPath}`,
+          tombstone: false,
+        });
+        createdVersions.push(v);
+        if (chatId) {
+          this.recordChatFileRead(chatId, workspaceId, initialRelPath, initialPrevSha256);
+        }
+        if (initialRelPath !== finalRelPath) {
           this.emitWorkspaceEvent(workspaceId, {
-            type: 'file_deleted',
+            type: 'file_renamed',
             vaultId: workspaceId,
-            path: finalRelPath,
+            fromPath: finalRelPath,
+            toPath: initialRelPath,
+            version: initialPrevSha256,
+            size: restoredStat.size,
+            mtimeMs: Math.floor(restoredStat.mtimeMs),
             actor: v.actor,
             actorLabel: this.resolveActorLabel(v.actor, v.chatId),
             changedAt: v.createdAt,
           });
+        } else {
+          this.emitWorkspaceEvent(workspaceId, {
+            type: 'file_changed',
+            vaultId: workspaceId,
+            path: initialRelPath,
+            version: initialPrevSha256,
+            size: restoredStat.size,
+            mtimeMs: Math.floor(restoredStat.mtimeMs),
+            actor: v.actor,
+            actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+            changedAt: v.createdAt,
+            ...(finalTombstone ? { created: true } : {}),
+          });
         }
-        restoredPaths.push(finalRelPath);
-        continue;
+        restoredPaths.push(initialRelPath);
       }
 
-      // Restore pre-turn blob to `initialRelPath`.
-      const preTurnBlobPath = this.versionBlobPath(workspaceId, initialPrevSha256);
-      if (!fs.existsSync(preTurnBlobPath)) {
-        throw new DocWorkspaceValidationError(`Pre-turn version blob is missing on disk: ${initialPrevSha256}`);
+      const ok = skippedConflicts.length === 0 && restoredPaths.length > 0;
+      if (ok) {
+        this.undoneTurns.add(turnId);
       }
 
-      let currentFinalSha: string | null = null;
-      let currentFinalSize: number | null = null;
-      if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
-        const stored = this.storeBlobFromFile(workspaceId, finalAbsPath);
-        currentFinalSha = stored.sha256;
-        currentFinalSize = stored.size;
-      }
-
-      if (initialRelPath !== finalRelPath && fs.existsSync(finalAbsPath)) {
-        fs.rmSync(finalAbsPath, { force: true });
-        this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
-        this.db.prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, finalRelPath);
-      }
-
-      fs.mkdirSync(path.dirname(initialAbsPath), { recursive: true });
-      const tmpPath = `${initialAbsPath}.undo.${process.pid}.${Date.now()}`;
-      fs.copyFileSync(preTurnBlobPath, tmpPath);
-      fs.renameSync(tmpPath, initialAbsPath);
-
-      await this.ensureFileFresh(workspaceId, initialRelPath, { suppressExternalVersion: true });
-      const restoredStat = fs.statSync(initialAbsPath);
-      const v = this.insertVersionRow({
-        workspaceId,
-        relPath: initialRelPath,
-        sha256: initialPrevSha256,
-        prevSha256: currentFinalSha,
-        fromRelPath: initialRelPath !== finalRelPath ? finalRelPath : null,
-        size: restoredStat.size,
-        prevSize: currentFinalSize,
-        actor: undoActor,
-        summary:
-          initialRelPath !== finalRelPath
-            ? `Undo turn: moved ${finalRelPath} → ${initialRelPath}`
-            : finalTombstone
-              ? `Undo turn: restored deleted ${initialRelPath}`
-              : `Undo turn: restored ${initialRelPath}`,
-        tombstone: false,
-      });
-      createdVersions.push(v);
-      if (chatId) {
-        this.recordChatFileRead(chatId, workspaceId, initialRelPath, initialPrevSha256);
-      }
-      if (initialRelPath !== finalRelPath) {
-        this.emitWorkspaceEvent(workspaceId, {
-          type: 'file_renamed',
-          vaultId: workspaceId,
-          fromPath: finalRelPath,
-          toPath: initialRelPath,
-          version: initialPrevSha256,
-          size: restoredStat.size,
-          mtimeMs: Math.floor(restoredStat.mtimeMs),
-          actor: v.actor,
-          actorLabel: this.resolveActorLabel(v.actor, v.chatId),
-          changedAt: v.createdAt,
-        });
-      } else {
-        this.emitWorkspaceEvent(workspaceId, {
-          type: 'file_changed',
-          vaultId: workspaceId,
-          path: initialRelPath,
-          version: initialPrevSha256,
-          size: restoredStat.size,
-          mtimeMs: Math.floor(restoredStat.mtimeMs),
-          actor: v.actor,
-          actorLabel: this.resolveActorLabel(v.actor, v.chatId),
-          changedAt: v.createdAt,
-          ...(finalTombstone ? { created: true } : {}),
-        });
-      }
-      restoredPaths.push(initialRelPath);
-    }
-
-    const ok = skippedConflicts.length === 0 && restoredPaths.length > 0;
-    if (ok) {
-      this.undoneTurns.add(turnId);
-    }
-
-    return {
-      ok,
-      turnId,
-      restoredPaths,
-      skippedConflicts,
-      versions: createdVersions,
-    };
+      return {
+        ok,
+        turnId,
+        restoredPaths,
+        skippedConflicts,
+        versions: createdVersions,
+      };
+    });
   }
 
   /**
@@ -5817,6 +5892,7 @@ export class DocWorkspaceService {
     opts?: {
       confirmConflicts?: boolean | undefined;
       actor?: DocMutationActor | undefined;
+      alreadyLocked?: boolean | undefined;
     },
   ): Promise<{
     ok: boolean;
@@ -5911,7 +5987,15 @@ export class DocWorkspaceService {
       }
     }
 
-    return this.withFileLocks(workspaceId, allLockPaths, async () => {
+    const runUndo = async (): Promise<{
+      ok: boolean;
+      changeId: string;
+      restoredPaths: string[];
+      totalRestoredCount: number;
+      touchedPaths: string[];
+      skippedConflicts: UndoTurnConflict[];
+      versions: DocFileVersion[];
+    }> => {
       if (this.isTurnUndone(changeId, workspaceId)) {
         return {
           ok: false,
@@ -6223,19 +6307,28 @@ export class DocWorkspaceService {
             fs.lstatSync(initialAbsPath).isFile()
           ) {
             const displacedBlob = this.storeBlobFromFile(workspaceId, initialAbsPath);
-            const displacedVer = this.insertVersionRow({
-              workspaceId,
-              relPath: initialRelPath,
-              sha256: displacedBlob.sha256,
-              prevSha256: displacedBlob.sha256,
-              fromRelPath: null,
-              size: displacedBlob.size,
-              prevSize: displacedBlob.size,
-              actor: displacedSnapshotActor,
-              summary: `Pre-undo snapshot of displaced ${initialRelPath}`,
-              tombstone: true,
-            });
-            createdVersions.push(displacedVer);
+            // Deduplicate on forced retries after an I/O error occurring past the snapshot step.
+            const existingDisplaced = this.db
+              .prepare(
+                `SELECT 1 FROM doc_file_versions
+                 WHERE workspace_id = ? AND rel_path = ? AND sha256 = ? AND tool_use_id = ? LIMIT 1`,
+              )
+              .get(workspaceId, initialRelPath, displacedBlob.sha256, `undo-displaced:${changeId}`);
+            if (!existingDisplaced) {
+              const displacedVer = this.insertVersionRow({
+                workspaceId,
+                relPath: initialRelPath,
+                sha256: displacedBlob.sha256,
+                prevSha256: displacedBlob.sha256,
+                fromRelPath: null,
+                size: displacedBlob.size,
+                prevSize: displacedBlob.size,
+                actor: displacedSnapshotActor,
+                summary: `Pre-undo snapshot of displaced ${initialRelPath}`,
+                tombstone: true,
+              });
+              createdVersions.push(displacedVer);
+            }
           }
 
           let currentFinalSha: string | null = null;
@@ -6384,7 +6477,9 @@ export class DocWorkspaceService {
         skippedConflicts,
         versions: createdVersions,
       };
-    });
+    };
+
+    return opts?.alreadyLocked ? runUndo() : this.withFileLocks(workspaceId, allLockPaths, runUndo);
   }
 
   // ---- Retention & Size-Budget Pruning --------------------------------------

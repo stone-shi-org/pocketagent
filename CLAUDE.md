@@ -2690,14 +2690,19 @@ the server returns HTTP `409` with `code: 'rename_partial_rollback'` and
 `NoteRenamePartialRollbackDetail` (`changeId`, `partiallyApplied: true`, actually restored
 `rolledBackPaths`, `skippedRollbackConflicts`, `rollbackError`) so the UI retains the Undo handle
 (with an explicit confirmed **Force undo…** dialog exposing `confirmConflicts: true` when conflicts
-occur, and following restored note paths on partial undo and error refresh). `undoWorkspaceChange`
-acquires deterministic sorted per-file locks keyed by canonical physical realpath (`withFileLocks` /
-`withFileMutationLocks` / `withWorkspaceEntryLocks`, shared across all mutating planner tools
-`write_file`/`edit_file`/`sheet_edit`/`doc_edit`/`create_*`/`export_pdf`/`rename_file`/`delete_file`/
-`rmdir` and `/api/doc-workspaces/:id/files` rename/delete routes so nested workspaces always share
-the same physical-path mutex), synchronously re-verifies `finalAbsPath` SHA-256 and `initialAbsPath`
-occupancy right before each disk mutation with zero `await`s in between, always stamps per-track rows
-with `undo-partial:` (displaced snapshots with `undo-displaced:`) and only promotes `undo-partial:`
+occur, and following restored note paths on partial undo and error refresh only when confirmed by
+the refreshed tree). `executeRename`, `undoWorkspaceChange`, `undoTurn`, `uploadFile` (streaming
+the body to a temp file before locking so network I/O never stalls writers, then snapshotting the
+live target inside the lock), `restoreVersion` / `restoreFromTrash`, all mutating planner tools
+(`write_file`/`edit_file`/`sheet_edit`/`doc_edit`/`create_*`/`export_pdf`/`rename_file`/
+`delete_file`/`rmdir`), and `/api/doc-workspaces/:id/files` rename/delete routes all serialize on
+deterministic sorted per-file locks keyed by canonical physical realpath (`withFileLocks` /
+`withFileMutationLocks` / `withWorkspaceEntryLocks`, lowercased on case-insensitive macOS/Windows,
+with `AsyncLocalStorage` subset re-entry tracking so nested `executeRename` saves/rollbacks never
+self-deadlock and nested workspaces always share the same physical-path mutex). `undoWorkspaceChange`
+synchronously re-verifies `finalAbsPath` SHA-256 and `initialAbsPath` occupancy right before each
+disk mutation with zero `await`s in between, always stamps per-track rows with `undo-partial:`
+(deduplicated displaced snapshots with `undo-displaced:`) and only promotes `undo-partial:`
 -> `undo:` AFTER all tracks succeed with zero errors/conflicts so a mid-way Phase-2 failure never
 bricks the undo handle, gathers all `undo-partial:` track paths across prior partial passes before
 promotion so the finalizing revert commit stages every restored file cleanly (while `undoChange`
@@ -4732,12 +4737,15 @@ These are load-bearing. Several were bugs first.
   rename_partial_rollback` with `changeId`, `partiallyApplied: true`, and actually restored
   `rolledBackPaths` from `DocWorkspacePartialUndoError` whenever rollback skips a conflicted file or
   throws so the UI retains the Undo handle, follows partially undone note paths, and exposes
-  confirmed `confirmConflicts: true`), serialize `undoWorkspaceChange`, mutating planner tools
+  confirmed `confirmConflicts: true`), serialize `executeRename`, `undoWorkspaceChange`, `undoTurn`,
+  `uploadFile` (streaming before locking, then snapshotting live target inside the lock),
+  `restoreVersion`/`restoreFromTrash`, mutating planner tools
   (`write_file`/`edit_file`/`sheet_edit`/`doc_edit`/`create_*`/`export_pdf`/`rename_file`/
   `delete_file`/`rmdir`), and `/api/doc-workspaces/:id/files` rename/delete routes under
   deterministic sorted canonical physical-path locks (`withFileLocks` / `withFileMutationLocks` /
-  `withWorkspaceEntryLocks`, preventing nested-workspace lock-key splits) with synchronous
-  pre-mutation SHA/occupancy re-verification, stamp only `undo-partial:` per track (`undo-displaced:`
+  `withWorkspaceEntryLocks`, case-normalized on macOS/Windows, with `AsyncLocalStorage` subset
+  re-entry tracking, preventing nested-workspace lock-key splits) with synchronous pre-mutation
+  SHA/occupancy re-verification, stamp only `undo-partial:` per track (deduplicated `undo-displaced:`
   for displaced snapshots) and promote to `undo:` strictly after all tracks succeed (gathering every
   `undo-partial:` track path across passes so the finalizing git revert commit leaves `git status`
   clean, and refreshing the derived link index in `finally` even on `DocWorkspacePartialUndoError`)

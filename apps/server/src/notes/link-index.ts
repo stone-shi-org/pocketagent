@@ -1704,99 +1704,122 @@ export class NotesLinkIndexService {
       const updatedNotePaths: string[] = [];
       let renameCompleted = false;
 
-      try {
-        // 1. Perform the file/folder rename under `changeId`.
-        this.docWorkspaces.rename(vaultId, plan.fromPath, plan.toPath, {
-          actor: 'user',
-          turnId: changeId,
-        });
-        renameCompleted = true;
-
-        // 2. Rewrite every affected note under the exact same `changeId` so one undo reverts all.
-        for (const rw of plan.rewrites) {
-          await this.docWorkspaces.saveTextFile(vaultId, rw.newPath, rw.newContent, rw.baseVersion, {
-            actor: 'user',
-            chatId: null,
-            turnId: changeId,
-            toolUseId: null,
-          });
-          updatedNotePaths.push(rw.newPath);
-        }
-      } catch (err) {
-        if (renameCompleted) {
-          // Roll back ONLY files whose current sha still equals what this rename
-          // wrote and whose original path is unoccupied (`confirmConflicts: false`).
-          // Never overwrite a concurrent agent/external edit or an unversioned file
-          // newly created at the old path.
-          let rolledBackPaths: string[] = [];
-          let skippedRollbackConflicts: UndoTurnConflict[] = [];
-          let rollbackError: string | null = null;
-
-          try {
-            const rollbackRes = await this.docWorkspaces.undoWorkspaceChange(vaultId, changeId, {
-              confirmConflicts: false,
-              actor: 'user',
-            });
-            rolledBackPaths = rollbackRes.restoredPaths;
-            skippedRollbackConflicts = rollbackRes.skippedConflicts;
-          } catch (rollbackErr) {
-            if (rollbackErr instanceof DocWorkspacePartialUndoError) {
-              rolledBackPaths = rollbackErr.restoredPaths;
-              skippedRollbackConflicts = rollbackErr.skippedConflicts;
-            }
-            rollbackError = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
-            this.logger?.warn(
-              { vaultId, changeId, rolledBackPaths, err: rollbackError },
-              'failed to roll back partial vault rename after mid-way error',
-            );
-          }
-
-          try {
-            this.vaultFilesCache.delete(vaultId);
-            this.resolutionIndexCache.delete(vaultId);
-            this.ensureVaultIndexed(vaultId, { forceResolve: true });
-          } catch {
-            // Best-effort index refresh before propagating error.
-          }
-
-          if (skippedRollbackConflicts.length > 0 || rollbackError !== null) {
-            const causeMessage = err instanceof Error ? err.message : String(err);
-            const causeCode = err instanceof DocVersionConflictError ? 'version_conflict' : 'rename_failed';
-            const conflict: NoteVersionConflictDetail | undefined =
-              err instanceof DocVersionConflictError ? err.conflict : undefined;
-            const summaryParts: string[] = [
-              `Rename ${plan.fromPath} → ${plan.toPath} failed mid-way (${causeMessage}).`,
-            ];
-            if (rollbackError) {
-              const partialPrefix =
-                rolledBackPaths.length > 0
-                  ? `Rolled back ${rolledBackPaths.length} ${rolledBackPaths.length === 1 ? 'file' : 'files'} before automatic rollback failed`
-                  : 'Automatic rollback failed';
-              summaryParts.push(`${partialPrefix} (${rollbackError}); changes remain partially applied.`);
-            } else {
-              const skippedNames = skippedRollbackConflicts.map((c) => c.relPath).join(', ');
-              summaryParts.push(
-                `Rolled back ${rolledBackPaths.length} unchanged ${rolledBackPaths.length === 1 ? 'file' : 'files'}; preserved ${skippedRollbackConflicts.length} concurrently modified or occupied ${skippedRollbackConflicts.length === 1 ? 'path' : 'paths'} (${skippedNames}).`,
-              );
-            }
-            summaryParts.push(`Use change id ${changeId} to review or undo remaining changes.`);
-            throw new NoteRenamePartialRollbackError(summaryParts.join(' '), {
-              changeId,
-              partiallyApplied: true,
-              fromPath: plan.fromPath,
-              toPath: plan.toPath,
-              isDir: plan.isDir,
-              rolledBackPaths,
-              skippedRollbackConflicts,
-              rollbackError,
-              causeCode,
-              causeMessage,
-              ...(conflict ? { conflict } : {}),
-            });
-          }
-        }
-        throw err;
+      const lockPaths: string[] = [plan.fromPath, plan.toPath];
+      for (const pair of plan.movedPairs) {
+        lockPaths.push(pair.fromPath, pair.toPath);
       }
+      for (const rw of plan.rewrites) {
+        lockPaths.push(rw.oldPath, rw.newPath);
+      }
+
+      await this.docWorkspaces.withWorkspaceEntryLocks(
+        vaultId,
+        lockPaths,
+        async () => {
+          try {
+            // 1. Perform the file/folder rename under `changeId`.
+            this.docWorkspaces.rename(vaultId, plan.fromPath, plan.toPath, {
+              actor: 'user',
+              turnId: changeId,
+            });
+            renameCompleted = true;
+
+            // 2. Rewrite every affected note under the exact same `changeId` so one undo reverts all.
+            for (const rw of plan.rewrites) {
+              await this.docWorkspaces.saveTextFile(
+                vaultId,
+                rw.newPath,
+                rw.newContent,
+                rw.baseVersion,
+                {
+                  actor: 'user',
+                  chatId: null,
+                  turnId: changeId,
+                  toolUseId: null,
+                },
+                { alreadyLocked: true },
+              );
+              updatedNotePaths.push(rw.newPath);
+            }
+          } catch (err) {
+            if (renameCompleted) {
+              // Roll back ONLY files whose current sha still equals what this rename
+              // wrote and whose original path is unoccupied (`confirmConflicts: false`).
+              // Never overwrite a concurrent agent/external edit or an unversioned file
+              // newly created at the old path.
+              let rolledBackPaths: string[] = [];
+              let skippedRollbackConflicts: UndoTurnConflict[] = [];
+              let rollbackError: string | null = null;
+
+              try {
+                const rollbackRes = await this.docWorkspaces.undoWorkspaceChange(vaultId, changeId, {
+                  confirmConflicts: false,
+                  actor: 'user',
+                  alreadyLocked: true,
+                });
+                rolledBackPaths = rollbackRes.restoredPaths;
+                skippedRollbackConflicts = rollbackRes.skippedConflicts;
+              } catch (rollbackErr) {
+                if (rollbackErr instanceof DocWorkspacePartialUndoError) {
+                  rolledBackPaths = rollbackErr.restoredPaths;
+                  skippedRollbackConflicts = rollbackErr.skippedConflicts;
+                }
+                rollbackError = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+                this.logger?.warn(
+                  { vaultId, changeId, rolledBackPaths, err: rollbackError },
+                  'failed to roll back partial vault rename after mid-way error',
+                );
+              }
+
+              try {
+                this.vaultFilesCache.delete(vaultId);
+                this.resolutionIndexCache.delete(vaultId);
+                this.ensureVaultIndexed(vaultId, { forceResolve: true });
+              } catch {
+                // Best-effort index refresh before propagating error.
+              }
+
+              if (skippedRollbackConflicts.length > 0 || rollbackError !== null) {
+                const causeMessage = err instanceof Error ? err.message : String(err);
+                const causeCode = err instanceof DocVersionConflictError ? 'version_conflict' : 'rename_failed';
+                const conflict: NoteVersionConflictDetail | undefined =
+                  err instanceof DocVersionConflictError ? err.conflict : undefined;
+                const summaryParts: string[] = [
+                  `Rename ${plan.fromPath} → ${plan.toPath} failed mid-way (${causeMessage}).`,
+                ];
+                if (rollbackError) {
+                  const partialPrefix =
+                    rolledBackPaths.length > 0
+                      ? `Rolled back ${rolledBackPaths.length} ${rolledBackPaths.length === 1 ? 'file' : 'files'} before automatic rollback failed`
+                      : 'Automatic rollback failed';
+                  summaryParts.push(`${partialPrefix} (${rollbackError}); changes remain partially applied.`);
+                } else {
+                  const skippedNames = skippedRollbackConflicts.map((c) => c.relPath).join(', ');
+                  summaryParts.push(
+                    `Rolled back ${rolledBackPaths.length} unchanged ${rolledBackPaths.length === 1 ? 'file' : 'files'}; preserved ${skippedRollbackConflicts.length} concurrently modified or occupied ${skippedRollbackConflicts.length === 1 ? 'path' : 'paths'} (${skippedNames}).`,
+                  );
+                }
+                summaryParts.push(`Use change id ${changeId} to review or undo remaining changes.`);
+                throw new NoteRenamePartialRollbackError(summaryParts.join(' '), {
+                  changeId,
+                  partiallyApplied: true,
+                  fromPath: plan.fromPath,
+                  toPath: plan.toPath,
+                  isDir: plan.isDir,
+                  rolledBackPaths,
+                  skippedRollbackConflicts,
+                  rollbackError,
+                  causeCode,
+                  causeMessage,
+                  ...(conflict ? { conflict } : {}),
+                });
+              }
+            }
+            throw err;
+          }
+        },
+        { mapRenameTo: plan.isDir ? plan.toPath : undefined },
+      );
 
       // 3. Immediately refresh the link index so subsequent backlinks/tags queries reflect the rename.
       this.vaultFilesCache.delete(vaultId);
