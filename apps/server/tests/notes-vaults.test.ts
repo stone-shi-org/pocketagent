@@ -1638,4 +1638,141 @@ describe('Notes Vaults (PA-188)', () => {
       }
     }
   });
+
+  it('reports >512 KB matching lines without dropping other hits and tolerates chmod 000 paths on both engines (Round-7)', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Round7 Search Vault',
+      parentDir: rootsDir,
+      folderName: 'round7-search-vault',
+    });
+    expect(createRes.statusCode).toBe(201);
+    const vault = createRes.json<NoteVaultInfo>();
+
+    // 1. 700 KB single matching line (exceeds 256 KB stream line limit and old 512 KB cap)
+    //    plus a gitignored 700 KB file, 5 small matching files, and a CRLF file.
+    fs.writeFileSync(path.join(vault.path, '.gitignore'), 'IgnoredHuge/\n');
+    fs.mkdirSync(path.join(vault.path, 'IgnoredHuge'), { recursive: true });
+    fs.writeFileSync(
+      path.join(vault.path, 'IgnoredHuge', 'secret.min.js'),
+      `${'z'.repeat(700_000)}HUGE_LINE_NEEDLE\n`,
+    );
+    fs.writeFileSync(
+      path.join(vault.path, 'huge.min.js'),
+      `${'x'.repeat(700_000)}HUGE_LINE_NEEDLE${'y'.repeat(20_000)}\n`,
+    );
+    for (let i = 0; i < 5; i++) {
+      fs.writeFileSync(path.join(vault.path, `small${i}.txt`), `HUGE_LINE_NEEDLE in small${i}\n`);
+    }
+    fs.writeFileSync(path.join(vault.path, 'crlf.txt'), 'HUGE_LINE_NEEDLE crlf\r\n');
+
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chat = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Round7 Chat',
+      docWorkspaceId: vault.id,
+    });
+    const toolDeps = depsForVault(t, vault, {
+      workspaceId: plannerWs.id,
+      plannerChatId: chat.id,
+      plannerTurnId: 'turn-r7-1',
+    });
+
+    const assertLongLineAndLimit = async (engine: 'rg' | 'grep'): Promise<void> => {
+      const res = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'HUGE_LINE_NEEDLE', filePattern: '*' },
+        toolDeps,
+      );
+      expect(res.isError).toBe(false);
+      expect(res.output).toContain('huge.min.js:1:');
+      if (engine === 'rg') {
+        expect(res.output).toContain('huge.min.js:1:[line too long]');
+      } else {
+        expect(res.output).toContain('[line truncated]');
+      }
+      for (let i = 0; i < 5; i++) {
+        expect(res.output).toContain(`HUGE_LINE_NEEDLE in small${i}`);
+      }
+      expect(res.output).not.toContain('IgnoredHuge');
+      expect(res.output).toContain('HUGE_LINE_NEEDLE crlf');
+      expect(res.output).not.toContain('\r');
+
+      // Early stop at `maxResults: 2` resolves promptly and surfaces truncation note.
+      const limited = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'HUGE_LINE_NEEDLE', maxResults: 2 },
+        toolDeps,
+      );
+      expect(limited.isError).toBe(false);
+      expect(limited.output).toContain('more lines');
+
+      // Real regex syntax error still reports `${engine} failed:` cleanly.
+      const badRegex = await runTool('grep_files', { path: vault.path, pattern: '[' }, toolDeps);
+      expect(badRegex.output).toMatch(/failed:/);
+    };
+
+    await assertLongLineAndLimit('rg');
+
+    // 2. Unreadable file and directory (`chmod 000`) must NOT discard readable matches or fail `find_files`.
+    const unreadableFile = path.join(vault.path, 'unreadable.md');
+    const lockedDir = path.join(vault.path, 'locked-dir');
+    fs.writeFileSync(unreadableFile, 'HUGE_LINE_NEEDLE unreadable\n');
+    fs.mkdirSync(lockedDir, { recursive: true });
+    fs.writeFileSync(path.join(lockedDir, 'inside.txt'), 'HUGE_LINE_NEEDLE inside\n');
+
+    const runWithUnreadable = async (isFallback: boolean): Promise<void> => {
+      if (process.getuid?.() === 0) return;
+      fs.chmodSync(unreadableFile, 0o000);
+      fs.chmodSync(lockedDir, 0o000);
+      try {
+        const grepRes = await runTool('grep_files', { path: vault.path, pattern: 'HUGE_LINE_NEEDLE' }, toolDeps);
+        expect(grepRes.isError).toBe(false);
+        expect(grepRes.output).not.toMatch(/^(?:ripgrep|grep) failed:/);
+        for (let i = 0; i < 5; i++) {
+          expect(grepRes.output).toContain(`HUGE_LINE_NEEDLE in small${i}`);
+        }
+        expect(grepRes.output).toContain('some paths could not be read:');
+
+        const missRes = await runTool('grep_files', { path: vault.path, pattern: 'NO_SUCH_MATCH_R7' }, toolDeps);
+        expect(missRes.output).toContain('No matches found.');
+        expect(missRes.output).toContain('some paths could not be read:');
+
+        const findRes = await runTool('find_files', { path: vault.path, namePattern: '*' }, toolDeps);
+        expect(findRes.isError).toBe(false);
+        expect(findRes.output).not.toMatch(/^(?:fd|find) failed:/);
+        expect(findRes.output).toContain('small0.txt');
+        // Search root itself must not appear as a bare line in either engine.
+        expect(findRes.output.split('\n').some((l) => l === vault.path)).toBe(false);
+        if (isFallback) {
+          expect(findRes.output).toContain('some paths could not be read:');
+        }
+      } finally {
+        fs.chmodSync(unreadableFile, 0o644);
+        fs.chmodSync(lockedDir, 0o755);
+      }
+    };
+
+    await runWithUnreadable(false);
+
+    // Repeat all assertions under the `grep --null` / `find -print0` fallback!
+    const binNoRgFd = path.join(fixtureDir, 'bin-no-rg-fd-r7');
+    fs.mkdirSync(binNoRgFd, { recursive: true });
+    const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
+    const findBin = ['/usr/bin/find', '/bin/find'].find((p) => fs.existsSync(p));
+    if (grepBin && findBin) {
+      fs.symlinkSync(grepBin, path.join(binNoRgFd, 'grep'));
+      fs.symlinkSync(findBin, path.join(binNoRgFd, 'find'));
+      const origPath = process.env.PATH;
+      process.env.PATH = binNoRgFd;
+      resetExecutableCacheForTests();
+      try {
+        await assertLongLineAndLimit('grep');
+        await runWithUnreadable(true);
+      } finally {
+        process.env.PATH = origPath;
+        resetExecutableCacheForTests();
+      }
+    }
+  });
 });

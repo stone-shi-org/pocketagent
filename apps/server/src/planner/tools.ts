@@ -2230,24 +2230,15 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         argv.push('--', pattern, '.');
       }
 
-      // `--json` adds per-event envelope overhead, so allow a larger stdout capture cap for `rg`.
-      const captureCap = rg ? 512 * 1024 : MAX_TOOL_RESULT_CHARS * 2;
-      const result = await runArgvCommand(bin, argv, real, SEARCH_TIMEOUT_MS, captureCap);
-      const name = rg ? 'ripgrep' : 'grep';
-      if (result.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
-      // Both tools' exit codes: 0 = matches found, 1 = none found (not an
-      // error), 2+ = a real usage/read error.
-      if (result.code !== null && result.code > 1) {
-        return `${name} failed: ${truncate(result.stderr || result.stdout, 500)}`;
-      }
       const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 100;
       const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
 
       // PA-142 / PA-188: Resolve doc workspaces containing OR contained within
       // `real` once per call (no per-line realpathSync/gitignore reads), always
-      // strip protected metadata paths even from a parent folder, and parse
+      // strip protected metadata paths even from a parent folder, and stream
       // structured `rg --json` events (or raw-Buffer `grep --null` records with
-      // async `fs.lstat` verification on fallback).
+      // async `fs.lstat` verification on fallback) so very long lines (>256 KiB)
+      // are never dropped and search stops early once `limit` lines are collected.
       const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
       const isAllowedFilePart = (filePart: string): boolean => {
         if (!filePart) return false;
@@ -2263,137 +2254,28 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const formatDisplayFile = (rawFile: string): string =>
         rawFile.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
 
-      const lines: string[] = [];
-      if (rg) {
-        const decodeRgField = (field?: { text?: unknown; bytes?: unknown }): string | null => {
-          if (!field) return null;
-          if (typeof field.text === 'string') return field.text;
-          if (typeof field.bytes === 'string') return Buffer.from(field.bytes, 'base64').toString('utf8');
-          return null;
-        };
-        let prevFile: string | null = null;
-        let prevLineNo: number | null = null;
-        for (const jsonLine of result.stdout.split('\n')) {
-          if (!jsonLine) continue;
-          let parsed: {
-            type?: unknown;
-            data?: {
-              path?: { text?: unknown; bytes?: unknown };
-              lines?: { text?: unknown; bytes?: unknown };
-              line_number?: unknown;
-            };
-          };
-          try {
-            parsed = JSON.parse(jsonLine) as typeof parsed;
-          } catch {
-            // Truncated final JSON line at capture cap — ignore cleanly.
-            continue;
-          }
-          if (parsed.type !== 'match' && parsed.type !== 'context') continue;
-          const rawFile = decodeRgField(parsed.data?.path);
-          const rawLineText = decodeRgField(parsed.data?.lines);
-          if (!rawFile || rawLineText === null) continue;
-          const filePart = rawFile.replace(/^\.\//, '');
-          if (!isAllowedFilePart(filePart)) continue;
-          const lineNo = typeof parsed.data?.line_number === 'number' ? parsed.data.line_number : null;
-          if (
-            context > 0 &&
-            prevFile !== null &&
-            (rawFile !== prevFile || (lineNo !== null && prevLineNo !== null && lineNo > prevLineNo + 1))
-          ) {
-            lines.push('--');
-          }
-          const sep = parsed.type === 'context' ? '-' : ':';
-          const lineText = rawLineText.replace(/\r?\n$/, '');
-          lines.push(`${formatDisplayFile(rawFile)}${sep}${lineNo ?? ''}${sep}${lineText}`);
-          prevFile = rawFile;
-          prevLineNo = lineNo;
-        }
-      } else {
-        // Fallback `grep --null`: parse raw stdout bytes so non-UTF-8 filenames
-        // (`caf\xE9.md`) pass exact OS bytes to async `fs.lstat(Buffer)` and
-        // filenames with literal newlines never split into forged paths.
-        const realPrefixBuf = Buffer.from(real.endsWith(path.sep) ? real : `${real}${path.sep}`);
-        const regularFileCache = new Map<string, boolean>();
-        const isRegularFileBuf = async (filePartBuf: Buffer): Promise<boolean> => {
-          const cacheKey = filePartBuf.toString('base64');
-          const cached = regularFileCache.get(cacheKey);
-          if (cached !== undefined) return cached;
-          let ok = false;
-          try {
-            const st = await fs.lstat(Buffer.concat([realPrefixBuf, filePartBuf]));
-            ok = st.isFile();
-          } catch {
-            ok = false;
-          }
-          regularFileCache.set(cacheKey, ok);
-          return ok;
-        };
-        const stripLeadingDotSlash = (buf: Buffer): Buffer =>
-          buf.length >= 2 && buf[0] === 0x2e && buf[1] === 0x2f ? buf.subarray(2) : buf;
+      const name = rg ? 'ripgrep' : 'grep';
+      const streamRes = rg
+        ? await streamRgJsonCommand(bin, argv, real, SEARCH_TIMEOUT_MS, {
+            limit,
+            context,
+            isAllowedFilePart,
+            formatDisplayFile,
+          })
+        : await streamGrepNullCommand(bin, argv, real, SEARCH_TIMEOUT_MS, {
+            limit,
+            isAllowedFilePart,
+            formatDisplayFile,
+          });
 
-        const rawBuf = result.stdoutBuf;
-        let pos = 0;
-        while (pos < rawBuf.length) {
-          if (rawBuf[pos] === 0x0a) {
-            pos += 1;
-            continue;
-          }
-          const isDashSep =
-            pos + 2 <= rawBuf.length &&
-            rawBuf[pos] === 0x2d &&
-            rawBuf[pos + 1] === 0x2d &&
-            (pos + 2 === rawBuf.length || rawBuf[pos + 2] === 0x0a);
-          if (isDashSep) {
-            if (lines.length > 0 && lines[lines.length - 1] !== '--') {
-              lines.push('--');
-            }
-            pos += pos + 2 < rawBuf.length ? 3 : 2;
-            continue;
-          }
-          const nulIdx = rawBuf.indexOf(0x00, pos);
-          // Drop any malformed/NUL-less trailing fragment rather than passing it through raw.
-          if (nulIdx === -1) break;
-          const rawFileBuf = rawBuf.subarray(pos, nulIdx);
-          const nlIdx = rawBuf.indexOf(0x0a, nulIdx + 1);
-          const restBuf = nlIdx === -1 ? rawBuf.subarray(nulIdx + 1) : rawBuf.subarray(nulIdx + 1, nlIdx);
-          pos = nlIdx === -1 ? rawBuf.length : nlIdx + 1;
-          if (rawFileBuf.length === 0) continue;
-
-          // Check the FULL path first so a real file whose name contains `\n`
-          // (e.g. `Private/a\n./ok.md`) is always evaluated under its true full
-          // path rather than falling through to a shorter suffix. Only if the
-          // full path does not exist (e.g. a non-NUL warning line preceded the
-          // next record) do we test newline-separated suffixes longest-first.
-          let resolvedRawBuf: Buffer | null = null;
-          let resolvedPartBuf: Buffer | null = null;
-          const fullPartBuf = stripLeadingDotSlash(rawFileBuf);
-          if (fullPartBuf.length > 0 && (await isRegularFileBuf(fullPartBuf))) {
-            resolvedRawBuf = rawFileBuf;
-            resolvedPartBuf = fullPartBuf;
-          } else {
-            let nlSearch = rawFileBuf.indexOf(0x0a);
-            while (nlSearch !== -1) {
-              const suffixBuf = rawFileBuf.subarray(nlSearch + 1);
-              const suffixPartBuf = stripLeadingDotSlash(suffixBuf);
-              if (suffixPartBuf.length > 0 && (await isRegularFileBuf(suffixPartBuf))) {
-                resolvedRawBuf = suffixBuf;
-                resolvedPartBuf = suffixPartBuf;
-                break;
-              }
-              nlSearch = rawFileBuf.indexOf(0x0a, nlSearch + 1);
-            }
-          }
-          if (!resolvedRawBuf || !resolvedPartBuf) continue;
-          const filePart = resolvedPartBuf.toString('utf8');
-          if (!isAllowedFilePart(filePart)) continue;
-          const rawFile = resolvedRawBuf.toString('utf8');
-          const rest = restBuf.toString('utf8');
-          const sep = /^\d+-/.test(rest) ? '-' : ':';
-          lines.push(`${formatDisplayFile(rawFile)}${sep}${rest}`);
-        }
-        if (lines[lines.length - 1] === '--') lines.pop();
+      if (streamRes.timedOut) {
+        return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
       }
+
+      const lines = streamRes.lines;
+      let accessWarningNote: string | null = null;
+      const stderrSummary = summarizeUnreadableStderr(streamRes.stderr);
+      const stderrIsOnlyAccess = isOnlyAccessErrors(streamRes.stderr);
 
       if (deps.docWorkspaces && searchFilter?.containingWorkspace) {
         try {
@@ -2424,16 +2306,40 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
       }
 
-      if (lines.length === 0) return 'No matches found.';
+      // Both tools exit 0 = matches found, 1 = none found, 2+ = read/permission or
+      // syntax error. On exit 2+ with matches already collected (e.g. one `chmod 000`
+      // file in the tree), return the results plus a concise note rather than failing
+      // the whole search.
+      if (streamRes.code !== null && streamRes.code > 1 && !streamRes.stoppedEarly) {
+        if (lines.length === 0 && !stderrIsOnlyAccess) {
+          return `${name} failed: ${truncate(streamRes.stderr || 'unknown error', 500)}`;
+        }
+        if (stderrSummary) {
+          accessWarningNote = `some paths could not be read: ${stderrSummary}`;
+        }
+      } else if (stderrIsOnlyAccess && stderrSummary) {
+        accessWarningNote = `some paths could not be read: ${stderrSummary}`;
+      }
+
+      if (lines.length === 0) {
+        return accessWarningNote ? `No matches found.\n[${accessWarningNote}]` : 'No matches found.';
+      }
       let cutLines = false;
-      const shown = lines.slice(0, limit).map((l) => {
+      const sliced = lines.slice(0, limit);
+      if (sliced[sliced.length - 1] === '--') sliced.pop();
+      const shown = sliced.map((l) => {
         if (l.length <= MAX_GREP_LINE_CHARS) return l;
         cutLines = true;
         return `${l.slice(0, MAX_GREP_LINE_CHARS)}… [line truncated]`;
       });
       const notes: string[] = [];
-      if (lines.length > shown.length) notes.push(`${lines.length - shown.length} more lines — narrow your search, or raise maxResults`);
+      if (streamRes.stoppedEarly) {
+        notes.push('more lines — narrow your search, or raise maxResults');
+      } else if (lines.length > shown.length) {
+        notes.push(`${lines.length - shown.length} more lines — narrow your search, or raise maxResults`);
+      }
       if (cutLines) notes.push(`long lines were cut to ${MAX_GREP_LINE_CHARS} characters; use read_file to see them whole`);
+      if (accessWarningNote) notes.push(accessWarningNote);
       const suffix = notes.length > 0 ? `\n[${notes.join('; ')}]` : '';
       return truncate(shown.join('\n'), MAX_TOOL_RESULT_CHARS) + suffix;
     },
@@ -2501,12 +2407,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         : await runArgvCommand('find', ['.', '-iname', namePattern, '-print0'], real, SEARCH_TIMEOUT_MS);
       const name = fd ? 'fd' : 'find';
       if (result.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
-      if (result.code !== 0) return `${name} failed: ${truncate(result.stderr || result.stdout, 500)}`;
       const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
       const lines = result.stdout
         .split('\0')
-        .filter((l) => l.length > 0)
-        .map((l) => path.join(real, l.replace(/^\.\//, '').replace(/^\.$/, '')))
+        .filter((l) => l.length > 0 && l !== '.')
+        .map((l) => path.join(real, l.replace(/^\.\//, '')))
         .filter((fullPath) => {
           if (!isContained(real, fullPath)) return false;
           const relParts = path.relative(real, fullPath).split(path.sep).filter(Boolean);
@@ -2517,12 +2422,35 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           return true;
         })
         .map((fullPath) => fullPath.replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
-      if (lines.length === 0) return 'No files found.';
+
+      const stderrSummary = summarizeUnreadableStderr(result.stderr);
+      const stderrIsOnlyAccess = isOnlyAccessErrors(result.stderr);
+      let accessWarningNote: string | null = null;
+      if (result.code !== 0) {
+        if (lines.length === 0 && !stderrIsOnlyAccess) {
+          return `${name} failed: ${truncate(result.stderr || result.stdout, 500)}`;
+        }
+        if (stderrSummary) {
+          accessWarningNote = `some paths could not be read: ${stderrSummary}`;
+        }
+      } else if (stderrIsOnlyAccess && stderrSummary) {
+        accessWarningNote = `some paths could not be read: ${stderrSummary}`;
+      }
+
+      if (lines.length === 0) {
+        return accessWarningNote ? `No files found.\n[${accessWarningNote}]` : 'No files found.';
+      }
       const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 200;
       const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
       const shown = lines.slice(0, limit);
-      const suffix =
-        lines.length > shown.length ? `\n…(${lines.length - shown.length} more — narrow your search)` : '';
+      const notes: string[] = [];
+      if (lines.length > shown.length) {
+        notes.push(`${lines.length - shown.length} more — narrow your search`);
+      } else if (result.capped) {
+        notes.push('output capped — narrow your search');
+      }
+      if (accessWarningNote) notes.push(accessWarningNote);
+      const suffix = notes.length > 0 ? `\n[${notes.join('; ')}]` : '';
       return truncate(shown.join('\n'), MAX_TOOL_RESULT_CHARS) + suffix;
     },
   },
@@ -5674,13 +5602,569 @@ async function saveFullOutput(output: Buffer, workspacePath: string | null): Pro
  * `truncate`s afterward) so a runaway search cannot hold megabytes of stdout
  * in memory while it fills the caller's own limit.
  */
+const ACCESS_ERROR_LINE_RE =
+  /permission denied|operation not permitted|no such file or directory|cannot open|access is denied|os error 13/i;
+
+function isOnlyAccessErrors(stderr: string): boolean {
+  const nonEmpty = stderr
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return nonEmpty.length > 0 && nonEmpty.every((l) => ACCESS_ERROR_LINE_RE.test(l));
+}
+
+function summarizeUnreadableStderr(stderr: string): string {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const raw of stderr.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    // Never surface protected metadata paths (e.g. `.git/`, `.obsidian/`) in warning notes.
+    if (/(?:^|[/\\'])(?:\.git|\.obsidian|\.worktrees|\.pocketagent[^/\\'\s]*)(?:[/\\':\s]|$)/i.test(line)) {
+      continue;
+    }
+    if (seen.has(line)) continue;
+    seen.add(line);
+    kept.push(line);
+    if (kept.length >= 5) break;
+  }
+  return truncate(kept.join('; '), 300);
+}
+
+const MAX_RG_JSON_LINE_BYTES = 256 * 1024;
+const OVERSIZED_RG_HEAD_BYTES = 8 * 1024;
+
+function extractLineNumberFromChunk(text: string): number | null {
+  let found: number | null = null;
+  // In `rg --json`, `"lines":{...}` is always immediately followed by `,"line_number":N,`,
+  // and quotes inside string values are backslash-escaped, so `},"line_number":N,` is unambiguous.
+  const re = /\},"line_number":(\d+),/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n)) found = n;
+  }
+  return found;
+}
+
+function parseOversizedRgJsonHead(
+  headText: string,
+): { type: 'match' | 'context'; rawFile: string } | null {
+  const typeMatch = /^\{"type":"(match|context)"/.exec(headText);
+  if (!typeMatch) return null;
+  const pathMatch = /"path":\{"(text|bytes)":"((?:\\.|[^"\\])*)"\}/.exec(headText);
+  if (!pathMatch) return null;
+  let decoded: string;
+  try {
+    decoded = JSON.parse(`"${pathMatch[2]}"`) as string;
+  } catch {
+    return null;
+  }
+  const rawFile = pathMatch[1] === 'bytes' ? Buffer.from(decoded, 'base64').toString('utf8') : decoded;
+  if (!rawFile) return null;
+  return { type: typeMatch[1] as 'match' | 'context', rawFile };
+}
+
+/**
+ * Streams `rg --json` line-by-line:
+ * - Parses normal lines cleanly without buffering the whole search output in memory.
+ * - Recovers `path` and `line_number` from oversized (>256 KiB) JSON records (e.g.
+ *   700 KiB minified files or base64 data-URI notes) and emits `path:N:[line too long]`
+ *   instead of dropping them.
+ * - Terminates `rg` early once `limit + 1` output lines have been collected.
+ */
+function streamRgJsonCommand(
+  bin: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  opts: {
+    limit: number;
+    context: number;
+    isAllowedFilePart: (filePart: string) => boolean;
+    formatDisplayFile: (rawFile: string) => string;
+  },
+): Promise<{ lines: string[]; stoppedEarly: boolean; stderr: string; code: number | null; timedOut: boolean }> {
+  const stderrCap = MAX_TOOL_RESULT_CHARS * 2;
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(bin, args, { cwd, env: buildChildEnv({ cwd }) });
+    } catch (err) {
+      resolve({
+        lines: [],
+        stoppedEarly: false,
+        stderr: `Could not start ${bin}: ${(err as Error).message}`,
+        code: null,
+        timedOut: false,
+      });
+      return;
+    }
+
+    const lines: string[] = [];
+    let prevFile: string | null = null;
+    let prevLineNo: number | null = null;
+    let stoppedEarly = false;
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    let lineChunks: Buffer[] = [];
+    let lineBytes = 0;
+    let lineOversized = false;
+    let oversizedHead = Buffer.alloc(0);
+    let oversizedOverlap = '';
+    let oversizedLineNo: number | null = null;
+
+    const decodeRgField = (field?: { text?: unknown; bytes?: unknown }): string | null => {
+      if (!field) return null;
+      if (typeof field.text === 'string') return field.text;
+      if (typeof field.bytes === 'string') return Buffer.from(field.bytes, 'base64').toString('utf8');
+      return null;
+    };
+
+    const pushKeptRecord = (
+      kind: 'match' | 'context',
+      rawFile: string,
+      lineNo: number | null,
+      lineText: string,
+    ): void => {
+      const filePart = rawFile.replace(/^\.\//, '');
+      if (!opts.isAllowedFilePart(filePart)) return;
+      if (
+        opts.context > 0 &&
+        prevFile !== null &&
+        (rawFile !== prevFile || (lineNo !== null && prevLineNo !== null && lineNo > prevLineNo + 1))
+      ) {
+        lines.push('--');
+      }
+      const sep = kind === 'context' ? '-' : ':';
+      lines.push(`${opts.formatDisplayFile(rawFile)}${sep}${lineNo ?? ''}${sep}${lineText}`);
+      prevFile = rawFile;
+      prevLineNo = lineNo;
+      if (lines.length > opts.limit && !stoppedEarly) {
+        stoppedEarly = true;
+        child.kill('SIGTERM');
+        child.stdout?.destroy();
+      }
+    };
+
+    const flushLine = (): void => {
+      if (stoppedEarly) {
+        lineChunks = [];
+        lineBytes = 0;
+        lineOversized = false;
+        oversizedHead = Buffer.alloc(0);
+        oversizedOverlap = '';
+        oversizedLineNo = null;
+        return;
+      }
+      if (lineOversized) {
+        const recovered = parseOversizedRgJsonHead(oversizedHead.toString('utf8'));
+        if (recovered) {
+          pushKeptRecord(recovered.type, recovered.rawFile, oversizedLineNo, '[line too long]');
+        }
+      } else if (lineBytes > 0) {
+        const jsonLine = Buffer.concat(lineChunks, lineBytes).toString('utf8');
+        try {
+          const parsed = JSON.parse(jsonLine) as {
+            type?: unknown;
+            data?: {
+              path?: { text?: unknown; bytes?: unknown };
+              lines?: { text?: unknown; bytes?: unknown };
+              line_number?: unknown;
+            };
+          };
+          if (parsed.type === 'match' || parsed.type === 'context') {
+            const rawFile = decodeRgField(parsed.data?.path);
+            const rawLineText = decodeRgField(parsed.data?.lines);
+            if (rawFile && rawLineText !== null) {
+              const lineNo = typeof parsed.data?.line_number === 'number' ? parsed.data.line_number : null;
+              pushKeptRecord(parsed.type, rawFile, lineNo, rawLineText.replace(/\r?\n$/, ''));
+            }
+          }
+        } catch {
+          // Ignore malformed non-JSON line if any.
+        }
+      }
+      lineChunks = [];
+      lineBytes = 0;
+      lineOversized = false;
+      oversizedHead = Buffer.alloc(0);
+      oversizedOverlap = '';
+      oversizedLineNo = null;
+    };
+
+    const appendSegment = (seg: Buffer): void => {
+      if (seg.length === 0 || stoppedEarly) return;
+      if (!lineOversized) {
+        if (lineBytes + seg.length <= MAX_RG_JSON_LINE_BYTES) {
+          lineChunks.push(seg);
+          lineBytes += seg.length;
+          return;
+        }
+        // Transition to oversized mode: keep only the head (for type + path) and scan
+        // accumulated bytes + incoming segment for `,"line_number":N`.
+        lineOversized = true;
+        const prefixBuf = lineBytes > 0 ? Buffer.concat(lineChunks, lineBytes) : Buffer.alloc(0);
+        lineChunks = [];
+        lineBytes = 0;
+        const combinedHeadLen = Math.min(OVERSIZED_RG_HEAD_BYTES, prefixBuf.length + seg.length);
+        oversizedHead = Buffer.concat([prefixBuf, seg]).subarray(0, combinedHeadLen);
+        const prefixStr = prefixBuf.toString('utf8');
+        const fromPrefix = extractLineNumberFromChunk(prefixStr);
+        if (fromPrefix !== null) oversizedLineNo = fromPrefix;
+        oversizedOverlap = prefixStr.slice(-64);
+      }
+      const segStr = seg.toString('utf8');
+      const scanWindow = oversizedOverlap + segStr;
+      const fromSeg = extractLineNumberFromChunk(scanWindow);
+      if (fromSeg !== null) oversizedLineNo = fromSeg;
+      oversizedOverlap = scanWindow.slice(-64);
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stoppedEarly) return;
+      let start = 0;
+      while (start < chunk.length && !stoppedEarly) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) {
+          appendSegment(chunk.subarray(start));
+          break;
+        }
+        appendSegment(chunk.subarray(start, nl));
+        flushLine();
+        start = nl + 1;
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < stderrCap) stderr += chunk.toString('utf8');
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+
+    const finalize = (code: number | null, errText?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!stoppedEarly && (lineBytes > 0 || lineOversized)) {
+        flushLine();
+      }
+      if (lines[lines.length - 1] === '--') lines.pop();
+      resolve({
+        lines,
+        stoppedEarly,
+        stderr: errText ?? stderr,
+        code,
+        timedOut,
+      });
+    };
+
+    child.on('error', (err) => finalize(null, stderr || err.message));
+    child.on('close', (code) => finalize(code));
+  });
+}
+
+const MAX_GREP_RAW_FILE_BYTES = 16 * 1024;
+const MAX_GREP_REST_CAPTURE_BYTES = MAX_GREP_LINE_CHARS * 2 + 128;
+
+/**
+ * Streams `grep -r -n -I --null` raw stdout bytes record-by-record:
+ * - Preserves exact OS filename bytes so non-UTF-8 filenames (`caf\xE9.md`) pass
+ *   async `fs.lstat(Buffer)` verification without blocking the event loop.
+ * - Bounds per-line matched text capture so a 700 KiB minified line never starves
+ *   later files, strips trailing `\r` for CRLF parity with `rg`, and stops `grep`
+ *   early once `limit + 1` lines are collected.
+ */
+function streamGrepNullCommand(
+  bin: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  opts: {
+    limit: number;
+    isAllowedFilePart: (filePart: string) => boolean;
+    formatDisplayFile: (rawFile: string) => string;
+  },
+): Promise<{ lines: string[]; stoppedEarly: boolean; stderr: string; code: number | null; timedOut: boolean }> {
+  const stderrCap = MAX_TOOL_RESULT_CHARS * 2;
+  const realPrefixBuf = Buffer.from(cwd.endsWith(path.sep) ? cwd : `${cwd}${path.sep}`);
+  const regularFileCache = new Map<string, boolean>();
+  const isRegularFileBuf = async (filePartBuf: Buffer): Promise<boolean> => {
+    const cacheKey = filePartBuf.toString('base64');
+    const cached = regularFileCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let ok = false;
+    try {
+      const st = await fs.lstat(Buffer.concat([realPrefixBuf, filePartBuf]));
+      ok = st.isFile();
+    } catch {
+      ok = false;
+    }
+    regularFileCache.set(cacheKey, ok);
+    return ok;
+  };
+  const stripLeadingDotSlash = (buf: Buffer): Buffer =>
+    buf.length >= 2 && buf[0] === 0x2e && buf[1] === 0x2f ? buf.subarray(2) : buf;
+
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(bin, args, { cwd, env: buildChildEnv({ cwd }) });
+    } catch (err) {
+      resolve({
+        lines: [],
+        stoppedEarly: false,
+        stderr: `Could not start ${bin}: ${(err as Error).message}`,
+        code: null,
+        timedOut: false,
+      });
+      return;
+    }
+
+    const lines: string[] = [];
+    let stoppedEarly = false;
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let closed = false;
+    let closeCode: number | null = null;
+    let closeErr: string | undefined;
+
+    let stage: 'file' | 'rest' = 'file';
+    let fileChunks: Buffer[] = [];
+    let fileBytes = 0;
+    let restChunks: Buffer[] = [];
+    let restBytes = 0;
+    let restOverflowed = false;
+
+    const pendingRecords: Array<{ kind: 'sep' } | { kind: 'rec'; rawFileBuf: Buffer; restBuf: Buffer }> = [];
+    let draining = false;
+
+    const tryFinish = (): void => {
+      if (settled || !closed || draining) return;
+      settled = true;
+      clearTimeout(timer);
+      if (lines[lines.length - 1] === '--') lines.pop();
+      resolve({
+        lines,
+        stoppedEarly,
+        stderr: closeErr ?? stderr,
+        code: closeCode,
+        timedOut,
+      });
+    };
+
+    const drainRecords = async (): Promise<void> => {
+      if (draining) return;
+      draining = true;
+      child.stdout?.pause();
+      try {
+        while (pendingRecords.length > 0 && !stoppedEarly) {
+          const item = pendingRecords.shift()!;
+          if (item.kind === 'sep') {
+            if (lines.length > 0 && lines[lines.length - 1] !== '--') {
+              lines.push('--');
+            }
+            continue;
+          }
+          const { rawFileBuf, restBuf } = item;
+          if (rawFileBuf.length === 0) continue;
+
+          // Check the FULL path first so a real file whose name contains `\n`
+          // (e.g. `Private/a\n./ok.md`) is always evaluated under its true full
+          // path rather than falling through to a shorter suffix.
+          let resolvedRawBuf: Buffer | null = null;
+          let resolvedPartBuf: Buffer | null = null;
+          const fullPartBuf = stripLeadingDotSlash(rawFileBuf);
+          if (fullPartBuf.length > 0 && (await isRegularFileBuf(fullPartBuf))) {
+            resolvedRawBuf = rawFileBuf;
+            resolvedPartBuf = fullPartBuf;
+          } else {
+            let nlSearch = rawFileBuf.indexOf(0x0a);
+            while (nlSearch !== -1) {
+              const suffixBuf = rawFileBuf.subarray(nlSearch + 1);
+              const suffixPartBuf = stripLeadingDotSlash(suffixBuf);
+              if (suffixPartBuf.length > 0 && (await isRegularFileBuf(suffixPartBuf))) {
+                resolvedRawBuf = suffixBuf;
+                resolvedPartBuf = suffixPartBuf;
+                break;
+              }
+              nlSearch = rawFileBuf.indexOf(0x0a, nlSearch + 1);
+            }
+          }
+          if (!resolvedRawBuf || !resolvedPartBuf) continue;
+          const filePart = resolvedPartBuf.toString('utf8');
+          if (!opts.isAllowedFilePart(filePart)) continue;
+          const rawFile = resolvedRawBuf.toString('utf8');
+          const rest = restBuf.toString('utf8').replace(/\r$/, '');
+          const sep = /^\d+-/.test(rest) ? '-' : ':';
+          lines.push(`${opts.formatDisplayFile(rawFile)}${sep}${rest}`);
+          if (lines.length > opts.limit && !stoppedEarly) {
+            stoppedEarly = true;
+            pendingRecords.length = 0;
+            child.kill('SIGTERM');
+            child.stdout?.destroy();
+            break;
+          }
+        }
+      } finally {
+        draining = false;
+        if (stoppedEarly) {
+          child.stdout?.destroy();
+        } else if (!closed) {
+          child.stdout?.resume();
+        }
+        tryFinish();
+      }
+    };
+
+    const appendFileBytes = (seg: Buffer): void => {
+      if (seg.length === 0) return;
+      if (fileBytes + seg.length <= MAX_GREP_RAW_FILE_BYTES) {
+        fileChunks.push(seg);
+        fileBytes += seg.length;
+      } else {
+        // Keep the tail so any real path after a long non-NUL prefix still fits.
+        const combined = Buffer.concat([...fileChunks, seg]);
+        const kept = combined.subarray(combined.length - MAX_GREP_RAW_FILE_BYTES);
+        fileChunks = [kept];
+        fileBytes = kept.length;
+      }
+    };
+
+    const appendRestBytes = (seg: Buffer): void => {
+      if (seg.length === 0 || restOverflowed) return;
+      const remaining = MAX_GREP_REST_CAPTURE_BYTES - restBytes;
+      if (remaining <= 0) {
+        restOverflowed = true;
+        return;
+      }
+      const slice = seg.length <= remaining ? seg : seg.subarray(0, remaining);
+      restChunks.push(slice);
+      restBytes += slice.length;
+      if (seg.length > remaining) restOverflowed = true;
+    };
+
+    const pushPendingRecord = (): void => {
+      const rawFileBuf = fileBytes > 0 ? Buffer.concat(fileChunks, fileBytes) : Buffer.alloc(0);
+      const restBuf = restBytes > 0 ? Buffer.concat(restChunks, restBytes) : Buffer.alloc(0);
+      fileChunks = [];
+      fileBytes = 0;
+      restChunks = [];
+      restBytes = 0;
+      restOverflowed = false;
+      stage = 'file';
+      if (rawFileBuf.length > 0) {
+        pendingRecords.push({ kind: 'rec', rawFileBuf, restBuf });
+      }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stoppedEarly) return;
+      let pos = 0;
+      while (pos < chunk.length && !stoppedEarly) {
+        if (stage === 'file') {
+          // Consume leading empty newlines or `--\n` group separators when starting a new record.
+          if (fileBytes === 0) {
+            if (chunk[pos] === 0x0a) {
+              pos += 1;
+              continue;
+            }
+            if (
+              pos + 3 <= chunk.length &&
+              chunk[pos] === 0x2d &&
+              chunk[pos + 1] === 0x2d &&
+              chunk[pos + 2] === 0x0a
+            ) {
+              pendingRecords.push({ kind: 'sep' });
+              pos += 3;
+              continue;
+            }
+          }
+          const nulIdx = chunk.indexOf(0x00, pos);
+          if (nulIdx === -1) {
+            appendFileBytes(chunk.subarray(pos));
+            // Detect `--\n` split across chunk boundaries at start of a record.
+            if (fileBytes === 3) {
+              const b = Buffer.concat(fileChunks, 3);
+              if (b[0] === 0x2d && b[1] === 0x2d && b[2] === 0x0a) {
+                pendingRecords.push({ kind: 'sep' });
+                fileChunks = [];
+                fileBytes = 0;
+              }
+            }
+            break;
+          }
+          appendFileBytes(chunk.subarray(pos, nulIdx));
+          // Strip any leading `--\n` that was buffered across a chunk boundary right before the real filename.
+          if (fileBytes > 3) {
+            const b = Buffer.concat(fileChunks, fileBytes);
+            if (b[0] === 0x2d && b[1] === 0x2d && b[2] === 0x0a) {
+              pendingRecords.push({ kind: 'sep' });
+              const trimmed = b.subarray(3);
+              fileChunks = [trimmed];
+              fileBytes = trimmed.length;
+            }
+          }
+          stage = 'rest';
+          pos = nulIdx + 1;
+        } else {
+          const nlIdx = chunk.indexOf(0x0a, pos);
+          if (nlIdx === -1) {
+            appendRestBytes(chunk.subarray(pos));
+            break;
+          }
+          appendRestBytes(chunk.subarray(pos, nlIdx));
+          pushPendingRecord();
+          pos = nlIdx + 1;
+        }
+      }
+      if (pendingRecords.length > 0) {
+        void drainRecords();
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < stderrCap) stderr += chunk.toString('utf8');
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+
+    const markClosed = (code: number | null, errText?: string): void => {
+      if (closed) return;
+      closed = true;
+      closeCode = code;
+      closeErr = errText;
+      if (!stoppedEarly && stage === 'rest' && fileBytes > 0) {
+        pushPendingRecord();
+      }
+      if (pendingRecords.length > 0 && !stoppedEarly) {
+        void drainRecords();
+      } else {
+        tryFinish();
+      }
+    };
+
+    child.on('error', (err) => markClosed(null, stderr || err.message));
+    child.on('close', (code) => markClosed(code));
+  });
+}
+
 function runArgvCommand(
   bin: string,
   args: string[],
   cwd: string,
   timeoutMs: number,
   captureCap = MAX_TOOL_RESULT_CHARS * 2,
-): Promise<{ stdout: string; stdoutBuf: Buffer; stderr: string; code: number | null; timedOut: boolean }> {
+): Promise<{ stdout: string; stdoutBuf: Buffer; capped: boolean; stderr: string; code: number | null; timedOut: boolean }> {
   const stderrCap = MAX_TOOL_RESULT_CHARS * 2;
   return new Promise((resolve) => {
     let child;
@@ -5690,6 +6174,7 @@ function runArgvCommand(
       resolve({
         stdout: '',
         stdoutBuf: Buffer.alloc(0),
+        capped: false,
         stderr: `Could not start ${bin}: ${(err as Error).message}`,
         code: null,
         timedOut: false,
@@ -5699,6 +6184,7 @@ function runArgvCommand(
 
     const stdoutChunks: Buffer[] = [];
     let stdoutBytes = 0;
+    let capped = false;
     let stderr = '';
     let timedOut = false;
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -5707,6 +6193,9 @@ function runArgvCommand(
         const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
         stdoutChunks.push(slice);
         stdoutBytes += slice.length;
+        if (chunk.length > remaining) capped = true;
+      } else {
+        capped = true;
       }
     });
     child.stderr?.on('data', (chunk: Buffer) => {
@@ -5724,6 +6213,7 @@ function runArgvCommand(
       resolve({
         stdout: stdoutBuf.toString('utf8'),
         stdoutBuf,
+        capped,
         stderr: errText ?? stderr,
         code,
         timedOut,
