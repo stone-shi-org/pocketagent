@@ -2177,13 +2177,17 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const perFileMaxCount = String(limit + 1);
 
       const rg = await findExecutableOnPath(['rg']);
+      const name = rg ? 'ripgrep' : 'grep';
       let globMatcher: ((relPosixPath: string) => boolean) | null = null;
+      let derivedGlobMatcher: ((relPosixPath: string) => boolean) | null = null;
       if (glob) {
-        if (!rg) {
-          const globErr = validateGlobSyntax(glob);
-          if (globErr) return `grep failed: error parsing glob '${glob}': ${globErr}`;
+        const compiled = compileFilePatternMatcher(glob);
+        if ('error' in compiled) {
+          return `${name} failed: error parsing glob '${glob}': ${compiled.error}`;
         }
-        globMatcher = compileFilePatternMatcher(glob);
+        globMatcher = compiled.match;
+        const compiledDerived = compileFilePatternMatcher(glob, { caseInsensitive: true });
+        derivedGlobMatcher = 'error' in compiledDerived ? null : compiledDerived.match;
       }
 
       let bin: string;
@@ -2197,7 +2201,17 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         argv = ['--json', '--hidden', '--max-count', perFileMaxCount];
         if (args.caseInsensitive === true) argv.push('--ignore-case');
         if (args.literal === true) argv.push('--fixed-strings');
-        if (glob) argv.push('--glob', glob);
+        if (glob) {
+          // `rg --glob` anchors root-relative patterns with a leading `/`
+          // (not `./`, which matches nothing in ripgrep). Normalize `./` -> `/`
+          // so `./a.md` and `!./a.md` behave identically across rg and grep.
+          const rgGlob = glob.startsWith('!./')
+            ? `!/${glob.slice(3)}`
+            : glob.startsWith('./')
+              ? `/${glob.slice(2)}`
+              : glob;
+          argv.push('--glob', rgGlob);
+        }
         // Always place metadata exclusions AFTER any user-supplied `filePattern`:
         // ripgrep evaluates `--glob` rules in order (later rules override earlier
         // ones), so `filePattern: '*'` must never re-include `.git/` or `.obsidian/`.
@@ -2289,7 +2303,6 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const formatDisplayFile = (rawFile: string): string =>
         rawFile.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
 
-      const name = rg ? 'ripgrep' : 'grep';
       const streamRes = rg
         ? await streamRgJsonCommand(bin, argv, real, SEARCH_TIMEOUT_MS, {
             limit,
@@ -2319,7 +2332,6 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           const escaped =
             args.literal === true ? pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : pattern;
           const searchRegex = new RegExp(escaped, flags);
-          const derivedGlobMatcher = glob ? compileFilePatternMatcher(glob, { caseInsensitive: true }) : null;
           const derivedHits = await deps.docWorkspaces.grepDerivedFiles(
             real,
             searchRegex,
@@ -2404,16 +2416,22 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
 
       // PA-121 / PA-188: fd when installed (as pi uses) — .gitignore-aware, so a
       // search is not buried under node_modules — else find, as before.
-      // Support path globs (`**/*.md`, `notes/*.md`), brace expansion (`{a,b}.*`),
-      // and case-insensitive matching identically on both `fd` and `find`.
+      // Stream NUL-delimited paths and filter BEFORE counting so large vaults
+      // (>2,000 notes) never hit an output cap before matching files arrive.
+      const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 200;
+      const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
       const fd = await findExecutableOnPath(['fd', 'fdfind']);
-      const normalizedPattern = namePattern.trim().replace(/\\/g, '/');
-      if (!fd) {
-        const globErr = validateGlobSyntax(normalizedPattern);
-        if (globErr) return `find failed: error parsing glob '${namePattern}': ${globErr}`;
+      const name = fd ? 'fd' : 'find';
+      const normalizedPattern = normalizeGlobSep(namePattern.trim());
+      if (normalizedPattern.startsWith('!')) {
+        return "find_files: negated patterns starting with '!' are not supported; pass a positive glob such as '*.md'.";
       }
+      const compiledFind = compileFilePatternMatcher(normalizedPattern, { caseInsensitive: true });
+      if ('error' in compiledFind) {
+        return `${name} failed: error parsing glob '${namePattern}': ${compiledFind.error}`;
+      }
+      const findMatcher = compiledFind.match;
       const hasSlash = normalizedPattern.includes('/');
-      const findMatcher = compileFilePatternMatcher(normalizedPattern, { caseInsensitive: true });
 
       const buildFdArgs = (): string[] => {
         const base = [
@@ -2442,37 +2460,41 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       };
 
       const buildFindArgs = (): string[] => {
-        const simpleBasename = extractSimpleBasenameGlob(normalizedPattern);
-        return simpleBasename ? ['.', '-iname', simpleBasename, '-print0'] : ['.', '-print0'];
+        // Prune protected metadata and `node_modules` natively in `find` so it
+        // never wastes time descending into them or generating stderr noise.
+        const argsOut = [
+          '.',
+          '(',
+          '-name',
+          '.git',
+          '-o',
+          '-name',
+          '.obsidian',
+          '-o',
+          '-name',
+          '.worktrees',
+          '-o',
+          '-name',
+          '.pocketagent*',
+          '-o',
+          '-name',
+          'node_modules',
+          ')',
+          '-prune',
+          '-o',
+        ];
+        const ipathPre = extractFindIpathPreFilter(normalizedPattern);
+        if (ipathPre) {
+          argsOut.push('-ipath', ipathPre);
+        } else {
+          const simpleBasename = extractSimpleBasenameGlob(normalizedPattern);
+          if (simpleBasename) argsOut.push('-iname', simpleBasename);
+        }
+        argsOut.push('-print0');
+        return argsOut;
       };
 
-      const result = fd
-        ? await runArgvCommand(fd, buildFdArgs(), real, SEARCH_TIMEOUT_MS)
-        : await runArgvCommand('find', buildFindArgs(), real, SEARCH_TIMEOUT_MS);
-      const name = fd ? 'fd' : 'find';
-      if (result.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
       const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
-      const lines = result.stdout
-        .split('\0')
-        .filter((l) => l.length > 0 && l !== '.')
-        .map((l) => l.replace(/^\.\//, ''))
-        .filter((relPosix) => {
-          const fullPath = path.join(real, relPosix);
-          if (!isContained(real, fullPath)) return false;
-          const relParts = path.relative(real, fullPath).split(path.sep).filter(Boolean);
-          if (relParts.some((p) => isProtectedMetadataSegment(p))) return false;
-          if (searchFilter?.hasRelevantWorkspaces && searchFilter.shouldExclude(fullPath)) {
-            return false;
-          }
-          // Enforce full path / brace / negation glob on `find` fallback and on
-          // `fd --full-path` (where `**/notes/*.md` also matches `sub/notes/*.md`).
-          if ((!fd || hasSlash) && !findMatcher(relPosix)) {
-            return false;
-          }
-          return true;
-        })
-        .map((relPosix) => path.join(real, relPosix).replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
-
       const isAllowedStderrPath = (filePart: string): boolean => {
         if (!filePart) return true;
         const parts = filePart.split('/');
@@ -2487,12 +2509,43 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
         return true;
       };
-      const stderrSummary = await summarizeUnreadableStderr(result.stderr, real, isAllowedStderrPath);
-      const hasAccessErr = hasAnyAccessError(result.stderr);
+
+      const streamRes = await streamFindNullCommand(
+        fd ?? 'find',
+        fd ? buildFdArgs() : buildFindArgs(),
+        real,
+        SEARCH_TIMEOUT_MS,
+        {
+          limit,
+          acceptEntry: (rawRel) => {
+            // `fd` appends a trailing `/` on directories; normalize for matching
+            // while preserving the formatted path returned to the caller.
+            const matchRel = rawRel.endsWith('/') ? rawRel.slice(0, -1) : rawRel;
+            if (!matchRel) return null;
+            const fullPath = path.join(real, matchRel);
+            if (!isContained(real, fullPath)) return null;
+            const relParts = path.relative(real, fullPath).split(path.sep).filter(Boolean);
+            if (relParts.some((p) => isProtectedMetadataSegment(p))) return null;
+            if (searchFilter?.hasRelevantWorkspaces && searchFilter.shouldExclude(fullPath)) {
+              return null;
+            }
+            if ((!fd || hasSlash) && !findMatcher(matchRel)) {
+              return null;
+            }
+            const displayPath = rawRel.endsWith('/') ? `${fullPath}/` : fullPath;
+            return displayPath.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+          },
+        },
+      );
+      if (streamRes.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
+
+      const lines = streamRes.lines;
+      const stderrSummary = await summarizeUnreadableStderr(streamRes.stderr, real, isAllowedStderrPath);
+      const hasAccessErr = hasAnyAccessError(streamRes.stderr);
       let accessWarningNote: string | null = null;
-      if (result.code !== 0) {
+      if (streamRes.code !== 0 && !streamRes.stoppedEarly) {
         if (lines.length === 0 && !hasAccessErr) {
-          const safeErr = sanitizeFailureStderr(result.stderr || result.stdout, searchFilter?.hasRelevantWorkspaces ?? false);
+          const safeErr = sanitizeFailureStderr(streamRes.stderr, searchFilter?.hasRelevantWorkspaces ?? false);
           return `${name} failed: ${truncate(safeErr || 'search error', 500)}`;
         }
         if (stderrSummary) {
@@ -2505,14 +2558,12 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (lines.length === 0) {
         return accessWarningNote ? `No files found.\n[${accessWarningNote}]` : 'No files found.';
       }
-      const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 200;
-      const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
       const shown = lines.slice(0, limit);
       const notes: string[] = [];
-      if (lines.length > shown.length) {
+      if (streamRes.stoppedEarly) {
+        notes.push('more files — narrow your search, or raise maxResults');
+      } else if (lines.length > shown.length) {
         notes.push(`${lines.length - shown.length} more — narrow your search`);
-      } else if (result.capped) {
-        notes.push('output capped — narrow your search');
       }
       if (accessWarningNote) notes.push(accessWarningNote);
       const suffix = notes.length > 0 ? `\n[${notes.join('; ')}]` : '';
@@ -5667,17 +5718,27 @@ async function saveFullOutput(output: Buffer, workspacePath: string | null): Pro
  * `truncate`s afterward) so a runaway search cannot hold megabytes of stdout
  * in memory while it fills the caller's own limit.
  */
-/**
- * Validates balanced `[...]` character classes and `{...}` brace groups so the
- * `grep`/`find` fallback reports malformed globs clearly instead of returning a
- * silent zero.
- */
-function validateGlobSyntax(glob: string): string | null {
+const MAX_GLOB_PATTERN_LENGTH = 512;
+const MAX_GLOB_BRACE_EXPANSIONS = 64;
+
+type GlobToken =
+  | { kind: 'star' }
+  | { kind: 'qmark' }
+  | { kind: 'lit'; ch: string }
+  | { kind: 'class'; negated: boolean; chars: Set<string>; ranges: Array<[number, number]> };
+
+// Validates balanced `[...]` character classes and `{...}` brace groups, rejects
+// excessive pattern lengths and `{a..b}` sequence ranges, and expands `{a,b}`
+// brace groups up to `MAX_GLOB_BRACE_EXPANSIONS` total patterns.
+function validateAndExpandGlob(rawGlob: string): { patterns: string[] } | { error: string } {
+  if (rawGlob.length > MAX_GLOB_PATTERN_LENGTH) {
+    return { error: `pattern exceeds maximum length (${MAX_GLOB_PATTERN_LENGTH} characters)` };
+  }
   let inClass = false;
   let classStart = -1;
   let braceDepth = 0;
-  for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i]!;
+  for (let i = 0; i < rawGlob.length; i++) {
+    const ch = rawGlob[i]!;
     if (ch === '\\') {
       i += 1;
       continue;
@@ -5691,20 +5752,245 @@ function validateGlobSyntax(glob: string): string | null {
     if (ch === '[') {
       inClass = true;
       classStart = i;
-      if (glob[i + 1] === '!' || glob[i + 1] === '^') {
+      if (rawGlob[i + 1] === '!' || rawGlob[i + 1] === '^') {
         classStart = i + 1;
         i += 1;
       }
     } else if (ch === '{') {
       braceDepth += 1;
     } else if (ch === '}') {
-      if (braceDepth === 0) return "unmatched closing brace '}'";
+      if (braceDepth === 0) return { error: "unmatched closing brace '}'" };
       braceDepth -= 1;
     }
   }
-  if (inClass) return "unclosed character class; missing ']'";
-  if (braceDepth > 0) return "unclosed brace expansion; missing '}'";
-  return null;
+  if (inClass) return { error: "unclosed character class; missing ']'" };
+  if (braceDepth > 0) return { error: "unclosed brace expansion; missing '}'" };
+
+  const expand = (expr: string): { patterns: string[] } | { error: string } => {
+    // Find the first top-level `{...}` group outside `[...]`.
+    let openIdx = -1;
+    let closeIdx = -1;
+    let depth = 0;
+    let insideClass = false;
+    let cStart = -1;
+    const commaPositions: number[] = [];
+    for (let i = 0; i < expr.length; i++) {
+      const ch = expr[i]!;
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (insideClass) {
+        if (ch === ']' && i > cStart + 1) insideClass = false;
+        continue;
+      }
+      if (ch === '[') {
+        insideClass = true;
+        cStart = i;
+        if (expr[i + 1] === '!' || expr[i + 1] === '^') {
+          cStart = i + 1;
+          i += 1;
+        }
+      } else if (ch === '{') {
+        if (depth === 0) openIdx = i;
+        depth += 1;
+      } else if (ch === ',') {
+        if (depth === 1) commaPositions.push(i);
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (openIdx === -1 || closeIdx === -1) {
+      return { patterns: [expr] };
+    }
+
+    const prefix = expr.slice(0, openIdx);
+    const suffix = expr.slice(closeIdx + 1);
+    const branches: string[] = [];
+    let prev = openIdx + 1;
+    for (const cPos of commaPositions) {
+      branches.push(expr.slice(prev, cPos));
+      prev = cPos + 1;
+    }
+    branches.push(expr.slice(prev, closeIdx));
+
+    // Reject brace range expressions such as `{1..100000}` or `{a..z}`.
+    for (const branch of branches) {
+      if (branch.includes('..')) {
+        return { error: "brace ranges ('..') are not supported" };
+      }
+    }
+
+    const expandedSuffix = expand(suffix);
+    if ('error' in expandedSuffix) return expandedSuffix;
+
+    const out: string[] = [];
+    for (const branch of branches) {
+      const expandedBranch = expand(branch);
+      if ('error' in expandedBranch) return expandedBranch;
+      for (const b of expandedBranch.patterns) {
+        for (const s of expandedSuffix.patterns) {
+          out.push(`${prefix}${b}${s}`);
+          if (out.length > MAX_GLOB_BRACE_EXPANSIONS) {
+            return { error: `too many brace expansions (limit ${MAX_GLOB_BRACE_EXPANSIONS})` };
+          }
+        }
+      }
+    }
+    return { patterns: out };
+  };
+
+  return expand(rawGlob);
+}
+
+function compileSegmentTokens(segment: string, ci: boolean): GlobToken[] {
+  const codePoints = Array.from(segment);
+  const tokens: GlobToken[] = [];
+  for (let i = 0; i < codePoints.length; i++) {
+    const ch = codePoints[i]!;
+    if (ch === '\\' && i + 1 < codePoints.length) {
+      const next = codePoints[++i]!;
+      tokens.push({ kind: 'lit', ch: ci ? next.toLowerCase() : next });
+    } else if (ch === '*') {
+      // Collapse consecutive `*` runs (`**`, `***`) inside a single segment into one.
+      if (tokens[tokens.length - 1]?.kind !== 'star') {
+        tokens.push({ kind: 'star' });
+      }
+    } else if (ch === '?') {
+      tokens.push({ kind: 'qmark' });
+    } else if (ch === '[') {
+      let j = i + 1;
+      let negated = false;
+      if (codePoints[j] === '!' || codePoints[j] === '^') {
+        negated = true;
+        j += 1;
+      }
+      const chars = new Set<string>();
+      const ranges: Array<[number, number]> = [];
+      const contentStart = j;
+      while (j < codePoints.length && !(codePoints[j] === ']' && j > contentStart)) {
+        let cur = codePoints[j]!;
+        if (cur === '\\' && j + 1 < codePoints.length) {
+          cur = codePoints[++j]!;
+        }
+        const curNorm = ci ? cur.toLowerCase() : cur;
+        if (codePoints[j + 1] === '-' && j + 2 < codePoints.length && codePoints[j + 2] !== ']') {
+          j += 2;
+          let endCh = codePoints[j]!;
+          if (endCh === '\\' && j + 1 < codePoints.length) {
+            endCh = codePoints[++j]!;
+          }
+          const endNorm = ci ? endCh.toLowerCase() : endCh;
+          const lo = curNorm.codePointAt(0)!;
+          const hi = endNorm.codePointAt(0)!;
+          if (lo <= hi) ranges.push([lo, hi]);
+          else ranges.push([hi, lo]);
+        } else {
+          chars.add(curNorm);
+        }
+        j += 1;
+      }
+      tokens.push({ kind: 'class', negated, chars, ranges });
+      i = j;
+    } else {
+      tokens.push({ kind: 'lit', ch: ci ? ch.toLowerCase() : ch });
+    }
+  }
+  return tokens;
+}
+
+function matchSingleGlobToken(tok: GlobToken, ch: string): boolean {
+  if (tok.kind === 'qmark') return true;
+  if (tok.kind === 'lit') return tok.ch === ch;
+  if (tok.kind === 'class') {
+    let hit = tok.chars.has(ch);
+    if (!hit && tok.ranges.length > 0) {
+      const cp = ch.codePointAt(0)!;
+      for (const [lo, hi] of tok.ranges) {
+        if (cp >= lo && cp <= hi) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    return tok.negated ? !hit : hit;
+  }
+  return false;
+}
+
+// Guaranteed O(|tokens| * |chars|) two-pointer wildcard matcher — dot-aware,
+// Unicode code-point aware, and completely immune to regex backtracking.
+function matchSegmentTokens(tokens: readonly GlobToken[], chars: readonly string[]): boolean {
+  let ti = 0;
+  let ci = 0;
+  let starTi = -1;
+  let starCi = -1;
+  while (ci < chars.length) {
+    const tok = tokens[ti];
+    if (tok && tok.kind === 'star') {
+      starTi = ti;
+      starCi = ci;
+      ti += 1;
+    } else if (tok && matchSingleGlobToken(tok, chars[ci]!)) {
+      ti += 1;
+      ci += 1;
+    } else if (starTi !== -1) {
+      ti = starTi + 1;
+      starCi += 1;
+      ci = starCi;
+    } else {
+      return false;
+    }
+  }
+  while (ti < tokens.length && tokens[ti]!.kind === 'star') {
+    ti += 1;
+  }
+  return ti === tokens.length;
+}
+
+// Guaranteed O(|patSegs| * |pathSegs|) two-pointer path matcher where `null`
+// represents a `**` segment matching zero or more path segments (including dot-dirs).
+function matchPathSegments(
+  patSegs: readonly (readonly GlobToken[] | null)[],
+  pathSegs: readonly string[],
+  ci: boolean,
+): boolean {
+  let pi = 0;
+  let si = 0;
+  let starPi = -1;
+  let starSi = -1;
+  while (si < pathSegs.length) {
+    const pSeg = patSegs[pi];
+    if (pSeg === null) {
+      starPi = pi;
+      starSi = si;
+      pi += 1;
+    } else if (
+      pSeg !== undefined &&
+      matchSegmentTokens(pSeg, Array.from(ci ? pathSegs[si]!.toLowerCase() : pathSegs[si]!))
+    ) {
+      pi += 1;
+      si += 1;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      starSi += 1;
+      si = starSi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < patSegs.length && patSegs[pi] === null) {
+    pi += 1;
+  }
+  return pi === patSegs.length;
+}
+
+function normalizeGlobSep(value: string): string {
+  return process.platform === 'win32' ? value.replace(/\\/g, '/') : value;
 }
 
 /**
@@ -5714,7 +6000,7 @@ function validateGlobSyntax(glob: string): string | null {
  * are enforced accurately by `compileFilePatternMatcher`).
  */
 function extractSimpleBasenameGlob(rawGlob: string): string | null {
-  let pattern = rawGlob.trim().replace(/\\/g, '/');
+  let pattern = normalizeGlobSep(rawGlob.trim());
   if (!pattern || pattern.startsWith('!')) return null;
   pattern = pattern.replace(/^\.\//, '').replace(/^\/+/, '');
   const lastSeg = pattern.split('/').pop() ?? '';
@@ -5724,37 +6010,222 @@ function extractSimpleBasenameGlob(rawGlob: string): string | null {
   return lastSeg;
 }
 
-// Compiles an `rg --glob`-compatible path/basename matcher using Node >=22's
-// `path.posix.matchesGlob`:
-// - Leading `!` negates the match (e.g. `!*.txt`).
+// Builds a conservative native `find -ipath` pre-filter when `rawGlob` contains
+// a path prefix without braces or character classes (e.g. `Daily/*.md` -> `./Daily/*.md`,
+// `**/Daily/*.md` -> `*/Daily/*.md`, `notes/**/*.md` -> `./notes/*.md`).
+// Because `find -ipath` treats `*` as matching `/`, this never drops real matches
+// while skipping unrelated subtrees natively in `find`.
+function extractFindIpathPreFilter(rawGlob: string): string | null {
+  const pattern = normalizeGlobSep(rawGlob.trim());
+  if (!pattern || pattern.startsWith('!') || !pattern.includes('/') || /[{}[\]]/.test(pattern)) {
+    return null;
+  }
+  const clean = pattern.replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!clean || clean === '**' || clean === '**/*' || (clean.startsWith('**/') && !clean.slice(3).includes('/'))) {
+    return null;
+  }
+  let ipath: string;
+  if (clean.startsWith('**/')) {
+    ipath = `*/${clean.slice(3)}`;
+  } else {
+    ipath = `./${clean}`;
+  }
+  // Collapse repeated `/**/` segments and `**` runs into `*` (matches 0+ segments in `find -ipath`).
+  ipath = ipath.replace(/(?:\/\*\*+)+\//g, '/*').replace(/\*\*+/g, '*');
+  return ipath;
+}
+
+// Compiles a dot-aware, linear-time, `rg --glob`-compatible matcher once per call:
+// - Leading `!` negates the match (e.g. `!*.txt` excludes `.hidden.txt` too).
 // - Patterns without `/` (e.g. `*.md`, `five.txt`, `{a,b}.*`) match the basename
-//   anywhere in the tree, matching `rg --glob` semantics.
-// - Patterns with `/` (e.g. `**/*.md`, `notes/**/*.md`, `notes/*.md`, `/a.md`,
-//   `{notes,other}/*.md`) match the normalized relative POSIX path from the search root.
+//   anywhere in the tree (including dotfiles like `.hidden.md`).
+// - Patterns with `/` (including `./a.md`, `/a.md`, `**/*.yml`, `notes/**/*.md`,
+//   `{notes,other}/*.md`) match the normalized relative POSIX path from the search
+//   root (including dot-directories like `.github/workflows/ci.yml`).
 function compileFilePatternMatcher(
   rawGlob: string,
   opts?: { caseInsensitive?: boolean },
-): (relPosixPath: string) => boolean {
-  let pattern = rawGlob.trim().replace(/\\/g, '/');
+): { match: (relPosixPath: string) => boolean } | { error: string } {
+  let pattern = normalizeGlobSep(rawGlob.trim());
   let negated = false;
   if (pattern.startsWith('!')) {
     negated = true;
     pattern = pattern.slice(1);
   }
-  pattern = pattern.replace(/^\.\//, '');
-  const anchored = pattern.startsWith('/');
-  if (anchored) pattern = pattern.replace(/^\/+/, '');
-  const matchBasenameOnly = !anchored && !pattern.includes('/');
-  const ci = opts?.caseInsensitive === true;
-  const effectivePattern = ci ? pattern.toLowerCase() : pattern;
+  const expanded = validateAndExpandGlob(pattern);
+  if ('error' in expanded) return expanded;
 
-  return (relPosixPath: string): boolean => {
-    const cleanRel = relPosixPath.replace(/\\/g, '/').replace(/^\.\//, '');
-    const target = matchBasenameOnly ? path.posix.basename(cleanRel) : cleanRel;
-    const candidate = ci ? target.toLowerCase() : target;
-    const matched = path.posix.matchesGlob(candidate, effectivePattern);
-    return negated ? !matched : matched;
+  const ci = opts?.caseInsensitive === true;
+  type CompiledBranch =
+    | { basenameOnly: true; tokens: GlobToken[] }
+    | { basenameOnly: false; segs: Array<GlobToken[] | null> };
+
+  const branches: CompiledBranch[] = [];
+  for (const branch of expanded.patterns) {
+    // Check `hadSlash` BEFORE stripping `./` so `./a.md` stays anchored to the
+    // search root (matching `rg --glob '/a.md'`).
+    const hadSlash = branch.includes('/');
+    const clean = branch.replace(/^\.\//, '').replace(/^\/+/, '');
+    if (!hadSlash) {
+      branches.push({ basenameOnly: true, tokens: compileSegmentTokens(clean, ci) });
+    } else {
+      const segs: Array<GlobToken[] | null> = [];
+      for (const seg of clean.split('/')) {
+        if (seg === '**' || /^\*\*+$/.test(seg)) {
+          if (segs[segs.length - 1] !== null) segs.push(null);
+        } else {
+          segs.push(compileSegmentTokens(seg, ci));
+        }
+      }
+      branches.push({ basenameOnly: false, segs });
+    }
+  }
+
+  return {
+    match: (relPosixPath: string): boolean => {
+      const cleanRel = normalizeGlobSep(relPosixPath).replace(/^\.\//, '');
+      let matched = false;
+      for (const b of branches) {
+        if (b.basenameOnly) {
+          const base = path.posix.basename(cleanRel);
+          if (matchSegmentTokens(b.tokens, Array.from(ci ? base.toLowerCase() : base))) {
+            matched = true;
+            break;
+          }
+        } else {
+          if (matchPathSegments(b.segs, cleanRel.split('/'), ci)) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      return negated ? !matched : matched;
+    },
   };
+}
+
+const MAX_FIND_ENTRY_BYTES = 16 * 1024;
+
+/**
+ * Streams NUL-delimited `fd --print0` / `find -print0` paths, applying exclusion
+ * and glob filters BEFORE counting so large vaults never hit a raw stdout cap
+ * before real matches arrive, and stops the child early once `limit + 1` matches
+ * are collected.
+ */
+function streamFindNullCommand(
+  bin: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  opts: {
+    limit: number;
+    acceptEntry: (rawRel: string) => string | null;
+  },
+): Promise<{ lines: string[]; stoppedEarly: boolean; stderr: string; code: number | null; timedOut: boolean }> {
+  const stderrCap = MAX_TOOL_RESULT_CHARS * 2;
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(bin, args, { cwd, env: buildChildEnv({ cwd }) });
+    } catch (err) {
+      resolve({
+        lines: [],
+        stoppedEarly: false,
+        stderr: `Could not start ${bin}: ${(err as Error).message}`,
+        code: null,
+        timedOut: false,
+      });
+      return;
+    }
+
+    const lines: string[] = [];
+    let stoppedEarly = false;
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    let entryChunks: Buffer[] = [];
+    let entryBytes = 0;
+    let entryOversized = false;
+
+    const flushEntry = (): void => {
+      if (!stoppedEarly && !entryOversized && entryBytes > 0) {
+        const raw = Buffer.concat(entryChunks, entryBytes).toString('utf8');
+        if (raw && raw !== '.') {
+          const rel = raw.replace(/^\.\//, '');
+          if (rel && rel !== '.') {
+            const accepted = opts.acceptEntry(rel);
+            if (accepted !== null) {
+              lines.push(accepted);
+              if (lines.length > opts.limit && !stoppedEarly) {
+                stoppedEarly = true;
+                child.kill('SIGTERM');
+                child.stdout?.destroy();
+              }
+            }
+          }
+        }
+      }
+      entryChunks = [];
+      entryBytes = 0;
+      entryOversized = false;
+    };
+
+    const appendEntryBytes = (seg: Buffer): void => {
+      if (seg.length === 0 || entryOversized || stoppedEarly) return;
+      if (entryBytes + seg.length <= MAX_FIND_ENTRY_BYTES) {
+        entryChunks.push(seg);
+        entryBytes += seg.length;
+      } else {
+        entryOversized = true;
+        entryChunks = [];
+        entryBytes = 0;
+      }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stoppedEarly) return;
+      let start = 0;
+      while (start < chunk.length && !stoppedEarly) {
+        const nul = chunk.indexOf(0x00, start);
+        if (nul === -1) {
+          appendEntryBytes(chunk.subarray(start));
+          break;
+        }
+        appendEntryBytes(chunk.subarray(start, nul));
+        flushEntry();
+        start = nul + 1;
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < stderrCap) stderr += chunk.toString('utf8');
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+
+    const finalize = (code: number | null, errText?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!stoppedEarly && entryBytes > 0) {
+        flushEntry();
+      }
+      resolve({
+        lines,
+        stoppedEarly,
+        stderr: errText ?? stderr,
+        code,
+        timedOut,
+      });
+    };
+
+    child.on('error', (err) => finalize(null, stderr || err.message));
+    child.on('close', (code) => finalize(code));
+  });
 }
 
 const ACCESS_ERROR_LINE_RE =
@@ -6458,77 +6929,6 @@ function streamGrepNullCommand(
 
     child.on('error', (err) => markClosed(null, stderr || err.message));
     child.on('close', (code) => markClosed(code));
-  });
-}
-
-function runArgvCommand(
-  bin: string,
-  args: string[],
-  cwd: string,
-  timeoutMs: number,
-  captureCap = MAX_TOOL_RESULT_CHARS * 2,
-): Promise<{ stdout: string; stdoutBuf: Buffer; capped: boolean; stderr: string; code: number | null; timedOut: boolean }> {
-  const stderrCap = MAX_TOOL_RESULT_CHARS * 2;
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = spawn(bin, args, { cwd, env: buildChildEnv({ cwd }) });
-    } catch (err) {
-      resolve({
-        stdout: '',
-        stdoutBuf: Buffer.alloc(0),
-        capped: false,
-        stderr: `Could not start ${bin}: ${(err as Error).message}`,
-        code: null,
-        timedOut: false,
-      });
-      return;
-    }
-
-    const stdoutChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let capped = false;
-    let stderr = '';
-    let timedOut = false;
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdoutBytes < captureCap) {
-        const remaining = captureCap - stdoutBytes;
-        const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
-        stdoutChunks.push(slice);
-        stdoutBytes += slice.length;
-        if (chunk.length > remaining) capped = true;
-      } else {
-        capped = true;
-      }
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length < stderrCap) stderr += chunk.toString('utf8');
-    });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, timeoutMs);
-
-    const finalize = (code: number | null, errText?: string): void => {
-      clearTimeout(timer);
-      const stdoutBuf = stdoutChunks.length > 0 ? Buffer.concat(stdoutChunks, stdoutBytes) : Buffer.alloc(0);
-      resolve({
-        stdout: stdoutBuf.toString('utf8'),
-        stdoutBuf,
-        capped,
-        stderr: errText ?? stderr,
-        code,
-        timedOut,
-      });
-    };
-
-    child.on('error', (err) => {
-      finalize(null, stderr || err.message);
-    });
-    child.on('close', (code) => {
-      finalize(code);
-    });
   });
 }
 

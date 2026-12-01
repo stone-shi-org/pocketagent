@@ -2234,4 +2234,198 @@ describe('Notes Vaults (PA-188)', () => {
       }
     }
   });
+
+  it('matches dotfiles/dotdirs, streams large 2,000+ note vaults in find_files without false zero, and guards against pathological globs (Round-11)', async () => {
+    // Vault named `notes` to also exercise the `fd --full-path` parent-name repro!
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Round11 Large Vault',
+      parentDir: rootsDir,
+      folderName: 'notes',
+    });
+    expect(createRes.statusCode).toBe(201);
+    const vault = createRes.json<NoteVaultInfo>();
+    await t.context.workspaces.add(rootsDir);
+
+    // 1. Dotfiles & dot-directories (`.github/workflows/ci.yml`, `.hidden.md`, `notes/.draft.md`, `.github/z.md`)
+    //    plus protected `.obsidian/app.json`, `./a.md` vs `sub/a.md` anchoring, and Unicode `é.md`.
+    fs.mkdirSync(path.join(vault.path, '.github', 'workflows'), { recursive: true });
+    fs.mkdirSync(path.join(vault.path, '.obsidian'), { recursive: true });
+    fs.mkdirSync(path.join(vault.path, 'notes'), { recursive: true });
+    fs.mkdirSync(path.join(vault.path, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, '.github', 'workflows', 'ci.yml'), 'R11_DOT ci.yml\n');
+    fs.writeFileSync(path.join(vault.path, '.github', 'z.md'), 'R11_DOT github/z.md\n');
+    fs.writeFileSync(path.join(vault.path, '.hidden.md'), 'R11_DOT hidden.md\n');
+    fs.writeFileSync(path.join(vault.path, '.obsidian', 'app.json'), '{"R11_DOT":"SECRET_OBSIDIAN"}\n');
+    fs.writeFileSync(path.join(vault.path, 'notes', '.draft.md'), 'R11_DOT notes/.draft.md\n');
+    fs.writeFileSync(path.join(vault.path, 'notes', 'inner.md'), 'R11_DOT notes/inner.md\n');
+    fs.writeFileSync(path.join(vault.path, 'a.md'), 'R11_ANCHOR root a.md\n');
+    fs.writeFileSync(path.join(vault.path, 'sub', 'a.md'), 'R11_ANCHOR sub a.md\n');
+    fs.writeFileSync(path.join(vault.path, 'é.md'), 'R11_UNICODE e-acute\n');
+    fs.writeFileSync(path.join(vault.path, `${'a'.repeat(120)}.md`), 'R11_BACKTRACK\n');
+
+    // 2. Realistic 2,030-note vault: 2,000 Archive notes (>40 KB raw paths!) + 30 Daily notes.
+    fs.mkdirSync(path.join(vault.path, 'Archive'), { recursive: true });
+    fs.mkdirSync(path.join(vault.path, 'Daily'), { recursive: true });
+    for (let i = 0; i < 2_000; i++) {
+      fs.writeFileSync(path.join(vault.path, 'Archive', `archive-note-${String(i).padStart(4, '0')}.md`), 'archive\n');
+    }
+    for (let i = 0; i < 30; i++) {
+      fs.writeFileSync(path.join(vault.path, 'Daily', `2026-01-${String(i + 1).padStart(2, '0')}.md`), 'daily\n');
+    }
+
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chat = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Round11 Chat',
+      docWorkspaceId: vault.id,
+    });
+    const toolDeps = depsForVault(t, vault, {
+      workspaceId: plannerWs.id,
+      plannerChatId: chat.id,
+      plannerTurnId: 'turn-r11-1',
+    });
+
+    const assertRound11 = async (): Promise<void> => {
+      // Should Fix #1: Dot-paths matched across every engine while metadata stays hidden!
+      const findYml = await runTool('find_files', { path: vault.path, namePattern: '**/*.yml' }, toolDeps);
+      expect(findYml.isError).toBe(false);
+      expect(findYml.output).toContain(path.join(vault.path, '.github', 'workflows', 'ci.yml'));
+
+      for (const fp of ['*.md', '*', '**']) {
+        const gDot = await runTool(
+          'grep_files',
+          { path: vault.path, pattern: 'R11_DOT', filePattern: fp },
+          toolDeps,
+        );
+        expect(gDot.isError).toBe(false);
+        expect(gDot.output).toContain('R11_DOT hidden.md');
+        expect(gDot.output).toContain('R11_DOT notes/.draft.md');
+        expect(gDot.output).toContain('R11_DOT github/z.md');
+        expect(gDot.output).not.toContain('SECRET_OBSIDIAN');
+        expect(gDot.output).not.toContain('.obsidian');
+      }
+
+      const gNegMd = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'R11_DOT', filePattern: '!*.md' },
+        toolDeps,
+      );
+      expect(gNegMd.isError).toBe(false);
+      expect(gNegMd.output).toContain('R11_DOT ci.yml');
+      expect(gNegMd.output).not.toContain('R11_DOT hidden.md');
+      expect(gNegMd.output).not.toContain('R11_DOT notes/.draft.md');
+      expect(gNegMd.output).not.toContain('SECRET_OBSIDIAN');
+
+      const fMetaBlocked = await runTool(
+        'find_files',
+        { path: vault.path, namePattern: '{.git,.obsidian}/**' },
+        toolDeps,
+      );
+      expect(fMetaBlocked.output).toBe('No files found.');
+
+      // Should Fix #2: Large 2,030-note vault + vault folder named `notes` never returns false "No files found."
+      for (const np of ['Daily/*.md', '**/Daily/*.md']) {
+        const fDaily = await runTool('find_files', { path: vault.path, namePattern: np }, toolDeps);
+        expect(fDaily.isError).toBe(false);
+        expect(fDaily.output).toContain(path.join(vault.path, 'Daily', '2026-01-01.md'));
+        expect(fDaily.output).toContain(path.join(vault.path, 'Daily', '2026-01-30.md'));
+      }
+
+      const fParentDaily = await runTool('find_files', { path: rootsDir, namePattern: 'notes/Daily/*.md' }, toolDeps);
+      expect(fParentDaily.isError).toBe(false);
+      expect(fParentDaily.output).toContain(path.join(vault.path, 'Daily', '2026-01-01.md'));
+      expect(fParentDaily.output).toContain(path.join(vault.path, 'Daily', '2026-01-30.md'));
+
+      const fNotesInsideNotesRoot = await runTool(
+        'find_files',
+        { path: vault.path, namePattern: 'notes/*.md' },
+        toolDeps,
+      );
+      expect(fNotesInsideNotesRoot.isError).toBe(false);
+      expect(fNotesInsideNotesRoot.output).toContain(path.join(vault.path, 'notes', 'inner.md'));
+      expect(fNotesInsideNotesRoot.output).not.toContain(path.join(vault.path, 'a.md'));
+
+      const fBraceSingle = await runTool('find_files', { path: vault.path, namePattern: '*.{md}' }, toolDeps);
+      expect(fBraceSingle.isError).toBe(false);
+      expect(fBraceSingle.output).not.toBe('No files found.');
+      expect(fBraceSingle.output).toContain('more files');
+
+      // Should Fix #3: Pathological globs fail fast with clear error or finish in linear time!
+      const t0 = Date.now();
+      const rangeBomb = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'R11_DOT', filePattern: '{1..100000}.md' },
+        toolDeps,
+      );
+      expect(rangeBomb.output).toMatch(/failed:/);
+      const braceBomb = await runTool(
+        'find_files',
+        { path: vault.path, namePattern: `${'{a,b}'.repeat(17)}.md` },
+        toolDeps,
+      );
+      expect(braceBomb.output).toMatch(/failed:/);
+      const longBomb = await runTool(
+        'find_files',
+        { path: vault.path, namePattern: `${'a'.repeat(600)}.md` },
+        toolDeps,
+      );
+      expect(longBomb.output).toMatch(/failed:/);
+      const backtrackPattern = `${'*a'.repeat(15)}b`;
+      const backtrackFindRes = await runTool(
+        'find_files',
+        { path: vault.path, namePattern: backtrackPattern },
+        toolDeps,
+      );
+      expect(backtrackFindRes.output).toBe('No files found.');
+      const backtrackGrepRes = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'R11_BACKTRACK', filePattern: backtrackPattern },
+        toolDeps,
+      );
+      expect(backtrackGrepRes.output).toBe('No matches found.');
+      expect(Date.now() - t0).toBeLessThan(3_000);
+
+      // Nits: `!` refused in `find_files`, `./a.md` anchored to root on all four engines!
+      const negFind = await runTool('find_files', { path: vault.path, namePattern: '!*.md' }, toolDeps);
+      expect(negFind.output).toContain('not supported');
+
+      const anchoredFind = await runTool('find_files', { path: vault.path, namePattern: './a.md' }, toolDeps);
+      expect(anchoredFind.output).toContain(path.join(vault.path, 'a.md'));
+      expect(anchoredFind.output).not.toContain(path.join(vault.path, 'sub', 'a.md'));
+
+      const anchoredGrep = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'R11_ANCHOR', filePattern: './a.md' },
+        toolDeps,
+      );
+      expect(anchoredGrep.output).toContain('R11_ANCHOR root a.md');
+      expect(anchoredGrep.output).not.toContain('R11_ANCHOR sub a.md');
+
+      const unicodeLiteral = await runTool('find_files', { path: vault.path, namePattern: 'é.md' }, toolDeps);
+      expect(unicodeLiteral.output).toContain(path.join(vault.path, 'é.md'));
+    };
+
+    // Test with `rg` / `fd`:
+    await assertRound11();
+
+    // Test with `grep` / `find` fallback (Docker production path!):
+    const binNoRgFd = path.join(fixtureDir, 'bin-no-rg-fd-r11');
+    fs.mkdirSync(binNoRgFd, { recursive: true });
+    const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
+    const findBin = ['/usr/bin/find', '/bin/find'].find((p) => fs.existsSync(p));
+    if (grepBin && findBin) {
+      fs.symlinkSync(grepBin, path.join(binNoRgFd, 'grep'));
+      fs.symlinkSync(findBin, path.join(binNoRgFd, 'find'));
+      const origPath = process.env.PATH;
+      process.env.PATH = binNoRgFd;
+      resetExecutableCacheForTests();
+      try {
+        await assertRound11();
+      } finally {
+        process.env.PATH = origPath;
+        resetExecutableCacheForTests();
+      }
+    }
+  });
 });
