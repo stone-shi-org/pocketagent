@@ -878,7 +878,7 @@ async function resolveExistingPathWithin(deps: PlannerToolDeps, requested: strin
   if (!isWithinTrustedRoot(deps, real)) {
     throw new Error(`${requested} is outside every project workspace and every planner workspace.`);
   }
-  if (deps.docWorkspaces?.isProtectedPath(real, deps.docWorkspaceId)) {
+  if (deps.docWorkspaces?.isProtectedPath(real)) {
     throw new Error(`Access to protected workspace metadata path is not allowed: ${requested}`);
   }
   return real;
@@ -937,7 +937,7 @@ async function resolveCreatablePath(deps: PlannerToolDeps, requested: string): P
   if (!isWithinTrustedRoot(deps, finalTarget)) {
     throw new Error(`${requested} is outside every project workspace and every planner workspace.`);
   }
-  if (deps.docWorkspaces?.isProtectedPath(finalTarget, deps.docWorkspaceId)) {
+  if (deps.docWorkspaces?.isProtectedPath(finalTarget)) {
     throw new Error(`Access to protected workspace metadata path is not allowed: ${requested}`);
   }
   return finalTarget;
@@ -1539,15 +1539,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       // document workspace, serve its derived text (checked for freshness on access)
       // paged like a text file, with location markers and sheet_read guidance.
       if (deps.docWorkspaces) {
-        const docResult = await deps.docWorkspaces.readDocumentForTool(
-          real,
-          {
-            offset: typeof args.offset === 'number' ? args.offset : undefined,
-            limit: typeof args.limit === 'number' ? args.limit : undefined,
-            chatId: deps.plannerChatId ?? undefined,
-          },
-          deps.docWorkspaceId,
-        );
+        const docResult = await deps.docWorkspaces.readDocumentForTool(real, {
+          offset: typeof args.offset === 'number' ? args.offset : undefined,
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+          chatId: deps.plannerChatId ?? undefined,
+        });
         if (docResult !== null) return docResult;
       }
       if (stat.size > MAX_READ_FILE_TOTAL_BYTES) {
@@ -1570,7 +1566,6 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const tracked = await deps.docWorkspaces.trackFileReadForTool(
           real,
           deps.plannerChatId ?? undefined,
-          deps.docWorkspaceId,
         );
         if (tracked) {
           return {
@@ -2146,7 +2141,20 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         // build output stop drowning real matches), skips binary files, and
         // much faster on a large tree.
         bin = rg;
-        argv = ['--line-number', '--no-heading', '--color=never', '--hidden', '--glob', '!.git'];
+        argv = [
+          '--line-number',
+          '--no-heading',
+          '--color=never',
+          '--hidden',
+          '--glob',
+          '!.git',
+          '--glob',
+          '!.obsidian',
+          '--glob',
+          '!.worktrees',
+          '--glob',
+          '!.pocketagent*',
+        ];
         if (args.caseInsensitive === true) argv.push('--ignore-case');
         if (args.literal === true) argv.push('--fixed-strings');
         if (glob) argv.push('--glob', glob);
@@ -2157,7 +2165,17 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         // never something an LLM can usefully act on, and it risks smuggling
         // non-UTF8 bytes into the tool result.
         bin = 'grep';
-        argv = ['-r', '-n', '-I'];
+        argv = [
+          '-r',
+          '-n',
+          '-I',
+          '--exclude-dir=.git',
+          '--exclude-dir=.obsidian',
+          '--exclude-dir=.worktrees',
+          '--exclude-dir=.pocketagent*',
+          '--exclude-dir=node_modules',
+          '--exclude=.pocketagent*',
+        ];
         if (args.caseInsensitive === true) argv.push('-i');
         if (args.literal === true) argv.push('-F');
         if (glob) argv.push(`--include=${glob}`);
@@ -2177,15 +2195,26 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const limit = Math.min(MAX_SEARCH_RESULTS, Math.max(1, rawLimit));
       let lines = result.stdout.split('\n').filter((l) => l.length > 0);
 
-      // PA-142: When searching inside a document workspace, filter out ignored lock/swap
-      // files and also search the derived text of PDF, docx, xlsx, and pptx documents.
-      if (deps.docWorkspaces && deps.docWorkspaces.findContainingWorkspace(real, deps.docWorkspaceId)) {
+      // PA-142 / PA-188: When searching inside any registered document workspace
+      // or notes vault (even cross-workspace from another chat), filter out
+      // ignored/protected metadata paths and also search derived document text.
+      const grepDocMatch = deps.docWorkspaces?.findContainingWorkspace(real) ?? null;
+      if (deps.docWorkspaces && grepDocMatch) {
         lines = lines.filter((line) => {
-          const colonIdx = line.indexOf(':');
-          if (colonIdx <= 0) return true;
-          const filePart = line.slice(0, colonIdx).replace(/^\.\//, '');
+          if (line === '--') return true;
+          const m = /^(?:\.\/)?(.+?)(?::\d+:|-\d+-)/.exec(line);
+          let filePart: string | null = m?.[1] ?? null;
+          if (!filePart) {
+            const colonIdx = line.indexOf(':');
+            if (colonIdx > 0) filePart = line.slice(0, colonIdx).replace(/^\.\//, '');
+          }
+          if (!filePart) return true;
           const parts = filePart.split('/');
-          return !parts.some((p) => isIgnoredEntryName(p));
+          if (parts.some((p) => isIgnoredEntryName(p))) return false;
+          const fullLinePath = path.join(real, filePart);
+          if (deps.docWorkspaces!.isProtectedPath(fullLinePath)) return false;
+          if (deps.docWorkspaces!.isIgnoredInWorkspace(fullLinePath)) return false;
+          return true;
         });
         try {
           const flags = args.caseInsensitive === true ? 'i' : '';
@@ -2207,7 +2236,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             searchRegex,
             globMatcher,
             MAX_SEARCH_RESULTS,
-            deps.docWorkspaceId,
+            grepDocMatch.workspace.id,
           );
           lines.push(...derivedHits);
         } catch {
@@ -2268,7 +2297,23 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const result = fd
         ? await runArgvCommand(
             fd,
-            ['--glob', '--ignore-case', '--hidden', '--exclude', '.git', '--color=never', '--', namePattern, '.'],
+            [
+              '--glob',
+              '--ignore-case',
+              '--hidden',
+              '--exclude',
+              '.git',
+              '--exclude',
+              '.obsidian',
+              '--exclude',
+              '.worktrees',
+              '--exclude',
+              '.pocketagent*',
+              '--color=never',
+              '--',
+              namePattern,
+              '.',
+            ],
             real,
             SEARCH_TIMEOUT_MS,
           )
@@ -2277,7 +2322,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (result.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
       if (result.code !== 0) return `${name} failed: ${truncate(result.stderr || result.stdout, 500)}`;
       const inDocWorkspace = Boolean(
-        deps.docWorkspaces && deps.docWorkspaces.findContainingWorkspace(real, deps.docWorkspaceId),
+        deps.docWorkspaces && deps.docWorkspaces.findContainingWorkspace(real),
       );
       const lines = result.stdout
         .split('\n')
@@ -2287,7 +2332,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           if (!inDocWorkspace || !deps.docWorkspaces) return true;
           const relParts = path.relative(real, fullPath).split(path.sep).filter(Boolean);
           if (relParts.some((p) => isIgnoredEntryName(p))) return false;
-          return !deps.docWorkspaces.isIgnoredInWorkspace(fullPath, deps.docWorkspaceId);
+          if (deps.docWorkspaces.isProtectedPath(fullPath)) return false;
+          return !deps.docWorkspaces.isIgnoredInWorkspace(fullPath);
         });
       if (lines.length === 0) return 'No files found.';
       const rawLimit = typeof args.maxResults === 'number' ? Math.round(args.maxResults) : 200;
@@ -2325,14 +2371,15 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (!stat.isDirectory()) return { content: `${requested} is not a directory.`, isError: true };
       const rawEntries = await fs.readdir(real, { withFileTypes: true });
       const inDocWorkspace = Boolean(
-        deps.docWorkspaces && deps.docWorkspaces.findContainingWorkspace(real, deps.docWorkspaceId),
+        deps.docWorkspaces && deps.docWorkspaces.findContainingWorkspace(real),
       );
       const entries = inDocWorkspace
-        ? rawEntries.filter(
-            (e) =>
-              !isIgnoredEntryName(e.name) &&
-              !deps.docWorkspaces?.isIgnoredInWorkspace(path.join(real, e.name), deps.docWorkspaceId),
-          )
+        ? rawEntries.filter((e) => {
+            if (isIgnoredEntryName(e.name)) return false;
+            const entryAbs = path.join(real, e.name);
+            if (deps.docWorkspaces?.isProtectedPath(entryAbs)) return false;
+            return !deps.docWorkspaces?.isIgnoredInWorkspace(entryAbs);
+          })
         : rawEntries;
       if (entries.length === 0) return '(empty directory)';
       const names = entries
@@ -2944,6 +2991,21 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return { content: `${requested} is outside every project workspace and every planner workspace.`, isError: true };
       }
       const target = path.join(realParent, path.basename(absolute));
+      let existingReal: string | null = null;
+      try {
+        existingReal = await fs.realpath(target);
+      } catch {
+        // Target does not exist yet (or is a broken symlink).
+      }
+      if (existingReal !== null && !isWithinTrustedRoot(deps, existingReal)) {
+        return { content: `${requested} is outside every project workspace and every planner workspace.`, isError: true };
+      }
+      if (
+        deps.docWorkspaces?.isProtectedPath(target) ||
+        (existingReal !== null && deps.docWorkspaces?.isProtectedPath(existingReal))
+      ) {
+        return { content: `Access to protected workspace metadata path is not allowed: ${requested}`, isError: true };
+      }
       const runWrite = async (): Promise<string | { content: string; isError: boolean }> => {
         const existing = await fs.stat(target).catch(() => null);
         if (existing?.isDirectory()) return { content: `${requested} is a directory, not a file.`, isError: true };
@@ -2951,7 +3013,6 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           ? await deps.docWorkspaces.checkBaseVersionAndSnapshot(target, {
               chatId: deps.plannerChatId,
               baseVersion,
-              restrictedWorkspaceId: deps.docWorkspaceId,
             })
           : null;
         await fs.writeFile(target, content, 'utf8');
@@ -2968,7 +3029,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       };
       try {
         return deps.docWorkspaces
-          ? await deps.docWorkspaces.withFileMutationLock(target, deps.docWorkspaceId, runWrite)
+          ? await deps.docWorkspaces.withFileMutationLock(target, undefined, runWrite)
           : await runWrite();
       } catch (err) {
         if (err instanceof Error && err.name === 'DocWorkspaceConflictError') {
@@ -3044,7 +3105,6 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             snapshot = await deps.docWorkspaces.checkBaseVersionAndSnapshot(real, {
               chatId: deps.plannerChatId,
               baseVersion,
-              restrictedWorkspaceId: deps.docWorkspaceId,
             });
           } catch (err) {
             return { content: (err as Error).message, isError: true };
@@ -3072,7 +3132,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return `Replaced ${outcome.replaced} block${outcome.replaced === 1 ? '' : 's'} in ${requested} (first change at line ${outcome.firstChangedLine}).`;
       };
       return deps.docWorkspaces
-        ? deps.docWorkspaces.withFileMutationLock(real, deps.docWorkspaceId, runEdit)
+        ? deps.docWorkspaces.withFileMutationLock(real, undefined, runEdit)
         : runEdit();
     },
   },
@@ -4095,8 +4155,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       } catch (err) {
         return { content: (err as Error).message, isError: true };
       }
-      const srcMatch = deps.docWorkspaces?.findContainingWorkspace(realSource, deps.docWorkspaceId) ?? null;
-      const dstMatch = deps.docWorkspaces?.findContainingWorkspaceForTarget(targetDest, deps.docWorkspaceId) ?? null;
+      const srcMatch = deps.docWorkspaces?.findContainingWorkspace(realSource) ?? null;
+      const dstMatch = deps.docWorkspaces?.findContainingWorkspaceForTarget(targetDest) ?? null;
       if (srcMatch || dstMatch) {
         if (!srcMatch || !dstMatch || srcMatch.workspace.id !== dstMatch.workspace.id || !srcMatch.relPath || !dstMatch.relPath) {
           return { content: 'Cannot rename or move across document workspace boundaries.', isError: true };
@@ -4157,7 +4217,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (stat.isDirectory()) {
         return { content: `${requested} is a directory; use rmdir instead.`, isError: true };
       }
-      const match = deps.docWorkspaces?.findContainingWorkspace(real, deps.docWorkspaceId) ?? null;
+      const match = deps.docWorkspaces?.findContainingWorkspace(real) ?? null;
       if (match && match.relPath && deps.docWorkspaces) {
         try {
           const actor = deps.plannerChatId ? `agent:${deps.plannerChatId}` : 'user';
@@ -4230,7 +4290,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       } catch (err) {
         return { content: (err as Error).message, isError: true };
       }
-      const docMatch = deps.docWorkspaces?.findContainingWorkspaceForTarget(target, deps.docWorkspaceId) ?? null;
+      const docMatch = deps.docWorkspaces?.findContainingWorkspaceForTarget(target) ?? null;
       if (docMatch && (isObsidianPath(docMatch.relPath) || isProtectedWorkspacePath(docMatch.relPath))) {
         return { content: `Refusing to create directories inside protected metadata path: ${requested}.`, isError: true };
       }
@@ -4268,7 +4328,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
       const stat = await fs.stat(real);
       if (!stat.isDirectory()) return `${requested} is not a directory.`;
-      const docMatch = deps.docWorkspaces?.findContainingWorkspace(real, deps.docWorkspaceId) ?? null;
+      const docMatch = deps.docWorkspaces?.findContainingWorkspace(real) ?? null;
+      if (docMatch && !docMatch.relPath) {
+        return { content: `Refusing to remove the root directory of a document workspace or notes vault: ${requested}.`, isError: true };
+      }
       if (docMatch && (isObsidianPath(docMatch.relPath) || isProtectedWorkspacePath(docMatch.relPath))) {
         return { content: `Refusing to modify or remove protected metadata path: ${requested}.`, isError: true };
       }

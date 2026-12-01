@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import {
   appendTimestampedCapture,
   buildInboxCaptureContent,
@@ -54,10 +52,10 @@ import {
 } from '../doc-workspaces/index.js';
 import {
   buildBatchModeGitSshCommand,
-  GitStatusTracker,
+  execSafeGit,
   resolveCoreSshCommand,
-  SAFE_GIT_CONFIG_ARGS,
-} from '../git/status.js';
+} from '../git/safe-git.js';
+import { GitStatusTracker } from '../git/status.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import { readGitBranch, type ProjectService } from '../projects/index.js';
 import { buildChildEnv } from '../sessions/env.js';
@@ -71,8 +69,6 @@ import {
 } from './obsidian-config.js';
 import type { NotesSyncService } from './sync.js';
 import type { NotesWorktreeService } from './worktrees.js';
-
-const execFileAsync = promisify(execFile);
 
 const GIT_CLONE_TIMEOUT_MS = 120_000;
 const GIT_INIT_TIMEOUT_MS = 15_000;
@@ -409,7 +405,7 @@ export class NotesVaultService {
 
     const targetReal = await fsp.realpath(targetPath);
     try {
-      await execFileAsync('git', [...SAFE_GIT_CONFIG_ARGS, 'init'], {
+      await execSafeGit(['init'], {
         cwd: targetReal,
         env: buildChildEnv({ cwd: targetReal, overrides: { GIT_TERMINAL_PROMPT: '0' } }),
         timeout: GIT_INIT_TIMEOUT_MS,
@@ -453,7 +449,7 @@ export class NotesVaultService {
         overrides: { GIT_TERMINAL_PROMPT: '0' },
       });
       const coreSsh = baseEnv.GIT_SSH_COMMAND ? null : await resolveCoreSshCommand(parentReal, baseEnv);
-      await execFileAsync('git', [...SAFE_GIT_CONFIG_ARGS, 'clone', '--', remoteUrl, targetPath], {
+      await execSafeGit(['clone', '--', remoteUrl, targetPath], {
         cwd: parentReal,
         env: {
           ...baseEnv,
@@ -537,7 +533,13 @@ export class NotesVaultService {
       entries: files.entries,
       hasBrief: files.hasBrief,
       progress: files.progress,
-      ...(files.truncated ? { truncated: true, maxEntries: files.maxEntries } : {}),
+      ...(files.truncated
+        ? {
+            truncated: true,
+            ...(files.truncationReason ? { truncationReason: files.truncationReason } : {}),
+            maxEntries: files.maxEntries,
+          }
+        : {}),
     };
   }
 

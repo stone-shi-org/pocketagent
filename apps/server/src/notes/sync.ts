@@ -1,9 +1,7 @@
-import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type {
   DocWorkspace,
   ResolveVaultSyncConflictsRequest,
@@ -29,9 +27,11 @@ import {
 } from '../doc-workspaces/index.js';
 import {
   buildBatchModeGitSshCommand,
+  execSafeGit,
+  execSafeGitBuffer,
   resolveCoreSshCommand,
-  SAFE_GIT_CONFIG_ARGS,
-} from '../git/status.js';
+  spawnSafeGit,
+} from '../git/safe-git.js';
 import { findWorktreeRoot, treeRootOf } from '../git/worktree-paths.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import type { RunQueue } from '../runs/queue.js';
@@ -39,8 +39,6 @@ import { buildChildEnv } from '../sessions/env.js';
 import type { SessionManager } from '../sessions/manager.js';
 import { isContained, WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
 import { isObsidianPath } from './obsidian-config.js';
-
-const execFileAsync = promisify(execFile);
 
 export const DEFAULT_SYNC_INTERVAL_SECONDS = 300;
 const DEFAULT_SWEEP_TICK_MS = 15_000;
@@ -499,19 +497,17 @@ export class NotesSyncService {
   ): Promise<{ stdout: string; stderr: string }> {
     const env = await this.buildGitEnv(cwd, opts);
     const fullArgv = [
-      ...SAFE_GIT_CONFIG_ARGS,
       '-c',
       'core.quotepath=false',
       '-c',
       'commit.gpgsign=false',
       ...argv,
     ];
-    const { stdout, stderr } = await execFileAsync('git', fullArgv, {
+    const { stdout, stderr } = await execSafeGit(fullArgv, {
       cwd,
       env,
       timeout: opts.timeoutMs ?? GIT_LOCAL_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      encoding: 'utf8',
     });
     return { stdout, stderr };
   }
@@ -523,13 +519,12 @@ export class NotesSyncService {
     opts: { timeoutMs?: number } = {},
   ): Promise<Buffer> {
     const env = await this.buildGitEnv(cwd);
-    const fullArgv = [...SAFE_GIT_CONFIG_ARGS, '-c', 'core.quotepath=false', ...argv];
-    const { stdout } = await execFileAsync('git', fullArgv, {
+    const fullArgv = ['-c', 'core.quotepath=false', ...argv];
+    const { stdout } = await execSafeGitBuffer(fullArgv, {
       cwd,
       env,
       timeout: opts.timeoutMs ?? GIT_LOCAL_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      encoding: 'buffer',
     });
     return stdout;
   }
@@ -1164,9 +1159,8 @@ export class NotesSyncService {
     if (relPaths.length === 0) return new Set();
     const env = await this.buildGitEnv(vaultRealPath);
     return new Promise<Set<string>>((resolve) => {
-      const child = spawn(
-        'git',
-        [...SAFE_GIT_CONFIG_ARGS, '-c', 'core.quotepath=false', 'check-ignore', '-z', '--stdin'],
+      const child = spawnSafeGit(
+        ['-c', 'core.quotepath=false', 'check-ignore', '-z', '--stdin'],
         { cwd: vaultRealPath, env, stdio: ['pipe', 'pipe', 'ignore'] },
       );
       const chunks: Buffer[] = [];

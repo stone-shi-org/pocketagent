@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import type {
   DocFileEntry,
   DocTrashEntry,
+  DocWorkspaceTruncationReason,
   NoteRenamePreviewResponse,
   ObsidianVaultConfig,
 } from '@pocketagent/protocol';
@@ -85,8 +86,9 @@ interface Props {
   activeTag?: string | null;
   tagMatchingPaths?: ReadonlySet<string> | null;
   onClearTagFilter?: () => void;
-  /** True when the vault exceeded the walk entry cap and listing was truncated. */
+  /** True when the vault tree walk was incomplete (entry cap, depth cap, or unreadable subfolder). */
   truncated?: boolean;
+  truncationReason?: DocWorkspaceTruncationReason | null;
   maxEntries?: number | null;
   onToggleTrash: () => void;
   onSelectFile: (path: string) => void;
@@ -109,6 +111,7 @@ export function VaultFileTree({
   tagMatchingPaths = null,
   onClearTagFilter,
   truncated = false,
+  truncationReason = null,
   maxEntries = null,
   onToggleTrash,
   onSelectFile,
@@ -400,7 +403,11 @@ export function VaultFileTree({
 
       {truncated && (
         <div className="vault-truncated-banner" role="status">
-          Showing first {maxEntries ? maxEntries.toLocaleString() : entries.length.toLocaleString()} items — vault exceeds display limit.
+          {truncationReason === 'max_depth'
+            ? 'Some deeply nested folders were omitted — vault exceeds maximum folder depth.'
+            : truncationReason === 'read_error'
+              ? 'Some folders could not be read due to permissions or I/O errors — tree listing is incomplete.'
+              : `Showing first ${maxEntries ? maxEntries.toLocaleString() : entries.length.toLocaleString()} items — vault exceeds display limit.`}
         </div>
       )}
 

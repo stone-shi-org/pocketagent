@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type {
   WebhookRouteCacheEntry,
   WebhookRouteConfidence,
@@ -18,14 +16,13 @@ import {
   readWebhookRouteCacheEntry,
   upsertWebhookRouteCacheEntry,
 } from '../db/index.js';
+import { execSafeGit } from '../git/safe-git.js';
 import { findWorktreeRoot, treeRootOf } from '../git/worktree-paths.js';
 import { readGitOriginUrl, readGitOriginUrlSync } from '../routes/capabilities.js';
 import { buildChildEnv } from '../sessions/env.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { isContained } from '../workspaces/index.js';
 import { parseBambooEvent } from './bamboo.js';
-
-const execFileAsync = promisify(execFile);
 
 /**
  * Maximum commits or age scanned per working tree during Signal 1 (git-history)
@@ -324,8 +321,7 @@ async function scoreRepoGitHistoryForKey(
 
     // 1. Scan recent commits (`--all`, bounded by count and age).
     try {
-      const { stdout } = await execFileAsync(
-        'git',
+      const { stdout } = await execSafeGit(
         [
           '-C',
           verifiedPath,
@@ -363,8 +359,7 @@ async function scoreRepoGitHistoryForKey(
 
     // 2. Scan local and remote branch names.
     try {
-      const { stdout } = await execFileAsync(
-        'git',
+      const { stdout } = await execSafeGit(
         [
           '-C',
           verifiedPath,
@@ -729,8 +724,7 @@ async function discoverProjectKeysInRepos(
       }
       const env = buildChildEnv({ cwd: verifiedPath });
       try {
-        const { stdout } = await execFileAsync(
-          'git',
+        const { stdout } = await execSafeGit(
           [
             '-C',
             verifiedPath,

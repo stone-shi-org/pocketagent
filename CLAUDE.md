@@ -4485,17 +4485,28 @@ These are load-bearing. Several were bugs first.
   `sqlite-vec` is not needed). Asserted in `apps/server/tests/doc-workspaces.test.ts` and
   `apps/server/tests/planner-tools.test.ts`.
   **Phase 4 (`docs/docx-engine.ts`, `docs/artifacts.ts`, PA-145)** retargets in-place spreadsheet editing (`sheet_edit`), introduces Word document inspection and editing (`doc_read`, `doc_edit`), and adds new artifact creation and export tools (`create_sheet`, `create_doc`, `export_pdf`). In workspace mode, `sheet_edit` edits in place by default (`outputPath` defaults to source with `allowOverwrite: true`), requires `baseVersion`, warns on Office lock files (`~$book.xlsx`, `.~lock.book.xlsx#`) in both the tool result and approval card without refusing, and is undone by `undoTurn`. `doc_read(path, section?)` (`readOnly: true`, in `PARALLEL_SAFE_TOOLS`) parses paragraphs with stable IDs (`p1`, `p2`), headings, tables (`t1.r1.c1`), comments, and existing tracked changes. `doc_edit(path, edits[], mode: tracked | direct, baseVersion)` patches `word/document.xml` runs by byte offset, keeps run formatting (styles) of edited text, preserves all untouched zip entries byte-identical, and defaults to `mode: 'tracked'` (author: `"Pocket Agent (<agent name>)"`, `w:ins`/`w:del`, and `w:comment`) so reviewers accept or reject each change in Word; approval cards render redline diffs (insertions underlined, deletions struck). `create_sheet(path, sheets)` writes a new `.xlsx` and recalculates formulas via headless LibreOffice (`sheet_check`) when present; `create_doc(path, markdown, template?)` converts Markdown into `.docx` reusing styles from an optional template `.docx`; and `export_pdf(source, output)` converts `.docx`, `.xlsx`, or `.pptx` to PDF via headless LibreOffice (argv-only, isolated profile, timeout). Outputs default to `outputs/` in the workspace, and creation is exclusive unless `overwrite: true` is passed with `baseVersion`. The Workspace panel and chat render "Changed files" chips linking to the compare view and docx preview (`DocRedlineView`). Asserted in `apps/server/tests/doc-workspaces-phase4.test.ts` and `apps/server/tests/planner-tools.test.ts`.
-- **Notes vaults never write under `.obsidian/`, never move directories on rename, and never
-  silently overwrite stale edits** (PA-188). `isObsidianPath` (`apps/server/src/notes/obsidian-config.ts`)
-  is enforced across `DocWorkspaceService` (`isIgnoredEntryName`, `resolveExistingPath`,
-  `resolveCreatablePath`, `checkBaseVersionAndSnapshot`) and `planner/tools.ts` (`mkdir`, `rmdir`),
+- **Notes vaults never write under `.obsidian/`, never move directories on rename, never
+  silently overwrite stale edits, and route every server `git` call through `safe-git.ts`**
+  (PA-188). `isObsidianPath` (`apps/server/src/notes/obsidian-config.ts`) and
+  `isProtectedWorkspacePath` (`.git/`, `.obsidian/`, `.worktrees/`, `.pocketagent*`) are enforced
+  across `DocWorkspaceService` and across all registered doc workspaces/vaults in
+  `planner/tools.ts` (never restricted only to `deps.docWorkspaceId`, so a chat attached to one
+  workspace cannot access or `rm -rf` metadata or files in another vault via `WorkspaceRegistry`),
   and `readObsidianVaultConfig` opens `.obsidian/*.json` with `O_RDONLY | O_NOFOLLOW` under
   containment. `PATCH /api/notes/vaults/:id` and `PATCH /api/doc-workspaces/:id` refuse `path`
   changes for `kind = 'notes'` so Claude transcripts and session rows keyed on `cwd` stay valid.
-  `PUT /api/notes/vaults/:id/note` requires `baseVersion` and returns `409 version_conflict` with
-  structured `conflict.actorLabel` (distinguishing `external`, `user`, and Pocket Agent names by
-  comparing the on-disk `sha256` against the latest `doc_file_versions` row). Asserted in
-  `apps/server/tests/notes-vaults.test.ts` and `apps/server/tests/obsidian-config.test.ts`.
+  `PUT /api/notes/vaults/:id/note` requires `baseVersion`, writes in place via
+  `O_WRONLY | O_TRUNC | O_NOFOLLOW` + `fsync` to preserve file permissions (`0600`) and hard links
+  without creating temp files inside the vault/git (crash-recovery tradeoff: a crash between
+  truncate and write can leave the on-disk file truncated while the complete pre-write bytes are
+  already durably stored in `<dataDir>/doc-workspaces/<id>/versions/<prevSha256>`), and returns
+  `409 version_conflict` with structured `conflict.actorLabel`. Folder deletes allow disposable
+  OS metadata regular files (`.DS_Store`, `Thumbs.db`), snapshot every regular file before
+  unlinking only the inspected files, and remove subdirectories bottom-up with non-recursive
+  `fs.rmdirSync` so concurrently created files are never silently destroyed. Every server `git`
+  subprocess routes exclusively through `apps/server/src/git/safe-git.ts` (`SAFE_GIT_CONFIG_ARGS`
+  always prepended). Asserted in `apps/server/tests/notes-vaults.test.ts`,
+  `apps/server/tests/obsidian-config.test.ts`, and `apps/server/tests/safe-git.test.ts`.
 - **Notes vault watchers ignore `.git/`/`.obsidian/`/`.worktrees/`, degrade visibly on Linux
   `inotify` and depth/folder-count limits, never emit false deletes on truncated walks, never
   silently merge unsaved edits or drop events mid-save, and close SSE streams in `preClose`**
@@ -4505,14 +4516,22 @@ These are load-bearing. Several were bugs first.
   surfaced `VaultWatcherStatus` on `ENOSPC`/`EMFILE`/watch errors as well as depth (`> 16`,
   `WATCH_DEPTH_LIMIT`) and watched-folder count (`> 5,000`, `WATCH_DIR_LIMIT`) limits rather than
   silently skipping subfolders; `POST /api/notes/vaults/:id/rescan` recovers to live watching once
-  limits clear. `runBackgroundScan` skips missing-file pruning when `walked.truncated` is true so
-  large vaults never suffer false `file_deleted` events or tombstones. `GET /api/notes/vaults/:id/events`
+  limits clear. `walkWorkspaceTree` sets `truncated: true` with an explicit `truncationReason`
+  (`'max_entries' | 'max_depth' | 'read_error'`), including unreadable subfolders (`EACCES`/`EIO`),
+  and `runBackgroundScan` skips missing-file pruning when `walked.truncated` is true so large,
+  deeply nested, or partially unreadable vaults never suffer false `file_deleted` events or
+  tombstones. `GET /api/notes/vaults/:id/events`
   registers an app `preClose` hook so graceful restarts never hang on open SSE streams. In the editor
-  (`apps/web/src/notes/live-reload.ts`), dirty drafts are never overwritten or silently merged when
-  outside edits arrive (even if typing begins mid-reload fetch), and active-note events arriving
-  during an in-flight `PUT` are deferred and reconciled on settlement (`reconcileDeferredEventsAfterSave`).
+  (`apps/web/src/notes/live-reload.ts`, `apps/web/src/notes/unsaved-guard.ts`), dirty drafts are
+  never overwritten or silently merged when outside edits arrive (even if typing begins mid-reload
+  fetch), active-note events arriving during an in-flight `PUT` are deferred and reconciled on
+  settlement (`reconcileDeferredEventsAfterSave`), browser Back/Forward flushes via normal
+  `runSave()` or bounces back with `<ConfirmDialog>` on active conflicts, `beforeunload` prompts
+  without firing raw saves (so choosing "Stay" never causes a false 409), and `pagehide` only uses
+  `keepalive` when under 60 KiB.
   Asserted in `apps/server/tests/notes-watcher.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
-  `apps/web/src/notes/cursor.test.ts`, and `apps/web/src/notes/live-reload.test.ts`.
+  `apps/web/src/notes/cursor.test.ts`, `apps/web/src/notes/live-reload.test.ts`, and
+  `apps/web/src/notes/unsaved-guard.test.ts`.
 - **Notes git sync never runs mid-turn, never force-pushes, never auto-resolves conflicts, never
   wipes concurrent writes, and never pushes opt-in `.worktrees/*` branches** (PA-190).
   `NotesSyncService` (`apps/server/src/notes/sync.ts`) derives live occupancy from

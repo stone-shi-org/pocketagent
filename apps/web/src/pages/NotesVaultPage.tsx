@@ -7,6 +7,7 @@ import {
   type DocFilePreviewResponse,
   type DocTrashEntry,
   type DocWorkspaceIndexMode,
+  type DocWorkspaceTruncationReason,
   type NoteAttachmentUploadResponse,
   type NoteBacklinksResponse,
   type NoteDocumentResponse,
@@ -70,8 +71,10 @@ import {
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import {
   decideLeaveNoteAction,
-  hasUnsavedEditorState,
-  pendingFlushPayload,
+  executeExternalNoteNavigation,
+  flushPendingDraftOnPageHide,
+  flushPendingDraftOnUnmount,
+  handleBeforeUnloadGuard,
   type UnsavedEditorSnapshot,
 } from '../notes/unsaved-guard.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
@@ -207,6 +210,7 @@ export function NotesVaultPage({
   const [vault, setVault] = useState<NoteVaultInfo | null>(null);
   const [entries, setEntries] = useState<DocFileEntry[]>([]);
   const [treeTruncated, setTreeTruncated] = useState(false);
+  const [treeTruncationReason, setTreeTruncationReason] = useState<DocWorkspaceTruncationReason | null>(null);
   const [treeMaxEntries, setTreeMaxEntries] = useState<number | null>(null);
   const [trashEntries, setTrashEntries] = useState<DocTrashEntry[]>([]);
   const [trashOpen, setTrashOpen] = useState(false);
@@ -297,6 +301,12 @@ export function NotesVaultPage({
   const isDesktopRef = useRef(isDesktop);
   const embeddedTargetsRef = useRef<string[]>([]);
   const skipNextLoadPathRef = useRef<string | null>(null);
+  const lastEffectNotePathRef = useRef<string | null>(null);
+  const hasMountedNoteEffectRef = useRef(false);
+  const onSelectNoteRef = useRef(onSelectNote);
+  onSelectNoteRef.current = onSelectNote;
+  const externalNavSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
   const articleRef = useRef<HTMLElement | null>(null);
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -333,6 +343,7 @@ export function NotesVaultPage({
       }
       setEntries(treeRes.entries);
       setTreeTruncated(Boolean(treeRes.truncated));
+      setTreeTruncationReason(treeRes.truncationReason ?? null);
       setTreeMaxEntries(treeRes.maxEntries ?? null);
       setTrashEntries(trashRes.entries);
       setTreeError(null);
@@ -560,7 +571,7 @@ export function NotesVaultPage({
         } else if (needsResaveRef.current && activePathRef.current === targetPath) {
           needsResaveRef.current = false;
           if (draftRef.current !== savedContentRef.current) {
-            void runSave();
+            return runSave();
           }
         }
 
@@ -994,19 +1005,22 @@ export function NotesVaultPage({
     };
   }, []);
 
-  /**
-   * Flushes any pending non-conflicted draft synchronously via a `keepalive`
-   * PUT when an external navigation (hash change, browser Back) or tab unmount
-   * interrupts the 800 ms autosave debounce window.
-   */
-  const flushPendingDraftOnInterrupt = useCallback(() => {
-    const payload = pendingFlushPayload(currentUnsavedSnapshot());
+  const clearActiveFileState = useCallback(() => {
     cancelDebounce();
-    if (!payload) return;
-    // Mark saved optimistically on the ref so a duplicate flush cannot fire twice.
-    savedContentRef.current = payload.content;
-    void api.saveNote(vaultId, payload, { keepalive: true }).catch(() => undefined);
-  }, [api, vaultId, cancelDebounce, currentUnsavedSnapshot]);
+    deferredActiveEventsRef.current = [];
+    conflictRef.current = false;
+    activePathRef.current = null;
+    versionRef.current = null;
+    savedContentRef.current = '';
+    draftRef.current = '';
+    setDoc(null);
+    setAttachmentPreview(null);
+    setConflict(null);
+    setCompareOpen(false);
+    setCompareDiskContent(null);
+    setDeletedNotice(null);
+    setNoteError(null);
+  }, [cancelDebounce]);
 
   /**
    * Guards every in-app note leave/switch/rename/Back action:
@@ -1035,56 +1049,99 @@ export function NotesVaultPage({
   );
 
   // Browser tab close / page reload guard whenever unsaved edits or conflict drafts exist.
+  // `beforeunload` ONLY prompts the leave dialog and never fires a raw save (so clicking
+  // "Stay" never advances the server version behind `versionRef` to trigger a false 409).
+  // Best-effort `keepalive` flushing runs only on `pagehide` (actual unload) and only
+  // when the serialized payload fits under Chromium's 64 KiB `keepalive` limit.
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent): void => {
-      if (!hasUnsavedEditorState(currentUnsavedSnapshot())) return;
-      // Kick off a best-effort keepalive flush for non-conflicted drafts too.
-      const payload = pendingFlushPayload(currentUnsavedSnapshot());
-      if (payload) {
-        void api.saveNote(vaultId, payload, { keepalive: true }).catch(() => undefined);
+      handleBeforeUnloadGuard(currentUnsavedSnapshot(), e);
+    };
+    const onPageHide = (): void => {
+      flushPendingDraftOnPageHide(currentUnsavedSnapshot(), {
+        cancelDebounce,
+        saveKeepalive: (payload) => api.saveNote(vaultId, payload, { keepalive: true }),
+      });
+    };
+    const onPageShow = (e: PageTransitionEvent): void => {
+      if (e.persisted) {
+        void syncActiveNoteWithDisk();
       }
-      e.preventDefault();
-      e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [api, vaultId, currentUnsavedSnapshot]);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [api, vaultId, cancelDebounce, currentUnsavedSnapshot, syncActiveNoteWithDisk]);
 
   useEffect(() => {
-    // If notePath changed externally (e.g. browser Back/Forward or hash edit)
-    // while a previous note still had a pending debounced edit, flush it first.
-    if (activePathRef.current && activePathRef.current !== (notePath ?? null)) {
-      flushPendingDraftOnInterrupt();
-    }
-    if (!notePath) {
-      cancelDebounce();
-      deferredActiveEventsRef.current = [];
-      conflictRef.current = false;
-      activePathRef.current = null;
-      versionRef.current = null;
-      savedContentRef.current = '';
-      draftRef.current = '';
-      setDoc(null);
-      setAttachmentPreview(null);
-      setConflict(null);
-      setCompareOpen(false);
-      setCompareDiskContent(null);
-      setDeletedNotice(null);
-      setNoteError(null);
+    const nextPath = notePath ?? null;
+    if (hasMountedNoteEffectRef.current && lastEffectNotePathRef.current === nextPath) {
       return;
     }
-    if (skipNextLoadPathRef.current === notePath) {
+    hasMountedNoteEffectRef.current = true;
+    lastEffectNotePathRef.current = nextPath;
+
+    if (skipNextLoadPathRef.current !== null && skipNextLoadPathRef.current === nextPath) {
       skipNextLoadPathRef.current = null;
       return;
     }
-    void loadActiveFile(notePath);
-  }, [notePath, loadActiveFile, cancelDebounce, flushPendingDraftOnInterrupt]);
+    const navSeq = ++externalNavSeqRef.current;
+    void executeExternalNoteNavigation({
+      snapshot: currentUnsavedSnapshot(),
+      nextPath,
+      isSuperseded: () => unmountedRef.current || externalNavSeqRef.current !== navSeq,
+      cancelDebounce,
+      runSave,
+      loadNext: (path) => {
+        void loadActiveFile(path);
+      },
+      clearActive: clearActiveFileState,
+      bounceToPrev: (prevPath) => {
+        skipNextLoadPathRef.current = prevPath;
+        onSelectNoteRef.current(prevPath);
+      },
+      promptDiscardConflict: (targetPath) => {
+        setPendingLeaveAction({
+          title: 'Discard unsaved conflict edits?',
+          run: () => {
+            onSelectNoteRef.current(targetPath ?? undefined);
+          },
+        });
+      },
+    });
+  }, [
+    notePath,
+    loadActiveFile,
+    clearActiveFileState,
+    cancelDebounce,
+    currentUnsavedSnapshot,
+    runSave,
+  ]);
 
   // Flush any pending non-conflicted edit on unmount (e.g. closing a desktop vault tab
-  // within the 800 ms autosave debounce window).
-  const flushOnUnmountRef = useRef(flushPendingDraftOnInterrupt);
-  flushOnUnmountRef.current = flushPendingDraftOnInterrupt;
-  useEffect(() => () => flushOnUnmountRef.current(), []);
+  // or navigating back to Home while the SPA stays alive). Uses a normal `fetch` (no
+  // 64 KiB `keepalive` limit) and surfaces failures through `onApiError`.
+  const flushOnUnmountRef = useRef<() => void>(() => undefined);
+  flushOnUnmountRef.current = () => {
+    unmountedRef.current = true;
+    void flushPendingDraftOnUnmount(currentUnsavedSnapshot(), {
+      cancelDebounce,
+      saveNormal: (payload) => api.saveNote(vaultId, payload),
+      onApiError,
+    });
+  };
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      hasMountedNoteEffectRef.current = false;
+      flushOnUnmountRef.current();
+    };
+  }, []);
 
   // Fetch embedded notes referenced via `![[note]]` in Read and Live Preview modes
   const markdownSource = doc ? draft : '';
@@ -1545,6 +1602,7 @@ export function NotesVaultPage({
     await loadTree();
     if (notePath === targetPath || (notePath && notePath.startsWith(`${targetPath}/`))) {
       activePathRef.current = null;
+      conflictRef.current = false;
       savedContentRef.current = '';
       draftRef.current = '';
       setConflict(null);
@@ -2559,6 +2617,7 @@ export function NotesVaultPage({
                     tagMatchingPaths={tagMatchingPaths}
                     onClearTagFilter={handleClearTagFilter}
                     truncated={treeTruncated}
+                    truncationReason={treeTruncationReason}
                     maxEntries={treeMaxEntries}
                     onToggleTrash={() => setTrashOpen((v) => !v)}
                     onSelectFile={(p) => void handleNavigateFile(p)}

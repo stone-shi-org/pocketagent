@@ -31,6 +31,7 @@ import {
   type DocWorkspaceKind,
   type DocWorkspaceSearchMode,
   type DocWorkspaceSearchResponse,
+  type DocWorkspaceTruncationReason,
   type ExtractedAttachmentFile,
   type NoteDocumentResponse,
   type NoteSearchHit,
@@ -396,6 +397,18 @@ export function isIgnoredEntryName(name: string): boolean {
 }
 
 /**
+ * Disposable OS view/thumbnail metadata files created by Finder/Explorer inside
+ * normal folders. Regular files with these names are ignored in listings and
+ * may be discarded during folder delete so they do not block trashing a folder.
+ * Protected metadata (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`) is
+ * never in this set.
+ */
+function isDisposableOsMetadataFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower === '.ds_store' || lower === 'thumbs.db';
+}
+
+/**
  * True when any path segment in `relPath` is a protected/ignored workspace
  * metadata segment (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`, etc.).
  */
@@ -703,6 +716,7 @@ interface WalkedWorkspaceEntry {
 interface WorkspaceWalkResult {
   items: WalkedWorkspaceEntry[];
   truncated: boolean;
+  truncationReason: DocWorkspaceTruncationReason | null;
   maxEntries: number;
 }
 
@@ -2417,7 +2431,12 @@ export class DocWorkspaceService {
       }
     } else {
       this.logger?.warn(
-        { workspaceId, maxEntries: walked.maxEntries, seen: walked.items.length },
+        {
+          workspaceId,
+          maxEntries: walked.maxEntries,
+          truncationReason: walked.truncationReason,
+          seen: walked.items.length,
+        },
         'workspace walk truncated; skipping missing-file prune to avoid false tombstones',
       );
       for (const oldRow of truncatedDeletedHints) {
@@ -2523,20 +2542,32 @@ export class DocWorkspaceService {
     const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
     const results: WalkedWorkspaceEntry[] = [];
     let truncated = false;
+    let truncationReason: DocWorkspaceTruncationReason | null = null;
+    const markTruncated = (reason: DocWorkspaceTruncationReason): void => {
+      truncated = true;
+      // Give `read_error` priority so an unreadable subfolder is always
+      // surfaced accurately rather than masked as an entry/depth cap.
+      if (truncationReason === null || reason === 'read_error') {
+        truncationReason = reason;
+      }
+    };
 
     const visit = (dirAbs: string, relPrefix: string, depth: number): void => {
       if (depth > maxDepth) {
-        truncated = true;
+        markTruncated('max_depth');
         return;
       }
       if (results.length >= maxEntries) {
-        truncated = true;
+        markTruncated('max_entries');
         return;
       }
       let dirents: fs.Dirent[];
       try {
         dirents = fs.readdirSync(dirAbs, { withFileTypes: true });
       } catch {
+        // An unreadable subfolder (e.g. EACCES/EIO) leaves its subtree unseen;
+        // mark the walk truncated so reconcile never emits false tombstones.
+        markTruncated('read_error');
         return;
       }
       dirents.sort((a, b) => {
@@ -2552,14 +2583,17 @@ export class DocWorkspaceService {
         const isDir = d.isDirectory();
         if (isGitIgnored(relPath, isDir)) continue;
         if (results.length >= maxEntries) {
-          truncated = true;
+          markTruncated('max_entries');
           break;
         }
         const absPath = path.join(dirAbs, d.name);
         let stat: fs.Stats;
         try {
           stat = fs.lstatSync(absPath);
-        } catch {
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            markTruncated('read_error');
+          }
           continue;
         }
         if (stat.isSymbolicLink()) continue;
@@ -2574,7 +2608,7 @@ export class DocWorkspaceService {
     };
 
     visit(realRoot, '', 0);
-    return { items: results, truncated, maxEntries };
+    return { items: results, truncated, truncationReason, maxEntries };
   }
 
   /**
@@ -2750,7 +2784,13 @@ export class DocWorkspaceService {
       entries,
       hasBrief,
       progress,
-      ...(walked.truncated ? { truncated: true, maxEntries: walked.maxEntries } : {}),
+      ...(walked.truncated
+        ? {
+            truncated: true,
+            ...(walked.truncationReason ? { truncationReason: walked.truncationReason } : {}),
+            maxEntries: walked.maxEntries,
+          }
+        : {}),
     };
   }
 
@@ -3358,6 +3398,8 @@ export class DocWorkspaceService {
     const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
     const { maxEntries } = this.walkOptionsForWorkspace(workspace);
     const filesToSnapshot: Array<{ childRel: string; absPath: string; size: number }> = [];
+    const disposableOsFiles: string[] = [];
+    const dirsToRemove: string[] = [];
     let inspectedCount = 0;
 
     const inspectDirForDelete = (dirAbs: string, relPrefix: string, depth: number): void => {
@@ -3401,6 +3443,10 @@ export class DocWorkspaceService {
             `Cannot safely move folder "${relPath}" to Trash because it contains a symbolic link ("${entryRel}") that cannot be backed up.`,
           );
         }
+        if (entryStat.isFile() && isDisposableOsMetadataFileName(d.name)) {
+          disposableOsFiles.push(entryAbs);
+          continue;
+        }
         if (isIgnoredEntryName(d.name)) {
           throw new DocWorkspaceValidationError(
             `Cannot safely move folder "${relPath}" to Trash because it contains protected/ignored item "${entryRel}" that would not be backed up.`,
@@ -3427,58 +3473,120 @@ export class DocWorkspaceService {
           );
         }
       }
+      // Post-order so deepest subdirectories are removed first, ending with `absPath`.
+      dirsToRemove.push(dirAbs);
     };
 
     inspectDirForDelete(absPath, relPath, 0);
 
-    const snapshots: Array<{ childRel: string; sha256: string; size: number }> = [];
+    const snapshots: Array<{ childRel: string; absPath: string; sha256: string; size: number }> = [];
     for (const child of filesToSnapshot) {
       const blob = this.storeBlobFromFile(workspaceId, child.absPath);
-      snapshots.push({ childRel: child.childRel, sha256: blob.sha256, size: blob.size });
+      snapshots.push({ childRel: child.childRel, absPath: child.absPath, sha256: blob.sha256, size: blob.size });
     }
-    fs.rmSync(absPath, { recursive: true, force: true });
-    const escapedRelPrefix = `${escapeSqlLikePrefix(relPath)}/%`;
-    this.db
-      .prepare("DELETE FROM doc_chunks WHERE workspace_id = ? AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')")
-      .run(workspaceId, relPath, escapedRelPrefix);
-    this.db
-      .prepare("DELETE FROM doc_files WHERE workspace_id = ? AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')")
-      .run(workspaceId, relPath, escapedRelPrefix);
-    for (const snap of snapshots) {
-      this.insertVersionRow({
-        workspaceId,
-        relPath: snap.childRel,
-        sha256: snap.sha256,
-        prevSha256: snap.sha256,
-        fromRelPath: null,
-        size: snap.size,
-        prevSize: snap.size,
-        actor,
-        summary: `Moved to trash (${snap.childRel})`,
-        tombstone: true,
-      });
-    }
-    this.watcherManager.syncDirectories(workspaceId);
-    const delNow = Date.now();
-    const delActorLabel = this.resolveActorLabel(normActor.actorStr, normActor.chatId);
-    if (snapshots.length === 0) {
-      this.emitWorkspaceEvent(workspaceId, {
-        type: 'tree_changed',
-        vaultId: workspaceId,
-        changedAt: delNow,
-      });
-    } else {
-      for (const snap of snapshots) {
-        this.emitWorkspaceEvent(workspaceId, {
-          type: 'file_deleted',
-          vaultId: workspaceId,
-          path: snap.childRel,
-          actor: normActor.actorStr,
-          actorLabel: delActorLabel,
-          changedAt: delNow,
+
+    const recordDeletedSnapshots = (
+      deleted: ReadonlyArray<{ childRel: string; sha256: string; size: number }>,
+      removeWholePrefix: boolean,
+    ): void => {
+      if (removeWholePrefix) {
+        const escapedRelPrefix = `${escapeSqlLikePrefix(relPath)}/%`;
+        this.db
+          .prepare("DELETE FROM doc_chunks WHERE workspace_id = ? AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')")
+          .run(workspaceId, relPath, escapedRelPrefix);
+        this.db
+          .prepare("DELETE FROM doc_files WHERE workspace_id = ? AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')")
+          .run(workspaceId, relPath, escapedRelPrefix);
+      } else {
+        for (const snap of deleted) {
+          this.db
+            .prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?')
+            .run(workspaceId, snap.childRel);
+          this.db
+            .prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
+            .run(workspaceId, snap.childRel);
+        }
+      }
+      for (const snap of deleted) {
+        this.insertVersionRow({
+          workspaceId,
+          relPath: snap.childRel,
+          sha256: snap.sha256,
+          prevSha256: snap.sha256,
+          fromRelPath: null,
+          size: snap.size,
+          prevSize: snap.size,
+          actor,
+          summary: `Moved to trash (${snap.childRel})`,
+          tombstone: true,
         });
       }
+      this.watcherManager.syncDirectories(workspaceId);
+      const delNow = Date.now();
+      const delActorLabel = this.resolveActorLabel(normActor.actorStr, normActor.chatId);
+      if (deleted.length === 0) {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'tree_changed',
+          vaultId: workspaceId,
+          changedAt: delNow,
+        });
+      } else {
+        for (const snap of deleted) {
+          this.emitWorkspaceEvent(workspaceId, {
+            type: 'file_deleted',
+            vaultId: workspaceId,
+            path: snap.childRel,
+            actor: normActor.actorStr,
+            actorLabel: delActorLabel,
+            changedAt: delNow,
+          });
+        }
+      }
+    };
+
+    // Unlink ONLY the exact inspected files (snapshotted files + disposable OS
+    // metadata files), then remove directories bottom-up with non-recursive
+    // `rmdirSync`. If a concurrent writer creates an unsnapshotted file mid-delete,
+    // `rmdirSync` fails with `ENOTEMPTY` instead of silently destroying it.
+    const unlinkedSnapshots: Array<{ childRel: string; sha256: string; size: number }> = [];
+    try {
+      for (const snap of snapshots) {
+        try {
+          fs.unlinkSync(snap.absPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+        }
+        unlinkedSnapshots.push({ childRel: snap.childRel, sha256: snap.sha256, size: snap.size });
+      }
+      for (const osFile of disposableOsFiles) {
+        try {
+          fs.unlinkSync(osFile);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+        }
+      }
+      for (const dirAbs of dirsToRemove) {
+        try {
+          fs.rmdirSync(dirAbs);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') continue;
+          if (code === 'ENOTEMPTY' || code === 'EEXIST') {
+            throw new DocWorkspaceValidationError(
+              `Folder "${relPath}" could not be removed because new files were created inside it during deletion; retry after concurrent edits finish.`,
+            );
+          }
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (unlinkedSnapshots.length > 0) {
+        recordDeletedSnapshots(unlinkedSnapshots, false);
+      }
+      throw err;
     }
+
+    recordDeletedSnapshots(unlinkedSnapshots, true);
     return { path: relPath };
   }
 
@@ -4382,9 +4490,16 @@ export class DocWorkspaceService {
    * PA-188: Saves an existing UTF-8 note with mandatory optimistic concurrency
    * (`baseVersion`), serialized per file via `withFileLock` so two concurrent
    * tabs with the same `baseVersion` cannot both pass. Writes in-place via
-   * `O_WRONLY | O_TRUNC | O_NOFOLLOW` (the pre-write content is already backed
-   * up in `<dataDir>/doc-workspaces/<id>/versions/`), preserving file mode and
-   * hard links and never leaving `*.save.*` temp files inside the vault/git.
+   * `O_WRONLY | O_TRUNC | O_NOFOLLOW` followed by `fsync`, preserving file
+   * permissions (e.g. `0600`) and hard links without creating `*.save.*` temp
+   * files inside the vault/git worktree.
+   *
+   * Crash-recovery semantics: because the write truncates in place rather than
+   * renaming a temp file, a crash or power loss between `O_TRUNC` and the final
+   * `writeSync` can leave the on-disk file truncated/partial; however, the
+   * complete pre-write bytes are already persisted in
+   * `<dataDir>/doc-workspaces/<id>/versions/<prevSha256>` before `openSync`
+   * runs, so the previous version remains recoverable from version history.
    */
   async saveTextFile(
     workspaceId: string,

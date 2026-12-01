@@ -1,6 +1,6 @@
-import { execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { execSafeGitSync } from './git/safe-git.js';
 
 /**
  * This build's identity, as a real semver string (PA-61, PA-108).
@@ -67,10 +67,9 @@ function versionFromPackageJson(): string | null {
  */
 function gitShortSha(): string | null {
   try {
-    const raw = execSync('git rev-parse --short=8 HEAD', {
+    const raw = execSafeGitSync(['rev-parse', '--short=8', 'HEAD'], {
       cwd: fileURLToPath(new URL('..', import.meta.url)),
       stdio: ['ignore', 'pipe', 'ignore'],
-      encoding: 'utf8',
       timeout: 1000,
     }).trim();
     return /^[0-9a-fA-F]{7,40}$/.test(raw) ? raw : null;

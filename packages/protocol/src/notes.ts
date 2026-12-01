@@ -10,6 +10,7 @@ import {
   DocWorkspaceIndexMode,
   DocWorkspaceIndexStatus,
   DocWorkspaceSearchMode,
+  DocWorkspaceTruncationReason,
   PlannerChat,
   UndoTurnConflict,
   VaultWatcherStatus,
@@ -312,8 +313,10 @@ export const NoteVaultTreeResponse = z.object({
   entries: z.array(DocFileEntry),
   hasBrief: z.boolean(),
   progress: DocWorkspaceExtractionProgress,
-  /** True when the vault exceeded the walk entry/depth cap and tree listing was truncated. */
+  /** True when the walk did not inspect the entire tree (entry cap, depth cap, or unreadable subfolder). */
   truncated: z.boolean().optional(),
+  /** Specific reason `truncated` was set, so the UI can distinguish entry cap, depth cap, and read errors. */
+  truncationReason: DocWorkspaceTruncationReason.optional(),
   /** Effective entry cap applied when `truncated` is true. */
   maxEntries: z.number().int().positive().optional(),
 });

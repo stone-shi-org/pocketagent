@@ -1,23 +1,17 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { findMainRepoCwd, readGitBranch } from '../projects/index.js';
-import { parsePorcelainV2, SAFE_GIT_CONFIG_ARGS } from './status.js';
+import { execSafeGit } from './safe-git.js';
+import { parsePorcelainV2 } from './status.js';
 import { worktreePathFor } from './worktree-paths.js';
-
-const execFileAsync = promisify(execFile);
 
 function runSafeGit(
   args: readonly string[],
   opts?: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number },
 ): Promise<{ stdout: string; stderr: string }> {
-  return execFileAsync('git', [...SAFE_GIT_CONFIG_ARGS, ...args], {
-    ...opts,
-    encoding: 'utf8',
-  });
+  return execSafeGit(args, opts);
 }
 
 export class WorktreeError extends Error {
@@ -433,8 +427,7 @@ async function excludeWorktreesDir(projectCwd: string): Promise<void> {
  * decision.
  */
 async function freshGitStatus(cwd: string) {
-  const { stdout } = await execFileAsync(
-    'git',
+  const { stdout } = await execSafeGit(
     ['status', '--porcelain=2', '--branch', '--untracked-files=normal'],
     { cwd },
   );
@@ -450,8 +443,7 @@ async function readUpstream(
   repoCwd: string,
   branch: string,
 ): Promise<{ remoteName: string; remoteBranch: string } | null> {
-  const { stdout } = await execFileAsync(
-    'git',
+  const { stdout } = await execSafeGit(
     ['for-each-ref', '--format=%(upstream:remotename)\t%(upstream:remoteref)', `refs/heads/${branch}`],
     { cwd: repoCwd },
   );

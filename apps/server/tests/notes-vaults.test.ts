@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   DocTrashListResponse,
   NoteDocumentResponse,
@@ -777,6 +777,7 @@ describe('Notes Vaults (PA-188)', () => {
     expect(truncTreeRes.statusCode).toBe(200);
     const truncTree = truncTreeRes.json<NoteVaultTreeResponse>();
     expect(truncTree.truncated).toBe(true);
+    expect(truncTree.truncationReason).toBe('max_entries');
     expect(truncTree.maxEntries).toBe(10);
 
     const events: unknown[] = [];
@@ -910,5 +911,331 @@ describe('Notes Vaults (PA-188)', () => {
     });
     expect(collideRes.statusCode).toBe(409);
     expect(fs.readFileSync(path.join(existingDir, 'keep.txt'), 'utf8')).toBe('important');
+  });
+
+  it('enforces cross-workspace protection when a chat attached to Workspace A targets Vault B via WorkspaceRegistry', async () => {
+    // Workspace A (plain document workspace)
+    const wsADir = path.join(rootsDir, 'workspace-a');
+    fs.mkdirSync(wsADir, { recursive: true });
+    fs.writeFileSync(path.join(wsADir, 'readme.md'), '# Workspace A\n');
+    const wsA = t.context.docWorkspaces.create({ name: 'Workspace A', path: wsADir });
+
+    // Vault B (Notes vault — also registered in WorkspaceRegistry!)
+    const vaultBRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Vault B',
+      parentDir: rootsDir,
+      folderName: 'vault-b',
+    });
+    expect(vaultBRes.statusCode).toBe(201);
+    const vaultB = vaultBRes.json<NoteVaultInfo>();
+
+    const vaultBGitCfg = path.join(vaultB.path, '.git', 'config');
+    fs.appendFileSync(vaultBGitCfg, '\n# CROSS_WS_SECRET_GIT_TOKEN\n');
+    fs.mkdirSync(path.join(vaultB.path, '.obsidian'), { recursive: true });
+    fs.writeFileSync(path.join(vaultB.path, '.obsidian', 'app.json'), '{"token":"CROSS_WS_SECRET_OBSIDIAN"}');
+    fs.mkdirSync(path.join(vaultB.path, '.worktrees', 'wt1'), { recursive: true });
+    fs.writeFileSync(path.join(vaultB.path, '.worktrees', 'wt1', 'draft.md'), 'CROSS_WS_SECRET_WORKTREE');
+    fs.mkdirSync(path.join(vaultB.path, '.pocketagent-internal'), { recursive: true });
+    fs.writeFileSync(path.join(vaultB.path, '.pocketagent-internal', 'state.txt'), 'CROSS_WS_SECRET_INTERNAL');
+    fs.writeFileSync(path.join(vaultB.path, '.gitignore'), 'IgnoredDir/\n');
+    fs.mkdirSync(path.join(vaultB.path, 'IgnoredDir'), { recursive: true });
+    fs.writeFileSync(path.join(vaultB.path, 'IgnoredDir', 'ignored.md'), 'CROSS_WS_SECRET_IGNORED');
+    fs.mkdirSync(path.join(vaultB.path, 'NotesFolder'), { recursive: true });
+    fs.writeFileSync(path.join(vaultB.path, 'NotesFolder', 'public.md'), '# Public CROSS_WS_PUBLIC_MARKER\n');
+
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chatA = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Attached To A',
+      docWorkspaceId: wsA.id,
+    });
+    const depsAttachedToA: PlannerToolDeps = {
+      sessions: t.context.sessions,
+      agents: t.context.agents,
+      workspaces: t.context.workspaces,
+      plannerWorkspaces: t.context.plannerWorkspaces,
+      docWorkspaces: t.context.docWorkspaces,
+      memory: t.context.memory,
+      historyDeps: t.context.historyDeps,
+      workspaceId: plannerWs.id,
+      workspacePath: plannerWs.path,
+      docWorkspaceId: wsA.id,
+      docWorkspacePath: wsA.path,
+      plannerChatId: chatA.id,
+      plannerTurnId: 'turn-cross-ws-1',
+      searchIntegration: TOOL_INTEGRATION_DISABLED,
+      fetchIntegration: TOOL_INTEGRATION_DISABLED,
+      jiraIntegration: TOOL_INTEGRATION_DISABLED,
+      confluenceIntegration: TOOL_INTEGRATION_DISABLED,
+    };
+
+    // Protected paths in Vault B must be blocked for read, write, edit, mkdir, delete, rmdir.
+    for (const rel of [
+      '.git/config',
+      '.obsidian/app.json',
+      '.worktrees/wt1/draft.md',
+      '.pocketagent-internal/state.txt',
+    ]) {
+      const abs = path.join(vaultB.path, rel);
+      expect((await runTool('read_file', { path: abs }, depsAttachedToA)).isError).toBe(true);
+      expect((await runTool('write_file', { path: abs, content: 'pwned' }, depsAttachedToA)).isError).toBe(true);
+      expect(
+        (await runTool('edit_file', { path: abs, edits: [{ oldText: 'CROSS_WS', newText: 'HACKED' }] }, depsAttachedToA))
+          .isError,
+      ).toBe(true);
+      expect((await runTool('delete_file', { path: abs }, depsAttachedToA)).isError).toBe(true);
+    }
+    expect((await runTool('mkdir', { path: path.join(vaultB.path, '.obsidian', 'plugins') }, depsAttachedToA)).isError).toBe(
+      true,
+    );
+    expect((await runTool('mkdir', { path: path.join(vaultB.path, '.git', 'evil') }, depsAttachedToA)).isError).toBe(true);
+    expect(
+      (await runTool('rmdir', { path: path.join(vaultB.path, '.obsidian'), recursive: true }, depsAttachedToA)).isError,
+    ).toBe(true);
+    expect((await runTool('rmdir', { path: vaultB.path, recursive: true }, depsAttachedToA)).isError).toBe(true);
+
+    // list_dir, find_files, and grep_files (both default and grep -r fallback) must hide Vault B metadata & gitignored files.
+    const listRes = await runTool('list_dir', { path: vaultB.path }, depsAttachedToA);
+    expect(listRes.isError).toBe(false);
+    const listLines = listRes.output.split('\n');
+    expect(listLines).toContain('NotesFolder/');
+    expect(listLines).not.toContain('.git/');
+    expect(listLines).not.toContain('.obsidian/');
+    expect(listLines).not.toContain('.worktrees/');
+    expect(listLines).not.toContain('.pocketagent-internal/');
+    expect(listLines).not.toContain('IgnoredDir/');
+
+    const findRes = await runTool('find_files', { path: vaultB.path, namePattern: '*' }, depsAttachedToA);
+    expect(findRes.isError).toBe(false);
+    expect(findRes.output).toContain('public.md');
+    expect(findRes.output).not.toContain('/.git/');
+    expect(findRes.output).not.toContain('/.obsidian');
+    expect(findRes.output).not.toContain('/.worktrees');
+    expect(findRes.output).not.toContain('/IgnoredDir');
+
+    const grepRes = await runTool('grep_files', { path: vaultB.path, pattern: 'CROSS_WS_' }, depsAttachedToA);
+    expect(grepRes.isError).toBe(false);
+    expect(grepRes.output).toContain('CROSS_WS_PUBLIC_MARKER');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_GIT_TOKEN');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_OBSIDIAN');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_WORKTREE');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
+    expect(grepRes.output).not.toContain('CROSS_WS_SECRET_IGNORED');
+
+    // Also exercise the `grep -r` fallback when `rg` is absent from PATH.
+    const binWithoutRg = path.join(fixtureDir, 'bin-no-rg');
+    fs.mkdirSync(binWithoutRg, { recursive: true });
+    const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
+    if (grepBin) {
+      fs.symlinkSync(grepBin, path.join(binWithoutRg, 'grep'));
+      const origPath = process.env.PATH;
+      process.env.PATH = binWithoutRg;
+      try {
+        const fallbackGrep = await runTool('grep_files', { path: vaultB.path, pattern: 'CROSS_WS_' }, depsAttachedToA);
+        expect(fallbackGrep.isError).toBe(false);
+        expect(fallbackGrep.output).toContain('CROSS_WS_PUBLIC_MARKER');
+        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_GIT_TOKEN');
+        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_OBSIDIAN');
+        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_WORKTREE');
+        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_INTERNAL');
+        expect(fallbackGrep.output).not.toContain('CROSS_WS_SECRET_IGNORED');
+      } finally {
+        process.env.PATH = origPath;
+      }
+    }
+
+    // rmdir({ recursive: true }) on a normal subfolder of Vault B from a chat attached to Workspace A
+    // must route through Vault B's trash-safe deleteFile rather than raw fs.rm.
+    const rmdirRes = await runTool(
+      'rmdir',
+      { path: path.join(vaultB.path, 'NotesFolder'), recursive: true },
+      depsAttachedToA,
+    );
+    expect(rmdirRes.isError).toBe(false);
+    expect(rmdirRes.output).toContain('workspace trash');
+    expect(fs.existsSync(path.join(vaultB.path, 'NotesFolder'))).toBe(false);
+    const trashB = (await get(`/api/doc-workspaces/${vaultB.id}/trash`)).json<DocTrashListResponse>();
+    expect(trashB.entries.some((e) => e.relPath === 'NotesFolder/public.md')).toBe(true);
+  });
+
+  it('marks unreadable subfolders as truncated (read_error) without false tombstones and distinguishes max_depth', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Unreadable Vault',
+      parentDir: rootsDir,
+      folderName: 'unreadable-vault',
+    });
+    const vault = createRes.json<NoteVaultInfo>();
+
+    await post(`/api/notes/vaults/${vault.id}/note`, { path: 'Visible.md', content: '# Visible\n' });
+    await post(`/api/notes/vaults/${vault.id}/note`, { path: 'Locked/Secret.md', content: '# Secret\n' });
+    await t.context.docWorkspaces.ensureFileFresh(vault.id, 'Locked/Secret.md');
+
+    // Only run chmod 0o000 assertion when not running as root (root bypasses DAC read bits).
+    if (process.getuid?.() !== 0) {
+      const lockedDir = path.join(vault.path, 'Locked');
+      fs.chmodSync(lockedDir, 0o000);
+      try {
+        const treeRes = await get(`/api/notes/vaults/${vault.id}/tree`);
+        expect(treeRes.statusCode).toBe(200);
+        const tree = treeRes.json<NoteVaultTreeResponse>();
+        expect(tree.truncated).toBe(true);
+        expect(tree.truncationReason).toBe('read_error');
+
+        const events: unknown[] = [];
+        const unsub = t.context.docWorkspaces.subscribeWorkspaceEvents(vault.id, (ev) => events.push(ev));
+        await t.context.docWorkspaces.rescanAndRetryWatcher(vault.id);
+        unsub();
+
+        expect(events.some((e) => (e as { type?: string }).type === 'file_deleted')).toBe(false);
+        const trash = (await get(`/api/doc-workspaces/${vault.id}/trash`)).json<DocTrashListResponse>();
+        expect(trash.entries).toHaveLength(0);
+      } finally {
+        fs.chmodSync(lockedDir, 0o755);
+      }
+
+      // After restoring permissions, the tree is no longer truncated and Locked/Secret.md is intact.
+      const recoveredTree = (await get(`/api/notes/vaults/${vault.id}/tree`)).json<NoteVaultTreeResponse>();
+      expect(recoveredTree.truncated).toBeFalsy();
+      expect(recoveredTree.truncationReason).toBeUndefined();
+      expect(recoveredTree.entries.some((e) => e.path === 'Locked/Secret.md')).toBe(true);
+    }
+
+    // Deep nesting (>32 levels) sets truncated: true with truncationReason: 'max_depth'.
+    let cursor = vault.path;
+    for (let d = 0; d < 35; d++) {
+      cursor = path.join(cursor, `d${d}`);
+    }
+    fs.mkdirSync(cursor, { recursive: true });
+    fs.writeFileSync(path.join(cursor, 'leaf.md'), '# Deep\n');
+    const deepTree = (await get(`/api/notes/vaults/${vault.id}/tree`)).json<NoteVaultTreeResponse>();
+    expect(deepTree.truncated).toBe(true);
+    expect(deepTree.truncationReason).toBe('max_depth');
+  });
+
+  it('allows deleting folders containing disposable .DS_Store / Thumbs.db files while still refusing directories named .DS_Store', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Finder Meta Vault',
+      parentDir: rootsDir,
+      folderName: 'finder-meta-vault',
+    });
+    const vault = createRes.json<NoteVaultInfo>();
+
+    // Even when .gitignore lists .DS_Store and Thumbs.db, regular OS metadata files
+    // inside a normal folder must not block moving the folder to Trash.
+    fs.writeFileSync(path.join(vault.path, '.gitignore'), '.DS_Store\nThumbs.db\n');
+    fs.mkdirSync(path.join(vault.path, 'Archive', 'Sub'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, 'Archive', '.DS_Store'), 'finder-junk');
+    fs.writeFileSync(path.join(vault.path, 'Archive', 'Sub', 'Thumbs.db'), 'explorer-junk');
+    fs.writeFileSync(path.join(vault.path, 'Archive', 'Sub', 'kept.md'), '# Kept note\n');
+
+    const delRes = await del(`/api/doc-workspaces/${vault.id}/files?path=Archive`);
+    expect(delRes.statusCode).toBe(200);
+    expect(fs.existsSync(path.join(vault.path, 'Archive'))).toBe(false);
+    const trash = (await get(`/api/doc-workspaces/${vault.id}/trash`)).json<DocTrashListResponse>();
+    expect(trash.entries.some((e) => e.relPath === 'Archive/Sub/kept.md')).toBe(true);
+
+    // A directory named `.DS_Store` (which could hold real files) is NOT disposable and must still be refused.
+    fs.mkdirSync(path.join(vault.path, 'Tricky', '.DS_Store'), { recursive: true });
+    fs.writeFileSync(path.join(vault.path, 'Tricky', '.DS_Store', 'hidden.md'), 'important');
+    const trickyRes = await del(`/api/doc-workspaces/${vault.id}/files?path=Tricky`);
+    expect(trickyRes.statusCode).toBe(400);
+    expect(fs.existsSync(path.join(vault.path, 'Tricky', '.DS_Store', 'hidden.md'))).toBe(true);
+
+    // TOCTOU safety: if a concurrent writer drops an unsnapshotted file into the folder
+    // after inspection and before rmdir, non-recursive rmdir fails with ENOTEMPTY instead
+    // of silently destroying the concurrent file, while already-unlinked files stay in Trash.
+    const raceDir = path.join(vault.path, 'RaceDir');
+    fs.mkdirSync(raceDir, { recursive: true });
+    fs.writeFileSync(path.join(raceDir, 'original.md'), '# Original\n');
+    const concurrentFile = path.join(raceDir, 'created-mid-delete.md');
+    const svcInternal = t.context.docWorkspaces as unknown as {
+      storeBlobFromFile: (wsId: string, abs: string) => { sha256: string; size: number };
+    };
+    const origStore = svcInternal.storeBlobFromFile.bind(t.context.docWorkspaces);
+    const spy = vi.spyOn(svcInternal, 'storeBlobFromFile').mockImplementation((wsId, abs) => {
+      const res = origStore(wsId, abs);
+      if (abs.endsWith('original.md')) {
+        fs.writeFileSync(concurrentFile, '# Brand new concurrent edit\n');
+      }
+      return res;
+    });
+    try {
+      const raceRes = await del(`/api/doc-workspaces/${vault.id}/files?path=RaceDir`);
+      expect(raceRes.statusCode).toBe(400);
+      expect(fs.readFileSync(concurrentFile, 'utf8')).toBe('# Brand new concurrent edit\n');
+      const trashAfterRace = (await get(`/api/doc-workspaces/${vault.id}/trash`)).json<DocTrashListResponse>();
+      expect(trashAfterRace.entries.some((e) => e.relPath === 'RaceDir/original.md')).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('preserves user GIT_SSH_COMMAND and core.sshCommand (appending -o BatchMode=yes) during vault clone', async () => {
+    const bareRepo = createBareObsidianFixture(fixtureDir);
+    const fakeSsh = path.join(fixtureDir, 'fake-ssh.sh');
+    const captureEnvFile = path.join(fixtureDir, 'ssh-env-args.txt');
+    const captureCfgFile = path.join(fixtureDir, 'ssh-cfg-args.txt');
+
+    fs.writeFileSync(
+      fakeSsh,
+      [
+        '#!/bin/sh',
+        'printf "%s\\n" "$@" > "$PA_TEST_SSH_CAPTURE"',
+        'for last; do :; done',
+        'exec sh -c "$last"',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const origSshCmd = process.env.GIT_SSH_COMMAND;
+    const origGitCfg = process.env.GIT_CONFIG_GLOBAL;
+    const origCapture = process.env.PA_TEST_SSH_CAPTURE;
+    try {
+      // 1. Custom GIT_SSH_COMMAND preserved with `-o BatchMode=yes` appended.
+      process.env.PA_TEST_SSH_CAPTURE = captureEnvFile;
+      process.env.GIT_SSH_COMMAND = `sh '${fakeSsh}' -i /custom/env_key`;
+      const envCloneRes = await post('/api/notes/vaults', {
+        mode: 'clone',
+        remoteUrl: `ssh://localhost${bareRepo}`,
+        parentDir: rootsDir,
+        folderName: 'cloned-env-ssh',
+      });
+      expect(envCloneRes.statusCode).toBe(201);
+      const envArgs = fs.readFileSync(captureEnvFile, 'utf8').trim().split('\n');
+      expect(envArgs).toContain('-i');
+      expect(envArgs).toContain('/custom/env_key');
+      expect(envArgs).toContain('-o');
+      expect(envArgs).toContain('BatchMode=yes');
+
+      // 2. When GIT_SSH_COMMAND is unset, global git `core.sshCommand` is preserved with `-o BatchMode=yes`.
+      delete process.env.GIT_SSH_COMMAND;
+      const customGitConfig = path.join(fixtureDir, 'custom.gitconfig');
+      fs.writeFileSync(customGitConfig, `[core]\n\tsshCommand = sh '${fakeSsh}' -i /custom/cfg_key\n`);
+      process.env.GIT_CONFIG_GLOBAL = customGitConfig;
+      process.env.PA_TEST_SSH_CAPTURE = captureCfgFile;
+
+      const cfgCloneRes = await post('/api/notes/vaults', {
+        mode: 'clone',
+        remoteUrl: `ssh://localhost${bareRepo}`,
+        parentDir: rootsDir,
+        folderName: 'cloned-cfg-ssh',
+      });
+      expect(cfgCloneRes.statusCode).toBe(201);
+      const cfgArgs = fs.readFileSync(captureCfgFile, 'utf8').trim().split('\n');
+      expect(cfgArgs).toContain('-i');
+      expect(cfgArgs).toContain('/custom/cfg_key');
+      expect(cfgArgs).toContain('-o');
+      expect(cfgArgs).toContain('BatchMode=yes');
+    } finally {
+      if (origSshCmd === undefined) delete process.env.GIT_SSH_COMMAND;
+      else process.env.GIT_SSH_COMMAND = origSshCmd;
+      if (origGitCfg === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = origGitCfg;
+      if (origCapture === undefined) delete process.env.PA_TEST_SSH_CAPTURE;
+      else process.env.PA_TEST_SSH_CAPTURE = origCapture;
+    }
   });
 });

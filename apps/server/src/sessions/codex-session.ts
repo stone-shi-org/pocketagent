@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { promisify } from 'node:util';
 import type {
   AgentEvent,
   EffortLevel,
@@ -9,12 +7,11 @@ import type {
   PermissionRequestEvent,
   SessionStatus,
 } from '@pocketagent/protocol';
+import { execSafeGit } from '../git/safe-git.js';
 import { EventBuffer } from '../terminal/event-buffer.js';
 import { codexHistoryEvents, normalizeCodexEvent, normalizeCodexModels, type CodexIncoming } from './normalize.js';
 import type { CodexServerManager } from './codex-server.js';
 import type { StructuredSessionEvents } from './structured-session.js';
-
-const execFileAsync = promisify(execFile);
 
 export interface CodexSessionSpec {
   id: string;
@@ -1031,7 +1028,7 @@ async function gitDiffIncludingUntracked(cwd: string): Promise<string> {
 }
 
 async function runGit(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, { cwd, maxBuffer: 8 * 1024 * 1024 });
+  const { stdout } = await execSafeGit(args, { cwd, maxBuffer: 8 * 1024 * 1024 });
   return stdout;
 }
 

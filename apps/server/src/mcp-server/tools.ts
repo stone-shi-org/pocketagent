@@ -1,6 +1,4 @@
-import { execFile } from 'node:child_process';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
   AttachmentIdList,
@@ -22,7 +20,7 @@ import type { PocketContext } from '../types.js';
 import type { McpClientIdentity } from '../auth/mcp-tokens.js';
 import { readMcpOwnedWork } from '../db/index.js';
 import { wrapUntrustedFileFence } from '../doc-workspaces/index.js';
-import { SAFE_GIT_CONFIG_ARGS } from '../git/status.js';
+import { execSafeGit } from '../git/safe-git.js';
 import type { StructuredLikeSession } from '../sessions/manager.js';
 import { summarizeEvents, truncate, truncateTail } from '../planner/tools.js';
 import type { InternalApiClient } from './internal-api.js';
@@ -33,8 +31,6 @@ import {
   type StartSessionInput,
   type TurnResult,
 } from './work.js';
-
-const execFileAsync = promisify(execFile);
 
 /**
  * PA-118: the MCP tool catalog.
@@ -590,7 +586,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       const cwd = await deps.pocket.workspaces.resolveWorkspacePath(info.cwd);
       const git = async (gitArgs: string[]): Promise<string> => {
         try {
-          const { stdout } = await execFileAsync('git', [...SAFE_GIT_CONFIG_ARGS, '-C', cwd, ...gitArgs], {
+          const { stdout } = await execSafeGit(['-C', cwd, ...gitArgs], {
             timeout: 20_000,
             maxBuffer: 16 * 1024 * 1024,
           });

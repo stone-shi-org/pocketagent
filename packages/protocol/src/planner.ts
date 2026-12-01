@@ -1805,13 +1805,18 @@ export const DocWorkspaceExtractionProgress = z.object({
 });
 export type DocWorkspaceExtractionProgress = z.infer<typeof DocWorkspaceExtractionProgress>;
 
+export const DocWorkspaceTruncationReason = z.enum(['max_entries', 'max_depth', 'read_error']);
+export type DocWorkspaceTruncationReason = z.infer<typeof DocWorkspaceTruncationReason>;
+
 export const DocWorkspaceFilesResponse = z.object({
   workspace: DocWorkspace,
   entries: z.array(DocFileEntry),
   hasBrief: z.boolean(),
   progress: DocWorkspaceExtractionProgress,
-  /** True when the workspace exceeded the walk entry/depth cap and listing was truncated. */
+  /** True when the walk did not inspect the entire tree (entry cap, depth cap, or unreadable subfolder). */
   truncated: z.boolean().optional(),
+  /** Specific reason `truncated` was set, so callers can distinguish entry cap, depth cap, and read errors. */
+  truncationReason: DocWorkspaceTruncationReason.optional(),
   /** Effective entry cap applied when `truncated` is true. */
   maxEntries: z.number().int().positive().optional(),
 });
