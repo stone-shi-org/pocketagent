@@ -2177,6 +2177,15 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const perFileMaxCount = String(limit + 1);
 
       const rg = await findExecutableOnPath(['rg']);
+      let globMatcher: ((relPosixPath: string) => boolean) | null = null;
+      if (glob) {
+        if (!rg) {
+          const globErr = validateGlobSyntax(glob);
+          if (globErr) return `grep failed: error parsing glob '${glob}': ${globErr}`;
+        }
+        globMatcher = compileFilePatternMatcher(glob);
+      }
+
       let bin: string;
       let argv: string[];
       if (rg) {
@@ -2222,10 +2231,12 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         argv = ['-r', '-n', '-I', '--null', '-m', perFileMaxCount];
         if (args.caseInsensitive === true) argv.push('-i');
         if (args.literal === true) argv.push('-F');
-        // GNU grep ignores `--include` unless it appears BEFORE any `--exclude` file
-        // pattern (otherwise `--exclude` switches default policy to include-all).
-        // Placing `--exclude=.pocketagent*` after `--include` still excludes `.pocketagent*`.
-        if (glob) argv.push(`--include=${glob}`);
+        // GNU grep matches `--include` against the basename only, has no brace
+        // expansion, and ignores `--include` unless it precedes `--exclude`.
+        // Pass only a simple basename pre-filter here when safe, and enforce the
+        // full path/brace/negation glob via `globMatcher` in `isAllowedFilePart`.
+        const includeBasename = glob ? extractSimpleBasenameGlob(glob) : null;
+        if (includeBasename) argv.push(`--include=${includeBasename}`);
         argv.push(
           '--exclude-dir=.git',
           '--exclude-dir=.obsidian',
@@ -2252,6 +2263,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const fullLinePath = path.join(real, filePart);
         if (!isContained(real, fullLinePath)) return false;
         if (searchFilter?.hasRelevantWorkspaces && searchFilter.shouldExclude(fullLinePath, false)) {
+          return false;
+        }
+        // In the `grep` fallback, apply the full `filePattern` matcher (handling
+        // `**/`, path prefixes, brace expansion `{a,b}.*`, and `!` negation).
+        if (!rg && globMatcher && !globMatcher(filePart)) {
           return false;
         }
         return true;
@@ -2303,20 +2319,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           const escaped =
             args.literal === true ? pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : pattern;
           const searchRegex = new RegExp(escaped, flags);
-          const globMatcher = glob
-            ? (() => {
-                const globSource = glob
-                  .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-                  .replace(/\*/g, '.*')
-                  .replace(/\?/g, '.');
-                const re = new RegExp(`^${globSource}$`, 'i');
-                return (fileName: string) => re.test(fileName);
-              })()
-            : null;
+          const derivedGlobMatcher = glob ? compileFilePatternMatcher(glob, { caseInsensitive: true }) : null;
           const derivedHits = await deps.docWorkspaces.grepDerivedFiles(
             real,
             searchRegex,
-            globMatcher,
+            derivedGlobMatcher,
             MAX_SEARCH_RESULTS,
             searchFilter.containingWorkspace.id,
           );
@@ -2395,52 +2402,76 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const stat = await fs.stat(real);
       if (!stat.isDirectory()) return `${requested} is not a directory.`;
 
-      // PA-121: fd when installed (as pi uses) — .gitignore-aware, so a
+      // PA-121 / PA-188: fd when installed (as pi uses) — .gitignore-aware, so a
       // search is not buried under node_modules — else find, as before.
-      // Both match the glob against the file name, case-insensitively.
+      // Support path globs (`**/*.md`, `notes/*.md`), brace expansion (`{a,b}.*`),
+      // and case-insensitive matching identically on both `fd` and `find`.
       const fd = await findExecutableOnPath(['fd', 'fdfind']);
+      const normalizedPattern = namePattern.trim().replace(/\\/g, '/');
+      if (!fd) {
+        const globErr = validateGlobSyntax(normalizedPattern);
+        if (globErr) return `find failed: error parsing glob '${namePattern}': ${globErr}`;
+      }
+      const hasSlash = normalizedPattern.includes('/');
+      const findMatcher = compileFilePatternMatcher(normalizedPattern, { caseInsensitive: true });
+
+      const buildFdArgs = (): string[] => {
+        const base = [
+          '--glob',
+          '--ignore-case',
+          '--hidden',
+          '--exclude',
+          '.git',
+          '--exclude',
+          '.obsidian',
+          '--exclude',
+          '.worktrees',
+          '--exclude',
+          '.pocketagent*',
+          '--color=never',
+          '--print0',
+        ];
+        if (hasSlash) {
+          const clean = normalizedPattern.replace(/^\.\//, '').replace(/^\/+/, '');
+          const fdGlob = clean.startsWith('**/') ? clean : `**/${clean}`;
+          base.push('--full-path', '--', fdGlob, '.');
+        } else {
+          base.push('--', normalizedPattern, '.');
+        }
+        return base;
+      };
+
+      const buildFindArgs = (): string[] => {
+        const simpleBasename = extractSimpleBasenameGlob(normalizedPattern);
+        return simpleBasename ? ['.', '-iname', simpleBasename, '-print0'] : ['.', '-print0'];
+      };
+
       const result = fd
-        ? await runArgvCommand(
-            fd,
-            [
-              '--glob',
-              '--ignore-case',
-              '--hidden',
-              '--exclude',
-              '.git',
-              '--exclude',
-              '.obsidian',
-              '--exclude',
-              '.worktrees',
-              '--exclude',
-              '.pocketagent*',
-              '--color=never',
-              '--print0',
-              '--',
-              namePattern,
-              '.',
-            ],
-            real,
-            SEARCH_TIMEOUT_MS,
-          )
-        : await runArgvCommand('find', ['.', '-iname', namePattern, '-print0'], real, SEARCH_TIMEOUT_MS);
+        ? await runArgvCommand(fd, buildFdArgs(), real, SEARCH_TIMEOUT_MS)
+        : await runArgvCommand('find', buildFindArgs(), real, SEARCH_TIMEOUT_MS);
       const name = fd ? 'fd' : 'find';
       if (result.timedOut) return `${name} timed out after ${SEARCH_TIMEOUT_MS / 1000}s. Narrow path or pattern.`;
       const searchFilter = deps.docWorkspaces?.createSearchFilter(real) ?? null;
       const lines = result.stdout
         .split('\0')
         .filter((l) => l.length > 0 && l !== '.')
-        .map((l) => path.join(real, l.replace(/^\.\//, '')))
-        .filter((fullPath) => {
+        .map((l) => l.replace(/^\.\//, ''))
+        .filter((relPosix) => {
+          const fullPath = path.join(real, relPosix);
           if (!isContained(real, fullPath)) return false;
           const relParts = path.relative(real, fullPath).split(path.sep).filter(Boolean);
           if (relParts.some((p) => isProtectedMetadataSegment(p))) return false;
-          if (searchFilter?.hasRelevantWorkspaces) {
-            return !searchFilter.shouldExclude(fullPath);
+          if (searchFilter?.hasRelevantWorkspaces && searchFilter.shouldExclude(fullPath)) {
+            return false;
+          }
+          // Enforce full path / brace / negation glob on `find` fallback and on
+          // `fd --full-path` (where `**/notes/*.md` also matches `sub/notes/*.md`).
+          if ((!fd || hasSlash) && !findMatcher(relPosix)) {
+            return false;
           }
           return true;
         })
-        .map((fullPath) => fullPath.replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
+        .map((relPosix) => path.join(real, relPosix).replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
 
       const isAllowedStderrPath = (filePart: string): boolean => {
         if (!filePart) return true;
@@ -5636,6 +5667,96 @@ async function saveFullOutput(output: Buffer, workspacePath: string | null): Pro
  * `truncate`s afterward) so a runaway search cannot hold megabytes of stdout
  * in memory while it fills the caller's own limit.
  */
+/**
+ * Validates balanced `[...]` character classes and `{...}` brace groups so the
+ * `grep`/`find` fallback reports malformed globs clearly instead of returning a
+ * silent zero.
+ */
+function validateGlobSyntax(glob: string): string | null {
+  let inClass = false;
+  let classStart = -1;
+  let braceDepth = 0;
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']' && i > classStart + 1) {
+        inClass = false;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      classStart = i;
+      if (glob[i + 1] === '!' || glob[i + 1] === '^') {
+        classStart = i + 1;
+        i += 1;
+      }
+    } else if (ch === '{') {
+      braceDepth += 1;
+    } else if (ch === '}') {
+      if (braceDepth === 0) return "unmatched closing brace '}'";
+      braceDepth -= 1;
+    }
+  }
+  if (inClass) return "unclosed character class; missing ']'";
+  if (braceDepth > 0) return "unclosed brace expansion; missing '}'";
+  return null;
+}
+
+/**
+ * Extracts a simple basename glob safe to pass to GNU `grep --include` or
+ * `find -iname` as a fast native pre-filter. Returns `null` for negated globs,
+ * wildcard-all `*`, `**`, or patterns containing braces/character classes (which
+ * are enforced accurately by `compileFilePatternMatcher`).
+ */
+function extractSimpleBasenameGlob(rawGlob: string): string | null {
+  let pattern = rawGlob.trim().replace(/\\/g, '/');
+  if (!pattern || pattern.startsWith('!')) return null;
+  pattern = pattern.replace(/^\.\//, '').replace(/^\/+/, '');
+  const lastSeg = pattern.split('/').pop() ?? '';
+  if (!lastSeg || lastSeg === '*' || lastSeg.includes('**') || /[{}[\]]/.test(lastSeg)) {
+    return null;
+  }
+  return lastSeg;
+}
+
+// Compiles an `rg --glob`-compatible path/basename matcher using Node >=22's
+// `path.posix.matchesGlob`:
+// - Leading `!` negates the match (e.g. `!*.txt`).
+// - Patterns without `/` (e.g. `*.md`, `five.txt`, `{a,b}.*`) match the basename
+//   anywhere in the tree, matching `rg --glob` semantics.
+// - Patterns with `/` (e.g. `**/*.md`, `notes/**/*.md`, `notes/*.md`, `/a.md`,
+//   `{notes,other}/*.md`) match the normalized relative POSIX path from the search root.
+function compileFilePatternMatcher(
+  rawGlob: string,
+  opts?: { caseInsensitive?: boolean },
+): (relPosixPath: string) => boolean {
+  let pattern = rawGlob.trim().replace(/\\/g, '/');
+  let negated = false;
+  if (pattern.startsWith('!')) {
+    negated = true;
+    pattern = pattern.slice(1);
+  }
+  pattern = pattern.replace(/^\.\//, '');
+  const anchored = pattern.startsWith('/');
+  if (anchored) pattern = pattern.replace(/^\/+/, '');
+  const matchBasenameOnly = !anchored && !pattern.includes('/');
+  const ci = opts?.caseInsensitive === true;
+  const effectivePattern = ci ? pattern.toLowerCase() : pattern;
+
+  return (relPosixPath: string): boolean => {
+    const cleanRel = relPosixPath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const target = matchBasenameOnly ? path.posix.basename(cleanRel) : cleanRel;
+    const candidate = ci ? target.toLowerCase() : target;
+    const matched = path.posix.matchesGlob(candidate, effectivePattern);
+    return negated ? !matched : matched;
+  };
+}
+
 const ACCESS_ERROR_LINE_RE =
   /permission denied|operation not permitted|no such file or directory|cannot open|access is denied|os error 13/i;
 
@@ -5645,15 +5766,18 @@ function hasAnyAccessError(stderr: string): boolean {
 
 /**
  * Sanitizes non-access failure stderr (e.g. invalid regex / glob syntax) so that
- * when a registered workspace/vault is in scope, no raw filesystem path line can
- * ever leak through a failure message.
+ * when a registered workspace/vault is in scope, no tool-emitted filesystem path
+ * line can leak while indented pattern-context lines (e.g. `    ./(`) are preserved.
  */
 function sanitizeFailureStderr(stderr: string, redactWorkspacePaths: boolean): string {
   const trimmed = stderr.trim();
   if (!redactWorkspacePaths || !trimmed) return trimmed;
-  const kept = trimmed
-    .split(/\r?\n/)
-    .filter((line) => !line.includes('./') && extractStderrPath(line.trim()) === null);
+  const kept = trimmed.split(/\r?\n/).filter((line) => {
+    const t = line.trim();
+    if (extractStderrPath(t) !== null) return false;
+    if (/^(?:\[[^\]]+\]|rg|grep|find|fd|fdfind):\s+/i.test(t) && t.includes('./')) return false;
+    return true;
+  });
   return kept.join('\n').trim();
 }
 

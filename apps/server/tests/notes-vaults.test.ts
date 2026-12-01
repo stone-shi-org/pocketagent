@@ -2058,4 +2058,180 @@ describe('Notes Vaults (PA-188)', () => {
       }
     }
   });
+
+  it('matches path globs (**/*.md, dir/**/*.md, dir/*.md), brace expansion ({a,b}.*), and negations consistently across rg/fd and grep/find fallbacks (Round-10)', async () => {
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Round10 Glob Vault',
+      parentDir: rootsDir,
+      folderName: 'round10-glob-vault',
+    });
+    expect(createRes.statusCode).toBe(201);
+    const vault = createRes.json<NoteVaultInfo>();
+
+    fs.mkdirSync(path.join(vault.path, 'notes', 'daily'), { recursive: true });
+    fs.mkdirSync(path.join(vault.path, 'sub', 'notes'), { recursive: true });
+    fs.mkdirSync(path.join(vault.path, 'other'), { recursive: true });
+    const fixtureFiles = [
+      'a.md',
+      'b.txt',
+      'notes/a.md',
+      'notes/d.md',
+      'notes/daily/d.md',
+      'sub/notes/nested.md',
+      'other/b.txt',
+      'other/d.md',
+      '.pocketagent-secret.md',
+    ];
+    for (const rel of fixtureFiles) {
+      fs.writeFileSync(path.join(vault.path, rel), `GLOB_R10_NEEDLE in ${rel}\n`);
+    }
+
+    const plannerWs = t.context.plannerWorkspaces.getDefault()!;
+    const chat = t.context.plannerChats.create({
+      workspaceId: plannerWs.id,
+      title: 'Round10 Chat',
+      docWorkspaceId: vault.id,
+    });
+    const toolDeps = depsForVault(t, vault, {
+      workspaceId: plannerWs.id,
+      plannerChatId: chat.id,
+      plannerTurnId: 'turn-r10-1',
+    });
+
+    const assertRound10 = async (): Promise<void> => {
+      // 1. grep_files `**/*.md`
+      const gAllMd = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'GLOB_R10_NEEDLE', filePattern: '**/*.md' },
+        toolDeps,
+      );
+      expect(gAllMd.isError).toBe(false);
+      expect(gAllMd.output).toContain('in a.md');
+      expect(gAllMd.output).toContain('in notes/d.md');
+      expect(gAllMd.output).toContain('in notes/daily/d.md');
+      expect(gAllMd.output).not.toContain('in b.txt');
+      expect(gAllMd.output).not.toContain('.pocketagent-secret.md');
+
+      // 2. grep_files `notes/**/*.md`
+      const gNotesTree = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'GLOB_R10_NEEDLE', filePattern: 'notes/**/*.md' },
+        toolDeps,
+      );
+      expect(gNotesTree.isError).toBe(false);
+      expect(gNotesTree.output).toContain('in notes/a.md');
+      expect(gNotesTree.output).toContain('in notes/d.md');
+      expect(gNotesTree.output).toContain('in notes/daily/d.md');
+      expect(gNotesTree.output).not.toContain('in a.md');
+      expect(gNotesTree.output).not.toContain('in sub/notes/nested.md');
+      expect(gNotesTree.output).not.toContain('in other/d.md');
+
+      // 3. grep_files `notes/*.md` (direct children only)
+      const gNotesDirect = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'GLOB_R10_NEEDLE', filePattern: 'notes/*.md' },
+        toolDeps,
+      );
+      expect(gNotesDirect.isError).toBe(false);
+      expect(gNotesDirect.output).toContain('in notes/d.md');
+      expect(gNotesDirect.output).not.toContain('in notes/daily/d.md');
+      expect(gNotesDirect.output).not.toContain('in sub/notes/nested.md');
+
+      // 4. grep_files `{a,b}.*` (brace expansion)
+      const gBraces = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'GLOB_R10_NEEDLE', filePattern: '{a,b}.*' },
+        toolDeps,
+      );
+      expect(gBraces.isError).toBe(false);
+      expect(gBraces.output).toContain('in a.md');
+      expect(gBraces.output).toContain('in b.txt');
+      expect(gBraces.output).toContain('in notes/a.md');
+      expect(gBraces.output).toContain('in other/b.txt');
+      expect(gBraces.output).not.toContain('in notes/d.md');
+
+      // 5. grep_files `!*.txt` (negated glob)
+      const gNeg = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'GLOB_R10_NEEDLE', filePattern: '!*.txt' },
+        toolDeps,
+      );
+      expect(gNeg.isError).toBe(false);
+      expect(gNeg.output).toContain('in a.md');
+      expect(gNeg.output).toContain('in notes/daily/d.md');
+      expect(gNeg.output).not.toContain('in b.txt');
+      expect(gNeg.output).not.toContain('in other/b.txt');
+
+      // 6. Malformed globs fail clearly rather than returning a silent zero
+      const badGrepGlob1 = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'GLOB_R10_NEEDLE', filePattern: '[' },
+        toolDeps,
+      );
+      expect(badGrepGlob1.output).toMatch(/failed:/);
+      const badGrepGlob2 = await runTool(
+        'grep_files',
+        { path: vault.path, pattern: 'GLOB_R10_NEEDLE', filePattern: '{a' },
+        toolDeps,
+      );
+      expect(badGrepGlob2.output).toMatch(/failed:/);
+
+      // 7. find_files with `**/*.md`, `notes/**/*.md`, `notes/*.md`, `{a,b}.*`, and invalid glob `[`
+      const fAllMd = await runTool('find_files', { path: vault.path, namePattern: '**/*.md' }, toolDeps);
+      expect(fAllMd.isError).toBe(false);
+      expect(fAllMd.output).toContain(path.join(vault.path, 'a.md'));
+      expect(fAllMd.output).toContain(path.join(vault.path, 'notes', 'daily', 'd.md'));
+      expect(fAllMd.output).not.toContain(path.join(vault.path, 'b.txt'));
+      expect(fAllMd.output).not.toContain('.pocketagent-secret.md');
+
+      const fNotesTree = await runTool('find_files', { path: vault.path, namePattern: 'notes/**/*.md' }, toolDeps);
+      expect(fNotesTree.isError).toBe(false);
+      expect(fNotesTree.output).toContain(path.join(vault.path, 'notes', 'd.md'));
+      expect(fNotesTree.output).toContain(path.join(vault.path, 'notes', 'daily', 'd.md'));
+      expect(fNotesTree.output).not.toContain(path.join(vault.path, 'a.md'));
+      expect(fNotesTree.output).not.toContain(path.join(vault.path, 'sub', 'notes', 'nested.md'));
+
+      const fNotesDirect = await runTool('find_files', { path: vault.path, namePattern: 'notes/*.md' }, toolDeps);
+      expect(fNotesDirect.isError).toBe(false);
+      expect(fNotesDirect.output).toContain(path.join(vault.path, 'notes', 'd.md'));
+      expect(fNotesDirect.output).not.toContain(path.join(vault.path, 'notes', 'daily', 'd.md'));
+      expect(fNotesDirect.output).not.toContain(path.join(vault.path, 'sub', 'notes', 'nested.md'));
+
+      const fBraces = await runTool('find_files', { path: vault.path, namePattern: '{a,b}.*' }, toolDeps);
+      expect(fBraces.isError).toBe(false);
+      expect(fBraces.output).toContain(path.join(vault.path, 'a.md'));
+      expect(fBraces.output).toContain(path.join(vault.path, 'b.txt'));
+      expect(fBraces.output).toContain(path.join(vault.path, 'notes', 'a.md'));
+      expect(fBraces.output).not.toContain(path.join(vault.path, 'notes', 'd.md'));
+
+      const badFindGlob = await runTool('find_files', { path: vault.path, namePattern: '[' }, toolDeps);
+      expect(badFindGlob.output).toMatch(/failed:/);
+    };
+
+    // Test with default `rg` / `fd`:
+    await assertRound10();
+    // Nit #2: regex error on `./(` preserves indented pattern context line under `rg`:
+    const rgPatErr = await runTool('grep_files', { path: vault.path, pattern: './(' }, toolDeps);
+    expect(rgPatErr.output).toContain('./(');
+
+    // Test with `grep` / `find` fallback (Docker production path!):
+    const binNoRgFd = path.join(fixtureDir, 'bin-no-rg-fd-r10');
+    fs.mkdirSync(binNoRgFd, { recursive: true });
+    const grepBin = ['/usr/bin/grep', '/bin/grep'].find((p) => fs.existsSync(p));
+    const findBin = ['/usr/bin/find', '/bin/find'].find((p) => fs.existsSync(p));
+    if (grepBin && findBin) {
+      fs.symlinkSync(grepBin, path.join(binNoRgFd, 'grep'));
+      fs.symlinkSync(findBin, path.join(binNoRgFd, 'find'));
+      const origPath = process.env.PATH;
+      process.env.PATH = binNoRgFd;
+      resetExecutableCacheForTests();
+      try {
+        await assertRound10();
+      } finally {
+        process.env.PATH = origPath;
+        resetExecutableCacheForTests();
+      }
+    }
+  });
 });
