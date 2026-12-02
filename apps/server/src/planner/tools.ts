@@ -60,6 +60,7 @@ import {
 import { readWebhookDispatchSkipApprovals } from '../webhooks/routing-store.js';
 import type { WebhookService } from '../webhooks/index.js';
 import { WebhookServiceError } from '../webhooks/index.js';
+import type { ReviewLoopService } from '../webhooks/review-loop.js';
 import { resolveWebhookUpdatePatch } from '../routes/webhooks.js';
 import type { CronService } from '../cron/index.js';
 import { CronServiceError } from '../cron/index.js';
@@ -334,9 +335,14 @@ export interface PlannerToolDeps {
   docWorkspaces?: DocWorkspaceService;
   /** PA-193 (Notes 6): server-side Notes link & tag index for `get_backlinks`. */
   notesLinks?: NotesLinkIndexService;
+  /** PA-198: review-loop orchestration ledger and server-side guards. */
+  reviewLoop?: ReviewLoopService | null;
   docWorkspaceId?: string | null;
   docWorkspacePath?: string | null;
 }
+
+/** PA-198: Read-only tool name exposing the current chat's review-loop ledger. */
+export const GET_REVIEW_LOOP_TOOL_NAME = 'get_review_loop';
 
 /** See `PlannerToolDeps.telegram`'s own doc comment. */
 export interface PlannerTelegramDeps {
@@ -2875,6 +2881,29 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       return truncate(JSON.stringify(result.json), MAX_TOOL_RESULT_CHARS);
     },
   },
+  {
+    name: GET_REVIEW_LOOP_TOOL_NAME,
+    description:
+      'Read the authoritative server-side orchestration ledger for this review loop ' +
+      '(issue key, worktree path, worker and reviewer session IDs, selected reviewer and model-family check, ' +
+      'current round vs maxRounds, action budget, and state). Always call this rather than relying on memory.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps) {
+      if (!deps.plannerChatId || !deps.reviewLoop) {
+        return 'This chat is not orchestrating a review loop.';
+      }
+      const ledger = deps.reviewLoop.getLedgerForChat(deps.plannerChatId);
+      if (!ledger) {
+        return 'This chat is not orchestrating a review loop.';
+      }
+      return JSON.stringify(ledger);
+    },
+  },
 
   // ---- Mutating (PA-6 phase 4) — each goes through the approval gate --------
   {
@@ -2900,6 +2929,16 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const sessionId = String(args.sessionId ?? '');
       const prompt = String(args.prompt ?? '').trim();
       if (!prompt) return 'No instruction text provided.';
+
+      // PA-198: enforce review-loop ledger guards (refuse reviewer sessions,
+      // halted `reviewer_modified_tree` loops, or exhausted loop budgets).
+      const reviewCheck =
+        deps.plannerChatId && deps.reviewLoop
+          ? deps.reviewLoop.beforeSendInstruction(deps.plannerChatId, sessionId)
+          : null;
+      if (reviewCheck !== null && !reviewCheck.ok) {
+        return reviewCheck.error;
+      }
 
       const info = deps.sessions.find(sessionId);
       if (!info) return `No session found with id ${sessionId}.`;
@@ -2935,6 +2974,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const sent = (live as StructuredLikeSession).prompt(prompt);
         if (sent) {
           deps.subagents.recordAction?.();
+          if (reviewCheck !== null && deps.plannerChatId) {
+            deps.reviewLoop?.afterSendInstruction(
+              deps.plannerChatId,
+              sessionId,
+              info.agentSessionId ?? null,
+            );
+          }
           if (deps.plannerChatId) {
             deps.subagents.trackCodingSubagent?.(sessionId, deps.plannerChatId);
           } else {
@@ -2959,6 +3005,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return `Cannot resume session ${sessionId}: ${(err as Error).message}`;
       }
       try {
+        const resumeModel = reviewCheck?.model ?? info.model ?? null;
         const resumed = await deps.sessions.create({
           agent: info.agent,
           cwd,
@@ -2967,6 +3014,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           transport: 'structured',
           resumeAgentSessionId: info.agentSessionId,
           forkSession: false,
+          ...(resumeModel ? { model: resumeModel } : {}),
+          ...(reviewCheck?.skipPermissions ? { skipPermissions: true } : {}),
           ...(deps.plannerChatId ? { plannerChatId: deps.plannerChatId } : {}),
         });
         if (resumed.transport !== 'structured') {
@@ -2979,6 +3028,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const sent = (resumed as StructuredLikeSession).prompt(prompt);
         if (sent) {
           deps.subagents.recordAction?.();
+          if (reviewCheck !== null && deps.plannerChatId) {
+            deps.reviewLoop?.afterSendInstruction(
+              deps.plannerChatId,
+              resumed.id,
+              info.agentSessionId ?? null,
+            );
+          }
           if (deps.plannerChatId) {
             deps.subagents.trackCodingSubagent?.(resumed.id, deps.plannerChatId);
           } else {
@@ -3021,6 +3077,16 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         agent: {
           type: 'string',
           description: 'A coding-agent id from list_subagents. Required when kind is "coding_agent".',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional model id for kind "coding_agent".',
+        },
+        role: {
+          type: 'string',
+          enum: ['worker', 'reviewer'],
+          description:
+            'Optional role within a review-loop orchestration chat ("worker" or "reviewer").',
         },
         prompt: { type: 'string', description: 'The task to hand the subagent.' },
       },
@@ -3078,6 +3144,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
 
       const requestedPath = String(args.path ?? '');
       const agentId = String(args.agent ?? '');
+      const requestedModel = typeof args.model === 'string' && args.model.trim() !== '' ? args.model.trim() : null;
+      const requestedRole =
+        args.role === 'worker' || args.role === 'reviewer' ? args.role : undefined;
       if (!requestedPath || !agentId) return 'A coding-agent subagent needs both path and agent. Check list_subagents.';
       let cwd: string;
       try {
@@ -3088,17 +3157,39 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
 
       const treeRoot = treeRootOf(cwd);
 
-      // PA-74: Return existing live subagent session handle if this chat already started one in this working tree.
-      const existing = deps.subagents.findLiveCodingSubagent ? deps.subagents.findLiveCodingSubagent(treeRoot) : null;
-      if (existing) {
-        return JSON.stringify({
-          kind: 'coding_agent',
-          id: existing.id,
-          status: existing.status,
-          message:
-            `This chat already has an active subagent session (${existing.id}) in ${treeRoot} ` +
-            `(status: ${existing.status}). Use get_subagent_status to check on its progress or read its output.`,
-        });
+      // PA-198: server-enforced review-loop checks (maxRounds, action budget,
+      // worker dedup, read-only git baseline, same-family warning, explicit
+      // skipPermissions propagation).
+      const reviewCheck =
+        deps.plannerChatId && deps.reviewLoop
+          ? await deps.reviewLoop.beforeStartCodingSubagent(deps.plannerChatId, {
+              role: requestedRole,
+              cwd,
+              agent: agentId,
+              model: requestedModel,
+              prompt,
+            })
+          : null;
+      if (reviewCheck !== null && !reviewCheck.ok) {
+        return reviewCheck.error;
+      }
+
+      // PA-74: Return existing live subagent session handle if this chat already
+      // started one in this working tree — EXCEPT when a review-loop orchestrator
+      // is explicitly starting a reviewer in the same worktree after an idle
+      // worker (one agent per tree is still enforced by `busyTreeRoots` below).
+      if (reviewCheck?.effectiveRole !== 'reviewer') {
+        const existing = deps.subagents.findLiveCodingSubagent ? deps.subagents.findLiveCodingSubagent(treeRoot) : null;
+        if (existing) {
+          return JSON.stringify({
+            kind: 'coding_agent',
+            id: existing.id,
+            status: existing.status,
+            message:
+              `This chat already has an active subagent session (${existing.id}) in ${treeRoot} ` +
+              `(status: ${existing.status}). Use get_subagent_status to check on its progress or read its output.`,
+          });
+        }
       }
 
       // PA-74: Consult RunQueue's occupancy check — refuse if another session is mid-turn in this working tree.
@@ -3109,6 +3200,22 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         );
       }
 
+      // PA-198: clean up a previous round's idle reviewer session before spawning
+      // the next round's reviewer so review loops do not leak session slots.
+      if (reviewCheck?.terminateOldReviewerId) {
+        try {
+          deps.sessions.terminate(reviewCheck.terminateOldReviewerId);
+        } catch {
+          // best-effort cleanup of prior idle reviewer
+        }
+      }
+
+      const finalModel = reviewCheck ? reviewCheck.model : requestedModel;
+      const finalPromptRaw = reviewCheck ? reviewCheck.prompt : prompt;
+      const finalPromptWithTrailer = finalPromptRaw.includes(SUBAGENT_RESULT_TRAILER)
+        ? finalPromptRaw
+        : finalPromptRaw + SUBAGENT_RESULT_TRAILER;
+
       try {
         const session = await deps.sessions.create({
           agent: agentId,
@@ -3116,6 +3223,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           cols: 0,
           rows: 0,
           transport: 'structured',
+          ...(finalModel ? { model: finalModel } : {}),
+          ...(reviewCheck?.skipPermissions ? { skipPermissions: true } : {}),
           ...(deps.plannerChatId ? { plannerChatId: deps.plannerChatId } : {}),
         });
         if (session.transport !== 'structured') {
@@ -3127,10 +3236,23 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           origin: 'subagent',
           parentChatId: deps.plannerChatId ?? null,
         });
-        const sent = (session as StructuredLikeSession).prompt(promptWithTrailer);
+        const sent = (session as StructuredLikeSession).prompt(finalPromptWithTrailer);
+        if (sent && reviewCheck !== null && deps.plannerChatId) {
+          deps.reviewLoop?.afterStartCodingSubagent(deps.plannerChatId, {
+            effectiveRole: reviewCheck.effectiveRole,
+            sessionId: session.id,
+            agentSessionId: session.agentSessionId ?? null,
+            agent: agentId,
+            model: finalModel,
+            baseline: reviewCheck.baseline,
+            reviewerFamily: reviewCheck.reviewerFamily,
+          });
+        }
         return JSON.stringify({
           kind: 'coding_agent',
           id: session.id,
+          ...(reviewCheck ? { role: reviewCheck.effectiveRole } : {}),
+          ...(reviewCheck?.sameFamilyWarning ? { sameFamilyWarning: reviewCheck.sameFamilyWarning } : {}),
           message: sent
             ? `Started session ${session.id} and sent it the task. Completion will be notified automatically; end your turn now.`
             : `Started session ${session.id}, but it ended before the task could be sent.`,
@@ -7038,6 +7160,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'list_workspaces',
   'list_sessions',
   'list_subagents',
+  GET_REVIEW_LOOP_TOOL_NAME,
   'list_skills',
   'use_skill',
   'list_mcp_tools',

@@ -584,6 +584,107 @@ Workflow Instructions:
 
 ${MCP_ATLASSIAN_UPLOAD_INSTRUCTIONS}`;
 
+/**
+ * PA-198: Default review prompt preset for the read-only reviewer subagent in
+ * a single-ticket review loop. Reviews the branch diff against main/master and
+ * the ticket's acceptance criteria, reports blocking findings and nits, and
+ * strictly never edits, commits, or pushes.
+ */
+export const JIRA_PROMPT_TEMPLATE_REVIEW = `Review request for Jira issue {{issue.key}} ({{event}}).
+
+Issue:        {{issue.key}}
+Project:      {{issue.project}} ({{issue.projectKey}})
+Type:         {{issue.type}}   Status: {{issue.status}}   Priority: {{issue.priority}}
+Assignee:     {{issue.assignee}}
+Reporter:     {{issue.reporter}}
+Labels:       {{issue.labels}}
+
+Latest activity:
+{{change.headline}}
+
+Summary:
+{{issue.summary}}
+
+Description:
+{{issue.description}}
+
+Comment:
+{{comment.body}}
+
+Review Instructions:
+You are a read-only code reviewer for {{issue.key}}.
+1. STRICT READ-ONLY RULE: NEVER edit, create, delete, or format any file in the working tree, and NEVER commit, amend, rebase, reset, stash, or push. The server verifies \`HEAD\` and \`git status --porcelain\` before and after your run and immediately halts the loop if either changes.
+2. Inspect the branch diff against the default base branch (e.g. \`git diff main...HEAD\` or \`git diff master...HEAD\`, and \`git log --oneline -n 20\`) and read the modified files in context.
+3. Evaluate the implementation against the ticket summary, description, acceptance criteria, comments, and codebase invariants. Check for correctness, edge cases, security/boundary regressions, error handling, and test coverage.
+4. Report your findings clearly in this structure:
+   - **Verdict:** \`APPROVE\` (ready for human review; no blocking issues) or \`CHANGES_REQUESTED\` (blocking findings must be fixed first).
+   - **Blocking findings:** numbered list with file paths, line references, root cause, and required fix (or "None").
+   - **Nits:** optional non-blocking suggestions (or "None").
+5. If this is a same-model-family review, you MUST open your response with the exact bold warning line provided by the orchestrator.`;
+
+/**
+ * PA-198: Default orchestrator prompt preset for the Pocket Agent driving a
+ * single-ticket coding → review → rework loop.
+ *
+ * The server prepends/attaches the authoritative orchestration header (worktree
+ * path, worker config/existing session, selected reviewer & family check,
+ * round/maxRounds, action budget) outside the untrusted Jira fence, and the
+ * orchestrator reads the live ledger at any time via \`get_review_loop\`.
+ */
+export const JIRA_PROMPT_TEMPLATE_ORCHESTRATOR = `A Jira review-loop event arrived: {{event}}.
+
+Issue:        {{issue.key}}
+Project:      {{issue.project}} ({{issue.projectKey}})
+Type:         {{issue.type}}   Status: {{issue.status}}   Priority: {{issue.priority}}
+Assignee:     {{issue.assignee}}
+Reporter:     {{issue.reporter}}
+Updated By:   {{user.displayName}}
+Labels:       {{issue.labels}}
+Changed:      {{changelog.fields}}
+
+Latest activity:
+{{change.headline}}
+
+Changes:
+{{changelog.summary}}
+
+Summary:
+{{issue.summary}}
+
+Description:
+{{issue.description}}
+
+Comment:
+{{comment.body}}
+
+Orchestrator Workflow Instructions:
+You are the Pocket Agent orchestrator driving the coding → review → rework loop for {{issue.key}}. Do NOT edit code yourself; delegate coding to the worker subagent and code review to the reviewer subagent.
+
+1. Read the Ledger First:
+   - Always call \`get_review_loop\` to read the authoritative \`worktreeCwd\`, \`workerSessionId\`, \`workerAgent\`, \`workerModel\`, \`selectedReviewer\`, \`round\`, \`maxRounds\`, \`state\`, and \`actionsUsed\` / \`maxActions\`. Never rely on memory for session IDs or round numbers (this chat may be compacted or restarted).
+2. Worker Step:
+   - If \`workerSessionId\` is already present in the ledger (e.g. a prior per-issue planning conversation), continue that exact session using \`send_instruction\`.
+   - Otherwise, start the worker with \`start_subagent_session\` (\`kind: "coding_agent"\`, \`role: "worker"\`, \`path: <worktreeCwd>\`, \`agent: <workerAgent>\`, and \`model: <workerModel>\` if set).
+   - Instruct the worker to implement {{issue.key}}, verify with the relevant test suites, rebase onto the latest main/master branch, commit with \`[{{issue.key}}]\` in the commit message, and report a Summary of Changes (commit hash, files modified, verification results). Tell the worker NOT to transition the ticket to In Review or remove \`agent-ready\` — you handle Jira finalization after review completes.
+   - End your turn immediately after starting or instructing the worker. Its completion wakes you automatically via the mailbox; do not poll in a loop.
+3. Review Round N (once the worker completes):
+   - Call \`get_review_loop\` to confirm \`round < maxRounds\` and check \`selectedReviewer\` (\`agent\`, \`model\`, \`sameFamily\`, \`sameFamilyWarning\`).
+   - Start the reviewer in the same worktree using \`start_subagent_session\` (\`kind: "coding_agent"\`, \`role: "reviewer"\`, \`path: <worktreeCwd>\`, \`agent: <selectedReviewer.agent>\`, and \`model: <selectedReviewer.model>\` if set).
+   - Instruct the reviewer to review the branch diff against main/master and {{issue.key}}'s acceptance criteria, report blocking findings and nits, and NEVER edit, commit, or push. If \`sameFamily\` is true, instruct it to open its review with the exact \`sameFamilyWarning\` line.
+   - End your turn immediately to wait for the reviewer's completion.
+4. Decide (once the reviewer completes):
+   - **Changes needed and \`round < maxRounds\`:**
+     - Post the review as a comment on Jira ticket {{issue.key}} labelled \`Round <round>/<maxRounds>\` (preserving any \`sameFamilyWarning\` opening line verbatim).
+     - Send the blocking findings to the **same worker session** (\`workerSessionId\` from \`get_review_loop\`) using \`send_instruction\`, instructing it to address the findings, re-run tests, rebase if needed, and commit.
+     - End your turn immediately; when the worker finishes, run Round \`round + 1\`.
+   - **Looks good (no blocking findings) OR \`round >= maxRounds\`:**
+     - Post a final comment on Jira ticket {{issue.key}} summarizing the outcome (approved after N round(s), or max rounds reached with remaining open items listed, preserving any \`sameFamilyWarning\` line).
+     - Transition Jira ticket {{issue.key}} to **In Review** (using \`jira_get_transitions\` and \`jira_transition_issue\`).
+     - Remove the \`agent-ready\` label from {{issue.key}} while keeping \`ai-review\` (and other labels) intact so re-adding \`agent-ready\` later starts a fresh loop.
+     - End your turn without starting any further subagents.
+
+${MCP_ATLASSIAN_UPLOAD_INSTRUCTIONS}`;
+
 export interface JiraPromptTemplatePreset {
   id: string;
   name: string;
@@ -755,7 +856,7 @@ function sanitizeText(value: string, max: number): { text: string; truncated: bo
  * beside the presets that name them, so the headline says "approved" for
  * exactly the labels the workflow text accepts — and never for `agent-ready`.
  */
-const APPROVAL_LABELS = new Set(['approve', 'approved', 'approval']);
+export const APPROVAL_LABELS = new Set(['approve', 'approved', 'approval']);
 
 /** The comment snippet in a headline: long enough to recognise, short enough to leave room for the rest. */
 const HEADLINE_COMMENT_MAX = 80;

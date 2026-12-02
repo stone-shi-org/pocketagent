@@ -709,6 +709,58 @@ export const DURABLE_TURNS_DDL = `
   CREATE INDEX IF NOT EXISTS idx_planner_subagent_watches_parent ON planner_subagent_watches (parent_chat_id);
 `;
 
+/**
+ * PA-198: single-ticket coding → review → rework orchestration ledger.
+ *
+ * One row per `(webhook_id, issue_key)`, reset in place when a human re-opens
+ * or starts a fresh loop on the ticket (`ON DELETE CASCADE` with its webhook,
+ * matching `webhook_issue_sessions`). Persists session ids, round counter,
+ * server-enforced `(max_rounds + 1) * 2` action budget, `workers_skip_permissions`,
+ * and pre-review git baseline (`HEAD` + `git status --porcelain`) so the loop
+ * survives compaction and server restarts (PA-199).
+ */
+export const REVIEW_LOOPS_DDL = `
+  CREATE TABLE IF NOT EXISTS review_loops (
+    id                       TEXT PRIMARY KEY,
+    webhook_id               TEXT NOT NULL REFERENCES webhooks (id) ON DELETE CASCADE,
+    issue_key                TEXT NOT NULL,
+    orchestrator_chat_id     TEXT NOT NULL,
+    worktree_cwd             TEXT NOT NULL,
+    worker_session_id        TEXT,
+    worker_agent_session_id  TEXT,
+    worker_agent             TEXT NOT NULL,
+    worker_model             TEXT,
+    reviewer_session_id      TEXT,
+    reviewer_agent           TEXT,
+    reviewer_model           TEXT,
+    round                    INTEGER NOT NULL DEFAULT 0,
+    max_rounds               INTEGER NOT NULL DEFAULT 3,
+    actions_used             INTEGER NOT NULL DEFAULT 0,
+    max_actions              INTEGER NOT NULL DEFAULT 8,
+    state                    TEXT NOT NULL CHECK (state IN (
+                               'running',
+                               'awaiting_worker',
+                               'awaiting_reviewer',
+                               'completed',
+                               'max_rounds_reached',
+                               'reviewer_modified_tree',
+                               'failed'
+                             )),
+    last_reviewer_family     TEXT,
+    workers_skip_permissions INTEGER NOT NULL DEFAULT 0,
+    reviewer_baseline_head   TEXT,
+    reviewer_baseline_status TEXT,
+    delivery_id              TEXT,
+    error                    TEXT,
+    created_at               INTEGER NOT NULL,
+    updated_at               INTEGER NOT NULL,
+    finished_at              INTEGER,
+    UNIQUE (webhook_id, issue_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_review_loops_chat ON review_loops (orchestrator_chat_id);
+  CREATE INDEX IF NOT EXISTS idx_review_loops_issue ON review_loops (issue_key, state, finished_at DESC);
+`;
+
 const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
   { column: 'model', ddl: 'ALTER TABLE sessions ADD COLUMN model TEXT' },
   { column: 'effort', ddl: 'ALTER TABLE sessions ADD COLUMN effort TEXT' },
@@ -2061,6 +2113,11 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE sessions ADD COLUMN attach_fleet_mcp INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE session_prompt_queue ADD COLUMN failed_reason TEXT;
   `,
+  // PA-198: single-ticket review-loop orchestration ledger and per-webhook config.
+  `
+  ${REVIEW_LOOPS_DDL}
+  ALTER TABLE webhooks ADD COLUMN review_loop_json TEXT;
+  `,
 ];
 
 /**
@@ -2781,6 +2838,15 @@ export function openDatabase(databasePath: string): Db {
   );
   if (sessionPromptQueueColumns.size > 0 && !sessionPromptQueueColumns.has('failed_reason')) {
     db.exec('ALTER TABLE session_prompt_queue ADD COLUMN failed_reason TEXT');
+  }
+  // PA-198, same positional-migration hazard: ensure `review_loops` and
+  // `webhooks.review_loop_json` exist.
+  db.exec(REVIEW_LOOPS_DDL);
+  const webhookColumnsForReviewLoop = new Set(
+    (db.prepare('PRAGMA table_info(webhooks)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (webhookColumnsForReviewLoop.size > 0 && !webhookColumnsForReviewLoop.has('review_loop_json')) {
+    db.exec('ALTER TABLE webhooks ADD COLUMN review_loop_json TEXT');
   }
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
@@ -3530,6 +3596,8 @@ export interface WebhookRow {
    * Optional on insert for the same reason `auto_route` is.
    */
   host_id?: string | null;
+  /** PA-198: raw JSON of `JiraReviewLoopConfig`, or NULL when unconfigured. */
+  review_loop_json?: string | null;
   max_concurrent: number;
   store_payloads: number;
   created_at: number;
@@ -3724,18 +3792,23 @@ export function insertWebhook(db: Db, row: WebhookRow): void {
   db.prepare(
     `INSERT INTO webhooks (
        id, name, slug, enabled, type, auth_mode, secret, auth_token_hash,
-       secret_set_at, filter_json, project_map_json, prompt_template_map_json, cwd, agent, worktree_mode, model, effort,
+       secret_set_at, filter_json, project_map_json, prompt_template_map_json, review_loop_json, cwd, agent, worktree_mode, model, effort,
        effort_set, skip_permissions, auto_select_agent_model, prompt_template, conversation_mode,
        overlap_policy, directory_policy, skip_queue_label_enabled, agent_identity, auto_route, host_id, max_concurrent, store_payloads,
        created_at, updated_at, last_delivery_at, last_delivery_status, last_error
      ) VALUES (
        @id, @name, @slug, @enabled, @type, @auth_mode, @secret, @auth_token_hash,
-       @secret_set_at, @filter_json, @project_map_json, @prompt_template_map_json, @cwd, @agent, @worktree_mode, @model, @effort,
+       @secret_set_at, @filter_json, @project_map_json, @prompt_template_map_json, @review_loop_json, @cwd, @agent, @worktree_mode, @model, @effort,
        @effort_set, @skip_permissions, @auto_select_agent_model, @prompt_template, @conversation_mode,
        @overlap_policy, @directory_policy, @skip_queue_label_enabled, @agent_identity, @auto_route, @host_id, @max_concurrent, @store_payloads,
        @created_at, @updated_at, @last_delivery_at, @last_delivery_status, @last_error
      )`,
-  ).run({ ...row, auto_route: row.auto_route ?? 'off', host_id: row.host_id ?? null });
+  ).run({
+    ...row,
+    auto_route: row.auto_route ?? 'off',
+    host_id: row.host_id ?? null,
+    review_loop_json: row.review_loop_json ?? null,
+  });
 }
 
 /** Columns `updateWebhook` is allowed to write. `id`/`created_at` are immutable. */
@@ -5041,6 +5114,15 @@ export function readAllSubagentWatches(db: Db): PlannerSubagentWatchRow[] {
     .all() as PlannerSubagentWatchRow[];
 }
 
+export function readSubagentWatchesForParent(
+  db: Db,
+  parentChatId: string,
+): PlannerSubagentWatchRow[] {
+  return db
+    .prepare('SELECT * FROM planner_subagent_watches WHERE parent_chat_id = ? ORDER BY created_at ASC')
+    .all(parentChatId) as PlannerSubagentWatchRow[];
+}
+
 export function deleteSubagentWatch(
   db: Db,
   kind: 'coding_agent' | 'pocket_agent',
@@ -5105,4 +5187,187 @@ export function deliverSubagentWatchToMailbox(
   });
   tx();
   return delivered;
+}
+
+// ---------------------------------------------------------------------------
+// PA-198: Single-ticket review-loop orchestration ledger (`review_loops`)
+// ---------------------------------------------------------------------------
+
+export type ReviewLoopDbState =
+  | 'running'
+  | 'awaiting_worker'
+  | 'awaiting_reviewer'
+  | 'completed'
+  | 'max_rounds_reached'
+  | 'reviewer_modified_tree'
+  | 'failed';
+
+export interface ReviewLoopRow {
+  id: string;
+  webhook_id: string;
+  issue_key: string;
+  orchestrator_chat_id: string;
+  worktree_cwd: string;
+  worker_session_id: string | null;
+  worker_agent_session_id: string | null;
+  worker_agent: string;
+  worker_model: string | null;
+  reviewer_session_id: string | null;
+  reviewer_agent: string | null;
+  reviewer_model: string | null;
+  round: number;
+  max_rounds: number;
+  actions_used: number;
+  max_actions: number;
+  state: ReviewLoopDbState;
+  last_reviewer_family: string | null;
+  workers_skip_permissions: number;
+  reviewer_baseline_head: string | null;
+  reviewer_baseline_status: string | null;
+  delivery_id: string | null;
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
+
+export const LIVE_REVIEW_LOOP_STATES: readonly ReviewLoopDbState[] = [
+  'running',
+  'awaiting_worker',
+  'awaiting_reviewer',
+];
+
+export function isLiveReviewLoopState(state: string): boolean {
+  return state === 'running' || state === 'awaiting_worker' || state === 'awaiting_reviewer';
+}
+
+export function upsertReviewLoop(db: Db, row: ReviewLoopRow): ReviewLoopRow {
+  db.prepare(
+    `INSERT INTO review_loops (
+       id, webhook_id, issue_key, orchestrator_chat_id, worktree_cwd,
+       worker_session_id, worker_agent_session_id, worker_agent, worker_model,
+       reviewer_session_id, reviewer_agent, reviewer_model,
+       round, max_rounds, actions_used, max_actions, state, last_reviewer_family,
+       workers_skip_permissions, reviewer_baseline_head, reviewer_baseline_status,
+       delivery_id, error, created_at, updated_at, finished_at
+     ) VALUES (
+       @id, @webhook_id, @issue_key, @orchestrator_chat_id, @worktree_cwd,
+       @worker_session_id, @worker_agent_session_id, @worker_agent, @worker_model,
+       @reviewer_session_id, @reviewer_agent, @reviewer_model,
+       @round, @max_rounds, @actions_used, @max_actions, @state, @last_reviewer_family,
+       @workers_skip_permissions, @reviewer_baseline_head, @reviewer_baseline_status,
+       @delivery_id, @error, @created_at, @updated_at, @finished_at
+     )
+     ON CONFLICT (webhook_id, issue_key) DO UPDATE SET
+       orchestrator_chat_id     = excluded.orchestrator_chat_id,
+       worktree_cwd             = excluded.worktree_cwd,
+       worker_session_id        = excluded.worker_session_id,
+       worker_agent_session_id  = excluded.worker_agent_session_id,
+       worker_agent             = excluded.worker_agent,
+       worker_model             = excluded.worker_model,
+       reviewer_session_id      = excluded.reviewer_session_id,
+       reviewer_agent           = excluded.reviewer_agent,
+       reviewer_model           = excluded.reviewer_model,
+       round                    = excluded.round,
+       max_rounds               = excluded.max_rounds,
+       actions_used             = excluded.actions_used,
+       max_actions              = excluded.max_actions,
+       state                    = excluded.state,
+       last_reviewer_family     = excluded.last_reviewer_family,
+       workers_skip_permissions = excluded.workers_skip_permissions,
+       reviewer_baseline_head   = excluded.reviewer_baseline_head,
+       reviewer_baseline_status = excluded.reviewer_baseline_status,
+       delivery_id              = excluded.delivery_id,
+       error                    = excluded.error,
+       updated_at               = excluded.updated_at,
+       finished_at              = excluded.finished_at`,
+  ).run(row);
+  return readReviewLoop(db, row.webhook_id, row.issue_key)!;
+}
+
+export function readReviewLoop(
+  db: Db,
+  webhookId: string,
+  issueKey: string,
+): ReviewLoopRow | null {
+  return (
+    (db
+      .prepare('SELECT * FROM review_loops WHERE webhook_id = ? AND issue_key = ?')
+      .get(webhookId, issueKey) as ReviewLoopRow | undefined) ?? null
+  );
+}
+
+export function readReviewLoopById(db: Db, id: string): ReviewLoopRow | null {
+  return (
+    (db.prepare('SELECT * FROM review_loops WHERE id = ?').get(id) as ReviewLoopRow | undefined) ??
+    null
+  );
+}
+
+export function readReviewLoopByChatId(db: Db, chatId: string): ReviewLoopRow | null {
+  return (
+    (db
+      .prepare('SELECT * FROM review_loops WHERE orchestrator_chat_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(chatId) as ReviewLoopRow | undefined) ?? null
+  );
+}
+
+export function readReviewLoopByDeliveryId(db: Db, deliveryId: string): ReviewLoopRow | null {
+  return (
+    (db
+      .prepare('SELECT * FROM review_loops WHERE delivery_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(deliveryId) as ReviewLoopRow | undefined) ?? null
+  );
+}
+
+export function readReviewLoopsForIssue(db: Db, issueKey: string): ReviewLoopRow[] {
+  return db
+    .prepare('SELECT * FROM review_loops WHERE issue_key = ? ORDER BY updated_at DESC')
+    .all(issueKey) as ReviewLoopRow[];
+}
+
+export function readLiveReviewLoops(db: Db): ReviewLoopRow[] {
+  return db
+    .prepare(
+      `SELECT * FROM review_loops
+        WHERE state IN ('running', 'awaiting_worker', 'awaiting_reviewer')
+        ORDER BY updated_at DESC`,
+    )
+    .all() as ReviewLoopRow[];
+}
+
+export function readLastSettledReviewLoopAtForIssue(db: Db, issueKey: string): number | null {
+  const row = db
+    .prepare(
+      `SELECT MAX(finished_at) AS last_at FROM review_loops
+        WHERE issue_key = ? AND finished_at IS NOT NULL`,
+    )
+    .get(issueKey) as { last_at: number | null } | undefined;
+  return row?.last_at ?? null;
+}
+
+type ReviewLoopPatch = Partial<Omit<ReviewLoopRow, 'id' | 'webhook_id' | 'issue_key' | 'created_at'>>;
+
+export function updateReviewLoop(
+  db: Db,
+  id: string,
+  patch: ReviewLoopPatch,
+): ReviewLoopRow | null {
+  const existing = readReviewLoopById(db, id);
+  if (existing === null) return null;
+  const keys = Object.keys(patch).filter((k) => k in patch) as (keyof ReviewLoopPatch)[];
+  if (keys.length === 0) return existing;
+  const assignments = keys.map((k) => `${k} = @${k}`).join(', ');
+  db.prepare(`UPDATE review_loops SET ${assignments} WHERE id = @id`).run({
+    ...Object.fromEntries(keys.map((k) => [k, patch[k] ?? null])),
+    id,
+  });
+  return readReviewLoopById(db, id);
+}
+
+export function incrementReviewLoopActions(db: Db, id: string, now = Date.now()): ReviewLoopRow | null {
+  db.prepare(
+    'UPDATE review_loops SET actions_used = actions_used + 1, updated_at = ? WHERE id = ?',
+  ).run(now, id);
+  return readReviewLoopById(db, id);
 }

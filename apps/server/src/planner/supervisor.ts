@@ -33,6 +33,16 @@ export interface SubagentSupervisorDeps {
   onMailboxPersisted?: (chatId: string) => void;
   /** PA-199: check whether a planner chat still exists before delivering/rebuilding. */
   hasPlannerChat?: (chatId: string) => boolean;
+  /**
+   * PA-198: optional pre-delivery hook for coding subagent completions (used by
+   * `ReviewLoopService` to verify the worktree stayed read-only after a reviewer
+   * finishes and to ensure same-model-family warnings are present).
+   */
+  onBeforeDeliverCodingSubagent?: (
+    parentChatId: string,
+    sessionId: string,
+    outcome: { status: string; summary: string },
+  ) => Promise<{ allowDelivery: boolean; summary?: string }>;
   logger?: { warn: (o: unknown, m?: string) => void; info?: (o: unknown, m?: string) => void };
 }
 
@@ -74,12 +84,14 @@ export class SubagentSupervisor {
    * fresh turn.
    */
   private readonly deliveredToParentKeys = new Set<string>();
+  private beforeDeliverCodingSubagent: SubagentSupervisorDeps['onBeforeDeliverCodingSubagent'] | undefined;
   private readonly unsubTurnComplete: () => void;
   private readonly unsubPermissionChange: () => void;
   private readonly unsubTerminated: () => void;
   private readonly unsubForgotten: () => void;
 
   constructor(private readonly deps: SubagentSupervisorDeps) {
+    this.beforeDeliverCodingSubagent = deps.onBeforeDeliverCodingSubagent;
     this.unsubTurnComplete = deps.sessions.onSessionTurnComplete((sessionId) => {
       void this.onCodingSessionTurnComplete(sessionId);
     });
@@ -135,6 +147,21 @@ export class SubagentSupervisor {
       summary: kind === 'coding_agent' ? 'Still working on its assigned task.' : '(still working on its assigned task)',
       pendingApproval: false,
     });
+  }
+
+  /** PA-198: wire pre-delivery review-loop verification after construction. */
+  setBeforeDeliverCodingSubagent(
+    hook: SubagentSupervisorDeps['onBeforeDeliverCodingSubagent'],
+  ): void {
+    this.beforeDeliverCodingSubagent = hook;
+  }
+
+  private suppressDelivery(kind: 'coding_agent' | 'pocket_agent', subagentId: string): void {
+    const key = this.outcomeKey(kind, subagentId);
+    this.deliveredToParentKeys.add(key);
+    if (this.deps.db) {
+      deleteSubagentWatch(this.deps.db, kind, subagentId);
+    }
   }
 
   private deliverToParent(
@@ -334,8 +361,20 @@ export class SubagentSupervisor {
           );
           continue;
         }
-        const summary = await this.readCodingSubagentSummary(watch.subagent_id);
+        let summary = await this.readCodingSubagentSummary(watch.subagent_id);
         const status: SubagentChatStatus['status'] = isTerminalStatus(info.status) ? 'exited' : 'idle';
+        if (this.beforeDeliverCodingSubagent) {
+          const check = await this.beforeDeliverCodingSubagent(
+            watch.parent_chat_id,
+            watch.subagent_id,
+            { status, summary },
+          );
+          if (!check.allowDelivery) {
+            this.suppressDelivery('coding_agent', watch.subagent_id);
+            continue;
+          }
+          if (check.summary !== undefined) summary = check.summary;
+        }
         this.outcomes.set(this.outcomeKey('coding_agent', watch.subagent_id), {
           status,
           summary,
@@ -484,9 +523,22 @@ export class SubagentSupervisor {
     this.disposers.delete(`coding:${sessionId}`);
 
     try {
-      const summary = await this.readCodingSubagentSummary(sessionId);
+      let summary = await this.readCodingSubagentSummary(sessionId);
       const info = this.deps.sessions.find(sessionId);
       const status: SubagentChatStatus['status'] = info && isTerminalStatus(info.status) ? 'exited' : 'idle';
+      if (this.beforeDeliverCodingSubagent) {
+        const check = await this.beforeDeliverCodingSubagent(parentChatId, sessionId, {
+          status,
+          summary,
+        });
+        if (!check.allowDelivery) {
+          if ((this.watchGeneration.get(key) ?? 0) === gen) {
+            this.suppressDelivery('coding_agent', sessionId);
+          }
+          return;
+        }
+        if (check.summary !== undefined) summary = check.summary;
+      }
       if ((this.watchGeneration.get(key) ?? 0) !== gen) {
         // PA-199 (Round 6 R6-1): a newer watch (e.g. a queued `send_instruction`
         // delivered immediately via `RunQueue.pump()`) is already active on this
@@ -559,7 +611,29 @@ export class SubagentSupervisor {
     });
 
     if (parentChatId) {
-      this.deliverToParent('coding_agent', sessionId, parentChatId, status, summary);
+      if (this.beforeDeliverCodingSubagent) {
+        const hook = this.beforeDeliverCodingSubagent;
+        void hook(parentChatId, sessionId, { status, summary })
+          .then((check) => {
+            if (!check.allowDelivery) {
+              this.suppressDelivery('coding_agent', sessionId);
+              return;
+            }
+            this.deliverToParent(
+              'coding_agent',
+              sessionId,
+              parentChatId,
+              status,
+              check.summary ?? summary,
+            );
+          })
+          .catch((err) => {
+            this.deps.logger?.warn({ err, sessionId, parentChatId }, 'pre-delivery review-loop check failed on terminate');
+            this.deliverToParent('coding_agent', sessionId, parentChatId, status, summary);
+          });
+      } else {
+        this.deliverToParent('coding_agent', sessionId, parentChatId, status, summary);
+      }
     }
   }
 

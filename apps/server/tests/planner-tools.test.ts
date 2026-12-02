@@ -155,6 +155,7 @@ describe('PLANNER_TOOLS catalog', () => {
         'find_files',
         'get_backlinks',
         'get_current_time',
+        'get_review_loop',
         'get_subagent_status',
         'grep_files',
         'list_dir',

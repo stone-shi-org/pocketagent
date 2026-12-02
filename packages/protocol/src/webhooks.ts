@@ -309,6 +309,110 @@ export const JiraPromptTemplateMapEntry = z.object({
 });
 export type JiraPromptTemplateMapEntry = z.infer<typeof JiraPromptTemplateMapEntry>;
 
+/** PA-198: Default Jira label that enables review-loop orchestration on an approved ticket. */
+export const DEFAULT_REVIEW_LOOP_TRIGGER_LABEL = 'ai-review';
+/** PA-198: Default server-enforced maximum review rounds per loop. */
+export const DEFAULT_REVIEW_LOOP_MAX_ROUNDS = 3;
+/** PA-198: Upper bound for `JiraReviewLoopConfig.maxRounds`. */
+export const MAX_REVIEW_LOOP_MAX_ROUNDS = 10;
+
+/**
+ * PA-198: One ordered reviewer candidate for a Jira webhook's review loop.
+ * The server picks the first entry whose inferred model family differs from
+ * the worker's, falling back to the first entry with a bold warning if none
+ * differs.
+ */
+export const ReviewLoopReviewerEntry = z.object({
+  agent: z.string().min(1).max(64),
+  model: z.string().min(1).max(200).nullable().optional(),
+});
+export type ReviewLoopReviewerEntry = z.infer<typeof ReviewLoopReviewerEntry>;
+
+/**
+ * PA-198: Single-ticket coding → review → rework orchestration configuration on
+ * a Jira webhook.
+ *
+ * Engages only when `enabled` is true AND a Jira delivery carries the trigger
+ * label (default `ai-review`), `agent-ready`, and implementation approval
+ * (`approve`/`approved`/`approval` label or approving comment). Without the
+ * trigger label or before approval, delivery behaviour is unchanged.
+ */
+export const JiraReviewLoopConfig = z.object({
+  enabled: z.boolean().default(false),
+  /** Trigger label required alongside `agent-ready` and approval. Default `ai-review`. */
+  triggerLabel: z.string().min(1).max(64).default(DEFAULT_REVIEW_LOOP_TRIGGER_LABEL),
+  /** Pocket Agent workspace id (or `pocket:<workspaceId>`) that orchestrates the loop. */
+  orchestratorAgent: z.string().min(1).max(128).nullable().optional(),
+  /** Optional planner model id (`planner_models.id`) for the orchestrator Pocket Agent. */
+  orchestratorModel: z.string().min(1).max(200).nullable().optional(),
+  /** Default worker coding-agent id when no `agent:` label is on the ticket. */
+  defaultWorkerAgent: z.string().min(1).max(64).nullable().optional(),
+  /** Default worker model when no `model:` label is on the ticket. */
+  defaultWorkerModel: z.string().min(1).max(200).nullable().optional(),
+  /** Ordered list of reviewer coding agents (first different model family wins). */
+  reviewers: z.array(ReviewLoopReviewerEntry).max(10).default([]),
+  /** Server-enforced cap on review rounds per loop (default 3). */
+  maxRounds: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_REVIEW_LOOP_MAX_ROUNDS)
+    .default(DEFAULT_REVIEW_LOOP_MAX_ROUNDS),
+  /**
+   * Explicit opt-in for workers and reviewers spawned by the orchestrator to
+   * inherit the webhook's `skipPermissions` setting. Off by default; effective
+   * only when both this AND the webhook's `skipPermissions` are enabled.
+   */
+  workersInheritSkipPermissions: z.boolean().default(false),
+  /** Optional custom orchestrator prompt template (defaults to `JIRA_PROMPT_TEMPLATE_ORCHESTRATOR`). */
+  orchestratorPromptTemplate: z.string().min(1).max(LIMITS.maxInputChars).nullable().optional(),
+  /** Optional custom reviewer prompt template (defaults to `JIRA_PROMPT_TEMPLATE_REVIEW`). */
+  reviewPromptTemplate: z.string().min(1).max(LIMITS.maxInputChars).nullable().optional(),
+});
+export type JiraReviewLoopConfig = z.infer<typeof JiraReviewLoopConfig>;
+
+/** PA-198: Lifecycle state of one ticket's review loop in `review_loops`. */
+export const ReviewLoopState = z.enum([
+  'running',
+  'awaiting_worker',
+  'awaiting_reviewer',
+  'completed',
+  'max_rounds_reached',
+  'reviewer_modified_tree',
+  'failed',
+]);
+export type ReviewLoopState = z.infer<typeof ReviewLoopState>;
+
+/** PA-198: Read-only snapshot returned by the orchestrator's `get_review_loop` tool. */
+export const ReviewLoopLedger = z.object({
+  id: z.string(),
+  webhookId: z.string(),
+  issueKey: z.string(),
+  orchestratorChatId: z.string(),
+  worktreeCwd: z.string(),
+  workerSessionId: z.string().nullable(),
+  workerAgentSessionId: z.string().nullable(),
+  workerAgent: z.string(),
+  workerModel: z.string().nullable(),
+  workerFamily: z.string(),
+  reviewerSessionId: z.string().nullable(),
+  reviewerAgent: z.string().nullable(),
+  reviewerModel: z.string().nullable(),
+  round: z.number().int(),
+  maxRounds: z.number().int(),
+  remainingRounds: z.number().int(),
+  actionsUsed: z.number().int(),
+  maxActions: z.number().int(),
+  state: ReviewLoopState,
+  lastReviewerFamily: z.string().nullable(),
+  workersSkipPermissions: z.boolean(),
+  error: z.string().nullable(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+  finishedAt: z.number().int().nullable(),
+});
+export type ReviewLoopLedger = z.infer<typeof ReviewLoopLedger>;
+
 /**
  * Which Bamboo build deliveries actually run — same philosophy as
  * `JiraWebhookFilter`: every field means "no constraint" when absent or
@@ -381,6 +485,7 @@ export const WebhookConfig = z.discriminatedUnion('type', [
     filter: JiraWebhookFilter,
     projectMap: z.array(JiraProjectMapEntry).max(50).default([]),
     promptTemplateMap: z.array(JiraPromptTemplateMapEntry).max(50).default([]),
+    reviewLoop: JiraReviewLoopConfig.optional(),
   }),
   /**
    * `planMap`/`promptTemplateMap` follow `projectMap`'s rule exactly: empty

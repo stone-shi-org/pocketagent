@@ -2158,7 +2158,13 @@ export function updatePlannerChat(
   patch: Partial<
     Pick<
       PlannerChat,
-      'title' | 'lastModelId' | 'lastActivityAt' | 'lastEffort' | 'thinkingEnabled' | 'docWorkspaceId'
+      | 'title'
+      | 'lastModelId'
+      | 'lastActivityAt'
+      | 'lastEffort'
+      | 'thinkingEnabled'
+      | 'docWorkspaceId'
+      | 'skipToolApprovalsEnabled'
     >
   >,
 ): void {
@@ -2187,6 +2193,10 @@ export function updatePlannerChat(
   if ('docWorkspaceId' in patch) {
     assignments.push('doc_workspace_id = @docWorkspaceId');
     params.docWorkspaceId = patch.docWorkspaceId ?? null;
+  }
+  if ('skipToolApprovalsEnabled' in patch) {
+    assignments.push('skip_tool_approvals = @skipToolApprovals');
+    params.skipToolApprovals = patch.skipToolApprovalsEnabled ? 1 : 0;
   }
   if (assignments.length === 0) return;
   db.prepare(`UPDATE planner_chats SET ${assignments.join(', ')} WHERE id = @id`).run(params);

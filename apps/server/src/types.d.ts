@@ -27,6 +27,7 @@ import type { WorktreeService } from './git/worktree.js';
 import type { CronService } from './cron/index.js';
 import type { DurableTurnsService } from './runs/durable-turns.js';
 import type { WebhookService } from './webhooks/index.js';
+import type { ReviewLoopService } from './webhooks/review-loop.js';
 import type { PromptQueueService } from './sessions/prompt-queue.js';
 import type { PlannerWorkspaceRegistry } from './planner/workspaces.js';
 import type { PlannerChatService } from './planner/chats.js';
@@ -59,6 +60,8 @@ export interface PocketContext {
   /** PA-199: durable turns & boot-time re-activation coordinator. */
   durableTurns: DurableTurnsService;
   webhooks: WebhookService;
+  /** PA-198: single-ticket coding → review → rework orchestration service. */
+  reviewLoops: ReviewLoopService;
   /** PA-20 Phase 3: sentence-chunked TTS for live-listen/talk-back mode —
       see `voice/tts-service.ts`'s doc comment. */
   voiceTts: VoiceTtsService;

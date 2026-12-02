@@ -15,6 +15,7 @@ export * from './cron-expr.js';
 export * from './cron.js';
 export * from './webhook-template.js';
 export * from './webhooks.js';
+export * from './model-family.js';
 export * from './planner.js';
 export * from './note-context.js';
 export * from './notes.js';

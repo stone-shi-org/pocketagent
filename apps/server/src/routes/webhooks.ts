@@ -17,6 +17,7 @@ import type {
   BambooPromptTemplateMapEntry,
   JiraProjectMapEntry,
   JiraPromptTemplateMapEntry,
+  JiraReviewLoopConfig,
 } from '@pocketagent/protocol';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { WorkspaceError } from '../workspaces/index.js';
@@ -27,7 +28,7 @@ import type { AgentRegistry } from '../agents/registry.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import { unattendedPlannerModelProblem } from '../planner/store.js';
 import type { WebhookRoutingStore } from '../webhooks/routing-store.js';
-import { auditConfigChange, webhookAgentProblem } from './shared.js';
+import { auditConfigChange, structuredAgentProblem, webhookAgentProblem } from './shared.js';
 import { webhookDeliveryRoutes } from './webhook-delivery.js';
 
 /** Default page size for a delivery list. */
@@ -184,6 +185,7 @@ export type WebhookUpdatePatchResult =
         filter?: WebhookSpec['filter'];
         routeMap?: JiraProjectMapEntry[] | BambooPlanMapEntry[];
         promptTemplateMap?: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[];
+        reviewLoop?: JiraReviewLoopConfig | null;
       };
     }
   | { ok: false; error: string; code?: string };
@@ -236,6 +238,7 @@ export async function resolveWebhookUpdatePatch(
 
   let routeMap: JiraProjectMapEntry[] | BambooPlanMapEntry[] | undefined;
   let promptTemplateMap: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[] | undefined;
+  let reviewLoop: JiraReviewLoopConfig | null | undefined;
   if (body.config !== undefined) {
     if (body.config.type === 'bamboo') {
       const dupProblem = checkPlanMapDuplicates(body.config.planMap);
@@ -255,6 +258,15 @@ export async function resolveWebhookUpdatePatch(
       const templateDup = checkPromptTemplateMapDuplicates(body.config.promptTemplateMap);
       if (templateDup !== null) return { ok: false, error: templateDup };
       promptTemplateMap = body.config.promptTemplateMap;
+      if ('reviewLoop' in body.config) {
+        const rlProblem = checkReviewLoopConfig(
+          deps,
+          body.config.reviewLoop,
+          body.agent ?? existing.agent,
+        );
+        if (rlProblem !== null) return { ok: false, error: rlProblem };
+        reviewLoop = body.config.reviewLoop ?? null;
+      }
     }
   }
 
@@ -277,7 +289,14 @@ export async function resolveWebhookUpdatePatch(
     ...(body.name !== undefined ? { name: body.name } : {}),
     ...(body.slug !== undefined ? { slug: body.slug } : {}),
     ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
-    ...(body.config !== undefined ? { filter: body.config.filter, routeMap, promptTemplateMap } : {}),
+    ...(body.config !== undefined
+      ? {
+          filter: body.config.filter,
+          routeMap,
+          promptTemplateMap,
+          ...(reviewLoop !== undefined ? { reviewLoop } : {}),
+        }
+      : {}),
     ...(body.authMode !== undefined ? { authMode: body.authMode } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
     ...(hostId !== undefined ? { hostId } : {}),
@@ -408,6 +427,11 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
         ? checkBambooPromptTemplateMapDuplicates(body.config.promptTemplateMap)
         : checkPromptTemplateMapDuplicates(body.config.promptTemplateMap);
     if (templateMapDup !== null) return badRequest(reply, templateMapDup);
+
+    if (body.config.type === 'jira' && body.config.reviewLoop !== undefined) {
+      const rlProblem = checkReviewLoopConfig(deps, body.config.reviewLoop, body.agent);
+      if (rlProblem !== null) return badRequest(reply, rlProblem);
+    }
 
     try {
       const created = webhooks.create(specFrom(body, routeMap, body.config.promptTemplateMap, slug, cwd, target.hostId));
@@ -829,6 +853,65 @@ function checkBambooPromptTemplateMapDuplicates(entries: BambooPromptTemplateMap
   return checkTemplateMapDuplicates(entries, (e) => e.buildState, 'build state');
 }
 
+/**
+ * PA-198: validate a Jira webhook's review-loop configuration whenever enabled.
+ */
+function checkReviewLoopConfig(
+  deps: WebhookUpdateDeps,
+  reviewLoop: JiraReviewLoopConfig | undefined,
+  effectiveWebhookAgent: string,
+): string | null {
+  if (!reviewLoop || !reviewLoop.enabled) return null;
+
+  if (reviewLoop.triggerLabel.trim() === '') {
+    return 'Review loop trigger label cannot be blank.';
+  }
+
+  const rawOrch = (reviewLoop.orchestratorAgent ?? '').trim();
+  if (!rawOrch) {
+    return 'Review loop requires an orchestrator Pocket Agent.';
+  }
+  const orchWsId = parsePocketAgentId(rawOrch) ?? rawOrch;
+  const orchWs = deps.plannerWorkspaces.get(orchWsId);
+  if (!orchWs) {
+    return 'The selected review-loop orchestrator Pocket Agent no longer exists.';
+  }
+  if (deps.db) {
+    const modelProblem = unattendedPlannerModelProblem(deps.db, {
+      workspaceDefaultModelId: orchWs.defaultModelId ?? null,
+      modelId: reviewLoop.orchestratorModel ?? null,
+      noun: 'triggered by a webhook',
+    });
+    if (modelProblem !== null) return `Review loop orchestrator model: ${modelProblem}`;
+  }
+
+  const workerAgent =
+    reviewLoop.defaultWorkerAgent?.trim() ||
+    (parsePocketAgentId(effectiveWebhookAgent) === null ? effectiveWebhookAgent : '');
+  if (!workerAgent) {
+    return 'Review loop requires a default worker coding agent.';
+  }
+  if (parsePocketAgentId(workerAgent) !== null) {
+    return 'Review loop default worker must be a coding agent, not a Pocket Agent.';
+  }
+  const workerProblem = structuredAgentProblem(deps.agents, workerAgent, 'triggered by a webhook');
+  if (workerProblem !== null) return `Review loop default worker: ${workerProblem}`;
+
+  if (reviewLoop.reviewers.length === 0) {
+    return 'Review loop requires at least one reviewer coding agent.';
+  }
+  for (let i = 0; i < reviewLoop.reviewers.length; i++) {
+    const entry = reviewLoop.reviewers[i]!;
+    if (parsePocketAgentId(entry.agent) !== null) {
+      return `Review loop reviewer #${i + 1} must be a coding agent, not a Pocket Agent.`;
+    }
+    const revProblem = structuredAgentProblem(deps.agents, entry.agent, 'triggered by a webhook');
+    if (revProblem !== null) return `Review loop reviewer #${i + 1}: ${revProblem}`;
+  }
+
+  return null;
+}
+
 /** The reveal/rotate responses must never sit in an intermediary's cache. */
 function noStore(reply: FastifyReply): FastifyReply {
   return reply.header('cache-control', 'no-store');
@@ -902,6 +985,7 @@ function specFrom(
     filter: body.config.filter,
     projectMap: routeMap as JiraProjectMapEntry[],
     promptTemplateMap: promptTemplateMap as JiraPromptTemplateMapEntry[],
+    ...(body.config.reviewLoop !== undefined ? { reviewLoop: body.config.reviewLoop } : {}),
   };
 }
 

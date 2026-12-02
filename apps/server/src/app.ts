@@ -95,6 +95,7 @@ import { TelegramBridge } from './telegram/bridge.js';
 import { TelegramPollerService } from './telegram/poller.js';
 import { websocketRoutes } from './ws/index.js';
 import { WebhookService } from './webhooks/index.js';
+import { ReviewLoopService } from './webhooks/review-loop.js';
 import { PlannerWorkspaceRegistry } from './planner/workspaces.js';
 import {
   createPlannerWorkspaceStore,
@@ -813,6 +814,20 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ...(options.plannerLlmFetch ? { llmFetch: options.plannerLlmFetch } : {}),
   });
 
+  // PA-198: single-ticket review-loop orchestration ledger & lifecycle hooks.
+  const reviewLoops = new ReviewLoopService({
+    db,
+    sessions,
+    workspaces,
+    agents,
+    customClaudeProviders,
+    plannerWorkspaces,
+    plannerChats,
+    push,
+    logger: app.log,
+  });
+  plannerChats.attachReviewLoopService(reviewLoops);
+
   const webhooks = new WebhookService({
     db,
     sessions,
@@ -831,6 +846,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     maxSessions: config.maxSessions,
     webhookRouting,
     remoteRuns,
+    reviewLoops,
     logger: app.log,
   });
 
@@ -942,6 +958,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     workspaces,
     plannerChats,
     webhooks,
+    reviewLoops,
     cron,
     mcpWork,
     telegramBridge,
@@ -968,6 +985,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   webhooks.setPendingReactivationChecker((id) => durableTurns.isDeliveryPendingReactivation(id));
   webhooks.setPendingTreeRootsProvider(() => durableTurns.reservedTreeRoots());
   webhooks.setSessionResumingChecker((id) => durableTurns.resumingSessionFor(id));
+  reviewLoops.setSessionResumingChecker((id) => durableTurns.isResuming('session', id));
   cron.setPendingReactivationChecker((id) => durableTurns.isCronRunPendingReactivation(id));
   plannerChats.setPendingReactivationChecker((id) => durableTurns.isResuming('planner_chat', id));
   plannerChats.setCancelResumingHandler((id, reason, opts) =>
@@ -1000,6 +1018,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     cron,
     durableTurns,
     webhooks,
+    reviewLoops,
     voiceTts,
     promptQueue,
     attachmentStaging,

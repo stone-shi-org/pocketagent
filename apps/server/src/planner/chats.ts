@@ -150,6 +150,7 @@ import {
 } from './llm-client.js';
 import {
   BROWSER_ENDPOINT_TOOL,
+  GET_REVIEW_LOOP_TOOL_NAME,
   REQUEST_BROWSER_HELP_TOOL,
   MAX_SUBAGENT_SPAWN_DEPTH,
   MAX_SUBAGENT_SPAWNS_PER_TURN,
@@ -165,6 +166,7 @@ import {
   type PlannerToolDeps,
   type SubagentChatStatus,
 } from './tools.js';
+import type { ReviewLoopService } from '../webhooks/review-loop.js';
 import { resolveLibreOfficeExecutable, type SheetRunnerLimits } from '../sheets/runner.js';
 import { SubagentSupervisor, type MailboxMessage } from './supervisor.js';
 import type { McpRegistryService } from './mcp/registry-service.js';
@@ -790,6 +792,19 @@ function turnStatsFields(stats: PlannerTurnStats | null): Pick<
     orphaned chat's `toolsFor` — see that method's doc comment. */
 const EMPTY_DISABLED_SET: ReadonlySet<string> = new Set();
 
+/**
+ * PA-198: The only non-read-only built-in tools allowed inside a review-loop
+ * orchestration chat. Everything else must be `readOnly: true`, and
+ * `call_mcp_tool` is additionally narrowed in `gateToolCall` to read-only or
+ * Jira MCP tools so a pre-approved orchestrator can never touch code.
+ */
+const ORCHESTRATOR_ALLOWED_MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  'start_subagent_session',
+  'send_instruction',
+  'stop_subagent',
+  CALL_MCP_TOOL_NAME,
+]);
+
 /** Folds one LLM call's usage (if the provider sent one) into the running
     total — accumulates rather than replaces, since a turn's tokens are the
     sum across every round trip it took. */
@@ -984,6 +999,10 @@ export class PlannerChatService {
   private sessionBootGateHooks: {
     resumingSessionFor: (idOrConversationId: string) => { sessionId: string; cwd: string } | null;
   } | null = null;
+  /** PA-198: review-loop orchestration service attached after construction. */
+  private reviewLoops: ReviewLoopService | null = null;
+  /** PA-198: terminal turn outcome captured in `finishTurn` and handed to `reviewLoops` in `drainNext` after `endTurn()`. */
+  private readonly lastTurnOutcomeByChat = new Map<string, { isError: boolean; interrupted: boolean }>();
   /** PA-199 (Round 5 A2): listeners notified when Gemini Live ends on a chat so deferred boot resumes wake promptly. */
   private readonly liveEndedListeners = new Set<(chatId: string) => void>();
   /**
@@ -1438,6 +1457,19 @@ export class PlannerChatService {
     this.sessionBootGateHooks = hooks;
   }
 
+  /** PA-198: attach the review-loop orchestration service after construction. */
+  attachReviewLoopService(service: ReviewLoopService): void {
+    this.reviewLoops = service;
+    this.supervisor.setBeforeDeliverCodingSubagent((parentChatId, sessionId, outcome) =>
+      service.onBeforeDeliverCodingSubagent(parentChatId, sessionId, outcome),
+    );
+  }
+
+  /** PA-198: server-internal sync of `skipToolApprovalsEnabled` when reusing an orchestrator chat. */
+  setSkipToolApprovals(chatId: string, enabled: boolean): void {
+    updatePlannerChat(this.opts.db, chatId, { skipToolApprovalsEnabled: enabled });
+  }
+
   /** PA-199 (Round 5 A2): subscribe to Gemini Live ending on a chat so deferred boot resumes wake. */
   onLiveEnded(listener: (chatId: string) => void): () => void {
     this.liveEndedListeners.add(listener);
@@ -1750,6 +1782,7 @@ export class PlannerChatService {
           const claimedTurnId = this.claimedMailboxTurnByChat.get(chatId) ?? null;
           this.claimedMailboxTurnByChat.delete(chatId);
           completePlannerTurnAndCommitMailbox(this.opts.db, chatId, claimedTurnId);
+          this.reviewLoops?.onOrchestratorTurnFinished(chatId, { isError: false, interrupted: true });
           this.drainNext(chatId);
         }
         stopped = true;
@@ -2056,6 +2089,11 @@ export class PlannerChatService {
       return;
     }
     this.settleIdle(chatId);
+    const turnOutcome = this.lastTurnOutcomeByChat.get(chatId);
+    if (turnOutcome) {
+      this.lastTurnOutcomeByChat.delete(chatId);
+      this.reviewLoops?.onOrchestratorTurnFinished(chatId, turnOutcome);
+    }
     if (!this.mailboxDrainInProgress.has(chatId)) {
       void this.drainMailbox(chatId);
     }
@@ -2384,6 +2422,7 @@ export class PlannerChatService {
     deleteSubagentWatchesForParent(this.opts.db, id);
     this.turnMemories.delete(id);
     this.wakeActionBudgetByChat.delete(id);
+    this.lastTurnOutcomeByChat.delete(id);
     const timers = this.scheduledWakeTimersByChat.get(id);
     if (timers) {
       for (const timer of timers) clearTimeout(timer);
@@ -2412,6 +2451,7 @@ export class PlannerChatService {
     this.queueDrainInProgress.delete(id);
     this.mailboxDrainInProgress.delete(id);
     this.settleIdle(id);
+    this.reviewLoops?.onOrchestratorChatFailed(id, 'The review-loop orchestrator chat was deleted.');
     deleteChatReadMark(this.opts.db, 'planner', id);
     return deletePlannerChat(this.opts.db, id);
   }
@@ -2673,7 +2713,7 @@ export class PlannerChatService {
           ]
         : []),
     ];
-    const enabledTools = this.toolsFor(chat.workspaceId);
+    const enabledTools = this.toolsFor(chat.workspaceId, chat.id);
     if (enabledTools.length > 0) {
       const summary = summarizeEnabledTools(enabledTools);
       systemPrompt.push({
@@ -2935,9 +2975,10 @@ export class PlannerChatService {
    * same reasoning `workspacePathFor` already falls back on for its
    * transcript directory.
    */
-  private toolsFor(workspaceId: string | null): readonly PlannerToolDefinition[] {
+  private toolsFor(workspaceId: string | null, chatId?: string): readonly PlannerToolDefinition[] {
     const globalDisabled = readGlobalDisabledToolNames(this.opts.db);
     const agentDisabled = workspaceId ? readDisabledToolNames(this.opts.db, workspaceId) : EMPTY_DISABLED_SET;
+    const isOrchestrator = chatId !== undefined && (this.reviewLoops?.isOrchestratorChat(chatId) ?? false);
     // PA-37 round three: `list_mcp_tools`/`call_mcp_tool` are deliberately
     // exempt from the ordinary global/per-agent deny-list, even though they
     // are plain `PLANNER_TOOLS` entries like any other. They are the *only*
@@ -2951,11 +2992,27 @@ export class PlannerChatService {
     // below; `fullToolCatalog()` (`routes/planner.ts`) also excludes both
     // names from the Tools UI entirely, so there is no checkbox that would
     // silently do nothing.
-    const exempt = (name: string): boolean => name === LIST_MCP_TOOLS_NAME || name === CALL_MCP_TOOL_NAME;
+    const exempt = (name: string): boolean =>
+      name === LIST_MCP_TOOLS_NAME ||
+      name === CALL_MCP_TOOL_NAME ||
+      (isOrchestrator && name === GET_REVIEW_LOOP_TOOL_NAME);
     let tools =
       globalDisabled.size === 0 && agentDisabled.size === 0
         ? this.tools
         : this.tools.filter((t) => exempt(t.name) || (!globalDisabled.has(t.name) && !agentDisabled.has(t.name)));
+
+    // PA-198: `get_review_loop` exists only in review-loop orchestration chats,
+    // and orchestration chats are strictly restricted to subagent tools,
+    // Jira MCP tools (checked per call in `gateToolCall`), and read-only tools —
+    // never `bash` / `write_file` / file/code mutators — so a pre-approved
+    // orchestrator cannot touch code.
+    if (isOrchestrator) {
+      tools = tools.filter(
+        (t) => t.readOnly || ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(t.name),
+      );
+    } else {
+      tools = tools.filter((t) => t.name !== GET_REVIEW_LOOP_TOOL_NAME);
+    }
 
     // PA-37: `list_mcp_tools`/`call_mcp_tool` stand in for every MCP
     // registry's tools (see `tools.ts`'s own "MCP" section doc comment) —
@@ -3081,11 +3138,15 @@ export class PlannerChatService {
    * rarely trigger, but the model choosing to call something is not this
    * server's decision to trust unchecked.
    */
-  private resolveEnabledTool(workspaceId: string | null, name: string): PlannerToolDefinition | undefined {
-    const direct = this.toolsFor(workspaceId).find((t) => t.name === name);
+  private resolveEnabledTool(
+    workspaceId: string | null,
+    name: string,
+    chatId?: string,
+  ): PlannerToolDefinition | undefined {
+    const direct = this.toolsFor(workspaceId, chatId).find((t) => t.name === name);
     if (direct) return direct;
     if (name === 'exec_command') {
-      return this.toolsFor(workspaceId).find((t) => t.name === 'bash');
+      return this.toolsFor(workspaceId, chatId).find((t) => t.name === 'bash');
     }
     return undefined;
   }
@@ -3102,10 +3163,18 @@ export class PlannerChatService {
       way either can reach this method at all is `mcpRegistry.listEnabledTools`
       being empty for this agent — reporting "disabled globally"/"disabled
       for this agent" there would name the wrong mechanism entirely. */
-  private toolUnavailableMessage(workspaceId: string | null, name: string): string {
-    if (!findPlannerTool(name)) return `Unknown tool: ${name}`;
+  private toolUnavailableMessage(workspaceId: string | null, name: string, chatId?: string): string {
+    const found = findPlannerTool(name);
+    if (!found) return `Unknown tool: ${name}`;
     if (name === LIST_MCP_TOOLS_NAME || name === CALL_MCP_TOOL_NAME) {
       return 'No MCP tools are currently enabled for this agent.';
+    }
+    if (chatId && this.reviewLoops?.isOrchestratorChat(chatId)) {
+      if (!found.readOnly && !ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(found.name)) {
+        return `Tool "${name}" is not available in review-loop orchestration chats (limited to subagent tools, Jira MCP, and read-only tools).`;
+      }
+    } else if (name === GET_REVIEW_LOOP_TOOL_NAME) {
+      return 'This chat is not orchestrating a review loop.';
     }
     if (readGlobalDisabledToolNames(this.opts.db).has(name)) return `Tool "${name}" is disabled globally.`;
     return `Tool "${name}" is disabled for this agent.`;
@@ -3666,7 +3735,7 @@ export class PlannerChatService {
   ): AsyncGenerator<AgentEvent> {
     // Re-resolved rather than remembered: a tool disabled while the approval
     // sat waiting is refused now, whatever the human says.
-    const tool = this.resolveEnabledTool(workspaceId, call.function.name);
+    const tool = this.resolveEnabledTool(workspaceId, call.function.name, chat.id);
     // PA-37: same real-identity resolution the gate used to decide to pause in
     // the first place — recomputed here (deterministically, from the same
     // unchanged `call`) rather than threaded through the pending entry, so
@@ -3695,7 +3764,10 @@ export class PlannerChatService {
         kind: 'tool_result',
         id: crypto.randomUUID(),
         toolUseId: call.id,
-        content: choice === 'deny' ? 'Denied by the user.' : this.toolUnavailableMessage(workspaceId, call.function.name),
+        content:
+          choice === 'deny'
+            ? 'Denied by the user.'
+            : this.toolUnavailableMessage(workspaceId, call.function.name, chat.id),
         truncated: false,
         isError: true,
       });
@@ -3813,6 +3885,13 @@ export class PlannerChatService {
     this.claimedMailboxTurnByChat.delete(chat.id);
     this.activeTurnOrigins.delete(chat.id);
     completePlannerTurnAndCommitMailbox(this.opts.db, chat.id, claimedTurnId);
+    // Record outcome for `drainNext` so `ReviewLoopService.onOrchestratorTurnFinished`
+    // fires AFTER `endTurn()` clears `activeTurns` (guaranteeing `isBusy(chat.id) === false`
+    // before the webhook delivery settles).
+    this.lastTurnOutcomeByChat.set(chat.id, {
+      isError,
+      interrupted: stopReason === 'interrupted',
+    });
   }
 
   /**
@@ -3878,7 +3957,7 @@ export class PlannerChatService {
       });
     }
 
-    const toolSpecs = toOpenAiToolSpecs(this.toolsFor(chat.workspaceId));
+    const toolSpecs = toOpenAiToolSpecs(this.toolsFor(chat.workspaceId, chat.id));
     const resolved = resolvePlannerModel(this.opts.db, modelId);
     const modelRow = resolved.row;
     const wireModelId = resolved.modelId;
@@ -4486,10 +4565,13 @@ export class PlannerChatService {
    * planner LLM does, and neither can drift from the other.
    */
   private gateToolCall(chat: PlannerChat, call: PlannerLlmToolCall): ToolGateDecision {
-    const tool = this.resolveEnabledTool(chat.workspaceId, call.function.name);
+    const tool = this.resolveEnabledTool(chat.workspaceId, call.function.name, chat.id);
     if (!tool) {
       this.preValidationErrors.delete(call.id);
-      return { kind: 'unavailable', message: this.toolUnavailableMessage(chat.workspaceId, call.function.name) };
+      return {
+        kind: 'unavailable',
+        message: this.toolUnavailableMessage(chat.workspaceId, call.function.name, chat.id),
+      };
     }
     // PA-121: a call whose arguments are not valid JSON, or do not fit the
     // tool's schema, is answered with the exact problem before anything else
@@ -4510,6 +4592,24 @@ export class PlannerChatService {
     // underlying MCP tool it names, never in the wrapper's own static
     // `readOnly` — see `effectiveMcpToolIdentity`'s own doc comment.
     const mcpIdentity = this.effectiveMcpToolIdentity(chat.workspaceId, call);
+    // PA-198: in a review-loop orchestration chat, `call_mcp_tool` is limited
+    // to read-only MCP tools and Jira MCP tools so a pre-approved orchestrator
+    // cannot invoke arbitrary mutating MCP tools (e.g. coding/deploy/shell MCPs).
+    if (call.function.name === CALL_MCP_TOOL_NAME && this.reviewLoops?.isOrchestratorChat(chat.id)) {
+      const args = safeParseArgs(call.function.arguments);
+      const requested = typeof args.tool === 'string' ? args.tool.trim() : '';
+      const resolved = requested ? this.opts.mcpRegistry.resolveTool(requested) : null;
+      const isReadOnlyMcp = mcpIdentity?.readOnly === true;
+      const isJiraMcp =
+        resolved !== null && resolved.tool.name.toLowerCase().startsWith('jira_');
+      if (!isReadOnlyMcp && !isJiraMcp) {
+        return {
+          kind: 'unavailable',
+          message:
+            'Refusing: review-loop orchestration chats are limited to subagent tools, Jira MCP tools, and read-only tools.',
+        };
+      }
+    }
     const gateName = mcpIdentity?.name ?? tool.name;
     const gateReadOnly = mcpIdentity?.readOnly ?? tool.readOnly;
     if (gateReadOnly) return { kind: 'run', tool };
@@ -4803,7 +4903,7 @@ export class PlannerChatService {
       if (results.length > 0) parts.push(buildMemorySystemMessage(results.map((r) => r.memory)));
     }
 
-    const functionDeclarations = this.toolsFor(chat.workspaceId).map((t) => ({
+    const functionDeclarations = this.toolsFor(chat.workspaceId, chat.id).map((t) => ({
       name: t.name,
       description: t.description,
       parametersJsonSchema: t.parameters,
@@ -4994,7 +5094,7 @@ export class PlannerChatService {
     ) {
       return args;
     }
-    const tool = this.resolveEnabledTool(chat.workspaceId, name);
+    const tool = this.resolveEnabledTool(chat.workspaceId, name, chat.id);
     if (!tool) return args;
     const prepared = prepareToolArguments(tool.name, tool.parameters, call.function.arguments, tool.prepareArguments);
     if (!prepared.ok) return args;
@@ -5088,6 +5188,7 @@ export class PlannerChatService {
       telegramBots: this.opts.telegramBots ?? null,
       webhooks: this.runServices?.webhooks ?? null,
       cron: this.runServices?.cron ?? null,
+      reviewLoop: this.reviewLoops,
       ...(this.sessionBootGateHooks
         ? {
             resumingSessionFor: this.sessionBootGateHooks.resumingSessionFor,
@@ -5107,6 +5208,7 @@ export class PlannerChatService {
         codingAgentStatus: (sessionId: string) => this.supervisor.getOutcome('coding_agent', sessionId),
         spawnsThisTurn: () => this.spawnsThisTurnForChat(chat.id),
         recordAction: () => {
+          if (this.reviewLoops?.recordActionForChat(chat.id)) return;
           if (this.isWakeTurnActive(chat.id)) {
             const budget = this.wakeActionBudgetByChat.get(chat.id) ?? 0;
             this.wakeActionBudgetByChat.set(chat.id, Math.max(0, budget - 1));
@@ -5114,12 +5216,23 @@ export class PlannerChatService {
         },
         recordSpawn: () => {
           this.recordSpawnForChat(chat.id);
+          if (this.reviewLoops?.recordActionForChat(chat.id)) return;
           if (this.isWakeTurnActive(chat.id)) {
             const budget = this.wakeActionBudgetByChat.get(chat.id) ?? 0;
             this.wakeActionBudgetByChat.set(chat.id, Math.max(0, budget - 1));
           }
         },
         wakeBudgetExhausted: () => {
+          const loopBudget = this.reviewLoops?.checkActionBudgetForChat(chat.id);
+          if (loopBudget !== null && loopBudget !== undefined) {
+            if (loopBudget.exhausted) {
+              this.opts.logger?.warn?.(
+                { chatId: chat.id, reason: loopBudget.reason },
+                'review-loop subagent action budget exhausted',
+              );
+            }
+            return loopBudget.exhausted;
+          }
           if (this.isWakeTurnActive(chat.id)) {
             const budget = this.wakeActionBudgetByChat.get(chat.id) ?? 0;
             if (budget <= 0) {
@@ -5926,7 +6039,7 @@ export class PlannerChatService {
     // summarize at all.
     const keepRecent =
       reason === 'threshold' ? Math.min(settings.compactionKeepRecentTokens, Math.floor(threshold / 2)) : 0;
-    const toolSpecs = toOpenAiToolSpecs(this.toolsFor(chat.workspaceId));
+    const toolSpecs = toOpenAiToolSpecs(this.toolsFor(chat.workspaceId, chat.id));
     const events = await this.readEvents(workspacePath, chat.id);
     const measure = async (evts: readonly AgentEvent[]): Promise<number> =>
       this.calibration.apply(

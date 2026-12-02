@@ -3,6 +3,8 @@ import {
   DEFAULT_JIRA_PROMPT_TEMPLATE,
   JIRA_PROMPT_TEMPLATES,
   JIRA_PROMPT_TEMPLATE_EPIC,
+  JIRA_PROMPT_TEMPLATE_ORCHESTRATOR,
+  JIRA_PROMPT_TEMPLATE_REVIEW,
   MCP_ATLASSIAN_UPLOAD_INSTRUCTIONS,
   jiraPresetForIssueType,
   JIRA_SAMPLE_PAYLOAD,
@@ -477,5 +479,34 @@ describe('jiraPresetForIssueType', () => {
         seen.set(k, p.id);
       }
     }
+  });
+});
+
+describe('PA-198 review-loop prompt templates', () => {
+  it('renders both review and orchestrator templates cleanly with the sample payload', () => {
+    for (const template of [JIRA_PROMPT_TEMPLATE_REVIEW, JIRA_PROMPT_TEMPLATE_ORCHESTRATOR]) {
+      const rendered = render(template, JIRA_SAMPLE_PAYLOAD);
+      expect(rendered.missing).toEqual([]);
+      expect(rendered.text).toContain('PA-123');
+      expect(rendered.text).toContain(`<<<JIRA issue.summary ${NONCE}>>>`);
+      expect(rendered.text).toContain(`<<<JIRA issue.description ${NONCE}>>>`);
+    }
+  });
+
+  it('keeps the reviewer template strictly read-only', () => {
+    expect(JIRA_PROMPT_TEMPLATE_REVIEW).toContain('NEVER edit, create, delete');
+    expect(JIRA_PROMPT_TEMPLATE_REVIEW).toContain('commit');
+    expect(JIRA_PROMPT_TEMPLATE_REVIEW).toContain('push');
+    expect(JIRA_PROMPT_TEMPLATE_REVIEW).toContain('Blocking findings');
+    expect(JIRA_PROMPT_TEMPLATE_REVIEW).toContain('Nits');
+  });
+
+  it('instructs the orchestrator to use get_review_loop, reuse the worker, enforce max rounds, and finalize Jira', () => {
+    expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('get_review_loop');
+    expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('send_instruction');
+    expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('start_subagent_session');
+    expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('In Review');
+    expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('agent-ready');
+    expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('ai-review');
   });
 });

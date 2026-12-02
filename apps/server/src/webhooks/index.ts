@@ -5,6 +5,7 @@ import type {
   BambooWebhookFilter,
   JiraProjectMapEntry,
   JiraPromptTemplateMapEntry,
+  JiraReviewLoopConfig,
   JiraWebhookFilter,
   Webhook,
   WebhookAuthMode,
@@ -38,6 +39,7 @@ import {
   jiraTemplateVariables,
   RETRYABLE_DELIVERY_STATUSES,
   parsePocketAgentId,
+  pocketAgentId,
   renderBambooTemplate,
   renderJiraTemplate,
 } from '@pocketagent/protocol';
@@ -68,6 +70,7 @@ import {
   readLastSettledWebhookDeliveryAtForIssue,
   readOpenWebhookDeliveriesForIssue,
   readQueuedWebhookDeliveries,
+  readReviewLoop,
   readWebhook,
   readWebhookBySlug,
   readWebhookDeliveries,
@@ -93,7 +96,16 @@ import { readPlannerModels } from '../planner/store.js';
 import type { SessionManager, StructuredLikeSession } from '../sessions/manager.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { isContained } from '../workspaces/index.js';
-import type { WorktreeService } from '../git/worktree.js';
+import { WorktreeError, type WorktreeService } from '../git/worktree.js';
+import { WorkspaceError } from '../workspaces/index.js';
+import { PlannerChatError } from '../planner/chats.js';
+import { structuredAgentProblem } from '../routes/shared.js';
+import {
+  buildReviewLoopOrchestratorPrompt,
+  parseReviewLoopConfig,
+  shouldEngageReviewLoop,
+  type ReviewLoopService,
+} from './review-loop.js';
 import type { AgentRegistry } from '../agents/registry.js';
 import type { CustomClaudeProviderStore } from '../agents/custom-providers-store.js';
 import { safeTokenEqual } from '../auth/index.js';
@@ -271,6 +283,8 @@ export interface WebhookServiceOptions {
    */
   webhookRouting?: WebhookRoutingStore;
   remoteRuns?: RemoteRunExecutor;
+  /** PA-198: single-ticket coding → review → rework orchestration service. */
+  reviewLoops?: ReviewLoopService;
   logger?: {
     info: (o: object, m?: string) => void;
     warn: (o: object, m?: string) => void;
@@ -315,6 +329,7 @@ export type WebhookSpec =
       filter: JiraWebhookFilter;
       projectMap: JiraProjectMapEntry[];
       promptTemplateMap?: JiraPromptTemplateMapEntry[];
+      reviewLoop?: JiraReviewLoopConfig | null;
     })
   | (WebhookSpecCommon & {
       type: 'bamboo';
@@ -323,18 +338,11 @@ export type WebhookSpec =
       promptTemplateMap?: BambooPromptTemplateMapEntry[];
     });
 
-/**
- * `update()`'s patch shape for the type-specific fields, deliberately *not*
- * `Partial<WebhookSpec>` — a `Partial` of a discriminated union distributes
- * per-member, so `patch.projectMap` would not type-check against the Bamboo
- * member at all. `routeMap` is the one generic name for "whichever provider's
- * project/plan map this is", since a webhook's `type` never changes after
- * creation and the caller (the route) already knows which shape it is sending.
- */
 interface WebhookSpecConfigPatch {
   filter?: JiraWebhookFilter | BambooWebhookFilter;
   routeMap?: JiraProjectMapEntry[] | BambooPlanMapEntry[];
   promptTemplateMap?: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[];
+  reviewLoop?: JiraReviewLoopConfig | null;
 }
 
 /** What the delivery route needs back to answer the request. */
@@ -391,7 +399,22 @@ interface FrozenRun {
    */
   spec:
     | { kind: 'coding'; run: Omit<RunSpec, 'prompt'> }
-    | { kind: 'pocket'; run: Omit<PocketRunSpec, 'prompt'> };
+    | { kind: 'pocket'; run: Omit<PocketRunSpec, 'prompt'> }
+    | {
+        kind: 'review-loop';
+        run: {
+          orchestratorWorkspaceId: string;
+          orchestratorModel: string | null;
+          workerAgent: string;
+          workerModel: string | null;
+          worktreeCwd: string;
+          existingWorkerSessionId: string | null;
+          existingWorkerAgentSessionId: string | null;
+          title: string;
+          skipPermissions: boolean;
+          reviewLoop: JiraReviewLoopConfig;
+        };
+      };
   /**
    * PA-39: the directory policy this *delivery* runs under — `hook.directory_policy`,
    * unless the `skip-queue` label overrode it to `'allow'`. Frozen for the same
@@ -463,6 +486,9 @@ export class WebhookService {
       ...(opts.logger !== undefined ? { logger: opts.logger } : {}),
     });
     this.queue.register(this.queueStore);
+    opts.reviewLoops?.setDeliverySettler((deliveryId, webhookId, status, error) => {
+      this.settleDelivery(deliveryId, webhookId, status, error);
+    });
   }
 
   /**
@@ -653,6 +679,10 @@ export class WebhookService {
 
   /** PA-199: re-attach `RunExecutor` observer for a re-activated webhook Pocket Agent chat. */
   reattachResumedPocketChat(deliveryId: string, chatId: string): void {
+    // PA-198: a review-loop delivery spans multiple orchestrator turns and is
+    // settled by `ReviewLoopService.onOrchestratorTurnFinished`, never by
+    // Turn 1's single-turn `RunExecutor` observer.
+    if (this.opts.reviewLoops?.isReviewLoopDelivery(deliveryId)) return;
     const row = readWebhookDelivery(this.db, deliveryId);
     if (!row || (row.status !== 'starting' && row.status !== 'running')) return;
     const sink = this.resumedSinkFor(row);
@@ -728,6 +758,7 @@ export class WebhookService {
         // genuinely gone (its chat was deleted mid-turn, say) and the row would
         // otherwise hold a concurrency slot until the next restart.
         if (row.planner_chat_id !== null) {
+          if (this.opts.reviewLoops?.isDeliveryLive(row.id)) continue;
           if (this.executor.isPocketRunAlive(row.id)) continue;
           this.settleDelivery(
             row.id,
@@ -953,6 +984,31 @@ export class WebhookService {
       return accepted('skipped', deliveryId, reason);
     }
 
+    // 7b. PA-198: Single-ticket coding → review → rework orchestration.
+    //     Engages ONLY for local Jira deliveries carrying `ai-review` (or the
+    //     configured trigger label), `agent-ready`, and implementation approval.
+    //     Without `ai-review` or before approval, falls straight through to the
+    //     standard webhook path unchanged.
+    const reviewLoop =
+      type === 'jira' && (route.hostId ?? null) === null && this.opts.reviewLoops
+        ? shouldEngageReviewLoop(
+            hook,
+            facts as JiraEventFacts,
+            payload,
+            this.filterFor(hook) as JiraWebhookFilter,
+          )
+        : null;
+    if (reviewLoop !== null) {
+      return this.dispatchReviewLoop(
+        hook,
+        deliveryId,
+        facts as JiraEventFacts,
+        payload,
+        route,
+        reviewLoop,
+      );
+    }
+
     // 8. Render the prompt, and resolve the whole run, *before* the directory
     //    gate below. A queued delivery has to freeze both: `storePayloads` may
     //    be false, so the payload that produced this prompt may not exist to
@@ -1061,6 +1117,442 @@ export class WebhookService {
       reason: started.error ?? route.autoRoutedReason,
       duplicate: false,
     };
+  }
+
+  /**
+   * PA-198: resolve the coding worker agent and model for a review loop.
+   * Ticket `agent:` / `model:` labels override the webhook's review-loop
+   * default worker; Pocket Agent labels are excluded because workers are always
+   * structured coding agents.
+   */
+  private resolveWorkerAgentForReviewLoop(
+    hook: WebhookRow,
+    facts: JiraEventFacts,
+    reviewLoop: JiraReviewLoopConfig,
+  ): { agent: string; model: string | null } {
+    let agent =
+      reviewLoop.defaultWorkerAgent?.trim() ||
+      (parsePocketAgentId(hook.agent) === null ? hook.agent : '');
+    let model =
+      reviewLoop.defaultWorkerModel?.trim() ||
+      (reviewLoop.defaultWorkerAgent?.trim() ? null : hook.model) ||
+      null;
+
+    if (Array.isArray(facts.labels) && facts.labels.length > 0) {
+      const codingAgents = this.opts.agents.list().map((a) => a.id);
+      const customProviders = this.opts.customClaudeProviders
+        .list()
+        .map((p) => ({ id: p.id, name: p.name }));
+
+      const firstPass = resolveLabelOverrides(
+        facts.labels,
+        codingAgents,
+        [],
+        undefined,
+        undefined,
+        customProviders,
+      );
+      const effectiveAgent = firstPass.agent ?? agent;
+
+      let availableModels: { value: string; displayName?: string; resolvedModel?: string }[] = [];
+      let defaultModel: string | null = null;
+      if (effectiveAgent) {
+        const defaults = readAgentDefaults(this.db, effectiveAgent);
+        if (defaults?.models_json) {
+          try {
+            availableModels = JSON.parse(defaults.models_json);
+          } catch {
+            // ignore corrupt cached catalog
+          }
+        }
+        defaultModel = defaults?.model ?? null;
+      }
+
+      const overrides = resolveLabelOverrides(
+        facts.labels,
+        codingAgents,
+        [],
+        availableModels,
+        defaultModel,
+        customProviders,
+      );
+      if (overrides.agent) agent = overrides.agent;
+      if (overrides.model) model = overrides.model;
+    }
+
+    return { agent, model };
+  }
+
+  /**
+   * PA-198: prepare worktree, worker & reviewer selection, and dispatch a
+   * single-ticket review-loop orchestrator run.
+   */
+  private async dispatchReviewLoop(
+    hook: WebhookRow,
+    deliveryId: string,
+    facts: JiraEventFacts,
+    payload: unknown,
+    route: { matched: true; cwd: string; hostId: string | null; autoRoutedReason: string | null },
+    reviewLoop: JiraReviewLoopConfig,
+  ): Promise<DeliveryOutcome> {
+    const reviewLoops = this.opts.reviewLoops!;
+    const fail = (error: string): DeliveryOutcome => {
+      this.settleDelivery(deliveryId, hook.id, 'failed', error, this.now());
+      return {
+        status: 'failed',
+        httpStatus: 202,
+        deliveryId,
+        sessionId: null,
+        reason: error,
+        duplicate: false,
+      };
+    };
+
+    const rawOrch = (reviewLoop.orchestratorAgent ?? '').trim();
+    const orchestratorWorkspaceId = parsePocketAgentId(rawOrch) ?? rawOrch;
+    if (!orchestratorWorkspaceId || !this.opts.plannerWorkspaces.get(orchestratorWorkspaceId)) {
+      return fail('Review loop orchestrator Pocket Agent no longer exists.');
+    }
+
+    const { agent: workerAgent, model: workerModel } = this.resolveWorkerAgentForReviewLoop(
+      hook,
+      facts,
+      reviewLoop,
+    );
+    if (!workerAgent) {
+      return fail('Review loop has no configured default worker coding agent.');
+    }
+    const workerProblem = structuredAgentProblem(
+      this.opts.agents,
+      workerAgent,
+      'triggered by a webhook',
+    );
+    if (workerProblem !== null) {
+      return fail(`Review loop worker agent invalid: ${workerProblem}`);
+    }
+
+    const selection = reviewLoops.resolveReviewerSelection(workerAgent, workerModel, reviewLoop);
+    if (!selection.selectedReviewer) {
+      return fail('Review loop has no configured reviewer coding agents.');
+    }
+
+    const issueKey = facts.issueKey;
+    const existingLoop = readReviewLoop(this.db, hook.id, issueKey);
+    const cachedIssue = readWebhookIssueSession(this.db, hook.id, issueKey);
+
+    let worktreeCwd: string | null = null;
+    let existingWorkerSessionId: string | null = null;
+    let existingWorkerAgentSessionId: string | null = null;
+
+    // 1. Prefer an existing per-issue coding conversation (e.g. the pre-approval
+    //    plan conversation) when it belongs to the same worker agent and project.
+    if (
+      cachedIssue !== null &&
+      parsePocketAgentId(cachedIssue.agent ?? '') === null &&
+      this.ownsConversation(cachedIssue, workerAgent, null) &&
+      (cachedIssue.cwd === route.cwd || isContained(route.cwd, cachedIssue.cwd))
+    ) {
+      try {
+        const resolved = await this.opts.workspaces.resolveWorkspacePath(cachedIssue.cwd);
+        worktreeCwd = resolved;
+        if (cachedIssue.session_id && this.opts.sessions.find(cachedIssue.session_id)) {
+          existingWorkerSessionId = cachedIssue.session_id;
+        }
+        existingWorkerAgentSessionId = cachedIssue.agent_session_id;
+      } catch {
+        // Cached worktree was deleted; recreate below.
+      }
+    }
+
+    // 2. Otherwise reuse the ticket's previous review-loop worktree if it still exists.
+    if (
+      worktreeCwd === null &&
+      existingLoop !== null &&
+      (existingLoop.worktree_cwd === route.cwd || isContained(route.cwd, existingLoop.worktree_cwd))
+    ) {
+      try {
+        const resolved = await this.opts.workspaces.resolveWorkspacePath(existingLoop.worktree_cwd);
+        worktreeCwd = resolved;
+        if (
+          existingLoop.worker_agent === workerAgent &&
+          existingLoop.worker_session_id &&
+          this.opts.sessions.find(existingLoop.worker_session_id)
+        ) {
+          existingWorkerSessionId = existingLoop.worker_session_id;
+          existingWorkerAgentSessionId = existingLoop.worker_agent_session_id;
+        }
+      } catch {
+        // Previous worktree was deleted; recreate below.
+      }
+    }
+
+    // 3. Create or resolve the worktree exactly as a standard coding delivery does.
+    if (worktreeCwd === null) {
+      let projectCwd: string;
+      try {
+        projectCwd = await this.opts.workspaces.resolveWorkspacePath(route.cwd);
+      } catch (err) {
+        if (err instanceof WorkspaceError) return fail(err.message);
+        throw err;
+      }
+
+      if (hook.worktree_mode === 'new-branch') {
+        const componentBranch = resolveComponentBranchName(facts.component);
+        const branchName =
+          componentBranch ?? mintBranchName(`${hook.name}-${issueKey}`, 'UTC', this.now(), 'webhook');
+        try {
+          const created = await this.opts.worktrees.create({
+            projectCwd,
+            branchMode: 'new',
+            branchName,
+            reuseExisting: true,
+          });
+          worktreeCwd = created.cwd;
+        } catch (err) {
+          if (err instanceof WorktreeError) return fail(`Could not create a worktree: ${err.message}`);
+          throw err;
+        }
+      } else if (hook.worktree_mode === 'current-branch') {
+        try {
+          const created = await this.opts.worktrees.create({
+            projectCwd,
+            branchMode: 'current',
+          });
+          worktreeCwd = created.cwd;
+        } catch (err) {
+          if (err instanceof WorktreeError) return fail(`Could not create a worktree: ${err.message}`);
+          throw err;
+        }
+      } else {
+        worktreeCwd = projectCwd;
+      }
+    }
+
+    const maxRounds = reviewLoop.maxRounds;
+    const maxActions = (maxRounds + 1) * 2;
+    const prompt = buildReviewLoopOrchestratorPrompt({
+      hook,
+      deliveryId,
+      payload,
+      reviewLoop,
+      worktreeCwd,
+      workerAgent,
+      workerModel,
+      workerEffectiveModel: selection.workerEffectiveModel,
+      workerFamily: selection.workerFamily,
+      existingWorkerSessionId,
+      selectedReviewer: selection.selectedReviewer,
+      configuredReviewers: selection.configuredReviewers,
+      round: 0,
+      maxRounds,
+      actionsUsed: 0,
+      maxActions,
+    });
+
+    const directoryPolicy = this.resolveDirectoryPolicy(hook, facts);
+    const orchestratorAgentId = pocketAgentId(orchestratorWorkspaceId);
+    const title = clampTitle(
+      facts.summary ? `[${issueKey}] Review Loop · ${facts.summary}` : `${hook.name} · ${issueKey}`,
+    );
+
+    const frozen: FrozenRun = {
+      subjectKey: issueKey,
+      prompt: prompt.text,
+      cwd: worktreeCwd,
+      agent: orchestratorAgentId,
+      spec: {
+        kind: 'review-loop',
+        run: {
+          orchestratorWorkspaceId,
+          orchestratorModel: reviewLoop.orchestratorModel?.trim() || null,
+          workerAgent,
+          workerModel,
+          worktreeCwd,
+          existingWorkerSessionId,
+          existingWorkerAgentSessionId,
+          title,
+          skipPermissions: hook.skip_permissions === 1,
+          reviewLoop,
+        },
+      },
+      directoryPolicy: directoryPolicy.policy,
+      skippedByLabel: directoryPolicy.skippedByLabel,
+      autoRoutedReason: route.autoRoutedReason,
+      hostId: null,
+    };
+
+    updateWebhookDelivery(this.db, deliveryId, {
+      agent: orchestratorAgentId,
+      cwd: worktreeCwd,
+      rendered_prompt: prompt.text,
+      payload_truncated: prompt.truncated ? 1 : 0,
+      queue_skipped_by_label: directoryPolicy.skippedByLabel ? 1 : 0,
+      ...(route.autoRoutedReason !== null ? { reason: route.autoRoutedReason } : {}),
+    });
+
+    const resumingTarget = this.resumingPerIssueTarget(hook, frozen);
+    if (resumingTarget !== null) {
+      return this.parkDelivery(
+        hook,
+        deliveryId,
+        resumingTarget.treeRoot,
+        frozen,
+        this.queue.depth(resumingTarget.treeRoot) + 1,
+        `Waiting for resuming session ${resumingTarget.sessionId} in ${resumingTarget.treeRoot}.`,
+      );
+    }
+
+    const queueKey = treeRootOf(worktreeCwd);
+    if (frozen.directoryPolicy === 'queue') {
+      const acquired = this.queue.tryAcquire(queueKey, deliveryId);
+      if (!acquired.granted) {
+        return this.parkDelivery(hook, deliveryId, queueKey, frozen, acquired.position);
+      }
+      this.heldKeys.set(deliveryId, queueKey);
+    }
+
+    const started = await this.startRun(hook, deliveryId, frozen);
+    this.releaseTree(deliveryId);
+    return {
+      status: started.started ? 'running' : 'failed',
+      httpStatus: 202,
+      deliveryId,
+      sessionId: null,
+      ...(started.plannerChatId !== undefined ? { plannerChatId: started.plannerChatId } : {}),
+      reason: started.error ?? route.autoRoutedReason,
+      duplicate: false,
+    };
+  }
+
+  /**
+   * PA-198: start (or reset and resume) the orchestrator Pocket Agent chat for
+   * a review-loop delivery.
+   */
+  private async startReviewLoopRun(
+    hook: WebhookRow,
+    deliveryId: string,
+    frozen: FrozenRun,
+    startedAt: number,
+  ): Promise<{ started: boolean; sessionId: string | null; plannerChatId?: string; error: string | null }> {
+    const reviewLoops = this.opts.reviewLoops;
+    if (!reviewLoops || frozen.spec.kind !== 'review-loop') {
+      const msg = 'Review-loop orchestration is not available on this server.';
+      this.settleDelivery(deliveryId, hook.id, 'failed', msg, startedAt);
+      return { started: false, sessionId: null, error: msg };
+    }
+    const run = frozen.spec.run;
+    const fail = (error: string): { started: false; sessionId: null; error: string } => {
+      this.settleDelivery(deliveryId, hook.id, 'failed', error, startedAt);
+      return { started: false, sessionId: null, error };
+    };
+
+    const existingLoop = readReviewLoop(this.db, hook.id, frozen.subjectKey);
+    const existingChat =
+      existingLoop?.orchestrator_chat_id
+        ? this.opts.plannerChats.get(existingLoop.orchestrator_chat_id)
+        : null;
+    const reusableChat =
+      existingChat !== null && existingChat.workspaceId === run.orchestratorWorkspaceId
+        ? existingChat
+        : null;
+
+    const unattendedProblem =
+      this.opts.plannerChats.checkUnattendedModel?.({
+        workspaceId: run.orchestratorWorkspaceId,
+        modelId: run.orchestratorModel,
+        chatId: reusableChat?.id ?? null,
+        noun: 'triggered by a webhook',
+      }) ?? null;
+    if (unattendedProblem !== null) {
+      return fail(unattendedProblem);
+    }
+
+    let chat = reusableChat;
+    if (chat !== null) {
+      this.opts.plannerChats.setSkipToolApprovals(chat.id, run.skipPermissions);
+    } else {
+      try {
+        chat = this.opts.plannerChats.create({
+          workspaceId: run.orchestratorWorkspaceId,
+          title: run.title,
+          ...(run.orchestratorModel ? { modelId: run.orchestratorModel } : {}),
+          skipToolApprovals: run.skipPermissions,
+        });
+      } catch (err) {
+        if (err instanceof PlannerChatError) {
+          return fail(
+            err.code === 'not_found'
+              ? 'The review-loop orchestrator Pocket Agent no longer exists.'
+              : err.message,
+          );
+        }
+        throw err;
+      }
+    }
+
+    // Write the `review_loops` ledger row BEFORE starting the orchestrator's
+    // turn so `toolsFor` immediately restricts its tool subset and
+    // `get_review_loop` immediately returns the authoritative state.
+    reviewLoops.openOrResetLoop({
+      hook,
+      reviewLoop: run.reviewLoop,
+      issueKey: frozen.subjectKey,
+      orchestratorChatId: chat.id,
+      worktreeCwd: run.worktreeCwd,
+      workerSessionId: run.existingWorkerSessionId,
+      workerAgentSessionId: run.existingWorkerAgentSessionId,
+      workerAgent: run.workerAgent,
+      workerModel: run.workerModel,
+      deliveryId,
+    });
+
+    updateWebhookDelivery(this.db, deliveryId, {
+      status: 'running',
+      planner_chat_id: chat.id,
+      cwd: run.worktreeCwd,
+      skip_permissions_enabled: run.skipPermissions ? 1 : 0,
+    });
+    updateWebhook(this.db, hook.id, {
+      last_delivery_at: startedAt,
+      last_delivery_status: 'running',
+      last_error: null,
+    });
+
+    // Release the RunQueue start-window grant now: the orchestrator itself does
+    // not occupy the working tree; the worker and reviewer subagents acquire
+    // occupancy via `busyTreeRoots()` while mid-turn.
+    this.releaseTree(deliveryId);
+
+    const chatId = chat.id;
+    const turn = this.opts.plannerChats.sendMessage(chatId, frozen.prompt, {
+      ...(run.orchestratorModel ? { modelId: run.orchestratorModel } : {}),
+      origin: 'webhook',
+      webhookDeliveryId: deliveryId,
+    });
+
+    let first: IteratorResult<unknown, unknown>;
+    try {
+      first = await turn.next();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      reviewLoops.onOrchestratorChatFailed(chatId, msg);
+      return { started: false, sessionId: null, plannerChatId: chatId, error: msg };
+    }
+
+    if (!first.done) {
+      void (async () => {
+        try {
+          for await (const _event of turn) {
+            // drained — events flow to observers and ReviewLoopService hooks
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          reviewLoops.onOrchestratorChatFailed(chatId, msg);
+        }
+      })();
+    }
+
+    return { started: true, sessionId: null, plannerChatId: chatId, error: null };
   }
 
   /**
@@ -1298,6 +1790,7 @@ export class WebhookService {
     // same scratch files; serializing *that* would need occupancy derived from
     // in-flight pocket runs rather than sessions, which is a separate change.
     if (frozen.spec.kind === 'pocket') return null;
+    if (frozen.spec.kind === 'review-loop') return treeRootOf(frozen.spec.run.worktreeCwd);
     // PA-171: a remote run's working tree is on another machine. Its target
     // serialises it there (`start_session` → `PromptQueueService`), so a key
     // here would only block a local tree the run never touches.
@@ -1375,6 +1868,14 @@ export class WebhookService {
     frozen: FrozenRun,
   ): { sessionId: string; cwd: string; treeRoot: string } | null {
     if (frozen.spec.kind === 'pocket') return null;
+    if (frozen.spec.kind === 'review-loop') {
+      const workerId = frozen.spec.run.existingWorkerSessionId;
+      const workerConvId = frozen.spec.run.existingWorkerAgentSessionId;
+      return (
+        (workerId ? this.resumingSessionFor(workerId) : null) ??
+        (workerConvId ? this.resumingSessionFor(workerConvId) : null)
+      );
+    }
     if ((frozen.hostId ?? null) !== null) return null;
     if (hook.conversation_mode !== 'per-issue') return null;
     const mapped = this.issueConversationFor(hook, frozen.subjectKey, frozen.agent, null);
@@ -1649,6 +2150,11 @@ export class WebhookService {
     // follows is the remote composite instead of worktree → session → prompt.
     if (hostId !== null) return this.startRemoteRun(hook, deliveryId, frozen, hostId, startedAt);
 
+    // PA-198: review-loop orchestration run.
+    if (frozen.spec.kind === 'review-loop') {
+      return this.startReviewLoopRun(hook, deliveryId, frozen, startedAt);
+    }
+
     // PA-10: a Pocket Agent run. Checked before everything below because none
     // of it applies — the three `per-issue` session cases are about resuming a
     // *session*, and a pocket conversation is a chat that `startPocketAgent`
@@ -1833,11 +2339,14 @@ export class WebhookService {
    */
   private remoteSpecFor(hook: WebhookRow, frozen: FrozenRun, hostId: string): RemoteStartSpec {
     const title = `${hook.name} · ${frozen.subjectKey}`.slice(0, 200);
-    if (frozen.spec.kind === 'pocket') {
+    if (frozen.spec.kind === 'pocket' || frozen.spec.kind === 'review-loop') {
       return {
         kind: 'pocket',
         hostId,
-        pocketAgentId: frozen.spec.run.plannerWorkspaceId,
+        pocketAgentId:
+          frozen.spec.kind === 'pocket'
+            ? frozen.spec.run.plannerWorkspaceId
+            : frozen.spec.run.orchestratorWorkspaceId,
         title,
         // A Pocket Agent model is a `planner_models` row id on *this* server,
         // meaningless on the target: the remote Pocket Agent's own default runs.
@@ -2654,6 +3163,7 @@ export class WebhookService {
     // approval that nobody will ever answer after a restart. Liveness for a
     // pocket run is asked of the executor instead, which is still the *session*
     // discipline (ask, never time out), just of the only thing there is to ask.
+    if (this.opts.reviewLoops?.isDeliveryLive(row.id)) return true;
     if (row.planner_chat_id !== null) return this.executor.isPocketRunAlive(row.id);
     return row.session_id === null || this.executor.isAlive(row.session_id);
   }
@@ -2669,10 +3179,19 @@ export class WebhookService {
    */
   private issueRunActivityFor(issueKey: string, selfId: string | null): JiraIssueRunActivity {
     const openRows = readOpenWebhookDeliveriesForIssue(this.db, issueKey, selfId);
-    const hasOpenDelivery = openRows.some((row) => this.isRunActive(row));
-    const lastSettledAt = hasOpenDelivery
+    const hasOpenDelivery =
+      openRows.some((row) => this.isRunActive(row)) ||
+      (this.opts.reviewLoops?.hasLiveLoopForIssue(issueKey) ?? false);
+    const lastDeliverySettledAt = hasOpenDelivery
       ? null
       : readLastSettledWebhookDeliveryAtForIssue(this.db, issueKey, selfId);
+    const lastLoopSettledAt = hasOpenDelivery
+      ? null
+      : (this.opts.reviewLoops?.lastSettledAtForIssue(issueKey) ?? null);
+    const lastSettledAt =
+      lastDeliverySettledAt !== null && lastLoopSettledAt !== null
+        ? Math.max(lastDeliverySettledAt, lastLoopSettledAt)
+        : (lastDeliverySettledAt ?? lastLoopSettledAt);
     return {
       hasOpenDelivery,
       lastSettledAt,
@@ -2701,6 +3220,7 @@ export class WebhookService {
       ...readQueuedWebhookDeliveries(this.db, hook.id),
     ].filter((d) => d.id !== selfId && (d.status === 'queued' || this.isRunActive(d)));
     if (hook.conversation_mode !== 'per-issue') return rows.length > 0;
+    if (this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, conversationKey)) return true;
     return rows.some((d) => d.issue_key === conversationKey);
   }
 
@@ -2969,6 +3489,8 @@ export class WebhookService {
       filter_json: JSON.stringify(spec.filter),
       project_map_json: JSON.stringify(spec.type === 'bamboo' ? spec.planMap : spec.projectMap),
       prompt_template_map_json: JSON.stringify(spec.promptTemplateMap ?? []),
+      review_loop_json:
+        spec.type === 'jira' && spec.reviewLoop ? JSON.stringify(spec.reviewLoop) : null,
       cwd: spec.cwd,
       host_id: spec.hostId ?? null,
       agent: spec.agent,
@@ -3023,6 +3545,9 @@ export class WebhookService {
         : {}),
       ...(patch.promptTemplateMap !== undefined
         ? { prompt_template_map_json: JSON.stringify(patch.promptTemplateMap) }
+        : {}),
+      ...(patch.reviewLoop !== undefined
+        ? { review_loop_json: patch.reviewLoop ? JSON.stringify(patch.reviewLoop) : null }
         : {}),
       ...(patch.authMode !== undefined ? { auth_mode: patch.authMode } : {}),
       ...(patch.cwd !== undefined ? { cwd: patch.cwd } : {}),
@@ -3562,6 +4087,9 @@ export class WebhookService {
             filter: filter as JiraWebhookFilter,
             projectMap: routeMap as JiraProjectMapEntry[],
             promptTemplateMap: promptTemplateMap as JiraPromptTemplateMapEntry[],
+            ...(parseReviewLoopConfig(row.review_loop_json)
+              ? { reviewLoop: parseReviewLoopConfig(row.review_loop_json)! }
+              : {}),
           };
     return {
       id: row.id,

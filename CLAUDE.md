@@ -960,6 +960,54 @@ the label back later starts a third rather than rejoining the first. A pocket ru
 inherits none of the worktree problem (a planner workspace is app-owned scratch space, reused
 rather than multiplied) but does inherit the cache one: a pruned row starts a fresh chat.
 
+#### Review-loop orchestration for a single ticket (PA-198)
+
+A local Jira webhook can opt into an automated coding → review → rework loop driven by a Pocket
+Agent **orchestrator** (`webhooks/review-loop.ts`, `ReviewLoopService`, config on
+`WebhookConfig.reviewLoop` persisted in `webhooks.review_loop_json`), without using Jira
+transitions as a signaling channel:
+
+- **When it engages:** only when `reviewLoop.enabled` is true AND the Jira ticket carries the
+  configured trigger label (default `ai-review`), `agent-ready`, AND implementation approval (an
+  `approve`/`approved`/`approval` label or a non-agent human comment matching `"go ahead"`,
+  `"approve"`, `"approved"`, or `"fix it"`). Without `ai-review` or before approval, deliveries
+  follow the standard webhook path unchanged.
+- **Worktree and worker reuse:** `WebhookService.dispatchReviewLoop` resolves the ticket's
+  worktree identically to a standard `per-issue` coding delivery and keeps `webhook_issue_sessions`
+  pointed at the coding worker (never the orchestrator chat). If a pre-approval coding conversation
+  already exists for the ticket, its session ID is passed to the orchestrator to continue via
+  `send_instruction` rather than spawning a second worker; rework rounds likewise reuse that same
+  worker session.
+- **Cross-family reviewer selection:** `packages/protocol/src/model-family.ts` (`inferModelFamily`,
+  `selectReviewLoopReviewer`) picks the first entry in the webhook's ordered reviewer list whose
+  model family differs from the worker's (classifying custom Claude providers strictly by model,
+  never assuming Anthropic). If none differs, it selects the first entry and requires — and
+  enforces on delivery in `onBeforeDeliverCodingSubagent` — the opening bold warning
+  `**⚠ Same-model-family review: <reviewer> reviews <worker>.**`.
+- **Durable ledger & server-enforced caps:** `review_loops` (keyed by `(webhook_id, issue_key)`)
+  stores the orchestrator chat ID, worktree path, worker and reviewer session IDs, `round` /
+  `max_rounds`, durable `actions_used` / `max_actions` (`(maxRounds + 1) × 2`, replacing the
+  3-action wake-turn cap), `state`, `last_reviewer_family`, `workers_skip_permissions`, and the
+  pre-review git baseline (`reviewer_baseline_head`, `reviewer_baseline_status`). The orchestrator
+  reads it via the read-only `get_review_loop` tool so it survives compaction and PA-199 restarts.
+  `start_subagent_session` past `maxRounds` (whether `role: 'reviewer'` or `role` omitted once a
+  worker exists) and `send_instruction` targeting a reviewer session are refused by the server; a
+  subsequent human event re-adding `agent-ready` resets `round` and `actions_used` to `0`.
+- **Read-only reviewer verification:** before every reviewer run, the server records `HEAD` and
+  `git status --porcelain --untracked-files=all` through `execSafeGit` (`git/safe-git.ts`). After
+  the reviewer completes (including after a PA-199 restart via persisted baseline columns),
+  `SubagentSupervisor`'s `onBeforeDeliverCodingSubagent` hook re-checks both; any mismatch
+  immediately halts the loop (`state = 'reviewer_modified_tree'`), suppresses the mailbox wake,
+  appends an error notice to the orchestrator chat, sends a privacy-safe Web Push, and settles the
+  delivery as `failed`.
+- **PA-197 echo & PA-199 restart integration:** while a review loop is live (non-terminal state,
+  busy orchestrator/worker/reviewer, active watch, or non-empty mailbox), the ticket counts as an
+  open run for `evaluateJiraFilter` echo suppression, and its `finished_at` feeds `echoGraceSeconds`
+  after settling. `ReviewLoopService.onOrchestratorTurnFinished` fires from `PlannerChatService.drainNext`
+  after `endTurn()` clears `activeTurns` so `isBusy(chatId)` is false before the delivery settles;
+  `DurableTurnsService.prepareBoot()` preserves open review-loop delivery IDs and reconciles
+  unresumable orphaned loops after boot recovery.
+
 ### The directory queue (PA-11)
 
 `runs/queue.ts` (`RunQueue`) serializes work that would otherwise share one **working tree**.
@@ -1198,7 +1246,13 @@ extended to accept either a project workspace root or a planner workspace root.
 `send_instruction` sends directly into a live session or resumes a stopped one exactly the
 way `RunExecutor` does for cron/webhooks, including re-validating the session's `cwd` at call
 time rather than trusting a cached value. `delete_worktree` calls the same `WorktreeService`
-the UI's own worktree-delete flow uses, not a second implementation.
+the UI's own worktree-delete flow uses, not a second implementation. In a PA-198 review-loop
+orchestration chat, `PlannerChatService.toolsFor` exposes the read-only `get_review_loop` ledger
+tool (hidden on ordinary chats and omitted from Settings → Tools), restricts mutating tools strictly
+to subagent orchestration (`start_subagent_session`, `send_instruction`, `stop_subagent`) plus Jira
+MCP calls (`gateToolCall` blocks non-Jira mutating MCP tools and hides `bash`/`write_file`), and
+delegates the chat's subagent action budget to the loop's durable `(maxRounds + 1) × 2` ledger cap
+instead of the default 3-action wake-turn cap.
 
 **PA-56 adds settings access**: `read_settings` (read-only) and five mutating tools —
 `update_settings`, `update_webhook`, `update_cron_job`, `update_custom_claude_provider`,
@@ -5395,6 +5449,24 @@ These are load-bearing. Several were bugs first.
   busy-boot acceptance test with SQLite status-write audit triggers),
   `apps/server/tests/structured-session-background.test.ts`,
   `apps/web/src/pages/SessionRoute.test.tsx`, and `apps/web/src/components/ProjectList.test.tsx`.
+- **Review-loop orchestration approvals, tool subset, round cap, and read-only reviewer check are
+  server-enforced (PA-198).** A review-loop orchestrator chat inherits the webhook's
+  `skipPermissions` via the existing fifth override (`PlannerChat.skipToolApprovalsEnabled`), but
+  its tool surface is restricted strictly to read-only tools, subagent orchestration tools
+  (`start_subagent_session`, `send_instruction`, `stop_subagent`), and Jira MCP tools (no `bash`,
+  `write_file`, or non-Jira mutating MCP tools even when pre-approved). Worker and reviewer
+  subagents **never** accept a `skipPermissions` tool argument from the LLM and inherit
+  `skipPermissions` only when **both** the webhook's `skipPermissions` AND the explicit,
+  off-by-default `reviewLoop.workersInheritSkipPermissions` opt-in are enabled (re-checked live
+  against the webhook row so turning either off fails closed immediately), disclosed persistently on
+  every session (`SessionInfo.skipPermissionsEnabled`) and recorded on `review_loops`. Reviewer
+  rounds past `maxRounds` (including with `role` omitted once a worker exists) and
+  `send_instruction` targeting a reviewer session are refused by the server; and any change to
+  `HEAD` or `git status --porcelain --untracked-files=all` (captured via `execSafeGit`) during a
+  reviewer run immediately halts the loop (`state = 'reviewer_modified_tree'`), suppresses mailbox
+  delivery, appends an error notice, sends a privacy-safe Web Push, and settles the delivery as
+  `failed`. Asserted in `apps/server/tests/review-loop.test.ts` and
+  `apps/server/tests/webhook-template.test.ts`.
 - **Terminal I/O is never logged or persisted.** SQLite holds session metadata only; buffers
   are in-memory.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the

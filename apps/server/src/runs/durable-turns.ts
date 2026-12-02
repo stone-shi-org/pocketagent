@@ -30,6 +30,7 @@ import { SessionError, type SessionManager } from '../sessions/manager.js';
 import type { PromptQueueService } from '../sessions/prompt-queue.js';
 import type { TelegramBridge } from '../telegram/bridge.js';
 import type { WebhookService } from '../webhooks/index.js';
+import type { ReviewLoopService } from '../webhooks/review-loop.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 
 /** Maximum automatic re-activations per logical turn before crash-loop protection stops resuming. */
@@ -106,6 +107,7 @@ export interface DurableTurnsOptions {
   promptQueue: PromptQueueService;
   plannerChats: PlannerChatService;
   webhooks: WebhookService;
+  reviewLoops?: ReviewLoopService;
   cron: CronService;
   mcpWork: McpWorkService;
   telegramBridge: TelegramBridge;
@@ -571,6 +573,13 @@ export class DurableTurnsService {
     });
     this.opts.plannerChats.rearmTimersAtBoot(this.now());
 
+    // PA-198: keep deliveries belonging to live review loops alive across boot
+    // so `markStaleWebhookDeliveriesFailed` never kills a loop whose worker or
+    // reviewer (rather than Turn 1 of the orchestrator) was active at shutdown.
+    for (const id of this.opts.reviewLoops?.liveDeliveryIdsForBoot() ?? []) {
+      keepDeliveryIds.add(id);
+    }
+
     return {
       keepDeliveryIds: [...keepDeliveryIds],
       keepRunIds: [...keepRunIds],
@@ -651,6 +660,7 @@ export class DurableTurnsService {
     // resume turn finishes).
     this.opts.plannerChats.drainAllUnclaimedMailboxes();
     this.opts.plannerChats.resumeQueuedPrompts();
+    this.opts.reviewLoops?.reconcileOrphanedLoopsAfterBoot();
   }
 
   private schedulePump(): void {
@@ -1276,6 +1286,7 @@ export class DurableTurnsService {
       this.opts.webhooks.detachResumedPocketChat(row.webhook_delivery_id);
       this.opts.webhooks.failDeliveryAtBoot(row.webhook_delivery_id, reason);
     }
+    this.opts.reviewLoops?.onOrchestratorChatFailed(row.target_id, reason);
     if (row.cron_run_id) {
       this.pendingCronRunIds.delete(row.cron_run_id);
       this.opts.cron.detachResumedPocketChat(row.cron_run_id);

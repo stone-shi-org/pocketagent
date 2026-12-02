@@ -3,6 +3,7 @@ import type {
   AgentInfo,
   BambooWebhookFilter,
   CronWorktreeMode,
+  JiraReviewLoopConfig,
   JiraWebhookFilter,
   PlannerModel,
   PlannerProvider,
@@ -26,14 +27,21 @@ import {
   DEFAULT_BAMBOO_PROMPT_TEMPLATE,
   DEFAULT_ECHO_GRACE_SECONDS,
   DEFAULT_JIRA_PROMPT_TEMPLATE,
+  DEFAULT_REVIEW_LOOP_MAX_ROUNDS,
+  DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
+  JIRA_PROMPT_TEMPLATE_ORCHESTRATOR,
+  JIRA_PROMPT_TEMPLATE_REVIEW,
   JIRA_PROMPT_TEMPLATES,
   JIRA_TEMPLATE_VARS,
   MAX_ECHO_GRACE_SECONDS,
+  MAX_REVIEW_LOOP_MAX_ROUNDS,
   WEBHOOK_SLUG_RE,
+  inferModelFamily,
   jiraPresetForIssueType,
   parsePocketAgentId,
   pocketAgentId,
   pocketAgentLabelSlug,
+  reviewLoopActionBudget,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
@@ -279,6 +287,25 @@ export function WebhookEditorPage({
   >([]);
   const [promptTemplateMode, setPromptTemplateMode] = useState<'single' | 'by-issue-type'>('single');
 
+  // ---- PA-198: Review loop orchestration (Jira-only) --------------------------
+  const [reviewLoopEnabled, setReviewLoopEnabled] = useState(false);
+  const [reviewLoopTriggerLabel, setReviewLoopTriggerLabel] = useState(
+    DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
+  );
+  const [reviewLoopOrchestratorAgent, setReviewLoopOrchestratorAgent] = useState('');
+  const [reviewLoopOrchestratorModel, setReviewLoopOrchestratorModel] = useState('');
+  const [reviewLoopDefaultWorkerAgent, setReviewLoopDefaultWorkerAgent] = useState('');
+  const [reviewLoopDefaultWorkerModel, setReviewLoopDefaultWorkerModel] = useState('');
+  const [reviewLoopReviewers, setReviewLoopReviewers] = useState<
+    { id: string; agent: string; model: string }[]
+  >([]);
+  const [reviewLoopMaxRounds, setReviewLoopMaxRounds] = useState(DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
+  const [reviewLoopWorkersInheritSkipPermissions, setReviewLoopWorkersInheritSkipPermissions] =
+    useState(false);
+  const [reviewLoopOrchestratorPrompt, setReviewLoopOrchestratorPrompt] = useState('');
+  const [reviewLoopReviewPrompt, setReviewLoopReviewPrompt] = useState('');
+  const [hadSavedReviewLoop, setHadSavedReviewLoop] = useState(false);
+
   const loadDeliveries = useCallback(async () => {
     if (isNew) return;
     try {
@@ -424,6 +451,33 @@ export function WebhookEditorPage({
       setPromptTemplateMode(
         (hook.config.promptTemplateMap ?? []).length > 0 ? 'by-issue-type' : 'single',
       );
+      const rl = hook.config.reviewLoop;
+      if (rl) {
+        setHadSavedReviewLoop(true);
+        setReviewLoopEnabled(rl.enabled);
+        setReviewLoopTriggerLabel(rl.triggerLabel || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL);
+        setReviewLoopOrchestratorAgent(
+          rl.orchestratorAgent
+            ? (parsePocketAgentId(rl.orchestratorAgent) ?? rl.orchestratorAgent)
+            : '',
+        );
+        setReviewLoopOrchestratorModel(rl.orchestratorModel ?? '');
+        setReviewLoopDefaultWorkerAgent(rl.defaultWorkerAgent ?? '');
+        setReviewLoopDefaultWorkerModel(rl.defaultWorkerModel ?? '');
+        setReviewLoopReviewers(
+          (rl.reviewers ?? []).map((r) => ({
+            id: crypto.randomUUID(),
+            agent: r.agent,
+            model: r.model ?? '',
+          })),
+        );
+        setReviewLoopMaxRounds(rl.maxRounds ?? DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
+        setReviewLoopWorkersInheritSkipPermissions(rl.workersInheritSkipPermissions ?? false);
+        setReviewLoopOrchestratorPrompt(rl.orchestratorPromptTemplate ?? '');
+        setReviewLoopReviewPrompt(rl.reviewPromptTemplate ?? '');
+      } else {
+        setHadSavedReviewLoop(false);
+      }
     }
   }, [id, isNew, onApiError]);
 
@@ -708,6 +762,88 @@ export function WebhookEditorPage({
   }, [cleanedPlanMap]);
   const effectivePlanMap = directoryMode === 'auto-map' ? cleanedPlanMap : [];
 
+  // ---- PA-198: Review loop helpers ------------------------------------------
+  const addReviewLoopReviewer = (): void => {
+    const defaultCandidate =
+      structuredAgents.find((a) => a.id !== (reviewLoopDefaultWorkerAgent || agent))?.id ??
+      structuredAgents[0]?.id ??
+      'codex';
+    setReviewLoopReviewers((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), agent: defaultCandidate, model: '' },
+    ]);
+  };
+  const removeReviewLoopReviewer = (rowId: string): void => {
+    setReviewLoopReviewers((prev) => prev.filter((r) => r.id !== rowId));
+  };
+  const updateReviewLoopReviewer = (
+    rowId: string,
+    patch: Partial<{ agent: string; model: string }>,
+  ): void => {
+    setReviewLoopReviewers((prev) =>
+      prev.map((r) => (r.id === rowId ? { ...r, ...patch } : r)),
+    );
+  };
+  const moveReviewLoopReviewer = (index: number, delta: -1 | 1): void => {
+    setReviewLoopReviewers((prev) => {
+      const nextIndex = index + delta;
+      if (nextIndex < 0 || nextIndex >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      if (item) copy.splice(nextIndex, 0, item);
+      return copy;
+    });
+  };
+  const buildReviewLoopPayload = (): JiraReviewLoopConfig => ({
+    enabled: reviewLoopEnabled,
+    triggerLabel: reviewLoopTriggerLabel.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
+    orchestratorAgent: reviewLoopOrchestratorAgent.trim() || null,
+    orchestratorModel: reviewLoopOrchestratorModel.trim() || null,
+    defaultWorkerAgent: reviewLoopDefaultWorkerAgent.trim() || null,
+    defaultWorkerModel: reviewLoopDefaultWorkerModel.trim() || null,
+    reviewers: reviewLoopReviewers
+      .filter((r) => r.agent.trim() !== '')
+      .map((r) => ({
+        agent: r.agent.trim(),
+        model: r.model.trim() || null,
+      })),
+    maxRounds: Math.max(1, Math.min(MAX_REVIEW_LOOP_MAX_ROUNDS, reviewLoopMaxRounds)),
+    workersInheritSkipPermissions: reviewLoopWorkersInheritSkipPermissions,
+    orchestratorPromptTemplate: reviewLoopOrchestratorPrompt.trim() || null,
+    reviewPromptTemplate: reviewLoopReviewPrompt.trim() || null,
+  });
+
+  const modelsForCodingAgent = (agentId: string) => {
+    const info = agents.find((a) => a.id === agentId) ?? null;
+    return (info?.staticModels ?? []).length > 0
+      ? (info?.staticModels ?? [])
+      : (info?.cachedModels ?? []);
+  };
+  const effectiveDefaultWorkerAgent =
+    reviewLoopDefaultWorkerAgent.trim() || (!isPocketAgent ? agent : '');
+  const effectiveDefaultWorkerInfo =
+    agents.find((a) => a.id === effectiveDefaultWorkerAgent) ?? null;
+  const effectiveDefaultWorkerFamily = effectiveDefaultWorkerAgent
+    ? inferModelFamily(
+        effectiveDefaultWorkerAgent,
+        reviewLoopDefaultWorkerModel.trim() ||
+          effectiveDefaultWorkerInfo?.defaultModel ||
+          effectiveDefaultWorkerInfo?.staticModels?.[0]?.value ||
+          null,
+      )
+    : 'unknown';
+  const allReviewersSameFamily =
+    reviewLoopReviewers.length > 0 &&
+    effectiveDefaultWorkerAgent !== '' &&
+    reviewLoopReviewers.every((r) => {
+      const info = agents.find((a) => a.id === r.agent) ?? null;
+      const fam = inferModelFamily(
+        r.agent,
+        r.model.trim() || info?.defaultModel || info?.staticModels?.[0]?.value || null,
+      );
+      return fam === effectiveDefaultWorkerFamily || (fam === 'unknown' && effectiveDefaultWorkerFamily === 'unknown');
+    });
+
   // ---- Bamboo prompt-template-by-build-state map (mirrors the Jira one) -----
   const addBambooPromptTemplateRoute = (): void => {
     setBambooPromptTemplateMap((prev) => [
@@ -897,6 +1033,7 @@ export function WebhookEditorPage({
               filter,
               projectMap: effectiveProjectMap,
               promptTemplateMap: effectivePromptTemplateMap,
+              ...(reviewLoopEnabled || hadSavedReviewLoop ? { reviewLoop: buildReviewLoopPayload() } : {}),
             },
       authMode,
       cwd: topIsRemote ? cwd.trim() : cwd,
@@ -1157,13 +1294,16 @@ export function WebhookEditorPage({
     }
     list.push(
       { id: 'section-agent-model', title: 'Agent & model', icon: 'code' },
+      ...(type === 'jira'
+        ? [{ id: 'section-review-loop', title: 'Review loop', icon: 'code' as IconName }]
+        : []),
       { id: 'section-approvals', title: 'Approvals', icon: 'shield' },
     );
     if (!isNew) {
       list.push({ id: 'section-deliveries', title: 'Deliveries', icon: 'terminal' });
     }
     return list;
-  }, [isNew, deliveryPath, directoryMode]);
+  }, [isNew, deliveryPath, directoryMode, type]);
 
   useEffect(() => {
     const container = scrollContainerRef.current;
@@ -1223,6 +1363,9 @@ export function WebhookEditorPage({
                 filter,
                 projectMap: effectiveProjectMap,
                 promptTemplateMap: effectivePromptTemplateMap,
+                ...(reviewLoopEnabled || hadSavedReviewLoop
+                  ? { reviewLoop: buildReviewLoopPayload() }
+                  : {}),
               },
         authMode,
         cwd,
@@ -1295,6 +1438,31 @@ export function WebhookEditorPage({
             setPromptTemplateMap(imported.config.promptTemplateMap.map((m) => ({ id: crypto.randomUUID(), ...m })));
           } else {
             setPromptTemplateMode('single');
+          }
+          if (imported.config.reviewLoop) {
+            const rl = imported.config.reviewLoop;
+            setHadSavedReviewLoop(true);
+            setReviewLoopEnabled(rl.enabled);
+            setReviewLoopTriggerLabel(rl.triggerLabel || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL);
+            setReviewLoopOrchestratorAgent(
+              rl.orchestratorAgent
+                ? (parsePocketAgentId(rl.orchestratorAgent) ?? rl.orchestratorAgent)
+                : '',
+            );
+            setReviewLoopOrchestratorModel(rl.orchestratorModel ?? '');
+            setReviewLoopDefaultWorkerAgent(rl.defaultWorkerAgent ?? '');
+            setReviewLoopDefaultWorkerModel(rl.defaultWorkerModel ?? '');
+            setReviewLoopReviewers(
+              (rl.reviewers ?? []).map((r) => ({
+                id: crypto.randomUUID(),
+                agent: r.agent,
+                model: r.model ?? '',
+              })),
+            );
+            setReviewLoopMaxRounds(rl.maxRounds ?? DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
+            setReviewLoopWorkersInheritSkipPermissions(rl.workersInheritSkipPermissions ?? false);
+            setReviewLoopOrchestratorPrompt(rl.orchestratorPromptTemplate ?? '');
+            setReviewLoopReviewPrompt(rl.reviewPromptTemplate ?? '');
           }
         }
       }
@@ -2677,6 +2845,352 @@ export function WebhookEditorPage({
           )}
         </SectionCard>
       </div>
+
+      {type === 'jira' && (
+        <div id="section-review-loop">
+          <SectionCard
+            title="Review loop"
+            icon="code"
+            desc="Automate coding → review → rework on one Jira ticket using a Pocket Agent orchestrator, a coding worker, and a cross-family reviewer subagent."
+          >
+            <div className="settings-row">
+              <div className="settings-row-main">
+                <div className="settings-row-info">
+                  <label className="settings-row-label">Enable review loop</label>
+                  <p className="transport-hint">
+                    Engages when a ticket has <code>{reviewLoopTriggerLabel.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL}</code>,{' '}
+                    <code>agent-ready</code>, and implementation approval (<code>approve</code> label or &ldquo;go ahead&rdquo;).
+                    Before approval, or without the trigger label, behaviour is unchanged.
+                  </p>
+                </div>
+                <div className="settings-row-control">
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={reviewLoopEnabled}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setReviewLoopEnabled(e.target.checked);
+                        if (e.target.checked && reviewLoopReviewers.length === 0) {
+                          addReviewLoopReviewer();
+                        }
+                        if (e.target.checked && !reviewLoopOrchestratorAgent && pocketAgents.length > 0) {
+                          setReviewLoopOrchestratorAgent(pocketAgents[0]!.id);
+                        }
+                      }}
+                      aria-label="Enable review loop"
+                    />
+                    <span className="switch-track" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {reviewLoopEnabled && (
+              <>
+                <TextRow
+                  label="Trigger label"
+                  value={reviewLoopTriggerLabel}
+                  busy={busy}
+                  placeholder={DEFAULT_REVIEW_LOOP_TRIGGER_LABEL}
+                  help="Jira label required alongside agent-ready and approval to start the review loop."
+                  onChange={setReviewLoopTriggerLabel}
+                />
+
+                <SelectRowNative
+                  busy={busy}
+                  label="Orchestrator Pocket Agent"
+                  value={reviewLoopOrchestratorAgent}
+                  options={[
+                    { value: '', label: 'Choose a Pocket Agent…' },
+                    ...pocketAgents.map((w) => ({ value: w.id, label: w.name })),
+                    ...(reviewLoopOrchestratorAgent !== '' &&
+                    !pocketAgents.some((w) => w.id === reviewLoopOrchestratorAgent)
+                      ? [{ value: reviewLoopOrchestratorAgent, label: `${reviewLoopOrchestratorAgent} (deleted)` }]
+                      : []),
+                  ]}
+                  help="Orchestration chats are automatically restricted to subagent tools, Jira MCP tools, and read-only tools (no bash or file edits), so a pre-approved orchestrator cannot touch code."
+                  onChange={setReviewLoopOrchestratorAgent}
+                />
+
+                <SelectRowNative
+                  label="Orchestrator model"
+                  value={resolvePlannerModelSelection(plannerModels, reviewLoopOrchestratorModel)}
+                  options={buildPlannerModelSelectOptions(
+                    plannerModels,
+                    plannerProviders,
+                    "This Pocket Agent's default model",
+                    reviewLoopOrchestratorModel,
+                  )}
+                  busy={busy}
+                  onChange={setReviewLoopOrchestratorModel}
+                />
+
+                <SelectRowNative
+                  busy={busy}
+                  label="Default worker agent"
+                  value={reviewLoopDefaultWorkerAgent}
+                  options={[
+                    ...(!isPocketAgent
+                      ? [{ value: '', label: `Use webhook agent (${selectedAgent?.displayName ?? agent})` }]
+                      : [{ value: '', label: 'Choose a coding agent…' }]),
+                    ...structuredAgents.map((a) => ({
+                      value: a.id,
+                      label: a.available ? a.displayName : `${a.displayName} (not installed)`,
+                    })),
+                  ]}
+                  help="Coding agent that implements the ticket. Overridden by agent: / model: labels on the ticket."
+                  onChange={setReviewLoopDefaultWorkerAgent}
+                />
+
+                <TextRow
+                  label="Default worker model"
+                  value={reviewLoopDefaultWorkerModel}
+                  busy={busy}
+                  placeholder={effectiveDefaultWorkerInfo?.defaultModel ?? "the worker agent's default"}
+                  listId="webhook-review-worker-model-options"
+                  onChange={setReviewLoopDefaultWorkerModel}
+                >
+                  <datalist id="webhook-review-worker-model-options">
+                    {modelsForCodingAgent(effectiveDefaultWorkerAgent).map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.displayName}
+                      </option>
+                    ))}
+                  </datalist>
+                </TextRow>
+
+                <div className="settings-row settings-row-stacked">
+                  <div className="settings-row-info">
+                    <label className="settings-row-label">Reviewers (priority order)</label>
+                    <p className="transport-hint">
+                      The server picks the first reviewer whose model family differs from the worker&rsquo;s
+                      (a custom Claude provider is judged by its model). If none differs, the first entry runs
+                      and opens its review with a bold same-model-family warning.
+                    </p>
+                  </div>
+                  {reviewLoopReviewers.map((row, idx) => {
+                    const rowModels = modelsForCodingAgent(row.agent);
+                    const rowInfo = agents.find((a) => a.id === row.agent) ?? null;
+                    const rowFamily = inferModelFamily(
+                      row.agent,
+                      row.model.trim() ||
+                        rowInfo?.defaultModel ||
+                        rowInfo?.staticModels?.[0]?.value ||
+                        null,
+                    );
+                    const listId = `webhook-reviewer-model-${row.id}`;
+                    return (
+                      <div key={row.id} className="project-map-row">
+                        <select
+                          className="settings-select"
+                          value={row.agent}
+                          disabled={busy}
+                          aria-label={`Reviewer #${idx + 1} agent`}
+                          onChange={(e) =>
+                            updateReviewLoopReviewer(row.id, { agent: e.target.value })
+                          }
+                        >
+                          {structuredAgents.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.available ? a.displayName : `${a.displayName} (not installed)`}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          className="settings-input mono"
+                          value={row.model}
+                          placeholder={rowInfo?.defaultModel ?? "agent's default model"}
+                          list={listId}
+                          disabled={busy}
+                          spellCheck={false}
+                          aria-label={`Reviewer #${idx + 1} model`}
+                          title={`Inferred family: ${rowFamily}`}
+                          onChange={(e) =>
+                            updateReviewLoopReviewer(row.id, { model: e.target.value })
+                          }
+                        />
+                        <datalist id={listId}>
+                          {rowModels.map((m) => (
+                            <option key={m.value} value={m.value}>
+                              {m.displayName}
+                            </option>
+                          ))}
+                        </datalist>
+                        <span className="transport-hint mono" title="Inferred model family">
+                          {rowFamily}
+                        </span>
+                        <button
+                          type="button"
+                          className="round-btn"
+                          disabled={busy || idx === 0}
+                          aria-label={`Move reviewer #${idx + 1} up`}
+                          title="Move up"
+                          onClick={() => moveReviewLoopReviewer(idx, -1)}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="round-btn"
+                          disabled={busy || idx === reviewLoopReviewers.length - 1}
+                          aria-label={`Move reviewer #${idx + 1} down`}
+                          title="Move down"
+                          onClick={() => moveReviewLoopReviewer(idx, 1)}
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          className="round-btn project-map-remove"
+                          disabled={busy}
+                          aria-label={`Remove reviewer #${idx + 1}`}
+                          onClick={() => removeReviewLoopReviewer(row.id)}
+                        >
+                          <Icon name="close" size={16} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  <div>
+                    <button type="button" disabled={busy} onClick={addReviewLoopReviewer}>
+                      <Icon name="plus" size={16} />
+                      Add reviewer
+                    </button>
+                  </div>
+                  {allReviewersSameFamily && (
+                    <div className="warn-callout" role="note">
+                      Every configured reviewer shares the default worker&rsquo;s model family (
+                      <code>{effectiveDefaultWorkerFamily}</code>). Reviews will still run using the
+                      first reviewer and will open with a bold same-model-family warning.
+                    </div>
+                  )}
+                </div>
+
+                <NumberRow
+                  label="Max review rounds"
+                  value={reviewLoopMaxRounds}
+                  min={1}
+                  max={MAX_REVIEW_LOOP_MAX_ROUNDS}
+                  busy={busy}
+                  help={`Server-enforced cap on review rounds per loop (default ${DEFAULT_REVIEW_LOOP_MAX_ROUNDS}). Grants ${reviewLoopActionBudget(reviewLoopMaxRounds)} subagent actions per loop; a human event resets the loop.`}
+                  onChange={setReviewLoopMaxRounds}
+                />
+
+                <div className="settings-row">
+                  <div className="settings-row-main">
+                    <div className="settings-row-info">
+                      <label className="settings-row-label">Workers inherit skip-permissions</label>
+                      <p className="transport-hint">
+                        {reviewLoopWorkersInheritSkipPermissions
+                          ? 'Worker and reviewer subagents inherit this webhook’s skip-permissions setting and are marked accordingly in session headers and the ledger.'
+                          : 'Worker and reviewer subagents always pause for human approval (no timeout).'}
+                      </p>
+                    </div>
+                    <div className="settings-row-control">
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={reviewLoopWorkersInheritSkipPermissions}
+                          disabled={busy}
+                          onChange={(e) =>
+                            setReviewLoopWorkersInheritSkipPermissions(e.target.checked)
+                          }
+                          aria-label="Workers inherit skip-permissions"
+                        />
+                        <span className="switch-track" />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+                {reviewLoopWorkersInheritSkipPermissions && (
+                  <div className="warn-callout" role="alert">
+                    {skipPermissions ? (
+                      <>
+                        This webhook will run worker and reviewer subagents with every tool approval
+                        bypassed, on a prompt built partly from text someone else wrote in Jira.
+                        Workers will edit files and run commands without asking. The server still
+                        enforces read-only verification on reviewers (halting the loop if{' '}
+                        <code>HEAD</code> or <code>git status --porcelain</code> changes). Consider a
+                        per-delivery worktree and a required label.
+                      </>
+                    ) : (
+                      <>
+                        Workers inherit this webhook&rsquo;s <strong>Skip tool approvals</strong>{' '}
+                        setting, which is currently <strong>off</strong> — workers and reviewers
+                        will still wait for human approval until Skip tool approvals is also enabled
+                        below. When both are on, workers and reviewers run with every tool approval
+                        bypassed on prompts built partly from text someone else wrote in Jira.
+                      </>
+                    )}
+                  </div>
+                )}
+
+                <details className="settings-row settings-row-stacked">
+                  <summary className="settings-row-label">
+                    Review &amp; orchestrator prompt presets (optional overrides)
+                  </summary>
+                  <div className="settings-row settings-row-stacked">
+                    <div className="settings-row-main">
+                      <div className="settings-row-info">
+                        <label className="settings-row-label">Orchestrator prompt template</label>
+                        <p className="transport-hint">
+                          Leave blank to use the built-in <code>JIRA_PROMPT_TEMPLATE_ORCHESTRATOR</code> preset.
+                        </p>
+                      </div>
+                      {reviewLoopOrchestratorPrompt.trim() !== '' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setReviewLoopOrchestratorPrompt('')}
+                        >
+                          Reset to preset
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      className="settings-input settings-textarea mono"
+                      rows={6}
+                      value={reviewLoopOrchestratorPrompt}
+                      placeholder={JIRA_PROMPT_TEMPLATE_ORCHESTRATOR}
+                      disabled={busy}
+                      onChange={(e) => setReviewLoopOrchestratorPrompt(e.target.value)}
+                    />
+                  </div>
+                  <div className="settings-row settings-row-stacked">
+                    <div className="settings-row-main">
+                      <div className="settings-row-info">
+                        <label className="settings-row-label">Review prompt template</label>
+                        <p className="transport-hint">
+                          Leave blank to use the built-in <code>JIRA_PROMPT_TEMPLATE_REVIEW</code> preset.
+                        </p>
+                      </div>
+                      {reviewLoopReviewPrompt.trim() !== '' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setReviewLoopReviewPrompt('')}
+                        >
+                          Reset to preset
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      className="settings-input settings-textarea mono"
+                      rows={6}
+                      value={reviewLoopReviewPrompt}
+                      placeholder={JIRA_PROMPT_TEMPLATE_REVIEW}
+                      disabled={busy}
+                      onChange={(e) => setReviewLoopReviewPrompt(e.target.value)}
+                    />
+                  </div>
+                </details>
+              </>
+            )}
+          </SectionCard>
+        </div>
+      )}
 
       <div id="section-approvals">
         <SectionCard title="Approvals" icon="shield">
