@@ -55,7 +55,7 @@ const RawEnv = z.object({
   MAX_SESSIONS: intish(10, 1, 200),
   /** PA-178: minutes before an unused shared browser is stopped; 0 = never. */
   POCKETAGENT_BROWSER_IDLE_MINUTES: intish(15, 0, 7 * 24 * 60),
-  OUTPUT_BUFFER_BYTES: intish(2 * 1024 * 1024, 16 * 1024, 64 * 1024 * 1024),
+  OUTPUT_BUFFER_BYTES: intish(16 * 1024 * 1024, 16 * 1024, 64 * 1024 * 1024),
   /** Seconds of no PTY output AND no attached client before auto-kill. 0 disables. */
   SESSION_IDLE_TIMEOUT: intish(0, 0, 30 * 24 * 3600),
 

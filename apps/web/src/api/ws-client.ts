@@ -61,9 +61,9 @@ export interface TerminalConnectionHandlers {
   /**
    * Buffered output delivered on attach. When `truncated` is true the data is
    * NOT contiguous with what was previously rendered, so the caller must clear
-   * the screen before writing it.
+   * the screen before writing it. `fromSeq` is the replay start watermark.
    */
-  onReplay?: (data: string, truncated: boolean) => void;
+  onReplay?: (data: string, truncated: boolean, fromSeq: number) => void;
   onAttached?: (session: SessionInfo) => void;
   onStatus?: (status: SessionStatus, session?: SessionInfo) => void;
   onExit?: (exitCode: number | null, exitSignal: number | null) => void;
@@ -104,8 +104,9 @@ export interface TerminalConnectionHandlers {
   /**
    * Buffered agent events delivered on attach. `truncated` means older events
    * were evicted, so the caller should reset its transcript before applying.
+   * `fromSeq` is the replay start watermark (eviction watermark when truncated).
    */
-  onAgentReplay?: (events: AgentEvent[], truncated: boolean) => void;
+  onAgentReplay?: (events: AgentEvent[], truncated: boolean, fromSeq: number) => void;
   /** Approvals still awaiting an answer at attach time. */
   onPendingPermissions?: (requests: PermissionRequestEvent[]) => void;
 
@@ -339,12 +340,13 @@ export class TerminalConnection {
             this.handlers.onAgentReplay?.(
               agentReplay.events.map((e) => e.event),
               agentReplay.truncated,
+              agentReplay.fromSeq,
             );
           }
           this.lastSeq = Math.max(this.lastSeq, agentReplay.toSeq);
         } else {
           if (replay.data.length > 0 || replay.truncated) {
-            this.handlers.onReplay?.(replay.data, replay.truncated);
+            this.handlers.onReplay?.(replay.data, replay.truncated, replay.fromSeq);
           }
           this.lastSeq = Math.max(this.lastSeq, replay.toSeq);
         }

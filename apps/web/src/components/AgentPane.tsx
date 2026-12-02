@@ -52,6 +52,11 @@ import { isSkipCommand } from '../audio/voice-commands.js';
 import { judgeUtterance } from '../audio/utterance-harness.js';
 import { MIC_CHANGE_EVENT } from '../audio/devices.js';
 import { voiceOwners, type VoiceOwnerHandle } from '../audio/voice-owner.js';
+import {
+  dismissTruncationNotice,
+  truncationNoticeKey,
+  wasTruncationNoticeDismissed,
+} from '../agent/truncation-notice-pref.js';
 
 
 /**
@@ -61,6 +66,7 @@ import { voiceOwners, type VoiceOwnerHandle } from '../audio/voice-owner.js';
  * has to dismiss.
  */
 const LIVE_LISTEN_NOTICE_MS = 4000;
+const TRUNCATION_NOTICE = 'Older messages were dropped from the server buffer.';
 
 export interface AgentPaneProps {
   sessionId: string;
@@ -185,6 +191,7 @@ export function AgentPane({
   // should trigger the auto-close below.
   const [missing, setMissing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const truncatedFromSeqRef = useRef<number | null>(null);
   const [deciding, setDeciding] = useState(false);
   const [showFiles, setShowFiles] = useState(false);
   const [resuming, setResuming] = useState(false);
@@ -330,6 +337,13 @@ export function AgentPane({
   }, [onStatusChange, status, transcript.busy, transcript.pending.length, session?.title]);
 
   useEffect(() => {
+    // Reset live state when switching sessionId in place so a contiguous replay
+    // for the new session never folds onto the previous session's transcript.
+    setTranscript(emptyTranscript());
+    setNotice(null);
+    setQueuedPrompts([]);
+    truncatedFromSeqRef.current = null;
+
     // Plain closure variable, not a ref: every handler below is recreated
     // together whenever this effect re-runs (on `sessionId` change), so they
     // always see the latest write here without the staleness a `session`
@@ -686,11 +700,17 @@ export function AgentPane({
             void notifyTurnComplete(latestTitle ?? 'Session', sessionId, endpoint.id);
           }
         },
-        onAgentReplay: (events, truncated) => {
-          // Events are self-contained, so a truncated replay loses history but
-          // never corrupts what remains — just rebuild from what we were given.
-          setTranscript(applyEvents(emptyTranscript(), events));
-          if (truncated) setNotice('Older messages were dropped from the server buffer.');
+        onAgentReplay: (events, truncated, fromSeq) => {
+          // A contiguous reconnect delivers only the missed suffix after
+          // `afterSeq`; only reset to empty when the server evicted older
+          // events (or the stream epoch changed).
+          setTranscript((prev) => applyEvents(truncated ? emptyTranscript() : prev, events));
+          if (truncated) {
+            truncatedFromSeqRef.current = fromSeq;
+            if (!wasTruncationNoticeDismissed(truncationNoticeKey(endpoint.id, sessionId), fromSeq)) {
+              setNotice(TRUNCATION_NOTICE);
+            }
+          }
         },
         onPendingPermissions: (requests) => {
           setTranscript((prev) => mergePending(prev, requests));
@@ -1289,7 +1309,19 @@ export function AgentPane({
 
       {fatal && <div className="notice">{fatal}</div>}
       {!fatal && notice && (
-        <div className="notice" onClick={() => setNotice(null)} role="status">
+        <div
+          className="notice"
+          onClick={() => {
+            if (notice === TRUNCATION_NOTICE && truncatedFromSeqRef.current !== null) {
+              dismissTruncationNotice(
+                truncationNoticeKey(endpoint.id, sessionId),
+                truncatedFromSeqRef.current,
+              );
+            }
+            setNotice(null);
+          }}
+          role="status"
+        >
           {notice} <span style={{ opacity: 0.7 }}>(tap to dismiss)</span>
         </div>
       )}

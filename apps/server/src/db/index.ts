@@ -1937,6 +1937,16 @@ export const MIGRATIONS: readonly string[] = [
 
   // PA-195 (Notes 8): quick-capture idempotency ledger & lossless daily-note merge chain.
   NOTE_CAPTURES_DDL,
+
+  // Raise default per-session replay buffer from 2 MiB to 16 MiB for existing
+  // databases that never customized `output_buffer_bytes` away from the old
+  // seeded default. Custom values are left untouched.
+  `
+  UPDATE settings
+     SET value = '16777216'
+   WHERE key = 'output_buffer_bytes'
+     AND value = '2097152';
+  `,
 ];
 
 /**

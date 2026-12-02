@@ -160,7 +160,7 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_COOKIE_SECURE` | auto (`true` in prod) | Flag for `Secure` cookie attribute. Set to `false` if serving over plain HTTP on private VPN. |
 | `POCKETAGENT_SESSION_TTL_HOURS` | `720` | Browser session lifetime in hours (default 30 days). |
 | `MAX_SESSIONS` | `10` | Maximum concurrent active terminal sessions. |
-| `OUTPUT_BUFFER_BYTES` | `2097152` | Size of in-memory terminal replay buffer per session (default 2MB). |
+| `OUTPUT_BUFFER_BYTES` | `16777216` | Size of in-memory terminal replay buffer per session (default 16MB). |
 | `SESSION_IDLE_TIMEOUT` | `0` | Seconds of inactivity before auto-killing session (`0` disables). |
 | `POCKETAGENT_BACKEND` | `direct` | Process backend: `direct` (child process) or `tmux` (persistent tmux server). In containers, use `direct`. |
 | `POCKETAGENT_TMUX_BIN` | `tmux` | Path to tmux binary. |

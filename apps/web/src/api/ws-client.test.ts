@@ -442,9 +442,9 @@ describe('TerminalConnection: replay handling', () => {
   });
 
   it('flags a truncated replay so the caller can clear the screen', () => {
-    const replays: { data: string; truncated: boolean }[] = [];
+    const replays: { data: string; truncated: boolean; fromSeq: number }[] = [];
     const { connection, socket } = setup({
-      onReplay: (data, truncated) => replays.push({ data, truncated }),
+      onReplay: (data, truncated, fromSeq) => replays.push({ data, truncated, fromSeq }),
     });
     connection.open('abc');
     socket().open();
@@ -456,6 +456,7 @@ describe('TerminalConnection: replay handling', () => {
     });
 
     expect(replays[0]?.truncated).toBe(true);
+    expect(replays[0]?.fromSeq).toBe(90);
   });
 
   it('does not fire onReplay for an empty, non-truncated replay', () => {
@@ -608,9 +609,9 @@ describe('TerminalConnection: structured sessions', () => {
     // Regression: SessionInfo required a positive cols/rows, so the whole
     // frame failed validation and was dropped — the transcript came back
     // empty on every reload with no error anywhere.
-    const replays: { events: unknown[]; truncated: boolean }[] = [];
+    const replays: { events: unknown[]; truncated: boolean; fromSeq: number }[] = [];
     const { connection, socket } = setup({
-      onAgentReplay: (events, truncated) => replays.push({ events, truncated }),
+      onAgentReplay: (events, truncated, fromSeq) => replays.push({ events, truncated, fromSeq }),
     });
     connection.open('abc');
     socket().open();
@@ -629,6 +630,7 @@ describe('TerminalConnection: structured sessions', () => {
 
     expect(replays).toHaveLength(1);
     expect(replays[0]?.events).toEqual([{ kind: 'text', id: 't1', text: 'hello' }]);
+    expect(replays[0]?.fromSeq).toBe(0);
     expect(connection.getLastSeq()).toBe(1);
   });
 

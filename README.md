@@ -152,7 +152,7 @@ running keeps running.
 | `POCKETAGENT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` (only behind your own proxy). |
 | `MAX_SESSIONS` | `10` | Concurrent live PTYs. |
 | `POCKETAGENT_BROWSER_IDLE_MINUTES` | `15` | Minutes before an unused shared browser (the live browser view, PA-178) is closed. `0` never closes one. Its profile — the logins — stays in `<data root>/browser-profiles/`. |
-| `OUTPUT_BUFFER_BYTES` | `2097152` | Per-session replay buffer. |
+| `OUTPUT_BUFFER_BYTES` | `16777216` | Per-session replay buffer (16 MB default). |
 | `SESSION_IDLE_TIMEOUT` | `0` | Seconds idle **and** unattached before auto-kill. `0` disables. |
 | `POCKETAGENT_BACKEND` | `direct` | `direct` or `tmux`. In containers, use `direct`. See [Process backends](#process-backends). |
 | `POCKETAGENT_TMUX_BIN` | `tmux` | tmux executable. |
@@ -2110,7 +2110,7 @@ should have told you. Raise `OUTPUT_BUFFER_BYTES`, or press `^L` to redraw.
 2. **On the default `direct` backend, terminal sessions do not survive a server restart.** The PTY is
    a child of the server process. Affected sessions are marked `interrupted` rather than
    pretending otherwise. Set `POCKETAGENT_BACKEND=tmux` to make them durable.
-3. **Scrollback is bounded** by `OUTPUT_BUFFER_BYTES` (2 MB default). Older output is
+3. **Scrollback is bounded** by `OUTPUT_BUFFER_BYTES` (16 MB default). Older output is
    evicted and the client is told when that happened. On recovery the tmux backend seeds
    the buffer from `capture-pane` (2000 lines), so anything older than that is lost.
 4. **Single user.** One token, no accounts, no per-session permissions. Everyone who logs

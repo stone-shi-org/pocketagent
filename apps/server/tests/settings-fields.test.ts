@@ -1,5 +1,9 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { openDatabase } from '../src/db/index.js';
+import { MIGRATIONS, openDatabase, readSetting } from '../src/db/index.js';
 import { createTestApp, type TestApp } from './helpers.js';
 
 /**
@@ -160,5 +164,83 @@ describe('generalized settings fields over HTTP', () => {
       payload: { voiceTurnSilenceMs: 5000 },
     });
     expect(tooLongSilence.statusCode).toBe(400);
+  });
+
+  it('defaults outputBufferBytes to 16 MiB and applies PATCH updates live to SessionManager', async () => {
+    t = await createTestApp();
+    const initial = await t.app.inject({ method: 'GET', url: '/api/settings', headers: headers(t) });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().settings.outputBufferBytes).toBe(16 * 1024 * 1024);
+    expect(initial.json().restartRequiredKeys).not.toContain('outputBufferBytes');
+
+    const patch = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { outputBufferBytes: 32 * 1024 * 1024, maxSessions: 1 },
+    });
+    expect(patch.statusCode).toBe(200);
+    expect(patch.json().settings.outputBufferBytes).toBe(32 * 1024 * 1024);
+
+    // Verify SessionManager observes the live getters rather than the boot
+    // snapshot: the newly created session gets the updated 32 MiB buffer size,
+    // and the lowered maxSessions=1 rejects a second session immediately.
+    const first = await t.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: headers(t),
+      payload: { agent: 'shell', cwd: t.projectDir, cols: 80, rows: 24, transport: 'terminal' },
+    });
+    expect(first.statusCode).toBe(201);
+    const live = t.context.sessions.getOrThrow(first.json().id as string);
+    expect(live.transport === 'terminal' ? live.spec.outputBufferBytes : live.spec.eventBufferBytes).toBe(
+      32 * 1024 * 1024,
+    );
+
+    const second = await t.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: headers(t),
+      payload: { agent: 'shell', cwd: t.projectDir, cols: 80, rows: 24, transport: 'terminal' },
+    });
+    expect(second.statusCode).toBe(429);
+  });
+
+  it('migrates untouched 2 MiB output_buffer_bytes rows to 16 MiB while preserving custom values', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-buf-mig-'));
+    try {
+      const migrationIndex = MIGRATIONS.findIndex(
+        (m) => m.includes("output_buffer_bytes") && m.includes("'16777216'"),
+      );
+      expect(migrationIndex).toBeGreaterThan(0);
+
+      // Case 1: untouched old default (2 MiB) -> upgraded to 16 MiB.
+      const defaultDbPath = path.join(dir, 'default.db');
+      const seed1 = new Database(defaultDbPath);
+      seed1.exec('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)');
+      seed1.prepare('INSERT INTO schema_version (version) VALUES (?)').run(migrationIndex);
+      for (const m of MIGRATIONS.slice(0, migrationIndex)) seed1.exec(m);
+      seed1.prepare("INSERT INTO settings (key, value) VALUES ('output_buffer_bytes', '2097152')").run();
+      seed1.close();
+
+      const upgraded1 = openDatabase(defaultDbPath);
+      expect(readSetting(upgraded1, 'output_buffer_bytes')).toBe('16777216');
+      upgraded1.close();
+
+      // Case 2: customized value (8 MiB) -> left untouched.
+      const customDbPath = path.join(dir, 'custom.db');
+      const seed2 = new Database(customDbPath);
+      seed2.exec('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)');
+      seed2.prepare('INSERT INTO schema_version (version) VALUES (?)').run(migrationIndex);
+      for (const m of MIGRATIONS.slice(0, migrationIndex)) seed2.exec(m);
+      seed2.prepare("INSERT INTO settings (key, value) VALUES ('output_buffer_bytes', '8388608')").run();
+      seed2.close();
+
+      const upgraded2 = openDatabase(customDbPath);
+      expect(readSetting(upgraded2, 'output_buffer_bytes')).toBe('8388608');
+      upgraded2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

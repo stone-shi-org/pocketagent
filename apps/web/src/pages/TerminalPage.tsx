@@ -14,6 +14,11 @@ import { Icon } from '../components/Icon.js';
 import { notifyIdle, ensureNotificationPermission } from '../agent/notifications.js';
 import { getTakeOverSizePref, setTakeOverSizePref } from '../agent/adopted-size-prefs.js';
 import {
+  dismissTruncationNotice,
+  truncationNoticeKey,
+  wasTruncationNoticeDismissed,
+} from '../agent/truncation-notice-pref.js';
+import {
   extractTmuxSessionName,
   isMissingAdoptTargetError,
   RecreateShellDialog,
@@ -29,6 +34,7 @@ interface Props {
 }
 
 const RESIZE_DEBOUNCE_MS = 150;
+const TERMINAL_TRUNCATION_NOTICE = 'Older output was dropped from the server buffer.';
 
 /**
  * Whether this pane's "fit to this screen anyway" opt-in was already made on
@@ -66,6 +72,7 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
   const [status, setStatus] = useState<SessionStatus>('starting');
   const [connection, setConnection] = useState<ConnectionState>('connecting');
   const [notice, setNotice] = useState<string | null>(null);
+  const truncatedFromSeqRef = useRef<number | null>(null);
   const [hints, setHints] = useState<TerminalHintKind[]>([]);
   const [ctrlActive, setCtrlActive] = useState(false);
   const [fatal, setFatal] = useState<string | null>(null);
@@ -133,6 +140,9 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
     termRef.current = bundle.term;
     fitRef.current = bundle.fit;
 
+    setNotice(null);
+    truncatedFromSeqRef.current = null;
+
     // Plain closure variable, not a ref: every handler below is recreated
     // together whenever this effect re-runs, so they always see the latest
     // write here without the staleness a `session` state read would have
@@ -177,12 +187,15 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
       handlers: {
         onConnectionState: setConnection,
 
-        onReplay: (data, truncated) => {
+        onReplay: (data, truncated, fromSeq) => {
           if (truncated) {
             // Not contiguous with what is on screen: a partial ANSI stream would
             // corrupt the display, so start from a clean slate.
             bundle.term.reset();
-            setNotice('Older output was dropped from the server buffer.');
+            truncatedFromSeqRef.current = fromSeq;
+            if (!wasTruncationNoticeDismissed(truncationNoticeKey(endpoint.id, sessionId), fromSeq)) {
+              setNotice(TERMINAL_TRUNCATION_NOTICE);
+            }
           }
           replaying = true;
           bundle.term.write(data, () => {
@@ -590,7 +603,19 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
       {fatal && <div className="notice">{fatal}</div>}
 
       {!fatal && notice && (
-        <div className={`notice ${alive ? '' : 'exited'}`} onClick={() => setNotice(null)} role="status">
+        <div
+          className={`notice ${alive ? '' : 'exited'}`}
+          onClick={() => {
+            if (notice === TERMINAL_TRUNCATION_NOTICE && truncatedFromSeqRef.current !== null) {
+              dismissTruncationNotice(
+                truncationNoticeKey(endpoint.id, sessionId),
+                truncatedFromSeqRef.current,
+              );
+            }
+            setNotice(null);
+          }}
+          role="status"
+        >
           {notice} <span style={{ opacity: 0.7 }}>(tap to dismiss)</span>
         </div>
       )}

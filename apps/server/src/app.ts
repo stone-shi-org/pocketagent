@@ -555,9 +555,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     backend,
     directBackend: new DirectPtyBackend(),
     push,
-    maxSessions: config.maxSessions,
-    outputBufferBytes: config.outputBufferBytes,
-    idleTimeoutSeconds: config.sessionIdleTimeoutSeconds,
+    // Read live off the mutated `config` object so `PATCH /api/settings`
+    // takes effect immediately (matching `SETTINGS_FIELDS`'s `live: true`
+    // contract for `maxSessions`, `outputBufferBytes`, and
+    // `sessionIdleTimeoutSeconds`).
+    get maxSessions() {
+      return config.maxSessions;
+    },
+    get outputBufferBytes() {
+      return config.outputBufferBytes;
+    },
+    get idleTimeoutSeconds() {
+      return config.sessionIdleTimeoutSeconds;
+    },
     logger: app.log,
     adoption,
     globalSkipPermissionsDefault: config.globalSkipPermissionsDefault,
