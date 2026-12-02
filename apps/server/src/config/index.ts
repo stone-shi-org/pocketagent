@@ -102,6 +102,13 @@ const RawEnv = z.object({
    * `resolveAgentInstallPrefix`. Default `~/.npm-global`.
    */
   POCKETAGENT_AGENT_INSTALL_PREFIX: z.string().optional(),
+  /**
+   * Default directory on this host where new and cloned Notes vaults are
+   * created. Seeded once into the `settings` table on first boot (live
+   * setting, editable from Settings → Notes with no restart). Defaults to
+   * `~/Notes`.
+   */
+  POCKETAGENT_NOTES_VAULTS_DIR: z.string().optional(),
   POCKETAGENT_WEB_DIST: z.string().optional(),
 
   /**
@@ -222,6 +229,8 @@ export interface Config {
   piBin: string;
   /** Absolute directory on-demand agent installs are written to (PA-68). */
   agentInstallPrefix: string;
+  /** Default directory on this host under which new/cloned Notes vaults are created. */
+  notesVaultsDir: string;
   /**
    * Key encrypting every custom Claude provider's API key at rest, or
    * `undefined` when `POCKETAGENT_SETTINGS_ENC_KEY` is unset — in which case
@@ -475,6 +484,92 @@ function resolveAgentInstallPrefix(raw: string | undefined): string {
   return path.resolve(expanded);
 }
 
+export function expandHomeDir(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+export function resolveNotesVaultsDir(raw: string | undefined): string {
+  const configured = raw?.trim();
+  if (!configured) return path.join(os.homedir(), 'Notes');
+  return path.resolve(expandHomeDir(configured));
+}
+
+function isContainedPath(root: string, target: string, platform: NodeJS.Platform): boolean {
+  const a = platform === 'darwin' ? root.toLowerCase() : root;
+  const b = platform === 'darwin' ? target.toLowerCase() : target;
+  if (a === b) return true;
+  const rel = path.relative(a, b);
+  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Validates a candidate default Notes vaults folder (or auto-creatable vault
+ * parent dir). Checks symlinks and existing ancestors before anything runs
+ * `mkdir`, refusing relative paths, filesystem root `/`, non-directory
+ * ancestors, broken symlinks, and anything overlapping `dataDir`.
+ */
+export function notesVaultsDirProblem(
+  raw: string | null | undefined,
+  dataDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    return 'Default vaults folder cannot be empty.';
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return 'Default vaults folder contains invalid control characters.';
+  }
+  const expanded = expandHomeDir(trimmed);
+  if (!path.isAbsolute(expanded)) {
+    return 'Default vaults folder must be an absolute path (or start with "~/").';
+  }
+  const absolute = path.resolve(expanded);
+  let walk = absolute;
+  for (;;) {
+    try {
+      const lst = fs.lstatSync(walk);
+      if (lst.isSymbolicLink()) {
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(walk);
+        } catch {
+          return `Default vaults folder traverses a broken symlink: ${walk}`;
+        }
+        if (!st.isDirectory()) {
+          return `Default vaults folder path is not a directory: ${walk}`;
+        }
+      } else if (!lst.isDirectory()) {
+        return `Default vaults folder path is not a directory: ${walk}`;
+      }
+      break;
+    } catch {
+      const parent = path.dirname(walk);
+      if (parent === walk) break;
+      walk = parent;
+    }
+  }
+  const candidateReal = realpathUncreated(absolute);
+  if (candidateReal === path.parse(candidateReal).root) {
+    return 'Refusing to use filesystem root "/" as the default vaults folder.';
+  }
+  const dataDirReal = realpathUncreated(dataDir);
+  if (
+    isContainedPath(dataDirReal, candidateReal, platform) ||
+    isContainedPath(candidateReal, dataDirReal, platform)
+  ) {
+    return 'Default vaults folder cannot be inside or contain the PocketAgent data directory.';
+  }
+  return null;
+}
+
+export { realpathUncreated };
+
 /**
  * Why `tmuxSessionScopeSlice` is refused outside Linux (PA-126).
  *
@@ -637,6 +732,15 @@ export function loadConfig(
     throw new ConfigError(sliceProblem);
   }
 
+  const notesVaultsDirRaw = e.POCKETAGENT_NOTES_VAULTS_DIR?.trim();
+  if (notesVaultsDirRaw) {
+    const notesDirProblem = notesVaultsDirProblem(notesVaultsDirRaw, dataDir, platform);
+    if (notesDirProblem !== null) {
+      throw new ConfigError(`POCKETAGENT_NOTES_VAULTS_DIR: ${notesDirProblem}`);
+    }
+  }
+  const notesVaultsDir = resolveNotesVaultsDir(notesVaultsDirRaw);
+
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -666,6 +770,7 @@ export function loadConfig(
     codexBin: e.POCKETAGENT_CODEX_BIN.trim(),
     piBin: e.POCKETAGENT_PI_BIN.trim(),
     agentInstallPrefix: resolveAgentInstallPrefix(e.POCKETAGENT_AGENT_INSTALL_PREFIX),
+    notesVaultsDir,
     settingsEncKey,
     webDistPath,
     backend: e.POCKETAGENT_BACKEND,

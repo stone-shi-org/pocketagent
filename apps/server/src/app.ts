@@ -665,6 +665,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     workspaces,
     docWorkspaces,
     dataDir: config.dataDir,
+    defaultVaultsDir: () => config.notesVaultsDir,
     logger: app.log,
   });
 

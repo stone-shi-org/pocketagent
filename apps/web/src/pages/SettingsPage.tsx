@@ -472,6 +472,22 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
         />
       </SectionCard>
 
+      <SectionCard
+        title="Notes"
+        icon="book"
+        desc="Default location on this host for new and cloned Notes vaults."
+      >
+        <TextRow
+          label="Default vaults folder"
+          help="Directory on this host where new and cloned Notes vaults are created by default. Created automatically on first use if it does not exist yet."
+          placeholder="~/Notes"
+          mono
+          value={settings.notesVaultsDir}
+          busy={busy('notesVaultsDir')}
+          onChange={(v) => saveDebounced('notesVaultsDir', v)}
+        />
+      </SectionCard>
+
       <SectionCard title="Network & Security" icon="shield">
         <BoolRow
           label="Secure cookie"

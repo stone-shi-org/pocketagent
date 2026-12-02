@@ -267,8 +267,8 @@ export type NoteVaultListResponse = z.infer<typeof NoteVaultListResponse>;
 export const CreateNewVaultRequest = z.object({
   mode: z.literal('new'),
   name: z.string().trim().min(1).max(120),
-  /** Parent directory (e.g. a chosen workspace root) under which the vault folder is created. */
-  parentDir: z.string().trim().min(1).max(2048),
+  /** Optional parent directory; defaults to the host's configured `notesVaultsDir` (creating it if needed). */
+  parentDir: z.string().trim().min(1).max(2048).optional(),
   /** Optional single folder segment; defaults to a sanitized slug of `name`. */
   folderName: z.string().trim().min(1).max(120).optional(),
 });
@@ -278,14 +278,41 @@ export const CloneVaultRequest = z.object({
   mode: z.literal('clone'),
   /** Git remote URL (SSH or HTTPS); cloned using the server user's existing SSH key / credential helper. */
   remoteUrl: z.string().trim().min(1).max(2048),
-  /** Parent directory (e.g. a chosen workspace root) under which the repository is cloned. */
-  parentDir: z.string().trim().min(1).max(2048),
+  /** Optional parent directory; defaults to the host's configured `notesVaultsDir` (creating it if needed). */
+  parentDir: z.string().trim().min(1).max(2048).optional(),
   /** Optional single folder segment; inferred from `remoteUrl` when omitted. */
   folderName: z.string().trim().min(1).max(120).optional(),
   /** Optional display label; defaults to `folderName`. */
   name: z.string().trim().min(1).max(120).optional(),
 });
 export type CloneVaultRequest = z.infer<typeof CloneVaultRequest>;
+
+/**
+ * Shared slug helper so the server and CreateVaultDialog preview derive the
+ * exact same default folder segment from a vault label.
+ */
+export function deriveVaultFolderName(label: string): string {
+  const cleaned = label
+    .trim()
+    .replace(/[/\\:\0*?<>|"]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
+  return cleaned || 'notes-vault';
+}
+
+/**
+ * Shared helper so the server and CreateVaultDialog preview infer the exact
+ * same default folder segment from a git remote URL.
+ */
+export function inferVaultFolderNameFromRemote(remoteUrl: string): string {
+  const stripped = remoteUrl.trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  const lastSlash = stripped.lastIndexOf('/');
+  const lastColon = stripped.lastIndexOf(':');
+  const idx = Math.max(lastSlash, lastColon);
+  const candidate = (idx >= 0 ? stripped.slice(idx + 1) : stripped).trim();
+  return candidate.slice(0, 120) || 'notes-vault';
+}
 
 export const CreateVaultRequest = z.discriminatedUnion('mode', [
   CreateNewVaultRequest,

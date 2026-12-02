@@ -6,8 +6,10 @@ import {
   appendTimestampedCapture,
   buildInboxCaptureContent,
   buildInboxCaptureRelPath,
+  deriveVaultFolderName,
   expandObsidianTemplate,
   formatMomentDate,
+  inferVaultFolderNameFromRemote,
   LIMITS,
   resolveLocalDateParts,
   validateCaptureFolderPath,
@@ -45,6 +47,12 @@ import {
   type AttachmentStaging,
   type StagedAttachment,
 } from '../attachments/index.js';
+import {
+  expandHomeDir,
+  notesVaultsDirProblem,
+  realpathUncreated,
+  resolveNotesVaultsDir,
+} from '../config/index.js';
 import { insertNoteCapture, readNoteCapture, type Db } from '../db/index.js';
 import {
   DocVersionConflictError,
@@ -107,6 +115,8 @@ export interface NotesVaultServiceOptions {
   workspaces: WorkspaceRegistry;
   docWorkspaces: DocWorkspaceService;
   dataDir: string;
+  /** Live getter for the configured default Notes vaults root directory (e.g. `~/Notes`). */
+  defaultVaultsDir?: () => string;
   logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   gitStatusTtlMs?: number;
   /** Bounded wait for post-capture sync before returning the HTTP response (default 2000ms). */
@@ -164,12 +174,7 @@ function sanitizeFolderName(raw: string): string {
 }
 
 function deriveFolderNameFromLabel(label: string): string {
-  const cleaned = label
-    .trim()
-    .replace(/[/\\:\0*?<>|"]+/g, '-')
-    .replace(/\s+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return sanitizeFolderName(cleaned || 'notes-vault');
+  return sanitizeFolderName(deriveVaultFolderName(label));
 }
 
 function validateRemoteUrl(raw: string): string {
@@ -187,12 +192,7 @@ function validateRemoteUrl(raw: string): string {
 }
 
 function inferFolderNameFromRemote(remoteUrl: string): string {
-  const stripped = remoteUrl.replace(/\/+$/, '').replace(/\.git$/i, '');
-  const lastSlash = stripped.lastIndexOf('/');
-  const lastColon = stripped.lastIndexOf(':');
-  const idx = Math.max(lastSlash, lastColon);
-  const candidate = idx >= 0 ? stripped.slice(idx + 1) : stripped;
-  return sanitizeFolderName(candidate || 'notes-vault');
+  return sanitizeFolderName(inferVaultFolderNameFromRemote(remoteUrl));
 }
 
 function gitErrorMessage(err: unknown): string {
@@ -221,6 +221,7 @@ export class NotesVaultService {
   private readonly workspaces: WorkspaceRegistry;
   private readonly docWorkspaces: DocWorkspaceService;
   private readonly dataDirReal: string;
+  private readonly defaultVaultsDir?: () => string;
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   private readonly gitStatus: GitStatusTracker;
   private readonly captureSyncWaitMs: number;
@@ -252,6 +253,7 @@ export class NotesVaultService {
     this.db = opts.db;
     this.workspaces = opts.workspaces;
     this.docWorkspaces = opts.docWorkspaces;
+    this.defaultVaultsDir = opts.defaultVaultsDir;
     const resolvedData = path.resolve(opts.dataDir);
     let dataDirReal = resolvedData;
     try {
@@ -392,16 +394,61 @@ export class NotesVaultService {
     return ws;
   }
 
-  private async resolveValidatedParentDir(parentDirRaw: string): Promise<string> {
+  private async resolveValidatedParentDir(parentDirInput?: string): Promise<string> {
+    const trimmedInput = parentDirInput?.trim();
+    const configuredDefault = this.defaultVaultsDir?.()?.trim();
+    const parentDirRaw = trimmedInput || configuredDefault;
+    if (!parentDirRaw) {
+      throw new NotesVaultError('Parent directory is required.', 'invalid');
+    }
+
     let parentReal: string;
     try {
       parentReal = await this.workspaces.canonicalDirectory(parentDirRaw);
     } catch (err) {
-      if (err instanceof WorkspaceError) {
-        const code = err.code === 'not_found' ? 'not_found' : err.code === 'forbidden' ? 'forbidden' : 'invalid';
+      if (err instanceof WorkspaceError && err.code === 'not_found') {
+        // Auto-create the configured default vaults root (e.g. ~/Notes on a fresh
+        // host) or a subfolder beneath it; arbitrary non-existent paths outside it
+        // still return `not_found` so typos do not silently create stray directories.
+        const defaultRoot = configuredDefault ? resolveNotesVaultsDir(configuredDefault) : null;
+        const expandedRaw = expandHomeDir(parentDirRaw);
+        const canAutoCreate =
+          !trimmedInput ||
+          (defaultRoot !== null &&
+            path.isAbsolute(expandedRaw) &&
+            isContained(realpathUncreated(defaultRoot), realpathUncreated(path.resolve(expandedRaw))));
+        if (!canAutoCreate) {
+          throw new NotesVaultError(err.message, 'not_found');
+        }
+        const problem = notesVaultsDirProblem(parentDirRaw, this.dataDirReal);
+        if (problem !== null) {
+          throw new NotesVaultError(problem, 'forbidden');
+        }
+        const targetToCreate = resolveNotesVaultsDir(parentDirRaw);
+        try {
+          await fsp.mkdir(targetToCreate, { recursive: true });
+        } catch (mkdirErr) {
+          throw new NotesVaultError(
+            `Could not create vaults folder: ${mkdirErr instanceof Error ? mkdirErr.message : String(mkdirErr)}`,
+            'forbidden',
+          );
+        }
+        try {
+          parentReal = await this.workspaces.canonicalDirectory(parentDirRaw);
+        } catch (retryErr) {
+          if (retryErr instanceof WorkspaceError) {
+            const code =
+              retryErr.code === 'not_found' ? 'not_found' : retryErr.code === 'forbidden' ? 'forbidden' : 'invalid';
+            throw new NotesVaultError(retryErr.message, code);
+          }
+          throw retryErr;
+        }
+      } else if (err instanceof WorkspaceError) {
+        const code = err.code === 'forbidden' ? 'forbidden' : 'invalid';
         throw new NotesVaultError(err.message, code);
+      } else {
+        throw err;
       }
-      throw err;
     }
     if (parentReal === path.parse(parentReal).root) {
       throw new NotesVaultError('Refusing to create a vault directly under filesystem root "/".', 'forbidden');

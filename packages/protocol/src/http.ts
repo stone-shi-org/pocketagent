@@ -544,6 +544,12 @@ export const RuntimeSettings = z.object({
    */
   attachmentRetentionDays: z.number().int().min(0).max(3650),
   /**
+   * Default directory on this host where new and cloned Notes vaults are
+   * created (e.g. `~/Notes`). Live: takes effect immediately for the next
+   * vault created, with no restart.
+   */
+  notesVaultsDir: z.string().trim().min(1).max(2048),
+  /**
    * PA-133: operator-declared free-text description and short slug tags
    * published in this backend's capability card (`GET /api/capabilities`).
    */

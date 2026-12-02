@@ -1,7 +1,13 @@
 import { useEffect, useState } from 'react';
-import type { BrowseEntry, NoteVaultInfo, WorkspaceEntry } from '@pocketagent/protocol';
+import type { BrowseEntry, NoteVaultInfo } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi } from '../hosts/HostContext.js';
+import {
+  computeDerivedVaultFolder,
+  joinVaultPath,
+  splitVaultPath,
+  trimTrailingSlashes,
+} from '../notes/vault-path.js';
 import { Icon } from './Icon.js';
 
 type Mode = 'new' | 'clone';
@@ -14,18 +20,26 @@ interface Props {
 
 /**
  * PA-188 (Notes 1): Create a Notes vault either by creating a new git-backed
- * folder (`mkdir` + `git init`) under a chosen workspace root / host directory,
- * or by cloning an existing git remote (using the server user's existing SSH
- * key or credential helper — no new secrets are stored).
+ * folder (`mkdir` + `git init`) or by cloning an existing git remote (using the
+ * server user's existing SSH key or credential helper — no new secrets are stored).
+ *
+ * Vaults default to `<notesVaultsDir>/<slug>` (configured in Settings → Notes),
+ * shown as a compact path summary with an optional single `Vault folder`
+ * override + host directory browser.
  */
 export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JSX.Element {
   const api = useHostApi();
   const [mode, setMode] = useState<Mode>('new');
   const [name, setName] = useState('');
-  const [folderName, setFolderName] = useState('');
   const [remoteUrl, setRemoteUrl] = useState('');
-  const [parentDir, setParentDir] = useState('');
-  const [workspaces, setWorkspaces] = useState<WorkspaceEntry[]>([]);
+  const [defaultVaultsDir, setDefaultVaultsDir] = useState('');
+  const [editingLocation, setEditingLocation] = useState(false);
+  /** Non-null when the user chose a different parent folder via Browse. */
+  const [parentOverride, setParentOverride] = useState<string | null>(null);
+  /** Non-null when the user manually typed/edited the full `Vault folder` path. */
+  const [customVaultPath, setCustomVaultPath] = useState<string | null>(null);
+  const [saveAsDefault, setSaveAsDefault] = useState(false);
+
   const [browsing, setBrowsing] = useState(false);
   const [browsePath, setBrowsePath] = useState<string>('');
   const [browseParent, setBrowseParent] = useState<string | null>(null);
@@ -37,12 +51,10 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
   useEffect(() => {
     let cancelled = false;
     api
-      .listWorkspaces()
+      .getSettings()
       .then((res) => {
-        if (cancelled) return;
-        setWorkspaces(res.workspaces);
-        if (res.workspaces.length > 0 && !parentDir) {
-          setParentDir(res.workspaces[0]!.path);
+        if (!cancelled) {
+          setDefaultVaultsDir(res.settings.notesVaultsDir);
         }
       })
       .catch((err) => {
@@ -61,7 +73,28 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const loadBrowse = async (dir?: string): Promise<void> => {
+  const derivedFolder = computeDerivedVaultFolder(mode, name, remoteUrl);
+  const baseParent = parentOverride ?? defaultVaultsDir;
+  const placeholderSlug = mode === 'new' ? 'my-vault' : 'repo-name';
+  const computedFullPath = derivedFolder
+    ? joinVaultPath(baseParent, derivedFolder)
+    : baseParent
+      ? `${trimTrailingSlashes(baseParent)}/`
+      : '';
+  const displayedPath = customVaultPath ?? computedFullPath;
+
+  const parsedCustom = customVaultPath !== null ? splitVaultPath(customVaultPath) : null;
+  const effectiveParent =
+    customVaultPath !== null
+      ? (parsedCustom?.parentDir ?? trimTrailingSlashes(customVaultPath))
+      : baseParent;
+  const isCustomized = customVaultPath !== null || parentOverride !== null;
+  const parentDiffersFromDefault =
+    Boolean(effectiveParent) &&
+    Boolean(defaultVaultsDir) &&
+    trimTrailingSlashes(effectiveParent) !== trimTrailingSlashes(defaultVaultsDir);
+
+  const loadBrowse = async (dir?: string, fallbackToHome = false): Promise<void> => {
     setBrowseLoading(true);
     try {
       const res = await api.browse(dir);
@@ -69,6 +102,19 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
       setBrowseParent(res.parent);
       setBrowseEntries(res.entries);
     } catch (err) {
+      if (fallbackToHome && dir && err instanceof ApiError && err.status === 404) {
+        try {
+          const res = await api.browse(undefined);
+          setBrowsePath(res.path);
+          setBrowseParent(res.parent);
+          setBrowseEntries(res.entries);
+          return;
+        } catch (fallbackErr) {
+          onApiError(fallbackErr);
+          setError(fallbackErr instanceof ApiError ? fallbackErr.message : 'Could not browse host directories.');
+          return;
+        }
+      }
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not browse host directories.');
     } finally {
@@ -77,17 +123,52 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
   };
 
   const openBrowser = (): void => {
+    setError(null);
     setBrowsing(true);
-    void loadBrowse(parentDir || undefined);
+    const startDir = effectiveParent.trim() || undefined;
+    void loadBrowse(startDir, true);
+  };
+
+  const resetToDefaultLocation = (): void => {
+    setParentOverride(null);
+    setCustomVaultPath(null);
+    setSaveAsDefault(false);
+    setBrowsing(false);
+    setError(null);
+  };
+
+  const handleUseBrowsedFolder = (pickedDir: string): void => {
+    setParentOverride(pickedDir);
+    if (customVaultPath !== null) {
+      const existingFolder = splitVaultPath(customVaultPath)?.folderName ?? derivedFolder;
+      setCustomVaultPath(existingFolder ? joinVaultPath(pickedDir, existingFolder) : null);
+    }
+    setBrowsing(false);
+    setError(null);
   };
 
   const handleSubmit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
     setError(null);
-    const trimmedParent = parentDir.trim();
-    if (!trimmedParent) {
-      setError('Choose a parent directory for the vault.');
-      return;
+
+    let parentDir: string | undefined;
+    let folderName: string | undefined;
+
+    if (customVaultPath !== null) {
+      const parts = splitVaultPath(customVaultPath);
+      if (!parts) {
+        setError('Enter a full vault folder path (e.g. /path/to/my-vault).');
+        return;
+      }
+      parentDir = parts.parentDir;
+      folderName = parts.folderName;
+    } else if (parentOverride !== null) {
+      const trimmedOverride = parentOverride.trim();
+      if (!trimmedOverride) {
+        setError('Choose a vault folder location.');
+        return;
+      }
+      parentDir = trimmedOverride;
     }
 
     setSubmitting(true);
@@ -97,16 +178,19 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
           ? await api.createVault({
               mode: 'new',
               name: name.trim(),
-              parentDir: trimmedParent,
-              ...(folderName.trim() ? { folderName: folderName.trim() } : {}),
+              ...(parentDir ? { parentDir } : {}),
+              ...(folderName ? { folderName } : {}),
             })
           : await api.createVault({
               mode: 'clone',
               remoteUrl: remoteUrl.trim(),
-              parentDir: trimmedParent,
-              ...(folderName.trim() ? { folderName: folderName.trim() } : {}),
+              ...(parentDir ? { parentDir } : {}),
+              ...(folderName ? { folderName } : {}),
               ...(name.trim() ? { name: name.trim() } : {}),
             });
+      if (saveAsDefault && parentDir && parentDiffersFromDefault) {
+        await api.updateSettings({ notesVaultsDir: parentDir }).catch(() => undefined);
+      }
       onCreated(vault);
       onClose();
     } catch (err) {
@@ -116,6 +200,11 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
       setSubmitting(false);
     }
   };
+
+  const canSubmit =
+    !submitting &&
+    (mode === 'new' ? name.trim().length > 0 : remoteUrl.trim().length > 0) &&
+    (customVaultPath === null || customVaultPath.trim().length > 0);
 
   return (
     <div className="dialog-backdrop" onClick={onClose} role="presentation">
@@ -163,30 +252,18 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
 
         <form onSubmit={(e) => void handleSubmit(e)} className="notes-create-form">
           {mode === 'new' ? (
-            <>
-              <label className="notes-field">
-                <span>Vault name</span>
-                <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="Personal Notes"
-                  required
-                  autoFocus
-                  disabled={submitting}
-                />
-              </label>
-              <label className="notes-field">
-                <span>Folder name (optional)</span>
-                <input
-                  type="text"
-                  value={folderName}
-                  onChange={(e) => setFolderName(e.target.value)}
-                  placeholder="Derived from vault name"
-                  disabled={submitting}
-                />
-              </label>
-            </>
+            <label className="notes-field">
+              <span>Vault name</span>
+              <input
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Personal Notes"
+                required
+                autoFocus
+                disabled={submitting}
+              />
+            </label>
           ) : (
             <>
               <label className="notes-field">
@@ -214,64 +291,118 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
                   disabled={submitting}
                 />
               </label>
-              <label className="notes-field">
-                <span>Folder name (optional)</span>
-                <input
-                  type="text"
-                  value={folderName}
-                  onChange={(e) => setFolderName(e.target.value)}
-                  placeholder="Inferred from repository name"
-                  disabled={submitting}
-                />
-              </label>
             </>
           )}
 
-          <div className="notes-field">
-            <span>Parent folder</span>
-            {workspaces.length > 0 && (
-              <select
-                value={workspaces.some((w) => w.path === parentDir) ? parentDir : '__custom__'}
-                onChange={(e) => {
-                  if (e.target.value !== '__custom__') {
-                    setParentDir(e.target.value);
-                    setBrowsing(false);
-                  } else {
-                    openBrowser();
-                  }
-                }}
-                aria-label="Choose workspace root"
-                disabled={submitting}
+          {!editingLocation ? (
+            <div className="notes-location-summary">
+              <div className="notes-location-summary-head">
+                <span className="notes-location-summary-label">Vault folder</span>
+                <button
+                  type="button"
+                  className="notes-link-btn"
+                  onClick={() => setEditingLocation(true)}
+                  disabled={submitting}
+                >
+                  Change
+                </button>
+              </div>
+              <div
+                className="notes-location-summary-path"
+                title={
+                  customVaultPath ??
+                  (baseParent ? joinVaultPath(baseParent, derivedFolder || placeholderSlug) : '')
+                }
               >
-                {workspaces.map((w) => (
-                  <option key={w.path} value={w.path}>
-                    {w.path}
-                  </option>
-                ))}
-                <option value="__custom__">Browse another directory…</option>
-              </select>
-            )}
-            <div className="notes-parent-row">
-              <input
-                type="text"
-                value={parentDir}
-                onChange={(e) => setParentDir(e.target.value)}
-                placeholder="/path/to/parent-folder"
-                required
-                disabled={submitting}
-              />
-              <button
-                type="button"
-                className="notes-btn"
-                onClick={() => (browsing ? setBrowsing(false) : openBrowser())}
-                disabled={submitting}
-              >
-                {browsing ? 'Hide' : 'Browse'}
-              </button>
+                {customVaultPath !== null ? (
+                  <span>{customVaultPath}</span>
+                ) : baseParent ? (
+                  <>
+                    <span>{trimTrailingSlashes(baseParent)}/</span>
+                    <span className={derivedFolder ? 'notes-location-slug' : 'notes-location-placeholder'}>
+                      {derivedFolder || placeholderSlug}
+                    </span>
+                  </>
+                ) : (
+                  <span className="notes-location-placeholder">Default vaults folder…</span>
+                )}
+              </div>
+              {saveAsDefault && parentDiffersFromDefault && (
+                <span className="notes-location-default-note">
+                  Will also save {trimTrailingSlashes(effectiveParent)} as default vaults folder
+                </span>
+              )}
             </div>
-          </div>
+          ) : (
+            <div className="notes-field">
+              <div className="notes-field-head">
+                <label htmlFor="notes-vault-folder-input">Vault folder</label>
+                <div className="notes-field-head-actions">
+                  {isCustomized && (
+                    <button
+                      type="button"
+                      className="notes-link-btn"
+                      onClick={resetToDefaultLocation}
+                      disabled={submitting}
+                    >
+                      Use default
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="notes-link-btn"
+                    onClick={() => {
+                      setEditingLocation(false);
+                      setBrowsing(false);
+                    }}
+                    disabled={submitting}
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+              <div className="notes-parent-row">
+                <input
+                  id="notes-vault-folder-input"
+                  type="text"
+                  className="mono"
+                  value={displayedPath}
+                  onChange={(e) => setCustomVaultPath(e.target.value)}
+                  placeholder={
+                    defaultVaultsDir
+                      ? joinVaultPath(defaultVaultsDir, placeholderSlug)
+                      : `~/Notes/${placeholderSlug}`
+                  }
+                  spellCheck={false}
+                  required
+                  disabled={submitting}
+                />
+                <button
+                  type="button"
+                  className="notes-btn"
+                  onClick={() => (browsing ? setBrowsing(false) : openBrowser())}
+                  disabled={submitting}
+                >
+                  {browsing ? 'Hide' : 'Browse'}
+                </button>
+              </div>
+              {parentDiffersFromDefault && (
+                <label className="notes-default-toggle">
+                  <input
+                    type="checkbox"
+                    checked={saveAsDefault}
+                    onChange={(e) => setSaveAsDefault(e.target.checked)}
+                    disabled={submitting}
+                  />
+                  <span>
+                    Save <code className="mono">{trimTrailingSlashes(effectiveParent)}</code> as default vaults folder
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
 
-          {browsing && (
+          {editingLocation && browsing && (
             <div className="notes-browse-box">
               <div className="notes-browse-head">
                 <span className="notes-browse-path" title={browsePath}>
@@ -291,10 +422,7 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
                   <button
                     type="button"
                     className="notes-btn small primary"
-                    onClick={() => {
-                      setParentDir(browsePath);
-                      setBrowsing(false);
-                    }}
+                    onClick={() => handleUseBrowsedFolder(browsePath)}
                   >
                     Use here
                   </button>
@@ -326,11 +454,7 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
             <button type="button" onClick={onClose} disabled={submitting}>
               Cancel
             </button>
-            <button
-              type="submit"
-              className="primary"
-              disabled={submitting || !parentDir.trim() || (mode === 'new' ? !name.trim() : !remoteUrl.trim())}
-            >
+            <button type="submit" className="primary" disabled={!canSubmit}>
               {submitting ? (mode === 'clone' ? 'Cloning…' : 'Creating…') : mode === 'clone' ? 'Clone vault' : 'Create vault'}
             </button>
           </div>

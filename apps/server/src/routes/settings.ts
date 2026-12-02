@@ -1,6 +1,10 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { UpdateSettingsRequest, type SettingsResponse } from '@pocketagent/protocol';
-import { tmuxSessionScopeSliceProblem } from '../config/index.js';
+import {
+  notesVaultsDirProblem,
+  resolveNotesVaultsDir,
+  tmuxSessionScopeSliceProblem,
+} from '../config/index.js';
 import { findSystemdRun } from '../backends/systemd-scope.js';
 import type { PocketContext } from '../types.js';
 import {
@@ -82,6 +86,15 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       }
     }
     const { config, sessions, db } = app.pocket;
+    if (typeof patch.notesVaultsDir === 'string') {
+      const notesDirProblem = notesVaultsDirProblem(patch.notesVaultsDir, config.dataDir);
+      if (notesDirProblem !== null) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: notesDirProblem },
+        });
+      }
+      patch.notesVaultsDir = resolveNotesVaultsDir(patch.notesVaultsDir);
+    }
 
     // PA-171: an approval switch, so only a person (or the operator's Hub) may
     // flip it — never an MCP client, which is exactly whose runs it would bypass.

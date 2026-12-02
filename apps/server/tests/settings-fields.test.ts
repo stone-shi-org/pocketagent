@@ -243,4 +243,58 @@ describe('generalized settings fields over HTTP', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('notesVaultsDir defaults to ~/Notes, updates live without restart, and validates unsafe paths', async () => {
+    t = await createTestApp();
+    const initial = await t.app.inject({ method: 'GET', url: '/api/settings', headers: headers(t) });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().settings.notesVaultsDir).toBe(path.join(os.homedir(), 'Notes'));
+    expect(initial.json().restartRequiredKeys).not.toContain('notesVaultsDir');
+
+    const customDir = path.join(os.tmpdir(), 'pocketagent-notes-vaults-custom');
+    const updated = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { notesVaultsDir: customDir },
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().settings.notesVaultsDir).toBe(customDir);
+    expect(t.context.config.notesVaultsDir).toBe(customDir);
+
+    // Expands ~/... to an absolute path.
+    const tildeRes = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { notesVaultsDir: '~/MyVaults' },
+    });
+    expect(tildeRes.statusCode).toBe(200);
+    expect(tildeRes.json().settings.notesVaultsDir).toBe(path.join(os.homedir(), 'MyVaults'));
+
+    // Rejects filesystem root, relative paths, and dataDir overlap.
+    const rootRes = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { notesVaultsDir: '/' },
+    });
+    expect(rootRes.statusCode).toBe(400);
+
+    const relRes = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { notesVaultsDir: 'relative/notes' },
+    });
+    expect(relRes.statusCode).toBe(400);
+
+    const dataDirRes = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { notesVaultsDir: path.join(t.context.config.dataDir, 'notes') },
+    });
+    expect(dataDirRes.statusCode).toBe(400);
+  });
 });

@@ -135,6 +135,9 @@ export const SETTINGS_FIELDS: readonly SettingsField[] = [
   str('pushContact', 'push_contact', false),
   // PA-137: read by every retention sweep, so a change needs no restart.
   num('attachmentRetentionDays', 'attachment_retention_days', true),
+  // Live: NotesVaultService reads `config.notesVaultsDir` through a getter
+  // closure when creating or cloning a vault, so a change needs no restart.
+  str('notesVaultsDir', 'notes_vaults_dir', true),
   // PA-133: operator-declared host capability card fields, read per-request by
   // `GET /api/capabilities` and `get_capabilities`.
   str('hostDescription', 'host_description', true),

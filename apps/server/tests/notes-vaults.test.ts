@@ -447,6 +447,52 @@ describe('Notes Vaults (PA-188)', () => {
     expect(reserved.statusCode).toBe(400);
   });
 
+  it('defaults parentDir to configured notesVaultsDir (auto-creating it on first use) for new and cloned vaults', async () => {
+    const defaultVaultsRoot = path.join(rootsDir, 'uncreated-notes-root');
+    expect(fs.existsSync(defaultVaultsRoot)).toBe(false);
+
+    const settingsPatch = await patch('/api/settings', { notesVaultsDir: defaultVaultsRoot });
+    expect(settingsPatch.statusCode).toBe(200);
+
+    // 1. New vault with parentDir omitted auto-creates defaultVaultsRoot and derives folder name.
+    const createRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Default Root Vault',
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createRes.json<NoteVaultInfo>();
+    expect(created.path).toBe(path.join(defaultVaultsRoot, 'Default-Root-Vault'));
+    expect(fs.existsSync(path.join(created.path, '.git'))).toBe(true);
+
+    // 2. Cloned vault with parentDir omitted also lands under defaultVaultsRoot.
+    const bareRepo = createBareObsidianFixture(fixtureDir);
+    const cloneRes = await post('/api/notes/vaults', {
+      mode: 'clone',
+      remoteUrl: bareRepo,
+    });
+    expect(cloneRes.statusCode).toBe(201);
+    const cloned = cloneRes.json<NoteVaultInfo>();
+    expect(cloned.path).toBe(path.join(defaultVaultsRoot, 'obsidian-vault'));
+
+    // 3. A nested subfolder under defaultVaultsRoot is also auto-created.
+    const nestedParent = path.join(defaultVaultsRoot, 'team', 'sub');
+    const nestedRes = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Nested Vault',
+      parentDir: nestedParent,
+    });
+    expect(nestedRes.statusCode).toBe(201);
+    expect(nestedRes.json<NoteVaultInfo>().path).toBe(path.join(nestedParent, 'Nested-Vault'));
+
+    // 4. An arbitrary non-existent parentDir outside defaultVaultsRoot still fails with 404.
+    const missingOutside = await post('/api/notes/vaults', {
+      mode: 'new',
+      name: 'Typo Vault',
+      parentDir: path.join(rootsDir, 'does-not-exist-anywhere'),
+    });
+    expect(missingOutside.statusCode).toBe(404);
+  });
+
   it('renames a vault label-only without moving the directory and refuses path mutations', async () => {
     const createRes = await post('/api/notes/vaults', {
       mode: 'new',

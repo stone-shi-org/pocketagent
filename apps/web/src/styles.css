@@ -12023,7 +12023,93 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   color: var(--text-dim);
 }
 
-.notes-field input,
+.notes-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.notes-field-head label {
+  font-weight: 500;
+  color: var(--text-dim);
+}
+
+.notes-field-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.notes-location-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  font-size: 13px;
+}
+
+.notes-location-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.notes-location-summary-label {
+  font-weight: 500;
+  color: var(--text-dim);
+}
+
+.notes-location-summary-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.notes-location-slug {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.notes-location-placeholder {
+  opacity: 0.65;
+  font-style: italic;
+}
+
+.notes-location-default-note {
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+.notes-default-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.notes-default-toggle input[type='checkbox'] {
+  width: auto;
+  margin: 2px 0 0;
+  padding: 0;
+  flex: none;
+}
+
+.notes-default-toggle code {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.notes-field input[type='text'],
 .notes-field select {
   width: 100%;
   box-sizing: border-box;
@@ -12033,6 +12119,11 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   background: var(--bg);
   color: var(--text);
   font: inherit;
+}
+
+.notes-field input[type='text'].mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
 }
 
 .notes-parent-row {
@@ -14553,14 +14644,26 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   flex-shrink: 0;
 }
 
-.notes-switcher-input {
+/* Higher specificity than global `input[type='text']` and `input:focus` so
+   the quick-switcher query field stays borderless inside `.notes-switcher-input-row`. */
+.notes-switcher-input-row input.notes-switcher-input {
   flex: 1;
   min-width: 0;
+  width: auto;
   border: 0;
+  border-radius: 0;
+  padding: 0;
   outline: none;
+  box-shadow: none;
   background: transparent;
   color: var(--text);
   font-size: 14.5px;
+}
+
+.notes-switcher-input-row input.notes-switcher-input:focus {
+  outline: none;
+  border: 0;
+  box-shadow: none;
 }
 
 .notes-switcher-kbd {
@@ -15404,6 +15507,11 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 0 8px 0 10px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.hub-notes-search-input-wrap:hover {
+  border-color: var(--border-strong);
 }
 
 .hub-notes-search-input-wrap:focus-within {
@@ -15416,18 +15524,40 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   margin-right: 6px;
 }
 
-.hub-notes-search-input {
+/* Higher specificity than global `input[type='search']` and `input:focus` so
+   the inner field stays borderless inside `.hub-notes-search-input-wrap`, which
+   owns the border and `:focus-within` highlight. */
+.hub-notes-search-input-wrap input.hub-notes-search-input {
   flex: 1;
   min-width: 0;
+  width: auto;
   border: none;
+  border-radius: 0;
   background: transparent;
   color: var(--text);
   font-size: 14px;
   padding: 9px 0;
   outline: none;
+  box-shadow: none;
+  -webkit-appearance: none;
+  appearance: none;
 }
 
-.hub-notes-search.compact .hub-notes-search-input {
+.hub-notes-search-input-wrap input.hub-notes-search-input::placeholder {
+  color: var(--text-dim);
+}
+
+.hub-notes-search-input-wrap input.hub-notes-search-input:focus {
+  outline: none;
+  border: none;
+  box-shadow: none;
+}
+
+.hub-notes-search-input-wrap input.hub-notes-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.hub-notes-search.compact .hub-notes-search-input-wrap input.hub-notes-search-input {
   font-size: 13px;
   padding: 6px 0;
 }

@@ -41,7 +41,12 @@ import { imageDimensions } from './image-budget.js';
 import { applyEdits, normalizeEditsArgument } from './edit-file.js';
 import type { Db } from '../db/index.js';
 import { readMcpOwnedWork } from '../db/index.js';
-import { tmuxSessionScopeSliceProblem, type Config } from '../config/index.js';
+import {
+  notesVaultsDirProblem,
+  resolveNotesVaultsDir,
+  tmuxSessionScopeSliceProblem,
+  type Config,
+} from '../config/index.js';
 import { findSystemdRun } from '../backends/systemd-scope.js';
 import { isObsidianPath } from '../notes/obsidian-config.js';
 import { isProtectedMetadataSegment, isProtectedWorkspacePath } from '../doc-workspaces/index.js';
@@ -5243,6 +5248,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       );
       if (sliceProblem !== null) {
         return `Refusing: ${sliceProblem}`;
+      }
+      if (typeof validated.notesVaultsDir === 'string') {
+        const notesDirProblem = notesVaultsDirProblem(validated.notesVaultsDir, deps.config.dataDir);
+        if (notesDirProblem !== null) {
+          return `Refusing: ${notesDirProblem}`;
+        }
+        validated.notesVaultsDir = resolveNotesVaultsDir(validated.notesVaultsDir);
       }
       const applied: string[] = [];
       for (const field of SETTINGS_FIELDS) {
