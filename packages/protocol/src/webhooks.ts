@@ -364,6 +364,13 @@ export const JiraReviewLoopConfig = z.object({
    * only when both this AND the webhook's `skipPermissions` are enabled.
    */
   workersInheritSkipPermissions: z.boolean().default(false),
+  /**
+   * Optional operator-designated MCP registry id for Jira tool calls inside
+   * review-loop orchestration chats. When set, mutating Jira MCP calls are
+   * accepted only from this registry (and strictly from the comment /
+   * transition / label-update allowlist).
+   */
+  jiraMcpRegistryId: z.string().trim().min(1).max(128).nullable().optional(),
   /** Optional custom orchestrator prompt template (defaults to `JIRA_PROMPT_TEMPLATE_ORCHESTRATOR`). */
   orchestratorPromptTemplate: z.string().min(1).max(LIMITS.maxInputChars).nullable().optional(),
   /** Optional custom reviewer prompt template (defaults to `JIRA_PROMPT_TEMPLATE_REVIEW`). */
@@ -405,6 +412,7 @@ export const ReviewLoopLedger = z.object({
   maxActions: z.number().int(),
   state: ReviewLoopState,
   lastReviewerFamily: z.string().nullable(),
+  lastReviewVerdict: z.enum(['approved', 'changes_requested']).nullable().optional(),
   workersSkipPermissions: z.boolean(),
   error: z.string().nullable(),
   createdAt: z.number().int(),

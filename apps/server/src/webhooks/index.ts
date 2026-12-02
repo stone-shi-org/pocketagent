@@ -509,13 +509,21 @@ export class WebhookService {
     });
     this.queue = new RunQueue({
       // Asked of the sessions (plus any interrupted sessions pending boot
-      // re-activation), never cached — see `SessionManager.busyTreeRoots`.
-      busyTreeRoots: () => [...opts.sessions.busyTreeRoots(), ...this.pendingTreeRootsProvider()],
+      // re-activation and any PA-198 worktrees held during post-review git
+      // verification), never cached — see `SessionManager.busyTreeRoots`.
+      busyTreeRoots: () => [
+        ...opts.sessions.busyTreeRoots(),
+        ...this.pendingTreeRootsProvider(),
+        ...(opts.reviewLoops?.awaitingReviewerTreeRoots() ?? []),
+      ],
       ...(opts.logger !== undefined ? { logger: opts.logger } : {}),
     });
     this.queue.register(this.queueStore);
     opts.reviewLoops?.setDeliverySettler((deliveryId, webhookId, status, error) => {
       this.settleDelivery(deliveryId, webhookId, status, error);
+    });
+    opts.reviewLoops?.setReviewerTreeReleasedHandler(() => {
+      this.queue.pump();
     });
     opts.epicOrchestrations?.setDeliverySettler((deliveryId, webhookId, status, error) => {
       this.settleDelivery(deliveryId, webhookId, status, error);
@@ -1000,6 +1008,26 @@ export class WebhookService {
 
     const subjectKey = subjectKeyOf(type, facts);
     const conversationKey = hook.conversation_mode === 'per-issue' ? subjectKey : `hook:${hook.id}`;
+
+    // PA-198: A second delivery for a ticket with a live review loop must NEVER
+    // reset the loop's caps, rebind `delivery_id`, or collide with its busy
+    // orchestrator — regardless of `overlapPolicy` (`skip` / `allow` / `queue`).
+    // Instead, forward any human update/comment into the live orchestrator's
+    // durable prompt queue and skip starting a second loop.
+    if (type === 'jira' && this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, subjectKey)) {
+      const forwarded = this.opts.reviewLoops.forwardHumanEventToLiveLoop(
+        hook.id,
+        subjectKey,
+        facts as JiraEventFacts,
+        payload,
+      );
+      const reason = forwarded
+        ? `A review loop for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
+        : `A review loop for ${subjectKey} is already in progress.`;
+      this.closeDelivery(hook, deliveryId, 'skipped', reason);
+      return accepted('skipped', deliveryId, reason);
+    }
+
     // `skip` drops it here. `allow` and `queue` both fall through to the
     // directory gate below, and that is the whole difference between them: a
     // second delivery that would land in the *same working tree* waits there
@@ -1297,8 +1325,19 @@ export class WebhookService {
     }
 
     const issueKey = facts.issueKey;
+    if (reviewLoops.hasLiveLoopForWebhookIssue(hook.id, issueKey)) {
+      const forwarded = reviewLoops.forwardHumanEventToLiveLoop(hook.id, issueKey, facts, payload);
+      const reason = forwarded
+        ? `A review loop for ${issueKey} is already in progress; forwarded human update to the orchestrator.`
+        : `A review loop for ${issueKey} is already in progress.`;
+      this.closeDelivery(hook, deliveryId, 'skipped', reason);
+      return accepted('skipped', deliveryId, reason);
+    }
+
     const existingLoop = readReviewLoop(this.db, hook.id, issueKey);
     const cachedIssue = readWebhookIssueSession(this.db, hook.id, issueKey);
+    const workersSkipPermissions =
+      hook.skip_permissions === 1 && reviewLoop.workersInheritSkipPermissions === true;
 
     let worktreeCwd: string | null = null;
     let existingWorkerSessionId: string | null = null;
@@ -1306,6 +1345,7 @@ export class WebhookService {
 
     // 1. Prefer an existing per-issue coding conversation (e.g. the pre-approval
     //    plan conversation) when it belongs to the same worker agent and project.
+    //    Never reuse a bypassed session when `workersInheritSkipPermissions` is off.
     if (
       cachedIssue !== null &&
       parsePocketAgentId(cachedIssue.agent ?? '') === null &&
@@ -1315,10 +1355,14 @@ export class WebhookService {
       try {
         const resolved = await this.opts.workspaces.resolveWorkspacePath(cachedIssue.cwd);
         worktreeCwd = resolved;
-        if (cachedIssue.session_id && this.opts.sessions.find(cachedIssue.session_id)) {
+        const cachedSession = cachedIssue.session_id
+          ? this.opts.sessions.find(cachedIssue.session_id)
+          : null;
+        const skipMismatch = !workersSkipPermissions && cachedSession?.skipPermissionsEnabled === true;
+        if (cachedSession && !skipMismatch) {
           existingWorkerSessionId = cachedIssue.session_id;
+          existingWorkerAgentSessionId = cachedIssue.agent_session_id;
         }
-        existingWorkerAgentSessionId = cachedIssue.agent_session_id;
       } catch {
         // Cached worktree was deleted; recreate below.
       }
@@ -1333,11 +1377,12 @@ export class WebhookService {
       try {
         const resolved = await this.opts.workspaces.resolveWorkspacePath(existingLoop.worktree_cwd);
         worktreeCwd = resolved;
-        if (
-          existingLoop.worker_agent === workerAgent &&
-          existingLoop.worker_session_id &&
-          this.opts.sessions.find(existingLoop.worker_session_id)
-        ) {
+        const prevWorker =
+          existingLoop.worker_agent === workerAgent && existingLoop.worker_session_id
+            ? this.opts.sessions.find(existingLoop.worker_session_id)
+            : null;
+        const skipMismatch = !workersSkipPermissions && prevWorker?.skipPermissionsEnabled === true;
+        if (prevWorker && !skipMismatch) {
           existingWorkerSessionId = existingLoop.worker_session_id;
           existingWorkerAgentSessionId = existingLoop.worker_agent_session_id;
         }
@@ -1553,18 +1598,23 @@ export class WebhookService {
     // Write the `review_loops` ledger row BEFORE starting the orchestrator's
     // turn so `toolsFor` immediately restricts its tool subset and
     // `get_review_loop` immediately returns the authoritative state.
-    reviewLoops.openOrResetLoop({
-      hook,
-      reviewLoop: run.reviewLoop,
-      issueKey: frozen.subjectKey,
-      orchestratorChatId: chat.id,
-      worktreeCwd: run.worktreeCwd,
-      workerSessionId: run.existingWorkerSessionId,
-      workerAgentSessionId: run.existingWorkerAgentSessionId,
-      workerAgent: run.workerAgent,
-      workerModel: run.workerModel,
-      deliveryId,
-    });
+    try {
+      reviewLoops.openOrResetLoop({
+        hook,
+        reviewLoop: run.reviewLoop,
+        issueKey: frozen.subjectKey,
+        orchestratorChatId: chat.id,
+        worktreeCwd: run.worktreeCwd,
+        workerSessionId: run.existingWorkerSessionId,
+        workerAgentSessionId: run.existingWorkerAgentSessionId,
+        workerAgent: run.workerAgent,
+        workerModel: run.workerModel,
+        deliveryId,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return fail(msg);
+    }
 
     updateWebhookDelivery(this.db, deliveryId, {
       status: 'running',
@@ -1595,6 +1645,10 @@ export class WebhookService {
       first = await turn.next();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof PlannerChatError && err.code === 'busy') {
+        // Never kill an already-busy live orchestrator loop on a busy collision.
+        return fail(msg);
+      }
       reviewLoops.onOrchestratorChatFailed(chatId, msg);
       return { started: false, sessionId: null, plannerChatId: chatId, error: msg };
     }

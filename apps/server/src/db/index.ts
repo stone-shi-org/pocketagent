@@ -747,9 +747,12 @@ export const REVIEW_LOOPS_DDL = `
                                'failed'
                              )),
     last_reviewer_family     TEXT,
+    last_review_verdict      TEXT,
+    max_rounds_hit           INTEGER NOT NULL DEFAULT 0,
     workers_skip_permissions INTEGER NOT NULL DEFAULT 0,
     reviewer_baseline_head   TEXT,
     reviewer_baseline_status TEXT,
+    reviewer_baseline_refs   TEXT,
     delivery_id              TEXT,
     error                    TEXT,
     created_at               INTEGER NOT NULL,
@@ -2936,8 +2939,20 @@ export function openDatabase(databasePath: string): Db {
     db.exec('ALTER TABLE session_prompt_queue ADD COLUMN failed_reason TEXT');
   }
   // PA-198, same positional-migration hazard: ensure `review_loops` and
-  // `webhooks.review_loop_json` exist.
+  // `webhooks.review_loop_json` exist, along with review-loop hardening columns.
   db.exec(REVIEW_LOOPS_DDL);
+  const reviewLoopColumns = new Set(
+    (db.prepare('PRAGMA table_info(review_loops)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('last_review_verdict')) {
+    db.exec('ALTER TABLE review_loops ADD COLUMN last_review_verdict TEXT');
+  }
+  if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('max_rounds_hit')) {
+    db.exec('ALTER TABLE review_loops ADD COLUMN max_rounds_hit INTEGER NOT NULL DEFAULT 0');
+  }
+  if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('reviewer_baseline_refs')) {
+    db.exec('ALTER TABLE review_loops ADD COLUMN reviewer_baseline_refs TEXT');
+  }
   const webhookColumnsForReviewLoop = new Set(
     (db.prepare('PRAGMA table_info(webhooks)').all() as { name: string }[]).map((c) => c.name),
   );
@@ -5329,9 +5344,12 @@ export interface ReviewLoopRow {
   max_actions: number;
   state: ReviewLoopDbState;
   last_reviewer_family: string | null;
+  last_review_verdict: 'approved' | 'changes_requested' | null;
+  max_rounds_hit: number;
   workers_skip_permissions: number;
   reviewer_baseline_head: string | null;
   reviewer_baseline_status: string | null;
+  reviewer_baseline_refs: string | null;
   delivery_id: string | null;
   error: string | null;
   created_at: number;
@@ -5356,14 +5374,16 @@ export function upsertReviewLoop(db: Db, row: ReviewLoopRow): ReviewLoopRow {
        worker_session_id, worker_agent_session_id, worker_agent, worker_model,
        reviewer_session_id, reviewer_agent, reviewer_model,
        round, max_rounds, actions_used, max_actions, state, last_reviewer_family,
-       workers_skip_permissions, reviewer_baseline_head, reviewer_baseline_status,
+       last_review_verdict, max_rounds_hit, workers_skip_permissions,
+       reviewer_baseline_head, reviewer_baseline_status, reviewer_baseline_refs,
        delivery_id, error, created_at, updated_at, finished_at
      ) VALUES (
        @id, @webhook_id, @issue_key, @orchestrator_chat_id, @worktree_cwd,
        @worker_session_id, @worker_agent_session_id, @worker_agent, @worker_model,
        @reviewer_session_id, @reviewer_agent, @reviewer_model,
        @round, @max_rounds, @actions_used, @max_actions, @state, @last_reviewer_family,
-       @workers_skip_permissions, @reviewer_baseline_head, @reviewer_baseline_status,
+       @last_review_verdict, @max_rounds_hit, @workers_skip_permissions,
+       @reviewer_baseline_head, @reviewer_baseline_status, @reviewer_baseline_refs,
        @delivery_id, @error, @created_at, @updated_at, @finished_at
      )
      ON CONFLICT (webhook_id, issue_key) DO UPDATE SET
@@ -5382,9 +5402,12 @@ export function upsertReviewLoop(db: Db, row: ReviewLoopRow): ReviewLoopRow {
        max_actions              = excluded.max_actions,
        state                    = excluded.state,
        last_reviewer_family     = excluded.last_reviewer_family,
+       last_review_verdict      = excluded.last_review_verdict,
+       max_rounds_hit           = excluded.max_rounds_hit,
        workers_skip_permissions = excluded.workers_skip_permissions,
        reviewer_baseline_head   = excluded.reviewer_baseline_head,
        reviewer_baseline_status = excluded.reviewer_baseline_status,
+       reviewer_baseline_refs   = excluded.reviewer_baseline_refs,
        delivery_id              = excluded.delivery_id,
        error                    = excluded.error,
        updated_at               = excluded.updated_at,

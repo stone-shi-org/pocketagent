@@ -6,6 +6,7 @@ import type {
   JiraEpicOrchestrationConfig,
   JiraReviewLoopConfig,
   JiraWebhookFilter,
+  McpRegistrySummary,
   PlannerModel,
   PlannerProvider,
   PlannerWorkspace,
@@ -307,6 +308,8 @@ export function WebhookEditorPage({
   const [reviewLoopMaxRounds, setReviewLoopMaxRounds] = useState(DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
   const [reviewLoopWorkersInheritSkipPermissions, setReviewLoopWorkersInheritSkipPermissions] =
     useState(false);
+  const [reviewLoopJiraMcpRegistryId, setReviewLoopJiraMcpRegistryId] = useState('');
+  const [mcpRegistries, setMcpRegistries] = useState<McpRegistrySummary[]>([]);
   const [reviewLoopOrchestratorPrompt, setReviewLoopOrchestratorPrompt] = useState('');
   const [reviewLoopReviewPrompt, setReviewLoopReviewPrompt] = useState('');
   const [hadSavedReviewLoop, setHadSavedReviewLoop] = useState(false);
@@ -360,10 +363,12 @@ export function WebhookEditorPage({
       // PA-171: tolerated like the two above — a server predating webhook
       // routing answers 404, and the editor then looks exactly as it did.
       api.getWebhookRouting().catch(() => null),
+      api.listMcpRegistries().catch(() => ({ registries: [] as McpRegistrySummary[] })),
     ])
-      .then(([a, w, p, hook, pocket, pm, pp, rt]) => {
+      .then(([a, w, p, hook, pocket, pm, pp, rt, mcp]) => {
         if (cancelled) return;
         setRouting(rt);
+        setMcpRegistries(mcp.registries);
         setAgents(a.agents);
         setPocketAgents(pocket.workspaces);
         setPlannerModels(pm.models);
@@ -498,6 +503,7 @@ export function WebhookEditorPage({
         );
         setReviewLoopMaxRounds(rl.maxRounds ?? DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
         setReviewLoopWorkersInheritSkipPermissions(rl.workersInheritSkipPermissions ?? false);
+        setReviewLoopJiraMcpRegistryId(rl.jiraMcpRegistryId ?? '');
         setReviewLoopOrchestratorPrompt(rl.orchestratorPromptTemplate ?? '');
         setReviewLoopReviewPrompt(rl.reviewPromptTemplate ?? '');
       } else {
@@ -862,6 +868,7 @@ export function WebhookEditorPage({
       })),
     maxRounds: Math.max(1, Math.min(MAX_REVIEW_LOOP_MAX_ROUNDS, reviewLoopMaxRounds)),
     workersInheritSkipPermissions: reviewLoopWorkersInheritSkipPermissions,
+    jiraMcpRegistryId: reviewLoopJiraMcpRegistryId.trim() || null,
     orchestratorPromptTemplate: reviewLoopOrchestratorPrompt.trim() || null,
     reviewPromptTemplate: reviewLoopReviewPrompt.trim() || null,
   });
@@ -1579,6 +1586,7 @@ export function WebhookEditorPage({
             );
             setReviewLoopMaxRounds(rl.maxRounds ?? DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
             setReviewLoopWorkersInheritSkipPermissions(rl.workersInheritSkipPermissions ?? false);
+            setReviewLoopJiraMcpRegistryId(rl.jiraMcpRegistryId ?? '');
             setReviewLoopOrchestratorPrompt(rl.orchestratorPromptTemplate ?? '');
             setReviewLoopReviewPrompt(rl.reviewPromptTemplate ?? '');
           }
@@ -3272,6 +3280,51 @@ export function WebhookEditorPage({
                     )}
                   </div>
                 )}
+
+                {reviewLoopEnabled && csvToList(excludeActors).length === 0 && (
+                  <div className="warn-callout" role="alert">
+                    Review loop requires at least one <strong>Agent actor</strong> in the Jira filter
+                    above (e.g. your bot Jira account) so the orchestrator&rsquo;s own comments and
+                    transitions are suppressed as echoes instead of re-triggering this webhook.
+                  </div>
+                )}
+
+                <div className="settings-row">
+                  <div className="settings-row-main">
+                    <div className="settings-row-info">
+                      <label className="settings-row-label" htmlFor="review-loop-jira-mcp">
+                        Jira MCP registry
+                      </label>
+                      <p className="transport-hint">
+                        Optional: bind Jira comment, transition, and label updates to one specific
+                        MCP registry. Required if more than one enabled registry exposes Jira tools.
+                      </p>
+                    </div>
+                    <div className="settings-row-control">
+                      <select
+                        id="review-loop-jira-mcp"
+                        className="settings-select"
+                        value={reviewLoopJiraMcpRegistryId}
+                        disabled={busy}
+                        onChange={(e) => setReviewLoopJiraMcpRegistryId(e.target.value)}
+                      >
+                        <option value="">Auto (sole Jira MCP registry)</option>
+                        {mcpRegistries.map((reg) => (
+                          <option key={reg.id} value={reg.id}>
+                            {reg.name}
+                            {reg.enabled ? '' : ' (disabled)'}
+                          </option>
+                        ))}
+                        {reviewLoopJiraMcpRegistryId &&
+                          !mcpRegistries.some((r) => r.id === reviewLoopJiraMcpRegistryId) && (
+                            <option value={reviewLoopJiraMcpRegistryId}>
+                              {reviewLoopJiraMcpRegistryId} (deleted)
+                            </option>
+                          )}
+                      </select>
+                    </div>
+                  </div>
+                </div>
 
                 <details className="settings-row settings-row-stacked">
                   <summary className="settings-row-label">

@@ -4675,22 +4675,37 @@ export class PlannerChatService {
     // PA-198 / PA-200: in an orchestration chat (review loop or epic),
     // `call_mcp_tool` is limited to read-only MCP tools and Jira MCP tools so
     // a pre-approved orchestrator cannot invoke arbitrary mutating MCP tools.
-    const isAnyOrchestratorChat =
-      (this.reviewLoops?.isOrchestratorChat(chat.id) ?? false) ||
-      (this.epicOrchestrations?.isOrchestratorChat(chat.id) ?? false);
-    if (call.function.name === CALL_MCP_TOOL_NAME && isAnyOrchestratorChat) {
+    const isReviewLoopChat = this.reviewLoops?.isOrchestratorChat(chat.id) ?? false;
+    const isEpicChat = this.epicOrchestrations?.isOrchestratorChat(chat.id) ?? false;
+    if (call.function.name === CALL_MCP_TOOL_NAME && (isReviewLoopChat || isEpicChat)) {
       const args = safeParseArgs(call.function.arguments);
       const requested = typeof args.tool === 'string' ? args.tool.trim() : '';
       const resolved = requested ? this.opts.mcpRegistry.resolveTool(requested) : null;
       const isReadOnlyMcp = mcpIdentity?.readOnly === true;
-      const isJiraMcp =
-        resolved !== null && resolved.tool.name.toLowerCase().startsWith('jira_');
-      if (!isReadOnlyMcp && !isJiraMcp) {
-        return {
-          kind: 'unavailable',
-          message:
-            'Refusing: orchestration chats are limited to subagent tools, Jira MCP tools, and read-only tools.',
-        };
+      if (isReviewLoopChat && this.reviewLoops) {
+        const mcpCheck = this.reviewLoops.checkMcpToolCall(chat.id, {
+          isReadOnlyMcp,
+          resolved,
+          toolArgs: args,
+          enabledTools: this.opts.mcpRegistry.listEnabledTools(chat.workspaceId),
+          resolveToolName: (qn) => this.opts.mcpRegistry.resolveTool(qn)?.tool.name ?? null,
+        });
+        if (!mcpCheck.allowed) {
+          return {
+            kind: 'unavailable',
+            message: mcpCheck.message,
+          };
+        }
+      } else {
+        const isJiraMcp =
+          resolved !== null && resolved.tool.name.toLowerCase().startsWith('jira_');
+        if (!isReadOnlyMcp && !isJiraMcp) {
+          return {
+            kind: 'unavailable',
+            message:
+              'Refusing: orchestration chats are limited to subagent tools, Jira MCP tools, and read-only tools.',
+          };
+        }
       }
     }
     const gateName = mcpIdentity?.name ?? tool.name;

@@ -19,6 +19,7 @@ import type {
   JiraProjectMapEntry,
   JiraPromptTemplateMapEntry,
   JiraReviewLoopConfig,
+  JiraWebhookFilter,
 } from '@pocketagent/protocol';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { WorkspaceError } from '../workspaces/index.js';
@@ -26,8 +27,10 @@ import type { Db, WebhookRow } from '../db/index.js';
 import type { WebhookSpec, WebhookSpecCommon } from '../webhooks/index.js';
 import { WebhookServiceError } from '../webhooks/index.js';
 import type { AgentRegistry } from '../agents/registry.js';
+import type { McpRegistryService } from '../planner/mcp/registry-service.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import { unattendedPlannerModelProblem } from '../planner/store.js';
+import { parseReviewLoopConfig } from '../webhooks/review-loop.js';
 import type { WebhookRoutingStore } from '../webhooks/routing-store.js';
 import { auditConfigChange, structuredAgentProblem, webhookAgentProblem } from './shared.js';
 import { webhookDeliveryRoutes } from './webhook-delivery.js';
@@ -44,6 +47,7 @@ export interface WebhookUpdateDeps {
   workspaces: WorkspaceRegistry;
   agents: AgentRegistry;
   plannerWorkspaces: PlannerWorkspaceRegistry;
+  mcpRegistry?: McpRegistryService;
   db?: Db;
   /** PA-171: which hosts a row may name. Absent = every row must be local. */
   webhookRouting?: WebhookRoutingStore;
@@ -261,13 +265,20 @@ export async function resolveWebhookUpdatePatch(
       const templateDup = checkPromptTemplateMapDuplicates(body.config.promptTemplateMap);
       if (templateDup !== null) return { ok: false, error: templateDup };
       promptTemplateMap = body.config.promptTemplateMap;
-      if ('reviewLoop' in body.config) {
+      const effectiveReviewLoop =
+        'reviewLoop' in body.config
+          ? body.config.reviewLoop
+          : (parseReviewLoopConfig(existing.review_loop_json) ?? undefined);
+      if (effectiveReviewLoop !== undefined) {
         const rlProblem = checkReviewLoopConfig(
           deps,
-          body.config.reviewLoop,
+          effectiveReviewLoop,
           body.agent ?? existing.agent,
+          body.config.filter,
         );
         if (rlProblem !== null) return { ok: false, error: rlProblem };
+      }
+      if ('reviewLoop' in body.config) {
         reviewLoop = body.config.reviewLoop ?? null;
       }
       if ('epicOrchestration' in body.config) {
@@ -339,8 +350,15 @@ export async function resolveWebhookUpdatePatch(
 }
 
 export const webhookRoutes: FastifyPluginAsync = async (app) => {
-  const { webhooks, workspaces, agents, plannerWorkspaces, db, webhookRouting } = app.pocket;
-  const deps: WebhookUpdateDeps = { workspaces, agents, plannerWorkspaces, db, webhookRouting };
+  const { webhooks, workspaces, agents, plannerWorkspaces, mcpRegistry, db, webhookRouting } = app.pocket;
+  const deps: WebhookUpdateDeps = {
+    workspaces,
+    agents,
+    plannerWorkspaces,
+    mcpRegistry,
+    db,
+    webhookRouting,
+  };
 
   const mapError = (reply: FastifyReply, err: unknown): FastifyReply | never => {
     if (err instanceof WebhookServiceError) {
@@ -442,7 +460,12 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
     if (templateMapDup !== null) return badRequest(reply, templateMapDup);
 
     if (body.config.type === 'jira' && body.config.reviewLoop !== undefined) {
-      const rlProblem = checkReviewLoopConfig(deps, body.config.reviewLoop, body.agent);
+      const rlProblem = checkReviewLoopConfig(
+        deps,
+        body.config.reviewLoop,
+        body.agent,
+        body.config.filter,
+      );
       if (rlProblem !== null) return badRequest(reply, rlProblem);
     }
     if (body.config.type === 'jira' && body.config.epicOrchestration !== undefined) {
@@ -881,11 +904,32 @@ function checkReviewLoopConfig(
   deps: WebhookUpdateDeps,
   reviewLoop: JiraReviewLoopConfig | undefined,
   effectiveWebhookAgent: string,
+  filter?: JiraWebhookFilter,
 ): string | null {
   if (!reviewLoop || !reviewLoop.enabled) return null;
 
   if (reviewLoop.triggerLabel.trim() === '') {
     return 'Review loop trigger label cannot be blank.';
+  }
+
+  // Should-fix 7: require at least one excluded agent actor so the orchestrator's
+  // own Jira comments/transitions are suppressed by PA-197 echo filtering rather
+  // than re-triggering the webhook.
+  const excludedActors = (filter?.excludeActors ?? []).map((a) => a.trim()).filter(Boolean);
+  if (excludedActors.length === 0) {
+    return (
+      'Review loop requires at least one agent actor in filter.excludeActors ' +
+      '(e.g. your bot Jira account) so the orchestrator’s own Jira comments and transitions do not re-trigger the webhook.'
+    );
+  }
+
+  // Should-fix 4: validate operator-designated Jira MCP registry if specified.
+  const jiraRegId = reviewLoop.jiraMcpRegistryId?.trim();
+  if (jiraRegId && deps.mcpRegistry) {
+    const exists = deps.mcpRegistry.list().some((r) => r.id === jiraRegId);
+    if (!exists) {
+      return `Review loop Jira MCP registry "${jiraRegId}" does not exist.`;
+    }
   }
 
   const rawOrch = (reviewLoop.orchestratorAgent ?? '').trim();

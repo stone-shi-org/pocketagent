@@ -3327,6 +3327,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const promptWithTrailer = prompt.includes(SUBAGENT_RESULT_TRAILER) ? prompt : prompt + SUBAGENT_RESULT_TRAILER;
 
       if (args.kind === 'pocket_agent') {
+        if (deps.plannerChatId && deps.reviewLoop?.isOrchestratorChat(deps.plannerChatId)) {
+          return 'Refusing: review-loop orchestration chats may only start coding_agent worker and reviewer subagents, not pocket_agent chats.';
+        }
         const workspaceId = String(args.workspaceId ?? '');
         if (!deps.plannerWorkspaces.get(workspaceId)) {
           return `No Pocket Agent workspace found with id ${workspaceId}. Check list_subagents.`;
@@ -3419,8 +3422,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
       }
 
-      // PA-74: Consult RunQueue's occupancy check — refuse if another session is mid-turn in this working tree.
-      if (deps.sessions.busyTreeRoots().includes(treeRoot)) {
+      // PA-74 / PA-198: Consult RunQueue's occupancy check — refuse if another
+      // session is mid-turn OR a reviewer's post-review git verification is still
+      // holding this working tree.
+      if (
+        deps.sessions.busyTreeRoots().includes(treeRoot) ||
+        (deps.reviewLoop?.awaitingReviewerTreeRoots().includes(treeRoot) ?? false)
+      ) {
         return (
           `Working tree "${treeRoot}" is currently busy with another running session. ` +
           `Try again later or use get_subagent_status to check on running tasks.`
@@ -3437,6 +3445,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
       }
 
+      const finalAgentId = reviewCheck ? reviewCheck.agent : agentId;
       const finalModel = orchestrationCheck ? orchestrationCheck.model : requestedModel;
       const finalPromptRaw = orchestrationCheck ? orchestrationCheck.prompt : prompt;
       const finalPromptWithTrailer = finalPromptRaw.includes(SUBAGENT_RESULT_TRAILER)
@@ -3445,7 +3454,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
 
       try {
         const session = await deps.sessions.create({
-          agent: agentId,
+          agent: finalAgentId,
           cwd,
           cols: 0,
           rows: 0,
@@ -3455,7 +3464,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           ...(deps.plannerChatId ? { plannerChatId: deps.plannerChatId } : {}),
         });
         if (session.transport !== 'structured') {
-          return `${agentId} could not be started as a structured session that can receive a task.`;
+          return `${finalAgentId} could not be started as a structured session that can receive a task.`;
         }
         deps.subagents.recordCodingSubagent?.(session.id, cwd);
         deps.subagents.recordSpawn?.();
@@ -3469,7 +3478,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             effectiveRole: reviewCheck.effectiveRole,
             sessionId: session.id,
             agentSessionId: session.agentSessionId ?? null,
-            agent: agentId,
+            agent: finalAgentId,
             model: finalModel,
             baseline: reviewCheck.baseline,
             reviewerFamily: reviewCheck.reviewerFamily,
@@ -5674,6 +5683,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             workspaces: deps.workspaces,
             agents: deps.agents,
             plannerWorkspaces: deps.plannerWorkspaces,
+            mcpRegistry: deps.mcpRegistry,
             db: deps.db,
             // PA-171: so a patch naming a remote host is judged by the same rule the route uses.
             ...(webhooks.routing ? { webhookRouting: webhooks.routing } : {}),

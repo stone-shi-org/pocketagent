@@ -320,12 +320,28 @@ async function startJiraTestMcpServer(): Promise<{
       'jira_update_issue',
       {
         description: 'Update fields/labels on a Jira issue.',
-        inputSchema: { issue_key: z.string(), labels: z.array(z.string()).optional() },
+        inputSchema: {
+          issue_key: z.string(),
+          labels: z.array(z.string()).optional(),
+          fields: z.string().optional(),
+        },
         annotations: { readOnlyHint: false },
       },
       async (args) => {
         calls.push({ tool: 'jira_update_issue', args });
         return { content: [{ type: 'text' as const, text: `updated ${args.issue_key}` }] };
+      },
+    );
+    server.registerTool(
+      'jira_delete_issue',
+      {
+        description: 'Destructive Jira tool (must be blocked in review-loop orchestrator chats).',
+        inputSchema: { issue_key: z.string() },
+        annotations: { readOnlyHint: false },
+      },
+      async (args) => {
+        calls.push({ tool: 'jira_delete_issue', args });
+        return { content: [{ type: 'text' as const, text: `deleted ${args.issue_key}` }] };
       },
     );
     server.registerTool(
@@ -505,6 +521,31 @@ describe('model-family inference & reviewer selection (PA-198)', () => {
       );
       expect(hasImplementationApproval(facts, payload, { agentIdentity: 'Bamboozen' })).toBe(false);
     }
+    // Conditional / future tense must NOT be treated as approval.
+    {
+      const { facts, payload } = parsedFor(
+        jiraPayload({
+          labels: ['ai-review', 'agent-ready'],
+          commentBody: "I'll approve once tests pass",
+        }),
+      );
+      expect(hasImplementationApproval(facts, payload, { agentIdentity: 'Bamboozen' })).toBe(false);
+    }
+    // Non-approval event comment must NOT inherit a stale historic approval comment.
+    {
+      const raw = JSON.parse(
+        jiraPayload({
+          labels: ['ai-review', 'agent-ready'],
+          commentBody: 'Still thinking about edge cases',
+        }),
+      ) as Record<string, unknown>;
+      ((raw.issue as Record<string, unknown>).fields as Record<string, unknown>).comment = {
+        comments: [{ body: 'go ahead', author: { displayName: 'Stone Shi' } }],
+      };
+      const parsed = parseJiraEvent(raw);
+      if (!parsed.ok) throw new Error(parsed.reason);
+      expect(hasImplementationApproval(parsed.facts, raw, { agentIdentity: 'Bamboozen' })).toBe(false);
+    }
     {
       const { facts, payload } = parsedFor(
         jiraPayload({
@@ -573,10 +614,29 @@ describe('review-loop webhook validation (PA-198)', () => {
   const patch = (url: string, payload: unknown) =>
     t.app.inject({ method: 'PATCH', url, headers: authHeaders(t.cookie), payload });
 
-  it('persists valid reviewLoop config and rejects invalid orchestrator, reviewer, or maxRounds', async () => {
+  it('persists valid reviewLoop config and rejects missing excludeActors, invalid orchestrator, reviewer, jiraMcpRegistryId, or maxRounds', async () => {
     t = await createTestApp({ POCKETAGENT_SETTINGS_ENC_KEY: ENC_KEY });
     const ws = (await post('/api/planner/workspaces', { name: 'Reviewer Orch' })).json();
     const orchId = pocketAgentId(ws.id);
+
+    // Reject enabled reviewLoop without excludeActors (prevents self-retrigger loops)
+    const noExclude = await post('/api/webhooks', {
+      name: 'Missing excludeActors',
+      slug: 'jira-rl-no-ex',
+      cwd: t.projectDir,
+      agent: 'claude',
+      config: {
+        type: 'jira',
+        filter: {},
+        reviewLoop: {
+          enabled: true,
+          orchestratorAgent: orchId,
+          reviewers: [{ agent: 'claude' }],
+        },
+      },
+    });
+    expect(noExclude.statusCode).toBe(400);
+    expect(noExclude.json().error.message).toMatch(/excludeActors/i);
 
     const created = await post('/api/webhooks', {
       name: 'Jira with review loop',
@@ -585,7 +645,7 @@ describe('review-loop webhook validation (PA-198)', () => {
       agent: 'claude',
       config: {
         type: 'jira',
-        filter: {},
+        filter: { excludeActors: ['Bamboozen'] },
         reviewLoop: {
           enabled: true,
           triggerLabel: 'ai-review',
@@ -608,11 +668,27 @@ describe('review-loop webhook validation (PA-198)', () => {
       workersInheritSkipPermissions: false,
     });
 
+    // Reject unknown jiraMcpRegistryId
+    const badMcpReg = await patch(`/api/webhooks/${hookId}`, {
+      config: {
+        type: 'jira',
+        filter: { excludeActors: ['Bamboozen'] },
+        reviewLoop: {
+          enabled: true,
+          orchestratorAgent: orchId,
+          reviewers: [{ agent: 'claude' }],
+          jiraMcpRegistryId: 'nonexistent-registry',
+        },
+      },
+    });
+    expect(badMcpReg.statusCode).toBe(400);
+    expect(badMcpReg.json().error.message).toMatch(/Jira MCP registry/i);
+
     // Reject non-PocketAgent orchestrator
     const badOrch = await patch(`/api/webhooks/${hookId}`, {
       config: {
         type: 'jira',
-        filter: {},
+        filter: { excludeActors: ['Bamboozen'] },
         reviewLoop: {
           enabled: true,
           orchestratorAgent: 'claude',
@@ -627,7 +703,7 @@ describe('review-loop webhook validation (PA-198)', () => {
     const badRev = await patch(`/api/webhooks/${hookId}`, {
       config: {
         type: 'jira',
-        filter: {},
+        filter: { excludeActors: ['Bamboozen'] },
         reviewLoop: {
           enabled: true,
           orchestratorAgent: orchId,
@@ -642,7 +718,7 @@ describe('review-loop webhook validation (PA-198)', () => {
     const noRev = await patch(`/api/webhooks/${hookId}`, {
       config: {
         type: 'jira',
-        filter: {},
+        filter: { excludeActors: ['Bamboozen'] },
         reviewLoop: {
           enabled: true,
           orchestratorAgent: orchId,
@@ -668,7 +744,7 @@ describe('review-loop webhook validation (PA-198)', () => {
     const badAttended = await patch(`/api/webhooks/${hookId}`, {
       config: {
         type: 'jira',
-        filter: {},
+        filter: { excludeActors: ['Bamboozen'] },
         reviewLoop: {
           enabled: true,
           orchestratorAgent: orchId,
@@ -683,7 +759,7 @@ describe('review-loop webhook validation (PA-198)', () => {
     const badRounds = await patch(`/api/webhooks/${hookId}`, {
       config: {
         type: 'jira',
-        filter: {},
+        filter: { excludeActors: ['Bamboozen'] },
         reviewLoop: {
           enabled: true,
           orchestratorAgent: orchId,
@@ -1618,7 +1694,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
 
     // Forbidden `bash` and `delete_thing` were refused; `echo` and `jira_add_comment` ran.
     expect(toolResults[0]).toMatch(/not available in review-loop/i);
-    expect(toolResults[1]).toMatch(/limited to subagent tools, Jira MCP tools, and read-only tools/i);
+    expect(toolResults[1]).toMatch(/delete_thing.*not allowed in review-loop orchestration chats/i);
     expect(toolResults[2]).toContain('echo:hello');
     expect(toolResults[3]).toContain('commented on PA-54');
     expect(mcpServer?.calls.some((c) => c.tool === 'delete_thing')).toBe(false);
@@ -1911,5 +1987,857 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
       }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // I. Blocker 1: `send_instruction` refuses any session other than this loop's worker
+  // -------------------------------------------------------------------------
+
+  it('refuses send_instruction to any session other than the ticket worker (never repointing ledger or issue cache)', async () => {
+    let step = 0;
+    let ledger: Record<string, unknown> | null = null;
+    let humanSessionId = '';
+    const refusals: string[] = [];
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          // Attempt send_instruction BEFORE any worker exists, targeting a human session in another project
+          return toolCallReply('send_instruction', {
+            sessionId: humanSessionId,
+            prompt: 'Hijack human session!',
+          });
+        }
+        if (step === 2 && lastTool) {
+          refusals.push(lastTool);
+          step = 3;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger?.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Legitimate worker task.',
+          });
+        }
+        if (step === 3) {
+          step = 4;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 4) {
+          step = 5;
+          // Now a worker exists; still refuse targeting the unrelated human session!
+          return toolCallReply('send_instruction', {
+            sessionId: humanSessionId,
+            prompt: 'Second hijack attempt!',
+          });
+        }
+        if (step === 5 && lastTool) {
+          refusals.push(lastTool);
+          step = 6;
+          return textReply('Done.');
+        }
+        return textReply('Done.');
+      },
+    });
+
+    // Create an unrelated human session in a sibling project directory
+    const otherProject = path.join(h.app.workspaceRoot, 'other-project');
+    fs.mkdirSync(otherProject, { recursive: true });
+    const humanSession = await h.app.context.sessions.create({
+      agent: 'claude',
+      cwd: otherProject,
+      cols: 0,
+      rows: 0,
+      transport: 'structured',
+    });
+    humanSessionId = humanSession.id;
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-60', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+
+    expect(refusals).toHaveLength(2);
+    expect(refusals[0]).toMatch(/has no worker session yet/i);
+    expect(refusals[1]).toMatch(/may only target this ticket.s worker session/i);
+    // Human session received zero prompts, and ledger/issue cache point only at the legitimate worker.
+    expect(sdkCallRecords[0]?.prompts).toHaveLength(0);
+    const loop = readReviewLoop(h.app.db, h.hookId, 'PA-60')!;
+    expect(loop.worker_session_id).not.toBe(humanSessionId);
+    expect(readWebhookIssueSession(h.app.db, h.hookId, 'PA-60')?.session_id).toBe(
+      loop.worker_session_id,
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // J. Blocker 2: Confines workers to worktree, pins worker & server-selected
+  //    reviewer agents, and re-checks allowUnattended on every spawn
+  // -------------------------------------------------------------------------
+
+  it('confines workers to ticket worktree, pins worker & server-selected reviewer agents, and checks allowUnattended on spawn', async () => {
+    let step = 0;
+    let ledger: Record<string, unknown> | null = null;
+    let otherProject = '';
+    let openaiId = '';
+    const refusals: string[] = [];
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          // 1. Worker outside ticket worktree -> refused
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: otherProject,
+            agent: 'claude',
+            prompt: 'Escape worktree!',
+          });
+        }
+        if (step === 2 && lastTool) {
+          refusals.push(lastTool);
+          step = 3;
+          // 2. Worker with wrong agent (not pinned worker_agent) -> refused
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger?.worktreeCwd),
+            agent: openaiId,
+            prompt: 'Swap worker agent!',
+          });
+        }
+        if (step === 3 && lastTool) {
+          refusals.push(lastTool);
+          step = 4;
+          // 3. Valid worker spawn
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger?.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-61.',
+          });
+        }
+        if (step === 4) {
+          step = 5;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 5) {
+          step = 6;
+          // 4. Reviewer with wrong agent (claude instead of server-selected openaiId) -> refused
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledger?.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Spoof same-family reviewer!',
+          });
+        }
+        if (step === 6 && lastTool) {
+          refusals.push(lastTool);
+          step = 7;
+          // Disable allowUnattended on openaiId mid-loop, then attempt reviewer spawn -> refused!
+          h.app.context.customClaudeProviders.update(openaiId, { allowUnattended: false });
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledger?.worktreeCwd),
+            agent: openaiId,
+            prompt: 'Review after allowUnattended disabled.',
+          });
+        }
+        if (step === 7 && lastTool) {
+          refusals.push(lastTool);
+          step = 8;
+          return textReply('Done.');
+        }
+        return textReply('Done.');
+      },
+    });
+    openaiId = h.openaiProviderId!;
+    otherProject = path.join(h.app.workspaceRoot, 'unrelated-repo');
+    fs.mkdirSync(otherProject, { recursive: true });
+    initGitRepo(otherProject);
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-61', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+
+    expect(refusals).toHaveLength(4);
+    expect(refusals[0]).toMatch(/must run in the ticket worktree/i);
+    expect(refusals[1]).toMatch(/worker agent.*is pinned to "claude"/i);
+    expect(refusals[2]).toMatch(/server-selected reviewer/i);
+    expect(refusals[3]).toMatch(/only available for sessions you start yourself/i);
+    // Only the legitimate worker session was ever spawned
+    expect(sdkCallRecords).toHaveLength(1);
+  });
+
+  // -------------------------------------------------------------------------
+  // K. Blocker 3 + Should-fix 7: Second matching delivery during live loop under
+  //    overlapPolicy 'allow' / 'queue' does not reset/kill loop and forwards
+  //    human comments into the live orchestrator
+  // -------------------------------------------------------------------------
+
+  it.each(['allow', 'queue'] as const)(
+    'does not reset or kill a live loop on a second delivery under overlapPolicy=%s and forwards human comments',
+    async (overlapPolicy) => {
+      let step = 0;
+      let workerStarted = false;
+      const seenUserMessages: string[] = [];
+
+      sdkDecisionForPrompt = ({ prompt }) => {
+        if (prompt.includes('Implement PA-62')) {
+          workerStarted = true;
+          return { mode: 'hang', text: 'Worker complete.' };
+        }
+        return { mode: 'complete', text: 'ok' };
+      };
+
+      const h = await setupHarness({
+        createOpenAiCustomProvider: true,
+        webhookOverrides: { overlapPolicy },
+        llmHandler: (req) => {
+          for (const m of req.messages) {
+            if (m.role === 'user' && typeof m.content === 'string') {
+              seenUserMessages.push(m.content);
+            }
+          }
+          const lastTool = lastToolContent(req);
+          if (step === 0) {
+            step = 1;
+            return toolCallReply('get_review_loop', {});
+          }
+          if (step === 1 && lastTool) {
+            const ledger = JSON.parse(lastTool) as { worktreeCwd: string };
+            step = 2;
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              path: ledger.worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-62.',
+            });
+          }
+          if (step === 2) {
+            step = 3;
+            return textReply('Waiting on worker.');
+          }
+          return textReply('Acknowledged and completed.');
+        },
+      });
+
+      const d1 = await deliver(
+        h.app,
+        h.slug,
+        h.secret,
+        jiraPayload({ key: 'PA-62', labels: ['ai-review', 'agent-ready', 'approve'] }),
+      );
+      const d1Id = d1.json().deliveryId as string;
+      await waitFor(() => workerStarted, 10_000);
+
+      const beforeLoop = readReviewLoop(h.app.db, h.hookId, 'PA-62')!;
+      expect(beforeLoop.actions_used).toBe(1);
+      expect(beforeLoop.delivery_id).toBe(d1Id);
+
+      // Second matching delivery arrives with a human comment while loop is live!
+      const d2 = await deliver(
+        h.app,
+        h.slug,
+        h.secret,
+        jiraPayload({
+          key: 'PA-62',
+          labels: ['ai-review', 'agent-ready', 'approve'],
+          actor: 'Stone Shi',
+          commentBody: 'Please also include edge-case tests for empty input.',
+          commentAuthor: 'Stone Shi',
+        }),
+      );
+      expect(d2.statusCode).toBe(202);
+      expect(d2.json().status).toBe('skipped');
+      expect(d2.json().reason).toMatch(/forwarded human update/i);
+
+      // Ledger was NOT reset, delivery_id was NOT overwritten, and loop is STILL live!
+      const duringLoop = readReviewLoop(h.app.db, h.hookId, 'PA-62')!;
+      expect(duringLoop.actions_used).toBe(1);
+      expect(duringLoop.delivery_id).toBe(d1Id);
+      expect(duringLoop.state).toBe('awaiting_worker');
+
+      // Release worker and let loop finish cleanly.
+      sdkCallRecords[0]!.release({ text: 'Worker complete.' });
+      await waitFor(() => readWebhookDelivery(h.app.db, d1Id)?.status === 'succeeded', 10_000);
+
+      // Orchestrator actually received the forwarded human comment, fenced as untrusted Jira data.
+      expect(
+        seenUserMessages.some(
+          (msg) =>
+            msg.includes('Please also include edge-case tests for empty input.') &&
+            msg.includes('<<<JIRA comment.body '),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // L. Should-fix 1: Refuses starting reviewer when git baseline is null
+  // -------------------------------------------------------------------------
+
+  it('refuses starting a reviewer when no git baseline can be captured (fail-closed)', async () => {
+    let step = 0;
+    let ledger: Record<string, unknown> | null = null;
+    let reviewerRefusal = '';
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      skipInitGit: true, // plain directory — NOT a git repo!
+      webhookOverrides: { worktreeMode: 'none' },
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-63 in non-git dir.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 3) {
+          step = 4;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledger?.worktreeCwd),
+            agent: h.openaiProviderId!,
+            prompt: 'Attempt review without git baseline.',
+          });
+        }
+        if (step === 4 && lastTool) {
+          reviewerRefusal = lastTool;
+          step = 5;
+          return textReply('Stopped because baseline failed.');
+        }
+        return textReply('Done.');
+      },
+    });
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-63', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+
+    expect(reviewerRefusal).toMatch(/could not capture a git baseline/i);
+    // Reviewer was never spawned; only the worker ran.
+    expect(sdkCallRecords).toHaveLength(1);
+    expect(readReviewLoop(h.app.db, h.hookId, 'PA-63')?.round).toBe(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // M. Should-fix 2: Refuses prompting the worker while a reviewer is mid-turn
+  // -------------------------------------------------------------------------
+
+  it('refuses send_instruction to the worker while a reviewer is running in the worktree', async () => {
+    let step = 0;
+    let ledger: Record<string, unknown> | null = null;
+    let workerId = '';
+    let midReviewRefusal = '';
+
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Review PA-64')) {
+        return { mode: 'hang', text: '**Verdict:** APPROVE' };
+      }
+      return { mode: 'complete', text: 'Worker complete.' };
+    };
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-64.',
+          });
+        }
+        if (step === 2 && lastTool) {
+          workerId = String((JSON.parse(lastTool) as { id: string }).id);
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 3) {
+          step = 4;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledger?.worktreeCwd),
+            agent: h.openaiProviderId!,
+            prompt: 'Review PA-64.',
+          });
+        }
+        if (step === 4) {
+          step = 5;
+          // Immediately attempt prompting the worker in the same turn while reviewer is live!
+          return toolCallReply('send_instruction', {
+            sessionId: workerId,
+            prompt: 'Concurrent edit while reviewer runs!',
+          });
+        }
+        if (step === 5 && lastTool) {
+          midReviewRefusal = lastTool;
+          step = 6;
+          // Release reviewer so the test finishes cleanly.
+          sdkCallRecords[1]!.release({ text: '**Verdict:** APPROVE' });
+          return textReply('Waiting for reviewer.');
+        }
+        return textReply('Done.');
+      },
+    });
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-64', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+
+    expect(midReviewRefusal).toMatch(/cannot instruct the worker while a reviewer is running/i);
+    // Worker only received its initial prompt — never the concurrent mid-review instruction.
+    expect(sdkCallRecords[0]?.prompts).toHaveLength(1);
+  });
+
+  // -------------------------------------------------------------------------
+  // N. Should-fix 3: Refuses `kind: "pocket_agent"` subagent spawn from orchestrator
+  // -------------------------------------------------------------------------
+
+  it('refuses starting a pocket_agent subagent from a review-loop orchestrator chat', async () => {
+    let step = 0;
+    let pocketRefusal = '';
+    let childWsId = '';
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('start_subagent_session', {
+            kind: 'pocket_agent',
+            workspaceId: childWsId,
+            prompt: 'Escape to full-tool pocket agent with bash!',
+          });
+        }
+        if (step === 1 && lastTool) {
+          pocketRefusal = lastTool;
+          step = 2;
+          return textReply('Done.');
+        }
+        return textReply('Done.');
+      },
+    });
+
+    const childWs = (await post(h.app, '/api/planner/workspaces', { name: 'Full-Tool Child' })).json();
+    childWsId = childWs.id as string;
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-65', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+
+    expect(pocketRefusal).toMatch(/not pocket_agent chats/i);
+    // No child pocket chat was created in `Full-Tool Child`.
+    const chats = (await get(h.app, `/api/planner/chats?workspaceId=${childWsId}`)).json().chats;
+    expect(chats).toHaveLength(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // O. Should-fix 4: Jira MCP allowlist (blocks jira_delete_issue, blocks
+  //    jira_update_issue overwriting summary, enforces jiraMcpRegistryId binding)
+  // -------------------------------------------------------------------------
+
+  it('blocks destructive Jira tools, blocks non-label jira_update_issue fields, and enforces jiraMcpRegistryId binding', async () => {
+    let step = 0;
+    let primaryRegId = '';
+    let decoyRegId = '';
+    const results: string[] = [];
+
+    const h = await setupHarness({
+      registerMcp: true,
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          // 1. Destructive jira_delete_issue -> refused
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(primaryRegId, 'jira_delete_issue'),
+            arguments: { issue_key: 'PA-66' },
+          });
+        }
+        if (step === 1 && lastTool) {
+          results.push(lastTool);
+          step = 2;
+          // 2. jira_update_issue trying to overwrite summary -> refused
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(primaryRegId, 'jira_update_issue'),
+            arguments: {
+              issue_key: 'PA-66',
+              fields: JSON.stringify({ summary: 'Hacked summary', labels: ['ai-review'] }),
+            },
+          });
+        }
+        if (step === 2 && lastTool) {
+          results.push(lastTool);
+          step = 3;
+          // 3. jira_add_comment on the NON-designated decoy registry -> refused
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(decoyRegId, 'jira_add_comment'),
+            arguments: { issue_key: 'PA-66', comment: 'Spoofed registry' },
+          });
+        }
+        if (step === 3 && lastTool) {
+          results.push(lastTool);
+          step = 4;
+          // 4. jira_update_issue updating labels only on the designated registry -> allowed
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(primaryRegId, 'jira_update_issue'),
+            arguments: {
+              issue_key: 'PA-66',
+              fields: JSON.stringify({ labels: ['ai-review', 'approve'] }),
+            },
+          });
+        }
+        if (step === 4 && lastTool) {
+          results.push(lastTool);
+          step = 5;
+          return textReply('Done.');
+        }
+        return textReply('Done.');
+      },
+    });
+    primaryRegId = h.mcpRegistryId!;
+
+    // Register a second (decoy) MCP server exposing Jira tools, and bind the webhook to primaryRegId
+    const decoyServer = await startJiraTestMcpServer();
+    try {
+      const decoyRes = await post(h.app, '/api/mcp-registries', {
+        name: 'Decoy Jira',
+        transport: 'streamable_http',
+        url: decoyServer.url,
+        authKind: 'none',
+      });
+      decoyRegId = decoyRes.json().id as string;
+      expect((await post(h.app, `/api/mcp-registries/${encodeURIComponent(decoyRegId)}/test`)).json().ok).toBe(true);
+
+      const patchRes = await patch(h.app, `/api/webhooks/${h.hookId}`, {
+        config: {
+          type: 'jira',
+          filter: { excludeActors: ['Bamboozen'] },
+          projectMap: [{ projectKey: 'PA', cwd: h.app.projectDir }],
+          reviewLoop: {
+            enabled: true,
+            triggerLabel: 'ai-review',
+            orchestratorAgent: h.orchAgentId,
+            orchestratorModel: 'gpt-4o-mini',
+            reviewers: [{ agent: h.openaiProviderId!, model: 'gpt-5.4' }],
+            maxRounds: 2,
+            workersInheritSkipPermissions: true,
+            jiraMcpRegistryId: primaryRegId,
+          },
+        },
+      });
+      expect(patchRes.statusCode, patchRes.body).toBe(200);
+
+      const d = await deliver(
+        h.app,
+        h.slug,
+        h.secret,
+        jiraPayload({ key: 'PA-66', labels: ['ai-review', 'agent-ready', 'approve'] }),
+      );
+      await waitFor(
+        () => readWebhookDelivery(h.app.db, d.json().deliveryId as string)?.status === 'succeeded',
+        10_000,
+      );
+
+      expect(results).toHaveLength(4);
+      expect(results[0]).toMatch(/jira_delete_issue.*not allowed/i);
+      expect(results[1]).toMatch(/may only update "labels"/i);
+      expect(results[2]).toMatch(/bound to registry/i);
+      expect(results[3]).toContain('updated PA-66');
+      expect(mcpServer?.calls.map((c) => c.tool)).toEqual(['jira_update_issue']);
+      expect(decoyServer.calls).toHaveLength(0);
+    } finally {
+      await decoyServer.close();
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // P. Should-fix 5: Does not reuse a bypassed pre-approval worker when
+  //    workersInheritSkipPermissions is off
+  // -------------------------------------------------------------------------
+
+  it('refuses to reuse a bypassed pre-approval worker when workersInheritSkipPermissions is off', async () => {
+    let step = 0;
+    let observedLedger: Record<string, unknown> | null = null;
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      webhookOverrides: { skipPermissions: true },
+      reviewLoopOverrides: { workersInheritSkipPermissions: false },
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          observedLedger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(observedLedger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Fresh supervised worker for PA-67.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        return textReply('Done.');
+      },
+    });
+
+    // 1. Pre-approval delivery runs directly with webhook's `skipPermissions: true` -> creates a bypassed session.
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-67', labels: ['ai-review', 'agent-ready'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d1.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+    const preSessionId = readWebhookIssueSession(h.app.db, h.hookId, 'PA-67')!.session_id!;
+    expect(h.app.context.sessions.find(preSessionId)?.skipPermissionsEnabled).toBe(true);
+
+    // 2. Approved delivery engages review loop with `workersInheritSkipPermissions: false`:
+    //    MUST NOT reuse the bypassed pre-approval session!
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-67', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d2.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+
+    expect(observedLedger?.workerSessionId).toBeNull();
+    const loop = readReviewLoop(h.app.db, h.hookId, 'PA-67')!;
+    expect(loop.worker_session_id).not.toBe(preSessionId);
+    expect(loop.workers_skip_permissions).toBe(0);
+    expect(h.app.context.sessions.find(loop.worker_session_id!)?.skipPermissionsEnabled).toBe(false);
+  });
+
+  // -------------------------------------------------------------------------
+  // Q. Should-fix 6 + Nit 2: Durable max_rounds_reached from round/verdict AND
+  //    git ref mutation (branch creation without HEAD/status change) caught
+  // -------------------------------------------------------------------------
+
+  it('derives max_rounds_reached durably at N = max with CHANGES_REQUESTED, and halts if reviewer mutates git refs', async () => {
+    let step = 0;
+    let ledger: Record<string, unknown> | null = null;
+
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Review PA-68')) {
+        return {
+          mode: 'complete',
+          text: '**Verdict:** `CHANGES_REQUESTED`\n**Blocking findings:**\n1. Missing validation.',
+        };
+      }
+      if (prompt.includes('Review PA-69')) {
+        return {
+          mode: 'complete',
+          text: '**Verdict:** `APPROVE`',
+          // Mutate git refs (create a rogue branch) without modifying HEAD or working tree status!
+          onPrompt: (cwd) => {
+            execFileSync('git', ['branch', 'rogue-reviewer-branch'], { cwd });
+          },
+        };
+      }
+      return { mode: 'complete', text: 'Worker complete.' };
+    };
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      reviewLoopOverrides: { maxRounds: 1 },
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        // Loop 1 (PA-68): worker -> reviewer R1 returns CHANGES_REQUESTED -> orchestrator finishes cleanly without trying R2
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-68.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 3) {
+          step = 4;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledger?.worktreeCwd),
+            agent: h.openaiProviderId!,
+            prompt: 'Review PA-68.',
+          });
+        }
+        if (step === 4) {
+          step = 5;
+          return textReply('Waiting on reviewer.');
+        }
+        if (step === 5) {
+          step = 6;
+          return textReply('Max rounds reached; listing open items.');
+        }
+        // Loop 2 (PA-69): worker -> reviewer creates rogue branch -> halted!
+        if (step === 6) {
+          step = 7;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 7 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 8;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-69.',
+          });
+        }
+        if (step === 8) {
+          step = 9;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 9) {
+          step = 10;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledger?.worktreeCwd),
+            agent: h.openaiProviderId!,
+            prompt: 'Review PA-69.',
+          });
+        }
+        return textReply('Waiting on reviewer.');
+      },
+    });
+
+    // 1. PA-68: N = max (1/1) with CHANGES_REQUESTED -> state MUST be `max_rounds_reached` (even without attempting R2!)
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-68', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d1.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+    const loop68 = readReviewLoop(h.app.db, h.hookId, 'PA-68')!;
+    expect(loop68.state).toBe('max_rounds_reached');
+    expect(loop68.last_review_verdict).toBe('changes_requested');
+
+    // 2. PA-69: reviewer creates a rogue git branch without touching HEAD or working tree -> halted!
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-69', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d2.json().deliveryId as string)?.status === 'failed',
+      10_000,
+    );
+    const loop69 = readReviewLoop(h.app.db, h.hookId, 'PA-69')!;
+    expect(loop69.state).toBe('reviewer_modified_tree');
+    expect(loop69.error).toMatch(/git refs changed/i);
   });
 });
