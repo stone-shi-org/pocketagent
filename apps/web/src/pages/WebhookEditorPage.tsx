@@ -3,6 +3,7 @@ import type {
   AgentInfo,
   BambooWebhookFilter,
   CronWorktreeMode,
+  JiraEpicOrchestrationConfig,
   JiraReviewLoopConfig,
   JiraWebhookFilter,
   PlannerModel,
@@ -26,9 +27,12 @@ import {
   BAMBOO_TEMPLATE_VARS,
   DEFAULT_BAMBOO_PROMPT_TEMPLATE,
   DEFAULT_ECHO_GRACE_SECONDS,
+  DEFAULT_EPIC_LINK_FIELD_ID,
   DEFAULT_JIRA_PROMPT_TEMPLATE,
   DEFAULT_REVIEW_LOOP_MAX_ROUNDS,
   DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
+  JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR,
+  JIRA_PROMPT_TEMPLATE_EPIC_REVIEW,
   JIRA_PROMPT_TEMPLATE_ORCHESTRATOR,
   JIRA_PROMPT_TEMPLATE_REVIEW,
   JIRA_PROMPT_TEMPLATES,
@@ -36,6 +40,7 @@ import {
   MAX_ECHO_GRACE_SECONDS,
   MAX_REVIEW_LOOP_MAX_ROUNDS,
   WEBHOOK_SLUG_RE,
+  epicOrchestrationActionBudget,
   inferModelFamily,
   jiraPresetForIssueType,
   parsePocketAgentId,
@@ -306,6 +311,26 @@ export function WebhookEditorPage({
   const [reviewLoopReviewPrompt, setReviewLoopReviewPrompt] = useState('');
   const [hadSavedReviewLoop, setHadSavedReviewLoop] = useState(false);
 
+  // ---- PA-200: Epic orchestration mode (Jira-only, applied to Epic type) ------
+  const [epicOrchEnabled, setEpicOrchEnabled] = useState(false);
+  const [epicOrchReviewTriggerLabel, setEpicOrchReviewTriggerLabel] = useState(
+    DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
+  );
+  const [epicOrchOrchestratorAgent, setEpicOrchOrchestratorAgent] = useState('');
+  const [epicOrchOrchestratorModel, setEpicOrchOrchestratorModel] = useState('');
+  const [epicOrchDefaultWorkerAgent, setEpicOrchDefaultWorkerAgent] = useState('');
+  const [epicOrchDefaultWorkerModel, setEpicOrchDefaultWorkerModel] = useState('');
+  const [epicOrchReviewers, setEpicOrchReviewers] = useState<
+    { id: string; agent: string; model: string }[]
+  >([]);
+  const [epicOrchMaxRounds, setEpicOrchMaxRounds] = useState(DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
+  const [epicOrchWorkersInheritSkipPermissions, setEpicOrchWorkersInheritSkipPermissions] =
+    useState(false);
+  const [epicOrchLinkFieldId, setEpicOrchLinkFieldId] = useState(DEFAULT_EPIC_LINK_FIELD_ID);
+  const [epicOrchOrchestratorPrompt, setEpicOrchOrchestratorPrompt] = useState('');
+  const [epicOrchReviewPrompt, setEpicOrchReviewPrompt] = useState('');
+  const [hadSavedEpicOrch, setHadSavedEpicOrch] = useState(false);
+
   const loadDeliveries = useCallback(async () => {
     if (isNew) return;
     try {
@@ -477,6 +502,34 @@ export function WebhookEditorPage({
         setReviewLoopReviewPrompt(rl.reviewPromptTemplate ?? '');
       } else {
         setHadSavedReviewLoop(false);
+      }
+      const eo = hook.config.epicOrchestration;
+      if (eo) {
+        setHadSavedEpicOrch(true);
+        setEpicOrchEnabled(eo.enabled);
+        setEpicOrchReviewTriggerLabel(eo.reviewTriggerLabel || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL);
+        setEpicOrchOrchestratorAgent(
+          eo.orchestratorAgent
+            ? (parsePocketAgentId(eo.orchestratorAgent) ?? eo.orchestratorAgent)
+            : '',
+        );
+        setEpicOrchOrchestratorModel(eo.orchestratorModel ?? '');
+        setEpicOrchDefaultWorkerAgent(eo.defaultWorkerAgent ?? '');
+        setEpicOrchDefaultWorkerModel(eo.defaultWorkerModel ?? '');
+        setEpicOrchReviewers(
+          (eo.reviewers ?? []).map((r) => ({
+            id: crypto.randomUUID(),
+            agent: r.agent,
+            model: r.model ?? '',
+          })),
+        );
+        setEpicOrchMaxRounds(eo.maxRounds ?? DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
+        setEpicOrchWorkersInheritSkipPermissions(eo.workersInheritSkipPermissions ?? false);
+        setEpicOrchLinkFieldId(eo.epicLinkFieldId || DEFAULT_EPIC_LINK_FIELD_ID);
+        setEpicOrchOrchestratorPrompt(eo.orchestratorPromptTemplate ?? '');
+        setEpicOrchReviewPrompt(eo.reviewPromptTemplate ?? '');
+      } else {
+        setHadSavedEpicOrch(false);
       }
     }
   }, [id, isNew, onApiError]);
@@ -813,6 +866,58 @@ export function WebhookEditorPage({
     reviewPromptTemplate: reviewLoopReviewPrompt.trim() || null,
   });
 
+  // ---- PA-200: Epic orchestration helpers -----------------------------------
+  const addEpicOrchReviewer = (): void => {
+    const defaultCandidate =
+      structuredAgents.find((a) => a.id !== (epicOrchDefaultWorkerAgent || agent))?.id ??
+      structuredAgents[0]?.id ??
+      'codex';
+    setEpicOrchReviewers((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), agent: defaultCandidate, model: '' },
+    ]);
+  };
+  const removeEpicOrchReviewer = (rowId: string): void => {
+    setEpicOrchReviewers((prev) => prev.filter((r) => r.id !== rowId));
+  };
+  const updateEpicOrchReviewer = (
+    rowId: string,
+    patch: Partial<{ agent: string; model: string }>,
+  ): void => {
+    setEpicOrchReviewers((prev) =>
+      prev.map((r) => (r.id === rowId ? { ...r, ...patch } : r)),
+    );
+  };
+  const moveEpicOrchReviewer = (index: number, delta: -1 | 1): void => {
+    setEpicOrchReviewers((prev) => {
+      const nextIndex = index + delta;
+      if (nextIndex < 0 || nextIndex >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      if (item) copy.splice(nextIndex, 0, item);
+      return copy;
+    });
+  };
+  const buildEpicOrchestrationPayload = (): JiraEpicOrchestrationConfig => ({
+    enabled: epicOrchEnabled,
+    reviewTriggerLabel: epicOrchReviewTriggerLabel.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
+    orchestratorAgent: epicOrchOrchestratorAgent.trim() || null,
+    orchestratorModel: epicOrchOrchestratorModel.trim() || null,
+    defaultWorkerAgent: epicOrchDefaultWorkerAgent.trim() || null,
+    defaultWorkerModel: epicOrchDefaultWorkerModel.trim() || null,
+    reviewers: epicOrchReviewers
+      .filter((r) => r.agent.trim() !== '')
+      .map((r) => ({
+        agent: r.agent.trim(),
+        model: r.model.trim() || null,
+      })),
+    maxRounds: Math.max(1, Math.min(MAX_REVIEW_LOOP_MAX_ROUNDS, epicOrchMaxRounds)),
+    workersInheritSkipPermissions: epicOrchWorkersInheritSkipPermissions,
+    epicLinkFieldId: epicOrchLinkFieldId.trim() || DEFAULT_EPIC_LINK_FIELD_ID,
+    orchestratorPromptTemplate: epicOrchOrchestratorPrompt.trim() || null,
+    reviewPromptTemplate: epicOrchReviewPrompt.trim() || null,
+  });
+
   const modelsForCodingAgent = (agentId: string) => {
     const info = agents.find((a) => a.id === agentId) ?? null;
     return (info?.staticModels ?? []).length > 0
@@ -1034,6 +1139,9 @@ export function WebhookEditorPage({
               projectMap: effectiveProjectMap,
               promptTemplateMap: effectivePromptTemplateMap,
               ...(reviewLoopEnabled || hadSavedReviewLoop ? { reviewLoop: buildReviewLoopPayload() } : {}),
+              ...(epicOrchEnabled || hadSavedEpicOrch
+                ? { epicOrchestration: buildEpicOrchestrationPayload() }
+                : {}),
             },
       authMode,
       cwd: topIsRemote ? cwd.trim() : cwd,
@@ -1295,7 +1403,14 @@ export function WebhookEditorPage({
     list.push(
       { id: 'section-agent-model', title: 'Agent & model', icon: 'code' },
       ...(type === 'jira'
-        ? [{ id: 'section-review-loop', title: 'Review loop', icon: 'code' as IconName }]
+        ? [
+            { id: 'section-review-loop', title: 'Review loop', icon: 'code' as IconName },
+            {
+              id: 'section-epic-orchestration',
+              title: 'Epic orchestration',
+              icon: 'code' as IconName,
+            },
+          ]
         : []),
       { id: 'section-approvals', title: 'Approvals', icon: 'shield' },
     );
@@ -1365,6 +1480,9 @@ export function WebhookEditorPage({
                 promptTemplateMap: effectivePromptTemplateMap,
                 ...(reviewLoopEnabled || hadSavedReviewLoop
                   ? { reviewLoop: buildReviewLoopPayload() }
+                  : {}),
+                ...(epicOrchEnabled || hadSavedEpicOrch
+                  ? { epicOrchestration: buildEpicOrchestrationPayload() }
                   : {}),
               },
         authMode,
@@ -1463,6 +1581,34 @@ export function WebhookEditorPage({
             setReviewLoopWorkersInheritSkipPermissions(rl.workersInheritSkipPermissions ?? false);
             setReviewLoopOrchestratorPrompt(rl.orchestratorPromptTemplate ?? '');
             setReviewLoopReviewPrompt(rl.reviewPromptTemplate ?? '');
+          }
+          if (imported.config.epicOrchestration) {
+            const eo = imported.config.epicOrchestration;
+            setHadSavedEpicOrch(true);
+            setEpicOrchEnabled(eo.enabled);
+            setEpicOrchReviewTriggerLabel(
+              eo.reviewTriggerLabel || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
+            );
+            setEpicOrchOrchestratorAgent(
+              eo.orchestratorAgent
+                ? (parsePocketAgentId(eo.orchestratorAgent) ?? eo.orchestratorAgent)
+                : '',
+            );
+            setEpicOrchOrchestratorModel(eo.orchestratorModel ?? '');
+            setEpicOrchDefaultWorkerAgent(eo.defaultWorkerAgent ?? '');
+            setEpicOrchDefaultWorkerModel(eo.defaultWorkerModel ?? '');
+            setEpicOrchReviewers(
+              (eo.reviewers ?? []).map((r) => ({
+                id: crypto.randomUUID(),
+                agent: r.agent,
+                model: r.model ?? '',
+              })),
+            );
+            setEpicOrchMaxRounds(eo.maxRounds ?? DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
+            setEpicOrchWorkersInheritSkipPermissions(eo.workersInheritSkipPermissions ?? false);
+            setEpicOrchLinkFieldId(eo.epicLinkFieldId || DEFAULT_EPIC_LINK_FIELD_ID);
+            setEpicOrchOrchestratorPrompt(eo.orchestratorPromptTemplate ?? '');
+            setEpicOrchReviewPrompt(eo.reviewPromptTemplate ?? '');
           }
         }
       }
@@ -3183,6 +3329,348 @@ export function WebhookEditorPage({
                       placeholder={JIRA_PROMPT_TEMPLATE_REVIEW}
                       disabled={busy}
                       onChange={(e) => setReviewLoopReviewPrompt(e.target.value)}
+                    />
+                  </div>
+                </details>
+              </>
+            )}
+          </SectionCard>
+        </div>
+      )}
+
+      {type === 'jira' && (
+        <div id="section-epic-orchestration">
+          <SectionCard title="Epic orchestration" icon="code">
+            <div className="settings-row">
+              <div className="settings-row-main">
+                <div className="settings-row-info">
+                  <label className="settings-row-label">Enable epic orchestration mode</label>
+                  <p className="transport-hint">
+                    Applied to the <code>Epic</code> issue type when an epic carries{' '}
+                    <code>agent-ready</code> and implementation approval. Before approval, the
+                    normal Epic planning template runs unchanged. After approval, one Pocket Agent
+                    orchestrator delivers the epic’s child tickets sequentially in dependency order
+                    inside a server-minted epic worktree, and runs an epic-wide review loop if the
+                    epic also carries{' '}
+                    <code>
+                      {epicOrchReviewTriggerLabel.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL}
+                    </code>
+                    .
+                  </p>
+                </div>
+                <div className="settings-row-control">
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={epicOrchEnabled}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setEpicOrchEnabled(e.target.checked);
+                        if (
+                          e.target.checked &&
+                          !epicOrchOrchestratorAgent &&
+                          pocketAgents.length > 0
+                        ) {
+                          setEpicOrchOrchestratorAgent(pocketAgents[0]!.id);
+                        }
+                      }}
+                    />
+                    <span className="switch-track" aria-hidden="true" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {epicOrchEnabled && (
+              <>
+                <SelectRowNative
+                  busy={busy}
+                  label="Orchestrator Pocket Agent"
+                  value={epicOrchOrchestratorAgent}
+                  options={[
+                    { value: '', label: 'Select a Pocket Agent…' },
+                    ...pocketAgents.map((w) => ({ value: w.id, label: w.name })),
+                    ...(epicOrchOrchestratorAgent !== '' &&
+                    !pocketAgents.some((w) => w.id === epicOrchOrchestratorAgent)
+                      ? [
+                          {
+                            value: epicOrchOrchestratorAgent,
+                            label: `${epicOrchOrchestratorAgent} (deleted)`,
+                          },
+                        ]
+                      : []),
+                  ]}
+                  help="Pocket Agent that sequences child workers and epic-wide review rounds. Its tool subset is restricted to subagent tools, epic ledger tools, Jira MCP, and read-only tools."
+                  onChange={setEpicOrchOrchestratorAgent}
+                />
+                <SelectRowNative
+                  busy={busy}
+                  label="Orchestrator model"
+                  value={resolvePlannerModelSelection(plannerModels, epicOrchOrchestratorModel)}
+                  options={buildPlannerModelSelectOptions(
+                    plannerModels,
+                    plannerProviders,
+                    "This Pocket Agent's default model",
+                    epicOrchOrchestratorModel,
+                  )}
+                  help="Optional planner model override for the epic orchestrator Pocket Agent."
+                  onChange={setEpicOrchOrchestratorModel}
+                />
+                <SelectRowNative
+                  busy={busy}
+                  label="Default worker agent"
+                  value={epicOrchDefaultWorkerAgent}
+                  options={[
+                    {
+                      value: '',
+                      label: !isPocketAgent
+                        ? `Use webhook agent (${selectedAgent?.displayName ?? agent})`
+                        : 'Select a coding agent…',
+                    },
+                    ...structuredAgents.map((a) => ({
+                      value: a.id,
+                      label: a.available ? a.displayName : `${a.displayName} (not installed)`,
+                    })),
+                  ]}
+                  help="Fallback coding agent when a child has neither agent: labels nor an agent requested in its description."
+                  onChange={setEpicOrchDefaultWorkerAgent}
+                />
+                <TextRow
+                  label="Default worker model"
+                  value={epicOrchDefaultWorkerModel}
+                  busy={busy}
+                  placeholder="agent default"
+                  help="Optional default worker model when a child specifies no model: label or description override."
+                  onChange={setEpicOrchDefaultWorkerModel}
+                />
+                <TextRow
+                  label="Epic Link field id"
+                  value={epicOrchLinkFieldId}
+                  busy={busy}
+                  placeholder={DEFAULT_EPIC_LINK_FIELD_ID}
+                  help="Jira field linking children to the epic (default parent; on Jira Data Center instances such as jira.local use customfield_10108)."
+                  onChange={setEpicOrchLinkFieldId}
+                />
+                <TextRow
+                  label="Epic review label"
+                  value={epicOrchReviewTriggerLabel}
+                  busy={busy}
+                  placeholder={DEFAULT_REVIEW_LOOP_TRIGGER_LABEL}
+                  help="When this label is present on an approved Epic, one read-only reviewer reviews the whole epic after all children finish."
+                  onChange={setEpicOrchReviewTriggerLabel}
+                />
+
+                <div className="settings-row settings-row-stacked">
+                  <div className="settings-row-info">
+                    <label className="settings-row-label">Reviewer list (priority order)</label>
+                    <p className="transport-hint">
+                      Used when the epic carries{' '}
+                      <code>
+                        {epicOrchReviewTriggerLabel.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL}
+                      </code>
+                      . Picks the first reviewer whose model family differs from the child workers’
+                      families; falls back to the first entry with a bold same-model-family warning
+                      if none differs.
+                    </p>
+                  </div>
+                  <div className="webhook-map-list">
+                    {epicOrchReviewers.map((row, idx) => {
+                      const rowModels = modelsForCodingAgent(row.agent);
+                      const rowInfo = agents.find((a) => a.id === row.agent) ?? null;
+                      const rowFamily = inferModelFamily(
+                        row.agent,
+                        row.model.trim() ||
+                          rowInfo?.defaultModel ||
+                          rowInfo?.staticModels?.[0]?.value ||
+                          null,
+                      );
+                      return (
+                        <div key={row.id} className="project-map-row">
+                          <span className="transport-hint mono" style={{ minWidth: '1.5rem' }}>
+                            #{idx + 1}
+                          </span>
+                          <select
+                            className="settings-select"
+                            aria-label={`Epic reviewer ${idx + 1} agent`}
+                            value={row.agent}
+                            disabled={busy}
+                            onChange={(e) =>
+                              updateEpicOrchReviewer(row.id, { agent: e.target.value })
+                            }
+                          >
+                            {structuredAgents.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                {a.displayName}
+                              </option>
+                            ))}
+                            {!structuredAgents.some((a) => a.id === row.agent) && (
+                              <option value={row.agent}>{row.agent}</option>
+                            )}
+                          </select>
+                          <input
+                            className="settings-input mono"
+                            type="text"
+                            aria-label={`Epic reviewer ${idx + 1} model`}
+                            list={`epic-orch-reviewer-models-${row.id}`}
+                            placeholder="agent default model"
+                            value={row.model}
+                            disabled={busy}
+                            onChange={(e) =>
+                              updateEpicOrchReviewer(row.id, { model: e.target.value })
+                            }
+                          />
+                          {rowModels.length > 0 && (
+                            <datalist id={`epic-orch-reviewer-models-${row.id}`}>
+                              {rowModels.map((m) => (
+                                <option key={m.value} value={m.value} />
+                              ))}
+                            </datalist>
+                          )}
+                          <span className="transport-hint mono" title="Inferred model family">
+                            {rowFamily}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busy || idx === 0}
+                            title="Move up"
+                            onClick={() => moveEpicOrchReviewer(idx, -1)}
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || idx === epicOrchReviewers.length - 1}
+                            title="Move down"
+                            onClick={() => moveEpicOrchReviewer(idx, 1)}
+                          >
+                            ↓
+                          </button>
+                          <button
+                            type="button"
+                            className="webhook-map-remove"
+                            disabled={busy}
+                            onClick={() => removeEpicOrchReviewer(row.id)}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      );
+                    })}
+                    <div>
+                      <button type="button" disabled={busy} onClick={addEpicOrchReviewer}>
+                        Add reviewer
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <NumberRow
+                  label="Max review rounds"
+                  value={epicOrchMaxRounds}
+                  min={1}
+                  max={MAX_REVIEW_LOOP_MAX_ROUNDS}
+                  step={1}
+                  help={`Server-enforced cap on epic-wide review rounds (default ${DEFAULT_REVIEW_LOOP_MAX_ROUNDS}). Action budget scales to children × (maxRounds + 1) × 2 (e.g. ${epicOrchestrationActionBudget(3, epicOrchMaxRounds)} actions for 3 children).`}
+                  busy={busy}
+                  onChange={setEpicOrchMaxRounds}
+                />
+
+                <div className="settings-row">
+                  <div className="settings-row-main">
+                    <div className="settings-row-info">
+                      <label className="settings-row-label">
+                        Workers inherit skip-permissions
+                      </label>
+                      <p className="transport-hint">
+                        {epicOrchWorkersInheritSkipPermissions
+                          ? 'Child workers and the epic reviewer inherit skip-permissions when this webhook also has Skip tool approvals enabled.'
+                          : 'Off by default. Child workers and the epic reviewer pause for human tool approvals in the browser, with no timeout.'}
+                      </p>
+                    </div>
+                    <div className="settings-row-control">
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={epicOrchWorkersInheritSkipPermissions}
+                          disabled={busy}
+                          onChange={(e) =>
+                            setEpicOrchWorkersInheritSkipPermissions(e.target.checked)
+                          }
+                        />
+                        <span className="switch-track" aria-hidden="true" />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+                {epicOrchWorkersInheritSkipPermissions && (
+                  <div className="webhook-danger-callout" role="note">
+                    <strong>Child workers and epic reviewer will run unattended</strong> whenever
+                    “Skip tool approvals” below is also enabled. Anyone who can approve an Epic in
+                    Jira can trigger shell and file edits inside the epic worktree across its child
+                    tickets. Keep the reviewer read-only check and narrow Jira filters enabled.
+                  </div>
+                )}
+
+                <details className="webhook-advanced-prompts">
+                  <summary className="transport-hint">
+                    Advanced: custom epic orchestrator &amp; review prompt templates
+                  </summary>
+                  <div className="settings-row settings-row-stacked">
+                    <div className="settings-row-main">
+                      <div className="settings-row-info">
+                        <label className="settings-row-label">
+                          Epic orchestrator prompt template
+                        </label>
+                        <p className="transport-hint">
+                          Leave blank to use the built-in{' '}
+                          <code>JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR</code> preset.
+                        </p>
+                      </div>
+                      {epicOrchOrchestratorPrompt.trim() !== '' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setEpicOrchOrchestratorPrompt('')}
+                        >
+                          Reset to preset
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      className="settings-input settings-textarea mono"
+                      rows={6}
+                      value={epicOrchOrchestratorPrompt}
+                      placeholder={JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR}
+                      disabled={busy}
+                      onChange={(e) => setEpicOrchOrchestratorPrompt(e.target.value)}
+                    />
+                  </div>
+                  <div className="settings-row settings-row-stacked">
+                    <div className="settings-row-main">
+                      <div className="settings-row-info">
+                        <label className="settings-row-label">Epic review prompt template</label>
+                        <p className="transport-hint">
+                          Leave blank to use the built-in{' '}
+                          <code>JIRA_PROMPT_TEMPLATE_EPIC_REVIEW</code> preset.
+                        </p>
+                      </div>
+                      {epicOrchReviewPrompt.trim() !== '' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setEpicOrchReviewPrompt('')}
+                        >
+                          Reset to preset
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      className="settings-input settings-textarea mono"
+                      rows={6}
+                      value={epicOrchReviewPrompt}
+                      placeholder={JIRA_PROMPT_TEMPLATE_EPIC_REVIEW}
+                      disabled={busy}
+                      onChange={(e) => setEpicOrchReviewPrompt(e.target.value)}
                     />
                   </div>
                 </details>

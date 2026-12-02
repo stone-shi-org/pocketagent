@@ -31,6 +31,7 @@ import type { PromptQueueService } from '../sessions/prompt-queue.js';
 import type { TelegramBridge } from '../telegram/bridge.js';
 import type { WebhookService } from '../webhooks/index.js';
 import type { ReviewLoopService } from '../webhooks/review-loop.js';
+import type { EpicOrchestrationService } from '../webhooks/epic-orchestration.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 
 /** Maximum automatic re-activations per logical turn before crash-loop protection stops resuming. */
@@ -108,6 +109,7 @@ export interface DurableTurnsOptions {
   plannerChats: PlannerChatService;
   webhooks: WebhookService;
   reviewLoops?: ReviewLoopService;
+  epicOrchestrations?: EpicOrchestrationService;
   cron: CronService;
   mcpWork: McpWorkService;
   telegramBridge: TelegramBridge;
@@ -573,10 +575,13 @@ export class DurableTurnsService {
     });
     this.opts.plannerChats.rearmTimersAtBoot(this.now());
 
-    // PA-198: keep deliveries belonging to live review loops alive across boot
-    // so `markStaleWebhookDeliveriesFailed` never kills a loop whose worker or
-    // reviewer (rather than Turn 1 of the orchestrator) was active at shutdown.
+    // PA-198 / PA-200: keep deliveries belonging to live review loops or epic
+    // orchestrations alive across boot so `markStaleWebhookDeliveriesFailed`
+    // never kills an orchestration whose worker or reviewer was active at shutdown.
     for (const id of this.opts.reviewLoops?.liveDeliveryIdsForBoot() ?? []) {
+      keepDeliveryIds.add(id);
+    }
+    for (const id of this.opts.epicOrchestrations?.liveDeliveryIdsForBoot() ?? []) {
       keepDeliveryIds.add(id);
     }
 
@@ -661,6 +666,7 @@ export class DurableTurnsService {
     this.opts.plannerChats.drainAllUnclaimedMailboxes();
     this.opts.plannerChats.resumeQueuedPrompts();
     this.opts.reviewLoops?.reconcileOrphanedLoopsAfterBoot();
+    this.opts.epicOrchestrations?.reconcileOrphanedOrchestrationsAfterBoot();
   }
 
   private schedulePump(): void {
@@ -1287,6 +1293,7 @@ export class DurableTurnsService {
       this.opts.webhooks.failDeliveryAtBoot(row.webhook_delivery_id, reason);
     }
     this.opts.reviewLoops?.onOrchestratorChatFailed(row.target_id, reason);
+    this.opts.epicOrchestrations?.onOrchestratorChatFailed(row.target_id, reason);
     if (row.cron_run_id) {
       this.pendingCronRunIds.delete(row.cron_run_id);
       this.opts.cron.detachResumedPocketChat(row.cron_run_id);

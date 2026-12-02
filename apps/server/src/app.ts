@@ -96,6 +96,7 @@ import { TelegramPollerService } from './telegram/poller.js';
 import { websocketRoutes } from './ws/index.js';
 import { WebhookService } from './webhooks/index.js';
 import { ReviewLoopService } from './webhooks/review-loop.js';
+import { EpicOrchestrationService } from './webhooks/epic-orchestration.js';
 import { PlannerWorkspaceRegistry } from './planner/workspaces.js';
 import {
   createPlannerWorkspaceStore,
@@ -828,6 +829,20 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
   plannerChats.attachReviewLoopService(reviewLoops);
 
+  // PA-200: epic orchestration ledger & lifecycle hooks.
+  const epicOrchestrations = new EpicOrchestrationService({
+    db,
+    sessions,
+    workspaces,
+    agents,
+    customClaudeProviders,
+    plannerWorkspaces,
+    plannerChats,
+    push,
+    logger: app.log,
+  });
+  plannerChats.attachEpicOrchestrationService(epicOrchestrations);
+
   const webhooks = new WebhookService({
     db,
     sessions,
@@ -847,6 +862,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     webhookRouting,
     remoteRuns,
     reviewLoops,
+    epicOrchestrations,
     logger: app.log,
   });
 
@@ -959,6 +975,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     plannerChats,
     webhooks,
     reviewLoops,
+    epicOrchestrations,
     cron,
     mcpWork,
     telegramBridge,
@@ -986,6 +1003,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   webhooks.setPendingTreeRootsProvider(() => durableTurns.reservedTreeRoots());
   webhooks.setSessionResumingChecker((id) => durableTurns.resumingSessionFor(id));
   reviewLoops.setSessionResumingChecker((id) => durableTurns.isResuming('session', id));
+  epicOrchestrations.setSessionResumingChecker((id) => durableTurns.isResuming('session', id));
   cron.setPendingReactivationChecker((id) => durableTurns.isCronRunPendingReactivation(id));
   plannerChats.setPendingReactivationChecker((id) => durableTurns.isResuming('planner_chat', id));
   plannerChats.setCancelResumingHandler((id, reason, opts) =>
@@ -1019,6 +1037,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     durableTurns,
     webhooks,
     reviewLoops,
+    epicOrchestrations,
     voiceTts,
     promptQueue,
     attachmentStaging,

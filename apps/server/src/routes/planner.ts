@@ -116,7 +116,13 @@ import {
 } from '../planner/codex-oauth.js';
 import { GEMINI_LIVE_WS_URL, GeminiLiveError } from '../planner/gemini-live.js';
 import { PlannerLlmClient, PlannerLlmError } from '../planner/llm-client.js';
-import { GET_REVIEW_LOOP_TOOL_NAME, PLANNER_TOOLS, postJsonToIntegration } from '../planner/tools.js';
+import {
+  GET_EPIC_LEDGER_TOOL_NAME,
+  GET_REVIEW_LOOP_TOOL_NAME,
+  PLANNER_TOOLS,
+  UPDATE_EPIC_LEDGER_TOOL_NAME,
+  postJsonToIntegration,
+} from '../planner/tools.js';
 import { SkillRegistryError, type SkillSummary } from '../planner/skills.js';
 import { auditConfigChange } from './shared.js';
 import { attachmentPrincipal, sendAttachmentError } from './attachments.js';
@@ -1564,7 +1570,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       (t) =>
         t.name !== LIST_MCP_TOOLS_NAME &&
         t.name !== CALL_MCP_TOOL_NAME &&
-        t.name !== GET_REVIEW_LOOP_TOOL_NAME,
+        t.name !== GET_REVIEW_LOOP_TOOL_NAME &&
+        t.name !== GET_EPIC_LEDGER_TOOL_NAME &&
+        t.name !== UPDATE_EPIC_LEDGER_TOOL_NAME,
     ).map((t) => ({
       name: t.name,
       description: t.description,

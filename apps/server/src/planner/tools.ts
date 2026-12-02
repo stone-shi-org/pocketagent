@@ -61,6 +61,7 @@ import { readWebhookDispatchSkipApprovals } from '../webhooks/routing-store.js';
 import type { WebhookService } from '../webhooks/index.js';
 import { WebhookServiceError } from '../webhooks/index.js';
 import type { ReviewLoopService } from '../webhooks/review-loop.js';
+import type { EpicOrchestrationService } from '../webhooks/epic-orchestration.js';
 import { resolveWebhookUpdatePatch } from '../routes/webhooks.js';
 import type { CronService } from '../cron/index.js';
 import { CronServiceError } from '../cron/index.js';
@@ -337,12 +338,18 @@ export interface PlannerToolDeps {
   notesLinks?: NotesLinkIndexService;
   /** PA-198: review-loop orchestration ledger and server-side guards. */
   reviewLoop?: ReviewLoopService | null;
+  /** PA-200: epic orchestration ledger and server-side guards. */
+  epicOrchestration?: EpicOrchestrationService | null;
   docWorkspaceId?: string | null;
   docWorkspacePath?: string | null;
 }
 
 /** PA-198: Read-only tool name exposing the current chat's review-loop ledger. */
 export const GET_REVIEW_LOOP_TOOL_NAME = 'get_review_loop';
+/** PA-200: Read-only tool name exposing the current chat's epic orchestration ledger. */
+export const GET_EPIC_LEDGER_TOOL_NAME = 'get_epic_ledger';
+/** PA-200: Ledger bookkeeping tool for recording epic child order, states, verdicts, and commits. */
+export const UPDATE_EPIC_LEDGER_TOOL_NAME = 'update_epic_ledger';
 
 /** See `PlannerToolDeps.telegram`'s own doc comment. */
 export interface PlannerTelegramDeps {
@@ -2904,6 +2911,172 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       return JSON.stringify(ledger);
     },
   },
+  {
+    name: GET_EPIC_LEDGER_TOOL_NAME,
+    description:
+      'Read the authoritative server-side orchestration ledger for this epic ' +
+      '(epic key, worktree path, branch name, reviewEnabled, epicLinkFieldId, ordered child tickets with states/worker session IDs/verdicts/commits/labels, ' +
+      'selected reviewer and model-family check, current round vs maxRounds, and scaled action budget). Always call this rather than relying on memory.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps) {
+      if (!deps.plannerChatId || !deps.epicOrchestration) {
+        return 'This chat is not orchestrating an epic.';
+      }
+      const ledger = deps.epicOrchestration.getLedgerForChat(deps.plannerChatId);
+      if (!ledger) {
+        return 'This chat is not orchestrating an epic.';
+      }
+      return JSON.stringify(ledger);
+    },
+  },
+  {
+    name: UPDATE_EPIC_LEDGER_TOOL_NAME,
+    description:
+      'Record the dependency-ordered child list (`setPlan`) and/or update per-child states, verdicts, commits, labels, or errors (`childUpdates`) ' +
+      'in the server-side epic orchestration ledger. Always call `setPlan` before dispatching any child or commenting on children so the action budget scales and PA-197 echo suppression covers every child.',
+    parameters: {
+      type: 'object',
+      properties: {
+        setPlan: {
+          type: 'array',
+          description: 'Ordered list of child tickets for this epic (dependency order first, then plan order).',
+          items: {
+            type: 'object',
+            properties: {
+              childKey: { type: 'string', description: 'Jira child key, e.g. "PA-201".' },
+              summary: { type: 'string', description: 'Child ticket summary.' },
+              dependsOn: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Child keys that block this child ("is blocked by").',
+              },
+              labels: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Labels currently on the child ticket (children with "agent-ready" are never dispatched).',
+              },
+              state: {
+                type: 'string',
+                enum: [
+                  'pending',
+                  'skipped_done',
+                  'skipped_agent_ready',
+                  'in_progress',
+                  'awaiting_worker',
+                  'in_review',
+                  'needs_changes',
+                  'complete',
+                  'blocked',
+                  'failed',
+                ],
+              },
+            },
+            required: ['childKey'],
+            additionalProperties: false,
+          },
+        },
+        childUpdates: {
+          type: 'array',
+          description: 'Per-child updates to state, lastVerdict, commits, labels, or error.',
+          items: {
+            type: 'object',
+            properties: {
+              childKey: { type: 'string', description: 'Jira child key, e.g. "PA-201".' },
+              state: {
+                type: 'string',
+                enum: [
+                  'pending',
+                  'skipped_done',
+                  'skipped_agent_ready',
+                  'in_progress',
+                  'awaiting_worker',
+                  'in_review',
+                  'needs_changes',
+                  'complete',
+                  'blocked',
+                  'failed',
+                ],
+              },
+              lastVerdict: {
+                type: ['string', 'null'],
+                enum: ['Complete', 'Needs changes', 'Not implemented', null],
+              },
+              commits: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              labels: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['childKey'],
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      if (!deps.plannerChatId || !deps.epicOrchestration) {
+        return 'This chat is not orchestrating an epic.';
+      }
+      const setPlan = Array.isArray(args.setPlan)
+        ? (args.setPlan as Array<{
+            childKey: string;
+            summary?: string | null;
+            dependsOn?: string[];
+            labels?: string[];
+            state?:
+              | 'pending'
+              | 'skipped_done'
+              | 'skipped_agent_ready'
+              | 'in_progress'
+              | 'awaiting_worker'
+              | 'in_review'
+              | 'needs_changes'
+              | 'complete'
+              | 'blocked'
+              | 'failed';
+          }>)
+        : undefined;
+      const childUpdates = Array.isArray(args.childUpdates)
+        ? (args.childUpdates as Array<{
+            childKey: string;
+            state?:
+              | 'pending'
+              | 'skipped_done'
+              | 'skipped_agent_ready'
+              | 'in_progress'
+              | 'awaiting_worker'
+              | 'in_review'
+              | 'needs_changes'
+              | 'complete'
+              | 'blocked'
+              | 'failed';
+            lastVerdict?: 'Complete' | 'Needs changes' | 'Not implemented' | null;
+            commits?: string[];
+            labels?: string[];
+            error?: string | null;
+          }>)
+        : undefined;
+      const res = deps.epicOrchestration.updateLedgerFromTool(deps.plannerChatId, {
+        ...(setPlan !== undefined ? { setPlan } : {}),
+        ...(childUpdates !== undefined ? { childUpdates } : {}),
+      });
+      if (!res.ok) return res.error;
+      return JSON.stringify(res.ledger);
+    },
+  },
 
   // ---- Mutating (PA-6 phase 4) — each goes through the approval gate --------
   {
@@ -2930,14 +3103,22 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const prompt = String(args.prompt ?? '').trim();
       if (!prompt) return 'No instruction text provided.';
 
-      // PA-198: enforce review-loop ledger guards (refuse reviewer sessions,
-      // halted `reviewer_modified_tree` loops, or exhausted loop budgets).
+      // PA-198 / PA-200: enforce review-loop or epic-orchestration ledger guards
+      // (refuse reviewer sessions, halted `reviewer_modified_tree` loops,
+      // exhausted budgets, `agent-ready` children, or unmet dependency rework).
       const reviewCheck =
         deps.plannerChatId && deps.reviewLoop
           ? deps.reviewLoop.beforeSendInstruction(deps.plannerChatId, sessionId)
           : null;
       if (reviewCheck !== null && !reviewCheck.ok) {
         return reviewCheck.error;
+      }
+      const epicCheck =
+        reviewCheck === null && deps.plannerChatId && deps.epicOrchestration
+          ? deps.epicOrchestration.beforeSendInstruction(deps.plannerChatId, sessionId)
+          : null;
+      if (epicCheck !== null && !epicCheck.ok) {
+        return epicCheck.error;
       }
 
       const info = deps.sessions.find(sessionId);
@@ -2980,6 +3161,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
               sessionId,
               info.agentSessionId ?? null,
             );
+          } else if (epicCheck !== null && deps.plannerChatId) {
+            deps.epicOrchestration?.afterSendInstruction(
+              deps.plannerChatId,
+              epicCheck.childKey,
+              sessionId,
+              info.agentSessionId ?? null,
+            );
           }
           if (deps.plannerChatId) {
             deps.subagents.trackCodingSubagent?.(sessionId, deps.plannerChatId);
@@ -3005,7 +3193,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return `Cannot resume session ${sessionId}: ${(err as Error).message}`;
       }
       try {
-        const resumeModel = reviewCheck?.model ?? info.model ?? null;
+        const resumeModel = reviewCheck?.model ?? epicCheck?.model ?? info.model ?? null;
+        const propagateSkipPermissions =
+          reviewCheck?.skipPermissions === true || epicCheck?.skipPermissions === true;
         const resumed = await deps.sessions.create({
           agent: info.agent,
           cwd,
@@ -3015,7 +3205,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           resumeAgentSessionId: info.agentSessionId,
           forkSession: false,
           ...(resumeModel ? { model: resumeModel } : {}),
-          ...(reviewCheck?.skipPermissions ? { skipPermissions: true } : {}),
+          ...(propagateSkipPermissions ? { skipPermissions: true } : {}),
           ...(deps.plannerChatId ? { plannerChatId: deps.plannerChatId } : {}),
         });
         if (resumed.transport !== 'structured') {
@@ -3031,6 +3221,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           if (reviewCheck !== null && deps.plannerChatId) {
             deps.reviewLoop?.afterSendInstruction(
               deps.plannerChatId,
+              resumed.id,
+              info.agentSessionId ?? null,
+            );
+          } else if (epicCheck !== null && deps.plannerChatId) {
+            deps.epicOrchestration?.afterSendInstruction(
+              deps.plannerChatId,
+              epicCheck.childKey,
               resumed.id,
               info.agentSessionId ?? null,
             );
@@ -3086,7 +3283,12 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           type: 'string',
           enum: ['worker', 'reviewer'],
           description:
-            'Optional role within a review-loop orchestration chat ("worker" or "reviewer").',
+            'Optional role within a review-loop or epic orchestration chat ("worker" or "reviewer").',
+        },
+        childKey: {
+          type: 'string',
+          description:
+            'Jira child ticket key (e.g. "PA-201") when starting a worker inside an epic orchestration chat.',
         },
         prompt: { type: 'string', description: 'The task to hand the subagent.' },
       },
@@ -3147,6 +3349,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const requestedModel = typeof args.model === 'string' && args.model.trim() !== '' ? args.model.trim() : null;
       const requestedRole =
         args.role === 'worker' || args.role === 'reviewer' ? args.role : undefined;
+      const requestedChildKey =
+        typeof args.childKey === 'string' && args.childKey.trim() !== ''
+          ? args.childKey.trim()
+          : undefined;
       if (!requestedPath || !agentId) return 'A coding-agent subagent needs both path and agent. Check list_subagents.';
       let cwd: string;
       try {
@@ -3157,9 +3363,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
 
       const treeRoot = treeRootOf(cwd);
 
-      // PA-198: server-enforced review-loop checks (maxRounds, action budget,
-      // worker dedup, read-only git baseline, same-family warning, explicit
-      // skipPermissions propagation).
+      // PA-198 / PA-200: server-enforced review-loop or epic-orchestration
+      // checks (maxRounds, scaled action budget, worker dedup, dependency
+      // order, `agent-ready` refusal, read-only git baseline, same-family
+      // warning, explicit skipPermissions propagation).
       const reviewCheck =
         deps.plannerChatId && deps.reviewLoop
           ? await deps.reviewLoop.beforeStartCodingSubagent(deps.plannerChatId, {
@@ -3174,11 +3381,31 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return reviewCheck.error;
       }
 
+      const epicCheck =
+        reviewCheck === null && deps.plannerChatId && deps.epicOrchestration
+          ? await deps.epicOrchestration.beforeStartCodingSubagent(deps.plannerChatId, {
+              role: requestedRole,
+              childKey: requestedChildKey,
+              cwd,
+              agent: agentId,
+              model: requestedModel,
+              prompt,
+            })
+          : null;
+      if (epicCheck !== null && !epicCheck.ok) {
+        return epicCheck.error;
+      }
+
+      const orchestrationCheck = reviewCheck ?? epicCheck;
+      const bypassSameTreeDedup =
+        reviewCheck?.effectiveRole === 'reviewer' || epicCheck?.bypassSameTreeDedup === true;
+
       // PA-74: Return existing live subagent session handle if this chat already
-      // started one in this working tree — EXCEPT when a review-loop orchestrator
-      // is explicitly starting a reviewer in the same worktree after an idle
-      // worker (one agent per tree is still enforced by `busyTreeRoots` below).
-      if (reviewCheck?.effectiveRole !== 'reviewer') {
+      // started one in this working tree — EXCEPT when a review-loop or epic
+      // orchestrator starts a reviewer or a different child's worker in the
+      // shared worktree after an idle session (one agent per tree is still
+      // strictly enforced by `busyTreeRoots` below).
+      if (!bypassSameTreeDedup) {
         const existing = deps.subagents.findLiveCodingSubagent ? deps.subagents.findLiveCodingSubagent(treeRoot) : null;
         if (existing) {
           return JSON.stringify({
@@ -3200,18 +3427,18 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         );
       }
 
-      // PA-198: clean up a previous round's idle reviewer session before spawning
-      // the next round's reviewer so review loops do not leak session slots.
-      if (reviewCheck?.terminateOldReviewerId) {
+      // PA-198 / PA-200: clean up a previous round's idle reviewer session before
+      // spawning the next round's reviewer so loops do not leak session slots.
+      if (orchestrationCheck?.terminateOldReviewerId) {
         try {
-          deps.sessions.terminate(reviewCheck.terminateOldReviewerId);
+          deps.sessions.terminate(orchestrationCheck.terminateOldReviewerId);
         } catch {
           // best-effort cleanup of prior idle reviewer
         }
       }
 
-      const finalModel = reviewCheck ? reviewCheck.model : requestedModel;
-      const finalPromptRaw = reviewCheck ? reviewCheck.prompt : prompt;
+      const finalModel = orchestrationCheck ? orchestrationCheck.model : requestedModel;
+      const finalPromptRaw = orchestrationCheck ? orchestrationCheck.prompt : prompt;
       const finalPromptWithTrailer = finalPromptRaw.includes(SUBAGENT_RESULT_TRAILER)
         ? finalPromptRaw
         : finalPromptRaw + SUBAGENT_RESULT_TRAILER;
@@ -3224,7 +3451,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           rows: 0,
           transport: 'structured',
           ...(finalModel ? { model: finalModel } : {}),
-          ...(reviewCheck?.skipPermissions ? { skipPermissions: true } : {}),
+          ...(orchestrationCheck?.skipPermissions ? { skipPermissions: true } : {}),
           ...(deps.plannerChatId ? { plannerChatId: deps.plannerChatId } : {}),
         });
         if (session.transport !== 'structured') {
@@ -3247,12 +3474,26 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             baseline: reviewCheck.baseline,
             reviewerFamily: reviewCheck.reviewerFamily,
           });
+        } else if (sent && epicCheck !== null && deps.plannerChatId) {
+          deps.epicOrchestration?.afterStartCodingSubagent(deps.plannerChatId, {
+            effectiveRole: epicCheck.effectiveRole,
+            childKey: epicCheck.childKey,
+            sessionId: session.id,
+            agentSessionId: session.agentSessionId ?? null,
+            agent: agentId,
+            model: finalModel,
+            baseline: epicCheck.baseline,
+            reviewerFamily: epicCheck.reviewerFamily,
+          });
         }
         return JSON.stringify({
           kind: 'coding_agent',
           id: session.id,
-          ...(reviewCheck ? { role: reviewCheck.effectiveRole } : {}),
-          ...(reviewCheck?.sameFamilyWarning ? { sameFamilyWarning: reviewCheck.sameFamilyWarning } : {}),
+          ...(orchestrationCheck ? { role: orchestrationCheck.effectiveRole } : {}),
+          ...(epicCheck?.childKey ? { childKey: epicCheck.childKey } : {}),
+          ...(orchestrationCheck?.sameFamilyWarning
+            ? { sameFamilyWarning: orchestrationCheck.sameFamilyWarning }
+            : {}),
           message: sent
             ? `Started session ${session.id} and sent it the task. Completion will be notified automatically; end your turn now.`
             : `Started session ${session.id}, but it ended before the task could be sent.`,
@@ -7161,6 +7402,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'list_sessions',
   'list_subagents',
   GET_REVIEW_LOOP_TOOL_NAME,
+  GET_EPIC_LEDGER_TOOL_NAME,
   'list_skills',
   'use_skill',
   'list_mcp_tools',

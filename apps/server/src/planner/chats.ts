@@ -150,7 +150,9 @@ import {
 } from './llm-client.js';
 import {
   BROWSER_ENDPOINT_TOOL,
+  GET_EPIC_LEDGER_TOOL_NAME,
   GET_REVIEW_LOOP_TOOL_NAME,
+  UPDATE_EPIC_LEDGER_TOOL_NAME,
   REQUEST_BROWSER_HELP_TOOL,
   MAX_SUBAGENT_SPAWN_DEPTH,
   MAX_SUBAGENT_SPAWNS_PER_TURN,
@@ -167,6 +169,7 @@ import {
   type SubagentChatStatus,
 } from './tools.js';
 import type { ReviewLoopService } from '../webhooks/review-loop.js';
+import type { EpicOrchestrationService } from '../webhooks/epic-orchestration.js';
 import { resolveLibreOfficeExecutable, type SheetRunnerLimits } from '../sheets/runner.js';
 import { SubagentSupervisor, type MailboxMessage } from './supervisor.js';
 import type { McpRegistryService } from './mcp/registry-service.js';
@@ -805,6 +808,12 @@ const ORCHESTRATOR_ALLOWED_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   CALL_MCP_TOOL_NAME,
 ]);
 
+/** PA-200: Epic orchestration chats additionally allow the internal ledger writer. */
+const EPIC_ORCHESTRATOR_ALLOWED_MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  ...ORCHESTRATOR_ALLOWED_MUTATING_TOOLS,
+  UPDATE_EPIC_LEDGER_TOOL_NAME,
+]);
+
 /** Folds one LLM call's usage (if the provider sent one) into the running
     total — accumulates rather than replaces, since a turn's tokens are the
     sum across every round trip it took. */
@@ -1001,6 +1010,8 @@ export class PlannerChatService {
   } | null = null;
   /** PA-198: review-loop orchestration service attached after construction. */
   private reviewLoops: ReviewLoopService | null = null;
+  /** PA-200: epic orchestration service attached after construction. */
+  private epicOrchestrations: EpicOrchestrationService | null = null;
   /** PA-198: terminal turn outcome captured in `finishTurn` and handed to `reviewLoops` in `drainNext` after `endTurn()`. */
   private readonly lastTurnOutcomeByChat = new Map<string, { isError: boolean; interrupted: boolean }>();
   /** PA-199 (Round 5 A2): listeners notified when Gemini Live ends on a chat so deferred boot resumes wake promptly. */
@@ -1460,9 +1471,29 @@ export class PlannerChatService {
   /** PA-198: attach the review-loop orchestration service after construction. */
   attachReviewLoopService(service: ReviewLoopService): void {
     this.reviewLoops = service;
-    this.supervisor.setBeforeDeliverCodingSubagent((parentChatId, sessionId, outcome) =>
-      service.onBeforeDeliverCodingSubagent(parentChatId, sessionId, outcome),
-    );
+    this.wireBeforeDeliverCodingSubagent();
+  }
+
+  /** PA-200: attach the epic orchestration service after construction. */
+  attachEpicOrchestrationService(service: EpicOrchestrationService): void {
+    this.epicOrchestrations = service;
+    this.wireBeforeDeliverCodingSubagent();
+  }
+
+  private wireBeforeDeliverCodingSubagent(): void {
+    this.supervisor.setBeforeDeliverCodingSubagent(async (parentChatId, sessionId, outcome) => {
+      if (this.epicOrchestrations?.isOrchestratorChat(parentChatId)) {
+        return this.epicOrchestrations.onBeforeDeliverCodingSubagent(
+          parentChatId,
+          sessionId,
+          outcome,
+        );
+      }
+      if (this.reviewLoops) {
+        return this.reviewLoops.onBeforeDeliverCodingSubagent(parentChatId, sessionId, outcome);
+      }
+      return { allowDelivery: true };
+    });
   }
 
   /** PA-198: server-internal sync of `skipToolApprovalsEnabled` when reusing an orchestrator chat. */
@@ -1783,6 +1814,10 @@ export class PlannerChatService {
           this.claimedMailboxTurnByChat.delete(chatId);
           completePlannerTurnAndCommitMailbox(this.opts.db, chatId, claimedTurnId);
           this.reviewLoops?.onOrchestratorTurnFinished(chatId, { isError: false, interrupted: true });
+          this.epicOrchestrations?.onOrchestratorTurnFinished(chatId, {
+            isError: false,
+            interrupted: true,
+          });
           this.drainNext(chatId);
         }
         stopped = true;
@@ -2093,6 +2128,7 @@ export class PlannerChatService {
     if (turnOutcome) {
       this.lastTurnOutcomeByChat.delete(chatId);
       this.reviewLoops?.onOrchestratorTurnFinished(chatId, turnOutcome);
+      this.epicOrchestrations?.onOrchestratorTurnFinished(chatId, turnOutcome);
     }
     if (!this.mailboxDrainInProgress.has(chatId)) {
       void this.drainMailbox(chatId);
@@ -2452,6 +2488,10 @@ export class PlannerChatService {
     this.mailboxDrainInProgress.delete(id);
     this.settleIdle(id);
     this.reviewLoops?.onOrchestratorChatFailed(id, 'The review-loop orchestrator chat was deleted.');
+    this.epicOrchestrations?.onOrchestratorChatFailed(
+      id,
+      'The epic orchestrator chat was deleted.',
+    );
     deleteChatReadMark(this.opts.db, 'planner', id);
     return deletePlannerChat(this.opts.db, id);
   }
@@ -2978,7 +3018,10 @@ export class PlannerChatService {
   private toolsFor(workspaceId: string | null, chatId?: string): readonly PlannerToolDefinition[] {
     const globalDisabled = readGlobalDisabledToolNames(this.opts.db);
     const agentDisabled = workspaceId ? readDisabledToolNames(this.opts.db, workspaceId) : EMPTY_DISABLED_SET;
-    const isOrchestrator = chatId !== undefined && (this.reviewLoops?.isOrchestratorChat(chatId) ?? false);
+    const isReviewOrchestrator =
+      chatId !== undefined && (this.reviewLoops?.isOrchestratorChat(chatId) ?? false);
+    const isEpicOrchestrator =
+      chatId !== undefined && (this.epicOrchestrations?.isOrchestratorChat(chatId) ?? false);
     // PA-37 round three: `list_mcp_tools`/`call_mcp_tool` are deliberately
     // exempt from the ordinary global/per-agent deny-list, even though they
     // are plain `PLANNER_TOOLS` entries like any other. They are the *only*
@@ -2995,23 +3038,39 @@ export class PlannerChatService {
     const exempt = (name: string): boolean =>
       name === LIST_MCP_TOOLS_NAME ||
       name === CALL_MCP_TOOL_NAME ||
-      (isOrchestrator && name === GET_REVIEW_LOOP_TOOL_NAME);
+      (isReviewOrchestrator && name === GET_REVIEW_LOOP_TOOL_NAME) ||
+      (isEpicOrchestrator &&
+        (name === GET_EPIC_LEDGER_TOOL_NAME || name === UPDATE_EPIC_LEDGER_TOOL_NAME));
     let tools =
       globalDisabled.size === 0 && agentDisabled.size === 0
         ? this.tools
         : this.tools.filter((t) => exempt(t.name) || (!globalDisabled.has(t.name) && !agentDisabled.has(t.name)));
 
-    // PA-198: `get_review_loop` exists only in review-loop orchestration chats,
-    // and orchestration chats are strictly restricted to subagent tools,
-    // Jira MCP tools (checked per call in `gateToolCall`), and read-only tools —
-    // never `bash` / `write_file` / file/code mutators — so a pre-approved
-    // orchestrator cannot touch code.
-    if (isOrchestrator) {
+    // PA-198 / PA-200: orchestration ledger tools exist ONLY in their
+    // respective orchestration chats, and orchestration chats are strictly
+    // restricted to subagent tools, Jira MCP tools (checked per call in
+    // `gateToolCall`), and read-only tools — never `bash` / `write_file` /
+    // file/code mutators — so a pre-approved orchestrator cannot touch code.
+    if (isEpicOrchestrator) {
       tools = tools.filter(
-        (t) => t.readOnly || ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(t.name),
+        (t) =>
+          t.name !== GET_REVIEW_LOOP_TOOL_NAME &&
+          (t.readOnly || EPIC_ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(t.name)),
+      );
+    } else if (isReviewOrchestrator) {
+      tools = tools.filter(
+        (t) =>
+          t.name !== GET_EPIC_LEDGER_TOOL_NAME &&
+          t.name !== UPDATE_EPIC_LEDGER_TOOL_NAME &&
+          (t.readOnly || ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(t.name)),
       );
     } else {
-      tools = tools.filter((t) => t.name !== GET_REVIEW_LOOP_TOOL_NAME);
+      tools = tools.filter(
+        (t) =>
+          t.name !== GET_REVIEW_LOOP_TOOL_NAME &&
+          t.name !== GET_EPIC_LEDGER_TOOL_NAME &&
+          t.name !== UPDATE_EPIC_LEDGER_TOOL_NAME,
+      );
     }
 
     // PA-37: `list_mcp_tools`/`call_mcp_tool` stand in for every MCP
@@ -3169,12 +3228,24 @@ export class PlannerChatService {
     if (name === LIST_MCP_TOOLS_NAME || name === CALL_MCP_TOOL_NAME) {
       return 'No MCP tools are currently enabled for this agent.';
     }
-    if (chatId && this.reviewLoops?.isOrchestratorChat(chatId)) {
+    if (chatId && this.epicOrchestrations?.isOrchestratorChat(chatId)) {
+      if (name === GET_REVIEW_LOOP_TOOL_NAME) {
+        return 'This chat is orchestrating an epic; use get_epic_ledger instead.';
+      }
+      if (!found.readOnly && !EPIC_ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(found.name)) {
+        return `Tool "${name}" is not available in epic orchestration chats (limited to subagent tools, epic ledger tools, Jira MCP, and read-only tools).`;
+      }
+    } else if (chatId && this.reviewLoops?.isOrchestratorChat(chatId)) {
+      if (name === GET_EPIC_LEDGER_TOOL_NAME || name === UPDATE_EPIC_LEDGER_TOOL_NAME) {
+        return 'This chat is orchestrating a single-ticket review loop; use get_review_loop instead.';
+      }
       if (!found.readOnly && !ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(found.name)) {
         return `Tool "${name}" is not available in review-loop orchestration chats (limited to subagent tools, Jira MCP, and read-only tools).`;
       }
     } else if (name === GET_REVIEW_LOOP_TOOL_NAME) {
       return 'This chat is not orchestrating a review loop.';
+    } else if (name === GET_EPIC_LEDGER_TOOL_NAME || name === UPDATE_EPIC_LEDGER_TOOL_NAME) {
+      return 'This chat is not orchestrating an epic.';
     }
     if (readGlobalDisabledToolNames(this.opts.db).has(name)) return `Tool "${name}" is disabled globally.`;
     return `Tool "${name}" is disabled for this agent.`;
@@ -4592,10 +4663,22 @@ export class PlannerChatService {
     // underlying MCP tool it names, never in the wrapper's own static
     // `readOnly` — see `effectiveMcpToolIdentity`'s own doc comment.
     const mcpIdentity = this.effectiveMcpToolIdentity(chat.workspaceId, call);
-    // PA-198: in a review-loop orchestration chat, `call_mcp_tool` is limited
-    // to read-only MCP tools and Jira MCP tools so a pre-approved orchestrator
-    // cannot invoke arbitrary mutating MCP tools (e.g. coding/deploy/shell MCPs).
-    if (call.function.name === CALL_MCP_TOOL_NAME && this.reviewLoops?.isOrchestratorChat(chat.id)) {
+    // PA-200: `update_epic_ledger` is internal SQLite orchestration bookkeeping
+    // with no file, shell, or external side effects; run it directly inside
+    // epic orchestration chats without blocking on tool approval prompts.
+    if (
+      call.function.name === UPDATE_EPIC_LEDGER_TOOL_NAME &&
+      this.epicOrchestrations?.isOrchestratorChat(chat.id)
+    ) {
+      return { kind: 'run', tool };
+    }
+    // PA-198 / PA-200: in an orchestration chat (review loop or epic),
+    // `call_mcp_tool` is limited to read-only MCP tools and Jira MCP tools so
+    // a pre-approved orchestrator cannot invoke arbitrary mutating MCP tools.
+    const isAnyOrchestratorChat =
+      (this.reviewLoops?.isOrchestratorChat(chat.id) ?? false) ||
+      (this.epicOrchestrations?.isOrchestratorChat(chat.id) ?? false);
+    if (call.function.name === CALL_MCP_TOOL_NAME && isAnyOrchestratorChat) {
       const args = safeParseArgs(call.function.arguments);
       const requested = typeof args.tool === 'string' ? args.tool.trim() : '';
       const resolved = requested ? this.opts.mcpRegistry.resolveTool(requested) : null;
@@ -4606,7 +4689,7 @@ export class PlannerChatService {
         return {
           kind: 'unavailable',
           message:
-            'Refusing: review-loop orchestration chats are limited to subagent tools, Jira MCP tools, and read-only tools.',
+            'Refusing: orchestration chats are limited to subagent tools, Jira MCP tools, and read-only tools.',
         };
       }
     }
@@ -5189,6 +5272,7 @@ export class PlannerChatService {
       webhooks: this.runServices?.webhooks ?? null,
       cron: this.runServices?.cron ?? null,
       reviewLoop: this.reviewLoops,
+      epicOrchestration: this.epicOrchestrations,
       ...(this.sessionBootGateHooks
         ? {
             resumingSessionFor: this.sessionBootGateHooks.resumingSessionFor,
@@ -5209,6 +5293,7 @@ export class PlannerChatService {
         spawnsThisTurn: () => this.spawnsThisTurnForChat(chat.id),
         recordAction: () => {
           if (this.reviewLoops?.recordActionForChat(chat.id)) return;
+          if (this.epicOrchestrations?.recordActionForChat(chat.id)) return;
           if (this.isWakeTurnActive(chat.id)) {
             const budget = this.wakeActionBudgetByChat.get(chat.id) ?? 0;
             this.wakeActionBudgetByChat.set(chat.id, Math.max(0, budget - 1));
@@ -5217,6 +5302,7 @@ export class PlannerChatService {
         recordSpawn: () => {
           this.recordSpawnForChat(chat.id);
           if (this.reviewLoops?.recordActionForChat(chat.id)) return;
+          if (this.epicOrchestrations?.recordActionForChat(chat.id)) return;
           if (this.isWakeTurnActive(chat.id)) {
             const budget = this.wakeActionBudgetByChat.get(chat.id) ?? 0;
             this.wakeActionBudgetByChat.set(chat.id, Math.max(0, budget - 1));
@@ -5232,6 +5318,16 @@ export class PlannerChatService {
               );
             }
             return loopBudget.exhausted;
+          }
+          const epicBudget = this.epicOrchestrations?.checkActionBudgetForChat(chat.id);
+          if (epicBudget !== null && epicBudget !== undefined) {
+            if (epicBudget.exhausted) {
+              this.opts.logger?.warn?.(
+                { chatId: chat.id, reason: epicBudget.reason },
+                'epic-orchestration subagent action budget exhausted',
+              );
+            }
+            return epicBudget.exhausted;
           }
           if (this.isWakeTurnActive(chat.id)) {
             const budget = this.wakeActionBudgetByChat.get(chat.id) ?? 0;

@@ -685,6 +685,126 @@ You are the Pocket Agent orchestrator driving the coding → review → rework l
 
 ${MCP_ATLASSIAN_UPLOAD_INSTRUCTIONS}`;
 
+/**
+ * PA-200: Default read-only reviewer prompt preset for an epic-wide review
+ * round. Reviews every child ticket's commits against its acceptance criteria
+ * and the epic plan plus cross-ticket interactions, assigns each finding to
+ * exactly one child (or lists unowned findings on the epic for a human), and
+ * strictly never edits, commits, or pushes.
+ */
+export const JIRA_PROMPT_TEMPLATE_EPIC_REVIEW = `Epic-wide review request for Jira epic {{issue.key}} ({{event}}).
+
+Issue:        {{issue.key}}
+Project:      {{issue.project}} ({{issue.projectKey}})
+Type:         {{issue.type}}   Status: {{issue.status}}   Priority: {{issue.priority}}
+Assignee:     {{issue.assignee}}
+Reporter:     {{issue.reporter}}
+Labels:       {{issue.labels}}
+
+Latest activity:
+{{change.headline}}
+
+Summary:
+{{issue.summary}}
+
+Description:
+{{issue.description}}
+
+Comment:
+{{comment.body}}
+
+Epic Review Instructions:
+You are a read-only code reviewer evaluating the entire epic {{issue.key}} on its epic worktree branch.
+1. STRICT READ-ONLY RULE: NEVER edit, create, delete, or format any file in the working tree, and NEVER commit, amend, rebase, reset, stash, or push. The server verifies \`HEAD\` and \`git status --porcelain\` before and after your run and immediately halts epic orchestration if either changes.
+2. Inspect the epic branch diff against the base branch (e.g. \`git diff main...HEAD\` or \`git diff master...HEAD\`, and \`git log --oneline -n 50\`) and find each child's commits (commits carry \`[CHILD-KEY]\` in the commit message). On Round 2+, focus on changed children plus cross-ticket regressions.
+3. Evaluate every child ticket's commits against its acceptance criteria and the epic plan, AND check cross-ticket interactions, integration boundaries, shared types/schemas, and tests across the stack.
+4. Assign each child exactly one verdict: \`Complete\`, \`Needs changes\`, or \`Not implemented\`.
+5. OWNERSHIP OF CROSS-TICKET FINDINGS:
+   - Every actionable finding MUST be assigned to **exactly one** child key — the child whose code must change.
+   - If a finding fits no existing child, list it under **Unowned / Human Follow-up** on the epic report. Never suggest creating new child tickets automatically.
+6. Report your review clearly in this structure:
+   - **Per-child verdicts:** one line per child: \`- <CHILD-KEY>: <Complete | Needs changes | Not implemented> — commits: <hashes> — <brief note>\`
+   - **Per-child findings:** for each \`Needs changes\` / \`Not implemented\` child, numbered blocking findings with file paths, line references, root cause, and required fix.
+   - **Cross-cutting / Unowned findings:** any cross-ticket observations or human-only follow-ups (or "None").
+7. If this is a same-model-family review, you MUST open your response with the exact bold warning line provided by the orchestrator.`;
+
+/**
+ * PA-200: Default orchestrator prompt preset for the Pocket Agent driving
+ * epic orchestration (dependency-ordered child delivery + optional epic-wide
+ * review loop).
+ *
+ * The server attaches the authoritative epic context (worktree path, branch,
+ * default worker, reviewer list, `reviewEnabled`, `epicLinkFieldId`,
+ * `round`/`maxRounds`, action budget) outside the untrusted Jira fence, and
+ * the orchestrator reads/updates the live ledger via \`get_epic_ledger\` and
+ * \`update_epic_ledger\`.
+ */
+export const JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR = `A Jira epic orchestration event arrived: {{event}}.
+
+Issue:        {{issue.key}}
+Project:      {{issue.project}} ({{issue.projectKey}})
+Type:         {{issue.type}}   Status: {{issue.status}}   Priority: {{issue.priority}}
+Assignee:     {{issue.assignee}}
+Reporter:     {{issue.reporter}}
+Updated By:   {{user.displayName}}
+Labels:       {{issue.labels}}
+Changed:      {{changelog.fields}}
+
+Latest activity:
+{{change.headline}}
+
+Changes:
+{{changelog.summary}}
+
+Summary:
+{{issue.summary}}
+
+Description:
+{{issue.description}}
+
+Comment:
+{{comment.body}}
+
+Epic Orchestrator Workflow Instructions:
+You are the Pocket Agent orchestrator delivering epic {{issue.key}} through its child tickets in the server-prepared epic worktree. Do NOT edit code yourself; delegate implementation to coding worker subagents and (when \`reviewEnabled\` is true) epic-wide code review to one read-only reviewer subagent.
+
+1. Read the Ledger First:
+   - Always call \`get_epic_ledger\` first to read the authoritative \`epicKey\`, \`worktreeCwd\`, \`branchName\`, \`reviewEnabled\`, \`epicLinkFieldId\`, \`defaultWorkerAgent\`, \`defaultWorkerModel\`, \`selectedReviewer\`, \`configuredReviewers\`, \`round\`, \`maxRounds\`, \`actionsUsed\` / \`maxActions\`, \`state\`, and \`children\`. Never rely on memory for session IDs, order, or round numbers (this chat may be compacted or restarted).
+2. Plan the Order (if \`children\` is empty):
+   - List the epic's children with \`jira_search\` using JQL \`"Epic Link" = {{issue.key}} OR parent = {{issue.key}}\` (the epic link field on this Jira instance is \`epicLinkFieldId\` from the ledger). Inspect each child's status, labels, summary, description, and issue links (\`"is blocked by"\`).
+   - Sort children topologically by \`"is blocked by"\` dependencies, breaking ties by the epic plan's order.
+   - Children already Done / Closed / Resolved MUST be recorded with \`state: "skipped_done"\` and skipped.
+   - **CRITICAL — \`agent-ready\` guard:** Children MUST NOT carry \`agent-ready\` in epic orchestration mode. If a child carries \`agent-ready\`, record its labels and \`state: "skipped_agent_ready"\`, NEVER dispatch it, and report on both the child and the epic why it was skipped (otherwise a webhook-driven agent and a worker would run on the same child).
+   - Call \`update_epic_ledger\` with \`setPlan\` to record the ordered child list (including \`dependsOn\`, \`labels\`, \`summary\`, \`state\`) BEFORE dispatching any worker or posting comments on children. This scales the server action budget to \`children × (maxRounds + 1) × 2\` and activates PA-197 echo suppression for every child.
+3. Dispatch One Child at a Time (one agent per working tree):
+   - Pick the next \`pending\` child whose \`dependsOn\` dependencies are all finished (\`in_review\`, \`complete\`, or \`skipped_done\`).
+   - Choose the worker's agent/model in this precedence order:
+     1. the child's \`agent:\` / \`model:\` labels;
+     2. else what the child's description requests in natural language;
+     3. else the epic's \`defaultWorkerAgent\` / \`defaultWorkerModel\`.
+   - Transition the child to **In Progress** (\`jira_get_transitions\` + \`jira_transition_issue\`) and post a brief comment on the child that work started under {{issue.key}}.
+   - Start the worker with \`start_subagent_session\` (\`kind: "coding_agent"\`, \`role: "worker"\`, \`childKey: "<CHILD-KEY>"\`, \`path: <worktreeCwd>\`, \`agent\`, and optional \`model\`). Give the worker the child's description and execution instructions: implement, run tests, commit with \`[<CHILD-KEY>]\` in the commit message on the current epic branch (do NOT push or switch branches), and post a Summary of Changes comment (commit hash, files modified, verification results) on the child. Tell the worker NOT to transition the child to In Review — you handle Jira status transitions.
+   - End your turn immediately after starting the worker; its completion wakes you automatically via the mailbox.
+4. Wait & Advance (on each worker completion):
+   - Call \`get_epic_ledger\` to inspect the child's updated state and commits.
+   - **If the worker succeeded:** update the child to \`state: "in_review"\` via \`update_epic_ledger\`, transition the child to **In Review** in Jira, and dispatch the next ready child.
+   - **If a worker failed or stopped on an unanswered approval:** update the child to \`state: "failed"\` (or \`"blocked"\`) with \`error\`, report the failure/block on BOTH the child and the epic {{issue.key}}. Children that depend on it must wait (mark them \`state: "blocked"\`), while independent children continue.
+5. Once All Dispatchable Children Are Done:
+   - **If \`reviewEnabled\` is false (no \`ai-review\` on the epic):**
+     - Post an epic summary on {{issue.key}} (each child → commits and status/verdict, plus any skipped/failed items).
+     - Transition {{issue.key}} to **In Review** and remove the \`agent-ready\` label from {{issue.key}}.
+     - End your turn without starting further subagents.
+   - **If \`reviewEnabled\` is true (\`ai-review\` on the epic):**
+     - Call \`get_epic_ledger\` to confirm \`round < maxRounds\` and read \`selectedReviewer\` (\`agent\`, \`model\`, \`sameFamily\`, \`sameFamilyWarning\`).
+     - Start ONE read-only reviewer in the epic worktree via \`start_subagent_session\` (\`kind: "coding_agent"\`, \`role: "reviewer"\`, \`path: <worktreeCwd>\`, \`agent: <selectedReviewer.agent>\`, and optional \`model\`). Include all children's keys, summaries, acceptance criteria, commits, and the epic review instructions (and on Round 2+, tell the reviewer to focus on changed children plus regressions). End your turn immediately.
+     - When the reviewer finishes:
+       - Update each child's \`lastVerdict\` (\`Complete\` / \`Needs changes\` / \`Not implemented\`) and \`state\` (\`complete\` or \`needs_changes\`) via \`update_epic_ledger\`.
+       - Post the review report on {{issue.key}} labelled \`Round <round>/<maxRounds>\` (one line per child + cross-cutting/unowned findings, preserving any \`sameFamilyWarning\` opening line verbatim), and post each child's specific findings on that child. Never create new child tickets automatically.
+       - If every reviewable child is \`Complete\` OR \`round >= maxRounds\`: post the final epic summary on {{issue.key}} (child → commits, verdict, plus any remaining open or unowned items), transition {{issue.key}} to **In Review**, remove \`agent-ready\` from {{issue.key}} (keeping \`ai-review\`), and end without starting further subagents.
+       - Otherwise (one or more children are \`Needs changes\` / \`Not implemented\` and \`round < maxRounds\`): send each child's findings to **that child's previous worker session** (\`workerSessionId\` from \`get_epic_ledger\`) via \`send_instruction\`, in dependency order, one at a time (ending your turn after each). When all rework children finish, start review round \`round + 1\`.
+
+${MCP_ATLASSIAN_UPLOAD_INSTRUCTIONS}`;
+
 export interface JiraPromptTemplatePreset {
   id: string;
   name: string;

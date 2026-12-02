@@ -47,6 +47,16 @@ export function reviewLoopActionBudget(maxRounds: number): number {
 }
 
 /**
+ * Compute the server-enforced subagent action budget for an epic orchestration
+ * run: `children × (maxRounds + 1) × 2` (PA-200).
+ */
+export function epicOrchestrationActionBudget(childCount: number, maxRounds: number): number {
+  const clampedChildren = Math.max(1, Math.floor(childCount));
+  const clampedRounds = Math.max(1, Math.floor(maxRounds));
+  return clampedChildren * (clampedRounds + 1) * 2;
+}
+
+/**
  * Format an agent + optional model into a concise label for warnings and logs,
  * e.g. `claude (claude-sonnet-4-6)` or `codex`.
  */
@@ -271,5 +281,90 @@ export function selectReviewLoopReviewer(
     workerFamily,
     sameFamily: true,
     sameFamilyWarning: sameModelFamilyWarning(reviewerLabel, workerLabel),
+  };
+}
+
+/**
+ * Pick one epic-wide reviewer across all child workers that ran in an epic
+ * (PA-200), applying PA-198's cross-family rule and bold-warning fallback:
+ * - First entry in `reviewers` whose inferred model family differs from EVERY
+ *   participating worker's family (and is not `'unknown'` when any worker is
+ *   `'unknown'`).
+ * - If no entry differs from all workers, falls back to the first entry and
+ *   marks `sameFamily: true` with the bold warning naming the matching
+ *   worker(s).
+ * - Returns `null` only if `reviewers` is empty.
+ */
+export function selectEpicReviewer(
+  workers: readonly ReviewLoopParticipant[],
+  reviewers: readonly ReviewLoopParticipant[],
+): SelectedReviewLoopReviewer | null {
+  if (reviewers.length === 0) return null;
+  if (workers.length === 1) {
+    return selectReviewLoopReviewer(workers[0]!, reviewers);
+  }
+
+  const resolvedWorkers = workers.map((w) => {
+    const effModel = w.effectiveModel ?? w.model ?? null;
+    const family = inferModelFamily(w.agent, effModel);
+    const label = formatAgentModelLabel(w.agent, w.model ?? effModel);
+    return { family, label };
+  });
+  const workerFamilies = new Set(resolvedWorkers.map((w) => w.family));
+  const combinedWorkerFamily =
+    workerFamilies.size === 0 ? 'unknown' : [...workerFamilies].join('+');
+
+  const candidates = reviewers.map((r) => {
+    const effModel = r.effectiveModel ?? r.model ?? null;
+    const family = inferModelFamily(r.agent, effModel);
+    return {
+      agent: r.agent,
+      model: r.model ?? null,
+      effectiveModel: effModel,
+      family,
+    };
+  });
+
+  const different = candidates.find(
+    (c) =>
+      !workerFamilies.has(c.family) &&
+      !(c.family === 'unknown' && workerFamilies.has('unknown')),
+  );
+  if (different) {
+    return {
+      agent: different.agent,
+      model: different.model,
+      effectiveModel: different.effectiveModel,
+      family: different.family,
+      workerFamily: combinedWorkerFamily,
+      sameFamily: false,
+      sameFamilyWarning: null,
+    };
+  }
+
+  const fallback = candidates[0]!;
+  const reviewerLabel = formatAgentModelLabel(
+    fallback.agent,
+    fallback.model ?? fallback.effectiveModel,
+  );
+  const matchingLabels = [
+    ...new Set(
+      resolvedWorkers
+        .filter((w) => w.family === fallback.family)
+        .map((w) => w.label),
+    ),
+  ];
+  const workerLabels =
+    matchingLabels.length > 0
+      ? matchingLabels.join(', ')
+      : [...new Set(resolvedWorkers.map((w) => w.label))].join(', ') || 'worker';
+  return {
+    agent: fallback.agent,
+    model: fallback.model,
+    effectiveModel: fallback.effectiveModel,
+    family: fallback.family,
+    workerFamily: combinedWorkerFamily,
+    sameFamily: true,
+    sameFamilyWarning: sameModelFamilyWarning(reviewerLabel, workerLabels),
   };
 }

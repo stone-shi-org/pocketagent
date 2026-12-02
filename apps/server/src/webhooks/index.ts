@@ -3,6 +3,7 @@ import type {
   BambooPlanMapEntry,
   BambooPromptTemplateMapEntry,
   BambooWebhookFilter,
+  JiraEpicOrchestrationConfig,
   JiraProjectMapEntry,
   JiraPromptTemplateMapEntry,
   JiraReviewLoopConfig,
@@ -67,6 +68,7 @@ import {
   readActiveWebhookDeliveries,
   readAgentDefaults,
   readLastRunAgentForIssue,
+  readEpicOrchestration,
   readLastSettledWebhookDeliveryAtForIssue,
   readOpenWebhookDeliveriesForIssue,
   readQueuedWebhookDeliveries,
@@ -106,6 +108,13 @@ import {
   shouldEngageReviewLoop,
   type ReviewLoopService,
 } from './review-loop.js';
+import {
+  buildEpicOrchestratorPrompt,
+  mintEpicBranchName,
+  parseEpicOrchestrationConfig,
+  shouldEngageEpicOrchestration,
+  type EpicOrchestrationService,
+} from './epic-orchestration.js';
 import type { AgentRegistry } from '../agents/registry.js';
 import type { CustomClaudeProviderStore } from '../agents/custom-providers-store.js';
 import { safeTokenEqual } from '../auth/index.js';
@@ -285,6 +294,8 @@ export interface WebhookServiceOptions {
   remoteRuns?: RemoteRunExecutor;
   /** PA-198: single-ticket coding → review → rework orchestration service. */
   reviewLoops?: ReviewLoopService;
+  /** PA-200: epic orchestration service (dependency-ordered children + optional epic-wide review). */
+  epicOrchestrations?: EpicOrchestrationService;
   logger?: {
     info: (o: object, m?: string) => void;
     warn: (o: object, m?: string) => void;
@@ -330,6 +341,7 @@ export type WebhookSpec =
       projectMap: JiraProjectMapEntry[];
       promptTemplateMap?: JiraPromptTemplateMapEntry[];
       reviewLoop?: JiraReviewLoopConfig | null;
+      epicOrchestration?: JiraEpicOrchestrationConfig | null;
     })
   | (WebhookSpecCommon & {
       type: 'bamboo';
@@ -343,6 +355,7 @@ interface WebhookSpecConfigPatch {
   routeMap?: JiraProjectMapEntry[] | BambooPlanMapEntry[];
   promptTemplateMap?: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[];
   reviewLoop?: JiraReviewLoopConfig | null;
+  epicOrchestration?: JiraEpicOrchestrationConfig | null;
 }
 
 /** What the delivery route needs back to answer the request. */
@@ -413,6 +426,21 @@ interface FrozenRun {
           title: string;
           skipPermissions: boolean;
           reviewLoop: JiraReviewLoopConfig;
+        };
+      }
+    | {
+        kind: 'epic-orchestration';
+        run: {
+          orchestratorWorkspaceId: string;
+          orchestratorModel: string | null;
+          defaultWorkerAgent: string;
+          defaultWorkerModel: string | null;
+          worktreeCwd: string;
+          branchName: string;
+          reviewEnabled: boolean;
+          title: string;
+          skipPermissions: boolean;
+          epicConfig: JiraEpicOrchestrationConfig;
         };
       };
   /**
@@ -487,6 +515,9 @@ export class WebhookService {
     });
     this.queue.register(this.queueStore);
     opts.reviewLoops?.setDeliverySettler((deliveryId, webhookId, status, error) => {
+      this.settleDelivery(deliveryId, webhookId, status, error);
+    });
+    opts.epicOrchestrations?.setDeliverySettler((deliveryId, webhookId, status, error) => {
       this.settleDelivery(deliveryId, webhookId, status, error);
     });
   }
@@ -679,10 +710,11 @@ export class WebhookService {
 
   /** PA-199: re-attach `RunExecutor` observer for a re-activated webhook Pocket Agent chat. */
   reattachResumedPocketChat(deliveryId: string, chatId: string): void {
-    // PA-198: a review-loop delivery spans multiple orchestrator turns and is
-    // settled by `ReviewLoopService.onOrchestratorTurnFinished`, never by
-    // Turn 1's single-turn `RunExecutor` observer.
+    // PA-198 / PA-200: a review-loop or epic-orchestration delivery spans
+    // multiple orchestrator turns and is settled by its service's
+    // `onOrchestratorTurnFinished`, never by Turn 1's single-turn observer.
     if (this.opts.reviewLoops?.isReviewLoopDelivery(deliveryId)) return;
+    if (this.opts.epicOrchestrations?.isEpicOrchestrationDelivery(deliveryId)) return;
     const row = readWebhookDelivery(this.db, deliveryId);
     if (!row || (row.status !== 'starting' && row.status !== 'running')) return;
     const sink = this.resumedSinkFor(row);
@@ -759,6 +791,7 @@ export class WebhookService {
         // otherwise hold a concurrency slot until the next restart.
         if (row.planner_chat_id !== null) {
           if (this.opts.reviewLoops?.isDeliveryLive(row.id)) continue;
+          if (this.opts.epicOrchestrations?.isDeliveryLive(row.id)) continue;
           if (this.executor.isPocketRunAlive(row.id)) continue;
           this.settleDelivery(
             row.id,
@@ -982,6 +1015,33 @@ export class WebhookService {
           : 'The previous run for this webhook was still in progress.';
       this.closeDelivery(hook, deliveryId, 'skipped', reason);
       return accepted('skipped', deliveryId, reason);
+    }
+
+    // 7a. PA-200: Epic orchestration mode (applied to the Epic issue type).
+    //     Engages ONLY for local Jira Epic deliveries carrying `agent-ready`
+    //     and implementation approval. Before approval, falls through to the
+    //     standard Epic planning template unchanged. Checked BEFORE PA-198
+    //     `reviewLoop` so an approved Epic with `ai-review` enters epic
+    //     orchestration rather than single-ticket review-loop mode.
+    const epicMatch =
+      type === 'jira' && (route.hostId ?? null) === null && this.opts.epicOrchestrations
+        ? shouldEngageEpicOrchestration(
+            hook,
+            facts as JiraEventFacts,
+            payload,
+            this.filterFor(hook) as JiraWebhookFilter,
+          )
+        : null;
+    if (epicMatch !== null) {
+      return this.dispatchEpicOrchestration(
+        hook,
+        deliveryId,
+        facts as JiraEventFacts,
+        payload,
+        route,
+        epicMatch.config,
+        epicMatch.reviewEnabled,
+      );
     }
 
     // 7b. PA-198: Single-ticket coding → review → rework orchestration.
@@ -1548,6 +1608,330 @@ export class WebhookService {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           reviewLoops.onOrchestratorChatFailed(chatId, msg);
+        }
+      })();
+    }
+
+    return { started: true, sessionId: null, plannerChatId: chatId, error: null };
+  }
+
+  /**
+   * PA-200: prepare the epic worktree (new-branch, branch minted strictly from
+   * the validated epic key) and dispatch an epic orchestration run.
+   */
+  private async dispatchEpicOrchestration(
+    hook: WebhookRow,
+    deliveryId: string,
+    facts: JiraEventFacts,
+    payload: unknown,
+    route: { matched: true; cwd: string; hostId: string | null; autoRoutedReason: string | null },
+    epicConfig: JiraEpicOrchestrationConfig,
+    reviewEnabled: boolean,
+  ): Promise<DeliveryOutcome> {
+    const epicOrchestrations = this.opts.epicOrchestrations!;
+    const fail = (error: string): DeliveryOutcome => {
+      this.settleDelivery(deliveryId, hook.id, 'failed', error, this.now());
+      return {
+        status: 'failed',
+        httpStatus: 202,
+        deliveryId,
+        sessionId: null,
+        reason: error,
+        duplicate: false,
+      };
+    };
+
+    const rawOrch = (epicConfig.orchestratorAgent ?? '').trim();
+    const orchestratorWorkspaceId = parsePocketAgentId(rawOrch) ?? rawOrch;
+    if (!orchestratorWorkspaceId || !this.opts.plannerWorkspaces.get(orchestratorWorkspaceId)) {
+      return fail('Epic orchestration orchestrator Pocket Agent no longer exists.');
+    }
+
+    const defaultWorkerAgent =
+      epicConfig.defaultWorkerAgent?.trim() ||
+      (parsePocketAgentId(hook.agent) === null ? hook.agent : '');
+    const defaultWorkerModel =
+      epicConfig.defaultWorkerModel?.trim() ||
+      (epicConfig.defaultWorkerAgent?.trim() ? null : hook.model) ||
+      null;
+    if (!defaultWorkerAgent) {
+      return fail('Epic orchestration has no configured default worker coding agent.');
+    }
+    const workerProblem = structuredAgentProblem(
+      this.opts.agents,
+      defaultWorkerAgent,
+      'triggered by a webhook',
+    );
+    if (workerProblem !== null) {
+      return fail(`Epic orchestration default worker agent invalid: ${workerProblem}`);
+    }
+
+    if (reviewEnabled && epicConfig.reviewers.length === 0) {
+      return fail(
+        'Epic has ai-review enabled, but epic orchestration has no configured reviewer coding agents.',
+      );
+    }
+
+    const epicKey = facts.issueKey;
+    const branchName = mintEpicBranchName(epicKey);
+    const existingEpic = readEpicOrchestration(this.db, hook.id, epicKey);
+
+    let worktreeCwd: string | null = null;
+    let effectiveBranchName = branchName;
+
+    // 1. Reuse the epic's previous worktree if it still exists inside `route.cwd`.
+    if (
+      existingEpic !== null &&
+      (existingEpic.worktree_cwd === route.cwd || isContained(route.cwd, existingEpic.worktree_cwd))
+    ) {
+      try {
+        worktreeCwd = await this.opts.workspaces.resolveWorkspacePath(existingEpic.worktree_cwd);
+        effectiveBranchName = existingEpic.branch_name || branchName;
+      } catch {
+        // Previous worktree was deleted; recreate below.
+      }
+    }
+
+    // 2. Otherwise always create a `new-branch` worktree minted from `epicKey`.
+    if (worktreeCwd === null) {
+      let projectCwd: string;
+      try {
+        projectCwd = await this.opts.workspaces.resolveWorkspacePath(route.cwd);
+      } catch (err) {
+        if (err instanceof WorkspaceError) return fail(err.message);
+        throw err;
+      }
+      try {
+        const created = await this.opts.worktrees.create({
+          projectCwd,
+          branchMode: 'new',
+          branchName,
+          reuseExisting: true,
+        });
+        worktreeCwd = created.cwd;
+        effectiveBranchName = created.branch;
+      } catch (err) {
+        if (err instanceof WorktreeError) {
+          return fail(`Could not create epic worktree: ${err.message}`);
+        }
+        throw err;
+      }
+    }
+
+    const maxRounds = epicConfig.maxRounds;
+    const initialMaxActions = (maxRounds + 1) * 2;
+    const defaultWorkerEffectiveModel = epicOrchestrations.resolveEffectiveCodingModel(
+      defaultWorkerAgent,
+      defaultWorkerModel,
+    );
+    const configuredReviewers = epicOrchestrations.resolveConfiguredReviewers(epicConfig);
+
+    const prompt = buildEpicOrchestratorPrompt({
+      hook,
+      deliveryId,
+      payload,
+      epicConfig,
+      epicKey,
+      worktreeCwd,
+      branchName: effectiveBranchName,
+      reviewEnabled,
+      defaultWorkerAgent,
+      defaultWorkerModel,
+      defaultWorkerEffectiveModel,
+      configuredReviewers,
+      round: 0,
+      maxRounds,
+      actionsUsed: 0,
+      maxActions: initialMaxActions,
+    });
+
+    const directoryPolicy = this.resolveDirectoryPolicy(hook, facts);
+    const orchestratorAgentId = pocketAgentId(orchestratorWorkspaceId);
+    const title = clampTitle(
+      facts.summary ? `[${epicKey}] Epic Orchestration · ${facts.summary}` : `${hook.name} · ${epicKey}`,
+    );
+
+    const frozen: FrozenRun = {
+      subjectKey: epicKey,
+      prompt: prompt.text,
+      cwd: worktreeCwd,
+      agent: orchestratorAgentId,
+      spec: {
+        kind: 'epic-orchestration',
+        run: {
+          orchestratorWorkspaceId,
+          orchestratorModel: epicConfig.orchestratorModel?.trim() || null,
+          defaultWorkerAgent,
+          defaultWorkerModel,
+          worktreeCwd,
+          branchName: effectiveBranchName,
+          reviewEnabled,
+          title,
+          skipPermissions: hook.skip_permissions === 1,
+          epicConfig,
+        },
+      },
+      directoryPolicy: directoryPolicy.policy,
+      skippedByLabel: directoryPolicy.skippedByLabel,
+      autoRoutedReason: route.autoRoutedReason,
+      hostId: null,
+    };
+
+    updateWebhookDelivery(this.db, deliveryId, {
+      agent: orchestratorAgentId,
+      cwd: worktreeCwd,
+      rendered_prompt: prompt.text,
+      payload_truncated: prompt.truncated ? 1 : 0,
+      queue_skipped_by_label: directoryPolicy.skippedByLabel ? 1 : 0,
+      ...(route.autoRoutedReason !== null ? { reason: route.autoRoutedReason } : {}),
+    });
+
+    const queueKey = treeRootOf(worktreeCwd);
+    if (frozen.directoryPolicy === 'queue') {
+      const acquired = this.queue.tryAcquire(queueKey, deliveryId);
+      if (!acquired.granted) {
+        return this.parkDelivery(hook, deliveryId, queueKey, frozen, acquired.position);
+      }
+      this.heldKeys.set(deliveryId, queueKey);
+    }
+
+    const started = await this.startRun(hook, deliveryId, frozen);
+    this.releaseTree(deliveryId);
+    return {
+      status: started.started ? 'running' : 'failed',
+      httpStatus: 202,
+      deliveryId,
+      sessionId: null,
+      ...(started.plannerChatId !== undefined ? { plannerChatId: started.plannerChatId } : {}),
+      reason: started.error ?? route.autoRoutedReason,
+      duplicate: false,
+    };
+  }
+
+  /**
+   * PA-200: start (or reset and resume) the orchestrator Pocket Agent chat for
+   * an epic orchestration delivery.
+   */
+  private async startEpicOrchestrationRun(
+    hook: WebhookRow,
+    deliveryId: string,
+    frozen: FrozenRun,
+    startedAt: number,
+  ): Promise<{ started: boolean; sessionId: string | null; plannerChatId?: string; error: string | null }> {
+    const epicOrchestrations = this.opts.epicOrchestrations;
+    if (!epicOrchestrations || frozen.spec.kind !== 'epic-orchestration') {
+      const msg = 'Epic orchestration is not available on this server.';
+      this.settleDelivery(deliveryId, hook.id, 'failed', msg, startedAt);
+      return { started: false, sessionId: null, error: msg };
+    }
+    const run = frozen.spec.run;
+    const fail = (error: string): { started: false; sessionId: null; error: string } => {
+      this.settleDelivery(deliveryId, hook.id, 'failed', error, startedAt);
+      return { started: false, sessionId: null, error };
+    };
+
+    const existingEpic = readEpicOrchestration(this.db, hook.id, frozen.subjectKey);
+    const existingChat =
+      existingEpic?.orchestrator_chat_id
+        ? this.opts.plannerChats.get(existingEpic.orchestrator_chat_id)
+        : null;
+    const reusableChat =
+      existingChat !== null && existingChat.workspaceId === run.orchestratorWorkspaceId
+        ? existingChat
+        : null;
+
+    const unattendedProblem =
+      this.opts.plannerChats.checkUnattendedModel?.({
+        workspaceId: run.orchestratorWorkspaceId,
+        modelId: run.orchestratorModel,
+        chatId: reusableChat?.id ?? null,
+        noun: 'triggered by a webhook',
+      }) ?? null;
+    if (unattendedProblem !== null) {
+      return fail(unattendedProblem);
+    }
+
+    let chat = reusableChat;
+    if (chat !== null) {
+      this.opts.plannerChats.setSkipToolApprovals(chat.id, run.skipPermissions);
+    } else {
+      try {
+        chat = this.opts.plannerChats.create({
+          workspaceId: run.orchestratorWorkspaceId,
+          title: run.title,
+          ...(run.orchestratorModel ? { modelId: run.orchestratorModel } : {}),
+          skipToolApprovals: run.skipPermissions,
+        });
+      } catch (err) {
+        if (err instanceof PlannerChatError) {
+          return fail(
+            err.code === 'not_found'
+              ? 'The epic orchestrator Pocket Agent no longer exists.'
+              : err.message,
+          );
+        }
+        throw err;
+      }
+    }
+
+    // Write the `epic_orchestrations` ledger row BEFORE starting the turn so
+    // `toolsFor` exposes `get_epic_ledger` / `update_epic_ledger` and restricts
+    // the tool subset immediately.
+    epicOrchestrations.openOrResetOrchestration({
+      hook,
+      epicConfig: run.epicConfig,
+      epicKey: frozen.subjectKey,
+      orchestratorChatId: chat.id,
+      worktreeCwd: run.worktreeCwd,
+      branchName: run.branchName,
+      reviewEnabled: run.reviewEnabled,
+      defaultWorkerAgent: run.defaultWorkerAgent,
+      defaultWorkerModel: run.defaultWorkerModel,
+      deliveryId,
+    });
+
+    updateWebhookDelivery(this.db, deliveryId, {
+      status: 'running',
+      planner_chat_id: chat.id,
+      cwd: run.worktreeCwd,
+      skip_permissions_enabled: run.skipPermissions ? 1 : 0,
+    });
+    updateWebhook(this.db, hook.id, {
+      last_delivery_at: startedAt,
+      last_delivery_status: 'running',
+      last_error: null,
+    });
+
+    // Release the RunQueue start-window grant: the orchestrator itself runs in
+    // its own Pocket Agent workspace; only workers and the reviewer occupy the
+    // epic worktree via `busyTreeRoots()`.
+    this.releaseTree(deliveryId);
+
+    const chatId = chat.id;
+    const turn = this.opts.plannerChats.sendMessage(chatId, frozen.prompt, {
+      ...(run.orchestratorModel ? { modelId: run.orchestratorModel } : {}),
+      origin: 'webhook',
+      webhookDeliveryId: deliveryId,
+    });
+
+    let first: IteratorResult<unknown, unknown>;
+    try {
+      first = await turn.next();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      epicOrchestrations.onOrchestratorChatFailed(chatId, msg);
+      return { started: false, sessionId: null, plannerChatId: chatId, error: msg };
+    }
+
+    if (!first.done) {
+      void (async () => {
+        try {
+          for await (const _event of turn) {
+            // drained — events flow to observers and EpicOrchestrationService hooks
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          epicOrchestrations.onOrchestratorChatFailed(chatId, msg);
         }
       })();
     }
@@ -2150,9 +2534,12 @@ export class WebhookService {
     // follows is the remote composite instead of worktree → session → prompt.
     if (hostId !== null) return this.startRemoteRun(hook, deliveryId, frozen, hostId, startedAt);
 
-    // PA-198: review-loop orchestration run.
+    // PA-198 / PA-200: orchestration runs.
     if (frozen.spec.kind === 'review-loop') {
       return this.startReviewLoopRun(hook, deliveryId, frozen, startedAt);
+    }
+    if (frozen.spec.kind === 'epic-orchestration') {
+      return this.startEpicOrchestrationRun(hook, deliveryId, frozen, startedAt);
     }
 
     // PA-10: a Pocket Agent run. Checked before everything below because none
@@ -2339,7 +2726,11 @@ export class WebhookService {
    */
   private remoteSpecFor(hook: WebhookRow, frozen: FrozenRun, hostId: string): RemoteStartSpec {
     const title = `${hook.name} · ${frozen.subjectKey}`.slice(0, 200);
-    if (frozen.spec.kind === 'pocket' || frozen.spec.kind === 'review-loop') {
+    if (
+      frozen.spec.kind === 'pocket' ||
+      frozen.spec.kind === 'review-loop' ||
+      frozen.spec.kind === 'epic-orchestration'
+    ) {
       return {
         kind: 'pocket',
         hostId,
@@ -3164,6 +3555,7 @@ export class WebhookService {
     // pocket run is asked of the executor instead, which is still the *session*
     // discipline (ask, never time out), just of the only thing there is to ask.
     if (this.opts.reviewLoops?.isDeliveryLive(row.id)) return true;
+    if (this.opts.epicOrchestrations?.isDeliveryLive(row.id)) return true;
     if (row.planner_chat_id !== null) return this.executor.isPocketRunAlive(row.id);
     return row.session_id === null || this.executor.isAlive(row.session_id);
   }
@@ -3181,17 +3573,22 @@ export class WebhookService {
     const openRows = readOpenWebhookDeliveriesForIssue(this.db, issueKey, selfId);
     const hasOpenDelivery =
       openRows.some((row) => this.isRunActive(row)) ||
-      (this.opts.reviewLoops?.hasLiveLoopForIssue(issueKey) ?? false);
+      (this.opts.reviewLoops?.hasLiveLoopForIssue(issueKey) ?? false) ||
+      (this.opts.epicOrchestrations?.hasLiveOrchestrationForIssue(issueKey) ?? false);
     const lastDeliverySettledAt = hasOpenDelivery
       ? null
       : readLastSettledWebhookDeliveryAtForIssue(this.db, issueKey, selfId);
     const lastLoopSettledAt = hasOpenDelivery
       ? null
       : (this.opts.reviewLoops?.lastSettledAtForIssue(issueKey) ?? null);
+    const lastEpicSettledAt = hasOpenDelivery
+      ? null
+      : (this.opts.epicOrchestrations?.lastSettledAtForIssue(issueKey) ?? null);
+    const settledCandidates = [lastDeliverySettledAt, lastLoopSettledAt, lastEpicSettledAt].filter(
+      (v): v is number => v !== null,
+    );
     const lastSettledAt =
-      lastDeliverySettledAt !== null && lastLoopSettledAt !== null
-        ? Math.max(lastDeliverySettledAt, lastLoopSettledAt)
-        : (lastDeliverySettledAt ?? lastLoopSettledAt);
+      settledCandidates.length > 0 ? Math.max(...settledCandidates) : null;
     return {
       hasOpenDelivery,
       lastSettledAt,
@@ -3221,6 +3618,9 @@ export class WebhookService {
     ].filter((d) => d.id !== selfId && (d.status === 'queued' || this.isRunActive(d)));
     if (hook.conversation_mode !== 'per-issue') return rows.length > 0;
     if (this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, conversationKey)) return true;
+    if (this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(hook.id, conversationKey)) {
+      return true;
+    }
     return rows.some((d) => d.issue_key === conversationKey);
   }
 
@@ -3491,6 +3891,10 @@ export class WebhookService {
       prompt_template_map_json: JSON.stringify(spec.promptTemplateMap ?? []),
       review_loop_json:
         spec.type === 'jira' && spec.reviewLoop ? JSON.stringify(spec.reviewLoop) : null,
+      epic_orchestration_json:
+        spec.type === 'jira' && spec.epicOrchestration
+          ? JSON.stringify(spec.epicOrchestration)
+          : null,
       cwd: spec.cwd,
       host_id: spec.hostId ?? null,
       agent: spec.agent,
@@ -3548,6 +3952,13 @@ export class WebhookService {
         : {}),
       ...(patch.reviewLoop !== undefined
         ? { review_loop_json: patch.reviewLoop ? JSON.stringify(patch.reviewLoop) : null }
+        : {}),
+      ...(patch.epicOrchestration !== undefined
+        ? {
+            epic_orchestration_json: patch.epicOrchestration
+              ? JSON.stringify(patch.epicOrchestration)
+              : null,
+          }
         : {}),
       ...(patch.authMode !== undefined ? { auth_mode: patch.authMode } : {}),
       ...(patch.cwd !== undefined ? { cwd: patch.cwd } : {}),
@@ -4089,6 +4500,9 @@ export class WebhookService {
             promptTemplateMap: promptTemplateMap as JiraPromptTemplateMapEntry[],
             ...(parseReviewLoopConfig(row.review_loop_json)
               ? { reviewLoop: parseReviewLoopConfig(row.review_loop_json)! }
+              : {}),
+            ...(parseEpicOrchestrationConfig(row.epic_orchestration_json)
+              ? { epicOrchestration: parseEpicOrchestrationConfig(row.epic_orchestration_json)! }
               : {}),
           };
     return {

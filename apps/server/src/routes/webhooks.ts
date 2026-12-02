@@ -15,6 +15,7 @@ import {
 import type {
   BambooPlanMapEntry,
   BambooPromptTemplateMapEntry,
+  JiraEpicOrchestrationConfig,
   JiraProjectMapEntry,
   JiraPromptTemplateMapEntry,
   JiraReviewLoopConfig,
@@ -186,6 +187,7 @@ export type WebhookUpdatePatchResult =
         routeMap?: JiraProjectMapEntry[] | BambooPlanMapEntry[];
         promptTemplateMap?: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[];
         reviewLoop?: JiraReviewLoopConfig | null;
+        epicOrchestration?: JiraEpicOrchestrationConfig | null;
       };
     }
   | { ok: false; error: string; code?: string };
@@ -239,6 +241,7 @@ export async function resolveWebhookUpdatePatch(
   let routeMap: JiraProjectMapEntry[] | BambooPlanMapEntry[] | undefined;
   let promptTemplateMap: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[] | undefined;
   let reviewLoop: JiraReviewLoopConfig | null | undefined;
+  let epicOrchestration: JiraEpicOrchestrationConfig | null | undefined;
   if (body.config !== undefined) {
     if (body.config.type === 'bamboo') {
       const dupProblem = checkPlanMapDuplicates(body.config.planMap);
@@ -266,6 +269,15 @@ export async function resolveWebhookUpdatePatch(
         );
         if (rlProblem !== null) return { ok: false, error: rlProblem };
         reviewLoop = body.config.reviewLoop ?? null;
+      }
+      if ('epicOrchestration' in body.config) {
+        const epicProblem = checkEpicOrchestrationConfig(
+          deps,
+          body.config.epicOrchestration,
+          body.agent ?? existing.agent,
+        );
+        if (epicProblem !== null) return { ok: false, error: epicProblem };
+        epicOrchestration = body.config.epicOrchestration ?? null;
       }
     }
   }
@@ -295,6 +307,7 @@ export async function resolveWebhookUpdatePatch(
           routeMap,
           promptTemplateMap,
           ...(reviewLoop !== undefined ? { reviewLoop } : {}),
+          ...(epicOrchestration !== undefined ? { epicOrchestration } : {}),
         }
       : {}),
     ...(body.authMode !== undefined ? { authMode: body.authMode } : {}),
@@ -431,6 +444,14 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
     if (body.config.type === 'jira' && body.config.reviewLoop !== undefined) {
       const rlProblem = checkReviewLoopConfig(deps, body.config.reviewLoop, body.agent);
       if (rlProblem !== null) return badRequest(reply, rlProblem);
+    }
+    if (body.config.type === 'jira' && body.config.epicOrchestration !== undefined) {
+      const epicProblem = checkEpicOrchestrationConfig(
+        deps,
+        body.config.epicOrchestration,
+        body.agent,
+      );
+      if (epicProblem !== null) return badRequest(reply, epicProblem);
     }
 
     try {
@@ -912,6 +933,62 @@ function checkReviewLoopConfig(
   return null;
 }
 
+/**
+ * PA-200: validate a Jira webhook's epic orchestration configuration whenever enabled.
+ */
+function checkEpicOrchestrationConfig(
+  deps: WebhookUpdateDeps,
+  epicConfig: JiraEpicOrchestrationConfig | undefined,
+  effectiveWebhookAgent: string,
+): string | null {
+  if (!epicConfig || !epicConfig.enabled) return null;
+
+  if (epicConfig.reviewTriggerLabel.trim() === '') {
+    return 'Epic orchestration review trigger label cannot be blank.';
+  }
+
+  const rawOrch = (epicConfig.orchestratorAgent ?? '').trim();
+  if (!rawOrch) {
+    return 'Epic orchestration requires an orchestrator Pocket Agent.';
+  }
+  const orchWsId = parsePocketAgentId(rawOrch) ?? rawOrch;
+  const orchWs = deps.plannerWorkspaces.get(orchWsId);
+  if (!orchWs) {
+    return 'The selected epic orchestrator Pocket Agent no longer exists.';
+  }
+  if (deps.db) {
+    const modelProblem = unattendedPlannerModelProblem(deps.db, {
+      workspaceDefaultModelId: orchWs.defaultModelId ?? null,
+      modelId: epicConfig.orchestratorModel ?? null,
+      noun: 'triggered by a webhook',
+    });
+    if (modelProblem !== null) return `Epic orchestrator model: ${modelProblem}`;
+  }
+
+  const workerAgent =
+    epicConfig.defaultWorkerAgent?.trim() ||
+    (parsePocketAgentId(effectiveWebhookAgent) === null ? effectiveWebhookAgent : '');
+  if (!workerAgent) {
+    return 'Epic orchestration requires a default worker coding agent.';
+  }
+  if (parsePocketAgentId(workerAgent) !== null) {
+    return 'Epic orchestration default worker must be a coding agent, not a Pocket Agent.';
+  }
+  const workerProblem = structuredAgentProblem(deps.agents, workerAgent, 'triggered by a webhook');
+  if (workerProblem !== null) return `Epic orchestration default worker: ${workerProblem}`;
+
+  for (let i = 0; i < epicConfig.reviewers.length; i++) {
+    const entry = epicConfig.reviewers[i]!;
+    if (parsePocketAgentId(entry.agent) !== null) {
+      return `Epic orchestration reviewer #${i + 1} must be a coding agent, not a Pocket Agent.`;
+    }
+    const revProblem = structuredAgentProblem(deps.agents, entry.agent, 'triggered by a webhook');
+    if (revProblem !== null) return `Epic orchestration reviewer #${i + 1}: ${revProblem}`;
+  }
+
+  return null;
+}
+
 /** The reveal/rotate responses must never sit in an intermediary's cache. */
 function noStore(reply: FastifyReply): FastifyReply {
   return reply.header('cache-control', 'no-store');
@@ -986,6 +1063,9 @@ function specFrom(
     projectMap: routeMap as JiraProjectMapEntry[],
     promptTemplateMap: promptTemplateMap as JiraPromptTemplateMapEntry[],
     ...(body.config.reviewLoop !== undefined ? { reviewLoop: body.config.reviewLoop } : {}),
+    ...(body.config.epicOrchestration !== undefined
+      ? { epicOrchestration: body.config.epicOrchestration }
+      : {}),
   };
 }
 

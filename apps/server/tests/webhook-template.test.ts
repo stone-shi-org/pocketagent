@@ -3,6 +3,8 @@ import {
   DEFAULT_JIRA_PROMPT_TEMPLATE,
   JIRA_PROMPT_TEMPLATES,
   JIRA_PROMPT_TEMPLATE_EPIC,
+  JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR,
+  JIRA_PROMPT_TEMPLATE_EPIC_REVIEW,
   JIRA_PROMPT_TEMPLATE_ORCHESTRATOR,
   JIRA_PROMPT_TEMPLATE_REVIEW,
   MCP_ATLASSIAN_UPLOAD_INSTRUCTIONS,
@@ -508,5 +510,39 @@ describe('PA-198 review-loop prompt templates', () => {
     expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('In Review');
     expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('agent-ready');
     expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('ai-review');
+  });
+});
+
+describe('PA-200 epic orchestration prompt templates', () => {
+  it('renders both epic orchestrator and epic review templates cleanly with the sample payload', () => {
+    for (const template of [
+      JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR,
+      JIRA_PROMPT_TEMPLATE_EPIC_REVIEW,
+    ]) {
+      const rendered = render(template, JIRA_SAMPLE_PAYLOAD);
+      expect(rendered.missing).toEqual([]);
+      expect(rendered.text).toContain('PA-123');
+      expect(rendered.text).toContain(`<<<JIRA issue.summary ${NONCE}>>>`);
+      expect(rendered.text).toContain(`<<<JIRA issue.description ${NONCE}>>>`);
+    }
+  });
+
+  it('keeps the epic reviewer template strictly read-only with per-child verdicts and single-child ownership', () => {
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_REVIEW).toContain('NEVER edit, create, delete');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_REVIEW).toContain('Complete');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_REVIEW).toContain('Needs changes');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_REVIEW).toContain('Not implemented');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_REVIEW).toContain('exactly one');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_REVIEW).toContain('Unowned / Human Follow-up');
+  });
+
+  it('instructs the epic orchestrator on ledger tools, dependency order, agent-ready refusal, and optional review rounds', () => {
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('get_epic_ledger');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('update_epic_ledger');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('is blocked by');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('skipped_agent_ready');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('send_instruction');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('In Review');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('ai-review');
   });
 });

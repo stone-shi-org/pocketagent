@@ -413,6 +413,150 @@ export const ReviewLoopLedger = z.object({
 });
 export type ReviewLoopLedger = z.infer<typeof ReviewLoopLedger>;
 
+/** PA-200: Default Jira field id linking child tickets to an Epic. */
+export const DEFAULT_EPIC_LINK_FIELD_ID = 'parent';
+/** PA-200: Bounded Jira field identifier pattern (e.g. `parent`, `customfield_10108`). */
+export const EPIC_LINK_FIELD_ID_RE = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
+/** PA-200: Maximum child tickets tracked in a single epic orchestration ledger. */
+export const MAX_EPIC_ORCHESTRATION_CHILDREN = 50;
+
+/**
+ * PA-200: Epic orchestration mode configuration on a Jira webhook, applied to
+ * the `Epic` issue type once it carries `agent-ready` and implementation
+ * approval. Before approval, the webhook's normal Epic planning template runs
+ * unchanged.
+ */
+export const JiraEpicOrchestrationConfig = z.object({
+  enabled: z.boolean().default(false),
+  /** Label on the epic that enables the epic-wide review loop. Default `ai-review`. */
+  reviewTriggerLabel: z.string().min(1).max(64).default(DEFAULT_REVIEW_LOOP_TRIGGER_LABEL),
+  /** Pocket Agent workspace id (or `pocket:<workspaceId>`) that orchestrates the epic. */
+  orchestratorAgent: z.string().min(1).max(128).nullable().optional(),
+  /** Optional planner model id (`planner_models.id`) for the orchestrator Pocket Agent. */
+  orchestratorModel: z.string().min(1).max(200).nullable().optional(),
+  /** Default worker coding-agent id when a child specifies no label/description override. */
+  defaultWorkerAgent: z.string().min(1).max(64).nullable().optional(),
+  /** Default worker model when a child specifies no label/description override. */
+  defaultWorkerModel: z.string().min(1).max(200).nullable().optional(),
+  /** Ordered list of epic-wide reviewer coding agents (first different model family wins). */
+  reviewers: z.array(ReviewLoopReviewerEntry).max(10).default([]),
+  /** Server-enforced cap on epic-wide review rounds (default 3). */
+  maxRounds: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_REVIEW_LOOP_MAX_ROUNDS)
+    .default(DEFAULT_REVIEW_LOOP_MAX_ROUNDS),
+  /**
+   * Explicit opt-in for child workers and the epic reviewer to inherit the
+   * webhook's `skipPermissions` setting. Off by default; effective only when
+   * both this AND the webhook's `skipPermissions` are enabled.
+   */
+  workersInheritSkipPermissions: z.boolean().default(false),
+  /**
+   * Jira field id linking children to the epic (default `parent`; on Jira Data
+   * Center instances such as jira.local it is e.g. `customfield_10108`).
+   */
+  epicLinkFieldId: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(EPIC_LINK_FIELD_ID_RE, {
+      message: 'Use a valid Jira field id (e.g. parent or customfield_10108).',
+    })
+    .default(DEFAULT_EPIC_LINK_FIELD_ID),
+  /** Optional custom epic orchestrator prompt template. */
+  orchestratorPromptTemplate: z.string().min(1).max(LIMITS.maxInputChars).nullable().optional(),
+  /** Optional custom epic-wide review prompt template. */
+  reviewPromptTemplate: z.string().min(1).max(LIMITS.maxInputChars).nullable().optional(),
+});
+export type JiraEpicOrchestrationConfig = z.infer<typeof JiraEpicOrchestrationConfig>;
+
+/** PA-200: Lifecycle state of an epic orchestration run in `epic_orchestrations`. */
+export const EpicOrchestrationState = z.enum([
+  'planning',
+  'running',
+  'awaiting_worker',
+  'awaiting_reviewer',
+  'completed',
+  'max_rounds_reached',
+  'reviewer_modified_tree',
+  'failed',
+]);
+export type EpicOrchestrationState = z.infer<typeof EpicOrchestrationState>;
+
+/** PA-200: Lifecycle state of one child ticket in `epic_orchestration_children`. */
+export const EpicChildState = z.enum([
+  'pending',
+  'skipped_done',
+  'skipped_agent_ready',
+  'in_progress',
+  'awaiting_worker',
+  'in_review',
+  'needs_changes',
+  'complete',
+  'blocked',
+  'failed',
+]);
+export type EpicChildState = z.infer<typeof EpicChildState>;
+
+/** PA-200: Per-child verdict assigned by the epic-wide reviewer. */
+export const EpicChildVerdict = z.enum(['Complete', 'Needs changes', 'Not implemented']);
+export type EpicChildVerdict = z.infer<typeof EpicChildVerdict>;
+
+/** PA-200: Read-only per-child entry returned inside `EpicOrchestrationLedger`. */
+export const EpicOrchestrationChildLedger = z.object({
+  childKey: z.string(),
+  ordinal: z.number().int(),
+  summary: z.string().nullable(),
+  dependsOn: z.array(z.string()),
+  labels: z.array(z.string()),
+  hasAgentReady: z.boolean(),
+  state: EpicChildState,
+  workerSessionId: z.string().nullable(),
+  workerAgentSessionId: z.string().nullable(),
+  workerAgent: z.string().nullable(),
+  workerModel: z.string().nullable(),
+  lastVerdict: EpicChildVerdict.nullable(),
+  commits: z.array(z.string()),
+  error: z.string().nullable(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type EpicOrchestrationChildLedger = z.infer<typeof EpicOrchestrationChildLedger>;
+
+/** PA-200: Read-only snapshot returned by the orchestrator's `get_epic_ledger` tool. */
+export const EpicOrchestrationLedger = z.object({
+  id: z.string(),
+  webhookId: z.string(),
+  epicKey: z.string(),
+  orchestratorChatId: z.string(),
+  worktreeCwd: z.string(),
+  branchName: z.string(),
+  reviewEnabled: z.boolean(),
+  epicLinkFieldId: z.string(),
+  defaultWorkerAgent: z.string(),
+  defaultWorkerModel: z.string().nullable(),
+  reviewerSessionId: z.string().nullable(),
+  reviewerAgent: z.string().nullable(),
+  reviewerModel: z.string().nullable(),
+  round: z.number().int(),
+  maxRounds: z.number().int(),
+  remainingRounds: z.number().int(),
+  actionsUsed: z.number().int(),
+  maxActions: z.number().int(),
+  state: EpicOrchestrationState,
+  activeChildKey: z.string().nullable(),
+  lastReviewerFamily: z.string().nullable(),
+  workersSkipPermissions: z.boolean(),
+  error: z.string().nullable(),
+  children: z.array(EpicOrchestrationChildLedger),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+  finishedAt: z.number().int().nullable(),
+});
+export type EpicOrchestrationLedger = z.infer<typeof EpicOrchestrationLedger>;
+
 /**
  * Which Bamboo build deliveries actually run — same philosophy as
  * `JiraWebhookFilter`: every field means "no constraint" when absent or
@@ -486,6 +630,7 @@ export const WebhookConfig = z.discriminatedUnion('type', [
     projectMap: z.array(JiraProjectMapEntry).max(50).default([]),
     promptTemplateMap: z.array(JiraPromptTemplateMapEntry).max(50).default([]),
     reviewLoop: JiraReviewLoopConfig.optional(),
+    epicOrchestration: JiraEpicOrchestrationConfig.optional(),
   }),
   /**
    * `planMap`/`promptTemplateMap` follow `projectMap`'s rule exactly: empty
