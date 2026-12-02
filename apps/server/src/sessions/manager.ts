@@ -4,6 +4,7 @@ import type {
   AgentEvent,
   EffortLevel,
   ModelInfo,
+  PermissionRequestEvent,
   PushPayload,
   SessionInfo,
   SessionStatus,
@@ -13,16 +14,25 @@ import { clampTitle, isCustomClaudeProviderId } from '@pocketagent/protocol';
 import type { Db, SessionRow } from '../db/index.js';
 import {
   GLOBAL_SKIP_PERMISSIONS_KEY,
+  deleteActiveTurn,
   hideChat,
-  unhideChat,
+  isHumanTurnOrigin,
   markStaleSessionsInterrupted,
   pruneOldSessions,
+  readActiveTurn,
   readAgentDefaults,
   readHiddenChats,
+  readMcpOwnedWork,
   readSetting,
   recordAgentRefresh,
+  unhideChat,
+  updateActiveTurnBackgroundCommands,
+  updateActiveTurnParkedKind,
+  upsertActiveTurn,
   writeAgentDefaults,
   writeSetting,
+  type ActiveTurnOrigin,
+  type ActiveTurnParkedKind,
 } from '../db/index.js';
 import type { AgentAdapter } from '../agents/types.js';
 import type { AgentRegistry } from '../agents/registry.js';
@@ -126,6 +136,7 @@ export class SessionError extends Error {
       | 'agent_unavailable'
       | 'too_many_sessions'
       | 'not_found'
+      | 'session_resuming'
       | 'not_running'
       | 'session_running'
       | 'spawn_failed'
@@ -275,8 +286,62 @@ const SWEEP_INTERVAL_MS = 15_000;
 /** PA-178: the variable a coding session reads the shared browser's endpoint from. */
 export const BROWSER_CDP_ENV = 'PA_BROWSER_CDP_URL';
 
+/** PA-199: provenance attached to the next (or active) turn of a structured session. */
+export interface SessionTurnContext {
+  origin: ActiveTurnOrigin;
+  parentChatId?: string | null;
+  webhookDeliveryId?: string | null;
+  cronRunId?: string | null;
+  attempts?: number;
+  preserveStartedAt?: number;
+}
+
+/** PA-199: classify a structured session's pending permission/question requests for `active_turns.parked_kind`. */
+function parkedKindFromPermissions(
+  pending: readonly PermissionRequestEvent[],
+): Extract<ActiveTurnParkedKind, 'approval' | 'question'> | null {
+  if (pending.length === 0) return null;
+  const isQuestion = pending.some(
+    (p) =>
+      (Array.isArray(p.questions) && p.questions.length > 0) ||
+      p.toolName === 'AskUserQuestion' ||
+      p.toolName === 'ask_question',
+  );
+  return isQuestion ? 'question' : 'approval';
+}
+
 export class SessionManager {
   private readonly live = new Map<string, ManagedSession>();
+  /**
+   * PA-199: set before `shutdown()` on graceful stop; `shutdownInterruptedIds`
+   * captures ONLY the live mid-turn sessions actually cut off by `shutdown()`
+   * right before `terminate()`, so turns that finish naturally during `onClose`
+   * still delete their `active_turns` row and settle normally.
+   */
+  private shuttingDown = false;
+  /** PA-199 (Round 4 §3): true once `shutdown()` has begun `terminate()`ing live children. */
+  private terminating = false;
+  private shutdownPreserve = { human: true, unattended: true };
+  private readonly shutdownInterruptedIds = new Set<string>();
+  /** PA-199: creation-time caller opt-in (`input.skipPermissions === true` only, excluding global/forced). */
+  private readonly explicitSkipPermissionsBySession = new Map<string, boolean>();
+  private readonly pendingTurnContext = new Map<string, SessionTurnContext>();
+  private readonly lastTurnContext = new Map<string, SessionTurnContext>();
+  private readonly currentEffort = new Map<string, { set: boolean; value: string | null }>();
+  private readonly sessionExitListeners = new Set<(sessionId: string) => void>();
+  private readonly sessionReactivatedListeners = new Set<(sessionId: string) => void>();
+  /** PA-199 (Round 4 §2): boot-gate status provider so `rowToInfo` exposes `resuming` / `resumingReason`. */
+  private resumingProvider: (sessionId: string) => { reason: string } | null = () => null;
+  /** PA-199 (Round 5 A1): boot-gate check by `agent_session_id` so no entry point can spawn a second session on a resuming conversation. */
+  private conversationResumingChecker: (
+    agentSessionId: string,
+  ) => { sessionId: string; reason: string } | null = () => null;
+  /** PA-199 (Round 5 A6): escape hatch so `terminate()` on a resuming session routes through `failReactivation`. */
+  private cancelResumingHandler: ((sessionId: string, reason: string) => boolean) | null = null;
+  /** PA-199 (Round 5 Rule A): cwd check so worktree removal refuses while a session in `cwd` is resuming. */
+  private hasResumingSessionInProvider: (cwd: string) => boolean = () => false;
+  /** PA-199 (Round 4 §1): hook invoked before in-place reactivation to clear any stale RunQueue grant. */
+  private onBeforeReactivate: ((sessionId: string) => void) | null = null;
   /**
    * PA-178: extra variables for a new session's environment, by cwd — the
    * shared browser's loopback endpoint when that project's browser is running.
@@ -533,6 +598,8 @@ export class SessionManager {
     return () => this.treeIdleListeners.delete(listener);
   }
 
+  private readonly scheduledTreeIdleRoots = new Set<string>();
+
   private notifyTreeIdle(cwd: string): void {
     const root = treeRootOf(cwd);
     for (const listener of this.treeIdleListeners) {
@@ -542,6 +609,27 @@ export class SessionManager {
         this.opts.logger?.warn({ err, root }, 'tree-idle listener threw');
       }
     }
+  }
+
+  /**
+   * PA-199 (Round 7 R7-5): defer `notifyTreeIdle` to a microtask (coalesced per
+   * tree root) when triggered from structured `'idle'` or `onTurnComplete`.
+   * Backends emit `'idle'` inside `setBusy(false)` one statement before
+   * `emitEvent(turn_complete)`, and `SessionManager`'s `'event'` listener is
+   * registered first — so pumping `RunQueue` synchronously would start the next
+   * queued prompt BEFORE later `'event'` listeners (WS tabs, MCP `wait_for_turn`,
+   * `RunExecutor.watch`) observe `turn_complete` for the ending turn.
+   */
+  private scheduleTreeIdle(cwd: string): void {
+    const root = treeRootOf(cwd);
+    if (this.scheduledTreeIdleRoots.has(root)) return;
+    this.scheduledTreeIdleRoots.add(root);
+    queueMicrotask(() => {
+      this.scheduledTreeIdleRoots.delete(root);
+      if (!this.shuttingDown) {
+        this.notifyTreeIdle(cwd);
+      }
+    });
   }
 
   /**
@@ -676,6 +764,288 @@ export class SessionManager {
   }
 
   /**
+   * PA-199: enter graceful-shutdown mode at the synchronous cutoff point
+   * (after non-turn services stop, right before `cron.stop`/`webhooks.stop`/
+   * `browsers.shutdown`/`sessions.shutdown`). Snapshots every currently
+   * mid-turn preserved structured session right here so a turn that errors
+   * because `browsers.shutdown()` closed its Chromium still stays preserved in
+   * `active_turns` and persists as `interrupted` rather than deleting its row.
+   */
+  beginShutdown(opts: { preserveHuman: boolean; preserveUnattended: boolean }): void {
+    this.shuttingDown = true;
+    this.shutdownPreserve = {
+      human: opts.preserveHuman,
+      unattended: opts.preserveUnattended,
+    };
+    for (const session of this.live.values()) {
+      if (
+        !session.survivesServerRestart &&
+        session.isAlive() &&
+        session.transport === 'structured' &&
+        isMidTurn(session)
+      ) {
+        this.syncActiveTurnBackgroundCommands(session);
+        const active = readActiveTurn(this.opts.db, 'session', session.id);
+        if (active && this.shouldPreserveOriginOnShutdown(active.origin)) {
+          this.shutdownInterruptedIds.add(session.id);
+        }
+      }
+    }
+  }
+
+  isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  /** PA-199: true iff `sessionId` was actively mid-turn and preserved when `shutdown()` cut it off. */
+  wasInterruptedByShutdown(sessionId: string): boolean {
+    return this.shutdownInterruptedIds.has(sessionId);
+  }
+
+  shouldPreserveOriginOnShutdown(origin: ActiveTurnOrigin): boolean {
+    if (!this.shuttingDown) return false;
+    return isHumanTurnOrigin(origin)
+      ? this.shutdownPreserve.human
+      : this.shutdownPreserve.unattended;
+  }
+
+  /**
+   * PA-199: stamp the origin/trigger context for the next turn on `sessionId`.
+   * Consumed when the session transitions `busy: false -> true` (or, for a
+   * structured session kept busy only by background work or wake-grace — e.g.
+   * Claude `StructuredSession` or `AgySession` — when `prompt()` emits
+   * `turn_started`, Round 8 R8-N2 / Round 9 R9-3).
+   *
+   * Round 7 R7-4 / Round 9 R9-3: ignore when `startsNewTurnOnPrompt()` is
+   * false (an active turn is already running or parked on an `ask_question`),
+   * because a prompt into that turn joins it without starting a new turn and
+   * would leave stale context behind for a later self-woken turn.
+   */
+  setPendingTurnContext(sessionId: string, context: SessionTurnContext): void {
+    const live = this.live.get(sessionId);
+    if (live && live.transport === 'structured' && !live.startsNewTurnOnPrompt()) {
+      return;
+    }
+    this.pendingTurnContext.set(sessionId, context);
+  }
+
+  /** PA-199: subscribe to any live session exiting (for admission-queued re-activations). */
+  onSessionExit(listener: (sessionId: string) => void): () => void {
+    this.sessionExitListeners.add(listener);
+    return () => this.sessionExitListeners.delete(listener);
+  }
+
+  /** PA-199 (Round 4 §1): subscribe to a session being reactivated in place with a fresh epoch. */
+  onSessionReactivated(listener: (sessionId: string) => void): () => void {
+    this.sessionReactivatedListeners.add(listener);
+    return () => this.sessionReactivatedListeners.delete(listener);
+  }
+
+  /** PA-199 (Round 4 §2): register boot-gate status lookup for `SessionInfo.resuming`. */
+  setResumingProvider(provider: (sessionId: string) => { reason: string } | null): void {
+    this.resumingProvider = provider;
+  }
+
+  /** PA-199 (Round 5 A1): register conversation-id boot-gate check for `create()`. */
+  setConversationResumingChecker(
+    checker: (agentSessionId: string) => { sessionId: string; reason: string } | null,
+  ): void {
+    this.conversationResumingChecker = checker;
+  }
+
+  /** PA-199 (Round 5 Rule A): true when `conversationId` belongs to a session inside the boot gate. */
+  isConversationResuming(conversationId: string): boolean {
+    return this.conversationResumingChecker(conversationId) !== null;
+  }
+
+  /** PA-199 (Round 5 Rule A): register cwd boot-gate check for `hasAliveSessionIn()`. */
+  setHasResumingSessionInProvider(provider: (cwd: string) => boolean): void {
+    this.hasResumingSessionInProvider = provider;
+  }
+
+  /** PA-199 (Round 5 A6): register stop/cancel escape hatch for sessions still in the boot gate. */
+  setCancelResumingHandler(handler: (sessionId: string, reason: string) => boolean): void {
+    this.cancelResumingHandler = handler;
+  }
+
+  /** PA-199 (Round 5 A5): explicitly emit `onSessionReactivated` once boot gate ends. */
+  notifyReactivated(sessionId: string): void {
+    this.notifySessionReactivated(sessionId);
+  }
+
+  /** PA-199 (Round 4 §1): register cache-reset hook (e.g. clearing stale RunQueue grants) before reactivation. */
+  setBeforeReactivateHook(hook: (sessionId: string) => void): void {
+    this.onBeforeReactivate = hook;
+  }
+
+  private notifySessionReactivated(sessionId: string): void {
+    for (const listener of this.sessionReactivatedListeners) {
+      try {
+        listener(sessionId);
+      } catch (err) {
+        this.opts.logger?.warn({ err, sessionId }, 'session-reactivated listener threw');
+      }
+    }
+  }
+
+  private notifySessionExit(sessionId: string): void {
+    for (const listener of this.sessionExitListeners) {
+      try {
+        listener(sessionId);
+      } catch (err) {
+        this.opts.logger?.warn({ err, sessionId }, 'session-exit listener threw');
+      }
+    }
+  }
+
+  /** PA-199: mark a dead/interrupted session row as `error` (e.g. crash-loop cap). */
+  markSessionError(sessionId: string): void {
+    this.opts.db
+      .prepare(`UPDATE sessions SET status = 'error', ended_at = COALESCE(ended_at, ?) WHERE id = ?`)
+      .run(Date.now(), sessionId);
+  }
+
+  private defaultTurnContext(session: StructuredLikeSession): SessionTurnContext {
+    if (session.plannerChatId) {
+      return { origin: 'subagent', parentChatId: session.plannerChatId };
+    }
+    if (readMcpOwnedWork(this.opts.db, 'session', session.id) !== null) {
+      return { origin: 'mcp' };
+    }
+    return { origin: 'human' };
+  }
+
+  private backgroundCommandsFor(session: ManagedSession): string[] {
+    if (session instanceof AgySession || session instanceof StructuredSession) {
+      return session.backgroundCommands;
+    }
+    return [];
+  }
+
+  private syncActiveTurnBackgroundCommands(session: ManagedSession): void {
+    if (session.transport !== 'structured') return;
+    if (this.shutdownInterruptedIds.has(session.id)) return;
+    if (!session.isAlive() || !session.busy) return;
+    const bg = this.backgroundCommandsFor(session);
+    updateActiveTurnBackgroundCommands(
+      this.opts.db,
+      'session',
+      session.id,
+      bg.length > 0 ? JSON.stringify(bg) : null,
+    );
+  }
+
+  private onStructuredBusyChanged(session: StructuredLikeSession, busy: boolean): void {
+    if (busy) {
+      if (this.shuttingDown) return;
+      const ctx =
+        this.pendingTurnContext.get(session.id) ??
+        this.lastTurnContext.get(session.id) ??
+        this.defaultTurnContext(session);
+      this.pendingTurnContext.delete(session.id);
+      this.lastTurnContext.set(session.id, {
+        origin: ctx.origin,
+        ...(ctx.parentChatId !== undefined ? { parentChatId: ctx.parentChatId } : {}),
+        ...(ctx.webhookDeliveryId !== undefined ? { webhookDeliveryId: ctx.webhookDeliveryId } : {}),
+        ...(ctx.cronRunId !== undefined ? { cronRunId: ctx.cronRunId } : {}),
+      });
+      const bg = this.backgroundCommandsFor(session);
+      upsertActiveTurn(this.opts.db, {
+        kind: 'session',
+        target_id: session.id,
+        origin: ctx.origin,
+        parent_chat_id: ctx.parentChatId ?? null,
+        webhook_delivery_id: ctx.webhookDeliveryId ?? null,
+        cron_run_id: ctx.cronRunId ?? null,
+        started_at: ctx.preserveStartedAt ?? session.busySince ?? Date.now(),
+        parked_kind: parkedKindFromPermissions(session.pendingPermissions()),
+        background_commands_json: bg.length > 0 ? JSON.stringify(bg) : null,
+        ...(ctx.attempts !== undefined ? { attempts: ctx.attempts } : {}),
+      });
+      this.persist(session);
+      return;
+    }
+
+    if (this.shutdownInterruptedIds.has(session.id)) {
+      return;
+    }
+    this.clearCompletedSessionTurn(session);
+  }
+
+  /**
+   * PA-199 (Round 8 R8-N2 / Round 9 R9-3 & R9-4): a structured session
+   * (Claude `StructuredSession` or `AgySession`) kept busy solely by
+   * background work or wake-grace starts a brand-new turn when prompted
+   * without firing `busy: false -> true`. Consume any stamped
+   * `pendingTurnContext` — or fall back to `defaultTurnContext(session)` with
+   * trigger IDs cleared when unstamped (R9-4) — and update `active_turns` +
+   * `lastTurnContext` so the new turn never retains the finished turn's
+   * webhook/cron origin or trigger IDs.
+   */
+  private onStructuredTurnStartedWhileBusy(session: StructuredLikeSession): void {
+    if (this.shuttingDown) return;
+    const stamped = this.pendingTurnContext.get(session.id);
+    this.pendingTurnContext.delete(session.id);
+    const ctx = stamped ?? this.defaultTurnContext(session);
+    this.lastTurnContext.set(session.id, {
+      origin: ctx.origin,
+      ...(ctx.parentChatId !== undefined ? { parentChatId: ctx.parentChatId } : {}),
+      ...(ctx.webhookDeliveryId !== undefined ? { webhookDeliveryId: ctx.webhookDeliveryId } : {}),
+      ...(ctx.cronRunId !== undefined ? { cronRunId: ctx.cronRunId } : {}),
+    });
+    const bg = this.backgroundCommandsFor(session);
+    upsertActiveTurn(this.opts.db, {
+      kind: 'session',
+      target_id: session.id,
+      origin: ctx.origin,
+      parent_chat_id: ctx.parentChatId ?? null,
+      webhook_delivery_id: ctx.webhookDeliveryId ?? null,
+      cron_run_id: ctx.cronRunId ?? null,
+      started_at: ctx.preserveStartedAt ?? Date.now(),
+      parked_kind: parkedKindFromPermissions(session.pendingPermissions()),
+      background_commands_json: bg.length > 0 ? JSON.stringify(bg) : null,
+      ...(ctx.attempts !== undefined ? { attempts: ctx.attempts } : {}),
+    });
+    this.persist(session);
+  }
+
+  /**
+   * PA-199: clear trigger provenance from `lastTurnContext` and remove the
+   * `active_turns` row when a coding session's turn finishes normally.
+   * Idempotent so both `busy: false` and error-free `turn_complete` during
+   * pre-terminate shutdown (`browsers.shutdown()`) leave clean state.
+   */
+  private clearCompletedSessionTurn(session: StructuredLikeSession): void {
+    // PA-199 (Round 7 R7-4): drop any unconsumed pending turn context when a
+    // turn completes so a later self-woken turn can never inherit stale context.
+    this.pendingTurnContext.delete(session.id);
+    // PA-199: trigger IDs belong only to the turn they started. Once that turn
+    // ends naturally, clear them from `lastTurnContext` so later unstamped
+    // turns (e.g. a self-waking background task) never inherit an already-settled
+    // webhook delivery or cron run.
+    const prev = this.lastTurnContext.get(session.id);
+    if (
+      prev &&
+      (prev.webhookDeliveryId !== undefined ||
+        prev.cronRunId !== undefined ||
+        prev.origin === 'webhook' ||
+        prev.origin === 'cron')
+    ) {
+      const fallback = this.defaultTurnContext(session);
+      this.lastTurnContext.set(session.id, {
+        origin:
+          prev.origin === 'webhook' || prev.origin === 'cron' ? fallback.origin : prev.origin,
+        ...(prev.parentChatId !== undefined
+          ? { parentChatId: prev.parentChatId }
+          : fallback.parentChatId !== undefined
+            ? { parentChatId: fallback.parentChatId }
+            : {}),
+      });
+    }
+    deleteActiveTurn(this.opts.db, 'session', session.id);
+  }
+
+  /**
    * Working trees with a live session mid-turn right now.
    *
    * This is the run queue's whole notion of "occupied", and it is derived on
@@ -747,6 +1117,7 @@ export class SessionManager {
   private wire(session: ManagedSession): void {
     session.on('status', () => {
       this.persist(session);
+      this.syncActiveTurnBackgroundCommands(session);
       // A session that is no longer running holds no working tree. This is a
       // separate signal from `exit` on purpose: `StructuredSession.terminate`
       // sets `killed` without ever emitting one, so without this a killed
@@ -754,11 +1125,20 @@ export class SessionManager {
       if (session.status !== 'running' && session.status !== 'starting') {
         this.notifyTreeIdle(session.spec.cwd);
         this.notesMcpRelease?.(session.id);
+        this.notifySessionExit(session.id);
       }
     });
     if (session.transport === 'structured') {
+      session.on('busy', (busy) => {
+        this.onStructuredBusyChanged(session, busy);
+      });
+      session.on('turn_started', () => {
+        this.onStructuredTurnStartedWhileBusy(session);
+      });
       session.on('idle', () => {
-        this.notifyTreeIdle(session.spec.cwd);
+        // PA-199 (Round 7 R7-5): coalesced microtask so `turn_complete`
+        // finishes dispatching across all listeners before `RunQueue.pump()`.
+        this.scheduleTreeIdle(session.spec.cwd);
       });
     }
     session.on('exit', () => {
@@ -766,6 +1146,7 @@ export class SessionManager {
       // A dead session holds nothing, so its tree may now be free.
       this.notifyTreeIdle(session.spec.cwd);
       this.notesMcpRelease?.(session.id);
+      this.notifySessionExit(session.id);
       // Keep the object (and its output buffer) around so the user can read the
       // final screen after the process dies. The sweep evicts it later.
       this.opts.logger?.info(
@@ -779,10 +1160,16 @@ export class SessionManager {
       if (session.spec.model) {
         this.currentModel.set(session.id, session.spec.model);
       }
+      if ('effort' in session.spec && session.spec.effort !== undefined) {
+        this.currentEffort.set(session.id, { set: true, value: session.spec.effort });
+      }
       this.voiceTts?.attach(session);
-      session.on('permission', (pending) => this.onPermissionChange(session.id, pending.length));
+      session.on('permission', (pending) => this.onPermissionChange(session.id, pending));
       session.on('event', (_seq, event) => {
-        if (event.kind === 'turn_complete') this.onTurnComplete(session);
+        if (event.kind === 'turn_complete') this.onTurnComplete(session, event.isError);
+        if (event.kind === 'mode_changed') {
+          this.persist(session);
+        }
         // Write-through cache of "what did a live session actually run with",
         // keyed by agent id — see `agent_defaults` in db/index.ts. This is
         // the one shared subscription point for every structured backend
@@ -827,9 +1214,12 @@ export class SessionManager {
         if (event.kind === 'model_changed') {
           this.currentModel.set(session.id, event.model);
           writeAgentDefaults(this.opts.db, session.spec.agent, { model: event.model });
+          this.persist(session);
         }
         if (event.kind === 'effort_changed') {
+          this.currentEffort.set(session.id, { set: true, value: event.effort });
           writeAgentDefaults(this.opts.db, session.spec.agent, { effort: event.effort });
+          this.persist(session);
         }
         if (event.kind === 'models_available') {
           this.sessionModels.set(session.id, event.models);
@@ -852,7 +1242,23 @@ export class SessionManager {
    * relay is a third party, so the tool, the file, and the diff stay on the
    * device where the user can read them behind authentication.
    */
-  private onPermissionChange(sessionId: string, pendingCount: number): void {
+  private onPermissionChange(
+    sessionId: string,
+    pending: readonly PermissionRequestEvent[],
+  ): void {
+    // PA-199: record whether this coding session is parked on an unanswered
+    // tool approval or question so boot re-activation warns the agent not to
+    // treat the lost request as granted. Skip clearing when `shutdown()` is
+    // actively terminating this session (which rejects/clears pending cards).
+    if (!this.shutdownInterruptedIds.has(sessionId)) {
+      updateActiveTurnParkedKind(
+        this.opts.db,
+        'session',
+        sessionId,
+        parkedKindFromPermissions(pending),
+      );
+    }
+    const pendingCount = pending.length;
     this.notifySessionPermissionChange(sessionId, pendingCount);
     this.clearApprovalTimer(sessionId);
     if (pendingCount === 0) return;
@@ -926,14 +1332,29 @@ export class SessionManager {
    * synthesized one on a pump-loop error — see `structured-session.ts`), so
    * no debouncing is needed here the way `onPermissionChange` needs it.
    */
-  private onTurnComplete(session: StructuredLikeSession): void {
-    // First, regardless of notification settings: the turn is over, so this
-    // session no longer holds its working tree. The early returns below are
-    // about *push notifications*, and letting them skip this would make the
-    // queue depend on whether notifications happen to be configured.
-    this.notifyTreeIdle(session.spec.cwd);
+  private onTurnComplete(session: StructuredLikeSession, isError = false): void {
+    // PA-199 (Round 4 §3): a turn snapshotted at the synchronous cutoff that
+    // completes cleanly WITHOUT error before `shutdown()` begins `terminate()`
+    // (e.g. while `browsers.shutdown()` runs) leaves the preserved set and
+    // settles normally — deleting `active_turns` and letting `RunExecutor`
+    // settle its trigger. Error completions (e.g. Chromium closed under the
+    // agent) and shutdown kills stay preserved.
+    if (this.shutdownInterruptedIds.has(session.id)) {
+      if (!this.terminating && !isError) {
+        this.shutdownInterruptedIds.delete(session.id);
+        this.clearCompletedSessionTurn(session);
+      } else {
+        return;
+      }
+    }
+    // PA-199 (Round 7 R7-5): settle this turn's own completion listeners
+    // (`onSessionTurnComplete`) synchronously, and defer `notifyTreeIdle` to a
+    // microtask (coalesced with `'idle'`) so every later `'event'` listener on
+    // `session` (WS tabs, MCP `wait_for_turn`, `RunExecutor.watch`) observes
+    // `turn_complete` BEFORE `RunQueue.pump()` starts the next queued turn.
     this.lastTurnEndedAt.set(session.id, Date.now());
     this.notifySessionTurnComplete(session.id);
+    this.scheduleTreeIdle(session.spec.cwd);
 
     const push = this.opts.push;
     if (!push?.isEnabled()) return;
@@ -977,6 +1398,31 @@ export class SessionManager {
   }
 
   async create(input: CreateSessionInput): Promise<ManagedSession> {
+    // PA-199 (Round 5 Rule A / A1 / Round 9 R9-1): refuse spawning a second
+    // session on a conversation that is currently inside the boot gate or
+    // already held by a live non-fork structured session so two agents can
+    // never end up on one transcript and one working tree.
+    if (input.resumeAgentSessionId) {
+      const resuming = this.conversationResumingChecker(input.resumeAgentSessionId);
+      if (resuming) {
+        throw new SessionError(
+          `Session ${resuming.sessionId} is currently resuming after a server restart; wait for it to resume or send a follow-up prompt to it instead.`,
+          'session_resuming',
+          409,
+        );
+      }
+      if (input.forkSession !== true) {
+        const liveHolder = this.findLiveConversationHolder(input.resumeAgentSessionId);
+        if (liveHolder) {
+          throw new SessionError(
+            `Conversation ${input.resumeAgentSessionId} is already running in live session ${liveHolder.id}.`,
+            'session_running',
+            409,
+          );
+        }
+      }
+    }
+
     const adapter = this.opts.agents.get(input.agent);
     if (!adapter) {
       throw new SessionError(`Unknown agent: ${input.agent}`, 'unknown_agent', 400);
@@ -1033,6 +1479,13 @@ export class SessionManager {
       adapter.forcesSkipPermissions === true ||
       ((input.skipPermissions === true || this.globalSkipPermissions) &&
         adapter.supportsSkipPermissions === true);
+    // PA-199: record ONLY the caller's explicit per-session opt-in (never the
+    // operator-wide `globalSkipPermissions` switch or `adapter.forcesSkipPermissions`)
+    // so disabling the global switch before a restart resumes supervised.
+    const callerExplicitSkipPermissions =
+      input.skipPermissions === true &&
+      adapter.supportsSkipPermissions === true &&
+      adapter.forcesSkipPermissions !== true;
 
     // Adoption replaces the adapter's argv with an attach command the server
     // built from a validated target. The browser never supplies argv.
@@ -1058,6 +1511,7 @@ export class SessionManager {
     }
 
     const id = crypto.randomBytes(9).toString('base64url');
+    this.explicitSkipPermissionsBySession.set(id, callerExplicitSkipPermissions);
     const workspaceLabel = this.opts.workspaces.labelFor(input.cwd);
     if (input.resumeAgentSessionId) {
       this.unhideChat(input.resumeAgentSessionId);
@@ -1265,6 +1719,313 @@ export class SessionManager {
   }
 
   /**
+   * PA-199 (Round 8 R8-3 / Round 9 R9-1 & R9-N2): find any live structured
+   * session currently holding `agentSessionId` (including a starting non-fork
+   * session whose `spec.resumeAgentSessionId` matches). Forked siblings
+   * (`spec.forkSession === true`) write a new transcript and are ignored while
+   * starting before their new conversation id arrives.
+   */
+  findLiveConversationHolder(
+    agentSessionId: string,
+    exceptSessionId?: string,
+  ): StructuredLikeSession | null {
+    for (const existing of this.live.values()) {
+      if (existing.transport !== 'structured' || !existing.isAlive()) continue;
+      if (exceptSessionId !== undefined && existing.id === exceptSessionId) continue;
+      const isFork = 'forkSession' in existing.spec && existing.spec.forkSession === true;
+      const specResumeId = isFork ? null : (existing.spec.resumeAgentSessionId ?? null);
+      const liveAgentId =
+        isFork && existing.agentSessionId === existing.spec.resumeAgentSessionId
+          ? null
+          : existing.agentSessionId;
+      const heldConversationId = liveAgentId ?? specResumeId;
+      if (heldConversationId === agentSessionId) {
+        return existing;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * PA-199 (Round 8 R8-3 / Round 9 R9-N2): refuse to reactivate a session if
+   * any live structured session already holds the same `sessions.id` or
+   * `agent_session_id`, so two agents can never write one transcript and edit
+   * one working tree.
+   */
+  private assertNoLiveConversationHolder(sessionId: string, agentSessionId: string): void {
+    const same = this.live.get(sessionId);
+    if (same && same.transport === 'structured' && same.isAlive()) {
+      throw new SessionError(`Session ${sessionId} is already running.`, 'session_running', 409);
+    }
+    const existing = this.findLiveConversationHolder(agentSessionId, sessionId);
+    if (existing) {
+      throw new SessionError(
+        `Conversation ${agentSessionId} is already running in live session ${existing.id}.`,
+        'session_running',
+        409,
+      );
+    }
+  }
+
+  /**
+   * PA-199 (Round 4 §1): re-create a live structured session **in place** under
+   * its existing `sessions.id`, reusing the same conversation (`resumeAgentSessionId`,
+   * `forkSession: false`) with a brand-new `epoch`, re-validated `cwd`, restored
+   * model/effort/mode/explicit-skipPermissions/plannerChatId/Fleet MCP, and all
+   * per-process caches reset before flipping `status` back to `running`.
+   */
+  async reactivate(
+    row: SessionRow,
+    opts?: { deferReactivatedNotification?: boolean },
+  ): Promise<{ session: StructuredLikeSession; fleetMcpMissing: boolean }> {
+    if (row.transport !== 'structured') {
+      throw new SessionError('Only structured coding sessions can be reactivated.', 'unsupported_transport', 400);
+    }
+    if (!row.agent_session_id) {
+      throw new SessionError(
+        'The session was interrupted before its conversation id was recorded.',
+        'spawn_failed',
+        409,
+      );
+    }
+    this.assertNoLiveConversationHolder(row.id, row.agent_session_id);
+    const adapter = this.opts.agents.get(row.agent);
+    if (!adapter) {
+      throw new SessionError(`Unknown agent: ${row.agent}`, 'unknown_agent', 400);
+    }
+    if (!adapter.transports.includes('structured')) {
+      throw new SessionError(
+        `${adapter.displayName} does not support structured mode.`,
+        'unsupported_transport',
+        400,
+      );
+    }
+    const resolvedCwd = await this.opts.workspaces.resolveWorkspacePath(row.cwd);
+    // Re-check after the async realpath in case a sibling session started in the meantime.
+    this.assertNoLiveConversationHolder(row.id, row.agent_session_id);
+
+    const callerExplicitSkipPermissions =
+      row.explicit_skip_permissions === 1 &&
+      adapter.supportsSkipPermissions === true &&
+      adapter.forcesSkipPermissions !== true;
+    const skipPermissions =
+      adapter.forcesSkipPermissions === true ||
+      ((row.explicit_skip_permissions === 1 || this.globalSkipPermissions) &&
+        adapter.supportsSkipPermissions === true);
+
+    const built = adapter.buildCommand({
+      cwd: resolvedCwd,
+      cols: row.cols || 120,
+      rows: row.rows || 40,
+      skipPermissions,
+    });
+    const executable = resolveExecutable(built.command);
+    if (executable === null) {
+      throw new SessionError(
+        `The "${adapter.displayName}" executable (${built.command}) was not found on PATH.`,
+        'agent_unavailable',
+        503,
+      );
+    }
+
+    // If an older dead instance for `row.id` is still cached in `this.live`,
+    // exclude it from the alive count and clear all per-process caches below.
+    if (this.countAlive() >= this.opts.maxSessions) {
+      throw new SessionError(
+        `Session limit reached (${this.opts.maxSessions}). Terminate a session first.`,
+        'too_many_sessions',
+        429,
+      );
+    }
+
+    let fleetMcp: { url: string; token: string } | undefined;
+    let fleetMcpMissing = false;
+    if (row.attach_fleet_mcp === 1 && adapter.structuredKind === undefined) {
+      const credential = this.opts.fleetMcp?.() ?? null;
+      if (credential !== null) {
+        fleetMcp = credential;
+      } else {
+        fleetMcpMissing = true;
+      }
+    }
+
+    const id = row.id;
+    this.resetPerProcessCachesForReactivation(id);
+    this.explicitSkipPermissionsBySession.set(id, callerExplicitSkipPermissions);
+    this.unhideChat(row.agent_session_id);
+
+    const workspaceLabel = this.opts.workspaces.labelFor(resolvedCwd);
+    const title = clampTitle(row.title || `${adapter.displayName} · ${path.basename(resolvedCwd)}`);
+    const createdAt = row.created_at;
+    const env = buildChildEnv({
+      cwd: resolvedCwd,
+      overrides: { ...this.sessionEnvFor(resolvedCwd), ...built.env },
+    });
+    const model = row.model ?? undefined;
+    const effort =
+      row.effort_set === 1 ? ((row.effort ?? null) as EffortLevel | null) : undefined;
+    const mode = row.mode ?? undefined;
+    const plannerChatId = row.planner_chat_id ?? null;
+
+    let session: StructuredLikeSession;
+    if (adapter.structuredKind === 'agy-cli') {
+      session = await this.startAgy({
+        id,
+        title,
+        adapter,
+        cwd: resolvedCwd,
+        workspaceLabel,
+        createdAt,
+        executable,
+        env,
+        resumeAgentSessionId: row.agent_session_id,
+        ...(model !== undefined ? { model } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(plannerChatId ? { plannerChatId } : {}),
+        skipPermissions,
+        reuseExistingRow: true,
+      });
+    } else if (adapter.structuredKind === 'opencode-server') {
+      session = await this.startOpencode({
+        id,
+        title,
+        adapter,
+        cwd: resolvedCwd,
+        workspaceLabel,
+        createdAt,
+        executable,
+        env,
+        resumeAgentSessionId: row.agent_session_id,
+        ...(model !== undefined ? { model } : {}),
+        ...(plannerChatId ? { plannerChatId } : {}),
+        skipPermissions,
+        reuseExistingRow: true,
+      });
+    } else if (adapter.structuredKind === 'codex-app-server') {
+      session = await this.startCodex({
+        id,
+        title,
+        adapter,
+        cwd: resolvedCwd,
+        workspaceLabel,
+        createdAt,
+        executable,
+        env,
+        resumeAgentSessionId: row.agent_session_id,
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+        ...(plannerChatId ? { plannerChatId } : {}),
+        skipPermissions,
+        reuseExistingRow: true,
+      });
+    } else if (adapter.structuredKind === 'pi-rpc') {
+      session = await this.startPi({
+        id,
+        title,
+        adapter,
+        cwd: resolvedCwd,
+        workspaceLabel,
+        createdAt,
+        executable,
+        env,
+        resumeAgentSessionId: row.agent_session_id,
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+        ...(plannerChatId ? { plannerChatId } : {}),
+        reuseExistingRow: true,
+      });
+    } else {
+      const notesMcp = this.notesMcpAcquire?.(id, resolvedCwd) ?? undefined;
+      try {
+        session = await this.startStructured({
+          id,
+          title,
+          adapter,
+          cwd: resolvedCwd,
+          workspaceLabel,
+          createdAt,
+          executable,
+          env,
+          resumeAgentSessionId: row.agent_session_id,
+          forkSession: false,
+          ...(model !== undefined ? { model } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+          ...(plannerChatId ? { plannerChatId } : {}),
+          skipPermissions,
+          ...(fleetMcp ? { fleetMcp } : {}),
+          ...(notesMcp ? { notesMcp } : {}),
+          reuseExistingRow: true,
+        });
+      } catch (err) {
+        if (notesMcp) this.notesMcpRelease?.(id);
+        throw err;
+      }
+    }
+
+    if (!opts?.deferReactivatedNotification) {
+      this.notifySessionReactivated(id);
+    }
+    return { session, fleetMcpMissing };
+  }
+
+  /**
+   * PA-199 (Round 4 §1): clear every per-process cache for `id` before
+   * reinstantiating it under a fresh epoch.
+   */
+  private resetPerProcessCachesForReactivation(id: string): void {
+    const existing = this.live.get(id);
+    if (existing) {
+      existing.dispose();
+      this.live.delete(id);
+    }
+    this.lastTurnEndedAt.delete(id);
+    this.clearApprovalTimer(id);
+    this.attachCounts.delete(id);
+    this.pendingTurnContext.delete(id);
+    this.lastTurnContext.delete(id);
+    this.currentModel.delete(id);
+    this.currentEffort.delete(id);
+    this.sessionModels.delete(id);
+    this.voiceModeSessions.delete(id);
+    this.voiceTts?.cancel(id);
+    this.shutdownInterruptedIds.delete(id);
+    this.onBeforeReactivate?.(id);
+  }
+
+  private resetRowForReactivation(session: StructuredLikeSession): void {
+    const restore = this.restorationColumnsFor(session);
+    this.opts.db
+      .prepare(
+        `UPDATE sessions
+            SET status = ?, pid = ?, cwd = ?, title = ?, exit_code = NULL, exit_signal = NULL,
+                started_at = ?, ended_at = NULL, last_activity_at = ?,
+                agent_session_id = COALESCE(?, agent_session_id),
+                model = COALESCE(?, model),
+                effort = CASE WHEN ? = 1 THEN ? ELSE effort END,
+                effort_set = MAX(effort_set, ?),
+                mode = COALESCE(?, mode),
+                attach_fleet_mcp = MAX(attach_fleet_mcp, ?)
+          WHERE id = ?`,
+      )
+      .run(
+        session.status,
+        session.pid,
+        session.spec.cwd,
+        this.displayTitle(session),
+        session.startedAt,
+        session.lastActivityAt,
+        session.agentSessionId,
+        restore.model,
+        restore.effortSet,
+        restore.effort,
+        restore.effortSet,
+        restore.mode,
+        restore.attachFleetMcp,
+        session.id,
+      );
+  }
+
+  /**
    * Structured sessions bypass the process backend entirely: the Agent SDK
    * owns the child process, so there is no PTY and no tmux to adopt. What is
    * durable here is the *conversation* — the agent persists its own history,
@@ -1287,6 +2048,7 @@ export class SessionManager {
     plannerChatId?: string | null;
     fleetMcp?: { url: string; token: string };
     notesMcp?: { url: string; token: string };
+    reuseExistingRow?: boolean;
   }): Promise<StructuredSession> {
     const session = new StructuredSession({
       id: args.id,
@@ -1317,7 +2079,11 @@ export class SessionManager {
       ...(args.notesMcp ? { notesMcp: args.notesMcp } : {}),
     });
 
-    this.insertRow(session, args.createdAt);
+    if (args.reuseExistingRow) {
+      this.resetRowForReactivation(session);
+    } else {
+      this.insertRow(session, args.createdAt);
+    }
     this.live.set(args.id, session);
     this.wire(session);
     // The agent id arrives asynchronously in the first event; persist it then
@@ -1372,6 +2138,7 @@ export class SessionManager {
     mode?: string;
     plannerChatId?: string | null;
     skipPermissions?: boolean;
+    reuseExistingRow?: boolean;
   }): Promise<AgySession> {
     // `agy acp` in `default` mode still respects `~/.gemini/antigravity-cli/settings.json`.
     // If the host's settings.json sets a non-supervised `toolPermission` (anything
@@ -1411,7 +2178,11 @@ export class SessionManager {
         (this.opts.voiceSpokenSummaryEnabled?.() ?? true) && this.isVoiceModeEnabled(args.id),
     });
 
-    this.insertRow(session, args.createdAt);
+    if (args.reuseExistingRow) {
+      this.resetRowForReactivation(session);
+    } else {
+      this.insertRow(session, args.createdAt);
+    }
     this.live.set(args.id, session);
     this.wire(session);
     // `agy acp` pushes titles live via `session_info_update`; persist them
@@ -1470,6 +2241,7 @@ export class SessionManager {
     model?: string;
     effort?: EffortLevel | null;
     plannerChatId?: string | null;
+    reuseExistingRow?: boolean;
   }): Promise<PiSession> {
     const session = new PiSession({
       id: args.id,
@@ -1491,7 +2263,11 @@ export class SessionManager {
       skipPermissions: true,
     });
 
-    this.insertRow(session, args.createdAt);
+    if (args.reuseExistingRow) {
+      this.resetRowForReactivation(session);
+    } else {
+      this.insertRow(session, args.createdAt);
+    }
     this.live.set(args.id, session);
     this.wire(session);
     // No derived-title lookup: pi's on-disk JSONL sessions record no AI-generated
@@ -1566,6 +2342,7 @@ export class SessionManager {
     model?: string;
     plannerChatId?: string | null;
     skipPermissions?: boolean;
+    reuseExistingRow?: boolean;
   }): Promise<OpencodeSession> {
     const server = this.getOrCreateOpencodeServer(args.executable, args.env);
     const session = new OpencodeSession(
@@ -1588,7 +2365,11 @@ export class SessionManager {
       server,
     );
 
-    this.insertRow(session, args.createdAt);
+    if (args.reuseExistingRow) {
+      this.resetRowForReactivation(session);
+    } else {
+      this.insertRow(session, args.createdAt);
+    }
     this.live.set(args.id, session);
     this.wire(session);
     // No derived-title lookup wired yet for opencode (`OpencodeSession.start`
@@ -1754,6 +2535,7 @@ export class SessionManager {
     effort?: EffortLevel | null;
     plannerChatId?: string | null;
     skipPermissions?: boolean;
+    reuseExistingRow?: boolean;
   }): Promise<CodexSession> {
     const server = this.getOrCreateCodexServer(args.executable, args.env);
     const session = new CodexSession(
@@ -1777,7 +2559,11 @@ export class SessionManager {
       server,
     );
 
-    this.insertRow(session, args.createdAt);
+    if (args.reuseExistingRow) {
+      this.resetRowForReactivation(session);
+    } else {
+      this.insertRow(session, args.createdAt);
+    }
     this.live.set(args.id, session);
     this.wire(session);
     // Pick up codex's own generated title (from `session_index.jsonl` or
@@ -1871,7 +2657,7 @@ export class SessionManager {
    */
   forget(id: string): void {
     const live = this.live.get(id);
-    if (live?.isAlive()) {
+    if (live?.isAlive() || this.resumingProvider(id) !== null) {
       throw new SessionError(
         'Stop this session before removing it.',
         'session_running',
@@ -1882,7 +2668,12 @@ export class SessionManager {
     this.voiceModeSessions.delete(id);
     this.lastTurnEndedAt.delete(id);
     this.currentModel.delete(id);
+    this.currentEffort.delete(id);
+    this.pendingTurnContext.delete(id);
+    this.lastTurnContext.delete(id);
+    this.explicitSkipPermissionsBySession.delete(id);
     this.sessionModels.delete(id);
+    deleteActiveTurn(this.opts.db, 'session', id);
     deleteChatReadMark(this.opts.db, 'session', id);
     const changes = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?').run(id).changes;
     if (changes === 0 && !live) {
@@ -1922,38 +2713,53 @@ export class SessionManager {
         this.live.delete(id);
       }
     }
-    return this.opts.db
+    const rows = this.opts.db
       .prepare(
-        `DELETE FROM sessions
+        `SELECT id FROM sessions
           WHERE agent_session_id = ? AND status NOT IN ('starting', 'running')`,
       )
-      .run(conversationId).changes;
+      .all(conversationId) as { id: string }[];
+    const del = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?');
+    let changes = 0;
+    for (const row of rows) {
+      if (this.resumingProvider(row.id) !== null) continue;
+      changes += del.run(row.id).changes;
+    }
+    return changes;
   }
 
   /**
-   * True if any session, of any transport or backend, is currently alive
-   * with this exact `cwd`. Used to refuse deleting a worktree out from under
-   * a running process — the same "never disturb a running session" posture
-   * as `forget()` above, extended to a directory-level action.
+   * True if any session, of any transport or backend, is currently alive (or
+   * resuming after a restart — PA-199 Rule A) with this exact `cwd`. Used to
+   * refuse deleting a worktree out from under a running process — the same
+   * "never disturb a running session" posture as `forget()` above, extended to
+   * a directory-level action.
    */
   hasAliveSessionIn(cwd: string): boolean {
     for (const session of this.live.values()) {
       if (session.spec.cwd === cwd && session.isAlive()) return true;
     }
-    return false;
+    return this.hasResumingSessionInProvider(cwd);
   }
 
-  /** Forget every finished session in a directory. Running ones are left. */
+  /** Forget every finished session in a directory. Running and resuming ones are left. */
   forgetFinishedIn(cwd: string): number {
     for (const [id, session] of this.live) {
       if (session.spec.cwd === cwd && !session.isAlive()) this.live.delete(id);
     }
-    return this.opts.db
+    const rows = this.opts.db
       .prepare(
-        `DELETE FROM sessions
+        `SELECT id FROM sessions
           WHERE cwd = ? AND status NOT IN ('starting', 'running')`,
       )
-      .run(cwd).changes;
+      .all(cwd) as { id: string }[];
+    const del = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?');
+    let changes = 0;
+    for (const row of rows) {
+      if (this.resumingProvider(row.id) !== null) continue;
+      changes += del.run(row.id).changes;
+    }
+    return changes;
   }
 
   /**
@@ -2025,7 +2831,15 @@ export class SessionManager {
     return n;
   }
 
-  terminate(id: string): void {
+  terminate(id: string, opts?: { skipCancelResuming?: boolean }): void {
+    // PA-199 (Round 6 C2 / R6-2): check the boot gate BEFORE checking `this.live`
+    // so stopping a session during `reactivate()`'s spawn window still cancels
+    // boot re-activation via `failReactivation(row, 'stopped by user while resuming')`
+    // AND tears down the spawning child process below.
+    const cancelledResuming =
+      !opts?.skipCancelResuming && this.resumingProvider(id) !== null
+        ? (this.cancelResumingHandler?.(id, 'stopped by user while resuming') ?? false)
+        : false;
     const session = this.live.get(id);
     if (session) {
       if (session.isAlive()) {
@@ -2046,6 +2860,10 @@ export class SessionManager {
         // race, since neither undoes the other.
         this.voiceTts?.cancel(id);
       }
+      return;
+    }
+    if (cancelledResuming) {
+      this.voiceTts?.cancel(id);
       return;
     }
     const row = this.opts.db.prepare('SELECT id FROM sessions WHERE id = ?').get(id);
@@ -2183,6 +3001,7 @@ export class SessionManager {
   }
 
   toInfo(session: ManagedSession): SessionInfo {
+    const resumingInfo = this.resumingProvider(session.id);
     return {
       id: session.id,
       title: this.displayTitle(session),
@@ -2191,6 +3010,7 @@ export class SessionManager {
       cwd: session.spec.cwd,
       workspaceLabel: session.spec.workspaceLabel,
       status: session.status,
+      ...(resumingInfo ? { resuming: true, resumingReason: resumingInfo.reason } : {}),
       busy: session.busy,
       busySince: session.busySince,
       // Keep this in the in-memory event buffer only: terminal output and
@@ -2342,18 +3162,65 @@ export class SessionManager {
       // History rows have no live listener — a finished session's voice mode
       // is definitionally off, and the toggle is in-memory only besides.
       voiceModeEnabled: false,
+      ...(() => {
+        const gate = this.resumingProvider(row.id);
+        return gate ? { resuming: true, resumingReason: gate.reason } : {};
+      })(),
     };
   }
 
+  private restorationColumnsFor(session: ManagedSession): {
+    model: string | null;
+    effort: string | null;
+    effortSet: number;
+    mode: string | null;
+    explicitSkipPermissions: number;
+    attachFleetMcp: number;
+  } {
+    if (session.transport !== 'structured') {
+      return {
+        model: null,
+        effort: null,
+        effortSet: 0,
+        mode: null,
+        explicitSkipPermissions: session.spec.skipPermissions === true ? 1 : 0,
+        attachFleetMcp: 0,
+      };
+    }
+    const model = this.currentModel.get(session.id) ?? session.spec.model ?? null;
+    const trackedEffort = this.currentEffort.get(session.id);
+    const effortSet =
+      trackedEffort !== undefined
+        ? (trackedEffort.set ? 1 : 0)
+        : 'effort' in session.spec && session.spec.effort !== undefined
+          ? 1
+          : 0;
+    const effort =
+      trackedEffort !== undefined
+        ? trackedEffort.value
+        : 'effort' in session.spec && session.spec.effort !== undefined
+          ? (session.spec.effort ?? null)
+          : null;
+    const mode =
+      session instanceof AgySession ? (session.currentMode ?? session.spec.mode ?? null) : null;
+    const explicitSkipPermissions =
+      this.explicitSkipPermissionsBySession.get(session.id) === true ? 1 : 0;
+    const attachFleetMcp =
+      'fleetMcpAttached' in session && session.fleetMcpAttached === true ? 1 : 0;
+    return { model, effort, effortSet, mode, explicitSkipPermissions, attachFleetMcp };
+  }
+
   private insertRow(session: ManagedSession, createdAt: number): void {
+    const restore = this.restorationColumnsFor(session);
     this.opts.db
       .prepare(
         `INSERT INTO sessions
            (id, title, agent, command, args_json, cwd, env_keys_json, status, pid,
             cols, rows, exit_code, exit_signal, created_at, started_at, ended_at,
             last_activity_at, backend, external_id, transport, agent_session_id,
-            skip_permissions, adopt_target_id, planner_chat_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            skip_permissions, adopt_target_id, planner_chat_id,
+            model, effort, effort_set, mode, explicit_skip_permissions, attach_fleet_mcp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -2384,6 +3251,12 @@ export class SessionManager {
           : 0,
         session.transport === 'terminal' ? session.spec.adoptTargetId ?? null : null,
         session.plannerChatId ?? null,
+        restore.model,
+        restore.effort,
+        restore.effortSet,
+        restore.mode,
+        restore.explicitSkipPermissions,
+        restore.attachFleetMcp,
       );
   }
 
@@ -2391,16 +3264,31 @@ export class SessionManager {
     if (session.agentSessionId && session.isAlive()) {
       this.unhideChat(session.agentSessionId);
     }
+    const restore = this.restorationColumnsFor(session);
+    // PA-199: a session actively cut off by `shutdown()` with a preserved
+    // active turn is recorded as `interrupted` rather than `killed`, matching
+    // a SIGKILL crash. `explicit_skip_permissions` is written once at creation
+    // (`insertRow`) and never overwritten here.
+    const preserveAsInterrupted =
+      this.shutdownInterruptedIds.has(session.id) &&
+      session.transport === 'structured' &&
+      !session.isAlive();
+    const statusToPersist: SessionStatus = preserveAsInterrupted ? 'interrupted' : session.status;
     this.opts.db
       .prepare(
         `UPDATE sessions
             SET status = ?, pid = ?, cols = ?, rows = ?, exit_code = ?, exit_signal = ?,
                 started_at = ?, ended_at = ?, last_activity_at = ?, external_id = ?,
-                agent_session_id = ?, title = ?, skip_permissions = MAX(skip_permissions, ?)
+                agent_session_id = ?, title = ?, skip_permissions = MAX(skip_permissions, ?),
+                model = COALESCE(?, model),
+                effort = CASE WHEN ? = 1 THEN ? ELSE effort END,
+                effort_set = MAX(effort_set, ?),
+                mode = COALESCE(?, mode),
+                attach_fleet_mcp = MAX(attach_fleet_mcp, ?)
           WHERE id = ?`,
       )
       .run(
-        session.status,
+        statusToPersist,
         session.pid,
         session.cols,
         session.rows,
@@ -2425,6 +3313,12 @@ export class SessionManager {
           (session instanceof AgySession && (session.everBypassedBySettings || session.everAutoApprovedByMode))
           ? 1
           : 0,
+        restore.model,
+        restore.effortSet,
+        restore.effort,
+        restore.effortSet,
+        restore.mode,
+        restore.attachFleetMcp,
         session.id,
       );
   }
@@ -2468,6 +3362,10 @@ export class SessionManager {
         this.live.delete(id);
         this.lastTurnEndedAt.delete(id);
         this.currentModel.delete(id);
+        this.currentEffort.delete(id);
+        this.pendingTurnContext.delete(id);
+        this.lastTurnContext.delete(id);
+        this.explicitSkipPermissionsBySession.delete(id);
         this.sessionModels.delete(id);
         // A dead session's voice mode is definitionally off — nothing is
         // listening for it anymore — and `rowToInfo` (used once it's out of
@@ -2572,9 +3470,25 @@ export class SessionManager {
 
     {
       const alive = transientSessions.filter((s) => s.isAlive());
+      // PA-199: capture ONLY sessions that are genuinely mid-turn right now and
+      // about to be killed by `terminate()`, so turns that finished naturally
+      // earlier during `onClose` already deleted their `active_turns` row and
+      // settled cleanly.
+      if (this.shuttingDown) {
+        for (const session of alive) {
+          if (session.transport === 'structured' && isMidTurn(session)) {
+            this.syncActiveTurnBackgroundCommands(session);
+            const active = readActiveTurn(this.opts.db, 'session', session.id);
+            if (active && this.shouldPreserveOriginOnShutdown(active.origin)) {
+              this.shutdownInterruptedIds.add(session.id);
+            }
+          }
+        }
+      }
       // A short grace at shutdown: the server is going away regardless, and an
       // interactive shell ignores SIGTERM, so waiting the full 5s just delays
       // exit for every session.
+      this.terminating = true;
       for (const session of alive) session.terminate(500);
 
       // Wait for real exits so the database records them accurately.
@@ -2600,6 +3514,7 @@ export class SessionManager {
     this.codexServer = null;
     this.live.clear();
     this.attachCounts.clear();
+    this.explicitSkipPermissionsBySession.clear();
   }
 
   /** Terminate every running session regardless of backend. Used by tests. */

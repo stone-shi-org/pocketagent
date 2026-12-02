@@ -26,8 +26,26 @@ import {
   type TurnCompleteEvent,
   type UndoTurnResponse,
 } from '@pocketagent/protocol';
-import type { Db } from '../db/index.js';
-import { readMcpOwnedWork } from '../db/index.js';
+import type { ActiveTurnOrigin, Db } from '../db/index.js';
+import {
+  claimPlannerMailboxRows,
+  completePlannerTurnAndCommitMailbox,
+  deleteActiveTurn,
+  deletePlannerMailboxForChat,
+  deletePlannerMailboxTimerMessages,
+  deletePlannerTimer,
+  deleteSubagentWatchesForParent,
+  insertPlannerMailboxMessage,
+  isHumanTurnOrigin,
+  readAllPlannerTimers,
+  readChatIdsWithUnclaimedMailbox,
+  readMcpOwnedWork,
+  readUnclaimedPlannerMailbox,
+  unclaimPlannerMailboxByTurn,
+  updateActiveTurnParkedKind,
+  upsertActiveTurn,
+  upsertPlannerTimer,
+} from '../db/index.js';
 import type { Config } from '../config/index.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import { isProtectedWorkspacePath, type DocWorkspaceService } from '../doc-workspaces/index.js';
@@ -939,9 +957,40 @@ export class PlannerChatService {
    */
   private readonly activeWakeTurns = new Set<string>();
   /**
-   * PA-76: Mailbox of completed subagent outcomes waiting to wake the parent chat.
+   * PA-199: graceful-shutdown state. When set, active/parked planner turns and
+   * durable mailbox/timer rows are preserved on disk for boot re-activation.
    */
-  private readonly mailboxByChat = new Map<string, MailboxMessage[]>();
+  private shuttingDown = false;
+  /** PA-199 (Round 4 §3): true once `shutdown()` has begun aborting live turns. */
+  private terminating = false;
+  private shutdownPreserve = { human: true, unattended: true };
+  /**
+   * PA-199: chats whose active turn (or parked approval/browser-help) was
+   * actually cut off by `shutdown()`. Turns that finish naturally during
+   * `onClose` BEFORE `shutdown()` aborts them are NOT in this set and settle
+   * normally (deleting `active_turns`, committing mailbox, emitting `turn_complete`).
+   */
+  private readonly shutdownPreservedChats = new Set<string>();
+  /** PA-199: in-memory copy of each active/parked chat's turn origin so shutdown guards never depend on a closing DB. */
+  private readonly activeTurnOrigins = new Map<string, ActiveTurnOrigin>();
+  /** PA-199: predicate set by `DurableTurnsService` so `drainNext` does not start a fresh turn while an interrupted turn is waiting to resume. */
+  private isChatPendingReactivation: (chatId: string) => boolean = () => false;
+  /** PA-199 (Round 5 A6 / Round 6 R6-4): escape hatch so `interrupt`/`remove`/`clearHistory` on a resuming chat routes through `failReactivation`. */
+  private cancelResumingHandler:
+    | ((chatId: string, reason: string, opts?: { drain?: boolean }) => boolean)
+    | null = null;
+  /** PA-199 (Round 7 revised C1): boot/manual-resume gate lookup passed into `PlannerToolDeps` for `send_instruction`. */
+  private sessionBootGateHooks: {
+    resumingSessionFor: (idOrConversationId: string) => { sessionId: string; cwd: string } | null;
+  } | null = null;
+  /** PA-199 (Round 5 A2): listeners notified when Gemini Live ends on a chat so deferred boot resumes wake promptly. */
+  private readonly liveEndedListeners = new Set<(chatId: string) => void>();
+  /**
+   * PA-199: maps a chat id to the `turnId` whose claimed `planner_mailbox` rows
+   * should be committed (deleted) atomically when that turn finishes — survives
+   * an approval pause via `pendingTurns`.
+   */
+  private readonly claimedMailboxTurnByChat = new Map<string, string>();
   /**
    * PA-76: Decrementing subagent action budget across wake-driven turns for a chat.
    */
@@ -1041,6 +1090,8 @@ export class PlannerChatService {
    * fails its preconditions would restart itself synchronously, forever.
    */
   private readonly queueDrainInProgress = new Set<string>();
+  /** Prevents `sendMessage`'s `finally -> drainNext -> drainMailbox` from recursing synchronously when a wake turn throws before running (e.g. no model configured). */
+  private readonly mailboxDrainInProgress = new Set<string>();
 
   /**
    * PA-122: a chat whose queued follow-up could not start (no LLM endpoint,
@@ -1164,16 +1215,273 @@ export class PlannerChatService {
     this.tools = opts.tools ?? PLANNER_TOOLS;
     sharedBrowserOnHost = opts.browsers?.available().available ?? false;
     this.supervisor = new SubagentSupervisor({
+      db: opts.db,
       sessions: opts.sessions,
       historyDeps: opts.historyDeps,
       getPlannerChatHistory: (chatId) => this.history(chatId),
       observePlannerChat: (chatId, listener) => this.observe(chatId, listener),
       enqueueMailbox: (chatId, message) => this.enqueueMailbox(chatId, message),
+      onMailboxPersisted: (chatId) => {
+        if (!this.shuttingDown && !this.isBusy(chatId) && !this.isLiveActive(chatId)) {
+          this.drainNext(chatId);
+        }
+      },
+      hasPlannerChat: (chatId) => readPlannerChat(opts.db, chatId) !== null,
       logger: opts.logger,
     });
   }
 
+  /**
+   * PA-199: enter graceful-shutdown mode at the synchronous cutoff point
+   * (before `browsers.shutdown()` and `plannerChats.shutdown()`). Snapshots
+   * currently active and parked preserved chats right here so a turn that
+   * errors when Chromium closes during `browsers.shutdown()` still keeps its
+   * `active_turns` row intact instead of finishing as an error and clearing it.
+   */
+  beginShutdown(opts: { preserveHuman: boolean; preserveUnattended: boolean }): void {
+    this.shuttingDown = true;
+    this.shutdownPreserve = {
+      human: opts.preserveHuman,
+      unattended: opts.preserveUnattended,
+    };
+    this.snapshotPreservedShutdownChats();
+  }
+
+  private snapshotPreservedShutdownChats(): void {
+    if (!this.shuttingDown) return;
+    for (const chatId of this.turnAbortControllers.keys()) {
+      const origin = this.activeTurnOrigins.get(chatId) ?? null;
+      if (origin !== null && this.shouldPreserveOriginOnShutdown(origin)) {
+        this.shutdownPreservedChats.add(chatId);
+      }
+    }
+    for (const pending of this.pendingTurns.values()) {
+      if (pending.kind === 'live') continue;
+      const origin = this.activeTurnOrigins.get(pending.chatId) ?? null;
+      if (origin !== null && this.shouldPreserveOriginOnShutdown(origin)) {
+        this.shutdownPreservedChats.add(pending.chatId);
+      }
+    }
+  }
+
+  private shouldPreserveOriginOnShutdown(origin: ActiveTurnOrigin): boolean {
+    if (!this.shuttingDown) return false;
+    return isHumanTurnOrigin(origin)
+      ? this.shutdownPreserve.human
+      : this.shutdownPreserve.unattended;
+  }
+
+  /** PA-199: true iff `chatId` had an active/parked turn preserved when `shutdown()` cut it off. */
+  wasPreservedOnShutdown(chatId: string): boolean {
+    return this.shutdownPreservedChats.has(chatId);
+  }
+
+  /** PA-199: expose the supervisor for boot watch restoration and subagent tracking. */
+  getSupervisor(): SubagentSupervisor {
+    return this.supervisor;
+  }
+
+  /** PA-199 (Round 4 §1): register a reactivated coding subagent under its existing session id. */
+  trackResumedCodingSubagent(sessionId: string, parentChatId: string): void {
+    let set = this.subagentSessionsByChat.get(parentChatId);
+    if (!set) {
+      set = new Set();
+      this.subagentSessionsByChat.set(parentChatId, set);
+    }
+    set.add(sessionId);
+    this.supervisor.trackCodingSubagent(sessionId, parentChatId);
+  }
+
+  /** PA-199: append a visible notice into a chat's transcript (ignored by `eventsToLlmMessages`). */
+  async appendNotice(chatId: string, level: 'info' | 'warn' | 'error', text: string): Promise<void> {
+    const chat = this.get(chatId);
+    if (!chat) return;
+    const workspacePath = this.workspacePathFor(chat);
+    await this.persist(workspacePath, chat.id, { kind: 'notice', level, text });
+  }
+
+  /**
+   * PA-199: close out any unresolved `permission_request` / `browser_help_request`
+   * left at the tail of a chat transcript after a restart/crash, so the UI drops
+   * unclickable stale cards and the model sees an explicit error result saying
+   * the call did NOT run (enforcing no-timeout / no-decay).
+   */
+  async resolveOrphanedParkedRequests(
+    chatId: string,
+  ): Promise<{ hadApproval: boolean; hadBrowserHelp: boolean }> {
+    const chat = this.get(chatId);
+    if (!chat) return { hadApproval: false, hadBrowserHelp: false };
+    const workspacePath = this.workspacePathFor(chat);
+    const events = await this.readEvents(workspacePath, chat.id);
+
+    let tailStart = 0;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i]?.kind === 'turn_complete') {
+        tailStart = i + 1;
+        break;
+      }
+    }
+    const tail = events.slice(tailStart);
+
+    const resolvedPermIds = new Set<string>();
+    const resolvedHelpIds = new Set<string>();
+    const completedToolIds = new Set<string>();
+    for (const ev of tail) {
+      if (ev.kind === 'permission_resolved') resolvedPermIds.add(ev.id);
+      if (ev.kind === 'browser_help_resolved') resolvedHelpIds.add(ev.id);
+      if (ev.kind === 'tool_result') completedToolIds.add(ev.toolUseId);
+    }
+
+    let hadApproval = false;
+    let hadBrowserHelp = false;
+
+    for (const ev of tail) {
+      if (ev.kind === 'permission_request' && !resolvedPermIds.has(ev.id)) {
+        hadApproval = true;
+        await this.persist(workspacePath, chat.id, {
+          kind: 'permission_resolved',
+          id: ev.id,
+          decision: 'deny',
+          message: 'Server restarted while waiting for approval; tool was not executed.',
+        });
+      } else if (ev.kind === 'browser_help_request' && !resolvedHelpIds.has(ev.id)) {
+        hadBrowserHelp = true;
+        await this.persist(workspacePath, chat.id, {
+          kind: 'browser_help_resolved',
+          id: ev.id,
+          outcome: 'cancel',
+        });
+      }
+    }
+
+    // Close out every unmatched `tool_use` from the interrupted turn with an
+    // error `tool_result` so the LLM conversation remains valid (both OpenAI
+    // and Anthropic reject a user message following an unanswered tool call)
+    // and a lost approval is never misread as executed.
+    for (const ev of tail) {
+      if (ev.kind !== 'tool_use' || completedToolIds.has(ev.id)) continue;
+      completedToolIds.add(ev.id);
+      const content = hadApproval
+        ? 'Approval was lost because the PocketAgent server restarted. This tool call did NOT run. ' +
+          'Request approval again if you still need to perform this action.'
+        : hadBrowserHelp && ev.name === 'request_browser_help'
+          ? 'Browser handoff was interrupted because the PocketAgent server restarted. ' +
+            'Call request_browser_help again if you still need the user to act in the shared browser.'
+          : 'The PocketAgent server restarted while this tool call was in progress. ' +
+            'Do not assume it completed; verify actual state before retrying.';
+      await this.persist(workspacePath, chat.id, {
+        kind: 'tool_result',
+        id: crypto.randomUUID(),
+        toolUseId: ev.id,
+        content,
+        truncated: false,
+        isError: true,
+      });
+    }
+
+    return { hadApproval, hadBrowserHelp };
+  }
+
+  /** PA-199: re-arm persisted `check_back_in` timers at boot; overdue ones fire once. */
+  rearmTimersAtBoot(now = Date.now()): void {
+    const timers = readAllPlannerTimers(this.opts.db);
+    for (const row of timers) {
+      if (!readPlannerChat(this.opts.db, row.chat_id)) {
+        deletePlannerTimer(this.opts.db, row.chat_id);
+        continue;
+      }
+      const remainingMs = row.due_at - now;
+      if (remainingMs <= 0) {
+        deletePlannerTimer(this.opts.db, row.chat_id);
+        // Persist overdue timer message even when the chat is in the resuming
+        // boot gate (`isBusy` is true, `hasLiveTurn` is false) so the resume
+        // turn consumes or drains it cleanly instead of dropping it.
+        if (!this.hasLiveTurn(row.chat_id)) {
+          this.enqueueMailbox(row.chat_id, {
+            subagentId: `timer-${row.delay_seconds}s`,
+            kind: 'timer',
+            status: 'fired',
+            summary: `Timer check_back_in fired after ${row.delay_seconds}s.`,
+          });
+        }
+      } else {
+        this.armCheckBackInTimeout(row.chat_id, row.delay_seconds, remainingMs);
+      }
+    }
+  }
+
+  /** PA-199: drain every chat that has unclaimed durable mailbox messages. */
+  drainAllUnclaimedMailboxes(): void {
+    if (this.shuttingDown) return;
+    for (const chatId of readChatIdsWithUnclaimedMailbox(this.opts.db)) {
+      this.drainNext(chatId);
+    }
+  }
+
+  /** PA-199: register predicate for chats waiting in the durable-turns boot queue. */
+  setPendingReactivationChecker(fn: (chatId: string) => boolean): void {
+    this.isChatPendingReactivation = fn;
+  }
+
+  /** PA-199 (Round 5 A6 / Round 6 R6-4): register interrupt/cancel escape hatch for resuming chats. */
+  setCancelResumingHandler(
+    fn: (chatId: string, reason: string, opts?: { drain?: boolean }) => boolean,
+  ): void {
+    this.cancelResumingHandler = fn;
+  }
+
+  /** PA-199 (Round 7 revised C1): wire coding-session resuming-gate lookup for `send_instruction`. */
+  setSessionBootGateHooks(hooks: {
+    resumingSessionFor: (idOrConversationId: string) => { sessionId: string; cwd: string } | null;
+  }): void {
+    this.sessionBootGateHooks = hooks;
+  }
+
+  /** PA-199 (Round 5 A2): subscribe to Gemini Live ending on a chat so deferred boot resumes wake. */
+  onLiveEnded(listener: (chatId: string) => void): () => void {
+    this.liveEndedListeners.add(listener);
+    return () => this.liveEndedListeners.delete(listener);
+  }
+
+  private notifyLiveEnded(chatId: string): void {
+    for (const listener of [...this.liveEndedListeners]) {
+      try {
+        listener(chatId);
+      } catch {
+        // best effort
+      }
+    }
+  }
+
+  /** PA-199: trigger idle drain for a chat after it leaves the boot re-activation queue. */
+  kickDrain(chatId: string): void {
+    this.drainNext(chatId);
+  }
+
+  /** PA-199: abort in-flight LLM streams and wait briefly for unwinding before `db.close()`. */
+  async shutdown(): Promise<void> {
+    this.terminating = true;
+    // Re-snapshot any turn that entered right before `shutdown()` (turns
+    // active at `beginShutdown()` are already captured).
+    this.snapshotPreservedShutdownChats();
+    for (const controller of this.turnAbortControllers.values()) {
+      controller.abort();
+    }
+    this.turnAbortControllers.clear();
+    if (this.activeTurns.size > 0) {
+      const deadline = Date.now() + 500;
+      while (this.activeTurns.size > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    this.dispose();
+  }
+
   dispose(): void {
+    for (const controller of this.turnAbortControllers.values()) {
+      controller.abort();
+    }
+    this.turnAbortControllers.clear();
     for (const timers of this.scheduledWakeTimersByChat.values()) {
       for (const timer of timers) clearTimeout(timer);
     }
@@ -1189,6 +1497,7 @@ export class PlannerChatService {
     this.drainRetryAttempts.clear();
     this.turnPollChecksByChat.clear();
     this.turnIdByChat.clear();
+    this.claimedMailboxTurnByChat.clear();
     this.checkBackInScheduledThisTurn.clear();
     this.supervisor.dispose();
   }
@@ -1353,16 +1662,23 @@ export class PlannerChatService {
     return { awaitingApproval, unread };
   }
 
-  /**
-   * PA-76: Backs server-side running state signal for PlannerChat and composer.
-   * True if an active turn is currently in-flight or waiting on an approval.
-   */
-  isBusy(chatId: string): boolean {
+  /** PA-199 (Round 4 §2): true when a real turn (not just the boot gate) is live or parked on `chatId`. */
+  hasLiveTurn(chatId: string): boolean {
     if (this.activeTurns.has(chatId)) return true;
     for (const pending of this.pendingTurns.values()) {
       if (pending.chatId === chatId) return true;
     }
     return false;
+  }
+
+  /**
+   * PA-76 / PA-199 (Round 4 §2): Backs server-side running state signal for
+   * PlannerChat, composer, Telegram bridge, and trigger admission. True if a
+   * turn is currently in-flight, waiting on an approval/browser handoff, or in
+   * the boot re-activation gate (`isChatPendingReactivation`).
+   */
+  isBusy(chatId: string): boolean {
+    return this.hasLiveTurn(chatId) || this.isChatPendingReactivation(chatId);
   }
 
   /**
@@ -1372,6 +1688,11 @@ export class PlannerChatService {
    */
   async interrupt(chatId: string): Promise<boolean> {
     let stopped = false;
+    // PA-199 (Round 5 A6): interrupting a chat still inside the boot gate
+    // cancels its pending re-activation cleanly via `failReactivation`.
+    if (this.cancelResumingHandler?.(chatId, 'stopped by user while resuming')) {
+      stopped = true;
+    }
     const controller = this.turnAbortControllers.get(chatId);
     if (controller) {
       controller.abort();
@@ -1421,6 +1742,9 @@ export class PlannerChatService {
           this.turnStartedAtByChat.delete(chatId);
           this.turnIdByChat.delete(chatId);
           this.turnPollChecksByChat.delete(chatId);
+          const claimedTurnId = this.claimedMailboxTurnByChat.get(chatId) ?? null;
+          this.claimedMailboxTurnByChat.delete(chatId);
+          completePlannerTurnAndCommitMailbox(this.opts.db, chatId, claimedTurnId);
           this.drainNext(chatId);
         }
         stopped = true;
@@ -1445,31 +1769,27 @@ export class PlannerChatService {
       for (const timer of timers) clearTimeout(timer);
       this.scheduledWakeTimersByChat.delete(chatId);
     }
-    const mailbox = this.mailboxByChat.get(chatId);
-    if (mailbox) {
-      const filtered = mailbox.filter((m) => m.kind !== 'timer');
-      if (filtered.length === 0) {
-        this.mailboxByChat.delete(chatId);
-      } else {
-        this.mailboxByChat.set(chatId, filtered);
-      }
-    }
+    deletePlannerTimer(this.opts.db, chatId);
+    deletePlannerMailboxTimerMessages(this.opts.db, chatId);
   }
 
   /**
-   * PA-76: Enqueues a completed subagent outcome to the parent chat's mailbox.
-   * If the parent chat is currently idle, immediately drains the mailbox.
+   * PA-76 / PA-199: Enqueues a completed subagent or timer outcome durably to
+   * the parent chat's `planner_mailbox`. If the parent chat is currently idle,
+   * immediately drains the mailbox.
    */
   enqueueMailbox(chatId: string, message: MailboxMessage): void {
     const chat = readPlannerChat(this.opts.db, chatId);
     if (!chat) return;
-    let list = this.mailboxByChat.get(chatId);
-    if (!list) {
-      list = [];
-      this.mailboxByChat.set(chatId, list);
-    }
-    list.push(message);
-    if (!this.isBusy(chatId) && !this.isLiveActive(chatId)) {
+    insertPlannerMailboxMessage(this.opts.db, {
+      id: crypto.randomUUID(),
+      chat_id: chatId,
+      subagent_id: message.subagentId,
+      kind: message.kind,
+      status: message.status,
+      summary: message.summary,
+    });
+    if (!this.shuttingDown && !this.isBusy(chatId) && !this.isLiveActive(chatId)) {
       this.drainNext(chatId);
     }
   }
@@ -1712,13 +2032,17 @@ export class PlannerChatService {
    * idle" path calls, so the order cannot differ between them.
    */
   private drainNext(chatId: string): void {
+    if (this.shuttingDown) return;
+    if (this.isChatPendingReactivation(chatId)) return;
     if (this.isBusy(chatId) || this.queueDrainInProgress.has(chatId)) return;
     if (this.hasDeliverableQueue(chatId) && !this.isLiveActive(chatId)) {
       void this.drainPromptQueue(chatId);
       return;
     }
     this.settleIdle(chatId);
-    void this.drainMailbox(chatId);
+    if (!this.mailboxDrainInProgress.has(chatId)) {
+      void this.drainMailbox(chatId);
+    }
   }
 
   /** PA-122: deliver the queue as one follow-up turn — each message its own
@@ -1782,16 +2106,20 @@ export class PlannerChatService {
   }
 
   /**
-   * PA-76: Coalesces queued mailbox messages and wakes the parent chat.
+   * PA-76 / PA-199: Coalesces queued durable mailbox messages and wakes the
+   * parent chat. Claimed rows are deleted atomically with `active_turns` when
+   * the wake turn finishes — never at turn start — so a crash mid-wake-turn
+   * re-delivers them rather than dropping them.
    */
   private async drainMailbox(chatId: string): Promise<void> {
+    if (this.shuttingDown) return;
     const pendingTimer = this.drainRetryTimeouts.get(chatId);
     if (pendingTimer) {
       clearTimeout(pendingTimer);
       this.drainRetryTimeouts.delete(chatId);
     }
 
-    if (this.isBusy(chatId)) return;
+    if (this.isBusy(chatId) || this.mailboxDrainInProgress.has(chatId)) return;
     // PA-122: a person's queued message goes first; the mailbox is drained
     // again when the turn delivering it ends.
     if (this.hasDeliverableQueue(chatId) || this.queueDrainInProgress.has(chatId)) return;
@@ -1799,25 +2127,43 @@ export class PlannerChatService {
     // chat's model that would put two models in one conversation. Deferred,
     // not dropped: `endLive` (or the activity TTL lapsing) drains it.
     if (this.isLiveActive(chatId)) return;
-    const messages = this.mailboxByChat.get(chatId);
-    if (!messages || messages.length === 0) return;
-    const queued = [...messages];
-    this.mailboxByChat.delete(chatId);
+    const rows = readUnclaimedPlannerMailbox(this.opts.db, chatId);
+    if (rows.length === 0) return;
+
+    const queued: MailboxMessage[] = rows.map((r) => ({
+      subagentId: r.subagent_id,
+      kind: r.kind,
+      status: r.status,
+      summary: r.summary,
+    }));
+    const claimMailboxIds = rows.map((r) => r.id);
 
     const wakePrompt = buildWakePrompt(queued);
     this.opts.logger?.warn?.({ chatId, count: queued.length }, 'draining subagent mailbox to wake planner chat');
 
+    const chat = readPlannerChat(this.opts.db, chatId);
+    const wakeOrigin: ActiveTurnOrigin = chat?.parentChatId
+      ? 'subagent'
+      : readMcpOwnedWork(this.opts.db, 'planner_chat', chatId)
+        ? 'mcp'
+        : 'subagent';
+
+    this.mailboxDrainInProgress.add(chatId);
+    let succeeded = false;
     try {
-      const turn = this.sendMessage(chatId, wakePrompt, { isWake: true });
+      const turn = this.sendMessage(chatId, wakePrompt, {
+        isWake: true,
+        origin: wakeOrigin,
+        parentChatId: chat?.parentChatId ?? null,
+        claimMailboxIds,
+      });
       for await (const _event of turn) {
         // drain events (they are emitted to observers via emit)
       }
       this.drainRetryAttempts.delete(chatId);
+      succeeded = true;
     } catch (err) {
-      if (readPlannerChat(this.opts.db, chatId)) {
-        const current = this.mailboxByChat.get(chatId) ?? [];
-        this.mailboxByChat.set(chatId, [...queued, ...current]);
-
+      if (!this.shuttingDown && readPlannerChat(this.opts.db, chatId)) {
         const attempts = (this.drainRetryAttempts.get(chatId) ?? 0) + 1;
         this.drainRetryAttempts.set(chatId, attempts);
         const MAX_DRAIN_RETRIES = 5;
@@ -1825,7 +2171,7 @@ export class PlannerChatService {
           const delayMs = Math.min(1000 * Math.pow(2, attempts - 1), 30_000);
           const timer = setTimeout(() => {
             this.drainRetryTimeouts.delete(chatId);
-            if (!this.isBusy(chatId)) {
+            if (!this.shuttingDown && !this.isBusy(chatId)) {
               void this.drainMailbox(chatId);
             }
           }, delayMs);
@@ -1835,7 +2181,12 @@ export class PlannerChatService {
           this.opts.logger?.error?.({ chatId, attempts }, 'subagent mailbox drain retries exhausted');
         }
       }
-      this.opts.logger?.warn?.({ err, chatId }, 'wake turn failed; restored messages to mailbox');
+      this.opts.logger?.warn?.({ err, chatId }, 'wake turn failed; mailbox messages remain queued');
+    } finally {
+      this.mailboxDrainInProgress.delete(chatId);
+    }
+    if (succeeded) {
+      this.drainNext(chatId);
     }
   }
 
@@ -1960,6 +2311,13 @@ export class PlannerChatService {
   }
 
   remove(id: string): boolean {
+    // PA-199 (Round 5 Rule A / A6 / Round 6 R6-4): cancel any pending boot
+    // re-activation with `{ drain: false }` so its gate entry, triggers, and
+    // parent watch settle cleanly WITHOUT kicking off a stray queued/mailbox
+    // turn right before the chat is deleted.
+    if (this.isChatPendingReactivation(id)) {
+      this.cancelResumingHandler?.(id, 'deleted by user while resuming', { drain: false });
+    }
     // A removed chat's pending approvals (if any) can never be resolved —
     // dropped here rather than left to leak for the life of the process.
     for (const [pendingId, pending] of this.pendingTurns) {
@@ -2003,7 +2361,11 @@ export class PlannerChatService {
     }
     this.activeTurns.delete(id);
     this.activeWakeTurns.delete(id);
-    this.mailboxByChat.delete(id);
+    this.claimedMailboxTurnByChat.delete(id);
+    deleteActiveTurn(this.opts.db, 'planner_chat', id);
+    deletePlannerMailboxForChat(this.opts.db, id);
+    deletePlannerTimer(this.opts.db, id);
+    deleteSubagentWatchesForParent(this.opts.db, id);
     this.turnMemories.delete(id);
     this.wakeActionBudgetByChat.delete(id);
     const timers = this.scheduledWakeTimersByChat.get(id);
@@ -2032,6 +2394,7 @@ export class PlannerChatService {
     deletePlannerQueuedPromptsForChat(this.opts.db, id);
     this.stalledQueues.delete(id);
     this.queueDrainInProgress.delete(id);
+    this.mailboxDrainInProgress.delete(id);
     this.settleIdle(id);
     deleteChatReadMark(this.opts.db, 'planner', id);
     return deletePlannerChat(this.opts.db, id);
@@ -2148,6 +2511,12 @@ export class PlannerChatService {
    */
   async clearHistory(id: string): Promise<void> {
     const chat = this.requireChat(id);
+    // PA-199 (Round 6 R6-4): cancel any pending boot re-activation with
+    // `{ drain: false }` so cancelling does not kick off a stray queued/mailbox
+    // turn right before the queue, mailbox, and transcript are deleted below.
+    if (this.isChatPendingReactivation(id)) {
+      this.cancelResumingHandler?.(id, 'history cleared by user while resuming', { drain: false });
+    }
     // PA-122: queued messages go with the history they were meant to extend
     // — and before the abort below, whose turn would otherwise deliver them.
     // PA-137: with the files they landed, as for a cancelled one.
@@ -2168,7 +2537,10 @@ export class PlannerChatService {
       controller.abort();
       this.turnAbortControllers.delete(id);
     }
-    this.mailboxByChat.delete(id);
+    this.claimedMailboxTurnByChat.delete(id);
+    deleteActiveTurn(this.opts.db, 'planner_chat', id);
+    deletePlannerMailboxForChat(this.opts.db, id);
+    deletePlannerTimer(this.opts.db, id);
     this.turnMemories.delete(id);
     this.turnIdByChat.delete(id);
     this.turnTouchedVaultsByChat.delete(id);
@@ -2791,10 +3163,35 @@ export class PlannerChatService {
       /** PA-122: this turn's prompts are the chat's queued messages, not
           `content` — see `drainPromptQueue`. */
       fromQueue?: boolean;
+      /** PA-199: durable active-turn provenance and mailbox claim ids. */
+      origin?: ActiveTurnOrigin;
+      parentChatId?: string | null;
+      webhookDeliveryId?: string | null;
+      cronRunId?: string | null;
+      claimMailboxIds?: readonly string[];
+      preserveAttempts?: number;
+      preserveStartedAt?: number;
+      /**
+       * PA-199 (Round 4 §2): true ONLY when invoked by `DurableTurnsService`
+       * to start the chat's boot resume turn, allowing entry past the resuming
+       * boot gate while still refusing if a real live turn is active.
+       */
+      fromBootResume?: boolean;
+      /**
+       * PA-199 (Round 4 §2): invoked synchronously immediately after
+       * `beginTurn(chat.id)` adds `chat.id` to `activeTurns`, handing off from
+       * the boot gate (`resumingChats`) to the live turn with zero gap.
+       */
+      onGateHandoff?: () => void;
+      /**
+       * PA-199 (R2-6): invoked once `upsertActiveTurn` and `claimPlannerMailboxRows`
+       * have committed (after any `vaultWriteLock` wait).
+       */
+      onTurnRecorded?: () => void;
     } = {},
   ): AsyncGenerator<AgentEvent> {
     const chat = this.requireChat(id);
-    if (this.isBusy(id)) {
+    if (opts.fromBootResume ? (this.hasLiveTurn(id) || this.isLiveActive(id)) : this.isBusy(id)) {
       throw new PlannerChatError('A turn is already in flight for this chat.', 'busy');
     }
     // PA-122: a turn the user starts is a fresh chance for a stalled queue.
@@ -2828,11 +3225,15 @@ export class PlannerChatService {
     this.turnAbortControllers.set(chat.id, abortController);
 
     const endTurn = this.beginTurn(chat.id);
+    opts.onGateHandoff?.();
     const turnId = `turn_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     this.turnStartedAtByChat.set(chat.id, Date.now());
     this.turnIdByChat.set(chat.id, turnId);
     this.turnPollChecksByChat.set(chat.id, new Map());
     this.checkBackInScheduledThisTurn.delete(chat.id);
+    let recordedActiveTurn = false;
+    let turnCompleted = false;
+    const claimIds = opts.claimMailboxIds ?? [];
     try {
       // PA-190: `beginTurn` has already marked `chat.docWorkspaceId` busy so no
       // new git sync can start; wait for any already in-flight sync/rebase on
@@ -2845,6 +3246,36 @@ export class PlannerChatService {
       }
       const modelId = this.resolveModelId(chat, opts.modelId);
       const workspacePath = this.workspacePathFor(chat);
+
+      // PA-199: preconditions passed — record the active turn durably (and claim
+      // any mailbox rows consumed by this turn so they commit on turn end).
+      const resolvedOrigin: ActiveTurnOrigin =
+        opts.origin ??
+        (chat.parentChatId
+          ? 'subagent'
+          : readMcpOwnedWork(this.opts.db, 'planner_chat', chat.id)
+            ? 'mcp'
+            : 'human');
+      upsertActiveTurn(this.opts.db, {
+        kind: 'planner_chat',
+        target_id: chat.id,
+        origin: resolvedOrigin,
+        parent_chat_id: opts.parentChatId ?? chat.parentChatId ?? null,
+        webhook_delivery_id: opts.webhookDeliveryId ?? null,
+        cron_run_id: opts.cronRunId ?? null,
+        started_at:
+          opts.preserveStartedAt ?? this.turnStartedAtByChat.get(chat.id) ?? Date.now(),
+        is_wake: opts.isWake ? 1 : 0,
+        parked_kind: null,
+        ...(opts.preserveAttempts !== undefined ? { attempts: opts.preserveAttempts } : {}),
+      });
+      this.activeTurnOrigins.set(chat.id, resolvedOrigin);
+      recordedActiveTurn = true;
+      if (claimIds.length > 0) {
+        claimPlannerMailboxRows(this.opts.db, chat.id, claimIds, turnId);
+        this.claimedMailboxTurnByChat.set(chat.id, turnId);
+      }
+      opts.onTurnRecorded?.();
 
       if (opts.effort !== undefined) {
         yield* this.emit(workspacePath, chat.id, { kind: 'effort_changed', effort: chat.lastEffort ?? null });
@@ -2869,7 +3300,11 @@ export class PlannerChatService {
         }
         // Everything was cancelled between the drain deciding to run and
         // now: there is no new prompt, so there is nothing to ask the model.
-        if ((yield* this.deliverQueuedPrompts(chat, workspacePath)) === 0) return;
+        if ((yield* this.deliverQueuedPrompts(chat, workspacePath)) === 0) {
+          turnCompleted = true;
+          deleteActiveTurn(this.opts.db, 'planner_chat', chat.id);
+          return;
+        }
       } else {
         if (chat.title === null) {
           const promptText = stripSpokenSummaryInstruction(promptContent);
@@ -2893,12 +3328,28 @@ export class PlannerChatService {
       }
 
       yield* this.driveLoop(chat, workspacePath, modelId, 0, { ...EMPTY_TURN_STATS, turnId }, abortController.signal);
+      turnCompleted = true;
     } finally {
       this.turnAbortControllers.delete(chat.id);
       endTurn();
       this.activeWakeTurns.delete(chat.id);
       this.checkBackInScheduledThisTurn.delete(chat.id);
       if (!this.isBusy(chat.id)) {
+        if (recordedActiveTurn && !turnCompleted) {
+          const preserve = this.shutdownPreservedChats.has(chat.id);
+          if (!preserve) {
+            try {
+              deleteActiveTurn(this.opts.db, 'planner_chat', chat.id);
+              if (claimIds.length > 0) {
+                unclaimPlannerMailboxByTurn(this.opts.db, chat.id, turnId);
+              }
+            } catch {
+              // Database may already be closed during forced teardown.
+            }
+            this.claimedMailboxTurnByChat.delete(chat.id);
+            this.activeTurnOrigins.delete(chat.id);
+          }
+        }
         this.turnStartedAtByChat.delete(chat.id);
         this.turnIdByChat.delete(chat.id);
         this.turnPollChecksByChat.delete(chat.id);
@@ -2944,6 +3395,9 @@ export class PlannerChatService {
       }
     }
     this.pendingTurns.delete(approvalId);
+    if (pending.kind === 'loop') {
+      updateActiveTurnParkedKind(this.opts.db, 'planner_chat', chatId, null);
+    }
     // The turn was already in flight — parked, but in flight — so it moves
     // from `pendingTurns` (deleted above) to `activeTurns` here, and PA-69's
     // drain check sees it continuously across the handover rather than
@@ -3067,6 +3521,7 @@ export class PlannerChatService {
       reason,
       release: browsers.holdForHelp(browserId),
     });
+    updateActiveTurnParkedKind(this.opts.db, 'planner_chat', chat.id, 'browser_help');
     yield* this.emit(workspacePath, chat.id, {
       kind: 'browser_help_request',
       id: helpId,
@@ -3090,6 +3545,7 @@ export class PlannerChatService {
       throw new PlannerChatError('No pending browser request with that id for this chat.', 'not_found');
     }
     this.pendingTurns.delete(helpId);
+    updateActiveTurnParkedKind(this.opts.db, 'planner_chat', chatId, null);
     pending.release();
     const abortController = new AbortController();
     this.turnAbortControllers.set(chatId, abortController);
@@ -3277,6 +3733,27 @@ export class PlannerChatService {
     stats: PlannerTurnStats,
     stopReason?: string,
   ): AsyncGenerator<AgentEvent> {
+    // PA-199 (Round 4 §3): a turn snapshotted at the synchronous cutoff that
+    // completes cleanly WITHOUT error before `shutdown()` aborts turns (e.g.
+    // during `browsers.shutdown()`) leaves `shutdownPreservedChats` and settles
+    // normally — persisting its reply, deleting `active_turns`, committing its
+    // mailbox, and emitting `turn_complete`. Only turns ended by shutdown abort
+    // or errors (e.g. Chromium closed) stay preserved.
+    if (this.shutdownPreservedChats.has(chat.id)) {
+      if (!this.terminating && !isError) {
+        this.shutdownPreservedChats.delete(chat.id);
+      } else {
+        this.cacheControlRefused.delete(chat.id);
+        this.pdfPartsRefused.delete(chat.id);
+        this.turnMemories.delete(chat.id);
+        this.spawnsThisTurnByChat.delete(chat.id);
+        this.turnPollChecksByChat.delete(chat.id);
+        this.turnStartedAtByChat.delete(chat.id);
+        this.turnIdByChat.delete(chat.id);
+        this.checkBackInScheduledThisTurn.delete(chat.id);
+        return;
+      }
+    }
     if (isError) {
       // PA-100: Cancel pending and queued timers when a turn ends in an error
       // (tool-call limit, LLM error). The next turn should come from a human.
@@ -3316,6 +3793,10 @@ export class PlannerChatService {
     this.turnStartedAtByChat.delete(chat.id);
     this.turnIdByChat.delete(chat.id);
     this.checkBackInScheduledThisTurn.delete(chat.id);
+    const claimedTurnId = this.claimedMailboxTurnByChat.get(chat.id) ?? null;
+    this.claimedMailboxTurnByChat.delete(chat.id);
+    this.activeTurnOrigins.delete(chat.id);
+    completePlannerTurnAndCommitMailbox(this.opts.db, chat.id, claimedTurnId);
   }
 
   /**
@@ -3937,6 +4418,7 @@ export class PlannerChatService {
           iteration,
           stats,
         });
+        updateActiveTurnParkedKind(this.opts.db, 'planner_chat', chat.id, 'approval');
         yield* this.emit(workspacePath, chat.id, permissionRequestEvent(approvalId, call, gate.tool, gate.mcpIdentity));
         return; // paused — the rest of this batch waits for `resolveApproval`
       }
@@ -4180,6 +4662,10 @@ export class PlannerChatService {
    * count, or a second tool call in the same Gemini turn would refuse itself.
    */
   private busyWithPlannerLoop(chatId: string): boolean {
+    // PA-199 (Round 5 A2): a chat still inside the boot gate is owned by the
+    // pending planner resume; refuse Gemini Live token mint, tool bridge, and
+    // transcript writes until the gate ends.
+    if (this.isChatPendingReactivation(chatId)) return true;
     const active = (this.activeTurns.get(chatId) ?? 0) - (this.liveWork.get(chatId) ?? 0);
     if (active > 0) return true;
     // PA-122: a queued message is a planner turn that has not started yet —
@@ -4192,7 +4678,7 @@ export class PlannerChatService {
     return false;
   }
 
-  private isLiveActive(chatId: string): boolean {
+  isLiveActive(chatId: string): boolean {
     const last = this.liveSessions.get(chatId);
     if (last === undefined) return false;
     if (Date.now() - last < LIVE_ACTIVITY_TTL_MS) return true;
@@ -4209,7 +4695,10 @@ export class PlannerChatService {
     if (previous) clearTimeout(previous);
     const timer = setTimeout(() => {
       this.liveExpiryTimers.delete(chatId);
-      if (!this.isLiveActive(chatId) && !this.isBusy(chatId)) this.drainNext(chatId);
+      if (!this.isLiveActive(chatId)) {
+        this.notifyLiveEnded(chatId);
+        if (!this.isBusy(chatId)) this.drainNext(chatId);
+      }
     }, LIVE_ACTIVITY_TTL_MS + 1000);
     timer.unref?.();
     this.liveExpiryTimers.set(chatId, timer);
@@ -4226,6 +4715,7 @@ export class PlannerChatService {
       this.liveExpiryTimers.delete(chatId);
     }
     this.spawnsThisTurnByChat.delete(chatId);
+    this.notifyLiveEnded(chatId);
     if (!this.isBusy(chatId)) this.drainNext(chatId);
   }
 
@@ -4582,6 +5072,11 @@ export class PlannerChatService {
       telegramBots: this.opts.telegramBots ?? null,
       webhooks: this.runServices?.webhooks ?? null,
       cron: this.runServices?.cron ?? null,
+      ...(this.sessionBootGateHooks
+        ? {
+            resumingSessionFor: this.sessionBootGateHooks.resumingSessionFor,
+          }
+        : {}),
       subagents: {
         startPocketAgentChat: (workspaceId: string, prompt: string) =>
           this.startSubagentChatForTool(chat.id, workspaceId, prompt),
@@ -4895,9 +5390,23 @@ export class PlannerChatService {
     return this.opts.plannerWorkspaces.get(workspaceId)?.memoryEnabled ?? false;
   }
 
-  /** See `spawnDepthByChat`'s doc comment: absence means a human started it. */
+  /**
+   * PA-44 / PA-199: derive subagent spawn depth from persisted `parent_chat_id`
+   * when not cached in memory so the depth limit still holds after a restart.
+   */
   private spawnDepthOf(chatId: string): number {
-    return this.spawnDepthByChat.get(chatId) ?? 0;
+    const cached = this.spawnDepthByChat.get(chatId);
+    if (cached !== undefined) return cached;
+    let depth = 0;
+    let current = readPlannerChat(this.opts.db, chatId);
+    const seen = new Set<string>([chatId]);
+    while (current?.parentChatId && !seen.has(current.parentChatId) && depth < 20) {
+      depth++;
+      seen.add(current.parentChatId);
+      current = readPlannerChat(this.opts.db, current.parentChatId);
+    }
+    if (depth > 0) this.spawnDepthByChat.set(chatId, depth);
+    return depth;
   }
 
   /**
@@ -4939,7 +5448,10 @@ export class PlannerChatService {
     this.spawnDepthByChat.set(child.id, callerDepth + 1);
     this.supervisor.trackPocketSubagent(child.id, callerChatId);
 
-    const turn = this.sendMessage(child.id, prompt);
+    const turn = this.sendMessage(child.id, prompt, {
+      origin: 'subagent',
+      parentChatId: callerChatId,
+    });
     try {
       await turn.next();
     } catch (err) {
@@ -5102,7 +5614,7 @@ export class PlannerChatService {
   }
 
   /**
-   * PA-78, PA-100: Schedule a non-blocking self-wake timer.
+   * PA-78, PA-100, PA-199: Schedule a durable non-blocking self-wake timer.
    * PA-100: Exactly one timer per chat. A new check_back_in replaces any existing
    * pending timer and purges stale timer notifications from the mailbox.
    * Also flags the chat so the current turn ends after this round.
@@ -5114,6 +5626,26 @@ export class PlannerChatService {
     // PA-100: Cancel any existing pending timer and queued timer notifications for this chat
     this.clearTimersForChat(chatId);
 
+    const now = Date.now();
+    const dueAt = now + seconds * 1000;
+    upsertPlannerTimer(this.opts.db, {
+      chat_id: chatId,
+      due_at: dueAt,
+      delay_seconds: seconds,
+      created_at: now,
+    });
+    this.armCheckBackInTimeout(chatId, seconds, seconds * 1000);
+
+    // PA-100: Flag this chat so processToolCalls finishes the turn after this round
+    this.checkBackInScheduledThisTurn.add(chatId);
+    return { ok: true };
+  }
+
+  private armCheckBackInTimeout(chatId: string, seconds: number, delayMs: number): void {
+    const existingTimers = this.scheduledWakeTimersByChat.get(chatId);
+    if (existingTimers) {
+      for (const t of existingTimers) clearTimeout(t);
+    }
     const timers = new Set<ReturnType<typeof setTimeout>>();
     this.scheduledWakeTimersByChat.set(chatId, timers);
 
@@ -5125,9 +5657,16 @@ export class PlannerChatService {
           this.scheduledWakeTimersByChat.delete(chatId);
         }
       }
-      // PA-100: Drop a timer that fires while the turn that scheduled it (or any turn)
-      // is still running, rather than queueing it for an unrequested wake.
-      if (this.isBusy(chatId)) {
+      if (this.shuttingDown) return;
+      // Delete persisted timer row before firing so it fires at most once.
+      deletePlannerTimer(this.opts.db, chatId);
+      // PA-100: Drop a timer that fires while a real live turn is still running,
+      // rather than queueing it for an unrequested wake.
+      // PA-199 (Round 5 A4): If the chat is NOT in a live turn yet and is only
+      // waiting in the boot gate (`isChatPendingReactivation`), enqueue the
+      // timer into `planner_mailbox` (matching the overdue-at-boot path) so the
+      // resume turn picks it up instead of silently dropping it.
+      if (this.hasLiveTurn(chatId)) {
         this.opts.logger?.warn?.(
           { chatId, seconds },
           'check_back_in timer fired while turn is still busy; dropping timer to prevent unrequested wake',
@@ -5140,17 +5679,14 @@ export class PlannerChatService {
         status: 'fired',
         summary: `Timer check_back_in fired after ${seconds}s.`,
       });
-    }, seconds * 1000);
+    }, Math.max(0, delayMs));
     timer.unref?.();
     timers.add(timer);
-
-    // PA-100: Flag this chat so processToolCalls finishes the turn after this round
-    this.checkBackInScheduledThisTurn.add(chatId);
-    return { ok: true };
   }
 
   /**
-   * PA-78: Stop/terminate a subagent session.
+   * PA-78 / PA-199: Stop/terminate a subagent session (reactivation reuses the
+   * same session id in place).
    */
   private async stopSubagentForChat(
     chatId: string,

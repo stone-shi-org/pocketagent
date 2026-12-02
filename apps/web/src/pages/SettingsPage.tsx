@@ -456,6 +456,20 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           busy={busy('attachmentRetentionDays')}
           onChange={(v) => saveDebounced('attachmentRetentionDays', v)}
         />
+        <BoolRow
+          label="Resume interactive turns after restart"
+          help="Automatically re-activate mid-turn structured coding sessions and Pocket Agent chats (web and Telegram) after a server restart or crash, up to two attempts. Parked approvals are never treated as granted."
+          checked={settings.durableTurnsHumanEnabled}
+          busy={busy('durableTurnsHumanEnabled')}
+          onChange={(v) => saveNow('durableTurnsHumanEnabled', v)}
+        />
+        <BoolRow
+          label="Resume unattended turns after restart"
+          help="Automatically re-activate interrupted webhook, cron, MCP, and subagent turns after a server restart or crash, up to two attempts. Subagent mailboxes and check-back timers always persist across restarts."
+          checked={settings.durableTurnsUnattendedEnabled}
+          busy={busy('durableTurnsUnattendedEnabled')}
+          onChange={(v) => saveNow('durableTurnsUnattendedEnabled', v)}
+        />
       </SectionCard>
 
       <SectionCard title="Network & Security" icon="shield">

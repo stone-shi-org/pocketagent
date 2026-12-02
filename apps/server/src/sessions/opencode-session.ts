@@ -153,6 +153,10 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
   get busy(): boolean {
     return this._busy;
   }
+  /** PA-199 (Round 9 R9-3): opencode starts a new turn on `prompt()` iff idle. */
+  startsNewTurnOnPrompt(): boolean {
+    return !this._busy;
+  }
   /** See `StructuredSession.busySince`'s doc comment. */
   get busySince(): number | null {
     return this._busySince;
@@ -427,6 +431,11 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
     this.emit('permission', this.pendingPermissions());
   }
 
+  /** PA-199: append a visible notice into this live session's transcript stream. */
+  emitNotice(level: 'info' | 'warn' | 'error', text: string): void {
+    this.emitEvent({ kind: 'notice', level, text });
+  }
+
   private emitEvent(event: AgentEvent): void {
     const entry = this.buffer.append(event);
     this.emit('event', entry.seq, entry.event);
@@ -443,6 +452,8 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
     if (this._busy === busy) return;
     this._busy = busy;
     this._busySince = busy ? Date.now() : null;
+    this.emit('busy', busy);
+    if (!busy) this.emit('idle');
   }
 
   // ---- Conversation ------------------------------------------------------------

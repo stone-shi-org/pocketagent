@@ -11,14 +11,15 @@ import {
 import { AttachmentError, type AttachmentStaging } from '../attachments/index.js';
 import { PlannerChatError, type PlannerChatService } from '../planner/chats.js';
 import type { McpRegistryService } from '../planner/mcp/registry-service.js';
+import type { TelegramBotStore } from './bots-store.js';
 import type { TelegramLinksStore } from './links-store.js';
 import { interceptSlashCommand, type TelegramSlashCommand } from './slash-commands.js';
-import type {
-  TelegramCallbackQuery,
+import {
   TelegramClient,
-  TelegramMessage,
-  TelegramPhotoSize,
-  TelegramUpdate,
+  type TelegramCallbackQuery,
+  type TelegramMessage,
+  type TelegramPhotoSize,
+  type TelegramUpdate,
 } from './client.js';
 import { escapeHtml } from './format.js';
 import { sendHtmlWithPlainFallback, sendMarkdown, sendPlainText } from './send.js';
@@ -42,6 +43,9 @@ export interface TelegramBridgeDeps {
   links: TelegramLinksStore;
   plannerChats: PlannerChatService;
   mcpRegistry: McpRegistryService;
+  /** PA-199: bot store + optional fetch override so boot recovery can re-attach relays for resumed Telegram turns. */
+  bots?: TelegramBotStore;
+  fetchImpl?: typeof fetch;
   /** PA-137: where a document sent to the bot is staged before it lands.
       Without it the bridge refuses files, as it did before PA-137. */
   attachmentStaging?: AttachmentStaging;
@@ -136,6 +140,31 @@ export class TelegramBridge {
     this.albums.set(key, { messages, timer, client });
   }
 
+  /**
+   * PA-199: re-attach Telegram reply relays at boot for a resumed
+   * Telegram-originated Pocket Agent chat so its resumed reply and any
+   * re-requested approvals reach Telegram again.
+   */
+  reattachRelayForChat(chatId: string): number {
+    const bots = this.deps.bots;
+    if (!bots) return 0;
+    const enabledBots = new Set(bots.listEnabledRows().map((row) => row.id));
+    let attached = 0;
+    for (const link of this.deps.links.list()) {
+      if (link.plannerChatId !== chatId) continue;
+      if (!enabledBots.has(link.botId)) continue;
+      const token = bots.revealToken(link.botId);
+      if (!token) continue;
+      const client = new TelegramClient({
+        token,
+        ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+      });
+      this.ensureRelay(link.botId, link.telegramChatId, chatId, client);
+      attached++;
+    }
+    return attached;
+  }
+
   private ensureRelay(botId: string, telegramChatId: string, chatId: string, client: TelegramClient): void {
     const key = `${botId}\u0000${telegramChatId}\u0000${chatId}`;
     if (this.relays.has(key)) return;
@@ -154,6 +183,14 @@ export class TelegramBridge {
     if (!stop) return;
     this.relays.delete(key);
     stop();
+  }
+
+  /** PA-199 (Round 4 §4): detach any active Telegram relay for `chatId` (e.g. failed boot re-activation). */
+  detachRelayForChat(chatId: string): void {
+    const suffix = `\u0000${chatId}`;
+    for (const key of [...this.relays.keys()]) {
+      if (key.endsWith(suffix)) this.endRelay(key);
+    }
   }
 
   private endRelayIfIdle(botId: string, telegramChatId: string, chatId: string): void {
@@ -278,6 +315,7 @@ export class TelegramBridge {
     this.ensureRelay(botId, telegramChatId, chatId, client);
 
     const turn = this.deps.plannerChats.sendMessage(chatId, text, {
+      origin: 'telegram',
       ...(media.image ? { image: media.image } : {}),
       ...(media.attachments.length > 0 ? { attachments: media.attachments } : {}),
     });

@@ -68,6 +68,23 @@ const GIT_STATUS_LABEL: Record<GitStatus, string> = {
  */
 export const SHORT_GIT_BRANCH_MAX_LEN = 8;
 
+export function resolveChatOpenTarget(
+  chat: ChatSummary,
+): { kind: 'session'; sessionId: string } | { kind: 'conversation'; conversationId: string } | null {
+  const claudeFamily = chat.agent !== null && usesClaudeTranscripts(chat.agent);
+  // PA-199 (Round 5 A1): a chat currently inside the boot gate (`resuming`)
+  // opens directly in AgentPane (where its "Resuming…" status, queued prompts,
+  // and Stop escape hatch live), NEVER in ChatPreview (whose "type to continue"
+  // would attempt to spawn a second session on the same conversation).
+  if (chat.sessionId && (chat.live || chat.resuming || !claudeFamily || !chat.conversationId)) {
+    return { kind: 'session', sessionId: chat.sessionId };
+  }
+  if (chat.conversationId) {
+    return { kind: 'conversation', conversationId: chat.conversationId };
+  }
+  return null;
+}
+
 export function isShortGitBranch(branch: string): boolean {
   return branch.length <= SHORT_GIT_BRANCH_MAX_LEN;
 }
@@ -278,12 +295,10 @@ export function projectActions({
    * from `SessionInfo.agentSessionId`.
    */
   const open = (chat: ChatSummary, opts?: OpenChatOptions): void => {
-    const claudeFamily = chat.agent !== null && usesClaudeTranscripts(chat.agent);
-    if (chat.sessionId && (chat.live || !claudeFamily || !chat.conversationId)) {
-      onOpen(chat.sessionId, opts);
-      return;
-    }
-    if (chat.conversationId) onOpenChat(chat.conversationId, opts);
+    const target = resolveChatOpenTarget(chat);
+    if (!target) return;
+    if (target.kind === 'session') onOpen(target.sessionId, opts);
+    else onOpenChat(target.conversationId, opts);
   };
 
   /**
@@ -1311,7 +1326,13 @@ function ProjectSection({
                     )}
                   </span>
                   <span className="cron-line-when">
-                    {item.kind === 'webhook' ? (item.webhookName ?? 'webhook') : 'your message'}
+                    {item.kind === 'webhook'
+                      ? (item.webhookName ?? 'webhook')
+                      : item.failedReason
+                        ? 'resume failed — open to continue or cancel'
+                        : item.waitingForResume
+                          ? 'waiting for session to resume'
+                          : 'your message'}
                   </span>
                 </button>
                 {item.kind === 'webhook' && (
@@ -1434,6 +1455,11 @@ function ProjectSection({
                       )}
                       {chat.title}
                     </span>
+                    {chat.resuming && (
+                      <span className="cron-line-when">
+                        {chat.resumingReason ?? 'resuming'}
+                      </span>
+                    )}
                   </button>
                   {rateLimitLabel(chat) && chat.sessionId && (
                     <span className="chat-rate-limit-wrap" ref={limitMenuFor === chat.id ? limitMenuRef : null}>

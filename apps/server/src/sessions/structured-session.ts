@@ -140,6 +140,10 @@ export interface StructuredSessionEvents {
   title: [title: string];
   /** Raised when `busy` transitions true -> false, so RunQueue wakes immediately after background work. */
   idle: [];
+  /** PA-199: raised on every `busy` transition (false -> true or true -> false) for durable active-turn tracking. */
+  busy: [busy: boolean];
+  /** PA-199 (Round 8 R8-N2): raised when `prompt()` starts a new SDK turn while the session was already kept busy only by background work or wake-grace (`busy === true && !turnActive`). */
+  turn_started: [];
 }
 
 interface PendingPermission {
@@ -701,6 +705,11 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     this.emit('exit', this._exitCode, null);
   }
 
+  /** PA-199: append a visible notice into this live session's transcript stream. */
+  emitNotice(level: 'info' | 'warn' | 'error', text: string): void {
+    this.emitEvent({ kind: 'notice', level, text });
+  }
+
   private emitEvent(event: AgentEvent): void {
     const entry = this.buffer.append(event);
     this.emit('event', entry.seq, entry.event);
@@ -717,6 +726,7 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     if (this._busy === busy) return;
     this._busy = busy;
     this._busySince = busy ? Date.now() : null;
+    this.emit('busy', busy);
     // A held `turn_complete` already moved the run queue past `onTurnComplete`
     // while the tree was still held; this is what wakes it once it is free.
     if (!busy) this.emit('idle');
@@ -802,6 +812,24 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   // ---- Conversation --------------------------------------------------------
 
   /**
+   * True while an SDK turn itself is running (as opposed to `busy`, which also
+   * stays true while `run_in_background` tasks or the wake-grace window
+   * outlive a finished turn).
+   */
+  get isTurnActive(): boolean {
+    return this.turnActive;
+  }
+
+  /**
+   * PA-199 (Round 9 R9-3): true when calling `prompt()` right now starts a
+   * brand-new turn (even if `busy` is already true due to `run_in_background`
+   * tasks or wake-grace).
+   */
+  startsNewTurnOnPrompt(): boolean {
+    return !this.turnActive;
+  }
+
+  /**
    * Queue a user turn. Safe to call while the agent is still working.
    *
    * `image` rides as a leading content block alongside `text` — the SDK's own
@@ -812,10 +840,23 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
    */
   prompt(text: string, image?: PromptImage): boolean {
     if (!this.isAlive()) return false;
+    const wasBusy = this._busy;
+    const wasTurnActive = this.turnActive;
     this._lastActivityAt = Date.now();
     this.turnActive = true;
     this.clearWakeGrace();
     this.setBusy(true);
+    // PA-199 (Round 8 R8-N2): when the session was kept busy solely by
+    // `run_in_background` tasks or the wake-grace window (`wasBusy && !wasTurnActive`),
+    // `setBusy(true)` does not emit `busy` even though this prompt starts a new
+    // SDK turn. Notify `SessionManager` so `active_turns` records the new turn's
+    // origin/trigger IDs instead of retaining the finished turn's provenance.
+    if (wasBusy && !wasTurnActive) {
+      this.emit('turn_started');
+    }
+    if (!wasTurnActive) {
+      this.emitBackgroundCommandsIfChanged();
+    }
 
     this.emitEvent({ kind: 'user_prompt', id: crypto.randomBytes(6).toString('hex'), text, image });
 

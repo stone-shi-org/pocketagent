@@ -549,6 +549,19 @@ export const RuntimeSettings = z.object({
    */
   hostDescription: z.string().max(2000),
   hostTags: z.array(HostCapabilityTag).max(32),
+  /**
+   * PA-199: automatically re-activate interrupted human-started turns (web UI
+   * and Telegram) after a server restart or crash. On by default; split from
+   * `durableTurnsUnattendedEnabled` so a laptop user can opt out of resuming
+   * interactive sessions while keeping overnight webhook/cron/subagent recovery.
+   */
+  durableTurnsHumanEnabled: z.boolean(),
+  /**
+   * PA-199: automatically re-activate interrupted unattended turns (webhooks,
+   * cron jobs, MCP-started runs, subagents) after a server restart or crash.
+   * On by default.
+   */
+  durableTurnsUnattendedEnabled: z.boolean(),
 });
 export type RuntimeSettings = z.infer<typeof RuntimeSettings>;
 

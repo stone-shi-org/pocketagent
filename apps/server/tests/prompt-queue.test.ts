@@ -42,7 +42,7 @@ describe('PromptQueueService', () => {
     const mine = await session(ctx.projectDir);
     // `queued: false` means "carry on as before": the existing prompt path is
     // untouched in the common case.
-    expect(ctx.context.promptQueue.submit(mine, 'hello')).toEqual({ queued: false });
+    expect(ctx.context.promptQueue.submit(mine, 'hello')).toEqual({ queued: false, sent: true });
     expect(readQueuedPrompts(ctx.db)).toHaveLength(0);
   });
 
@@ -51,7 +51,7 @@ describe('PromptQueueService', () => {
     // business, not the queue's — deferring it here would break
     // interrupt-and-redirect for no benefit.
     const mine = await session(ctx.projectDir, true);
-    expect(ctx.context.promptQueue.submit(mine, 'and also this')).toEqual({ queued: false });
+    expect(ctx.context.promptQueue.submit(mine, 'and also this')).toEqual({ queued: false, sent: true });
   });
 
   it('queues behind another session working in the same tree, and says so', async () => {
@@ -147,7 +147,7 @@ describe('PromptQueueService', () => {
     });
     expect(shell.transport).toBe('terminal');
     const mine = await session(ctx.projectDir);
-    expect(ctx.context.promptQueue.submit(mine, 'hello')).toEqual({ queued: false });
+    expect(ctx.context.promptQueue.submit(mine, 'hello')).toEqual({ queued: false, sent: true });
   });
 
   it('sends rather than drops when the queue is full', async () => {
@@ -159,7 +159,7 @@ describe('PromptQueueService', () => {
     const mine = await session(ctx.projectDir);
     vi.spyOn(queue, 'enqueue').mockReturnValue(false);
 
-    expect(ctx.context.promptQueue.submit(mine, 'still send me')).toEqual({ queued: false });
+    expect(ctx.context.promptQueue.submit(mine, 'still send me')).toEqual({ queued: false, sent: true });
     expect(readQueuedPrompts(ctx.db)).toHaveLength(0);
   });
 

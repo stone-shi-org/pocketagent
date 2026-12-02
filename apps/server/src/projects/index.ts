@@ -851,6 +851,9 @@ function chatFromSession(
     transport: session.transport,
     status: session.status,
     live: !TERMINAL.has(session.status),
+    ...(session.resuming
+      ? { resuming: true, resumingReason: session.resumingReason ?? null }
+      : {}),
     // A session that has never produced output still deserves its creation
     // time, or a brand new chat sorts to the bottom.
     updatedAt: sessionUpdatedAt(session),
@@ -935,9 +938,9 @@ function representativeSessions(sessions: SessionInfo[]): SessionInfo[] {
   const representatives = ungrouped;
   for (const group of groups.values()) {
     // A single-element group reduces to itself; only a real duplicate group
-    // needs the live-vs-most-recent choice below.
-    const live = group.filter((s) => !TERMINAL.has(s.status));
-    const candidates = live.length > 0 ? live : group;
+    // needs the live/resuming-vs-most-recent choice below (PA-199 Rule A).
+    const active = group.filter((s) => !TERMINAL.has(s.status) || s.resuming === true);
+    const candidates = active.length > 0 ? active : group;
     representatives.push(
       candidates.reduce((latest, s) =>
         sessionUpdatedAt(s) > sessionUpdatedAt(latest) ? s : latest,

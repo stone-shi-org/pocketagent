@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readAllPlannerMailboxForChat } from '../src/db/index.js';
 import { PlannerLlmClient, PlannerLlmError } from '../src/planner/llm-client.js';
 import { buildWakePrompt, TOOL_LIMIT_SUMMARY_PROMPT } from '../src/planner/chats.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
@@ -1893,7 +1894,7 @@ describe('planner chat routes over HTTP', () => {
 
     // Timer was cancelled on error
     expect((t.context.plannerChats as any).scheduledWakeTimersByChat.get(chat.id)).toBeUndefined();
-    expect((t.context.plannerChats as any).mailboxByChat.get(chat.id)).toBeUndefined();
+    expect(readAllPlannerMailboxForChat(t.db, chat.id)).toHaveLength(0);
 
     // Wait past timer duration to confirm no wake occurs
     await new Promise((r) => setTimeout(r, 1200));
@@ -1914,7 +1915,7 @@ describe('planner chat routes over HTTP', () => {
     await new Promise((r) => setTimeout(r, 1200));
 
     // Because chat was busy, timer was dropped rather than queued into mailbox
-    expect((t.context.plannerChats as any).mailboxByChat.get(chat.id)).toBeUndefined();
+    expect(readAllPlannerMailboxForChat(t.db, chat.id)).toHaveLength(0);
 
     // Clean up busy flag
     (t.context.plannerChats as any).activeTurns.delete(chat.id);

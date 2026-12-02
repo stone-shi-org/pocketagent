@@ -661,8 +661,10 @@ export function FleetMaintenanceSection({ hosts, onApiError }: Props): JSX.Eleme
           title={`Force restart ${forceTarget.label}?`}
           body={
             `${forceTarget.label} reported active work in progress. Forcing a restart now will ` +
-            'immediately interrupt any mid-turn sessions, Pocket Agent chats, cron runs or webhook ' +
-            'deliveries on that host.'
+            'immediately interrupt mid-turn sessions, Pocket Agent chats, cron runs or webhook ' +
+            'deliveries on that host. Where durable turns are enabled on that host, interrupted ' +
+            'turns will automatically re-activate after restart (up to two attempts); parked ' +
+            'approvals are lost and will be re-requested, never treated as granted.'
           }
           confirmLabel={`Force restart ${forceTarget.label}`}
           danger

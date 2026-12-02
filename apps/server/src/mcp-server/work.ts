@@ -159,7 +159,33 @@ export interface McpWorkServiceOptions {
 const RESERVED_HUMAN_SESSIONS = 2;
 
 export class McpWorkService {
+  /** PA-199 (Round 4 §2 / Round 5 Rule A): boot-gate checks so resuming subjects report `queued`, never `ended`, and never double-spawn. */
+  private isSessionResumingFn: (sessionId: string) => boolean = () => false;
+  private isChatResumingFn: (chatId: string) => boolean = () => false;
+  private resumingSessionForFn: (
+    idOrConversationId: string,
+  ) => { sessionId: string; cwd: string; reason: string } | null = () => null;
+  private cancelResumingFn: (
+    kind: 'session' | 'planner_chat',
+    id: string,
+    reason?: string,
+  ) => boolean = () => false;
+
   constructor(private readonly opts: McpWorkServiceOptions) {}
+
+  setBootGateChecker(checker: {
+    isSessionResuming: (sessionId: string) => boolean;
+    isChatResuming: (chatId: string) => boolean;
+    resumingSessionFor?: (
+      idOrConversationId: string,
+    ) => { sessionId: string; cwd: string; reason: string } | null;
+    cancelResuming?: (kind: 'session' | 'planner_chat', id: string, reason?: string) => boolean;
+  }): void {
+    this.isSessionResumingFn = checker.isSessionResuming;
+    this.isChatResumingFn = checker.isChatResuming;
+    if (checker.resumingSessionFor) this.resumingSessionForFn = checker.resumingSessionFor;
+    if (checker.cancelResuming) this.cancelResumingFn = checker.cancelResuming;
+  }
 
   // ---- Provenance and caps --------------------------------------------------
 
@@ -180,6 +206,20 @@ export class McpWorkService {
 
   ownerOf(kind: 'session' | 'planner_chat', id: string): string | null {
     return readMcpOwnedWork(this.opts.db, kind, id)?.client_id ?? null;
+  }
+
+  /**
+   * PA-199: admission check for boot re-activation of an MCP-owned coding
+   * session — enforces the per-client cap (3) and MCP global budget without
+   * dropping over-cap turns.
+   */
+  canAdmitResumedSession(oldSessionId: string): boolean {
+    const owner = readMcpOwnedWork(this.opts.db, 'session', oldSessionId);
+    if (!owner) return true;
+    if (this.liveSessionsFor(owner.client_id) >= MCP_MAX_LIVE_SESSIONS_PER_CLIENT) return false;
+    const budget = Math.max(1, this.opts.maxSessions - RESERVED_HUMAN_SESSIONS);
+    if (this.liveMcpSessions() >= budget) return false;
+    return true;
   }
 
   private assertOwned(kind: 'session' | 'planner_chat', id: string, principal: McpClientIdentity): void {
@@ -419,6 +459,55 @@ export class McpWorkService {
         'not_structured',
       );
     }
+    // PA-199 (Round 6 C2 / R6-2): check the boot gate FIRST (before
+    // `sessions.get`), covering `reactivate()`'s spawn window as well as
+    // sibling session ids sharing a resuming `agentSessionId`.
+    const resuming =
+      this.resumingSessionForFn(sessionId) ??
+      (info.agentSessionId ? this.resumingSessionForFn(info.agentSessionId) : null) ??
+      (this.isSessionResumingFn(sessionId)
+        ? { sessionId, cwd: info.cwd, reason: 'Resuming after a server restart…' }
+        : null);
+    if (resuming) {
+      const staged = this.claimAttachments(principal, attachmentIds);
+      let notes: string[] = [];
+      if (staged.length > 0) {
+        try {
+          notes = (
+            await landSessionAttachments(
+              this.opts.attachmentStaging!,
+              resuming.cwd,
+              info.agent,
+              staged,
+              this.opts.logger,
+              this.opts.db,
+            )
+          ).notes;
+        } catch (err) {
+          this.opts.attachmentStaging!.release(staged);
+          throw attachmentWorkError(err);
+        }
+      }
+      const parked = this.opts.promptQueue.submitForResumingSession(
+        resuming.sessionId,
+        resuming.cwd,
+        withNotes(prompt, notes),
+        { turnContext: { origin: 'mcp' } },
+      );
+      if (!parked.queued) {
+        throw new McpWorkError(
+          'The prompt queue for this working tree is full while the session is resuming.',
+          'queue_full',
+        );
+      }
+      return {
+        sessionId: resuming.sessionId,
+        cwd: resuming.cwd,
+        state: 'queued',
+        queuePosition: parked.position,
+        skipPermissionsEnabled: info.skipPermissionsEnabled === true,
+      };
+    }
     const live = this.opts.sessions.get(sessionId);
     if (live && live.transport === 'structured' && (info.status === 'running' || info.status === 'starting')) {
       const staged = this.claimAttachments(principal, attachmentIds);
@@ -460,9 +549,20 @@ export class McpWorkService {
     session: StructuredLikeSession,
     prompt: string,
   ): { state: 'running' | 'queued'; queuePosition?: number } {
-    const parked = this.opts.promptQueue.submit(session, prompt);
-    if (parked.queued) return { state: 'queued', queuePosition: parked.position };
-    if (!session.prompt(prompt)) {
+    // PA-199 (Round 6 C1 / Round 8 R8-N1): all prompt delivery flows through
+    // `PromptQueueService.submit`; report a full resuming-tree queue distinctly
+    // instead of misreporting it as `session_ended`.
+    const outcome = this.opts.promptQueue.submit(session, prompt, {
+      turnContext: { origin: 'mcp' },
+    });
+    if (outcome.queued) return { state: 'queued', queuePosition: outcome.position };
+    if (outcome.full) {
+      throw new McpWorkError(
+        'The prompt queue for this working tree is full while the session is resuming.',
+        'queue_full',
+      );
+    }
+    if (!outcome.sent) {
       throw new McpWorkError('The session ended before its prompt could be sent.', 'session_ended');
     }
     return { state: 'running' };
@@ -470,8 +570,21 @@ export class McpWorkService {
 
   async interruptSession(principal: McpClientIdentity, sessionId: string): Promise<boolean> {
     this.assertOwned('session', sessionId, principal);
+    // PA-199 (Round 6 C2 / R6-2): check the boot gate FIRST (before
+    // `sessions.get`) so interrupting during `reactivate()`'s spawn window
+    // cancels boot re-activation via `failReactivation` and tears down the
+    // starting process instead of merely interrupting it.
+    const resuming =
+      this.resumingSessionForFn(sessionId) ??
+      (this.isSessionResumingFn(sessionId) ? { sessionId, cwd: '', reason: '' } : null);
+    if (resuming) {
+      return this.cancelResumingFn('session', resuming.sessionId, 'stopped by user while resuming');
+    }
     const live = this.opts.sessions.get(sessionId);
-    if (!live || live.transport !== 'structured') return false;
+    if (!live) {
+      return false;
+    }
+    if (live.transport !== 'structured') return false;
     await (live as StructuredLikeSession).interrupt();
     return true;
   }
@@ -502,6 +615,8 @@ export class McpWorkService {
    *
    * Listening happens *before* the state is first evaluated, so a turn that
    * completes between the two cannot be missed — `RunExecutor.watch`'s rule.
+   * PA-199 (Round 4 §2): a session in the boot re-activation gate reports
+   * `queued` ("resuming after a server restart"), never `ended`.
    */
   async waitForTurn(
     sessionId: string,
@@ -510,8 +625,31 @@ export class McpWorkService {
   ): Promise<TurnResult> {
     const info = this.opts.sessions.find(sessionId);
     if (!info) throw new McpWorkError(`No session ${sessionId}.`, 'not_found');
+    // PA-199 (Round 6 C2): check the boot gate FIRST (before `sessions.get`),
+    // covering `reactivate()`'s spawn window.
+    if (this.isSessionResumingFn(sessionId)) {
+      return this.sessionResult(sessionId, 'queued', {
+        status: info.status,
+        note: 'This session is resuming after a server restart.',
+      });
+    }
     const live = this.opts.sessions.get(sessionId);
     if (!live || (info.status !== 'running' && info.status !== 'starting')) {
+      // PA-199 (Round 6 R6-3): failed-reactivation rows (`failedReason != null`)
+      // are NOT pending automatic work — exclude them so `wait_for_turn` reports
+      // `ended` with the failure reason instead of polling `queued` forever.
+      const allQueued = this.opts.promptQueue.forSession(sessionId);
+      const pendingQueued = allQueued.filter((p) => !p.failedReason);
+      if (pendingQueued.length > 0) {
+        return this.sessionResult(sessionId, 'queued', { status: info.status });
+      }
+      const failed = allQueued.find((p) => p.failedReason);
+      if (failed) {
+        return this.sessionResult(sessionId, 'ended', {
+          status: info.status,
+          note: `Automatic resume failed: ${failed.failedReason}`,
+        });
+      }
       return this.sessionResult(sessionId, 'ended', { status: info.status });
     }
     if (live.transport !== 'structured') {
@@ -538,7 +676,7 @@ export class McpWorkService {
         if (event.kind !== 'turn_complete') return;
         // A prompt this session has waiting in the queue means the *caller's*
         // turn has not started yet; the turn that just ended was someone else's.
-        if (this.opts.promptQueue.forSession(sessionId).length > 0) return;
+        if (this.opts.promptQueue.forSession(sessionId).some((p) => !p.failedReason)) return;
         finish({ state: 'complete', turn: event });
       };
       const onPermission = (pending: PermissionRequestEvent[]): void => {
@@ -555,13 +693,18 @@ export class McpWorkService {
 
       // Now evaluate what is already true.
       if (session.pendingPermissions().length > 0) return finish({ state: 'awaiting_approval' });
-      const queued = this.opts.promptQueue.forSession(sessionId);
+      const queued = this.opts.promptQueue.forSession(sessionId).filter((p) => !p.failedReason);
       if (queued.length > 0) return; // waits for the queued prompt's own turn
       if (session.busySince === null) finish({ state: 'complete' });
     });
 
     let state = outcome.state;
-    if (state === 'still_running' && this.opts.promptQueue.forSession(sessionId).length > 0) state = 'queued';
+    if (
+      state === 'still_running' &&
+      this.opts.promptQueue.forSession(sessionId).some((p) => !p.failedReason)
+    ) {
+      state = 'queued';
+    }
     return this.sessionResult(sessionId, state, { turn: outcome.turn });
   }
 
@@ -569,7 +712,7 @@ export class McpWorkService {
   async sessionResult(
     sessionId: string,
     state: McpTurnState,
-    extra: { turn?: AgentEvent; status?: string } = {},
+    extra: { turn?: AgentEvent; status?: string; note?: string } = {},
   ): Promise<TurnResult> {
     const result: TurnResult = { state, sessionId };
     const info = this.opts.sessions.find(sessionId);
@@ -582,9 +725,13 @@ export class McpWorkService {
         'Call wait_for_turn again later; the turn resumes as soon as it is answered.';
     }
     if (state === 'queued') {
-      const queued = this.opts.promptQueue.forSession(sessionId)[0];
+      const queued = this.opts.promptQueue.forSession(sessionId).find((p) => !p.failedReason);
       if (queued) result.queuePosition = queued.position;
-      result.note = 'Another session is mid-turn in the same working tree; this prompt goes in when it finishes.';
+      result.note =
+        extra.note ??
+        (queued?.waitingForResume
+          ? 'This session is resuming after a server restart; this prompt goes in once it resumes.'
+          : 'Another session is mid-turn in the same working tree; this prompt goes in when it finishes.');
     }
     if (state === 'complete' || state === 'ended') {
       const { events } = await this.sessionEvents(sessionId);
@@ -595,6 +742,7 @@ export class McpWorkService {
         result.durationMs = turn.durationMs;
         result.costUsd = turn.costUsd;
       }
+      if (extra.note) result.note = extra.note;
     }
     return result;
   }
@@ -693,7 +841,10 @@ export class McpWorkService {
         throw attachmentWorkError(err);
       }
     }
-    const turn = planner.sendMessage(chatId, content, attachments.length > 0 ? { attachments } : {});
+    const turn = planner.sendMessage(chatId, content, {
+      origin: 'mcp',
+      ...(attachments.length > 0 ? { attachments } : {}),
+    });
     try {
       const first = await turn.next();
       if (first.done === true) throw new McpWorkError('The Pocket Agent turn ended without producing anything.', 'empty_turn');
@@ -721,6 +872,13 @@ export class McpWorkService {
   ): Promise<TurnResult> {
     const planner = this.opts.plannerChats;
     if (!planner.get(chatId)) throw new McpWorkError(`No Pocket Agent chat ${chatId}.`, 'not_found');
+    if (this.isChatResumingFn(chatId)) {
+      return {
+        state: 'queued',
+        chatId,
+        note: 'This Pocket Agent chat is resuming after a server restart.',
+      };
+    }
     const timeoutMs = clampSeconds(timeoutSec) * 1000;
     // A turn already parked on an approval produces no further events until a
     // human answers, so waiting on it would only burn the caller's timeout.

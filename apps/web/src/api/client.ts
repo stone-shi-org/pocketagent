@@ -37,6 +37,8 @@ import type {
   MeResponse,
   ProjectInfo,
   PushStatusResponse,
+  ContinueQueuedPromptRequest,
+  ContinueQueuedPromptResponse,
   SessionInfo,
   SettingsResponse,
   ShellSessionSummary,
@@ -703,6 +705,20 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     deleteSession: (id: string) =>
       request<SessionInfo>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+    /** PA-199 (Round 9 R9-1 / R9-2): server-side "Continue in chat" handoff for a kept prompt row. */
+    continueQueuedPrompt: (
+      sessionId: string,
+      promptId: string,
+      input: ContinueQueuedPromptRequest = {},
+    ) =>
+      request<ContinueQueuedPromptResponse>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/queued-prompts/${encodeURIComponent(promptId)}/continue`,
+        {
+          method: 'POST',
+          body: JSON.stringify(input),
+        },
+      ),
 
     /** Messages of the conversation this session resumed, if it resumed one. */
     sessionHistory: (id: string) =>

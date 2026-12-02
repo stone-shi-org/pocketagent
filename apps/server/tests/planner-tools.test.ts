@@ -110,6 +110,7 @@ function depsFor(
     plannerWorkspaces,
     docWorkspaces,
     sessions,
+    resumingSessionFor: (id) => t.context.durableTurns.resumingSessionFor(id),
     worktrees,
     historyDeps: { sessions, conversations, agyTranscripts, piTranscripts },
     shell: t.context.config.shell,

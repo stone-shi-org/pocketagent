@@ -83,7 +83,14 @@ export interface TerminalConnectionHandlers {
    * cancelled. The message is persisted and never dropped — surfacing it is
    * what stops a typed message looking like it vanished.
    */
-  onPromptQueued?: (promptId: string, position: number, treeRoot: string) => void;
+  onPromptQueued?: (
+    promptId: string,
+    position: number,
+    treeRoot: string,
+    waitingForResume?: boolean,
+    failedReason?: string | null,
+    text?: string,
+  ) => void;
   onPromptReleased?: (promptId: string, reason: 'sent' | 'cancelled') => void;
   /**
    * The server closed the socket for a reason retrying cannot fix (a
@@ -384,7 +391,14 @@ export class TerminalConnection {
         this.handlers.onResized?.(message.cols, message.rows);
         break;
       case 'prompt_queued':
-        this.handlers.onPromptQueued?.(message.promptId, message.position, message.treeRoot);
+        this.handlers.onPromptQueued?.(
+          message.promptId,
+          message.position,
+          message.treeRoot,
+          message.waitingForResume,
+          message.failedReason,
+          message.text,
+        );
         break;
       case 'prompt_released':
         this.handlers.onPromptReleased?.(message.promptId, message.reason);

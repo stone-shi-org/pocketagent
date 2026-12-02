@@ -442,6 +442,8 @@ export class WebhookService {
    * service rather than throw out of a `setImmediate`.
    */
   private stopped = false;
+  /** PA-199: set once `queue.init()` has adopted persisted queued deliveries. */
+  private queueStarted = false;
 
   constructor(private readonly opts: WebhookServiceOptions) {
     this.db = opts.db;
@@ -455,8 +457,9 @@ export class WebhookService {
       ...(opts.now !== undefined ? { now: opts.now } : {}),
     });
     this.queue = new RunQueue({
-      // Asked of the sessions, never cached — see `SessionManager.busyTreeRoots`.
-      busyTreeRoots: () => opts.sessions.busyTreeRoots(),
+      // Asked of the sessions (plus any interrupted sessions pending boot
+      // re-activation), never cached — see `SessionManager.busyTreeRoots`.
+      busyTreeRoots: () => [...opts.sessions.busyTreeRoots(), ...this.pendingTreeRootsProvider()],
       ...(opts.logger !== undefined ? { logger: opts.logger } : {}),
     });
     this.queue.register(this.queueStore);
@@ -517,8 +520,8 @@ export class WebhookService {
    * `CronService.init()` must: this reconciles delivery rows against an
    * already-reconciled session table.
    */
-  init(): void {
-    const failed = markStaleWebhookDeliveriesFailed(this.db, this.now());
+  init(opts?: { keepDeliveryIds?: readonly string[]; deferQueueInit?: boolean }): void {
+    const failed = markStaleWebhookDeliveriesFailed(this.db, this.now(), opts?.keepDeliveryIds ?? []);
     if (failed > 0) {
       this.opts.logger?.info(
         { failed },
@@ -535,13 +538,32 @@ export class WebhookService {
       if ((row.remote_host_id ?? null) !== null) this.resumeRemoteRun(row);
     }
     this.unsubscribeTreeIdle = this.opts.sessions.onTreeIdle(() => this.queue.pump());
-    this.queue.init();
+    if (!opts?.deferQueueInit) {
+      this.queueStarted = true;
+      this.queue.init();
+    }
     this.timer = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
     this.timer.unref?.();
   }
 
-  /** Stop sweeping and close out anything in flight. Called before session shutdown. */
-  stop(): void {
+  /** PA-199: start pumping queued deliveries/prompts after boot re-activation claims active trees. */
+  startQueue(): void {
+    this.queueStarted = true;
+    this.queue.init();
+  }
+
+  /** PA-199: nudge the shared RunQueue (e.g. when a pending boot session fails and frees its tree). */
+  pumpQueue(): void {
+    this.queue.pump();
+  }
+
+  /**
+   * PA-199 (Round 4 §3): synchronous shutdown cutoff BEFORE `browsers.shutdown()`.
+   * Stops accepting new runs and stops `RunQueue`, while keeping in-flight
+   * `RunExecutor` watchers attached so any turn that completes cleanly without
+   * error during `browsers.shutdown()` still settles its delivery as `'succeeded'`.
+   */
+  beginShutdown(): void {
     this.stopped = true;
     if (this.timer !== null) {
       clearInterval(this.timer);
@@ -549,13 +571,136 @@ export class WebhookService {
     }
     this.unsubscribeTreeIdle?.();
     this.unsubscribeTreeIdle = null;
-    // Waiters stay `queued` on disk; only the in-memory queue is dropped, so
-    // the next boot adopts them rather than losing them.
     this.queue.clear();
     this.heldKeys.clear();
-    this.executor.abandonAll('The server shut down while this delivery was in progress.');
+  }
+
+  /** Stop sweeping and close out (or preserve, PA-199) anything in flight. Called before session shutdown. */
+  stop(opts?: { preserveInFlight?: boolean }): void {
+    this.beginShutdown();
+    if (opts?.preserveInFlight) {
+      this.executor.detachAll();
+    } else {
+      this.executor.abandonAll('The server shut down while this delivery was in progress.');
+    }
     // PA-171: stop watching, settle nothing — the next boot resumes each wait.
     this.opts.remoteRuns?.stopAll();
+  }
+
+  /** PA-199: predicate provided by the durable-turns coordinator so `sweep()` never fails a delivery waiting to re-activate. */
+  private isDeliveryPendingReactivation: (deliveryId: string) => boolean = () => false;
+  /** PA-199: tree roots still reserved by interrupted coding sessions waiting in the boot queue. */
+  private pendingTreeRootsProvider: () => string[] = () => [];
+  /** PA-199 (Round 7 revised C1 / C2 / R7-6): resuming-gate lookup for `per-issue` follow-ups. */
+  private resumingSessionFor: (
+    idOrConversationId: string,
+  ) => { sessionId: string; cwd: string; treeRoot: string } | null = () => null;
+
+  setPendingReactivationChecker(fn: (deliveryId: string) => boolean): void {
+    this.isDeliveryPendingReactivation = fn;
+  }
+
+  setPendingTreeRootsProvider(fn: () => string[]): void {
+    this.pendingTreeRootsProvider = fn;
+  }
+
+  setSessionResumingChecker(
+    fn: (idOrConversationId: string) => { sessionId: string; cwd: string; treeRoot: string } | null,
+  ): void {
+    this.resumingSessionFor = fn;
+  }
+
+  /**
+   * PA-199: admission check for boot re-activation of a webhook coding session.
+   * Counts *live* webhook sessions (not rows still queued for re-activation)
+   * against both the global webhook budget and the hook's `max_concurrent`.
+   */
+  canAdmitResumedSession(deliveryId: string): boolean {
+    const row = readWebhookDelivery(this.db, deliveryId);
+    if (!row) return true;
+    const hook = row.webhook_id ? readWebhook(this.db, row.webhook_id) : null;
+    let liveTotal = 0;
+    let liveForHook = 0;
+    for (const active of readActiveWebhookDeliveries(this.db)) {
+      if (active.id === deliveryId) continue;
+      if ((active.remote_host_id ?? null) !== null) continue;
+      if (active.planner_chat_id !== null) continue;
+      if (active.session_id !== null && this.executor.isAlive(active.session_id)) {
+        liveTotal++;
+        if (row.webhook_id !== null && active.webhook_id === row.webhook_id) {
+          liveForHook++;
+        }
+      }
+    }
+    const globalBudget = Math.max(1, this.opts.maxSessions - RESERVED_HUMAN_SESSIONS);
+    if (liveTotal >= globalBudget) return false;
+    if (hook && liveForHook >= hook.max_concurrent) return false;
+    return true;
+  }
+
+  /** PA-199: re-attach `RunExecutor` watcher for a re-activated webhook coding session. */
+  reattachResumedSession(deliveryId: string, session: StructuredLikeSession): void {
+    const row = readWebhookDelivery(this.db, deliveryId);
+    if (!row || (row.status !== 'starting' && row.status !== 'running')) return;
+    const sink = this.resumedSinkFor(row);
+    this.executor.attachSessionWatcher(deliveryId, session, sink);
+  }
+
+  /** PA-199 (Round 4 §4): detach a resumed session watcher without settling. */
+  detachResumedSession(deliveryId: string): void {
+    this.executor.detachRun(deliveryId);
+  }
+
+  /** PA-199: re-attach `RunExecutor` observer for a re-activated webhook Pocket Agent chat. */
+  reattachResumedPocketChat(deliveryId: string, chatId: string): void {
+    const row = readWebhookDelivery(this.db, deliveryId);
+    if (!row || (row.status !== 'starting' && row.status !== 'running')) return;
+    const sink = this.resumedSinkFor(row);
+    this.executor.attachPocketWatcher(deliveryId, chatId, sink);
+  }
+
+  /** PA-199 (R3-5): detach a previously attached Pocket Agent watcher without settling (e.g. superseded by live turn). */
+  detachResumedPocketChat(deliveryId: string): void {
+    this.executor.detachRun(deliveryId);
+  }
+
+  /** PA-199: settle an interrupted webhook delivery that could not be resumed at boot. */
+  failDeliveryAtBoot(deliveryId: string, reason: string): void {
+    this.executor.detachRun(deliveryId);
+    const row = readWebhookDelivery(this.db, deliveryId);
+    if (!row) return;
+    if (row.status !== 'starting' && row.status !== 'running') return;
+    this.settleDelivery(deliveryId, row.webhook_id, 'failed', reason, row.started_at ?? undefined);
+  }
+
+  private resumedSinkFor(row: WebhookDeliveryRow): RunSink {
+    const hook = row.webhook_id ? readWebhook(this.db, row.webhook_id) : null;
+    const startedAt = row.started_at ?? row.received_at;
+    const remember =
+      hook && row.issue_key
+        ? this.issueRememberer(hook, row.issue_key, startedAt, row.cwd ?? hook.cwd, row.agent ?? hook.agent, null)
+        : () => {};
+    return {
+      onCwd: (cwd) => {
+        updateWebhookDelivery(this.db, row.id, { cwd });
+        remember({ cwd });
+      },
+      onSessionStarted: (sessionId) => {
+        updateWebhookDelivery(this.db, row.id, { status: 'running', session_id: sessionId });
+        remember({ sessionId });
+      },
+      onAgentSessionId: (agentSessionId) => {
+        updateWebhookDelivery(this.db, row.id, { agent_session_id: agentSessionId });
+        remember({ agentSessionId });
+      },
+      onPlannerChat: (plannerChatId) => {
+        updateWebhookDelivery(this.db, row.id, { status: 'running', planner_chat_id: plannerChatId });
+        remember({ plannerChatId });
+      },
+      onSettled: (status, error) => {
+        this.settleDelivery(row.id, row.webhook_id, status, error, startedAt);
+      },
+    };
   }
 
   /**
@@ -575,6 +720,8 @@ export class WebhookService {
           this.resumeRemoteRun(row);
           continue;
         }
+        // PA-199: leave deliveries queued for spaced/capped boot re-activation alone.
+        if (this.isDeliveryPendingReactivation(row.id)) continue;
         // PA-10: a pocket run. Still-parked and still-streaming runs are both
         // `isPocketRunAlive`, since a pocket run only leaves the executor's
         // in-flight map when it settles — so reaching here means the turn is
@@ -864,12 +1011,33 @@ export class WebhookService {
       );
     }
 
-    // 9. The directory gate. Two agents in one working tree corrupt each
-    //    other's work, so unless this run gets a directory of its own, it waits
-    //    for whoever is mid-turn in that tree to conclude. `frozen.directoryPolicy`,
-    //    not `hook.directory_policy`: the `skip-queue` label (PA-39) overrides
-    //    this one delivery to `'allow'` without changing the webhook's own
-    //    configured policy for every other delivery.
+    // 9. Resuming gate + directory gate.
+    //    PA-199 (Round 7 revised C1 / C2): if this `per-issue` delivery
+    //    targets a session that is currently resuming (boot gate or
+    //    `reactivate()` spawn window), NEVER write it into the human
+    //    `session_prompt_queue` and NEVER bypass the gate even under
+    //    `directoryPolicy: 'allow'` or the `skip-queue` label. Keep it as a
+    //    durable queued delivery (`status: 'queued'`, `queued_spec_json`) keyed
+    //    on the resuming session's working tree so it survives restarts with its
+    //    full provenance and runs once the gate ends.
+    const resumingTarget = this.resumingPerIssueTarget(hook, frozen);
+    if (resumingTarget !== null) {
+      return this.parkDelivery(
+        hook,
+        deliveryId,
+        resumingTarget.treeRoot,
+        frozen,
+        this.queue.depth(resumingTarget.treeRoot) + 1,
+        `Waiting for resuming session ${resumingTarget.sessionId} in ${resumingTarget.treeRoot}.`,
+      );
+    }
+
+    //    Two agents in one working tree corrupt each other's work, so unless
+    //    this run gets a directory of its own, it waits for whoever is mid-turn
+    //    in that tree to conclude. `frozen.directoryPolicy`, not
+    //    `hook.directory_policy`: the `skip-queue` label (PA-39) overrides this
+    //    one delivery to `'allow'` without changing the webhook's own configured
+    //    policy for every other delivery.
     const queueKey = this.queueKeyFor(hook, frozen, built?.sharedTree ?? null);
     if (queueKey !== null && frozen.directoryPolicy === 'queue') {
       const acquired = this.queue.tryAcquire(queueKey, deliveryId);
@@ -1196,6 +1364,29 @@ export class WebhookService {
    * Pure: the abandonment is logged once by `startRun`, which is where the
    * decision is acted on, rather than here, which two callers reach.
    */
+  /**
+   * PA-199 (Round 7 revised C1 / C2): if `frozen` is a local coding
+   * `per-issue` delivery whose issue conversation belongs to a session
+   * currently resuming (boot gate or spawn window), return that resuming
+   * session and its reserved working tree root.
+   */
+  private resumingPerIssueTarget(
+    hook: WebhookRow,
+    frozen: FrozenRun,
+  ): { sessionId: string; cwd: string; treeRoot: string } | null {
+    if (frozen.spec.kind === 'pocket') return null;
+    if ((frozen.hostId ?? null) !== null) return null;
+    if (hook.conversation_mode !== 'per-issue') return null;
+    const mapped = this.issueConversationFor(hook, frozen.subjectKey, frozen.agent, null);
+    if (mapped === null) return null;
+    const sameProject = mapped.cwd === frozen.cwd || isContained(frozen.cwd, mapped.cwd);
+    if (!sameProject) return null;
+    const resuming =
+      (mapped.session_id ? this.resumingSessionFor(mapped.session_id) : null) ??
+      (mapped.agent_session_id ? this.resumingSessionFor(mapped.agent_session_id) : null);
+    return resuming;
+  }
+
   private issueConversationFor(
     hook: WebhookRow,
     subjectKey: string,
@@ -1222,6 +1413,7 @@ export class WebhookService {
     queueKey: string,
     frozen: FrozenRun,
     position: number,
+    reasonText?: string,
   ): DeliveryOutcome {
     // PA-27 ("if new update re-queue agent A, it created a 'copy' of agent A
     // instead of 'move' agent A to queue directory"): a `per-issue`
@@ -1257,7 +1449,7 @@ export class WebhookService {
       queue_key: queueKey,
       queued_at: queuedAt,
       queued_spec_json: JSON.stringify(frozen),
-      reason: `Waiting for another agent to finish in ${queueKey}.`,
+      reason: reasonText ?? `Waiting for another agent to finish in ${queueKey}.`,
     });
     const enqueued = this.queue.enqueue(
       {
@@ -1274,6 +1466,7 @@ export class WebhookService {
       updateWebhookDelivery(this.db, deliveryId, { queued_at: null, queued_spec_json: null });
       return accepted('throttled', deliveryId, reason);
     }
+    const actualPosition = this.queue.positionOf(deliveryId) ?? position;
     updateWebhook(this.db, hook.id, {
       last_delivery_at: queuedAt,
       last_delivery_status: 'queued',
@@ -1284,7 +1477,7 @@ export class WebhookService {
       httpStatus: 202,
       deliveryId,
       sessionId: null,
-      reason: `Queued at position ${position}, waiting for ${queueKey}.`,
+      reason: `Queued at position ${actualPosition}, waiting for ${queueKey}.`,
       duplicate: false,
     };
   }
@@ -1306,7 +1499,7 @@ export class WebhookService {
     };
 
     const row = readWebhookDelivery(this.db, deliveryId);
-    if (row === null) {
+    if (row === null || row.status !== 'queued') {
       release();
       return;
     }
@@ -1342,6 +1535,28 @@ export class WebhookService {
         row.received_at,
       );
       release();
+      return;
+    }
+
+    // PA-199 (Round 7 revised C1 / C2): if this delivery's per-issue target
+    // session is STILL resuming (e.g. stale key), keep it as a queued webhook
+    // delivery keyed on the resuming tree root.
+    const resumingTarget = this.resumingPerIssueTarget(hook, frozen);
+    if (resumingTarget !== null) {
+      const targetKey = resumingTarget.treeRoot;
+      if (targetKey !== key) {
+        updateWebhookDelivery(this.db, deliveryId, { queue_key: targetKey });
+      }
+      release();
+      this.queue.requeue(
+        {
+          id: deliveryId,
+          key: targetKey,
+          enqueuedAt: row.queued_at ?? row.received_at,
+          run: () => this.runQueued(deliveryId, targetKey),
+        },
+        this.queueStore,
+      );
       return;
     }
 
@@ -1451,6 +1666,7 @@ export class WebhookService {
           ...pocketSpec,
           prompt,
           ...(mapped?.planner_chat_id ? { resumeChatId: mapped.planner_chat_id } : {}),
+          turnOrigin: { origin: 'webhook', webhookDeliveryId: deliveryId },
         },
         sink,
       );
@@ -1467,10 +1683,11 @@ export class WebhookService {
       const mapped = this.issueConversationFor(hook, subjectKey, frozen.agent, null);
       const sameProject = mapped !== null && (mapped.cwd === cwd || isContained(cwd, mapped.cwd));
 
-      // Case 1: the conversation is still live in the same project directory.
-      // Nothing to create, nothing to resume — just another turn in the session
-      // already handling this issue. If the project mapping changed, do NOT
-      // follow up in the old project's session.
+      // Case 1: the conversation is still live in the same project directory
+      // (and NOT resuming — gated before `startRun` by `resumingPerIssueTarget`).
+      // Nothing to create, nothing to resume — direct follow-up turn in the
+      // session already handling this issue, preserving `directoryPolicy: 'allow'`
+      // and the `skip-queue` label identically to master (Round 7 revised C1).
       if (sameProject && mapped.session_id !== null && this.executor.isAlive(mapped.session_id)) {
         const live = this.opts.sessions.get(mapped.session_id);
         if (live !== undefined && live.transport === 'structured') {
@@ -1479,6 +1696,7 @@ export class WebhookService {
             live as StructuredLikeSession,
             prompt,
             sink,
+            { origin: 'webhook', webhookDeliveryId: deliveryId },
           );
           return { started: ok, sessionId: ok ? mapped.session_id : null, error: null };
         }
@@ -1495,6 +1713,7 @@ export class WebhookService {
             reuseCwd: mapped.cwd,
             resume: { agentSessionId: mapped.agent_session_id },
             prompt,
+            turnOrigin: { origin: 'webhook', webhookDeliveryId: deliveryId },
           },
           sink,
         );
@@ -1504,7 +1723,11 @@ export class WebhookService {
       }
     }
 
-    const outcome = await this.executor.start(deliveryId, { ...codingSpec, prompt }, sink);
+    const outcome = await this.executor.start(
+      deliveryId,
+      { ...codingSpec, prompt, turnOrigin: { origin: 'webhook', webhookDeliveryId: deliveryId } },
+      sink,
+    );
     return outcome.ok
       ? { started: true, sessionId: outcome.sessionId, error: null }
       : { started: false, sessionId: null, error: outcome.error };
@@ -1858,6 +2081,19 @@ export class WebhookService {
     error: string | null,
     startedAt?: number,
   ): void {
+    // PA-199: never overwrite an already-settled terminal delivery row (or its
+    // parent webhook's `last_delivery_*`). Only `starting` / `running` (or
+    // `queued` when invalidated while waiting) may settle here.
+    const current = readWebhookDelivery(this.db, deliveryId);
+    if (
+      !current ||
+      (current.status !== 'starting' && current.status !== 'running' && current.status !== 'queued')
+    ) {
+      this.executor.detachRun(deliveryId);
+      this.releaseTree(deliveryId);
+      return;
+    }
+    this.executor.detachRun(deliveryId);
     updateWebhookDelivery(this.db, deliveryId, {
       status,
       error,
@@ -2062,12 +2298,24 @@ export class WebhookService {
    */
   queuedByTree(): Map<string, QueuedRunSummary[]> {
     const byTree = new Map<string, QueuedRunSummary[]>();
+    const preInitRankByTree = new Map<string, number>();
     for (const row of readQueuedWebhookDeliveries(this.db)) {
       if (row.queue_key === null) continue;
-      const position = this.queue.positionOf(row.id);
-      // Not in the live queue means it is mid-transition (just granted, or
-      // adopted-and-failed); the row will settle on its own.
-      if (position === null) continue;
+      let position = this.queue.positionOf(row.id);
+      if (position === null) {
+        // Before `startQueue()` adopts persisted rows (during initial boot
+        // spacing), still surface complete persisted `queued` deliveries so
+        // waiting work is visible immediately on boot.
+        if (!this.queueStarted && row.queued_spec_json !== null) {
+          const nextRank = (preInitRankByTree.get(row.queue_key) ?? 0) + 1;
+          preInitRankByTree.set(row.queue_key, nextRank);
+          position = this.queue.depth(row.queue_key) + nextRank;
+        } else {
+          // Not in the live queue after init means it is mid-transition (just
+          // granted, or adopted-and-failed); the row will settle on its own.
+          continue;
+        }
+      }
       const list = byTree.get(row.queue_key) ?? [];
       const hook = row.webhook_id !== null ? readWebhook(this.db, row.webhook_id) : null;
       // PA-27: a `per-issue` waiter with a cached conversation for this issue

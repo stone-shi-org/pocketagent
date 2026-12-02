@@ -125,9 +125,16 @@ export async function createTestApp(
     enableNotesSync?: boolean;
     notesSyncSweepTickMs?: number;
     notesSyncGitEnv?: Record<string, string>;
+    /** PA-199: override boot re-activation spacing (defaults to 0 in tests). */
+    durableTurnSpacingMs?: number;
+    /** PA-199: reuse an existing workspace/data dir across simulated restarts. */
+    workspace?: { root: string; project: string };
   } = {},
 ): Promise<TestApp> {
-  const ws = makeWorkspace();
+  const ownsWorkspace = extra.workspace === undefined;
+  const ws = extra.workspace
+    ? { ...extra.workspace, cleanup: () => {} }
+    : makeWorkspace();
   const config = makeConfig({
     POCKETAGENT_WORKSPACE_ROOTS: ws.root,
     ...configOverrides,
@@ -165,6 +172,7 @@ export async function createTestApp(
     enableNotesSync: extra.enableNotesSync ?? false,
     ...(extra.notesSyncSweepTickMs !== undefined ? { notesSyncSweepTickMs: extra.notesSyncSweepTickMs } : {}),
     ...(extra.notesSyncGitEnv ? { notesSyncGitEnv: extra.notesSyncGitEnv } : {}),
+    durableTurnSpacingMs: extra.durableTurnSpacingMs ?? 0,
     ...(telegramFetch ? { telegramFetch } : {}),
     ...(agentInstallRunner ? { agentInstallRunner } : {}),
     agentInstallFetchScript,
@@ -206,7 +214,7 @@ export async function createTestApp(
     projectDir: ws.project,
     cleanup: async () => {
       await app.close();
-      ws.cleanup();
+      if (ownsWorkspace) ws.cleanup();
     },
   };
 }

@@ -1,4 +1,9 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import {
+  deletePlannerMailboxForChat,
+  insertPlannerMailboxMessage,
+  readAllPlannerMailboxForChat,
+} from '../src/db/index.js';
 import { truncate, truncateTail, extractResultSummary, lastMessageSummary, findPlannerTool } from '../src/planner/tools.js';
 import { SubagentSupervisor } from '../src/planner/supervisor.js';
 import { buildWakePrompt } from '../src/planner/chats.js';
@@ -312,10 +317,17 @@ describe('PA-76: SubagentSupervisor and Mailbox', () => {
       summary: 'Task 2 finished research.',
     });
 
-    const queue = (t.context.plannerChats as any).mailboxByChat.get(chat.id);
-    expect(queue).toHaveLength(2);
+    const rows = readAllPlannerMailboxForChat(t.db, chat.id);
+    expect(rows).toHaveLength(2);
 
-    const wakePrompt = buildWakePrompt(queue);
+    const wakePrompt = buildWakePrompt(
+      rows.map((r) => ({
+        subagentId: r.subagent_id,
+        kind: r.kind,
+        status: r.status,
+        summary: r.summary,
+      })),
+    );
     expect(wakePrompt).toContain('[Subagent Notifications]');
     expect(wakePrompt).toContain('2 subagents have finished:');
     expect(wakePrompt).toContain('- Coding subagent "sub-1" (idle):');
@@ -331,14 +343,14 @@ describe('PA-76: SubagentSupervisor and Mailbox', () => {
     t = await createTestApp();
     const chat = t.context.plannerChats.create({ title: 'Parent Chat' });
 
-    (t.context.plannerChats as any).mailboxByChat.set(chat.id, [
-      {
-        subagentId: 'sub-recover',
-        kind: 'coding_agent',
-        status: 'idle',
-        summary: 'Done with work',
-      },
-    ]);
+    insertPlannerMailboxMessage(t.db, {
+      id: 'msg-recover-1',
+      chat_id: chat.id,
+      subagent_id: 'sub-recover',
+      kind: 'coding_agent',
+      status: 'idle',
+      summary: 'Done with work',
+    });
 
     // Force sendMessage to throw by putting chat in busy state right after drainMailbox checks
     const originalSendMessage = (t.context.plannerChats as any).sendMessage.bind(t.context.plannerChats);
@@ -348,24 +360,25 @@ describe('PA-76: SubagentSupervisor and Mailbox', () => {
 
     await (t.context.plannerChats as any).drainMailbox(chat.id);
 
-    // Verify messages were restored to mailbox
-    const queue = (t.context.plannerChats as any).mailboxByChat.get(chat.id);
-    expect(queue).toBeDefined();
+    // Verify messages remain queued in durable mailbox (not dropped on failure)
+    const queue = readAllPlannerMailboxForChat(t.db, chat.id);
     expect(queue).toHaveLength(1);
-    expect(queue[0].subagentId).toBe('sub-recover');
+    expect(queue[0]!.subagent_id).toBe('sub-recover');
+    expect(queue[0]!.claimed_by_turn_id).toBeNull();
 
     // Verify a retry timer was scheduled with attempt count = 1 (R1)
     expect((t.context.plannerChats as any).drainRetryTimeouts.has(chat.id)).toBe(true);
     expect((t.context.plannerChats as any).drainRetryAttempts.get(chat.id)).toBe(1);
 
-    // Restore sendMessage to succeed, and re-drain
+    // Restore sendMessage to succeed and commit claimed mailbox rows on completion
     (t.context.plannerChats as any).sendMessage = async function* () {
       yield { kind: 'turn_complete', isError: false, completedAt: Date.now() };
+      deletePlannerMailboxForChat(t.db, chat.id);
     };
     await (t.context.plannerChats as any).drainMailbox(chat.id);
 
     // After successful drain, mailbox is empty, attempts are deleted, and retry timer is cleared
-    expect((t.context.plannerChats as any).mailboxByChat.get(chat.id)).toBeUndefined();
+    expect(readAllPlannerMailboxForChat(t.db, chat.id)).toHaveLength(0);
     expect((t.context.plannerChats as any).drainRetryTimeouts.has(chat.id)).toBe(false);
     expect((t.context.plannerChats as any).drainRetryAttempts.has(chat.id)).toBe(false);
 

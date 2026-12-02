@@ -207,4 +207,45 @@ describe('StructuredSession: background tasks and self-started turns', () => {
     await waitFor(() => turnCompletes(events).length === 1);
     expect(s.busy).toBe(false);
   });
+
+  it('PA-199 R8-N2: emits turn_started when prompt() begins a new turn while busy only with background tasks or wake-grace', async () => {
+    StructuredSession.WAKE_GRACE_MS = 300;
+    const { s } = await started();
+    let turnStartedCount = 0;
+    s.on('turn_started', () => turnStartedCount++);
+
+    // 1) Idle prompt -> normal busy false->true transition, no `turn_started`.
+    expect(s.isTurnActive).toBe(false);
+    s.prompt('turn 1');
+    expect(s.isTurnActive).toBe(true);
+    expect(turnStartedCount).toBe(0);
+
+    // 2) Mid-turn steering prompt while `isTurnActive === true` -> no `turn_started`.
+    s.prompt('steer mid turn 1');
+    expect(turnStartedCount).toBe(0);
+
+    // 3) Turn 1 ends while background task `t1` keeps `busy === true`, `isTurnActive === false`.
+    feed.push(tasks('t1'));
+    feed.push(result());
+    await waitFor(() => !s.isTurnActive);
+    expect(s.busy).toBe(true);
+
+    // Prompt during live background work -> MUST emit `turn_started`!
+    s.prompt('turn 2 during bg');
+    expect(s.isTurnActive).toBe(true);
+    expect(turnStartedCount).toBe(1);
+
+    // 4) Turn 2 ends, background tasks drain -> wake-grace keeps `busy === true`, `isTurnActive === false`.
+    feed.push(result());
+    await waitFor(() => !s.isTurnActive);
+    feed.push(tasks());
+    await sleep(60);
+    expect(s.busy).toBe(true);
+    expect(s.isTurnActive).toBe(false);
+
+    // Prompt during wake-grace -> MUST emit `turn_started`!
+    s.prompt('turn 3 during wake-grace');
+    expect(s.isTurnActive).toBe(true);
+    expect(turnStartedCount).toBe(2);
+  });
 });

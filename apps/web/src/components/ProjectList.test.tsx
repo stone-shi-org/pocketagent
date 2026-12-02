@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ProjectInfo } from '@pocketagent/protocol';
-import { isShortGitBranch, ProjectList, type ProjectsState } from './ProjectList.js';
+import { isShortGitBranch, ProjectList, resolveChatOpenTarget, type ProjectsState } from './ProjectList.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { hostEndpoint } from '../api/host.js';
 import { saveCollapsedProjects } from '../hosts/tree-pref.js';
@@ -289,5 +289,157 @@ describe('ProjectList tree status (PA-117)', () => {
     expect(html).toContain('<span class="project-git-branch">main</span>');
     expect(html).toContain('class="project-git-badge project-git-badge--dirty"');
     expect(html).toContain('<span class="project-git-branch">feature/pa-180-ui-fix</span>');
+  });
+
+  it('labels deferred queued prompts as waiting for session to resume (PA-199 R3-1)', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+    const state = {
+      ...dummyState,
+      projects: [
+        {
+          ...dummyProject,
+          queued: [
+            {
+              id: 'prompt-deferred-1',
+              kind: 'prompt',
+              title: 'Cap-held session',
+              webhookId: null,
+              webhookName: null,
+              sessionId: 'sess-1',
+              agent: 'claude',
+              agentDisplayName: 'Claude Code',
+              position: 1,
+              queuedAt: 1000,
+              skipPermissionsEnabled: false,
+              resumesConversationId: null,
+              waitingForResume: true,
+            },
+          ],
+        },
+      ],
+    } as unknown as ProjectsState;
+
+    const html = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('host-1', '/h/host-1')}>
+        <ProjectList
+          state={state}
+          search=""
+          emptyHint="Nothing here"
+          onAddProject={() => {}}
+          onCompose={() => {}}
+          onApiError={() => {}}
+        />
+      </HostProvider>,
+    );
+
+    expect(html).toContain('waiting for session to resume');
+  });
+
+  it('shows resuming status reason on project chat rows still inside the boot gate (PA-199 Round 4)', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+    const state = {
+      ...dummyState,
+      projects: [
+        {
+          ...dummyProject,
+          chats: [
+            {
+              ...dummyProject.chats[0],
+              status: 'interrupted',
+              resuming: true,
+              resumingReason: 'Resuming — waiting for a free session slot',
+            },
+          ],
+        },
+      ],
+    } as unknown as ProjectsState;
+
+    const html = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('host-1', '/h/host-1')}>
+        <ProjectList
+          state={state}
+          search=""
+          emptyHint="Nothing here"
+          onAddProject={() => {}}
+          onCompose={() => {}}
+          onApiError={() => {}}
+        />
+      </HostProvider>,
+    );
+
+    expect(html).toContain('Resuming — waiting for a free session slot');
+  });
+
+  it('opens a resuming Claude chat in AgentPane rather than ChatPreview (PA-199 Round 5 A1)', () => {
+    const resumingClaudeChat = {
+      ...dummyProject.chats[0]!,
+      agent: 'claude',
+      sessionId: 'sess-resuming',
+      conversationId: 'conv-claude-resuming',
+      status: 'interrupted' as const,
+      live: false,
+      resuming: true,
+    };
+    expect(resolveChatOpenTarget(resumingClaudeChat)).toEqual({
+      kind: 'session',
+      sessionId: 'sess-resuming',
+    });
+
+    const finishedClaudeChat = {
+      ...dummyProject.chats[0]!,
+      agent: 'claude',
+      sessionId: 'sess-finished',
+      conversationId: 'conv-claude-finished',
+      status: 'exited' as const,
+      live: false,
+    };
+    expect(resolveChatOpenTarget(finishedClaudeChat)).toEqual({
+      kind: 'conversation',
+      conversationId: 'conv-claude-finished',
+    });
+  });
+
+  it('labels queued prompts kept after failed boot re-activation (PA-199 Round 5 B1)', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+    const state = {
+      ...dummyState,
+      projects: [
+        {
+          ...dummyProject,
+          queued: [
+            {
+              id: 'prompt-failed-1',
+              kind: 'prompt',
+              title: 'Failed resume session',
+              webhookId: null,
+              webhookName: null,
+              sessionId: 'sess-1',
+              agent: 'claude',
+              agentDisplayName: 'Claude Code',
+              position: 1,
+              queuedAt: 1000,
+              skipPermissionsEnabled: false,
+              resumesConversationId: null,
+              failedReason: 'interrupted repeatedly; not resumed',
+            },
+          ],
+        },
+      ],
+    } as unknown as ProjectsState;
+
+    const html = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('host-1', '/h/host-1')}>
+        <ProjectList
+          state={state}
+          search=""
+          emptyHint="Nothing here"
+          onAddProject={() => {}}
+          onCompose={() => {}}
+          onApiError={() => {}}
+        />
+      </HostProvider>,
+    );
+
+    expect(html).toContain('resume failed — open to continue or cancel');
   });
 });

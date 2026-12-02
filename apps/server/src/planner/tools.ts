@@ -297,6 +297,14 @@ export interface PlannerToolDeps {
   spawnDepth: number;
   /** PA-75: the calling planner chat id, for subagent provenance. */
   plannerChatId?: string | null;
+  /**
+   * PA-199 (Round 7 revised C1 / C2): resuming-gate lookup for
+   * `send_instruction` (covering the boot gate, `reactivate()`'s spawn window,
+   * and sibling rows sharing `agent_session_id`). Machine prompts never enter
+   * `session_prompt_queue`: while resuming, `send_instruction` refuses cleanly
+   * without tracking or recording an action.
+   */
+  resumingSessionFor?: (idOrConversationId: string) => { sessionId: string; cwd: string } | null;
   /** PA-143: the calling planner turn id and tool_use id, for document workspace version provenance and Undo this turn. */
   plannerTurnId?: string | null;
   plannerToolUseId?: string | null;
@@ -2670,11 +2678,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     },
     readOnly: true,
     async execute(deps, args) {
-      const id = String(args.id ?? '');
+      const rawId = String(args.id ?? '');
       if (args.kind === 'pocket_agent') {
-        const result = await deps.subagents.pocketAgentChatStatus(id);
+        const result = await deps.subagents.pocketAgentChatStatus(rawId);
         if (result.status === 'running') {
-          const shortCircuit = deps.subagents.checkSubagentStatusTurn?.('pocket_agent', id, {
+          const shortCircuit = deps.subagents.checkSubagentStatusTurn?.('pocket_agent', rawId, {
             busy: true,
             busyForMs: result.busyForMs,
             lastActivityAt: result.lastActivityAt,
@@ -2686,6 +2694,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
         return truncate(JSON.stringify(result), MAX_TOOL_RESULT_CHARS);
       }
+      const id = rawId;
       const info = deps.sessions.find(id);
       if (!info) return JSON.stringify({ status: 'gone', summary: `No session found with id ${id}.` });
       const now = Date.now();
@@ -2893,11 +2902,31 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return `Session ${sessionId} is a terminal session; the planner can only instruct structured sessions.`;
       }
 
+      // PA-199 (Round 7 revised C1 / C2): consult the resuming gate FIRST
+      // (covering the boot gate, `reactivate()`'s spawn window, and sibling
+      // rows sharing `agent_session_id`). Machine prompts never enter the
+      // human `session_prompt_queue`: refuse cleanly without queueing,
+      // tracking, or recording an action.
+      const resuming =
+        deps.resumingSessionFor?.(sessionId) ??
+        (info.agentSessionId ? deps.resumingSessionFor?.(info.agentSessionId) : null) ??
+        null;
+      if (resuming) {
+        return `Session ${resuming.sessionId} is resuming after a server restart; try again shortly (check_back_in).`;
+      }
+
       if (info.status === 'running' || info.status === 'starting') {
         const live = deps.sessions.get(sessionId);
-        if (!live || !('prompt' in live)) {
+        if (!live || live.transport !== 'structured') {
           return `Session ${sessionId} cannot receive prompts right now.`;
         }
+        // Machine prompt (revised C1): when not resuming, keep pre-PA-199
+        // direct steering behaviour (never queued behind other trees/sessions).
+        // `setPendingTurnContext` ignores already-busy sessions (R7-4).
+        deps.sessions.setPendingTurnContext?.(sessionId, {
+          origin: 'subagent',
+          parentChatId: deps.plannerChatId ?? null,
+        });
         const sent = (live as StructuredLikeSession).prompt(prompt);
         if (sent) {
           deps.subagents.recordAction?.();
@@ -2938,6 +2967,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         if (resumed.transport !== 'structured') {
           return `Resuming session ${sessionId} unexpectedly produced a terminal session.`;
         }
+        deps.sessions.setPendingTurnContext?.(resumed.id, {
+          origin: 'subagent',
+          parentChatId: deps.plannerChatId ?? null,
+        });
         const sent = (resumed as StructuredLikeSession).prompt(prompt);
         if (sent) {
           deps.subagents.recordAction?.();
@@ -3080,11 +3113,15 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           transport: 'structured',
           ...(deps.plannerChatId ? { plannerChatId: deps.plannerChatId } : {}),
         });
-        if (!('prompt' in session)) {
+        if (session.transport !== 'structured') {
           return `${agentId} could not be started as a structured session that can receive a task.`;
         }
         deps.subagents.recordCodingSubagent?.(session.id, cwd);
         deps.subagents.recordSpawn?.();
+        deps.sessions.setPendingTurnContext?.(session.id, {
+          origin: 'subagent',
+          parentChatId: deps.plannerChatId ?? null,
+        });
         const sent = (session as StructuredLikeSession).prompt(promptWithTrailer);
         return JSON.stringify({
           kind: 'coding_agent',

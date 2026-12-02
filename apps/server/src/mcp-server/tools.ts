@@ -151,6 +151,7 @@ function sessionView(info: SessionInfo, deps: McpToolDeps): Record<string, unkno
       : {}),
     ...(info.agentMode ? { agentMode: info.agentMode } : {}),
     ...(info.notesMcpAttached ? { notesMcpAttached: true } : {}),
+    ...(info.resuming ? { resuming: true, resumingReason: info.resumingReason ?? null } : {}),
     startedByMcpClient: owner?.client_label ?? null,
   };
 }

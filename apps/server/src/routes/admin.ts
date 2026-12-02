@@ -35,7 +35,13 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
    * to look before committing.
    */
   app.get('/api/admin/drain-state', async (): Promise<DrainStateResponse> => {
-    return { restartSupported: admin.restartSupported, blockers: admin.blockers() };
+    const { config } = app.pocket;
+    return {
+      restartSupported: admin.restartSupported,
+      blockers: admin.blockers(),
+      durableTurnsHumanEnabled: config.durableTurnsHumanEnabled,
+      durableTurnsUnattendedEnabled: config.durableTurnsUnattendedEnabled,
+    };
   });
 
   /**

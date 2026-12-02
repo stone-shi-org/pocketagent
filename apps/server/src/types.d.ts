@@ -25,6 +25,7 @@ import type { McpServerService } from './mcp-server/server.js';
 import type { UsageService } from './usage/index.js';
 import type { WorktreeService } from './git/worktree.js';
 import type { CronService } from './cron/index.js';
+import type { DurableTurnsService } from './runs/durable-turns.js';
 import type { WebhookService } from './webhooks/index.js';
 import type { PromptQueueService } from './sessions/prompt-queue.js';
 import type { PlannerWorkspaceRegistry } from './planner/workspaces.js';
@@ -55,6 +56,8 @@ export interface PocketContext {
   /** PA-69: is it safe to stop, and the seam through which we ask to. */
   admin: AdminService;
   cron: CronService;
+  /** PA-199: durable turns & boot-time re-activation coordinator. */
+  durableTurns: DurableTurnsService;
   webhooks: WebhookService;
   /** PA-20 Phase 3: sentence-chunked TTS for live-listen/talk-back mode —
       see `voice/tts-service.ts`'s doc comment. */

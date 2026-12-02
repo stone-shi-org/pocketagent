@@ -42,6 +42,8 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
   const [version, setVersion] = useState<string | null>(null);
   const [blockers, setBlockers] = useState<DrainBlocker[] | null>(null);
   const [supported, setSupported] = useState<boolean | null>(null);
+  const [durableHuman, setDurableHuman] = useState<boolean>(true);
+  const [durableUnattended, setDurableUnattended] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<'clean' | 'force' | null>(null);
@@ -55,6 +57,8 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
       const state = await api.getDrainState();
       setBlockers(state.blockers);
       setSupported(state.restartSupported);
+      setDurableHuman(state.durableTurnsHumanEnabled ?? true);
+      setDurableUnattended(state.durableTurnsUnattendedEnabled ?? true);
       setError(null);
     } catch (err) {
       onApiError(err);
@@ -137,6 +141,13 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
   }
 
   const blocked = blockers !== null && blockers.length > 0;
+  const anyDurable = durableHuman || durableUnattended;
+  const bothDurable = durableHuman && durableUnattended;
+  const durableSummary = bothDurable
+    ? 'Durable turns are on: interrupted mid-turn structured coding sessions, Pocket Agent chats, cron runs, and webhook deliveries will automatically re-activate after restart (up to two attempts). Parked approvals are lost and will be re-requested (never treated as granted), and background commands stop until restarted.'
+    : anyDurable
+      ? `Durable turns are partially on (${durableHuman ? 'interactive' : 'unattended'} turns resume automatically; ${durableHuman ? 'unattended' : 'interactive'} turns stay interrupted). Parked approvals are never treated as granted.`
+      : 'Durable turns are off: agent chats, cron runs and webhook deliveries end when the process exits and show as interrupted afterwards.';
 
   return (
     <>
@@ -242,9 +253,7 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
               {/* Stated every time, not only when something is blocking: which
                   sessions survive a restart is not obvious, and it is the
                   thing an operator is actually deciding about. */}
-              Terminal sessions on the tmux backend are re-adopted after a restart. Agent chats,
-              cron runs and webhook deliveries are not — the agent SDK owns those processes, so
-              they end whatever backend is configured, and show as interrupted afterwards.
+              Terminal sessions on the tmux backend are re-adopted after a restart. {durableSummary}
             </span>
             <button
               type="button"
@@ -263,13 +272,14 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
           title={confirming === 'force' ? 'Interrupt work and restart?' : 'Restart this host?'}
           body={
             confirming === 'force'
-              ? `${describeForce(blockers ?? [])} That work is lost, not paused — including any ` +
-                'turn waiting on an approval, which cannot be answered afterwards. Terminal ' +
-                'sessions on the tmux backend are re-adopted; agent chats are not.'
+              ? anyDurable
+                ? `${describeForce(blockers ?? [])} ${durableSummary} Terminal sessions on the tmux backend are re-adopted.`
+                : `${describeForce(blockers ?? [])} That work is lost, not paused — including any ` +
+                  'turn waiting on an approval, which cannot be answered afterwards. Terminal ' +
+                  'sessions on the tmux backend are re-adopted; agent chats are not.'
               : 'This host will finish draining and exit, and its supervisor will start it again ' +
                 'on whatever image the unit points at. Nothing is mid-turn right now. Terminal ' +
-                'sessions on the tmux backend are re-adopted; anything running under the agent ' +
-                'SDK ends and shows as interrupted.'
+                'sessions on the tmux backend are re-adopted.'
           }
           confirmLabel={confirming === 'force' ? 'Interrupt and restart' : 'Restart'}
           danger={confirming === 'force'}

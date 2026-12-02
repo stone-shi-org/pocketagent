@@ -237,6 +237,13 @@ export const SessionInfo = z.object({
    * terminal sessions or when no model has been reported yet.
    */
   model: z.string().nullable().optional(),
+  /**
+   * PA-199: true while this session is in the server's boot re-activation gate
+   * (either launching in place or waiting for a free admission slot).
+   */
+  resuming: z.boolean().optional(),
+  /** PA-199: short human-readable boot-gate status (e.g. waiting for a free session slot). */
+  resumingReason: z.string().nullable().optional(),
 });
 export type SessionInfo = z.infer<typeof SessionInfo>;
 
@@ -713,6 +720,10 @@ export const ChatSummary = z.object({
    * `chatDotState`.
    */
   unread: z.boolean().optional(),
+  /** PA-199: true while this session is in the boot re-activation gate. */
+  resuming: z.boolean().optional(),
+  /** PA-199: short human-readable boot-gate status (e.g. waiting for a free session slot). */
+  resumingReason: z.string().nullable().optional(),
 });
 export type ChatSummary = z.infer<typeof ChatSummary>;
 
@@ -791,8 +802,33 @@ export const QueuedRunSummary = z.object({
    * human prompt, which already names its own session via `sessionId`.
    */
   resumesConversationId: z.string().nullable(),
+  /** PA-199 (R3-1): true when a queued human prompt is waiting for its interrupted session to resume at boot. */
+  waitingForResume: z.boolean().optional(),
+  /** PA-199 (Round 5 B1 / Round 8 S1): set when automatic boot re-activation failed; prompt stays visible for Continue in chat or cancel. */
+  failedReason: z.string().nullable().optional(),
 });
 export type QueuedRunSummary = z.infer<typeof QueuedRunSummary>;
+
+/**
+ * PA-199 (Round 9 R9-1 / R9-2): server-side "Continue in chat" handoff for a
+ * kept prompt whose automatic boot re-activation failed. Re-keys the kept row
+ * onto either an existing live holder of the conversation or a newly created
+ * continuation session and delivers it through `PromptQueueService` so the row
+ * remains persisted until delivery is confirmed.
+ */
+export const ContinueQueuedPromptRequest = z.object({
+  agent: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  effort: EffortLevel.nullable().optional(),
+});
+export type ContinueQueuedPromptRequest = z.infer<typeof ContinueQueuedPromptRequest>;
+
+export const ContinueQueuedPromptResponse = z.object({
+  session: SessionInfo,
+  delivered: z.enum(['sent', 'queued']),
+  position: z.number().int().positive().optional(),
+});
+export type ContinueQueuedPromptResponse = z.infer<typeof ContinueQueuedPromptResponse>;
 
 /**
  * A workspace directory, with everything that has happened in it.

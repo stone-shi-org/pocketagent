@@ -85,6 +85,12 @@ export interface RunSpec {
   reuseCwd?: string;
   /** Message recorded when the adapter hands back a terminal session. */
   notStructuredMessage?: string;
+  /** PA-199: durable active-turn provenance stamped before prompting. */
+  turnOrigin?: {
+    origin: 'webhook' | 'cron';
+    webhookDeliveryId?: string | null;
+    cronRunId?: string | null;
+  };
 }
 
 /**
@@ -157,6 +163,12 @@ export interface PocketRunSpec {
    * mapping row is a cache, exactly as it already is for a session.
    */
   resumeChatId?: string;
+  /** PA-199: durable active-turn provenance forwarded to `sendMessage`. */
+  turnOrigin?: {
+    origin: 'webhook' | 'cron';
+    webhookDeliveryId?: string | null;
+    cronRunId?: string | null;
+  };
 }
 
 export type PocketRunOutcome = { ok: true; chatId: string } | { ok: false; error: string };
@@ -194,6 +206,8 @@ export class RunExecutor {
    * detaches its listener instead of leaking one per delivery.
    */
   private readonly pocketDisposers = new Map<string, () => void>();
+  /** PA-199: teardown for a coding session's event/exit watchers (`detachAll`). */
+  private readonly sessionDisposers = new Map<string, () => void>();
 
   constructor(private readonly opts: RunExecutorOptions) {}
 
@@ -383,6 +397,10 @@ export class RunExecutor {
     // since the constructor seeds it from `spec.resumeAgentSessionId`.
     if (session.agentSessionId !== null) sink.onAgentSessionId(session.agentSessionId);
 
+    if (spec.turnOrigin) {
+      this.opts.sessions.setPendingTurnContext?.(session.id, spec.turnOrigin);
+    }
+
     // 5. Send the prompt. No wait, no poll, no timeout: every structured
     //    backend sets `running` synchronously inside its own awaited
     //    `start()`, so by the time `create()` resolves there is nothing left
@@ -400,17 +418,74 @@ export class RunExecutor {
    * Send a follow-up prompt into a session this executor is already watching.
    *
    * Used by a webhook's `per-issue` mode when a second event arrives for an
-   * issue whose conversation is still live: the run is a new *row*, but not a
-   * new session, so there is nothing to create and nothing to resume.
+   * issue whose conversation is still live (and NOT resuming — gated by
+   * `WebhookService.resumingPerIssueTarget`, PA-199 Round 7 revised C1).
+   * Machine prompts never enter the human `session_prompt_queue`: when not
+   * resuming this preserves exact pre-PA-199 direct delivery (`directoryPolicy:
+   * 'allow'` and `skip-queue` work identically to master).
    */
-  followUp(runId: string, session: StructuredLikeSession, prompt: string, sink: RunSink): boolean {
+  followUp(
+    runId: string,
+    session: StructuredLikeSession,
+    prompt: string,
+    sink: RunSink,
+    turnOrigin?: { origin: 'webhook' | 'cron'; webhookDeliveryId?: string | null; cronRunId?: string | null },
+  ): boolean {
     sink.onSessionStarted(session.id);
     this.watch(runId, session, sink);
+    if (turnOrigin) {
+      // `setPendingTurnContext` ignores already-busy sessions (R7-4).
+      this.opts.sessions.setPendingTurnContext?.(session.id, turnOrigin);
+    }
     if (!session.prompt(prompt)) {
       this.settleNow(runId, sink, 'failed', 'The session ended before its prompt could be sent.');
       return false;
     }
     return true;
+  }
+
+  /**
+   * PA-199: re-attach a coding session completion watcher after boot
+   * re-activation created a continuation session for an interrupted run.
+   */
+  attachSessionWatcher(runId: string, session: StructuredLikeSession, sink: RunSink): void {
+    this.watch(runId, session, sink);
+  }
+
+  /**
+   * PA-199: re-attach a Pocket Agent observer after boot re-activation resumed
+   * an interrupted webhook/cron Pocket Agent turn.
+   */
+  attachPocketWatcher(runId: string, chatId: string, sink: RunSink): void {
+    const planner = this.opts.plannerChats;
+    if (!planner) return;
+    this.pocketDisposers.get(runId)?.();
+    this.inFlight.set(runId, sink);
+    let settled = false;
+    const settle = (status: 'succeeded' | 'failed', error: string | null): void => {
+      if (settled) return;
+      if (!this.inFlight.has(runId)) return;
+      settled = true;
+      this.inFlight.delete(runId);
+      this.pocketDisposers.get(runId)?.();
+      this.pocketDisposers.delete(runId);
+      sink.onSettled(status, error);
+    };
+    const unsubscribe = planner.observe(chatId, (event) => {
+      if (event.kind === 'turn_complete') {
+        settle(
+          event.isError ? 'failed' : 'succeeded',
+          event.isError ? 'The Pocket Agent reported an error.' : null,
+        );
+      }
+      if (event.kind === 'permission_request') {
+        this.opts.logger?.info(
+          { label: this.opts.label, runId, chatId, toolName: event.toolName },
+          'pocket agent run is waiting for a tool approval',
+        );
+      }
+    });
+    this.pocketDisposers.set(runId, unsubscribe);
   }
 
   /**
@@ -535,7 +610,15 @@ export class RunExecutor {
     //    a synchronous precondition failure (no LLM endpoint configured, no
     //    model chosen) still becomes a `failed` run with its own message rather
     //    than an unhandled rejection in the background drain below.
-    const turn = planner.sendMessage(chatId, spec.prompt);
+    const turn = planner.sendMessage(chatId, spec.prompt, {
+      ...(spec.turnOrigin
+        ? {
+            origin: spec.turnOrigin.origin,
+            webhookDeliveryId: spec.turnOrigin.webhookDeliveryId ?? null,
+            cronRunId: spec.turnOrigin.cronRunId ?? null,
+          }
+        : {}),
+    });
     try {
       const first = await turn.next();
       if (first.done === true) {
@@ -590,16 +673,19 @@ export class RunExecutor {
    * everything that ever happened downstream of it.
    */
   private watch(runId: string, session: StructuredLikeSession, sink: RunSink): void {
+    this.sessionDisposers.get(runId)?.();
     this.inFlight.set(runId, sink);
     let settled = false;
 
     const cleanup = (): void => {
-      session.off('event', onEvent);
-      session.off('exit', onExit);
+      session.off?.('event', onEvent);
+      session.off?.('exit', onExit);
+      this.sessionDisposers.delete(runId);
     };
 
     const settle = (status: 'succeeded' | 'failed', error: string | null): void => {
       if (settled) return;
+      if (!this.inFlight.has(runId)) return;
       settled = true;
       cleanup();
       this.inFlight.delete(runId);
@@ -611,6 +697,7 @@ export class RunExecutor {
         sink.onAgentSessionId(event.agentSessionId);
       }
       if (event.kind === 'turn_complete') {
+        if (this.opts.sessions.wasInterruptedByShutdown?.(session.id)) return;
         settle(
           event.isError ? 'failed' : 'succeeded',
           event.isError ? 'The agent reported an error.' : null,
@@ -619,11 +706,13 @@ export class RunExecutor {
     };
 
     const onExit = (): void => {
+      if (this.opts.sessions.wasInterruptedByShutdown?.(session.id)) return;
       settle('failed', 'The session ended before its turn completed.');
     };
 
     session.on('event', onEvent);
     session.on('exit', onExit);
+    this.sessionDisposers.set(runId, cleanup);
   }
 
   /**
@@ -637,16 +726,20 @@ export class RunExecutor {
     error: string | null,
   ): void {
     this.inFlight.delete(runId);
+    this.sessionDisposers.get(runId)?.();
+    this.sessionDisposers.delete(runId);
     sink.onSettled(status, error);
   }
 
   /**
    * Settle every in-flight run through its own sink.
    *
-   * Called on shutdown, where the real reason is known now; the next boot's
-   * "mark stale rows failed" pass stays as the crash path only.
+   * Called on shutdown when durable turns is off (real reason is known now);
+   * the next boot's "mark stale rows failed" pass stays as the crash path only.
    */
   abandonAll(reason: string): void {
+    for (const dispose of this.sessionDisposers.values()) dispose();
+    this.sessionDisposers.clear();
     for (const [, sink] of this.inFlight) {
       sink.onSettled('failed', reason);
     }
@@ -656,6 +749,32 @@ export class RunExecutor {
     // leave it attached and firing into an already-settled sink.
     for (const dispose of this.pocketDisposers.values()) dispose();
     this.pocketDisposers.clear();
+  }
+
+  /**
+   * PA-199 (R2-4): detach one run's watchers and drop it from `inFlight` so a
+   * resumed run that fails during boot recovery releases its concurrency slot
+   * instead of staying stranded in `isPocketRunAlive()`.
+   */
+  detachRun(runId: string): void {
+    this.sessionDisposers.get(runId)?.();
+    this.sessionDisposers.delete(runId);
+    this.pocketDisposers.get(runId)?.();
+    this.pocketDisposers.delete(runId);
+    this.inFlight.delete(runId);
+  }
+
+  /**
+   * PA-199: detach every in-flight watcher on graceful shutdown WITHOUT
+   * settling runs as failed, so rows remain `running` in SQLite for boot
+   * re-activation (matching PA-171's `remoteRuns.stopAll()`).
+   */
+  detachAll(): void {
+    for (const dispose of this.sessionDisposers.values()) dispose();
+    this.sessionDisposers.clear();
+    for (const dispose of this.pocketDisposers.values()) dispose();
+    this.pocketDisposers.clear();
+    this.inFlight.clear();
   }
 
   /**

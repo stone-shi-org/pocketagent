@@ -335,6 +335,15 @@ export interface Config {
    */
   hostDescription: string;
   hostTags: string[];
+  /**
+   * PA-199: automatically re-activate interrupted turns after a server restart
+   * or crash, split into human-started (`human`, `telegram`) and unattended
+   * (`webhook`, `cron`, `mcp`, `subagent`). Both default on; config-literal
+   * defaults with no `.env` counterpart (managed from Settings and persisted in
+   * `settings`).
+   */
+  durableTurnsHumanEnabled: boolean;
+  durableTurnsUnattendedEnabled: boolean;
 }
 
 const MIN_TOKEN_LENGTH = 24;
@@ -679,5 +688,7 @@ export function loadConfig(
     attachmentRetentionDays: 0,
     hostDescription: '',
     hostTags: [],
+    durableTurnsHumanEnabled: true,
+    durableTurnsUnattendedEnabled: true,
   };
 }

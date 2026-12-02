@@ -91,6 +91,13 @@ export const DrainStateResponse = z.object({
    */
   restartSupported: z.boolean(),
   blockers: z.array(DrainBlocker),
+  /**
+   * PA-199: whether this host will automatically re-activate interrupted turns
+   * on boot (split by human vs unattended). Optional so older servers remain
+   * wire-compatible; used by the drain dialog to explain what `force` does.
+   */
+  durableTurnsHumanEnabled: z.boolean().optional(),
+  durableTurnsUnattendedEnabled: z.boolean().optional(),
 });
 export type DrainStateResponse = z.infer<typeof DrainStateResponse>;
 

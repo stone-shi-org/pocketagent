@@ -48,6 +48,22 @@ export interface SessionRow {
    * `start_subagent_session`, or null for human-started / trigger-started sessions.
    */
   planner_chat_id: string | null;
+  /** PA-199: last known wire/alias model for restoring on boot re-activation. */
+  model?: string | null;
+  /** PA-199: effort level (paired with `effort_set` for the tri-state omitted vs null). */
+  effort?: string | null;
+  effort_set?: number;
+  /** PA-199: active operating mode (`agy acp`: `default`, `plan`, `accept-edits`, `auto`). */
+  mode?: string | null;
+  /**
+   * PA-199: 1 ONLY when `spec.skipPermissions === true` was explicitly active
+   * on the session — never conflated with `AgySession.bypassedBySettings` or
+   * `everAutoApprovedByMode` (which flip sticky `skip_permissions` for disclosure
+   * without escalating `agy`'s CLI flags).
+   */
+  explicit_skip_permissions?: number;
+  /** PA-199 / PA-169: 1 when this session was started with Hub Fleet MCP attached. */
+  attach_fleet_mcp?: number;
 }
 
 export interface AuthSessionRow {
@@ -620,6 +636,92 @@ const PA171_REMOTE_WEBHOOK_COLUMNS: readonly { table: string; column: string }[]
   { table: 'webhook_deliveries', column: 'remote_state' },
   { table: 'webhook_issue_sessions', column: 'host_id' },
   { table: 'mcp_client_tokens', column: 'minted_by_hub_id' },
+];
+
+/**
+ * PA-199: durable turns, persistent subagent mailbox, `check_back_in` timers,
+ * and active subagent watches.
+ *
+ * Named constant so the migration and `openDatabase`'s idempotent repair never
+ * drift apart (see the positional-migration hazard documented above).
+ *
+ * - `active_turns`: written when a structured session goes busy or a Pocket
+ *   Agent turn passes its preconditions; deleted on the turn's real end (never
+ *   on graceful shutdown when durable turns is enabled, and never when a Pocket
+ *   Agent turn parks on an approval). `attempts` counts re-activations per
+ *   logical turn on the same session/chat id so the crash-loop cap (> 2) always trips.
+ * - `planner_mailbox`: replaces in-memory `mailboxByChat`. Rows claimed by a
+ *   wake turn carry `claimed_by_turn_id` and are deleted atomically with that
+ *   turn's `active_turns` row on turn *completion*, so a wake turn cut off
+ *   mid-flight receives its messages again on resume rather than losing them.
+ * - `planner_timers`: persists `check_back_in` timers (at most one per chat,
+ *   PA-100) with a due time; overdue ones fire once at boot.
+ * - `planner_subagent_watches`: records which subagents currently have an
+ *   undelivered turn awaited by a parent chat, distinguishing live/unreported
+ *   workers from historical subagents whose permanent `sessions.planner_chat_id`
+ *   / `planner_chats.parent_chat_id` remain set forever.
+ */
+export const DURABLE_TURNS_DDL = `
+  CREATE TABLE IF NOT EXISTS active_turns (
+    kind                     TEXT NOT NULL CHECK (kind IN ('session', 'planner_chat')),
+    target_id                TEXT NOT NULL,
+    origin                   TEXT NOT NULL CHECK (origin IN ('human', 'webhook', 'cron', 'mcp', 'subagent', 'telegram')),
+    parent_chat_id           TEXT,
+    webhook_delivery_id      TEXT,
+    cron_run_id              TEXT,
+    started_at               INTEGER NOT NULL,
+    attempts                 INTEGER NOT NULL DEFAULT 0,
+    is_wake                  INTEGER NOT NULL DEFAULT 0,
+    parked_kind              TEXT CHECK (parked_kind IS NULL OR parked_kind IN ('approval', 'question', 'browser_help')),
+    background_commands_json TEXT,
+    PRIMARY KEY (kind, target_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_active_turns_parent ON active_turns (parent_chat_id);
+
+  CREATE TABLE IF NOT EXISTS planner_mailbox (
+    id                 TEXT PRIMARY KEY,
+    chat_id            TEXT NOT NULL,
+    subagent_id        TEXT NOT NULL,
+    kind               TEXT NOT NULL CHECK (kind IN ('coding_agent', 'pocket_agent', 'timer')),
+    status             TEXT NOT NULL,
+    summary            TEXT NOT NULL,
+    claimed_by_turn_id TEXT,
+    created_at         INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_planner_mailbox_chat ON planner_mailbox (chat_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_planner_mailbox_claim ON planner_mailbox (chat_id, claimed_by_turn_id);
+
+  CREATE TABLE IF NOT EXISTS planner_timers (
+    chat_id       TEXT PRIMARY KEY,
+    due_at        INTEGER NOT NULL,
+    delay_seconds INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_planner_timers_due ON planner_timers (due_at);
+
+  CREATE TABLE IF NOT EXISTS planner_subagent_watches (
+    kind           TEXT NOT NULL CHECK (kind IN ('coding_agent', 'pocket_agent')),
+    subagent_id    TEXT NOT NULL,
+    parent_chat_id TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    PRIMARY KEY (kind, subagent_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_planner_subagent_watches_parent ON planner_subagent_watches (parent_chat_id);
+`;
+
+const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
+  { column: 'model', ddl: 'ALTER TABLE sessions ADD COLUMN model TEXT' },
+  { column: 'effort', ddl: 'ALTER TABLE sessions ADD COLUMN effort TEXT' },
+  { column: 'effort_set', ddl: 'ALTER TABLE sessions ADD COLUMN effort_set INTEGER NOT NULL DEFAULT 0' },
+  { column: 'mode', ddl: 'ALTER TABLE sessions ADD COLUMN mode TEXT' },
+  {
+    column: 'explicit_skip_permissions',
+    ddl: 'ALTER TABLE sessions ADD COLUMN explicit_skip_permissions INTEGER NOT NULL DEFAULT 0',
+  },
+  {
+    column: 'attach_fleet_mcp',
+    ddl: 'ALTER TABLE sessions ADD COLUMN attach_fleet_mcp INTEGER NOT NULL DEFAULT 0',
+  },
 ];
 
 export const MIGRATIONS: readonly string[] = [
@@ -1913,7 +2015,6 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject
     ON webhook_deliveries (issue_key, status, finished_at DESC);
   `,
-
   // PA-188 (Notes 1): distinguish Obsidian-style Notes vaults (`kind = 'notes'`)
   // from regular document workspaces (`kind = 'documents'`) without introducing
   // a separate workspace table.
@@ -1946,6 +2047,19 @@ export const MIGRATIONS: readonly string[] = [
      SET value = '16777216'
    WHERE key = 'output_buffer_bytes'
      AND value = '2097152';
+  `,
+
+  // PA-199: durable turns, persistent mailbox/timers/watches, and session
+  // restoration columns (re-activation reuses `sessions.id` in place).
+  `
+  ${DURABLE_TURNS_DDL}
+  ALTER TABLE sessions ADD COLUMN model TEXT;
+  ALTER TABLE sessions ADD COLUMN effort TEXT;
+  ALTER TABLE sessions ADD COLUMN effort_set INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE sessions ADD COLUMN mode TEXT;
+  ALTER TABLE sessions ADD COLUMN explicit_skip_permissions INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE sessions ADD COLUMN attach_fleet_mcp INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE session_prompt_queue ADD COLUMN failed_reason TEXT;
   `,
 ];
 
@@ -2603,6 +2717,71 @@ export function openDatabase(databasePath: string): Db {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject ON webhook_deliveries (issue_key, status, finished_at DESC)',
   );
+  // PA-199, same positional-migration hazard: ensure durable-turn tables and
+  // session restoration/continuation columns exist.
+  db.exec(DURABLE_TURNS_DDL);
+  const activeTurnsMeta = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'active_turns'")
+    .get() as { sql: string } | undefined;
+  const activeTurnsColumns = new Set(
+    (db.prepare('PRAGMA table_info(active_turns)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (
+    activeTurnsMeta &&
+    (!activeTurnsColumns.has('background_commands_json') ||
+      !activeTurnsMeta.sql.includes("'question'"))
+  ) {
+    const hasBgCol = activeTurnsColumns.has('background_commands_json');
+    const migrateActiveTurns = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE active_turns_new (
+          kind                     TEXT NOT NULL CHECK (kind IN ('session', 'planner_chat')),
+          target_id                TEXT NOT NULL,
+          origin                   TEXT NOT NULL CHECK (origin IN ('human', 'webhook', 'cron', 'mcp', 'subagent', 'telegram')),
+          parent_chat_id           TEXT,
+          webhook_delivery_id      TEXT,
+          cron_run_id              TEXT,
+          started_at               INTEGER NOT NULL,
+          attempts                 INTEGER NOT NULL DEFAULT 0,
+          is_wake                  INTEGER NOT NULL DEFAULT 0,
+          parked_kind              TEXT CHECK (parked_kind IS NULL OR parked_kind IN ('approval', 'question', 'browser_help')),
+          background_commands_json TEXT,
+          PRIMARY KEY (kind, target_id)
+        );
+        INSERT INTO active_turns_new (
+          kind, target_id, origin, parent_chat_id, webhook_delivery_id, cron_run_id,
+          started_at, attempts, is_wake, parked_kind, background_commands_json
+        )
+        SELECT
+          kind, target_id, origin, parent_chat_id, webhook_delivery_id, cron_run_id,
+          started_at, attempts, is_wake, parked_kind, ${hasBgCol ? 'background_commands_json' : 'NULL'}
+        FROM active_turns;
+        DROP TABLE active_turns;
+        ALTER TABLE active_turns_new RENAME TO active_turns;
+        CREATE INDEX IF NOT EXISTS idx_active_turns_parent ON active_turns (parent_chat_id);
+      `);
+    });
+    migrateActiveTurns();
+  }
+  const pa199SessionColumns = new Set(
+    (db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (pa199SessionColumns.size > 0) {
+    for (const { column, ddl } of PA199_SESSION_COLUMNS) {
+      if (!pa199SessionColumns.has(column)) db.exec(ddl);
+    }
+  }
+  // PA-199 (Round 6 Nit 2): persist `failed_reason` on `session_prompt_queue`
+  // rows kept after failed boot re-activation rather than inferring it from
+  // `sessions.status = 'error'`.
+  const sessionPromptQueueColumns = new Set(
+    (db.prepare('PRAGMA table_info(session_prompt_queue)').all() as { name: string }[]).map(
+      (c) => c.name,
+    ),
+  );
+  if (sessionPromptQueueColumns.size > 0 && !sessionPromptQueueColumns.has('failed_reason')) {
+    db.exec('ALTER TABLE session_prompt_queue ADD COLUMN failed_reason TEXT');
+  }
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;
@@ -3115,16 +3294,22 @@ export function readActiveCronRuns(db: Db, jobId?: string): CronRunRow[] {
  * is always a structured session, and those never survive a restart — the SDK
  * owns the process, so there is nothing to re-adopt.
  */
-export function markStaleCronRunsFailed(db: Db, now = Date.now()): number {
+export function markStaleCronRunsFailed(
+  db: Db,
+  now = Date.now(),
+  excludeIds: readonly string[] = [],
+): number {
+  const exclusion =
+    excludeIds.length > 0 ? ` AND id NOT IN (${excludeIds.map(() => '?').join(',')})` : '';
   return db
     .prepare(
       `UPDATE cron_runs
          SET status = 'failed',
              finished_at = COALESCE(finished_at, ?),
              error = COALESCE(error, 'The server restarted while this run was in progress.')
-       WHERE status IN ('starting', 'running')`,
+       WHERE status IN ('starting', 'running')${exclusion}`,
     )
-    .run(now).changes;
+    .run(now, ...excludeIds).changes;
 }
 
 /**
@@ -3816,7 +4001,13 @@ export function readLastRunAgentForIssue(
  * Same reasoning as `markStaleCronRunsFailed`: a webhook run is always a
  * structured session, and those never survive a restart.
  */
-export function markStaleWebhookDeliveriesFailed(db: Db, now = Date.now()): number {
+export function markStaleWebhookDeliveriesFailed(
+  db: Db,
+  now = Date.now(),
+  excludeIds: readonly string[] = [],
+): number {
+  const exclusion =
+    excludeIds.length > 0 ? ` AND id NOT IN (${excludeIds.map(() => '?').join(',')})` : '';
   return db
     .prepare(
       `UPDATE webhook_deliveries
@@ -3827,9 +4018,9 @@ export function markStaleWebhookDeliveriesFailed(db: Db, now = Date.now()): numb
          -- PA-171: a remote run's work is on another machine and survived this
          -- restart; the service resumes waiting on it from \`remote_ref\`. One
          -- still mid-dispatch (no ref yet) did die with this server, so it fails.
-         AND remote_ref IS NULL`,
+         AND remote_ref IS NULL${exclusion}`,
     )
-    .run(now).changes;
+    .run(now, ...excludeIds).changes;
 }
 
 /**
@@ -3881,13 +4072,22 @@ export interface SessionPromptQueueRow {
   tree_root: string;
   text: string;
   created_at: number;
+  /** PA-199 (Round 6 Nit 2): non-null ONLY when automatic boot re-activation explicitly failed for this session. */
+  failed_reason?: string | null;
 }
 
 export function insertQueuedPrompt(db: Db, row: SessionPromptQueueRow): void {
   db.prepare(
-    `INSERT INTO session_prompt_queue (id, session_id, tree_root, text, created_at)
-     VALUES (@id, @session_id, @tree_root, @text, @created_at)`,
-  ).run(row);
+    `INSERT INTO session_prompt_queue (id, session_id, tree_root, text, created_at, failed_reason)
+     VALUES (@id, @session_id, @tree_root, @text, @created_at, @failed_reason)`,
+  ).run({
+    id: row.id,
+    session_id: row.session_id,
+    tree_root: row.tree_root,
+    text: row.text,
+    created_at: row.created_at,
+    failed_reason: row.failed_reason ?? null,
+  });
 }
 
 export function readQueuedPrompts(db: Db): SessionPromptQueueRow[] {
@@ -3906,6 +4106,37 @@ export function readQueuedPrompt(db: Db, id: string): SessionPromptQueueRow | nu
 
 export function deleteQueuedPrompt(db: Db, id: string): number {
   return db.prepare('DELETE FROM session_prompt_queue WHERE id = ?').run(id).changes;
+}
+
+export function markQueuedPromptsFailed(db: Db, sessionId: string, reason: string): number {
+  return db
+    .prepare('UPDATE session_prompt_queue SET failed_reason = ? WHERE session_id = ?')
+    .run(reason, sessionId).changes;
+}
+
+export function updateQueuedPromptTreeRoot(db: Db, id: string, treeRoot: string): number {
+  return db
+    .prepare('UPDATE session_prompt_queue SET tree_root = ? WHERE id = ?')
+    .run(treeRoot, id).changes;
+}
+
+/**
+ * PA-199 (Round 9 R9-2): atomically re-key a kept prompt row onto its
+ * continuation or live-holder session and clear `failed_reason` so the row
+ * remains durably persisted in SQLite until delivery is confirmed.
+ */
+export function rekeyQueuedPrompt(
+  db: Db,
+  id: string,
+  target: { sessionId: string; treeRoot: string; createdAt: number },
+): number {
+  return db
+    .prepare(
+      `UPDATE session_prompt_queue
+       SET session_id = ?, tree_root = ?, created_at = ?, failed_reason = NULL
+       WHERE id = ?`,
+    )
+    .run(target.sessionId, target.treeRoot, target.createdAt, id).changes;
 }
 
 export function deleteWebhookDeliveriesFor(db: Db, webhookId: string): number {
@@ -4200,6 +4431,9 @@ export function pruneOldSessions(db: Db, keep: number): number {
     .prepare(
       `DELETE FROM sessions
         WHERE status NOT IN ('starting', 'running')
+          -- PA-199: never prune a session whose interrupted turn is pending
+          -- re-activation at boot.
+          AND id NOT IN (SELECT target_id FROM active_turns WHERE kind = 'session')
           AND id NOT IN (
             SELECT id FROM sessions ORDER BY created_at DESC LIMIT ?
           )`,
@@ -4409,4 +4643,459 @@ export function listDailyNoteCapturesForPath(
         LIMIT ?`,
     )
     .all(vaultId, relPath, limit) as NoteCaptureRow[];
+}
+
+// ---- PA-199: Durable turns, mailbox, timers, watches & session continuation ----
+
+export type ActiveTurnKind = 'session' | 'planner_chat';
+export type ActiveTurnOrigin = 'human' | 'webhook' | 'cron' | 'mcp' | 'subagent' | 'telegram';
+export type ActiveTurnParkedKind = 'approval' | 'question' | 'browser_help';
+
+export interface ActiveTurnRow {
+  kind: ActiveTurnKind;
+  target_id: string;
+  origin: ActiveTurnOrigin;
+  parent_chat_id: string | null;
+  webhook_delivery_id: string | null;
+  cron_run_id: string | null;
+  started_at: number;
+  attempts: number;
+  is_wake: number;
+  parked_kind: ActiveTurnParkedKind | null;
+  background_commands_json: string | null;
+}
+
+export function isHumanTurnOrigin(origin: ActiveTurnOrigin): boolean {
+  return origin === 'human' || origin === 'telegram';
+}
+
+export function readSessionRow(db: Db, id: string): SessionRow | null {
+  const row = db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as SessionRow | undefined;
+  return row ?? null;
+}
+
+export function upsertActiveTurn(
+  db: Db,
+  row: {
+    kind: ActiveTurnKind;
+    target_id: string;
+    origin: ActiveTurnOrigin;
+    parent_chat_id?: string | null;
+    webhook_delivery_id?: string | null;
+    cron_run_id?: string | null;
+    started_at?: number;
+    attempts?: number;
+    is_wake?: number;
+    parked_kind?: ActiveTurnParkedKind | null;
+    background_commands_json?: string | null;
+  },
+): void {
+  const existing = readActiveTurn(db, row.kind, row.target_id);
+  const attempts = row.attempts ?? 0;
+  let startedAt = row.started_at ?? Date.now();
+  // Ensure a fresh turn replacing an older row (e.g. a human starting a live
+  // turn while a spaced boot row is still queued) always has a distinct,
+  // strictly newer `started_at` even within the same millisecond.
+  if (row.attempts === undefined && existing && startedAt <= existing.started_at) {
+    startedAt = existing.started_at + 1;
+  }
+  db.prepare(
+    `INSERT INTO active_turns (
+       kind, target_id, origin, parent_chat_id, webhook_delivery_id, cron_run_id,
+       started_at, attempts, is_wake, parked_kind, background_commands_json
+     ) VALUES (
+       @kind, @target_id, @origin, @parent_chat_id, @webhook_delivery_id, @cron_run_id,
+       @started_at, @attempts, @is_wake, @parked_kind, @background_commands_json
+     )
+     ON CONFLICT (kind, target_id) DO UPDATE SET
+       origin = excluded.origin,
+       parent_chat_id = excluded.parent_chat_id,
+       webhook_delivery_id = excluded.webhook_delivery_id,
+       cron_run_id = excluded.cron_run_id,
+       started_at = excluded.started_at,
+       attempts = excluded.attempts,
+       is_wake = excluded.is_wake,
+       parked_kind = excluded.parked_kind,
+       background_commands_json = excluded.background_commands_json`,
+  ).run({
+    kind: row.kind,
+    target_id: row.target_id,
+    origin: row.origin,
+    parent_chat_id: row.parent_chat_id ?? null,
+    webhook_delivery_id: row.webhook_delivery_id ?? null,
+    cron_run_id: row.cron_run_id ?? null,
+    started_at: startedAt,
+    attempts,
+    is_wake: row.is_wake ?? 0,
+    parked_kind: row.parked_kind ?? null,
+    background_commands_json: row.background_commands_json ?? null,
+  });
+}
+
+export function readActiveTurn(db: Db, kind: ActiveTurnKind, targetId: string): ActiveTurnRow | null {
+  const row = db
+    .prepare('SELECT * FROM active_turns WHERE kind = ? AND target_id = ?')
+    .get(kind, targetId) as ActiveTurnRow | undefined;
+  return row ?? null;
+}
+
+export function readAllActiveTurns(db: Db): ActiveTurnRow[] {
+  return db
+    .prepare('SELECT * FROM active_turns ORDER BY started_at ASC, target_id ASC')
+    .all() as ActiveTurnRow[];
+}
+
+export function deleteActiveTurn(db: Db, kind: ActiveTurnKind, targetId: string): boolean {
+  return (
+    db.prepare('DELETE FROM active_turns WHERE kind = ? AND target_id = ?').run(kind, targetId)
+      .changes > 0
+  );
+}
+
+export function deleteActiveTurnIfStartedAt(
+  db: Db,
+  kind: ActiveTurnKind,
+  targetId: string,
+  startedAt: number,
+): boolean {
+  return (
+    db
+      .prepare('DELETE FROM active_turns WHERE kind = ? AND target_id = ? AND started_at = ?')
+      .run(kind, targetId, startedAt).changes > 0
+  );
+}
+
+export function updateActiveTurnParkedKind(
+  db: Db,
+  kind: ActiveTurnKind,
+  targetId: string,
+  parkedKind: ActiveTurnParkedKind | null,
+): void {
+  db.prepare('UPDATE active_turns SET parked_kind = ? WHERE kind = ? AND target_id = ?').run(
+    parkedKind,
+    kind,
+    targetId,
+  );
+}
+
+export function updateActiveTurnBackgroundCommands(
+  db: Db,
+  kind: ActiveTurnKind,
+  targetId: string,
+  backgroundCommandsJson: string | null,
+): void {
+  db.prepare(
+    'UPDATE active_turns SET background_commands_json = ? WHERE kind = ? AND target_id = ?',
+  ).run(backgroundCommandsJson, kind, targetId);
+}
+
+export function incrementActiveTurnAttempts(
+  db: Db,
+  kind: ActiveTurnKind,
+  targetId: string,
+  expectedStartedAt?: number,
+): number | null {
+  const result =
+    expectedStartedAt !== undefined
+      ? db
+          .prepare(
+            'UPDATE active_turns SET attempts = attempts + 1, parked_kind = NULL, background_commands_json = NULL WHERE kind = ? AND target_id = ? AND started_at = ?',
+          )
+          .run(kind, targetId, expectedStartedAt)
+      : db
+          .prepare(
+            'UPDATE active_turns SET attempts = attempts + 1, parked_kind = NULL, background_commands_json = NULL WHERE kind = ? AND target_id = ?',
+          )
+          .run(kind, targetId);
+  if (result.changes === 0) return null;
+  const row = readActiveTurn(db, kind, targetId);
+  return row?.attempts ?? null;
+}
+
+/**
+ * PA-199 (Round 5 B4): roll back an attempt increment if admission raced
+ * (`too_many_sessions`) so waiting for a free slot never counts against the
+ * crash-loop cap.
+ */
+export function rollbackActiveTurnAttempt(
+  db: Db,
+  kind: ActiveTurnKind,
+  targetId: string,
+  expectedStartedAt: number,
+  parkedKind: ActiveTurnParkedKind | null,
+  backgroundCommandsJson: string | null,
+): void {
+  db.prepare(
+    `UPDATE active_turns
+        SET attempts = MAX(0, attempts - 1),
+            parked_kind = ?,
+            background_commands_json = ?
+      WHERE kind = ? AND target_id = ? AND started_at = ?`,
+  ).run(parkedKind, backgroundCommandsJson, kind, targetId, expectedStartedAt);
+}
+
+export interface PlannerMailboxRow {
+  id: string;
+  chat_id: string;
+  subagent_id: string;
+  kind: 'coding_agent' | 'pocket_agent' | 'timer';
+  status: string;
+  summary: string;
+  claimed_by_turn_id: string | null;
+  created_at: number;
+}
+
+export function insertPlannerMailboxMessage(
+  db: Db,
+  row: {
+    id: string;
+    chat_id: string;
+    subagent_id: string;
+    kind: 'coding_agent' | 'pocket_agent' | 'timer';
+    status: string;
+    summary: string;
+    created_at?: number;
+  },
+): void {
+  db.prepare(
+    `INSERT INTO planner_mailbox (
+       id, chat_id, subagent_id, kind, status, summary, claimed_by_turn_id, created_at
+     ) VALUES (@id, @chat_id, @subagent_id, @kind, @status, @summary, NULL, @created_at)`,
+  ).run({
+    id: row.id,
+    chat_id: row.chat_id,
+    subagent_id: row.subagent_id,
+    kind: row.kind,
+    status: row.status,
+    summary: row.summary,
+    created_at: row.created_at ?? Date.now(),
+  });
+}
+
+export function readUnclaimedPlannerMailbox(db: Db, chatId: string): PlannerMailboxRow[] {
+  return db
+    .prepare(
+      `SELECT * FROM planner_mailbox
+        WHERE chat_id = ? AND claimed_by_turn_id IS NULL
+        ORDER BY created_at ASC, rowid ASC`,
+    )
+    .all(chatId) as PlannerMailboxRow[];
+}
+
+export function readAllPlannerMailboxForChat(db: Db, chatId: string): PlannerMailboxRow[] {
+  return db
+    .prepare('SELECT * FROM planner_mailbox WHERE chat_id = ? ORDER BY created_at ASC, rowid ASC')
+    .all(chatId) as PlannerMailboxRow[];
+}
+
+export function readChatIdsWithUnclaimedMailbox(db: Db): string[] {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT chat_id FROM planner_mailbox
+        WHERE claimed_by_turn_id IS NULL
+        ORDER BY chat_id`,
+    )
+    .all() as { chat_id: string }[];
+  return rows.map((r) => r.chat_id);
+}
+
+export function claimPlannerMailboxRows(
+  db: Db,
+  chatId: string,
+  rowIds: readonly string[],
+  turnId: string,
+): void {
+  if (rowIds.length === 0) return;
+  const placeholders = rowIds.map(() => '?').join(',');
+  db.prepare(
+    `UPDATE planner_mailbox
+        SET claimed_by_turn_id = ?
+      WHERE chat_id = ? AND id IN (${placeholders})`,
+  ).run(turnId, chatId, ...rowIds);
+}
+
+export function unclaimPlannerMailboxByTurn(db: Db, chatId: string, turnId: string): void {
+  db.prepare(
+    'UPDATE planner_mailbox SET claimed_by_turn_id = NULL WHERE chat_id = ? AND claimed_by_turn_id = ?',
+  ).run(chatId, turnId);
+}
+
+export function unclaimAllPlannerMailbox(db: Db): void {
+  db.prepare('UPDATE planner_mailbox SET claimed_by_turn_id = NULL WHERE claimed_by_turn_id IS NOT NULL').run();
+}
+
+export function deletePlannerMailboxTimerMessages(db: Db, chatId: string): number {
+  return db
+    .prepare("DELETE FROM planner_mailbox WHERE chat_id = ? AND kind = 'timer'")
+    .run(chatId).changes;
+}
+
+export function deletePlannerMailboxForChat(db: Db, chatId: string): number {
+  return db.prepare('DELETE FROM planner_mailbox WHERE chat_id = ?').run(chatId).changes;
+}
+
+export function deleteAllPlannerMailbox(db: Db): number {
+  return db.prepare('DELETE FROM planner_mailbox').run().changes;
+}
+
+/**
+ * PA-199 #4: commit mailbox consumption in the same transaction that removes
+ * the planner chat's `active_turns` row on turn completion. If the server dies
+ * before this commits, the rows remain in `planner_mailbox` and are re-delivered
+ * when the chat resumes.
+ */
+export function completePlannerTurnAndCommitMailbox(
+  db: Db,
+  chatId: string,
+  turnId: string | null,
+): void {
+  const tx = db.transaction(() => {
+    deleteActiveTurn(db, 'planner_chat', chatId);
+    if (turnId) {
+      db.prepare(
+        'DELETE FROM planner_mailbox WHERE chat_id = ? AND claimed_by_turn_id = ?',
+      ).run(chatId, turnId);
+    }
+  });
+  tx();
+}
+
+export interface PlannerTimerRow {
+  chat_id: string;
+  due_at: number;
+  delay_seconds: number;
+  created_at: number;
+}
+
+export function upsertPlannerTimer(
+  db: Db,
+  row: { chat_id: string; due_at: number; delay_seconds: number; created_at?: number },
+): void {
+  db.prepare(
+    `INSERT INTO planner_timers (chat_id, due_at, delay_seconds, created_at)
+     VALUES (@chat_id, @due_at, @delay_seconds, @created_at)
+     ON CONFLICT (chat_id) DO UPDATE SET
+       due_at = excluded.due_at,
+       delay_seconds = excluded.delay_seconds,
+       created_at = excluded.created_at`,
+  ).run({
+    chat_id: row.chat_id,
+    due_at: row.due_at,
+    delay_seconds: row.delay_seconds,
+    created_at: row.created_at ?? Date.now(),
+  });
+}
+
+export function readAllPlannerTimers(db: Db): PlannerTimerRow[] {
+  return db.prepare('SELECT * FROM planner_timers ORDER BY due_at ASC').all() as PlannerTimerRow[];
+}
+
+export function deletePlannerTimer(db: Db, chatId: string): boolean {
+  return db.prepare('DELETE FROM planner_timers WHERE chat_id = ?').run(chatId).changes > 0;
+}
+
+export function deleteAllPlannerTimers(db: Db): number {
+  return db.prepare('DELETE FROM planner_timers').run().changes;
+}
+
+export interface PlannerSubagentWatchRow {
+  kind: 'coding_agent' | 'pocket_agent';
+  subagent_id: string;
+  parent_chat_id: string;
+  created_at: number;
+}
+
+export function upsertSubagentWatch(
+  db: Db,
+  row: {
+    kind: 'coding_agent' | 'pocket_agent';
+    subagent_id: string;
+    parent_chat_id: string;
+    created_at?: number;
+  },
+): void {
+  db.prepare(
+    `INSERT INTO planner_subagent_watches (kind, subagent_id, parent_chat_id, created_at)
+     VALUES (@kind, @subagent_id, @parent_chat_id, @created_at)
+     ON CONFLICT (kind, subagent_id) DO UPDATE SET
+       parent_chat_id = excluded.parent_chat_id,
+       created_at = excluded.created_at`,
+  ).run({
+    kind: row.kind,
+    subagent_id: row.subagent_id,
+    parent_chat_id: row.parent_chat_id,
+    created_at: row.created_at ?? Date.now(),
+  });
+}
+
+export function readAllSubagentWatches(db: Db): PlannerSubagentWatchRow[] {
+  return db
+    .prepare('SELECT * FROM planner_subagent_watches ORDER BY created_at ASC')
+    .all() as PlannerSubagentWatchRow[];
+}
+
+export function deleteSubagentWatch(
+  db: Db,
+  kind: 'coding_agent' | 'pocket_agent',
+  subagentId: string,
+): boolean {
+  return (
+    db
+      .prepare('DELETE FROM planner_subagent_watches WHERE kind = ? AND subagent_id = ?')
+      .run(kind, subagentId).changes > 0
+  );
+}
+
+export function deleteSubagentWatchesForParent(db: Db, parentChatId: string): number {
+  return db
+    .prepare('DELETE FROM planner_subagent_watches WHERE parent_chat_id = ?')
+    .run(parentChatId).changes;
+}
+
+export function deleteAllSubagentWatches(db: Db): number {
+  return db.prepare('DELETE FROM planner_subagent_watches').run().changes;
+}
+
+/**
+ * Atomically clear a subagent watch and enqueue its completion outcome into the
+ * parent chat's durable mailbox. Returns `true` only if the watch existed and
+ * was delivered (preventing duplicate delivery on concurrent events/restarts).
+ */
+export function deliverSubagentWatchToMailbox(
+  db: Db,
+  args: {
+    kind: 'coding_agent' | 'pocket_agent';
+    subagentId: string;
+    parentChatId: string;
+    status: string;
+    summary: string;
+    messageId: string;
+    createdAt?: number;
+  },
+): boolean {
+  let delivered = false;
+  const tx = db.transaction(() => {
+    const deleted = db
+      .prepare(
+        'DELETE FROM planner_subagent_watches WHERE kind = ? AND subagent_id = ? AND parent_chat_id = ?',
+      )
+      .run(args.kind, args.subagentId, args.parentChatId).changes;
+    if (deleted === 0) return;
+    const parentExists = db
+      .prepare('SELECT 1 FROM planner_chats WHERE id = ?')
+      .get(args.parentChatId);
+    if (!parentExists) return;
+    insertPlannerMailboxMessage(db, {
+      id: args.messageId,
+      chat_id: args.parentChatId,
+      subagent_id: args.subagentId,
+      kind: args.kind,
+      status: args.status,
+      summary: args.summary,
+      created_at: args.createdAt ?? Date.now(),
+    });
+    delivered = true;
+  });
+  tx();
+  return delivered;
 }

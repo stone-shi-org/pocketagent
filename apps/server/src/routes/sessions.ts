@@ -1,22 +1,25 @@
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import type { ProjectInfo } from '@pocketagent/protocol';
 import {
+  clampTitle,
+  ContinueQueuedPromptRequest,
   CreateAdoptableSessionRequest,
   CreateSessionRequest,
   isAutoApprovingAgentMode,
   ProjectRequest,
   RemoveChatRequest,
   WorkspaceRequest,
+  type ContinueQueuedPromptResponse,
   type ModelInfo,
 } from '@pocketagent/protocol';
 import os from 'node:os';
 import path from 'node:path';
 import { browseDirectory, discoverFolders } from '../discover/index.js';
-import { SessionError } from '../sessions/manager.js';
+import { SessionError, type StructuredLikeSession } from '../sessions/manager.js';
 import { CronServiceError } from '../cron/index.js';
 import { readSessionHistory } from '../sessions/history.js';
 import { WorkspaceError } from '../workspaces/index.js';
-import { readAgentDefaults } from '../db/index.js';
+import { readAgentDefaults, readQueuedPrompt, readSessionRow } from '../db/index.js';
 import { readChatReadMarks, sessionAttention } from '../chats/read-marks.js';
 import { deriveSetupState, refreshAgentAuthStates } from '../agents/auth-probe.js';
 import { refreshAgentVersions } from '../agents/version-probe.js';
@@ -25,8 +28,10 @@ import { refreshHardwareProbe } from '../capabilities/hardware.js';
 import { auditConfigChange, resolveWorkspaceCwdOrReply } from './shared.js';
 
 export const sessionRoutes: FastifyPluginAsync = async (app) => {
-  const { sessions, workspaces, agents, conversations, agyTranscripts, piTranscripts, adoption, projects, db, cron, webhooks, browsers } =
+  const { sessions, workspaces, agents, conversations, agyTranscripts, piTranscripts, adoption, projects, db, cron, webhooks, browsers, promptQueue, durableTurns } =
     app.pocket;
+  /** PA-199 (Round 9 R9-2): single-flight guard per kept prompt id so double-clicks cannot spawn two continuation sessions. */
+  const continuingPrompts = new Set<string>();
 
   // Merges in the per-agent "last observed live" cache (see `agent_defaults`
   // in db/index.ts) so a brand-new chat's composer can pre-select a model
@@ -189,6 +194,14 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    if (parsed.data.conversationId && sessions.isConversationResuming(parsed.data.conversationId)) {
+      return reply.code(409).send({
+        error: {
+          code: 'session_running',
+          message: 'Stop this session before removing it.',
+        },
+      });
+    }
     if (parsed.data.sessionId) {
       try {
         sessions.forget(parsed.data.sessionId);
@@ -238,7 +251,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         removedSessions += sessions.forgetFinishedIn(p.cwd);
       }
       for (const chat of [...p.chats, ...p.subagents]) {
-        if (chat.live) continue;
+        if (chat.live || chat.resuming) continue;
         if (chat.conversationId) {
           sessions.hideChat(chat.conversationId);
           sessions.forgetByConversationId(chat.conversationId);
@@ -339,11 +352,14 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     return known.some((p) => p.cwd === cwd || p.worktrees.some((w) => w.cwd === cwd));
   }
 
-  /** Whether `cwd` (or a worktree folded under it) currently has a live chat. */
+  /** Whether `cwd` (or a worktree folded under it) currently has a live or resuming chat. */
   async function hasLiveChatAt(cwd: string): Promise<boolean> {
     const known = await projects.list(sessions.list(), true);
     const match = known.find((p) => p.cwd === cwd) ?? known.flatMap((p) => p.worktrees).find((w) => w.cwd === cwd);
-    return (match?.chats.some((chat) => chat.live) || match?.subagents.some((chat) => chat.live)) ?? false;
+    return (
+      match?.chats.some((chat) => chat.live || chat.resuming) ||
+      match?.subagents.some((chat) => chat.live || chat.resuming)
+    ) ?? false;
   }
 
   /** On a backend, always answers with itself; the Hub (PA-66) provides the multi-host registry. */
@@ -762,4 +778,162 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     const info = sessions.find(request.params.id);
     return reply.send(info ?? { ok: true });
   });
+
+  /**
+   * PA-199 (Round 9 R9-1 / R9-2): server-side "Continue in chat" handoff for a
+   * kept prompt row (`failed_reason !== null`).
+   *
+   * - Checks the boot gate FIRST (`409 session_resuming`).
+   * - If a live structured session already holds the conversation (R9-1), routes
+   *   the kept prompt onto that live holder without creating a second session.
+   * - Otherwise creates a new continuation session via `sessions.create(...)`
+   *   (with `resumeAgentSessionId`, `forkSession: false`, workspace containment
+   *   validated) and atomically re-keys the kept row onto it (R9-2) so the row
+   *   survives until delivery is confirmed even if the client never mounts the
+   *   new pane.
+   */
+  app.post<{ Params: { id: string; promptId: string } }>(
+    '/api/sessions/:id/queued-prompts/:promptId/continue',
+    async (request, reply) => {
+      const { id, promptId } = request.params;
+      const parsed = ContinueQueuedPromptRequest.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'invalid_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid request body.',
+          },
+        });
+      }
+      if (continuingPrompts.has(promptId)) {
+        return reply.code(409).send({
+          error: { code: 'conflict', message: 'That kept message is already being handed off.' },
+        });
+      }
+
+      const row = readQueuedPrompt(db, promptId);
+      if (!row || row.session_id !== id) {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'That queued message is no longer waiting.' },
+        });
+      }
+      if (row.failed_reason === null || row.failed_reason === undefined) {
+        return reply.code(409).send({
+          error: { code: 'conflict', message: 'That message is still queued for delivery.' },
+        });
+      }
+
+      const source = sessions.find(id);
+      if (!source || source.transport !== 'structured' || !source.agentSessionId) {
+        return reply.code(409).send({
+          error: {
+            code: 'not_resumable',
+            message: 'This session has no conversation that can be continued.',
+          },
+        });
+      }
+
+      // Boot gate FIRST (Round 5 Rule A / Round 6 C2).
+      const resuming =
+        durableTurns.resumingSessionFor(id) ??
+        durableTurns.resumingSessionFor(source.agentSessionId);
+      if (resuming) {
+        return reply.code(409).send({
+          error: {
+            code: 'session_resuming',
+            message: `Session ${resuming.sessionId} is currently resuming after a server restart; wait for it to resume instead.`,
+          },
+        });
+      }
+
+      continuingPrompts.add(promptId);
+      try {
+        // Re-check row presence inside the single-flight guard.
+        const currentRow = readQueuedPrompt(db, promptId);
+        if (!currentRow || currentRow.session_id !== id || currentRow.failed_reason === null) {
+          return reply.code(404).send({
+            error: { code: 'not_found', message: 'That queued message is no longer waiting.' },
+          });
+        }
+
+        // Round 9 R9-1: if a live sibling already holds this conversation,
+        // route the kept prompt to that live holder instead of spawning another
+        // live session on the same transcript and checkout.
+        let target: StructuredLikeSession;
+        let createdNew = false;
+        const liveHolder = sessions.findLiveConversationHolder(source.agentSessionId);
+        if (liveHolder) {
+          target = liveHolder;
+        } else {
+          const cwd = await resolveWorkspaceCwdOrReply(workspaces, source.cwd, reply);
+          if (cwd === null) return reply;
+          const sessionRow = readSessionRow(db, id);
+          try {
+            const created = await sessions.create({
+              agent: parsed.data.agent ?? source.agent,
+              cwd,
+              cols: 80,
+              rows: 24,
+              transport: 'structured',
+              resumeAgentSessionId: source.agentSessionId,
+              forkSession: false,
+              title: clampTitle(source.title),
+              skipPermissions: sessionRow?.explicit_skip_permissions === 1,
+              ...(parsed.data.model !== undefined ? { model: parsed.data.model } : {}),
+              ...(parsed.data.effort !== undefined ? { effort: parsed.data.effort } : {}),
+            });
+            target = created as StructuredLikeSession;
+            createdNew = true;
+          } catch (err) {
+            if (err instanceof SessionError) {
+              return reply
+                .code(err.statusCode)
+                .send({ error: { code: err.code, message: err.message } });
+            }
+            throw err;
+          }
+        }
+
+        // Round 9 R9-2: re-key the kept row onto `target` and hand off via
+        // `PromptQueueService` so the row remains durably in SQLite until
+        // delivery is confirmed.
+        const handoff = promptQueue.handoffKeptPrompt(promptId, target);
+        if (handoff === null) {
+          return reply.code(404).send({
+            error: { code: 'not_found', message: 'That queued message is no longer waiting.' },
+          });
+        }
+        if (handoff.delivered === 'failed') {
+          return reply.code(409).send({
+            error: { code: 'not_running', message: handoff.reason },
+          });
+        }
+        const response: ContinueQueuedPromptResponse = {
+          session: sessions.toInfo(target),
+          delivered: handoff.delivered,
+          ...(handoff.delivered === 'queued' ? { position: handoff.position } : {}),
+        };
+        return reply.code(createdNew ? 201 : 200).send(response);
+      } finally {
+        continuingPrompts.delete(promptId);
+      }
+    },
+  );
+
+  /**
+   * PA-199 (Round 8 S1): cancel a queued or failed-reactivation prompt scoped
+   * to a session.
+   */
+  app.delete<{ Params: { id: string; promptId: string } }>(
+    '/api/sessions/:id/queued-prompts/:promptId',
+    async (request, reply) => {
+      const { id, promptId } = request.params;
+      if (!promptQueue.cancelForSession(id, promptId)) {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'That queued message is no longer waiting.' },
+        });
+      }
+      return reply.code(204).send();
+    },
+  );
 };

@@ -24,7 +24,7 @@ import {
   updateCronJob,
   updateCronRun,
 } from '../db/index.js';
-import type { SessionManager } from '../sessions/manager.js';
+import type { SessionManager, StructuredLikeSession } from '../sessions/manager.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import type { WorktreeService } from '../git/worktree.js';
 import type { AgentRegistry } from '../agents/registry.js';
@@ -140,6 +140,10 @@ export class CronService {
    * granularity, not one per process.
    */
   private readonly executor: RunExecutor;
+  /** PA-199: observers attached to resumed Pocket Agent cron runs (`reattachResumedPocketChat`). */
+  private readonly resumedPlannerDisposers = new Map<string, () => void>();
+  /** PA-199: predicate set by the durable-turns coordinator so `reconcileActiveRuns` skips runs queued for re-activation. */
+  private isRunPendingReactivation: (runId: string) => boolean = () => false;
 
   constructor(private readonly opts: CronServiceOptions) {
     this.db = opts.db;
@@ -147,10 +151,15 @@ export class CronService {
       sessions: opts.sessions,
       workspaces: opts.workspaces,
       worktrees: opts.worktrees,
+      ...(opts.plannerChats !== undefined ? { plannerChats: opts.plannerChats } : {}),
       label: 'cron run',
       ...(opts.logger !== undefined ? { logger: opts.logger } : {}),
       ...(opts.now !== undefined ? { now: opts.now } : {}),
     });
+  }
+
+  setPendingReactivationChecker(fn: (runId: string) => boolean): void {
+    this.isRunPendingReactivation = fn;
   }
 
   private now(): number {
@@ -164,8 +173,8 @@ export class CronService {
    * an already-reconciled session table, and its first tick can create a
    * session.
    */
-  async init(): Promise<void> {
-    const failed = markStaleCronRunsFailed(this.db, this.now());
+  async init(opts?: { keepRunIds?: readonly string[] }): Promise<void> {
+    const failed = markStaleCronRunsFailed(this.db, this.now(), opts?.keepRunIds ?? []);
     if (failed > 0) {
       this.opts.logger?.info({ failed }, 'closed out cron runs left open by a previous server');
     }
@@ -187,19 +196,130 @@ export class CronService {
   }
 
   /**
-   * Stop scheduling and close out anything in flight.
-   *
-   * Called *before* `SessionManager.shutdown()` so no new run can be started
-   * into a manager that is tearing down. In-flight runs are failed with the
-   * real reason here, because we know it now; `markStaleCronRunsFailed` at the
-   * next boot stays as the crash path only.
+   * PA-199 (Round 4 §3): synchronous shutdown cutoff BEFORE `browsers.shutdown()`.
+   * Stops scheduling new ticks while keeping existing watchers attached so any
+   * turn that finishes cleanly without error during `browsers.shutdown()` settles.
    */
-  stop(): void {
+  beginShutdown(): void {
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
     }
-    this.executor.abandonAll('The server shut down while this run was in progress.');
+  }
+
+  /**
+   * Stop scheduling and close out (or preserve, PA-199) anything in flight.
+   *
+   * Called *before* `SessionManager.shutdown()` so no new run can be started
+   * into a manager that is tearing down. In-flight runs are failed with the
+   * real reason here when durable turns is off; when preserved, watchers are
+   * detached so open rows stay `running` for boot re-activation.
+   */
+  stop(opts?: { preserveInFlight?: boolean }): void {
+    this.beginShutdown();
+    for (const dispose of this.resumedPlannerDisposers.values()) dispose();
+    this.resumedPlannerDisposers.clear();
+    if (opts?.preserveInFlight) {
+      this.executor.detachAll();
+    } else {
+      this.executor.abandonAll('The server shut down while this run was in progress.');
+    }
+  }
+
+  /** PA-199: re-attach `RunExecutor` watcher for a re-activated cron coding session. */
+  reattachResumedSession(runId: string, session: StructuredLikeSession): void {
+    const run = readCronRun(this.db, runId);
+    if (!run || (run.status !== 'starting' && run.status !== 'running')) return;
+    const sink = this.resumedSinkFor(run);
+    this.executor.attachSessionWatcher(runId, session, sink);
+  }
+
+  /** PA-199 (Round 4 §4): detach a resumed session watcher without settling. */
+  detachResumedSession(runId: string): void {
+    this.executor.detachRun(runId);
+  }
+
+  /** PA-199: re-attach observer for a re-activated Pocket Agent cron run. */
+  reattachResumedPocketChat(runId: string, chatId: string): void {
+    const run = readCronRun(this.db, runId);
+    const plannerChats = this.opts.plannerChats;
+    if (!run || !plannerChats || (run.status !== 'starting' && run.status !== 'running')) return;
+    this.resumedPlannerDisposers.get(runId)?.();
+    this.inFlightPlannerRuns.add(runId);
+    let settled = false;
+    const unsubscribe = plannerChats.observe(chatId, (event) => {
+      if (settled || event.kind !== 'turn_complete') return;
+      if (plannerChats.wasPreservedOnShutdown?.(chatId)) return;
+      settled = true;
+      this.inFlightPlannerRuns.delete(runId);
+      this.resumedPlannerDisposers.get(runId)?.();
+      this.resumedPlannerDisposers.delete(runId);
+      const current = readCronRun(this.db, runId);
+      if (!current || (current.status !== 'starting' && current.status !== 'running')) return;
+      const status: CronRunStatus = event.isError ? 'failed' : 'succeeded';
+      const error = event.isError ? 'The agent reported an error.' : null;
+      updateCronRun(this.db, runId, { status, error, finished_at: this.now() });
+      if (run.job_id !== null) {
+        updateCronJob(this.db, run.job_id, {
+          last_run_at: run.started_at,
+          last_run_status: status,
+          last_error: error,
+        });
+      }
+    });
+    this.resumedPlannerDisposers.set(runId, unsubscribe);
+  }
+
+  /** PA-199 (R3-5): detach a previously attached Pocket Agent cron observer without settling. */
+  detachResumedPocketChat(runId: string): void {
+    this.resumedPlannerDisposers.get(runId)?.();
+    this.resumedPlannerDisposers.delete(runId);
+    this.inFlightPlannerRuns.delete(runId);
+  }
+
+  /** PA-199: close out a cron run that could not be re-activated at boot. */
+  failRunAtBoot(runId: string, reason: string): void {
+    this.resumedPlannerDisposers.get(runId)?.();
+    this.resumedPlannerDisposers.delete(runId);
+    this.inFlightPlannerRuns.delete(runId);
+    this.executor.detachRun(runId);
+    const run = readCronRun(this.db, runId);
+    if (!run) return;
+    if (run.status !== 'starting' && run.status !== 'running') return;
+    updateCronRun(this.db, runId, { status: 'failed', error: reason, finished_at: this.now() });
+    if (run.job_id !== null) {
+      updateCronJob(this.db, run.job_id, {
+        last_run_at: run.started_at,
+        last_run_status: 'failed',
+        last_error: reason,
+      });
+    }
+  }
+
+  private resumedSinkFor(run: CronRunRow): RunSink {
+    return {
+      onCwd: (cwd) => {
+        updateCronRun(this.db, run.id, { cwd });
+      },
+      onSessionStarted: (sessionId) => {
+        updateCronRun(this.db, run.id, { status: 'running', session_id: sessionId });
+      },
+      onAgentSessionId: (agentSessionId) => {
+        updateCronRun(this.db, run.id, { agent_session_id: agentSessionId });
+      },
+      onSettled: (status, error) => {
+        const current = readCronRun(this.db, run.id);
+        if (!current || (current.status !== 'starting' && current.status !== 'running')) return;
+        updateCronRun(this.db, run.id, { status, error, finished_at: this.now() });
+        if (run.job_id !== null) {
+          updateCronJob(this.db, run.job_id, {
+            last_run_at: run.started_at,
+            last_run_status: status,
+            last_error: error,
+          });
+        }
+      },
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -423,6 +543,7 @@ export class CronService {
    */
   private reconcileActiveRuns(): void {
     for (const run of readActiveCronRuns(this.db)) {
+      if (this.isRunPendingReactivation(run.id)) continue;
       if (run.agent === 'pocketagent') {
         if (this.inFlightPlannerRuns.has(run.id)) continue;
         updateCronRun(this.db, run.id, {
@@ -450,6 +571,7 @@ export class CronService {
 
   private hasActiveRun(jobId: string): boolean {
     return readActiveCronRuns(this.db, jobId).some((run) => {
+      if (this.isRunPendingReactivation(run.id)) return true;
       if (run.agent === 'pocketagent') {
         return this.inFlightPlannerRuns.has(run.id);
       }
@@ -547,7 +669,11 @@ export class CronService {
       },
     };
 
-    await this.executor.start(runId, this.specFor(job, scheduledFor), sink);
+    await this.executor.start(
+      runId,
+      { ...this.specFor(job, scheduledFor), turnOrigin: { origin: 'cron', cronRunId: runId } },
+      sink,
+    );
     return readCronRun(this.db, runId) as CronRunRow;
   }
 
@@ -642,6 +768,8 @@ export class CronService {
       try {
         const stream = plannerChats.sendMessage(chat.id, job.prompt, {
           modelId: job.model ?? undefined,
+          origin: 'cron',
+          cronRunId: runId,
         });
         for await (const event of stream) {
           if (event.kind === 'turn_complete') {
@@ -656,13 +784,17 @@ export class CronService {
         turnError = err instanceof Error ? err.message : String(err);
       } finally {
         this.inFlightPlannerRuns.delete(runId);
-        const status: CronRunStatus = turnFailed ? 'failed' : 'succeeded';
-        updateCronRun(this.db, runId, { status, error: turnError, finished_at: this.now() });
-        updateCronJob(this.db, job.id, {
-          last_run_at: startedAt,
-          last_run_status: status,
-          last_error: turnError,
-        });
+        // PA-199: leave the run row open (`running`) ONLY if this chat's turn
+        // was actually cut off and preserved by `plannerChats.shutdown()`.
+        if (!plannerChats.wasPreservedOnShutdown?.(chat.id)) {
+          const status: CronRunStatus = turnFailed ? 'failed' : 'succeeded';
+          updateCronRun(this.db, runId, { status, error: turnError, finished_at: this.now() });
+          updateCronJob(this.db, job.id, {
+            last_run_at: startedAt,
+            last_run_status: status,
+            last_error: turnError,
+          });
+        }
       }
     })();
 

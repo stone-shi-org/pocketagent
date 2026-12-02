@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AgentPage } from './AgentPage.js';
 import { TerminalPage } from './TerminalPage.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -27,6 +27,12 @@ export function SessionRoute({
   const api = useHostApi();
   const [transport, setTransport] = useState<'terminal' | 'structured' | null>(null);
   const [missing, setMissing] = useState(false);
+  // Keep callback props in refs so inline lambdas passed by App / DesktopShell
+  // do not re-trigger the transport lookup and remount AgentPane on every poller tick.
+  const onApiErrorRef = useRef(onApiError);
+  useEffect(() => {
+    onApiErrorRef.current = onApiError;
+  }, [onApiError]);
 
   useEffect(() => {
     let cancelled = false;
@@ -35,17 +41,18 @@ export function SessionRoute({
     api
       .getSession(sessionId)
       .then((info) => {
-        if (!cancelled) setTransport(info.transport);
+        if (cancelled) return;
+        setTransport(info.transport);
       })
       .catch((err) => {
         if (cancelled) return;
-        onApiError(err);
+        onApiErrorRef.current(err);
         setMissing(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [sessionId, onApiError]);
+  }, [sessionId, api]);
 
   // PA-36: a session found to be gone closes its own tab (desktop) or
   // navigates back to the list (phone) without waiting for the manual

@@ -65,6 +65,7 @@ import {
   createAgyUsageSource,
 } from './usage/index.js';
 import { CronService } from './cron/index.js';
+import { DurableTurnsService } from './runs/durable-turns.js';
 import { createLiveSttClient } from './voice/live-stt-client.js';
 import { VoiceTtsService } from './voice/tts-service.js';
 import { authRoutes } from './routes/auth.js';
@@ -242,6 +243,8 @@ export interface BuildAppOptions {
   disableAttachmentRetention?: boolean;
   /** PA-137: tests shorten the Telegram album window. */
   telegramAlbumWindowMs?: number;
+  /** PA-199: spacing (ms) between boot re-activations; tests default this to 0. */
+  durableTurnSpacingMs?: number;
   /** Injected in tests so a planner chat turn never makes a real network call. */
   plannerLlmFetch?: typeof fetch;
   /**
@@ -729,9 +732,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // bot's own principal and landed exactly like a web upload.
   const telegramBridge = new TelegramBridge({
     links: telegramLinks,
+    bots: telegramBots,
     plannerChats,
     mcpRegistry,
     attachmentStaging,
+    ...(options.telegramFetch ? { fetchImpl: options.telegramFetch } : {}),
     ...(options.telegramAlbumWindowMs !== undefined ? { albumWindowMs: options.telegramAlbumWindowMs } : {}),
     logger: app.log,
   });
@@ -925,6 +930,58 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
   });
 
+  // PA-199: durable turns coordinator — restores interrupted active turns in
+  // place under a boot gate, plus persistent subagent mailbox/watches/timers.
+  const durableTurns = new DurableTurnsService({
+    db,
+    config,
+    sessions,
+    promptQueue,
+    agents,
+    workspaces,
+    plannerChats,
+    webhooks,
+    cron,
+    mcpWork,
+    telegramBridge,
+    push,
+    ...(options.durableTurnSpacingMs !== undefined
+      ? { spacingMs: options.durableTurnSpacingMs }
+      : {}),
+    logger: app.log,
+  });
+  sessions.setResumingProvider((id) => durableTurns.sessionResumingInfo(id));
+  sessions.setConversationResumingChecker((convId) =>
+    durableTurns.resumingSessionForConversation(convId),
+  );
+  sessions.setHasResumingSessionInProvider((cwd) => durableTurns.hasResumingSessionIn(cwd));
+  sessions.setCancelResumingHandler((id, reason) =>
+    durableTurns.cancelResuming('session', id, reason),
+  );
+  sessions.setBeforeReactivateHook((id) => webhooks.runQueue.releaseById(id));
+  promptQueue.setBootGateGuards({
+    isSessionResuming: (id) => durableTurns.isSessionResuming(id),
+    reservedTreeRoots: () => durableTurns.reservedTreeRoots(),
+    resumingTreeRootFor: (id) => durableTurns.resumingTreeRootFor(id),
+  });
+  webhooks.setPendingReactivationChecker((id) => durableTurns.isDeliveryPendingReactivation(id));
+  webhooks.setPendingTreeRootsProvider(() => durableTurns.reservedTreeRoots());
+  webhooks.setSessionResumingChecker((id) => durableTurns.resumingSessionFor(id));
+  cron.setPendingReactivationChecker((id) => durableTurns.isCronRunPendingReactivation(id));
+  plannerChats.setPendingReactivationChecker((id) => durableTurns.isResuming('planner_chat', id));
+  plannerChats.setCancelResumingHandler((id, reason, opts) =>
+    durableTurns.cancelResuming('planner_chat', id, reason, opts),
+  );
+  plannerChats.setSessionBootGateHooks({
+    resumingSessionFor: (id) => durableTurns.resumingSessionFor(id),
+  });
+  mcpWork.setBootGateChecker({
+    isSessionResuming: (id) => durableTurns.isResuming('session', id),
+    isChatResuming: (id) => durableTurns.isResuming('planner_chat', id),
+    resumingSessionFor: (id) => durableTurns.resumingSessionFor(id),
+    cancelResuming: (kind, id, reason) => durableTurns.cancelResuming(kind, id, reason),
+  });
+
   // PA-178: a coding session started while its project's browser runs gets
   // that browser's loopback endpoint (and nothing when it does not).
   sessions.setSessionEnvProvider((cwd): Record<string, string> => {
@@ -940,6 +997,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     sessions,
     admin,
     cron,
+    durableTurns,
     webhooks,
     voiceTts,
     promptQueue,
@@ -1040,16 +1098,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     app.log.info({ interrupted }, 'marked sessions interrupted after restart');
   }
 
+  // PA-199: inspect interrupted active turns BEFORE cron/webhooks mark stale
+  // rows failed, so resumable trigger rows stay open and re-attach at boot.
+  const bootPlan = await durableTurns.prepareBoot();
+
   // After `sessions.init()`: this reconciles cron run rows against an
   // already-reconciled session table, and its first tick can create a session.
-  await cron.init();
+  await cron.init({ keepRunIds: bootPlan.keepRunIds });
 
   // Same ordering reason as cron's: this reconciles delivery rows against an
-  // already-reconciled session table. It also adopts whatever was left queued
-  // on a working tree by the previous server — including this boot's queued
-  // prompts, since `PromptQueueService` has already registered itself with the
-  // shared queue above.
-  webhooks.init();
+  // already-reconciled session table. Deferring `queue.init()` until
+  // `durableTurns.startBootRecovery()` lets interrupted active turns reclaim
+  // their working trees ahead of queued deliveries/prompts.
+  webhooks.init({ keepDeliveryIds: bootPlan.keepDeliveryIds, deferQueueInit: true });
 
   // PA-190: wire live turn-completion / idle hooks and start interval sync sweep.
   notesSync.init();
@@ -1064,10 +1125,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // first reconcile tick.
   await telegramPoller.init();
 
-  // PA-122: a forced restart can leave Pocket Agent messages queued behind a
-  // turn it destroyed. Each was a person pressing send, so they are delivered
-  // now rather than waiting for that chat's next turn to end.
-  plannerChats.resumeQueuedPrompts();
+  // PA-199 / PA-122: restore persistent subagent watches and `check_back_in`
+  // timers, re-activate interrupted turns (spaced & admission-checked), start
+  // the shared RunQueue, drain unclaimed mailboxes, and deliver any queued
+  // Pocket Agent prompts left behind by a restart.
+  await durableTurns.startBootRecovery();
 
   await app.register(cookie);
   await app.register(rateLimit, {
@@ -1317,23 +1379,45 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   app.addHook('onClose', async () => {
+    // PA-199: stop non-turn background services first while live coding
+    // sessions and Pocket Agent turns are still allowed to finish naturally
+    // and settle normally. Only turns still active at the synchronous cut-off
+    // point below are preserved in `active_turns` for boot re-activation
+    // (parity between graceful restart and SIGKILL).
+    durableTurns.stop();
     notesLinks.close();
     await notesSync.stop();
     docWorkspaces.close();
     usage.stop();
     attachmentStaging.stop();
     attachmentRetention.stop();
-    // Before `sessions.shutdown()`: no new run may be started into a manager
-    // that is already tearing down.
-    cron.stop();
-    webhooks.stop();
     memoryConsolidation.stop();
     telegramPoller.stop();
     telegramBridge.stop();
+
+    // PA-199 (Round 4 §3): synchronous cutoff point — snapshot active turns and
+    // stop scheduling/accepting new triggers BEFORE closing shared browsers so
+    // no new trigger can start while Chromium closes, while keeping in-flight
+    // watchers attached so any turn that completes cleanly without error during
+    // `browsers.shutdown()` leaves the preserved set and settles normally.
+    // Turns that error as Chromium closes or remain active when `terminate()` /
+    // `abort()` runs stay preserved.
+    const preserveHuman = config.durableTurnsHumanEnabled;
+    const preserveUnattended = config.durableTurnsUnattendedEnabled;
+    plannerChats.beginShutdown({ preserveHuman, preserveUnattended });
+    sessions.beginShutdown({ preserveHuman, preserveUnattended });
+    cron.beginShutdown();
+    webhooks.beginShutdown();
     // PA-178: `Browser.close`, not a signal — a SIGTERM loses a login made
-    // in the last ~30 s (see `BrowserService.stop`).
+    // in the last ~30 s (see `BrowserService.stop`). Kept before
+    // `sessions.shutdown()` so Chromium flushes cookies before the up-to-4 s
+    // session teardown wait.
     await browsers.shutdown();
-    await sessions.shutdown();
+    // Detach (or abandon, when durable turns is off) remaining watchers right
+    // before terminating active sessions and aborting active Pocket Agent turns.
+    cron.stop({ preserveInFlight: preserveUnattended });
+    webhooks.stop({ preserveInFlight: preserveUnattended });
+    await Promise.all([plannerChats.shutdown(), sessions.shutdown()]);
     if (ownsDb) db.close();
   });
 

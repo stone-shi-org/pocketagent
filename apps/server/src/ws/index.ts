@@ -18,7 +18,6 @@ import {
 import { isOriginAllowed } from '../auth/index.js';
 import type { ManagedSession, StructuredLikeSession } from '../sessions/manager.js';
 import { AgySession } from '../sessions/agy-session.js';
-import { StructuredSession } from '../sessions/structured-session.js';
 import type { PtySession } from '../sessions/pty-session.js';
 import { AttachmentError, saveAttachmentToWorkspace, type StagedAttachment } from '../attachments/index.js';
 import { attachmentPrincipal } from '../routes/attachments.js';
@@ -113,7 +112,7 @@ interface Attachment {
 }
 
 export const websocketRoutes: FastifyPluginAsync = async (app) => {
-  const { sessions, config, promptQueue, voiceTts, attachmentStaging } = app.pocket;
+  const { sessions, config, promptQueue, voiceTts, attachmentStaging, durableTurns } = app.pocket;
 
   /**
    * Every live attachment, across every connection, indexed by session id —
@@ -169,6 +168,54 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
     for (const onClosedElsewhere of [...set]) {
       onClosedElsewhere('terminated', 'This session was stopped from elsewhere.');
     }
+  });
+
+  // PA-199 (Round 4 §1): when boot re-activation brings an interrupted session
+  // back live IN PLACE with a brand-new `epoch`, seamlessly promote any browser
+  // tab attached to that session id so it gets a clean full replay on the same
+  // URL without a redirect.
+  const reactivatedListenersBySession = new Map<string, Set<() => void>>();
+  const registerReactivatedListener = (sessionId: string, onReactivated: () => void): (() => void) => {
+    let set = reactivatedListenersBySession.get(sessionId);
+    if (!set) {
+      set = new Set();
+      reactivatedListenersBySession.set(sessionId, set);
+    }
+    set.add(onReactivated);
+    return () => {
+      set!.delete(onReactivated);
+      if (set!.size === 0) reactivatedListenersBySession.delete(sessionId);
+    };
+  };
+  sessions.onSessionReactivated((sessionId) => {
+    const set = reactivatedListenersBySession.get(sessionId);
+    if (!set) return;
+    for (const notify of [...set]) notify();
+  });
+
+  // PA-199 (Round 5 B2): when boot re-activation fails (or is cancelled — A6),
+  // notify open tabs attached to the resuming session so they leave
+  // "Resuming…" and drop their reactivation listener.
+  const gateEndedListenersBySession = new Map<string, Set<(reason: string) => void>>();
+  const registerGateEndedListener = (
+    sessionId: string,
+    onGateEnded: (reason: string) => void,
+  ): (() => void) => {
+    let set = gateEndedListenersBySession.get(sessionId);
+    if (!set) {
+      set = new Set();
+      gateEndedListenersBySession.set(sessionId, set);
+    }
+    set.add(onGateEnded);
+    return () => {
+      set!.delete(onGateEnded);
+      if (set!.size === 0) gateEndedListenersBySession.delete(sessionId);
+    };
+  };
+  durableTurns.onSessionGateEnded((sessionId, reason) => {
+    const set = gateEndedListenersBySession.get(sessionId);
+    if (!set) return;
+    for (const notify of [...set]) notify(reason);
   });
 
   /**
@@ -274,18 +321,58 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
       send({ type: 'error', code, message, ...(sessionId ? { sessionId } : {}) });
     };
 
+    // PA-199 (Round 6 Nit 1): when a tab attached to an older sibling session
+    // id queues a prompt onto the newer resuming session id sharing its
+    // conversation, forward subsequent `prompt_queued` updates and
+    // `prompt_released` back to the sibling `sessionId` this tab is watching.
+    const forwardedPromptSessionIds = new Map<string, string>();
+
     // PA-11: tell this client when one of its prompts is parked on a busy
     // working tree, and again when it is finally sent or cancelled. Filtered to
-    // sessions this socket is attached to, so an unrelated chat's queue does not
-    // arrive here — and unsubscribed on close alongside every other listener.
+    // sessions this socket is attached to (or prompts forwarded from a sibling
+    // tab), so an unrelated chat's queue does not arrive here — and unsubscribed
+    // on close alongside every other listener.
     const unsubscribeQueue = promptQueue.subscribe({
-      onQueued: (sessionId, promptId, position, treeRoot) => {
-        if (!attachments.has(sessionId)) return;
-        send({ type: 'prompt_queued', sessionId, promptId, position, treeRoot });
+      onQueued: (sessionId, promptId, position, treeRoot, waitingForResume, failedReason, text) => {
+        if (attachments.has(sessionId)) {
+          send({
+            type: 'prompt_queued',
+            sessionId,
+            promptId,
+            position,
+            treeRoot,
+            ...(waitingForResume ? { waitingForResume: true } : {}),
+            ...(failedReason
+              ? { failedReason, ...(text !== undefined ? { text } : {}) }
+              : {}),
+          });
+        }
+        const forwardedSid = forwardedPromptSessionIds.get(promptId);
+        if (forwardedSid && forwardedSid !== sessionId) {
+          send({
+            type: 'prompt_queued',
+            sessionId: forwardedSid,
+            promptId,
+            position,
+            treeRoot,
+            ...(waitingForResume ? { waitingForResume: true } : {}),
+            ...(failedReason
+              ? { failedReason, ...(text !== undefined ? { text } : {}) }
+              : {}),
+          });
+        }
       },
       onReleased: (sessionId, promptId, reason) => {
-        if (!attachments.has(sessionId)) return;
-        send({ type: 'prompt_released', sessionId, promptId, reason });
+        if (attachments.has(sessionId)) {
+          send({ type: 'prompt_released', sessionId, promptId, reason });
+        }
+        const forwardedSid = forwardedPromptSessionIds.get(promptId);
+        if (forwardedSid) {
+          forwardedPromptSessionIds.delete(promptId);
+          if (forwardedSid !== sessionId) {
+            send({ type: 'prompt_released', sessionId: forwardedSid, promptId, reason });
+          }
+        }
       },
     });
 
@@ -310,7 +397,10 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
      */
     const attachTo = (sessionId: string, afterSeq: number, epoch?: string, peek = false): void => {
       const session = sessions.get(sessionId);
-      if (!session) {
+      // PA-199 (Round 6 C2 / R6-2): during `reactivate()`'s spawn window, a
+      // live session object already exists in `sessions.live` before the resume
+      // prompt is delivered. Treat it as resuming until the boot gate clears.
+      if (!session || durableTurns.isSessionResuming(sessionId)) {
         // A session the database remembers but this process does not: it ran
         // under a previous server. That is an ordinary end-of-life, not a
         // missing id, and saying "not found" about a session the user can see
@@ -320,17 +410,38 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
         if (persisted) {
           detachFrom(sessionId);
           send({ type: 'status', sessionId, status: persisted.status, session: persisted });
-          sendError(
-            'session_ended',
-            'This session ended when the server restarted. Its output was not kept.',
-            sessionId,
-          );
+          if (!persisted.resuming) {
+            sendError(
+              'session_ended',
+              'This session ended when the server restarted. Its output was not kept.',
+              sessionId,
+            );
+          }
           if (persisted.transport === 'structured') {
             const unsubscribers: (() => void)[] = [];
             const onVoiceModeChanged = (enabled: boolean): void =>
               send({ type: 'voice_mode_changed', sessionId, enabled });
             voiceTts.on(`mode:${sessionId}`, onVoiceModeChanged);
             unsubscribers.push(() => voiceTts.off(`mode:${sessionId}`, onVoiceModeChanged));
+            if (persisted.resuming) {
+              const unregisterReactivated = registerReactivatedListener(sessionId, () => {
+                // Promote this persisted/resuming attachment onto the live
+                // session under the same id with its brand-new epoch.
+                attachTo(sessionId, 0, undefined, peek);
+              });
+              const unregisterGateEnded = registerGateEndedListener(sessionId, () => {
+                // Round 5 B2: boot re-activation failed or was cancelled — stop
+                // listening for boot reactivation and push the updated terminal
+                // session status so the pane leaves "Resuming…".
+                unregisterReactivated();
+                unregisterGateEnded();
+                const updated = sessions.find(sessionId);
+                if (updated) {
+                  send({ type: 'status', sessionId, status: updated.status, session: updated });
+                }
+              });
+              unsubscribers.push(unregisterReactivated, unregisterGateEnded);
+            }
 
             attachments.set(sessionId, {
               session: null,
@@ -340,6 +451,25 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
               },
               unregisterForgotten: () => {},
             });
+            // PA-199 (R3-1 / Round 5 B1): replay deferred queued prompts for an
+            // interrupted session (either waiting to resume or parked after a
+            // failed reactivation with `failedReason`).
+            for (const parked of promptQueue.forSession(sessionId)) {
+              send({
+                type: 'prompt_queued',
+                sessionId,
+                promptId: parked.promptId,
+                position: parked.position,
+                treeRoot: parked.treeRoot,
+                ...(parked.waitingForResume ? { waitingForResume: true } : {}),
+                ...(parked.failedReason
+                  ? {
+                      failedReason: parked.failedReason,
+                      ...(parked.text !== undefined ? { text: parked.text } : {}),
+                    }
+                  : {}),
+              });
+            }
           }
           return;
         }
@@ -478,6 +608,13 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
           promptId: parked.promptId,
           position: parked.position,
           treeRoot: parked.treeRoot,
+          ...(parked.waitingForResume ? { waitingForResume: true } : {}),
+          ...(parked.failedReason
+            ? {
+                failedReason: parked.failedReason,
+                ...(parked.text !== undefined ? { text: parked.text } : {}),
+              }
+            : {}),
         });
       }
 
@@ -632,6 +769,20 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
         }
 
         case 'signal': {
+          // PA-199 (Round 6 C2 / R6-2 / Nit 1): check the boot gate FIRST
+          // (before `sessions.get` / `requireAttached`), covering both
+          // `reactivate()`'s spawn window and sibling tabs sharing `agent_session_id`.
+          const resuming = durableTurns.resumingSessionFor(message.sessionId);
+          if (resuming) {
+            durableTurns.cancelResuming(
+              'session',
+              resuming.sessionId,
+              'stopped by user while resuming',
+            );
+            voiceTts.cancel(resuming.sessionId);
+            if (message.sessionId !== resuming.sessionId) voiceTts.cancel(message.sessionId);
+            break;
+          }
           const session = requireAttached(message.sessionId);
           if (!session) break;
           if (!session.isAlive()) {
@@ -648,6 +799,127 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
         }
 
         case 'prompt': {
+          // PA-199 (Round 6 C2 / R6-2): check the boot gate FIRST (before
+          // `sessions.get`), covering `reactivate()`'s spawn window as well as
+          // sibling session ids sharing a resuming `agent_session_id`.
+          const resuming = durableTurns.resumingSessionFor(message.sessionId);
+          if (resuming) {
+            const targetSessionId = resuming.sessionId;
+            const persisted = sessions.find(targetSessionId);
+            if (!persisted || persisted.transport !== 'structured') {
+              sendError('session_not_running', 'Session is not running.', message.sessionId);
+              break;
+            }
+            const attachmentIds = message.attachments ?? [];
+            if (message.text.length === 0 && !message.image && attachmentIds.length === 0) {
+              sendError('bad_message', 'A prompt needs text, an image, a file, or a mix.', message.sessionId);
+              break;
+            }
+            let staged: StagedAttachment[] = [];
+            try {
+              staged = attachmentStaging.take(attachmentIds, attachmentPrincipal(request));
+            } catch (err) {
+              sendError('not_found', err instanceof Error ? err.message : 'An attached file is no longer available.', message.sessionId);
+              break;
+            }
+            const sent = message;
+            promptChain = promptChain.then(async () => {
+              let promptText = sent.text;
+              const notes: string[] = [];
+              try {
+                if (sent.image) {
+                  const relPath = saveAttachmentToWorkspace(persisted.cwd, sent.image);
+                  notes.push(attachedImageNote(relPath));
+                }
+                const landed = await landSessionAttachments(
+                  attachmentStaging,
+                  persisted.cwd,
+                  persisted.agent,
+                  staged,
+                  request.log,
+                  app.pocket.db,
+                );
+                notes.push(...landed.notes);
+              } catch (err) {
+                attachmentStaging.release(staged);
+                sendError(
+                  err instanceof AttachmentError && err.code === 'forbidden' ? 'bad_message' : 'internal',
+                  `Could not save the attachment: ${err instanceof Error ? err.message : String(err)}`,
+                  sent.sessionId,
+                );
+                return;
+              }
+              if (notes.length > 0) {
+                const block = notes.join('\n');
+                promptText = promptText ? `${promptText}\n\n${block}` : block;
+              }
+              if (config.voiceSpokenSummaryEnabled && sessions.isVoiceModeEnabled(targetSessionId)) {
+                promptText = appendSpokenSummaryInstruction(promptText);
+              }
+              // Round 6 C2: re-check the boot gate FIRST after async attachment
+              // landing (before checking `sessions.get`, covering the spawn window).
+              if (durableTurns.isSessionResuming(targetSessionId)) {
+                const parked = promptQueue.submitForResumingSession(
+                  targetSessionId,
+                  persisted.cwd,
+                  promptText,
+                  { turnContext: { origin: 'human' } },
+                );
+                if (!parked.queued) {
+                  sendError(
+                    'bad_message',
+                    'The queue for this working tree is full while the session is resuming.',
+                    sent.sessionId,
+                  );
+                } else if (sent.sessionId !== targetSessionId) {
+                  // Round 6 Nit 1: acknowledge queued prompt to the sibling tab
+                  // under its own `sessionId` and forward future updates/release.
+                  forwardedPromptSessionIds.set(parked.promptId, sent.sessionId);
+                  send({
+                    type: 'prompt_queued',
+                    sessionId: sent.sessionId,
+                    promptId: parked.promptId,
+                    position: parked.position,
+                    treeRoot: parked.treeRoot,
+                    waitingForResume: true,
+                  });
+                }
+                return;
+              }
+              // The session finished resuming while attachments landed.
+              const nowLive = sessions.get(targetSessionId);
+              if (nowLive && nowLive.transport === 'structured' && nowLive.isAlive()) {
+                const outcome = promptQueue.submit(nowLive, promptText, {
+                  ...(sent.image ? { image: sent.image } : {}),
+                  turnContext: { origin: 'human' },
+                });
+                if (outcome.queued && sent.sessionId !== targetSessionId) {
+                  forwardedPromptSessionIds.set(outcome.promptId, sent.sessionId);
+                  send({
+                    type: 'prompt_queued',
+                    sessionId: sent.sessionId,
+                    promptId: outcome.promptId,
+                    position: outcome.position,
+                    treeRoot: outcome.treeRoot,
+                  });
+                } else if (!outcome.queued && outcome.full) {
+                  sendError(
+                    'bad_message',
+                    'The queue for this working tree is full while the session is resuming.',
+                    sent.sessionId,
+                  );
+                } else if (!outcome.queued && !outcome.sent) {
+                  sendError('session_not_running', 'Session is not running.', sent.sessionId);
+                }
+                return;
+              }
+              sendError('session_not_running', 'Session is not running.', sent.sessionId);
+            }).catch((err: unknown) => {
+              request.log.warn({ err }, 'failed to queue a prompt for a resuming session');
+            });
+            break;
+          }
+
           const session = requireStructured(message.sessionId);
           if (!session) break;
           const attachmentIds = message.attachments ?? [];
@@ -748,18 +1020,23 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
               promptText = appendSpokenSummaryInstruction(promptText);
             }
 
-            // The directory gate for a human's own message. Only ever *defers* it
-            // — the prompt is persisted, the client is told, and it goes in as
-            // soon as whoever is working in the same tree concludes. An attached
-            // image has already been written into the workspace and named in
-            // `promptText` above, which is why deferring does not lose it.
-            const parked = promptQueue.submit(session, promptText);
-            if (parked.queued) return;
-
-            if (session instanceof StructuredSession) {
-              session.prompt(promptText, sent.image);
-            } else {
-              session.prompt(promptText);
+            // PA-199 (Round 6 C1): all human prompts flow through the single
+            // `PromptQueueService.submit` chokepoint. An attached image has
+            // already been written into the workspace and named in `promptText`
+            // above, so deferring does not lose it, while immediate delivery
+            // passes `sent.image` through.
+            const outcome = promptQueue.submit(session, promptText, {
+              ...(sent.image ? { image: sent.image } : {}),
+              turnContext: { origin: 'human' },
+            });
+            if (!outcome.queued && outcome.full) {
+              sendError(
+                'bad_message',
+                'The queue for this working tree is full while the session is resuming.',
+                sent.sessionId,
+              );
+            } else if (!outcome.queued && !outcome.sent) {
+              sendError('session_not_running', 'Session is not running.', sent.sessionId);
             }
           }).catch((err: unknown) => {
             request.log.warn({ err }, 'failed to deliver a prompt');
@@ -771,6 +1048,31 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
           // No `requireStructured` here: cancelling a message that is waiting
           // must keep working even if the session has since died, or the row
           // and its tree claim would be unreachable.
+          if (
+            message.action === 'force' &&
+            promptQueue.isPromptWaitingForResume(message.promptId)
+          ) {
+            sendError(
+              'session_not_running',
+              'This session is still resuming after a server restart; your message remains queued.',
+              message.sessionId,
+            );
+            break;
+          }
+          // PA-199 (Round 8 S1): prompts kept after automatic boot re-activation
+          // failed are never re-activated in place; the UI hands them off via
+          // "Continue in chat" (`POST /api/sessions`) or cancels them explicitly.
+          if (
+            message.action === 'force' &&
+            promptQueue.failedReasonForPrompt(message.promptId) !== null
+          ) {
+            sendError(
+              'session_not_running',
+              'Automatic resume failed for this session. Use "Continue in chat" or cancel the kept message.',
+              message.sessionId,
+            );
+            break;
+          }
           if (!promptQueue.resolve(message.promptId, message.action)) {
             sendError(
               'not_found',
@@ -799,6 +1101,20 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
         }
 
         case 'interrupt': {
+          // PA-199 (Round 5 A6 / Round 6 C2 & R6-2 & Nit 1): check the boot
+          // gate FIRST (before `sessions.get` / `requireStructured`), covering
+          // `reactivate()`'s spawn window and sibling tabs sharing `agent_session_id`.
+          const resuming = durableTurns.resumingSessionFor(message.sessionId);
+          if (resuming) {
+            durableTurns.cancelResuming(
+              'session',
+              resuming.sessionId,
+              'stopped by user while resuming',
+            );
+            voiceTts.cancel(resuming.sessionId);
+            if (message.sessionId !== resuming.sessionId) voiceTts.cancel(message.sessionId);
+            break;
+          }
           const session = requireStructured(message.sessionId);
           if (!session) break;
           void session.interrupt();
@@ -924,6 +1240,7 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
     const cleanup = (): void => {
       clearInterval(heartbeat);
       unsubscribeQueue();
+      forwardedPromptSessionIds.clear();
       // Detach only. The PTY keeps running: that is the whole point.
       for (const sessionId of [...attachments.keys()]) detachFrom(sessionId);
       for (const unregister of [...conversationWatches.values()]) unregister();

@@ -282,7 +282,14 @@ export function AgentPane({
    * the same thing rather than an apparently empty composer.
    */
   const [queuedPrompts, setQueuedPrompts] = useState<
-    { promptId: string; position: number; treeRoot: string }[]
+    {
+      promptId: string;
+      position: number;
+      treeRoot: string;
+      waitingForResume?: boolean;
+      failedReason?: string | null;
+      text?: string;
+    }[]
   >([]);
 
   const onTurnCompleteRef = useRef(onTurnComplete);
@@ -719,11 +726,18 @@ export function AgentPane({
         // same working tree. Surfaced as its own banner rather than folded into
         // `setNotice`, because it is not a notice — it is a state with two
         // actions, and it must not be dismissible into invisibility.
-        onPromptQueued: (promptId, position, treeRoot) => {
+        onPromptQueued: (promptId, position, treeRoot, waitingForResume, failedReason, text) => {
           setQueuedPrompts((prev) => [
             // Replayed on every attach, so the same id can arrive twice.
             ...prev.filter((p) => p.promptId !== promptId),
-            { promptId, position, treeRoot },
+            {
+              promptId,
+              position,
+              treeRoot,
+              ...(waitingForResume ? { waitingForResume: true } : {}),
+              ...(failedReason ? { failedReason } : {}),
+              ...(text !== undefined ? { text } : {}),
+            },
           ]);
         },
         onPromptReleased: (promptId) => {
@@ -922,6 +936,7 @@ export function AgentPane({
   }, [sessionId, onApiError]);
 
   const alive = !isTerminalStatus(status);
+  const bootResuming = !alive && session?.resuming === true;
   // A stopped/exited session has no process left to send to, but the agent's
   // own conversation survives it — same fact `ProjectList.open` relies on to
   // resume a finished chat from the home screen. Continuing here does the
@@ -929,7 +944,7 @@ export function AgentPane({
   // the prompt, rather than leaving the box disabled forever just because
   // *this* session ended. `forkSession: false` matches every other resume
   // path so this does not pile up duplicate chats.
-  const canResume = !alive && !!session?.agentSessionId;
+  const canResume = !alive && !bootResuming && !!session?.agentSessionId;
   const resumeAndSend = useCallback(
     (text: string, image?: PromptImage, attachments?: string[]): Promise<boolean> => {
       if (!session?.agentSessionId || resuming) return Promise.resolve(false);
@@ -956,10 +971,54 @@ export function AgentPane({
     [api, session, resuming, resumeAgent, onApiError, onResumed, transcript.model, transcript.effort],
   );
 
+  /**
+   * PA-199 (Round 9 R9-1 / R9-2 / R9-N1): hand a kept prompt (after automatic
+   * boot re-activation failed) over on the server. Routes to any live holder
+   * of the conversation or creates a new continuation session, re-keying the
+   * kept row onto the target so it remains persisted until delivery is
+   * confirmed even if this tab reloads or closes.
+   */
+  const continueKeptPrompt = useCallback(
+    (promptId: string): Promise<boolean> => {
+      if (!canResume || !session?.agentSessionId || resuming) return Promise.resolve(false);
+      setResuming(true);
+      return api
+        .continueQueuedPrompt(sessionId, promptId, {
+          ...(resumeAgent ? { agent: resumeAgent } : {}),
+          ...(transcript.model ? { model: transcript.model } : {}),
+          ...(transcript.effort !== undefined ? { effort: transcript.effort } : {}),
+        })
+        .then((res) => {
+          onResumed(res.session.id);
+          return true;
+        })
+        .catch((err) => {
+          onApiError(err);
+          setNotice(err instanceof ApiError ? err.message : 'Could not continue this chat.');
+          setResuming(false);
+          return false;
+        });
+    },
+    [
+      api,
+      canResume,
+      session,
+      sessionId,
+      resuming,
+      resumeAgent,
+      onApiError,
+      onResumed,
+      transcript.model,
+      transcript.effort,
+    ],
+  );
+
   const handleSend = useCallback(
     (text: string, image?: PromptImage, attachments?: string[]): boolean | Promise<boolean> =>
-      alive ? sendPrompt(text, image, attachments) : resumeAndSend(text, image, attachments),
-    [alive, sendPrompt, resumeAndSend],
+      alive || bootResuming
+        ? sendPrompt(text, image, attachments)
+        : resumeAndSend(text, image, attachments),
+    [alive, bootResuming, sendPrompt, resumeAndSend],
   );
 
   /**
@@ -1103,7 +1162,7 @@ export function AgentPane({
     session?.agentDisplayName ??
     null;
 
-  const inputDisabled = alive ? connection !== 'connected' : !canResume || resuming;
+  const inputDisabled = alive || bootResuming ? connection !== 'connected' : !canResume || resuming;
   const pending = transcript.pending[0] ?? null;
 
   // A prompt typed on the composer is delivered once the socket is up. Taking
@@ -1221,7 +1280,7 @@ export function AgentPane({
           <StatusBadge status={status} />
         </div>
         {sharedBrowser && <BrowserButton browser={sharedBrowser} className="icon-btn" />}
-        {alive && (
+        {(alive || bootResuming) && (
           <button type="button" className="danger icon-btn" onClick={() => setConfirmingStop(true)}>
             Stop
           </button>
@@ -1308,6 +1367,20 @@ export function AgentPane({
       )}
 
       {fatal && <div className="notice">{fatal}</div>}
+      {bootResuming && (
+        <div className="notice notice--queued" role="status">
+          <span>{session?.resumingReason ?? 'Resuming after a server restart…'}</span>
+          <span className="notice-actions">
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => connRef.current?.sendInterrupt()}
+            >
+              Stop
+            </button>
+          </span>
+        </div>
+      )}
       {!fatal && notice && (
         <div
           className="notice"
@@ -1338,18 +1411,54 @@ export function AgentPane({
       {queuedPrompts.map((parked) => (
         <div key={parked.promptId} className="notice notice--queued" role="status">
           <span>
-            Waiting for another agent working in <code>{parked.treeRoot}</code>
-            {parked.position > 1 ? ` · position ${parked.position}` : ''}. Your message will be
-            sent as soon as it finishes.
+            {parked.failedReason ? (
+              canResume ? (
+                <>
+                  Automatic resume failed ({parked.failedReason}). Your message was kept — continue
+                  in chat, or cancel.
+                </>
+              ) : (
+                <>
+                  Automatic resume failed ({parked.failedReason}). Your message was kept — cancel to
+                  dismiss.
+                </>
+              )
+            ) : parked.waitingForResume ? (
+              <>
+                Waiting for the session to resume in <code>{parked.treeRoot}</code>. Your message
+                will be sent once it resumes.
+              </>
+            ) : (
+              <>
+                Waiting for another agent working in <code>{parked.treeRoot}</code>
+                {parked.position > 1 ? ` · position ${parked.position}` : ''}. Your message will be
+                sent as soon as it finishes.
+              </>
+            )}
           </span>
           <span className="notice-actions">
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => connRef.current?.sendQueuedPromptAction(parked.promptId, 'force')}
-            >
-              Send anyway
-            </button>
+            {parked.failedReason ? (
+              canResume && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={resuming}
+                  onClick={() => void continueKeptPrompt(parked.promptId)}
+                >
+                  Continue in chat
+                </button>
+              )
+            ) : (
+              !parked.waitingForResume && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => connRef.current?.sendQueuedPromptAction(parked.promptId, 'force')}
+                >
+                  Send anyway
+                </button>
+              )
+            )}
             <button
               type="button"
               className="link-btn"
@@ -1372,7 +1481,7 @@ export function AgentPane({
         onSelectPrompt={(text) => {
           const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), transcript.commands);
           const contextApplied = outgoing !== text;
-          if (alive) {
+          if (alive || bootResuming) {
             if (sendPrompt(outgoing) && contextApplied) onPromptSent?.();
           } else {
             void resumeAndSend(outgoing).then((ok) => {

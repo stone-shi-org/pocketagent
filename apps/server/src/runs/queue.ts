@@ -134,6 +134,13 @@ export class RunQueue {
     this.stores.add(store);
   }
 
+  private isGranted(itemId: string): boolean {
+    for (const grantedId of this.granted.values()) {
+      if (grantedId === itemId) return true;
+    }
+    return false;
+  }
+
   /**
    * Adopt work persisted by a previous server, then pump.
    *
@@ -145,8 +152,14 @@ export class RunQueue {
     const adopted: QueuedItem[] = [];
     for (const store of this.stores) {
       for (const item of store.pending()) {
-        this.owner.set(item.id, store);
+        // PA-199 (R2-2): `init()` can be delayed behind spaced boot recovery,
+        // so live traffic may already have enqueued or claimed an item. Skip
+        // anything already waiting or holding a grant so no duplicate copy is
+        // adopted and no ghost grant can permanently block a tree.
+        if (this.owner.has(item.id) || this.isGranted(item.id)) continue;
         const list = this.waiting.get(item.key) ?? [];
+        if (list.some((existing) => existing.id === item.id)) continue;
+        this.owner.set(item.id, store);
         list.push(item);
         this.waiting.set(item.key, list);
         adopted.push(item);
@@ -184,7 +197,9 @@ export class RunQueue {
    * "did not run" outcome rather than the queue inventing one.
    */
   enqueue(item: QueuedItem, store: QueueStore): boolean {
+    if (this.owner.has(item.id) || this.isGranted(item.id)) return true;
     const list = this.waiting.get(item.key) ?? [];
+    if (list.some((existing) => existing.id === item.id)) return true;
     if (list.length >= this.maxPerKey || this.depth() >= this.maxTotal) return false;
     list.push(item);
     list.sort((a, b) => a.enqueuedAt - b.enqueuedAt);
@@ -192,6 +207,22 @@ export class RunQueue {
     this.owner.set(item.id, store);
     store.onQueued(item, list.indexOf(item) + 1);
     return true;
+  }
+
+  /**
+   * PA-199 (Round 5 A5): re-insert an already-persisted waiter under a
+   * corrected tree key (e.g. a resuming session's boot reservation tree)
+   * without failing on `maxPerKey` / `maxTotal`.
+   */
+  requeue(item: QueuedItem, store: QueueStore): void {
+    if (this.owner.has(item.id) || this.isGranted(item.id)) return;
+    const list = this.waiting.get(item.key) ?? [];
+    if (list.some((existing) => existing.id === item.id)) return;
+    list.push(item);
+    list.sort((a, b) => a.enqueuedAt - b.enqueuedAt);
+    this.waiting.set(item.key, list);
+    this.owner.set(item.id, store);
+    store.onQueued(item, list.indexOf(item) + 1);
   }
 
   /**
@@ -222,6 +253,23 @@ export class RunQueue {
    */
   release(key: string, itemId: string): void {
     if (this.granted.get(key) === itemId) this.granted.delete(key);
+    if (this.pumping) {
+      this.pumpAgain = true;
+      return;
+    }
+    this.pump();
+  }
+
+  /** PA-199: clear any grant held by `itemId` across all keys (used on in-place session reactivation). */
+  releaseById(itemId: string): void {
+    let cleared = false;
+    for (const [key, grantedId] of this.granted) {
+      if (grantedId === itemId) {
+        this.granted.delete(key);
+        cleared = true;
+      }
+    }
+    if (!cleared) return;
     if (this.pumping) {
       this.pumpAgain = true;
       return;

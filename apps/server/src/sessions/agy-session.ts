@@ -449,6 +449,15 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   get busy(): boolean {
     return this._busy;
   }
+  /**
+   * PA-199 (Round 9 R9-3): true when calling `prompt()` right now starts a
+   * brand-new agy turn rather than joining an active prompt turn or answering
+   * a parked `ask_question` (even if `busy` is already true due to
+   * `awaiting_background` / reactive post-background work).
+   */
+  startsNewTurnOnPrompt(): boolean {
+    return this.activeTurn === null && !this.draining && !this.hasPendingQuestion();
+  }
   get busySince(): number | null {
     return this._busySince;
   }
@@ -899,9 +908,15 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     if (this._busy === busy) return;
     this._busy = busy;
     this._busySince = busy ? Date.now() : null;
+    this.emit('busy', busy);
     if (!busy) {
       this.emit('idle');
     }
+  }
+
+  /** PA-199: append a visible notice into this live session's transcript stream. */
+  emitNotice(level: 'info' | 'warn' | 'error', text: string): void {
+    this.emitEvent({ kind: 'notice', level, text });
   }
 
   /**
@@ -1395,6 +1410,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   /** Queue a user turn. Safe to call while a previous turn is still running. */
   prompt(text: string, image?: PromptImage): boolean {
     if (!this.isAlive()) return false;
+    const wasBusy = this._busy;
+    const startsNewTurn = this.startsNewTurnOnPrompt();
     this._lastActivityAt = Date.now();
     // agy reads the next prompt as the answer to a pending `ask_question`, so
     // a message typed into the chat answers it as surely as the card does.
@@ -1418,6 +1435,15 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     this.flushStreamedThought();
     this.flushStreamedText();
     this.emitPendingTurnComplete();
+    // PA-199 (Round 9 R9-3): when agy was kept busy solely by background
+    // commands / reactive phases after `end_turn` (`wasBusy && startsNewTurn`),
+    // `setBusy(true)` does not fire `busy: false -> true`, even though this
+    // prompt starts a brand-new turn. Emit `turn_started` AFTER settling the
+    // prior turn's pending `turn_complete` so `SessionManager` records the new
+    // turn's origin and clears finished trigger IDs.
+    if (wasBusy && startsNewTurn) {
+      this.emit('turn_started');
+    }
 
     this.emitEvent({
       kind: 'user_prompt',

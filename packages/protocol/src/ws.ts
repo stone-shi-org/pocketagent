@@ -558,6 +558,12 @@ export const PromptQueuedMessage = z.object({
   position: z.number().int().positive(),
   /** The directory being waited on, for the "who is blocking me" line. */
   treeRoot: z.string(),
+  /** PA-199 (R3-1): true while waiting for the session itself to finish boot re-activation. */
+  waitingForResume: z.boolean().optional(),
+  /** PA-199 (Round 5 B1 / Round 8 S1): non-null when automatic boot re-activation failed; prompt stays kept for "Continue in chat" or cancel. */
+  failedReason: z.string().nullable().optional(),
+  /** PA-199 (Round 8 S1): kept prompt text, sent only when `failedReason` is set so "Continue in chat" can hand it into the existing continue-a-finished-chat flow. */
+  text: z.string().optional(),
 });
 
 /** A queued prompt has been handed to the agent, or taken out of the queue. */
