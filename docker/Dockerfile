@@ -124,24 +124,36 @@ COPY --from=deps /usr/local /usr/local
 #   autojump         terminal productivity plugin for zsh
 #   sudo             passwordless sudo for developer container ergonomics
 #   locales          UTF-8 locale support for zsh prompt and plugins
+#   ripgrep, fd-find the engines planner/tools.ts's grep_files/find_files
+#                    prefer. Without them every container ran the grep/find
+#                    fallback, the path the PA-188 review rounds kept finding
+#                    edge cases in (false zeros on `**/*.md`, dotfiles
+#                    dropped). Debian/Ubuntu ship fd as `fdfind`; the tools
+#                    resolve either name, and the `fd` link is for humans and
+#                    agents typing it in a shell.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         autojump \
         ca-certificates \
         curl \
+        fd-find \
         git \
         gosu \
         less \
         locales \
         openssh-client \
         procps \
+        ripgrep \
         sudo \
         tini \
         tmux \
         wget \
         zsh \
     && locale-gen en_US.UTF-8 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf "$(command -v fdfind)" /usr/local/bin/fd \
+    && rg --version \
+    && fd --version
 
 # The base image ships an `ubuntu` account already holding uid/gid 1000, which is
 # the overwhelmingly common host uid and therefore the one this image's own

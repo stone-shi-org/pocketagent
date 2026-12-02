@@ -352,6 +352,21 @@ checkLoginPath('bash');
 heading('A zsh login shell has them too (PA-79)');
 checkLoginPath('zsh');
 
+heading('ripgrep and fd are on PATH, so grep_files/find_files use them, not the grep/find fallback');
+{
+  // planner/tools.ts resolves `rg` and `fd`/`fdfind`; the fallback is
+  // correct but is the less exercised engine, so the image must not run it.
+  const res = tryRun('docker', [
+    'exec', '--user', `${HOST_UID}:${HOST_GID}`, CONTAINER, 'bash', '-lc',
+    'command -v rg && command -v fd && rg --version | head -1 && fd --version',
+  ]);
+  check(
+    res.status === 0 && /\/rg\s/.test(res.stdout) && /\/fd\s/.test(res.stdout),
+    'rg and fd resolve from a login shell',
+    res.stdout.split('\n').slice(2).join(' | '),
+  );
+}
+
 heading('Ubuntu 26.04 base and zsh shell environment (PA-79)');
 {
   const osRelease = inContainer('cat /etc/os-release');

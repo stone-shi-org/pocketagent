@@ -89,6 +89,12 @@ load-bearing and easy to undo by accident:
   the shell's PDF text extractor (outside a document workspace `read_file` refuses a PDF as binary,
   and `libreoffice-calc` has no PDF import filter); a Pocket Agent's base prompt names it only when
   it resolves on `PATH`, like `playwright-cli`.
+- **Every image tag ships `ripgrep` and `fd-find`, in the `runtime` stage.** `grep_files` and
+  `find_files` prefer them and fall back to grep/find, and before this every container ran the
+  fallback: the less exercised engine, where the PA-188 review rounds kept finding false zeros
+  and dropped dotfiles. Ubuntu names the fd binary `fdfind`; the tools resolve either name, and
+  the stage links `/usr/local/bin/fd` for a person or agent typing `fd`. The stage runs both
+  `--version` checks, and `docker-smoke.mjs` checks both resolve from a login shell.
 
 The entrypoint's own rule: **it never chowns a mounted volume.** It remaps the `pocketagent`
 account to `PUID`/`PGID` (so `git` can match the owner of a bind-mounted repo — a uid mismatch
@@ -1385,7 +1391,7 @@ match (trailing whitespace, typographic quotes and dashes) rewrites only the lin
 only trusts a mid-line position where normalization kept the line's length. CRLF and a BOM
 survive. The web renders `edit_file`/`write_file` input as a diff, on the card and in the approval
 sheet. `list_dir` is new and read-only. `grep_files`/`find_files` use ripgrep/fd when they are on
-`PATH` (`.gitignore`-aware) and grep/find otherwise. A batch of two or more calls that are all in
+`PATH` (`.gitignore`-aware; every Docker image ships both) and grep/find otherwise. A batch of two or more calls that are all in
 `PARALLEL_SAFE_TOOLS` runs concurrently with results persisted in the model's order; any batch with
 anything else in it is sequential exactly as before, so the approval pause is untouched.
 
