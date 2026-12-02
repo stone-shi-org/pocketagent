@@ -784,6 +784,7 @@ export const EPIC_ORCHESTRATIONS_DDL = `
     orchestrator_chat_id     TEXT NOT NULL,
     worktree_cwd             TEXT NOT NULL,
     branch_name              TEXT NOT NULL,
+    base_commit              TEXT,
     review_enabled           INTEGER NOT NULL DEFAULT 0,
     epic_link_field_id       TEXT NOT NULL DEFAULT 'parent',
     default_worker_agent     TEXT NOT NULL,
@@ -795,6 +796,8 @@ export const EPIC_ORCHESTRATIONS_DDL = `
     max_rounds               INTEGER NOT NULL DEFAULT 3,
     actions_used             INTEGER NOT NULL DEFAULT 0,
     max_actions              INTEGER NOT NULL DEFAULT 8,
+    plan_locked              INTEGER NOT NULL DEFAULT 0,
+    jira_verified            INTEGER NOT NULL DEFAULT 0,
     state                    TEXT NOT NULL CHECK (state IN (
                                'planning',
                                'running',
@@ -807,9 +810,12 @@ export const EPIC_ORCHESTRATIONS_DDL = `
                              )),
     active_child_key         TEXT,
     last_reviewer_family     TEXT,
+    last_review_verdict      TEXT,
+    max_rounds_hit           INTEGER NOT NULL DEFAULT 0,
     workers_skip_permissions INTEGER NOT NULL DEFAULT 0,
     reviewer_baseline_head   TEXT,
     reviewer_baseline_status TEXT,
+    reviewer_baseline_refs   TEXT,
     delivery_id              TEXT,
     error                    TEXT,
     created_at               INTEGER NOT NULL,
@@ -846,6 +852,7 @@ export const EPIC_ORCHESTRATIONS_DDL = `
     worker_model             TEXT,
     last_verdict             TEXT,
     commits_json             TEXT NOT NULL DEFAULT '[]',
+    pending_approval         INTEGER NOT NULL DEFAULT 0,
     error                    TEXT,
     created_at               INTEGER NOT NULL,
     updated_at               INTEGER NOT NULL,
@@ -853,6 +860,14 @@ export const EPIC_ORCHESTRATIONS_DDL = `
   );
   CREATE INDEX IF NOT EXISTS idx_epic_orchestration_children_orch ON epic_orchestration_children (orchestration_id, ordinal);
   CREATE INDEX IF NOT EXISTS idx_epic_orchestration_children_key ON epic_orchestration_children (child_key);
+
+  CREATE TABLE IF NOT EXISTS epic_orchestration_echo_keys (
+    orchestration_id         TEXT NOT NULL REFERENCES epic_orchestrations (id) ON DELETE CASCADE,
+    issue_key                TEXT NOT NULL,
+    settled_at               INTEGER,
+    PRIMARY KEY (orchestration_id, issue_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_epic_echo_keys_issue ON epic_orchestration_echo_keys (issue_key, settled_at DESC);
 `;
 
 const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
@@ -2960,8 +2975,40 @@ export function openDatabase(databasePath: string): Db {
     db.exec('ALTER TABLE webhooks ADD COLUMN review_loop_json TEXT');
   }
   // PA-200, same positional-migration hazard: ensure `epic_orchestrations`,
-  // `epic_orchestration_children`, and `webhooks.epic_orchestration_json` exist.
+  // `epic_orchestration_children`, `epic_orchestration_echo_keys`, hardening
+  // columns, and `webhooks.epic_orchestration_json` exist.
   db.exec(EPIC_ORCHESTRATIONS_DDL);
+  const epicOrchColumns = new Set(
+    (db.prepare('PRAGMA table_info(epic_orchestrations)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (epicOrchColumns.size > 0) {
+    if (!epicOrchColumns.has('base_commit')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN base_commit TEXT');
+    }
+    if (!epicOrchColumns.has('plan_locked')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN plan_locked INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!epicOrchColumns.has('jira_verified')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN jira_verified INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!epicOrchColumns.has('last_review_verdict')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN last_review_verdict TEXT');
+    }
+    if (!epicOrchColumns.has('max_rounds_hit')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN max_rounds_hit INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!epicOrchColumns.has('reviewer_baseline_refs')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN reviewer_baseline_refs TEXT');
+    }
+  }
+  const epicChildColumns = new Set(
+    (db.prepare('PRAGMA table_info(epic_orchestration_children)').all() as { name: string }[]).map(
+      (c) => c.name,
+    ),
+  );
+  if (epicChildColumns.size > 0 && !epicChildColumns.has('pending_approval')) {
+    db.exec('ALTER TABLE epic_orchestration_children ADD COLUMN pending_approval INTEGER NOT NULL DEFAULT 0');
+  }
   if (
     webhookColumnsForReviewLoop.size > 0 &&
     !webhookColumnsForReviewLoop.has('epic_orchestration_json')
@@ -5538,6 +5585,7 @@ export interface EpicOrchestrationRow {
   orchestrator_chat_id: string;
   worktree_cwd: string;
   branch_name: string;
+  base_commit: string | null;
   review_enabled: number;
   epic_link_field_id: string;
   default_worker_agent: string;
@@ -5549,12 +5597,17 @@ export interface EpicOrchestrationRow {
   max_rounds: number;
   actions_used: number;
   max_actions: number;
+  plan_locked: number;
+  jira_verified: number;
   state: EpicOrchestrationStateRow;
   active_child_key: string | null;
   last_reviewer_family: string | null;
+  last_review_verdict: 'approved' | 'changes_requested' | null;
+  max_rounds_hit: number;
   workers_skip_permissions: number;
   reviewer_baseline_head: string | null;
   reviewer_baseline_status: string | null;
+  reviewer_baseline_refs: string | null;
   delivery_id: string | null;
   error: string | null;
   created_at: number;
@@ -5577,6 +5630,7 @@ export interface EpicOrchestrationChildRow {
   worker_model: string | null;
   last_verdict: EpicChildVerdictRow | null;
   commits_json: string;
+  pending_approval: number;
   error: string | null;
   created_at: number;
   updated_at: number;
@@ -5597,26 +5651,27 @@ export function upsertEpicOrchestration(
 ): EpicOrchestrationRow {
   db.prepare(
     `INSERT INTO epic_orchestrations (
-       id, webhook_id, epic_key, orchestrator_chat_id, worktree_cwd, branch_name,
+       id, webhook_id, epic_key, orchestrator_chat_id, worktree_cwd, branch_name, base_commit,
        review_enabled, epic_link_field_id, default_worker_agent, default_worker_model,
        reviewer_session_id, reviewer_agent, reviewer_model,
-       round, max_rounds, actions_used, max_actions, state, active_child_key,
-       last_reviewer_family, workers_skip_permissions,
-       reviewer_baseline_head, reviewer_baseline_status,
+       round, max_rounds, actions_used, max_actions, plan_locked, jira_verified,
+       state, active_child_key, last_reviewer_family, last_review_verdict, max_rounds_hit,
+       workers_skip_permissions, reviewer_baseline_head, reviewer_baseline_status, reviewer_baseline_refs,
        delivery_id, error, created_at, updated_at, finished_at
      ) VALUES (
-       @id, @webhook_id, @epic_key, @orchestrator_chat_id, @worktree_cwd, @branch_name,
+       @id, @webhook_id, @epic_key, @orchestrator_chat_id, @worktree_cwd, @branch_name, @base_commit,
        @review_enabled, @epic_link_field_id, @default_worker_agent, @default_worker_model,
        @reviewer_session_id, @reviewer_agent, @reviewer_model,
-       @round, @max_rounds, @actions_used, @max_actions, @state, @active_child_key,
-       @last_reviewer_family, @workers_skip_permissions,
-       @reviewer_baseline_head, @reviewer_baseline_status,
+       @round, @max_rounds, @actions_used, @max_actions, @plan_locked, @jira_verified,
+       @state, @active_child_key, @last_reviewer_family, @last_review_verdict, @max_rounds_hit,
+       @workers_skip_permissions, @reviewer_baseline_head, @reviewer_baseline_status, @reviewer_baseline_refs,
        @delivery_id, @error, @created_at, @updated_at, @finished_at
      )
      ON CONFLICT (webhook_id, epic_key) DO UPDATE SET
        orchestrator_chat_id     = excluded.orchestrator_chat_id,
        worktree_cwd             = excluded.worktree_cwd,
        branch_name              = excluded.branch_name,
+       base_commit              = excluded.base_commit,
        review_enabled           = excluded.review_enabled,
        epic_link_field_id       = excluded.epic_link_field_id,
        default_worker_agent     = excluded.default_worker_agent,
@@ -5628,12 +5683,17 @@ export function upsertEpicOrchestration(
        max_rounds               = excluded.max_rounds,
        actions_used             = excluded.actions_used,
        max_actions              = excluded.max_actions,
+       plan_locked              = excluded.plan_locked,
+       jira_verified            = excluded.jira_verified,
        state                    = excluded.state,
        active_child_key         = excluded.active_child_key,
        last_reviewer_family     = excluded.last_reviewer_family,
+       last_review_verdict      = excluded.last_review_verdict,
+       max_rounds_hit           = excluded.max_rounds_hit,
        workers_skip_permissions = excluded.workers_skip_permissions,
        reviewer_baseline_head   = excluded.reviewer_baseline_head,
        reviewer_baseline_status = excluded.reviewer_baseline_status,
+       reviewer_baseline_refs   = excluded.reviewer_baseline_refs,
        delivery_id              = excluded.delivery_id,
        error                    = excluded.error,
        updated_at               = excluded.updated_at,
@@ -5690,7 +5750,8 @@ export function readEpicOrchestrationByDeliveryId(
 
 /**
  * Returns every epic orchestration associated with `issueKey`, whether
- * `issueKey` is the epic itself OR one of its child tickets (PA-200 echo rule).
+ * `issueKey` is the epic itself, one of its child tickets, or a key touched by
+ * the orchestrator's Jira MCP calls (PA-200 echo rule).
  */
 export function readEpicOrchestrationsForIssue(
   db: Db,
@@ -5700,10 +5761,11 @@ export function readEpicOrchestrationsForIssue(
     .prepare(
       `SELECT DISTINCT o.* FROM epic_orchestrations o
          LEFT JOIN epic_orchestration_children c ON c.orchestration_id = o.id
-        WHERE o.epic_key = ? OR c.child_key = ?
+         LEFT JOIN epic_orchestration_echo_keys e ON e.orchestration_id = o.id
+        WHERE o.epic_key = ? OR c.child_key = ? OR e.issue_key = ?
         ORDER BY o.updated_at DESC`,
     )
-    .all(issueKey, issueKey) as EpicOrchestrationRow[];
+    .all(issueKey, issueKey, issueKey) as EpicOrchestrationRow[];
 }
 
 export function readLiveEpicOrchestrations(db: Db): EpicOrchestrationRow[] {
@@ -5717,9 +5779,9 @@ export function readLiveEpicOrchestrations(db: Db): EpicOrchestrationRow[] {
 }
 
 /**
- * Most recent `finished_at` across all epic orchestrations covering `issueKey`
- * (either as the epic itself or as a registered child), feeding PA-197 echo
- * grace suppression.
+ * Most recent `finished_at` / `settled_at` across all epic orchestrations and
+ * persisted echo keys covering `issueKey`, surviving child resets on re-run so
+ * PA-197 echo grace windows are never truncated early.
  */
 export function readLastSettledEpicOrchestrationAtForIssue(
   db: Db,
@@ -5727,12 +5789,42 @@ export function readLastSettledEpicOrchestrationAtForIssue(
 ): number | null {
   const row = db
     .prepare(
-      `SELECT MAX(o.finished_at) AS last_at FROM epic_orchestrations o
-         LEFT JOIN epic_orchestration_children c ON c.orchestration_id = o.id
-        WHERE (o.epic_key = ? OR c.child_key = ?) AND o.finished_at IS NOT NULL`,
+      `SELECT MAX(ts) AS last_at FROM (
+         SELECT o.finished_at AS ts FROM epic_orchestrations o
+           LEFT JOIN epic_orchestration_children c ON c.orchestration_id = o.id
+          WHERE (o.epic_key = ? OR c.child_key = ?) AND o.finished_at IS NOT NULL
+         UNION ALL
+         SELECT e.settled_at AS ts FROM epic_orchestration_echo_keys e
+          WHERE e.issue_key = ? AND e.settled_at IS NOT NULL
+       )`,
     )
-    .get(issueKey, issueKey) as { last_at: number | null } | undefined;
+    .get(issueKey, issueKey, issueKey) as { last_at: number | null } | undefined;
   return row?.last_at ?? null;
+}
+
+export function upsertEpicEchoKey(
+  db: Db,
+  orchestrationId: string,
+  issueKey: string,
+  settledAt: number | null = null,
+): void {
+  db.prepare(
+    `INSERT INTO epic_orchestration_echo_keys (orchestration_id, issue_key, settled_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT (orchestration_id, issue_key) DO UPDATE SET
+       settled_at = COALESCE(excluded.settled_at, epic_orchestration_echo_keys.settled_at)`,
+  ).run(orchestrationId, issueKey.trim().toUpperCase(), settledAt);
+}
+
+export function markEpicEchoKeysSettled(
+  db: Db,
+  orchestrationId: string,
+  settledAt: number,
+): void {
+  db.prepare(
+    `UPDATE epic_orchestration_echo_keys SET settled_at = ?
+      WHERE orchestration_id = ?`,
+  ).run(settledAt, orchestrationId);
 }
 
 type EpicOrchestrationPatch = Partial<
@@ -5814,11 +5906,11 @@ export function upsertEpicOrchestrationChild(
     `INSERT INTO epic_orchestration_children (
        id, orchestration_id, child_key, ordinal, summary, depends_on_json, labels_json,
        state, worker_session_id, worker_agent_session_id, worker_agent, worker_model,
-       last_verdict, commits_json, error, created_at, updated_at
+       last_verdict, commits_json, pending_approval, error, created_at, updated_at
      ) VALUES (
        @id, @orchestration_id, @child_key, @ordinal, @summary, @depends_on_json, @labels_json,
        @state, @worker_session_id, @worker_agent_session_id, @worker_agent, @worker_model,
-       @last_verdict, @commits_json, @error, @created_at, @updated_at
+       @last_verdict, @commits_json, @pending_approval, @error, @created_at, @updated_at
      )
      ON CONFLICT (orchestration_id, child_key) DO UPDATE SET
        ordinal                 = excluded.ordinal,
@@ -5832,10 +5924,21 @@ export function upsertEpicOrchestrationChild(
        worker_model            = excluded.worker_model,
        last_verdict            = excluded.last_verdict,
        commits_json            = excluded.commits_json,
+       pending_approval        = excluded.pending_approval,
        error                   = excluded.error,
        updated_at              = excluded.updated_at`,
   ).run(row);
   return readEpicOrchestrationChild(db, row.orchestration_id, row.child_key)!;
+}
+
+export function deleteEpicOrchestrationChild(
+  db: Db,
+  orchestrationId: string,
+  childKey: string,
+): void {
+  db.prepare(
+    'DELETE FROM epic_orchestration_children WHERE orchestration_id = ? AND child_key = ?',
+  ).run(orchestrationId, childKey);
 }
 
 type EpicOrchestrationChildPatch = Partial<

@@ -3330,6 +3330,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         if (deps.plannerChatId && deps.reviewLoop?.isOrchestratorChat(deps.plannerChatId)) {
           return 'Refusing: review-loop orchestration chats may only start coding_agent worker and reviewer subagents, not pocket_agent chats.';
         }
+        if (deps.plannerChatId && deps.epicOrchestration?.isOrchestratorChat(deps.plannerChatId)) {
+          return 'Refusing: epic orchestration chats may only start coding_agent worker and reviewer subagents, not pocket_agent chats.';
+        }
         const workspaceId = String(args.workspaceId ?? '');
         if (!deps.plannerWorkspaces.get(workspaceId)) {
           return `No Pocket Agent workspace found with id ${workspaceId}. Check list_subagents.`;
@@ -3422,12 +3425,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
       }
 
-      // PA-74 / PA-198: Consult RunQueue's occupancy check — refuse if another
-      // session is mid-turn OR a reviewer's post-review git verification is still
-      // holding this working tree.
+      // PA-74 / PA-198 / PA-200: Consult RunQueue's occupancy check — refuse if
+      // another session is mid-turn OR a reviewer's post-review git verification
+      // is still holding this working tree.
       if (
         deps.sessions.busyTreeRoots().includes(treeRoot) ||
-        (deps.reviewLoop?.awaitingReviewerTreeRoots().includes(treeRoot) ?? false)
+        (deps.reviewLoop?.awaitingReviewerTreeRoots().includes(treeRoot) ?? false) ||
+        (deps.epicOrchestration?.awaitingReviewerTreeRoots().includes(treeRoot) ?? false)
       ) {
         return (
           `Working tree "${treeRoot}" is currently busy with another running session. ` +
@@ -3445,7 +3449,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
       }
 
-      const finalAgentId = reviewCheck ? reviewCheck.agent : agentId;
+      const finalAgentId = reviewCheck
+        ? reviewCheck.agent
+        : epicCheck
+          ? epicCheck.agent
+          : agentId;
       const finalModel = orchestrationCheck ? orchestrationCheck.model : requestedModel;
       const finalPromptRaw = orchestrationCheck ? orchestrationCheck.prompt : prompt;
       const finalPromptWithTrailer = finalPromptRaw.includes(SUBAGENT_RESULT_TRAILER)
@@ -3489,7 +3497,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             childKey: epicCheck.childKey,
             sessionId: session.id,
             agentSessionId: session.agentSessionId ?? null,
-            agent: agentId,
+            agent: finalAgentId,
             model: finalModel,
             baseline: epicCheck.baseline,
             reviewerFamily: epicCheck.reviewerFamily,

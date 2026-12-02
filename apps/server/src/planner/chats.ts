@@ -1478,6 +1478,9 @@ export class PlannerChatService {
   attachEpicOrchestrationService(service: EpicOrchestrationService): void {
     this.epicOrchestrations = service;
     this.wireBeforeDeliverCodingSubagent();
+    this.supervisor.setOnCodingSubagentPermissionChange((parentChatId, sessionId, pendingCount) => {
+      service.onWorkerPermissionChange(parentChatId, sessionId, pendingCount);
+    });
   }
 
   private wireBeforeDeliverCodingSubagent(): void {
@@ -4696,14 +4699,18 @@ export class PlannerChatService {
             message: mcpCheck.message,
           };
         }
-      } else {
-        const isJiraMcp =
-          resolved !== null && resolved.tool.name.toLowerCase().startsWith('jira_');
-        if (!isReadOnlyMcp && !isJiraMcp) {
+      } else if (isEpicChat && this.epicOrchestrations) {
+        const mcpCheck = this.epicOrchestrations.checkMcpToolCall(chat.id, {
+          isReadOnlyMcp,
+          resolved,
+          toolArgs: args,
+          enabledTools: this.opts.mcpRegistry.listEnabledTools(chat.workspaceId),
+          resolveToolName: (qn) => this.opts.mcpRegistry.resolveTool(qn)?.tool.name ?? null,
+        });
+        if (!mcpCheck.allowed) {
           return {
             kind: 'unavailable',
-            message:
-              'Refusing: orchestration chats are limited to subagent tools, Jira MCP tools, and read-only tools.',
+            message: mcpCheck.message,
           };
         }
       }

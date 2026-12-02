@@ -23,6 +23,7 @@ import {
   openDatabase,
   readEpicOrchestration,
   readEpicOrchestrationChildren,
+  readWebhookDeliveries,
   readWebhookDelivery,
   type Db,
 } from '../src/db/index.js';
@@ -234,6 +235,26 @@ function toolCallReply(
   ]);
 }
 
+function multiToolCallReply(
+  calls: Array<{ name: string; args: Record<string, unknown>; callId?: string }>,
+): Response {
+  return sseResponse([
+    JSON.stringify({
+      choices: [
+        {
+          delta: {
+            tool_calls: calls.map((c, idx) => ({
+              index: idx,
+              id: c.callId ?? `call_${idx}_${crypto.randomBytes(3).toString('hex')}`,
+              function: { name: c.name, arguments: JSON.stringify(c.args) },
+            })),
+          },
+        },
+      ],
+    }),
+  ]);
+}
+
 interface LlmRequestBody {
   messages: Array<{
     role: string;
@@ -290,7 +311,9 @@ interface RecordedMcpCall {
   args: Record<string, unknown>;
 }
 
-async function startJiraTestMcpServer(): Promise<{
+async function startJiraTestMcpServer(opts?: {
+  searchIssues?: unknown[];
+}): Promise<{
   url: string;
   calls: RecordedMcpCall[];
   close: () => Promise<void>;
@@ -304,12 +327,14 @@ async function startJiraTestMcpServer(): Promise<{
       'jira_search',
       {
         description: 'Search Jira issues with JQL.',
-        inputSchema: { jql: z.string() },
+        inputSchema: { jql: z.string(), fields: z.string().optional() },
         annotations: { readOnlyHint: true },
       },
       async (args) => {
         calls.push({ tool: 'jira_search', args });
-        return { content: [{ type: 'text', text: JSON.stringify({ issues: [] }) }] };
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ issues: opts?.searchIssues ?? [] }) }],
+        };
       },
     );
     server.registerTool(
@@ -340,12 +365,28 @@ async function startJiraTestMcpServer(): Promise<{
       'jira_update_issue',
       {
         description: 'Update fields/labels on a Jira issue.',
-        inputSchema: { issue_key: z.string(), labels: z.array(z.string()).optional() },
+        inputSchema: {
+          issue_key: z.string(),
+          labels: z.array(z.string()).optional(),
+          fields: z.union([z.string(), z.record(z.unknown())]).optional(),
+        },
         annotations: { readOnlyHint: false },
       },
       async (args) => {
         calls.push({ tool: 'jira_update_issue', args });
         return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+      },
+    );
+    server.registerTool(
+      'jira_delete_issue',
+      {
+        description: 'Delete a Jira issue (must be blocked in orchestration chats).',
+        inputSchema: { issue_key: z.string() },
+        annotations: { readOnlyHint: false },
+      },
+      async (args) => {
+        calls.push({ tool: 'jira_delete_issue', args });
+        return { content: [{ type: 'text', text: JSON.stringify({ deleted: true }) }] };
       },
     );
     server.registerTool(
@@ -586,7 +627,9 @@ describe('PA-200 epic orchestration end-to-end', () => {
     reviewers?: Array<{ agent: string; model?: string | null }>;
     createOpenAiCustomProvider?: boolean;
     withMcp?: boolean;
+    mcpSearchIssues?: unknown[];
     excludeActors?: string[];
+    overlapPolicy?: 'skip' | 'allow' | 'queue';
     existingDb?: Db;
     workspace?: { root: string; project: string };
     skipInitGit?: boolean;
@@ -633,7 +676,9 @@ describe('PA-200 epic orchestration end-to-end', () => {
     // Optional MCP server with Jira tools + non-Jira mutating tool
     let mcpRegistryId: string | null = null;
     if (opts.withMcp) {
-      mcpServer = await startJiraTestMcpServer();
+      mcpServer = await startJiraTestMcpServer({
+        ...(opts.mcpSearchIssues ? { searchIssues: opts.mcpSearchIssues } : {}),
+      });
       const regRes = await post(app, '/api/mcp-registries', {
         name: 'Jira',
         transport: 'streamable_http',
@@ -679,7 +724,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
           excludeActors: opts.excludeActors ?? ['Bamboozen'],
           echoGraceSeconds: 120,
         },
-        projectMap: [],
+        projectMap: [{ projectKey: 'PA', cwd: app.projectDir }],
         promptTemplateMap: [],
         epicOrchestration: {
           enabled: true,
@@ -700,7 +745,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
       worktreeMode: 'new-branch',
       skipPermissions: opts.skipPermissions ?? true,
       conversationMode: 'per-issue',
-      overlapPolicy: 'skip',
+      overlapPolicy: opts.overlapPolicy ?? 'skip',
       directoryPolicy: 'queue',
       agentIdentity: 'Bamboozen',
     });
@@ -793,12 +838,49 @@ describe('PA-200 epic orchestration end-to-end', () => {
     });
     expect(bad3.statusCode).toBe(400);
 
+    // Missing excludeActors rejected when epicOrchestration.enabled is true
+    const badNoActors = await post(app, '/api/webhooks', {
+      name: 'Bad Epic No Actors',
+      config: {
+        type: 'jira',
+        filter: {},
+        epicOrchestration: {
+          enabled: true,
+          orchestratorAgent: orchWsId,
+          defaultWorkerAgent: 'claude',
+          reviewers: [],
+        },
+      },
+      cwd: app.projectDir,
+      agent: 'claude',
+    });
+    expect(badNoActors.statusCode).toBe(400);
+
+    // Invalid jiraMcpRegistryId rejected
+    const badReg = await post(app, '/api/webhooks', {
+      name: 'Bad Epic Reg',
+      config: {
+        type: 'jira',
+        filter: { excludeActors: ['Bamboozen'] },
+        epicOrchestration: {
+          enabled: true,
+          orchestratorAgent: orchWsId,
+          defaultWorkerAgent: 'claude',
+          reviewers: [],
+          jiraMcpRegistryId: 'nonexistent-reg',
+        },
+      },
+      cwd: app.projectDir,
+      agent: 'claude',
+    });
+    expect(badReg.statusCode).toBe(400);
+
     // Empty reviewers allowed (for epics without ai-review) and custom epicLinkFieldId persisted
     const good = await post(app, '/api/webhooks', {
       name: 'Good Epic Hook',
       config: {
         type: 'jira',
-        filter: {},
+        filter: { excludeActors: ['Bamboozen'] },
         epicOrchestration: {
           enabled: true,
           orchestratorAgent: orchWsId,
@@ -1032,7 +1114,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(exposedTools).not.toContain('write_file');
     expect(exposedTools).not.toContain('get_review_loop');
     expect(bashBlockedReply).toContain('not available in epic orchestration chats');
-    expect(nonJiraMcpBlockedReply).toContain('limited to subagent tools, Jira MCP tools');
+    expect(nonJiraMcpBlockedReply).toContain('not allowed in epic orchestration chats');
 
     // Verify scaled budget = 3 * (2 + 1) * 2 = 18
     expect(scaledBudgetObserved).toBe(18);
@@ -1055,6 +1137,11 @@ describe('PA-200 epic orchestration end-to-end', () => {
       expect(child.worker_session_id).toBeTruthy();
       expect(JSON.parse(child.commits_json).length).toBeGreaterThanOrEqual(1);
     }
+
+    // Verify "no webhook between steps": exactly ONE webhook delivery row exists!
+    const allDeliveries = readWebhookDeliveries(h.app.db, { webhookId: h.hookId, limit: 20 });
+    expect(allDeliveries).toHaveLength(1);
+    expect(allDeliveries[0]?.id).toBe(deliveryId);
 
     // Verify Jira transitions & final epic label removal
     const transitions = mcpServer!.calls.filter((c) => c.tool === 'jira_transition_issue');
@@ -1816,6 +1903,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
       db1.close();
 
       // ---- Phase 2: reboot on crash snapshot; PA-701 finishes, orchestrator dispatches PA-702 ----
+      const recoveryOrder: string[] = [];
       sdkDecisionForPrompt = ({ prompt }) => {
         if (prompt.includes('Implement PA-702')) {
           return {
@@ -1825,6 +1913,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
               commitFile(cwd, 'pa-702.ts', 'export const p702 = true;\n', '[PA-702] after restart'),
           };
         }
+        recoveryOrder.push('worker_resumed');
         return {
           mode: 'complete',
           text: 'Resumed PA-701 finished.',
@@ -1834,18 +1923,22 @@ describe('PA-200 epic orchestration end-to-end', () => {
       };
 
       let p2Step = 0;
-      let p2Ledger: { worktreeCwd: string; children: Array<{ childKey: string; state: string }> } | null = null;
+      let p2Ledger: {
+        worktreeCwd: string;
+        children: Array<{ childKey: string; state: string; workerSessionId: string | null }>;
+      } | null = null;
       const p2Fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
         const parsed = JSON.parse(String(init?.body ?? '{}')) as LlmRequestBody;
         const lastTool = lastToolContent(parsed);
         if (p2Step === 0) {
+          recoveryOrder.push('orchestrator_woke');
           p2Step = 1;
           return toolCallReply('get_epic_ledger', {});
         }
         if (p2Step === 1 && lastTool) {
           p2Ledger = JSON.parse(lastTool) as {
             worktreeCwd: string;
-            children: Array<{ childKey: string; state: string }>;
+            children: Array<{ childKey: string; state: string; workerSessionId: string | null }>;
           };
           p2Step = 2;
           return toolCallReply('start_subagent_session', {
@@ -1890,9 +1983,16 @@ describe('PA-200 epic orchestration end-to-end', () => {
       const postEpic = readEpicOrchestration(db2, h1.hookId, 'PA-700')!;
       expect(postEpic.state).toBe('completed');
       const postChildren = readEpicOrchestrationChildren(db2, postEpic.id);
-      expect(postChildren.find((c) => c.child_key === 'PA-701')?.state).toBe('in_review');
+      const postPa701 = postChildren.find((c) => c.child_key === 'PA-701')!;
+      expect(postPa701.state).toBe('in_review');
+      // In-place reactivation preserved the exact pre-crash worker session id!
+      expect(postPa701.worker_session_id).toBe(preCrashPa701.worker_session_id);
+      expect(p2Ledger?.children.find((c) => c.childKey === 'PA-701')?.workerSessionId).toBe(
+        preCrashPa701.worker_session_id,
+      );
       expect(postChildren.find((c) => c.child_key === 'PA-702')?.state).toBe('in_review');
-      expect(p2Ledger?.children.find((c) => c.childKey === 'PA-701')?.state).toBe('in_review');
+      // Worker re-activated and finished BEFORE the orchestrator woke!
+      expect(recoveryOrder).toEqual(['worker_resumed', 'orchestrator_woke']);
     } finally {
       for (const app of apps) {
         try {
@@ -1910,5 +2010,726 @@ describe('PA-200 epic orchestration end-to-end', () => {
       }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // Hardening regression tests (PA-200 review rework)
+  // -------------------------------------------------------------------------
+
+  it('blocks back-to-back send_instruction calls in one batch and mid-review send_instruction, and does not grant skip-permissions to the reviewer', async () => {
+    let secondBatchSendReply = '';
+    let midReviewSendReply = '';
+    let workerBypassObserved = false;
+    let reviewerBypassObserved = true;
+    const workerSessions = new Map<string, string>();
+    let releaseReviewer: (() => void) | null = null;
+    let reviewerStartedResolve: (() => void) | null = null;
+    const reviewerStarted = new Promise<void>((r) => {
+      reviewerStartedResolve = r;
+    });
+
+    sdkDecisionForPrompt = ({ prompt, options, record }) => {
+      if (prompt.includes('Review epic PA-810')) {
+        reviewerBypassObserved = options.permissionMode === 'bypassPermissions';
+        releaseReviewer = () =>
+          record.release({
+            isError: false,
+            text: '- PA-811: Complete\n- PA-812: Complete',
+          });
+        reviewerStartedResolve?.();
+        return { mode: 'hang', text: 'Reviewing...' };
+      }
+      if (prompt.includes('Implement PA-811')) {
+        workerBypassObserved = options.permissionMode === 'bypassPermissions';
+        return {
+          mode: 'complete',
+          text: 'Implemented PA-811.',
+          onPrompt: (cwd) =>
+            commitFile(cwd, 'p811.ts', 'export const a = 1;\n', '[PA-811] impl'),
+        };
+      }
+      if (prompt.includes('Implement PA-812')) {
+        return {
+          mode: 'complete',
+          text: 'Implemented PA-812.',
+          onPrompt: (cwd) =>
+            commitFile(cwd, 'p812.ts', 'export const b = 2;\n', '[PA-812] impl'),
+        };
+      }
+      return {
+        mode: 'complete',
+        text: 'Rework done.',
+        onPrompt: (cwd) =>
+          commitFile(cwd, 'p811-fix.ts', 'export const a2 = 2;\n', '[PA-811] rework'),
+      };
+    };
+
+    let step = 0;
+    let worktreeCwd = '';
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      maxRounds: 2,
+      skipPermissions: true,
+      workersInheritSkipPermissions: true,
+      llmHandler: async (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1: {
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [
+                { childKey: 'PA-811', summary: 'Child 1', dependsOn: [], labels: [] },
+                { childKey: 'PA-812', summary: 'Child 2', dependsOn: [], labels: [] },
+              ],
+            });
+          }
+          case 2:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-811',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-811.',
+            });
+          case 3:
+            workerSessions.set('PA-811', (JSON.parse(lastTool!) as { id: string }).id);
+            return textReply('Waiting on PA-811.');
+          case 4:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-812',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-812.',
+            });
+          case 5:
+            workerSessions.set('PA-812', (JSON.parse(lastTool!) as { id: string }).id);
+            return textReply('Waiting on PA-812.');
+          case 6:
+            // Back-to-back send_instruction in ONE tool batch -> 2nd MUST be refused!
+            return multiToolCallReply([
+              {
+                name: 'send_instruction',
+                args: { sessionId: workerSessions.get('PA-811')!, prompt: 'Rework PA-811.' },
+              },
+              {
+                name: 'send_instruction',
+                args: { sessionId: workerSessions.get('PA-812')!, prompt: 'Concurrent rework PA-812.' },
+              },
+            ]);
+          case 7: {
+            const toolMsgs = req.messages.filter((m) => m.role === 'tool').slice(-2);
+            secondBatchSendReply = String(toolMsgs[1]?.content ?? '');
+            return textReply('Waiting on PA-811 rework.');
+          }
+          case 8:
+            // Start hanging reviewer AND immediately attempt send_instruction in the same turn!
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'reviewer',
+              path: worktreeCwd,
+              agent: 'claude', // server ignores this and uses configured cross-family reviewer!
+              prompt: 'Review epic PA-810.',
+            });
+          case 9:
+            await reviewerStarted;
+            return toolCallReply('send_instruction', {
+              sessionId: workerSessions.get('PA-811')!,
+              prompt: 'Sneak edit during review!',
+            });
+          case 10:
+            midReviewSendReply = lastTool ?? '';
+            releaseReviewer?.();
+            return textReply('Waiting on reviewer to finish.');
+          default:
+            return textReply('Epic PA-810 complete.');
+        }
+      },
+    });
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-810',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve', 'ai-review'],
+      }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
+      15_000,
+    );
+
+    expect(secondBatchSendReply).toContain('Only one agent may run in the epic worktree at a time');
+    expect(midReviewSendReply).toContain('Only one agent may run in the epic worktree at a time');
+    expect(workerBypassObserved).toBe(true);
+    expect(reviewerBypassObserved).toBe(false);
+
+    // Server selected the configured cross-family reviewer even though the model asked for `claude`!
+    const epicRow = readEpicOrchestration(h.app.db, h.hookId, 'PA-810')!;
+    expect(epicRow.reviewer_agent).toBe(h.openaiProviderId);
+    expect(epicRow.last_reviewer_family).toBe('openai');
+  });
+
+  it('prevents the model from clearing agent-ready, forging dependency states, omitting dependencies, or inflating the action budget', async () => {
+    const replies: Record<string, string> = {};
+    let initialMaxActions = 0;
+    let afterInflateMaxActions = 0;
+    let afterShrinkMaxActions = 0;
+
+    let step = 0;
+    let worktreeCwd = '';
+    const h = await setupHarness({
+      maxRounds: 2,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1: {
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            // Initial plan: PA-821 (agent-ready), PA-822 (depends on missing PA-899), PA-823 (pending), PA-824 (pending)
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [
+                { childKey: 'PA-821', labels: ['agent-ready'], state: 'pending' },
+                { childKey: 'PA-822', dependsOn: ['PA-899'], labels: [] },
+                { childKey: 'PA-823', labels: [] },
+                { childKey: 'PA-824', labels: [] },
+              ],
+            });
+          }
+          case 2: {
+            initialMaxActions = (JSON.parse(lastTool!) as { maxActions: number }).maxActions;
+            // 1. Try clearing agent-ready via childUpdates -> MUST fail!
+            return toolCallReply('update_epic_ledger', {
+              childUpdates: [{ childKey: 'PA-821', labels: [], state: 'pending' }],
+            });
+          }
+          case 3:
+            replies.clearAgentReady = lastTool ?? '';
+            // 2. Try clearing agent-ready via setPlan AND inflating budget with 5 extra fake children -> budget stays frozen & PA-821 stays skipped_agent_ready!
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [
+                { childKey: 'PA-821', labels: [], state: 'pending' },
+                { childKey: 'PA-822', dependsOn: ['PA-899'], labels: [] },
+                { childKey: 'PA-823', labels: [] },
+                { childKey: 'PA-824', labels: [] },
+                { childKey: 'PA-825', labels: [] },
+                { childKey: 'PA-826', labels: [] },
+                { childKey: 'PA-827', labels: [] },
+              ],
+            });
+          case 4: {
+            const parsed = JSON.parse(lastTool!) as {
+              maxActions: number;
+              children: Array<{ childKey: string; state: string }>;
+            };
+            afterInflateMaxActions = parsed.maxActions;
+            replies.pa821AfterReplan =
+              parsed.children.find((c) => c.childKey === 'PA-821')?.state ?? '';
+            // 3. Try adding a cross-project key -> MUST fail!
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [{ childKey: 'OTHER-1', labels: [] }],
+            });
+          }
+          case 5:
+            replies.crossProject = lastTool ?? '';
+            // 4. Try forging PA-823 to in_review or complete without running a worker -> MUST fail!
+            return toolCallReply('update_epic_ledger', {
+              childUpdates: [{ childKey: 'PA-823', state: 'in_review' }],
+            });
+          case 6:
+            replies.forgeInReview = lastTool ?? '';
+            return toolCallReply('update_epic_ledger', {
+              childUpdates: [{ childKey: 'PA-823', state: 'complete' }],
+            });
+          case 7:
+            replies.forgeComplete = lastTool ?? '';
+            // 5. Try dispatching PA-822 whose dependency PA-899 is missing from ledger -> MUST fail!
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-822',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-822.',
+            });
+          case 8:
+            replies.missingDep = lastTool ?? '';
+            // 6. Drop unstarted pending children PA-824..PA-827 -> deleted from DB and budget shrinks!
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [
+                { childKey: 'PA-821', labels: ['agent-ready'] },
+                { childKey: 'PA-822', dependsOn: ['PA-899'], labels: [] },
+                { childKey: 'PA-823', labels: [] },
+              ],
+            });
+          case 9: {
+            afterShrinkMaxActions = (JSON.parse(lastTool!) as { maxActions: number }).maxActions;
+            return textReply('All guard checks exercised.');
+          }
+          default:
+            return textReply('Done.');
+        }
+      },
+    });
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-820', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
+      15_000,
+    );
+
+    // Initial dispatchable = 3 (PA-822, PA-823, PA-824) => 3 * (2 + 1) * 2 = 18
+    expect(initialMaxActions).toBe(18);
+    // Re-calling setPlan with 6 dispatchable children NEVER inflates budget above 18!
+    expect(afterInflateMaxActions).toBe(18);
+    // Dropping unstarted children shrinks budget to 2 * (2 + 1) * 2 = 12 and deletes dropped rows!
+    expect(afterShrinkMaxActions).toBe(12);
+    expect(replies.pa821AfterReplan).toBe('skipped_agent_ready');
+    expect(replies.clearAgentReady).toContain('skipped_agent_ready is terminal');
+    expect(replies.crossProject).toContain('does not belong to epic project "PA"');
+    expect(replies.forgeInReview).toContain('server-owned');
+    expect(replies.forgeComplete).toContain('worker has not completed');
+    expect(replies.missingDep).toContain('missing from the epic ledger');
+
+    const epicRow = readEpicOrchestration(h.app.db, h.hookId, 'PA-820')!;
+    const remainingKeys = readEpicOrchestrationChildren(h.app.db, epicRow.id).map((c) => c.child_key);
+    expect(remainingKeys).toEqual(['PA-821', 'PA-822', 'PA-823']);
+  });
+
+  it('skips and forwards a second approved Epic delivery under overlapPolicy=allow during a live epic without resetting children or counters', async () => {
+    let workerStartedResolve: (() => void) | null = null;
+    const workerStarted = new Promise<void>((r) => {
+      workerStartedResolve = r;
+    });
+    let releaseWorker: (() => void) | null = null;
+    let sawForwardedComment = false;
+
+    sdkDecisionForPrompt = ({ record }) => {
+      releaseWorker = () => record.release({ isError: false, text: 'PA-831 finished.' });
+      workerStartedResolve?.();
+      return { mode: 'hang', text: 'Working on PA-831...' };
+    };
+
+    let step = 0;
+    let worktreeCwd = '';
+    const h = await setupHarness({
+      overlapPolicy: 'allow',
+      maxRounds: 2,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        const allUserText = req.messages
+          .filter((m) => m.role === 'user')
+          .map((m) => String(m.content ?? ''))
+          .join('\n');
+        if (allUserText.includes('Please also check dark mode')) {
+          sawForwardedComment = true;
+        }
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1:
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [{ childKey: 'PA-831', summary: 'Child 1', dependsOn: [], labels: [] }],
+            });
+          case 2:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-831',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-831.',
+            });
+          case 3:
+            return textReply('Waiting on PA-831.');
+          default:
+            return textReply('Epic PA-830 complete.');
+        }
+      },
+    });
+
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-830',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+      }),
+    );
+    const deliveryId1 = d1.json().deliveryId as string;
+
+    await workerStarted;
+
+    // Second approved Epic delivery arrives under overlapPolicy='allow' while PA-830 is live!
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-830',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+        commentBody: 'Please also check dark mode.',
+      }),
+    );
+    expect(d2.json().status, JSON.stringify(d2.json())).toBe('skipped');
+    expect(String(d2.json().reason)).toContain('forwarded human update');
+
+    // Also verify the same guard holds under overlapPolicy='queue'!
+    h.app.db.prepare('UPDATE webhooks SET overlap_policy = ? WHERE id = ?').run('queue', h.hookId);
+    const d3 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-830',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+        commentBody: 'Also check keyboard navigation.',
+      }),
+    );
+    expect(d3.json().status, JSON.stringify(d3.json())).toBe('skipped');
+    expect(String(d3.json().reason)).toContain('forwarded human update');
+
+    // Live epic's children, actions_used, and delivery_id MUST remain intact!
+    const midEpic = readEpicOrchestration(h.app.db, h.hookId, 'PA-830')!;
+    expect(midEpic.delivery_id).toBe(deliveryId1);
+    expect(midEpic.actions_used).toBe(1);
+    expect(readEpicOrchestrationChildren(h.app.db, midEpic.id)).toHaveLength(1);
+
+    releaseWorker?.();
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId1)?.status === 'succeeded',
+      15_000,
+    );
+    expect(sawForwardedComment).toBe(true);
+  });
+
+  it('prefetches authoritative children/labels/blockers from Jira MCP on the server, blocks pocket_agent spawns and disallowed Jira tools, and suppresses pre-setPlan child echoes', async () => {
+    let pocketSpawnReply = '';
+    let deleteIssueReply = '';
+    let nonLabelUpdateReply = '';
+    let prefetchedLedger: {
+      jiraVerified: boolean;
+      planLocked: boolean;
+      maxActions: number;
+      children: Array<{ childKey: string; state: string; dependsOn: string[] }>;
+    } | null = null;
+
+    let step = 0;
+    const h = await setupHarness({
+      withMcp: true,
+      maxRounds: 2,
+      mcpSearchIssues: [
+        {
+          key: 'PA-841',
+          fields: { summary: 'Already done', status: { name: 'Done' }, labels: [], issuelinks: [] },
+        },
+        {
+          key: 'PA-842',
+          fields: {
+            summary: 'Has agent-ready',
+            status: { name: 'To Do' },
+            labels: ['agent-ready'],
+            issuelinks: [],
+          },
+        },
+        {
+          key: 'PA-843',
+          fields: {
+            summary: 'Blocked by PA-841',
+            status: { name: 'To Do' },
+            labels: [],
+            issuelinks: [
+              { type: { inward: 'is blocked by', outward: 'blocks' }, inwardIssue: { key: 'PA-841' } },
+            ],
+          },
+        },
+      ],
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        const deleteIssue = mcpQualifiedToolName(h.mcpRegistryId!, 'jira_delete_issue');
+        const updateIssue = mcpQualifiedToolName(h.mcpRegistryId!, 'jira_update_issue');
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1:
+            prefetchedLedger = JSON.parse(lastTool!) as typeof prefetchedLedger;
+            // Attempt pocket_agent spawn -> MUST be refused!
+            return toolCallReply('start_subagent_session', {
+              kind: 'pocket_agent',
+              workspaceId: h.orchestratorWsId,
+              prompt: 'Spawn full-tool child!',
+            });
+          case 2:
+            pocketSpawnReply = lastTool ?? '';
+            // Attempt jira_delete_issue -> MUST be refused!
+            return toolCallReply(CALL_MCP_TOOL_NAME, {
+              tool: deleteIssue,
+              arguments: { issue_key: 'PA-843' },
+            });
+          case 3:
+            deleteIssueReply = lastTool ?? '';
+            // Attempt jira_update_issue modifying summary -> MUST be refused!
+            return toolCallReply(CALL_MCP_TOOL_NAME, {
+              tool: updateIssue,
+              arguments: { issue_key: 'PA-843', fields: { summary: 'Hijacked' } },
+            });
+          case 4: {
+            nonLabelUpdateReply = lastTool ?? '';
+            // Touch an unregistered same-project child via Jira MCP (pre-setPlan echo coverage)
+            const addComment = mcpQualifiedToolName(h.mcpRegistryId!, 'jira_add_comment');
+            return toolCallReply(CALL_MCP_TOOL_NAME, {
+              tool: addComment,
+              arguments: { issue_key: 'PA-849', body: 'Pre-plan touch' },
+            });
+          }
+          case 5:
+            return textReply('Verified prefetch, MCP allowlist, and pre-setPlan echo key.');
+          default:
+            return textReply('Done.');
+        }
+      },
+    });
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-840', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
+      15_000,
+    );
+
+    expect(prefetchedLedger?.jiraVerified).toBe(true);
+    expect(prefetchedLedger?.planLocked).toBe(true);
+    // 1 dispatchable child (PA-843) -> 1 * (2 + 1) * 2 = 6
+    expect(prefetchedLedger?.maxActions).toBe(6);
+    expect(prefetchedLedger?.children.find((c) => c.childKey === 'PA-841')?.state).toBe('skipped_done');
+    expect(prefetchedLedger?.children.find((c) => c.childKey === 'PA-842')?.state).toBe(
+      'skipped_agent_ready',
+    );
+    expect(prefetchedLedger?.children.find((c) => c.childKey === 'PA-843')?.dependsOn).toEqual([
+      'PA-841',
+    ]);
+    expect(pocketSpawnReply).toContain('not pocket_agent chats');
+    expect(deleteIssueReply).toContain('not allowed in epic orchestration chats');
+    expect(nonLabelUpdateReply).toContain('may only update "labels"');
+
+    // Pre-setPlan / MCP-touched child echo from excludeActors MUST be suppressed!
+    const prePlanEcho = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-849',
+        issueType: 'Task',
+        labels: ['agent-ready'],
+        actor: 'Bamboozen',
+      }),
+    );
+    expect(prePlanEcho.json().status).toBe('filtered');
+    expect(String(prePlanEcho.json().reason)).toContain('echo');
+  });
+
+  it('scopes commit detection strictly to the epic branch, marks isError turns as failed, surfaces parked approvals, and fails remote-host epics explicitly', async () => {
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Implement PA-851')) {
+        return {
+          mode: 'complete',
+          text: 'Committed on epic branch.',
+          onPrompt: (cwd) =>
+            commitFile(cwd, 'epic-851.ts', 'export const v = 2;\n', '[PA-851] epic branch commit'),
+        };
+      }
+      if (prompt.includes('Implement PA-852')) {
+        // Normal turn completion with isError: true MUST mark child failed, NOT in_review!
+        return { mode: 'complete', isError: true, text: 'Test suite failed with exit code 1.' };
+      }
+      return { mode: 'complete', text: 'Done.' };
+    };
+
+    let step = 0;
+    let worktreeCwd = '';
+    const h = await setupHarness({
+      maxRounds: 2,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1:
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [
+                { childKey: 'PA-851', summary: 'Branch commit test', dependsOn: [], labels: [] },
+                { childKey: 'PA-852', summary: 'isError turn test', dependsOn: [], labels: [] },
+              ],
+            });
+          case 2:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-851',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-851.',
+            });
+          case 3:
+            return textReply('Waiting on PA-851.');
+          case 4:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-852',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-852.',
+            });
+          case 5:
+            return textReply('Waiting on PA-852.');
+          default:
+            return textReply('Done with PA-850.');
+        }
+      },
+    });
+
+    // Commit an OLD commit on `main` carrying `[PA-851]` BEFORE the epic branches!
+    commitFile(h.app.projectDir, 'old-main.ts', 'export const old = 1;\n', '[PA-851] old commit on main');
+    const oldMainSha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: h.app.projectDir,
+      encoding: 'utf8',
+    }).trim();
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-850', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
+      15_000,
+    );
+
+    const epicRow = readEpicOrchestration(h.app.db, h.hookId, 'PA-850')!;
+    const children = readEpicOrchestrationChildren(h.app.db, epicRow.id);
+    const pa851 = children.find((c) => c.child_key === 'PA-851')!;
+    const pa852 = children.find((c) => c.child_key === 'PA-852')!;
+
+    // Only the epic branch commit is attributed to PA-851 (NOT the old commit on main)!
+    const pa851Commits = JSON.parse(pa851.commits_json) as string[];
+    expect(pa851Commits).toHaveLength(1);
+    expect(pa851Commits[0]).not.toBe(oldMainSha);
+
+    // isError: true turn marks PA-852 failed, NOT in_review!
+    expect(pa852.state).toBe('failed');
+
+    // Directly test parked-approval notification & ledger surfacing
+    h.app.context.epicOrchestrations.openOrResetOrchestration({
+      hook: h.app.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(h.hookId) as never,
+      epicConfig: {
+        enabled: true,
+        reviewTriggerLabel: 'ai-review',
+        orchestratorAgent: h.orchestratorWsId,
+        defaultWorkerAgent: 'claude',
+        reviewers: [],
+        maxRounds: 2,
+        workersInheritSkipPermissions: false,
+        epicLinkFieldId: 'parent',
+      },
+      epicKey: 'PA-859',
+      orchestratorChatId: epicRow.orchestrator_chat_id,
+      worktreeCwd: epicRow.worktree_cwd,
+      branchName: 'epic/pa-859',
+      baseCommit: epicRow.base_commit,
+      reviewEnabled: false,
+      defaultWorkerAgent: 'claude',
+      defaultWorkerModel: null,
+      deliveryId: 'synthetic-approval-delivery',
+    });
+    h.app.context.epicOrchestrations.updateLedgerFromTool(epicRow.orchestrator_chat_id, {
+      setPlan: [{ childKey: 'PA-860', summary: 'Approval test', dependsOn: [], labels: [] }],
+    });
+    h.app.context.epicOrchestrations.afterStartCodingSubagent(epicRow.orchestrator_chat_id, {
+      effectiveRole: 'worker',
+      childKey: 'PA-860',
+      sessionId: 'sess-parked-860',
+      agentSessionId: null,
+      agent: 'claude',
+      model: null,
+      baseline: null,
+      reviewerFamily: null,
+    });
+    h.app.context.epicOrchestrations.onWorkerPermissionChange(
+      epicRow.orchestrator_chat_id,
+      'sess-parked-860',
+      1,
+    );
+    const ledgerWithApproval = h.app.context.epicOrchestrations.getLedgerForChat(
+      epicRow.orchestrator_chat_id,
+    )!;
+    expect(ledgerWithApproval.children[0]?.pendingApproval).toBe(true);
+    expect(
+      h.pushEvents.some((p) => p.body.includes('PA-859 / PA-860') && p.body.includes('tool approval')),
+    ).toBe(true);
+
+    // Approved Epic with missing orchestrator fails explicitly instead of falling through to standard coding run
+    h.app.db
+      .prepare('UPDATE webhooks SET epic_orchestration_json = ? WHERE id = ?')
+      .run(
+        JSON.stringify({
+          enabled: true,
+          reviewTriggerLabel: 'ai-review',
+          orchestratorAgent: null,
+          defaultWorkerAgent: 'claude',
+          reviewers: [],
+          maxRounds: 2,
+          workersInheritSkipPermissions: false,
+          epicLinkFieldId: 'parent',
+        }),
+        h.hookId,
+      );
+    const beforeSdkCalls = sdkCallRecords.length;
+    const badEpicRes = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-890', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    expect(badEpicRes.json().status).toBe('failed');
+    expect(String(badEpicRes.json().reason)).toContain('orchestrator Pocket Agent');
+    // Must NOT have fallen through to a standard coding agent!
+    expect(sdkCallRecords.length).toBe(beforeSdkCalls);
   });
 });

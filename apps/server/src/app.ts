@@ -838,6 +838,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     customClaudeProviders,
     plannerWorkspaces,
     plannerChats,
+    mcpRegistry,
     push,
     logger: app.log,
   });

@@ -34,15 +34,27 @@ export interface SubagentSupervisorDeps {
   /** PA-199: check whether a planner chat still exists before delivering/rebuilding. */
   hasPlannerChat?: (chatId: string) => boolean;
   /**
-   * PA-198: optional pre-delivery hook for coding subagent completions (used by
-   * `ReviewLoopService` to verify the worktree stayed read-only after a reviewer
-   * finishes and to ensure same-model-family warnings are present).
+   * PA-198 / PA-200: optional pre-delivery hook for coding subagent completions
+   * (used by `ReviewLoopService` and `EpicOrchestrationService` to verify the
+   * worktree stayed read-only after a reviewer finishes, detect `isError` turns,
+   * and ensure same-model-family warnings are present).
    */
   onBeforeDeliverCodingSubagent?: (
     parentChatId: string,
     sessionId: string,
-    outcome: { status: string; summary: string },
+    outcome: { status: string; summary: string; isError?: boolean },
   ) => Promise<{ allowDelivery: boolean; summary?: string }>;
+  /**
+   * PA-200: optional callback notified when a coding subagent enters or clears
+   * a pending human approval state so epic orchestration can surface it in the
+   * ledger and send a push notification without cancelling or timing out the
+   * approval.
+   */
+  onCodingSubagentPermissionChange?: (
+    parentChatId: string,
+    sessionId: string,
+    pendingCount: number,
+  ) => void;
   logger?: { warn: (o: unknown, m?: string) => void; info?: (o: unknown, m?: string) => void };
 }
 
@@ -85,6 +97,9 @@ export class SubagentSupervisor {
    */
   private readonly deliveredToParentKeys = new Set<string>();
   private beforeDeliverCodingSubagent: SubagentSupervisorDeps['onBeforeDeliverCodingSubagent'] | undefined;
+  private codingSubagentPermissionChange:
+    | SubagentSupervisorDeps['onCodingSubagentPermissionChange']
+    | undefined;
   private readonly unsubTurnComplete: () => void;
   private readonly unsubPermissionChange: () => void;
   private readonly unsubTerminated: () => void;
@@ -92,6 +107,7 @@ export class SubagentSupervisor {
 
   constructor(private readonly deps: SubagentSupervisorDeps) {
     this.beforeDeliverCodingSubagent = deps.onBeforeDeliverCodingSubagent;
+    this.codingSubagentPermissionChange = deps.onCodingSubagentPermissionChange;
     this.unsubTurnComplete = deps.sessions.onSessionTurnComplete((sessionId) => {
       void this.onCodingSessionTurnComplete(sessionId);
     });
@@ -154,6 +170,13 @@ export class SubagentSupervisor {
     hook: SubagentSupervisorDeps['onBeforeDeliverCodingSubagent'],
   ): void {
     this.beforeDeliverCodingSubagent = hook;
+  }
+
+  /** PA-200: wire coding-subagent pending-approval listener after construction. */
+  setOnCodingSubagentPermissionChange(
+    hook: SubagentSupervisorDeps['onCodingSubagentPermissionChange'],
+  ): void {
+    this.codingSubagentPermissionChange = hook;
   }
 
   private suppressDelivery(kind: 'coding_agent' | 'pocket_agent', subagentId: string): void {
@@ -361,13 +384,14 @@ export class SubagentSupervisor {
           );
           continue;
         }
-        let summary = await this.readCodingSubagentSummary(watch.subagent_id);
+        const turnOutcome = await this.readCodingSubagentTurnOutcome(watch.subagent_id);
+        let summary = turnOutcome.summary;
         const status: SubagentChatStatus['status'] = isTerminalStatus(info.status) ? 'exited' : 'idle';
         if (this.beforeDeliverCodingSubagent) {
           const check = await this.beforeDeliverCodingSubagent(
             watch.parent_chat_id,
             watch.subagent_id,
-            { status, summary },
+            { status, summary, isError: turnOutcome.isError },
           );
           if (!check.allowDelivery) {
             this.suppressDelivery('coding_agent', watch.subagent_id);
@@ -523,13 +547,15 @@ export class SubagentSupervisor {
     this.disposers.delete(`coding:${sessionId}`);
 
     try {
-      let summary = await this.readCodingSubagentSummary(sessionId);
+      const turnOutcome = await this.readCodingSubagentTurnOutcome(sessionId);
+      let summary = turnOutcome.summary;
       const info = this.deps.sessions.find(sessionId);
       const status: SubagentChatStatus['status'] = info && isTerminalStatus(info.status) ? 'exited' : 'idle';
       if (this.beforeDeliverCodingSubagent) {
         const check = await this.beforeDeliverCodingSubagent(parentChatId, sessionId, {
           status,
           summary,
+          isError: turnOutcome.isError,
         });
         if (!check.allowDelivery) {
           if ((this.watchGeneration.get(key) ?? 0) === gen) {
@@ -593,6 +619,7 @@ export class SubagentSupervisor {
         });
       }
     }
+    this.codingSubagentPermissionChange?.(parentChatId, sessionId, pendingCount);
   }
 
   private onCodingSessionTerminated(sessionId: string): void {
@@ -649,24 +676,45 @@ export class SubagentSupervisor {
     }
   }
 
-  private async readCodingSubagentSummary(sessionId: string): Promise<string> {
+  private async readCodingSubagentTurnOutcome(
+    sessionId: string,
+  ): Promise<{ summary: string; isError: boolean }> {
     try {
       const live = this.deps.sessions.get(sessionId);
       if (live) {
         if (live.transport === 'terminal') {
           const raw = live.buffer.replayAfter(0).data;
           const text = stripAnsi(raw).trim();
-          return text.length === 0 ? '(terminal output)' : truncateTail(text, 20_000);
+          return {
+            summary: text.length === 0 ? '(terminal output)' : truncateTail(text, 20_000),
+            isError: false,
+          };
         }
         const buffered = live.buffer.replayAfter(0).events.map((e) => e.event);
         const { events: priorEvents } = await readSessionHistory(this.deps.historyDeps, sessionId);
         const allEvents = [...priorEvents, ...buffered];
-        return lastMessageSummary(allEvents);
+        return {
+          summary: lastMessageSummary(allEvents),
+          isError: lastTurnCompletedWithError(allEvents),
+        };
       }
       const { events } = await readSessionHistory(this.deps.historyDeps, sessionId);
-      return lastMessageSummary(events);
+      return {
+        summary: lastMessageSummary(events),
+        isError: lastTurnCompletedWithError(events),
+      };
     } catch {
-      return '(subagent output unavailable)';
+      return { summary: '(subagent output unavailable)', isError: false };
     }
   }
+}
+
+function lastTurnCompletedWithError(events: readonly AgentEvent[]): boolean {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev?.kind === 'turn_complete') {
+      return ev.isError === true;
+    }
+  }
+  return false;
 }

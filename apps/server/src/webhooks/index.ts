@@ -110,6 +110,7 @@ import {
 } from './review-loop.js';
 import {
   buildEpicOrchestratorPrompt,
+  captureWorktreeHead,
   mintEpicBranchName,
   parseEpicOrchestrationConfig,
   shouldEngageEpicOrchestration,
@@ -437,6 +438,7 @@ interface FrozenRun {
           defaultWorkerModel: string | null;
           worktreeCwd: string;
           branchName: string;
+          baseCommit: string | null;
           reviewEnabled: boolean;
           title: string;
           skipPermissions: boolean;
@@ -515,6 +517,7 @@ export class WebhookService {
         ...opts.sessions.busyTreeRoots(),
         ...this.pendingTreeRootsProvider(),
         ...(opts.reviewLoops?.awaitingReviewerTreeRoots() ?? []),
+        ...(opts.epicOrchestrations?.awaitingReviewerTreeRoots() ?? []),
       ],
       ...(opts.logger !== undefined ? { logger: opts.logger } : {}),
     });
@@ -527,6 +530,9 @@ export class WebhookService {
     });
     opts.epicOrchestrations?.setDeliverySettler((deliveryId, webhookId, status, error) => {
       this.settleDelivery(deliveryId, webhookId, status, error);
+    });
+    opts.epicOrchestrations?.setReviewerTreeReleasedHandler(() => {
+      this.queue.pump();
     });
   }
 
@@ -1009,6 +1015,27 @@ export class WebhookService {
     const subjectKey = subjectKeyOf(type, facts);
     const conversationKey = hook.conversation_mode === 'per-issue' ? subjectKey : `hook:${hook.id}`;
 
+    // PA-200: A second delivery for an epic with a live orchestration must NEVER
+    // reset its children, caps, or rebind `delivery_id`, regardless of
+    // `overlapPolicy` (`skip` / `allow` / `queue`). Forward the human event
+    // into the live epic orchestrator's durable prompt queue and skip.
+    if (
+      type === 'jira' &&
+      this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(hook.id, subjectKey)
+    ) {
+      const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
+        hook.id,
+        subjectKey,
+        facts as JiraEventFacts,
+        payload,
+      );
+      const reason = forwarded
+        ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
+        : `An epic orchestration for ${subjectKey} is already in progress.`;
+      this.closeDelivery(hook, deliveryId, 'skipped', reason);
+      return accepted('skipped', deliveryId, reason);
+    }
+
     // PA-198: A second delivery for a ticket with a live review loop must NEVER
     // reset the loop's caps, rebind `delivery_id`, or collide with its busy
     // orchestrator — regardless of `overlapPolicy` (`skip` / `allow` / `queue`).
@@ -1046,13 +1073,13 @@ export class WebhookService {
     }
 
     // 7a. PA-200: Epic orchestration mode (applied to the Epic issue type).
-    //     Engages ONLY for local Jira Epic deliveries carrying `agent-ready`
-    //     and implementation approval. Before approval, falls through to the
-    //     standard Epic planning template unchanged. Checked BEFORE PA-198
-    //     `reviewLoop` so an approved Epic with `ai-review` enters epic
-    //     orchestration rather than single-ticket review-loop mode.
+    //     Engages for approved Jira Epic deliveries carrying `agent-ready`
+    //     whenever `epicOrchestration.enabled` is true — checked BEFORE PA-198
+    //     `reviewLoop` AND before checking `route.hostId` so an approved Epic
+    //     routed to a remote host or missing an orchestrator fails explicitly
+    //     rather than falling through to PA-198 or a standard coding run.
     const epicMatch =
-      type === 'jira' && (route.hostId ?? null) === null && this.opts.epicOrchestrations
+      type === 'jira' && this.opts.epicOrchestrations
         ? shouldEngageEpicOrchestration(
             hook,
             facts as JiraEventFacts,
@@ -1695,10 +1722,31 @@ export class WebhookService {
       };
     };
 
+    if ((route.hostId ?? null) !== null) {
+      return fail(
+        'Epic orchestration is not supported for remote hosts; move the project mapping to this server or disable epic orchestration.',
+      );
+    }
+
+    const epicKey = facts.issueKey;
+    if (epicOrchestrations.hasLiveOrchestrationForWebhookIssue(hook.id, epicKey)) {
+      const forwarded = epicOrchestrations.forwardHumanEventToLiveEpic(
+        hook.id,
+        epicKey,
+        facts,
+        payload,
+      );
+      const reason = forwarded
+        ? `An epic orchestration for ${epicKey} is already in progress; forwarded human update to the orchestrator.`
+        : `An epic orchestration for ${epicKey} is already in progress.`;
+      this.closeDelivery(hook, deliveryId, 'skipped', reason);
+      return accepted('skipped', deliveryId, reason);
+    }
+
     const rawOrch = (epicConfig.orchestratorAgent ?? '').trim();
     const orchestratorWorkspaceId = parsePocketAgentId(rawOrch) ?? rawOrch;
     if (!orchestratorWorkspaceId || !this.opts.plannerWorkspaces.get(orchestratorWorkspaceId)) {
-      return fail('Epic orchestration orchestrator Pocket Agent no longer exists.');
+      return fail('Epic orchestration orchestrator Pocket Agent is missing or no longer exists.');
     }
 
     const defaultWorkerAgent =
@@ -1726,12 +1774,12 @@ export class WebhookService {
       );
     }
 
-    const epicKey = facts.issueKey;
     const branchName = mintEpicBranchName(epicKey);
     const existingEpic = readEpicOrchestration(this.db, hook.id, epicKey);
 
     let worktreeCwd: string | null = null;
     let effectiveBranchName = branchName;
+    let baseCommit: string | null = null;
 
     // 1. Reuse the epic's previous worktree if it still exists inside `route.cwd`.
     if (
@@ -1741,6 +1789,7 @@ export class WebhookService {
       try {
         worktreeCwd = await this.opts.workspaces.resolveWorkspacePath(existingEpic.worktree_cwd);
         effectiveBranchName = existingEpic.branch_name || branchName;
+        baseCommit = existingEpic.base_commit ?? (await captureWorktreeHead(worktreeCwd));
       } catch {
         // Previous worktree was deleted; recreate below.
       }
@@ -1764,6 +1813,7 @@ export class WebhookService {
         });
         worktreeCwd = created.cwd;
         effectiveBranchName = created.branch;
+        baseCommit = await captureWorktreeHead(worktreeCwd);
       } catch (err) {
         if (err instanceof WorktreeError) {
           return fail(`Could not create epic worktree: ${err.message}`);
@@ -1819,6 +1869,7 @@ export class WebhookService {
           defaultWorkerModel,
           worktreeCwd,
           branchName: effectiveBranchName,
+          baseCommit,
           reviewEnabled,
           title,
           skipPermissions: hook.skip_permissions === 1,
@@ -1931,17 +1982,34 @@ export class WebhookService {
     // Write the `epic_orchestrations` ledger row BEFORE starting the turn so
     // `toolsFor` exposes `get_epic_ledger` / `update_epic_ledger` and restricts
     // the tool subset immediately.
-    epicOrchestrations.openOrResetOrchestration({
-      hook,
-      epicConfig: run.epicConfig,
+    let opened;
+    try {
+      opened = epicOrchestrations.openOrResetOrchestration({
+        hook,
+        epicConfig: run.epicConfig,
+        epicKey: frozen.subjectKey,
+        orchestratorChatId: chat.id,
+        worktreeCwd: run.worktreeCwd,
+        branchName: run.branchName,
+        baseCommit: run.baseCommit,
+        reviewEnabled: run.reviewEnabled,
+        defaultWorkerAgent: run.defaultWorkerAgent,
+        defaultWorkerModel: run.defaultWorkerModel,
+        deliveryId,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return fail(msg);
+    }
+
+    // Server-side Jira child prefetch (when Jira MCP is available) populates
+    // authoritative child keys, `agent-ready` labels, `Done` statuses, and
+    // `"is blocked by"` links BEFORE Turn 1 begins.
+    await epicOrchestrations.prefetchChildrenFromJira({
+      orchestrationId: opened.id,
+      orchestratorWorkspaceId: run.orchestratorWorkspaceId,
       epicKey: frozen.subjectKey,
-      orchestratorChatId: chat.id,
-      worktreeCwd: run.worktreeCwd,
-      branchName: run.branchName,
-      reviewEnabled: run.reviewEnabled,
-      defaultWorkerAgent: run.defaultWorkerAgent,
-      defaultWorkerModel: run.defaultWorkerModel,
-      deliveryId,
+      epicConfig: run.epicConfig,
     });
 
     updateWebhookDelivery(this.db, deliveryId, {
@@ -1973,6 +2041,10 @@ export class WebhookService {
       first = await turn.next();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof PlannerChatError && err.code === 'busy') {
+        // Never kill an already-busy live epic orchestration on a busy collision.
+        return fail(msg);
+      }
       epicOrchestrations.onOrchestratorChatFailed(chatId, msg);
       return { started: false, sessionId: null, plannerChatId: chatId, error: msg };
     }

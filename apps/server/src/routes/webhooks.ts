@@ -31,6 +31,7 @@ import type { McpRegistryService } from '../planner/mcp/registry-service.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import { unattendedPlannerModelProblem } from '../planner/store.js';
 import { parseReviewLoopConfig } from '../webhooks/review-loop.js';
+import { parseEpicOrchestrationConfig } from '../webhooks/epic-orchestration.js';
 import type { WebhookRoutingStore } from '../webhooks/routing-store.js';
 import { auditConfigChange, structuredAgentProblem, webhookAgentProblem } from './shared.js';
 import { webhookDeliveryRoutes } from './webhook-delivery.js';
@@ -281,13 +282,20 @@ export async function resolveWebhookUpdatePatch(
       if ('reviewLoop' in body.config) {
         reviewLoop = body.config.reviewLoop ?? null;
       }
-      if ('epicOrchestration' in body.config) {
+      const effectiveEpicOrch =
+        'epicOrchestration' in body.config
+          ? body.config.epicOrchestration
+          : (parseEpicOrchestrationConfig(existing.epic_orchestration_json) ?? undefined);
+      if (effectiveEpicOrch !== undefined) {
         const epicProblem = checkEpicOrchestrationConfig(
           deps,
-          body.config.epicOrchestration,
+          effectiveEpicOrch,
           body.agent ?? existing.agent,
+          body.config.filter,
         );
         if (epicProblem !== null) return { ok: false, error: epicProblem };
+      }
+      if ('epicOrchestration' in body.config) {
         epicOrchestration = body.config.epicOrchestration ?? null;
       }
     }
@@ -473,6 +481,7 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
         deps,
         body.config.epicOrchestration,
         body.agent,
+        body.config.filter,
       );
       if (epicProblem !== null) return badRequest(reply, epicProblem);
     }
@@ -984,11 +993,31 @@ function checkEpicOrchestrationConfig(
   deps: WebhookUpdateDeps,
   epicConfig: JiraEpicOrchestrationConfig | undefined,
   effectiveWebhookAgent: string,
+  filter?: JiraWebhookFilter,
 ): string | null {
   if (!epicConfig || !epicConfig.enabled) return null;
 
   if (epicConfig.reviewTriggerLabel.trim() === '') {
     return 'Epic orchestration review trigger label cannot be blank.';
+  }
+
+  // Require at least one excluded agent actor so the orchestrator's own Jira
+  // comments and transitions on the epic and children are suppressed as echoes.
+  const excludedActors = (filter?.excludeActors ?? []).map((a) => a.trim()).filter(Boolean);
+  if (excludedActors.length === 0) {
+    return (
+      'Epic orchestration requires at least one agent actor in filter.excludeActors ' +
+      '(e.g. your bot Jira account) so the orchestrator’s own Jira comments and transitions on the epic and children do not re-trigger the webhook.'
+    );
+  }
+
+  // Validate operator-designated Jira MCP registry if specified.
+  const jiraRegId = epicConfig.jiraMcpRegistryId?.trim();
+  if (jiraRegId && deps.mcpRegistry) {
+    const exists = deps.mcpRegistry.list().some((r) => r.id === jiraRegId);
+    if (!exists) {
+      return `Epic orchestration Jira MCP registry "${jiraRegId}" does not exist.`;
+    }
   }
 
   const rawOrch = (epicConfig.orchestratorAgent ?? '').trim();

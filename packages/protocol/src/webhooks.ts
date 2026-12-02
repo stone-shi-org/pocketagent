@@ -456,11 +456,18 @@ export const JiraEpicOrchestrationConfig = z.object({
     .max(MAX_REVIEW_LOOP_MAX_ROUNDS)
     .default(DEFAULT_REVIEW_LOOP_MAX_ROUNDS),
   /**
-   * Explicit opt-in for child workers and the epic reviewer to inherit the
-   * webhook's `skipPermissions` setting. Off by default; effective only when
-   * both this AND the webhook's `skipPermissions` are enabled.
+   * Explicit opt-in for child workers to inherit the webhook's
+   * `skipPermissions` setting. Off by default; effective only when both this
+   * AND the webhook's `skipPermissions` are enabled.
    */
   workersInheritSkipPermissions: z.boolean().default(false),
+  /**
+   * Optional operator-designated MCP registry id for Jira tool calls inside
+   * epic orchestration chats (and server-side Jira child prefetch). When set,
+   * mutating Jira MCP calls are accepted only from this registry and strictly
+   * from the comment / transition / label-update allowlist.
+   */
+  jiraMcpRegistryId: z.string().trim().min(1).max(128).nullable().optional(),
   /**
    * Jira field id linking children to the epic (default `parent`; on Jira Data
    * Center instances such as jira.local it is e.g. `customfield_10108`).
@@ -527,6 +534,7 @@ export const EpicOrchestrationChildLedger = z.object({
   workerModel: z.string().nullable(),
   lastVerdict: EpicChildVerdict.nullable(),
   commits: z.array(z.string()),
+  pendingApproval: z.boolean().optional(),
   error: z.string().nullable(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
@@ -556,6 +564,9 @@ export const EpicOrchestrationLedger = z.object({
   state: EpicOrchestrationState,
   activeChildKey: z.string().nullable(),
   lastReviewerFamily: z.string().nullable(),
+  lastReviewVerdict: z.enum(['approved', 'changes_requested']).nullable().optional(),
+  planLocked: z.boolean().optional(),
+  jiraVerified: z.boolean().optional(),
   workersSkipPermissions: z.boolean(),
   error: z.string().nullable(),
   children: z.array(EpicOrchestrationChildLedger),

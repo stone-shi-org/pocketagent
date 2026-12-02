@@ -329,6 +329,7 @@ export function WebhookEditorPage({
   const [epicOrchMaxRounds, setEpicOrchMaxRounds] = useState(DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
   const [epicOrchWorkersInheritSkipPermissions, setEpicOrchWorkersInheritSkipPermissions] =
     useState(false);
+  const [epicOrchJiraMcpRegistryId, setEpicOrchJiraMcpRegistryId] = useState('');
   const [epicOrchLinkFieldId, setEpicOrchLinkFieldId] = useState(DEFAULT_EPIC_LINK_FIELD_ID);
   const [epicOrchOrchestratorPrompt, setEpicOrchOrchestratorPrompt] = useState('');
   const [epicOrchReviewPrompt, setEpicOrchReviewPrompt] = useState('');
@@ -531,6 +532,7 @@ export function WebhookEditorPage({
         );
         setEpicOrchMaxRounds(eo.maxRounds ?? DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
         setEpicOrchWorkersInheritSkipPermissions(eo.workersInheritSkipPermissions ?? false);
+        setEpicOrchJiraMcpRegistryId(eo.jiraMcpRegistryId ?? '');
         setEpicOrchLinkFieldId(eo.epicLinkFieldId || DEFAULT_EPIC_LINK_FIELD_ID);
         setEpicOrchOrchestratorPrompt(eo.orchestratorPromptTemplate ?? '');
         setEpicOrchReviewPrompt(eo.reviewPromptTemplate ?? '');
@@ -920,6 +922,7 @@ export function WebhookEditorPage({
       })),
     maxRounds: Math.max(1, Math.min(MAX_REVIEW_LOOP_MAX_ROUNDS, epicOrchMaxRounds)),
     workersInheritSkipPermissions: epicOrchWorkersInheritSkipPermissions,
+    jiraMcpRegistryId: epicOrchJiraMcpRegistryId.trim() || null,
     epicLinkFieldId: epicOrchLinkFieldId.trim() || DEFAULT_EPIC_LINK_FIELD_ID,
     orchestratorPromptTemplate: epicOrchOrchestratorPrompt.trim() || null,
     reviewPromptTemplate: epicOrchReviewPrompt.trim() || null,
@@ -1614,6 +1617,7 @@ export function WebhookEditorPage({
             );
             setEpicOrchMaxRounds(eo.maxRounds ?? DEFAULT_REVIEW_LOOP_MAX_ROUNDS);
             setEpicOrchWorkersInheritSkipPermissions(eo.workersInheritSkipPermissions ?? false);
+            setEpicOrchJiraMcpRegistryId(eo.jiraMcpRegistryId ?? '');
             setEpicOrchLinkFieldId(eo.epicLinkFieldId || DEFAULT_EPIC_LINK_FIELD_ID);
             setEpicOrchOrchestratorPrompt(eo.orchestratorPromptTemplate ?? '');
             setEpicOrchReviewPrompt(eo.reviewPromptTemplate ?? '');
@@ -3636,8 +3640,8 @@ export function WebhookEditorPage({
                       </label>
                       <p className="transport-hint">
                         {epicOrchWorkersInheritSkipPermissions
-                          ? 'Child workers and the epic reviewer inherit skip-permissions when this webhook also has Skip tool approvals enabled.'
-                          : 'Off by default. Child workers and the epic reviewer pause for human tool approvals in the browser, with no timeout.'}
+                          ? 'Child workers inherit skip-permissions when this webhook also has Skip tool approvals enabled. The read-only epic reviewer never inherits skip-permissions.'
+                          : 'Off by default. Child workers pause for human tool approvals in the browser, with no timeout.'}
                       </p>
                     </div>
                     <div className="settings-row-control">
@@ -3657,12 +3661,59 @@ export function WebhookEditorPage({
                 </div>
                 {epicOrchWorkersInheritSkipPermissions && (
                   <div className="webhook-danger-callout" role="note">
-                    <strong>Child workers and epic reviewer will run unattended</strong> whenever
-                    “Skip tool approvals” below is also enabled. Anyone who can approve an Epic in
-                    Jira can trigger shell and file edits inside the epic worktree across its child
-                    tickets. Keep the reviewer read-only check and narrow Jira filters enabled.
+                    <strong>Child workers will run unattended</strong> whenever “Skip tool
+                    approvals” below is also enabled. Anyone who can approve an Epic in Jira can
+                    trigger shell and file edits inside the epic worktree across its child tickets.
+                    Keep the reviewer read-only check and narrow Jira filters enabled.
                   </div>
                 )}
+
+                {epicOrchEnabled && csvToList(excludeActors).length === 0 && (
+                  <div className="warn-callout" role="alert">
+                    Epic orchestration requires at least one <strong>Agent actor</strong> in the
+                    Jira filter above (e.g. your bot Jira account) so the orchestrator&rsquo;s own
+                    comments and transitions on the epic and its children are suppressed as echoes
+                    instead of re-triggering this webhook.
+                  </div>
+                )}
+
+                <div className="settings-row">
+                  <div className="settings-row-main">
+                    <div className="settings-row-info">
+                      <label className="settings-row-label" htmlFor="epic-orch-jira-mcp">
+                        Jira MCP registry
+                      </label>
+                      <p className="transport-hint">
+                        Optional: bind Jira child prefetch, comments, transitions, and label
+                        updates to one specific MCP registry. Required if more than one enabled
+                        registry exposes Jira tools.
+                      </p>
+                    </div>
+                    <div className="settings-row-control">
+                      <select
+                        id="epic-orch-jira-mcp"
+                        className="settings-select"
+                        value={epicOrchJiraMcpRegistryId}
+                        disabled={busy}
+                        onChange={(e) => setEpicOrchJiraMcpRegistryId(e.target.value)}
+                      >
+                        <option value="">Auto (sole Jira MCP registry)</option>
+                        {mcpRegistries.map((reg) => (
+                          <option key={reg.id} value={reg.id}>
+                            {reg.name}
+                            {reg.enabled ? '' : ' (disabled)'}
+                          </option>
+                        ))}
+                        {epicOrchJiraMcpRegistryId &&
+                          !mcpRegistries.some((r) => r.id === epicOrchJiraMcpRegistryId) && (
+                            <option value={epicOrchJiraMcpRegistryId}>
+                              {epicOrchJiraMcpRegistryId} (deleted)
+                            </option>
+                          )}
+                      </select>
+                    </div>
+                  </div>
+                </div>
 
                 <details className="webhook-advanced-prompts">
                   <summary className="transport-hint">
