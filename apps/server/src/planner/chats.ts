@@ -40,6 +40,7 @@ import {
   readAllPlannerTimers,
   readChatIdsWithUnclaimedMailbox,
   readMcpOwnedWork,
+  readPlannerTimer,
   readUnclaimedPlannerMailbox,
   unclaimPlannerMailboxByTurn,
   updateActiveTurnParkedKind,
@@ -1561,6 +1562,7 @@ export class PlannerChatService {
 
   private decorate(chat: PlannerChat): PlannerChat {
     const docWs = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
+    const timerRow = readPlannerTimer(this.opts.db, chat.id);
     return {
       ...chat,
       ...(docWs ? { docWorkspaceAutoApproveEdits: docWs.autoApproveEdits } : {}),
@@ -1569,6 +1571,9 @@ export class PlannerChatService {
       queuedPrompts: this.queuedPrompts(chat.id),
       // PA-118: provenance badge for a chat an MCP client created.
       mcpClient: readMcpOwnedWork(this.opts.db, 'planner_chat', chat.id)?.client_label ?? null,
+      pendingWakeTimer: timerRow
+        ? { dueAt: timerRow.due_at, delaySeconds: timerRow.delay_seconds }
+        : null,
     };
   }
 
@@ -1749,6 +1754,17 @@ export class PlannerChatService {
         }
         stopped = true;
       }
+    }
+
+    // Cancel any pending `check_back_in` wake timer too — symmetric with
+    // `StructuredSession`/`AgySession.interrupt()` stopping post-turn background
+    // tasks when no turn is active.
+    const hadTimer =
+      (this.scheduledWakeTimersByChat.get(chatId)?.size ?? 0) > 0 ||
+      readPlannerTimer(this.opts.db, chatId) !== null;
+    if (hadTimer) {
+      this.clearTimersForChat(chatId);
+      stopped = true;
     }
 
     return stopped;

@@ -1863,6 +1863,18 @@ describe('planner chat routes over HTTP', () => {
     const res2 = (t.context.plannerChats as any).scheduleCheckBackInForChat(chat.id, 5);
     expect(res2.ok).toBe(true);
     expect((t.context.plannerChats as any).scheduledWakeTimersByChat.get(chat.id)?.size).toBe(1);
+
+    // Pending wake timer is exposed on the PlannerChat DTO and can be cancelled via /interrupt.
+    const before = (await get(t, `/api/planner/chats/${chat.id}`)).json();
+    expect(before.pendingWakeTimer).toMatchObject({ delaySeconds: 5 });
+    expect(typeof before.pendingWakeTimer.dueAt).toBe('number');
+
+    const interrupted = (await post(t, `/api/planner/chats/${chat.id}/interrupt`, {})).json();
+    expect(interrupted).toEqual({ ok: true, interrupted: true });
+
+    const after = (await get(t, `/api/planner/chats/${chat.id}`)).json();
+    expect(after.pendingWakeTimer).toBeNull();
+    expect((t.context.plannerChats as any).scheduledWakeTimersByChat.get(chat.id)).toBeUndefined();
   });
 
   it('PA-100: a turn that ends in an error does not wake from timers it scheduled', async () => {

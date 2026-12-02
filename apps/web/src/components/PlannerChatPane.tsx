@@ -29,6 +29,16 @@ import {
 import { ApiError } from '../api/client.js';
 import { Icon } from './Icon.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
+import {
+  DisclosureDrawer,
+  DisclosurePillButton,
+  type DisclosureItem,
+} from './TopbarDisclosureBadge.js';
+import {
+  BackgroundTasksDrawer,
+  BackgroundTasksPill,
+  type BackgroundTaskItem,
+} from './BackgroundTasksBar.js';
 import { Transcript } from './Transcript.js';
 import { PromptBox } from './PromptBox.js';
 import { WorkspacePanel } from './WorkspacePanel.js';
@@ -360,6 +370,9 @@ export function PlannerChatPane({
   const [transcript, setTranscript] = useState<TranscriptState | null>(null);
   const [subagents, setSubagents] = useState<SessionInfo[]>([]);
   const [plannerSubagents, setPlannerSubagents] = useState<PlannerChat[]>([]);
+  const [showDisclosures, setShowDisclosures] = useState(false);
+  const [showBackgroundTasks, setShowBackgroundTasks] = useState(false);
+  const [cancellingTimer, setCancellingTimer] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // PA-128: Workspace artifacts side panel state
@@ -605,7 +618,31 @@ export function PlannerChatPane({
     } catch {
       // ignore
     }
-  }, [chatId]);
+  }, [api, chatId]);
+
+  const refreshChatMeta = useCallback(async () => {
+    try {
+      const latest = await api.getPlannerChat(chatId);
+      setChat(latest);
+    } catch {
+      // ignore
+    }
+  }, [api, chatId]);
+
+  const handleCancelWakeTimer = useCallback(() => {
+    setCancellingTimer(true);
+    void (async () => {
+      try {
+        await api.interruptPlannerChat(chatId);
+        setChat((prev) => (prev ? { ...prev, pendingWakeTimer: null } : prev));
+        await refreshChatMeta();
+      } catch (err) {
+        onApiError(err);
+      } finally {
+        setCancellingTimer(false);
+      }
+    })();
+  }, [api, chatId, onApiError, refreshChatMeta]);
 
   const [docWorkspaces, setDocWorkspaces] = useState<DocWorkspace[]>([]);
   const [docWorkspaceEntries, setDocWorkspaceEntries] = useState<DocFileEntry[]>([]);
@@ -966,34 +1003,40 @@ export function PlannerChatPane({
     }
   }, [api, chatId, refreshArtifacts]);
 
-  const removeCodingSubagent = async (subagent: SessionInfo, e: React.MouseEvent): Promise<void> => {
-    e.preventDefault();
-    e.stopPropagation();
-    try {
-      setSubagents((prev) => prev.filter((s) => s.id !== subagent.id));
-      await api.removeChat({ sessionId: subagent.id, conversationId: subagent.agentSessionId ?? undefined });
-      if (subagent.status === 'running' || subagent.status === 'starting') {
-        await api.deleteSession(subagent.id).catch(() => {});
+  const removeCodingSubagent = useCallback(
+    async (subagent: SessionInfo, e: React.MouseEvent): Promise<void> => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        setSubagents((prev) => prev.filter((s) => s.id !== subagent.id));
+        await api.removeChat({ sessionId: subagent.id, conversationId: subagent.agentSessionId ?? undefined });
+        if (subagent.status === 'running' || subagent.status === 'starting') {
+          await api.deleteSession(subagent.id).catch(() => {});
+        }
+      } catch (err) {
+        onApiError(err);
+      } finally {
+        void refreshSubagents();
       }
-    } catch (err) {
-      onApiError(err);
-    } finally {
-      void refreshSubagents();
-    }
-  };
+    },
+    [api, onApiError, refreshSubagents],
+  );
 
-  const removePlannerSubagent = async (subChatId: string, e: React.MouseEvent): Promise<void> => {
-    e.preventDefault();
-    e.stopPropagation();
-    try {
-      setPlannerSubagents((prev) => prev.filter((c) => c.id !== subChatId));
-      await api.deletePlannerChat(subChatId);
-    } catch (err) {
-      onApiError(err);
-    } finally {
-      void refreshSubagents();
-    }
-  };
+  const removePlannerSubagent = useCallback(
+    async (subChatId: string, e: React.MouseEvent): Promise<void> => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        setPlannerSubagents((prev) => prev.filter((c) => c.id !== subChatId));
+        await api.deletePlannerChat(subChatId);
+      } catch (err) {
+        onApiError(err);
+      } finally {
+        void refreshSubagents();
+      }
+    },
+    [api, onApiError, refreshSubagents],
+  );
 
   const load = useCallback(async () => {
     loadingRef.current = true;
@@ -1061,9 +1104,12 @@ export function PlannerChatPane({
 
   useEffect(() => {
     if (!shouldStream) return;
-    const timer = setInterval(() => void refreshSubagents(), 5000);
+    const timer = setInterval(() => {
+      void refreshSubagents();
+      void refreshChatMeta();
+    }, 5000);
     return () => clearInterval(timer);
-  }, [shouldStream, refreshSubagents]);
+  }, [shouldStream, refreshSubagents, refreshChatMeta]);
 
   // PA-36: closes this tab (desktop) or navigates back to the Pocket Agent
   // list (phone) as soon as the chat is confirmed gone — same auto-close
@@ -1508,6 +1554,7 @@ export function PlannerChatPane({
         setSending(false);
         void refreshSubagents();
         void refreshArtifacts();
+        void refreshChatMeta();
       }
     })();
     return true;
@@ -1824,6 +1871,122 @@ export function PlannerChatPane({
     })();
   };
 
+  // PA-10 + PA-143: consolidate standing approval disclosures into the same
+  // compact header pill + below-header drawer coding sessions use, keeping them
+  // persistently visible on every visit without spending vertical chat height.
+  const disclosures = useMemo<DisclosureItem[]>(() => {
+    const items: DisclosureItem[] = [];
+    if (chat?.skipToolApprovalsEnabled === true) {
+      items.push({
+        id: 'skip-tool-approvals',
+        variant: 'danger',
+        icon: 'shield',
+        label: 'Auto-approve',
+        detail:
+          'Tool approvals are bypassed in this chat. It was started by a trigger configured to skip them, so its file and command tools run without asking.',
+      });
+    }
+    if (
+      effectiveAutoApproveWorkspace?.autoApproveEdits === true &&
+      effectiveAutoApproveWorkspace.versionStoreAvailable
+    ) {
+      items.push({
+        id: 'workspace-auto-approve-edits',
+        variant: 'warn',
+        icon: 'info',
+        label: 'Edits auto-approved',
+        detail: `Auto-approve edits is enabled for workspace ${effectiveAutoApproveWorkspace.name}. File writes, edits, moves, and deletes inside this workspace run without asking (previous versions are saved automatically); commands and paths outside this workspace still require approval.`,
+      });
+    }
+    return items;
+  }, [
+    chat?.skipToolApprovalsEnabled,
+    effectiveAutoApproveWorkspace?.autoApproveEdits,
+    effectiveAutoApproveWorkspace?.versionStoreAvailable,
+    effectiveAutoApproveWorkspace?.name,
+  ]);
+
+  const backgroundTasks = useMemo<BackgroundTaskItem[]>(() => {
+    const items: BackgroundTaskItem[] = [];
+    if (chat?.pendingWakeTimer) {
+      items.push({
+        kind: 'wake_timer',
+        id: `timer-${chat.pendingWakeTimer.dueAt}`,
+        dueAt: chat.pendingWakeTimer.dueAt,
+        delaySeconds: chat.pendingWakeTimer.delaySeconds,
+        onCancel: handleCancelWakeTimer,
+        cancelling: cancellingTimer,
+      });
+    }
+
+    const sortedCoding = [...subagents].sort((a, b) => {
+      const aLive = a.status === 'running' || a.status === 'starting' ? 0 : 1;
+      const bLive = b.status === 'running' || b.status === 'starting' ? 0 : 1;
+      return aLive - bLive;
+    });
+    for (const subagent of sortedCoding) {
+      const running = subagent.status === 'running' || subagent.status === 'starting';
+      items.push({
+        kind: 'subagent_session',
+        id: `sub-session-${subagent.id}`,
+        title: subagent.title,
+        subtitle: subagent.workspaceLabel || subagent.cwd,
+        href: `#/s/${encodeURIComponent(subagent.id)}`,
+        running,
+        onOpen: () => {
+          if (onOpenSession) onOpenSession(subagent.id);
+          else window.location.hash = `#/s/${encodeURIComponent(subagent.id)}`;
+        },
+        onRemove: (e) => void removeCodingSubagent(subagent, e),
+      });
+    }
+
+    const sortedPlanner = [...plannerSubagents].sort((a, b) => (a.busy ? 0 : 1) - (b.busy ? 0 : 1));
+    for (const subChat of sortedPlanner) {
+      items.push({
+        kind: 'subagent_chat',
+        id: `sub-chat-${subChat.id}`,
+        title: subChat.title ?? 'Untitled chat',
+        subtitle: `Pocket Agent · ${subChat.workspaceName}`,
+        href: `#/planner/${encodeURIComponent(subChat.id)}`,
+        running: subChat.busy === true,
+        onOpen: () => {
+          if (onOpenPlannerChat) onOpenPlannerChat(subChat.id);
+          else window.location.hash = `#/planner/${encodeURIComponent(subChat.id)}`;
+        },
+        onRemove: (e) => void removePlannerSubagent(subChat.id, e),
+      });
+    }
+
+    return items;
+  }, [
+    chat?.pendingWakeTimer,
+    handleCancelWakeTimer,
+    cancellingTimer,
+    subagents,
+    plannerSubagents,
+    onOpenSession,
+    onOpenPlannerChat,
+    removeCodingSubagent,
+    removePlannerSubagent,
+  ]);
+
+  useEffect(() => {
+    setShowDisclosures(false);
+    setShowBackgroundTasks(false);
+  }, [chatId]);
+
+  useEffect(() => {
+    if (disclosures.length === 0) setShowDisclosures(false);
+  }, [disclosures.length]);
+
+  useEffect(() => {
+    if (backgroundTasks.length === 0) setShowBackgroundTasks(false);
+  }, [backgroundTasks.length]);
+
+  const disclosuresDrawerId = `planner-disclosures-${chatId}`;
+  const backgroundDrawerId = `planner-bg-tasks-${chatId}`;
+
   return (
     <div className={embedded ? 'planner-chat-page planner-chat-pane--embedded' : 'planner-chat-page'}>
       <div className={embedded ? 'planner-chat-header planner-chat-header--embedded' : 'planner-chat-header'}>
@@ -1851,6 +2014,12 @@ export function PlannerChatPane({
             <button type="button" className="planner-btn" onClick={startEditingTitle} aria-label="Rename chat">
               <Icon name="edit" size={14} />
             </button>
+            <DisclosurePillButton
+              items={disclosures}
+              open={showDisclosures}
+              onToggle={() => setShowDisclosures((v) => !v)}
+              drawerId={disclosuresDrawerId}
+            />
             {sharedBrowser && <BrowserButton browser={sharedBrowser} />}
             {!lockedDocWorkspaceId && (
             <div className="doc-workspace-header-control" ref={workspaceMenuRef}>
@@ -1998,6 +2167,31 @@ export function PlannerChatPane({
 
       <div className="planner-chat-body">
         <div className="planner-chat-main">
+          <DisclosureDrawer
+            id={disclosuresDrawerId}
+            items={disclosures}
+            open={showDisclosures}
+            onClose={() => setShowDisclosures(false)}
+          />
+
+          <div className="agent-strip">
+            <BackgroundTasksPill
+              items={backgroundTasks}
+              open={showBackgroundTasks}
+              onToggle={() => setShowBackgroundTasks((v) => !v)}
+              drawerId={backgroundDrawerId}
+              onTimerElapsed={() => void refreshChatMeta()}
+            />
+          </div>
+
+          <BackgroundTasksDrawer
+            id={backgroundDrawerId}
+            items={backgroundTasks}
+            open={showBackgroundTasks}
+            onClose={() => setShowBackgroundTasks(false)}
+            onTimerElapsed={() => void refreshChatMeta()}
+          />
+
           {chat?.parentChatId && (
         <div className="planner-parent-chat-banner" role="status">
           <Icon name="agent-generic" size={13} />
@@ -2014,31 +2208,6 @@ export function PlannerChatPane({
           </button>
         </div>
       )}
-
-      {chat?.skipToolApprovalsEnabled === true && (
-        // PA-10 disclosure. CLAUDE.md's first invariant requires that a session
-        // running with approvals bypassed "say so persistently in the UI, not
-        // just at the moment it was created" — this chat was created by an
-        // unattended trigger whose skip-permissions toggle was on, so every
-        // mutating tool call in it runs without asking. Rendered on every visit,
-        // not once.
-        <div className="warn-callout" role="status">
-          Tool approvals are bypassed in this chat. It was started by a trigger
-          configured to skip them, so its file and command tools run without asking.
-        </div>
-      )}
-
-      {effectiveAutoApproveWorkspace?.autoApproveEdits === true &&
-        effectiveAutoApproveWorkspace.versionStoreAvailable && (
-          // PA-143 disclosure: the seventh documented override of the approval rule.
-          // Rendered persistently in every attached chat on every visit, not once.
-          <div className="warn-callout" role="status">
-            Auto-approve edits is enabled for workspace <strong>{effectiveAutoApproveWorkspace.name}</strong>.
-            File writes, edits, moves, and deletes inside this workspace run without asking
-            (previous versions are saved automatically); commands and paths outside this
-            workspace still require approval.
-          </div>
-        )}
 
       {geminiLive && (
         <div className="planner-gemini-strip" role="status" aria-live="polite">
@@ -2068,95 +2237,6 @@ export function PlannerChatPane({
       {error && (
         <div className="error-box" role="alert">
           {error}
-        </div>
-      )}
-
-      {subagents.length + plannerSubagents.length > 0 && (
-        <div className="planner-subagents-panel" aria-label="Subagents spawned by this chat">
-          <div className="planner-subagents-header">
-            <Icon name="agent-generic" size={13} />
-            <span className="planner-subagents-title">Subagents</span>
-            <span className="planner-subagents-count">{subagents.length + plannerSubagents.length}</span>
-          </div>
-          <div className="planner-subagents-list">
-            {subagents.map((subagent) => {
-              const live = subagent.status === 'running' || subagent.status === 'starting';
-              return (
-                <div key={subagent.id} className="planner-subagent-card-wrap">
-                  <a
-                    href={`#/s/${encodeURIComponent(subagent.id)}`}
-                    className={`planner-subagent-card${live ? ' live' : ''}`}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      if (onOpenSession) {
-                        onOpenSession(subagent.id);
-                      } else {
-                        window.location.hash = `#/s/${encodeURIComponent(subagent.id)}`;
-                      }
-                    }}
-                    title={`${subagent.title} (${subagent.workspaceLabel || subagent.cwd})`}
-                  >
-                    <span className="planner-subagent-status">
-                      {live ? (
-                        <span className="live-dot" aria-label="running" />
-                      ) : (
-                        <span className="dead-dot" aria-label="finished" />
-                      )}
-                    </span>
-                    <div className="planner-subagent-info">
-                      <span className="planner-subagent-name">{subagent.title}</span>
-                      <span className="planner-subagent-cwd">{subagent.workspaceLabel || subagent.cwd}</span>
-                    </div>
-                    <Icon name="chevron-right" size={12} className="planner-subagent-arrow" />
-                  </a>
-                  <button
-                    type="button"
-                    className="planner-subagent-card-remove"
-                    onClick={(e) => removeCodingSubagent(subagent, e)}
-                    aria-label={`Delete ${subagent.title}`}
-                    title="Delete subagent"
-                  >
-                    <Icon name="close" size={12} />
-                  </button>
-                </div>
-              );
-            })}
-            {plannerSubagents.map((subChat) => (
-              <div key={subChat.id} className="planner-subagent-card-wrap">
-                <a
-                  href={`#/planner/${encodeURIComponent(subChat.id)}`}
-                  className="planner-subagent-card"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    if (onOpenPlannerChat) {
-                      onOpenPlannerChat(subChat.id);
-                    } else {
-                      window.location.hash = `#/planner/${encodeURIComponent(subChat.id)}`;
-                    }
-                  }}
-                  title={`${subChat.title ?? 'Untitled chat'} (Pocket Agent · ${subChat.workspaceName})`}
-                >
-                  <span className="planner-subagent-status">
-                    <Icon name="agent-generic" size={13} />
-                  </span>
-                  <div className="planner-subagent-info">
-                    <span className="planner-subagent-name">{subChat.title ?? 'Untitled chat'}</span>
-                    <span className="planner-subagent-cwd">Pocket Agent · {subChat.workspaceName}</span>
-                  </div>
-                  <Icon name="chevron-right" size={12} className="planner-subagent-arrow" />
-                </a>
-                <button
-                  type="button"
-                  className="planner-subagent-card-remove"
-                  onClick={(e) => removePlannerSubagent(subChat.id, e)}
-                  aria-label={`Delete ${subChat.title ?? 'Untitled chat'}`}
-                  title="Delete subagent"
-                >
-                  <Icon name="close" size={12} />
-                </button>
-              </div>
-            ))}
-          </div>
         </div>
       )}
 

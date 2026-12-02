@@ -4990,6 +4990,13 @@ export function readAllPlannerTimers(db: Db): PlannerTimerRow[] {
   return db.prepare('SELECT * FROM planner_timers ORDER BY due_at ASC').all() as PlannerTimerRow[];
 }
 
+export function readPlannerTimer(db: Db, chatId: string): PlannerTimerRow | null {
+  const row = db
+    .prepare('SELECT * FROM planner_timers WHERE chat_id = ?')
+    .get(chatId) as PlannerTimerRow | undefined;
+  return row ?? null;
+}
+
 export function deletePlannerTimer(db: Db, chatId: string): boolean {
   return db.prepare('DELETE FROM planner_timers WHERE chat_id = ?').run(chatId).changes > 0;
 }

@@ -119,6 +119,22 @@ describe('AgentCard (PA-182)', () => {
     expect(html).toContain('title="Model: DeepSeek-V3"');
     expect(html).toContain('<span>DeepSeek-V3</span>');
   });
+
+  it('renders compact background task chip when session has backgroundCommands', () => {
+    const html = renderWithHost(
+      <AgentCard
+        session={makeSession({
+          busy: true,
+          backgroundCommands: ['pnpm test > /tmp/out.log', 'npm run dev'],
+        })}
+        onOpen={() => {}}
+        onApiError={() => {}}
+      />,
+    );
+
+    expect(html).toContain('2 bg tasks');
+    expect(html).toContain('Background task running: pnpm test');
+  });
 });
 
 describe('PlannerAgentCard (PA-182)', () => {
@@ -195,6 +211,21 @@ describe('PlannerAgentCard (PA-182)', () => {
 
     expect(html).toContain('agent-chip--model');
     expect(html).toContain('<span>Sonnet 4.6</span>');
+  });
+
+  it('renders compact wake timer chip when chat has pendingWakeTimer', () => {
+    const html = renderWithHost(
+      <PlannerAgentCard
+        chat={makeChat({
+          pendingWakeTimer: { dueAt: Date.now() + 30_000, delaySeconds: 60 },
+        })}
+        onOpen={() => {}}
+        onApiError={() => {}}
+      />,
+    );
+
+    expect(html).toContain('Wake timer');
+    expect(html).toContain('Scheduled 60s wake timer');
   });
 });
 

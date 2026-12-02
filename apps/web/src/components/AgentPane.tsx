@@ -37,7 +37,16 @@ import { PromptBox } from './PromptBox.js';
 import { codePromptHistoryKey } from '../agent/prompt-history.js';
 import { PickerSheet, type SelectorOption } from './SelectorRow.js';
 import { ConnectionBadge, StatusBadge } from './StatusBadge.js';
-import { TopbarDisclosureBadge } from './TopbarDisclosureBadge.js';
+import {
+  DisclosureDrawer,
+  DisclosurePillButton,
+  type DisclosureItem,
+} from './TopbarDisclosureBadge.js';
+import {
+  BackgroundTasksDrawer,
+  BackgroundTasksPill,
+  type BackgroundTaskItem,
+} from './BackgroundTasksBar.js';
 import { Icon } from './Icon.js';
 import { notifyApproval, notifyTurnComplete, ensureNotificationPermission } from '../agent/notifications.js';
 import { takePendingPrompt, setPendingPrompt } from '../agent/pending-prompt.js';
@@ -194,6 +203,8 @@ export function AgentPane({
   const truncatedFromSeqRef = useRef<number | null>(null);
   const [deciding, setDeciding] = useState(false);
   const [showFiles, setShowFiles] = useState(false);
+  const [showDisclosures, setShowDisclosures] = useState(false);
+  const [showBackgroundTasks, setShowBackgroundTasks] = useState(false);
   const [resuming, setResuming] = useState(false);
   /**
    * Agent to resume this conversation *as*, when the user picked one that is
@@ -1222,6 +1233,95 @@ export function AgentPane({
         : `Mode: ${currentModeLabel ?? currentModeId} — this mode may auto-approve tool calls without asking.`
     : 'Approvals are bypassed for this session — tool calls run unattended.';
 
+  // Standing disclosures consolidated into one compact header pill + below-header
+  // drawer so multiple active notices stay visibly distinct on every visit
+  // without crowding mobile, split, or embedded title bars.
+  const disclosures = useMemo<DisclosureItem[]>(() => {
+    const items: DisclosureItem[] = [];
+    if (session?.skipPermissionsEnabled || modeAutoApproves) {
+      items.push({
+        id: 'auto-approve',
+        variant: 'danger',
+        icon: 'shield',
+        label: modeAutoApproves && currentModeLabel ? `Auto-approve · ${currentModeLabel}` : 'Auto-approve',
+        detail: autoApproveTooltip,
+      });
+    }
+    if (session?.approvalDisclosure) {
+      items.push({
+        id: 'approval-disclosure',
+        variant: 'warn',
+        icon: 'info',
+        label: 'Edits auto-approved',
+        detail: session.approvalDisclosure,
+      });
+    }
+    if (session?.providerDisclosure) {
+      items.push({
+        id: 'provider-disclosure',
+        variant: 'warn',
+        icon: 'info',
+        label: 'Notice',
+        detail: session.providerDisclosure,
+      });
+    }
+    if (session?.fleetMcpAttached) {
+      items.push({
+        id: 'fleet-mcp',
+        variant: 'warn',
+        icon: 'hub',
+        label: 'Fleet MCP',
+        detail:
+          'Fleet MCP is attached: this session’s agent can list the Hub’s hosts and start work on them. Approvals on those hosts still wait for a person there.',
+      });
+    }
+    if (session?.notesMcpAttached) {
+      items.push({
+        id: 'notes-mcp',
+        variant: 'info',
+        icon: 'search',
+        label: 'Notes search',
+        detail:
+          "Notes search MCP is attached (read-only): this session can list vaults, search across all Notes vaults, and read notes via PocketAgent's /mcp. No MCP write tool is exposed; file edits still go through this agent's approval-gated tools.",
+      });
+    }
+    return items;
+  }, [
+    session?.skipPermissionsEnabled,
+    session?.approvalDisclosure,
+    session?.providerDisclosure,
+    session?.fleetMcpAttached,
+    session?.notesMcpAttached,
+    modeAutoApproves,
+    currentModeLabel,
+    autoApproveTooltip,
+  ]);
+
+  const backgroundTasks = useMemo<BackgroundTaskItem[]>(() => {
+    if (!alive || !session?.backgroundCommands || session.backgroundCommands.length === 0) return [];
+    return session.backgroundCommands.map((command, idx) => ({
+      kind: 'command',
+      id: `bg-cmd-${idx}-${command.slice(0, 24)}`,
+      command,
+    }));
+  }, [alive, session?.backgroundCommands]);
+
+  useEffect(() => {
+    setShowDisclosures(false);
+    setShowBackgroundTasks(false);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (disclosures.length === 0) setShowDisclosures(false);
+  }, [disclosures.length]);
+
+  useEffect(() => {
+    if (backgroundTasks.length === 0) setShowBackgroundTasks(false);
+  }, [backgroundTasks.length]);
+
+  const disclosuresDrawerId = `agent-disclosures-${sessionId}`;
+  const backgroundDrawerId = `agent-bg-tasks-${sessionId}`;
+
   return (
     <div className={embedded ? 'terminal-page agent-page agent-pane--embedded' : 'terminal-page agent-page'}>
       <header className={embedded ? 'topbar agent-pane-topbar--embedded' : 'topbar'}>
@@ -1237,44 +1337,12 @@ export function AgentPane({
             {modelLabel ? ` · ${modelLabel}` : ''}
           </span>
         </div>
-        {(session?.skipPermissionsEnabled || modeAutoApproves) && (
-          <TopbarDisclosureBadge
-            variant="danger"
-            icon="shield"
-            label={modeAutoApproves && currentModeLabel ? `Auto-approve · ${currentModeLabel}` : 'Auto-approve'}
-            tooltip={autoApproveTooltip}
-          />
-        )}
-        {/* Shown on every visit, not once at creation: whoever opens this chat
-            later did not see the moment it was started, and standing provider /
-            approval disclosures stay true for the session's whole life. */}
-        {session?.providerDisclosure && (
-          <TopbarDisclosureBadge
-            variant="warn"
-            icon="info"
-            label="Notice"
-            tooltip={session.providerDisclosure}
-          />
-        )}
-        {session?.approvalDisclosure && (
-          <TopbarDisclosureBadge
-            variant="warn"
-            icon="info"
-            label="Edits auto-approved"
-            tooltip={session.approvalDisclosure}
-          />
-        )}
-        {/* PA-192 (Notes 5): standing disclosure when read-only Notes search
-            MCP (`pocketagent-notes`) is auto-attached in memory to a Claude
-            session started inside a vault. */}
-        {session?.notesMcpAttached && (
-          <TopbarDisclosureBadge
-            variant="info"
-            icon="search"
-            label="Notes search"
-            tooltip="Notes search MCP is attached (read-only): this session can list vaults, search across all Notes vaults, and read notes via PocketAgent's /mcp. No MCP write tool is exposed; file edits still go through this agent's approval-gated tools."
-          />
-        )}
+        <DisclosurePillButton
+          items={disclosures}
+          open={showDisclosures}
+          onToggle={() => setShowDisclosures((v) => !v)}
+          drawerId={disclosuresDrawerId}
+        />
         <div className="row" style={{ flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
           <ConnectionBadge state={connection} />
           <StatusBadge status={status} />
@@ -1287,39 +1355,20 @@ export function AgentPane({
         )}
       </header>
 
-      {/* PA-169: same doctrine — this session can start work on other
-          machines for as long as it lives, so it says so on every visit. */}
-      {session?.fleetMcpAttached && (
-        <div className="provider-banner" role="status">
-          Fleet MCP is attached: this session’s agent can list the Hub’s hosts and start work on them. Approvals
-          on those hosts still wait for a person there.
-        </div>
-      )}
-
-      {/* PA-183: when a background command (e.g. dev server or watcher) outlives
-          end_turn, name it explicitly and offer a direct Interrupt control so a
-          human can release the working tree knowingly rather than staring at an
-          unexplained busy dot. */}
-      {alive && session?.backgroundCommands && session.backgroundCommands.length > 0 && (
-        <div className="notice notice--queued" role="status">
-          <span>
-            Background command running:{' '}
-            <code>{session.backgroundCommands.join(', ')}</code>. This session stays busy until it
-            finishes or is interrupted.
-          </span>
-          <span className="notice-actions">
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => connRef.current?.sendInterrupt()}
-            >
-              Interrupt
-            </button>
-          </span>
-        </div>
-      )}
+      <DisclosureDrawer
+        id={disclosuresDrawerId}
+        items={disclosures}
+        open={showDisclosures}
+        onClose={() => setShowDisclosures(false)}
+      />
 
       <div className="agent-strip">
+        <BackgroundTasksPill
+          items={backgroundTasks}
+          open={showBackgroundTasks}
+          onToggle={() => setShowBackgroundTasks((v) => !v)}
+          drawerId={backgroundDrawerId}
+        />
         {alive && transcript.modes.length > 0 && (
           <button
             type="button"
@@ -1351,6 +1400,15 @@ export function AgentPane({
         )}
         {costLabel && <span className="chip muted">{costLabel}</span>}
       </div>
+
+      <BackgroundTasksDrawer
+        id={backgroundDrawerId}
+        items={backgroundTasks}
+        open={showBackgroundTasks}
+        onClose={() => setShowBackgroundTasks(false)}
+        busyNote="Session stays busy until finished"
+        onInterrupt={() => connRef.current?.sendInterrupt()}
+      />
 
       {transcript.rateLimit && (
         <RateLimitOverlay limit={transcript.rateLimit} sessionId={sessionId} onApiError={onApiError} />

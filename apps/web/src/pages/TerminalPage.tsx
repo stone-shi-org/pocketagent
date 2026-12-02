@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionInfo, SessionStatus, TerminalHintKind } from '@pocketagent/protocol';
 import { isTerminalStatus } from '@pocketagent/protocol';
 import type { Terminal } from '@xterm/xterm';
@@ -9,7 +9,11 @@ import { createTerminal } from '../terminal/create-terminal.js';
 import { MobileKeyBar, ctrlSequence } from '../components/MobileKeyBar.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { ConnectionBadge, StatusBadge } from '../components/StatusBadge.js';
-import { TopbarDisclosureBadge } from '../components/TopbarDisclosureBadge.js';
+import {
+  DisclosureDrawer,
+  DisclosurePillButton,
+  type DisclosureItem,
+} from '../components/TopbarDisclosureBadge.js';
 import { Icon } from '../components/Icon.js';
 import { notifyIdle, ensureNotificationPermission } from '../agent/notifications.js';
 import { getTakeOverSizePref, setTakeOverSizePref } from '../agent/adopted-size-prefs.js';
@@ -75,6 +79,7 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
   const truncatedFromSeqRef = useRef<number | null>(null);
   const [hints, setHints] = useState<TerminalHintKind[]>([]);
   const [ctrlActive, setCtrlActive] = useState(false);
+  const [showDisclosures, setShowDisclosures] = useState(false);
   const [fatal, setFatal] = useState<string | null>(null);
   // PA-36: narrower than `fatal` on purpose — see `AgentPage`'s identical
   // state for why a protocol-mismatch fatal must not auto-close the tab.
@@ -552,6 +557,39 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
    */
   const mirroringAdoptedPane = hasAttached && session?.adopted === true && !takeOverSize;
 
+  const disclosures = useMemo<DisclosureItem[]>(() => {
+    const items: DisclosureItem[] = [];
+    if (session?.skipPermissionsEnabled) {
+      items.push({
+        id: 'auto-approve',
+        variant: 'danger',
+        icon: 'shield',
+        label: 'Auto-approve',
+        detail: 'Approvals are bypassed for this session — tool calls run unattended.',
+      });
+    }
+    if (session?.providerDisclosure) {
+      items.push({
+        id: 'provider-disclosure',
+        variant: 'warn',
+        icon: 'info',
+        label: 'Notice',
+        detail: session.providerDisclosure,
+      });
+    }
+    return items;
+  }, [session?.skipPermissionsEnabled, session?.providerDisclosure]);
+
+  useEffect(() => {
+    setShowDisclosures(false);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (disclosures.length === 0) setShowDisclosures(false);
+  }, [disclosures.length]);
+
+  const disclosuresDrawerId = `terminal-disclosures-${sessionId}`;
+
   return (
     <div className="terminal-page">
       <header className="topbar">
@@ -564,22 +602,12 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
             {session ? `${session.agentDisplayName} · ${session.workspaceLabel}` : 'Loading…'}
           </span>
         </div>
-        {session?.skipPermissionsEnabled && (
-          <TopbarDisclosureBadge
-            variant="danger"
-            icon="shield"
-            label="Auto-approve"
-            tooltip="Approvals are bypassed for this session — tool calls run unattended."
-          />
-        )}
-        {session?.providerDisclosure && (
-          <TopbarDisclosureBadge
-            variant="warn"
-            icon="info"
-            label="Notice"
-            tooltip={session.providerDisclosure}
-          />
-        )}
+        <DisclosurePillButton
+          items={disclosures}
+          open={showDisclosures}
+          onToggle={() => setShowDisclosures((v) => !v)}
+          drawerId={disclosuresDrawerId}
+        />
         <div className="row" style={{ flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
           <ConnectionBadge state={connection} />
           <StatusBadge status={status} />
@@ -599,6 +627,13 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
           </button>
         )}
       </header>
+
+      <DisclosureDrawer
+        id={disclosuresDrawerId}
+        items={disclosures}
+        open={showDisclosures}
+        onClose={() => setShowDisclosures(false)}
+      />
 
       {fatal && <div className="notice">{fatal}</div>}
 

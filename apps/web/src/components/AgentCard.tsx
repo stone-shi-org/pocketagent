@@ -157,10 +157,12 @@ export function AgentCard({
           session.lastTurnEndedAt ?? session.lastActivityAt ?? session.startedAt ?? session.createdAt,
         );
 
+  const backgroundCommands = session.backgroundCommands ?? [];
   const hasFooter =
     modelLabel !== null ||
     timingLabel !== null ||
     pendingApprovals > 0 ||
+    backgroundCommands.length > 0 ||
     session.skipPermissionsEnabled ||
     session.rateLimit !== null ||
     isCron ||
@@ -264,6 +266,19 @@ export function AgentCard({
                   <Icon name="shield" size={11} />
                   <span>
                     {pendingApprovals === 1 ? 'Needs approval' : `${pendingApprovals} approvals`}
+                  </span>
+                </span>
+              )}
+              {backgroundCommands.length > 0 && (
+                <span
+                  className="agent-chip agent-chip--warn"
+                  title={`Background task running: ${backgroundCommands.join(', ')}`}
+                >
+                  <Icon name="terminal" size={11} />
+                  <span>
+                    {backgroundCommands.length === 1
+                      ? '1 bg task'
+                      : `${backgroundCommands.length} bg tasks`}
                   </span>
                 </span>
               )}

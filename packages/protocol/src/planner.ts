@@ -1015,6 +1015,17 @@ export const TestPlannerUrlFetchResponse = z.object({
 });
 export type TestPlannerUrlFetchResponse = z.infer<typeof TestPlannerUrlFetchResponse>;
 
+/**
+ * A pending `check_back_in` self-wake timer waiting to fire for a Pocket Agent
+ * chat after its turn ended. Optional on `PlannerChat` so older servers' frames
+ * still parse cleanly.
+ */
+export const PlannerWakeTimer = z.object({
+  dueAt: z.number().int(),
+  delaySeconds: z.number().int().positive(),
+});
+export type PlannerWakeTimer = z.infer<typeof PlannerWakeTimer>;
+
 export const PlannerChat = z.object({
   id: z.string(),
   /** Null when the owning workspace was later deleted — see `workspace_id`'s `ON DELETE SET NULL`. */
@@ -1085,6 +1096,8 @@ export const PlannerChat = z.object({
   docWorkspaceName: z.string().nullable().optional(),
   /** PA-143: Whether the attached document workspace has per-workspace auto-approve enabled. */
   docWorkspaceAutoApproveEdits: z.boolean().optional(),
+  /** Pending `check_back_in` self-wake timer waiting to wake this chat, if any. */
+  pendingWakeTimer: PlannerWakeTimer.nullable().optional(),
 });
 export type PlannerChat = z.infer<typeof PlannerChat>;
 

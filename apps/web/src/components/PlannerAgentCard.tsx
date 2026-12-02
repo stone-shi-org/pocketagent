@@ -200,6 +200,15 @@ export function PlannerAgentCard({
                 <span>Needs approval</span>
               </span>
             )}
+            {chat.pendingWakeTimer && (
+              <span
+                className="agent-chip agent-chip--warn"
+                title={`Scheduled ${chat.pendingWakeTimer.delaySeconds}s wake timer`}
+              >
+                <Icon name="clock" size={11} />
+                <span>Wake timer</span>
+              </span>
+            )}
             {chat.skipToolApprovalsEnabled && (
               <span
                 className="agent-chip agent-chip--warn"
