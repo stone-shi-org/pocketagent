@@ -17,7 +17,7 @@ import {
 } from '../notes/vault-sidebar-bus.js';
 import { stripMarkdownExtension } from '../notes/wikilink-resolver.js';
 import { Icon } from './Icon.js';
-import { VaultFileTree } from './VaultFileTree.js';
+import { VaultFileTree, type VaultFileTreeHandle } from './VaultFileTree.js';
 import { VaultTagsView } from './VaultTagsView.js';
 
 const TREE_REFRESH_DEBOUNCE_MS = 180;
@@ -49,6 +49,7 @@ export function VaultSidebarExplorer({
   const vaultId = vault.id;
 
   const [tab, setTab] = useState<'files' | 'tags'>('files');
+  const [filterOpen, setFilterOpen] = useState(false);
   const [entries, setEntries] = useState<DocFileEntry[]>([]);
   const [truncated, setTruncated] = useState(false);
   const [truncationReason, setTruncationReason] = useState<DocWorkspaceTruncationReason | null>(null);
@@ -75,6 +76,7 @@ export function VaultSidebarExplorer({
   const activeTagRef = useRef<string | null>(null);
   activeTagRef.current = activeTag;
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const treeRef = useRef<VaultFileTreeHandle | null>(null);
 
   const loadTree = useCallback(async (): Promise<void> => {
     try {
@@ -312,7 +314,7 @@ export function VaultSidebarExplorer({
             className={`vault-sidebar-seg-btn${tab === 'files' ? ' active' : ''}`}
             onClick={() => setTab('files')}
           >
-            <Icon name="folder" size={13} />
+            <Icon name="folder" size={12} />
             <span>Files</span>
             {activeTag && (
               <span className="vault-sidebar-tag-dot" title={`Filtered by #${activeTag}`} />
@@ -333,18 +335,76 @@ export function VaultSidebarExplorer({
             {vaultTags.length > 0 && <span className="vault-sidebar-seg-count">{vaultTags.length}</span>}
           </button>
         </div>
-        <button
-          type="button"
-          className="vault-sidebar-refresh-btn"
-          onClick={() => {
-            void loadTree();
-            void loadTags();
-          }}
-          title="Refresh files and tags"
-          aria-label={`Refresh ${vault.name}`}
-        >
-          <Icon name="rotate" size={13} />
-        </button>
+
+        <div className="vault-sidebar-actions">
+          {tab === 'files' ? (
+            <>
+              <button
+                type="button"
+                className="vault-sidebar-icon-btn"
+                onClick={() => treeRef.current?.openNewNote()}
+                title="New note"
+                aria-label={`New note in ${vault.name}`}
+              >
+                <Icon name="plus" size={13} />
+              </button>
+              <button
+                type="button"
+                className="vault-sidebar-icon-btn"
+                onClick={() => treeRef.current?.openNewFolder()}
+                title="New folder"
+                aria-label={`New folder in ${vault.name}`}
+              >
+                <Icon name="folder" size={13} />
+              </button>
+              <button
+                type="button"
+                className="vault-sidebar-icon-btn"
+                onClick={() => treeRef.current?.triggerUpload()}
+                title="Upload attachment"
+                aria-label={`Upload attachment to ${vault.name}`}
+              >
+                <Icon name="upload" size={13} />
+              </button>
+              <button
+                type="button"
+                className={`vault-sidebar-icon-btn${filterOpen ? ' active' : ''}`}
+                onClick={() => setFilterOpen((v) => !v)}
+                title="Filter files"
+                aria-label={`Filter files in ${vault.name}`}
+                aria-pressed={filterOpen}
+              >
+                <Icon name="search" size={13} />
+              </button>
+              <button
+                type="button"
+                className={`vault-sidebar-icon-btn${trashOpen ? ' active' : ''}`}
+                onClick={() => setTrashOpen((v) => !v)}
+                title="Trash (restorable deleted files)"
+                aria-label={`Trash in ${vault.name}`}
+                aria-pressed={trashOpen}
+              >
+                <Icon name="trash" size={13} />
+                {trashEntries.length > 0 && (
+                  <span className="vault-sidebar-badge">{trashEntries.length}</span>
+                )}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="vault-sidebar-icon-btn"
+              onClick={() => {
+                void loadTree();
+                void loadTags();
+              }}
+              title="Refresh tags"
+              aria-label={`Refresh tags in ${vault.name}`}
+            >
+              <Icon name="rotate" size={13} />
+            </button>
+          )}
+        </div>
       </div>
 
       {lastRenameUndo && (
@@ -390,6 +450,10 @@ export function VaultSidebarExplorer({
           />
         ) : (
           <VaultFileTree
+            ref={treeRef}
+            embedded
+            showFilter={filterOpen}
+            onCloseFilter={() => setFilterOpen(false)}
             entries={entries}
             obsidianConfig={vault.obsidianConfig}
             selectedPath={selectedPath}

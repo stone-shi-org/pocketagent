@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { NoteCaptureResponse, NoteVaultInfo, PlannerWorkspace } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
@@ -18,6 +19,7 @@ import { HubNotesSearch } from './HubNotesSearch.js';
 import { Icon } from './Icon.js';
 import { NotesQuickCaptureSheet } from './NotesQuickCaptureSheet.js';
 import { codeServerLink, GIT_STATUS_LABEL, isShortGitBranch } from './ProjectList.js';
+import { computeContextMenuPosition, type ContextMenuPosition } from './VaultFileTree.js';
 import { VaultSidebarExplorer } from './VaultSidebarExplorer.js';
 
 interface Props {
@@ -85,7 +87,9 @@ export function NotesSection({
     vaultId: null,
   });
   const [lastCapture, setLastCapture] = useState<NoteCaptureResponse | null>(null);
-  const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [openMenu, setOpenMenu] = useState<{ vaultId: string; pos: ContextMenuPosition } | null>(
+    null,
+  );
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<NoteVaultInfo | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -135,13 +139,20 @@ export function NotesSection({
   };
 
   useEffect(() => {
-    if (menuFor === null) return;
+    if (openMenu === null) return;
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setMenuFor(null);
+      if (e.key === 'Escape') setOpenMenu(null);
     };
+    const onScrollOrResize = (): void => setOpenMenu(null);
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [menuFor]);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [openMenu]);
 
   const needle = search.trim().toLowerCase();
   const searching = needle.length > 0;
@@ -490,123 +501,148 @@ export function NotesSection({
                 <button
                   type="button"
                   className="round-btn plain"
-                  onClick={() => setMenuFor(menuFor === vault.id ? null : vault.id)}
+                  onClick={(e) => {
+                    if (openMenu?.vaultId === vault.id) {
+                      setOpenMenu(null);
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos = computeContextMenuPosition(
+                      rect,
+                      { width: window.innerWidth, height: window.innerHeight },
+                      320,
+                      214,
+                    );
+                    setOpenMenu({ vaultId: vault.id, pos });
+                  }}
                   aria-label={`Options for ${vault.name}`}
-                  aria-expanded={menuFor === vault.id}
+                  aria-expanded={openMenu?.vaultId === vault.id}
                   disabled={busyId === vault.id}
                 >
                   <Icon name="ellipsis" size={18} />
                 </button>
 
-                {menuFor === vault.id && (
-                  <>
-                    <div
-                      className="menu-backdrop"
-                      onClick={() => setMenuFor(null)}
-                      role="presentation"
-                    />
-                    <div className="menu project-menu" role="menu">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuFor(null);
-                          if (inlineVaultExplorer) expandVault(vault.id);
-                          onOpenVault(vault.id);
+                {openMenu?.vaultId === vault.id &&
+                  typeof document !== 'undefined' &&
+                  createPortal(
+                    <>
+                      <div
+                        className="menu-backdrop vault-portal-backdrop"
+                        onClick={() => setOpenMenu(null)}
+                        role="presentation"
+                      />
+                      <div
+                        className="menu project-menu vault-tree-portal-menu"
+                        role="menu"
+                        style={{
+                          left: `${openMenu.pos.left}px`,
+                          ...(openMenu.pos.openUpward
+                            ? { bottom: `${openMenu.pos.bottom}px`, top: 'auto' }
+                            : { top: `${openMenu.pos.top}px`, bottom: 'auto' }),
                         }}
                       >
-                        Open vault
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuFor(null);
-                          setLastCapture(null);
-                          setCaptureModal({ open: true, vaultId: vault.id });
-                        }}
-                      >
-                        Quick capture here
-                      </button>
-                      {vault.isGitRepo && (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setMenuFor(null);
-                              void handleSyncVaultNow(vault);
-                            }}
-                          >
-                            Sync now
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setMenuFor(null);
-                              void handleTogglePauseSync(vault);
-                            }}
-                          >
-                            {vault.syncStatus?.paused ? 'Resume sync' : 'Pause sync'}
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuFor(null);
-                          setRenaming({ id: vault.id, name: vault.name });
-                        }}
-                      >
-                        Rename label…
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuFor(null);
-                          onComposeInVault(vault.path);
-                        }}
-                      >
-                        New coding chat here
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuFor(null);
-                          void handleNewPocketChat(vault);
-                        }}
-                      >
-                        New Pocket Agent chat
-                      </button>
-                      {codeServerHref && (
-                        <a
+                        <button
+                          type="button"
                           role="menuitem"
-                          href={codeServerHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={() => setMenuFor(null)}
+                          onClick={() => {
+                            setOpenMenu(null);
+                            if (inlineVaultExplorer) expandVault(vault.id);
+                            onOpenVault(vault.id);
+                          }}
                         >
-                          Open in code-server
-                        </a>
-                      )}
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="danger"
-                        onClick={() => {
-                          setMenuFor(null);
-                          setConfirmRemove(vault);
-                        }}
-                      >
-                        Remove vault…
-                      </button>
-                    </div>
-                  </>
-                )}
+                          Open vault
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            setLastCapture(null);
+                            setCaptureModal({ open: true, vaultId: vault.id });
+                          }}
+                        >
+                          Quick capture here
+                        </button>
+                        {vault.isGitRepo && (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                void handleSyncVaultNow(vault);
+                              }}
+                            >
+                              Sync now
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                void handleTogglePauseSync(vault);
+                              }}
+                            >
+                              {vault.syncStatus?.paused ? 'Resume sync' : 'Pause sync'}
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            setRenaming({ id: vault.id, name: vault.name });
+                          }}
+                        >
+                          Rename label…
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onComposeInVault(vault.path);
+                          }}
+                        >
+                          New coding chat here
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            void handleNewPocketChat(vault);
+                          }}
+                        >
+                          New Pocket Agent chat
+                        </button>
+                        {codeServerHref && (
+                          <a
+                            role="menuitem"
+                            href={codeServerHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => setOpenMenu(null)}
+                          >
+                            Open in code-server
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="danger"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            setConfirmRemove(vault);
+                          }}
+                        >
+                          Remove vault…
+                        </button>
+                      </div>
+                    </>,
+                    document.body,
+                  )}
               </div>
               {inlineVaultExplorer && !vaultCollapsed && (
                 <VaultSidebarExplorer

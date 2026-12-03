@@ -1,4 +1,12 @@
-import { useMemo, useRef, useState } from 'react';
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { createPortal } from 'react-dom';
 import type {
   DocFileEntry,
   DocTrashEntry,
@@ -76,12 +84,71 @@ type ModalAction =
   | { kind: 'rename'; entry: DocFileEntry }
   | { kind: 'move'; entry: DocFileEntry };
 
+export interface ContextMenuPosition {
+  left: number;
+  top?: number;
+  bottom?: number;
+  openUpward: boolean;
+}
+
+const CONTEXT_MENU_WIDTH = 188;
+const CONTEXT_MENU_MARGIN = 8;
+
+/**
+ * PA-201: Computes fixed viewport coordinates for a portaled tree context menu
+ * so it is never clipped by a sidebar scroll container or viewport edge.
+ * Flips upward when there is not enough room below the trigger button.
+ */
+export function computeContextMenuPosition(
+  triggerRect: { top: number; bottom: number; right: number },
+  viewport: { width: number; height: number },
+  estimatedHeight: number,
+  menuWidth = CONTEXT_MENU_WIDTH,
+): ContextMenuPosition {
+  const maxLeft = Math.max(CONTEXT_MENU_MARGIN, viewport.width - menuWidth - CONTEXT_MENU_MARGIN);
+  const left = Math.round(
+    Math.max(CONTEXT_MENU_MARGIN, Math.min(triggerRect.right - menuWidth, maxLeft)),
+  );
+  const spaceBelow = viewport.height - triggerRect.bottom - CONTEXT_MENU_MARGIN;
+  const spaceAbove = triggerRect.top - CONTEXT_MENU_MARGIN;
+  const openUpward = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+  if (openUpward) {
+    return {
+      left,
+      bottom: Math.round(Math.max(CONTEXT_MENU_MARGIN, viewport.height - triggerRect.top + 4)),
+      openUpward: true,
+    };
+  }
+  return {
+    left,
+    top: Math.round(Math.max(CONTEXT_MENU_MARGIN, triggerRect.bottom + 4)),
+    openUpward: false,
+  };
+}
+
+export interface VaultFileTreeHandle {
+  openNewNote: (folder?: string) => void;
+  openNewFolder: (folder?: string) => void;
+  triggerUpload: () => void;
+}
+
+interface OpenMenuState {
+  node: TreeNode;
+  pos: ContextMenuPosition;
+}
+
 interface Props {
   entries: readonly DocFileEntry[];
   obsidianConfig: ObsidianVaultConfig;
   selectedPath: string | null;
   trashEntries: readonly DocTrashEntry[];
   trashOpen: boolean;
+  /** PA-201: Frameless embedded mode for the desktop left sidebar (hides duplicate outer toolbar). */
+  embedded?: boolean;
+  /** PA-201: In embedded mode, controls whether the inline filter input is shown. */
+  showFilter?: boolean;
+  /** PA-201: Optional external filter callback when the user clears or closes the embedded filter. */
+  onCloseFilter?: () => void;
   /** PA-193: Active tag filter selected from Tags view or a note's `#tag`. */
   activeTag?: string | null;
   tagMatchingPaths?: ReadonlySet<string> | null;
@@ -101,31 +168,37 @@ interface Props {
   onUploadAttachment: (file: File, dir: string) => Promise<void>;
 }
 
-export function VaultFileTree({
-  entries,
-  obsidianConfig,
-  selectedPath,
-  trashEntries,
-  trashOpen,
-  activeTag = null,
-  tagMatchingPaths = null,
-  onClearTagFilter,
-  truncated = false,
-  truncationReason = null,
-  maxEntries = null,
-  onToggleTrash,
-  onSelectFile,
-  onCreateNote,
-  onCreateFolder,
-  onPreviewRename,
-  onRenameEntry,
-  onDeleteEntry,
-  onRestoreTrash,
-  onUploadAttachment,
-}: Props): JSX.Element {
+export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function VaultFileTree(
+  {
+    entries,
+    obsidianConfig,
+    selectedPath,
+    trashEntries,
+    trashOpen,
+    embedded = false,
+    showFilter = false,
+    onCloseFilter,
+    activeTag = null,
+    tagMatchingPaths = null,
+    onClearTagFilter,
+    truncated = false,
+    truncationReason = null,
+    maxEntries = null,
+    onToggleTrash,
+    onSelectFile,
+    onCreateNote,
+    onCreateFolder,
+    onPreviewRename,
+    onRenameEntry,
+    onDeleteEntry,
+    onRestoreTrash,
+    onUploadAttachment,
+  },
+  ref,
+): JSX.Element {
   const [filter, setFilter] = useState('');
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
-  const [menuPath, setMenuPath] = useState<string | null>(null);
+  const [openMenu, setOpenMenu] = useState<OpenMenuState | null>(null);
   const [modal, setModal] = useState<ModalAction | null>(null);
   const [inputVal, setInputVal] = useState('');
   const [moveDestDir, setMoveDestDir] = useState('');
@@ -135,6 +208,34 @@ export function VaultFileTree({
   const [busy, setBusy] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (embedded && !showFilter && filter) {
+      setFilter('');
+    }
+    if (embedded && showFilter) {
+      filterInputRef.current?.focus();
+    }
+  }, [embedded, showFilter, filter]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setOpenMenu(null);
+    };
+    const onScrollOrResize = (): void => {
+      setOpenMenu(null);
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [openMenu]);
 
   const tree = useMemo(() => buildTree(entries), [entries]);
   const allFolders = useMemo(
@@ -163,7 +264,7 @@ export function VaultFileTree({
   };
 
   const openModal = (action: ModalAction): void => {
-    setMenuPath(null);
+    setOpenMenu(null);
     setModalError(null);
     setRenamePreview(null);
     setUpdateLinksChecked(true);
@@ -177,6 +278,31 @@ export function VaultFileTree({
     } else if (action.kind === 'move') {
       setMoveDestDir(parentDirOf(action.entry.path));
     }
+  };
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      openNewNote: (folder = '') => openModal({ kind: 'new-note', folder }),
+      openNewFolder: (folder = '') => openModal({ kind: 'new-folder', folder }),
+      triggerUpload: () => uploadInputRef.current?.click(),
+    }),
+    [],
+  );
+
+  const openNodeMenu = (node: TreeNode, buttonEl: HTMLButtonElement): void => {
+    if (openMenu?.node.path === node.path) {
+      setOpenMenu(null);
+      return;
+    }
+    const rect = buttonEl.getBoundingClientRect();
+    const estimatedHeight = node.isDir ? 216 : 136;
+    const pos = computeContextMenuPosition(
+      rect,
+      { width: window.innerWidth, height: window.innerHeight },
+      estimatedHeight,
+    );
+    setOpenMenu({ node, pos });
   };
 
   const handleModalSubmit = async (e: React.FormEvent): Promise<void> => {
@@ -293,48 +419,13 @@ export function VaultFileTree({
 
           <button
             type="button"
-            className="vault-tree-more"
-            onClick={() => setMenuPath(menuPath === node.path ? null : node.path)}
+            className={`vault-tree-more${openMenu?.node.path === node.path ? ' open' : ''}`}
+            onClick={(e) => openNodeMenu(node, e.currentTarget)}
             aria-label={`Actions for ${node.name}`}
-            aria-expanded={menuPath === node.path}
+            aria-expanded={openMenu?.node.path === node.path}
           >
             <Icon name="ellipsis" size={14} />
           </button>
-
-          {menuPath === node.path && (
-            <>
-              <div className="menu-backdrop" onClick={() => setMenuPath(null)} role="presentation" />
-              <div className="menu project-menu vault-tree-menu" role="menu">
-                {node.isDir && (
-                  <>
-                    <button type="button" role="menuitem" onClick={() => openModal({ kind: 'new-note', folder: node.path })}>
-                      New note here
-                    </button>
-                    <button type="button" role="menuitem" onClick={() => openModal({ kind: 'new-folder', folder: node.path })}>
-                      New subfolder
-                    </button>
-                  </>
-                )}
-                <button type="button" role="menuitem" onClick={() => openModal({ kind: 'rename', entry: node.entry })}>
-                  Rename…
-                </button>
-                <button type="button" role="menuitem" onClick={() => openModal({ kind: 'move', entry: node.entry })}>
-                  Move…
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="danger"
-                  onClick={() => {
-                    setMenuPath(null);
-                    setConfirmDelete(node.entry);
-                  }}
-                >
-                  Delete
-                </button>
-              </div>
-            </>
-          )}
         </div>
 
         {node.isDir && !isCollapsed && node.children.map((child) => renderNode(child, depth + 1))}
@@ -342,64 +433,147 @@ export function VaultFileTree({
     );
   };
 
-  return (
-    <div className="vault-tree">
-      <div className="vault-tree-toolbar">
-        <button
-          type="button"
-          className="notes-btn small"
-          onClick={() => openModal({ kind: 'new-note', folder: '' })}
-          title="New note"
-        >
-          <Icon name="plus" size={14} />
-          <span>Note</span>
-        </button>
-        <button
-          type="button"
-          className="notes-btn small"
-          onClick={() => openModal({ kind: 'new-folder', folder: '' })}
-          title="New folder"
-        >
-          <Icon name="folder" size={14} />
-          <span>Folder</span>
-        </button>
-        <button
-          type="button"
-          className="notes-btn small"
-          onClick={() => uploadInputRef.current?.click()}
-          title="Upload attachment"
-          aria-label="Upload attachment"
-        >
-          <Icon name="upload" size={14} />
-        </button>
-        <input
-          ref={uploadInputRef}
-          type="file"
-          className="visually-hidden"
-          onChange={(e) => void handleUploadChange(e)}
-        />
-        <span className="spacer" />
-        <button
-          type="button"
-          className={`notes-btn small${trashOpen ? ' active' : ''}`}
-          onClick={onToggleTrash}
-          title="Trash (restorable deleted files)"
-          aria-pressed={trashOpen}
-        >
-          <Icon name="trash" size={14} />
-          {trashEntries.length > 0 && <span>{trashEntries.length}</span>}
-        </button>
-      </div>
+  const portalTarget = typeof document !== 'undefined' ? document.body : null;
 
-      <div className="vault-tree-filter">
-        <input
-          type="search"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          placeholder="Filter files…"
-          aria-label="Filter vault files"
-        />
-      </div>
+  const menuPortal =
+    openMenu && portalTarget
+      ? createPortal(
+          <>
+            <div
+              className="menu-backdrop vault-portal-backdrop"
+              onClick={() => setOpenMenu(null)}
+              role="presentation"
+            />
+            <div
+              className="menu project-menu vault-tree-portal-menu"
+              role="menu"
+              style={{
+                left: `${openMenu.pos.left}px`,
+                ...(openMenu.pos.openUpward
+                  ? { bottom: `${openMenu.pos.bottom}px`, top: 'auto' }
+                  : { top: `${openMenu.pos.top}px`, bottom: 'auto' }),
+              }}
+            >
+              {openMenu.node.isDir && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => openModal({ kind: 'new-note', folder: openMenu.node.path })}
+                  >
+                    New note here
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => openModal({ kind: 'new-folder', folder: openMenu.node.path })}
+                  >
+                    New subfolder
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => openModal({ kind: 'rename', entry: openMenu.node.entry })}
+              >
+                Rename…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => openModal({ kind: 'move', entry: openMenu.node.entry })}
+              >
+                Move…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="danger"
+                onClick={() => {
+                  const target = openMenu.node.entry;
+                  setOpenMenu(null);
+                  setConfirmDelete(target);
+                }}
+              >
+                Delete
+              </button>
+            </div>
+          </>,
+          portalTarget,
+        )
+      : null;
+
+  return (
+    <div className={`vault-tree${embedded ? ' vault-tree--embedded' : ''}`}>
+      <input
+        ref={uploadInputRef}
+        type="file"
+        className="visually-hidden"
+        onChange={(e) => void handleUploadChange(e)}
+      />
+
+      {!embedded && (
+        <div className="vault-tree-toolbar">
+          <button
+            type="button"
+            className="notes-btn small"
+            onClick={() => openModal({ kind: 'new-note', folder: '' })}
+            title="New note"
+          >
+            <Icon name="plus" size={14} />
+            <span>Note</span>
+          </button>
+          <button
+            type="button"
+            className="notes-btn small"
+            onClick={() => openModal({ kind: 'new-folder', folder: '' })}
+            title="New folder"
+          >
+            <Icon name="folder" size={14} />
+            <span>Folder</span>
+          </button>
+          <button
+            type="button"
+            className="notes-btn small"
+            onClick={() => uploadInputRef.current?.click()}
+            title="Upload attachment"
+            aria-label="Upload attachment"
+          >
+            <Icon name="upload" size={14} />
+          </button>
+          <span className="spacer" />
+          <button
+            type="button"
+            className={`notes-btn small${trashOpen ? ' active' : ''}`}
+            onClick={onToggleTrash}
+            title="Trash (restorable deleted files)"
+            aria-pressed={trashOpen}
+          >
+            <Icon name="trash" size={14} />
+            {trashEntries.length > 0 && <span>{trashEntries.length}</span>}
+          </button>
+        </div>
+      )}
+
+      {(!embedded || showFilter) && (
+        <div className="vault-tree-filter">
+          <input
+            ref={filterInputRef}
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && embedded) {
+                setFilter('');
+                onCloseFilter?.();
+              }
+            }}
+            placeholder="Filter files…"
+            aria-label="Filter vault files"
+          />
+        </div>
+      )}
 
       {truncated && (
         <div className="vault-truncated-banner" role="status">
@@ -465,6 +639,13 @@ export function VaultFileTree({
             ) : (
               filteredEntries.map((entry) => {
                 const isMd = isMarkdownPath(entry.path);
+                const syntheticNode: TreeNode = {
+                  path: entry.path,
+                  name: entry.name,
+                  isDir: entry.isDir,
+                  entry,
+                  children: [],
+                };
                 return (
                   <div
                     key={entry.path}
@@ -480,6 +661,15 @@ export function VaultFileTree({
                       <Icon name={isMd ? 'file' : 'attach'} size={15} className="vault-tree-icon" />
                       <span className="vault-tree-label">{entry.path}</span>
                     </button>
+                    <button
+                      type="button"
+                      className={`vault-tree-more${openMenu?.node.path === entry.path ? ' open' : ''}`}
+                      onClick={(e) => openNodeMenu(syntheticNode, e.currentTarget)}
+                      aria-label={`Actions for ${entry.name}`}
+                      aria-expanded={openMenu?.node.path === entry.path}
+                    >
+                      <Icon name="ellipsis" size={14} />
+                    </button>
                   </div>
                 );
               })
@@ -492,22 +682,26 @@ export function VaultFileTree({
         </div>
       )}
 
-      {modal && (
-        <div className="dialog-backdrop" role="presentation">
-          <div
-            className="dialog notes-small-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label={
-              modal.kind === 'new-note'
-                ? 'New note'
-                : modal.kind === 'new-folder'
-                  ? 'New folder'
-                  : modal.kind === 'rename'
-                    ? 'Rename'
-                    : 'Move'
-            }
-          >
+      {menuPortal}
+
+      {modal &&
+        (portalTarget
+          ? createPortal(
+              <div className="dialog-backdrop" role="presentation">
+                <div
+                  className="dialog notes-small-dialog"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={
+                    modal.kind === 'new-note'
+                      ? 'New note'
+                      : modal.kind === 'new-folder'
+                        ? 'New folder'
+                        : modal.kind === 'rename'
+                          ? 'Rename'
+                          : 'Move'
+                  }
+                >
             <h2>
               {modal.kind === 'new-note'
                 ? 'New note'
@@ -643,24 +837,30 @@ export function VaultFileTree({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+                </div>
+              </div>,
+              portalTarget,
+            )
+          : null)}
 
-      {confirmDelete && (
-        <ConfirmDialog
-          title={`Delete "${confirmDelete.name}"?`}
-          body="This moves the file(s) to the vault Trash (version store tombstone), where they can be restored."
-          confirmLabel="Delete"
-          danger
-          onCancel={() => setConfirmDelete(null)}
-          onConfirm={() => {
-            const target = confirmDelete;
-            setConfirmDelete(null);
-            void onDeleteEntry(target.path);
-          }}
-        />
-      )}
+      {confirmDelete &&
+        (portalTarget
+          ? createPortal(
+              <ConfirmDialog
+                title={`Delete "${confirmDelete.name}"?`}
+                body="This moves the file(s) to the vault Trash (version store tombstone), where they can be restored."
+                confirmLabel="Delete"
+                danger
+                onCancel={() => setConfirmDelete(null)}
+                onConfirm={() => {
+                  const target = confirmDelete;
+                  setConfirmDelete(null);
+                  void onDeleteEntry(target.path);
+                }}
+              />,
+              portalTarget,
+            )
+          : null)}
     </div>
   );
-}
+});
