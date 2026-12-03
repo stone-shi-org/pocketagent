@@ -983,6 +983,47 @@ export class WebhookService {
   ): Promise<DeliveryOutcome> {
     const type = hook.type as WebhookType;
 
+    const subjectKey = subjectKeyOf(type, facts);
+    const conversationKey = hook.conversation_mode === 'per-issue' ? subjectKey : `hook:${hook.id}`;
+
+    // PA-198 (Round 3): Before `evaluateJiraFilter` can drop a human label-removal
+    // event (e.g. a human removing `agent-ready` or `approve` on a webhook whose
+    // filter requires `labels: ['agent-ready']`), check if a live review loop owns
+    // `(hook.id, subjectKey)`. Still apply `excludeActors` echo filtering first so
+    // the orchestrator's own Jira writes remain filtered as echoes; for any human
+    // update, refresh `current_labels_json` and forward into `planner_mailbox`.
+    if (
+      type === 'jira' &&
+      this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, subjectKey, deliveryId)
+    ) {
+      const filter = this.filterFor(hook) as JiraWebhookFilter;
+      const jiraFacts = facts as JiraEventFacts;
+      if ((filter.excludeActors?.length ?? 0) > 0) {
+        const activity = this.issueRunActivityFor(jiraFacts.issueKey, deliveryId);
+        const echoVerdict = evaluateJiraFilter(
+          { excludeActors: filter.excludeActors },
+          jiraFacts,
+          activity,
+        );
+        if (!echoVerdict.matched) {
+          this.closeDelivery(hook, deliveryId, 'filtered', echoVerdict.reason);
+          return accepted('filtered', deliveryId, echoVerdict.reason);
+        }
+      }
+      this.opts.reviewLoops.syncObservedLabelsForLiveLoop(hook.id, subjectKey, jiraFacts.labels);
+      const forwarded = this.opts.reviewLoops.forwardHumanEventToLiveLoop(
+        hook.id,
+        subjectKey,
+        jiraFacts,
+        payload,
+      );
+      const reason = forwarded
+        ? `A review loop for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
+        : `A review loop for ${subjectKey} is already in progress.`;
+      this.closeDelivery(hook, deliveryId, 'skipped', reason);
+      return accepted('skipped', deliveryId, reason);
+    }
+
     // 6. Filter. A non-match is a success that started nothing.
     const verdict =
       type === 'bamboo'
@@ -1000,9 +1041,6 @@ export class WebhookService {
       this.closeDelivery(hook, deliveryId, 'filtered', verdict.reason);
       return accepted('filtered', deliveryId, verdict.reason);
     }
-
-    const subjectKey = subjectKeyOf(type, facts);
-    const conversationKey = hook.conversation_mode === 'per-issue' ? subjectKey : `hook:${hook.id}`;
 
     // PA-200: Check for a live (or mid-claim) epic orchestration synchronously
     // BEFORE `await resolveDeliveryRoute` and BEFORE `capReason`, mirroring
@@ -1025,27 +1063,6 @@ export class WebhookService {
       const reason = forwarded
         ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
         : `An epic orchestration for ${subjectKey} is already in progress.`;
-      this.closeDelivery(hook, deliveryId, 'skipped', reason);
-      return accepted('skipped', deliveryId, reason);
-    }
-
-    // PA-198: Check for a live (or mid-claim) review loop synchronously BEFORE
-    // `await resolveDeliveryRoute` and BEFORE `capReason`. Otherwise:
-    // 1. A human comment during a live loop with `maxConcurrent: 1` would be
-    //    throttled by the loop's own active delivery and never forwarded.
-    // 2. Two near-simultaneous qualifying deliveries (`Promise.all`) would both
-    //    pass the check across `await resolveDeliveryRoute` / `worktrees.create`
-    //    and either collide or falsely throttle each other.
-    if (type === 'jira' && this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, subjectKey, deliveryId)) {
-      const forwarded = this.opts.reviewLoops.forwardHumanEventToLiveLoop(
-        hook.id,
-        subjectKey,
-        facts as JiraEventFacts,
-        payload,
-      );
-      const reason = forwarded
-        ? `A review loop for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
-        : `A review loop for ${subjectKey} is already in progress.`;
       this.closeDelivery(hook, deliveryId, 'skipped', reason);
       return accepted('skipped', deliveryId, reason);
     }

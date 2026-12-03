@@ -90,6 +90,10 @@ export interface ReviewLoopLedgerView extends ReviewLoopLedger {
     effectiveModel: string | null;
     family: string;
   }>;
+  /** Live pending-approval status for the worker/reviewer subagents (mirrors PA-200). */
+  pendingApproval: boolean;
+  workerPendingApproval: boolean;
+  reviewerPendingApproval: boolean;
 }
 
 export type StartSubagentReviewCheckResult =
@@ -532,18 +536,45 @@ export function extractCreatedCommentId(resultContent: string): string | null {
   if (!trimmed) return null;
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (parsed && typeof parsed === 'object') {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const direct = parsed['id'] ?? parsed['comment_id'] ?? asRecord(parsed['comment'])['id'];
       if (typeof direct === 'string' && direct.trim()) return direct.trim();
       if (typeof direct === 'number' && Number.isFinite(direct)) return String(direct);
     }
+    // Valid JSON with no top-level comment id: do not fall back to a regex that
+    // could accidentally pick up a nested `author.id` or `issue.id`.
+    return null;
   } catch {
-    // Fall back to pattern matching on non-JSON tool output.
+    // Non-JSON tool output: only match an explicit `comment_id` token, never a bare `"id"`.
+    const m = /\bcomment_id[:=\s]+([A-Za-z0-9_-]+)/i.exec(trimmed);
+    return m?.[1]?.trim() || null;
   }
-  const m =
-    /"(?:comment_)?id"\s*:\s*"?([A-Za-z0-9_-]+)"?/i.exec(trimmed) ??
-    /\bcomment[_\s]+id[:=\s]+([A-Za-z0-9_-]+)/i.exec(trimmed);
-  return m?.[1]?.trim() || null;
+}
+
+export function extractStatusNameFromMcpResult(resultContent: string): string {
+  const trimmed = resultContent.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+    const issue = asRecord(parsed['issue']);
+    const issueFields = asRecord(issue['fields']);
+    const directFields = asRecord(parsed['fields']);
+    const candidates = [
+      asRecord(issueFields['status'])['name'],
+      asRecord(issue['status'])['name'],
+      asRecord(directFields['status'])['name'],
+      asRecord(parsed['status'])['name'],
+      typeof parsed['status'] === 'string' ? parsed['status'] : undefined,
+      typeof issue['status'] === 'string' ? issue['status'] : undefined,
+    ];
+    for (const c of candidates) {
+      if (typeof c === 'string' && c.trim()) return c.trim();
+    }
+    return '';
+  } catch {
+    return '';
+  }
 }
 
 export function parseLabelsFromUpdateArgs(inner: Record<string, unknown>): {
@@ -554,6 +585,7 @@ export function parseLabelsFromUpdateArgs(inner: Record<string, unknown>): {
 } {
   let rawLabels: unknown;
   let hasLabels = false;
+  const hasTopLevelLabels = inner['labels'] !== undefined && inner['labels'] !== null;
 
   const rawFields = inner['fields'];
   if (rawFields !== undefined && rawFields !== null) {
@@ -588,12 +620,21 @@ export function parseLabelsFromUpdateArgs(inner: Record<string, unknown>): {
       };
     }
     if ('labels' in parsedFields) {
+      if (hasTopLevelLabels) {
+        return {
+          hasLabels: true,
+          valid: false,
+          labels: [],
+          error:
+            'Refusing: jira_update_issue cannot specify both "fields.labels" and top-level "labels".',
+        };
+      }
       hasLabels = true;
       rawLabels = parsedFields['labels'];
     }
   }
 
-  if (inner['labels'] !== undefined && inner['labels'] !== null) {
+  if (!hasLabels && hasTopLevelLabels) {
     hasLabels = true;
     rawLabels = inner['labels'];
   }
@@ -1022,6 +1063,24 @@ export class ReviewLoopService {
   }
 
   /**
+   * Synchronize `current_labels_json` for a live loop from an inbound non-echo
+   * human Jira delivery before webhook label filters run, so removing
+   * `agent-ready` or an approval label never leaves stale labels in the ledger.
+   */
+  syncObservedLabelsForLiveLoop(
+    webhookId: string,
+    issueKey: string,
+    labels: readonly string[],
+  ): void {
+    const loop = readReviewLoop(this.db, webhookId, issueKey);
+    if (!loop || !this.isLoopLive(loop)) return;
+    updateReviewLoop(this.db, loop.id, {
+      current_labels_json: JSON.stringify(labels),
+      updated_at: this.now(),
+    });
+  }
+
+  /**
    * Read-only ledger snapshot for `get_review_loop`.
    */
   getLedgerForChat(chatId: string): ReviewLoopLedgerView | null {
@@ -1042,6 +1101,13 @@ export class ReviewLoopService {
       configuredReviewers = sel.configuredReviewers;
       selectedReviewer = sel.selectedReviewer;
     }
+
+    const workerPendingApproval =
+      loop.worker_session_id !== null &&
+      (this.deps.sessions.find(loop.worker_session_id)?.pendingApprovalsCount ?? 0) > 0;
+    const reviewerPendingApproval =
+      loop.reviewer_session_id !== null &&
+      (this.deps.sessions.find(loop.reviewer_session_id)?.pendingApprovalsCount ?? 0) > 0;
 
     return {
       id: loop.id,
@@ -1072,6 +1138,9 @@ export class ReviewLoopService {
       finishedAt: loop.finished_at,
       selectedReviewer,
       configuredReviewers,
+      pendingApproval: workerPendingApproval || reviewerPendingApproval,
+      workerPendingApproval,
+      reviewerPendingApproval,
     };
   }
 
@@ -1121,6 +1190,14 @@ export class ReviewLoopService {
     if (params.isReadOnlyMcp) return { allowed: true };
     const loop = readReviewLoopByChatId(this.db, chatId);
     if (!loop) return { allowed: true };
+    if (!isLiveReviewLoopState(loop.state)) {
+      return {
+        allowed: false,
+        message:
+          `Refusing: review loop for ${loop.issue_key} is already finished (state: "${loop.state}") ` +
+          'and may no longer perform mutating Jira MCP calls.',
+      };
+    }
 
     const resolved = params.resolved;
     if (!resolved) {
@@ -1184,7 +1261,7 @@ export class ReviewLoopService {
     }
 
     if (toolLower === 'jira_add_comment') {
-      const allowedKeys = new Set(['issue_key', 'body', 'comment', 'public', 'visibility']);
+      const allowedKeys = new Set(['issue_key', 'body', 'visibility']);
       for (const key of Object.keys(inner)) {
         if (!allowedKeys.has(key)) {
           return {
@@ -1197,7 +1274,7 @@ export class ReviewLoopService {
     }
 
     if (toolLower === 'jira_edit_comment') {
-      const allowedKeys = new Set(['issue_key', 'comment_id', 'body', 'comment', 'visibility']);
+      const allowedKeys = new Set(['issue_key', 'comment_id', 'body', 'visibility']);
       for (const key of Object.keys(inner)) {
         if (!allowedKeys.has(key)) {
           return {
@@ -1220,14 +1297,14 @@ export class ReviewLoopService {
     }
 
     if (toolLower === 'jira_transition_issue') {
-      const allowedKeys = new Set(['issue_key', 'transition_id', 'transition', 'status', 'comment']);
+      const allowedKeys = new Set(['issue_key', 'transition_id', 'comment']);
       for (const key of Object.keys(inner)) {
         if (!allowedKeys.has(key)) {
           return {
             allowed: false,
             message:
               `Refusing: jira_transition_issue parameter "${key}" is not allowed in a review-loop orchestration chat ` +
-              '(status transition and optional comment only; fields/update_data are forbidden).',
+              '(transition_id and optional comment only; fields/update_data are forbidden).',
           };
         }
       }
@@ -1245,7 +1322,6 @@ export class ReviewLoopService {
       const allowedTopKeys = new Set([
         'issue_key',
         'fields',
-        'labels',
         'comment',
         'comment_visibility',
         'transition',
@@ -1256,7 +1332,7 @@ export class ReviewLoopService {
           return {
             allowed: false,
             message:
-              `Refusing: jira_update_issue parameter "${key}" is not allowed in a review-loop orchestration chat (labels, comment, and transition only).`,
+              `Refusing: jira_update_issue parameter "${key}" is not allowed in a review-loop orchestration chat (fields.labels, comment, and transition only).`,
           };
         }
       }
@@ -1266,16 +1342,23 @@ export class ReviewLoopService {
       }
       if (parsedLabels.hasLabels) {
         const triggerLabel = (cfg?.triggerLabel?.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL).toLowerCase();
-        const protectedLabels = new Set<string>([
-          ...APPROVAL_LABELS,
-          'agent-ready',
-          triggerLabel,
-        ]);
+        const protectedLabels = new Set<string>([...APPROVAL_LABELS, triggerLabel]);
         const currentLabelsLower = new Set(
           parseJsonStringArray(loop.current_labels_json).map((l) => l.trim().toLowerCase()),
         );
         for (const proposed of parsedLabels.labels) {
           const norm = proposed.trim().toLowerCase();
+          // Unconditionally refuse `agent-ready`: the orchestrator only ever removes
+          // `agent-ready` and must never set or re-add it, even if a human removed it
+          // mid-loop and a webhook filter dropped that delivery.
+          if (norm === 'agent-ready') {
+            return {
+              allowed: false,
+              message:
+                'Refusing: jira_update_issue in a review-loop orchestration chat may never include protected label "agent-ready" ' +
+                '(orchestrator may only remove agent-ready, never set or re-add it).',
+            };
+          }
           if (protectedLabels.has(norm) && !currentLabelsLower.has(norm)) {
             return {
               allowed: false,
@@ -1341,7 +1424,11 @@ export class ReviewLoopService {
         changed = true;
       }
       const transition = str(inner['transition']).trim();
-      if (transition && (indicatesInReviewTransition(transition) || indicatesInReviewTransition(params.resultContent))) {
+      const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
+      if (
+        transition &&
+        (indicatesInReviewTransition(transition) || indicatesInReviewTransition(resultStatus))
+      ) {
         patch.jira_transitioned_in_review = 1;
         changed = true;
       }
@@ -1352,13 +1439,9 @@ export class ReviewLoopService {
     }
 
     if (toolLower === 'jira_transition_issue') {
-      const target = [
-        str(inner['transition_id']),
-        str(inner['transition']),
-        str(inner['status']),
-        params.resultContent,
-      ].join(' ');
-      if (indicatesInReviewTransition(target)) {
+      const transitionArg = str(inner['transition_id']).trim();
+      const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
+      if (indicatesInReviewTransition(transitionArg) || indicatesInReviewTransition(resultStatus)) {
         updateReviewLoop(this.db, loop.id, {
           jira_transitioned_in_review: 1,
           updated_at: now,

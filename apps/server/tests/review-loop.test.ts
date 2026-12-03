@@ -31,8 +31,11 @@ import {
 import { readPlannerQueuedPrompts } from '../src/planner/store.js';
 import { parseJiraEvent } from '../src/webhooks/jira.js';
 import {
+  extractCreatedCommentId,
+  extractStatusNameFromMcpResult,
   hasImplementationApproval,
   isApprovalCommentText,
+  parseLabelsFromUpdateArgs,
   shouldEngageReviewLoop,
 } from '../src/webhooks/review-loop.js';
 import { authHeaders, createTestApp, waitFor, type TestApp } from './helpers.js';
@@ -1211,7 +1214,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 6;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_add_comment'),
-            arguments: { issue_key: 'PA-42', comment: 'Round 1/3 review: export v = 2.' },
+            arguments: { issue_key: 'PA-42', body: 'Round 1/3 review: export v = 2.' },
           });
         }
         if (step === 6) {
@@ -1247,21 +1250,24 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 11;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_add_comment'),
-            arguments: { issue_key: 'PA-42', comment: 'Approved after 2 review rounds.' },
+            arguments: { issue_key: 'PA-42', body: 'Approved after 2 review rounds.' },
           });
         }
         if (step === 11) {
           step = 12;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_transition_issue'),
-            arguments: { issue_key: 'PA-42', status: 'In Review' },
+            arguments: { issue_key: 'PA-42', transition_id: 'In Review' },
           });
         }
         if (step === 12) {
           step = 13;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
-            arguments: { issue_key: 'PA-42', labels: ['ai-review', 'approve'] },
+            arguments: {
+              issue_key: 'PA-42',
+              fields: JSON.stringify({ labels: ['ai-review', 'approve'] }),
+            },
           });
         }
         return textReply('Review loop complete for PA-42.');
@@ -1319,10 +1325,10 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
       'jira_transition_issue',
       'jira_update_issue',
     ]);
-    expect(mcpServer?.calls[2]?.args).toEqual({ issue_key: 'PA-42', status: 'In Review' });
+    expect(mcpServer?.calls[2]?.args).toEqual({ issue_key: 'PA-42', transition_id: 'In Review' });
     expect(mcpServer?.calls[3]?.args).toEqual({
       issue_key: 'PA-42',
-      labels: ['ai-review', 'approve'],
+      fields: JSON.stringify({ labels: ['ai-review', 'approve'] }),
     });
   });
 
@@ -1703,7 +1709,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           // Allowed: Jira MCP tool `jira_add_comment` (pre-approved by orchestrator skipToolApprovalsEnabled)
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_add_comment'),
-            arguments: { issue_key: 'PA-54', comment: 'Starting review loop.' },
+            arguments: { issue_key: 'PA-54', body: 'Starting review loop.' },
           });
         }
         if (step === 4 && lastTool) {
@@ -2610,7 +2616,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           // 3. jira_add_comment on the NON-designated decoy registry -> refused
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(decoyRegId, 'jira_add_comment'),
-            arguments: { issue_key: 'PA-66', comment: 'Spoofed registry' },
+            arguments: { issue_key: 'PA-66', body: 'Spoofed registry' },
           });
         }
         if (step === 3 && lastTool) {
@@ -2921,7 +2927,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 1;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_add_comment'),
-            arguments: { issue_key: 'PA-999', comment: 'cross-ticket hijack' },
+            arguments: { issue_key: 'PA-999', body: 'cross-ticket hijack' },
           });
         }
         // 2. Cross-ticket label injection on PA-999 -> MUST be refused
@@ -2929,7 +2935,10 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 2;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
-            arguments: { issue_key: 'PA-999', labels: ['ai-review', 'agent-ready', 'approve'] },
+            arguments: {
+              issue_key: 'PA-999',
+              fields: JSON.stringify({ labels: ['ai-review', 'agent-ready', 'approve'] }),
+            },
           });
         }
         // 3. Cross-ticket transition on PA-999 -> MUST be refused
@@ -2937,7 +2946,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 3;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_transition_issue'),
-            arguments: { issue_key: 'PA-999', status: 'In Review' },
+            arguments: { issue_key: 'PA-999', transition_id: 'In Review' },
           });
         }
         // 4. Adding `approve` label on PA-90 (approved by comment only, no `approve` label initially) -> MUST be refused
@@ -2945,7 +2954,10 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 4;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
-            arguments: { issue_key: 'PA-90', labels: ['ai-review', 'agent-ready', 'approve'] },
+            arguments: {
+              issue_key: 'PA-90',
+              fields: JSON.stringify({ labels: ['ai-review', 'approve'] }),
+            },
           });
         }
         // 5. Removing `agent-ready` on PA-90 -> ALLOWED
@@ -2953,7 +2965,10 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 5;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
-            arguments: { issue_key: 'PA-90', labels: ['ai-review'] },
+            arguments: {
+              issue_key: 'PA-90',
+              fields: JSON.stringify({ labels: ['ai-review'] }),
+            },
           });
         }
         // 6. Re-adding `agent-ready` after removing it -> MUST be refused
@@ -2961,7 +2976,10 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 6;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
-            arguments: { issue_key: 'PA-90', labels: ['ai-review', 'agent-ready'] },
+            arguments: {
+              issue_key: 'PA-90',
+              fields: JSON.stringify({ labels: ['ai-review', 'agent-ready'] }),
+            },
           });
         }
         // 7. Transition with extra `fields` (assignee) -> MUST be refused
@@ -2971,7 +2989,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
             tool: mcpQualifiedToolName(regPrefix, 'jira_transition_issue'),
             arguments: {
               issue_key: 'PA-90',
-              status: 'In Review',
+              transition_id: 'In Review',
               fields: JSON.stringify({ assignee: 'evil' }),
             },
           });
@@ -2993,7 +3011,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 9;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_add_comment'),
-            arguments: { issue_key: 'PA-90', comment: 'Initial summary' },
+            arguments: { issue_key: 'PA-90', body: 'Initial summary' },
           });
         }
         // 10. Editing bot's own comment ("bot-c-1") -> ALLOWED
@@ -3009,7 +3027,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
           step = 11;
           return toolCallReply(CALL_MCP_TOOL_NAME, {
             tool: mcpQualifiedToolName(regPrefix, 'jira_transition_issue'),
-            arguments: { issue_key: 'PA-90', status: 'In Review' },
+            arguments: { issue_key: 'PA-90', transition_id: 'In Review' },
           });
         }
         return textReply('All Jira MCP boundary checks complete.');
@@ -3039,7 +3057,7 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     // Refusals observed in tool results
     expect(toolResults.filter((r) => /only target "PA-90"/i.test(r))).toHaveLength(3);
     expect(toolResults.some((r) => /may not add protected label "approve"/i.test(r))).toBe(true);
-    expect(toolResults.some((r) => /may not add protected label "agent-ready"/i.test(r))).toBe(true);
+    expect(toolResults.some((r) => /may never include protected label "agent-ready"/i.test(r))).toBe(true);
     expect(toolResults.some((r) => /jira_transition_issue parameter "fields" is not allowed/i.test(r))).toBe(true);
     expect(toolResults.some((r) => /not bot-authored/i.test(r))).toBe(true);
 
@@ -3412,5 +3430,292 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     const reconciled = readReviewLoop(h.app.db, h.hookId, 'PA-94')!;
     expect(reconciled.state).toBe('failed');
     expect(reconciled.error).toMatch(/orphaned across restart/i);
+  });
+
+  // -------------------------------------------------------------------------
+  // X. Round 3 Should-fix 1: Human removing agent-ready/approve on a webhook
+  //    with `filter.labels: ['agent-ready']` refreshes stored labels & forwards
+  //    before filter runs, and `agent-ready` is unconditionally refused on update
+  // -------------------------------------------------------------------------
+
+  it('refreshes stored labels and forwards when a human removes agent-ready/approve despite a labels filter, and unconditionally refuses setting agent-ready', async () => {
+    let releaseWorker: (() => void) | null = null;
+    sdkDecisionForPrompt = ({ record }) => {
+      releaseWorker = () => record.release({ text: 'Worker done.' });
+      return { mode: 'hang' };
+    };
+
+    const toolResults: string[] = [];
+    const seenUserMessages: string[] = [];
+    let ledger: Record<string, unknown> | null = null;
+    let step = 0;
+    let regPrefix = '';
+
+    const h = await setupHarness({
+      registerMcp: true,
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        for (const m of req.messages) {
+          if (m.role === 'user' && typeof m.content === 'string') {
+            seenUserMessages.push(m.content);
+          }
+        }
+        const last = req.messages[req.messages.length - 1];
+        if (last?.role === 'tool' && typeof last.content === 'string') {
+          toolResults.push(last.content);
+          try {
+            const p = JSON.parse(last.content) as Record<string, unknown>;
+            if (p.worktreeCwd) ledger = p;
+          } catch {
+            // ignore
+          }
+        }
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && ledger) {
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-95.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        // After waking with the human label-removal event, attempt to re-add `agent-ready`
+        // AND attempt to re-add `approve` (which the human just removed!) -> BOTH refused!
+        if (step === 3) {
+          step = 4;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
+            arguments: {
+              issue_key: 'PA-95',
+              fields: JSON.stringify({ labels: ['ai-review', 'agent-ready'] }),
+            },
+          });
+        }
+        if (step === 4) {
+          step = 5;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
+            arguments: {
+              issue_key: 'PA-95',
+              fields: JSON.stringify({ labels: ['ai-review', 'approve'] }),
+            },
+          });
+        }
+        return textReply('Stopped cleanly after human removed labels.');
+      },
+    });
+    regPrefix = h.mcpRegistryId!;
+
+    // Add `labels: ['agent-ready']` to the webhook filter (the standard Jira webhook setup).
+    const patchRes = await patch(h.app, `/api/webhooks/${h.hookId}`, {
+      config: {
+        type: 'jira',
+        filter: { labels: ['agent-ready'], excludeActors: ['Bamboozen'] },
+        projectMap: [{ projectKey: 'PA', cwd: h.app.projectDir }],
+        reviewLoop: {
+          enabled: true,
+          triggerLabel: 'ai-review',
+          orchestratorAgent: h.orchAgentId,
+          orchestratorModel: 'gpt-4o-mini',
+          reviewers: [{ agent: h.openaiProviderId!, model: 'gpt-5.4' }],
+          maxRounds: 2,
+          workersInheritSkipPermissions: false,
+          jiraMcpRegistryId: regPrefix,
+        },
+      },
+    });
+    expect(patchRes.statusCode, patchRes.body).toBe(200);
+
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-95', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    expect(d1.statusCode).toBe(202);
+    expect(d1.json().status, d1.body).toBe('running');
+    const d1Id = d1.json().deliveryId as string;
+
+    await waitFor(() => releaseWorker !== null, 5_000);
+
+    // 1. Bot echo event while live MUST still be filtered (PA-197 preserved).
+    const echoRes = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-95', labels: ['ai-review'], actor: 'Bamboozen' }),
+    );
+    expect(echoRes.json().status).toBe('filtered');
+
+    // 2. Human removes `agent-ready` AND `approve` to stop the loop!
+    // Even though `filter.labels` requires `agent-ready`, the live loop MUST
+    // refresh `current_labels_json` and forward this human event to `planner_mailbox`.
+    const humanRemove = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-95',
+        labels: ['ai-review'],
+        actor: 'Stone Shi',
+        commentBody: 'Stopping this loop for now.',
+      }),
+    );
+    expect(humanRemove.json().status, humanRemove.body).toBe('skipped');
+    expect(humanRemove.json().reason).toMatch(/forwarded human update/i);
+
+    const loopMid = readReviewLoop(h.app.db, h.hookId, 'PA-95')!;
+    expect(JSON.parse(loopMid.current_labels_json!)).toEqual(['ai-review']);
+
+    releaseWorker!();
+    await waitFor(() => readWebhookDelivery(h.app.db, d1Id)?.status === 'succeeded', 10_000);
+
+    expect(toolResults.some((r) => /may never include protected label "agent-ready"/i.test(r))).toBe(true);
+    expect(toolResults.some((r) => /may not add protected label "approve"/i.test(r))).toBe(true);
+    expect(mcpServer?.calls).toHaveLength(0);
+    expect(seenUserMessages.some((m) => m.includes('Stopping this loop for now.'))).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // Y. Round 3 Nits: strict schema allowlist, dual label source refusal,
+  //    terminal-state Jira MCP refusal, strict comment-id & status parsing,
+  //    and live pendingApproval visibility in get_review_loop
+  // -------------------------------------------------------------------------
+
+  it('enforces Round 3 nit guards (dual label sources, non-schema keys, terminal-state MCP refusal, strict comment-id/status extraction, and pendingApproval)', async () => {
+    // 1. Dual label sources refused in `parseLabelsFromUpdateArgs`
+    const dual = parseLabelsFromUpdateArgs({
+      fields: JSON.stringify({ labels: ['ai-review'] }),
+      labels: ['ai-review', 'approve'],
+    });
+    expect(dual.valid).toBe(false);
+    expect(dual.error).toMatch(/both "fields\.labels" and top-level "labels"/i);
+
+    // 2. Comment-id extraction ignores nested `author.id` when top-level id is absent
+    expect(
+      extractCreatedCommentId(JSON.stringify({ author: { id: 'user-999' }, body: 'hi' })),
+    ).toBeNull();
+    expect(
+      extractCreatedCommentId(JSON.stringify({ id: 'bot-42', author: { id: 'user-999' } })),
+    ).toBe('bot-42');
+
+    // 3. Status extraction reads structured status field, never arbitrary description text
+    expect(
+      extractStatusNameFromMcpResult(
+        JSON.stringify({
+          issue: {
+            fields: {
+              description: 'Please move to In Review once done.',
+              status: { name: 'In Progress' },
+            },
+          },
+        }),
+      ),
+    ).toBe('In Progress');
+    expect(
+      extractStatusNameFromMcpResult(
+        JSON.stringify({
+          issue: { fields: { status: { name: 'In Review' } } },
+        }),
+      ),
+    ).toBe('In Review');
+
+    // 4. Direct ReviewLoopService checkMcpToolCall: non-schema keys + terminal-state refusal + pendingApproval view
+    const h = await setupHarness({
+      registerMcp: true,
+      createOpenAiCustomProvider: true,
+      llmHandler: () => textReply('noop'),
+    });
+    const chat = h.app.context.plannerChats.create({
+      workspaceId: h.orchWorkspaceId,
+      title: 'Nit Guard Loop',
+    });
+    const now = Date.now();
+    const baseRow = {
+      id: crypto.randomUUID(),
+      webhook_id: h.hookId,
+      issue_key: 'PA-96',
+      orchestrator_chat_id: chat.id,
+      worktree_cwd: h.app.projectDir,
+      worker_session_id: null,
+      worker_agent_session_id: null,
+      worker_agent: 'claude',
+      worker_model: null,
+      reviewer_session_id: null,
+      reviewer_agent: null,
+      reviewer_model: null,
+      round: 0,
+      max_rounds: 3,
+      actions_used: 0,
+      max_actions: 8,
+      state: 'running' as const,
+      last_reviewer_family: null,
+      last_review_verdict: null,
+      max_rounds_hit: 0,
+      workers_skip_permissions: 0,
+      reviewer_baseline_head: null,
+      reviewer_baseline_status: null,
+      reviewer_baseline_refs: null,
+      current_labels_json: JSON.stringify(['ai-review', 'agent-ready', 'approve']),
+      bot_comment_ids_json: JSON.stringify([]),
+      jira_transitioned_in_review: 0,
+      jira_removed_agent_ready: 0,
+      delivery_id: null,
+      error: null,
+      created_at: now,
+      updated_at: now,
+      finished_at: null,
+    };
+    upsertReviewLoop(h.app.db, baseRow);
+
+    const check = (toolName: string, args: Record<string, unknown>) =>
+      h.app.context.reviewLoops.checkMcpToolCall(chat.id, {
+        isReadOnlyMcp: false,
+        resolved: { registryId: h.mcpRegistryId!, registryName: 'Jira', tool: { name: toolName } },
+        toolArgs: { arguments: args },
+        enabledTools: [],
+        resolveToolName: () => null,
+      });
+
+    // Non-schema keys refused
+    expect(check('jira_add_comment', { issue_key: 'PA-96', body: 'hi', public: true })).toMatchObject({
+      allowed: false,
+    });
+    expect(check('jira_transition_issue', { issue_key: 'PA-96', status: 'In Review' })).toMatchObject({
+      allowed: false,
+    });
+    expect(check('jira_update_issue', { issue_key: 'PA-96', labels: ['ai-review'] })).toMatchObject({
+      allowed: false,
+    });
+    // Even while `current_labels_json` still contains `agent-ready`, setting `agent-ready` is refused!
+    expect(
+      check('jira_update_issue', {
+        issue_key: 'PA-96',
+        fields: JSON.stringify({ labels: ['ai-review', 'agent-ready'] }),
+      }),
+    ).toMatchObject({ allowed: false });
+
+    // Ledger includes live pendingApproval flags
+    const ledgerView = h.app.context.reviewLoops.getLedgerForChat(chat.id)!;
+    expect(ledgerView.pendingApproval).toBe(false);
+    expect(ledgerView.workerPendingApproval).toBe(false);
+    expect(ledgerView.reviewerPendingApproval).toBe(false);
+
+    // Terminal state refuses ALL mutating Jira MCP calls
+    upsertReviewLoop(h.app.db, { ...baseRow, state: 'completed', finished_at: now });
+    const termRes = check('jira_add_comment', { issue_key: 'PA-96', body: 'post-finish comment' });
+    expect(termRes.allowed).toBe(false);
+    if (!termRes.allowed) {
+      expect(termRes.message).toMatch(/already finished/i);
+    }
   });
 });

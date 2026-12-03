@@ -5580,12 +5580,21 @@ These are load-bearing. Several were bugs first.
   `jira_edit_comment`, `jira_transition_issue`, and labels-only `jira_update_issue`) bound to the
   operator-designated `jiraMcpRegistryId` (or sole enabled Jira registry when unset) — never `bash`,
   `write_file`, `jira_delete_issue`/`jira_create_issue`, or non-Jira mutating MCP tools even when
-  pre-approved. Every mutating Jira MCP call must target `loop.issue_key` (refusing cross-ticket
-  mutations); `jira_update_issue` may remove protected trigger/approval labels (`agent-ready`,
-  `approve`/`approved`/`approval`, `triggerLabel`) but may never add or re-add any protected label
-  not already present on the ticket; `jira_transition_issue` allows only transition + optional
-  comment (refusing `fields` / `update_data`); and `jira_edit_comment` may only edit comment IDs
-  authored by this orchestrator during the current loop (`review_loops.bot_comment_ids_json`). Every
+  pre-approved. Every mutating Jira MCP call must target `loop.issue_key` while the loop is live
+  (refusing cross-ticket mutations and any mutating Jira call in terminal states);
+  `jira_update_issue` accepts labels only inside `fields.labels` (refusing top-level/dual `labels`),
+  unconditionally refuses setting or re-adding `agent-ready`, and refuses adding any other protected
+  trigger/approval label (`approve`/`approved`/`approval`, `triggerLabel`) not already present on
+  the ticket (with non-echo human Jira updates refreshing `current_labels_json` and forwarding into
+  `planner_mailbox` before `evaluateJiraFilter` can drop label-removal events);
+  `jira_transition_issue` allows only `{ issue_key, transition_id, comment? }` (refusing `fields`,
+  `update_data`, and non-schema keys, and detecting `In Review` from `transition_id` or the JSON
+  result's structured `status` field rather than description text); `jira_add_comment` allows only
+  `{ issue_key, body, visibility? }`; and `jira_edit_comment` allows only
+  `{ issue_key, comment_id, body, visibility? }` for comment IDs authored by this orchestrator
+  during the current loop (`review_loops.bot_comment_ids_json`, extracted strictly from top-level
+  comment ID fields). `get_review_loop` also exposes live `pendingApproval` /
+  `workerPendingApproval` / `reviewerPendingApproval` status. Every
   coding subagent spawn is confined to `loop.worktree_cwd`, pinned to `loop.worker_agent` or the
   server-selected reviewer from `cfg.reviewers`, and re-checked via `structuredAgentProblem`
   (`allow_unattended`); `send_instruction` is refused in terminal states and during
