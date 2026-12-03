@@ -51,6 +51,8 @@ export interface BlockViewComponentProps {
   /** 1-based line number of the opening fence within the note body. */
   startLine: number;
   vaultConfig: VaultConfigResponse | null;
+  /** Vault file entries for wikilink and relative link resolution inside custom block views. */
+  entries?: readonly DocFileEntry[];
   onNavigateNote?: (targetPath: string, heading?: string) => void;
 }
 

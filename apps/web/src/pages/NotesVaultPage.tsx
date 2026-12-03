@@ -3660,6 +3660,7 @@ export function NotesVaultPage({
                         renderedFullHtml={renderedHtml}
                         renderMarkdownHtml={renderNoteMarkdownHtml}
                         vaultConfig={vaultConfig}
+                        entries={entries}
                         articleRef={articleRef}
                         onArticleClick={handleArticleClick}
                         onMouseUp={captureArticleSelection}

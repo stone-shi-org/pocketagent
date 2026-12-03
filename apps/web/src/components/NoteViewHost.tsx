@@ -10,6 +10,7 @@ import {
   extractWidgetFormatStamp,
   VAULT_CONFIG_FORMAT_ID,
   VAULT_CONFIG_SUPPORTED_VERSION,
+  type DocFileEntry,
   type FormatReleaseEntry,
   type VaultConfigResponse,
 } from '@pocketagent/protocol';
@@ -210,6 +211,7 @@ export interface RegisteredBlockViewHostProps {
   rawFence: string;
   startLine: number;
   vaultConfig: VaultConfigResponse | null;
+  entries?: readonly DocFileEntry[];
   fallbackMarkdownHtml: string;
   onNavigateNote?: (targetPath: string, heading?: string) => void;
 }
@@ -224,6 +226,7 @@ export function RegisteredBlockViewHost({
   rawFence,
   startLine,
   vaultConfig,
+  entries,
   fallbackMarkdownHtml,
   onNavigateNote,
 }: RegisteredBlockViewHostProps): JSX.Element {
@@ -247,6 +250,7 @@ export function RegisteredBlockViewHost({
           rawFence={rawFence}
           startLine={startLine}
           vaultConfig={vaultConfig}
+          entries={entries}
           onNavigateNote={onNavigateNote}
         />
       </Suspense>
@@ -287,6 +291,7 @@ export interface NoteReadContentProps {
   renderedFullHtml: string;
   renderMarkdownHtml: (markdown: string) => string;
   vaultConfig: VaultConfigResponse | null;
+  entries?: readonly DocFileEntry[];
   articleRef?: RefObject<HTMLElement> | MutableRefObject<HTMLElement | null>;
   onArticleClick?: MouseEventHandler<HTMLElement>;
   onMouseUp?: MouseEventHandler<HTMLElement>;
@@ -309,6 +314,7 @@ export function NoteReadContent({
   renderedFullHtml,
   renderMarkdownHtml,
   vaultConfig,
+  entries,
   articleRef,
   onArticleClick,
   onMouseUp,
@@ -357,6 +363,7 @@ export function NoteReadContent({
             rawFence={seg.rawFence}
             startLine={seg.startLine}
             vaultConfig={vaultConfig}
+            entries={entries}
             fallbackMarkdownHtml={renderMarkdownHtml(seg.rawFence)}
             onNavigateNote={onNavigateNote}
           />

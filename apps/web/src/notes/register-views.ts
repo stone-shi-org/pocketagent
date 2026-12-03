@@ -1,8 +1,13 @@
-import { CALENDAR_VIRTUAL_PATH, KANBAN_FRONTMATTER_KEY } from '@pocketagent/protocol';
+import {
+  CALENDAR_VIRTUAL_PATH,
+  KANBAN_FRONTMATTER_KEY,
+  MINDMAP_FENCE_LANGUAGES,
+  MINDMAP_FRONTMATTER_KEY,
+} from '@pocketagent/protocol';
 import { defaultNoteViewRegistry } from './view-registry.js';
 
 /**
- * PA-206 (Notes v2 4): Registers built-in Notes v2 custom views into
+ * PA-206 / PA-207 / PA-208: Registers built-in Notes v2 custom views into
  * `defaultNoteViewRegistry`. Idempotent so importing it from multiple entry
  * points (or tests) safely registers each view once.
  */
@@ -38,6 +43,36 @@ export function registerBuiltInNoteViews(): void {
     label: 'Calendar',
     virtualPath: CALENDAR_VIRTUAL_PATH,
     loader: () => import('../components/CalendarView.js'),
+  });
+
+  // PA-208: Enhancing Mindmap (v0.2.5) / Markmind (v3.7.5) mind map view
+  // (`mindmap-plugin: basic` -> interactive mind map; `mindmap-plugin: rich` ->
+  // Markdown fallback with an explanatory note). Borrowed plugin format — no PA stamp.
+  defaultNoteViewRegistry.registerNoteView({
+    id: 'mindmap',
+    label: 'Mind Map',
+    match: {
+      kind: 'frontmatter',
+      key: MINDMAP_FRONTMATTER_KEY,
+      matchValue: (prop) => {
+        if (prop.value.kind === 'null') return false;
+        if (prop.value.kind === 'boolean') return prop.value.value;
+        if (prop.value.kind === 'string') return prop.value.value.trim().length > 0;
+        return true;
+      },
+    },
+    loader: () => import('../components/MindMapView.js'),
+  });
+
+  // PA-208: Read-only fenced code blocks (`mindmap` / `markmap`) anywhere in a note.
+  defaultNoteViewRegistry.registerBlockView({
+    id: 'mindmap-block',
+    label: 'Mind Map',
+    match: {
+      kind: 'fenced-block',
+      languages: MINDMAP_FENCE_LANGUAGES,
+    },
+    loader: () => import('../components/MindMapBlockView.js'),
   });
 }
 
