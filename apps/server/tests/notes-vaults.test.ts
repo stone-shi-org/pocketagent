@@ -417,6 +417,39 @@ describe('Notes Vaults (PA-188)', () => {
       (await runTool('rename_file', { from_path: '.obsidian/app.json', to_path: 'app.json' }, toolDeps)).isError,
     ).toBe(true);
 
+    // PA-203: Exercise vault.json config API and task index APIs (including refusal on .obsidian/ paths)
+    // and assert .obsidian/ remains untouched.
+    const cfgBefore = await get(`/api/notes/vaults/${vault.id}/config`);
+    expect(cfgBefore.statusCode).toBe(200);
+    const cfgPatched = await patch(`/api/notes/vaults/${vault.id}/config`, {
+      baseVersion: null,
+      patch: { folderIcons: { Topics: 'book' } },
+    });
+    expect(cfgPatched.statusCode).toBe(200);
+    expect(fs.existsSync(path.join(vault.path, '.pocketagent-notes', 'vault.json'))).toBe(true);
+
+    const tasksRes = await get(`/api/notes/vaults/${vault.id}/tasks`);
+    expect(tasksRes.statusCode).toBe(200);
+    expect(
+      (
+        await post(`/api/notes/vaults/${vault.id}/tasks/toggle`, {
+          path: '.obsidian/app.json',
+          line: 1,
+          baseVersion: '000000000000',
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await post(`/api/notes/vaults/${vault.id}/tasks/update`, {
+          path: '.obsidian/app.json',
+          line: 1,
+          baseVersion: '000000000000',
+          patch: { text: 'hacked' },
+        })
+      ).statusCode,
+    ).toBe(400);
+
     // Assert .obsidian/ is 100% untouched (files, contents, sizes, and mtimes).
     const afterSnapshot = snapshotDir(obsidianDir);
     expect(afterSnapshot).toEqual(beforeSnapshot);

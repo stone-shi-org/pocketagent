@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { VaultWatcherStatus } from '@pocketagent/protocol';
+import { VAULT_CONFIG_DIR, type VaultWatcherStatus } from '@pocketagent/protocol';
 
 export const DEFAULT_WATCH_DEBOUNCE_MS = 200;
 export const DEFAULT_WATCH_MAX_WAIT_MS = 750;
@@ -20,6 +20,8 @@ export interface WorkspaceWatchPolicy {
   maxWatchDepth?: number;
   /** Factory returning a path ignore predicate (e.g. `.gitignore` rules) for `rootReal`. */
   loadPathIgnoreMatcher?: (rootReal: string) => WorkspacePathIgnoreMatcher;
+  /** PA-203: Explicitly watch `.pocketagent-notes/vault.json` despite dot-directory skipping. */
+  watchVaultConfig?: boolean;
 }
 
 export type WatchFn = (
@@ -49,6 +51,8 @@ export interface WorkspaceWatcherManagerOptions {
   watchFn?: WatchFn;
   isIgnoredName: (name: string) => boolean;
   onBatch: (workspaceId: string, hintedPaths: Set<string> | null) => void;
+  /** PA-203: Fired (debounced) when `.pocketagent-notes/vault.json` may have changed. */
+  onVaultConfigChange?: (workspaceId: string) => void;
   onStatusChange?: (workspaceId: string, status: VaultWatcherStatus) => void;
   logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
 }
@@ -58,6 +62,7 @@ interface WatchedWorkspaceEntry {
   rootPath: string;
   mode: 'recursive' | 'per_dir' | 'polling';
   skipHidden: boolean;
+  watchVaultConfig: boolean;
   /** Per-workspace configured depth limit (before any manager-wide test override). */
   configuredMaxWatchDepth?: number;
   /** Effective max nesting depth for this workspace. */
@@ -66,6 +71,9 @@ interface WatchedWorkspaceEntry {
   isIgnoredPath: WorkspacePathIgnoreMatcher;
   /** Map of canonical absDir -> FSWatcher (single root entry in recursive mode; 1 per dir in per_dir mode). */
   dirWatchers: Map<string, fs.FSWatcher>;
+  /** PA-203: Dedicated non-recursive watcher on `<root>/.pocketagent-notes` in `per_dir` mode. */
+  vaultConfigWatcher: fs.FSWatcher | null;
+  vaultConfigDebounceTimer: ReturnType<typeof setTimeout> | null;
   debounceTimer: ReturnType<typeof setTimeout> | null;
   maxWaitTimer: ReturnType<typeof setTimeout> | null;
   pollTimer: ReturnType<typeof setInterval> | null;
@@ -145,6 +153,7 @@ export class WorkspaceWatcherManager {
   private readonly watchFn: WatchFn;
   private readonly isIgnoredName: (name: string) => boolean;
   private readonly onBatch: (workspaceId: string, hintedPaths: Set<string> | null) => void;
+  private readonly onVaultConfigChange?: (workspaceId: string) => void;
   private readonly onStatusChange?: (workspaceId: string, status: VaultWatcherStatus) => void;
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
 
@@ -170,6 +179,7 @@ export class WorkspaceWatcherManager {
     this.watchFn = opts.watchFn ?? defaultWatchFn;
     this.isIgnoredName = opts.isIgnoredName;
     this.onBatch = opts.onBatch;
+    this.onVaultConfigChange = opts.onVaultConfigChange;
     this.onStatusChange = opts.onStatusChange;
     this.logger = opts.logger;
   }
@@ -196,11 +206,14 @@ export class WorkspaceWatcherManager {
       rootPath: rootReal,
       mode,
       skipHidden: policy?.skipHidden ?? false,
+      watchVaultConfig: policy?.watchVaultConfig ?? false,
       configuredMaxWatchDepth: policy?.maxWatchDepth,
       maxWatchDepth: effectiveMaxWatchDepth,
       loadPathIgnoreMatcher,
       isIgnoredPath: loadPathIgnoreMatcher ? loadPathIgnoreMatcher(rootReal) : () => false,
       dirWatchers: new Map(),
+      vaultConfigWatcher: null,
+      vaultConfigDebounceTimer: null,
       debounceTimer: null,
       maxWaitTimer: null,
       pollTimer: null,
@@ -221,6 +234,7 @@ export class WorkspaceWatcherManager {
 
     if (mode === 'per_dir') {
       this.attachPerDirTree(entry, rootReal, '', 0);
+      this.attachVaultConfigWatcherIfPresent(entry);
     } else {
       this.attachRecursiveRoot(entry);
     }
@@ -265,12 +279,21 @@ export class WorkspaceWatcherManager {
 
     const beforeCount = entry.dirWatchers.size;
     this.attachPerDirTree(entry, entry.rootPath, '', 0);
+    this.attachVaultConfigWatcherIfPresent(entry);
     if (entry.status.state === 'watching' && (changed || entry.dirWatchers.size !== beforeCount)) {
       entry.status = {
         ...entry.status,
         watchedDirs: entry.dirWatchers.size,
       };
     }
+  }
+
+  /** PA-203: Ensures `.pocketagent-notes/` is watched in `per_dir` mode once created. */
+  syncVaultConfigWatcher(workspaceId: string): void {
+    if (this.closed) return;
+    const entry = this.entries.get(workspaceId);
+    if (!entry || entry.status.state !== 'watching' || entry.mode !== 'per_dir') return;
+    this.attachVaultConfigWatcherIfPresent(entry);
   }
 
   /** Re-attempts live watching for a workspace (e.g. after a degraded period). */
@@ -281,6 +304,7 @@ export class WorkspaceWatcherManager {
       (prev
         ? {
             skipHidden: prev.skipHidden,
+            watchVaultConfig: prev.watchVaultConfig,
             maxWatchDepth: prev.configuredMaxWatchDepth,
             loadPathIgnoreMatcher: prev.loadPathIgnoreMatcher,
           }
@@ -353,6 +377,13 @@ export class WorkspaceWatcherManager {
         if (relPosix === '.gitignore' && entry.loadPathIgnoreMatcher) {
           entry.isIgnoredPath = entry.loadPathIgnoreMatcher(entry.rootPath);
           this.recordHintAndSchedule(entry, null);
+          return;
+        }
+        if (
+          entry.watchVaultConfig &&
+          (relPosix === VAULT_CONFIG_DIR || relPosix.startsWith(`${VAULT_CONFIG_DIR}/`))
+        ) {
+          this.scheduleVaultConfigChange(entry);
           return;
         }
         if (relPosix && this.isIgnoredSegmentPath(entry, relPosix)) return;
@@ -457,6 +488,13 @@ export class WorkspaceWatcherManager {
         if (fullRel === '.gitignore' && entry.loadPathIgnoreMatcher) {
           entry.isIgnoredPath = entry.loadPathIgnoreMatcher(entry.rootPath);
           this.recordHintAndSchedule(entry, null);
+          return;
+        }
+        // PA-203: `.pocketagent-notes` is skipped by normal tree watching, so
+        // intercept root-level creation/removal here to keep vault.json watched.
+        if (entry.watchVaultConfig && dirAbs === entry.rootPath && name === VAULT_CONFIG_DIR) {
+          this.attachVaultConfigWatcherIfPresent(entry);
+          this.scheduleVaultConfigChange(entry);
           return;
         }
 
@@ -627,7 +665,70 @@ export class WorkspaceWatcherManager {
     this.onStatusChange?.(entry.workspaceId, { ...entry.status });
   }
 
+  private attachVaultConfigWatcherIfPresent(entry: WatchedWorkspaceEntry): void {
+    if (!entry.watchVaultConfig || this.closed || entry.status.state !== 'watching') return;
+    const cfgDirAbs = path.join(entry.rootPath, VAULT_CONFIG_DIR);
+    let isRealDir = false;
+    try {
+      const st = fs.lstatSync(cfgDirAbs);
+      isRealDir = !st.isSymbolicLink() && st.isDirectory();
+    } catch {
+      isRealDir = false;
+    }
+
+    if (!isRealDir) {
+      if (entry.vaultConfigWatcher) {
+        try {
+          entry.vaultConfigWatcher.close();
+        } catch {
+          // Ignore close errors.
+        }
+        entry.vaultConfigWatcher = null;
+      }
+      return;
+    }
+
+    if (entry.vaultConfigWatcher) return;
+    try {
+      const watcher = this.watchFn(cfgDirAbs, { recursive: false }, () => {
+        if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+        this.scheduleVaultConfigChange(entry);
+      });
+      watcher.on('error', () => {
+        if (entry.vaultConfigWatcher === watcher) {
+          try {
+            watcher.close();
+          } catch {
+            // ignore
+          }
+          entry.vaultConfigWatcher = null;
+          this.scheduleVaultConfigChange(entry);
+        }
+      });
+      entry.vaultConfigWatcher = watcher;
+    } catch {
+      // Non-fatal: periodic scans / rescan will still check vault.json.
+    }
+  }
+
+  private scheduleVaultConfigChange(entry: WatchedWorkspaceEntry): void {
+    if (!this.onVaultConfigChange || this.closed) return;
+    if (entry.vaultConfigDebounceTimer) {
+      clearTimeout(entry.vaultConfigDebounceTimer);
+    }
+    entry.vaultConfigDebounceTimer = setTimeout(() => {
+      entry.vaultConfigDebounceTimer = null;
+      if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+      this.onVaultConfigChange?.(entry.workspaceId);
+    }, this.debounceMs);
+    entry.vaultConfigDebounceTimer.unref();
+  }
+
   private clearEntryTimers(entry: WatchedWorkspaceEntry): void {
+    if (entry.vaultConfigDebounceTimer) {
+      clearTimeout(entry.vaultConfigDebounceTimer);
+      entry.vaultConfigDebounceTimer = null;
+    }
     if (entry.debounceTimer) {
       clearTimeout(entry.debounceTimer);
       entry.debounceTimer = null;
@@ -643,6 +744,14 @@ export class WorkspaceWatcherManager {
   }
 
   private closeEntryWatchers(entry: WatchedWorkspaceEntry): void {
+    if (entry.vaultConfigWatcher) {
+      try {
+        entry.vaultConfigWatcher.close();
+      } catch {
+        // Ignore close errors.
+      }
+      entry.vaultConfigWatcher = null;
+    }
     for (const watcher of entry.dirWatchers.values()) {
       try {
         watcher.close();

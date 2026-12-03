@@ -110,6 +110,8 @@ import { NotesVaultService } from './notes/vaults.js';
 import { NotesSyncService } from './notes/sync.js';
 import { NotesWorktreeService } from './notes/worktrees.js';
 import { NotesLinkIndexService } from './notes/link-index.js';
+import { NotesVaultConfigService } from './notes/vault-config.js';
+import { NotesTaskIndexService } from './notes/task-index.js';
 import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
@@ -679,6 +681,18 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
   });
 
+  // PA-203 (Notes v2): Dedicated `.pocketagent-notes/vault.json` config service
+  // and derived SQLite task index.
+  const notesVaultConfig = new NotesVaultConfigService({
+    docWorkspaces,
+    logger: app.log,
+  });
+  const notesTasks = new NotesTaskIndexService({
+    db,
+    docWorkspaces,
+    logger: app.log,
+  });
+
   const plannerChats = new PlannerChatService({
     db,
     browsers,
@@ -694,6 +708,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     plannerWorkspaces,
     docWorkspaces,
     notesLinks,
+    notesTasks,
     sessions,
     worktrees,
     historyDeps: { sessions, conversations, agyTranscripts, piTranscripts },
@@ -929,6 +944,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesVaults.attachSyncServices(notesSync, notesWorktrees);
   notesVaults.attachChatServices({ projects, sessions, plannerChats });
   notesLinks.attachSyncService(notesSync);
+  notesVaultConfig.attachSyncService(notesSync);
+  notesTasks.attachSyncService(notesSync);
   plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
@@ -1052,6 +1069,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesSync,
     notesWorktrees,
     notesLinks,
+    notesVaultConfig,
+    notesTasks,
     plannerChats,
     plannerMemory,
     mcpRegistry,
@@ -1427,6 +1446,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // (parity between graceful restart and SIGKILL).
     durableTurns.stop();
     notesLinks.close();
+    notesTasks.close();
+    notesVaultConfig.close();
     await notesSync.stop();
     docWorkspaces.close();
     usage.stop();

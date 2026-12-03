@@ -12780,6 +12780,171 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   flex-wrap: wrap;
 }
 
+/* PA-203 (Notes v2): Format compatibility notices, upgrade cards, config banner, and custom view host */
+
+.notes-config-banner {
+  flex: none;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.notes-config-banner.malformed {
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  border-bottom-color: color-mix(in srgb, var(--warn) 35%, var(--border));
+}
+
+.notes-config-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.notes-config-banner-text strong {
+  color: var(--warn);
+}
+
+.notes-format-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  font-size: 13px;
+  color: var(--text);
+}
+
+.notes-format-notice.compact {
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.notes-format-notice-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 20%, var(--bg));
+  color: var(--warn);
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.notes-format-refuse-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--border));
+  background: color-mix(in srgb, var(--warn) 7%, var(--bg));
+  color: var(--text);
+}
+
+.notes-format-refuse-card.compact {
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+
+.notes-format-refuse-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.notes-format-refuse-head strong {
+  font-size: 14px;
+  color: var(--warn);
+}
+
+.notes-format-refuse-desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.notes-format-refuse-raw {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 320px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--console);
+  color: var(--console-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.notes-view-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.notes-view-fallback-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+  font-size: 12px;
+  color: var(--text);
+}
+
+.notes-custom-view-host {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.notes-custom-view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notes-custom-view-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.notes-custom-view-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.notes-block-view-host {
+  margin: 12px 0;
+}
+
+.notes-block-loading {
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
 /* Empty pane, Read mode, Frontmatter Properties, Plain editor */
 
 .notes-empty-pane {

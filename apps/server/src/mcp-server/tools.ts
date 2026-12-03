@@ -905,6 +905,86 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       };
     },
   },
+  {
+    name: 'query_tasks',
+    scope: 'read',
+    title: 'Query indexed tasks in a Notes vault',
+    description:
+      'Query Markdown tasks indexed from a Notes vault using Tasks plugin query syntax ' +
+      '(not done, done, due/scheduled/start before/after/on date or today/tomorrow/yesterday/next week, ' +
+      'has due date, no due date, path includes, tag includes, priority is, sort by due/priority/path, ' +
+      'limit, group by path/due). Task text is wrapped in an untrusted-data fence, and unsupported query ' +
+      'lines are reported explicitly. Read-only: MCP never toggles or edits tasks.',
+    input: {
+      vault: z.string().trim().min(1).max(200).describe('Vault id or name from list_vaults / search_notes.'),
+      query: z
+        .string()
+        .max(4000)
+        .optional()
+        .describe(
+          'Optional newline-separated Tasks query clauses (e.g. "not done\\ndue before next week\\nsort by due"). Omit to return all tasks.',
+        ),
+      limit: limit(200, 50),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const vaultWs = deps.pocket.notesVaults.resolveVault(String(args.vault));
+      const rawQuery = typeof args.query === 'string' ? args.query : '';
+      const defaultLimit = typeof args.limit === 'number' ? args.limit : 50;
+      const res = deps.pocket.notesTasks.queryTasks(vaultWs.id, rawQuery, {
+        defaultLimit,
+        maxLimit: 200,
+      });
+      const fenceTask = (t: (typeof res.tasks)[number], idx: number) => ({
+        path: t.path,
+        line: t.line,
+        statusChar: t.statusChar,
+        status: t.status,
+        fileVersion: t.fileVersion,
+        due: t.due,
+        scheduled: t.scheduled,
+        start: t.start,
+        created: t.created,
+        completion: t.completion,
+        cancelled: t.cancelled,
+        priority: t.priority,
+        tags: t.tags,
+        blockId: t.blockId,
+        repeat: t.repeat
+          ? wrapUntrustedFileFence(
+              `task-repeat:${vaultWs.name}/${t.path}:L${t.line}`,
+              t.repeat,
+              `mcp-task-repeat:${vaultWs.id}:${t.path}:${t.line}:${idx}`,
+            )
+          : null,
+        text: wrapUntrustedFileFence(
+          `task:${vaultWs.name}/${t.path}:L${t.line}`,
+          t.text,
+          `mcp-task:${vaultWs.id}:${t.path}:${t.line}:${idx}`,
+        ),
+      });
+      return {
+        vaultId: vaultWs.id,
+        vault: vaultWs.name,
+        query: res.query,
+        today: res.today,
+        total: res.total,
+        truncated: res.truncated,
+        unsupportedLines: res.unsupportedLines,
+        groupBy: res.groupBy,
+        tasks: res.tasks.map((t, idx) => fenceTask(t, idx)),
+        ...(res.groups
+          ? {
+              groups: res.groups.map((g, gIdx) => ({
+                key: g.key,
+                label: g.label,
+                tasks: g.tasks.map((t, idx) => fenceTask(t, gIdx * 1000 + idx)),
+              })),
+            }
+          : {}),
+      };
+    },
+  },
 
   // ---- attachments (PA-137) -------------------------------------------------
   {

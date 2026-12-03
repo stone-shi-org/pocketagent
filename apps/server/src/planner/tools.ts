@@ -89,6 +89,7 @@ import {
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
 import type { NotesLinkIndexService } from '../notes/link-index.js';
+import type { NotesTaskIndexService } from '../notes/task-index.js';
 import {
   formatDocReadText,
   previewAndApplyDocxEdits,
@@ -338,6 +339,8 @@ export interface PlannerToolDeps {
   docWorkspaces?: DocWorkspaceService;
   /** PA-193 (Notes 6): server-side Notes link & tag index for `get_backlinks`. */
   notesLinks?: NotesLinkIndexService;
+  /** PA-203 (Notes v2): server-side derived Notes task index for `query_tasks`. */
+  notesTasks?: NotesTaskIndexService;
   /** PA-198: review-loop orchestration ledger and server-side guards. */
   reviewLoop?: ReviewLoopService | null;
   /** PA-200: epic orchestration ledger and server-side guards. */
@@ -2198,6 +2201,151 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           `planner-backlinks:${vaultWs.id}:${res.targetPath}`,
         );
         return `${header}\n${fenced}`;
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'query_tasks',
+    description:
+      'Queries indexed Markdown tasks in a Notes vault using Tasks plugin query syntax ' +
+      '(not done, done, due/scheduled/start before/after/on <date|today|tomorrow|yesterday|next week>, ' +
+      'has due date, no due date, path includes, tag includes, priority is, sort by due/priority/path, ' +
+      'limit, group by path/due). Reports unsupported lines explicitly. Read-only and parallel-safe.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description:
+            'Optional newline-separated Tasks query clauses (e.g. "not done\\ndue before next week\\nsort by due\\nlimit 20"). Omit to list all tasks.',
+        },
+        vault: {
+          type: 'string',
+          description:
+            'Optional Notes vault name or ID. Defaults to the attached Notes vault (or the sole registered vault when unattached).',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of tasks to return when query does not specify limit (default 50, max 200).',
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.notesTasks || !deps.docWorkspaces) {
+        return { content: 'Notes task index is not available on this server.', isError: true };
+      }
+      const rawQuery = typeof args.query === 'string' ? args.query : '';
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+          : 50;
+
+      let vaultWs = null;
+      const rawVault = typeof args.vault === 'string' && args.vault.trim() ? args.vault.trim() : null;
+      if (rawVault) {
+        if (rawVault === '*') {
+          return {
+            content: 'A specific vault name or id is required ("*" wildcard is not allowed).',
+            isError: true,
+          };
+        }
+        try {
+          const matches = deps.docWorkspaces.resolveNotesVaults([rawVault]);
+          if (matches.length > 1) {
+            return {
+              content: `Ambiguous Notes vault name "${rawVault}" (matches ids: ${matches.map((v) => v.id).join(', ')}). Specify the vault id instead.`,
+              isError: true,
+            };
+          }
+          vaultWs = matches[0] ?? null;
+        } catch (err) {
+          return { content: (err as Error).message, isError: true };
+        }
+      } else if (deps.docWorkspaceId) {
+        const attached = deps.docWorkspaces.get(deps.docWorkspaceId);
+        if (attached?.kind === 'notes') {
+          vaultWs = attached;
+        }
+      }
+
+      if (!vaultWs) {
+        const allVaults = deps.docWorkspaces.list('notes');
+        if (allVaults.length === 1) {
+          vaultWs = allVaults[0]!;
+        } else if (allVaults.length === 0) {
+          return { content: 'No Notes vaults are registered on this host.', isError: true };
+        } else {
+          return {
+            content:
+              `Multiple Notes vaults are registered (${allVaults.map((v) => `"${v.name}"`).join(', ')}). ` +
+              'Pass `vault` to specify which vault to query.',
+            isError: true,
+          };
+        }
+      }
+
+      try {
+        const res = deps.notesTasks.queryTasks(vaultWs.id, rawQuery, {
+          defaultLimit: limit,
+          maxLimit: 200,
+        });
+        const truncSuffix = res.truncated ? ` (showing ${res.tasks.length} of ${res.total})` : '';
+        const unsupportedSuffix =
+          res.unsupportedLines.length > 0 ? ` | unsupportedLines=${res.unsupportedLines.length}` : '';
+        const header =
+          `[query_tasks vault=${JSON.stringify(vaultWs.name)} | today=${res.today} | ` +
+          `matched=${res.total}${truncSuffix}${unsupportedSuffix}]`;
+
+        const sections: string[] = [header];
+        if (res.unsupportedLines.length > 0) {
+          sections.push(
+            'Unsupported query lines:\n' +
+              res.unsupportedLines.map((u) => `- L${u.line}: ${JSON.stringify(u.text)} (${u.reason})`).join('\n'),
+          );
+        }
+
+        if (res.tasks.length === 0) {
+          sections.push('No matching tasks found.');
+          return sections.join('\n');
+        }
+
+        const formatTaskLine = (t: (typeof res.tasks)[number]): string => {
+          const meta: string[] = [];
+          if (t.priority) meta.push(`priority=${t.priority}`);
+          if (t.due) meta.push(`due=${t.due}`);
+          if (t.scheduled) meta.push(`scheduled=${t.scheduled}`);
+          if (t.start) meta.push(`start=${t.start}`);
+          if (t.completion) meta.push(`completion=${t.completion}`);
+          if (t.cancelled) meta.push(`cancelled=${t.cancelled}`);
+          if (t.repeat) meta.push(`repeat=${t.repeat}`);
+          if (t.tags.length > 0) meta.push(`tags=${t.tags.map((tag) => `#${tag}`).join(',')}`);
+          if (t.blockId) meta.push(`block=^${t.blockId}`);
+          const metaStr = meta.length > 0 ? ` (${meta.join(', ')})` : '';
+          return `- [${t.statusChar}] ${t.path}:L${t.line} [version=${t.fileVersion}] ${t.text}${metaStr}`;
+        };
+
+        const bodyLines: string[] = [];
+        if (res.groups && res.groups.length > 0) {
+          for (const g of res.groups) {
+            bodyLines.push(`## ${g.label} (${g.tasks.length})`);
+            for (const t of g.tasks) bodyLines.push(formatTaskLine(t));
+          }
+        } else {
+          for (const t of res.tasks) bodyLines.push(formatTaskLine(t));
+        }
+
+        const fenced = wrapUntrustedFileFence(
+          `tasks:${vaultWs.name}`,
+          bodyLines.join('\n'),
+          `planner-tasks:${vaultWs.id}:${rawQuery}`,
+        );
+        sections.push(fenced);
+        return sections.join('\n');
       } catch (err) {
         return { content: (err as Error).message, isError: true };
       }
@@ -7495,6 +7643,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'list_dir',
   'search_documents',
   'get_backlinks',
+  'query_tasks',
   'grep_files',
   'find_files',
   'get_current_time',

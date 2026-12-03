@@ -99,6 +99,10 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
     shortDescription: 'Find linked backlinks and unlinked mentions pointing to a note in a Notes vault',
     category: 'Files & Workspaces',
   },
+  query_tasks: {
+    shortDescription: 'Query indexed Markdown tasks in a Notes vault using Tasks query syntax',
+    category: 'Files & Workspaces',
+  },
   grep_files: {
     shortDescription: 'Search file contents using exact strings or regular expressions',
     category: 'Files & Workspaces',

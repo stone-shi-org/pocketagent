@@ -248,6 +248,13 @@ describe('classifyVaultEvent (PA-189)', () => {
       classifyVaultEvent({ type: 'worktrees_changed', vaultId: 'v1', changedAt: 1_700_000_006_000 }, baseState),
     ).toEqual([{ kind: 'refresh_worktrees' }]);
 
+    expect(
+      classifyVaultEvent(
+        { type: 'config_changed', vaultId: 'v1', version: 'sha-cfg-1', changedAt: 1_700_000_007_000 },
+        baseState,
+      ),
+    ).toEqual([{ kind: 'refresh_config', version: 'sha-cfg-1' }]);
+
     const watcherStatus: VaultWatcherStatus = {
       state: 'watching',
       mode: 'per_dir',

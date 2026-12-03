@@ -798,7 +798,9 @@ export class DocWorkspaceService {
   private readonly watcherManager: WorkspaceWatcherManager;
   private readonly workspaceEventListeners = new Map<string, Set<(event: NoteVaultEvent) => void>>();
   private readonly globalEventListeners = new Set<(event: NoteVaultEvent) => void>();
+  private readonly workspaceCreatedListeners = new Set<(workspace: DocWorkspace) => void>();
   private readonly workspaceDeletedListeners = new Set<(workspaceId: string) => void>();
+  private readonly vaultConfigCheckListeners = new Set<(workspaceId: string) => void>();
   private readonly inFlightExtractions = new Map<string, Promise<DocFileRow | null>>();
   private readonly activeScans = new Map<string, Promise<void>>();
   private readonly pendingRescans = new Map<string, { hintedPaths: Set<string> | null }>();
@@ -855,6 +857,10 @@ export class DocWorkspaceService {
         if (this.closed) return;
         void this.scheduleScan(workspaceId, hintedPaths);
       },
+      onVaultConfigChange: (workspaceId) => {
+        if (this.closed) return;
+        this.emitVaultConfigCheck(workspaceId);
+      },
       onStatusChange: (workspaceId, status) => {
         if (this.closed) return;
         this.emitWorkspaceEvent(workspaceId, {
@@ -890,7 +896,9 @@ export class DocWorkspaceService {
     this.pendingRescans.clear();
     this.workspaceEventListeners.clear();
     this.globalEventListeners.clear();
+    this.workspaceCreatedListeners.clear();
     this.workspaceDeletedListeners.clear();
+    this.vaultConfigCheckListeners.clear();
   }
 
   /**
@@ -959,7 +967,42 @@ export class DocWorkspaceService {
       skipHidden: walkOpts.skipHidden,
       maxWatchDepth: walkOpts.maxDepth,
       loadPathIgnoreMatcher: loadWorkspaceGitignoreMatcher,
+      watchVaultConfig: ws?.kind === 'notes',
     };
+  }
+
+  /** PA-203: Registers a callback fired whenever `.pocketagent-notes/vault.json` may have changed. */
+  onVaultConfigCheck(listener: (workspaceId: string) => void): () => void {
+    this.vaultConfigCheckListeners.add(listener);
+    return () => {
+      this.vaultConfigCheckListeners.delete(listener);
+    };
+  }
+
+  /** PA-203: Registers a callback fired synchronously when a workspace is created. */
+  onWorkspaceCreated(listener: (workspace: DocWorkspace) => void): () => void {
+    this.workspaceCreatedListeners.add(listener);
+    return () => {
+      this.workspaceCreatedListeners.delete(listener);
+    };
+  }
+
+  /** PA-203: Ensures `.pocketagent-notes/` is watched once created on disk. */
+  syncVaultConfigWatcher(workspaceId: string): void {
+    this.watcherManager.syncVaultConfigWatcher(workspaceId);
+  }
+
+  private emitVaultConfigCheck(workspaceId: string): void {
+    for (const fn of [...this.vaultConfigCheckListeners]) {
+      try {
+        fn(workspaceId);
+      } catch (err) {
+        this.logger?.warn(
+          { workspaceId, err: err instanceof Error ? err.message : String(err) },
+          'vault config check listener failed',
+        );
+      }
+    }
   }
 
   /**
@@ -1672,7 +1715,7 @@ export class DocWorkspaceService {
       void this.scheduleScan(id);
     }
 
-    return {
+    const createdWs: DocWorkspace = {
       id,
       name,
       path: realPath,
@@ -1686,6 +1729,17 @@ export class DocWorkspaceService {
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
     };
+    for (const fn of [...this.workspaceCreatedListeners]) {
+      try {
+        fn(createdWs);
+      } catch (err) {
+        this.logger?.warn(
+          { workspaceId: id, err: err instanceof Error ? err.message : String(err) },
+          'workspace created listener failed',
+        );
+      }
+    }
+    return createdWs;
   }
 
   update(
@@ -3046,6 +3100,10 @@ export class DocWorkspaceService {
 
     this.watcherManager.syncDirectories(workspaceId);
     this.watcherManager.markScanCompleted(workspaceId);
+
+    if (ws.kind === 'notes') {
+      this.emitVaultConfigCheck(workspaceId);
+    }
 
     if (batchEvents.length > MAX_BATCH_EVENTS_FANOUT) {
       this.emitWorkspaceEvent(workspaceId, {

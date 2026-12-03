@@ -12,9 +12,12 @@ import {
   NoteRenamePreviewRequest,
   NoteRenameRequest,
   NotesSearchRequest,
+  PatchVaultConfigRequest,
   ResolveVaultSyncConflictsRequest,
   SaveNoteRequest,
+  ToggleNoteTaskRequest,
   UndoVaultChangeRequest,
+  UpdateNoteTaskRequest,
   UpdateVaultRequest,
   type NoteVaultListResponse,
   type RescanVaultResponse,
@@ -28,6 +31,7 @@ import {
   DocWorkspaceValidationError,
 } from '../doc-workspaces/index.js';
 import { NoteRenamePartialRollbackError } from '../notes/link-index.js';
+import { VaultConfigError } from '../notes/vault-config.js';
 import { NotesSyncError } from '../notes/sync.js';
 import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
@@ -55,6 +59,15 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
         code: err.code,
         message: err.message,
         ...err.detail,
+      },
+    });
+  }
+  if (err instanceof VaultConfigError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...(err.details ?? {}),
       },
     });
   }
@@ -584,6 +597,88 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     const { id } = request.params as { id: string };
     try {
       const result = app.pocket.notesLinks.listIndexNotes(id);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-203 (Notes v2 Foundation): vault.json config & task index --------
+
+  app.get('/api/notes/vaults/:id/config', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const result = app.pocket.notesVaultConfig.getConfig(id);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.patch('/api/notes/vaults/:id/config', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = PatchVaultConfigRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesVaultConfig.patchConfig(id, parsed.data);
+      auditConfigChange(request, 'notes vault config patched', {
+        vaultId: id,
+        sections: Object.keys(parsed.data.patch),
+        version: result.version,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/tasks', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { query?: string; limit?: string };
+    const rawQuery = typeof query.query === 'string' ? query.query : '';
+    const parsedLimit = query.limit !== undefined ? Number(query.limit) : undefined;
+    try {
+      const result = app.pocket.notesTasks.queryTasks(id, rawQuery, {
+        ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit >= 1
+          ? { defaultLimit: Math.floor(parsedLimit) }
+          : {}),
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/tasks/toggle', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = ToggleNoteTaskRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesTasks.toggleTask(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/tasks/update', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = UpdateNoteTaskRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesTasks.updateTask(id, parsed.data);
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

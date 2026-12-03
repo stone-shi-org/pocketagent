@@ -66,6 +66,7 @@ export type LiveReloadAction =
   | { kind: 'update_watcher_status'; status: VaultWatcherStatus }
   | { kind: 'update_sync_status'; status: VaultSyncStatus }
   | { kind: 'refresh_worktrees' }
+  | { kind: 'refresh_config'; version: string | null }
   | { kind: 'refresh_tree' }
   | { kind: 'refresh_embed'; path: string }
   | { kind: 'defer_until_save_settles'; event: DeferredActiveVaultEvent }
@@ -102,6 +103,9 @@ export function classifyVaultEvent(event: NoteVaultEvent, state: EditorLiveState
 
     case 'worktrees_changed':
       return [{ kind: 'refresh_worktrees' }];
+
+    case 'config_changed':
+      return [{ kind: 'refresh_config', version: event.version }];
 
     case 'tree_changed':
       return [{ kind: 'refresh_tree' }];

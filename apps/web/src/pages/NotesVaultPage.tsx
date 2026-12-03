@@ -17,6 +17,7 @@ import {
   type NoteVaultInfo,
   type NoteVersionConflictDetail,
   type VaultIndexNoteItem,
+  type VaultConfigResponse,
   type VaultSyncStatus,
   type VaultTagItem,
   type VaultWatcherStatus,
@@ -31,6 +32,11 @@ import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDial
 import { Icon } from '../components/Icon.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
+import {
+  NoteReadContent,
+  RegisteredNoteViewHost,
+  VaultConfigStatusBanner,
+} from '../components/NoteViewHost.js';
 import { VaultBacklinksPanel } from '../components/VaultBacklinksPanel.js';
 import { FloatingVaultChatPanel } from '../components/FloatingVaultChatPanel.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
@@ -86,6 +92,7 @@ import {
   emitVaultTreeChanged,
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
+import { defaultNoteViewRegistry } from '../notes/view-registry.js';
 import {
   headingSlug,
   isImagePath,
@@ -145,6 +152,10 @@ type NoteConflictState =
       toPath: string;
       detail: NoteVersionConflictDetail;
     };
+
+function isEditableNotePath(relPath: string): boolean {
+  return isMarkdownPath(relPath) || defaultNoteViewRegistry.hasExtensionMatch(relPath);
+}
 
 function formatTime(epochMs: number): string {
   try {
@@ -240,6 +251,8 @@ export function NotesVaultPage({
   const [loadingNote, setLoadingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
   const [mode, setMode] = useState<NoteViewMode>('read');
+  const [customViewBypass, setCustomViewBypass] = useState(false);
+  const [vaultConfig, setVaultConfig] = useState<VaultConfigResponse | null>(null);
   const [propertiesOpen, setPropertiesOpen] = useState(true);
 
   // Editor & optimistic concurrency state
@@ -346,6 +359,15 @@ export function NotesVaultPage({
     }
   }, [api, vaultId]);
 
+  const loadVaultConfig = useCallback(async () => {
+    try {
+      const cfg = await api.getVaultConfig(vaultId);
+      setVaultConfig(cfg);
+    } catch {
+      // Non-fatal; vault config banner stays hidden if endpoint unavailable.
+    }
+  }, [api, vaultId]);
+
   const loadTree = useCallback(async (): Promise<DocFileEntry[] | null> => {
     try {
       const [treeRes, trashRes] = await Promise.all([
@@ -385,7 +407,8 @@ export function NotesVaultPage({
       .then((s) => setSyncStatus(s))
       .catch(() => undefined);
     void loadWorktrees();
-  }, [api, vaultId, loadWorktrees]);
+    void loadVaultConfig();
+  }, [api, vaultId, loadWorktrees, loadVaultConfig]);
 
   const loadLinkIndexData = useCallback(async () => {
     setLoadingTags(true);
@@ -635,9 +658,10 @@ export function NotesVaultPage({
       setCompareOpen(false);
       setCompareDiskContent(null);
       setDeletedNotice(null);
+      setCustomViewBypass(false);
       activePathRef.current = targetPath;
 
-      if (isMarkdownPath(targetPath)) {
+      if (isEditableNotePath(targetPath)) {
         setAttachmentPreview(null);
         try {
           const loaded = await api.readNote(vaultId, targetPath);
@@ -724,7 +748,7 @@ export function NotesVaultPage({
    */
   const reloadActiveNoteInPlace = useCallback(
     async (targetPath: string, force = false): Promise<void> => {
-      if (!isMarkdownPath(targetPath)) {
+      if (!isEditableNotePath(targetPath)) {
         if (!isImagePath(targetPath)) {
           try {
             const preview = await api.previewDocWorkspaceFile(vaultId, targetPath);
@@ -878,7 +902,7 @@ export function NotesVaultPage({
    */
   const syncActiveNoteWithDisk = useCallback(async () => {
     const targetPath = activePathRef.current;
-    if (!targetPath || !isMarkdownPath(targetPath)) return;
+    if (!targetPath || !isEditableNotePath(targetPath)) return;
     // Wait briefly for any in-flight `pagehide` keepalive save to commit before
     // reading disk on bfcache restore, preventing a false conflict race.
     const pendingPageHide = pageHideFlushPromiseRef.current;
@@ -978,6 +1002,10 @@ export function NotesVaultPage({
             void loadWorktrees();
             break;
 
+          case 'refresh_config':
+            void loadVaultConfig();
+            break;
+
           case 'refresh_tree':
             scheduleTreeRefresh();
             scheduleBacklinksRefresh();
@@ -1066,6 +1094,7 @@ export function NotesVaultPage({
     [
       cancelDebounce,
       fetchCompareDiskContent,
+      loadVaultConfig,
       loadWorktrees,
       onSelectNote,
       reloadActiveNoteInPlace,
@@ -1097,6 +1126,7 @@ export function NotesVaultPage({
     onEvent: handleVaultEvent,
     onReconnect: () => {
       scheduleTreeRefresh();
+      void loadVaultConfig();
       void syncActiveNoteWithDisk();
     },
     onApiError,
@@ -1526,7 +1556,7 @@ export function NotesVaultPage({
     // PA-191: When focus moves into the AI chat panel while the open note has a
     // debounced unsaved draft, flush the save immediately so disk line numbers
     // match the editor's current selection before the agent reads the file.
-    if (!activePathRef.current || !isMarkdownPath(activePathRef.current)) return;
+    if (!activePathRef.current || !isEditableNotePath(activePathRef.current)) return;
     if (conflictRef.current || inFlightSaveRef.current) return;
     if (draftRef.current !== savedContentRef.current) {
       cancelDebounce();
@@ -2251,16 +2281,29 @@ export function NotesVaultPage({
 
   const parsedFrontmatter = useMemo(() => parseFrontmatter(markdownSource), [markdownSource]);
 
+  const matchedNoteView = useMemo(() => {
+    if (!doc) return null;
+    return defaultNoteViewRegistry.matchNoteView(doc.path, parsedFrontmatter);
+  }, [doc, parsedFrontmatter]);
+
+  const renderNoteMarkdownHtml = useCallback(
+    (markdown: string) => {
+      if (!doc) return '';
+      return renderMarkdown(markdown, null, {
+        entries,
+        sourcePath: doc.path,
+        resolveDownloadUrl: (relPath, inline) => api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
+        embeddedNotes,
+        aliasesByPath,
+      });
+    },
+    [doc, entries, api, vaultId, embeddedNotes, aliasesByPath],
+  );
+
   const renderedHtml = useMemo(() => {
     if (!doc || mode !== 'read') return '';
-    return renderMarkdown(parsedFrontmatter.body, null, {
-      entries,
-      sourcePath: doc.path,
-      resolveDownloadUrl: (relPath, inline) => api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
-      embeddedNotes,
-      aliasesByPath,
-    });
-  }, [doc, mode, parsedFrontmatter.body, entries, api, vaultId, embeddedNotes, aliasesByPath]);
+    return renderNoteMarkdownHtml(parsedFrontmatter.body);
+  }, [doc, mode, parsedFrontmatter.body, renderNoteMarkdownHtml]);
 
   useMermaidHydration(articleRef, [renderedHtml, mode], { enabled: mode === 'read' });
 
@@ -2930,6 +2973,7 @@ export function NotesVaultPage({
 
         {showContentPane && (
           <section className="notes-content-pane">
+            <VaultConfigStatusBanner vaultConfig={vaultConfig} />
             {conflict && conflict.kind === 'modified' && (
               <div className="notes-conflict-banner" role="alert">
                 <div className="notes-conflict-text">
@@ -3126,22 +3170,75 @@ export function NotesVaultPage({
             ) : doc ? (
               mode === 'read' ? (
                 <div ref={readerScrollRef} className="notes-reader-scroll">
-                  {parsedFrontmatter.properties.length > 0 && (
-                    <FrontmatterPropertiesCard
-                      properties={parsedFrontmatter.properties}
-                      open={propertiesOpen}
-                      onToggle={() => setPropertiesOpen((v) => !v)}
-                      onSelectTag={(tag) => void handleSelectTag(tag)}
+                  {matchedNoteView && !customViewBypass ? (
+                    <RegisteredNoteViewHost
+                      registry={defaultNoteViewRegistry}
+                      registration={matchedNoteView}
+                      viewProps={{
+                        vaultId,
+                        path: doc.path,
+                        content: draft,
+                        version: versionRef.current ?? doc.version,
+                        frontmatter: parsedFrontmatter,
+                        entries,
+                        vaultConfig,
+                        onChangeContent: handleDraftChange,
+                        onNavigateNote: (target, heading) => void handleNavigateFile(target, heading),
+                      }}
+                      fallbackMarkdownHtml={renderedHtml}
+                      onShowMarkdown={() => setCustomViewBypass(true)}
+                      onShowSource={() => void handleSelectMode('source')}
                     />
+                  ) : (
+                    <>
+                      {matchedNoteView && customViewBypass && (
+                        <div className="notes-custom-view-bar">
+                          <span className="notes-custom-view-label">Markdown</span>
+                          <div className="notes-custom-view-actions" role="group" aria-label="View mode">
+                            <button
+                              type="button"
+                              className="notes-btn small"
+                              onClick={() => setCustomViewBypass(false)}
+                            >
+                              {matchedNoteView.label}
+                            </button>
+                            <button type="button" className="notes-btn small active" aria-pressed="true">
+                              Markdown
+                            </button>
+                            <button
+                              type="button"
+                              className="notes-btn small"
+                              onClick={() => void handleSelectMode('source')}
+                            >
+                              Source
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {parsedFrontmatter.properties.length > 0 && (
+                        <FrontmatterPropertiesCard
+                          properties={parsedFrontmatter.properties}
+                          open={propertiesOpen}
+                          onToggle={() => setPropertiesOpen((v) => !v)}
+                          onSelectTag={(tag) => void handleSelectTag(tag)}
+                        />
+                      )}
+                      <NoteReadContent
+                        registry={defaultNoteViewRegistry}
+                        vaultId={vaultId}
+                        path={doc.path}
+                        markdownBody={parsedFrontmatter.body}
+                        renderedFullHtml={renderedHtml}
+                        renderMarkdownHtml={renderNoteMarkdownHtml}
+                        vaultConfig={vaultConfig}
+                        articleRef={articleRef}
+                        onArticleClick={handleArticleClick}
+                        onMouseUp={captureArticleSelection}
+                        onKeyUp={captureArticleSelection}
+                        onNavigateNote={(target, heading) => void handleNavigateFile(target, heading)}
+                      />
+                    </>
                   )}
-                  <article
-                    ref={articleRef}
-                    className="notes-reader answer"
-                    onClick={handleArticleClick}
-                    onMouseUp={captureArticleSelection}
-                    onKeyUp={captureArticleSelection}
-                    dangerouslySetInnerHTML={{ __html: renderedHtml }}
-                  />
                 </div>
               ) : isDesktop ? (
                 <div className="notes-editor-wrap notes-cm-wrap">

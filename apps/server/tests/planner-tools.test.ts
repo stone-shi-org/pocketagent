@@ -167,6 +167,7 @@ describe('PLANNER_TOOLS catalog', () => {
         'list_telegram_links',
         'list_workspaces',
         'memory_search',
+        'query_tasks',
         'read_file',
         'read_session_output',
         'read_settings',

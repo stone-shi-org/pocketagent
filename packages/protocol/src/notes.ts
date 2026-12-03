@@ -489,6 +489,18 @@ export const NoteVaultWorktreesChangedEvent = z.object({
 });
 export type NoteVaultWorktreesChangedEvent = z.infer<typeof NoteVaultWorktreesChangedEvent>;
 
+/**
+ * PA-203 (Notes v2): Emitted when `.pocketagent-notes/vault.json` changes
+ * (via PATCH, git sync, or external edit) so open vault pages refresh config.
+ */
+export const NoteVaultConfigChangedEvent = z.object({
+  type: z.literal('config_changed'),
+  vaultId: z.string(),
+  version: z.string().nullable(),
+  changedAt: z.number().int(),
+});
+export type NoteVaultConfigChangedEvent = z.infer<typeof NoteVaultConfigChangedEvent>;
+
 export const NoteVaultEvent = z.discriminatedUnion('type', [
   NoteVaultConnectedEvent,
   NoteVaultFileChangedEvent,
@@ -499,6 +511,7 @@ export const NoteVaultEvent = z.discriminatedUnion('type', [
   NoteVaultResyncEvent,
   NoteVaultSyncStatusEvent,
   NoteVaultWorktreesChangedEvent,
+  NoteVaultConfigChangedEvent,
 ]);
 export type NoteVaultEvent = z.infer<typeof NoteVaultEvent>;
 
@@ -548,6 +561,7 @@ export const NOTES_MCP_TOOL_NAMES = [
   'search_notes',
   'get_backlinks',
   'read_note',
+  'query_tasks',
 ] as const;
 export type NotesMcpToolName = (typeof NOTES_MCP_TOOL_NAMES)[number];
 

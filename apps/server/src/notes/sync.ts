@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   appendTimestampedCapture,
+  VAULT_CONFIG_REL_PATH,
   type DocWorkspace,
   type ResolveVaultSyncConflictsRequest,
   type TimestampedCaptureBlock,
@@ -1256,7 +1257,9 @@ export class NotesSyncService {
       await ensureWorktreesExcluded(vaultRealPath);
       const { status: preStatus } = await this.inspectLocalGit(vaultRealPath);
       const unrelatedDirty = preStatus.dirtyPaths.filter((p) => !conflictedSet.has(p));
-      const stageableUnrelated = await this.filterStageablePaths(vaultRealPath, unrelatedDirty);
+      const stageableUnrelated = await this.filterStageablePaths(vaultRealPath, unrelatedDirty, {
+        allowVaultConfig: true,
+      });
       if (stageableUnrelated.length > 0) {
         await this.runGit(vaultRealPath, ['add', '-A', '--', ...stageableUnrelated]);
         if (await this.hasStagedChanges(vaultRealPath)) {
@@ -1440,12 +1443,19 @@ export class NotesSyncService {
   private async filterStageablePaths(
     vaultRealPath: string,
     relPaths: readonly string[],
+    opts?: { allowVaultConfig?: boolean },
   ): Promise<string[]> {
+    const allowVaultConfig = opts?.allowVaultConfig === true;
     const normalized = [
       ...new Set(
         relPaths
           .map((p) => p.replace(/\\/g, '/').replace(/^\/+/, ''))
-          .filter((p) => p && !isObsidianPath(p) && !isProtectedWorkspacePath(p)),
+          .filter(
+            (p) =>
+              p &&
+              !isObsidianPath(p) &&
+              (!isProtectedWorkspacePath(p) || (allowVaultConfig && p === VAULT_CONFIG_REL_PATH)),
+          ),
       ),
     ];
     if (normalized.length === 0) return [];

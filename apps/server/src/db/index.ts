@@ -401,6 +401,59 @@ export const NOTE_LINK_INDEX_DDL = `
 `;
 
 /**
+ * PA-203 (Notes v2 Foundation): Server-side derived task index per Notes vault.
+ * Strictly derived inside SQLite — never written into any vault directory or
+ * `.obsidian/`. Unchanged files (`sha256` match) are skipped with zero I/O, and
+ * rows cascade-delete when a vault is removed.
+ */
+export const NOTE_TASK_INDEX_DDL = `
+  CREATE TABLE IF NOT EXISTS note_task_file_state (
+    workspace_id   TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    rel_path       TEXT NOT NULL,
+    sha256         TEXT NOT NULL,
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, rel_path)
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_task_file_state_ws_sha
+    ON note_task_file_state (workspace_id, sha256);
+
+  CREATE TABLE IF NOT EXISTS note_task_parsed_cache (
+    sha256         TEXT PRIMARY KEY,
+    tasks_json     TEXT NOT NULL,
+    updated_at     INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS note_tasks (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id   TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    rel_path       TEXT NOT NULL,
+    line           INTEGER NOT NULL,
+    status_char    TEXT NOT NULL,
+    text           TEXT NOT NULL,
+    raw_line       TEXT NOT NULL,
+    due            TEXT,
+    scheduled      TEXT,
+    start          TEXT,
+    created        TEXT,
+    completion     TEXT,
+    cancelled      TEXT,
+    priority       TEXT,
+    repeat         TEXT,
+    tags_json      TEXT NOT NULL DEFAULT '[]',
+    block_id       TEXT,
+    sha256         TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_tasks_ws_path
+    ON note_tasks (workspace_id, rel_path, line);
+  CREATE INDEX IF NOT EXISTS idx_note_tasks_ws_status
+    ON note_tasks (workspace_id, status_char);
+  CREATE INDEX IF NOT EXISTS idx_note_tasks_ws_due
+    ON note_tasks (workspace_id, due);
+  CREATE INDEX IF NOT EXISTS idx_note_tasks_ws_priority
+    ON note_tasks (workspace_id, priority);
+`;
+
+/**
  * PA-195 (Notes 8): Persisted quick-capture idempotency ledger and daily-note
  * append hash chain.
  *
@@ -2243,6 +2296,8 @@ export const MIGRATIONS: readonly string[] = [
   ${EPIC_ORCHESTRATIONS_DDL}
   ALTER TABLE webhooks ADD COLUMN epic_orchestration_json TEXT;
   `,
+  // PA-203 (Notes v2 Foundation): derived per-vault task index tables.
+  NOTE_TASK_INDEX_DDL,
 ];
 
 /**
@@ -2833,6 +2888,8 @@ export function openDatabase(databasePath: string): Db {
   db.exec(NOTE_VAULT_SYNC_DDL);
   // PA-193 (Notes 6), same positional-migration hazard: ensure link/tag index tables exist.
   db.exec(NOTE_LINK_INDEX_DDL);
+  // PA-203 (Notes v2 Foundation), same positional-migration hazard: ensure task index tables exist.
+  db.exec(NOTE_TASK_INDEX_DDL);
   const noteLinkColumns = new Set(
     (db.prepare('PRAGMA table_info(note_links)').all() as { name: string }[]).map(
       (column) => column.name,

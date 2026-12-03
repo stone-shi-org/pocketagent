@@ -1,0 +1,811 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  DEFAULT_VAULT_CONFIG_DATA,
+  describeRequiredFormatRelease,
+  extractSectionFormatStamp,
+  isUnsafeConfigKey,
+  MAX_VAULT_CONFIG_BYTES,
+  readerTier,
+  spliceVaultConfigJson,
+  stampOnWrite,
+  VAULT_CONFIG_DIR,
+  VAULT_CONFIG_FILE,
+  VAULT_CONFIG_FORMAT_ID,
+  VAULT_CONFIG_REL_PATH,
+  VAULT_CONFIG_SUPPORTED_VERSION,
+  type PatchVaultConfigRequest,
+  type ReaderTier,
+  type VaultConfigData,
+  type VaultConfigResponse,
+} from '@pocketagent/protocol';
+import {
+  DocWorkspaceNotFoundError,
+  type DocWorkspaceService,
+} from '../doc-workspaces/index.js';
+import { isContained } from '../workspaces/index.js';
+import type { NotesSyncService } from './sync.js';
+
+/**
+ * PA-203 (Notes v2 Foundation): Dedicated API & watcher service for
+ * `<vault>/.pocketagent-notes/vault.json`.
+ *
+ * Security & durability invariants:
+ * - Never touches `.obsidian/`.
+ * - Never creates `.pocketagent-notes/` or `vault.json` on `GET`.
+ * - Reads under `fs.realpathSync` containment with `O_NOFOLLOW` and a 512 KiB cap.
+ * - Malformed, oversized, or symlinked files are surfaced with `malformed: true`
+ *   and `readOnly: true` and are NEVER overwritten.
+ * - Respects two-version format compatibility (`formatVersion` / `minReaderVersion`,
+ *   plus optional per-section version stamps): `'refuse'` makes the file or
+ *   section read-only; `'notice'` allows keyed splice edits without lowering stamps
+ *   and preserves unknown keys byte-for-byte.
+ * - Writes atomically under per-vault mutex + `NotesSyncService` write lock and
+ *   emits `config_changed` vault SSE events on both in-app PATCHes and external
+ *   (git sync / another host) changes.
+ */
+
+const MAX_RAW_PREVIEW_CHARS = 64 * 1024;
+const RESERVED_ROOT_KEYS = new Set(['formatVersion', 'minReaderVersion']);
+
+export type VaultConfigErrorCode =
+  | 'bad_request'
+  | 'version_conflict'
+  | 'config_malformed'
+  | 'config_unsupported_version'
+  | 'section_unsupported_version'
+  | 'too_large'
+  | 'forbidden';
+
+export class VaultConfigError extends Error {
+  override readonly name = 'VaultConfigError';
+  constructor(
+    message: string,
+    readonly code: VaultConfigErrorCode,
+    readonly statusCode: number,
+    readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+  }
+}
+
+export interface NotesVaultConfigServiceOptions {
+  docWorkspaces: DocWorkspaceService;
+  logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
+}
+
+interface RawReadOutcome {
+  exists: boolean;
+  version: string | null;
+  rawText: string | null;
+  fingerprint: string;
+  readError: string | null;
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function boundedRaw(rawText: string | null): string | null {
+  if (rawText === null) return null;
+  return rawText.length > MAX_RAW_PREVIEW_CHARS
+    ? `${rawText.slice(0, MAX_RAW_PREVIEW_CHARS)}\n… [truncated]`
+    : rawText;
+}
+
+function sanitizeFolderIcons(raw: unknown): Record<string, string> {
+  if (!isPlainObject(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (isUnsafeConfigKey(k) || !k) continue;
+    if (typeof v === 'string' && v.length > 0 && v.length <= 200) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function sanitizeDashboards(raw: unknown): Record<string, unknown> {
+  if (!isPlainObject(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (isUnsafeConfigKey(k) || !k) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
+  for (const [section, entries] of Object.entries(patch)) {
+    if (isUnsafeConfigKey(section)) {
+      throw new VaultConfigError(`Forbidden config section name "${section}".`, 'bad_request', 400);
+    }
+    if (RESERVED_ROOT_KEYS.has(section)) {
+      throw new VaultConfigError(
+        `Cannot directly patch "${section}"; format versions are managed automatically.`,
+        'bad_request',
+        400,
+      );
+    }
+    for (const [entryKey, entryVal] of Object.entries(entries)) {
+      if (isUnsafeConfigKey(entryKey)) {
+        throw new VaultConfigError(`Forbidden config key "${entryKey}".`, 'bad_request', 400);
+      }
+      if (section === 'folderIcons' && entryVal !== null) {
+        if (typeof entryVal !== 'string' || entryVal.trim().length === 0 || entryVal.length > 200) {
+          throw new VaultConfigError(
+            `folderIcons["${entryKey}"] must be a non-empty string (<= 200 chars) or null to delete.`,
+            'bad_request',
+            400,
+          );
+        }
+      }
+    }
+  }
+}
+
+export class NotesVaultConfigService {
+  private readonly docWorkspaces: DocWorkspaceService;
+  private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
+  private notesSync: NotesSyncService | null = null;
+  private readonly lastFingerprintByVault = new Map<string, string>();
+  private readonly writeLocks = new Map<string, Promise<unknown>>();
+  private readonly unsubscribeCheck: () => void;
+  private readonly unsubscribeCreated: () => void;
+  private readonly unsubscribeDeleted: () => void;
+
+  constructor(opts: NotesVaultConfigServiceOptions) {
+    this.docWorkspaces = opts.docWorkspaces;
+    this.logger = opts.logger;
+
+    // Seed baseline fingerprints for existing notes vaults so the first backstop
+    // scan does not fire spurious config_changed events.
+    for (const ws of this.docWorkspaces.list('notes')) {
+      this.seedBaseline(ws.id);
+    }
+
+    this.unsubscribeCreated = this.docWorkspaces.onWorkspaceCreated((ws) => {
+      if (ws.kind === 'notes') {
+        this.seedBaseline(ws.id);
+      }
+    });
+
+    this.unsubscribeCheck = this.docWorkspaces.onVaultConfigCheck((workspaceId) => {
+      this.checkVaultConfigChanged(workspaceId);
+    });
+
+    this.unsubscribeDeleted = this.docWorkspaces.onWorkspaceDeleted((workspaceId) => {
+      this.lastFingerprintByVault.delete(workspaceId);
+      this.writeLocks.delete(workspaceId);
+    });
+  }
+
+  attachSyncService(notesSync: NotesSyncService): void {
+    this.notesSync = notesSync;
+  }
+
+  close(): void {
+    this.unsubscribeCheck();
+    this.unsubscribeCreated();
+    this.unsubscribeDeleted();
+    this.lastFingerprintByVault.clear();
+    this.writeLocks.clear();
+  }
+
+  private requireNotesVaultRealPath(vaultId: string): { vaultId: string; realRoot: string } {
+    const ws = this.docWorkspaces.get(vaultId);
+    if (!ws || ws.kind !== 'notes') {
+      throw new DocWorkspaceNotFoundError(vaultId);
+    }
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(ws.path);
+    } catch {
+      throw new DocWorkspaceNotFoundError(vaultId);
+    }
+    return { vaultId: ws.id, realRoot };
+  }
+
+  private seedBaseline(vaultId: string): void {
+    const ws = this.docWorkspaces.get(vaultId);
+    if (!ws || ws.kind !== 'notes') return;
+    try {
+      const realRoot = fs.realpathSync(ws.path);
+      const outcome = this.readRawFile(realRoot);
+      this.lastFingerprintByVault.set(vaultId, outcome.fingerprint);
+    } catch {
+      // Vault root temporarily unavailable.
+    }
+  }
+
+  /**
+   * Reads `.pocketagent-notes/vault.json` strictly under containment with
+   * `O_NOFOLLOW` and `MAX_VAULT_CONFIG_BYTES`. Never writes or creates dirs.
+   */
+  private readRawFile(vaultRealPath: string): RawReadOutcome {
+    const configDirPath = path.join(vaultRealPath, VAULT_CONFIG_DIR);
+    let dirStat: fs.Stats;
+    try {
+      dirStat = fs.lstatSync(configDirPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return {
+          exists: false,
+          version: null,
+          rawText: null,
+          fingerprint: 'missing',
+          readError: null,
+        };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        exists: true,
+        version: null,
+        rawText: null,
+        fingerprint: `error:dir:${msg}`,
+        readError: `Could not inspect ${VAULT_CONFIG_DIR}/: ${msg}`,
+      };
+    }
+
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return {
+        exists: true,
+        version: null,
+        rawText: null,
+        fingerprint: 'error:dir_not_dir',
+        readError: `${VAULT_CONFIG_DIR} must be a real directory inside the vault (symlinks are refused).`,
+      };
+    }
+
+    let configDirReal: string;
+    try {
+      configDirReal = fs.realpathSync(configDirPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        exists: true,
+        version: null,
+        rawText: null,
+        fingerprint: `error:dir_realpath:${msg}`,
+        readError: `Could not resolve ${VAULT_CONFIG_DIR}/: ${msg}`,
+      };
+    }
+    if (!isContained(vaultRealPath, configDirReal)) {
+      return {
+        exists: true,
+        version: null,
+        rawText: null,
+        fingerprint: 'error:dir_escape',
+        readError: `${VAULT_CONFIG_DIR} resolves outside the vault root.`,
+      };
+    }
+
+    const filePath = path.join(configDirReal, VAULT_CONFIG_FILE);
+    let fd: number;
+    try {
+      fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        return {
+          exists: false,
+          version: null,
+          rawText: null,
+          fingerprint: 'missing',
+          readError: null,
+        };
+      }
+      if (code === 'ELOOP') {
+        return {
+          exists: true,
+          version: null,
+          rawText: null,
+          fingerprint: 'error:symlink',
+          readError: `${VAULT_CONFIG_REL_PATH} is a symbolic link and is refused.`,
+        };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        exists: true,
+        version: null,
+        rawText: null,
+        fingerprint: `error:open:${code ?? msg}`,
+        readError: `Could not open ${VAULT_CONFIG_REL_PATH}: ${msg}`,
+      };
+    }
+
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) {
+        return {
+          exists: true,
+          version: null,
+          rawText: null,
+          fingerprint: 'error:not_file',
+          readError: `${VAULT_CONFIG_REL_PATH} must be a regular file.`,
+        };
+      }
+      if (stat.size > MAX_VAULT_CONFIG_BYTES) {
+        return {
+          exists: true,
+          version: null,
+          rawText: null,
+          fingerprint: `error:too_large:${stat.size}:${Math.floor(stat.mtimeMs)}`,
+          readError: `${VAULT_CONFIG_REL_PATH} exceeds maximum size of ${MAX_VAULT_CONFIG_BYTES} bytes (${stat.size} bytes).`,
+        };
+      }
+      const buf = Buffer.allocUnsafe(stat.size);
+      let offset = 0;
+      while (offset < stat.size) {
+        const n = fs.readSync(fd, buf, offset, stat.size - offset, offset);
+        if (n <= 0) break;
+        offset += n;
+      }
+      const slice = offset === stat.size ? buf : buf.subarray(0, offset);
+      const version = sha256Buffer(slice);
+      const rawText = slice.toString('utf8');
+      if (!Buffer.from(rawText, 'utf8').equals(slice)) {
+        return {
+          exists: true,
+          version,
+          rawText: null,
+          fingerprint: `malformed:utf8:${version}`,
+          readError: `${VAULT_CONFIG_REL_PATH} is not valid UTF-8 text.`,
+        };
+      }
+      return {
+        exists: true,
+        version,
+        rawText,
+        fingerprint: `file:${version}`,
+        readError: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        exists: true,
+        version: null,
+        rawText: null,
+        fingerprint: `error:read:${msg}`,
+        readError: `Could not read ${VAULT_CONFIG_REL_PATH}: ${msg}`,
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private buildResponseFromRaw(vaultId: string, raw: RawReadOutcome): {
+    response: VaultConfigResponse;
+    existingV: string | null;
+    existingMin: string | null;
+  } {
+    if (!raw.exists) {
+      return {
+        response: {
+          vaultId,
+          exists: false,
+          version: null,
+          tier: 'full',
+          sectionTiers: {},
+          malformed: false,
+          error: null,
+          readOnly: false,
+          readOnlySections: [],
+          requiredFormatVersion: null,
+          requiredRelease: null,
+          config: {
+            ...DEFAULT_VAULT_CONFIG_DATA,
+            folderIcons: {},
+            dashboards: {},
+          },
+          raw: null,
+        },
+        existingV: null,
+        existingMin: null,
+      };
+    }
+
+    if (raw.readError !== null || raw.rawText === null) {
+      return {
+        response: {
+          vaultId,
+          exists: true,
+          version: raw.version,
+          tier: null,
+          sectionTiers: {},
+          malformed: true,
+          error: raw.readError ?? `${VAULT_CONFIG_REL_PATH} could not be read.`,
+          readOnly: true,
+          readOnlySections: [],
+          requiredFormatVersion: null,
+          requiredRelease: null,
+          config: {
+            ...DEFAULT_VAULT_CONFIG_DATA,
+            folderIcons: {},
+            dashboards: {},
+          },
+          raw: boundedRaw(raw.rawText),
+        },
+        existingV: null,
+        existingMin: null,
+      };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.rawText);
+    } catch (err) {
+      return {
+        response: {
+          vaultId,
+          exists: true,
+          version: raw.version,
+          tier: null,
+          sectionTiers: {},
+          malformed: true,
+          error: `Malformed JSON in ${VAULT_CONFIG_REL_PATH}: ${err instanceof Error ? err.message : String(err)}`,
+          readOnly: true,
+          readOnlySections: [],
+          requiredFormatVersion: null,
+          requiredRelease: null,
+          config: {
+            ...DEFAULT_VAULT_CONFIG_DATA,
+            folderIcons: {},
+            dashboards: {},
+          },
+          raw: boundedRaw(raw.rawText),
+        },
+        existingV: null,
+        existingMin: null,
+      };
+    }
+
+    if (!isPlainObject(parsed)) {
+      return {
+        response: {
+          vaultId,
+          exists: true,
+          version: raw.version,
+          tier: null,
+          sectionTiers: {},
+          malformed: true,
+          error: `${VAULT_CONFIG_REL_PATH} must contain a JSON object at top level.`,
+          readOnly: true,
+          readOnlySections: [],
+          requiredFormatVersion: null,
+          requiredRelease: null,
+          config: {
+            ...DEFAULT_VAULT_CONFIG_DATA,
+            folderIcons: {},
+            dashboards: {},
+          },
+          raw: boundedRaw(raw.rawText),
+        },
+        existingV: null,
+        existingMin: null,
+      };
+    }
+
+    const rawV = parsed.formatVersion;
+    const rawMin = parsed.minReaderVersion;
+    if (
+      (rawV !== undefined && typeof rawV !== 'string') ||
+      (rawMin !== undefined && typeof rawMin !== 'string')
+    ) {
+      return {
+        response: {
+          vaultId,
+          exists: true,
+          version: raw.version,
+          tier: null,
+          sectionTiers: {},
+          malformed: true,
+          error: `${VAULT_CONFIG_REL_PATH} has non-string formatVersion or minReaderVersion.`,
+          readOnly: true,
+          readOnlySections: [],
+          requiredFormatVersion: null,
+          requiredRelease: null,
+          config: {
+            ...DEFAULT_VAULT_CONFIG_DATA,
+            folderIcons: {},
+            dashboards: {},
+          },
+          raw: boundedRaw(raw.rawText),
+        },
+        existingV: null,
+        existingMin: null,
+      };
+    }
+
+    const vStr = typeof rawV === 'string' ? rawV.trim() : null;
+    const minStr = typeof rawMin === 'string' ? rawMin.trim() : null;
+    const tier = readerTier(VAULT_CONFIG_SUPPORTED_VERSION, vStr, minStr);
+
+    const sectionTiers: Record<string, ReaderTier> = {};
+    const readOnlySections: string[] = [];
+    for (const [key, val] of Object.entries(parsed)) {
+      if (RESERVED_ROOT_KEYS.has(key) || isUnsafeConfigKey(key)) continue;
+      const sectionStamp = extractSectionFormatStamp(val);
+      if (sectionStamp) {
+        const sTier = readerTier(VAULT_CONFIG_SUPPORTED_VERSION, sectionStamp.v, sectionStamp.min);
+        sectionTiers[key] = sTier;
+        if (sTier === 'refuse') {
+          readOnlySections.push(key);
+        }
+      }
+    }
+    readOnlySections.sort();
+
+    // Preserve all unknown top-level keys alongside normalized initial sections.
+    const config: VaultConfigData = {
+      ...parsed,
+      formatVersion: vStr ?? VAULT_CONFIG_SUPPORTED_VERSION,
+      minReaderVersion: minStr ?? '1.0',
+      folderIcons: sanitizeFolderIcons(parsed.folderIcons),
+      dashboards: sanitizeDashboards(parsed.dashboards),
+    };
+
+    const readOnly = tier === 'refuse';
+    const requiredFormatVersion = readOnly ? (minStr ?? vStr ?? 'unknown') : null;
+    const requiredRelease =
+      requiredFormatVersion !== null
+        ? describeRequiredFormatRelease(VAULT_CONFIG_FORMAT_ID, requiredFormatVersion).appRelease
+        : null;
+
+    return {
+      response: {
+        vaultId,
+        exists: true,
+        version: raw.version,
+        tier,
+        sectionTiers,
+        malformed: false,
+        error: null,
+        readOnly,
+        readOnlySections,
+        requiredFormatVersion,
+        requiredRelease,
+        config,
+        raw: readOnly ? boundedRaw(raw.rawText) : null,
+      },
+      existingV: vStr,
+      existingMin: minStr,
+    };
+  }
+
+  getConfig(vaultId: string): VaultConfigResponse {
+    const { realRoot } = this.requireNotesVaultRealPath(vaultId);
+    const raw = this.readRawFile(realRoot);
+    if (!this.lastFingerprintByVault.has(vaultId)) {
+      this.lastFingerprintByVault.set(vaultId, raw.fingerprint);
+    }
+    return this.buildResponseFromRaw(vaultId, raw).response;
+  }
+
+  private async runWithVaultMutex<T>(vaultId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeLocks.get(vaultId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.catch(() => undefined).then(() => gate);
+    this.writeLocks.set(vaultId, tail);
+    await prev.catch(() => undefined);
+    try {
+      if (this.notesSync) {
+        return await this.notesSync.withVaultWriteLock(vaultId, fn);
+      }
+      return await fn();
+    } finally {
+      release();
+      if (this.writeLocks.get(vaultId) === tail) {
+        this.writeLocks.delete(vaultId);
+      }
+    }
+  }
+
+  async patchConfig(vaultId: string, request: PatchVaultConfigRequest): Promise<VaultConfigResponse> {
+    validatePatchPayload(request.patch);
+    this.requireNotesVaultRealPath(vaultId);
+
+    return this.runWithVaultMutex(vaultId, async () => {
+      const { realRoot } = this.requireNotesVaultRealPath(vaultId);
+      const raw = this.readRawFile(realRoot);
+      const { response: current, existingV, existingMin } = this.buildResponseFromRaw(vaultId, raw);
+
+      if (current.malformed) {
+        throw new VaultConfigError(
+          `Cannot modify ${VAULT_CONFIG_REL_PATH}: file is malformed and treated as read-only (${current.error ?? 'invalid JSON'}).`,
+          'config_malformed',
+          409,
+          { currentVersion: current.version },
+        );
+      }
+
+      if (current.readOnly || current.tier === 'refuse') {
+        const reqVer = current.requiredFormatVersion ?? 'newer';
+        const relText = current.requiredRelease ? `, release ${current.requiredRelease}` : '';
+        throw new VaultConfigError(
+          `Cannot modify ${VAULT_CONFIG_REL_PATH}: requires a newer PocketAgent (format ${reqVer}${relText}).`,
+          'config_unsupported_version',
+          409,
+          {
+            currentVersion: current.version,
+            requiredFormatVersion: current.requiredFormatVersion,
+            requiredRelease: current.requiredRelease,
+          },
+        );
+      }
+
+      if (current.version !== request.baseVersion) {
+        throw new VaultConfigError(
+          `Vault config changed since last read (expected baseVersion=${String(request.baseVersion)}, current=${String(current.version)}).`,
+          'version_conflict',
+          409,
+          {
+            conflict: {
+              currentVersion: current.version,
+            },
+          },
+        );
+      }
+
+      for (const section of Object.keys(request.patch)) {
+        if (current.readOnlySections.includes(section)) {
+          throw new VaultConfigError(
+            `Config section "${section}" requires a newer PocketAgent and is read-only.`,
+            'section_unsupported_version',
+            409,
+            { section },
+          );
+        }
+      }
+
+      const nextStamp = stampOnWrite({
+        existingV,
+        existingMin,
+        writerVersion: VAULT_CONFIG_SUPPORTED_VERSION,
+        requiredMin: request.requiredMinReaderVersion ?? '1.0',
+      });
+
+      const nextText = spliceVaultConfigJson(raw.rawText, {
+        sectionPatches: request.patch,
+        formatVersion: nextStamp.v,
+        minReaderVersion: nextStamp.min,
+      });
+
+      const nextBytes = Buffer.from(nextText, 'utf8');
+      if (nextBytes.byteLength > MAX_VAULT_CONFIG_BYTES) {
+        throw new VaultConfigError(
+          `${VAULT_CONFIG_REL_PATH} would exceed maximum size of ${MAX_VAULT_CONFIG_BYTES} bytes.`,
+          'too_large',
+          413,
+        );
+      }
+
+      if (raw.rawText !== null && nextText === raw.rawText) {
+        return { ...current, unchanged: true };
+      }
+
+      const configDirPath = path.join(realRoot, VAULT_CONFIG_DIR);
+      if (!fs.existsSync(configDirPath)) {
+        fs.mkdirSync(configDirPath, { mode: 0o755 });
+      }
+      const dirStat = fs.lstatSync(configDirPath);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new VaultConfigError(
+          `${VAULT_CONFIG_DIR} must be a real directory inside the vault.`,
+          'forbidden',
+          403,
+        );
+      }
+      const configDirReal = fs.realpathSync(configDirPath);
+      if (!isContained(realRoot, configDirReal)) {
+        throw new VaultConfigError(
+          `${VAULT_CONFIG_DIR} resolves outside the vault root.`,
+          'forbidden',
+          403,
+        );
+      }
+
+      const targetPath = path.join(configDirReal, VAULT_CONFIG_FILE);
+      try {
+        const existingTargetStat = fs.lstatSync(targetPath);
+        if (existingTargetStat.isSymbolicLink()) {
+          throw new VaultConfigError(
+            `${VAULT_CONFIG_REL_PATH} is a symbolic link and cannot be overwritten.`,
+            'forbidden',
+            403,
+          );
+        }
+      } catch (err) {
+        if (err instanceof VaultConfigError) throw err;
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      }
+
+      const tmpName = `.vault.json.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+      const tmpPath = path.join(configDirReal, tmpName);
+      let tmpFd: number | null = null;
+      try {
+        tmpFd = fs.openSync(
+          tmpPath,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+          0o644,
+        );
+        fs.writeFileSync(tmpFd, nextBytes);
+        fs.fsyncSync(tmpFd);
+        fs.closeSync(tmpFd);
+        tmpFd = null;
+        fs.renameSync(tmpPath, targetPath);
+      } catch (err) {
+        if (tmpFd !== null) {
+          try {
+            fs.closeSync(tmpFd);
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+
+      const afterRaw = this.readRawFile(realRoot);
+      this.lastFingerprintByVault.set(vaultId, afterRaw.fingerprint);
+      this.docWorkspaces.syncVaultConfigWatcher(vaultId);
+      this.docWorkspaces.publishWorkspaceEvent(vaultId, {
+        type: 'config_changed',
+        vaultId,
+        version: afterRaw.version,
+        changedAt: Date.now(),
+      });
+
+      return this.buildResponseFromRaw(vaultId, afterRaw).response;
+    });
+  }
+
+  /**
+   * Checks whether `.pocketagent-notes/vault.json` changed on disk since our last
+   * observation (e.g. from `git pull`, external edit, or another host) and emits
+   * a `config_changed` vault SSE event if so.
+   */
+  checkVaultConfigChanged(vaultId: string): boolean {
+    const ws = this.docWorkspaces.get(vaultId);
+    if (!ws || ws.kind !== 'notes') return false;
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(ws.path);
+    } catch {
+      return false;
+    }
+
+    const raw = this.readRawFile(realRoot);
+    const prev = this.lastFingerprintByVault.get(vaultId);
+    this.lastFingerprintByVault.set(vaultId, raw.fingerprint);
+
+    if (prev === undefined) {
+      // First observation of a newly created/registered vault. If the file already
+      // exists right when registered, notify only on subsequent changes.
+      return false;
+    }
+    if (prev === raw.fingerprint) {
+      return false;
+    }
+
+    this.docWorkspaces.publishWorkspaceEvent(vaultId, {
+      type: 'config_changed',
+      vaultId,
+      version: raw.version,
+      changedAt: Date.now(),
+    });
+    return true;
+  }
+}

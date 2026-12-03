@@ -58,6 +58,7 @@ import type { CustomClaudeProviderStore } from '../agents/custom-providers-store
 import type { WebhookService } from '../webhooks/index.js';
 import type { CronService } from '../cron/index.js';
 import type { NotesLinkIndexService } from '../notes/link-index.js';
+import type { NotesTaskIndexService } from '../notes/task-index.js';
 import type { PlannerWorkspaceRegistry, PlannerWorkspaceRow } from './workspaces.js';
 import type { PlannerMemoryService } from './memory.js';
 import { sanitizeCompetingIdentity } from './antigravity-gemini-translator.js';
@@ -310,7 +311,8 @@ export function basePlannerSystemPrompt(
                   'search across all registered Notes vaults by default (or pass vaults: ["<name>"] to narrow scope, ' +
                   'path for a folder/file prefix, or tag for an Obsidian #tag). Each result carries the vault label, ' +
                   'path, heading location, version hash, and fenced snippet. Use get_backlinks(path, vault?, includeUnlinked?) ' +
-                  'to inspect linked and unlinked mentions pointing to a note.',
+                  'to inspect linked and unlinked mentions pointing to a note, and query_tasks(query?, vault?, limit?) ' +
+                  'to search indexed Markdown tasks across the vault.',
               ]
             : []),
           // Prod chat b5defce8: asked for one .txt per PDF, the model had
@@ -512,6 +514,8 @@ export interface PlannerChatServiceOptions {
   docWorkspaces?: DocWorkspaceService;
   /** PA-193 (Notes 6): Server-side Notes link & tag index for `get_backlinks`. */
   notesLinks?: NotesLinkIndexService;
+  /** PA-203 (Notes v2): Server-side derived task index for `query_tasks`. */
+  notesTasks?: NotesTaskIndexService;
   sessions: SessionManager;
   worktrees: WorktreeService;
   historyDeps: SessionHistoryDeps;
@@ -5280,6 +5284,7 @@ export class PlannerChatService {
       plannerWorkspaces: this.opts.plannerWorkspaces,
       ...(this.opts.docWorkspaces ? { docWorkspaces: this.opts.docWorkspaces } : {}),
       ...(this.opts.notesLinks ? { notesLinks: this.opts.notesLinks } : {}),
+      ...(this.opts.notesTasks ? { notesTasks: this.opts.notesTasks } : {}),
       docWorkspaceId: docWs?.id ?? null,
       docWorkspacePath: docWs?.path ?? null,
       sessions: this.opts.sessions,

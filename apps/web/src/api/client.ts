@@ -216,6 +216,13 @@ import type {
   MergeVaultWorktreeRequest,
   MergeVaultWorktreeResponse,
   DiscardVaultWorktreeRequest,
+  VaultConfigResponse,
+  PatchVaultConfigRequest,
+  NoteTasksQueryResponse,
+  ToggleNoteTaskRequest,
+  ToggleNoteTaskResponse,
+  UpdateNoteTaskRequest,
+  UpdateNoteTaskResponse,
 } from '@pocketagent/protocol';
 import { DEFAULT_HOST, hostUrl, type HostEndpoint } from './host.js';
 
@@ -2066,6 +2073,42 @@ export function createApiClient(endpoint: HostEndpoint) {
     /** PA-193 (Notes 6): Indexed note titles, aliases, tags, and paths for the Quick Switcher. */
     listVaultIndexNotes: (id: string) =>
       request<VaultIndexNotesResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/index/notes`),
+
+    /** PA-203 (Notes v2): Read `.pocketagent-notes/vault.json` config and version compatibility status. */
+    getVaultConfig: (id: string) =>
+      request<VaultConfigResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/config`),
+
+    /** PA-203 (Notes v2): Keyed patch to `.pocketagent-notes/vault.json` with optimistic-concurrency `baseVersion`. */
+    patchVaultConfig: (id: string, body: PatchVaultConfigRequest) =>
+      request<VaultConfigResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/config`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-203 (Notes v2): Query indexed Markdown tasks using Tasks plugin query syntax. */
+    queryVaultTasks: (id: string, query = '', limit?: number) => {
+      const qs = new URLSearchParams();
+      if (query) qs.set('query', query);
+      if (limit !== undefined) qs.set('limit', String(limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request<NoteTasksQueryResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/tasks${suffix}`,
+      );
+    },
+
+    /** PA-203 (Notes v2): Toggle a single Markdown task line with `baseVersion` (handling completion date & recurrence). */
+    toggleVaultTask: (id: string, body: ToggleNoteTaskRequest) =>
+      request<ToggleNoteTaskResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/tasks/toggle`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-203 (Notes v2): Update fields/text/status on a single Markdown task line with `baseVersion`. */
+    updateVaultTask: (id: string, body: UpdateNoteTaskRequest) =>
+      request<UpdateNoteTaskResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/tasks/update`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
 
     /** PA-193 (Notes 6): Preview inbound link rewrites before confirming a rename or move. */
     previewVaultRename: (id: string, body: NoteRenamePreviewRequest) =>

@@ -1,0 +1,348 @@
+import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
+import type {
+  DocFileEntry,
+  FormatReleaseEntry,
+  VaultConfigResponse,
+} from '@pocketagent/protocol';
+import type { FrontmatterProperty, ParsedFrontmatter } from './frontmatter.js';
+
+/**
+ * PA-203 (Notes v2 Foundation): Client view registry.
+ *
+ * Features in stories 4–9 register themselves here by file extension,
+ * frontmatter key, or fenced-block language rather than adding special-case
+ * branches to `NotesVaultPage`. Each registered view is lazily loaded and
+ * rendered inside `NoteViewErrorBoundary` (+ `FormatCompatibilityGate` when
+ * the view declares a PocketAgent format version stamp).
+ */
+
+export interface NoteViewComponentProps {
+  vaultId: string;
+  path: string;
+  content: string;
+  version: string;
+  frontmatter: ParsedFrontmatter;
+  entries: readonly DocFileEntry[];
+  vaultConfig: VaultConfigResponse | null;
+  onChangeContent?: (nextContent: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onShowMarkdown?: () => void;
+  onShowSource?: () => void;
+}
+
+export interface BlockViewComponentProps {
+  vaultId: string;
+  path: string;
+  language: string;
+  /** Content inside the fenced code block (excluding the opening and closing fence lines). */
+  source: string;
+  /** Complete fenced block including opening and closing fence lines, for fallback rendering. */
+  rawFence: string;
+  /** 1-based line number of the opening fence within the note body. */
+  startLine: number;
+  vaultConfig: VaultConfigResponse | null;
+  onNavigateNote?: (targetPath: string, heading?: string) => void;
+}
+
+export interface NoteFormatVersionSpec {
+  formatId: string;
+  /** Frontmatter key prefix (e.g. `'pa-dashboard'` reads `pa-dashboard` and `pa-dashboard-min`). */
+  frontmatterKey: string;
+  supportedVersion: string;
+  releases?: readonly FormatReleaseEntry[];
+}
+
+export interface BlockFormatVersionSpec {
+  formatId: string;
+  supportedVersion: string;
+  releases?: readonly FormatReleaseEntry[];
+}
+
+export type NoteViewMatch =
+  | {
+      kind: 'extension';
+      /** Dot-prefixed lowercase suffixes (e.g. `['.canvas']`, `['.excalidraw.md', '.excalidraw']`). */
+      extensions: readonly string[];
+    }
+  | {
+      kind: 'frontmatter';
+      /** Frontmatter key to match (case-insensitive). */
+      key: string;
+      /** Optional value predicate; if omitted, presence of the key is sufficient. */
+      matchValue?: (prop: FrontmatterProperty, allProps: readonly FrontmatterProperty[]) => boolean;
+    };
+
+export interface NoteViewRegistration {
+  id: string;
+  label: string;
+  match: NoteViewMatch;
+  /** Higher priority wins when multiple views match; defaults to frontmatter=20, extension=10. */
+  priority?: number;
+  /** Optional PocketAgent two-version format stamp config (omitted for borrowed plugin formats). */
+  formatVersion?: NoteFormatVersionSpec;
+  /** Lazy component loader (`() => import('./MyView.js')`). */
+  loader: () => Promise<{ default: ComponentType<NoteViewComponentProps> }>;
+  /** Optional direct synchronous component (useful in tests or lightweight built-ins). */
+  component?: ComponentType<NoteViewComponentProps>;
+}
+
+export interface BlockViewRegistration {
+  id: string;
+  label: string;
+  match: {
+    kind: 'fenced-block';
+    /** Fenced info-string language identifiers matched case-insensitively (e.g. `['tasks']`, `['pa-widget']`). */
+    languages: readonly string[];
+  };
+  /** Optional PocketAgent two-version format stamp config (omitted for borrowed plugin formats). */
+  formatVersion?: BlockFormatVersionSpec;
+  loader: () => Promise<{ default: ComponentType<BlockViewComponentProps> }>;
+  /** Optional direct synchronous component (useful in tests or lightweight built-ins). */
+  component?: ComponentType<BlockViewComponentProps>;
+}
+
+export type MarkdownBodySegment =
+  | { kind: 'markdown'; source: string }
+  | {
+      kind: 'block';
+      language: string;
+      source: string;
+      rawFence: string;
+      startLine: number;
+      registration: BlockViewRegistration;
+    };
+
+function normalizeExt(ext: string): string {
+  const lower = ext.trim().toLowerCase();
+  return lower.startsWith('.') ? lower : `.${lower}`;
+}
+
+export class NoteViewRegistry {
+  private readonly noteViews = new Map<string, NoteViewRegistration>();
+  private readonly blockViews = new Map<string, BlockViewRegistration>();
+  private readonly lazyNoteCache = new WeakMap<
+    NoteViewRegistration,
+    LazyExoticComponent<ComponentType<NoteViewComponentProps>>
+  >();
+  private readonly lazyBlockCache = new WeakMap<
+    BlockViewRegistration,
+    LazyExoticComponent<ComponentType<BlockViewComponentProps>>
+  >();
+
+  registerNoteView(registration: NoteViewRegistration): () => void {
+    this.noteViews.set(registration.id, registration);
+    return () => {
+      if (this.noteViews.get(registration.id) === registration) {
+        this.noteViews.delete(registration.id);
+      }
+    };
+  }
+
+  registerBlockView(registration: BlockViewRegistration): () => void {
+    this.blockViews.set(registration.id, registration);
+    return () => {
+      if (this.blockViews.get(registration.id) === registration) {
+        this.blockViews.delete(registration.id);
+      }
+    };
+  }
+
+  listNoteViews(): NoteViewRegistration[] {
+    return [...this.noteViews.values()];
+  }
+
+  listBlockViews(): BlockViewRegistration[] {
+    return [...this.blockViews.values()];
+  }
+
+  /** True when any registered extension view claims `filePath` (e.g. `.canvas`, `.excalidraw`). */
+  hasExtensionMatch(filePath: string): boolean {
+    const lowerPath = filePath.trim().toLowerCase();
+    for (const reg of this.noteViews.values()) {
+      if (reg.match.kind !== 'extension') continue;
+      for (const ext of reg.match.extensions) {
+        if (lowerPath.endsWith(normalizeExt(ext))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Resolves the highest-priority registered note view matching `filePath` and
+   * `frontmatter`. Longer extension suffixes (e.g. `.excalidraw.md`) win over
+   * shorter suffixes at equal priority.
+   */
+  matchNoteView(filePath: string, frontmatter: ParsedFrontmatter): NoteViewRegistration | null {
+    const lowerPath = filePath.trim().toLowerCase();
+    let best: { reg: NoteViewRegistration; priority: number; specificity: number } | null = null;
+
+    for (const reg of this.noteViews.values()) {
+      let matched = false;
+      let specificity = 0;
+      const defaultPriority = reg.match.kind === 'frontmatter' ? 20 : 10;
+      const priority = reg.priority ?? defaultPriority;
+
+      if (reg.match.kind === 'extension') {
+        for (const ext of reg.match.extensions) {
+          const norm = normalizeExt(ext);
+          if (lowerPath.endsWith(norm)) {
+            matched = true;
+            specificity = Math.max(specificity, norm.length);
+          }
+        }
+      } else {
+        const targetKey = reg.match.key.trim().toLowerCase();
+        const prop = frontmatter.properties.find((p) => p.key.trim().toLowerCase() === targetKey);
+        if (prop && (!reg.match.matchValue || reg.match.matchValue(prop, frontmatter.properties))) {
+          matched = true;
+          specificity = targetKey.length;
+        }
+      }
+
+      if (!matched) continue;
+      if (
+        !best ||
+        priority > best.priority ||
+        (priority === best.priority && specificity > best.specificity)
+      ) {
+        best = { reg, priority, specificity };
+      }
+    }
+
+    return best?.reg ?? null;
+  }
+
+  /** Resolves a registered fenced-block view matching `language` (case-insensitive). */
+  matchBlockView(language: string): BlockViewRegistration | null {
+    const norm = language.trim().toLowerCase();
+    if (!norm) return null;
+    for (const reg of this.blockViews.values()) {
+      if (reg.match.languages.some((l) => l.trim().toLowerCase() === norm)) {
+        return reg;
+      }
+    }
+    return null;
+  }
+
+  getNoteComponent(
+    reg: NoteViewRegistration,
+  ): ComponentType<NoteViewComponentProps> | LazyExoticComponent<ComponentType<NoteViewComponentProps>> {
+    if (reg.component) return reg.component;
+    let cached = this.lazyNoteCache.get(reg);
+    if (!cached) {
+      cached = lazy(reg.loader);
+      this.lazyNoteCache.set(reg, cached);
+    }
+    return cached;
+  }
+
+  getBlockComponent(
+    reg: BlockViewRegistration,
+  ): ComponentType<BlockViewComponentProps> | LazyExoticComponent<ComponentType<BlockViewComponentProps>> {
+    if (reg.component) return reg.component;
+    let cached = this.lazyBlockCache.get(reg);
+    if (!cached) {
+      cached = lazy(reg.loader);
+      this.lazyBlockCache.set(reg, cached);
+    }
+    return cached;
+  }
+
+  /**
+   * Splits a Markdown body into alternating plain-Markdown segments and
+   * registered fenced-block view segments.
+   *
+   * Returns `null` when no fenced block in `markdownBody` matches a registered
+   * block view, allowing callers to use the single-`<article>` fast path.
+   */
+  splitMarkdownByRegisteredBlocks(markdownBody: string): MarkdownBodySegment[] | null {
+    if (this.blockViews.size === 0) return null;
+
+    const lines = markdownBody.split(/\r?\n/);
+    const segments: MarkdownBodySegment[] = [];
+    let mdBuffer: string[] = [];
+    let matchedAny = false;
+
+    const flushMarkdown = (): void => {
+      if (mdBuffer.length === 0) return;
+      const joined = mdBuffer.join('\n');
+      if (joined.trim().length > 0) {
+        segments.push({ kind: 'markdown', source: joined });
+      }
+      mdBuffer = [];
+    };
+
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i]!;
+      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)(.*)$/.exec(line);
+      if (!openMatch) {
+        mdBuffer.push(line);
+        i++;
+        continue;
+      }
+
+      const fenceMarker = openMatch[1]!;
+      const fenceChar = fenceMarker[0] as '`' | '~';
+      const fenceLen = fenceMarker.length;
+      const language = (openMatch[2] ?? '').trim();
+      const restInfo = openMatch[3] ?? '';
+      // Backtick info strings cannot contain backticks per CommonMark.
+      if (fenceChar === '`' && restInfo.includes('`')) {
+        mdBuffer.push(line);
+        i++;
+        continue;
+      }
+
+      const closeRe =
+        fenceChar === '`'
+          ? new RegExp(`^[ ]{0,3}\`{${fenceLen},}[ \\t]*$`)
+          : new RegExp(`^[ ]{0,3}~{${fenceLen},}[ \\t]*$`);
+
+      const innerLines: string[] = [];
+      let j = i + 1;
+      let closed = false;
+      while (j < lines.length) {
+        if (closeRe.test(lines[j]!)) {
+          closed = true;
+          break;
+        }
+        innerLines.push(lines[j]!);
+        j++;
+      }
+
+      const reg = language ? this.matchBlockView(language) : null;
+      if (reg && closed) {
+        flushMarkdown();
+        matchedAny = true;
+        const rawFence = lines.slice(i, j + 1).join('\n');
+        segments.push({
+          kind: 'block',
+          language,
+          source: innerLines.join('\n'),
+          rawFence,
+          startLine: i + 1,
+          registration: reg,
+        });
+        i = j + 1;
+        continue;
+      }
+
+      // Non-registered fenced block: keep untouched inside markdown buffer.
+      const endIdx = closed ? j : lines.length - 1;
+      for (let k = i; k <= endIdx; k++) {
+        mdBuffer.push(lines[k]!);
+      }
+      i = endIdx + 1;
+    }
+
+    if (!matchedAny) return null;
+    flushMarkdown();
+    return segments;
+  }
+}
+
+/** Application-wide default Notes v2 view registry. */
+export const defaultNoteViewRegistry = new NoteViewRegistry();

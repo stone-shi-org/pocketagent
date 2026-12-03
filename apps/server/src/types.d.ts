@@ -47,6 +47,8 @@ import type { NotesVaultService } from './notes/vaults.js';
 import type { NotesSyncService } from './notes/sync.js';
 import type { NotesWorktreeService } from './notes/worktrees.js';
 import type { NotesLinkIndexService } from './notes/link-index.js';
+import type { NotesVaultConfigService } from './notes/vault-config.js';
+import type { NotesTaskIndexService } from './notes/task-index.js';
 
 export interface PocketContext {
   config: Config;
@@ -89,6 +91,10 @@ export interface PocketContext {
   notesWorktrees: NotesWorktreeService;
   /** PA-193 (Notes 6): Server-side content-addressed link/tag index and link-updating rename service. */
   notesLinks: NotesLinkIndexService;
+  /** PA-203 (Notes v2): Dedicated `.pocketagent-notes/vault.json` config service & watcher. */
+  notesVaultConfig: NotesVaultConfigService;
+  /** PA-203 (Notes v2): Derived SQLite task index and single-line task splice mutations. */
+  notesTasks: NotesTaskIndexService;
   /** PA-6 phase 2: planner chat CRUD and the turn loop. */
   plannerChats: PlannerChatService;
   /** PA-29: the memory system — see `planner/memory.ts`'s doc comment. */
