@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import {
+  buildNewCanvasPath,
   buildNewExcalidrawPath,
+  createNewCanvasContent,
   createNewExcalidrawContent,
   type NoteCaptureResponse,
   type NoteVaultInfo,
@@ -278,6 +280,34 @@ export function NotesSection({
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not create Excalidraw drawing.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  /** PA-210: Creates a new JSON Canvas (`.canvas`) file in the vault root. */
+  const handleNewCanvas = async (vault: NoteVaultInfo): Promise<void> => {
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      let existingPaths: string[] = [];
+      try {
+        const tree = await api.getVaultTree(vault.id);
+        existingPaths = tree.entries.map((e) => e.path);
+      } catch {
+        // Proceed with default filename if tree listing is unavailable.
+      }
+      const relPath = buildNewCanvasPath({ existingPaths });
+      const created = await api.createNote(vault.id, {
+        path: relPath,
+        content: createNewCanvasContent(),
+      });
+      emitVaultTreeChanged({ hostId, vaultId: vault.id });
+      if (inlineVaultExplorer) expandVault(vault.id);
+      onOpenVault(vault.id, created.path);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not create canvas.');
     } finally {
       setBusyId(null);
     }
@@ -587,6 +617,13 @@ export function NotesSection({
                       onClick={() => {
                         setOpenMenu(null);
                         void handleNewDrawing(vault);
+                      }}
+                    />
+                    <MenuItem
+                      label="New canvas"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void handleNewCanvas(vault);
                       }}
                     />
                     {vault.isGitRepo && (

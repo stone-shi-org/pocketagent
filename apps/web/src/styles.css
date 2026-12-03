@@ -20876,3 +20876,802 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
     min-height: 360px;
   }
 }
+
+/* ============================================================================
+   PA-210 (Notes v2 8): JSON Canvas (.canvas) view, reusable renderer & embeds
+   ============================================================================ */
+
+.json-canvas-view {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 150px);
+  min-height: 440px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.json-canvas-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.json-canvas-notice.tone-conflict {
+  background: color-mix(in srgb, var(--warn) 12%, var(--bg-elev));
+  color: var(--text);
+}
+
+.json-canvas-notice.tone-error {
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg-elev));
+  color: var(--text);
+}
+
+.json-canvas-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.json-canvas-renderer {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  background: var(--bg);
+}
+
+.json-canvas-renderer.is-compact {
+  min-height: 260px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.json-canvas-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.json-canvas-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.json-canvas-zoom-readout {
+  min-width: 52px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.json-canvas-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-dim);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.json-canvas-status-pill.tone-saved {
+  color: var(--ok);
+}
+
+.json-canvas-status-pill.tone-dirty {
+  color: var(--warn);
+}
+
+.json-canvas-status-pill.tone-conflict,
+.json-canvas-status-pill.tone-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+}
+
+.json-canvas-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 300px;
+  width: 100%;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+  cursor: grab;
+  background-color: #fafafa;
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--border-strong) 80%, transparent) 1px, transparent 1px);
+}
+
+.json-canvas-stage:active {
+  cursor: grabbing;
+}
+
+.json-canvas-stage.is-connecting {
+  cursor: crosshair;
+}
+
+.json-canvas-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+
+.json-canvas-edges-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 60;
+}
+
+.json-canvas-edge-hit {
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.json-canvas-edge-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  z-index: 70;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+}
+
+.json-canvas-edge-label.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.json-canvas-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: var(--shadow-sm);
+  box-sizing: border-box;
+  color: var(--text);
+  cursor: default;
+}
+
+.json-canvas-renderer.is-interactive .json-canvas-node {
+  cursor: move;
+}
+
+.json-canvas-node.type-group {
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-elev) 75%, transparent);
+  box-shadow: none;
+}
+
+.json-canvas-node.is-selected {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 24%, transparent), var(--shadow-sm);
+}
+
+.json-canvas-node.is-connect-target {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.json-canvas-group-tab {
+  position: absolute;
+  top: -28px;
+  left: 0;
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+}
+
+.json-canvas-group-label {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 6px;
+  background: var(--border);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 320px;
+}
+
+.json-canvas-group-label-input {
+  padding: 2px 8px;
+  border: 1.5px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 120px;
+  outline: none;
+}
+
+.json-canvas-node-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 12px;
+  overflow: hidden;
+  border-radius: inherit;
+}
+
+.json-canvas-node-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+}
+
+.json-canvas-markdown {
+  font-size: 13.5px;
+  line-height: 1.5;
+  padding: 0;
+  margin: 0;
+}
+
+.json-canvas-markdown > :first-child {
+  margin-top: 0;
+}
+
+.json-canvas-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.json-canvas-text-editor {
+  width: 100%;
+  height: 100%;
+  min-height: 60px;
+  resize: none;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.5;
+  outline: none;
+  padding: 0;
+}
+
+.json-canvas-file-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border-radius: inherit;
+  overflow: hidden;
+}
+
+.json-canvas-file-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elev) 85%, transparent);
+  font-size: 12.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.json-canvas-file-title {
+  color: var(--text);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+a.json-canvas-file-title:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.json-canvas-file-subpath {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.json-canvas-file-image-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.json-canvas-file-image {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.json-canvas-file-missing,
+.json-canvas-file-loading,
+.json-canvas-file-generic {
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.json-canvas-link-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  height: 100%;
+  padding: 12px 14px;
+  box-sizing: border-box;
+}
+
+.json-canvas-link-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+}
+
+.json-canvas-link-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.json-canvas-link-url {
+  color: var(--accent);
+  font-size: 12px;
+  text-decoration: none;
+  word-break: break-all;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.json-canvas-link-url:hover {
+  text-decoration: underline;
+}
+
+.json-canvas-link-unsafe {
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.json-canvas-unknown-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.json-canvas-node-badge {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  font-weight: 600;
+}
+
+/* Connection Ports */
+.json-canvas-port {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: var(--bg);
+  opacity: 0;
+  transition: opacity 120ms ease, transform 120ms ease;
+  cursor: crosshair;
+  z-index: 10;
+}
+
+.json-canvas-node:hover .json-canvas-port,
+.json-canvas-node.is-selected .json-canvas-port,
+.json-canvas-node.is-connect-target .json-canvas-port,
+.json-canvas-stage.is-connecting .json-canvas-port {
+  opacity: 1;
+}
+
+.json-canvas-port.is-hovered,
+.json-canvas-port:hover {
+  background: var(--accent);
+  transform: scale(1.25);
+}
+
+.json-canvas-port.port-top {
+  top: -7px;
+  left: calc(50% - 6px);
+}
+
+.json-canvas-port.port-right {
+  right: -7px;
+  top: calc(50% - 6px);
+}
+
+.json-canvas-port.port-bottom {
+  bottom: -7px;
+  left: calc(50% - 6px);
+}
+
+.json-canvas-port.port-left {
+  left: -7px;
+  top: calc(50% - 6px);
+}
+
+/* Resize Handles */
+.json-canvas-resize-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border-radius: 2px;
+  border: 1.5px solid var(--accent);
+  background: var(--bg);
+  z-index: 12;
+}
+
+.json-canvas-resize-handle.handle-nw {
+  top: -5px;
+  left: -5px;
+  cursor: nwse-resize;
+}
+
+.json-canvas-resize-handle.handle-ne {
+  top: -5px;
+  right: -5px;
+  cursor: nesw-resize;
+}
+
+.json-canvas-resize-handle.handle-sw {
+  bottom: -5px;
+  left: -5px;
+  cursor: nesw-resize;
+}
+
+.json-canvas-resize-handle.handle-se {
+  bottom: -5px;
+  right: -5px;
+  cursor: nwse-resize;
+}
+
+/* Floating Inspector & Popovers */
+.json-canvas-inspector {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 400;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-width: calc(100% - 24px);
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: var(--shadow-md);
+}
+
+.json-canvas-inspector-kind {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.json-canvas-color-swatches {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.json-canvas-swatch {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--text) 18%, transparent);
+  cursor: pointer;
+}
+
+.json-canvas-swatch.swatch-none {
+  background: linear-gradient(135deg, var(--bg) 44%, var(--border-strong) 45%, var(--border-strong) 55%, var(--bg) 56%);
+}
+
+.json-canvas-swatch.active {
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px var(--accent);
+}
+
+.json-canvas-edge-label-input {
+  width: 140px;
+  padding: 3px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.json-canvas-popover {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 450;
+  width: min(320px, calc(100% - 20px));
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.json-canvas-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+}
+
+.json-canvas-popover-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.json-canvas-popover-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.json-canvas-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.json-canvas-popover-item:hover {
+  background: var(--bg-elev);
+}
+
+.json-canvas-popover-item-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.json-canvas-popover-empty {
+  font-size: 12px;
+  color: var(--text-dim);
+  padding: 6px 2px;
+}
+
+.json-canvas-popover-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.json-canvas-popover-error {
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.json-canvas-popover-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.json-canvas-empty-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+  pointer-events: none;
+  color: var(--text-dim);
+  font-size: 13.5px;
+}
+
+.json-canvas-empty-hint p {
+  margin: 4px 0;
+  max-width: 380px;
+}
+
+/* Static mode (reusable for dashboard widgets & embed previews) */
+.json-canvas-static {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.json-canvas-static-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.json-canvas-static-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 6px;
+}
+
+.json-canvas-static-empty {
+  padding: 16px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+/* Corrupt / oversized fallback */
+.json-canvas-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.json-canvas-fallback-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-elev));
+  font-size: 13px;
+}
+
+.json-canvas-fallback-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.json-canvas-fallback-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.json-canvas-fallback-raw {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  overflow: auto;
+  max-height: 60vh;
+}
+
+/* Embedded .canvas previews inside Markdown Read & Live Preview */
+.note-embed-canvas,
+.cm-note-embed-canvas {
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.cm-note-embed-canvas.cm-note-embed-inline {
+  display: inline-block;
+  margin: 2px 4px;
+  vertical-align: middle;
+}
+
+.note-embed-canvas-body,
+.cm-note-embed-canvas-body {
+  padding: 8px;
+  background: var(--bg);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.note-embed-canvas-link {
+  display: block;
+  max-width: 100%;
+  line-height: 0;
+  text-decoration: none;
+}
+
+.note-embed-canvas-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  max-height: 480px;
+  border-radius: 6px;
+}
+
+@media (max-width: 640px) {
+  .json-canvas-view {
+    height: calc(100vh - 180px);
+    min-height: 360px;
+  }
+}

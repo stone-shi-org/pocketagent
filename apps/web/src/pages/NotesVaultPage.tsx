@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   CALENDAR_VIRTUAL_PATH,
   chatDotState,
+  createNewCanvasContent,
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
   plannerChatDotState,
@@ -1827,6 +1828,30 @@ export function NotesVaultPage({
     });
   };
 
+  /** PA-210: Creates a new JSON Canvas (`.canvas`) file and opens it in Canvas view. */
+  const handleCreateCanvas = async (relPath: string): Promise<void> => {
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
+      const created = await api.createNote(vaultId, {
+        path: relPath,
+        content: createNewCanvasContent(),
+      });
+      await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+      activePathRef.current = created.path;
+      skipNextLoadPathRef.current = created.path;
+      setDoc(created);
+      setDraft(created.content);
+      draftRef.current = created.content;
+      savedContentRef.current = created.content;
+      versionRef.current = created.version;
+      setConflict(null);
+      setSaveState('saved');
+      setCustomViewBypass(false);
+      setMode('read');
+      onSelectNote(created.path);
+    });
+  };
+
   /** PA-206: Syncs explicit baseVersion saves made by a registered view (e.g. KanbanBoardView) without triggering autosave. */
   const handleCustomViewNoteSaved = useCallback(
     (saved: { content: string; version: string }) => {
@@ -3395,6 +3420,7 @@ export function NotesVaultPage({
                     onCreateBoard={handleCreateBoard}
                     onCreateDrawing={handleCreateDrawing}
                     excalidrawConfig={vault.excalidrawConfig}
+                    onCreateCanvas={handleCreateCanvas}
                     onCreateFolder={handleCreateFolder}
                     onPreviewRename={handlePreviewRename}
                     onRenameEntry={handleRenameEntry}

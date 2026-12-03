@@ -20,12 +20,16 @@ import {
 } from '@codemirror/view';
 import {
   hasExcalidrawFrontmatter,
+  isCanvasPath,
   isExcalidrawPath,
+  parseCanvasDocument,
   parseExcalidrawDocument,
+  stripCanvasExtension,
   type DocFileEntry,
 } from '@pocketagent/protocol';
 import { renderMarkdown } from '../agent/markdown.js';
 import { MermaidDiagram } from '../components/MermaidDiagram.js';
+import { renderCanvasStaticSvgDataUrl } from './canvas-svg.js';
 import {
   renderExcalidrawRichSvgDataUrl,
   renderExcalidrawStaticSvgDataUrl,
@@ -1184,6 +1188,120 @@ class TagWidget extends WidgetType {
 
 // ---- Embed widget factory ---------------------------------------------------
 
+class CanvasEmbedWidget extends WidgetType {
+  constructor(
+    readonly targetPath: string,
+    readonly title: string,
+    readonly width: number | null,
+    readonly rawContent: string | undefined,
+    readonly editPos: number,
+    readonly isBlock: boolean,
+    readonly ctx: LivePreviewContext,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof CanvasEmbedWidget &&
+      other.targetPath === this.targetPath &&
+      other.title === this.title &&
+      other.width === this.width &&
+      other.rawContent === this.rawContent &&
+      other.editPos === this.editPos &&
+      other.isBlock === this.isBlock
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const card = document.createElement(this.isBlock ? 'div' : 'span');
+    card.className = this.isBlock
+      ? 'cm-note-embed cm-note-embed-canvas'
+      : 'cm-note-embed cm-note-embed-canvas cm-note-embed-inline';
+    card.setAttribute('data-embed-path', this.targetPath);
+
+    const head = document.createElement('div');
+    head.className = 'cm-note-embed-head';
+
+    const link = document.createElement('a');
+    link.href = '#';
+    link.className = 'note-wikilink';
+    link.setAttribute('data-note-path', this.targetPath);
+    link.textContent = this.title;
+    link.title = `Open canvas ${this.targetPath} (Alt+Click to edit link)`;
+    link.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    link.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.altKey) {
+        focusPosInView(view, this.editPos);
+      } else {
+        this.ctx.onNavigateNote(this.targetPath, null);
+      }
+    });
+    head.appendChild(link);
+    card.appendChild(head);
+
+    const body = document.createElement('div');
+    body.className = 'cm-note-embed-canvas-body';
+
+    if (this.rawContent === undefined) {
+      const muted = document.createElement('div');
+      muted.className = 'note-embed-muted';
+      muted.textContent = 'Loading canvas preview…';
+      body.appendChild(muted);
+    } else {
+      const parsed = parseCanvasDocument(this.rawContent);
+      if (!parsed.ok) {
+        const muted = document.createElement('div');
+        muted.className = 'note-embed-muted';
+        muted.textContent = `Could not preview canvas (${parsed.error}). Click to open.`;
+        body.appendChild(muted);
+      } else {
+        const dataUrl = renderCanvasStaticSvgDataUrl(parsed.document);
+        if (!dataUrl) {
+          const muted = document.createElement('div');
+          muted.className = 'note-embed-muted';
+          muted.textContent = 'Empty canvas. Click to open.';
+          body.appendChild(muted);
+        } else {
+          const img = document.createElement('img');
+          img.className = 'note-embed-canvas-img';
+          img.src = dataUrl;
+          img.alt = this.title;
+          img.loading = 'lazy';
+          if (this.width !== null) img.width = this.width;
+          body.appendChild(img);
+        }
+      }
+    }
+
+    body.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    body.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.altKey) {
+        focusPosInView(view, this.editPos);
+      } else {
+        this.ctx.onNavigateNote(this.targetPath, null);
+      }
+    });
+
+    card.appendChild(body);
+    return card;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
 function buildObsidianEmbedWidget(
   inner: string,
   editPos: number,
@@ -1214,6 +1332,22 @@ function buildObsidianEmbedWidget(
         ? stripExcalidrawExtension(baseNameOf(resolved.path))
         : (parsed.alias ?? stripExcalidrawExtension(baseNameOf(resolved.path)));
     return new ExcalidrawEmbedWidget(
+      resolved.path,
+      title,
+      width,
+      embeddedRaw,
+      editPos,
+      isBlock,
+      ctx,
+    );
+  }
+  if (resolved.path !== ctx.sourcePath && isCanvasPath(resolved.path)) {
+    const width = parseEmbedWidth(parsed.alias);
+    const title =
+      width !== null
+        ? stripCanvasExtension(baseNameOf(resolved.path))
+        : (parsed.alias ?? stripCanvasExtension(baseNameOf(resolved.path)));
+    return new CanvasEmbedWidget(
       resolved.path,
       title,
       width,
@@ -1747,6 +1881,25 @@ function buildDecorationsFromCache(
       }
       continue;
     }
+    if (relVault && isCanvasPath(relVault.path) && relVault.path !== ctx.sourcePath) {
+      const title = embed.alt.trim() || stripCanvasExtension(baseNameOf(relVault.path));
+      const widget = new CanvasEmbedWidget(
+        relVault.path,
+        title,
+        null,
+        ctx.embeddedNotes.get(relVault.path),
+        embed.from,
+        true,
+        ctx,
+      );
+      if (!active) {
+        excludedLines.add(embed.line);
+        ranges.push(Decoration.replace({ widget, block: true }).range(embed.from, embed.to));
+      } else {
+        ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(embed.to));
+      }
+      continue;
+    }
 
     const url = resolveMarkdownImageUrl(embed.href, ctx);
     if (url) {
@@ -2082,6 +2235,25 @@ export function buildInlineDecorationsForLine(
           to,
           Decoration.replace({
             widget: new ExcalidrawEmbedWidget(
+              relVault.path,
+              title,
+              null,
+              ctx.embeddedNotes.get(relVault.path),
+              from + 2,
+              false,
+              ctx,
+            ),
+          }),
+        );
+        continue;
+      }
+      if (!isActive && relVault && isCanvasPath(relVault.path) && relVault.path !== ctx.sourcePath) {
+        const title = alt.trim() || stripCanvasExtension(baseNameOf(relVault.path));
+        claimReplace(
+          from,
+          to,
+          Decoration.replace({
+            widget: new CanvasEmbedWidget(
               relVault.path,
               title,
               null,

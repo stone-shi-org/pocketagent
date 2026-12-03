@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CALENDAR_VIRTUAL_PATH,
+  createNewCanvasContent,
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
   type DocFileEntry,
@@ -242,6 +243,16 @@ export function VaultSidebarExplorer({
     const created = await api.createNote(vaultId, {
       path: relPath,
       content: createNewExcalidrawContent(vault.excalidrawConfig),
+    });
+    await loadTree();
+    emitVaultTreeChanged({ hostId, vaultId });
+    onSelectNote(created.path);
+  };
+
+  const handleCreateCanvas = async (relPath: string): Promise<void> => {
+    const created = await api.createNote(vaultId, {
+      path: relPath,
+      content: createNewCanvasContent(),
     });
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
@@ -543,6 +554,7 @@ export function VaultSidebarExplorer({
             onCreateBoard={handleCreateBoard}
             onCreateDrawing={handleCreateDrawing}
             excalidrawConfig={vault.excalidrawConfig}
+            onCreateCanvas={handleCreateCanvas}
             onCreateFolder={handleCreateFolder}
             onPreviewRename={handlePreviewRename}
             onRenameEntry={handleRenameEntry}

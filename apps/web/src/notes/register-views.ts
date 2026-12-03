@@ -1,5 +1,6 @@
 import {
   CALENDAR_VIRTUAL_PATH,
+  CANVAS_EXTENSIONS,
   EXCALIDRAW_EXTENSIONS,
   EXCALIDRAW_FRONTMATTER_KEY,
   KANBAN_FRONTMATTER_KEY,
@@ -108,6 +109,19 @@ export function registerBuiltInNoteViews(): void {
       },
     },
     loader: excalidrawLoader,
+  });
+
+  // PA-210: JSON Canvas 1.0 (`.canvas`) interactive view and basic desktop editing.
+  // Borrowed open spec (jsoncanvas.org) — intentionally omits `formatVersion` (no PA stamp).
+  defaultNoteViewRegistry.registerNoteView({
+    id: 'json-canvas',
+    label: 'Canvas',
+    priority: 25,
+    match: {
+      kind: 'extension',
+      extensions: CANVAS_EXTENSIONS,
+    },
+    loader: () => import('../components/JsonCanvasView.js'),
   });
 }
 

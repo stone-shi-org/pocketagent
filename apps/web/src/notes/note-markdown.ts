@@ -1,11 +1,15 @@
 import { Marked, type TokenizerAndRendererExtension, type Tokens } from 'marked';
 import {
   hasExcalidrawFrontmatter,
+  isCanvasPath,
   isExcalidrawPath,
+  parseCanvasDocument,
   parseExcalidrawDocument,
+  stripCanvasExtension,
   type DocFileEntry,
 } from '@pocketagent/protocol';
 import { renderArtifactImage, renderArtifactLink, type ArtifactResolver } from '../agent/artifact-refs.js';
+import { renderCanvasStaticSvgDataUrl } from './canvas-svg.js';
 import {
   renderExcalidrawStaticSvgDataUrl,
   stripExcalidrawExtension,
@@ -136,6 +140,45 @@ function renderExcalidrawEmbedHtml(
 }
 
 /**
+ * PA-210 (Notes v2 8): Renders a clickable, sanitized static SVG preview card
+ * for an embedded JSON Canvas file (`![[x.canvas]]` or `![alt](x.canvas)`).
+ */
+function renderCanvasEmbedHtml(
+  resolvedPath: string,
+  title: string,
+  width: number | null,
+  embeddedRaw: string | undefined,
+): string {
+  const escapedPath = escapeHtml(resolvedPath);
+  const escapedTitle = escapeHtml(title);
+  const widthAttr = width !== null ? ` width="${width}"` : '';
+
+  let bodyHtml: string;
+  if (embeddedRaw === undefined) {
+    bodyHtml = `<div class="note-embed-muted">Loading canvas preview…</div>`;
+  } else {
+    const parsed = parseCanvasDocument(embeddedRaw);
+    if (!parsed.ok) {
+      bodyHtml = `<div class="note-embed-muted">Could not preview canvas (${escapeHtml(parsed.error)}). Click to open.</div>`;
+    } else {
+      const dataUrl = renderCanvasStaticSvgDataUrl(parsed.document);
+      bodyHtml = dataUrl
+        ? `<a href="#" class="note-embed-canvas-link" data-note-path="${escapedPath}" title="Open canvas: ${escapedTitle}"><img class="note-embed-canvas-img" src="${escapeHtml(dataUrl)}" alt="${escapedTitle}" loading="lazy"${widthAttr} /></a>`
+        : `<div class="note-embed-muted">Empty canvas. Click to open.</div>`;
+    }
+  }
+
+  return (
+    `<figure class="note-embed note-embed-canvas" data-embed-path="${escapedPath}">` +
+    `<figcaption class="note-embed-head">` +
+    `<a href="#" class="note-wikilink" data-note-path="${escapedPath}">${escapedTitle}</a>` +
+    `</figcaption>` +
+    `<div class="note-embed-canvas-body">${bodyHtml}</div>` +
+    `</figure>`
+  );
+}
+
+/**
  * Finds all vault-relative paths of markdown notes and Excalidraw drawings
  * referenced via `![[...]]` or Markdown `![alt](path)` embeds in `source`
  * (skipping fenced code blocks and inline code spans).
@@ -160,19 +203,19 @@ export function extractEmbeddedNotePaths(
     const resolved = resolveWikilinkTarget(inner, entries, sourcePath);
     if (
       resolved.resolved &&
-      (resolved.isMarkdown || isExcalidrawPath(resolved.path)) &&
+      (resolved.isMarkdown || isExcalidrawPath(resolved.path) || isCanvasPath(resolved.path)) &&
       resolved.path !== sourcePath
     ) {
       found.add(resolved.path);
     }
   }
 
-  // Also detect standard Markdown embeds pointing at Excalidraw files (e.g. `![Diagram](x.excalidraw.md)`).
+  // Also detect standard Markdown embeds pointing at Excalidraw or JSON Canvas files.
   const mdImgRe = /!\[[^\]\n]*\]\(([^)\n]+)\)/g;
   while ((match = mdImgRe.exec(stripped)) !== null) {
     const href = match[1]!;
     const rel = resolveRelativeVaultHref(href, entries, sourcePath);
-    if (rel && isExcalidrawPath(rel.path) && rel.path !== sourcePath) {
+    if (rel && (isExcalidrawPath(rel.path) || isCanvasPath(rel.path)) && rel.path !== sourcePath) {
       found.add(rel.path);
     }
   }
@@ -255,6 +298,15 @@ export function createNoteMarked(
             ? stripExcalidrawExtension(baseNameOf(resolved.path))
             : (parsed.alias ?? stripExcalidrawExtension(baseNameOf(resolved.path)));
         return renderExcalidrawEmbedHtml(resolved.path, title, width, embeddedRawForCheck);
+      }
+
+      if (isCanvasPath(resolved.path)) {
+        const width = parseEmbedWidth(parsed.alias);
+        const title =
+          width !== null
+            ? stripCanvasExtension(baseNameOf(resolved.path))
+            : (parsed.alias ?? stripCanvasExtension(baseNameOf(resolved.path)));
+        return renderCanvasEmbedHtml(resolved.path, title, width, embeddedRawForCheck);
       }
 
       if (resolved.isMarkdown) {
@@ -403,6 +455,10 @@ export function createNoteMarked(
           if (isExcalidrawPath(rel.path)) {
             const title = token.text.trim() || stripExcalidrawExtension(baseNameOf(rel.path));
             return renderExcalidrawEmbedHtml(rel.path, title, null, ctx.embeddedNotes?.get(rel.path));
+          }
+          if (isCanvasPath(rel.path)) {
+            const title = token.text.trim() || stripCanvasExtension(baseNameOf(rel.path));
+            return renderCanvasEmbedHtml(rel.path, title, null, ctx.embeddedNotes?.get(rel.path));
           }
           const url = ctx.resolveDownloadUrl(rel.path, true);
           return `<img src="${escapeHtml(url)}" alt="${escapeHtml(token.text)}" loading="lazy" />`;

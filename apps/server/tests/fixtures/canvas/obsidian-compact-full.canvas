@@ -1,0 +1,14 @@
+{
+	"nodes":[
+		{"id":"6f0ad84f44ce9c17","type":"group","label":"Architecture","background":"Assets/grid.png","backgroundStyle":"cover","x":-420,"y":-240,"width":920,"height":460,"color":"5","customGroupMeta":{"owner":"platform"}},
+		{"id":"a1b2c3d4e5f60001","type":"text","text":"# System Overview\n\nConnects [[Notes/Backend]] and external docs.","x":-380,"y":-160,"width":280,"height":160,"color":"1","styleAttributes":{"border":"dashed"}},
+		{"id":"a1b2c3d4e5f60002","type":"file","file":"Notes/Backend.md","subpath":"#API","x":20,"y":-160,"width":320,"height":200,"color":"4"},
+		{"id":"a1b2c3d4e5f60003","type":"file","file":"Assets/diagram.png","x":-380,"y":40,"width":260,"height":150},
+		{"id":"a1b2c3d4e5f60004","type":"link","url":"https://jsoncanvas.org/spec/1.0/","x":140,"y":70,"width":300,"height":120,"color":"#3b82f6"}
+	],
+	"edges":[
+		{"id":"e001000000000001","fromNode":"a1b2c3d4e5f60001","fromSide":"right","toNode":"a1b2c3d4e5f60002","toSide":"left","color":"2","label":"calls","edgePluginFlag":true},
+		{"id":"e001000000000002","fromNode":"a1b2c3d4e5f60002","fromSide":"bottom","fromEnd":"arrow","toNode":"a1b2c3d4e5f60004","toSide":"top","toEnd":"none","color":"6","label":"spec"}
+	],
+	"metadata":{"version":"1.0-custom","author":"obsidian"}
+}

@@ -1,0 +1,36 @@
+{
+	"metadata": {
+		"canvasTheme": "nord"
+	},
+	"nodes": [
+		{
+			"id": "node-alpha",
+			"x": 0,
+			"y": 0,
+			"width": 240,
+			"height": 120,
+			"type": "text",
+			"text": "Alpha card",
+			"color": "3",
+			"unknownPluginKey": 42
+		},
+		{
+			"id": "node-beta",
+			"x": 360,
+			"y": 20,
+			"width": 240,
+			"height": 120,
+			"type": "text",
+			"text": "Beta card"
+		}
+	],
+	"edges": [
+		{
+			"id": "edge-ab",
+			"fromNode": "node-alpha",
+			"toNode": "node-beta",
+			"label": "depends on",
+			"customWeight": 2
+		}
+	]
+}

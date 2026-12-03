@@ -1,0 +1,34 @@
+{
+  "nodes": [
+    {
+      "id": "8132d4d894c80022",
+      "type": "text",
+      "text": "## JSON Canvas 1.0\n\n- Open format\n- Interoperable",
+      "x": -200,
+      "y": -80,
+      "width": 260,
+      "height": 140,
+      "color": "4"
+    },
+    {
+      "id": "b79a0f1234567890",
+      "type": "link",
+      "url": "https://jsoncanvas.org/",
+      "x": 160,
+      "y": -80,
+      "width": 280,
+      "height": 120
+    }
+  ],
+  "edges": [
+    {
+      "id": "c0123456789abcde",
+      "fromNode": "8132d4d894c80022",
+      "fromSide": "right",
+      "toNode": "b79a0f1234567890",
+      "toSide": "left",
+      "toEnd": "arrow",
+      "label": "homepage"
+    }
+  ]
+}
