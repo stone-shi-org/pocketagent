@@ -69,6 +69,7 @@ import {
   readAgentDefaults,
   readLastRunAgentForIssue,
   readEpicOrchestration,
+  readEpicOrchestrationById,
   readLastSettledWebhookDeliveryAtForIssue,
   readOpenWebhookDeliveriesForIssue,
   readQueuedWebhookDeliveries,
@@ -444,6 +445,8 @@ interface FrozenRun {
           title: string;
           skipPermissions: boolean;
           epicConfig: JiraEpicOrchestrationConfig;
+          initialLabels?: string[];
+          payload?: unknown;
         };
       };
   /**
@@ -529,8 +532,8 @@ export class WebhookService {
     opts.reviewLoops?.setReviewerTreeReleasedHandler(() => {
       this.queue.pump();
     });
-    opts.epicOrchestrations?.setDeliverySettler((deliveryId, webhookId, status, error) => {
-      this.settleDelivery(deliveryId, webhookId, status, error);
+    opts.epicOrchestrations?.setDeliverySettler((deliveryId, webhookId, status, error, reason) => {
+      this.settleDelivery(deliveryId, webhookId, status, error, undefined, reason);
     });
     opts.epicOrchestrations?.setReviewerTreeReleasedHandler(() => {
       this.queue.pump();
@@ -1001,6 +1004,31 @@ export class WebhookService {
     const subjectKey = subjectKeyOf(type, facts);
     const conversationKey = hook.conversation_mode === 'per-issue' ? subjectKey : `hook:${hook.id}`;
 
+    // PA-200: Check for a live (or mid-claim) epic orchestration synchronously
+    // BEFORE `await resolveDeliveryRoute` and BEFORE `capReason`, mirroring
+    // PA-198 so human comments on a live epic are never throttled under
+    // `maxConcurrent: 1` and near-simultaneous deliveries serialize cleanly.
+    if (
+      type === 'jira' &&
+      this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(
+        hook.id,
+        subjectKey,
+        deliveryId,
+      )
+    ) {
+      const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
+        hook.id,
+        subjectKey,
+        facts as JiraEventFacts,
+        payload,
+      );
+      const reason = forwarded
+        ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
+        : `An epic orchestration for ${subjectKey} is already in progress.`;
+      this.closeDelivery(hook, deliveryId, 'skipped', reason);
+      return accepted('skipped', deliveryId, reason);
+    }
+
     // PA-198: Check for a live (or mid-claim) review loop synchronously BEFORE
     // `await resolveDeliveryRoute` and BEFORE `capReason`. Otherwise:
     // 1. A human comment during a live loop with `maxConcurrent: 1` would be
@@ -1022,9 +1050,9 @@ export class WebhookService {
       return accepted('skipped', deliveryId, reason);
     }
 
-    // PA-198: Pre-check whether this Jira delivery qualifies for review-loop
-    // orchestration (and is not handled by PA-200 epic orchestration) so we can
-    // acquire the synchronous dispatch claim BEFORE any `await`.
+    // PA-198 / PA-200: Pre-check whether this Jira delivery qualifies for epic
+    // orchestration or review-loop orchestration so we can acquire the
+    // synchronous dispatch claim BEFORE any `await`.
     const epicMatch =
       type === 'jira' && this.opts.epicOrchestrations
         ? shouldEngageEpicOrchestration(
@@ -1043,6 +1071,24 @@ export class WebhookService {
             this.filterFor(hook) as JiraWebhookFilter,
           )
         : null;
+
+    let epicClaimed = false;
+    if (epicMatch !== null && this.opts.epicOrchestrations) {
+      if (!this.opts.epicOrchestrations.tryClaimDispatch(hook.id, subjectKey, deliveryId)) {
+        const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
+          hook.id,
+          subjectKey,
+          facts as JiraEventFacts,
+          payload,
+        );
+        const reason = forwarded
+          ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
+          : `An epic orchestration for ${subjectKey} is already in progress.`;
+        this.closeDelivery(hook, deliveryId, 'skipped', reason);
+        return accepted('skipped', deliveryId, reason);
+      }
+      epicClaimed = true;
+    }
 
     let reviewLoopClaimed = false;
     if (reviewLoopPreMatch !== null && this.opts.reviewLoops) {
@@ -1078,13 +1124,14 @@ export class WebhookService {
         return accepted('throttled', deliveryId, cap);
       }
 
-      // PA-200: A second delivery for an epic with a live orchestration must NEVER
-      // reset its children, caps, or rebind `delivery_id`, regardless of
-      // `overlapPolicy` (`skip` / `allow` / `queue`). Forward the human event
-      // into the live epic orchestrator's durable prompt queue and skip.
+      // PA-200: Defense-in-depth live check (excluding our own synchronous claim).
       if (
         type === 'jira' &&
-        this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(hook.id, subjectKey)
+        this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(
+          hook.id,
+          subjectKey,
+          deliveryId,
+        )
       ) {
         const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
           hook.id,
@@ -1123,7 +1170,7 @@ export class WebhookService {
       //     routed to a remote host or missing an orchestrator fails explicitly
       //     rather than falling through to PA-198 or a standard coding run.
       if (epicMatch !== null) {
-        return this.dispatchEpicOrchestration(
+        return await this.dispatchEpicOrchestration(
           hook,
           deliveryId,
           facts as JiraEventFacts,
@@ -1267,6 +1314,9 @@ export class WebhookService {
         duplicate: false,
       };
     } finally {
+      if (epicClaimed) {
+        this.opts.epicOrchestrations?.releaseClaim(hook.id, subjectKey, deliveryId);
+      }
       if (reviewLoopClaimed) {
         this.opts.reviewLoops?.releaseDispatchClaim(hook.id, subjectKey, deliveryId);
       }
@@ -1766,7 +1816,7 @@ export class WebhookService {
     }
 
     const epicKey = facts.issueKey;
-    if (epicOrchestrations.hasLiveOrchestrationForWebhookIssue(hook.id, epicKey)) {
+    if (epicOrchestrations.hasLiveOrchestrationForWebhookIssue(hook.id, epicKey, deliveryId)) {
       const forwarded = epicOrchestrations.forwardHumanEventToLiveEpic(
         hook.id,
         epicKey,
@@ -1819,6 +1869,8 @@ export class WebhookService {
     let baseCommit: string | null = null;
 
     // 1. Reuse the epic's previous worktree if it still exists inside `route.cwd`.
+    //    ALWAYS re-capture `baseCommit` from current HEAD when starting a new run
+    //    so commits from a previous run on the same branch are never re-attributed.
     if (
       existingEpic !== null &&
       (existingEpic.worktree_cwd === route.cwd || isContained(route.cwd, existingEpic.worktree_cwd))
@@ -1826,7 +1878,7 @@ export class WebhookService {
       try {
         worktreeCwd = await this.opts.workspaces.resolveWorkspacePath(existingEpic.worktree_cwd);
         effectiveBranchName = existingEpic.branch_name || branchName;
-        baseCommit = existingEpic.base_commit ?? (await captureWorktreeHead(worktreeCwd));
+        baseCommit = await captureWorktreeHead(worktreeCwd);
       } catch {
         // Previous worktree was deleted; recreate below.
       }
@@ -1859,33 +1911,6 @@ export class WebhookService {
       }
     }
 
-    const maxRounds = epicConfig.maxRounds;
-    const initialMaxActions = (maxRounds + 1) * 2;
-    const defaultWorkerEffectiveModel = epicOrchestrations.resolveEffectiveCodingModel(
-      defaultWorkerAgent,
-      defaultWorkerModel,
-    );
-    const configuredReviewers = epicOrchestrations.resolveConfiguredReviewers(epicConfig);
-
-    const prompt = buildEpicOrchestratorPrompt({
-      hook,
-      deliveryId,
-      payload,
-      epicConfig,
-      epicKey,
-      worktreeCwd,
-      branchName: effectiveBranchName,
-      reviewEnabled,
-      defaultWorkerAgent,
-      defaultWorkerModel,
-      defaultWorkerEffectiveModel,
-      configuredReviewers,
-      round: 0,
-      maxRounds,
-      actionsUsed: 0,
-      maxActions: initialMaxActions,
-    });
-
     const directoryPolicy = this.resolveDirectoryPolicy(hook, facts);
     const orchestratorAgentId = pocketAgentId(orchestratorWorkspaceId);
     const title = clampTitle(
@@ -1894,7 +1919,10 @@ export class WebhookService {
 
     const frozen: FrozenRun = {
       subjectKey: epicKey,
-      prompt: prompt.text,
+      // Prompt is rendered AFTER server-side Jira child prefetch in
+      // `startEpicOrchestrationRun` so verified runs never tell the model to
+      // call `setPlan` and include the exact post-prefetch action budget.
+      prompt: '',
       cwd: worktreeCwd,
       agent: orchestratorAgentId,
       spec: {
@@ -1911,6 +1939,8 @@ export class WebhookService {
           title,
           skipPermissions: hook.skip_permissions === 1,
           epicConfig,
+          initialLabels: [...facts.labels],
+          payload,
         },
       },
       directoryPolicy: directoryPolicy.policy,
@@ -1922,8 +1952,6 @@ export class WebhookService {
     updateWebhookDelivery(this.db, deliveryId, {
       agent: orchestratorAgentId,
       cwd: worktreeCwd,
-      rendered_prompt: prompt.text,
-      payload_truncated: prompt.truncated ? 1 : 0,
       queue_skipped_by_label: directoryPolicy.skippedByLabel ? 1 : 0,
       ...(route.autoRoutedReason !== null ? { reason: route.autoRoutedReason } : {}),
     });
@@ -1939,13 +1967,20 @@ export class WebhookService {
 
     const started = await this.startRun(hook, deliveryId, frozen);
     this.releaseTree(deliveryId);
+    const finalRow = readWebhookDelivery(this.db, deliveryId);
+    const outcomeStatus =
+      started.started && finalRow?.status === 'succeeded'
+        ? 'succeeded'
+        : started.started
+          ? 'running'
+          : 'failed';
     return {
-      status: started.started ? 'running' : 'failed',
+      status: outcomeStatus,
       httpStatus: 202,
       deliveryId,
       sessionId: null,
       ...(started.plannerChatId !== undefined ? { plannerChatId: started.plannerChatId } : {}),
-      reason: started.error ?? route.autoRoutedReason,
+      reason: started.error ?? finalRow?.reason ?? route.autoRoutedReason,
       duplicate: false,
     };
   }
@@ -2033,6 +2068,7 @@ export class WebhookService {
         defaultWorkerAgent: run.defaultWorkerAgent,
         defaultWorkerModel: run.defaultWorkerModel,
         deliveryId,
+        ...(run.initialLabels ? { initialLabels: run.initialLabels } : {}),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2041,19 +2077,93 @@ export class WebhookService {
 
     // Server-side Jira child prefetch (when Jira MCP is available) populates
     // authoritative child keys, `agent-ready` labels, `Done` statuses, and
-    // `"is blocked by"` links BEFORE Turn 1 begins.
-    await epicOrchestrations.prefetchChildrenFromJira({
+    // `"is blocked by"` links BEFORE Turn 1 begins and BEFORE the orchestrator
+    // prompt is built.
+    const prefetch = await epicOrchestrations.prefetchChildrenFromJira({
       orchestrationId: opened.id,
       orchestratorWorkspaceId: run.orchestratorWorkspaceId,
       epicKey: frozen.subjectKey,
       epicConfig: run.epicConfig,
     });
 
+    if (prefetch.mode === 'truncated_error') {
+      void this.opts.plannerChats
+        .appendNotice(chat.id, 'error', prefetch.reason)
+        .catch(() => undefined);
+      updateWebhookDelivery(this.db, deliveryId, {
+        planner_chat_id: chat.id,
+        cwd: run.worktreeCwd,
+        skip_permissions_enabled: run.skipPermissions ? 1 : 0,
+      });
+      epicOrchestrations.onOrchestratorChatFailed(chat.id, prefetch.reason);
+      this.releaseTree(deliveryId);
+      return { started: false, sessionId: null, plannerChatId: chat.id, error: prefetch.reason };
+    }
+
+    if (prefetch.mode === 'empty') {
+      void this.opts.plannerChats
+        .appendNotice(chat.id, 'info', prefetch.reason)
+        .catch(() => undefined);
+      updateWebhookDelivery(this.db, deliveryId, {
+        planner_chat_id: chat.id,
+        cwd: run.worktreeCwd,
+        skip_permissions_enabled: run.skipPermissions ? 1 : 0,
+      });
+      this.settleDelivery(deliveryId, hook.id, 'succeeded', null, startedAt, prefetch.reason);
+      this.releaseTree(deliveryId);
+      return { started: true, sessionId: null, plannerChatId: chat.id, error: null };
+    }
+
+    let deliveryNote: string | null = null;
+    if (prefetch.mode === 'unverified') {
+      deliveryNote = `Unverified epic orchestration mode (model-supplied child plan): ${prefetch.reason}`;
+      void this.opts.plannerChats
+        .appendNotice(chat.id, 'warn', deliveryNote)
+        .catch(() => undefined);
+    }
+
+    // Build the orchestrator prompt AFTER prefetch so verified runs tell the
+    // model NOT to call `setPlan` and include the authoritative post-prefetch
+    // action budget and mode.
+    const postPrefetchRow = readEpicOrchestrationById(this.db, opened.id) ?? opened;
+    const defaultWorkerEffectiveModel = epicOrchestrations.resolveEffectiveCodingModel(
+      run.defaultWorkerAgent,
+      run.defaultWorkerModel,
+    );
+    const configuredReviewers = epicOrchestrations.resolveConfiguredReviewers(run.epicConfig);
+    const builtPrompt =
+      run.payload !== undefined
+        ? buildEpicOrchestratorPrompt({
+            hook,
+            deliveryId,
+            payload: run.payload,
+            epicConfig: run.epicConfig,
+            epicKey: frozen.subjectKey,
+            worktreeCwd: run.worktreeCwd,
+            branchName: run.branchName,
+            reviewEnabled: run.reviewEnabled,
+            defaultWorkerAgent: run.defaultWorkerAgent,
+            defaultWorkerModel: run.defaultWorkerModel,
+            defaultWorkerEffectiveModel,
+            configuredReviewers,
+            round: postPrefetchRow.round,
+            maxRounds: postPrefetchRow.max_rounds,
+            actionsUsed: postPrefetchRow.actions_used,
+            maxActions: postPrefetchRow.max_actions,
+            jiraVerified: prefetch.mode === 'verified',
+            prefetchedChildrenCount: prefetch.mode === 'verified' ? prefetch.childrenCount : 0,
+            prefetchNote: prefetch.mode === 'unverified' ? prefetch.reason : null,
+          })
+        : { text: frozen.prompt, truncated: false };
+
     updateWebhookDelivery(this.db, deliveryId, {
       status: 'running',
       planner_chat_id: chat.id,
       cwd: run.worktreeCwd,
+      rendered_prompt: builtPrompt.text,
+      payload_truncated: builtPrompt.truncated ? 1 : 0,
       skip_permissions_enabled: run.skipPermissions ? 1 : 0,
+      ...(deliveryNote !== null ? { reason: deliveryNote } : {}),
     });
     updateWebhook(this.db, hook.id, {
       last_delivery_at: startedAt,
@@ -2067,7 +2177,7 @@ export class WebhookService {
     this.releaseTree(deliveryId);
 
     const chatId = chat.id;
-    const turn = this.opts.plannerChats.sendMessage(chatId, frozen.prompt, {
+    const turn = this.opts.plannerChats.sendMessage(chatId, builtPrompt.text, {
       ...(run.orchestratorModel ? { modelId: run.orchestratorModel } : {}),
       origin: 'webhook',
       webhookDeliveryId: deliveryId,
@@ -3783,7 +3893,7 @@ export class WebhookService {
     ].filter((d) => d.id !== selfId && (d.status === 'queued' || this.isRunActive(d)));
     if (hook.conversation_mode !== 'per-issue') return rows.length > 0;
     if (this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, conversationKey, selfId)) return true;
-    if (this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(hook.id, conversationKey)) {
+    if (this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(hook.id, conversationKey, selfId)) {
       return true;
     }
     return rows.some((d) => d.issue_key === conversationKey);

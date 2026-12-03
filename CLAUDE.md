@@ -1048,40 +1048,61 @@ child tickets of an Epic:
   mode, and an approved Epic routed to a remote host or missing `orchestratorAgent` fails
   explicitly instead of falling through to a standard coding run. Enabling `epicOrchestration`
   requires non-empty `filter.excludeActors` (re-validated on `PATCH` even when only `filter`
-  changes).
-- **Server-minted epic worktree & one-agent-per-tree concurrency:** `WebhookService.dispatchEpicOrchestration`
-  always creates or reuses a `new-branch` worktree whose branch (`epic/<key>`) is minted strictly
-  from the validated `epicKey` (`mintEpicBranchName`) — never from Jira summary, component, or
-  model text — and records its `base_commit`. The orchestrator runs in its own Pocket Agent
-  workspace; only child workers and the epic reviewer run inside the epic worktree sequentially.
-  Both `beforeStartCodingSubagent` and `beforeSendInstruction` refuse in terminal states, while
-  `awaiting_worker` / `awaiting_reviewer`, or whenever `busyTreeRoots()` / `awaitingReviewerTreeRoots()`
-  includes the epic tree (preventing multi-tool-call batches or mid-review instructions from racing
-  on the shared checkout). A second delivery for an epic with a live orchestration is always
-  skipped and any human update forwarded fenced (`<<<JIRA ...>>>`) into the live orchestrator's
-  durable prompt queue regardless of `overlapPolicy` (`skip` / `allow` / `queue`), never resetting
-  children, counters, or `delivery_id`.
-- **Server-side Jira prefetch (`jiraVerified`) & hardened per-child ledger:** when a Jira MCP
-  registry exposing `jira_search` is available to the orchestrator workspace (bound via
+  changes), and `epicLinkFieldId` is validated strictly as `parent` or `customfield_<digits>`.
+- **Server-minted epic worktree, fresh `base_commit`, & one-agent-per-tree concurrency:**
+  `WebhookService.dispatchEpicOrchestration` always creates or reuses a `new-branch` worktree whose
+  branch (`epic/<key>`) is minted strictly from the validated `epicKey` (`mintEpicBranchName`) —
+  never from Jira summary, component, or model text — and always re-captures `base_commit` from
+  current `HEAD` on every new run (including reused worktrees) so prior-run commits are never
+  re-attributed. The orchestrator runs in its own Pocket Agent workspace; only child workers and the
+  epic reviewer run inside the epic worktree sequentially. Both `beforeStartCodingSubagent` and
+  `beforeSendInstruction` refuse in terminal states, while `awaiting_worker` / `awaiting_reviewer`,
+  or whenever `busyTreeRoots()` / `awaitingReviewerTreeRoots()` includes the epic tree. Live-epic
+  detection and synchronous dispatch claiming (`EpicOrchestrationService.tryClaimDispatch`) run
+  **before** async routing and `capReason` (mirroring PA-198), so human updates during a live epic
+  are never throttled even under `maxConcurrent: 1`, concurrent qualifying deliveries (`Promise.all`)
+  serialize into a single orchestrator chat with zero orphaned chats, and forwarded human updates
+  are sanitized via `sanitizeUntrustedText`, fully fenced inside `<<<JIRA …>>>` blocks, and
+  delivered via the durable idle `planner_mailbox` (`kind: 'jira_event'`) rather than steering
+  `planner_prompt_queue` (preserving PA-122).
+- **Server-side Jira prefetch (`prefetchMode: 'verified'`) vs. visible unverified fallback:** when
+  a Jira MCP registry exposing `jira_search` is available to the orchestrator workspace (bound via
   `jiraMcpRegistryId`, or the sole enabled Jira MCP registry when unset),
-  `prefetchChildrenFromJira()` queries `"Epic Link" = KEY OR parent = KEY` on the server BEFORE
-  Turn 1 and populates `epic_orchestration_children` authoritatively (`jira_verified = 1`,
-  `plan_locked = 1`) — server-observing child keys, `agent-ready` labels, `Done` statuses,
-  `"is blocked by"` links, scaled `max_actions`, and echo keys. When no Jira MCP `jira_search` tool
-  is available at boot (`jira_verified = 0`), ledger state-machine guards still enforce integrity:
-  `skipped_agent_ready` is terminal for the run (cannot be cleared by `setPlan` or `childUpdates`),
-  `childUpdates` cannot forge server-owned states (`pending`, `in_progress`, `awaiting_worker`,
-  `in_review`), mark `complete`/`needs_changes` without a finished worker session, or clear
-  `failed`; missing `dependsOn` keys and cross-project child keys are refused; and `max_actions`
-  (`children × (maxRounds + 1) × 2`) freezes after initial `setPlan` (later calls may only shrink
-  it and prune dropped unstarted rows). Commits are detected strictly on the epic branch via
-  `git log <baseCommit>..HEAD --fixed-strings --grep='[<CHILD-KEY>]'`, and worker turns ending with
-  `turn_complete.isError === true` mark the child `failed` (never `in_review`).
+  `prefetchChildrenFromJira()` builds the JQL from `epicLinkFieldId` (`parent = KEY` or
+  `cf[<N>] = KEY OR parent = KEY`) and pages with `limit: 50` + `start_at` BEFORE Turn 1. It parses
+  both `mcp-atlassian` snake_case (`inward_issue` / `outward_issue`, flattened fields,
+  `status.category === 'Done'`) and raw Jira REST camelCase shapes, fails the delivery explicitly if
+  `total > MAX_EPIC_ORCHESTRATION_CHILDREN` (50) or results truncate, completes immediately with
+  `prefetch_mode = 'empty'` when Jira returns zero children (without letting the model invent
+  children), and builds the orchestrator prompt **after** prefetch so verified runs (`jira_verified = 1`,
+  `plan_locked = 1`) are instructed not to call `setPlan`. When Jira MCP prefetch is unavailable or
+  errors (`prefetch_mode = 'unverified'`, `jira_verified = 0`), the server logs a warning, appends a
+  visible `warn` notice to the orchestrator chat, and records the reason on the ledger and delivery:
+  in **unverified mode**, initial child keys, labels, and `dependsOn` come from the model (not
+  server-verified against Jira), while ledger state-machine guards still make `skipped_agent_ready`
+  terminal, forbid `childUpdates` from forging server-owned states (`pending`, `skipped_done`,
+  `in_progress`, `awaiting_worker`, `in_review`), marking `complete`/`needs_changes` without a
+  finished worker, or clearing `failed`, reject cross-project keys and missing `dependsOn` keys, and
+  freeze `max_actions` (`children × (maxRounds + 1) × 2`) after initial `setPlan` (allowing shrinks
+  only). Commits are detected strictly on the epic branch via
+  `git log <baseCommit>..HEAD --fixed-strings --grep='[<CHILD-KEY>]'`, worker turns ending with
+  `turn_complete.isError === true` mark the child `failed`, and `get_epic_ledger` fences untrusted
+  child summaries and error text with a per-call nonce.
+- **Scoped Jira MCP allowlist & handoff warning:** mirrors PA-198 Round 2 — every mutating Jira MCP
+  call (`jira_add_comment`, `jira_edit_comment`, `jira_transition_issue`, labels-only
+  `jira_update_issue`) must target `epic_key` or a registered child in `epic_orchestration_children`,
+  `jira_update_issue` refuses adding protected trigger/approval labels (`agent-ready`, `approve`,
+  `reviewTriggerLabel`) not already present on the target issue, `jira_transition_issue` forbids
+  `fields`/`update_data`, `jira_edit_comment` is restricted to `bot_comment_ids_json` authored by
+  this orchestrator during the current run, and settling without `In Review` transition or
+  `agent-ready` removal on the epic (when Jira MCP is enabled) appends a visible `warn` notice and
+  delivery warning reason.
 - **Parked approvals on the shared worktree:** when a child worker pauses on a human tool
   approval, `onWorkerPermissionChange` records `pending_approval = 1` in the child ledger, posts an
   info notice in the orchestrator chat, and sends a privacy-safe Web Push linking to
-  `/#/session/<id>` without timing out or auto-approving. Because all workers share one epic
-  worktree, independent children wait until a human answers or terminates the parked worker.
+  `/#/s/<id>` (coalesced via `tag: approval-<id>`) without timing out or auto-approving. Because all
+  workers share one epic worktree, independent children wait until a human answers or terminates the
+  parked worker.
 - **Optional epic-wide review loop (`ai-review`):** if the epic carries `ai-review` (or
   `reviewTriggerLabel`), the server authoritatively selects one read-only cross-family reviewer
   from `cfg.reviewers` (`selectEpicReviewer` across all participating child workers, with PA-198's
@@ -1089,17 +1110,18 @@ child tickets of an Epic:
   `workersInheritSkipPermissions` (`skipPermissions: false`), fail closed if the pre-review
   `execSafeGit` snapshot (`HEAD`, `git status --porcelain --untracked-files=all`,
   `git for-each-ref`) cannot be captured or is missing on delivery, are matched strictly by
-  `reviewer_session_id === sessionId` (never by state alone), halt with `reviewer_modified_tree` on
-  any change, and persist `max_rounds_hit` + `last_review_verdict` in SQLite so `max_rounds_reached`
-  survives restarts. Without `ai-review`, starting a reviewer is refused and the epic finalizes
-  directly to `In Review` with `agent-ready` removed.
-- **PA-197 echo & PA-199 restart integration:** `epic_orchestration_echo_keys` records the epic,
-  prefetched/registered children, AND any same-project Jira issue keys touched via MCP before
-  `setPlan`, preserving prior-run settled timestamps across re-runs so PA-197 echo suppression
-  covers both the epic and every child without blocking child deliveries under
-  `overlapPolicy: 'skip'`. `DurableTurnsService` preserves live epic deliveries across boot,
-  re-activates the active child worker or reviewer, then wakes the orchestrator via the persistent
-  mailbox.
+  `reviewer_session_id === sessionId` (with late-finishing earlier-round reviewers recorded in
+  `reviewer_session_ids_json` ignored so they never take the worker branch), halt with
+  `reviewer_modified_tree` on any change, and persist `max_rounds_hit` + `last_review_verdict` in
+  SQLite so `max_rounds_reached` survives restarts. Without `ai-review`, starting a reviewer is
+  refused and the epic finalizes directly to `In Review` with `agent-ready` removed.
+- **PA-197 echo & PA-199 restart integration:** `epic_orchestration_echo_keys` records the epic and
+  every prefetched/registered child (pruning settled rows older than 24 h via
+  `pruneSettledEpicEchoKeys`), preserving prior-run settled timestamps across re-runs without
+  blocking child deliveries under `overlapPolicy: 'skip'`. `DurableTurnsService` preserves live epic
+  deliveries across boot, re-activates the active child worker or reviewer, reconciles any epic
+  stranded in `awaiting_reviewer` without a watch row (releasing `awaitingReviewerTreeRoots()`), and
+  wakes the orchestrator via the persistent mailbox.
 
 ### The directory queue (PA-11)
 
@@ -5589,31 +5611,44 @@ These are load-bearing. Several were bugs first.
   finishing without `In Review` transition or `agent-ready` removal when Jira MCP is enabled emits
   a warning notice and delivery warning reason. Asserted in `apps/server/tests/review-loop.test.ts`
   and `apps/server/tests/webhook-template.test.ts`.
-- **Epic orchestration branch minting, one-agent-per-tree locking, Jira MCP prefetch / ledger
-  guards, scaled budget freeze, and epic+child echo suppression (PA-200).** Epic worktree branches
-  (`epic/<key>`) are minted solely from the validated Jira epic key (`mintEpicBranchName`), never
-  from Jira prose, component names, or model text, with `base_commit` recorded so commit attribution
-  is strictly scoped to `<baseCommit>..HEAD`. When a Jira MCP registry exposing `jira_search` is
-  available (bound via `jiraMcpRegistryId` or the sole enabled Jira registry), the server
-  prefetches authoritative children, `agent-ready` labels, `Done` statuses, and `"is blocked by"`
-  links BEFORE Turn 1 (`jira_verified = 1`, `plan_locked = 1`); when unavailable, ledger
-  state-machine guards still make `skipped_agent_ready` terminal, forbid forging server-owned or
-  unworked child states, require every `dependsOn` key to exist in the ledger and be finished,
-  restrict child keys to the epic's project, and freeze `max_actions` (`children × (maxRounds + 1) × 2`)
-  after initial `setPlan` (allowing only shrinks). Both `start_subagent_session` (coding agents
-  only; `pocket_agent` refused) and `send_instruction` (confined to registered child workers in
-  `worktree_cwd`) refuse in terminal states, while `awaiting_worker` / `awaiting_reviewer`, or when
-  `busyTreeRoots()` / `awaitingReviewerTreeRoots()` holds the epic tree; reviewers are selected
-  authoritatively from `cfg.reviewers`, never inherit `workersInheritSkipPermissions`
-  (`skipPermissions: false`), fail closed if the `execSafeGit` baseline (`HEAD`, `status`, `refs`)
-  is missing or uncapturable, are matched strictly by `reviewer_session_id === sessionId`, and halt
-  with `reviewer_modified_tree` on any change. Enabling `epicOrchestration` requires non-empty
-  `filter.excludeActors`; `epic_orchestration_echo_keys` suppresses PA-197 echoes on the epic,
-  prefetched/registered children, and pre-`setPlan` MCP-touched same-project keys across re-runs;
-  live epics never reset on concurrent deliveries under any `overlapPolicy`; approved remote-host
-  or orchestrator-less Epics fail explicitly; and `max_rounds_hit` + `last_review_verdict` persist
-  in SQLite across restarts. Asserted in `apps/server/tests/epic-orchestration.test.ts` and
-  `apps/server/tests/webhook-template.test.ts`.
+- **Epic orchestration branch minting, one-agent-per-tree locking, Jira MCP prefetch / unverified
+  disclosure, scoped Jira allowlist, and epic+child echo suppression (PA-200).** Epic worktree
+  branches (`epic/<key>`) are minted solely from the validated Jira epic key (`mintEpicBranchName`),
+  never from Jira prose, component names, or model text, with `base_commit` freshly captured from
+  `HEAD` on every run (including reused worktrees) so commit attribution is strictly scoped to
+  `<baseCommit>..HEAD`. When a Jira MCP registry exposing `jira_search` is available (bound via
+  `jiraMcpRegistryId` or the sole enabled Jira registry), the server pages (`limit: 50`, `start_at`)
+  with validated `epicLinkFieldId` JQL (`parent = KEY` or `cf[<N>] = KEY OR parent = KEY`) BEFORE
+  Turn 1, parsing both `mcp-atlassian` snake_case (`inward_issue` / `outward_issue`, flattened
+  fields, `status.category === 'Done'`) and raw Jira REST camelCase shapes (`jira_verified = 1`,
+  `plan_locked = 1`), failing explicitly if `total > 50` and completing immediately on 0 children.
+  When Jira prefetch is unavailable or errors, the run enters **explicitly disclosed unverified
+  mode** (`prefetch_mode = 'unverified'`, `warn` chat notice, delivery reason, server log): initial
+  child keys, labels, and `dependsOn` come from the model (not server-verified against Jira), while
+  ledger state-machine guards still make `skipped_agent_ready` terminal, forbid `childUpdates` from
+  forging server-owned states (including `skipped_done`), marking `complete`/`needs_changes` without
+  a finished worker, or clearing `failed`, require every `dependsOn` key to exist in the ledger and
+  be finished, restrict child keys to the epic's project, and freeze `max_actions`
+  (`children × (maxRounds + 1) × 2`) after initial `setPlan` (allowing shrinks only). Every
+  mutating Jira MCP call is scoped strictly to `{ epic_key, ...registeredChildren }` with PA-198's
+  protected-label, transition-parameter, and bot-authored `jira_edit_comment` checks plus a finish
+  handoff warning; `get_epic_ledger` fences untrusted child summaries and worker errors. Both
+  `start_subagent_session` (coding agents only; `pocket_agent` refused) and `send_instruction`
+  (confined to registered child workers in `worktree_cwd`) refuse in terminal states, while
+  `awaiting_worker` / `awaiting_reviewer`, or when `busyTreeRoots()` / `awaitingReviewerTreeRoots()`
+  holds the epic tree; reviewers are selected authoritatively from `cfg.reviewers`, never inherit
+  `workersInheritSkipPermissions` (`skipPermissions: false`), fail closed if the `execSafeGit`
+  baseline (`HEAD`, `status`, `refs`) is missing or uncapturable, are matched strictly by
+  `reviewer_session_id === sessionId` (ignoring late-finishing prior-round reviewers in
+  `reviewer_session_ids_json`), and halt with `reviewer_modified_tree` on any change. Live-epic
+  forwarding and synchronous dispatch claims (`tryClaimDispatch`) run before routing and `capReason`,
+  delivering sanitized, fully-fenced (`<<<JIRA …>>>`) updates through `planner_mailbox`
+  (`kind: 'jira_event'`) rather than `planner_prompt_queue`; parked approvals link to `/#/s/<id>`;
+  enabling `epicOrchestration` requires non-empty `filter.excludeActors`; `epic_orchestration_echo_keys`
+  suppresses PA-197 echoes across re-runs (pruned after 24 h); approved remote-host or
+  orchestrator-less Epics fail explicitly; `max_rounds_hit` + `last_review_verdict` persist in
+  SQLite; and boot reconciliation clears epics stranded in `awaiting_reviewer`. Asserted in
+  `apps/server/tests/epic-orchestration.test.ts` and `apps/server/tests/webhook-template.test.ts`.
 - **Terminal I/O is never logged or persisted.** SQLite holds session metadata only; buffers
   are in-memory.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the

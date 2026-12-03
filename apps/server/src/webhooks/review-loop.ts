@@ -527,7 +527,7 @@ function parseJsonStringArray(raw: string | null | undefined): string[] {
   }
 }
 
-function extractCreatedCommentId(resultContent: string): string | null {
+export function extractCreatedCommentId(resultContent: string): string | null {
   const trimmed = resultContent.trim();
   if (!trimmed) return null;
   try {
@@ -546,7 +546,7 @@ function extractCreatedCommentId(resultContent: string): string | null {
   return m?.[1]?.trim() || null;
 }
 
-function parseLabelsFromUpdateArgs(inner: Record<string, unknown>): {
+export function parseLabelsFromUpdateArgs(inner: Record<string, unknown>): {
   hasLabels: boolean;
   valid: boolean;
   labels: string[];
@@ -613,7 +613,7 @@ function parseLabelsFromUpdateArgs(inner: Record<string, unknown>): {
   return { hasLabels: true, valid: true, labels: rawLabels as string[] };
 }
 
-function indicatesInReviewTransition(text: string): boolean {
+export function indicatesInReviewTransition(text: string): boolean {
   return /\bin[\s_-]*review\b/i.test(text);
 }
 

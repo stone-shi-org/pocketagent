@@ -423,8 +423,8 @@ export type ReviewLoopLedger = z.infer<typeof ReviewLoopLedger>;
 
 /** PA-200: Default Jira field id linking child tickets to an Epic. */
 export const DEFAULT_EPIC_LINK_FIELD_ID = 'parent';
-/** PA-200: Bounded Jira field identifier pattern (e.g. `parent`, `customfield_10108`). */
-export const EPIC_LINK_FIELD_ID_RE = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
+/** PA-200: Validated Jira epic-link field identifier (`parent` or `customfield_<digits>`). */
+export const EPIC_LINK_FIELD_ID_RE = /^(?:parent|customfield_\d+)$/;
 /** PA-200: Maximum child tickets tracked in a single epic orchestration ledger. */
 export const MAX_EPIC_ORCHESTRATION_CHILDREN = 50;
 
@@ -567,6 +567,8 @@ export const EpicOrchestrationLedger = z.object({
   lastReviewVerdict: z.enum(['approved', 'changes_requested']).nullable().optional(),
   planLocked: z.boolean().optional(),
   jiraVerified: z.boolean().optional(),
+  prefetchMode: z.enum(['verified', 'unverified', 'empty']).nullable().optional(),
+  prefetchNote: z.string().nullable().optional(),
   workersSkipPermissions: z.boolean(),
   error: z.string().nullable(),
   children: z.array(EpicOrchestrationChildLedger),

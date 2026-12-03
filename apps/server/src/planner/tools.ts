@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import type { BrowserService } from '../browser/service.js';
 import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
@@ -15,6 +16,7 @@ import {
   UpdateTelegramBotRequest,
   isTerminalStatus,
   MAX_IMAGE_BYTES,
+  sanitizeUntrustedText,
   type AgentEvent,
   type PromptImage,
   type SessionInfo,
@@ -2931,7 +2933,28 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (!ledger) {
         return 'This chat is not orchestrating an epic.';
       }
-      return JSON.stringify(ledger);
+      // Fence untrusted Jira summaries and worker error strings with a fresh
+      // per-call nonce after `sanitizeUntrustedText` so untrusted text returned
+      // in the ledger can never inject instructions into the orchestrator.
+      const nonce = crypto.randomBytes(8).toString('hex');
+      const fenceUntrusted = (label: string, raw: string | null): string | null => {
+        if (raw === null) return null;
+        const cleaned = sanitizeUntrustedText(raw)
+          .replaceAll(`<<<END ${nonce}>>>`, '')
+          .replaceAll('<<<UNTRUSTED ', '')
+          .slice(0, 4000);
+        return `<<<UNTRUSTED ${label} ${nonce}>>>\n${cleaned}\n<<<END ${nonce}>>>`;
+      };
+      const fencedLedger = {
+        ...ledger,
+        error: fenceUntrusted('epic.error', ledger.error),
+        children: ledger.children.map((c) => ({
+          ...c,
+          summary: fenceUntrusted(`child.${c.childKey}.summary`, c.summary),
+          error: fenceUntrusted(`child.${c.childKey}.error`, c.error),
+        })),
+      };
+      return JSON.stringify(fencedLedger);
     },
   },
   {

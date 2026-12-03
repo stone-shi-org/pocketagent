@@ -802,6 +802,8 @@ export const EPIC_ORCHESTRATIONS_DDL = `
     max_actions              INTEGER NOT NULL DEFAULT 8,
     plan_locked              INTEGER NOT NULL DEFAULT 0,
     jira_verified            INTEGER NOT NULL DEFAULT 0,
+    prefetch_mode            TEXT,
+    prefetch_note            TEXT,
     state                    TEXT NOT NULL CHECK (state IN (
                                'planning',
                                'running',
@@ -820,6 +822,11 @@ export const EPIC_ORCHESTRATIONS_DDL = `
     reviewer_baseline_head   TEXT,
     reviewer_baseline_status TEXT,
     reviewer_baseline_refs   TEXT,
+    current_labels_json      TEXT,
+    bot_comment_ids_json     TEXT,
+    reviewer_session_ids_json TEXT,
+    jira_transitioned_in_review INTEGER NOT NULL DEFAULT 0,
+    jira_removed_agent_ready    INTEGER NOT NULL DEFAULT 0,
     delivery_id              TEXT,
     error                    TEXT,
     created_at               INTEGER NOT NULL,
@@ -3045,6 +3052,27 @@ export function openDatabase(databasePath: string): Db {
     }
     if (!epicOrchColumns.has('reviewer_baseline_refs')) {
       db.exec('ALTER TABLE epic_orchestrations ADD COLUMN reviewer_baseline_refs TEXT');
+    }
+    if (!epicOrchColumns.has('prefetch_mode')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN prefetch_mode TEXT');
+    }
+    if (!epicOrchColumns.has('prefetch_note')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN prefetch_note TEXT');
+    }
+    if (!epicOrchColumns.has('current_labels_json')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN current_labels_json TEXT');
+    }
+    if (!epicOrchColumns.has('bot_comment_ids_json')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN bot_comment_ids_json TEXT');
+    }
+    if (!epicOrchColumns.has('reviewer_session_ids_json')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN reviewer_session_ids_json TEXT');
+    }
+    if (!epicOrchColumns.has('jira_transitioned_in_review')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN jira_transitioned_in_review INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!epicOrchColumns.has('jira_removed_agent_ready')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN jira_removed_agent_ready INTEGER NOT NULL DEFAULT 0');
     }
   }
   const epicChildColumns = new Set(
@@ -5657,6 +5685,8 @@ export interface EpicOrchestrationRow {
   max_actions: number;
   plan_locked: number;
   jira_verified: number;
+  prefetch_mode: 'verified' | 'unverified' | 'empty' | null;
+  prefetch_note: string | null;
   state: EpicOrchestrationStateRow;
   active_child_key: string | null;
   last_reviewer_family: string | null;
@@ -5666,6 +5696,11 @@ export interface EpicOrchestrationRow {
   reviewer_baseline_head: string | null;
   reviewer_baseline_status: string | null;
   reviewer_baseline_refs: string | null;
+  current_labels_json: string | null;
+  bot_comment_ids_json: string | null;
+  reviewer_session_ids_json: string | null;
+  jira_transitioned_in_review: number;
+  jira_removed_agent_ready: number;
   delivery_id: string | null;
   error: string | null;
   created_at: number;
@@ -5713,49 +5748,62 @@ export function upsertEpicOrchestration(
        review_enabled, epic_link_field_id, default_worker_agent, default_worker_model,
        reviewer_session_id, reviewer_agent, reviewer_model,
        round, max_rounds, actions_used, max_actions, plan_locked, jira_verified,
+       prefetch_mode, prefetch_note,
        state, active_child_key, last_reviewer_family, last_review_verdict, max_rounds_hit,
        workers_skip_permissions, reviewer_baseline_head, reviewer_baseline_status, reviewer_baseline_refs,
+       current_labels_json, bot_comment_ids_json, reviewer_session_ids_json,
+       jira_transitioned_in_review, jira_removed_agent_ready,
        delivery_id, error, created_at, updated_at, finished_at
      ) VALUES (
        @id, @webhook_id, @epic_key, @orchestrator_chat_id, @worktree_cwd, @branch_name, @base_commit,
        @review_enabled, @epic_link_field_id, @default_worker_agent, @default_worker_model,
        @reviewer_session_id, @reviewer_agent, @reviewer_model,
        @round, @max_rounds, @actions_used, @max_actions, @plan_locked, @jira_verified,
+       @prefetch_mode, @prefetch_note,
        @state, @active_child_key, @last_reviewer_family, @last_review_verdict, @max_rounds_hit,
        @workers_skip_permissions, @reviewer_baseline_head, @reviewer_baseline_status, @reviewer_baseline_refs,
+       @current_labels_json, @bot_comment_ids_json, @reviewer_session_ids_json,
+       @jira_transitioned_in_review, @jira_removed_agent_ready,
        @delivery_id, @error, @created_at, @updated_at, @finished_at
      )
      ON CONFLICT (webhook_id, epic_key) DO UPDATE SET
-       orchestrator_chat_id     = excluded.orchestrator_chat_id,
-       worktree_cwd             = excluded.worktree_cwd,
-       branch_name              = excluded.branch_name,
-       base_commit              = excluded.base_commit,
-       review_enabled           = excluded.review_enabled,
-       epic_link_field_id       = excluded.epic_link_field_id,
-       default_worker_agent     = excluded.default_worker_agent,
-       default_worker_model     = excluded.default_worker_model,
-       reviewer_session_id      = excluded.reviewer_session_id,
-       reviewer_agent           = excluded.reviewer_agent,
-       reviewer_model           = excluded.reviewer_model,
-       round                    = excluded.round,
-       max_rounds               = excluded.max_rounds,
-       actions_used             = excluded.actions_used,
-       max_actions              = excluded.max_actions,
-       plan_locked              = excluded.plan_locked,
-       jira_verified            = excluded.jira_verified,
-       state                    = excluded.state,
-       active_child_key         = excluded.active_child_key,
-       last_reviewer_family     = excluded.last_reviewer_family,
-       last_review_verdict      = excluded.last_review_verdict,
-       max_rounds_hit           = excluded.max_rounds_hit,
-       workers_skip_permissions = excluded.workers_skip_permissions,
-       reviewer_baseline_head   = excluded.reviewer_baseline_head,
-       reviewer_baseline_status = excluded.reviewer_baseline_status,
-       reviewer_baseline_refs   = excluded.reviewer_baseline_refs,
-       delivery_id              = excluded.delivery_id,
-       error                    = excluded.error,
-       updated_at               = excluded.updated_at,
-       finished_at              = excluded.finished_at`,
+       orchestrator_chat_id        = excluded.orchestrator_chat_id,
+       worktree_cwd                = excluded.worktree_cwd,
+       branch_name                 = excluded.branch_name,
+       base_commit                 = excluded.base_commit,
+       review_enabled              = excluded.review_enabled,
+       epic_link_field_id          = excluded.epic_link_field_id,
+       default_worker_agent        = excluded.default_worker_agent,
+       default_worker_model        = excluded.default_worker_model,
+       reviewer_session_id         = excluded.reviewer_session_id,
+       reviewer_agent              = excluded.reviewer_agent,
+       reviewer_model              = excluded.reviewer_model,
+       round                       = excluded.round,
+       max_rounds                  = excluded.max_rounds,
+       actions_used                = excluded.actions_used,
+       max_actions                 = excluded.max_actions,
+       plan_locked                 = excluded.plan_locked,
+       jira_verified               = excluded.jira_verified,
+       prefetch_mode               = excluded.prefetch_mode,
+       prefetch_note               = excluded.prefetch_note,
+       state                       = excluded.state,
+       active_child_key            = excluded.active_child_key,
+       last_reviewer_family        = excluded.last_reviewer_family,
+       last_review_verdict         = excluded.last_review_verdict,
+       max_rounds_hit              = excluded.max_rounds_hit,
+       workers_skip_permissions    = excluded.workers_skip_permissions,
+       reviewer_baseline_head      = excluded.reviewer_baseline_head,
+       reviewer_baseline_status    = excluded.reviewer_baseline_status,
+       reviewer_baseline_refs      = excluded.reviewer_baseline_refs,
+       current_labels_json         = excluded.current_labels_json,
+       bot_comment_ids_json        = excluded.bot_comment_ids_json,
+       reviewer_session_ids_json   = excluded.reviewer_session_ids_json,
+       jira_transitioned_in_review = excluded.jira_transitioned_in_review,
+       jira_removed_agent_ready    = excluded.jira_removed_agent_ready,
+       delivery_id                 = excluded.delivery_id,
+       error                       = excluded.error,
+       updated_at                  = excluded.updated_at,
+       finished_at                 = excluded.finished_at`,
   ).run(row);
   return readEpicOrchestration(db, row.webhook_id, row.epic_key)!;
 }
@@ -5883,6 +5931,19 @@ export function markEpicEchoKeysSettled(
     `UPDATE epic_orchestration_echo_keys SET settled_at = ?
       WHERE orchestration_id = ?`,
   ).run(settledAt, orchestrationId);
+}
+
+/**
+ * Prune expired settled echo-key rows so `epic_orchestration_echo_keys` stays
+ * bounded even though `epic_orchestrations` rows are reused across re-runs.
+ */
+export function pruneSettledEpicEchoKeys(db: Db, olderThanMs: number): number {
+  return db
+    .prepare(
+      `DELETE FROM epic_orchestration_echo_keys
+        WHERE settled_at IS NOT NULL AND settled_at < ?`,
+    )
+    .run(olderThanMs).changes;
 }
 
 type EpicOrchestrationPatch = Partial<

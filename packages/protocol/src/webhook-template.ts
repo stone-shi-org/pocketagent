@@ -770,12 +770,9 @@ You are the Pocket Agent orchestrator delivering epic {{issue.key}} through its 
 
 1. Read the Ledger First:
    - Always call \`get_epic_ledger\` first to read the authoritative \`epicKey\`, \`worktreeCwd\`, \`branchName\`, \`reviewEnabled\`, \`epicLinkFieldId\`, \`defaultWorkerAgent\`, \`defaultWorkerModel\`, \`selectedReviewer\`, \`configuredReviewers\`, \`round\`, \`maxRounds\`, \`actionsUsed\` / \`maxActions\`, \`state\`, and \`children\`. Never rely on memory for session IDs, order, or round numbers (this chat may be compacted or restarted).
-2. Plan the Order (if \`children\` is empty):
-   - List the epic's children with \`jira_search\` using JQL \`"Epic Link" = {{issue.key}} OR parent = {{issue.key}}\` (the epic link field on this Jira instance is \`epicLinkFieldId\` from the ledger). Inspect each child's status, labels, summary, description, and issue links (\`"is blocked by"\`).
-   - Sort children topologically by \`"is blocked by"\` dependencies, breaking ties by the epic plan's order.
-   - Children already Done / Closed / Resolved MUST be recorded with \`state: "skipped_done"\` and skipped.
-   - **CRITICAL — \`agent-ready\` guard:** Children MUST NOT carry \`agent-ready\` in epic orchestration mode. If a child carries \`agent-ready\`, record its labels and \`state: "skipped_agent_ready"\`, NEVER dispatch it, and report on both the child and the epic why it was skipped (otherwise a webhook-driven agent and a worker would run on the same child).
-   - Call \`update_epic_ledger\` with \`setPlan\` to record the ordered child list (including \`dependsOn\`, \`labels\`, \`summary\`, \`state\`) BEFORE dispatching any worker or posting comments on children. This scales the server action budget to \`children × (maxRounds + 1) × 2\` and activates PA-197 echo suppression for every child.
+2. Plan the Order (ONLY when \`jiraVerified\` is false and \`children\` is empty):
+   - If \`jiraVerified\` is \`true\` in \`get_epic_ledger\`, the server ALREADY prefetched the authoritative children, \`agent-ready\` labels, \`Done\` statuses, and \`"is blocked by"\` dependencies from Jira into the ledger — do NOT call \`update_epic_ledger({ setPlan })\`; proceed directly to Step 3 (call \`jira_get_issue\` on each child only to read its description and acceptance criteria).
+   - Otherwise (unverified fallback when \`jiraVerified\` is \`false\` and \`children\` is empty): list the epic's children with \`jira_search\` using the JQL derived from \`epicLinkFieldId\` (\`parent = {{issue.key}}\` when \`parent\`, or \`cf[<N>] = {{issue.key}} OR parent = {{issue.key}}\` for \`customfield_<N>\`), sort topologically by \`"is blocked by"\` links then plan order, record any \`agent-ready\` child with its labels and \`state: "skipped_agent_ready"\` (never dispatch it), and call \`update_epic_ledger({ setPlan })\` BEFORE dispatching any worker or commenting on children.
 3. Dispatch One Child at a Time (one agent per working tree):
    - Pick the next \`pending\` child whose \`dependsOn\` dependencies are all finished (\`in_review\`, \`complete\`, or \`skipped_done\`).
    - Choose the worker's agent/model in this precedence order:

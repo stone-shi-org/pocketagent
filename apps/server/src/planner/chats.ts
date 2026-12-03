@@ -5448,16 +5448,30 @@ export class PlannerChatService {
     const prepared = prepareToolArguments(tool.name, tool.parameters, rawArguments, tool.prepareArguments);
     if (!prepared.ok) return { content: prepared.message, isError: true, truncated: false };
     const outcome = await this.runTool(tool, prepared.args, chat, signal, toolUseId);
-    if (tool.name === CALL_MCP_TOOL_NAME && this.reviewLoops?.isOrchestratorChat(chat.id)) {
+    if (
+      tool.name === CALL_MCP_TOOL_NAME &&
+      (this.reviewLoops?.isOrchestratorChat(chat.id) ||
+        this.epicOrchestrations?.isOrchestratorChat(chat.id))
+    ) {
       const requested = typeof prepared.args.tool === 'string' ? prepared.args.tool.trim() : '';
       const resolved = requested ? this.opts.mcpRegistry.resolveTool(requested) : null;
       if (resolved) {
-        this.reviewLoops.onMcpToolCallResult(chat.id, {
-          toolName: resolved.tool.name,
-          toolArgs: prepared.args,
-          resultContent: outcome.content,
-          isError: outcome.isError,
-        });
+        if (this.reviewLoops?.isOrchestratorChat(chat.id)) {
+          this.reviewLoops.onMcpToolCallResult(chat.id, {
+            toolName: resolved.tool.name,
+            toolArgs: prepared.args,
+            resultContent: outcome.content,
+            isError: outcome.isError,
+          });
+        }
+        if (this.epicOrchestrations?.isOrchestratorChat(chat.id)) {
+          this.epicOrchestrations.onMcpToolCallResult(chat.id, {
+            toolName: resolved.tool.name,
+            toolArgs: prepared.args,
+            resultContent: outcome.content,
+            isError: outcome.isError,
+          });
+        }
       }
     }
     const capped = capToolOutput(outcome.content);
