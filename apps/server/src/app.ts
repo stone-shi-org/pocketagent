@@ -127,7 +127,7 @@ import { AttachmentStaging } from './attachments/index.js';
 import { AttachmentRetentionService } from './attachments/retention.js';
 import { attachmentRoutes } from './routes/attachments.js';
 import { VERSION, VERSION_WARNING } from './version.js';
-import { APP_CSP, ARTIFACT_CSP, PDF_PREVIEW_CSP, SVG_ICON_CSP } from './security-headers.js';
+import { APP_CSP, ARTIFACT_CSP, buildEmbedCsp, PDF_PREVIEW_CSP, SVG_ICON_CSP } from './security-headers.js';
 
 /**
  * Re-exported so `server.ts` and every existing importer keep their one import
@@ -1223,18 +1223,27 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   // ---- Security headers -----------------------------------------------------
+  const embedCsp = config.extensionId ? buildEmbedCsp(config.extensionId) : null;
   app.addHook('onSend', async (_request, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
-    if (reply.getHeader('X-Frame-Options') !== 'SAMEORIGIN') {
+    const existingCsp = reply.getHeader('Content-Security-Policy');
+    const isEmbedReply = embedCsp !== null && existingCsp === embedCsp;
+    if (!isEmbedReply && reply.getHeader('X-Frame-Options') !== 'SAMEORIGIN') {
       reply.header('X-Frame-Options', 'DENY');
     }
     reply.header('Referrer-Policy', 'no-referrer');
     // An inline artifact carries its own sandboxed policy (`ARTIFACT_CSP`),
-    // and an inline workspace PDF preview carries `PDF_PREVIEW_CSP`;
+    // an inline workspace PDF preview carries `PDF_PREVIEW_CSP`, a vault icon
+    // SVG carries `SVG_ICON_CSP` (PA-205), and `/embed/`
+    // carries `embedCsp` when a Chrome extension id is pinned (PA-214);
     // anything else gets the app's. Matched on the exact value, so no route
     // can loosen the app policy by setting a header of its own.
-    const existingCsp = reply.getHeader('Content-Security-Policy');
-    if (existingCsp !== ARTIFACT_CSP && existingCsp !== PDF_PREVIEW_CSP && existingCsp !== SVG_ICON_CSP) {
+    if (
+      existingCsp !== ARTIFACT_CSP &&
+      existingCsp !== PDF_PREVIEW_CSP &&
+      existingCsp !== SVG_ICON_CSP &&
+      !isEmbedReply
+    ) {
       reply.header('Content-Security-Policy', APP_CSP);
     }
     return payload;
@@ -1418,6 +1427,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // `index: false` above makes @fastify/static answer 403 for a directory, so
     // the SPA shell is served explicitly rather than by directory listing.
     app.get('/', async (_request, reply) => sendIndex(reply));
+
+    // PA-214: Side-panel embed shell. Only exact `/embed` and `/embed/` get
+    // `frame-ancestors chrome-extension://<id>` (and omit `X-Frame-Options: DENY`).
+    const sendEmbedIndex = (reply: FastifyReply): FastifyReply => {
+      if (embedCsp !== null) {
+        reply.header('Content-Security-Policy', embedCsp);
+      }
+      return sendIndex(reply);
+    };
+    app.get('/embed', async (_request, reply) => sendEmbedIndex(reply));
+    app.get('/embed/', async (_request, reply) => sendEmbedIndex(reply));
 
     // Deep links such as /#/s/abc are client-routed; anything that is not an
     // API path falls back to the shell.

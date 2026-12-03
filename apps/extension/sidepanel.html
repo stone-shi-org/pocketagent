@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PocketAgent Page Watch</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        font-size: 12px;
+        background: #f8fafc;
+        color: #0f172a;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .bar {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px;
+        border-bottom: 1px solid #e2e8f0;
+        background: #ffffff;
+        flex: 0 0 auto;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      input[type='text'] {
+        flex: 1 1 auto;
+        min-width: 0;
+        padding: 4px 6px;
+        border: 1px solid #cbd5e1;
+        border-radius: 4px;
+        font-size: 12px;
+      }
+      button {
+        padding: 4px 8px;
+        border: 1px solid #cbd5e1;
+        border-radius: 4px;
+        background: #f1f5f9;
+        color: #0f172a;
+        cursor: pointer;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      button.active {
+        background: #16a34a;
+        border-color: #15803d;
+        color: #ffffff;
+      }
+      button.rec {
+        background: #dc2626;
+        border-color: #b91c1c;
+        color: #ffffff;
+      }
+      .meta {
+        font-size: 11px;
+        color: #475569;
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #pa-frame {
+        flex: 1 1 auto;
+        width: 100%;
+        border: 0;
+        background: #ffffff;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="bar">
+      <div class="row">
+        <input id="server-url" type="text" placeholder="http://127.0.0.1:8787" aria-label="PocketAgent Server URL" />
+        <input id="chat-id" type="text" placeholder="chatId (optional)" aria-label="Planner Chat ID" style="max-width: 110px" />
+        <button id="load-btn" type="button">Load</button>
+      </div>
+      <div class="row">
+        <button id="watch-btn" type="button">Watch Tab</button>
+        <button id="audio-btn" type="button">Tab Audio</button>
+        <span id="status-text" class="meta">Idle</span>
+      </div>
+      <div class="meta">
+        <span id="ext-id"></span>
+        <span id="telemetry-text"></span>
+      </div>
+    </header>
+    <iframe id="pa-frame" title="PocketAgent Embed" allow="clipboard-write"></iframe>
+    <script type="module" src="/src/sidepanel.ts"></script>
+  </body>
+</html>

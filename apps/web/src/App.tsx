@@ -82,9 +82,15 @@ export function App(): JSX.Element {
   return <AuthenticatedApp onAnonymous={() => setAuth('anonymous')} />;
 }
 
+function isEmbedPath(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.pathname === '/embed' || window.location.pathname === '/embed/';
+}
+
 function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Element {
   const [route, navigate, , hashHostId] = useHashRoute();
-  const desktop = useIsDesktop();
+  const embedMode = isEmbedPath();
+  const desktop = useIsDesktop() && !embedMode;
   const directory = useHostDirectory();
 
   /** Any 401 from anywhere in the app drops us back to the login screen. */
@@ -323,6 +329,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         remoteHosts={remoteHosts}
         onApiError={handleApiError}
         hubVersion={directory.hubVersion}
+        embedMode={embedMode}
       />
     </HostProvider>
   );
@@ -342,6 +349,7 @@ function PhoneRoute({
   remoteHosts,
   onApiError,
   hubVersion,
+  embedMode = false,
 }: {
   route: Route;
   navigate: (route: Route, opts?: { hostId?: string | null }) => void;
@@ -349,6 +357,8 @@ function PhoneRoute({
   onApiError: (error: unknown) => void;
   /** `HostDirectory.hubVersion`, for Settings' version footer (PA-107). */
   hubVersion: string | null;
+  /** PA-214: served from `/embed/` inside the extension side panel. */
+  embedMode?: boolean;
 }): JSX.Element {
   if (route.name === 'terminal') {
     return (
@@ -542,7 +552,8 @@ function PhoneRoute({
         <PlannerChatPage
           key={route.chatId}
           chatId={route.chatId}
-          onBack={() => navigate({ name: 'list' })}
+          embedded={embedMode}
+          onBack={() => navigate(embedMode ? { name: 'planner' } : { name: 'list' })}
           onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
           onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
           onApiError={onApiError}

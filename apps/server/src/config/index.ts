@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { parseSettingsEncKey } from '../crypto/secret-box.js';
+import { isValidChromeExtensionId } from '../security-headers.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Repo root, whether running from `src/` (tsx/strip-types) or `dist/`. */
@@ -159,6 +160,13 @@ const RawEnv = z.object({
    * process. See `Config.tmuxSessionScopeSlice`. Empty disables it — the
    * tmux server is then just a normal child, as it always was.
    */
+  /**
+   * PA-214 (Page Watch Phase 0): pinned Chrome extension ID allowed to frame
+   * `/embed/` via `frame-ancestors chrome-extension://<id>`. Unset keeps
+   * `/embed/` unframeable (`frame-ancestors 'none'` + `X-Frame-Options: DENY`).
+   */
+  POCKETAGENT_EXTENSION_ID: z.string().optional(),
+
   POCKETAGENT_TMUX_SESSION_SCOPE_SLICE: z.string().default(''),
 });
 
@@ -351,6 +359,11 @@ export interface Config {
    * defaults with no `.env` counterpart (managed from Settings and persisted in
    * `settings`).
    */
+  /**
+   * PA-214: pinned Chrome extension ID permitted to frame `/embed/`, or `null`
+   * when unset (in which case `/embed/` remains unframeable).
+   */
+  extensionId?: string | null;
   durableTurnsHumanEnabled: boolean;
   durableTurnsUnattendedEnabled: boolean;
 }
@@ -741,6 +754,17 @@ export function loadConfig(
   }
   const notesVaultsDir = resolveNotesVaultsDir(notesVaultsDirRaw);
 
+  let extensionId: string | null = null;
+  const extensionIdRaw = e.POCKETAGENT_EXTENSION_ID?.trim();
+  if (extensionIdRaw) {
+    if (!isValidChromeExtensionId(extensionIdRaw)) {
+      throw new ConfigError(
+        `POCKETAGENT_EXTENSION_ID must be a 32-character lowercase [a-p] Chrome extension ID, got ${JSON.stringify(extensionIdRaw)}.`,
+      );
+    }
+    extensionId = extensionIdRaw;
+  }
+
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -793,6 +817,7 @@ export function loadConfig(
     attachmentRetentionDays: 0,
     hostDescription: '',
     hostTags: [],
+    extensionId,
     durableTurnsHumanEnabled: true,
     durableTurnsUnattendedEnabled: true,
   };

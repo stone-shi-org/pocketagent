@@ -64,6 +64,7 @@ COPY patches/ patches/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY apps/hub/package.json apps/hub/
+COPY apps/extension/package.json apps/extension/
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/node-kit/package.json packages/node-kit/
 
@@ -565,6 +566,7 @@ COPY patches/ patches/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY apps/hub/package.json apps/hub/
+COPY apps/extension/package.json apps/extension/
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/node-kit/package.json packages/node-kit/
 

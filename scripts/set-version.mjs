@@ -41,6 +41,7 @@ export const VERSIONED_PACKAGES = [
   'package.json',
   'apps/server/package.json',
   'apps/web/package.json',
+  'apps/extension/package.json',
   'packages/protocol/package.json',
   'packages/node-kit/package.json',
   'apps/hub/package.json',

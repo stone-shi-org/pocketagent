@@ -1,0 +1,91 @@
+/**
+ * Minimal strict TypeScript declarations for Chrome MV3 extension APIs used by
+ * the Page Watch Phase 0 spike, avoiding an external `@types/chrome` dependency.
+ */
+declare namespace chrome {
+  namespace runtime {
+    const id: string;
+    const lastError: { message?: string } | undefined;
+    function getURL(path: string): string;
+    function sendMessage<T = unknown>(message: unknown): Promise<T>;
+    function getContexts(filter: {
+      contextTypes?: string[];
+      documentUrls?: string[];
+    }): Promise<Array<{ contextType: string; documentUrl?: string }>>;
+    interface MessageSender {
+      tab?: tabs.Tab;
+      frameId?: number;
+      id?: string;
+      url?: string;
+    }
+    const onMessage: {
+      addListener(
+        callback: (
+          message: unknown,
+          sender: MessageSender,
+          sendResponse: (response?: unknown) => void,
+        ) => boolean | void,
+      ): void;
+      removeListener(
+        callback: (
+          message: unknown,
+          sender: MessageSender,
+          sendResponse: (response?: unknown) => void,
+        ) => boolean | void,
+      ): void;
+    };
+  }
+
+  namespace action {
+    function setBadgeText(details: { text: string; tabId?: number }): Promise<void>;
+    function setBadgeBackgroundColor(details: { color: string; tabId?: number }): Promise<void>;
+  }
+
+  namespace sidePanel {
+    function setPanelBehavior(options: { openPanelOnActionClick: boolean }): Promise<void>;
+    function open(options: { tabId?: number; windowId?: number }): Promise<void>;
+  }
+
+  namespace tabs {
+    interface Tab {
+      id?: number;
+      url?: string;
+      title?: string;
+      active?: boolean;
+      windowId?: number;
+    }
+    function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
+    function sendMessage<T = unknown>(tabId: number, message: unknown): Promise<T>;
+    const onRemoved: {
+      addListener(callback: (tabId: number) => void): void;
+    };
+  }
+
+  namespace scripting {
+    function executeScript(injection: {
+      target: { tabId: number };
+      files?: string[];
+    }): Promise<unknown[]>;
+  }
+
+  namespace tabCapture {
+    function getMediaStreamId(options: { targetTabId?: number; consumerTabId?: number }): Promise<string>;
+  }
+
+  namespace offscreen {
+    function createDocument(parameters: {
+      url: string;
+      reasons: string[];
+      justification: string;
+    }): Promise<void>;
+    function closeDocument(): Promise<void>;
+  }
+
+  namespace storage {
+    interface StorageArea {
+      get(keys: string | string[] | Record<string, unknown>): Promise<Record<string, unknown>>;
+      set(items: Record<string, unknown>): Promise<void>;
+    }
+    const local: StorageArea;
+  }
+}

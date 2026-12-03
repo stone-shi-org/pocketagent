@@ -49,6 +49,14 @@ export default defineConfig({
           include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
         },
       },
+      {
+        test: {
+          name: 'extension',
+          root: './apps/extension',
+          environment: 'node',
+          include: ['src/**/*.test.ts'],
+        },
+      },
     ],
   },
 });

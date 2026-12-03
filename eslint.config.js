@@ -48,7 +48,15 @@ export default tseslint.config(
     },
   },
   {
-    files: ['apps/server/scripts/**', 'apps/hub/scripts/**', 'scripts/**', '*.config.js', '*.config.ts'],
+    files: [
+      'apps/server/scripts/**',
+      'apps/hub/scripts/**',
+      'apps/extension/scripts/**',
+      'apps/extension/vite.config.ts',
+      'scripts/**',
+      '*.config.js',
+      '*.config.ts',
+    ],
     languageOptions: { globals: globals.node },
     rules: { 'no-console': 'off' },
   },
@@ -81,6 +89,7 @@ export default tseslint.config(
       'apps/server/scripts/attachments-ui-demo.mjs',
       'apps/server/scripts/browser-view-ui-demo.mjs',
       'apps/hub/scripts/hub-demo.mjs',
+      'apps/extension/scripts/spike-bench.mjs',
     ],
     languageOptions: { globals: { ...globals.node, ...globals.browser } },
   },
@@ -102,13 +111,23 @@ export default tseslint.config(
     languageOptions: { globals: globals.serviceworker },
   },
   {
-    // PA-20: the AudioWorklet processor has its own global scope too — no
-    // `window`/`document`, and no entry for it in the `globals` package the
-    // way `globals.serviceworker` covers a service worker, so its handful of
-    // globals are spelled out by hand.
-    files: ['apps/web/public/pcm-worklet-processor.js'],
+    // PA-20 / PA-214: AudioWorklet processors have their own global scope.
+    files: ['apps/web/public/pcm-worklet-processor.js', 'apps/extension/public/pcm-worklet-processor.js'],
     languageOptions: {
       globals: { AudioWorkletProcessor: 'readonly', registerProcessor: 'readonly', sampleRate: 'readonly' },
+    },
+  },
+  {
+    // PA-214: Chrome MV3 extension browser/sidepanel/content/offscreen source.
+    files: ['apps/extension/src/**/*.ts'],
+    languageOptions: {
+      globals: { ...globals.browser, chrome: 'readonly' },
+    },
+  },
+  {
+    files: ['apps/extension/src/background.ts'],
+    languageOptions: {
+      globals: { ...globals.serviceworker, chrome: 'readonly' },
     },
   },
 );

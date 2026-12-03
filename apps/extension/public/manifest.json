@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "PocketAgent Page Watch (Phase 0 Spike)",
+  "version": "0.1.0",
+  "description": "Phase 0 spike for PocketAgent Page Watch: side-panel embed, DOM snapshot/diff, and tab-audio latency measurement.",
+  "permissions": [
+    "activeTab",
+    "sidePanel",
+    "offscreen",
+    "tabCapture",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open PocketAgent Page Watch"
+  }
+}

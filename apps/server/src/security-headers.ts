@@ -72,3 +72,38 @@ export const PDF_PREVIEW_CSP = [
  */
 export const SVG_ICON_CSP = "default-src 'none'; sandbox";
 
+/**
+ * Chrome extension IDs are 32 lowercase characters in `[a-p]` (the first 16
+ * letters, base-16 encoding a SHA-256 prefix of the extension's public key).
+ * Validating strictly prevents any CSP directive injection through config.
+ */
+export const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;
+
+export function isValidChromeExtensionId(id: string): boolean {
+  return CHROME_EXTENSION_ID_RE.test(id);
+}
+
+/**
+ * PA-214 (Page Watch Phase 0): Content-Security-Policy for `/embed/` only.
+ * Identical to `APP_CSP` except `frame-ancestors` permits the single pinned
+ * Chrome extension origin so the extension side panel can frame `PlannerChatPane`.
+ * Every other route keeps `APP_CSP` (`frame-ancestors 'none'`) and
+ * `X-Frame-Options: DENY`.
+ */
+export function buildEmbedCsp(extensionId: string): string {
+  if (!isValidChromeExtensionId(extensionId)) {
+    throw new Error(`Invalid Chrome extension ID: ${JSON.stringify(extensionId)}`);
+  }
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self' data:",
+    "connect-src 'self' ws: wss:",
+    `frame-ancestors chrome-extension://${extensionId}`,
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join('; ');
+}
+

@@ -5,8 +5,11 @@ import {
 
 /**
  * Full-page route wrapper around `PlannerChatPane` (shared with the Notes vault
- * side panel, PA-191).
+ * side panel, PA-191, and the `/embed/` extension side panel, PA-214).
  */
-export function PlannerChatPage(props: Omit<PlannerChatPaneProps, 'embedded'>): JSX.Element {
-  return <PlannerChatPane {...props} embedded={false} />;
+export function PlannerChatPage({
+  embedded = false,
+  ...props
+}: PlannerChatPaneProps): JSX.Element {
+  return <PlannerChatPane {...props} embedded={embedded} />;
 }
