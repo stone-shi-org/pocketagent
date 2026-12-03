@@ -50,6 +50,7 @@ import type { NotesLinkIndexService } from './notes/link-index.js';
 import type { NotesVaultConfigService } from './notes/vault-config.js';
 import type { NotesIconService } from './notes/icons.js';
 import type { NotesTaskIndexService } from './notes/task-index.js';
+import type { NotesCalendarService } from './notes/calendar.js';
 
 export interface PocketContext {
   config: Config;
@@ -98,6 +99,8 @@ export interface PocketContext {
   notesIcons: NotesIconService;
   /** PA-203 (Notes v2): Derived SQLite task index and single-line task splice mutations. */
   notesTasks: NotesTaskIndexService;
+  /** PA-207 (Notes v2 5): Calendar views (daily/weekly/monthly/yearly) and Day Planner timeline service. */
+  notesCalendar: NotesCalendarService;
   /** PA-6 phase 2: planner chat CRUD and the turn loop. */
   plannerChats: PlannerChatService;
   /** PA-29: the memory system — see `planner/memory.ts`'s doc comment. */

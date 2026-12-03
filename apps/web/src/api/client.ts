@@ -178,6 +178,13 @@ import type {
   ChatReadKind,
   MarkChatReadRequest,
   NoteVaultInfo,
+  CalendarRangeResponse,
+  OpenPeriodicNoteRequest,
+  OpenPeriodicNoteResponse,
+  CreateDayPlannerBlockRequest,
+  CreateDayPlannerBlockResponse,
+  UpdateDayPlannerBlockRequest,
+  UpdateDayPlannerBlockResponse,
   NoteVaultListResponse,
   NoteVaultEvent,
   CreateVaultRequest,
@@ -2228,6 +2235,62 @@ export function createApiClient(endpoint: HostEndpoint) {
     listKanbanBoards: (id: string) =>
       request<VaultKanbanBoardsResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/kanban/boards`,
+      ),
+
+    /** PA-207 (Notes v2 5): Fetches calendar range data (daily/weekly notes, tasks, optional Day Planner blocks). */
+    getVaultCalendar: (
+      id: string,
+      params: {
+        from: string;
+        to: string;
+        includeBlocks?: boolean;
+        includeTasks?: boolean;
+        timeZone?: string;
+        timezoneOffsetMinutes?: number;
+      },
+    ) => {
+      const qs = new URLSearchParams();
+      qs.set('from', params.from);
+      qs.set('to', params.to);
+      if (params.includeBlocks !== undefined) qs.set('includeBlocks', String(params.includeBlocks));
+      if (params.includeTasks !== undefined) qs.set('includeTasks', String(params.includeTasks));
+      if (params.timeZone) qs.set('timeZone', params.timeZone);
+      if (params.timezoneOffsetMinutes !== undefined) {
+        qs.set('timezoneOffsetMinutes', String(params.timezoneOffsetMinutes));
+      }
+      return request<CalendarRangeResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/calendar?${qs.toString()}`,
+      );
+    },
+
+    /** PA-207 (Notes v2 5): Opens or creates (from template) a daily/weekly/monthly/yearly periodic note. */
+    openPeriodicNote: (id: string, body: OpenPeriodicNoteRequest) =>
+      request<OpenPeriodicNoteResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/calendar/periodic-note`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-207 (Notes v2 5): Creates a Day Planner time block under the planner heading (creating daily note if needed). */
+    createDayPlannerBlock: (id: string, body: CreateDayPlannerBlockRequest) =>
+      request<CreateDayPlannerBlockResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/calendar/blocks`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-207 (Notes v2 5): Updates a Day Planner time block's time range or checkbox in place with `baseVersion`. */
+    updateDayPlannerBlock: (id: string, body: UpdateDayPlannerBlockRequest) =>
+      request<UpdateDayPlannerBlockResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/calendar/blocks`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        },
       ),
   };
 }

@@ -76,7 +76,8 @@ export type IconName =
   | 'sparkles'
   | 'outline'
   | 'dock-right'
-  | 'float-window';
+  | 'float-window'
+  | 'calendar';
 
 interface Props {
   name: IconName;
@@ -656,6 +657,15 @@ const PATHS: Record<IconName, JSX.Element> = {
     <>
       <rect x="4" y="5" width="13" height="11" rx="2" />
       <path d="M8 19h10a2 2 0 0 0 2-2V9" />
+    </>
+  ),
+  // PA-207: Calendar virtual view & date navigation icon.
+  calendar: (
+    <>
+      <rect x="3" y="4.5" width="18" height="16.5" rx="2" />
+      <line x1="8" y1="2.5" x2="8" y2="6.5" />
+      <line x1="16" y1="2.5" x2="16" y2="6.5" />
+      <line x1="3" y1="9.5" x2="21" y2="9.5" />
     </>
   ),
 };

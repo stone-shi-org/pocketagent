@@ -1,0 +1,14 @@
+{
+  "snapStepMinutes": 15,
+  "startHour": 7,
+  "plannerHeading": "Day planner",
+  "plannerHeadingLevel": 2,
+  "timestampFormat": "HH:mm",
+  "extendDurationUntilNext": false,
+  "defaultDurationMinutes": 30,
+  "minimalDurationMinutes": 10,
+  "showCompletedTasks": true,
+  "eventFormatOnCreation": "task",
+  "taskStatusOnCreation": " ",
+  "firstDayOfWeek": "monday"
+}

@@ -1,6 +1,7 @@
 import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import {
+  CreateDayPlannerBlockRequest,
   CreateNoteRequest,
   CreateVaultRequest,
   CreateVaultWorktreeRequest,
@@ -12,12 +13,14 @@ import {
   NoteRenamePreviewRequest,
   NoteRenameRequest,
   NotesSearchRequest,
+  OpenPeriodicNoteRequest,
   PatchVaultConfigRequest,
   ResolveVaultSyncConflictsRequest,
   SaveNoteRequest,
   SetNoteFileIconRequest,
   ToggleNoteTaskRequest,
   UndoVaultChangeRequest,
+  UpdateDayPlannerBlockRequest,
   UpdateNoteTaskRequest,
   UpdateVaultRequest,
   UploadCustomIconRequest,
@@ -821,6 +824,93 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = await app.pocket.notesTasks.updateTask(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-207 (Notes v2 5): Calendar & Day Planner timeline ----------------
+
+  app.get('/api/notes/vaults/:id/calendar', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const q = request.query as {
+      from?: string;
+      to?: string;
+      includeBlocks?: string;
+      includeTasks?: string;
+      timeZone?: string;
+      timezoneOffsetMinutes?: string;
+    };
+    if (!q.from || !q.to) {
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: 'Query parameters "from" and "to" (YYYY-MM-DD) are required.',
+        },
+      });
+    }
+    const parsedOffset =
+      q.timezoneOffsetMinutes !== undefined ? Number(q.timezoneOffsetMinutes) : undefined;
+    try {
+      const result = await app.pocket.notesCalendar.getCalendarRange(id, {
+        from: q.from.trim(),
+        to: q.to.trim(),
+        includeBlocks: q.includeBlocks === 'true' || q.includeBlocks === '1',
+        includeTasks: q.includeTasks !== 'false' && q.includeTasks !== '0',
+        ...(q.timeZone && q.timeZone.trim() ? { timeZone: q.timeZone.trim() } : {}),
+        ...(parsedOffset !== undefined && Number.isFinite(parsedOffset)
+          ? { timezoneOffsetMinutes: Math.trunc(parsedOffset) }
+          : {}),
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/calendar/periodic-note', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = OpenPeriodicNoteRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesCalendar.openOrCreatePeriodicNote(id, parsed.data);
+      return noStore(reply).code(result.created ? 201 : 200).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/calendar/blocks', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = CreateDayPlannerBlockRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesCalendar.createDayPlannerBlock(id, parsed.data);
+      return noStore(reply).code(201).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.patch('/api/notes/vaults/:id/calendar/blocks', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = UpdateDayPlannerBlockRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesCalendar.updateDayPlannerBlock(id, parsed.data);
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

@@ -75,6 +75,34 @@ export const VaultQuickTaskConfig = z
   .passthrough();
 export type VaultQuickTaskConfig = z.infer<typeof VaultQuickTaskConfig>;
 
+/**
+ * PA-207 (Notes v2 5): Optional per-vault Calendar preferences stored under
+ * `calendar` in `.pocketagent-notes/vault.json`. Monthly and yearly notes are
+ * off by default; daily, weekly, and Day Planner configs are read strictly
+ * read-only from `.obsidian/`.
+ */
+export const CalendarTaskDragDateField = z.enum(['due', 'scheduled']);
+export type CalendarTaskDragDateField = z.infer<typeof CalendarTaskDragDateField>;
+
+export const VaultPeriodicNoteConfig = z
+  .object({
+    enabled: z.boolean().optional(),
+    format: z.string().trim().min(1).max(120).optional(),
+    folder: z.string().trim().max(512).optional(),
+    template: z.string().trim().max(512).optional(),
+  })
+  .passthrough();
+export type VaultPeriodicNoteConfig = z.infer<typeof VaultPeriodicNoteConfig>;
+
+export const VaultCalendarConfig = z
+  .object({
+    monthlyNote: VaultPeriodicNoteConfig.optional(),
+    yearlyNote: VaultPeriodicNoteConfig.optional(),
+    taskDragDateField: CalendarTaskDragDateField.optional(),
+  })
+  .passthrough();
+export type VaultCalendarConfig = z.infer<typeof VaultCalendarConfig>;
+
 export const VaultConfigData = z
   .object({
     formatVersion: z.string(),
@@ -82,6 +110,7 @@ export const VaultConfigData = z
     folderIcons: VaultFolderIcons,
     dashboards: VaultDashboardsConfig,
     quickTask: VaultQuickTaskConfig.optional(),
+    calendar: VaultCalendarConfig.optional(),
   })
   .passthrough();
 export type VaultConfigData = z.infer<typeof VaultConfigData>;

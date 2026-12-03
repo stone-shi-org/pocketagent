@@ -1,6 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ObsidianDailyNotesConfig, ObsidianNewFileLocation, ObsidianVaultConfig } from '@pocketagent/protocol';
+import {
+  CALENDAR_WEEK_START_OPTIONS,
+  DEFAULT_OBSIDIAN_CALENDAR_PLUGIN_CONFIG,
+  DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG,
+  DEFAULT_WEEKLY_NOTE_FORMAT,
+  type CalendarWeekStart,
+  type DayPlannerEventFormat,
+  type DayPlannerFirstDayOfWeek,
+  type ObsidianCalendarPluginConfig,
+  type ObsidianDailyNotesConfig,
+  type ObsidianDayPlannerConfig,
+  type ObsidianNewFileLocation,
+  type ObsidianVaultConfig,
+} from '@pocketagent/protocol';
 import { isContained } from '../workspaces/index.js';
 
 /**
@@ -92,7 +105,7 @@ function sanitizeAttachmentFolder(raw: unknown): string {
   return relativeToCurrent ? `./${parts.join('/')}` : parts.join('/');
 }
 
-function readObsidianJsonFile(vaultRealPath: string, fileName: string): Record<string, unknown> | null {
+function readObsidianJsonFile(vaultRealPath: string, ...relSegments: string[]): Record<string, unknown> | null {
   const obsidianDir = path.join(vaultRealPath, '.obsidian');
   let obsidianReal: string;
   try {
@@ -102,7 +115,23 @@ function readObsidianJsonFile(vaultRealPath: string, fileName: string): Record<s
   }
   if (!isContained(vaultRealPath, obsidianReal)) return null;
 
-  const filePath = path.join(obsidianReal, fileName);
+  // Walk intermediate subdirectories (e.g. `plugins/calendar`) verifying containment
+  // at every step so a symlinked plugin directory cannot escape the vault.
+  let dirReal = obsidianReal;
+  for (let i = 0; i < relSegments.length - 1; i++) {
+    const nextDir = path.join(dirReal, relSegments[i]!);
+    try {
+      const resolved = fs.realpathSync(nextDir);
+      if (!isContained(vaultRealPath, resolved)) return null;
+      dirReal = resolved;
+    } catch {
+      return null;
+    }
+  }
+
+  const fileName = relSegments[relSegments.length - 1];
+  if (!fileName) return null;
+  const filePath = path.join(dirReal, fileName);
   let fd: number;
   try {
     fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
@@ -187,5 +216,110 @@ export function readObsidianVaultConfig(vaultRealPath: string): ObsidianVaultCon
     attachmentFolderPath,
     linkStyle,
     dailyNotes,
+  };
+}
+
+const WEEK_START_SET = new Set<string>(CALENDAR_WEEK_START_OPTIONS);
+const DP_FIRST_DAY_SET = new Set<string>(['monday', 'sunday', 'saturday', 'friday']);
+
+function parsePositiveInt(raw: unknown, fallback: number, min: number, max: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  const n = Math.trunc(raw);
+  if (n < min || n > max) return fallback;
+  return n;
+}
+
+/**
+ * PA-207 (Notes v2 5): Strictly read-only reader for Liam Cain's Calendar
+ * plugin v1.5.10 (`.obsidian/plugins/calendar/data.json`).
+ */
+export function readObsidianCalendarPluginConfig(vaultRealPath: string): ObsidianCalendarPluginConfig {
+  const raw = readObsidianJsonFile(vaultRealPath, 'plugins', 'calendar', 'data.json');
+  if (!raw) {
+    return { ...DEFAULT_OBSIDIAN_CALENDAR_PLUGIN_CONFIG };
+  }
+
+  const weekStartRaw = typeof raw.weekStart === 'string' ? raw.weekStart.trim().toLowerCase() : '';
+  const weekStart: CalendarWeekStart = WEEK_START_SET.has(weekStartRaw)
+    ? (weekStartRaw as CalendarWeekStart)
+    : DEFAULT_OBSIDIAN_CALENDAR_PLUGIN_CONFIG.weekStart;
+
+  const weeklyNoteFormat =
+    typeof raw.weeklyNoteFormat === 'string' && raw.weeklyNoteFormat.trim().length > 0
+      ? raw.weeklyNoteFormat.trim().slice(0, 120)
+      : DEFAULT_WEEKLY_NOTE_FORMAT;
+
+  return {
+    present: true,
+    weekStart,
+    showWeeklyNote: typeof raw.showWeeklyNote === 'boolean' ? raw.showWeeklyNote : false,
+    weeklyNoteFormat,
+    weeklyNoteFolder: sanitizeRelativeFolder(raw.weeklyNoteFolder),
+    weeklyNoteTemplate: sanitizeRelativeFolder(raw.weeklyNoteTemplate),
+    wordsPerDot: parsePositiveInt(raw.wordsPerDot, 250, 1, 100_000),
+    shouldConfirmBeforeCreate:
+      typeof raw.shouldConfirmBeforeCreate === 'boolean' ? raw.shouldConfirmBeforeCreate : true,
+    localeOverride:
+      typeof raw.localeOverride === 'string' && raw.localeOverride.trim().length > 0
+        ? raw.localeOverride.trim().slice(0, 64)
+        : 'system-default',
+  };
+}
+
+/**
+ * PA-207 (Notes v2 5): Strictly read-only reader for Ivan Lednev's Day Planner
+ * plugin v0.35.1 (`.obsidian/plugins/obsidian-day-planner/data.json`).
+ */
+export function readObsidianDayPlannerConfig(vaultRealPath: string): ObsidianDayPlannerConfig {
+  const raw = readObsidianJsonFile(vaultRealPath, 'plugins', 'obsidian-day-planner', 'data.json');
+  if (!raw) {
+    return { ...DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG };
+  }
+
+  // Note: `plannerHeading: ""` is explicitly valid in Day Planner v0.35.1 and
+  // means "scan the entire daily note", so only fall back to `'Day planner'`
+  // when the key is missing or non-string.
+  const plannerHeading =
+    typeof raw.plannerHeading === 'string'
+      ? raw.plannerHeading.trim().slice(0, 200)
+      : DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG.plannerHeading;
+
+  const eventFormatOnCreation: DayPlannerEventFormat =
+    raw.eventFormatOnCreation === 'bullet' || raw.eventFormatOnCreation === 'task'
+      ? raw.eventFormatOnCreation
+      : DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG.eventFormatOnCreation;
+
+  const taskStatusOnCreation =
+    typeof raw.taskStatusOnCreation === 'string' && raw.taskStatusOnCreation.length === 1
+      ? raw.taskStatusOnCreation
+      : DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG.taskStatusOnCreation;
+
+  const firstDayRaw =
+    typeof raw.firstDayOfWeek === 'string' ? raw.firstDayOfWeek.trim().toLowerCase() : '';
+  const firstDayOfWeek: DayPlannerFirstDayOfWeek = DP_FIRST_DAY_SET.has(firstDayRaw)
+    ? (firstDayRaw as DayPlannerFirstDayOfWeek)
+    : DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG.firstDayOfWeek;
+
+  const timestampFormat =
+    typeof raw.timestampFormat === 'string' && raw.timestampFormat.trim().length > 0
+      ? raw.timestampFormat.trim().slice(0, 64)
+      : DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG.timestampFormat;
+
+  return {
+    present: true,
+    plannerHeading,
+    plannerHeadingLevel: parsePositiveInt(raw.plannerHeadingLevel, 1, 1, 6),
+    startHour: parsePositiveInt(raw.startHour, 6, 0, 23),
+    timestampFormat,
+    defaultDurationMinutes: parsePositiveInt(raw.defaultDurationMinutes, 30, 5, 720),
+    minimalDurationMinutes: parsePositiveInt(raw.minimalDurationMinutes, 10, 5, 240),
+    snapStepMinutes: parsePositiveInt(raw.snapStepMinutes, 10, 1, 60),
+    extendDurationUntilNext:
+      typeof raw.extendDurationUntilNext === 'boolean' ? raw.extendDurationUntilNext : false,
+    eventFormatOnCreation,
+    taskStatusOnCreation,
+    showCompletedTasks:
+      typeof raw.showCompletedTasks === 'boolean' ? raw.showCompletedTasks : true,
+    firstDayOfWeek,
   };
 }

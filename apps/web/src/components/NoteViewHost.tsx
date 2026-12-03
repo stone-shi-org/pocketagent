@@ -24,6 +24,8 @@ import type {
   NoteViewComponentProps,
   NoteViewRegistration,
   NoteViewRegistry,
+  VirtualViewComponentProps,
+  VirtualViewRegistration,
 } from '../notes/view-registry.js';
 
 /**
@@ -164,6 +166,36 @@ export function RegisteredNoteViewHost({
       ) : (
         renderedView
       )}
+    </div>
+  );
+}
+
+export interface RegisteredVirtualViewHostProps {
+  registry: NoteViewRegistry;
+  registration: VirtualViewRegistration;
+  viewProps: VirtualViewComponentProps;
+}
+
+/**
+ * PA-207: Mounts a registered virtual vault view (e.g. `#/notes/<vaultId>/calendar`)
+ * lazily behind `NoteViewErrorBoundary` so a render error never crashes the vault shell.
+ */
+export function RegisteredVirtualViewHost({
+  registry,
+  registration,
+  viewProps,
+}: RegisteredVirtualViewHostProps): JSX.Element {
+  const ViewComponent = registry.getVirtualComponent(registration);
+  return (
+    <div className="notes-virtual-view-host" data-virtual-view-id={registration.id}>
+      <NoteViewErrorBoundary
+        viewLabel={registration.label}
+        resetKey={`${registration.id}:${viewProps.vaultId}:${viewProps.refreshNonce}`}
+      >
+        <Suspense fallback={<div className="spinner">Loading {registration.label}…</div>}>
+          <ViewComponent {...viewProps} />
+        </Suspense>
+      </NoteViewErrorBoundary>
     </div>
   );
 }

@@ -572,6 +572,29 @@ export class NotesTaskIndexService {
     };
   }
 
+  /**
+   * PA-207 (Notes v2 5): Returns all tasks in `vaultId` whose `due`, `scheduled`,
+   * or `start` date falls within the inclusive `[fromIso, toIso]` date range.
+   */
+  listDatedTasksInRange(vaultId: string, fromIso: string, toIso: string): NoteTaskItem[] {
+    this.requireNotesVault(vaultId);
+    this.ensureVaultIndexed(vaultId);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM note_tasks
+         WHERE workspace_id = ?
+           AND (
+             (due IS NOT NULL AND due >= ? AND due <= ?)
+             OR (scheduled IS NOT NULL AND scheduled >= ? AND scheduled <= ?)
+             OR (start IS NOT NULL AND start >= ? AND start <= ?)
+           )
+         ORDER BY rel_path ASC, line ASC`,
+      )
+      .all(vaultId, fromIso, toIso, fromIso, toIso, fromIso, toIso) as NoteTaskRow[];
+    return rows.map(rowToTaskItem);
+  }
+
   private runUnderSyncLock<T>(vaultId: string, fn: () => Promise<T>): Promise<T> {
     if (this.notesSync) {
       return this.notesSync.withVaultWriteLock(vaultId, fn);

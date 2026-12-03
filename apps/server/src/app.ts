@@ -113,6 +113,7 @@ import { NotesLinkIndexService } from './notes/link-index.js';
 import { NotesVaultConfigService } from './notes/vault-config.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
+import { NotesCalendarService } from './notes/calendar.js';
 import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
@@ -702,6 +703,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     logger: app.log,
   });
+  const notesCalendar = new NotesCalendarService({
+    docWorkspaces,
+    notesTasks,
+    notesVaultConfig,
+    logger: app.log,
+  });
 
   const plannerChats = new PlannerChatService({
     db,
@@ -957,6 +964,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesVaultConfig.attachSyncService(notesSync);
   notesIcons.attachSyncService(notesSync);
   notesTasks.attachSyncService(notesSync);
+  notesCalendar.attachSyncService(notesSync);
   plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
@@ -1083,6 +1091,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesVaultConfig,
     notesIcons,
     notesTasks,
+    notesCalendar,
     plannerChats,
     plannerMemory,
     mcpRegistry,

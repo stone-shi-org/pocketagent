@@ -233,7 +233,7 @@ function weeksInYear(year: number, dow: number, doy: number): number {
   return (daysInYear(year) - weekOffset + weekOffsetNext) / 7;
 }
 
-function weekOfYear(
+export function weekOfYear(
   year: number,
   month: number,
   day: number,
@@ -275,11 +275,20 @@ const MOMENT_LOCALIZED_FORMATS: Record<string, string> = {
 const MOMENT_TOKEN_RE =
   /\[([^\]]*)\]|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|YYYYYY|YYYY|YY|Y|GGGG|GG|gggg|gg|NNNNN|NNNN|NNN|NN|N|Qo|Q|MMMM|MMM|MM|Mo|M|DDDD|DDDo|DDD|DD|Do|D|dddd|ddd|dd|do|d|WW|Wo|W|ww|wo|w|HH|H|hh|h|kk|k|mm|m|ss|s|SSS|SS|S|ZZ|Z|E|e|A|a|X|x/g;
 
+export interface FormatMomentDateOptions {
+  /** Override locale week calculation (`gggg`/`ww`/`wo`/`w`), e.g. from Calendar plugin `weekStart`. */
+  localeWeek?: { dow: number; doy: number } | undefined;
+}
+
 /**
  * Formats `parts` with a Moment.js format string (e.g. `YYYY-MM-DD`,
  * `YYYY/MM/YYYY-MM-DD`, `YYYY-[W]WW`, `gggg-[W]ww`, `LL`, `HH:mm`).
  */
-export function formatMomentDate(format: string, parts: LocalDateParts): string {
+export function formatMomentDate(
+  format: string,
+  parts: LocalDateParts,
+  opts?: FormatMomentDateOptions,
+): string {
   const isoDay = parts.dayOfWeek === 0 ? 7 : parts.dayOfWeek;
   const hour12 = parts.hour % 12 === 0 ? 12 : parts.hour % 12;
   const hour24k = parts.hour === 0 ? 24 : parts.hour;
@@ -287,6 +296,8 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
     parts.epochMs ?? Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
   const subMs = ((Math.trunc(epochMs) % 1000) + 1000) % 1000;
   const offsetMinutes = Math.trunc(parts.offsetMinutes ?? 0);
+  const localeDow = opts?.localeWeek?.dow ?? 0;
+  const localeDoy = opts?.localeWeek?.doy ?? 6;
 
   let cachedIsoWeek: { weekYear: number; week: number } | null = null;
   const getIsoWeek = (): { weekYear: number; week: number } => {
@@ -299,7 +310,7 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
   let cachedLocaleWeek: { weekYear: number; week: number } | null = null;
   const getLocaleWeek = (): { weekYear: number; week: number } => {
     if (!cachedLocaleWeek) {
-      cachedLocaleWeek = weekOfYear(parts.year, parts.month, parts.day, 0, 6);
+      cachedLocaleWeek = weekOfYear(parts.year, parts.month, parts.day, localeDow, localeDoy);
     }
     return cachedLocaleWeek;
   };
@@ -316,7 +327,7 @@ export function formatMomentDate(format: string, parts: LocalDateParts): string 
     if (escaped !== undefined) return escaped;
     const localized = MOMENT_LOCALIZED_FORMATS[match];
     if (localized !== undefined) {
-      return formatMomentDate(localized, parts);
+      return formatMomentDate(localized, parts, opts);
     }
     switch (match) {
       case 'YYYYYY': {

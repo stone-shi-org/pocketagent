@@ -218,6 +218,62 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
           }
         }
       }
+      if (section === 'calendar' && entryVal !== null) {
+        if (entryKey === 'taskDragDateField') {
+          if (entryVal !== 'due' && entryVal !== 'scheduled') {
+            throw new VaultConfigError(
+              'calendar.taskDragDateField must be "due", "scheduled", or null.',
+              'bad_request',
+              400,
+            );
+          }
+        } else if (entryKey === 'monthlyNote' || entryKey === 'yearlyNote') {
+          if (!isPlainObject(entryVal)) {
+            throw new VaultConfigError(
+              `calendar.${entryKey} must be an object ({ enabled?, format?, folder?, template? }) or null.`,
+              'bad_request',
+              400,
+            );
+          }
+          if (entryVal.enabled !== undefined && typeof entryVal.enabled !== 'boolean') {
+            throw new VaultConfigError(
+              `calendar.${entryKey}.enabled must be a boolean.`,
+              'bad_request',
+              400,
+            );
+          }
+          if (
+            entryVal.format !== undefined &&
+            (typeof entryVal.format !== 'string' || entryVal.format.length > 120)
+          ) {
+            throw new VaultConfigError(
+              `calendar.${entryKey}.format must be a string (<= 120 chars).`,
+              'bad_request',
+              400,
+            );
+          }
+          if (
+            entryVal.folder !== undefined &&
+            (typeof entryVal.folder !== 'string' || entryVal.folder.length > 512)
+          ) {
+            throw new VaultConfigError(
+              `calendar.${entryKey}.folder must be a string (<= 512 chars).`,
+              'bad_request',
+              400,
+            );
+          }
+          if (
+            entryVal.template !== undefined &&
+            (typeof entryVal.template !== 'string' || entryVal.template.length > 512)
+          ) {
+            throw new VaultConfigError(
+              `calendar.${entryKey}.template must be a string (<= 512 chars).`,
+              'bad_request',
+              400,
+            );
+          }
+        }
+      }
     }
   }
 }

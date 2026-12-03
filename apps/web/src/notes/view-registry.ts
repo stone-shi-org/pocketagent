@@ -54,6 +54,32 @@ export interface BlockViewComponentProps {
   onNavigateNote?: (targetPath: string, heading?: string) => void;
 }
 
+/**
+ * PA-207 (Notes v2 5): Props passed to virtual vault views registered under a
+ * virtual route segment such as `#/notes/<vaultId>/calendar`.
+ */
+export interface VirtualViewComponentProps {
+  vaultId: string;
+  vault: NoteVaultInfo | null;
+  entries: readonly DocFileEntry[];
+  vaultConfig: VaultConfigResponse | null;
+  /** Monotonically incremented when vault files or config change over SSE. */
+  refreshNonce: number;
+  onVaultConfigUpdated?: (next: VaultConfigResponse) => void;
+  onNavigateNote: (targetPath: string, heading?: string) => void;
+  onRefreshTree?: () => Promise<void>;
+  onApiError: (error: unknown) => void;
+}
+
+export interface VirtualViewRegistration {
+  id: string;
+  label: string;
+  /** Virtual segment after `#/notes/<vaultId>/` (e.g. `'calendar'`). */
+  virtualPath: string;
+  loader: () => Promise<{ default: ComponentType<VirtualViewComponentProps> }>;
+  component?: ComponentType<VirtualViewComponentProps>;
+}
+
 export interface NoteFormatVersionSpec {
   formatId: string;
   /** Frontmatter key prefix (e.g. `'pa-dashboard'` reads `pa-dashboard` and `pa-dashboard-min`). */
@@ -130,6 +156,7 @@ function normalizeExt(ext: string): string {
 export class NoteViewRegistry {
   private readonly noteViews = new Map<string, NoteViewRegistration>();
   private readonly blockViews = new Map<string, BlockViewRegistration>();
+  private readonly virtualViews = new Map<string, VirtualViewRegistration>();
   private readonly lazyNoteCache = new WeakMap<
     NoteViewRegistration,
     LazyExoticComponent<ComponentType<NoteViewComponentProps>>
@@ -137,6 +164,10 @@ export class NoteViewRegistry {
   private readonly lazyBlockCache = new WeakMap<
     BlockViewRegistration,
     LazyExoticComponent<ComponentType<BlockViewComponentProps>>
+  >();
+  private readonly lazyVirtualCache = new WeakMap<
+    VirtualViewRegistration,
+    LazyExoticComponent<ComponentType<VirtualViewComponentProps>>
   >();
 
   registerNoteView(registration: NoteViewRegistration): () => void {
@@ -157,12 +188,51 @@ export class NoteViewRegistry {
     };
   }
 
+  registerVirtualView(registration: VirtualViewRegistration): () => void {
+    this.virtualViews.set(registration.id, registration);
+    return () => {
+      if (this.virtualViews.get(registration.id) === registration) {
+        this.virtualViews.delete(registration.id);
+      }
+    };
+  }
+
   listNoteViews(): NoteViewRegistration[] {
     return [...this.noteViews.values()];
   }
 
   listBlockViews(): BlockViewRegistration[] {
     return [...this.blockViews.values()];
+  }
+
+  listVirtualViews(): VirtualViewRegistration[] {
+    return [...this.virtualViews.values()];
+  }
+
+  /** Resolves a registered virtual vault view matching `notePath` (e.g. `'calendar'`). */
+  matchVirtualView(notePath: string | undefined | null): VirtualViewRegistration | null {
+    const norm = (notePath ?? '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+    if (!norm) return null;
+    for (const reg of this.virtualViews.values()) {
+      if (reg.virtualPath.trim().toLowerCase() === norm) {
+        return reg;
+      }
+    }
+    return null;
+  }
+
+  getVirtualComponent(
+    reg: VirtualViewRegistration,
+  ):
+    | ComponentType<VirtualViewComponentProps>
+    | LazyExoticComponent<ComponentType<VirtualViewComponentProps>> {
+    if (reg.component) return reg.component;
+    let cached = this.lazyVirtualCache.get(reg);
+    if (!cached) {
+      cached = lazy(reg.loader);
+      this.lazyVirtualCache.set(reg, cached);
+    }
+    return cached;
   }
 
   /** True when any registered extension view claims `filePath` (e.g. `.canvas`, `.excalidraw`). */

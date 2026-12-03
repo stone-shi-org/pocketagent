@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CALENDAR_VIRTUAL_PATH,
   chatDotState,
   createNewKanbanBoardMarkdown,
   plannerChatDotState,
@@ -39,6 +40,7 @@ import { NotesRightDock, type NotesRightDockTab } from '../components/NotesRight
 import {
   NoteReadContent,
   RegisteredNoteViewHost,
+  RegisteredVirtualViewHost,
   VaultConfigStatusBanner,
 } from '../components/NoteViewHost.js';
 import { VaultActionsMenu } from '../components/VaultActionsMenu.js';
@@ -295,6 +297,7 @@ export function NotesVaultPage({
   const [noteError, setNoteError] = useState<string | null>(null);
   const [mode, setMode] = useState<NoteViewMode>('read');
   const [customViewBypass, setCustomViewBypass] = useState(false);
+  const [virtualRefreshNonce, setVirtualRefreshNonce] = useState(0);
   const [vaultConfig, setVaultConfig] = useState<VaultConfigResponse | null>(null);
   const [propertiesOpen, setPropertiesOpen] = useState(true);
 
@@ -507,7 +510,7 @@ export function NotesVaultPage({
 
   const loadBacklinks = useCallback(
     async (targetPath: string | null) => {
-      if (!targetPath) {
+      if (!targetPath || defaultNoteViewRegistry.matchVirtualView(targetPath)) {
         setBacklinks(null);
         setBacklinksError(null);
         setLoadingBacklinks(false);
@@ -733,6 +736,18 @@ export function NotesVaultPage({
       setDeletedNotice(null);
       setCustomViewBypass(false);
       activePathRef.current = targetPath;
+
+      if (defaultNoteViewRegistry.matchVirtualView(targetPath)) {
+        setDoc(null);
+        setAttachmentPreview(null);
+        versionRef.current = null;
+        savedContentRef.current = '';
+        draftRef.current = '';
+        setDraft('');
+        setSaveState('saved');
+        setLoadingNote(false);
+        return;
+      }
 
       if (isEditableNotePath(targetPath)) {
         setAttachmentPreview(null);
@@ -1077,12 +1092,14 @@ export function NotesVaultPage({
 
           case 'refresh_config':
             void loadVaultConfig();
+            setVirtualRefreshNonce((n) => n + 1);
             break;
 
           case 'refresh_tree':
             scheduleTreeRefresh();
             scheduleBacklinksRefresh();
             void refreshIcons();
+            setVirtualRefreshNonce((n) => n + 1);
             break;
 
           case 'refresh_embed':
@@ -1161,6 +1178,7 @@ export function NotesVaultPage({
             scheduleTreeRefresh();
             scheduleBacklinksRefresh();
             void syncActiveNoteWithDisk();
+            setVirtualRefreshNonce((n) => n + 1);
             break;
         }
       }
@@ -2703,7 +2721,12 @@ export function NotesVaultPage({
     [api, endpoint.id, handleDraftChange, iconPickerTarget, iconsData?.frontmatterFields, refreshIcons, reloadActiveNoteInPlace, vaultId],
   );
 
-  const showDesktopDockedBacklinks = isDesktop && Boolean(notePath) && !loadingNote && backlinksOpen;
+  const matchedVirtualView = useMemo(
+    () => (notePath ? defaultNoteViewRegistry.matchVirtualView(notePath) : null),
+    [notePath],
+  );
+  const showDesktopDockedBacklinks =
+    isDesktop && Boolean(notePath) && !matchedVirtualView && !loadingNote && backlinksOpen;
   const rightDockOpen = showDesktopDockedOutline || showDesktopDockedBacklinks;
   const rightDockWidth = rightDockOpen ? outlinePref.width : 0;
 
@@ -2747,28 +2770,44 @@ export function NotesVaultPage({
         )}
 
         <div className="notes-topbar-title">
-          {notePath && (
-            <button
-              type="button"
-              className="notes-header-icon-btn"
-              onClick={handleOpenCurrentNoteIconPicker}
-              title={iconsData?.icons[notePath] ? `Change icon (${iconsData.icons[notePath]!.icon})` : 'Add icon to note'}
-              aria-label="Change note icon"
-            >
-              <VaultIcon
-                icon={iconsData?.icons[notePath]}
-                svgs={iconsData?.svgs}
-                fallback={isImagePath(notePath) ? 'attach' : 'file'}
-                size={16}
-              />
-            </button>
-          )}
-          {!isDesktop && notePath ? (
-            <strong title={notePath}>{notePath.split('/').pop() ?? notePath}</strong>
+          {matchedVirtualView ? (
+            <>
+              <Icon name="calendar" size={16} />
+              {!isDesktop ? (
+                <strong>{matchedVirtualView.label}</strong>
+              ) : (
+                <>
+                  <strong>{vault?.name ?? 'Notes'}</strong>
+                  <span className="notes-topbar-path">{matchedVirtualView.label}</span>
+                </>
+              )}
+            </>
           ) : (
             <>
-              <strong>{vault?.name ?? 'Notes'}</strong>
-              {notePath && <span className="notes-topbar-path">{notePath}</span>}
+              {notePath && (
+                <button
+                  type="button"
+                  className="notes-header-icon-btn"
+                  onClick={handleOpenCurrentNoteIconPicker}
+                  title={iconsData?.icons[notePath] ? `Change icon (${iconsData.icons[notePath]!.icon})` : 'Add icon to note'}
+                  aria-label="Change note icon"
+                >
+                  <VaultIcon
+                    icon={iconsData?.icons[notePath]}
+                    svgs={iconsData?.svgs}
+                    fallback={isImagePath(notePath) ? 'attach' : 'file'}
+                    size={16}
+                  />
+                </button>
+              )}
+              {!isDesktop && notePath ? (
+                <strong title={notePath}>{notePath.split('/').pop() ?? notePath}</strong>
+              ) : (
+                <>
+                  <strong>{vault?.name ?? 'Notes'}</strong>
+                  {notePath && <span className="notes-topbar-path">{notePath}</span>}
+                </>
+              )}
             </>
           )}
         </div>
@@ -3287,6 +3326,16 @@ export function NotesVaultPage({
                   </button>
                 </div>
 
+                <button
+                  type="button"
+                  className={`vault-virtual-entry phone${notePath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
+                  data-virtual-entry="calendar"
+                  onClick={() => void handleNavigateFile(CALENDAR_VIRTUAL_PATH)}
+                >
+                  <Icon name="calendar" size={15} className="vault-virtual-entry-icon" />
+                  <span>Calendar</span>
+                </button>
+
                 {sidebarTab === 'tags' ? (
                   <VaultTagsView
                     tags={vaultTags}
@@ -3498,7 +3547,26 @@ export function NotesVaultPage({
               </div>
             )}
 
-            {loadingNote ? (
+            {matchedVirtualView ? (
+              <RegisteredVirtualViewHost
+                registry={defaultNoteViewRegistry}
+                registration={matchedVirtualView}
+                viewProps={{
+                  vaultId,
+                  vault,
+                  entries,
+                  vaultConfig,
+                  refreshNonce: virtualRefreshNonce,
+                  onVaultConfigUpdated: setVaultConfig,
+                  onNavigateNote: (target, heading) => void handleNavigateFile(target, heading),
+                  onRefreshTree: async () => {
+                    await loadTree();
+                    emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+                  },
+                  onApiError,
+                }}
+              />
+            ) : loadingNote ? (
               <div className="spinner">Loading note…</div>
             ) : !notePath ? (
               <div className="notes-empty-pane">

@@ -1,4 +1,4 @@
-import { KANBAN_FRONTMATTER_KEY } from '@pocketagent/protocol';
+import { CALENDAR_VIRTUAL_PATH, KANBAN_FRONTMATTER_KEY } from '@pocketagent/protocol';
 import { defaultNoteViewRegistry } from './view-registry.js';
 
 /**
@@ -29,6 +29,15 @@ export function registerBuiltInNoteViews(): void {
       },
     },
     loader: () => import('../components/KanbanBoardView.js'),
+  });
+
+  // PA-207: Calendar (year/month/week/day) & Day Planner timeline virtual view
+  // (`#/notes/<vaultId>/calendar`). No new data format; view over existing vault files.
+  defaultNoteViewRegistry.registerVirtualView({
+    id: 'calendar',
+    label: 'Calendar',
+    virtualPath: CALENDAR_VIRTUAL_PATH,
+    loader: () => import('../components/CalendarView.js'),
   });
 }
 

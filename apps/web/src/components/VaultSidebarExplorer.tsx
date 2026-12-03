@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  CALENDAR_VIRTUAL_PATH,
   createNewKanbanBoardMarkdown,
   type DocFileEntry,
   type DocTrashEntry,
@@ -488,6 +489,16 @@ export function VaultSidebarExplorer({
       )}
 
       <div className="vault-sidebar-explorer-body">
+        <button
+          type="button"
+          className={`vault-virtual-entry${selectedPath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
+          data-virtual-entry="calendar"
+          aria-current={selectedPath === CALENDAR_VIRTUAL_PATH ? 'page' : undefined}
+          onClick={() => onSelectNote(CALENDAR_VIRTUAL_PATH)}
+        >
+          <Icon name="calendar" size={14} className="vault-virtual-entry-icon" />
+          <span>Calendar</span>
+        </button>
         {loadingTree ? (
           <div className="vault-sidebar-loading">Loading files…</div>
         ) : tab === 'tags' ? (

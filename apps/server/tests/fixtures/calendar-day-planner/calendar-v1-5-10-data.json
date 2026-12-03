@@ -1,0 +1,10 @@
+{
+  "wordsPerDot": 250,
+  "weekStart": "monday",
+  "shouldConfirmBeforeCreate": false,
+  "showWeeklyNote": true,
+  "weeklyNoteFormat": "gggg-[W]ww",
+  "weeklyNoteTemplate": "Templates/Weekly",
+  "weeklyNoteFolder": "Weekly",
+  "localeOverride": "system-default"
+}

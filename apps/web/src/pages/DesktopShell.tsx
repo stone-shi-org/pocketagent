@@ -1,5 +1,10 @@
 import { loadLiveOnly, saveLiveOnly } from '../hosts/tree-pref.js';
-import { chatDotState, plannerChatDotState, type ChatDotState } from '@pocketagent/protocol';
+import {
+  CALENDAR_VIRTUAL_PATH,
+  chatDotState,
+  plannerChatDotState,
+  type ChatDotState,
+} from '@pocketagent/protocol';
 import { Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { Route } from '../hooks/useHashRoute.js';
 import { NewSessionDialog } from '../components/NewSessionDialog.js';
@@ -752,15 +757,18 @@ export function DesktopShell({
       const vaultInfo = fleet.vaultsFor(tab.hostId).find((v) => v.id === vaultId);
       const vaultTitle = vaultInfo?.name ?? vaultId;
       const notePath = tab.route.notePath;
+      const isCalendar = notePath === CALENDAR_VIRTUAL_PATH;
       const cachedIcons = getCachedVaultIcons(tab.hostId, vaultId);
-      const noteIcon = notePath ? (cachedIcons?.icons[notePath] ?? null) : null;
+      const noteIcon = notePath && !isCalendar ? (cachedIcons?.icons[notePath] ?? null) : null;
       return {
         id: tab.id,
-        title: `Notes · ${vaultTitle}`,
+        title: isCalendar ? `Calendar · ${vaultTitle}` : `Notes · ${vaultTitle}`,
         status: null,
         preview: tab.preview ?? false,
         hostLabel: hostLabelFor(tab.hostId),
-        icon: noteIcon ? (
+        icon: isCalendar ? (
+          <Icon name="calendar" size={14} className="tab-icon" />
+        ) : noteIcon ? (
           <VaultIcon
             icon={noteIcon}
             svgs={cachedIcons?.svgs}

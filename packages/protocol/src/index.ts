@@ -25,6 +25,7 @@ export * from './notes-icons.js';
 export * from './notes-kanban.js';
 export * from './notes-tasks.js';
 export * from './notes-daily.js';
+export * from './notes-calendar.js';
 export * from './gemini-live.js';
 export * from './planner-memory.js';
 export * from './mcp-registry.js';
