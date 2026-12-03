@@ -422,9 +422,10 @@ export const ReviewLoopLedger = z.object({
 export type ReviewLoopLedger = z.infer<typeof ReviewLoopLedger>;
 
 /** PA-200: Default Jira field id linking child tickets to an Epic. */
-export const DEFAULT_EPIC_LINK_FIELD_ID = 'parent';
-/** PA-200: Validated Jira epic-link field identifier (`parent` or `customfield_<digits>`). */
-export const EPIC_LINK_FIELD_ID_RE = /^(?:parent|customfield_\d+)$/;
+/** PA-200: Default Jira field id linking children to an epic (works on both Server/DC and Cloud via `"Epic Link" = KEY OR parent = KEY`). */
+export const DEFAULT_EPIC_LINK_FIELD_ID = 'Epic Link';
+/** PA-200: Validated Jira epic-link field identifier (`Epic Link`, `parent`, or `customfield_<digits>`). */
+export const EPIC_LINK_FIELD_ID_RE = /^(?:Epic Link|parent|customfield_\d+)$/;
 /** PA-200: Maximum child tickets tracked in a single epic orchestration ledger. */
 export const MAX_EPIC_ORCHESTRATION_CHILDREN = 50;
 
@@ -477,7 +478,7 @@ export const JiraEpicOrchestrationConfig = z.object({
     .min(1)
     .max(64)
     .regex(EPIC_LINK_FIELD_ID_RE, {
-      message: 'Use a valid Jira field id (e.g. parent or customfield_10108).',
+      message: 'Use "Epic Link", "parent", or "customfield_<digits>" (e.g. customfield_10108).',
     })
     .default(DEFAULT_EPIC_LINK_FIELD_ID),
   /** Optional custom epic orchestrator prompt template. */

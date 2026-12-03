@@ -89,6 +89,7 @@ import {
   ORCHESTRATOR_ALLOWED_JIRA_MUTATING_TOOLS,
   captureGitTreeSnapshot,
   extractCreatedCommentId,
+  extractStatusNameFromMcpResult,
   hasImplementationApproval,
   hasJiraLabel,
   indicatesInReviewTransition,
@@ -110,10 +111,14 @@ const FINISHED_DEP_STATES: ReadonlySet<EpicChildStateRow> = new Set([
 
 const DONE_STATUS_NAMES: ReadonlySet<string> = new Set(['done', 'closed', 'resolved']);
 
-/** Child states a model may specify when initially registering a new child in `setPlan`. */
+/**
+ * Child states a model may specify when initially registering a new child in
+ * `setPlan`. Deliberately excludes `skipped_done`: ONLY the server may mark a
+ * child `skipped_done` from an observed Jira Done status during prefetch so
+ * the model can never drop a pending blocker and re-add it as `skipped_done`.
+ */
 const PLAN_INITIAL_ALLOWED_STATES: ReadonlySet<EpicChildStateRow> = new Set([
   'pending',
-  'skipped_done',
   'skipped_agent_ready',
 ]);
 
@@ -421,35 +426,49 @@ async function detectCommitsForChild(
   }
 }
 
+export interface ParsedJiraBlockerLink {
+  key: string;
+  isDone: boolean;
+}
+
 export interface ParsedJiraChild {
   childKey: string;
   summary: string | null;
   labels: string[];
   dependsOn: string[];
+  dependsOnDetails: ParsedJiraBlockerLink[];
   isDone: boolean;
 }
 
 export type EpicPrefetchResult =
-  | { mode: 'verified'; childrenCount: number; dispatchableCount: number }
-  | { mode: 'empty'; reason: string }
+  | {
+      mode: 'verified';
+      childrenCount: number;
+      dispatchableCount: number;
+      externallyBlocked: Array<{ childKey: string; blockers: string[] }>;
+    }
+  | { mode: 'empty_error'; reason: string }
   | { mode: 'unverified'; reason: string }
   | { mode: 'truncated_error'; reason: string };
 
 /**
  * Build the Jira JQL query to list an epic's children from a validated epic key
- * and validated `epicLinkFieldId` (`parent` or `customfield_<digits>`).
+ * and validated `epicLinkFieldId` (`Epic Link`, `parent`, or `customfield_<digits>`).
  *
- * On Jira Server/DC (such as jira.local), `customfield_10108` is queried in JQL
- * as `cf[10108] = KEY OR parent = KEY` (passing `customfield_10108 = KEY`
- * directly fails JQL validation). On Jira Cloud/next-gen where `epicLinkFieldId`
- * is `parent`, we query `parent = KEY` alone so instances without an Epic Link
- * field do not error.
+ * - Default (`Epic Link`): `"Epic Link" = KEY OR parent = KEY` (works on Jira
+ *   Server/DC instances such as jira.local as well as hybrid setups).
+ * - `parent`: `parent = KEY` (for Jira Cloud instances without an Epic Link field).
+ * - `customfield_<N>`: `cf[<N>] = KEY OR parent = KEY` (Jira JQL requires `cf[N]`
+ *   syntax rather than `customfield_N`).
  */
 export function buildEpicChildrenJql(epicKey: string, epicLinkFieldId: string): string | null {
   const key = epicKey.trim().toUpperCase();
-  const fieldId = epicLinkFieldId.trim();
+  const fieldId = epicLinkFieldId.trim() || DEFAULT_EPIC_LINK_FIELD_ID;
   if (!JIRA_ISSUE_KEY_RE.test(key)) return null;
   if (!EPIC_LINK_FIELD_ID_RE.test(fieldId)) return null;
+  if (fieldId === 'Epic Link') {
+    return `"Epic Link" = ${key} OR parent = ${key}`;
+  }
   if (fieldId === 'parent') {
     return `parent = ${key}`;
   }
@@ -549,7 +568,7 @@ export function parseJiraSearchPage(
         : Array.isArray(rec['issue_links'])
           ? rec['issue_links']
           : [];
-    const dependsOnSet = new Set<string>();
+    const dependsOnMap = new Map<string, boolean>();
     for (const link of rawLinks as unknown[]) {
       const linkRec = asRecord(link);
       const linkType = asRecord(linkRec['type']);
@@ -562,18 +581,28 @@ export function parseJiraSearchPage(
       const inwardKey = str(inwardIssue['key']).trim().toUpperCase();
       const outwardKey = str(outwardIssue['key']).trim().toUpperCase();
       if (inwardKey && JIRA_ISSUE_KEY_RE.test(inwardKey) && inwardKey !== key && /blocked\s+by/.test(inwardLabel)) {
-        dependsOnSet.add(inwardKey);
+        const linkedFields = asRecord(inwardIssue['fields']);
+        const linkedStatus = linkedFields['status'] ?? inwardIssue['status'];
+        const linkedDone = linkedStatus !== undefined ? isJiraStatusDone(linkedStatus) : false;
+        dependsOnMap.set(inwardKey, (dependsOnMap.get(inwardKey) ?? false) || linkedDone);
       }
       if (outwardKey && JIRA_ISSUE_KEY_RE.test(outwardKey) && outwardKey !== key && /blocked\s+by/.test(outwardLabel)) {
-        dependsOnSet.add(outwardKey);
+        const linkedFields = asRecord(outwardIssue['fields']);
+        const linkedStatus = linkedFields['status'] ?? outwardIssue['status'];
+        const linkedDone = linkedStatus !== undefined ? isJiraStatusDone(linkedStatus) : false;
+        dependsOnMap.set(outwardKey, (dependsOnMap.get(outwardKey) ?? false) || linkedDone);
       }
     }
 
+    const dependsOnDetails: ParsedJiraBlockerLink[] = [...dependsOnMap.entries()].map(
+      ([depKey, depDone]) => ({ key: depKey, isDone: depDone }),
+    );
     children.push({
       childKey: key,
       summary,
       labels,
-      dependsOn: [...dependsOnSet],
+      dependsOn: dependsOnDetails.map((d) => d.key),
+      dependsOnDetails,
       isDone,
     });
   }
@@ -650,6 +679,7 @@ export function buildEpicOrchestratorPrompt(args: {
   jiraVerified?: boolean;
   prefetchedChildrenCount?: number;
   prefetchNote?: string | null;
+  externallyBlocked?: ReadonlyArray<{ childKey: string; blockers: string[] }>;
 }): { text: string; truncated: boolean } {
   const nonce = crypto.randomBytes(8).toString('hex');
   const extra = {
@@ -683,16 +713,33 @@ export function buildEpicOrchestratorPrompt(args: {
       : ['  (none configured)'];
 
   const epicLinkFieldId = args.epicConfig.epicLinkFieldId?.trim() || DEFAULT_EPIC_LINK_FIELD_ID;
-  const childrenJql = buildEpicChildrenJql(args.epicKey, epicLinkFieldId) ?? `parent = ${args.epicKey}`;
+  const childrenJql =
+    buildEpicChildrenJql(args.epicKey, epicLinkFieldId) ??
+    `"Epic Link" = ${args.epicKey} OR parent = ${args.epicKey}`;
+  const fencedPrefetchNote = (() => {
+    const raw = args.prefetchNote?.trim();
+    if (!raw) return 'server-side Jira prefetch was unavailable';
+    const noteNonce = crypto.randomBytes(8).toString('hex');
+    const cleaned = sanitizeUntrustedText(raw)
+      .replaceAll(`<<<END ${noteNonce}>>>`, '')
+      .replaceAll('<<<UNTRUSTED ', '')
+      .slice(0, 400);
+    return `<<<UNTRUSTED prefetch.note ${noteNonce}>>>\n${cleaned}\n<<<END ${noteNonce}>>>`;
+  })();
   const prefetchStatusLine = args.jiraVerified
     ? `- Child ledger mode: VERIFIED (${args.prefetchedChildrenCount ?? 0} children prefetched directly from Jira by the server; do NOT call \`update_epic_ledger({ setPlan })\` — read \`get_epic_ledger\` and dispatch ready pending children directly).`
-    : `- Child ledger mode: UNVERIFIED fallback (${args.prefetchNote ?? 'server-side Jira prefetch was unavailable'}). List children with JQL \`${childrenJql}\` and call \`update_epic_ledger({ setPlan })\` before dispatching children.`;
+    : `- Child ledger mode: UNVERIFIED fallback (Jira write tools are scoped to epic \`${args.epicKey}\` only, not unconfirmed model-supplied children). List children with JQL \`${childrenJql}\` and call \`update_epic_ledger({ setPlan })\` before dispatching children. Reason:\n${fencedPrefetchNote}`;
+  const externalBlockLine =
+    args.externallyBlocked && args.externallyBlocked.length > 0
+      ? `- Externally blocked children (open blockers outside ${args.epicKey}; do NOT dispatch them — report on the child and epic, and continue with independent children): ${args.externallyBlocked.map((b) => `${b.childKey} (by ${b.blockers.join(', ')})`).join('; ')}`
+      : null;
   const lines = [
     '## Server-Prepared Epic Orchestration Context (Authoritative)',
     `- Epic key: \`${args.epicKey}\``,
     `- Epic worktree path: \`${args.worktreeCwd}\` (branch: \`${args.branchName}\`)`,
     `- Epic Link field id: \`${epicLinkFieldId}\` (JQL: \`${childrenJql}\`)`,
     prefetchStatusLine,
+    ...(externalBlockLine ? [externalBlockLine] : []),
     `- Default worker: \`${workerLabel}\``,
     `- Epic-wide review loop (\`${args.epicConfig.reviewTriggerLabel || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL}\`): ${
       args.reviewEnabled
@@ -994,6 +1041,25 @@ export class EpicOrchestrationService {
     }
   }
 
+  /**
+   * Synchronize `current_labels_json` for a live epic orchestration from an
+   * inbound non-echo human Jira delivery BEFORE webhook label filters run, so
+   * removing `agent-ready` or an approval label never leaves stale labels in
+   * the ledger (mirrors PA-198 Round 3).
+   */
+  syncObservedLabelsForLiveEpic(
+    webhookId: string,
+    epicKey: string,
+    labels: readonly string[],
+  ): void {
+    const epic = readEpicOrchestration(this.db, webhookId, epicKey);
+    if (!epic || !this.isOrchestrationLive(epic)) return;
+    updateEpicOrchestration(this.db, epic.id, {
+      current_labels_json: JSON.stringify(labels),
+      updated_at: this.now(),
+    });
+  }
+
   resolveEffectiveCodingModel(agentId: string, explicitModel: string | null | undefined): string | null {
     const trimmed = explicitModel?.trim();
     if (trimmed) return trimmed;
@@ -1202,18 +1268,19 @@ export class EpicOrchestrationService {
       return { mode: 'unverified', reason: 'Epic orchestration row no longer exists.' };
     }
 
-    const markUnverified = (reason: string): EpicPrefetchResult => {
+    const markUnverified = (rawReason: string): EpicPrefetchResult => {
+      const safeReason = sanitizeUntrustedText(rawReason).trim().slice(0, 320);
       updateEpicOrchestration(this.db, epic.id, {
         jira_verified: 0,
         prefetch_mode: 'unverified',
-        prefetch_note: reason,
+        prefetch_note: safeReason,
         updated_at: this.now(),
       });
       this.deps.logger?.warn(
-        { epicKey: args.epicKey, orchestrationId: epic.id, reason },
+        { epicKey: args.epicKey, orchestrationId: epic.id, reason: safeReason },
         'epic orchestration server-side Jira prefetch unavailable; falling back to unverified model-supplied plan',
       );
-      return { mode: 'unverified', reason };
+      return { mode: 'unverified', reason: safeReason };
     };
 
     const mcp = this.deps.mcpRegistry;
@@ -1319,37 +1386,80 @@ export class EpicOrchestrationService {
 
       const now = this.now();
       if (collectedByKey.size === 0) {
-        const reason = `Epic ${args.epicKey} has no child issues in Jira (JQL: ${jql}); nothing to dispatch.`;
+        // An approved epic returning 0 children is almost certainly a
+        // misconfigured epicLinkFieldId (e.g. `parent` on Jira Server/DC) or
+        // unlinked children — fail loudly with the JQL instead of succeeding empty.
+        const reason =
+          `Epic ${args.epicKey} returned 0 child issues from Jira (JQL: ${jql}). ` +
+          'Check epicLinkFieldId (default "Epic Link", or "customfield_<id>" on Jira Server/DC) or link child tickets to the epic.';
         updateEpicOrchestration(this.db, epic.id, {
           plan_locked: 1,
           jira_verified: 1,
           prefetch_mode: 'empty',
           prefetch_note: reason,
-          state: 'completed',
+          state: 'failed',
+          error: reason,
           active_child_key: null,
           updated_at: now,
           finished_at: now,
         });
         markEpicEchoKeysSettled(this.db, epic.id, now);
-        return { mode: 'empty', reason };
+        this.deps.logger?.warn(
+          { epicKey: args.epicKey, orchestrationId: epic.id, jql },
+          'epic orchestration failed: Jira search returned 0 child issues',
+        );
+        return { mode: 'empty_error', reason };
       }
 
       const sorted = topologicallySortJiraChildren([...collectedByKey.values()]);
+      const inEpicKeys = new Set(sorted.map((c) => c.childKey));
+      const externallyBlocked: Array<{ childKey: string; blockers: string[] }> = [];
+      let dispatchableCount = 0;
+
       for (let i = 0; i < sorted.length; i++) {
         const c = sorted[i]!;
         const hasAgentReady = hasJiraLabel(c.labels, 'agent-ready');
-        const state: EpicChildStateRow = hasAgentReady
-          ? 'skipped_agent_ready'
-          : c.isDone
-            ? 'skipped_done'
-            : 'pending';
+
+        // Partition blockers into in-epic vs outside-epic:
+        // - In-epic blockers stay in `depends_on_json`.
+        // - Outside-epic blockers that are already Done in Jira are treated as satisfied.
+        // - Open outside-epic blockers mark this child `blocked` explicitly so
+        //   it is reported on the child & epic while independent children continue.
+        const inEpicDeps: string[] = [];
+        const openExternalDeps: string[] = [];
+        for (const dep of c.dependsOnDetails) {
+          if (inEpicKeys.has(dep.key)) {
+            inEpicDeps.push(dep.key);
+          } else if (!dep.isDone) {
+            openExternalDeps.push(dep.key);
+          }
+        }
+
+        // Done takes precedence over `agent-ready` (and over external blockers)
+        // so dependents of an already-Done child are never blocked forever.
+        let state: EpicChildStateRow;
+        let childError: string | null = null;
+        if (c.isDone) {
+          state = 'skipped_done';
+        } else if (hasAgentReady) {
+          state = 'skipped_agent_ready';
+          childError = 'Skipped: child carries agent-ready label (server-observed from Jira).';
+        } else if (openExternalDeps.length > 0) {
+          state = 'blocked';
+          childError = `Blocked externally by ${openExternalDeps.join(', ')} (open outside epic ${args.epicKey}).`;
+          externallyBlocked.push({ childKey: c.childKey, blockers: openExternalDeps });
+        } else {
+          state = 'pending';
+          dispatchableCount++;
+        }
+
         upsertEpicOrchestrationChild(this.db, {
           id: crypto.randomUUID(),
           orchestration_id: epic.id,
           child_key: c.childKey,
           ordinal: i,
           summary: c.summary,
-          depends_on_json: JSON.stringify(c.dependsOn),
+          depends_on_json: JSON.stringify(inEpicDeps),
           labels_json: JSON.stringify(c.labels),
           state,
           worker_session_id: null,
@@ -1359,18 +1469,13 @@ export class EpicOrchestrationService {
           last_verdict: null,
           commits_json: '[]',
           pending_approval: 0,
-          error: hasAgentReady
-            ? 'Skipped: child carries agent-ready label (server-observed from Jira).'
-            : null,
+          error: childError,
           created_at: now,
           updated_at: now,
         });
         upsertEpicEchoKey(this.db, epic.id, c.childKey, null);
       }
 
-      const dispatchableCount = sorted.filter(
-        (c) => !c.isDone && !hasJiraLabel(c.labels, 'agent-ready'),
-      ).length;
       const scaledMaxActions = epicOrchestrationActionBudget(
         Math.max(1, dispatchableCount),
         epic.max_rounds,
@@ -1389,6 +1494,7 @@ export class EpicOrchestrationService {
         mode: 'verified',
         childrenCount: sorted.length,
         dispatchableCount,
+        externallyBlocked,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1533,7 +1639,7 @@ export class EpicOrchestrationService {
             ok: false,
             error:
               `Refusing: new child "${key}" cannot be initialized in state "${entry.state}". ` +
-              'Initial plan states may only be "pending", "skipped_done", or "skipped_agent_ready".',
+              'Initial plan states may only be "pending" or "skipped_agent_ready" ("skipped_done" is server-only from observed Jira Done status).',
           };
         }
         seen.add(key);
@@ -1712,6 +1818,17 @@ export class EpicOrchestrationService {
               error: `Refusing: child ${childKey} failed and cannot be flipped to "${upd.state}" by the model.`,
             };
           }
+          if (
+            epic.jira_verified === 1 &&
+            existing.state === 'blocked' &&
+            existing.worker_session_id === null &&
+            upd.state !== 'blocked'
+          ) {
+            return {
+              ok: false,
+              error: `Refusing: child ${childKey} is externally blocked (server-observed from Jira) and cannot be flipped to "${upd.state}" by the model.`,
+            };
+          }
           if (upd.state === 'complete' || upd.state === 'needs_changes') {
             if (!existing.worker_session_id || !WORKER_FINISHED_STATES.has(existing.state)) {
               return {
@@ -1809,6 +1926,15 @@ export class EpicOrchestrationService {
       return { allowed: true };
     }
 
+    if (!isLiveEpicOrchestrationState(epic.state)) {
+      return {
+        allowed: false,
+        message:
+          `Refusing: epic orchestration for ${epic.epic_key} is already in terminal state "${epic.state}" ` +
+          'and may not execute further mutating Jira MCP calls.',
+      };
+    }
+
     const resolved = params.resolved;
     if (!resolved) {
       return {
@@ -1861,8 +1987,12 @@ export class EpicOrchestrationService {
     const issueKeyRaw = typeof inner['issue_key'] === 'string' ? inner['issue_key'].trim() : '';
     const targetKey = issueKeyRaw.toUpperCase();
     const isEpicTarget = targetKey !== '' && targetKey === epic.epic_key.toUpperCase();
+    // In unverified mode (`jira_verified === 0`), child keys came from the model
+    // rather than Jira — scope mutating Jira calls strictly to `epic.epic_key`
+    // so an untrusted model plan can never comment on, transition, or relabel
+    // arbitrary tickets in the project.
     const childRow =
-      !isEpicTarget && targetKey !== ''
+      !isEpicTarget && targetKey !== '' && epic.jira_verified === 1
         ? readEpicOrchestrationChild(this.db, epic.id, targetKey)
         : null;
 
@@ -1870,13 +2000,16 @@ export class EpicOrchestrationService {
       return {
         allowed: false,
         message:
-          `Refusing: ${resolved.tool.name} in this epic orchestration may only target epic "${epic.epic_key}" ` +
-          `or one of its registered child tickets, not "${issueKeyRaw || '(missing issue_key)'}".`,
+          epic.jira_verified === 0
+            ? `Refusing: ${resolved.tool.name} in unverified epic orchestration mode may only target epic "${epic.epic_key}" ` +
+              `(not unconfirmed key "${issueKeyRaw || '(missing issue_key)'}").`
+            : `Refusing: ${resolved.tool.name} in this epic orchestration may only target epic "${epic.epic_key}" ` +
+              `or one of its server-verified child tickets, not "${issueKeyRaw || '(missing issue_key)'}".`,
       };
     }
 
     if (toolLower === 'jira_add_comment') {
-      const allowedKeys = new Set(['issue_key', 'body', 'comment', 'public', 'visibility']);
+      const allowedKeys = new Set(['issue_key', 'body', 'public', 'visibility']);
       for (const key of Object.keys(inner)) {
         if (!allowedKeys.has(key)) {
           return {
@@ -1886,7 +2019,7 @@ export class EpicOrchestrationService {
         }
       }
     } else if (toolLower === 'jira_edit_comment') {
-      const allowedKeys = new Set(['issue_key', 'comment_id', 'body', 'comment', 'visibility']);
+      const allowedKeys = new Set(['issue_key', 'comment_id', 'body', 'visibility']);
       for (const key of Object.keys(inner)) {
         if (!allowedKeys.has(key)) {
           return {
@@ -1906,14 +2039,14 @@ export class EpicOrchestrationService {
         };
       }
     } else if (toolLower === 'jira_transition_issue') {
-      const allowedKeys = new Set(['issue_key', 'transition_id', 'transition', 'status', 'comment']);
+      const allowedKeys = new Set(['issue_key', 'transition_id', 'comment']);
       for (const key of Object.keys(inner)) {
         if (!allowedKeys.has(key)) {
           return {
             allowed: false,
             message:
               `Refusing: jira_transition_issue parameter "${key}" is not allowed in an epic orchestration chat ` +
-              '(status transition and optional comment only; fields/update_data are forbidden).',
+              '(transition_id and optional comment only; fields/update_data are forbidden).',
           };
         }
       }
@@ -1928,7 +2061,6 @@ export class EpicOrchestrationService {
       const allowedTopKeys = new Set([
         'issue_key',
         'fields',
-        'labels',
         'comment',
         'comment_visibility',
         'transition',
@@ -1939,7 +2071,7 @@ export class EpicOrchestrationService {
           return {
             allowed: false,
             message:
-              `Refusing: jira_update_issue parameter "${key}" is not allowed in an epic orchestration chat (labels, comment, and transition only).`,
+              `Refusing: jira_update_issue parameter "${key}" is not allowed in an epic orchestration chat (fields.labels, comment, and transition only).`,
           };
         }
       }
@@ -1951,17 +2083,25 @@ export class EpicOrchestrationService {
         const triggerLabel = (
           cfg?.reviewTriggerLabel?.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL
         ).toLowerCase();
-        const protectedLabels = new Set<string>([
-          ...APPROVAL_LABELS,
-          'agent-ready',
-          triggerLabel,
-        ]);
+        const protectedLabels = new Set<string>([...APPROVAL_LABELS, triggerLabel]);
+        // Only server-observed labels are trusted: webhook payload / live sync
+        // for the epic, and server-prefetched Jira labels for verified children.
         const currentLabelsRaw = isEpicTarget
           ? parseJsonStringArray(epic.current_labels_json)
           : parseJsonStringArray(childRow?.labels_json);
         const currentLabelsLower = new Set(currentLabelsRaw.map((l) => l.trim().toLowerCase()));
         for (const proposed of parsedLabels.labels) {
           const norm = proposed.trim().toLowerCase();
+          // Unconditionally refuse `agent-ready`: the orchestrator only ever
+          // removes `agent-ready` and must never set or re-add it.
+          if (norm === 'agent-ready') {
+            return {
+              allowed: false,
+              message:
+                'Refusing: jira_update_issue in an epic orchestration chat may never include protected label "agent-ready" ' +
+                '(orchestrator may only remove agent-ready, never set or re-add it).',
+            };
+          }
           if (protectedLabels.has(norm) && !currentLabelsLower.has(norm)) {
             return {
               allowed: false,
@@ -2035,9 +2175,10 @@ export class EpicOrchestrationService {
           changed = true;
         }
         const transition = str(inner['transition']).trim();
+        const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
         if (
           transition &&
-          (indicatesInReviewTransition(transition) || indicatesInReviewTransition(params.resultContent))
+          (indicatesInReviewTransition(transition) || indicatesInReviewTransition(resultStatus))
         ) {
           patch.jira_transitioned_in_review = 1;
           changed = true;
@@ -2058,13 +2199,9 @@ export class EpicOrchestrationService {
     }
 
     if (toolLower === 'jira_transition_issue' && isEpicTarget) {
-      const target = [
-        str(inner['transition_id']),
-        str(inner['transition']),
-        str(inner['status']),
-        params.resultContent,
-      ].join(' ');
-      if (indicatesInReviewTransition(target)) {
+      const transitionArg = str(inner['transition_id']).trim();
+      const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
+      if (indicatesInReviewTransition(transitionArg) || indicatesInReviewTransition(resultStatus)) {
         updateEpicOrchestration(this.db, epic.id, {
           jira_transitioned_in_review: 1,
           updated_at: now,
@@ -2235,6 +2372,15 @@ export class EpicOrchestrationService {
         return {
           ok: false,
           error: `Refusing: child ${childKey} is already Done (skipped_done) and should not be dispatched.`,
+        };
+      }
+
+      if (child.state === 'blocked') {
+        return {
+          ok: false,
+          error:
+            `Refusing: child ${childKey} is blocked (${child.error ?? 'blocked by an open dependency'}). ` +
+            'Report the blocker on the child and epic, leave dependent children waiting, and continue with independent children.',
         };
       }
 

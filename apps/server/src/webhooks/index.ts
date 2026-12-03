@@ -986,6 +986,51 @@ export class WebhookService {
     const subjectKey = subjectKeyOf(type, facts);
     const conversationKey = hook.conversation_mode === 'per-issue' ? subjectKey : `hook:${hook.id}`;
 
+    // PA-200 (Round 3): Before `evaluateJiraFilter` can drop a human label-removal
+    // event on a live epic, check if a live epic orchestration owns `(hook.id,
+    // subjectKey)` (applying `excludeActors` echo filtering first so our own Jira
+    // writes stay filtered as echoes), sync `current_labels_json`, and forward
+    // into `planner_mailbox`.
+    if (
+      type === 'jira' &&
+      this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(
+        hook.id,
+        subjectKey,
+        deliveryId,
+      )
+    ) {
+      const filter = this.filterFor(hook) as JiraWebhookFilter;
+      const jiraFacts = facts as JiraEventFacts;
+      if ((filter.excludeActors?.length ?? 0) > 0) {
+        const activity = this.issueRunActivityFor(jiraFacts.issueKey, deliveryId);
+        const echoVerdict = evaluateJiraFilter(
+          { excludeActors: filter.excludeActors },
+          jiraFacts,
+          activity,
+        );
+        if (!echoVerdict.matched) {
+          this.closeDelivery(hook, deliveryId, 'filtered', echoVerdict.reason);
+          return accepted('filtered', deliveryId, echoVerdict.reason);
+        }
+      }
+      this.opts.epicOrchestrations.syncObservedLabelsForLiveEpic(
+        hook.id,
+        subjectKey,
+        jiraFacts.labels,
+      );
+      const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
+        hook.id,
+        subjectKey,
+        jiraFacts,
+        payload,
+      );
+      const reason = forwarded
+        ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
+        : `An epic orchestration for ${subjectKey} is already in progress.`;
+      this.closeDelivery(hook, deliveryId, 'skipped', reason);
+      return accepted('skipped', deliveryId, reason);
+    }
+
     // PA-198 (Round 3): Before `evaluateJiraFilter` can drop a human label-removal
     // event (e.g. a human removing `agent-ready` or `approve` on a webhook whose
     // filter requires `labels: ['agent-ready']`), check if a live review loop owns
@@ -1040,31 +1085,6 @@ export class WebhookService {
     if (!verdict.matched) {
       this.closeDelivery(hook, deliveryId, 'filtered', verdict.reason);
       return accepted('filtered', deliveryId, verdict.reason);
-    }
-
-    // PA-200: Check for a live (or mid-claim) epic orchestration synchronously
-    // BEFORE `await resolveDeliveryRoute` and BEFORE `capReason`, mirroring
-    // PA-198 so human comments on a live epic are never throttled under
-    // `maxConcurrent: 1` and near-simultaneous deliveries serialize cleanly.
-    if (
-      type === 'jira' &&
-      this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(
-        hook.id,
-        subjectKey,
-        deliveryId,
-      )
-    ) {
-      const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
-        hook.id,
-        subjectKey,
-        facts as JiraEventFacts,
-        payload,
-      );
-      const reason = forwarded
-        ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
-        : `An epic orchestration for ${subjectKey} is already in progress.`;
-      this.closeDelivery(hook, deliveryId, 'skipped', reason);
-      return accepted('skipped', deliveryId, reason);
     }
 
     // PA-198 / PA-200: Pre-check whether this Jira delivery qualifies for epic
@@ -2117,25 +2137,42 @@ export class WebhookService {
       return { started: false, sessionId: null, plannerChatId: chat.id, error: prefetch.reason };
     }
 
-    if (prefetch.mode === 'empty') {
+    if (prefetch.mode === 'empty_error') {
       void this.opts.plannerChats
-        .appendNotice(chat.id, 'info', prefetch.reason)
+        .appendNotice(chat.id, 'error', prefetch.reason)
         .catch(() => undefined);
       updateWebhookDelivery(this.db, deliveryId, {
         planner_chat_id: chat.id,
         cwd: run.worktreeCwd,
         skip_permissions_enabled: run.skipPermissions ? 1 : 0,
       });
-      this.settleDelivery(deliveryId, hook.id, 'succeeded', null, startedAt, prefetch.reason);
+      this.settleDelivery(deliveryId, hook.id, 'failed', prefetch.reason, startedAt);
       this.releaseTree(deliveryId);
-      return { started: true, sessionId: null, plannerChatId: chat.id, error: null };
+      return { started: false, sessionId: null, plannerChatId: chat.id, error: prefetch.reason };
     }
 
     let deliveryNote: string | null = null;
     if (prefetch.mode === 'unverified') {
-      deliveryNote = `Unverified epic orchestration mode (model-supplied child plan): ${prefetch.reason}`;
+      const noteNonce = crypto.randomBytes(8).toString('hex');
+      const fencedReason = `<<<UNTRUSTED prefetch.note ${noteNonce}>>>\n${prefetch.reason}\n<<<END ${noteNonce}>>>`;
+      deliveryNote = `Unverified epic orchestration mode (model-supplied child plan; Jira writes scoped to ${frozen.subjectKey} only): ${prefetch.reason}`;
       void this.opts.plannerChats
-        .appendNotice(chat.id, 'warn', deliveryNote)
+        .appendNotice(
+          chat.id,
+          'warn',
+          `Unverified epic orchestration mode (model-supplied child plan; Jira writes scoped to ${frozen.subjectKey} only):\n${fencedReason}`,
+        )
+        .catch(() => undefined);
+    } else if (prefetch.mode === 'verified' && prefetch.externallyBlocked.length > 0) {
+      const summary = prefetch.externallyBlocked
+        .map((b) => `${b.childKey} (blocked by ${b.blockers.join(', ')})`)
+        .join('; ');
+      void this.opts.plannerChats
+        .appendNotice(
+          chat.id,
+          'info',
+          `Externally blocked children detected on ${frozen.subjectKey}: ${summary}. They will not be dispatched; independent children will proceed.`,
+        )
         .catch(() => undefined);
     }
 
@@ -2170,6 +2207,9 @@ export class WebhookService {
             jiraVerified: prefetch.mode === 'verified',
             prefetchedChildrenCount: prefetch.mode === 'verified' ? prefetch.childrenCount : 0,
             prefetchNote: prefetch.mode === 'unverified' ? prefetch.reason : null,
+            ...(prefetch.mode === 'verified' && prefetch.externallyBlocked.length > 0
+              ? { externallyBlocked: prefetch.externallyBlocked }
+              : {}),
           })
         : { text: frozen.prompt, truncated: false };
 

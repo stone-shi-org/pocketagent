@@ -3506,7 +3506,7 @@ export function WebhookEditorPage({
                   value={epicOrchLinkFieldId}
                   busy={busy}
                   placeholder={DEFAULT_EPIC_LINK_FIELD_ID}
-                  help="Jira field linking children to the epic (default parent; on Jira Data Center instances such as jira.local use customfield_10108)."
+                  help='Jira field linking children to the epic (default "Epic Link" queries "Epic Link" = KEY OR parent = KEY; use "parent" on Jira Cloud without an Epic Link field, or "customfield_10108" for a specific custom field).'
                   onChange={setEpicOrchLinkFieldId}
                 />
                 <TextRow

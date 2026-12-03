@@ -2948,6 +2948,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const fencedLedger = {
         ...ledger,
         error: fenceUntrusted('epic.error', ledger.error),
+        prefetchNote: fenceUntrusted('epic.prefetchNote', ledger.prefetchNote ?? null),
         children: ledger.children.map((c) => ({
           ...c,
           summary: fenceUntrusted(`child.${c.childKey}.summary`, c.summary),
