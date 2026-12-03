@@ -6,12 +6,19 @@ import {
   appendTimestampedCapture,
   buildInboxCaptureContent,
   buildInboxCaptureRelPath,
+  DEFAULT_QUICK_TASK_DAILY_HEADING,
   deriveVaultFolderName,
   expandObsidianTemplate,
   formatMomentDate,
+  formatQuickTaskCardBody,
+  formatQuickTaskChecklistLine,
+  hasKanbanFrontmatter,
   inferVaultFolderNameFromRemote,
   LIMITS,
+  parseKanbanBoard,
   resolveLocalDateParts,
+  spliceKanbanAddCard,
+  spliceTaskUnderHeading,
   validateCaptureFolderPath,
   validateDailyNoteDestination,
   validateInboxCaptureFolder,
@@ -34,6 +41,8 @@ import {
   type SaveNoteResponse,
   type TimestampedCaptureBlock,
   type UpdateVaultRequest,
+  type VaultKanbanBoardsResponse,
+  type VaultKanbanBoardSummary,
   type VaultSyncStatus,
   type VaultWatcherStatus,
 } from '@pocketagent/protocol';
@@ -84,6 +93,7 @@ import {
 import { NotesSyncError, type NotesSyncService } from './sync.js';
 import type { NotesWorktreeService } from './worktrees.js';
 import type { NotesIconService } from './icons.js';
+import type { NotesVaultConfigService } from './vault-config.js';
 
 const GIT_CLONE_TIMEOUT_MS = 120_000;
 const GIT_INIT_TIMEOUT_MS = 15_000;
@@ -250,6 +260,7 @@ export class NotesVaultService {
   /** Deferred locked rollbacks scheduled when synchronous rollback timed out behind a stuck lock holder. */
   private readonly pendingBackgroundRollbacks = new Set<Promise<void>>();
   private notesIcons: NotesIconService | null = null;
+  private vaultConfig: NotesVaultConfigService | null = null;
 
   constructor(opts: NotesVaultServiceOptions) {
     this.db = opts.db;
@@ -303,6 +314,88 @@ export class NotesVaultService {
   /** PA-205: Attach icon service so note search hits carry resolved icons. */
   attachIconService(notesIcons: NotesIconService): void {
     this.notesIcons = notesIcons;
+  }
+
+  /** PA-206: Attach vault config service so Quick Task capture can read `quickTask.dailyHeading`. */
+  attachVaultConfigService(vaultConfig: NotesVaultConfigService): void {
+    this.vaultConfig = vaultConfig;
+  }
+
+  /**
+   * PA-206 (Notes v2 4): Discovers all Obsidian Kanban boards (`kanban-plugin`
+   * frontmatter) in a vault and returns their lane summaries for Quick Task.
+   */
+  async listKanbanBoards(id: string): Promise<VaultKanbanBoardsResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    let vaultReal: string;
+    try {
+      vaultReal = fs.realpathSync(ws.path);
+    } catch {
+      throw new NotesVaultError('Vault directory no longer exists on disk.', 'not_found');
+    }
+
+    const { entries } = this.docWorkspaces.listFiles(ws.id);
+    const boards: VaultKanbanBoardSummary[] = [];
+    const headerBuf = Buffer.alloc(2048);
+
+    for (const entry of entries) {
+      if (entry.isDir) continue;
+      if (!/\.(md|markdown)$/i.test(entry.path)) continue;
+      if (isObsidianPath(entry.path) || isProtectedWorkspacePath(entry.path) || isHiddenWorkspacePath(entry.path)) {
+        continue;
+      }
+
+      // Fast prefix peek before loading the full file so large vaults stay snappy.
+      const absCandidate = path.resolve(vaultReal, entry.path);
+      if (!isContained(vaultReal, absCandidate)) continue;
+      let mightBeKanban = false;
+      let fd: number | null = null;
+      try {
+        const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+        fd = fs.openSync(absCandidate, flags);
+        const bytesRead = fs.readSync(fd, headerBuf, 0, headerBuf.length, 0);
+        if (bytesRead > 0) {
+          const prefix = headerBuf.subarray(0, bytesRead).toString('utf8');
+          if (hasKanbanFrontmatter(prefix)) {
+            mightBeKanban = true;
+          }
+        }
+      } catch {
+        continue;
+      } finally {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (!mightBeKanban) continue;
+
+      try {
+        const doc = await this.docWorkspaces.readTextFile(ws.id, entry.path);
+        const parsed = parseKanbanBoard(doc.content);
+        if (!parsed.isKanban) continue;
+        const base = path.posix.basename(entry.path).replace(/\.(md|markdown)$/i, '');
+        boards.push({
+          path: entry.path,
+          title: base || entry.path,
+          lanes: parsed.lanes.map((lane) => ({
+            index: lane.index,
+            title: lane.title,
+            maxItems: lane.maxItems,
+            shouldMarkItemsComplete: lane.shouldMarkItemsComplete,
+            cardCount: lane.cards.length,
+          })),
+        });
+      } catch {
+        // Skip unreadable/disappearing files without breaking discovery.
+      }
+    }
+
+    boards.sort((a, b) => a.path.localeCompare(b.path));
+    return { vaultId: ws.id, boards };
   }
 
   /** PA-191: Attach project, session, and planner chat services for vault chat listing. */
@@ -1152,6 +1245,9 @@ export class NotesVaultService {
     const timestampLabel = formatMomentDate('HH:mm', parts);
 
     let dailyResolved: ResolvedDailyNotePath | null = null;
+    let taskDestination: 'board' | 'daily' | null = null;
+    let taskBoardRelPath: string | null = null;
+    let taskDailyHeading: string | null = null;
     let targetDir = '';
     if (input.target === 'daily') {
       const rawDailyFolder = readRawObsidianDailyNotesFolder(vaultReal);
@@ -1166,6 +1262,43 @@ export class NotesVaultService {
       dailyResolved = dailyCheck.resolved;
       targetDir = dailyResolved.folder;
       assertSafeNotePath(dailyResolved.relPath);
+    } else if (input.target === 'task') {
+      taskDestination = input.taskDestination ?? (input.boardPath ? 'board' : 'daily');
+      if (taskDestination === 'board') {
+        const rawBoard = (input.boardPath ?? '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!rawBoard) {
+          throw new DocWorkspaceValidationError('Board task capture requires a boardPath.');
+        }
+        assertSafeNotePath(rawBoard);
+        taskBoardRelPath = rawBoard;
+        const dir = path.posix.dirname(rawBoard);
+        targetDir = dir === '.' ? '' : dir;
+      } else {
+        const rawDailyFolder = readRawObsidianDailyNotesFolder(vaultReal);
+        const dailyCheck = validateDailyNoteDestination(
+          obsidianConfig.dailyNotes,
+          parts,
+          rawDailyFolder,
+        );
+        if (!dailyCheck.ok) {
+          throw new DocWorkspaceValidationError(dailyCheck.error);
+        }
+        dailyResolved = dailyCheck.resolved;
+        targetDir = dailyResolved.folder;
+        assertSafeNotePath(dailyResolved.relPath);
+
+        let configuredHeading = '';
+        if (this.vaultConfig) {
+          try {
+            const cfg = this.vaultConfig.getConfig(ws.id);
+            configuredHeading = cfg.config.quickTask?.dailyHeading?.trim() ?? '';
+          } catch {
+            configuredHeading = '';
+          }
+        }
+        taskDailyHeading =
+          input.dailyHeading?.trim() || configuredHeading || DEFAULT_QUICK_TASK_DAILY_HEADING;
+      }
     } else {
       const inboxCheck = validateInboxCaptureFolder(ws.inboxDir);
       if (!inboxCheck.ok) {
@@ -1190,10 +1323,10 @@ export class NotesVaultService {
         ? Math.min(this.captureRollbackLockTimeoutMs, Math.max(opts.lockTimeoutMs, 50))
         : this.captureRollbackLockTimeoutMs);
 
-    // Layer 1 (Prevention): before creating or appending today's daily note,
-    // pull fast-forward remote commits (unlocked fetch + locked `--ff-only`) so
-    // desktop's already-pushed daily note is present locally before we write.
-    if (input.target === 'daily' && this.sync && prePullWaitMs > 0) {
+    // Layer 1 (Prevention): before creating or appending today's daily note or
+    // splicing into a Kanban board, pull fast-forward remote commits (unlocked
+    // fetch + locked `--ff-only`) so desktop edits are present before we write.
+    if ((input.target === 'daily' || input.target === 'task') && this.sync && prePullWaitMs > 0) {
       await this.sync.pullBeforeCapture(ws.id, { timeoutMs: prePullWaitMs });
     }
 
@@ -1324,6 +1457,8 @@ export class NotesVaultService {
       version: string;
       retries: number;
       captureBlock: (TimestampedCaptureBlock & { templatePrefix?: string }) | null;
+      boardLane?: string;
+      dailyHeading?: string;
     }): NoteCaptureResponse => {
       const baseResponse: NoteCaptureResponse = {
         ok: true,
@@ -1335,6 +1470,8 @@ export class NotesVaultService {
         version: params.version,
         retries: params.retries,
         attachments: buildLandedAttachments(),
+        ...(params.boardLane ? { boardLane: params.boardLane } : {}),
+        ...(params.dailyHeading ? { dailyHeading: params.dailyHeading } : {}),
       };
       try {
         if (this.db) {
@@ -1419,6 +1556,288 @@ export class NotesVaultService {
         },
         { timeoutMs: lockTimeoutMs },
       );
+    } else if (input.target === 'task' && taskDestination === 'board') {
+      const boardRelPath = taskBoardRelPath!;
+      let completedResponse: NoteCaptureResponse | null = null;
+      try {
+        for (let attempt = 0; attempt < MAX_CAPTURE_APPEND_RETRIES; attempt++) {
+          const stepResult = await this.runUnderSyncLock(
+            ws.id,
+            async () => {
+              try {
+                await landStagedIntoVaultLocked();
+                const embedLines = landedFiles.map((f) => f.embedText);
+                const existingDoc = await this.docWorkspaces.readTextFile(ws.id, boardRelPath);
+                const board = parseKanbanBoard(existingDoc.content);
+                if (!board.isKanban) {
+                  throw new DocWorkspaceValidationError(
+                    `${boardRelPath} is not a Kanban board (missing kanban-plugin frontmatter).`,
+                  );
+                }
+                if (board.lanes.length === 0) {
+                  throw new DocWorkspaceValidationError(
+                    `${boardRelPath} has no lanes to add a task to.`,
+                  );
+                }
+
+                let targetLane = board.lanes[0]!;
+                if (input.boardLane?.trim()) {
+                  const wanted = input.boardLane.trim().toLowerCase();
+                  const matched = board.lanes.find(
+                    (l) =>
+                      l.title.trim().toLowerCase() === wanted ||
+                      l.rawHeading.trim().toLowerCase() === wanted,
+                  );
+                  if (!matched) {
+                    throw new DocWorkspaceValidationError(
+                      `Lane "${input.boardLane.trim()}" was not found on board ${boardRelPath}.`,
+                    );
+                  }
+                  targetLane = matched;
+                } else {
+                  const firstOpen = board.lanes.find((l) => !l.shouldMarkItemsComplete);
+                  if (firstOpen) targetLane = firstOpen;
+                }
+
+                const cardBody = formatQuickTaskCardBody({
+                  text: input.text,
+                  due: input.due,
+                  priority: input.priority,
+                  embedLines,
+                });
+                const spliced = spliceKanbanAddCard(
+                  existingDoc.content,
+                  targetLane.index,
+                  cardBody,
+                );
+                if (!spliced.changed) {
+                  throw new DocWorkspaceValidationError('Could not add task to target Kanban lane.');
+                }
+
+                if (opts.onBeforeSave) {
+                  await opts.onBeforeSave(attempt, {
+                    relPath: existingDoc.path,
+                    baseVersion: existingDoc.version,
+                  });
+                }
+                try {
+                  const saved = await this.docWorkspaces.saveTextFile(
+                    ws.id,
+                    existingDoc.path,
+                    spliced.content,
+                    existingDoc.version,
+                    'user',
+                  );
+                  noteCommitted = true;
+                  const recorded = recordCaptureCommittedLocked({
+                    path: saved.path,
+                    created: false,
+                    createdFromTemplate: false,
+                    prevContentSha256: existingDoc.version,
+                    version: saved.version,
+                    retries: attempt,
+                    captureBlock: null,
+                    boardLane: targetLane.title,
+                  });
+                  if (opts.onAfterWrite) {
+                    await opts.onAfterWrite({ relPath: saved.path, version: saved.version });
+                  }
+                  return { done: true as const, response: recorded };
+                } catch (err) {
+                  if (err instanceof DocVersionConflictError) {
+                    return { done: false as const };
+                  }
+                  throw err;
+                }
+              } catch (err) {
+                if (!noteCommitted) {
+                  await rollbackAttachmentsLocked();
+                }
+                throw err;
+              }
+            },
+            { timeoutMs: lockTimeoutMs },
+          );
+
+          if (stepResult.done) {
+            completedResponse = stepResult.response;
+            break;
+          }
+
+          if (attempt + 1 < MAX_CAPTURE_APPEND_RETRIES) {
+            await delayMs(10 + Math.floor(Math.random() * 25));
+          }
+        }
+
+        if (!completedResponse) {
+          throw new DocVersionConflictError(
+            `${boardRelPath} changed repeatedly while adding task; please try again.`,
+          );
+        }
+      } catch (err) {
+        if (!noteCommitted && stagedTaken && !attachmentsRolledBack) {
+          try {
+            await this.runUnderSyncLock(ws.id, () => rollbackAttachmentsLocked(), {
+              timeoutMs: rollbackLockTimeoutMs,
+            });
+          } catch (rollbackErr) {
+            if (rollbackErr instanceof NotesSyncError && rollbackErr.code === 'lock_timeout') {
+              this.scheduleBackgroundRollback(ws.id, rollbackAttachmentsLocked);
+            }
+          }
+        }
+        throw err;
+      }
+
+      baseResponse = completedResponse;
+    } else if (input.target === 'task' && taskDestination === 'daily') {
+      const daily = dailyResolved!;
+      const heading = taskDailyHeading ?? DEFAULT_QUICK_TASK_DAILY_HEADING;
+      const templateRel = obsidianConfig.dailyNotes?.template ?? '';
+      let completedResponse: NoteCaptureResponse | null = null;
+      try {
+        for (let attempt = 0; attempt < MAX_CAPTURE_APPEND_RETRIES; attempt++) {
+          const stepResult = await this.runUnderSyncLock(
+            ws.id,
+            async () => {
+              try {
+                await landStagedIntoVaultLocked();
+                const embedLines = landedFiles.map((f) => f.embedText);
+                const taskLines = formatQuickTaskChecklistLine({
+                  text: input.text,
+                  due: input.due,
+                  priority: input.priority,
+                  embedLines,
+                });
+                const creatable = this.docWorkspaces.resolveCreatablePath(ws.id, daily.relPath);
+                const existsNow = fs.existsSync(creatable.absPath);
+
+                if (!existsNow) {
+                  const templateRaw = readVaultTemplateSafely(vaultReal, templateRel);
+                  const baseContent =
+                    templateRaw !== null
+                      ? expandObsidianTemplate(templateRaw, {
+                          title: daily.title,
+                          format: daily.format,
+                          parts,
+                        })
+                      : '';
+                  const nextContent = spliceTaskUnderHeading(baseContent, heading, taskLines).content;
+                  if (opts.onBeforeSave) {
+                    await opts.onBeforeSave(attempt, { relPath: daily.relPath, baseVersion: null });
+                  }
+                  try {
+                    const doc = await this.docWorkspaces.createTextFile(ws.id, daily.relPath, nextContent, 'user');
+                    noteCommitted = true;
+                    const recorded = recordCaptureCommittedLocked({
+                      path: doc.path,
+                      created: true,
+                      createdFromTemplate: templateRaw !== null,
+                      prevContentSha256: null,
+                      version: doc.version,
+                      retries: attempt,
+                      captureBlock: null,
+                      dailyHeading: heading,
+                    });
+                    if (opts.onAfterWrite) {
+                      await opts.onAfterWrite({ relPath: doc.path, version: doc.version });
+                    }
+                    return { done: true as const, response: recorded };
+                  } catch (err) {
+                    if (err instanceof DocWorkspaceAlreadyExistsError) {
+                      return { done: false as const };
+                    }
+                    throw err;
+                  }
+                }
+
+                let existingDoc: NoteDocumentResponse;
+                try {
+                  existingDoc = await this.docWorkspaces.readTextFile(ws.id, daily.relPath);
+                } catch (err) {
+                  if (isMissingNoteError(err)) {
+                    return { done: false as const };
+                  }
+                  throw err;
+                }
+
+                const nextContent = spliceTaskUnderHeading(existingDoc.content, heading, taskLines).content;
+                if (opts.onBeforeSave) {
+                  await opts.onBeforeSave(attempt, {
+                    relPath: existingDoc.path,
+                    baseVersion: existingDoc.version,
+                  });
+                }
+                try {
+                  const saved = await this.docWorkspaces.saveTextFile(
+                    ws.id,
+                    existingDoc.path,
+                    nextContent,
+                    existingDoc.version,
+                    'user',
+                  );
+                  noteCommitted = true;
+                  const recorded = recordCaptureCommittedLocked({
+                    path: saved.path,
+                    created: false,
+                    createdFromTemplate: false,
+                    prevContentSha256: existingDoc.version,
+                    version: saved.version,
+                    retries: attempt,
+                    captureBlock: null,
+                    dailyHeading: heading,
+                  });
+                  if (opts.onAfterWrite) {
+                    await opts.onAfterWrite({ relPath: saved.path, version: saved.version });
+                  }
+                  return { done: true as const, response: recorded };
+                } catch (err) {
+                  if (err instanceof DocVersionConflictError || isMissingNoteError(err)) {
+                    return { done: false as const };
+                  }
+                  throw err;
+                }
+              } catch (err) {
+                if (!noteCommitted) {
+                  await rollbackAttachmentsLocked();
+                }
+                throw err;
+              }
+            },
+            { timeoutMs: lockTimeoutMs },
+          );
+
+          if (stepResult.done) {
+            completedResponse = stepResult.response;
+            break;
+          }
+
+          if (attempt + 1 < MAX_CAPTURE_APPEND_RETRIES) {
+            await delayMs(10 + Math.floor(Math.random() * 25));
+          }
+        }
+
+        if (!completedResponse) {
+          throw new DocVersionConflictError(
+            `${daily.relPath} changed repeatedly while adding task; please try again.`,
+          );
+        }
+      } catch (err) {
+        if (!noteCommitted && stagedTaken && !attachmentsRolledBack) {
+          try {
+            await this.runUnderSyncLock(ws.id, () => rollbackAttachmentsLocked(), {
+              timeoutMs: rollbackLockTimeoutMs,
+            });
+          } catch (rollbackErr) {
+            if (rollbackErr instanceof NotesSyncError && rollbackErr.code === 'lock_timeout') {
+              this.scheduleBackgroundRollback(ws.id, rollbackAttachmentsLocked);
+            }
+          }
+        }
+        throw err;
+      }
+
+      baseResponse = completedResponse;
     } else {
       const daily = dailyResolved!;
       const templateRel = obsidianConfig.dailyNotes?.template ?? '';
@@ -1680,6 +2099,16 @@ function computeCaptureRequestFingerprint(input: NoteCaptureRequest): string {
     target: input.target,
     text: input.text,
     title: input.target === 'inbox' ? (input.title?.trim() ?? '') : '',
+    ...(input.target === 'task'
+      ? {
+          taskDestination: input.taskDestination ?? (input.boardPath ? 'board' : 'daily'),
+          boardPath: input.boardPath?.trim() ?? '',
+          boardLane: input.boardLane?.trim() ?? '',
+          dailyHeading: input.dailyHeading?.trim() ?? '',
+          due: input.due ?? '',
+          priority: input.priority ?? '',
+        }
+      : {}),
     attachmentIds: input.attachmentIds ?? [],
   });
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');

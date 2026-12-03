@@ -118,12 +118,14 @@ function buildTree(entries: readonly DocFileEntry[]): TreeNode[] {
 
 type ModalAction =
   | { kind: 'new-note'; folder: string }
+  | { kind: 'new-board'; folder: string }
   | { kind: 'new-folder'; folder: string }
   | { kind: 'rename'; entry: DocFileEntry }
   | { kind: 'move'; entry: DocFileEntry };
 
 export interface VaultFileTreeHandle {
   openNewNote: (folder?: string) => void;
+  openNewBoard: (folder?: string) => void;
   openNewFolder: (folder?: string) => void;
   triggerUpload: () => void;
 }
@@ -156,6 +158,8 @@ interface Props {
   onToggleTrash: () => void;
   onSelectFile: (path: string) => void;
   onCreateNote: (relPath: string) => Promise<void>;
+  /** PA-206: Creates a new Obsidian Kanban board in the plugin's template shape. */
+  onCreateBoard?: (relPath: string) => Promise<void>;
   onCreateFolder: (relPath: string) => Promise<void>;
   onPreviewRename: (fromPath: string, toPath: string) => Promise<NoteRenamePreviewResponse>;
   onRenameEntry: (fromPath: string, toPath: string, updateLinks: boolean) => Promise<void>;
@@ -187,6 +191,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     onToggleTrash,
     onSelectFile,
     onCreateNote,
+    onCreateBoard,
     onCreateFolder,
     onPreviewRename,
     onRenameEntry,
@@ -274,7 +279,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     setRenamePreview(null);
     setUpdateLinksChecked(true);
     setModal(action);
-    if (action.kind === 'new-note') {
+    if (action.kind === 'new-note' || action.kind === 'new-board') {
       setInputVal('');
     } else if (action.kind === 'new-folder') {
       setInputVal('');
@@ -289,6 +294,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     ref,
     () => ({
       openNewNote: (folder = '') => openModal({ kind: 'new-note', folder }),
+      openNewBoard: (folder = '') => openModal({ kind: 'new-board', folder }),
       openNewFolder: (folder = '') => openModal({ kind: 'new-folder', folder }),
       triggerUpload: () => uploadInputRef.current?.click(),
     }),
@@ -483,6 +489,21 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           : resolveNewNotePath(raw, obsidianConfig, selectedPath);
         await onCreateNote(relPath);
         setModal(null);
+      } else if (modal.kind === 'new-board') {
+        const raw = inputVal.trim();
+        if (!raw) {
+          setModalError('Board name is required.');
+          return;
+        }
+        const relPath = modal.folder
+          ? `${modal.folder}/${/\.(md|markdown)$/i.test(raw) ? raw : `${raw}.md`}`
+          : resolveNewNotePath(raw, obsidianConfig, selectedPath);
+        if (onCreateBoard) {
+          await onCreateBoard(relPath);
+        } else {
+          await onCreateNote(relPath);
+        }
+        setModal(null);
       } else if (modal.kind === 'new-folder') {
         const raw = inputVal.trim().replace(/^\/+|\/+$/g, '');
         if (!raw) {
@@ -639,19 +660,33 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       onClose={() => setOpenMenu(null)}
       ariaLabel={`Actions for ${openMenu.node.name}`}
     >
-      {openMenu.node.isDir && (
+      {openMenu.node.isDir ? (
         <>
           <MenuItem
             label="New note here"
             onClick={() => openModal({ kind: 'new-note', folder: openMenu.node.path })}
           />
+          {onCreateBoard && (
+            <MenuItem
+              label="New board"
+              onClick={() => openModal({ kind: 'new-board', folder: openMenu.node.path })}
+            />
+          )}
           <MenuItem
             label="New subfolder"
             onClick={() => openModal({ kind: 'new-folder', folder: openMenu.node.path })}
           />
           <MenuSeparator />
         </>
-      )}
+      ) : onCreateBoard ? (
+        <>
+          <MenuItem
+            label="New board"
+            onClick={() => openModal({ kind: 'new-board', folder: parentDirOf(openMenu.node.path) })}
+          />
+          <MenuSeparator />
+        </>
+      ) : null}
       <MenuItem
         label="Rename…"
         onClick={() => openModal({ kind: 'rename', entry: openMenu.node.entry })}
@@ -703,6 +738,17 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             <Icon name="plus" size={14} />
             <span>Note</span>
           </button>
+          {onCreateBoard && (
+            <button
+              type="button"
+              className="notes-btn small"
+              onClick={() => openModal({ kind: 'new-board', folder: '' })}
+              title="New Kanban board"
+            >
+              <Icon name="plus" size={14} />
+              <span>Board</span>
+            </button>
+          )}
           <button
             type="button"
             className="notes-btn small"
@@ -911,21 +957,25 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                   aria-label={
                     modal.kind === 'new-note'
                       ? 'New note'
-                      : modal.kind === 'new-folder'
-                        ? 'New folder'
-                        : modal.kind === 'rename'
-                          ? 'Rename'
-                          : 'Move'
+                      : modal.kind === 'new-board'
+                        ? 'New board'
+                        : modal.kind === 'new-folder'
+                          ? 'New folder'
+                          : modal.kind === 'rename'
+                            ? 'Rename'
+                            : 'Move'
                   }
                 >
             <h2>
               {modal.kind === 'new-note'
                 ? 'New note'
-                : modal.kind === 'new-folder'
-                  ? 'New folder'
-                  : modal.kind === 'rename'
-                    ? `Rename ${modal.entry.name}`
-                    : `Move ${modal.entry.name}`}
+                : modal.kind === 'new-board'
+                  ? 'New board'
+                  : modal.kind === 'new-folder'
+                    ? 'New folder'
+                    : modal.kind === 'rename'
+                      ? `Rename ${modal.entry.name}`
+                      : `Move ${modal.entry.name}`}
             </h2>
             {modalError && (
               <div className="error-box" role="alert">
@@ -1001,9 +1051,11 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                   <span>
                     {modal.kind === 'new-note'
                       ? 'Note title or path'
-                      : modal.kind === 'new-folder'
-                        ? 'Folder name'
-                        : 'New name'}
+                      : modal.kind === 'new-board'
+                        ? 'Board name'
+                        : modal.kind === 'new-folder'
+                          ? 'Folder name'
+                          : 'New name'}
                   </span>
                   <input
                     type="text"
@@ -1012,9 +1064,11 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                     placeholder={
                       modal.kind === 'new-note'
                         ? 'Meeting notes'
-                        : modal.kind === 'new-folder'
-                          ? 'Projects'
-                          : ''
+                        : modal.kind === 'new-board'
+                          ? 'Project board'
+                          : modal.kind === 'new-folder'
+                            ? 'Projects'
+                            : ''
                     }
                     autoFocus
                     required

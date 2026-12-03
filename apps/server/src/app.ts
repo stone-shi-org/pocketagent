@@ -696,6 +696,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
   });
   notesVaults.attachIconService(notesIcons);
+  notesVaults.attachVaultConfigService(notesVaultConfig);
   const notesTasks = new NotesTaskIndexService({
     db,
     docWorkspaces,

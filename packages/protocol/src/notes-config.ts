@@ -58,12 +58,30 @@ export function normalizeVaultFolderIconValue(
 export const VaultDashboardsConfig = z.record(z.string().min(1).max(200), z.unknown());
 export type VaultDashboardsConfig = z.infer<typeof VaultDashboardsConfig>;
 
+/**
+ * PA-206 (Notes v2 4): Per-vault Quick Task preferences stored under `quickTask`
+ * in `.pocketagent-notes/vault.json`.
+ */
+export const VaultQuickTaskDestination = z.enum(['board', 'daily']);
+export type VaultQuickTaskDestination = z.infer<typeof VaultQuickTaskDestination>;
+
+export const VaultQuickTaskConfig = z
+  .object({
+    destination: VaultQuickTaskDestination.optional(),
+    boardPath: z.string().trim().min(1).max(1024).optional(),
+    boardLane: z.string().trim().min(1).max(200).optional(),
+    dailyHeading: z.string().trim().min(1).max(200).optional(),
+  })
+  .passthrough();
+export type VaultQuickTaskConfig = z.infer<typeof VaultQuickTaskConfig>;
+
 export const VaultConfigData = z
   .object({
     formatVersion: z.string(),
     minReaderVersion: z.string(),
     folderIcons: VaultFolderIcons,
     dashboards: VaultDashboardsConfig,
+    quickTask: VaultQuickTaskConfig.optional(),
   })
   .passthrough();
 export type VaultConfigData = z.infer<typeof VaultConfigData>;

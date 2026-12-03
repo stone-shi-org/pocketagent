@@ -447,6 +447,39 @@ function parseTaskLineInternal(rawLine: string, lineNumber: number): ParsedTaskL
     claimedSpans.push({ start, end });
   }
 
+  // 2b. Bare Dataview inline fields: `due:: 2026-12-05`, `priority:: high`, etc.
+  // Matched outside inline code and bracketed/parenthesized spans so both
+  // `[due:: 2026-12-05]` and `due:: 2026-12-05` parse consistently.
+  const bareDateRe =
+    /(?:^|[ \t])(due|scheduled|start|created|completion|completed|cancelled|canceled)[ \t]*::[ \t]*(\d{4}-\d{2}-\d{2})(?![\d-])/gi;
+  let bareDateMatch: RegExpExecArray | null;
+  while ((bareDateMatch = bareDateRe.exec(body)) !== null) {
+    const leadingLen = bareDateMatch[0].startsWith(' ') || bareDateMatch[0].startsWith('\t') ? 1 : 0;
+    const start = bareDateMatch.index + leadingLen;
+    const end = bareDateMatch.index + bareDateMatch[0].length;
+    if (overlapsAny(start, end, claimedSpans)) continue;
+    const field = DATAVIEW_KEY_MAP[bareDateMatch[1]!.toLowerCase()];
+    if (!field) continue;
+    const value = validateMetaValue(field, bareDateMatch[2]!);
+    if (value === null) continue;
+    metaTokens.push({ field, value, format: 'dataview', start, end });
+    claimedSpans.push({ start, end });
+  }
+
+  const barePriorityRe =
+    /(?:^|[ \t])(priority)[ \t]*::[ \t]*(highest|high|medium|low|lowest)(?![A-Za-z0-9_-])/gi;
+  let barePrioMatch: RegExpExecArray | null;
+  while ((barePrioMatch = barePriorityRe.exec(body)) !== null) {
+    const leadingLen = barePrioMatch[0].startsWith(' ') || barePrioMatch[0].startsWith('\t') ? 1 : 0;
+    const start = barePrioMatch.index + leadingLen;
+    const end = barePrioMatch.index + barePrioMatch[0].length;
+    if (overlapsAny(start, end, claimedSpans)) continue;
+    const value = validateMetaValue('priority', barePrioMatch[2]!);
+    if (value === null) continue;
+    metaTokens.push({ field: 'priority', value, format: 'dataview', start, end });
+    claimedSpans.push({ start, end });
+  }
+
   // 3. Emoji date fields (📅 ⏳ 🛫 ➕ ✅ ❌ + YYYY-MM-DD).
   for (const { emoji, field } of EMOJI_DATE_FIELDS) {
     const re = new RegExp(`${emoji}\uFE0F?[ \\t]*(\\d{4}-\\d{2}-\\d{2})(?![\\d-])`, 'gu');

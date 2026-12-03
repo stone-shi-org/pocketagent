@@ -9,6 +9,7 @@ import {
   resolveCaptureDestinationPreview,
   resolveInitialCaptureVault,
   saveCapturePref,
+  saveVaultQuickTaskPref,
 } from './capture-pref.js';
 
 function makeVault(overrides: Partial<NoteVaultInfo> = {}): NoteVaultInfo {
@@ -204,5 +205,54 @@ describe('PA-195 (Notes 8): capture-pref helpers', () => {
         conflict: null,
       }),
     ).toEqual({ label: 'Sync queued (agent busy)', tone: 'busy' });
+  });
+
+  it('persists per-vault Quick Task preferences and previews board/daily task destinations (PA-206)', () => {
+    saveCapturePref('host-a', { vaultId: 'v1', target: 'task' });
+    saveVaultQuickTaskPref('host-a', 'v1', {
+      destination: 'board',
+      boardPath: 'Boards/Work.md',
+      boardLane: 'Todo',
+    });
+    saveVaultQuickTaskPref('host-a', 'v2', {
+      destination: 'daily',
+      dailyHeading: '## Focus',
+    });
+
+    const loaded = loadCapturePref('host-a');
+    expect(loaded.target).toBe('task');
+    expect(loaded.taskByVault?.v1).toEqual({
+      destination: 'board',
+      boardPath: 'Boards/Work.md',
+      boardLane: 'Todo',
+    });
+    expect(loaded.taskByVault?.v2).toEqual({
+      destination: 'daily',
+      dailyHeading: '## Focus',
+    });
+
+    const vault = makeVault();
+    const fixed = new Date(2026, 11, 3, 10, 0, 0);
+    expect(
+      resolveCaptureDestinationPreview(vault, 'task', '', fixed, {
+        taskDestination: 'board',
+        boardPath: 'Boards/Work.md',
+        boardLane: 'Todo',
+      }),
+    ).toEqual({ ok: true, path: 'Boards/Work.md › Todo' });
+
+    expect(
+      resolveCaptureDestinationPreview(vault, 'task', '', fixed, {
+        taskDestination: 'board',
+        boardPath: '',
+      }),
+    ).toMatchObject({ ok: false });
+
+    expect(
+      resolveCaptureDestinationPreview(vault, 'task', '', fixed, {
+        taskDestination: 'daily',
+        dailyHeading: '## Focus',
+      }),
+    ).toEqual({ ok: true, path: 'Daily/2026-12-03.md › ## Focus' });
   });
 });

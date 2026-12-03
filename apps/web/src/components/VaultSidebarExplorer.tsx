@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type {
-  DocFileEntry,
-  DocTrashEntry,
-  DocWorkspaceTruncationReason,
-  NoteRenamePreviewResponse,
-  NoteVaultInfo,
-  VaultTagItem,
+import {
+  createNewKanbanBoardMarkdown,
+  type DocFileEntry,
+  type DocTrashEntry,
+  type DocWorkspaceTruncationReason,
+  type NoteRenamePreviewResponse,
+  type NoteVaultInfo,
+  type VaultTagItem,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
@@ -220,6 +221,16 @@ export function VaultSidebarExplorer({
   const handleCreateNote = async (relPath: string): Promise<void> => {
     const title = stripMarkdownExtension(relPath.split('/').pop() ?? 'Untitled');
     const created = await api.createNote(vaultId, { path: relPath, content: `# ${title}\n\n` });
+    await loadTree();
+    emitVaultTreeChanged({ hostId, vaultId });
+    onSelectNote(created.path);
+  };
+
+  const handleCreateBoard = async (relPath: string): Promise<void> => {
+    const created = await api.createNote(vaultId, {
+      path: relPath,
+      content: createNewKanbanBoardMarkdown(),
+    });
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
     onSelectNote(created.path);
@@ -507,6 +518,7 @@ export function VaultSidebarExplorer({
             onToggleTrash={() => setTrashOpen((v) => !v)}
             onSelectFile={(p) => onSelectNote(p)}
             onCreateNote={handleCreateNote}
+            onCreateBoard={handleCreateBoard}
             onCreateFolder={handleCreateFolder}
             onPreviewRename={handlePreviewRename}
             onRenameEntry={handleRenameEntry}

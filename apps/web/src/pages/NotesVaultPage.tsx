@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   chatDotState,
+  createNewKanbanBoardMarkdown,
   plannerChatDotState,
   spliceFrontmatterIcon,
   type ChatDotState,
@@ -115,6 +116,7 @@ import {
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
 import { defaultNoteViewRegistry } from '../notes/view-registry.js';
+import '../notes/register-views.js';
 import {
   headingSlug,
   isImagePath,
@@ -1757,6 +1759,45 @@ export function NotesVaultPage({
     });
   };
 
+  /** PA-206: Creates a new Obsidian Kanban board in the plugin's own template shape and opens it in Board view. */
+  const handleCreateBoard = async (relPath: string): Promise<void> => {
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
+      const created = await api.createNote(vaultId, {
+        path: relPath,
+        content: createNewKanbanBoardMarkdown(),
+      });
+      await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+      activePathRef.current = created.path;
+      skipNextLoadPathRef.current = created.path;
+      setDoc(created);
+      setDraft(created.content);
+      draftRef.current = created.content;
+      savedContentRef.current = created.content;
+      versionRef.current = created.version;
+      setConflict(null);
+      setSaveState('saved');
+      setCustomViewBypass(false);
+      setMode('read');
+      onSelectNote(created.path);
+    });
+  };
+
+  /** PA-206: Syncs explicit baseVersion saves made by a registered view (e.g. KanbanBoardView) without triggering autosave. */
+  const handleCustomViewNoteSaved = useCallback(
+    (saved: { content: string; version: string }) => {
+      cancelDebounce();
+      setDoc((prev) => (prev ? { ...prev, content: saved.content, version: saved.version } : prev));
+      setDraft(saved.content);
+      draftRef.current = saved.content;
+      savedContentRef.current = saved.content;
+      versionRef.current = saved.version;
+      setConflict(null);
+      setSaveState('saved');
+    },
+    [cancelDebounce],
+  );
+
   const handleCreateNoteFromLink = (rawTarget: string): void => {
     if (!vault || !rawTarget) return;
     const newPath = resolveNewNotePath(rawTarget, vault.obsidianConfig, notePath ?? null);
@@ -3270,6 +3311,7 @@ export function NotesVaultPage({
                     onToggleTrash={() => setTrashOpen((v) => !v)}
                     onSelectFile={(p) => void handleNavigateFile(p)}
                     onCreateNote={(p) => handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`)}
+                    onCreateBoard={handleCreateBoard}
                     onCreateFolder={handleCreateFolder}
                     onPreviewRename={handlePreviewRename}
                     onRenameEntry={handleRenameEntry}
@@ -3496,7 +3538,12 @@ export function NotesVaultPage({
                         frontmatter: parsedFrontmatter,
                         entries,
                         vaultConfig,
+                        vault,
                         onChangeContent: handleDraftChange,
+                        onNoteSaved: handleCustomViewNoteSaved,
+                        onReloadNote: async () => {
+                          await reloadActiveNoteInPlace(doc.path, true);
+                        },
                         onNavigateNote: (target, heading) => void handleNavigateFile(target, heading),
                       }}
                       fallbackMarkdownHtml={renderedHtml}

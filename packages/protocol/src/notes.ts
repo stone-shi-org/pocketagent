@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { LIMITS } from './limits.js';
 import { HubHostId } from './hub-registry.js';
 import { ResolvedVaultIcon } from './notes-icons.js';
+import { IsoDateString, TaskPriority } from './notes-tasks.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
@@ -899,13 +900,18 @@ export const HubNotesSearchResponse = z.object({
 export type HubNotesSearchResponse = z.infer<typeof HubNotesSearchResponse>;
 
 /**
- * PA-195 (Notes 8): Phone quick capture into today's daily note or the vault's
- * inbox folder (`doc_workspaces.inbox_dir`). Optional attachments ride through
- * PA-136's staging endpoint (`POST /api/attachments`) and land into the vault's
- * `.obsidian/app.json` attachment folder on submit.
+ * PA-195 (Notes 8) & PA-206 (Notes v2 4): Quick capture into today's daily
+ * note, the vault's inbox folder (`doc_workspaces.inbox_dir`), or a quick task
+ * (into a Kanban board lane or today's daily note under a configurable heading).
+ * Optional attachments ride through PA-136's staging endpoint
+ * (`POST /api/attachments`) and land into `.obsidian/app.json`'s attachment
+ * folder on submit.
  */
-export const NoteCaptureTarget = z.enum(['daily', 'inbox']);
+export const NoteCaptureTarget = z.enum(['daily', 'inbox', 'task']);
 export type NoteCaptureTarget = z.infer<typeof NoteCaptureTarget>;
+
+export const NoteCaptureTaskDestination = z.enum(['board', 'daily']);
+export type NoteCaptureTaskDestination = z.infer<typeof NoteCaptureTaskDestination>;
 
 export const NoteCaptureRequest = z
   .object({
@@ -917,10 +923,22 @@ export const NoteCaptureRequest = z
      * attachment IDs.
      */
     captureId: z.string().trim().min(8).max(128).optional(),
-    /** Captured markdown/plain text body (may be empty if at least one attachment is provided). */
+    /** Captured markdown/plain text body (may be empty if at least one attachment is provided for daily/inbox). */
     text: z.string().max(LIMITS.maxInputChars).default(''),
-    /** Optional note title for `inbox` captures; ignored for `daily` captures. */
+    /** Optional note title for `inbox` captures; ignored for `daily` and `task` captures. */
     title: z.string().trim().max(120).optional(),
+    /** PA-206: Quick task destination (`board` or `daily`); used when `target === 'task'`. */
+    taskDestination: NoteCaptureTaskDestination.optional(),
+    /** PA-206: Vault-relative path to the Kanban board when `target === 'task'` and `taskDestination === 'board'`. */
+    boardPath: z.string().trim().min(1).max(1024).optional(),
+    /** PA-206: Target lane title on `boardPath`; defaults to first non-complete lane when omitted. */
+    boardLane: z.string().trim().min(1).max(200).optional(),
+    /** PA-206: Optional heading override for daily-note quick tasks (falls back to `vault.json` `quickTask.dailyHeading` or `## Tasks`). */
+    dailyHeading: z.string().trim().min(1).max(200).optional(),
+    /** PA-206: Optional ISO due date (`YYYY-MM-DD`) written as Dataview `[due:: YYYY-MM-DD]`. */
+    due: IsoDateString.optional(),
+    /** PA-206: Optional task priority written as Dataview `[priority:: <level>]`. */
+    priority: TaskPriority.optional(),
     /** Optional PA-136 staged attachment IDs from `POST /api/attachments`. */
     attachmentIds: z.array(z.string().min(1).max(128)).max(LIMITS.maxAttachmentsPerPrompt).optional(),
     /** Optional client IANA timezone (e.g. `America/Los_Angeles`) so daily note date/time match the phone. */
@@ -928,10 +946,32 @@ export const NoteCaptureRequest = z
     /** Optional fallback offset in minutes east of UTC (`-new Date().getTimezoneOffset()`). */
     timezoneOffsetMinutes: z.number().int().min(-840).max(840).optional(),
   })
-  .refine(
-    (data) => data.text.trim().length > 0 || (data.attachmentIds !== undefined && data.attachmentIds.length > 0),
-    { message: 'Capture requires text or at least one attachment.' },
-  );
+  .superRefine((data, ctx) => {
+    if (data.target === 'task') {
+      if (data.text.trim().length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Quick task requires non-empty task text.',
+          path: ['text'],
+        });
+      }
+      const dest = data.taskDestination ?? (data.boardPath ? 'board' : 'daily');
+      if (dest === 'board' && (!data.boardPath || data.boardPath.trim().length === 0)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Board task capture requires a boardPath.',
+          path: ['boardPath'],
+        });
+      }
+      return;
+    }
+    if (data.text.trim().length === 0 && (data.attachmentIds === undefined || data.attachmentIds.length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Capture requires text or at least one attachment.',
+      });
+    }
+  });
 export type NoteCaptureRequest = z.infer<typeof NoteCaptureRequest>;
 
 export const NoteCaptureLandedAttachment = z.object({
@@ -965,5 +1005,9 @@ export const NoteCaptureResponse = z.object({
   syncStatus: VaultSyncStatus.optional(),
   /** True when this response was replayed from a previously completed capture with the same `captureId`. */
   deduplicated: z.boolean().optional(),
+  /** PA-206: Target Kanban lane title when `target === 'task'` landed in a board. */
+  boardLane: z.string().optional(),
+  /** PA-206: Target heading when `target === 'task'` landed in today's daily note. */
+  dailyHeading: z.string().optional(),
 });
 export type NoteCaptureResponse = z.infer<typeof NoteCaptureResponse>;

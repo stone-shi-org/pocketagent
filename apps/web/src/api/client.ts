@@ -199,6 +199,7 @@ import type {
   NoteAttachmentUploadResponse,
   NoteCaptureRequest,
   NoteCaptureResponse,
+  VaultKanbanBoardsResponse,
   NoteDocumentResponse,
   CreateNoteRequest,
   SaveNoteRequest,
@@ -2213,15 +2214,21 @@ export function createApiClient(endpoint: HostEndpoint) {
     },
 
     /**
-     * PA-195 (Notes 8): Phone quick capture to today's Obsidian daily note or
-     * a new note in `doc_workspaces.inbox_dir`, landing optional staged attachments
-     * and triggering post-capture git sync.
+     * PA-195 (Notes 8) & PA-206: Quick capture to today's Obsidian daily note,
+     * a new note in `doc_workspaces.inbox_dir`, or a quick task in a Kanban
+     * board lane / daily note heading.
      */
     captureNote: (id: string, body: NoteCaptureRequest) =>
       request<NoteCaptureResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/capture`, {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+
+    /** PA-206 (Notes v2 4): Lists Kanban boards and their lanes in a vault. */
+    listKanbanBoards: (id: string) =>
+      request<VaultKanbanBoardsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/kanban/boards`,
+      ),
   };
 }
 

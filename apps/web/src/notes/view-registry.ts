@@ -2,6 +2,7 @@ import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
 import type {
   DocFileEntry,
   FormatReleaseEntry,
+  NoteVaultInfo,
   VaultConfigResponse,
 } from '@pocketagent/protocol';
 import type { FrontmatterProperty, ParsedFrontmatter } from './frontmatter.js';
@@ -24,7 +25,16 @@ export interface NoteViewComponentProps {
   frontmatter: ParsedFrontmatter;
   entries: readonly DocFileEntry[];
   vaultConfig: VaultConfigResponse | null;
+  vault?: NoteVaultInfo | null;
   onChangeContent?: (nextContent: string) => void;
+  /**
+   * PA-206: Called when a structured view commits an explicit `baseVersion`
+   * save directly via `api.saveNote`, syncing the parent page's saved snapshot
+   * without triggering a redundant debounced write.
+   */
+  onNoteSaved?: (saved: { content: string; version: string }) => void;
+  /** PA-206: Reloads the active note from disk (e.g. after conflict or quick task capture). */
+  onReloadNote?: () => Promise<void>;
   onNavigateNote?: (targetPath: string, heading?: string) => void;
   onShowMarkdown?: () => void;
   onShowSource?: () => void;

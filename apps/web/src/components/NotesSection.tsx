@@ -307,7 +307,20 @@ export function NotesSection({
         <div className="notes-capture-banner" role="status" aria-live="polite">
           <div className="notes-capture-banner-main">
             <span className="notes-capture-banner-path">
-              Captured to <strong>{lastCapture.path}</strong>
+              {lastCapture.target === 'task' ? (
+                <>
+                  Task added to <strong>{lastCapture.path}</strong>
+                  {lastCapture.boardLane
+                    ? ` › ${lastCapture.boardLane}`
+                    : lastCapture.dailyHeading
+                      ? ` › ${lastCapture.dailyHeading}`
+                      : ''}
+                </>
+              ) : (
+                <>
+                  Captured to <strong>{lastCapture.path}</strong>
+                </>
+              )}
               {lastCapture.attachments.length > 0 && (
                 <span>
                   {' '}

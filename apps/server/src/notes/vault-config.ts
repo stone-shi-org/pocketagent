@@ -191,6 +191,33 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
           );
         }
       }
+      if (section === 'quickTask' && entryVal !== null) {
+        if (entryKey === 'destination') {
+          if (entryVal !== 'board' && entryVal !== 'daily') {
+            throw new VaultConfigError(
+              'quickTask.destination must be "board", "daily", or null.',
+              'bad_request',
+              400,
+            );
+          }
+        } else if (entryKey === 'boardPath') {
+          if (typeof entryVal !== 'string' || entryVal.trim().length === 0 || entryVal.length > 1024) {
+            throw new VaultConfigError(
+              'quickTask.boardPath must be a non-empty string (<= 1024 chars) or null.',
+              'bad_request',
+              400,
+            );
+          }
+        } else if (entryKey === 'boardLane' || entryKey === 'dailyHeading') {
+          if (typeof entryVal !== 'string' || entryVal.trim().length === 0 || entryVal.length > 200) {
+            throw new VaultConfigError(
+              `quickTask.${entryKey} must be a non-empty string (<= 200 chars) or null.`,
+              'bad_request',
+              400,
+            );
+          }
+        }
+      }
     }
   }
 }

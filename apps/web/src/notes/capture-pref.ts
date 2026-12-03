@@ -1,25 +1,62 @@
 import {
   buildInboxCaptureRelPath,
+  DEFAULT_QUICK_TASK_DAILY_HEADING,
   resolveLocalDateParts,
   validateDailyNoteDestination,
   validateInboxCaptureFolder,
   type NoteCaptureTarget,
+  type NoteCaptureTaskDestination,
   type NoteVaultInfo,
   type VaultSyncStatus,
 } from '@pocketagent/protocol';
 import { DEFAULT_HOST_ID } from '../api/host.js';
 
 /**
- * PA-195 (Notes 8): Per-host Quick Capture preferences (last-used vault &
- * target) and pure formatting helpers for the live destination preview,
- * push-to-talk transcript merging, and post-capture sync summary.
+ * PA-195 (Notes 8) & PA-206 (Notes v2 4): Per-host Quick Capture preferences
+ * (last-used vault, target, and per-vault Quick Task destination cache) and
+ * pure formatting helpers for the live destination preview, push-to-talk
+ * transcript merging, and post-capture sync summary.
  */
 
 const KEY_PREFIX = 'pocketagent:notes-capture-pref:';
 
+export interface VaultQuickTaskPref {
+  destination?: NoteCaptureTaskDestination;
+  boardPath?: string;
+  boardLane?: string;
+  dailyHeading?: string;
+}
+
 export interface NotesCapturePref {
   vaultId?: string;
   target?: NoteCaptureTarget;
+  taskByVault?: Record<string, VaultQuickTaskPref>;
+}
+
+function sanitizeTaskByVault(raw: unknown): Record<string, VaultQuickTaskPref> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, VaultQuickTaskPref> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const item = v as Record<string, unknown>;
+    const pref: VaultQuickTaskPref = {};
+    if (item.destination === 'board' || item.destination === 'daily') {
+      pref.destination = item.destination;
+    }
+    if (typeof item.boardPath === 'string' && item.boardPath.trim()) {
+      pref.boardPath = item.boardPath.trim();
+    }
+    if (typeof item.boardLane === 'string' && item.boardLane.trim()) {
+      pref.boardLane = item.boardLane.trim();
+    }
+    if (typeof item.dailyHeading === 'string' && item.dailyHeading.trim()) {
+      pref.dailyHeading = item.dailyHeading.trim();
+    }
+    if (Object.keys(pref).length > 0) {
+      out[k] = pref;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function loadCapturePref(hostId: string): NotesCapturePref {
@@ -32,10 +69,14 @@ export function loadCapturePref(hostId: string): NotesCapturePref {
     const obj = parsed as Record<string, unknown>;
     const vaultId = typeof obj.vaultId === 'string' && obj.vaultId.trim() ? obj.vaultId.trim() : undefined;
     const target: NoteCaptureTarget | undefined =
-      obj.target === 'daily' || obj.target === 'inbox' ? obj.target : undefined;
+      obj.target === 'daily' || obj.target === 'inbox' || obj.target === 'task'
+        ? obj.target
+        : undefined;
+    const taskByVault = sanitizeTaskByVault(obj.taskByVault);
     return {
       ...(vaultId ? { vaultId } : {}),
       ...(target ? { target } : {}),
+      ...(taskByVault ? { taskByVault } : {}),
     };
   } catch {
     return {};
@@ -46,14 +87,30 @@ export function saveCapturePref(hostId: string, patch: NotesCapturePref): void {
   try {
     if (typeof localStorage === 'undefined') return;
     const current = loadCapturePref(hostId);
+    const mergedTaskByVault =
+      patch.taskByVault || current.taskByVault
+        ? { ...(current.taskByVault ?? {}), ...(patch.taskByVault ?? {}) }
+        : undefined;
     const next: NotesCapturePref = {
       ...current,
       ...patch,
+      ...(mergedTaskByVault ? { taskByVault: mergedTaskByVault } : {}),
     };
     localStorage.setItem(KEY_PREFIX + (hostId || DEFAULT_HOST_ID), JSON.stringify(next));
   } catch {
     /* private browsing or quota exceeded */
   }
+}
+
+export function saveVaultQuickTaskPref(
+  hostId: string,
+  vaultId: string,
+  pref: VaultQuickTaskPref,
+): void {
+  if (!vaultId) return;
+  saveCapturePref(hostId, {
+    taskByVault: { [vaultId]: pref },
+  });
 }
 
 /**
@@ -85,11 +142,19 @@ export type CaptureDestinationPreview =
  * hidden, protected, or empty-sanitizing folder/format) using the exact same
  * `@pocketagent/protocol` validators the server uses.
  */
+export interface TaskDestinationPreviewOptions {
+  taskDestination: NoteCaptureTaskDestination;
+  boardPath?: string;
+  boardLane?: string;
+  dailyHeading?: string;
+}
+
 export function resolveCaptureDestinationPreview(
   vault: Pick<NoteVaultInfo, 'inboxDir' | 'obsidianConfig'> | undefined,
   target: NoteCaptureTarget,
   title = '',
   now: Date = new Date(),
+  taskOpts?: TaskDestinationPreviewOptions,
 ): CaptureDestinationPreview | null {
   if (!vault) return null;
   const parts = resolveLocalDateParts(now);
@@ -99,6 +164,29 @@ export function resolveCaptureDestinationPreview(
       return { ok: false, error: daily.error };
     }
     return { ok: true, path: daily.resolved.relPath };
+  }
+  if (target === 'task') {
+    const dest = taskOpts?.taskDestination ?? 'daily';
+    if (dest === 'board') {
+      const boardPath = taskOpts?.boardPath?.trim() ?? '';
+      if (!boardPath) {
+        return { ok: false, error: 'Choose a Kanban board or switch destination to Daily note.' };
+      }
+      const lane = taskOpts?.boardLane?.trim();
+      return {
+        ok: true,
+        path: lane ? `${boardPath} › ${lane}` : boardPath,
+      };
+    }
+    const daily = validateDailyNoteDestination(vault.obsidianConfig.dailyNotes, parts);
+    if (!daily.ok) {
+      return { ok: false, error: daily.error };
+    }
+    const heading = taskOpts?.dailyHeading?.trim() || DEFAULT_QUICK_TASK_DAILY_HEADING;
+    return {
+      ok: true,
+      path: `${daily.resolved.relPath} › ${heading}`,
+    };
   }
   const inbox = validateInboxCaptureFolder(vault.inboxDir);
   if (!inbox.ok) {

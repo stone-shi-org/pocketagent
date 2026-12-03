@@ -375,6 +375,20 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   });
 
   /**
+   * PA-206 (Notes v2 4): Discovers Obsidian Kanban boards (`kanban-plugin`
+   * frontmatter) and their lane summaries in a vault for the Quick Task picker.
+   */
+  app.get('/api/notes/vaults/:id/kanban/boards', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const result = await app.pocket.notesVaults.listKanbanBoards(id);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
    * PA-189 (Notes 2): Vault-scoped SSE stream delivering `file_changed`,
    * `file_deleted`, `file_renamed`, `tree_changed`, `watcher_status`, and
    * `vault_resync` events to connected browsers.

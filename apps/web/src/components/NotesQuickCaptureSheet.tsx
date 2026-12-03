@@ -8,10 +8,16 @@ import {
   type KeyboardEvent,
 } from 'react';
 import {
+  DEFAULT_QUICK_TASK_DAILY_HEADING,
+  formatQuickTaskChecklistLine,
   LIMITS,
   type NoteCaptureResponse,
   type NoteCaptureTarget,
+  type NoteCaptureTaskDestination,
   type NoteVaultInfo,
+  type TaskPriority,
+  type VaultConfigResponse,
+  type VaultKanbanBoardSummary,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import {
@@ -32,6 +38,7 @@ import {
   resolveCaptureDestinationPreview,
   resolveInitialCaptureVault,
   saveCapturePref,
+  saveVaultQuickTaskPref,
 } from '../notes/capture-pref.js';
 import { AttachButton } from './AttachButton.js';
 import { PendingFileChips } from './FileChips.js';
@@ -44,8 +51,16 @@ const CAPTURE_WAVE_BARS = [0.3, 0.55, 0.8, 1.0, 0.85, 0.6, 0.4, 0.75, 0.95, 0.65
 
 interface Props {
   vaults: NoteVaultInfo[];
-  /** Optional explicit vault pre-selection (e.g. from a vault's three-dot menu). */
+  /** Optional explicit vault pre-selection (e.g. from a vault's three-dot menu or board view). */
   initialVaultId?: string | null;
+  /** PA-206: Optional initial capture target (e.g. `'task'` from the board view's New task button). */
+  initialTarget?: NoteCaptureTarget;
+  /** PA-206: Optional initial task destination (`'board'` or `'daily'`). */
+  initialTaskDestination?: NoteCaptureTaskDestination;
+  /** PA-206: Optional pre-selected Kanban board path. */
+  initialBoardPath?: string | null;
+  /** PA-206: Optional pre-selected Kanban lane title. */
+  initialBoardLane?: string | null;
   onClose: () => void;
   onCaptured: (result: NoteCaptureResponse) => void;
   onApiError: (error: unknown) => void;
@@ -67,6 +82,10 @@ interface Props {
 export function NotesQuickCaptureSheet({
   vaults,
   initialVaultId = null,
+  initialTarget,
+  initialTaskDestination,
+  initialBoardPath = null,
+  initialBoardLane = null,
   onClose,
   onCaptured,
   onApiError,
@@ -79,9 +98,34 @@ export function NotesQuickCaptureSheet({
   const [vaultId, setVaultId] = useState<string>(() =>
     resolveInitialCaptureVault(vaults, initialPref.vaultId, initialVaultId),
   );
-  const [target, setTarget] = useState<NoteCaptureTarget>(() => initialPref.target ?? 'daily');
+  const [target, setTarget] = useState<NoteCaptureTarget>(
+    () => initialTarget ?? initialPref.target ?? 'daily',
+  );
   const [title, setTitle] = useState('');
   const [text, setText] = useState('');
+
+  // PA-206: Quick Task state
+  const [taskDestination, setTaskDestination] = useState<NoteCaptureTaskDestination>(() => {
+    if (initialTaskDestination) return initialTaskDestination;
+    if (initialBoardPath) return 'board';
+    return initialPref.taskByVault?.[vaultId]?.destination ?? 'board';
+  });
+  const [boardPath, setBoardPath] = useState<string>(
+    () => initialBoardPath ?? initialPref.taskByVault?.[vaultId]?.boardPath ?? '',
+  );
+  const [boardLane, setBoardLane] = useState<string>(
+    () => initialBoardLane ?? initialPref.taskByVault?.[vaultId]?.boardLane ?? '',
+  );
+  const [dailyHeading, setDailyHeading] = useState<string>(
+    () => initialPref.taskByVault?.[vaultId]?.dailyHeading ?? DEFAULT_QUICK_TASK_DAILY_HEADING,
+  );
+  const [taskDue, setTaskDue] = useState<string>('');
+  const [taskPriority, setTaskPriority] = useState<TaskPriority | ''>('');
+  const [boards, setBoards] = useState<VaultKanbanBoardSummary[]>([]);
+  const [loadingBoards, setLoadingBoards] = useState(false);
+  const [vaultConfig, setVaultConfig] = useState<VaultConfigResponse | null>(null);
+  const initialBoardAppliedRef = useRef(false);
+
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const [dragActive, setDragActive] = useState(false);
@@ -204,10 +248,132 @@ export function NotesQuickCaptureSheet({
     [vaults, vaultId],
   );
 
-  const destinationPreview = useMemo(
-    () => resolveCaptureDestinationPreview(selectedVault, target, title, new Date(previewNow)),
-    [selectedVault, target, title, previewNow],
+  // PA-206: Load Kanban boards + vault.json `quickTask` preferences whenever
+  // the Task target is active for the selected vault.
+  useEffect(() => {
+    if (target !== 'task' || !selectedVault) return;
+    let cancelled = false;
+    setLoadingBoards(true);
+    Promise.all([
+      api.listKanbanBoards(selectedVault.id).catch(() => ({ vaultId: selectedVault.id, boards: [] })),
+      api.getVaultConfig(selectedVault.id).catch(() => null),
+    ])
+      .then(([boardsRes, cfgRes]) => {
+        if (cancelled) return;
+        const nextBoards = boardsRes.boards;
+        setBoards(nextBoards);
+        setVaultConfig(cfgRes);
+
+        const cfgQuick = cfgRes?.config.quickTask;
+        const localQuick = loadCapturePref(hostId).taskByVault?.[selectedVault.id];
+        const useInitial =
+          !initialBoardAppliedRef.current &&
+          Boolean(initialBoardPath || initialTaskDestination);
+        initialBoardAppliedRef.current = true;
+
+        const desiredDest: NoteCaptureTaskDestination =
+          (useInitial ? initialTaskDestination : undefined) ??
+          (useInitial && initialBoardPath ? 'board' : undefined) ??
+          cfgQuick?.destination ??
+          localQuick?.destination ??
+          (nextBoards.length > 0 ? 'board' : 'daily');
+
+        const desiredHeading =
+          cfgQuick?.dailyHeading?.trim() ||
+          localQuick?.dailyHeading?.trim() ||
+          DEFAULT_QUICK_TASK_DAILY_HEADING;
+        setDailyHeading(desiredHeading);
+
+        const desiredBoardPath =
+          (useInitial ? initialBoardPath : undefined) ??
+          cfgQuick?.boardPath ??
+          localQuick?.boardPath ??
+          '';
+        const matchedBoard =
+          nextBoards.find((b) => b.path === desiredBoardPath) ?? nextBoards[0] ?? null;
+
+        if (desiredDest === 'board' && matchedBoard) {
+          setTaskDestination('board');
+          setBoardPath(matchedBoard.path);
+          const desiredLane =
+            (useInitial ? initialBoardLane : undefined) ??
+            cfgQuick?.boardLane ??
+            localQuick?.boardLane ??
+            '';
+          const matchedLane =
+            matchedBoard.lanes.find(
+              (l) => l.title.trim().toLowerCase() === desiredLane.trim().toLowerCase(),
+            ) ??
+            matchedBoard.lanes.find((l) => !l.shouldMarkItemsComplete) ??
+            matchedBoard.lanes[0];
+          setBoardLane(matchedLane?.title ?? '');
+        } else if (desiredDest === 'board' && nextBoards.length === 0) {
+          // No boards in this vault yet — fall back to daily note heading gracefully
+          // unless caller explicitly locked to an existing board path.
+          setTaskDestination('daily');
+          setBoardPath('');
+          setBoardLane('');
+        } else {
+          setTaskDestination('daily');
+          if (matchedBoard) {
+            setBoardPath(matchedBoard.path);
+            const firstLane =
+              matchedBoard.lanes.find((l) => !l.shouldMarkItemsComplete) ?? matchedBoard.lanes[0];
+            setBoardLane(firstLane?.title ?? '');
+          } else {
+            setBoardPath('');
+            setBoardLane('');
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingBoards(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    api,
+    hostId,
+    initialBoardLane,
+    initialBoardPath,
+    initialTaskDestination,
+    selectedVault,
+    target,
+  ]);
+
+  const selectedBoard = useMemo(
+    () => boards.find((b) => b.path === boardPath) ?? null,
+    [boards, boardPath],
   );
+
+  const destinationPreview = useMemo(
+    () =>
+      resolveCaptureDestinationPreview(
+        selectedVault,
+        target,
+        title,
+        new Date(previewNow),
+        target === 'task'
+          ? {
+              taskDestination,
+              boardPath,
+              boardLane,
+              dailyHeading,
+            }
+          : undefined,
+      ),
+    [selectedVault, target, title, previewNow, taskDestination, boardPath, boardLane, dailyHeading],
+  );
+
+  const taskLinePreview = useMemo(() => {
+    if (target !== 'task' || !text.trim()) return '';
+    return formatQuickTaskChecklistLine({
+      text,
+      due: taskDue || undefined,
+      priority: taskPriority || undefined,
+    })[0] ?? '';
+  }, [target, text, taskDue, taskPriority]);
 
   const fileBlock = filesBlockSend(pendingFiles);
   const readyIds = readyAttachmentIds(pendingFiles);
@@ -215,12 +381,16 @@ export function NotesQuickCaptureSheet({
   // Keep the exact same client `captureId` when retrying an unchanged draft
   // (e.g. after a network timeout or 503 lock wait), and rotate it whenever the
   // user edits the draft content, destination, or attachments.
-  const draftFingerprint = `${selectedVault?.id ?? ''}\0${target}\0${target === 'inbox' ? title.trim() : ''}\0${text}\0${readyIdsKey}`;
+  const taskFingerprint =
+    target === 'task'
+      ? `${taskDestination}\0${boardPath}\0${boardLane}\0${dailyHeading.trim()}\0${taskDue}\0${taskPriority}`
+      : '';
+  const draftFingerprint = `${selectedVault?.id ?? ''}\0${target}\0${target === 'inbox' ? title.trim() : ''}\0${taskFingerprint}\0${text}\0${readyIdsKey}`;
   if (draftFingerprintRef.current !== '' && draftFingerprintRef.current !== draftFingerprint) {
     captureIdRef.current = createCaptureId();
   }
   draftFingerprintRef.current = draftFingerprint;
-  const hasContent = text.trim().length > 0 || readyIds.length > 0;
+  const hasContent = target === 'task' ? text.trim().length > 0 : text.trim().length > 0 || readyIds.length > 0;
   const destinationBlocked = destinationPreview !== null && !destinationPreview.ok;
   const canSubmit =
     Boolean(selectedVault) &&
@@ -241,6 +411,22 @@ export function NotesQuickCaptureSheet({
   const handleTargetChange = (nextTarget: NoteCaptureTarget): void => {
     setTarget(nextTarget);
     saveCapturePref(hostId, { vaultId, target: nextTarget });
+    setError(null);
+  };
+
+  const handleBoardChange = (nextPath: string): void => {
+    setBoardPath(nextPath);
+    const nextBoard = boards.find((b) => b.path === nextPath);
+    if (nextBoard) {
+      const keepLane = nextBoard.lanes.find(
+        (l) => l.title.trim().toLowerCase() === boardLane.trim().toLowerCase(),
+      );
+      const fallbackLane =
+        nextBoard.lanes.find((l) => !l.shouldMarkItemsComplete) ?? nextBoard.lanes[0];
+      setBoardLane(keepLane?.title ?? fallbackLane?.title ?? '');
+    } else {
+      setBoardLane('');
+    }
     setError(null);
   };
 
@@ -385,7 +571,11 @@ export function NotesQuickCaptureSheet({
       return;
     }
     if (!hasContent) {
-      setError('Type a note, dictate speech, or attach a photo/file first.');
+      setError(
+        target === 'task'
+          ? 'Enter a task description first.'
+          : 'Type a note, dictate speech, or attach a photo/file first.',
+      );
       return;
     }
 
@@ -404,11 +594,51 @@ export function NotesQuickCaptureSheet({
         target,
         text,
         ...(target === 'inbox' && title.trim() ? { title: title.trim() } : {}),
+        ...(target === 'task'
+          ? {
+              taskDestination,
+              ...(taskDestination === 'board' && boardPath ? { boardPath } : {}),
+              ...(taskDestination === 'board' && boardLane ? { boardLane } : {}),
+              ...(taskDestination === 'daily' && dailyHeading.trim()
+                ? { dailyHeading: dailyHeading.trim() }
+                : {}),
+              ...(taskDue ? { due: taskDue } : {}),
+              ...(taskPriority ? { priority: taskPriority } : {}),
+            }
+          : {}),
         ...(readyIds.length > 0 ? { attachmentIds: readyIds } : {}),
         ...(timeZone ? { timeZone } : {}),
         timezoneOffsetMinutes,
       });
       saveCapturePref(hostId, { vaultId: selectedVault.id, target });
+      if (target === 'task') {
+        const nextTaskPref = {
+          destination: taskDestination,
+          ...(boardPath ? { boardPath } : {}),
+          ...(boardLane ? { boardLane } : {}),
+          ...(dailyHeading.trim() ? { dailyHeading: dailyHeading.trim() } : {}),
+        };
+        saveVaultQuickTaskPref(hostId, selectedVault.id, nextTaskPref);
+        // Remember per-vault Quick Task destination in `.pocketagent-notes/vault.json`
+        // (best-effort so a read-only/conflicting vault.json never blocks capture).
+        if (vaultConfig && !vaultConfig.readOnly && !vaultConfig.readOnlySections.includes('quickTask')) {
+          const patchEntries: Record<string, unknown> = {
+            destination: taskDestination,
+          };
+          if (taskDestination === 'board') {
+            if (boardPath) patchEntries.boardPath = boardPath;
+            if (boardLane) patchEntries.boardLane = boardLane;
+          } else if (dailyHeading.trim()) {
+            patchEntries.dailyHeading = dailyHeading.trim();
+          }
+          void api
+            .patchVaultConfig(selectedVault.id, {
+              baseVersion: vaultConfig.version,
+              patch: { quickTask: patchEntries },
+            })
+            .catch(() => undefined);
+        }
+      }
       onCaptured(result);
       onClose();
     } catch (err) {
@@ -500,7 +730,147 @@ export function NotesQuickCaptureSheet({
             >
               Inbox
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={target === 'task'}
+              className={target === 'task' ? 'active' : ''}
+              onClick={() => handleTargetChange('task')}
+              disabled={submitting}
+            >
+              Task
+            </button>
           </div>
+
+          {target === 'task' && (
+            <div className="notes-capture-task-controls">
+              <div className="notes-capture-task-dest-row">
+                <div className="mode-tabs notes-capture-task-dest-tabs" role="radiogroup" aria-label="Task destination">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={taskDestination === 'board'}
+                    className={taskDestination === 'board' ? 'active' : ''}
+                    onClick={() => {
+                      setTaskDestination('board');
+                      if (!boardPath && boards[0]) {
+                        handleBoardChange(boards[0].path);
+                      }
+                      setError(null);
+                    }}
+                    disabled={submitting}
+                  >
+                    Kanban board
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={taskDestination === 'daily'}
+                    className={taskDestination === 'daily' ? 'active' : ''}
+                    onClick={() => {
+                      setTaskDestination('daily');
+                      setError(null);
+                    }}
+                    disabled={submitting}
+                  >
+                    Daily note
+                  </button>
+                </div>
+              </div>
+
+              {taskDestination === 'board' ? (
+                <div className="notes-capture-task-board-row">
+                  <label className="notes-capture-field">
+                    <span className="notes-capture-label">Board</span>
+                    <select
+                      className="notes-capture-select"
+                      aria-label="Target Kanban board"
+                      value={boardPath}
+                      onChange={(e) => handleBoardChange(e.target.value)}
+                      disabled={submitting || loadingBoards || boards.length === 0}
+                    >
+                      {boards.length === 0 ? (
+                        <option value="">
+                          {loadingBoards ? 'Loading boards…' : 'No Kanban boards in vault'}
+                        </option>
+                      ) : (
+                        boards.map((b) => (
+                          <option key={b.path} value={b.path}>
+                            {b.title} ({b.path})
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </label>
+                  <label className="notes-capture-field">
+                    <span className="notes-capture-label">Lane</span>
+                    <select
+                      className="notes-capture-select"
+                      aria-label="Target Kanban lane"
+                      value={boardLane}
+                      onChange={(e) => setBoardLane(e.target.value)}
+                      disabled={submitting || !selectedBoard || selectedBoard.lanes.length === 0}
+                    >
+                      {!selectedBoard || selectedBoard.lanes.length === 0 ? (
+                        <option value="">No lanes</option>
+                      ) : (
+                        selectedBoard.lanes.map((lane) => (
+                          <option key={`${lane.index}-${lane.title}`} value={lane.title}>
+                            {lane.title}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </label>
+                </div>
+              ) : (
+                <label className="notes-capture-field">
+                  <span className="notes-capture-label">Heading</span>
+                  <input
+                    type="text"
+                    className="notes-capture-title-input"
+                    value={dailyHeading}
+                    onChange={(e) => setDailyHeading(e.target.value)}
+                    placeholder={DEFAULT_QUICK_TASK_DAILY_HEADING}
+                    aria-label="Daily note task heading"
+                    maxLength={200}
+                    disabled={submitting}
+                  />
+                </label>
+              )}
+
+              <div className="notes-capture-task-meta-row">
+                <label className="notes-capture-field">
+                  <span className="notes-capture-label">Due date</span>
+                  <input
+                    type="date"
+                    className="notes-capture-select"
+                    aria-label="Task due date (optional)"
+                    value={taskDue}
+                    onChange={(e) => setTaskDue(e.target.value)}
+                    disabled={submitting}
+                  />
+                </label>
+                <label className="notes-capture-field">
+                  <span className="notes-capture-label">Priority</span>
+                  <select
+                    className="notes-capture-select"
+                    aria-label="Task priority (optional)"
+                    value={taskPriority}
+                    onChange={(e) => setTaskPriority(e.target.value as TaskPriority | '')}
+                    disabled={submitting}
+                  >
+                    <option value="">None</option>
+                    <option value="highest">Highest</option>
+                    <option value="high">High</option>
+                    <option value="medium">Medium</option>
+                    <option value="low">Low</option>
+                    <option value="lowest">Lowest</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          )}
 
           {destinationPreview && destinationPreview.ok && (
             <div className="notes-capture-dest" title={destinationPreview.path}>
@@ -508,7 +878,9 @@ export function NotesQuickCaptureSheet({
               <span className="notes-capture-dest-path">
                 {target === 'daily'
                   ? `Append to ${destinationPreview.path}`
-                  : `New note: ${destinationPreview.path}`}
+                  : target === 'task'
+                    ? `Add task to ${destinationPreview.path}`
+                    : `New note: ${destinationPreview.path}`}
               </span>
             </div>
           )}
@@ -547,13 +919,21 @@ export function NotesQuickCaptureSheet({
           placeholder={
             target === 'daily'
               ? "Capture a thought for today's daily note…"
-              : 'Capture a new note into inbox…'
+              : target === 'task'
+                ? 'What needs to get done?'
+                : 'Capture a new note into inbox…'
           }
-          aria-label="Quick capture note text"
-          rows={5}
+          aria-label={target === 'task' ? 'Quick task text' : 'Quick capture note text'}
+          rows={target === 'task' ? 3 : 5}
           autoFocus
           disabled={submitting}
         />
+
+        {taskLinePreview && (
+          <div className="notes-capture-task-preview" title="Markdown checklist line to be written">
+            <code>{taskLinePreview}</code>
+          </div>
+        )}
 
         {imagePreviews.length > 0 && (
           <div className="notes-capture-thumbs" aria-label="Attached photo previews">
