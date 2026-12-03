@@ -6282,6 +6282,20 @@ describe('PA-199: Durable turns & restart recovery', () => {
       ws.close();
     }
 
+    // `sWsInt` had `parent_chat_id: childPocket.id`, so interrupting it enqueues a
+    // failure wake on `childPocket`; wait for that wake turn to complete before
+    // starting a fresh turn on `childPocket`.
+    await waitFor(async () => {
+      if (t2.context.plannerChats.isBusy(childPocket.id)) return false;
+      const h = await t2.context.plannerChats.history(childPocket.id);
+      return h.some(
+        (e) =>
+          e.kind === 'user_prompt' &&
+          e.text.includes(sWsInt.id) &&
+          e.text.includes('stopped by user while resuming'),
+      );
+    });
+
     // `childPocket` is completely unblocked and accepts a new turn cleanly.
     for await (const _e of t2.context.plannerChats.sendMessage(childPocket.id, 'New work after cancel')) {
       // drain
