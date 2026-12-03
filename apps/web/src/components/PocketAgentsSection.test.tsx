@@ -274,5 +274,57 @@ describe('PocketAgentsSection (PA-106)', () => {
     expect(workspacesPart).toContain('Review Clause 4');
     expect(workspacesPart).toContain('Subagent Clause Lookup');
   });
+
+  it('collapses the entire Pocket Agents segment when saved in tree preferences for this host', async () => {
+    const { savePocketAgentsCollapsed } = await import('../hosts/tree-pref.js');
+    const { HostProvider } = await import('../hosts/HostContext.js');
+    const { hostEndpoint } = await import('../api/host.js');
+
+    vi.stubGlobal('localStorage', fakeStorage());
+    savePocketAgentsCollapsed('host-alpha', true);
+
+    const html = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('host-alpha', '/h/host-alpha')}>
+        <PocketAgentsSection
+          workspaces={workspaces}
+          docWorkspaces={[
+            {
+              id: 'dw-1',
+              name: 'Legal Matter',
+              path: '/data/matter',
+              createdAt: 1000,
+              indexEnabled: true,
+              autoApproveEdits: false,
+              inboxDir: 'inbox',
+            },
+          ]}
+          chats={[]}
+          refresh={async () => {}}
+          onOpenChat={() => {}}
+          onApiError={() => {}}
+        />
+      </HostProvider>,
+    );
+
+    expect(html).toContain('sidebar-segment');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('<span class="project-count">2</span>');
+    expect(html).not.toContain('Agent Alpha');
+    expect(html).not.toContain('Legal Matter');
+
+    const htmlBeta = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('host-beta', '/h/host-beta')}>
+        <PocketAgentsSection
+          workspaces={workspaces}
+          chats={[]}
+          refresh={async () => {}}
+          onOpenChat={() => {}}
+          onApiError={() => {}}
+        />
+      </HostProvider>,
+    );
+    expect(htmlBeta).toContain('aria-expanded="true"');
+    expect(htmlBeta).toContain('Agent Alpha');
+  });
 });
 

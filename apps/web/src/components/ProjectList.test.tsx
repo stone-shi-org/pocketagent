@@ -4,7 +4,7 @@ import type { ProjectInfo } from '@pocketagent/protocol';
 import { isShortGitBranch, ProjectList, resolveChatOpenTarget, type ProjectsState } from './ProjectList.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { hostEndpoint } from '../api/host.js';
-import { saveCollapsedProjects } from '../hosts/tree-pref.js';
+import { saveCollapsedProjects, saveProjectsCollapsed } from '../hosts/tree-pref.js';
 
 function fakeStorage(): Storage {
   const store = new Map<string, string>();
@@ -150,9 +150,28 @@ describe('ProjectList tree status (PA-117)', () => {
     const html = render('');
     const add = html.indexOf('aria-label="Add a project folder"');
     expect(add).toBeGreaterThan(-1);
-    expect(add).toBeGreaterThan(html.indexOf('>Projects</h2>'));
+    expect(add).toBeGreaterThan(html.indexOf('>Projects<'));
     expect(add).toBeLessThan(html.indexOf('Project Chat 1'));
     expect(html).not.toContain('>Add a project folder<');
+    expect(html).toContain('aria-expanded="true"');
+  });
+
+  it('collapses the entire Projects segment when saved in tree preferences and auto-expands on search', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+    saveProjectsCollapsed('host-1', true);
+
+    const collapsedHtml = render('');
+    expect(collapsedHtml).toContain('sidebar-segment');
+    expect(collapsedHtml).toContain('aria-expanded="false"');
+    expect(collapsedHtml).toContain('project-caret closed');
+    expect(collapsedHtml).toContain('<span class="project-count">1</span>');
+    expect(collapsedHtml).not.toContain('Project Chat 1');
+    expect(collapsedHtml).toContain('aria-label="Add a project folder"');
+
+    // Searching auto-expands results
+    const searchHtml = render('Project');
+    expect(searchHtml).toContain('>Results</h2>');
+    expect(searchHtml).toContain('Project Chat 1');
   });
 
   it('hides the add-folder action while the heading reads "Results"', () => {

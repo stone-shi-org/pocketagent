@@ -8,9 +8,11 @@ import { codeServerLink } from './ProjectList.js';
 import { PlannerDirectoryPicker } from './PlannerDirectoryPicker.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
+  loadPocketAgentsCollapsed,
   loadPocketAgentsTreeState,
   saveCollapsedPocketAgents,
   saveCollapsedPocketAgentCron,
+  savePocketAgentsCollapsed,
 } from '../hosts/tree-pref.js';
 
 /**
@@ -91,6 +93,7 @@ export function PocketAgentsSection({
   const openBrowser = useOpenBrowser();
   const endpoint = useHostEndpoint();
   const hostId = endpoint.id;
+  const [sectionCollapsed, setSectionCollapsed] = useState(() => loadPocketAgentsCollapsed(hostId));
   const [collapsed, setCollapsed] = useState<Set<string>>(() => loadPocketAgentsTreeState(hostId).collapsed);
   const [cronCollapsed, setCronCollapsed] = useState<Set<string>>(() => loadPocketAgentsTreeState(hostId).cronCollapsed);
   const [busy, setBusy] = useState<Set<string>>(() => new Set());
@@ -102,6 +105,7 @@ export function PocketAgentsSection({
 
   // Sync collapsed state when switching host if this instance is reused
   useEffect(() => {
+    setSectionCollapsed(loadPocketAgentsCollapsed(hostId));
     const loaded = loadPocketAgentsTreeState(hostId);
     setCollapsed(loaded.collapsed);
     setCronCollapsed(loaded.cronCollapsed);
@@ -311,10 +315,38 @@ export function PocketAgentsSection({
   // `ProjectList` makes while `projects === null`.
   if (workspaces === null || workspaces.length === 0) return null;
 
+  const nonNotesDocWorkspaces = docWorkspaces.filter((docWs) => docWs.kind !== 'notes');
+  const segmentCount = workspaces.length + nonNotesDocWorkspaces.length;
+  const toggleSectionCollapsed = (): void => {
+    setSectionCollapsed((prev) => {
+      const next = !prev;
+      savePocketAgentsCollapsed(hostId, next);
+      return next;
+    });
+  };
+
   return (
-    <div className="agents-section">
-      <h2 className="section-heading">Pocket Agents</h2>
-      {workspaces.map((ws) => {
+    <div className="agents-section sidebar-segment">
+      <div className="shell-head segment-head">
+        <h2 className="section-heading">
+          <button
+            type="button"
+            className="shell-head-toggle segment-toggle"
+            onClick={toggleSectionCollapsed}
+            aria-expanded={!sectionCollapsed}
+          >
+            <Icon name="agents" size={14} className="segment-icon" />
+            <span className="segment-label">Pocket Agents</span>
+            <Icon name="chevron-down" className={`project-caret${sectionCollapsed ? ' closed' : ''}`} />
+            {sectionCollapsed && segmentCount > 0 && (
+              <span className="project-count">{segmentCount}</span>
+            )}
+          </button>
+        </h2>
+      </div>
+      {!sectionCollapsed && (
+        <>
+          {workspaces.map((ws) => {
         const isCollapsed = collapsed.has(ws.id);
         const wsChats = chats.filter(
           (c) => c.workspaceId === ws.id && !belongsToDocWorkspace(c, chatById),
@@ -562,9 +594,7 @@ export function PocketAgentsSection({
           </button>
         </div>
 
-        {docWorkspaces
-          .filter((docWs) => docWs.kind !== 'notes')
-          .map((docWs) => {
+        {nonNotesDocWorkspaces.map((docWs) => {
           const collapseKey = `docws:${docWs.id}`;
           const isCollapsed = collapsed.has(collapseKey);
           const attachedChats = chats.filter((c) => c.docWorkspaceId === docWs.id && !c.parentChatId);
@@ -774,6 +804,8 @@ export function PocketAgentsSection({
           );
         })}
       </div>
+        </>
+      )}
 
       {pickingDocWorkspaceDir && (
         <PlannerDirectoryPicker

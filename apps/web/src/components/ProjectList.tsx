@@ -25,12 +25,14 @@ import { isMissingAdoptTargetError } from './RecreateShellDialog.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { BrowserTreeRow, useOpenBrowser } from './BrowserButton.js';
 import {
+  loadProjectsCollapsed,
   loadProjectTreeState,
   saveCollapsedProjects,
   saveCollapsedQueued,
   saveCollapsedSubagents,
   saveExpandedChats,
   saveExpandedDeleted,
+  saveProjectsCollapsed,
 } from '../hosts/tree-pref.js';
 
 /** Chats shown per project before a "show more" row appears. */
@@ -622,6 +624,7 @@ export function ProjectList({
   const endpoint = useHostEndpoint();
   const hostId = endpoint.id;
 
+  const [sectionCollapsed, setSectionCollapsed] = useState(() => loadProjectsCollapsed(hostId));
   const [collapsed, setCollapsed] = useState<Set<string>>(() => loadProjectTreeState(hostId).collapsed);
   const [collapsedSubagents, setCollapsedSubagents] = useState<Set<string>>(
     () => loadProjectTreeState(hostId).collapsedSubagents,
@@ -646,6 +649,7 @@ export function ProjectList({
 
   // Sync state if hostId changes while component instance is kept mounted
   useEffect(() => {
+    setSectionCollapsed(loadProjectsCollapsed(hostId));
     const loaded = loadProjectTreeState(hostId);
     setCollapsed(loaded.collapsed);
     setCollapsedSubagents(loaded.collapsedSubagents);
@@ -749,30 +753,60 @@ export function ProjectList({
     onApiError,
   };
 
-  return (
-    <>
-      {projects === null && <div className="spinner">Loading…</div>}
+  const isSectionCollapsed = !searching && sectionCollapsed;
+  const toggleSectionCollapsed = (): void => {
+    setSectionCollapsed((prev) => {
+      const next = !prev;
+      saveProjectsCollapsed(hostId, next);
+      return next;
+    });
+  };
 
-      {projects !== null && (
-        // PA-131: the add action sits on the heading rather than after the
-        // list — on a phone a long project list put it a full scroll away.
-        <div className="section-head">
-          <h2 className="section-heading">{searching ? 'Results' : 'Projects'}</h2>
-          {!searching && (
+  if (projects === null) {
+    return <div className="spinner">Loading…</div>;
+  }
+
+  return (
+    <div className="agents-section projects-section sidebar-segment">
+      {/* PA-131: the add action sits on the heading rather than after the
+          list — on a phone a long project list put it a full scroll away. */}
+      <div className="shell-head segment-head section-head">
+        <h2 className="section-heading">
+          {searching ? (
+            'Results'
+          ) : (
             <button
               type="button"
-              className="round-btn plain section-head-action add-project"
-              onClick={onAddProject}
-              aria-label="Add a project folder"
-              title="Add a project folder"
+              className="shell-head-toggle segment-toggle"
+              onClick={toggleSectionCollapsed}
+              aria-expanded={!isSectionCollapsed}
             >
-              <Icon name="plus" size={18} />
+              <Icon name="folder" size={14} className="segment-icon" />
+              <span className="segment-label">Projects</span>
+              <Icon
+                name="chevron-down"
+                className={`project-caret${isSectionCollapsed ? ' closed' : ''}`}
+              />
+              {isSectionCollapsed && visible.length > 0 && (
+                <span className="project-count">{visible.length}</span>
+              )}
             </button>
           )}
-        </div>
-      )}
+        </h2>
+        {!searching && (
+          <button
+            type="button"
+            className="round-btn plain section-head-action add-project"
+            onClick={onAddProject}
+            aria-label="Add a project folder"
+            title="Add a project folder"
+          >
+            <Icon name="plus" size={18} />
+          </button>
+        )}
+      </div>
 
-      {projects !== null && visible.length === 0 && (
+      {!isSectionCollapsed && visible.length === 0 && (
         <div className="empty">
           {searching ? (
             <>No chats match “{search.trim()}”.</>
@@ -784,17 +818,17 @@ export function ProjectList({
         </div>
       )}
 
-      {visible.map((project) => (
-        <ProjectSection
-          key={project.cwd}
-          project={project}
-          nested={false}
-          browserRow={browserRows.get(project.cwd)}
-          {...sectionProps}
-        />
-      ))}
-
-    </>
+      {!isSectionCollapsed &&
+        visible.map((project) => (
+          <ProjectSection
+            key={project.cwd}
+            project={project}
+            nested={false}
+            browserRow={browserRows.get(project.cwd)}
+            {...sectionProps}
+          />
+        ))}
+    </div>
   );
 }
 

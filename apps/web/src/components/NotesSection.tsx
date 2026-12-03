@@ -261,16 +261,17 @@ export function NotesSection({
   };
 
   return (
-    <div className="agents-section notes-section">
-      <div className="shell-head">
+    <div className="agents-section notes-section sidebar-segment">
+      <div className="shell-head segment-head">
         <h2 className="section-heading">
           <button
             type="button"
-            className="shell-head-toggle"
+            className="shell-head-toggle segment-toggle"
             onClick={toggleCollapsed}
             aria-expanded={!isCollapsed}
           >
-            Notes
+            <Icon name="book" size={14} className="segment-icon" />
+            <span className="segment-label">Notes</span>
             <Icon name="chevron-down" className={`project-caret${isCollapsed ? ' closed' : ''}`} />
             {isCollapsed && vaults.length > 0 && <span className="project-count">{visible.length}</span>}
           </button>

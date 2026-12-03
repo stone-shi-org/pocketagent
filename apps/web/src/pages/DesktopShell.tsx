@@ -883,7 +883,8 @@ export function DesktopShell({
           aria-valuemax={MAX_SIDEBAR_WIDTH}
           title="Drag or use arrow keys to resize sidebar (double-click or Home to reset)"
         />
-        <header className="sidebar-head">
+        <div className="sidebar-info">
+          <header className="sidebar-head">
           <div className="sidebar-brand">
             <strong>Remote</strong>
             {/* No `onClick`: the rail is the desktop switcher, and a second
@@ -989,6 +990,43 @@ export function DesktopShell({
             />
           )}
         </header>
+        {!hubView && (
+          <>
+            <div className="sidebar-actions">
+              <button
+                type="button"
+                className="new-chat-btn"
+                onClick={() => nav.openOn(here, { name: 'compose' })}
+              >
+                <Icon name="compose" size={18} />
+                New chat
+              </button>
+              <button
+                type="button"
+                className="shell-nav-btn"
+                onClick={() => setShowShell(here)}
+              >
+                <Icon name="agent-shell" size={16} />
+                Shell
+              </button>
+              <button
+                type="button"
+                className={route.name === 'agents' ? 'agents-nav-btn active' : 'agents-nav-btn'}
+                onClick={() => openPermanentTab(here, { name: 'agents' })}
+                aria-pressed={route.name === 'agents'}
+              >
+                <Icon name="agents" size={16} />
+                Agents
+              </button>
+            </div>
+
+            <div className="sidebar-search">
+              <SearchField value={search} onChange={setSearch} />
+              <LiveOnlyToggle checked={liveOnly} onChange={setLiveOnly} />
+            </div>
+          </>
+        )}
+        </div>
 
         {hubView ? (
           <HubSidebar
@@ -1004,39 +1042,6 @@ export function DesktopShell({
           />
         ) : (
         <>
-        <div className="sidebar-actions">
-          <button
-            type="button"
-            className="new-chat-btn"
-            onClick={() => nav.openOn(here, { name: 'compose' })}
-          >
-            <Icon name="compose" size={18} />
-            New chat
-          </button>
-          <button
-            type="button"
-            className="shell-nav-btn"
-            onClick={() => setShowShell(here)}
-          >
-            <Icon name="agent-shell" size={16} />
-            Shell
-          </button>
-          <button
-            type="button"
-            className={route.name === 'agents' ? 'agents-nav-btn active' : 'agents-nav-btn'}
-            onClick={() => openPermanentTab(here, { name: 'agents' })}
-            aria-pressed={route.name === 'agents'}
-          >
-            <Icon name="agents" size={16} />
-            Agents
-          </button>
-        </div>
-
-        <div className="sidebar-search">
-          <SearchField value={search} onChange={setSearch} />
-          <LiveOnlyToggle checked={liveOnly} onChange={setLiveOnly} />
-        </div>
-
         <div className="sidebar-scroll">
           {hubMode && visible.length > 1 && !liveOnly && (
             <div className="hub-notes-home-card">

@@ -3,7 +3,9 @@ import {
   clearHostTreeState,
   loadCollapsedVaults,
   loadHostTreeState,
+  loadPocketAgentsCollapsed,
   loadPocketAgentsTreeState,
+  loadProjectsCollapsed,
   loadProjectTreeState,
   loadShellCollapsed,
   saveCollapsedPocketAgents,
@@ -14,6 +16,8 @@ import {
   saveCollapsedVaults,
   saveExpandedChats,
   saveExpandedDeleted,
+  savePocketAgentsCollapsed,
+  saveProjectsCollapsed,
   saveShellCollapsed,
 } from './tree-pref.js';
 
@@ -110,6 +114,8 @@ describe('tree preferences (PA-117)', () => {
     storage.setItem('pocketagent:tree-state:corrupt', JSON.stringify({
       collapsedProjects: 'not-an-array',
       shellCollapsed: 'not-a-boolean',
+      pocketAgentsCollapsed: 'yes',
+      projectsCollapsed: 123,
     }));
     expect(loadHostTreeState('corrupt')).toEqual({});
   });
@@ -140,5 +146,26 @@ describe('tree preferences (PA-117)', () => {
     saveCollapsedVaults('host-a', ['vault-1', 'vault-2']);
     expect(Array.from(loadCollapsedVaults('host-a'))).toEqual(['vault-1', 'vault-2']);
     expect(loadCollapsedVaults('host-b').size).toBe(0);
+  });
+
+  it('persists Pocket Agents and Projects top-level section collapsed state per host', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+
+    expect(loadPocketAgentsCollapsed('host-a')).toBe(false);
+    expect(loadProjectsCollapsed('host-a')).toBe(false);
+
+    savePocketAgentsCollapsed('host-a', true);
+    saveProjectsCollapsed('host-a', true);
+    expect(loadPocketAgentsCollapsed('host-a')).toBe(true);
+    expect(loadProjectsCollapsed('host-a')).toBe(true);
+
+    // Other host remains unaffected
+    expect(loadPocketAgentsCollapsed('host-b')).toBe(false);
+    expect(loadProjectsCollapsed('host-b')).toBe(false);
+
+    savePocketAgentsCollapsed('host-a', false);
+    saveProjectsCollapsed('host-a', false);
+    expect(loadPocketAgentsCollapsed('host-a')).toBe(false);
+    expect(loadProjectsCollapsed('host-a')).toBe(false);
   });
 });

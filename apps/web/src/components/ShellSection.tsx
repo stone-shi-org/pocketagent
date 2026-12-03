@@ -109,16 +109,15 @@ export function ShellSection({
   const liveCount = visible.filter((s) => s.live).length;
 
   return (
-    <div className="agents-section shell-section">
+    <div className="agents-section shell-section sidebar-segment">
       {/* An `h2.section-heading` like "Projects" and "Pocket Agents", so the
-          three categories carry the same weight and the same landmark — but
-          wrapping a button, because unlike those two this category *is* its
-          own single group and has no per-folder card to collapse instead. */}
-      <div className="shell-head">
+          categories carry the same weight and landmark — wrapping a button so
+          each top-level segment shares one collapsible header bar. */}
+      <div className="shell-head segment-head">
         <h2 className="section-heading">
           <button
             type="button"
-            className="shell-head-toggle"
+            className="shell-head-toggle segment-toggle"
             onClick={() => {
               setCollapsed((v) => {
                 const next = !v;
@@ -128,7 +127,8 @@ export function ShellSection({
             }}
             aria-expanded={!isCollapsed}
           >
-            Shell
+            <Icon name="terminal" size={14} className="segment-icon" />
+            <span className="segment-label">Shell</span>
             <Icon name="chevron-down" className={`project-caret${isCollapsed ? ' closed' : ''}`} />
             {isCollapsed && <span className="project-count">{visible.length}</span>}
           </button>

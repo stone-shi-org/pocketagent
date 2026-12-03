@@ -4856,6 +4856,20 @@ button.chat-rate-limit-badge {
   background: var(--accent);
 }
 
+/* Segment 1 of the desktop sidebar: anchored host info, primary actions, and
+   search/filter controls, separated cleanly from the scrollable workspace
+   segments below. Keeps `overflow: visible` so `.sidebar-head .menu` can float
+   unclipped over `.sidebar-scroll`. */
+.sidebar-info {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 15;
+  background: color-mix(in srgb, var(--bg) 62%, var(--bg-elev));
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 3%);
+  padding-bottom: 2px;
+}
+
 .sidebar-head {
   position: relative;
   display: flex;
@@ -4998,18 +5012,150 @@ button.chat-rate-limit-badge {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 0 14px 18px;
+  padding: 6px 14px 18px;
 }
 
 /* Denser than the phone list: a mouse does not need 44px targets, and the
    sidebar earns its width by showing more of the list at once. */
 .sidebar .section-heading {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--text-dim);
   margin: 10px 4px 4px;
+}
+
+/* Unified top-level left-panel workspace segments (Pocket Agents, Shell, Notes,
+   Projects): hairline dividers and category icons establish the four-segment
+   hierarchy at rest without stealing horizontal tree width; hovering a segment
+   title softly wraps the whole segment in a hairline outline panel so the exact
+   collapsible scope is unmistakable. */
+.sidebar .sidebar-segment {
+  position: relative;
+  margin: 0 -6px;
+  padding: 8px 6px 6px;
+  border-radius: 10px;
+  transition: background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.sidebar .sidebar-segment + .sidebar-segment {
+  margin-top: 6px;
+}
+
+.sidebar .sidebar-segment + .sidebar-segment::before {
+  content: '';
+  position: absolute;
+  top: -3px;
+  left: 8px;
+  right: 8px;
+  height: 1px;
+  background: color-mix(in srgb, var(--border) 88%, transparent);
+  transition: opacity 160ms ease;
+  pointer-events: none;
+}
+
+.sidebar .segment-head {
+  gap: 4px;
+  min-height: 28px;
+}
+
+.sidebar .segment-head > .section-heading {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.sidebar .segment-head > .spacer {
+  display: none;
+}
+
+.sidebar .segment-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.sidebar .segment-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  opacity: 0.72;
+  transition: color 140ms ease, opacity 140ms ease;
+}
+
+.sidebar .segment-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar .segment-toggle .project-caret {
+  width: 13px;
+  height: 13px;
+  margin-left: 1px;
+  opacity: 0.65;
+  transition: transform 160ms ease, opacity 140ms ease, color 140ms ease;
+}
+
+.sidebar .segment-toggle .project-count {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-dim);
+  line-height: 1.3;
+  letter-spacing: 0;
+}
+
+.sidebar .doc-workspaces-group .section-heading {
+  font-size: 11px;
+  margin: 10px 6px 4px;
+  opacity: 0.85;
+}
+
+@media (hover: hover) {
+  .sidebar .segment-toggle:hover,
+  .sidebar .segment-toggle:focus-visible {
+    background: color-mix(in srgb, var(--text) 5.5%, transparent);
+    color: var(--text);
+  }
+
+  .sidebar .segment-toggle:hover .segment-icon,
+  .sidebar .segment-toggle:focus-visible .segment-icon {
+    color: var(--accent);
+    opacity: 1;
+  }
+
+  .sidebar .segment-toggle:hover .project-caret,
+  .sidebar .segment-toggle:focus-visible .project-caret {
+    color: var(--text);
+    opacity: 1;
+  }
+
+  .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:hover),
+  .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:focus-visible) {
+    background: color-mix(in srgb, var(--bg) 62%, transparent);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 85%, transparent),
+      0 1px 3px rgb(0 0 0 / 4%);
+  }
+
+  /* Fade out adjacent hairlines while the rounded inset outline is showing so
+     the hovered segment never gets a doubled top or bottom rule. */
+  .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:hover)::before,
+  .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:focus-visible)::before,
+  .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:hover) + .sidebar-segment::before,
+  .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:focus-visible) + .sidebar-segment::before {
+    opacity: 0;
+  }
 }
 
 .sidebar .project {
@@ -7910,13 +8056,29 @@ button.chat-rate-limit-badge {
   height: 20px;
 }
 
-/* The desktop sidebar's `.section-heading` is a 12px uppercase label rather
+.segment-icon {
+  width: 19px;
+  height: 19px;
+  color: var(--text-dim);
+  flex: none;
+}
+
+.segment-head > .section-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.segment-head > .spacer {
+  display: none;
+}
+
+/* The desktop sidebar's `.section-heading` is a 11.5px uppercase label rather
    than the phone's 26px title, so the caret and the text action beside it have
    to come down with it — at phone sizes they are correct and this does not
    apply. */
 .sidebar .shell-head-toggle .project-caret {
-  width: 15px;
-  height: 15px;
+  width: 13px;
+  height: 13px;
 }
 
 .sidebar .shell-head-action {

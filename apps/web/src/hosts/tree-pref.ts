@@ -29,6 +29,8 @@ export interface HostTreeState {
   expandedChats?: string[];
   shellCollapsed?: boolean;
   notesCollapsed?: boolean;
+  pocketAgentsCollapsed?: boolean;
+  projectsCollapsed?: boolean;
   collapsedVaults?: string[];
   collapsedPocketAgents?: string[];
   collapsedPocketAgentCron?: string[];
@@ -56,6 +58,10 @@ export function loadHostTreeState(hostId: string): HostTreeState {
       expandedChats: cleanStringArray(obj.expandedChats),
       shellCollapsed: typeof obj.shellCollapsed === 'boolean' ? obj.shellCollapsed : undefined,
       notesCollapsed: typeof obj.notesCollapsed === 'boolean' ? obj.notesCollapsed : undefined,
+      pocketAgentsCollapsed:
+        typeof obj.pocketAgentsCollapsed === 'boolean' ? obj.pocketAgentsCollapsed : undefined,
+      projectsCollapsed:
+        typeof obj.projectsCollapsed === 'boolean' ? obj.projectsCollapsed : undefined,
       collapsedVaults: cleanStringArray(obj.collapsedVaults),
       collapsedPocketAgents: cleanStringArray(obj.collapsedPocketAgents),
       collapsedPocketAgentCron: cleanStringArray(obj.collapsedPocketAgentCron),
@@ -125,6 +131,15 @@ export function saveExpandedChats(hostId: string, ids: Iterable<string>): void {
   updateHostTreeState(hostId, { expandedChats: Array.from(ids) });
 }
 
+export function loadProjectsCollapsed(hostId: string): boolean {
+  const state = loadHostTreeState(hostId);
+  return state.projectsCollapsed ?? false;
+}
+
+export function saveProjectsCollapsed(hostId: string, collapsed: boolean): void {
+  updateHostTreeState(hostId, { projectsCollapsed: collapsed });
+}
+
 // Helpers for ShellSection
 export function loadShellCollapsed(hostId: string): boolean {
   const state = loadHostTreeState(hostId);
@@ -172,6 +187,15 @@ export function saveCollapsedPocketAgents(hostId: string, ids: Iterable<string>)
 
 export function saveCollapsedPocketAgentCron(hostId: string, ids: Iterable<string>): void {
   updateHostTreeState(hostId, { collapsedPocketAgentCron: Array.from(ids) });
+}
+
+export function loadPocketAgentsCollapsed(hostId: string): boolean {
+  const state = loadHostTreeState(hostId);
+  return state.pocketAgentsCollapsed ?? false;
+}
+
+export function savePocketAgentsCollapsed(hostId: string, collapsed: boolean): void {
+  updateHostTreeState(hostId, { pocketAgentsCollapsed: collapsed });
 }
 
 // PA-167 "Only running" filter. One switch for the whole home screen (not per
