@@ -493,10 +493,9 @@ export function VaultFileTree({
       )}
 
       {modal && (
-        <div className="dialog-backdrop" onClick={() => !busy && setModal(null)} role="presentation">
+        <div className="dialog-backdrop" role="presentation">
           <div
             className="dialog notes-small-dialog"
-            onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
             aria-label={

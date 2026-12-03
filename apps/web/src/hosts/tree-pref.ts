@@ -29,6 +29,7 @@ export interface HostTreeState {
   expandedChats?: string[];
   shellCollapsed?: boolean;
   notesCollapsed?: boolean;
+  collapsedVaults?: string[];
   collapsedPocketAgents?: string[];
   collapsedPocketAgentCron?: string[];
 }
@@ -55,6 +56,7 @@ export function loadHostTreeState(hostId: string): HostTreeState {
       expandedChats: cleanStringArray(obj.expandedChats),
       shellCollapsed: typeof obj.shellCollapsed === 'boolean' ? obj.shellCollapsed : undefined,
       notesCollapsed: typeof obj.notesCollapsed === 'boolean' ? obj.notesCollapsed : undefined,
+      collapsedVaults: cleanStringArray(obj.collapsedVaults),
       collapsedPocketAgents: cleanStringArray(obj.collapsedPocketAgents),
       collapsedPocketAgentCron: cleanStringArray(obj.collapsedPocketAgentCron),
     };
@@ -141,6 +143,15 @@ export function loadNotesCollapsed(hostId: string): boolean {
 
 export function saveNotesCollapsed(hostId: string, collapsed: boolean): void {
   updateHostTreeState(hostId, { notesCollapsed: collapsed });
+}
+
+export function loadCollapsedVaults(hostId: string): Set<string> {
+  const state = loadHostTreeState(hostId);
+  return new Set(state.collapsedVaults ?? []);
+}
+
+export function saveCollapsedVaults(hostId: string, ids: Iterable<string>): void {
+  updateHostTreeState(hostId, { collapsedVaults: Array.from(ids) });
 }
 
 // Helpers for PocketAgentsSection

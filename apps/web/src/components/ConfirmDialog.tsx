@@ -49,10 +49,9 @@ export function ConfirmDialog({
   }, [onCancel, busy]);
 
   return (
-    <div className="dialog-backdrop" onClick={busy ? undefined : onCancel} role="presentation">
+    <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog"
-        onClick={(e) => e.stopPropagation()}
         role="alertdialog"
         aria-modal="true"
         aria-label={title}

@@ -16207,3 +16207,817 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   border-radius: 10px;
   font-weight: 600;
 }
+
+
+/* ============================================================================
+ * PA-201: Notes UI Improvements
+ * 1. Embedded collapsible VaultSidebarExplorer inside main left sidebar
+ * 2. Two-line prompt composer inside the floating Vault AI Chat panel
+ * 3. Interactive Mermaid diagrams (ported from IQB IN-83)
+ * 4. Floating movable/resizable AI Chat pill & window (ported from IQB)
+ * ============================================================================ */
+
+/* ---- 1. Collapsible Vault Explorer in Left Sidebar ---- */
+
+.vault-sidebar-explorer {
+  margin: 4px 2px 10px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.vault-sidebar-explorer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.vault-sidebar-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--border) 65%, transparent);
+  flex: 1;
+  min-width: 0;
+}
+
+.vault-sidebar-seg-btn {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.vault-sidebar-seg-btn:hover {
+  color: var(--text);
+}
+
+.vault-sidebar-seg-btn.active {
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+}
+
+.vault-sidebar-hash {
+  font-weight: 700;
+  opacity: 0.78;
+}
+
+.vault-sidebar-seg-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 5px;
+  min-width: 18px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  color: var(--text-dim);
+}
+
+.vault-sidebar-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  flex: none;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.vault-sidebar-refresh-btn:hover {
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.vault-sidebar-undo-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+  border-bottom: 1px solid var(--border);
+}
+
+.vault-sidebar-undo-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.vault-sidebar-undo-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.vault-sidebar-undo-close:hover {
+  background: var(--bg-elev);
+  color: var(--text);
+}
+
+.vault-sidebar-error {
+  margin: 6px 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.vault-sidebar-explorer-body {
+  display: flex;
+  flex-direction: column;
+  max-height: min(50vh, 420px);
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.vault-sidebar-loading {
+  padding: 14px 12px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  text-align: center;
+}
+
+.vault-sidebar-explorer .vault-tree {
+  flex: 1;
+  min-height: 0;
+}
+
+.vault-sidebar-explorer .vault-tree-toolbar {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.vault-sidebar-explorer .vault-tree-filter {
+  font-size: 12.5px;
+  padding: 4px 8px;
+  min-height: 28px;
+}
+
+.vault-sidebar-explorer .vault-tree-list {
+  padding: 4px 4px 6px;
+}
+
+.vault-sidebar-explorer .vault-tags-view {
+  padding: 6px 8px 8px;
+}
+
+/* ---- 2. Interactive Mermaid Diagrams (ported from IQB IN-83) ---- */
+
+.dg-icon-btn,
+.dg-text-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-dim);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.dg-icon-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+}
+
+.dg-text-btn {
+  height: 26px;
+  padding: 0 9px;
+  white-space: nowrap;
+}
+
+.dg-icon-btn:hover:not(:disabled),
+.dg-text-btn:hover:not(:disabled) {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.dg-icon-btn:disabled,
+.dg-text-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.dg-toolbar-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  margin: 0 2px;
+}
+
+.dg-mermaid-host {
+  margin: 10px 0;
+}
+
+.dg-mermaid {
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+
+.dg-mermaid-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.dg-mermaid-viewport {
+  position: relative;
+  overflow: hidden;
+  min-height: 84px;
+  max-height: 520px;
+  padding: 14px;
+  cursor: grab;
+  touch-action: none;
+  display: flex;
+  justify-content: center;
+  background: var(--bg);
+}
+
+.dg-mermaid-viewport:active {
+  cursor: grabbing;
+}
+
+.dg-mermaid-viewport.fullscreen {
+  flex: 1 1 auto;
+  max-height: none;
+  min-height: 0;
+}
+
+.dg-mermaid-svg {
+  transform-origin: center top;
+  transition: opacity 0.2s ease;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+.dg-mermaid-svg svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.dg-mermaid-svg.stale {
+  opacity: 0.4;
+}
+
+.dg-mermaid-source {
+  margin: 0;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--console-text);
+  background: var(--console);
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+.dg-mermaid-pending {
+  position: absolute;
+  right: 10px;
+  bottom: 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.dg-mermaid-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-top: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border));
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg));
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.dg-mermaid-error-text {
+  font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.dg-mermaid-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgb(15 23 42 / 55%);
+  display: flex;
+  align-items: stretch;
+  justify-content: stretch;
+  padding: 3vh 3vw;
+}
+
+.dg-mermaid-overlay-inner {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 20px 50px rgb(15 23 42 / 30%);
+}
+
+/* ---- 3. Floating Vault AI Chat Pill & Window (ported from IQB) ---- */
+
+@keyframes notes-floating-launcher-glow {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 2px rgb(168 85 247 / 24%),
+      0 0 14px 2px rgb(168 85 247 / 36%),
+      0 6px 20px rgb(79 70 229 / 22%),
+      0 2px 6px rgb(15 23 42 / 14%);
+  }
+  50% {
+    box-shadow:
+      0 0 0 4px rgb(168 85 247 / 34%),
+      0 0 26px 6px rgb(168 85 247 / 54%),
+      0 10px 28px rgb(79 70 229 / 32%),
+      0 2px 6px rgb(15 23 42 / 16%);
+  }
+}
+
+@keyframes notes-floating-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes notes-floating-pop {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.notes-floating-chat-launcher {
+  position: fixed;
+  z-index: 70;
+  right: 20px;
+  bottom: 20px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 40px);
+  padding: 10px 18px 10px 12px;
+  border: 1.5px solid rgb(139 92 246 / 68%);
+  border-radius: 999px;
+  background: linear-gradient(135deg, #ffffff 0%, #f5f3ff 52%, #ede9fe 100%);
+  color: #3b0764;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow:
+    0 0 0 2px rgb(168 85 247 / 24%),
+    0 0 14px 2px rgb(168 85 247 / 36%),
+    0 6px 20px rgb(79 70 229 / 22%),
+    0 2px 6px rgb(15 23 42 / 14%);
+  animation: notes-floating-launcher-glow 2.8s ease-in-out infinite;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  transition: box-shadow 150ms ease, transform 150ms ease, border-color 150ms ease;
+}
+
+.notes-floating-chat-launcher:hover {
+  animation: none;
+  border-color: rgb(124 58 237 / 90%);
+  background: linear-gradient(135deg, #ffffff 0%, #f3e8ff 52%, #e9d5ff 100%);
+  transform: translateY(-1px);
+  box-shadow:
+    0 0 0 4px rgb(168 85 247 / 34%),
+    0 0 28px 6px rgb(168 85 247 / 54%),
+    0 10px 28px rgb(79 70 229 / 32%),
+    0 2px 6px rgb(15 23 42 / 16%);
+}
+
+.notes-floating-chat-launcher.is-dragging {
+  animation: none;
+  cursor: grabbing;
+  transition: none;
+  transform: none;
+  border-color: rgb(124 58 237 / 92%);
+  box-shadow:
+    0 0 0 4px rgb(168 85 247 / 30%),
+    0 0 24px 4px rgb(168 85 247 / 44%),
+    0 14px 34px rgb(15 23 42 / 24%);
+}
+
+.notes-floating-chat-launcher:focus-visible {
+  outline: 2px solid #7c3aed;
+  outline-offset: 3px;
+}
+
+.notes-floating-launcher-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.notes-floating-drag-grip {
+  color: #7c3aed;
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.notes-floating-chat-launcher:hover .notes-floating-drag-grip,
+.notes-floating-chat-header:hover .notes-floating-drag-grip {
+  opacity: 1;
+}
+
+.notes-floating-launcher-sparkle,
+.notes-floating-header-sparkle {
+  color: #9333ea;
+  flex-shrink: 0;
+  filter: drop-shadow(0 0 5px rgb(168 85 247 / 48%));
+}
+
+.notes-floating-launcher-spinner {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border: 2px solid rgb(168 85 247 / 24%);
+  border-top-color: #7c3aed;
+  border-radius: 50%;
+  animation: notes-floating-spin 0.8s linear infinite;
+}
+
+.notes-floating-unread-dot {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid #ffffff;
+}
+
+.notes-floating-unread-dot.approval {
+  background: var(--warn);
+}
+
+.notes-floating-chat-window {
+  position: fixed;
+  z-index: 70;
+  right: 20px;
+  bottom: 20px;
+  width: 460px;
+  height: 620px;
+  max-width: calc(100vw - 40px);
+  max-height: calc(100vh - 40px - var(--notes-floating-top-inset, 0px));
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border: 1.5px solid rgb(109 40 217 / 55%);
+  border-radius: 14px;
+  box-shadow:
+    0 0 0 3px rgb(139 92 246 / 13%),
+    0 4px 16px rgb(15 23 42 / 16%),
+    0 22px 54px rgb(15 23 42 / 28%);
+  overflow: hidden;
+  animation: notes-floating-pop 0.16s ease-out;
+  transition: width 0.18s ease, height 0.18s ease;
+}
+
+.notes-floating-chat-window.is-maximized {
+  left: auto !important;
+  top: auto !important;
+  right: 20px;
+  bottom: 20px;
+  width: min(90vw, calc(100vw - 40px));
+  height: min(85vh, calc(100vh - 40px - var(--notes-floating-top-inset, 0px)));
+}
+
+.notes-floating-chat-window.is-resizing,
+.notes-floating-chat-window.is-dragging {
+  transition: none;
+  border-color: rgb(109 40 217 / 78%);
+  box-shadow:
+    0 0 0 4px rgb(139 92 246 / 20%),
+    0 10px 24px rgb(15 23 42 / 18%),
+    0 28px 64px rgb(15 23 42 / 32%);
+}
+
+.notes-floating-resize-handle {
+  position: absolute;
+  z-index: 3;
+  touch-action: none;
+  outline: none;
+}
+
+.notes-floating-resize-handle--top {
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.notes-floating-resize-handle--bottom {
+  bottom: 0;
+  left: 14px;
+  right: 14px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.notes-floating-resize-handle--left {
+  top: 14px;
+  left: 0;
+  bottom: 14px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.notes-floating-resize-handle--right {
+  top: 14px;
+  right: 0;
+  bottom: 14px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.notes-floating-resize-handle--corner {
+  top: 0;
+  left: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+}
+
+.notes-floating-resize-handle--bottom-right {
+  bottom: 0;
+  right: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+}
+
+.notes-floating-resize-handle--top:hover,
+.notes-floating-resize-handle--top:focus-visible {
+  box-shadow: inset 0 2px 0 #7c3aed;
+}
+
+.notes-floating-resize-handle--bottom:hover,
+.notes-floating-resize-handle--bottom:focus-visible {
+  box-shadow: inset 0 -2px 0 #7c3aed;
+}
+
+.notes-floating-resize-handle--left:hover,
+.notes-floating-resize-handle--left:focus-visible {
+  box-shadow: inset 2px 0 0 #7c3aed;
+}
+
+.notes-floating-resize-handle--right:hover,
+.notes-floating-resize-handle--right:focus-visible {
+  box-shadow: inset -2px 0 0 #7c3aed;
+}
+
+.notes-floating-resize-handle--corner::before {
+  content: '';
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 7px;
+  height: 7px;
+  border-top: 2px solid var(--text-dim);
+  border-left: 2px solid var(--text-dim);
+  border-top-left-radius: 3px;
+  opacity: 0.45;
+  transition: opacity 0.15s, border-color 0.15s;
+}
+
+.notes-floating-resize-handle--corner:hover::before,
+.notes-floating-resize-handle--corner:focus-visible::before {
+  opacity: 1;
+  border-color: #7c3aed;
+}
+
+.notes-floating-chat-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid rgb(139 92 246 / 24%);
+  background: linear-gradient(135deg, #f5f3ff 0%, #eef2ff 100%);
+  flex-shrink: 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.notes-floating-chat-window.is-dragging .notes-floating-chat-header {
+  cursor: grabbing;
+}
+
+.notes-floating-chat-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #3b0764;
+  min-width: 0;
+}
+
+.notes-floating-chat-vault-name {
+  font-weight: 500;
+  font-size: 12px;
+  color: #6b21a8;
+  opacity: 0.78;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-floating-chat-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.notes-floating-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: #4c1d95;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.notes-floating-icon-btn:hover {
+  background: rgb(255 255 255 / 75%);
+  border-color: rgb(139 92 246 / 28%);
+}
+
+.notes-floating-chat-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* ---- 4. Two-line Prompt Composer inside the Floating Vault AI Chat ---- */
+/* Keeps full-width desktop chats unchanged while giving the floating panel
+   (which defaults to 460px wide) a spacious full-width top textarea row. */
+
+.notes-floating-chat-window .promptbar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 10px 12px 8px 14px;
+  border-radius: 18px;
+  margin: 0 10px 10px;
+}
+
+.notes-floating-chat-window .promptbar-input-row {
+  width: 100%;
+  order: 1;
+  display: flex;
+}
+
+.notes-floating-chat-window .promptbar-input-row textarea {
+  width: 100%;
+  flex: 1;
+  min-height: 40px;
+  max-height: 160px;
+  padding: 2px 0 4px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.notes-floating-chat-window .promptbar-tools-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  order: 2;
+  gap: 6px;
+  min-height: 34px;
+}
+
+.notes-floating-chat-window .promptbar-tools-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  order: 1;
+}
+
+.notes-floating-chat-window .promptbar-tools-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  order: 2;
+}
+
+.notes-floating-chat-window .promptbar .model-chip,
+.notes-floating-chat-window .promptbar .mode-chip,
+.notes-floating-chat-window .promptbar .thinking-chip,
+.notes-floating-chat-window .promptbar .attach-btn,
+.notes-floating-chat-window .promptbar .mic-control-group,
+.notes-floating-chat-window .promptbar .live-listen-btn,
+.notes-floating-chat-window .promptbar .live-listen-indicator,
+.notes-floating-chat-window .promptbar button.primary {
+  align-self: center;
+  margin-bottom: 0;
+}
+
+.notes-floating-chat-window .promptbar.recording,
+.notes-floating-chat-window .promptbar.transcribing {
+  flex-direction: row;
+  align-items: center;
+  min-height: 48px;
+  padding: 6px 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notes-floating-chat-window {
+    animation: none;
+    transition: none;
+  }
+  .notes-floating-chat-launcher {
+    animation: none;
+    transition: none;
+  }
+  .notes-floating-chat-launcher:hover {
+    transform: none;
+  }
+}

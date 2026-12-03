@@ -9,6 +9,7 @@ import type { TranscriptItem, TranscriptState, TurnNode } from '../agent/transcr
 import { groupIntoTurns } from '../agent/transcript.js';
 import { HEADLINE_SEPARATOR, promptHeadline, promptHeadlineParts } from '../agent/prompt-headline.js';
 import { renderMarkdown } from '../agent/markdown.js';
+import { useMermaidHydration } from '../notes/useMermaidHydration.js';
 import { enhanceCodeBlocks, handleCodeBlockClick } from '../agent/code-blocks.js';
 import { copyText } from '../agent/clipboard.js';
 import {
@@ -674,10 +675,13 @@ function Markdown({ text, streaming }: { text: string; streaming: boolean }): JS
     enhanceCodeBlocks(containerRef.current);
   }, [html]);
 
+  useMermaidHydration(containerRef, [html], { enabled: !streaming });
+
   return (
     <div
       ref={containerRef}
       className={`answer ${streaming ? 'streaming' : ''}`}
+      data-streaming={streaming ? 'true' : undefined}
       onClick={handleCodeBlockClick}
     >
       {/* Sanitized in renderMarkdown; the agent's output is untrusted content. */}

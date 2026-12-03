@@ -431,14 +431,10 @@ export function NotesQuickCaptureSheet({
   return (
     <div
       className="sheet-backdrop"
-      onClick={() => {
-        if (!submitting && !isRecording) onClose();
-      }}
       role="presentation"
     >
       <div
         className={`sheet notes-capture-sheet${dragActive ? ' drag-active' : ''}`}
-        onClick={(e) => e.stopPropagation()}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}

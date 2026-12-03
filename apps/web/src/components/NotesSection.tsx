@@ -3,20 +3,31 @@ import type { NoteCaptureResponse, NoteVaultInfo, PlannerWorkspace } from '@pock
 import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import type { HostRecord } from '../hosts/host-status.js';
-import { loadNotesCollapsed, saveNotesCollapsed } from '../hosts/tree-pref.js';
+import {
+  loadCollapsedVaults,
+  loadNotesCollapsed,
+  saveCollapsedVaults,
+  saveNotesCollapsed,
+} from '../hosts/tree-pref.js';
 import { describeCaptureSyncOutcome } from '../notes/capture-pref.js';
 import { describeVaultSyncBadge } from '../notes/sync-format.js';
+import { subscribeVaultTagFilter } from '../notes/vault-sidebar-bus.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { CreateVaultDialog } from './CreateVaultDialog.js';
 import { HubNotesSearch } from './HubNotesSearch.js';
 import { Icon } from './Icon.js';
 import { NotesQuickCaptureSheet } from './NotesQuickCaptureSheet.js';
-import { codeServerLink, isShortGitBranch } from './ProjectList.js';
+import { codeServerLink, GIT_STATUS_LABEL, isShortGitBranch } from './ProjectList.js';
+import { VaultSidebarExplorer } from './VaultSidebarExplorer.js';
 
 interface Props {
   vaults: NoteVaultInfo[];
   plannerWorkspaces?: PlannerWorkspace[] | null;
   activeVaultId?: string | null;
+  /** PA-201: Currently open note path inside `activeVaultId`, highlighted in the inline explorer. */
+  activeNotePath?: string | null;
+  /** PA-201: Render collapsible Files/Tags explorer directly under each vault in the main left sidebar (desktop). */
+  inlineVaultExplorer?: boolean;
   search?: string;
   liveOnly?: boolean;
   codeServerBaseUrl?: string | null;
@@ -46,6 +57,8 @@ export function NotesSection({
   vaults,
   plannerWorkspaces,
   activeVaultId = null,
+  activeNotePath = null,
+  inlineVaultExplorer = false,
   search = '',
   liveOnly = false,
   codeServerBaseUrl = null,
@@ -65,6 +78,7 @@ export function NotesSection({
   const hostId = endpoint.id;
 
   const [collapsed, setCollapsed] = useState(() => loadNotesCollapsed(hostId));
+  const [collapsedVaults, setCollapsedVaults] = useState<Set<string>>(() => loadCollapsedVaults(hostId));
   const [showCreate, setShowCreate] = useState(false);
   const [captureModal, setCaptureModal] = useState<{ open: boolean; vaultId: string | null }>({
     open: false,
@@ -79,7 +93,46 @@ export function NotesSection({
 
   useEffect(() => {
     setCollapsed(loadNotesCollapsed(hostId));
+    setCollapsedVaults(loadCollapsedVaults(hostId));
   }, [hostId]);
+
+  // PA-201: Clicking a `#tag` inside an open note auto-expands the vault in the
+  // main left sidebar so the filtered file list is immediately visible.
+  useEffect(() => {
+    if (!inlineVaultExplorer) return;
+    return subscribeVaultTagFilter((req) => {
+      if (req.hostId !== hostId) return;
+      setCollapsed(false);
+      saveNotesCollapsed(hostId, false);
+      setCollapsedVaults((prev) => {
+        if (!prev.has(req.vaultId)) return prev;
+        const next = new Set(prev);
+        next.delete(req.vaultId);
+        saveCollapsedVaults(hostId, next);
+        return next;
+      });
+    });
+  }, [hostId, inlineVaultExplorer]);
+
+  const toggleVaultCollapsed = (vaultId: string): void => {
+    setCollapsedVaults((prev) => {
+      const next = new Set(prev);
+      if (next.has(vaultId)) next.delete(vaultId);
+      else next.add(vaultId);
+      saveCollapsedVaults(hostId, next);
+      return next;
+    });
+  };
+
+  const expandVault = (vaultId: string): void => {
+    setCollapsedVaults((prev) => {
+      if (!prev.has(vaultId)) return prev;
+      const next = new Set(prev);
+      next.delete(vaultId);
+      saveCollapsedVaults(hostId, next);
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (menuFor === null) return;
@@ -326,6 +379,7 @@ export function NotesSection({
       {!isCollapsed &&
         visible.map((vault) => {
           const isActive = activeVaultId === vault.id;
+          const vaultCollapsed = collapsedVaults.has(vault.id);
           const codeServerHref =
             codeServerBaseUrl && vault.path ? codeServerLink(codeServerBaseUrl, vault.path) : null;
 
@@ -364,22 +418,43 @@ export function NotesSection({
                   <button
                     type="button"
                     className={`project-name notes-vault-btn${isActive ? ' active' : ''}`}
-                    onClick={() => onOpenVault(vault.id)}
+                    onClick={() => {
+                      if (inlineVaultExplorer) {
+                        toggleVaultCollapsed(vault.id);
+                      } else {
+                        onOpenVault(vault.id);
+                      }
+                    }}
+                    aria-expanded={inlineVaultExplorer ? !vaultCollapsed : undefined}
                     title={vault.path}
                   >
                     <span className="project-icon">
                       <Icon name="book" className="folder" />
                     </span>
                     <span className="project-label">{vault.name}</span>
-                    {vault.gitBranch && (
-                      <span
-                        className={`git-branch-pill${isShortGitBranch(vault.gitBranch) ? ' short' : ''}`}
-                        title={`Git branch: ${vault.gitBranch}`}
-                      >
-                        <Icon name="branch" size={12} />
-                        <span>{vault.gitBranch}</span>
-                      </span>
-                    )}
+                    {vault.isGitRepo &&
+                      (() => {
+                        const branchText = vault.gitBranch ?? 'HEAD';
+                        const shortMod = isShortGitBranch(branchText) ? ' project-git-badge--short' : '';
+                        const statusMod = vault.gitStatus ? ` project-git-badge--${vault.gitStatus}` : '';
+                        const statusLabel = vault.gitStatus ? GIT_STATUS_LABEL[vault.gitStatus] : null;
+                        return (
+                          <span
+                            className={`project-git-badge${shortMod}${statusMod}`}
+                            title={[branchText, statusLabel].filter(Boolean).join(' · ')}
+                          >
+                            <Icon name="branch" size={12} className="project-git-icon" />
+                            <span className="project-git-branch">{branchText}</span>
+                            {vault.gitStatus && (
+                              <span
+                                className={`project-git-status project-git-status--${vault.gitStatus}`}
+                                role="img"
+                                aria-label={statusLabel ?? vault.gitStatus}
+                              />
+                            )}
+                          </span>
+                        );
+                      })()}
                     {(() => {
                       const badge = describeVaultSyncBadge(vault.syncStatus);
                       if (!badge || vault.syncStatus?.state === 'no_remote') return null;
@@ -402,6 +477,12 @@ export function NotesSection({
                       >
                         Polling
                       </span>
+                    )}
+                    {inlineVaultExplorer && (
+                      <Icon
+                        name="chevron-down"
+                        className={`project-caret${vaultCollapsed ? ' closed' : ''}`}
+                      />
                     )}
                   </button>
                 )}
@@ -430,6 +511,7 @@ export function NotesSection({
                         role="menuitem"
                         onClick={() => {
                           setMenuFor(null);
+                          if (inlineVaultExplorer) expandVault(vault.id);
                           onOpenVault(vault.id);
                         }}
                       >
@@ -526,6 +608,14 @@ export function NotesSection({
                   </>
                 )}
               </div>
+              {inlineVaultExplorer && !vaultCollapsed && (
+                <VaultSidebarExplorer
+                  vault={vault}
+                  selectedPath={isActive ? activeNotePath : null}
+                  onSelectNote={(notePath) => onOpenVault(vault.id, notePath)}
+                  onApiError={onApiError}
+                />
+              )}
             </div>
           );
         })}

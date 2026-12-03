@@ -69,7 +69,11 @@ export type IconName =
   | 'grip'
   | 'globe'
   | 'book'
-  | 'eye';
+  | 'eye'
+  | 'minus'
+  | 'maximize'
+  | 'expand'
+  | 'sparkles';
 
 interface Props {
   name: IconName;
@@ -595,6 +599,36 @@ const PATHS: Record<IconName, JSX.Element> = {
     <>
       <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z" />
       <circle cx="12" cy="12" r="3" />
+    </>
+  ),
+  // PA-201: Zoom-out / subtract icon for Mermaid diagram toolbar.
+  minus: <path d="M5 12h14" />,
+  // PA-201: Maximize floating panel / reset diagram fit.
+  maximize: (
+    <>
+      <polyline points="15 3 21 3 21 9" />
+      <polyline points="9 21 3 21 3 15" />
+      <line x1="21" y1="3" x2="14" y2="10" />
+      <line x1="3" y1="21" x2="10" y2="14" />
+    </>
+  ),
+  // PA-201: Fullscreen expand icon for Mermaid diagrams.
+  expand: (
+    <>
+      <polyline points="15 3 21 3 21 9" />
+      <polyline points="9 3 3 3 3 9" />
+      <polyline points="21 15 21 21 15 21" />
+      <polyline points="3 15 3 21 9 21" />
+    </>
+  ),
+  // PA-201: Sparkles icon for floating Vault AI Chat pill & header.
+  sparkles: (
+    <>
+      <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+      <path d="M19 3v3" />
+      <path d="M17.5 4.5h3" />
+      <path d="M5 17v3" />
+      <path d="M3.5 18.5h3" />
     </>
   ),
 };

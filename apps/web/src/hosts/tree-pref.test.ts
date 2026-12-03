@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clearHostTreeState,
+  loadCollapsedVaults,
   loadHostTreeState,
   loadPocketAgentsTreeState,
   loadProjectTreeState,
@@ -10,6 +11,7 @@ import {
   saveCollapsedProjects,
   saveCollapsedQueued,
   saveCollapsedSubagents,
+  saveCollapsedVaults,
   saveExpandedChats,
   saveExpandedDeleted,
   saveShellCollapsed,
@@ -129,5 +131,14 @@ describe('tree preferences (PA-117)', () => {
 
     clearHostTreeState('host-a');
     expect(loadShellCollapsed('host-a')).toBe(false);
+  });
+
+  it('persists collapsed vaults per host (PA-201)', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+
+    expect(loadCollapsedVaults('host-a').size).toBe(0);
+    saveCollapsedVaults('host-a', ['vault-1', 'vault-2']);
+    expect(Array.from(loadCollapsedVaults('host-a'))).toEqual(['vault-1', 'vault-2']);
+    expect(loadCollapsedVaults('host-b').size).toBe(0);
   });
 });

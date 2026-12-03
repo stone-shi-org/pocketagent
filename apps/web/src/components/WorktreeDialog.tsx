@@ -47,10 +47,9 @@ export function WorktreeDialog({ branch, initial, onConfirm, onCancel }: Props):
   const canConfirm = mode === 'main' || branchMode === 'current' || branchName.trim().length > 0;
 
   return (
-    <div className="sheet-backdrop" onClick={onCancel} role="presentation">
+    <div className="sheet-backdrop" role="presentation">
       <div
         className="sheet worktree-dialog"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label="Worktree"

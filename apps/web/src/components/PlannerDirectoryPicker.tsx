@@ -62,10 +62,9 @@ export function PlannerDirectoryPicker({
   const trimmedNewFolder = newFolder.trim();
 
   return (
-    <div className="dialog-backdrop" onClick={onClose} role="presentation">
+    <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label="Pick a directory"

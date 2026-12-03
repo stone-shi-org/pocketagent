@@ -52,10 +52,9 @@ export function BindHostDialog({
   };
 
   return (
-    <div className="sheet-backdrop" onClick={onClose} role="presentation">
+    <div className="sheet-backdrop" role="presentation">
       <div
         className="sheet"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-label={alreadyBound ? 'Re-bind host' : 'Bind host'}
       >

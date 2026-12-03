@@ -144,6 +144,8 @@ export interface VaultChatPanelProps {
   onOpenFullSession?: (sessionId: string) => void;
   onOpenFullPlannerChat: (chatId: string) => void;
   onClose: () => void;
+  /** PA-201: Hide the inline close X when hosted inside the floating window (which has its own minimize header). */
+  hideCloseButton?: boolean;
   onTurnComplete?: () => void;
   onUndoTurnCompleted?: () => void;
   onDotStateChange?: (dot: ChatDotState | null) => void;
@@ -173,6 +175,7 @@ export function VaultChatPanel({
   onOpenFullSession,
   onOpenFullPlannerChat,
   onClose,
+  hideCloseButton = false,
   onTurnComplete,
   onUndoTurnCompleted,
   onDotStateChange,
@@ -784,15 +787,17 @@ export function VaultChatPanel({
             </button>
           </>
         )}
-        <button
-          type="button"
-          className="round-btn plain vault-chat-close-btn"
-          onClick={onClose}
-          aria-label="Close AI chat panel"
-          title="Close AI chat panel"
-        >
-          <Icon name="close" size={16} />
-        </button>
+        {!hideCloseButton && (
+          <button
+            type="button"
+            className="round-btn plain vault-chat-close-btn"
+            onClick={onClose}
+            aria-label="Close AI chat panel"
+            title="Close AI chat panel"
+          >
+            <Icon name="close" size={16} />
+          </button>
+        )}
       </div>
 
       {view === 'list' && (

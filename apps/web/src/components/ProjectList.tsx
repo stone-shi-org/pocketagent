@@ -54,7 +54,7 @@ const ADOPTED_CWD_PLACEHOLDER = 'adopt:resolved-server-side';
  * Human-readable labels for `GitStatus` values — used by the corner attention
  * dot (`dirty`/`unpushed`) and by the inline git badge on project rows (PA-173).
  */
-const GIT_STATUS_LABEL: Record<GitStatus, string> = {
+export const GIT_STATUS_LABEL: Record<GitStatus, string> = {
   clean: 'Clean',
   dirty: 'Uncommitted changes',
   unpushed: 'Commits not pushed',

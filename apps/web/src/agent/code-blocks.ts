@@ -15,7 +15,9 @@ export function enhanceCodeBlocks(container: HTMLElement | null): void {
   if (!container || typeof document === 'undefined') return;
   const pres = container.querySelectorAll('pre');
   pres.forEach((pre) => {
-    if (pre.parentElement?.classList.contains('code-block-container')) return;
+    if (pre.parentElement?.classList?.contains('code-block-container')) return;
+    if (pre.getAttribute?.('data-mermaid-hydrated') === '1') return;
+    if (pre.classList?.contains('dg-mermaid-source') || pre.closest?.('.dg-mermaid-host')) return;
 
     const codeEl = pre.querySelector('code');
     const langMatch = codeEl?.className.match(/language-([a-zA-Z0-9_+-]+)/);

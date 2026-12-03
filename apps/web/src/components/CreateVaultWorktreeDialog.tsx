@@ -69,10 +69,9 @@ export function CreateVaultWorktreeDialog({
   };
 
   return (
-    <div className="sheet-backdrop" onClick={() => !creating && onClose()} role="presentation">
+    <div className="sheet-backdrop" role="presentation">
       <div
         className="sheet worktree-dialog"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label="Create reorganization worktree"

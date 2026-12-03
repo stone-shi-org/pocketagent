@@ -160,9 +160,6 @@ export function NoteDiffDialog({ vaultId, target, onOpenNote, onClose }: Props):
     <div
       className="dialog-backdrop notes-diff-backdrop"
       role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
     >
       <div
         className="dialog notes-diff-dialog"

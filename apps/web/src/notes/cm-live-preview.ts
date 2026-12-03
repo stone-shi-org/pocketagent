@@ -1,3 +1,5 @@
+import { createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import {
   StateEffect,
   StateField,
@@ -18,6 +20,7 @@ import {
 } from '@codemirror/view';
 import type { DocFileEntry } from '@pocketagent/protocol';
 import { renderMarkdown } from '../agent/markdown.js';
+import { MermaidDiagram } from '../components/MermaidDiagram.js';
 import { parseFrontmatter, type FrontmatterProperty } from './frontmatter.js';
 import {
   findFencedCodeBlocks,
@@ -359,6 +362,57 @@ class CodeBlockWidget extends WidgetType {
 
   override ignoreEvent(event: Event): boolean {
     return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+const mermaidWidgetRoots = new WeakMap<HTMLElement, Root>();
+
+/**
+ * PA-201: Renders fenced `mermaid` blocks as interactive `<MermaidDiagram>`
+ * widgets in CodeMirror Live Preview. Moving the cursor into the block or
+ * clicking the Edit button reveals the raw Mermaid source.
+ */
+class MermaidBlockWidget extends WidgetType {
+  constructor(
+    readonly code: string,
+    readonly bodyFrom: number,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof MermaidBlockWidget &&
+      other.code === this.code &&
+      other.bodyFrom === this.bodyFrom
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const host = document.createElement('div');
+    host.className = 'cm-note-mermaid-widget dg-mermaid-host';
+    host.setAttribute('data-cm-block', 'mermaid');
+    const root = createRoot(host);
+    mermaidWidgetRoots.set(host, root);
+    root.render(
+      createElement(MermaidDiagram, {
+        code: this.code,
+        onEdit: () => focusPosInView(view, this.bodyFrom),
+      }),
+    );
+    return host;
+  }
+
+  override destroy(dom: HTMLElement): void {
+    const root = mermaidWidgetRoots.get(dom);
+    if (root) {
+      mermaidWidgetRoots.delete(dom);
+      setTimeout(() => root.unmount(), 0);
+    }
+  }
+
+  override ignoreEvent(): boolean {
+    return true;
   }
 }
 
@@ -1445,9 +1499,12 @@ function buildDecorationsFromCache(
         ranges.push(Decoration.line({ class: classes.join(' ') }).range(line.from));
       }
     } else {
+      const isMermaid = block.lang.trim().toLowerCase() === 'mermaid';
       ranges.push(
         Decoration.replace({
-          widget: new CodeBlockWidget(block.lang, block.code, block.bodyFrom),
+          widget: isMermaid
+            ? new MermaidBlockWidget(block.code, block.bodyFrom)
+            : new CodeBlockWidget(block.lang, block.code, block.bodyFrom),
           block: true,
         }).range(block.from, block.to),
       );

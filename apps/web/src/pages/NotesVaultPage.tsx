@@ -32,6 +32,7 @@ import { Icon } from '../components/Icon.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
 import { VaultBacklinksPanel } from '../components/VaultBacklinksPanel.js';
+import { FloatingVaultChatPanel } from '../components/FloatingVaultChatPanel.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree } from '../components/VaultFileTree.js';
@@ -41,12 +42,8 @@ import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
 import {
-  clampVaultChatPanelWidth,
   loadVaultChatPanelOpen,
-  loadVaultChatPanelWidth,
   saveVaultChatPanelOpen,
-  saveVaultChatPanelWidth,
-  VAULT_CHAT_PANEL_DEFAULT_WIDTH,
 } from '../notes/chat-panel-pref.js';
 import { preserveCodeMirrorCursorPosition, preserveCursorPosition } from '../notes/cursor.js';
 import { parseFrontmatter, type FrontmatterProperty } from '../notes/frontmatter.js';
@@ -83,6 +80,12 @@ import {
   type UnsavedEditorSnapshot,
 } from '../notes/unsaved-guard.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
+import { useMermaidHydration } from '../notes/useMermaidHydration.js';
+import {
+  emitVaultTagFilter,
+  emitVaultTreeChanged,
+  subscribeVaultTreeChanged,
+} from '../notes/vault-sidebar-bus.js';
 import {
   headingSlug,
   isImagePath,
@@ -173,11 +176,10 @@ export function NotesVaultPage({
   const endpoint = useHostEndpoint();
   const isDesktop = useIsDesktop();
 
-  // PA-191 (Notes 4): per-vault collapsible AI chat panel state & IDE note context
+  // PA-191 / PA-201: per-vault floating AI chat pill/window state & IDE note context
   const [chatPanelOpen, setChatPanelOpenState] = useState<boolean>(() =>
     loadVaultChatPanelOpen(endpoint.id, vaultId),
   );
-  const [chatPanelWidth, setChatPanelWidth] = useState<number>(() => loadVaultChatPanelWidth());
   const [chatLaunchRequest, setChatLaunchRequest] = useState<{
     kind: 'coding' | 'pocket';
     seq: number;
@@ -224,7 +226,6 @@ export function NotesVaultPage({
   const [treeMaxEntries, setTreeMaxEntries] = useState<number | null>(null);
   const [trashEntries, setTrashEntries] = useState<DocTrashEntry[]>([]);
   const [trashOpen, setTrashOpen] = useState(false);
-  const [treeOpen, setTreeOpen] = useState(true);
   const [loadingTree, setLoadingTree] = useState(true);
   const [treeError, setTreeError] = useState<string | null>(null);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<{
@@ -1606,6 +1607,7 @@ export function NotesVaultPage({
     await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
       const created = await api.createNote(vaultId, { path: relPath, content: initialContent });
       await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
       activePathRef.current = created.path;
       skipNextLoadPathRef.current = created.path;
       setDoc(created);
@@ -1871,7 +1873,7 @@ export function NotesVaultPage({
         setSidebarTab('files');
         setTrashOpen(false);
         if (isDesktop) {
-          setTreeOpen(true);
+          emitVaultTagFilter({ hostId: endpoint.id, vaultId, tag: res.filteredTag ?? cleaned });
         } else if (notePath) {
           await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
             onSelectNote(undefined);
@@ -1881,7 +1883,7 @@ export function NotesVaultPage({
         onApiError(err);
       }
     },
-    [api, vaultId, isDesktop, notePath, onSelectNote, onApiError, guardBeforeLeavingNote],
+    [api, endpoint.id, vaultId, isDesktop, notePath, onSelectNote, onApiError, guardBeforeLeavingNote],
   );
 
   const handleClearTagFilter = useCallback(() => {
@@ -2108,26 +2110,6 @@ export function NotesVaultPage({
     void applyVaultIndexMode(nextMode);
   };
 
-  const handleChatResizerPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startWidth = chatPanelWidth;
-    let latestWidth = startWidth;
-    const onMove = (moveEvent: PointerEvent): void => {
-      // Panel is on the right: dragging left increases width.
-      const delta = startX - moveEvent.clientX;
-      latestWidth = clampVaultChatPanelWidth(startWidth + delta);
-      setChatPanelWidth(latestWidth);
-    };
-    const onUp = (): void => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      saveVaultChatPanelWidth(latestWidth);
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-  };
-
   const handleChatTurnComplete = useCallback(() => {
     scheduleTreeRefresh();
     if (watcherStatus?.state === 'degraded') {
@@ -2280,23 +2262,26 @@ export function NotesVaultPage({
     });
   }, [doc, mode, parsedFrontmatter.body, entries, api, vaultId, embeddedNotes, aliasesByPath]);
 
-  const showTreePane = isDesktop ? treeOpen : !notePath;
+  useMermaidHydration(articleRef, [renderedHtml, mode], { enabled: mode === 'read' });
+
+  // PA-201: On desktop, the vault's Files/Tags explorer lives inside the main
+  // left sidebar (`NotesSection` -> `VaultSidebarExplorer`), so NotesVaultPage
+  // only renders its inline tree pane on mobile (`!isDesktop && !notePath`).
+  const showTreePane = !isDesktop && !notePath;
   const showContentPane = isDesktop || Boolean(notePath);
+
+  useEffect(() => {
+    return subscribeVaultTreeChanged((notice) => {
+      if (notice.hostId === endpoint.id && notice.vaultId === vaultId) {
+        scheduleTreeRefresh();
+      }
+    });
+  }, [endpoint.id, vaultId, scheduleTreeRefresh]);
 
   return (
     <div className="app notes-vault-page">
       <header className="topbar notes-topbar">
-        {isDesktop ? (
-          <button
-            type="button"
-            className="round-btn plain"
-            onClick={() => setTreeOpen((v) => !v)}
-            aria-label={treeOpen ? 'Hide file tree' : 'Show file tree'}
-            title={treeOpen ? 'Hide file tree' : 'Show file tree'}
-          >
-            <Icon name="folder" size={18} />
-          </button>
-        ) : notePath ? (
+        {isDesktop ? null : notePath ? (
           <button
             type="button"
             className="round-btn plain"
@@ -3269,51 +3254,34 @@ export function NotesVaultPage({
             )}
           </section>
         )}
-
-        {isDesktop && chatPanelOpen && vault && (
-          <>
-            <div
-              className="notes-chat-resizer"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize AI chat panel"
-              onPointerDown={handleChatResizerPointerDown}
-              onDoubleClick={() => {
-                setChatPanelWidth(VAULT_CHAT_PANEL_DEFAULT_WIDTH);
-                saveVaultChatPanelWidth(VAULT_CHAT_PANEL_DEFAULT_WIDTH);
-              }}
-            />
-            <aside
-              className="notes-chat-panel"
-              style={{ width: chatPanelWidth }}
-              aria-label="Vault AI chat"
-              onFocus={flushDirtyDraftForChat}
-            >
-              <VaultChatPanel
-                vault={vault}
-                vaultFiles={vaultFilePaths}
-                noteContext={activeNoteContext}
-                onDismissNoteChip={() => setNoteChipDismissed(true)}
-                onDismissSelectionChip={() => setSelectionChipDismissed(true)}
-                onRestoreNoteChip={() => setNoteChipDismissed(false)}
-                onPromptSent={handleChatPromptSent}
-                panelVisible={active && chatPanelOpen}
-                launchRequest={chatLaunchRequest}
-                onVaultUpdated={setVault}
-                onOpenNote={handleOpenNoteFromChat}
-                onOpenDiff={setDiffTarget}
-                onOpenFullSession={onOpenSession}
-                onOpenFullPlannerChat={onOpenPlannerChat}
-                onClose={() => setChatPanelOpen(false)}
-                onTurnComplete={handleChatTurnComplete}
-                onUndoTurnCompleted={handleChatUndoCompleted}
-                onDotStateChange={setVaultChatDot}
-                onApiError={onApiError}
-              />
-            </aside>
-          </>
-        )}
       </div>
+
+      {isDesktop && active && vault && (
+        <FloatingVaultChatPanel
+          open={chatPanelOpen}
+          dotState={vaultChatDot}
+          onOpenChange={setChatPanelOpen}
+          onFocusPanel={flushDirtyDraftForChat}
+          vault={vault}
+          vaultFiles={vaultFilePaths}
+          noteContext={activeNoteContext}
+          onDismissNoteChip={() => setNoteChipDismissed(true)}
+          onDismissSelectionChip={() => setSelectionChipDismissed(true)}
+          onRestoreNoteChip={() => setNoteChipDismissed(false)}
+          onPromptSent={handleChatPromptSent}
+          panelVisible={active && chatPanelOpen}
+          launchRequest={chatLaunchRequest}
+          onVaultUpdated={setVault}
+          onOpenNote={handleOpenNoteFromChat}
+          onOpenDiff={setDiffTarget}
+          onOpenFullSession={onOpenSession}
+          onOpenFullPlannerChat={onOpenPlannerChat}
+          onTurnComplete={handleChatTurnComplete}
+          onUndoTurnCompleted={handleChatUndoCompleted}
+          onDotStateChange={setVaultChatDot}
+          onApiError={onApiError}
+        />
+      )}
 
       {!isDesktop && chatPanelOpen && vault && (
         <div
@@ -3456,9 +3424,6 @@ export function NotesVaultPage({
           role="dialog"
           aria-modal="true"
           aria-labelledby="vault-search-index-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !updatingIndexMode) setSearchIndexDialogOpen(false);
-          }}
         >
           <div className="modal">
             <h2 id="vault-search-index-title">Search index — {vault.name}</h2>

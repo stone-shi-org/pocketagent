@@ -129,10 +129,9 @@ export function AddHostDialog({
   };
 
   return (
-    <div className="sheet-backdrop" onClick={onClose} role="presentation">
+    <div className="sheet-backdrop" role="presentation">
       <div
         className="sheet"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-label="Add host"
       >

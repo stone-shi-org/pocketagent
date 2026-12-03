@@ -100,7 +100,6 @@ export function SkillExportDialog({ skill, onApiError, onClose }: Props): JSX.El
     <>
       <div
         className="dialog-backdrop"
-        onClick={busy || conflict ? undefined : onClose}
         role="presentation"
       >
         <div

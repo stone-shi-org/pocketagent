@@ -291,7 +291,6 @@ export function ExportFromHostDialog({
   return (
     <div
       className="dialog-backdrop"
-      onClick={busy ? undefined : onClose}
       role="presentation"
     >
       <div

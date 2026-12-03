@@ -74,6 +74,14 @@ describe('Icon component', () => {
       'brain',
       'file',
       'info',
+      'grip',
+      'globe',
+      'book',
+      'eye',
+      'minus',
+      'maximize',
+      'expand',
+      'sparkles',
     ];
 
     for (const name of iconNames) {

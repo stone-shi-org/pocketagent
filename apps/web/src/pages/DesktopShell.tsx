@@ -1124,6 +1124,10 @@ export function DesktopShell({
                     vaults={fleet.vaultsFor(hostId)}
                     plannerWorkspaces={planner.workspaces}
                     activeVaultId={activeHere && route.name === 'notes-vault' ? route.vaultId : null}
+                    activeNotePath={
+                      activeHere && route.name === 'notes-vault' ? (route.notePath ?? null) : null
+                    }
+                    inlineVaultExplorer
                     search={search}
                     liveOnly={liveOnly}
                     codeServerBaseUrl={hostState.host?.codeServerBaseUrl}

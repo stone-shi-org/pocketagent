@@ -83,10 +83,9 @@ export function RunningSessions({
   );
 
   return (
-    <div className="dialog-backdrop" onClick={confirmSession ? undefined : onClose} role="presentation">
+    <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label="Active sessions"

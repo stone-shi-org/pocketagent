@@ -171,10 +171,9 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
     });
 
   return (
-    <div className="dialog-backdrop" onClick={onCancel} role="presentation">
+    <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label="New session"

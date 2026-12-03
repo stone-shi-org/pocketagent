@@ -88,10 +88,9 @@ export function VaultWorktreeMergeDialog({
   };
 
   return (
-    <div className="sheet-backdrop" onClick={() => !merging && onClose()} role="presentation">
+    <div className="sheet-backdrop" role="presentation">
       <div
         className="sheet notes-worktree-merge-dialog"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label={`Review and merge ${branch}`}

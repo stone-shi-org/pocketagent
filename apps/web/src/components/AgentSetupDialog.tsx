@@ -162,7 +162,7 @@ export function AgentSetupDialog({ focusAgentId, onApiError, onChanged, onClose 
   const catalogById = new Map((catalog ?? []).map((c) => [c.id, c]));
 
   return (
-    <div className="dialog-backdrop" onClick={() => installing === null && onClose()}>
+    <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog agent-setup-dialog"
         role="dialog"

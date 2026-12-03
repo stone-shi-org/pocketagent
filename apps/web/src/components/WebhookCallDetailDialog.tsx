@@ -78,10 +78,9 @@ export function WebhookCallDetailDialog({
   }, [entry.kind === 'delivery' ? entry.webhookId : null, entry.kind === 'delivery' ? entry.id : null]);
 
   return (
-    <div className="dialog-backdrop" onClick={onClose} role="presentation">
+    <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label="Call detail"

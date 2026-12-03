@@ -81,10 +81,9 @@ export function RecreateShellDialog({
   };
 
   return (
-    <div className="dialog-backdrop" onClick={() => !busy && onClose()} role="presentation">
+    <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog"
-        onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-label="Recreate Tmux Session"
