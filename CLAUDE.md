@@ -1049,8 +1049,9 @@ child tickets of an Epic:
   explicitly instead of falling through to a standard coding run. Enabling `epicOrchestration`
   requires non-empty `filter.excludeActors` (re-validated on `PATCH` even when only `filter`
   changes), and `epicLinkFieldId` is validated strictly as `Epic Link` (default, querying
-  `"Epic Link" = KEY OR parent = KEY`), `parent` (`parent = KEY`), or `customfield_<digits>`
-  (`cf[<N>] = KEY OR parent = KEY`).
+  `"Epic Link" = KEY OR parent = KEY` and automatically retrying once with `parent = KEY` if the
+  first page errors on a Cloud-style Jira that has no `"Epic Link"` field), `parent`
+  (`parent = KEY`), or `customfield_<digits>` (`cf[<N>] = KEY OR parent = KEY`).
 - **Server-minted epic worktree, fresh `base_commit`, & one-agent-per-tree concurrency:**
   `WebhookService.dispatchEpicOrchestration` always creates or reuses a `new-branch` worktree whose
   branch (`epic/<key>`) is minted strictly from the validated `epicKey` (`mintEpicBranchName`) —
@@ -1061,28 +1062,38 @@ child tickets of an Epic:
   `beforeSendInstruction` refuse in terminal states, while `awaiting_worker` / `awaiting_reviewer`,
   or whenever `busyTreeRoots()` / `awaitingReviewerTreeRoots()` includes the epic tree. Live-epic
   detection runs **before** `evaluateJiraFilter` (applying `excludeActors` echo filtering first) and
-  `capReason`, syncing `current_labels_json` (`syncObservedLabelsForLiveEpic`) even when a human
-  removes `agent-ready` mid-epic, while synchronous dispatch claiming (`tryClaimDispatch`) prevents
-  concurrent qualifying deliveries (`Promise.all`) from racing into duplicate chats. Forwarded human
-  updates are sanitized via `sanitizeUntrustedText`, fully fenced inside `<<<JIRA …>>>` blocks, and
-  delivered via the durable idle `planner_mailbox` (`kind: 'jira_event'`) rather than steering
-  `planner_prompt_queue` (preserving PA-122).
+  `capReason`, syncing `current_labels_json` (`syncObservedLabelsForLiveEpic`) on live webhook
+  deliveries (`trigger === 'delivery'`, skipped on `retry` / `test` triggers so stale replayed
+  payloads cannot overwrite observed labels) even when a human removes `agent-ready` mid-epic,
+  while synchronous dispatch claiming (`tryClaimDispatch`) prevents concurrent qualifying deliveries
+  (`Promise.all`) from racing into duplicate chats. Forwarded human updates are sanitized via
+  `sanitizeUntrustedText`, fully fenced inside `<<<JIRA …>>>` blocks, and delivered via the durable
+  idle `planner_mailbox` (`kind: 'jira_event'`) rather than steering `planner_prompt_queue`
+  (preserving PA-122).
 - **Server-side Jira prefetch (`prefetchMode: 'verified'`) vs. visible unverified fallback:** when
   a Jira MCP registry exposing `jira_search` is available to the orchestrator workspace (bound via
   `jiraMcpRegistryId`, or the sole enabled Jira MCP registry when unset),
-  `prefetchChildrenFromJira()` builds the JQL from `epicLinkFieldId` and pages with `limit: 50` +
-  `start_at` BEFORE Turn 1. It parses both `mcp-atlassian` snake_case (`inward_issue` /
-  `outward_issue`, flattened fields, `status.category === 'Done'`) and raw Jira REST camelCase
-  shapes, fails the delivery explicitly if `total > MAX_EPIC_ORCHESTRATION_CHILDREN` (50), if
-  results truncate, or if Jira returns **zero children** (naming the JQL in the error, since an
-  approved epic with 0 children is almost certainly a misconfigured `epicLinkFieldId`), and builds
-  the orchestrator prompt **after** prefetch so verified runs (`jira_verified = 1`, `plan_locked = 1`)
-  are instructed not to call `setPlan`. Done takes precedence over `agent-ready` so dependents of an
-  already-Done child are never blocked forever. Blockers pointing to issues **outside** the epic are
-  checked against their link status: Done outside blockers are treated as satisfied, while open
-  outside blockers mark the child `blocked` (`Blocked externally by <KEYS>`) so it is refused on
-  dispatch and reported on the child & epic while independent children proceed unblocked. When Jira
-  MCP prefetch is unavailable or errors (`prefetch_mode = 'unverified'`, `jira_verified = 0`), the
+  `prefetchChildrenFromJira()` builds the JQL from `epicLinkFieldId` (retrying once with
+  `parent = KEY` when the default `"Epic Link" = KEY OR parent = KEY` query errors on page 0) and
+  pages with `limit: 50` + `start_at` BEFORE Turn 1. It parses both `mcp-atlassian` snake_case
+  (`inward_issue` / `outward_issue`, flattened fields, `status.category === 'Done'`) and raw Jira
+  REST camelCase shapes, fails the delivery explicitly if `total > MAX_EPIC_ORCHESTRATION_CHILDREN`
+  (50), if results truncate, or if Jira returns **zero children** (naming the JQL in the error,
+  since an approved epic with 0 children is almost certainly a misconfigured `epicLinkFieldId`), and
+  builds the orchestrator prompt **after** prefetch so verified runs (`jira_verified = 1`,
+  `plan_locked = 1`) are instructed not to call `setPlan`. Done takes precedence over `agent-ready`
+  so dependents of an already-Done child are never blocked forever. Blockers pointing to issues
+  **outside** the epic are checked against their link status: Done outside blockers are treated as
+  satisfied, while open outside blockers mark the child `blocked` (`Blocked externally by <KEYS>`)
+  so it is refused on dispatch and reported on the child & epic while independent children proceed
+  unblocked. When an epic settles with any `blocked` child or any `pending` child waiting on a
+  blocked/unfinished dependency, `onOrchestratorTurnFinished` settles with a **partial-outcome
+  warning reason** (persisted on `epic_orchestrations.error`, `webhook_deliveries.reason`, and an
+  orchestrator chat `warn` notice — never a clean `reason: null` `succeeded`), posts the blocked
+  children and blockers directly on the epic ticket via Jira MCP (`postBlockedChildrenSummaryOnEpic`),
+  and suppresses the `In Review` handoff warning so the epic is not closed out prematurely; a
+  blocked child needs a fresh run by re-adding `agent-ready` on the epic once its blocker is Done.
+  When Jira MCP prefetch is unavailable or errors (`prefetch_mode = 'unverified'`, `jira_verified = 0`), the
   server sanitizes `prefetch_note` (fencing it in `get_epic_ledger`, the prompt, and the chat `warn`
   notice), logs a warning, and records the reason on the ledger and delivery: in **unverified mode**,
   initial child keys, labels, and `dependsOn` come from the model (not server-verified against Jira),
@@ -5636,13 +5647,16 @@ These are load-bearing. Several were bugs first.
   `HEAD` on every run (including reused worktrees) so commit attribution is strictly scoped to
   `<baseCommit>..HEAD`. When a Jira MCP registry exposing `jira_search` is available (bound via
   `jiraMcpRegistryId` or the sole enabled Jira registry), the server pages (`limit: 50`, `start_at`)
-  with validated `epicLinkFieldId` JQL (default `"Epic Link" = KEY OR parent = KEY`, `parent = KEY`,
-  or `cf[<N>] = KEY OR parent = KEY`) BEFORE Turn 1, parsing both `mcp-atlassian` snake_case
+  with validated `epicLinkFieldId` JQL (default `"Epic Link" = KEY OR parent = KEY`, retrying once
+  with `parent = KEY` if page 0 errors on Cloud-style Jira; or explicit `parent = KEY` /
+  `cf[<N>] = KEY OR parent = KEY`) BEFORE Turn 1, parsing both `mcp-atlassian` snake_case
   (`inward_issue` / `outward_issue`, flattened fields, `status.category === 'Done'`) and raw Jira
   REST camelCase shapes (`jira_verified = 1`, `plan_locked = 1`), giving Done precedence over
   `agent-ready`, treating Done outside-epic blockers as satisfied while marking children with open
-  outside-epic blockers `blocked`, and failing explicitly if `total > 50`, truncated, or 0 children
-  match (naming the JQL). When Jira prefetch is unavailable or errors, the run enters **explicitly
+  outside-epic blockers `blocked` (and settling with a partial-outcome warning reason + server-posted
+  epic Jira comment without pushing an `In Review` handoff whenever any `blocked` or dependent-waiting
+  child remains — re-adding `agent-ready` once the blocker is Done starts a fresh run), and failing
+  explicitly if `total > 50`, truncated, or 0 children match (naming the JQL). When Jira prefetch is unavailable or errors, the run enters **explicitly
   disclosed unverified mode** (`prefetch_mode = 'unverified'`, sanitized & fenced `prefetch_note`
   in chat `warn` notice / prompt / ledger, delivery reason, server log): initial child keys, labels,
   and `dependsOn` come from the model (not server-verified against Jira), while **neither `setPlan`
@@ -5662,8 +5676,11 @@ These are load-bearing. Several were bugs first.
   closed if the `execSafeGit` baseline (`HEAD`, `status`, `refs`) is missing or uncapturable, are
   matched strictly by `reviewer_session_id === sessionId` (ignoring late-finishing prior-round
   reviewers in `reviewer_session_ids_json`), and halt with `reviewer_modified_tree` on any change.
-  Pre-filter live-epic label sync (`syncObservedLabelsForLiveEpic`), forwarding, and synchronous
-  dispatch claims (`tryClaimDispatch`) run before webhook label filters and `capReason`, delivering
+  Pre-filter live-epic / live-loop label sync (`syncObservedLabelsForLiveEpic` /
+  `syncObservedLabelsForLiveLoop`, gated strictly to live `trigger === 'delivery'` webhooks so
+  `retry` and `test` payloads cannot overwrite observed labels with stale data), forwarding, and
+  synchronous dispatch claims (`tryClaimDispatch`) run before webhook label filters and `capReason`,
+  delivering
   sanitized, fully-fenced (`<<<JIRA …>>>`) updates through `planner_mailbox` (`kind: 'jira_event'`)
   rather than `planner_prompt_queue`; parked approvals link to `/#/s/<id>`; enabling
   `epicOrchestration` requires non-empty `filter.excludeActors`; `epic_orchestration_echo_keys`

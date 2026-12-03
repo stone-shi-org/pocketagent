@@ -731,7 +731,7 @@ export function buildEpicOrchestratorPrompt(args: {
     : `- Child ledger mode: UNVERIFIED fallback (Jira write tools are scoped to epic \`${args.epicKey}\` only, not unconfirmed model-supplied children). List children with JQL \`${childrenJql}\` and call \`update_epic_ledger({ setPlan })\` before dispatching children. Reason:\n${fencedPrefetchNote}`;
   const externalBlockLine =
     args.externallyBlocked && args.externallyBlocked.length > 0
-      ? `- Externally blocked children (open blockers outside ${args.epicKey}; do NOT dispatch them — report on the child and epic, and continue with independent children): ${args.externallyBlocked.map((b) => `${b.childKey} (by ${b.blockers.join(', ')})`).join('; ')}`
+      ? `- Externally blocked children (open blockers outside ${args.epicKey}; do NOT dispatch them — report them on the child and epic, continue with independent children, and do NOT transition ${args.epicKey} to In Review while blocked children remain; once the blocker is Done, re-adding \`agent-ready\` on ${args.epicKey} starts a fresh run): ${args.externallyBlocked.map((b) => `${b.childKey} (by ${b.blockers.join(', ')})`).join('; ')}`
       : null;
   const lines = [
     '## Server-Prepared Epic Orchestration Context (Authoritative)',
@@ -975,6 +975,7 @@ export class EpicOrchestrationService {
     epicKey: string,
     facts: JiraEventFacts,
     payload: unknown,
+    opts?: { syncLabels?: boolean },
   ): boolean {
     const epic = readEpicOrchestration(this.db, webhookId, epicKey);
     const liveEpic = epic && this.isOrchestrationLive(epic) ? epic : null;
@@ -1018,11 +1019,14 @@ export class EpicOrchestrationService {
       return true;
     }
 
-    // Keep the server's observed epic label set current with human edits on Jira.
-    updateEpicOrchestration(this.db, liveEpic.id, {
-      current_labels_json: JSON.stringify(facts.labels),
-      updated_at: this.now(),
-    });
+    // Keep the server's observed epic label set current with live human edits
+    // on Jira (skipped for `retry` / `test` triggers whose payloads carry stale labels).
+    if (opts?.syncLabels !== false) {
+      updateEpicOrchestration(this.db, liveEpic.id, {
+        current_labels_json: JSON.stringify(facts.labels),
+        updated_at: this.now(),
+      });
+    }
 
     try {
       this.deps.plannerChats.enqueueMailbox(liveEpic.orchestrator_chat_id, {
@@ -1323,14 +1327,38 @@ export class EpicOrchestrationService {
       const collectedByKey = new Map<string, ParsedJiraChild>();
       let reportedTotal: number | null = null;
       let startAt = 0;
+      let activeJql = jql;
+      let retriedParentOnly = false;
 
       for (let pageIdx = 0; pageIdx < MAX_JIRA_SEARCH_PAGES; pageIdx++) {
-        const res = await mcp.callTool(searchTool.qualifiedName, {
-          jql,
+        let res = await mcp.callTool(searchTool.qualifiedName, {
+          jql: activeJql,
           fields: 'summary,status,labels,issuelinks,issuetype,priority',
           limit: JIRA_SEARCH_PAGE_LIMIT,
           start_at: startAt,
         });
+        // Cloud-style Jira instances without an "Epic Link" field error on the
+        // default `"Epic Link" = KEY OR parent = KEY` JQL; retry once with
+        // `parent = KEY` before falling back to unverified mode so Cloud gets
+        // verified prefetch with zero configuration changes.
+        if (
+          res.isError &&
+          pageIdx === 0 &&
+          !retriedParentOnly &&
+          epicLinkFieldId === DEFAULT_EPIC_LINK_FIELD_ID
+        ) {
+          const fallbackJql = buildEpicChildrenJql(args.epicKey, 'parent');
+          if (fallbackJql && fallbackJql !== activeJql) {
+            retriedParentOnly = true;
+            activeJql = fallbackJql;
+            res = await mcp.callTool(searchTool.qualifiedName, {
+              jql: activeJql,
+              fields: 'summary,status,labels,issuelinks,issuetype,priority',
+              limit: JIRA_SEARCH_PAGE_LIMIT,
+              start_at: startAt,
+            });
+          }
+        }
         if (res.isError || !res.text) {
           const detail = res.text?.trim().slice(0, 240) || 'empty error response';
           return markUnverified(`jira_search failed (${detail}).`);
@@ -1390,7 +1418,7 @@ export class EpicOrchestrationService {
         // misconfigured epicLinkFieldId (e.g. `parent` on Jira Server/DC) or
         // unlinked children — fail loudly with the JQL instead of succeeding empty.
         const reason =
-          `Epic ${args.epicKey} returned 0 child issues from Jira (JQL: ${jql}). ` +
+          `Epic ${args.epicKey} returned 0 child issues from Jira (JQL: ${activeJql}). ` +
           'Check epicLinkFieldId (default "Epic Link", or "customfield_<id>" on Jira Server/DC) or link child tickets to the epic.';
         updateEpicOrchestration(this.db, epic.id, {
           plan_locked: 1,
@@ -3099,6 +3127,40 @@ export class EpicOrchestrationService {
     if (readPlannerTimer(this.db, chatId) !== null) return;
     if (readPlannerQueuedPrompts(this.db, chatId).length > 0) return;
 
+    // Inspect children for any remaining `blocked` children or `pending`
+    // children waiting on an unfinished/blocked dependency. When any remain,
+    // settle with a partial-outcome warning listing every blocked child and its
+    // blocker, post that list on the epic via Jira MCP when available, and do
+    // NOT push an In Review handoff (a blocked child needs a fresh run by
+    // re-adding `agent-ready` once its blocker is Done).
+    const allChildren = readEpicOrchestrationChildren(this.db, epic.id);
+    const childByKey = new Map(allChildren.map((c) => [c.child_key, c]));
+    const blockedEntries: string[] = [];
+    for (const child of allChildren) {
+      if (child.state === 'blocked') {
+        blockedEntries.push(`${child.child_key} (${child.error?.trim() || 'blocked'})`);
+        continue;
+      }
+      if (child.state === 'pending') {
+        const deps = parseJsonStringArray(child.depends_on_json);
+        const unmet = deps.filter((d) => {
+          const dep = childByKey.get(d);
+          return !dep || !FINISHED_DEP_STATES.has(dep.state);
+        });
+        if (unmet.length > 0) {
+          blockedEntries.push(
+            `${child.child_key} (waiting on unfinished dependency: ${unmet.join(', ')})`,
+          );
+        }
+      }
+    }
+    const hasBlockedChildren = blockedEntries.length > 0;
+    const partialSummary = hasBlockedChildren
+      ? `Partial epic delivery for ${epic.epic_key} — blocked/waiting children remain: ${blockedEntries.join('; ')}. ` +
+        `Independent children were delivered; ${epic.epic_key} was not closed out to In Review. ` +
+        `Once the blocker(s) are Done, re-add "agent-ready" on ${epic.epic_key} to start a fresh run.`
+      : null;
+
     // Durable derivation (survives restart): max_rounds_hit OR reached max_rounds without clean approval.
     const reachedMaxRounds =
       epic.max_rounds_hit === 1 ||
@@ -3109,16 +3171,26 @@ export class EpicOrchestrationService {
     updateEpicOrchestration(this.db, epic.id, {
       state: finalState,
       active_child_key: null,
+      ...(partialSummary !== null ? { error: partialSummary } : {}),
       updated_at: now,
       finished_at: now,
     });
     markEpicEchoKeysSettled(this.db, epic.id, now);
 
     const warnings: string[] = [];
+    if (partialSummary !== null) {
+      warnings.push(partialSummary);
+      this.deps.logger?.warn(
+        { epicId: epic.id, epicKey: epic.epic_key, chatId, blockedCount: blockedEntries.length },
+        'epic orchestration settled partially with blocked/waiting children',
+      );
+      void this.deps.plannerChats.appendNotice(chatId, 'warn', partialSummary).catch(() => undefined);
+      void this.postBlockedChildrenSummaryOnEpic(epic, partialSummary);
+    }
     if (epic.prefetch_mode === 'unverified' && epic.prefetch_note) {
       warnings.push(`Unverified mode: ${epic.prefetch_note}`);
     }
-    if (epic.prefetch_mode !== 'empty' && this.hasJiraMcpEnabledForChat(chatId)) {
+    if (!hasBlockedChildren && epic.prefetch_mode !== 'empty' && this.hasJiraMcpEnabledForChat(chatId)) {
       const missing: string[] = [];
       if (epic.jira_transitioned_in_review !== 1) {
         missing.push(`${epic.epic_key} was not transitioned to In Review`);
@@ -3140,6 +3212,58 @@ export class EpicOrchestrationService {
 
     if (epic.delivery_id) {
       this.deliverySettler?.(epic.delivery_id, epic.webhook_id, 'succeeded', null, warningReason);
+    }
+  }
+
+  /**
+   * Post the blocked/waiting children summary on the epic ticket via Jira MCP
+   * when an epic finishes partially, honoring `jiraMcpRegistryId` binding and
+   * recording the comment ID + echo key.
+   */
+  private async postBlockedChildrenSummaryOnEpic(
+    epic: EpicOrchestrationRow,
+    summaryBody: string,
+  ): Promise<void> {
+    const mcp = this.deps.mcpRegistry;
+    if (!mcp) return;
+    const chat = this.deps.plannerChats.get(epic.orchestrator_chat_id);
+    if (!chat) return;
+    const hook = readWebhook(this.db, epic.webhook_id);
+    const cfg = hook ? parseEpicOrchestrationConfig(hook.epic_orchestration_json) : null;
+    const designatedRegistryId = cfg?.jiraMcpRegistryId?.trim() || null;
+    const enabled = mcp.listEnabledTools(chat.workspaceId);
+    const matches = enabled.filter((t) => {
+      if (designatedRegistryId && t.registryId !== designatedRegistryId) return false;
+      const rawName = mcp.resolveTool(t.qualifiedName)?.tool.name ?? '';
+      return rawName.toLowerCase() === 'jira_add_comment';
+    });
+    if (matches.length !== 1) return;
+    try {
+      upsertEpicEchoKey(this.db, epic.id, epic.epic_key, null);
+      const res = await mcp.callTool(matches[0]!.qualifiedName, {
+        issue_key: epic.epic_key,
+        body: summaryBody,
+      });
+      if (!res.isError && res.text) {
+        const createdId = extractCreatedCommentId(res.text);
+        if (createdId) {
+          const fresh = readEpicOrchestrationById(this.db, epic.id);
+          const ids = parseJsonStringArray(fresh?.bot_comment_ids_json);
+          if (!ids.includes(createdId)) {
+            ids.push(createdId);
+            updateEpicOrchestration(this.db, epic.id, {
+              bot_comment_ids_json: JSON.stringify(ids),
+              updated_at: this.now(),
+            });
+          }
+        }
+      }
+      markEpicEchoKeysSettled(this.db, epic.id, this.now());
+    } catch (err) {
+      this.deps.logger?.warn(
+        { err, epicId: epic.id, epicKey: epic.epic_key },
+        'failed to post blocked-children summary comment on epic',
+      );
     }
   }
 

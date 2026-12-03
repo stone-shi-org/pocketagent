@@ -996,6 +996,7 @@ export class ReviewLoopService {
     issueKey: string,
     facts: JiraEventFacts,
     payload: unknown,
+    opts?: { syncLabels?: boolean },
   ): boolean {
     const loop = readReviewLoop(this.db, webhookId, issueKey);
     const liveLoop = loop && this.isLoopLive(loop) ? loop : null;
@@ -1039,11 +1040,14 @@ export class ReviewLoopService {
       return true;
     }
 
-    // Keep the server's observed label set current with human edits on Jira.
-    updateReviewLoop(this.db, liveLoop.id, {
-      current_labels_json: JSON.stringify(facts.labels),
-      updated_at: this.now(),
-    });
+    // Keep the server's observed label set current with live human edits on
+    // Jira (skipped for `retry` / `test` triggers whose payloads carry stale labels).
+    if (opts?.syncLabels !== false) {
+      updateReviewLoop(this.db, liveLoop.id, {
+        current_labels_json: JSON.stringify(facts.labels),
+        updated_at: this.now(),
+      });
+    }
 
     try {
       this.deps.plannerChats.enqueueMailbox(liveLoop.orchestrator_chat_id, {

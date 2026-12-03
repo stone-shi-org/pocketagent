@@ -319,6 +319,7 @@ async function startJiraTestMcpServer(opts?: {
   searchPageSize?: number;
   searchReportedTotal?: number;
   searchError?: string;
+  searchErrorForJql?: (jql: string) => string | null;
 }): Promise<{
   url: string;
   calls: RecordedMcpCall[];
@@ -343,6 +344,13 @@ async function startJiraTestMcpServer(opts?: {
       },
       async (args) => {
         calls.push({ tool: 'jira_search', args });
+        const dynamicErr = opts?.searchErrorForJql?.(args.jql);
+        if (dynamicErr) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: dynamicErr }],
+          };
+        }
         if (opts?.searchError) {
           return {
             isError: true,
@@ -702,6 +710,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
     mcpSearchPageSize?: number;
     mcpSearchReportedTotal?: number;
     mcpSearchError?: string;
+    mcpSearchErrorForJql?: (jql: string) => string | null;
     excludeActors?: string[];
     overlapPolicy?: 'skip' | 'allow' | 'queue';
     maxConcurrent?: number;
@@ -758,6 +767,9 @@ describe('PA-200 epic orchestration end-to-end', () => {
           ? { searchReportedTotal: opts.mcpSearchReportedTotal }
           : {}),
         ...(opts.mcpSearchError !== undefined ? { searchError: opts.mcpSearchError } : {}),
+        ...(opts.mcpSearchErrorForJql !== undefined
+          ? { searchErrorForJql: opts.mcpSearchErrorForJql }
+          : {}),
       });
       const regRes = await post(app, '/api/mcp-registries', {
         name: 'Jira',
@@ -3031,7 +3043,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
     }
   });
 
-  it('paginates >10 children via start_at/limit=50, fails explicitly when total exceeds 50, and finishes empty epics without invoking the LLM', async () => {
+  it('paginates >10 children via start_at/limit=50, fails explicitly when total exceeds 50, and fails empty epics naming the JQL without invoking the LLM', async () => {
     // 1. 12 children paged 5 per page -> all 12 prefetched with start_at = 0, 5, 10!
     const twelveChildren = Array.from({ length: 12 }, (_, idx) => ({
       id: `${20000 + idx}`,
@@ -3495,6 +3507,57 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(readEpicOrchestrationChildren(h.app.db, epicRow.id).map((c) => c.child_key)).toEqual([
       'PA-971',
     ]);
+
+    await h.app.cleanup();
+    t = undefined;
+    await mcpServer?.close();
+    mcpServer = undefined;
+
+    // 2. Cloud-style Jira without an "Epic Link" field: default JQL fails with a field error,
+    //    retries once with `parent = KEY`, and succeeds in verified mode with zero config changes!
+    const hCloud = await setupHarness({
+      withMcp: true,
+      epicLinkFieldId: 'default',
+      mcpSearchErrorForJql: (jql) =>
+        jql.includes('"Epic Link"')
+          ? "Field 'Epic Link' does not exist or you do not have permission to view it."
+          : null,
+      mcpSearchIssues: [
+        {
+          id: '11976',
+          key: 'PA-976',
+          summary: 'Cloud parent-linked child',
+          status: { name: 'To Do', category: 'To Do', color: 'default' },
+          labels: [],
+          issuelinks: [],
+        },
+      ],
+      llmHandler: () => textReply('Found Cloud parent-linked child after retry.'),
+    });
+
+    const dCloud = await deliver(
+      hCloud.app,
+      hCloud.slug,
+      hCloud.secret,
+      jiraPayload({ key: 'PA-975', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    const cloudDeliveryId = dCloud.json().deliveryId as string;
+    await waitFor(
+      () => readWebhookDelivery(hCloud.app.db, cloudDeliveryId)?.status === 'succeeded',
+      15_000,
+    );
+
+    const cloudSearchCalls = mcpServer!.calls.filter((c) => c.tool === 'jira_search');
+    expect(cloudSearchCalls.map((c) => c.args['jql'])).toEqual([
+      '"Epic Link" = PA-975 OR parent = PA-975',
+      'parent = PA-975',
+    ]);
+    const cloudEpic = readEpicOrchestration(hCloud.app.db, hCloud.hookId, 'PA-975')!;
+    expect(cloudEpic.jira_verified).toBe(1);
+    expect(cloudEpic.prefetch_mode).toBe('verified');
+    expect(readEpicOrchestrationChildren(hCloud.app.db, cloudEpic.id).map((c) => c.child_key)).toEqual([
+      'PA-976',
+    ]);
   });
 
   it('handles outside-epic blockers (Done satisfied, open marked blocked without halting independent children) and gives Done precedence over agent-ready', async () => {
@@ -3652,6 +3715,45 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(blockedDispatchRefusal).toContain('is blocked');
     expect(dependentOfBlockedRefusal).toContain('blocked by PA-983');
     expect(dispatched).toEqual(['PA-982']);
+
+    // Partial outcome: NOT a clean `succeeded` — warning reason & epic error list the
+    // blocked/waiting children and blockers, no In Review handoff warning is pushed,
+    // and the blocked list is posted directly on the epic in Jira.
+    const delivery = readWebhookDelivery(h.app.db, deliveryId)!;
+    expect(delivery.reason).toBeTruthy();
+    expect(delivery.reason).toContain('Partial epic delivery for PA-980');
+    expect(delivery.reason).toContain('PA-983');
+    expect(delivery.reason).toContain('ET-8');
+    expect(delivery.reason).toContain('PA-984');
+    expect(delivery.reason).toContain('re-add "agent-ready"');
+    expect(delivery.reason).not.toContain('was not transitioned to In Review');
+    expect(delivery.rendered_prompt).toContain('do NOT transition PA-980 to In Review while blocked children remain');
+
+    expect(epicRow.error).toContain('PA-983');
+    expect(epicRow.error).toContain('ET-8');
+
+    const chatEvents = await h.app.context.plannerChats.history(epicRow.orchestrator_chat_id);
+    expect(
+      chatEvents.some(
+        (e) => e.kind === 'notice' && e.level === 'warn' && e.text.includes('Partial epic delivery for PA-980'),
+      ),
+    ).toBe(true);
+    expect(
+      chatEvents.some((e) => e.kind === 'notice' && e.text.includes('was not transitioned to In Review')),
+    ).toBe(false);
+
+    await waitFor(
+      () =>
+        mcpServer!.calls.some(
+          (c) =>
+            c.tool === 'jira_add_comment' &&
+            c.args['issue_key'] === 'PA-980' &&
+            String(c.args['body'] ?? '').includes('PA-983') &&
+            String(c.args['body'] ?? '').includes('ET-8') &&
+            String(c.args['body'] ?? '').includes('PA-984'),
+        ),
+      5_000,
+    );
   });
 
   it('refuses setPlan re-adding a dropped blocker as skipped_done, restricts unverified mode Jira writes to the epic only, fences prefetchNote, and syncs labels on pre-filter human removal', async () => {
@@ -3760,6 +3862,23 @@ describe('PA-200 epic orchestration end-to-end', () => {
 
     await workerStarted;
 
+    // First send a live human comment while `agent-ready` and `approve` are still on PA-990
+    // so we have a settled (`skipped`) delivery carrying stale labels `['agent-ready', 'approve']`.
+    const staleCommentRes = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-990',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+        commentBody: 'Early human comment while labels still present.',
+      }),
+    );
+    expect(staleCommentRes.json().status).toBe('skipped');
+    const staleDeliveryId = staleCommentRes.json().deliveryId as string;
+
     // Human removes BOTH `agent-ready` and `approve` mid-epic (normally filtered out by `labels: ['agent-ready']`)!
     // Pre-filter live-epic check MUST sync `current_labels_json` and forward via mailbox (NOT filter it out)!
     const labelRemovalRes = await deliver(
@@ -3778,6 +3897,30 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(String(labelRemovalRes.json().reason)).toContain('forwarded human update');
     const syncedEpic = readEpicOrchestration(h.app.db, h.hookId, 'PA-990')!;
     expect(JSON.parse(syncedEpic.current_labels_json ?? '[]')).toEqual([]);
+
+    // Retrying the earlier delivery (carrying stale `['agent-ready', 'approve']`) while the epic
+    // is still live MUST NOT overwrite `current_labels_json` back to the stale labels!
+    const retryRes = await post(
+      h.app,
+      `/api/webhooks/${encodeURIComponent(h.hookId)}/deliveries/${encodeURIComponent(staleDeliveryId)}/retry`,
+    );
+    expect(retryRes.statusCode, retryRes.body).toBe(202);
+    const afterRetryEpic = readEpicOrchestration(h.app.db, h.hookId, 'PA-990')!;
+    expect(JSON.parse(afterRetryEpic.current_labels_json ?? '[]')).toEqual([]);
+
+    // Synthetic `/test` delivery carrying stale labels MUST ALSO leave `current_labels_json` untouched!
+    const testRes = await post(h.app, `/api/webhooks/${encodeURIComponent(h.hookId)}/test`, {
+      payload: jiraPayload({
+        key: 'PA-990',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+        commentBody: 'Synthetic test payload.',
+      }),
+    });
+    expect(testRes.statusCode, testRes.body).toBe(202);
+    const afterTestEpic = readEpicOrchestration(h.app.db, h.hookId, 'PA-990')!;
+    expect(JSON.parse(afterTestEpic.current_labels_json ?? '[]')).toEqual([]);
 
     releaseWorker?.();
     await waitFor(

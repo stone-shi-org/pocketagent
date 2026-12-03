@@ -980,17 +980,20 @@ export class WebhookService {
     deliveryId: string,
     facts: AnyEventFacts,
     payload: unknown,
+    trigger: 'delivery' | 'test' | 'retry' = 'delivery',
   ): Promise<DeliveryOutcome> {
     const type = hook.type as WebhookType;
+    const isLiveWebhookDelivery = trigger === 'delivery';
 
     const subjectKey = subjectKeyOf(type, facts);
     const conversationKey = hook.conversation_mode === 'per-issue' ? subjectKey : `hook:${hook.id}`;
 
-    // PA-200 (Round 3): Before `evaluateJiraFilter` can drop a human label-removal
+    // PA-200 (Round 3/4): Before `evaluateJiraFilter` can drop a human label-removal
     // event on a live epic, check if a live epic orchestration owns `(hook.id,
     // subjectKey)` (applying `excludeActors` echo filtering first so our own Jira
-    // writes stay filtered as echoes), sync `current_labels_json`, and forward
-    // into `planner_mailbox`.
+    // writes stay filtered as echoes), sync `current_labels_json` ONLY on genuine
+    // live deliveries (never stale `retry`/`test` payloads), and forward into
+    // `planner_mailbox`.
     if (
       type === 'jira' &&
       this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(
@@ -1013,16 +1016,19 @@ export class WebhookService {
           return accepted('filtered', deliveryId, echoVerdict.reason);
         }
       }
-      this.opts.epicOrchestrations.syncObservedLabelsForLiveEpic(
-        hook.id,
-        subjectKey,
-        jiraFacts.labels,
-      );
+      if (isLiveWebhookDelivery) {
+        this.opts.epicOrchestrations.syncObservedLabelsForLiveEpic(
+          hook.id,
+          subjectKey,
+          jiraFacts.labels,
+        );
+      }
       const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
         hook.id,
         subjectKey,
         jiraFacts,
         payload,
+        { syncLabels: isLiveWebhookDelivery },
       );
       const reason = forwarded
         ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
@@ -1031,12 +1037,13 @@ export class WebhookService {
       return accepted('skipped', deliveryId, reason);
     }
 
-    // PA-198 (Round 3): Before `evaluateJiraFilter` can drop a human label-removal
+    // PA-198 (Round 3/4): Before `evaluateJiraFilter` can drop a human label-removal
     // event (e.g. a human removing `agent-ready` or `approve` on a webhook whose
     // filter requires `labels: ['agent-ready']`), check if a live review loop owns
     // `(hook.id, subjectKey)`. Still apply `excludeActors` echo filtering first so
-    // the orchestrator's own Jira writes remain filtered as echoes; for any human
-    // update, refresh `current_labels_json` and forward into `planner_mailbox`.
+    // the orchestrator's own Jira writes remain filtered as echoes; for genuine
+    // live deliveries only (never stale `retry`/`test` payloads), refresh
+    // `current_labels_json` and forward into `planner_mailbox`.
     if (
       type === 'jira' &&
       this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, subjectKey, deliveryId)
@@ -1055,12 +1062,15 @@ export class WebhookService {
           return accepted('filtered', deliveryId, echoVerdict.reason);
         }
       }
-      this.opts.reviewLoops.syncObservedLabelsForLiveLoop(hook.id, subjectKey, jiraFacts.labels);
+      if (isLiveWebhookDelivery) {
+        this.opts.reviewLoops.syncObservedLabelsForLiveLoop(hook.id, subjectKey, jiraFacts.labels);
+      }
       const forwarded = this.opts.reviewLoops.forwardHumanEventToLiveLoop(
         hook.id,
         subjectKey,
         jiraFacts,
         payload,
+        { syncLabels: isLiveWebhookDelivery },
       );
       const reason = forwarded
         ? `A review loop for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
@@ -4472,7 +4482,7 @@ export class WebhookService {
       payload_bytes: Buffer.byteLength(text, 'utf8'),
       received_at: this.now(),
     });
-    return this.dispatch(hook, deliveryId, parsed.facts, payload);
+    return this.dispatch(hook, deliveryId, parsed.facts, payload, trigger);
   }
 
   /** Render without running, for the editor's preview. */
