@@ -16,7 +16,7 @@ import { stripAnsi } from '../terminal/classifier.js';
 
 export interface MailboxMessage {
   subagentId: string;
-  kind: 'coding_agent' | 'pocket_agent' | 'timer';
+  kind: 'coding_agent' | 'pocket_agent' | 'timer' | 'jira_event';
   status: string;
   summary: string;
 }

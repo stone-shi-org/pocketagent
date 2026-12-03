@@ -3242,7 +3242,7 @@ export function WebhookEditorPage({
                       <label className="settings-row-label">Workers inherit skip-permissions</label>
                       <p className="transport-hint">
                         {reviewLoopWorkersInheritSkipPermissions
-                          ? 'Worker and reviewer subagents inherit this webhook’s skip-permissions setting and are marked accordingly in session headers and the ledger.'
+                          ? 'Worker subagents inherit this webhook’s skip-permissions setting and are marked accordingly in session headers and the ledger. Reviewer subagents always run supervised.'
                           : 'Worker and reviewer subagents always pause for human approval (no timeout).'}
                       </p>
                     </div>
@@ -3266,11 +3266,12 @@ export function WebhookEditorPage({
                   <div className="warn-callout" role="alert">
                     {skipPermissions ? (
                       <>
-                        This webhook will run worker and reviewer subagents with every tool approval
-                        bypassed, on a prompt built partly from text someone else wrote in Jira.
-                        Workers will edit files and run commands without asking. The server still
-                        enforces read-only verification on reviewers (halting the loop if{' '}
-                        <code>HEAD</code> or <code>git status --porcelain</code> changes). Consider a
+                        This webhook will run worker subagents with every tool approval bypassed,
+                        on a prompt built partly from text someone else wrote in Jira. Workers will
+                        edit files and run commands without asking. Reviewer subagents always run
+                        supervised, and the server still enforces read-only verification on
+                        reviewers (halting the loop if <code>HEAD</code>,{' '}
+                        <code>git status --porcelain</code>, or git refs change). Consider a
                         per-delivery worktree and a required label.
                       </>
                     ) : (

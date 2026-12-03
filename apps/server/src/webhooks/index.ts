@@ -427,6 +427,7 @@ interface FrozenRun {
           title: string;
           skipPermissions: boolean;
           reviewLoop: JiraReviewLoopConfig;
+          initialLabels?: string[];
         };
       }
     | {
@@ -522,8 +523,8 @@ export class WebhookService {
       ...(opts.logger !== undefined ? { logger: opts.logger } : {}),
     });
     this.queue.register(this.queueStore);
-    opts.reviewLoops?.setDeliverySettler((deliveryId, webhookId, status, error) => {
-      this.settleDelivery(deliveryId, webhookId, status, error);
+    opts.reviewLoops?.setDeliverySettler((deliveryId, webhookId, status, error, reason) => {
+      this.settleDelivery(deliveryId, webhookId, status, error, undefined, reason);
     });
     opts.reviewLoops?.setReviewerTreeReleasedHandler(() => {
       this.queue.pump();
@@ -997,51 +998,17 @@ export class WebhookService {
       return accepted('filtered', deliveryId, verdict.reason);
     }
 
-    // 6b. Route by project/plan. An explicit map entry wins first, then a
-    // confirmed cache entry, then `autoRoute` ('off' | 'suggest' | 'auto').
-    const route = await this.resolveDeliveryRoute(hook, deliveryId, facts);
-    if (!route.matched) {
-      this.closeDelivery(hook, deliveryId, 'filtered', route.reason);
-      return accepted('filtered', deliveryId, route.reason);
-    }
-
-    // 7. Caps. Counted by asking whether sessions are alive, never by a timeout.
-    const cap = this.capReason(hook, deliveryId);
-    if (cap !== null) {
-      this.closeDelivery(hook, deliveryId, 'throttled', cap);
-      return accepted('throttled', deliveryId, cap);
-    }
-
     const subjectKey = subjectKeyOf(type, facts);
     const conversationKey = hook.conversation_mode === 'per-issue' ? subjectKey : `hook:${hook.id}`;
 
-    // PA-200: A second delivery for an epic with a live orchestration must NEVER
-    // reset its children, caps, or rebind `delivery_id`, regardless of
-    // `overlapPolicy` (`skip` / `allow` / `queue`). Forward the human event
-    // into the live epic orchestrator's durable prompt queue and skip.
-    if (
-      type === 'jira' &&
-      this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(hook.id, subjectKey)
-    ) {
-      const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
-        hook.id,
-        subjectKey,
-        facts as JiraEventFacts,
-        payload,
-      );
-      const reason = forwarded
-        ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
-        : `An epic orchestration for ${subjectKey} is already in progress.`;
-      this.closeDelivery(hook, deliveryId, 'skipped', reason);
-      return accepted('skipped', deliveryId, reason);
-    }
-
-    // PA-198: A second delivery for a ticket with a live review loop must NEVER
-    // reset the loop's caps, rebind `delivery_id`, or collide with its busy
-    // orchestrator — regardless of `overlapPolicy` (`skip` / `allow` / `queue`).
-    // Instead, forward any human update/comment into the live orchestrator's
-    // durable prompt queue and skip starting a second loop.
-    if (type === 'jira' && this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, subjectKey)) {
+    // PA-198: Check for a live (or mid-claim) review loop synchronously BEFORE
+    // `await resolveDeliveryRoute` and BEFORE `capReason`. Otherwise:
+    // 1. A human comment during a live loop with `maxConcurrent: 1` would be
+    //    throttled by the loop's own active delivery and never forwarded.
+    // 2. Two near-simultaneous qualifying deliveries (`Promise.all`) would both
+    //    pass the check across `await resolveDeliveryRoute` / `worktrees.create`
+    //    and either collide or falsely throttle each other.
+    if (type === 'jira' && this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, subjectKey, deliveryId)) {
       const forwarded = this.opts.reviewLoops.forwardHumanEventToLiveLoop(
         hook.id,
         subjectKey,
@@ -1055,29 +1022,9 @@ export class WebhookService {
       return accepted('skipped', deliveryId, reason);
     }
 
-    // `skip` drops it here. `allow` and `queue` both fall through to the
-    // directory gate below, and that is the whole difference between them: a
-    // second delivery that would land in the *same working tree* waits there
-    // (which for `per-issue` is always, since the conversation's tree is
-    // reused), while two runs that each mint their own directory share nothing
-    // and genuinely can proceed at once. There is deliberately no
-    // conversation-scoped queue: `RunQueue` orders directories, and ordering a
-    // pair of runs that contend for nothing would be ceremony.
-    if (hook.overlap_policy === 'skip' && this.hasActiveRunFor(hook, conversationKey, deliveryId)) {
-      const reason =
-        hook.conversation_mode === 'per-issue'
-          ? `A run for ${subjectKey} was still in progress.`
-          : 'The previous run for this webhook was still in progress.';
-      this.closeDelivery(hook, deliveryId, 'skipped', reason);
-      return accepted('skipped', deliveryId, reason);
-    }
-
-    // 7a. PA-200: Epic orchestration mode (applied to the Epic issue type).
-    //     Engages for approved Jira Epic deliveries carrying `agent-ready`
-    //     whenever `epicOrchestration.enabled` is true — checked BEFORE PA-198
-    //     `reviewLoop` AND before checking `route.hostId` so an approved Epic
-    //     routed to a remote host or missing an orchestrator fails explicitly
-    //     rather than falling through to PA-198 or a standard coding run.
+    // PA-198: Pre-check whether this Jira delivery qualifies for review-loop
+    // orchestration (and is not handled by PA-200 epic orchestration) so we can
+    // acquire the synchronous dispatch claim BEFORE any `await`.
     const epicMatch =
       type === 'jira' && this.opts.epicOrchestrations
         ? shouldEngageEpicOrchestration(
@@ -1087,25 +1034,8 @@ export class WebhookService {
             this.filterFor(hook) as JiraWebhookFilter,
           )
         : null;
-    if (epicMatch !== null) {
-      return this.dispatchEpicOrchestration(
-        hook,
-        deliveryId,
-        facts as JiraEventFacts,
-        payload,
-        route,
-        epicMatch.config,
-        epicMatch.reviewEnabled,
-      );
-    }
-
-    // 7b. PA-198: Single-ticket coding → review → rework orchestration.
-    //     Engages ONLY for local Jira deliveries carrying `ai-review` (or the
-    //     configured trigger label), `agent-ready`, and implementation approval.
-    //     Without `ai-review` or before approval, falls straight through to the
-    //     standard webhook path unchanged.
-    const reviewLoop =
-      type === 'jira' && (route.hostId ?? null) === null && this.opts.reviewLoops
+    const reviewLoopPreMatch =
+      type === 'jira' && epicMatch === null && this.opts.reviewLoops
         ? shouldEngageReviewLoop(
             hook,
             facts as JiraEventFacts,
@@ -1113,125 +1043,234 @@ export class WebhookService {
             this.filterFor(hook) as JiraWebhookFilter,
           )
         : null;
-    if (reviewLoop !== null) {
-      return this.dispatchReviewLoop(
-        hook,
-        deliveryId,
-        facts as JiraEventFacts,
-        payload,
-        route,
-        reviewLoop,
-      );
-    }
 
-    // 8. Render the prompt, and resolve the whole run, *before* the directory
-    //    gate below. A queued delivery has to freeze both: `storePayloads` may
-    //    be false, so the payload that produced this prompt may not exist to
-    //    re-render from later, and re-resolving would re-decide the agent,
-    //    model and branch from data that has since moved on. What runs in an
-    //    hour is what was decided now.
-    const prompt = this.renderPrompt(hook, deliveryId, payload, templateRouteKeyOf(type, facts));
-    const resolved = this.resolveAgent(hook, facts);
-    // A Pocket Agent run has no cwd, no worktree and no branch, so there is no
-    // coding spec to build and nothing for the directory gate below to key on.
-    const built =
-      resolved.plannerWorkspaceId !== null
-        ? null
-        : this.specFor(hook, facts, route.cwd);
-    // PA-39: resolved alongside everything else `FrozenRun` freezes, and for
-    // the same reason — a queued delivery's saved spec is "what was decided,"
-    // not something to re-derive against a payload that may not even be
-    // stored (`storePayloads: false`) once the queue finally lets it through.
-    const directoryPolicy = this.resolveDirectoryPolicy(hook, facts);
-    const frozen: FrozenRun = {
-      subjectKey,
-      prompt: prompt.text,
-      cwd: route.cwd,
-      agent: resolved.agent,
-      spec:
-        built !== null
-          ? { kind: 'coding', run: built.spec }
-          : {
-              kind: 'pocket',
-              run: this.pocketSpecFor(
-                hook,
-                facts,
-                resolved.plannerWorkspaceId as string,
-                resolved.model,
-              ),
-            },
-      directoryPolicy: directoryPolicy.policy,
-      skippedByLabel: directoryPolicy.skippedByLabel,
-      autoRoutedReason: route.autoRoutedReason,
-      hostId: route.hostId,
-    };
-    updateWebhookDelivery(this.db, deliveryId, {
-      rendered_prompt: prompt.text,
-      payload_truncated: prompt.truncated ? 1 : 0,
-      // Stamped here, before the directory gate is even reached, so it is
-      // visible even for a delivery that fails before it would have queued —
-      // the same "copied at delivery time" discipline `skip_permissions_enabled`
-      // already follows.
-      queue_skipped_by_label: directoryPolicy.skippedByLabel ? 1 : 0,
-      ...(route.autoRoutedReason !== null ? { reason: route.autoRoutedReason } : {}),
-    });
-    if (directoryPolicy.skippedByLabel) {
-      this.opts.logger?.info(
-        { webhook: hook.id, delivery: deliveryId, subject: subjectKey },
-        'webhook delivery skipped the directory queue because it carried the skip-queue label',
-      );
-    }
-
-    // 9. Resuming gate + directory gate.
-    //    PA-199 (Round 7 revised C1 / C2): if this `per-issue` delivery
-    //    targets a session that is currently resuming (boot gate or
-    //    `reactivate()` spawn window), NEVER write it into the human
-    //    `session_prompt_queue` and NEVER bypass the gate even under
-    //    `directoryPolicy: 'allow'` or the `skip-queue` label. Keep it as a
-    //    durable queued delivery (`status: 'queued'`, `queued_spec_json`) keyed
-    //    on the resuming session's working tree so it survives restarts with its
-    //    full provenance and runs once the gate ends.
-    const resumingTarget = this.resumingPerIssueTarget(hook, frozen);
-    if (resumingTarget !== null) {
-      return this.parkDelivery(
-        hook,
-        deliveryId,
-        resumingTarget.treeRoot,
-        frozen,
-        this.queue.depth(resumingTarget.treeRoot) + 1,
-        `Waiting for resuming session ${resumingTarget.sessionId} in ${resumingTarget.treeRoot}.`,
-      );
-    }
-
-    //    Two agents in one working tree corrupt each other's work, so unless
-    //    this run gets a directory of its own, it waits for whoever is mid-turn
-    //    in that tree to conclude. `frozen.directoryPolicy`, not
-    //    `hook.directory_policy`: the `skip-queue` label (PA-39) overrides this
-    //    one delivery to `'allow'` without changing the webhook's own configured
-    //    policy for every other delivery.
-    const queueKey = this.queueKeyFor(hook, frozen, built?.sharedTree ?? null);
-    if (queueKey !== null && frozen.directoryPolicy === 'queue') {
-      const acquired = this.queue.tryAcquire(queueKey, deliveryId);
-      if (!acquired.granted) {
-        return this.parkDelivery(hook, deliveryId, queueKey, frozen, acquired.position);
+    let reviewLoopClaimed = false;
+    if (reviewLoopPreMatch !== null && this.opts.reviewLoops) {
+      if (!this.opts.reviewLoops.tryClaimDispatch(hook.id, subjectKey, deliveryId)) {
+        const forwarded = this.opts.reviewLoops.forwardHumanEventToLiveLoop(
+          hook.id,
+          subjectKey,
+          facts as JiraEventFacts,
+          payload,
+        );
+        const reason = forwarded
+          ? `A review loop for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
+          : `A review loop for ${subjectKey} is already in progress.`;
+        this.closeDelivery(hook, deliveryId, 'skipped', reason);
+        return accepted('skipped', deliveryId, reason);
       }
-      this.heldKeys.set(deliveryId, queueKey);
+      reviewLoopClaimed = true;
     }
 
-    const started = await this.startRun(hook, deliveryId, frozen);
-    return {
-      // PA-10: keyed on `started`, not on `sessionId !== null` — a Pocket Agent
-      // run succeeds with no session at all, and the old test would have
-      // reported every one of them as failed. PA-171: a remote dispatch a cap
-      // refused is `throttled`, answered 2xx and retryable like a local one.
-      status: started.started ? 'running' : started.throttled === true ? 'throttled' : 'failed',
-      httpStatus: 202,
-      deliveryId,
-      sessionId: started.sessionId,
-      ...(started.plannerChatId !== undefined ? { plannerChatId: started.plannerChatId } : {}),
-      reason: started.error ?? route.autoRoutedReason,
-      duplicate: false,
-    };
+    try {
+      // 6b. Route by project/plan. An explicit map entry wins first, then a
+      // confirmed cache entry, then `autoRoute` ('off' | 'suggest' | 'auto').
+      const route = await this.resolveDeliveryRoute(hook, deliveryId, facts);
+      if (!route.matched) {
+        this.closeDelivery(hook, deliveryId, 'filtered', route.reason);
+        return accepted('filtered', deliveryId, route.reason);
+      }
+
+      // 7. Caps. Counted by asking whether sessions are alive, never by a timeout.
+      const cap = this.capReason(hook, deliveryId);
+      if (cap !== null) {
+        this.closeDelivery(hook, deliveryId, 'throttled', cap);
+        return accepted('throttled', deliveryId, cap);
+      }
+
+      // PA-200: A second delivery for an epic with a live orchestration must NEVER
+      // reset its children, caps, or rebind `delivery_id`, regardless of
+      // `overlapPolicy` (`skip` / `allow` / `queue`). Forward the human event
+      // into the live epic orchestrator's durable prompt queue and skip.
+      if (
+        type === 'jira' &&
+        this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(hook.id, subjectKey)
+      ) {
+        const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
+          hook.id,
+          subjectKey,
+          facts as JiraEventFacts,
+          payload,
+        );
+        const reason = forwarded
+          ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
+          : `An epic orchestration for ${subjectKey} is already in progress.`;
+        this.closeDelivery(hook, deliveryId, 'skipped', reason);
+        return accepted('skipped', deliveryId, reason);
+      }
+
+      // `skip` drops it here. `allow` and `queue` both fall through to the
+      // directory gate below, and that is the whole difference between them: a
+      // second delivery that would land in the *same working tree* waits there
+      // (which for `per-issue` is always, since the conversation's tree is
+      // reused), while two runs that each mint their own directory share nothing
+      // and genuinely can proceed at once. There is deliberately no
+      // conversation-scoped queue: `RunQueue` orders directories, and ordering a
+      // pair of runs that contend for nothing would be ceremony.
+      if (hook.overlap_policy === 'skip' && this.hasActiveRunFor(hook, conversationKey, deliveryId)) {
+        const reason =
+          hook.conversation_mode === 'per-issue'
+            ? `A run for ${subjectKey} was still in progress.`
+            : 'The previous run for this webhook was still in progress.';
+        this.closeDelivery(hook, deliveryId, 'skipped', reason);
+        return accepted('skipped', deliveryId, reason);
+      }
+
+      // 7a. PA-200: Epic orchestration mode (applied to the Epic issue type).
+      //     Engages for approved Jira Epic deliveries carrying `agent-ready`
+      //     whenever `epicOrchestration.enabled` is true — checked BEFORE PA-198
+      //     `reviewLoop` AND before checking `route.hostId` so an approved Epic
+      //     routed to a remote host or missing an orchestrator fails explicitly
+      //     rather than falling through to PA-198 or a standard coding run.
+      if (epicMatch !== null) {
+        return this.dispatchEpicOrchestration(
+          hook,
+          deliveryId,
+          facts as JiraEventFacts,
+          payload,
+          route,
+          epicMatch.config,
+          epicMatch.reviewEnabled,
+        );
+      }
+
+      // 7b. PA-198: Single-ticket coding → review → rework orchestration.
+      //     Engages ONLY for local Jira deliveries carrying `ai-review` (or the
+      //     configured trigger label), `agent-ready`, and implementation approval.
+      //     Without `ai-review` or before approval, falls straight through to the
+      //     standard webhook path unchanged.
+      const reviewLoop =
+        (route.hostId ?? null) === null ? reviewLoopPreMatch : null;
+      if (reviewLoop !== null) {
+        return await this.dispatchReviewLoop(
+          hook,
+          deliveryId,
+          facts as JiraEventFacts,
+          payload,
+          route,
+          reviewLoop,
+        );
+      }
+
+      // Release claim early if a remote route prevented local review-loop dispatch.
+      if (reviewLoopClaimed) {
+        this.opts.reviewLoops?.releaseDispatchClaim(hook.id, subjectKey, deliveryId);
+        reviewLoopClaimed = false;
+      }
+
+      // 8. Render the prompt, and resolve the whole run, *before* the directory
+      //    gate below. A queued delivery has to freeze both: `storePayloads` may
+      //    be false, so the payload that produced this prompt may not exist to
+      //    re-render from later, and re-resolving would re-decide the agent,
+      //    model and branch from data that has since moved on. What runs in an
+      //    hour is what was decided now.
+      const prompt = this.renderPrompt(hook, deliveryId, payload, templateRouteKeyOf(type, facts));
+      const resolved = this.resolveAgent(hook, facts);
+      // A Pocket Agent run has no cwd, no worktree and no branch, so there is no
+      // coding spec to build and nothing for the directory gate below to key on.
+      const built =
+        resolved.plannerWorkspaceId !== null
+          ? null
+          : this.specFor(hook, facts, route.cwd);
+      // PA-39: resolved alongside everything else `FrozenRun` freezes, and for
+      // the same reason — a queued delivery's saved spec is "what was decided,"
+      // not something to re-derive against a payload that may not even be
+      // stored (`storePayloads: false`) once the queue finally lets it through.
+      const directoryPolicy = this.resolveDirectoryPolicy(hook, facts);
+      const frozen: FrozenRun = {
+        subjectKey,
+        prompt: prompt.text,
+        cwd: route.cwd,
+        agent: resolved.agent,
+        spec:
+          built !== null
+            ? { kind: 'coding', run: built.spec }
+            : {
+                kind: 'pocket',
+                run: this.pocketSpecFor(
+                  hook,
+                  facts,
+                  resolved.plannerWorkspaceId as string,
+                  resolved.model,
+                ),
+              },
+        directoryPolicy: directoryPolicy.policy,
+        skippedByLabel: directoryPolicy.skippedByLabel,
+        autoRoutedReason: route.autoRoutedReason,
+        hostId: route.hostId,
+      };
+      updateWebhookDelivery(this.db, deliveryId, {
+        rendered_prompt: prompt.text,
+        payload_truncated: prompt.truncated ? 1 : 0,
+        // Stamped here, before the directory gate is even reached, so it is
+        // visible even for a delivery that fails before it would have queued —
+        // the same "copied at delivery time" discipline `skip_permissions_enabled`
+        // already follows.
+        queue_skipped_by_label: directoryPolicy.skippedByLabel ? 1 : 0,
+        ...(route.autoRoutedReason !== null ? { reason: route.autoRoutedReason } : {}),
+      });
+      if (directoryPolicy.skippedByLabel) {
+        this.opts.logger?.info(
+          { webhook: hook.id, delivery: deliveryId, subject: subjectKey },
+          'webhook delivery skipped the directory queue because it carried the skip-queue label',
+        );
+      }
+
+      // 9. Resuming gate + directory gate.
+      //    PA-199 (Round 7 revised C1 / C2): if this `per-issue` delivery
+      //    targets a session that is currently resuming (boot gate or
+      //    `reactivate()` spawn window), NEVER write it into the human
+      //    `session_prompt_queue` and NEVER bypass the gate even under
+      //    `directoryPolicy: 'allow'` or the `skip-queue` label. Keep it as a
+      //    durable queued delivery (`status: 'queued'`, `queued_spec_json`) keyed
+      //    on the resuming session's working tree so it survives restarts with its
+      //    full provenance and runs once the gate ends.
+      const resumingTarget = this.resumingPerIssueTarget(hook, frozen);
+      if (resumingTarget !== null) {
+        return this.parkDelivery(
+          hook,
+          deliveryId,
+          resumingTarget.treeRoot,
+          frozen,
+          this.queue.depth(resumingTarget.treeRoot) + 1,
+          `Waiting for resuming session ${resumingTarget.sessionId} in ${resumingTarget.treeRoot}.`,
+        );
+      }
+
+      //    Two agents in one working tree corrupt each other's work, so unless
+      //    this run gets a directory of its own, it waits for whoever is mid-turn
+      //    in that tree to conclude. `frozen.directoryPolicy`, not
+      //    `hook.directory_policy`: the `skip-queue` label (PA-39) overrides this
+      //    one delivery to `'allow'` without changing the webhook's own configured
+      //    policy for every other delivery.
+      const queueKey = this.queueKeyFor(hook, frozen, built?.sharedTree ?? null);
+      if (queueKey !== null && frozen.directoryPolicy === 'queue') {
+        const acquired = this.queue.tryAcquire(queueKey, deliveryId);
+        if (!acquired.granted) {
+          return this.parkDelivery(hook, deliveryId, queueKey, frozen, acquired.position);
+        }
+        this.heldKeys.set(deliveryId, queueKey);
+      }
+
+      const started = await this.startRun(hook, deliveryId, frozen);
+      return {
+        // PA-10: keyed on `started`, not on `sessionId !== null` — a Pocket Agent
+        // run succeeds with no session at all, and the old test would have
+        // reported every one of them as failed. PA-171: a remote dispatch a cap
+        // refused is `throttled`, answered 2xx and retryable like a local one.
+        status: started.started ? 'running' : started.throttled === true ? 'throttled' : 'failed',
+        httpStatus: 202,
+        deliveryId,
+        sessionId: started.sessionId,
+        ...(started.plannerChatId !== undefined ? { plannerChatId: started.plannerChatId } : {}),
+        reason: started.error ?? route.autoRoutedReason,
+        duplicate: false,
+      };
+    } finally {
+      if (reviewLoopClaimed) {
+        this.opts.reviewLoops?.releaseDispatchClaim(hook.id, subjectKey, deliveryId);
+      }
+    }
   }
 
   /**
@@ -1352,208 +1391,202 @@ export class WebhookService {
     }
 
     const issueKey = facts.issueKey;
-    if (reviewLoops.hasLiveLoopForWebhookIssue(hook.id, issueKey)) {
-      const forwarded = reviewLoops.forwardHumanEventToLiveLoop(hook.id, issueKey, facts, payload);
-      const reason = forwarded
-        ? `A review loop for ${issueKey} is already in progress; forwarded human update to the orchestrator.`
-        : `A review loop for ${issueKey} is already in progress.`;
-      this.closeDelivery(hook, deliveryId, 'skipped', reason);
-      return accepted('skipped', deliveryId, reason);
-    }
-
+    // Dispatch claim is already held synchronously by `dispatch()` (released in
+    // its `finally` block). Read existing loop/session state and prepare worktree.
     const existingLoop = readReviewLoop(this.db, hook.id, issueKey);
-    const cachedIssue = readWebhookIssueSession(this.db, hook.id, issueKey);
-    const workersSkipPermissions =
-      hook.skip_permissions === 1 && reviewLoop.workersInheritSkipPermissions === true;
+      const cachedIssue = readWebhookIssueSession(this.db, hook.id, issueKey);
+      const workersSkipPermissions =
+        hook.skip_permissions === 1 && reviewLoop.workersInheritSkipPermissions === true;
 
-    let worktreeCwd: string | null = null;
-    let existingWorkerSessionId: string | null = null;
-    let existingWorkerAgentSessionId: string | null = null;
+      let worktreeCwd: string | null = null;
+      let existingWorkerSessionId: string | null = null;
+      let existingWorkerAgentSessionId: string | null = null;
 
-    // 1. Prefer an existing per-issue coding conversation (e.g. the pre-approval
-    //    plan conversation) when it belongs to the same worker agent and project.
-    //    Never reuse a bypassed session when `workersInheritSkipPermissions` is off.
-    if (
-      cachedIssue !== null &&
-      parsePocketAgentId(cachedIssue.agent ?? '') === null &&
-      this.ownsConversation(cachedIssue, workerAgent, null) &&
-      (cachedIssue.cwd === route.cwd || isContained(route.cwd, cachedIssue.cwd))
-    ) {
-      try {
-        const resolved = await this.opts.workspaces.resolveWorkspacePath(cachedIssue.cwd);
-        worktreeCwd = resolved;
-        const cachedSession = cachedIssue.session_id
-          ? this.opts.sessions.find(cachedIssue.session_id)
-          : null;
-        const skipMismatch = !workersSkipPermissions && cachedSession?.skipPermissionsEnabled === true;
-        if (cachedSession && !skipMismatch) {
-          existingWorkerSessionId = cachedIssue.session_id;
-          existingWorkerAgentSessionId = cachedIssue.agent_session_id;
-        }
-      } catch {
-        // Cached worktree was deleted; recreate below.
-      }
-    }
-
-    // 2. Otherwise reuse the ticket's previous review-loop worktree if it still exists.
-    if (
-      worktreeCwd === null &&
-      existingLoop !== null &&
-      (existingLoop.worktree_cwd === route.cwd || isContained(route.cwd, existingLoop.worktree_cwd))
-    ) {
-      try {
-        const resolved = await this.opts.workspaces.resolveWorkspacePath(existingLoop.worktree_cwd);
-        worktreeCwd = resolved;
-        const prevWorker =
-          existingLoop.worker_agent === workerAgent && existingLoop.worker_session_id
-            ? this.opts.sessions.find(existingLoop.worker_session_id)
+      // 1. Prefer an existing per-issue coding conversation (e.g. the pre-approval
+      //    plan conversation) when it belongs to the same worker agent and project.
+      //    Never reuse a bypassed session when `workersInheritSkipPermissions` is off.
+      if (
+        cachedIssue !== null &&
+        parsePocketAgentId(cachedIssue.agent ?? '') === null &&
+        this.ownsConversation(cachedIssue, workerAgent, null) &&
+        (cachedIssue.cwd === route.cwd || isContained(route.cwd, cachedIssue.cwd))
+      ) {
+        try {
+          const resolved = await this.opts.workspaces.resolveWorkspacePath(cachedIssue.cwd);
+          worktreeCwd = resolved;
+          const cachedSession = cachedIssue.session_id
+            ? this.opts.sessions.find(cachedIssue.session_id)
             : null;
-        const skipMismatch = !workersSkipPermissions && prevWorker?.skipPermissionsEnabled === true;
-        if (prevWorker && !skipMismatch) {
-          existingWorkerSessionId = existingLoop.worker_session_id;
-          existingWorkerAgentSessionId = existingLoop.worker_agent_session_id;
+          const skipMismatch = !workersSkipPermissions && cachedSession?.skipPermissionsEnabled === true;
+          if (cachedSession && !skipMismatch) {
+            existingWorkerSessionId = cachedIssue.session_id;
+            existingWorkerAgentSessionId = cachedIssue.agent_session_id;
+          }
+        } catch {
+          // Cached worktree was deleted; recreate below.
         }
-      } catch {
-        // Previous worktree was deleted; recreate below.
-      }
-    }
-
-    // 3. Create or resolve the worktree exactly as a standard coding delivery does.
-    if (worktreeCwd === null) {
-      let projectCwd: string;
-      try {
-        projectCwd = await this.opts.workspaces.resolveWorkspacePath(route.cwd);
-      } catch (err) {
-        if (err instanceof WorkspaceError) return fail(err.message);
-        throw err;
       }
 
-      if (hook.worktree_mode === 'new-branch') {
-        const componentBranch = resolveComponentBranchName(facts.component);
-        const branchName =
-          componentBranch ?? mintBranchName(`${hook.name}-${issueKey}`, 'UTC', this.now(), 'webhook');
+      // 2. Otherwise reuse the ticket's previous review-loop worktree if it still exists.
+      if (
+        worktreeCwd === null &&
+        existingLoop !== null &&
+        (existingLoop.worktree_cwd === route.cwd || isContained(route.cwd, existingLoop.worktree_cwd))
+      ) {
         try {
-          const created = await this.opts.worktrees.create({
-            projectCwd,
-            branchMode: 'new',
-            branchName,
-            reuseExisting: true,
-          });
-          worktreeCwd = created.cwd;
+          const resolved = await this.opts.workspaces.resolveWorkspacePath(existingLoop.worktree_cwd);
+          worktreeCwd = resolved;
+          const prevWorker =
+            existingLoop.worker_agent === workerAgent && existingLoop.worker_session_id
+              ? this.opts.sessions.find(existingLoop.worker_session_id)
+              : null;
+          const skipMismatch = !workersSkipPermissions && prevWorker?.skipPermissionsEnabled === true;
+          if (prevWorker && !skipMismatch) {
+            existingWorkerSessionId = existingLoop.worker_session_id;
+            existingWorkerAgentSessionId = existingLoop.worker_agent_session_id;
+          }
+        } catch {
+          // Previous worktree was deleted; recreate below.
+        }
+      }
+
+      // 3. Create or resolve the worktree exactly as a standard coding delivery does.
+      if (worktreeCwd === null) {
+        let projectCwd: string;
+        try {
+          projectCwd = await this.opts.workspaces.resolveWorkspacePath(route.cwd);
         } catch (err) {
-          if (err instanceof WorktreeError) return fail(`Could not create a worktree: ${err.message}`);
+          if (err instanceof WorkspaceError) return fail(err.message);
           throw err;
         }
-      } else if (hook.worktree_mode === 'current-branch') {
-        try {
-          const created = await this.opts.worktrees.create({
-            projectCwd,
-            branchMode: 'current',
-          });
-          worktreeCwd = created.cwd;
-        } catch (err) {
-          if (err instanceof WorktreeError) return fail(`Could not create a worktree: ${err.message}`);
-          throw err;
+
+        if (hook.worktree_mode === 'new-branch') {
+          const componentBranch = resolveComponentBranchName(facts.component);
+          const branchName =
+            componentBranch ?? mintBranchName(`${hook.name}-${issueKey}`, 'UTC', this.now(), 'webhook');
+          try {
+            const created = await this.opts.worktrees.create({
+              projectCwd,
+              branchMode: 'new',
+              branchName,
+              reuseExisting: true,
+            });
+            worktreeCwd = created.cwd;
+          } catch (err) {
+            if (err instanceof WorktreeError) return fail(`Could not create a worktree: ${err.message}`);
+            throw err;
+          }
+        } else if (hook.worktree_mode === 'current-branch') {
+          try {
+            const created = await this.opts.worktrees.create({
+              projectCwd,
+              branchMode: 'current',
+            });
+            worktreeCwd = created.cwd;
+          } catch (err) {
+            if (err instanceof WorktreeError) return fail(`Could not create a worktree: ${err.message}`);
+            throw err;
+          }
+        } else {
+          worktreeCwd = projectCwd;
         }
-      } else {
-        worktreeCwd = projectCwd;
       }
-    }
 
-    const maxRounds = reviewLoop.maxRounds;
-    const maxActions = (maxRounds + 1) * 2;
-    const prompt = buildReviewLoopOrchestratorPrompt({
-      hook,
-      deliveryId,
-      payload,
-      reviewLoop,
-      worktreeCwd,
-      workerAgent,
-      workerModel,
-      workerEffectiveModel: selection.workerEffectiveModel,
-      workerFamily: selection.workerFamily,
-      existingWorkerSessionId,
-      selectedReviewer: selection.selectedReviewer,
-      configuredReviewers: selection.configuredReviewers,
-      round: 0,
-      maxRounds,
-      actionsUsed: 0,
-      maxActions,
-    });
-
-    const directoryPolicy = this.resolveDirectoryPolicy(hook, facts);
-    const orchestratorAgentId = pocketAgentId(orchestratorWorkspaceId);
-    const title = clampTitle(
-      facts.summary ? `[${issueKey}] Review Loop · ${facts.summary}` : `${hook.name} · ${issueKey}`,
-    );
-
-    const frozen: FrozenRun = {
-      subjectKey: issueKey,
-      prompt: prompt.text,
-      cwd: worktreeCwd,
-      agent: orchestratorAgentId,
-      spec: {
-        kind: 'review-loop',
-        run: {
-          orchestratorWorkspaceId,
-          orchestratorModel: reviewLoop.orchestratorModel?.trim() || null,
-          workerAgent,
-          workerModel,
-          worktreeCwd,
-          existingWorkerSessionId,
-          existingWorkerAgentSessionId,
-          title,
-          skipPermissions: hook.skip_permissions === 1,
-          reviewLoop,
-        },
-      },
-      directoryPolicy: directoryPolicy.policy,
-      skippedByLabel: directoryPolicy.skippedByLabel,
-      autoRoutedReason: route.autoRoutedReason,
-      hostId: null,
-    };
-
-    updateWebhookDelivery(this.db, deliveryId, {
-      agent: orchestratorAgentId,
-      cwd: worktreeCwd,
-      rendered_prompt: prompt.text,
-      payload_truncated: prompt.truncated ? 1 : 0,
-      queue_skipped_by_label: directoryPolicy.skippedByLabel ? 1 : 0,
-      ...(route.autoRoutedReason !== null ? { reason: route.autoRoutedReason } : {}),
-    });
-
-    const resumingTarget = this.resumingPerIssueTarget(hook, frozen);
-    if (resumingTarget !== null) {
-      return this.parkDelivery(
+      const maxRounds = reviewLoop.maxRounds;
+      const maxActions = (maxRounds + 1) * 2;
+      const prompt = buildReviewLoopOrchestratorPrompt({
         hook,
         deliveryId,
-        resumingTarget.treeRoot,
-        frozen,
-        this.queue.depth(resumingTarget.treeRoot) + 1,
-        `Waiting for resuming session ${resumingTarget.sessionId} in ${resumingTarget.treeRoot}.`,
+        payload,
+        reviewLoop,
+        worktreeCwd,
+        workerAgent,
+        workerModel,
+        workerEffectiveModel: selection.workerEffectiveModel,
+        workerFamily: selection.workerFamily,
+        existingWorkerSessionId,
+        selectedReviewer: selection.selectedReviewer,
+        configuredReviewers: selection.configuredReviewers,
+        round: 0,
+        maxRounds,
+        actionsUsed: 0,
+        maxActions,
+      });
+
+      const directoryPolicy = this.resolveDirectoryPolicy(hook, facts);
+      const orchestratorAgentId = pocketAgentId(orchestratorWorkspaceId);
+      const title = clampTitle(
+        facts.summary ? `[${issueKey}] Review Loop · ${facts.summary}` : `${hook.name} · ${issueKey}`,
       );
-    }
 
-    const queueKey = treeRootOf(worktreeCwd);
-    if (frozen.directoryPolicy === 'queue') {
-      const acquired = this.queue.tryAcquire(queueKey, deliveryId);
-      if (!acquired.granted) {
-        return this.parkDelivery(hook, deliveryId, queueKey, frozen, acquired.position);
+      const frozen: FrozenRun = {
+        subjectKey: issueKey,
+        prompt: prompt.text,
+        cwd: worktreeCwd,
+        agent: orchestratorAgentId,
+        spec: {
+          kind: 'review-loop',
+          run: {
+            orchestratorWorkspaceId,
+            orchestratorModel: reviewLoop.orchestratorModel?.trim() || null,
+            workerAgent,
+            workerModel,
+            worktreeCwd,
+            existingWorkerSessionId,
+            existingWorkerAgentSessionId,
+            title,
+            skipPermissions: hook.skip_permissions === 1,
+            reviewLoop,
+            initialLabels: [...facts.labels],
+          },
+        },
+        directoryPolicy: directoryPolicy.policy,
+        skippedByLabel: directoryPolicy.skippedByLabel,
+        autoRoutedReason: route.autoRoutedReason,
+        hostId: null,
+      };
+
+      updateWebhookDelivery(this.db, deliveryId, {
+        agent: orchestratorAgentId,
+        cwd: worktreeCwd,
+        rendered_prompt: prompt.text,
+        payload_truncated: prompt.truncated ? 1 : 0,
+        queue_skipped_by_label: directoryPolicy.skippedByLabel ? 1 : 0,
+        ...(route.autoRoutedReason !== null ? { reason: route.autoRoutedReason } : {}),
+      });
+
+      const resumingTarget = this.resumingPerIssueTarget(hook, frozen);
+      if (resumingTarget !== null) {
+        return this.parkDelivery(
+          hook,
+          deliveryId,
+          resumingTarget.treeRoot,
+          frozen,
+          this.queue.depth(resumingTarget.treeRoot) + 1,
+          `Waiting for resuming session ${resumingTarget.sessionId} in ${resumingTarget.treeRoot}.`,
+        );
       }
-      this.heldKeys.set(deliveryId, queueKey);
-    }
 
-    const started = await this.startRun(hook, deliveryId, frozen);
-    this.releaseTree(deliveryId);
-    return {
-      status: started.started ? 'running' : 'failed',
-      httpStatus: 202,
-      deliveryId,
-      sessionId: null,
-      ...(started.plannerChatId !== undefined ? { plannerChatId: started.plannerChatId } : {}),
-      reason: started.error ?? route.autoRoutedReason,
-      duplicate: false,
-    };
+      const queueKey = treeRootOf(worktreeCwd);
+      if (frozen.directoryPolicy === 'queue') {
+        const acquired = this.queue.tryAcquire(queueKey, deliveryId);
+        if (!acquired.granted) {
+          return this.parkDelivery(hook, deliveryId, queueKey, frozen, acquired.position);
+        }
+        this.heldKeys.set(deliveryId, queueKey);
+      }
+
+      const started = await this.startRun(hook, deliveryId, frozen);
+      this.releaseTree(deliveryId);
+      return {
+        status: started.started ? 'running' : 'failed',
+        httpStatus: 202,
+        deliveryId,
+        sessionId: null,
+        ...(started.plannerChatId !== undefined ? { plannerChatId: started.plannerChatId } : {}),
+        reason: started.error ?? route.autoRoutedReason,
+        duplicate: false,
+      };
   }
 
   /**
@@ -1579,6 +1612,9 @@ export class WebhookService {
     };
 
     const existingLoop = readReviewLoop(this.db, hook.id, frozen.subjectKey);
+    if (existingLoop && reviewLoops.isLoopLive(existingLoop)) {
+      return fail(`Review loop for ${frozen.subjectKey} is already live and cannot be reset.`);
+    }
     const existingChat =
       existingLoop?.orchestrator_chat_id
         ? this.opts.plannerChats.get(existingLoop.orchestrator_chat_id)
@@ -1637,6 +1673,7 @@ export class WebhookService {
         workerAgent: run.workerAgent,
         workerModel: run.workerModel,
         deliveryId,
+        ...(run.initialLabels ? { initialLabels: run.initialLabels } : {}),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -3106,6 +3143,7 @@ export class WebhookService {
     status: 'succeeded' | 'failed',
     error: string | null,
     startedAt?: number,
+    reason?: string | null,
   ): void {
     // PA-199: never overwrite an already-settled terminal delivery row (or its
     // parent webhook's `last_delivery_*`). Only `starting` / `running` (or
@@ -3123,6 +3161,7 @@ export class WebhookService {
     updateWebhookDelivery(this.db, deliveryId, {
       status,
       error,
+      ...(reason !== undefined && reason !== null ? { reason } : {}),
       finished_at: this.now(),
     });
     // The turn is over, so the working tree is free. Done here rather than only
@@ -3743,7 +3782,7 @@ export class WebhookService {
       ...readQueuedWebhookDeliveries(this.db, hook.id),
     ].filter((d) => d.id !== selfId && (d.status === 'queued' || this.isRunActive(d)));
     if (hook.conversation_mode !== 'per-issue') return rows.length > 0;
-    if (this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, conversationKey)) return true;
+    if (this.opts.reviewLoops?.hasLiveLoopForWebhookIssue(hook.id, conversationKey, selfId)) return true;
     if (this.opts.epicOrchestrations?.hasLiveOrchestrationForWebhookIssue(hook.id, conversationKey)) {
       return true;
     }

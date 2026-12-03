@@ -682,7 +682,7 @@ export const DURABLE_TURNS_DDL = `
     id                 TEXT PRIMARY KEY,
     chat_id            TEXT NOT NULL,
     subagent_id        TEXT NOT NULL,
-    kind               TEXT NOT NULL CHECK (kind IN ('coding_agent', 'pocket_agent', 'timer')),
+    kind               TEXT NOT NULL CHECK (kind IN ('coding_agent', 'pocket_agent', 'timer', 'jira_event')),
     status             TEXT NOT NULL,
     summary            TEXT NOT NULL,
     claimed_by_turn_id TEXT,
@@ -753,6 +753,10 @@ export const REVIEW_LOOPS_DDL = `
     reviewer_baseline_head   TEXT,
     reviewer_baseline_status TEXT,
     reviewer_baseline_refs   TEXT,
+    current_labels_json      TEXT,
+    bot_comment_ids_json     TEXT,
+    jira_transitioned_in_review INTEGER NOT NULL DEFAULT 0,
+    jira_removed_agent_ready    INTEGER NOT NULL DEFAULT 0,
     delivery_id              TEXT,
     error                    TEXT,
     created_at               INTEGER NOT NULL,
@@ -2953,6 +2957,36 @@ export function openDatabase(databasePath: string): Db {
   if (sessionPromptQueueColumns.size > 0 && !sessionPromptQueueColumns.has('failed_reason')) {
     db.exec('ALTER TABLE session_prompt_queue ADD COLUMN failed_reason TEXT');
   }
+  // PA-198 (Round 2): widen `planner_mailbox.kind` CHECK to include `'jira_event'`
+  // so forwarded human Jira updates arrive via the durable idle mailbox rather
+  // than steering `planner_prompt_queue` (preserving the PA-122 invariant).
+  const mailboxSchemaRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'planner_mailbox'")
+    .get() as { sql: string } | undefined;
+  if (mailboxSchemaRow?.sql && !mailboxSchemaRow.sql.includes("'jira_event'")) {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE planner_mailbox_new (
+          id                 TEXT PRIMARY KEY,
+          chat_id            TEXT NOT NULL,
+          subagent_id        TEXT NOT NULL,
+          kind               TEXT NOT NULL CHECK (kind IN ('coding_agent', 'pocket_agent', 'timer', 'jira_event')),
+          status             TEXT NOT NULL,
+          summary            TEXT NOT NULL,
+          claimed_by_turn_id TEXT,
+          created_at         INTEGER NOT NULL
+        );
+        INSERT INTO planner_mailbox_new
+          (id, chat_id, subagent_id, kind, status, summary, claimed_by_turn_id, created_at)
+        SELECT id, chat_id, subagent_id, kind, status, summary, claimed_by_turn_id, created_at
+          FROM planner_mailbox;
+        DROP TABLE planner_mailbox;
+        ALTER TABLE planner_mailbox_new RENAME TO planner_mailbox;
+        CREATE INDEX IF NOT EXISTS idx_planner_mailbox_chat ON planner_mailbox (chat_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_planner_mailbox_claim ON planner_mailbox (chat_id, claimed_by_turn_id);
+      `);
+    })();
+  }
   // PA-198, same positional-migration hazard: ensure `review_loops` and
   // `webhooks.review_loop_json` exist, along with review-loop hardening columns.
   db.exec(REVIEW_LOOPS_DDL);
@@ -2967,6 +3001,18 @@ export function openDatabase(databasePath: string): Db {
   }
   if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('reviewer_baseline_refs')) {
     db.exec('ALTER TABLE review_loops ADD COLUMN reviewer_baseline_refs TEXT');
+  }
+  if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('current_labels_json')) {
+    db.exec('ALTER TABLE review_loops ADD COLUMN current_labels_json TEXT');
+  }
+  if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('bot_comment_ids_json')) {
+    db.exec('ALTER TABLE review_loops ADD COLUMN bot_comment_ids_json TEXT');
+  }
+  if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('jira_transitioned_in_review')) {
+    db.exec('ALTER TABLE review_loops ADD COLUMN jira_transitioned_in_review INTEGER NOT NULL DEFAULT 0');
+  }
+  if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('jira_removed_agent_ready')) {
+    db.exec('ALTER TABLE review_loops ADD COLUMN jira_removed_agent_ready INTEGER NOT NULL DEFAULT 0');
   }
   const webhookColumnsForReviewLoop = new Set(
     (db.prepare('PRAGMA table_info(webhooks)').all() as { name: string }[]).map((c) => c.name),
@@ -5081,7 +5127,7 @@ export interface PlannerMailboxRow {
   id: string;
   chat_id: string;
   subagent_id: string;
-  kind: 'coding_agent' | 'pocket_agent' | 'timer';
+  kind: 'coding_agent' | 'pocket_agent' | 'timer' | 'jira_event';
   status: string;
   summary: string;
   claimed_by_turn_id: string | null;
@@ -5094,7 +5140,7 @@ export function insertPlannerMailboxMessage(
     id: string;
     chat_id: string;
     subagent_id: string;
-    kind: 'coding_agent' | 'pocket_agent' | 'timer';
+    kind: 'coding_agent' | 'pocket_agent' | 'timer' | 'jira_event';
     status: string;
     summary: string;
     created_at?: number;
@@ -5397,6 +5443,10 @@ export interface ReviewLoopRow {
   reviewer_baseline_head: string | null;
   reviewer_baseline_status: string | null;
   reviewer_baseline_refs: string | null;
+  current_labels_json: string | null;
+  bot_comment_ids_json: string | null;
+  jira_transitioned_in_review: number;
+  jira_removed_agent_ready: number;
   delivery_id: string | null;
   error: string | null;
   created_at: number;
@@ -5423,6 +5473,8 @@ export function upsertReviewLoop(db: Db, row: ReviewLoopRow): ReviewLoopRow {
        round, max_rounds, actions_used, max_actions, state, last_reviewer_family,
        last_review_verdict, max_rounds_hit, workers_skip_permissions,
        reviewer_baseline_head, reviewer_baseline_status, reviewer_baseline_refs,
+       current_labels_json, bot_comment_ids_json,
+       jira_transitioned_in_review, jira_removed_agent_ready,
        delivery_id, error, created_at, updated_at, finished_at
      ) VALUES (
        @id, @webhook_id, @issue_key, @orchestrator_chat_id, @worktree_cwd,
@@ -5431,31 +5483,37 @@ export function upsertReviewLoop(db: Db, row: ReviewLoopRow): ReviewLoopRow {
        @round, @max_rounds, @actions_used, @max_actions, @state, @last_reviewer_family,
        @last_review_verdict, @max_rounds_hit, @workers_skip_permissions,
        @reviewer_baseline_head, @reviewer_baseline_status, @reviewer_baseline_refs,
+       @current_labels_json, @bot_comment_ids_json,
+       @jira_transitioned_in_review, @jira_removed_agent_ready,
        @delivery_id, @error, @created_at, @updated_at, @finished_at
      )
      ON CONFLICT (webhook_id, issue_key) DO UPDATE SET
-       orchestrator_chat_id     = excluded.orchestrator_chat_id,
-       worktree_cwd             = excluded.worktree_cwd,
-       worker_session_id        = excluded.worker_session_id,
-       worker_agent_session_id  = excluded.worker_agent_session_id,
-       worker_agent             = excluded.worker_agent,
-       worker_model             = excluded.worker_model,
-       reviewer_session_id      = excluded.reviewer_session_id,
-       reviewer_agent           = excluded.reviewer_agent,
-       reviewer_model           = excluded.reviewer_model,
-       round                    = excluded.round,
-       max_rounds               = excluded.max_rounds,
-       actions_used             = excluded.actions_used,
-       max_actions              = excluded.max_actions,
-       state                    = excluded.state,
-       last_reviewer_family     = excluded.last_reviewer_family,
-       last_review_verdict      = excluded.last_review_verdict,
-       max_rounds_hit           = excluded.max_rounds_hit,
-       workers_skip_permissions = excluded.workers_skip_permissions,
-       reviewer_baseline_head   = excluded.reviewer_baseline_head,
-       reviewer_baseline_status = excluded.reviewer_baseline_status,
-       reviewer_baseline_refs   = excluded.reviewer_baseline_refs,
-       delivery_id              = excluded.delivery_id,
+       orchestrator_chat_id        = excluded.orchestrator_chat_id,
+       worktree_cwd                = excluded.worktree_cwd,
+       worker_session_id           = excluded.worker_session_id,
+       worker_agent_session_id     = excluded.worker_agent_session_id,
+       worker_agent                = excluded.worker_agent,
+       worker_model                = excluded.worker_model,
+       reviewer_session_id         = excluded.reviewer_session_id,
+       reviewer_agent              = excluded.reviewer_agent,
+       reviewer_model              = excluded.reviewer_model,
+       round                       = excluded.round,
+       max_rounds                  = excluded.max_rounds,
+       actions_used                = excluded.actions_used,
+       max_actions                 = excluded.max_actions,
+       state                       = excluded.state,
+       last_reviewer_family        = excluded.last_reviewer_family,
+       last_review_verdict         = excluded.last_review_verdict,
+       max_rounds_hit              = excluded.max_rounds_hit,
+       workers_skip_permissions    = excluded.workers_skip_permissions,
+       reviewer_baseline_head      = excluded.reviewer_baseline_head,
+       reviewer_baseline_status    = excluded.reviewer_baseline_status,
+       reviewer_baseline_refs      = excluded.reviewer_baseline_refs,
+       current_labels_json         = excluded.current_labels_json,
+       bot_comment_ids_json        = excluded.bot_comment_ids_json,
+       jira_transitioned_in_review = excluded.jira_transitioned_in_review,
+       jira_removed_agent_ready    = excluded.jira_removed_agent_ready,
+       delivery_id                 = excluded.delivery_id,
        error                    = excluded.error,
        updated_at               = excluded.updated_at,
        finished_at              = excluded.finished_at`,

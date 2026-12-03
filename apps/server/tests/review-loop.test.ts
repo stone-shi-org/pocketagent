@@ -25,11 +25,14 @@ import {
   readReviewLoop,
   readWebhookDelivery,
   readWebhookIssueSession,
+  upsertReviewLoop,
   type Db,
 } from '../src/db/index.js';
+import { readPlannerQueuedPrompts } from '../src/planner/store.js';
 import { parseJiraEvent } from '../src/webhooks/jira.js';
 import {
   hasImplementationApproval,
+  isApprovalCommentText,
   shouldEngageReviewLoop,
 } from '../src/webhooks/review-loop.js';
 import { authHeaders, createTestApp, waitFor, type TestApp } from './helpers.js';
@@ -290,29 +293,74 @@ async function startJiraTestMcpServer(): Promise<{
 
   const buildServer = (): McpServer => {
     const server = new McpServer({ name: 'test-jira-mcp', version: '1.0.0' });
+    let commentSeq = 0;
     server.registerTool(
       'jira_add_comment',
       {
         description: 'Add a comment to a Jira issue.',
-        inputSchema: { issue_key: z.string(), comment: z.string() },
+        inputSchema: { issue_key: z.string(), comment: z.string().optional(), body: z.string().optional() },
         annotations: { readOnlyHint: false },
       },
       async (args) => {
+        commentSeq++;
         calls.push({ tool: 'jira_add_comment', args });
-        return { content: [{ type: 'text' as const, text: `commented on ${args.issue_key}` }] };
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({
+                id: `bot-c-${commentSeq}`,
+                issue_key: args.issue_key,
+                message: `commented on ${args.issue_key}`,
+                body: args.body ?? args.comment ?? '',
+              }),
+            },
+          ],
+        };
+      },
+    );
+    server.registerTool(
+      'jira_edit_comment',
+      {
+        description: 'Edit a Jira comment.',
+        inputSchema: {
+          issue_key: z.string(),
+          comment_id: z.string(),
+          body: z.string().optional(),
+          comment: z.string().optional(),
+        },
+        annotations: { readOnlyHint: false },
+      },
+      async (args) => {
+        calls.push({ tool: 'jira_edit_comment', args });
+        return {
+          content: [{ type: 'text' as const, text: `edited ${args.comment_id} on ${args.issue_key}` }],
+        };
       },
     );
     server.registerTool(
       'jira_transition_issue',
       {
         description: 'Transition a Jira issue to a new status.',
-        inputSchema: { issue_key: z.string(), status: z.string() },
+        inputSchema: {
+          issue_key: z.string(),
+          status: z.string().optional(),
+          transition_id: z.string().optional(),
+          comment: z.string().optional(),
+          fields: z.string().optional(),
+          update_data: z.string().optional(),
+        },
         annotations: { readOnlyHint: false },
       },
       async (args) => {
         calls.push({ tool: 'jira_transition_issue', args });
         return {
-          content: [{ type: 'text' as const, text: `transitioned ${args.issue_key} -> ${args.status}` }],
+          content: [
+            {
+              type: 'text' as const,
+              text: `transitioned ${args.issue_key} -> ${args.status ?? args.transition_id ?? ''}`,
+            },
+          ],
         };
       },
     );
@@ -556,6 +604,13 @@ describe('model-family inference & reviewer selection (PA-198)', () => {
       );
       expect(hasImplementationApproval(facts, payload, { agentIdentity: 'Bamboozen' })).toBe(false);
     }
+
+    // Question phrasing must never count as affirmative approval.
+    expect(isApprovalCommentText('Should I approve this ticket')).toBe(false);
+    expect(isApprovalCommentText('Should I approve this ticket?')).toBe(false);
+    expect(isApprovalCommentText('Can we go ahead?')).toBe(false);
+    expect(isApprovalCommentText('Approve this?')).toBe(false);
+    expect(isApprovalCommentText('Did tests pass? Go ahead.')).toBe(true);
 
     // Engagement requires all three: ai-review + agent-ready + approval
     const baseHook = {
@@ -1251,9 +1306,11 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     expect(sdkCallRecords[0]?.prompts[1]).toContain('Fix round 1 findings');
     expect(sdkCallRecords[0]?.options.permissionMode).toBe('bypassPermissions');
 
-    // Worker and reviewer sessions explicitly disclose skipPermissionsEnabled.
+    // Worker inherits skipPermissionsEnabled, while reviewer ALWAYS runs supervised (false).
     expect(h.app.context.sessions.find(loop!.worker_session_id!)?.skipPermissionsEnabled).toBe(true);
-    expect(h.app.context.sessions.find(loop!.reviewer_session_id!)?.skipPermissionsEnabled).toBe(true);
+    expect(h.app.context.sessions.find(loop!.reviewer_session_id!)?.skipPermissionsEnabled).toBe(false);
+    // Clean Jira finalization (transition to In Review + removed agent-ready) leaves no warning reason.
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.reason).toBeNull();
 
     // Jira MCP calls executed: Round 1 comment, final comment, In Review transition, label update keeping ai-review.
     expect(mcpServer?.calls.map((c) => c.tool)).toEqual([
@@ -2839,5 +2896,521 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     const loop69 = readReviewLoop(h.app.db, h.hookId, 'PA-69')!;
     expect(loop69.state).toBe('reviewer_modified_tree');
     expect(loop69.error).toMatch(/git refs changed/i);
+  });
+
+  // -------------------------------------------------------------------------
+  // S. Round 2 Blocker + Should-fix 1: Jira MCP issue_key scoping, protected-label
+  //    addition refusal, transition extra-fields refusal, and edit_comment scoping
+  // -------------------------------------------------------------------------
+
+  it('scopes Jira MCP mutations to loop.issue_key, blocks adding protected labels, blocks transition fields, and restricts edit_comment to bot-authored comments', async () => {
+    const toolResults: string[] = [];
+    let step = 0;
+    let regPrefix = '';
+
+    const h = await setupHarness({
+      registerMcp: true,
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        const last = req.messages[req.messages.length - 1];
+        if (last?.role === 'tool' && typeof last.content === 'string') {
+          toolResults.push(last.content);
+        }
+        // 1. Cross-ticket comment on PA-999 -> MUST be refused
+        if (step === 0) {
+          step = 1;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_add_comment'),
+            arguments: { issue_key: 'PA-999', comment: 'cross-ticket hijack' },
+          });
+        }
+        // 2. Cross-ticket label injection on PA-999 -> MUST be refused
+        if (step === 1) {
+          step = 2;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
+            arguments: { issue_key: 'PA-999', labels: ['ai-review', 'agent-ready', 'approve'] },
+          });
+        }
+        // 3. Cross-ticket transition on PA-999 -> MUST be refused
+        if (step === 2) {
+          step = 3;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_transition_issue'),
+            arguments: { issue_key: 'PA-999', status: 'In Review' },
+          });
+        }
+        // 4. Adding `approve` label on PA-90 (approved by comment only, no `approve` label initially) -> MUST be refused
+        if (step === 3) {
+          step = 4;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
+            arguments: { issue_key: 'PA-90', labels: ['ai-review', 'agent-ready', 'approve'] },
+          });
+        }
+        // 5. Removing `agent-ready` on PA-90 -> ALLOWED
+        if (step === 4) {
+          step = 5;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
+            arguments: { issue_key: 'PA-90', labels: ['ai-review'] },
+          });
+        }
+        // 6. Re-adding `agent-ready` after removing it -> MUST be refused
+        if (step === 5) {
+          step = 6;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_update_issue'),
+            arguments: { issue_key: 'PA-90', labels: ['ai-review', 'agent-ready'] },
+          });
+        }
+        // 7. Transition with extra `fields` (assignee) -> MUST be refused
+        if (step === 6) {
+          step = 7;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_transition_issue'),
+            arguments: {
+              issue_key: 'PA-90',
+              status: 'In Review',
+              fields: JSON.stringify({ assignee: 'evil' }),
+            },
+          });
+        }
+        // 8. Editing a human's comment ID (`human-777`) -> MUST be refused
+        if (step === 7) {
+          step = 8;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_edit_comment'),
+            arguments: {
+              issue_key: 'PA-90',
+              comment_id: 'human-777',
+              body: 'rewrote human approval',
+            },
+          });
+        }
+        // 9. Posting bot's own comment on PA-90 -> ALLOWED (returns id: "bot-c-1")
+        if (step === 8) {
+          step = 9;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_add_comment'),
+            arguments: { issue_key: 'PA-90', comment: 'Initial summary' },
+          });
+        }
+        // 10. Editing bot's own comment ("bot-c-1") -> ALLOWED
+        if (step === 9) {
+          step = 10;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_edit_comment'),
+            arguments: { issue_key: 'PA-90', comment_id: 'bot-c-1', body: 'Updated summary' },
+          });
+        }
+        // 11. Valid transition to In Review (no extra fields) -> ALLOWED
+        if (step === 10) {
+          step = 11;
+          return toolCallReply(CALL_MCP_TOOL_NAME, {
+            tool: mcpQualifiedToolName(regPrefix, 'jira_transition_issue'),
+            arguments: { issue_key: 'PA-90', status: 'In Review' },
+          });
+        }
+        return textReply('All Jira MCP boundary checks complete.');
+      },
+    });
+    regPrefix = h.mcpRegistryId!;
+
+    // Approved via human comment `"go ahead"` (ticket has NO `approve` label).
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-90',
+        labels: ['ai-review', 'agent-ready'],
+        commentBody: 'go ahead',
+        actor: 'Stone Shi',
+      }),
+    );
+    expect(d.statusCode).toBe(202);
+    const deliveryId = d.json().deliveryId as string;
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
+      15_000,
+    );
+
+    // Refusals observed in tool results
+    expect(toolResults.filter((r) => /only target "PA-90"/i.test(r))).toHaveLength(3);
+    expect(toolResults.some((r) => /may not add protected label "approve"/i.test(r))).toBe(true);
+    expect(toolResults.some((r) => /may not add protected label "agent-ready"/i.test(r))).toBe(true);
+    expect(toolResults.some((r) => /jira_transition_issue parameter "fields" is not allowed/i.test(r))).toBe(true);
+    expect(toolResults.some((r) => /not bot-authored/i.test(r))).toBe(true);
+
+    // Only the 4 allowed calls reached the MCP server, all targeting PA-90
+    expect(mcpServer?.calls.map((c) => c.tool)).toEqual([
+      'jira_update_issue',
+      'jira_add_comment',
+      'jira_edit_comment',
+      'jira_transition_issue',
+    ]);
+    expect(mcpServer?.calls.every((c) => c.args.issue_key === 'PA-90')).toBe(true);
+    expect(mcpServer?.calls[2]?.args.comment_id).toBe('bot-c-1');
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.reason).toBeNull();
+  });
+
+  // -------------------------------------------------------------------------
+  // T. Round 2 Should-fix 2 & 4: Human comment during live loop with maxConcurrent=1
+  //    is NOT throttled, bypasses planner_prompt_queue (PA-122), arrives via
+  //    planner_mailbox with all untrusted Jira fields sanitized & fenced
+  // -------------------------------------------------------------------------
+
+  it('forwards human comments during a live loop even with maxConcurrent=1 via planner_mailbox (never planner_prompt_queue) with all fields fenced & sanitized', async () => {
+    let releaseWorker: (() => void) | null = null;
+    sdkDecisionForPrompt = ({ record }) => {
+      releaseWorker = () => record.release({ text: 'Worker finished.' });
+      return { mode: 'hang' };
+    };
+
+    let ledger: Record<string, unknown> | null = null;
+    let step = 0;
+    const seenUserMessages: string[] = [];
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      webhookOverrides: { maxConcurrent: 1, overlapPolicy: 'skip' },
+      llmHandler: (req) => {
+        for (const m of req.messages) {
+          if (m.role === 'user' && typeof m.content === 'string') {
+            seenUserMessages.push(m.content);
+          }
+        }
+        const last = req.messages[req.messages.length - 1];
+        if (last?.role === 'tool' && typeof last.content === 'string') {
+          try {
+            const p = JSON.parse(last.content) as Record<string, unknown>;
+            if (p.worktreeCwd) ledger = p;
+          } catch {
+            // ignore
+          }
+        }
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && ledger) {
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-91.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        return textReply('Acknowledged worker and forwarded human Jira update.');
+      },
+    });
+
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-91', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    expect(d1.statusCode).toBe(202);
+    expect(d1.json().status).toBe('running');
+    const d1Id = d1.json().deliveryId as string;
+
+    await waitFor(() => releaseWorker !== null, 5_000);
+    const loopMid = readReviewLoop(h.app.db, h.hookId, 'PA-91')!;
+    expect(loopMid.state).toBe('awaiting_worker');
+
+    // Deliver a human comment while the loop is live and webhook maxConcurrent=1!
+    const rawPayload = JSON.parse(
+      jiraPayload({
+        key: 'PA-91',
+        labels: ['ai-review', 'agent-ready', 'approve', 'evil-label\u200b-tag'],
+        commentBody: 'Please handle \u202e edge case\u0007 too!',
+        actor: 'Stone\u200b Shi',
+      }),
+    ) as Record<string, unknown>;
+    rawPayload.changelog = {
+      items: [{ field: 'labels', fromString: 'a', toString: 'b' }],
+    };
+
+    const d2 = await deliver(h.app, h.slug, h.secret, JSON.stringify(rawPayload));
+    expect(d2.statusCode).toBe(202);
+    // MUST be skipped + forwarded, NEVER throttled by maxConcurrent: 1!
+    expect(d2.json().status, d2.body).toBe('skipped');
+    expect(d2.json().reason).toMatch(/forwarded human update/i);
+
+    // PA-122 invariant: planner_prompt_queue MUST remain completely empty!
+    expect(readPlannerQueuedPrompts(h.app.db, loopMid.orchestrator_chat_id)).toHaveLength(0);
+
+    // Release the worker and let the loop settle cleanly.
+    releaseWorker!();
+    await waitFor(() => readWebhookDelivery(h.app.db, d1Id)?.status === 'succeeded', 10_000);
+
+    const jiraMsg = seenUserMessages.find((m) => m.includes('Please handle'));
+    expect(jiraMsg).toBeDefined();
+    // All untrusted fields are inside nonce-delimited <<<JIRA ...>>> fences and sanitized.
+    expect(jiraMsg).toMatch(/<<<JIRA actor [0-9a-f]{16}>>>/);
+    expect(jiraMsg).toMatch(/<<<JIRA changedFields [0-9a-f]{16}>>>/);
+    expect(jiraMsg).toMatch(/<<<JIRA labels [0-9a-f]{16}>>>/);
+    expect(jiraMsg).toMatch(/<<<JIRA comment\.body [0-9a-f]{16}>>>/);
+    // Zero-width / bidi / control chars stripped by sanitizeUntrustedText
+    expect(jiraMsg).not.toContain('\u200b');
+    expect(jiraMsg).not.toContain('\u202e');
+    expect(jiraMsg).not.toContain('\u0007');
+  });
+
+  // -------------------------------------------------------------------------
+  // U. Round 2 Should-fix 3: Concurrent qualifying deliveries race cleanly into
+  //    exactly ONE orchestrator chat and forward the second delivery's comment
+  // -------------------------------------------------------------------------
+
+  it('serializes concurrent near-simultaneous qualifying deliveries with a synchronous claim, creating one chat and forwarding the second comment', async () => {
+    const seenMessages: string[] = [];
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      webhookOverrides: { maxConcurrent: 1, overlapPolicy: 'allow' },
+      llmHandler: (req) => {
+        for (const m of req.messages) {
+          if (m.role === 'user' && typeof m.content === 'string') {
+            seenMessages.push(m.content);
+          }
+        }
+        return textReply('Done with PA-92.');
+      },
+    });
+
+    const body1 = jiraPayload({
+      key: 'PA-92',
+      labels: ['ai-review', 'agent-ready', 'approve'],
+      commentBody: 'First qualifying event',
+    });
+    const body2 = jiraPayload({
+      key: 'PA-92',
+      labels: ['ai-review', 'agent-ready', 'approve'],
+      commentBody: 'Second concurrent comment MUST NOT be dropped',
+    });
+
+    const [r1, r2] = await Promise.all([
+      deliver(h.app, h.slug, h.secret, body1),
+      deliver(h.app, h.slug, h.secret, body2),
+    ]);
+
+    const statuses = [r1.json().status, r2.json().status].sort();
+    expect(statuses).toEqual(['running', 'skipped']);
+
+    const skippedRes = r1.json().status === 'skipped' ? r1.json() : r2.json();
+    const runningRes = r1.json().status === 'running' ? r1.json() : r2.json();
+    expect(skippedRes.reason).toMatch(/forwarded human update/i);
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, runningRes.deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+
+    // Exactly ONE orchestrator chat was created (zero orphaned chats!).
+    const chats = h.app.context.plannerChats.list(h.orchWorkspaceId);
+    expect(chats).toHaveLength(1);
+    // The second concurrent delivery's comment was buffered and flushed into the orchestrator mailbox!
+    expect(
+      seenMessages.some((m) => m.includes('Second concurrent comment MUST NOT be dropped')),
+    ).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // V. Round 2 Still-partial 1 & 2: Bidirectional workers_skip_permissions update
+  //    AND finish-check warning when Jira MCP is enabled but handoff is skipped
+  // -------------------------------------------------------------------------
+
+  it('updates workers_skip_permissions to 0 when a supervised worker is reused, and warns on finish if Jira MCP handoff is incomplete', async () => {
+    sdkDecisionForPrompt = () => ({ mode: 'complete', text: 'Plan or work done.' });
+
+    let ledger: Record<string, unknown> | null = null;
+    let step = 0;
+
+    const h = await setupHarness({
+      registerMcp: true,
+      createOpenAiCustomProvider: true,
+      // Webhook has skipPermissions=true, workersInheritSkipPermissions=false initially for triage,
+      // then we flip workersInheritSkipPermissions=true before approval!
+      webhookOverrides: { skipPermissions: true },
+      reviewLoopOverrides: { workersInheritSkipPermissions: false },
+      llmHandler: (req) => {
+        const last = req.messages[req.messages.length - 1];
+        if (last?.role === 'tool' && typeof last.content === 'string') {
+          try {
+            const p = JSON.parse(last.content) as Record<string, unknown>;
+            if (p.worktreeCwd) ledger = p;
+          } catch {
+            // ignore
+          }
+        }
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && ledger?.workerSessionId) {
+          step = 2;
+          return toolCallReply('send_instruction', {
+            sessionId: String(ledger.workerSessionId),
+            prompt: 'Execute the plan on PA-93.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        // Deliberately finish WITHOUT calling jira_transition_issue or jira_update_issue!
+        return textReply('Finished without calling Jira MCP.');
+      },
+    });
+
+    // 1. Pre-approval run creates a supervised coding worker (`skipPermissions: false` by changing webhook first).
+    await patch(h.app, `/api/webhooks/${h.hookId}`, { skipPermissions: false });
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-93', labels: ['ai-review', 'agent-ready'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d1.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+    const cachedWorker = readWebhookIssueSession(h.app.db, h.hookId, 'PA-93')!;
+    expect(h.app.context.sessions.find(cachedWorker.session_id!)?.skipPermissionsEnabled).toBe(false);
+
+    // 2. Enable skipPermissions + workersInheritSkipPermissions=true on webhook, then approve PA-93.
+    const patchRes = await patch(h.app, `/api/webhooks/${h.hookId}`, {
+      skipPermissions: true,
+      config: {
+        type: 'jira',
+        filter: { excludeActors: ['Bamboozen'] },
+        projectMap: [{ projectKey: 'PA', cwd: h.app.projectDir }],
+        reviewLoop: {
+          enabled: true,
+          orchestratorAgent: h.orchAgentId,
+          orchestratorModel: 'gpt-4o-mini',
+          reviewers: [{ agent: h.openaiProviderId! }],
+          maxRounds: 2,
+          workersInheritSkipPermissions: true,
+          jiraMcpRegistryId: h.mcpRegistryId!,
+        },
+      },
+    });
+    expect(patchRes.statusCode, patchRes.body).toBe(200);
+
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-93', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    expect(d2.statusCode).toBe(202);
+    expect(d2.json().status, d2.body).toBe('running');
+    const d2Id = d2.json().deliveryId as string;
+    await waitFor(() => {
+      const row = readWebhookDelivery(h.app.db, d2Id);
+      if (row?.status === 'failed') throw new Error(`d2 failed: ${row.error ?? row.reason}`);
+      return row?.status === 'succeeded';
+    }, 10_000);
+
+    // Bidirectional ledger check: even though webhook had workersInheritSkipPermissions=true,
+    // reusing the supervised worker updated `workers_skip_permissions` down to 0!
+    const loop = readReviewLoop(h.app.db, h.hookId, 'PA-93')!;
+    expect(loop.workers_skip_permissions).toBe(0);
+    expect(loop.state).toBe('completed');
+
+    // Finish-check warning: Jira MCP was enabled, neither transition nor label removal ran!
+    const delivery = readWebhookDelivery(h.app.db, d2Id)!;
+    expect(delivery.reason).toMatch(/without completing Jira handoff/i);
+    expect(delivery.reason).toMatch(/In Review/i);
+    expect(delivery.reason).toMatch(/agent-ready/i);
+
+    const historyRes = await get(h.app, `/api/planner/chats/${loop.orchestrator_chat_id}/history`);
+    expect(historyRes.statusCode).toBe(200);
+    const events = historyRes.json().events as Array<{ kind: string; level?: string; text?: string }>;
+    expect(
+      events.some(
+        (e) =>
+          e.kind === 'notice' &&
+          e.level === 'warn' &&
+          typeof e.text === 'string' &&
+          /without completing Jira handoff/i.test(e.text),
+      ),
+    ).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // W. Round 2 Nit: Boot reconcile releases stranded awaiting_reviewer loop
+  //    whose watch row is missing so awaitingReviewerTreeRoots() never wedges
+  // -------------------------------------------------------------------------
+
+  it('reconciles a loop stranded in awaiting_reviewer with no watch row at boot and releases its tree root', async () => {
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      llmHandler: () => textReply('noop'),
+    });
+
+    const chat = h.app.context.plannerChats.create({
+      workspaceId: h.orchWorkspaceId,
+      title: 'Stranded Reviewer Loop',
+    });
+    const now = Date.now();
+    upsertReviewLoop(h.app.db, {
+      id: crypto.randomUUID(),
+      webhook_id: h.hookId,
+      issue_key: 'PA-94',
+      orchestrator_chat_id: chat.id,
+      worktree_cwd: h.app.projectDir,
+      worker_session_id: 'worker-done',
+      worker_agent_session_id: null,
+      worker_agent: 'claude',
+      worker_model: null,
+      reviewer_session_id: 'ghost-reviewer-missing-watch',
+      reviewer_agent: h.openaiProviderId!,
+      reviewer_model: null,
+      round: 1,
+      max_rounds: 3,
+      actions_used: 2,
+      max_actions: 8,
+      state: 'awaiting_reviewer',
+      last_reviewer_family: 'openai',
+      last_review_verdict: null,
+      max_rounds_hit: 0,
+      workers_skip_permissions: 0,
+      reviewer_baseline_head: 'abc123',
+      reviewer_baseline_status: '',
+      reviewer_baseline_refs: 'refs/heads/main abc123',
+      current_labels_json: JSON.stringify(['ai-review', 'agent-ready', 'approve']),
+      bot_comment_ids_json: JSON.stringify([]),
+      jira_transitioned_in_review: 0,
+      jira_removed_agent_ready: 0,
+      delivery_id: null,
+      error: null,
+      created_at: now,
+      updated_at: now,
+      finished_at: null,
+    });
+
+    // Before boot reconcile, the stranded awaiting_reviewer loop holds the tree root.
+    expect(h.app.context.reviewLoops.awaitingReviewerTreeRoots()).toHaveLength(1);
+
+    let released = false;
+    h.app.context.reviewLoops.setReviewerTreeReleasedHandler(() => {
+      released = true;
+    });
+    h.app.context.reviewLoops.reconcileOrphanedLoopsAfterBoot();
+
+    expect(released).toBe(true);
+    expect(h.app.context.reviewLoops.awaitingReviewerTreeRoots()).toHaveLength(0);
+    const reconciled = readReviewLoop(h.app.db, h.hookId, 'PA-94')!;
+    expect(reconciled.state).toBe('failed');
+    expect(reconciled.error).toMatch(/orphaned across restart/i);
   });
 });

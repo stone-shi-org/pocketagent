@@ -854,27 +854,46 @@ function queuedPromptSummary(row: PlannerQueuedPromptRow): QueuedPromptSummary {
  */
 export function buildWakePrompt(messages: MailboxMessage[]): string {
   const timerMessages = messages.filter((m) => m.kind === 'timer');
-  const subagentMessages = messages.filter((m) => m.kind !== 'timer');
+  const jiraMessages = messages.filter((m) => m.kind === 'jira_event');
+  const subagentMessages = messages.filter(
+    (m) => m.kind === 'coding_agent' || m.kind === 'pocket_agent',
+  );
 
-  if (subagentMessages.length === 0 && timerMessages.length > 0) {
+  if (subagentMessages.length === 0 && timerMessages.length === 0 && jiraMessages.length > 0) {
+    if (jiraMessages.length === 1) {
+      return `[Jira Update Notification]\n${jiraMessages[0]!.summary}`;
+    }
+    const lines = [`[Jira Update Notifications]\n${jiraMessages.length} Jira updates arrived:\n`];
+    for (const m of jiraMessages) {
+      lines.push(`- Jira update (${m.subagentId}, ${m.status}):\n${m.summary}\n`);
+    }
+    return lines.join('\n');
+  }
+
+  if (subagentMessages.length === 0 && jiraMessages.length === 0 && timerMessages.length > 0) {
     const latestTimer = timerMessages[timerMessages.length - 1]!;
     return `[Timer Notification]\n${latestTimer.summary} Check on subagents or wait again if still working.`;
   }
 
-  if (subagentMessages.length === 1 && timerMessages.length === 0) {
+  if (subagentMessages.length === 1 && timerMessages.length === 0 && jiraMessages.length === 0) {
     const m = subagentMessages[0]!;
     const label = m.kind === 'coding_agent' ? 'Coding subagent' : 'Pocket agent subagent';
     return `[Subagent Notification]\n${label} "${m.subagentId}" has finished with status: ${m.status}.\n\nResult:\n${m.summary}`;
   }
 
-  const totalCount = subagentMessages.length + (timerMessages.length > 0 ? 1 : 0);
-  const countLine = timerMessages.length > 0
-    ? `${totalCount} notifications queued:\n`
-    : `${totalCount} subagents have finished:\n`;
+  const totalCount =
+    subagentMessages.length + jiraMessages.length + (timerMessages.length > 0 ? 1 : 0);
+  const countLine =
+    timerMessages.length > 0 || jiraMessages.length > 0
+      ? `${totalCount} notifications queued:\n`
+      : `${totalCount} subagents have finished:\n`;
   const lines: string[] = ['[Subagent Notifications]', countLine];
   if (timerMessages.length > 0) {
     const latestTimer = timerMessages[timerMessages.length - 1]!;
     lines.push(`- Timer (${latestTimer.status}): ${latestTimer.summary}\n`);
+  }
+  for (const m of jiraMessages) {
+    lines.push(`- Jira update (${m.subagentId}, ${m.status}):\n${m.summary}\n`);
   }
   for (const m of subagentMessages) {
     const label = m.kind === 'coding_agent' ? 'Coding subagent' : 'Pocket agent subagent';
@@ -5429,6 +5448,18 @@ export class PlannerChatService {
     const prepared = prepareToolArguments(tool.name, tool.parameters, rawArguments, tool.prepareArguments);
     if (!prepared.ok) return { content: prepared.message, isError: true, truncated: false };
     const outcome = await this.runTool(tool, prepared.args, chat, signal, toolUseId);
+    if (tool.name === CALL_MCP_TOOL_NAME && this.reviewLoops?.isOrchestratorChat(chat.id)) {
+      const requested = typeof prepared.args.tool === 'string' ? prepared.args.tool.trim() : '';
+      const resolved = requested ? this.opts.mcpRegistry.resolveTool(requested) : null;
+      if (resolved) {
+        this.reviewLoops.onMcpToolCallResult(chat.id, {
+          toolName: resolved.tool.name,
+          toolArgs: prepared.args,
+          resultContent: outcome.content,
+          isError: outcome.isError,
+        });
+      }
+    }
     const capped = capToolOutput(outcome.content);
     return {
       content: capped.content,

@@ -970,8 +970,9 @@ transitions as a signaling channel:
 - **When it engages:** only when `reviewLoop.enabled` is true AND the Jira ticket carries the
   configured trigger label (default `ai-review`), `agent-ready`, AND implementation approval (an
   `approve`/`approved`/`approval` label or a non-agent human comment matching `"go ahead"`,
-  `"approve"`, `"approved"`, or `"fix it"`). Without `ai-review` or before approval, deliveries
-  follow the standard webhook path unchanged.
+  `"approve"`, `"approved"`, or `"fix it"`, rejecting negations, conditionals, and questions such as
+  `"Should I approve this ticket?"`). Without `ai-review` or before approval, deliveries follow the
+  standard webhook path unchanged.
 - **Worktree and worker reuse:** `WebhookService.dispatchReviewLoop` resolves the ticket's
   worktree identically to a standard `per-issue` coding delivery and keeps `webhook_issue_sessions`
   pointed at the coding worker (never the orchestrator chat). If a pre-approval coding conversation
@@ -992,15 +993,22 @@ transitions as a signaling channel:
   stores the orchestrator chat ID, worktree path, worker and reviewer session IDs, `round` /
   `max_rounds`, durable `actions_used` / `max_actions` (`(maxRounds + 1) × 2`, replacing the
   3-action wake-turn cap), `state`, `last_reviewer_family`, `last_review_verdict`, `max_rounds_hit`,
-  `workers_skip_permissions`, and the pre-review git baseline (`reviewer_baseline_head`,
-  `reviewer_baseline_status`, `reviewer_baseline_refs`). The orchestrator reads it via the read-only
-  `get_review_loop` tool so it survives compaction and PA-199 restarts. `start_subagent_session`
-  refuses `kind: 'pocket_agent'`, refuses any spawn once the loop is in a terminal state, and refuses
-  reviewer spawns past `maxRounds` (whether `role: 'reviewer'` or `role` omitted once a worker
-  exists); `send_instruction` refuses terminal states, refuses while `state === 'awaiting_reviewer'`,
-  and allows ONLY `loop.worker_session_id` (or a session sharing `worker_agent_session_id` in the
-  same worktree and pinned agent). Final `max_rounds_reached` vs `completed` state is derived
-  durably from `max_rounds_hit` and `round >= max_rounds && last_review_verdict !== 'approved'`.
+  `workers_skip_permissions` (updated bidirectionally from the worker session's actual
+  `skipPermissionsEnabled` flag), `current_labels_json`, `bot_comment_ids_json`,
+  `jira_transitioned_in_review`, `jira_removed_agent_ready`, and the pre-review git baseline
+  (`reviewer_baseline_head`, `reviewer_baseline_status`, `reviewer_baseline_refs`). The orchestrator
+  reads it via the read-only `get_review_loop` tool so it survives compaction and PA-199 restarts.
+  `start_subagent_session` refuses `kind: 'pocket_agent'`, refuses any spawn once the loop is in a
+  terminal state, always runs reviewers supervised (`skipPermissions: false`, never inheriting
+  `workersInheritSkipPermissions`), and refuses reviewer spawns past `maxRounds` (whether
+  `role: 'reviewer'` or `role` omitted once a worker exists); `send_instruction` refuses terminal
+  states, refuses while `state === 'awaiting_reviewer'`, and allows ONLY `loop.worker_session_id`
+  (or a session sharing `worker_agent_session_id` in the same worktree and pinned agent). Final
+  `max_rounds_reached` vs `completed` state is derived durably from `max_rounds_hit` and
+  `round >= max_rounds && last_review_verdict !== 'approved'`; when Jira MCP tools are enabled on the
+  orchestrator workspace and the loop finishes without transitioning to `In Review` or removing
+  `agent-ready`, the server appends a visible `warn` notice and records the warning on the delivery
+  row.
 - **Read-only reviewer verification:** before every reviewer run, the server records `HEAD`,
   `git status --porcelain --untracked-files=all`, and `git for-each-ref` through `execSafeGit`
   (`git/safe-git.ts`) and **refuses** to start the reviewer if no baseline can be captured. While
@@ -1011,13 +1019,19 @@ transitions as a signaling channel:
   privacy-safe Web Push, and settles the delivery as `failed`.
 - **PA-197 echo, live-loop human forwarding & PA-199 restart integration:** enabling `reviewLoop`
   requires a non-empty `filter.excludeActors` at the route so orchestrator Jira activity is
-  suppressed as echoes during live loops and within post-settle `echoGraceSeconds`. A second
-  delivery arriving while a loop is already live is always skipped without resetting caps or killing
-  the busy orchestrator (regardless of `overlapPolicy`), and any human Jira update/comment is
-  forwarded fenced (`<<<JIRA ...>>>`) into the live orchestrator chat's durable prompt queue.
-  `ReviewLoopService.onOrchestratorTurnFinished` fires from `PlannerChatService.drainNext` after
-  `endTurn()` clears `activeTurns`; `DurableTurnsService.prepareBoot()` preserves open review-loop
-  delivery IDs and reconciles unresumable orphaned loops after boot recovery.
+  suppressed as echoes during live loops and within post-settle `echoGraceSeconds`. Live-loop
+  detection and synchronous dispatch claiming (`ReviewLoopService.tryClaimDispatch`) run **before**
+  async routing and `capReason`, so human updates during a live loop are never throttled even under
+  `maxConcurrent: 1`, and concurrent qualifying deliveries race cleanly into a single orchestrator
+  chat with zero orphaned chats. Forwarded human Jira updates are sanitized via
+  `sanitizeUntrustedText`, fence every untrusted field (`actor`, `changedFields`, `labels`, and
+  `comment.body`) inside nonce-delimited `<<<JIRA …>>>` blocks, and are delivered through the
+  durable idle **`planner_mailbox`** (`kind: 'jira_event'`), never steering `planner_prompt_queue`
+  (preserving the PA-122 invariant). `ReviewLoopService.onOrchestratorTurnFinished` fires from
+  `PlannerChatService.drainNext` after `endTurn()` clears `activeTurns`;
+  `DurableTurnsService.prepareBoot()` preserves open review-loop delivery IDs and reconciles
+  unresumable orphaned loops (including any loop stranded in `awaiting_reviewer` with no watch row,
+  releasing `awaitingReviewerTreeRoots()`) after boot recovery.
 
 #### Epic orchestration mode on a Jira webhook (PA-200)
 
@@ -5544,23 +5558,36 @@ These are load-bearing. Several were bugs first.
   `jira_edit_comment`, `jira_transition_issue`, and labels-only `jira_update_issue`) bound to the
   operator-designated `jiraMcpRegistryId` (or sole enabled Jira registry when unset) — never `bash`,
   `write_file`, `jira_delete_issue`/`jira_create_issue`, or non-Jira mutating MCP tools even when
-  pre-approved. Every coding subagent spawn is confined to `loop.worktree_cwd`, pinned to
-  `loop.worker_agent` or the server-selected reviewer from `cfg.reviewers`, and re-checked via
-  `structuredAgentProblem` (`allow_unattended`); `send_instruction` is refused in terminal states
-  and during `awaiting_reviewer` and may target ONLY `loop.worker_session_id` (or a session sharing
-  `worker_agent_session_id` in the ticket worktree). Worker and reviewer subagents **never** accept
-  a `skipPermissions` tool argument from the LLM, inherit `skipPermissions` only when **both** the
-  webhook's `skipPermissions` AND the explicit, off-by-default `reviewLoop.workersInheritSkipPermissions`
-  opt-in are enabled (refusing to reuse bypassed pre-approval workers when off), and record actual
-  bypass status on `review_loops`. Reviewer spawns fail closed when no git baseline can be captured
-  and past `maxRounds` (with `max_rounds_reached` derived durably from `max_rounds_hit` and
-  `last_review_verdict`); `RunQueue` holds the worktree while `state === 'awaiting_reviewer'`; and
-  any change to `HEAD`, `git status --porcelain --untracked-files=all`, or `git for-each-ref`
-  (via `execSafeGit`) immediately halts the loop (`state = 'reviewer_modified_tree'`), suppresses
-  mailbox delivery, appends an error notice, sends a privacy-safe Web Push, and settles the delivery
-  as `failed`. Enabling `reviewLoop` requires non-empty `filter.excludeActors`, and deliveries
-  arriving during a live loop never reset caps or kill the orchestrator (forwarding human updates
-  fenced into the orchestrator's prompt queue). Asserted in `apps/server/tests/review-loop.test.ts`
+  pre-approved. Every mutating Jira MCP call must target `loop.issue_key` (refusing cross-ticket
+  mutations); `jira_update_issue` may remove protected trigger/approval labels (`agent-ready`,
+  `approve`/`approved`/`approval`, `triggerLabel`) but may never add or re-add any protected label
+  not already present on the ticket; `jira_transition_issue` allows only transition + optional
+  comment (refusing `fields` / `update_data`); and `jira_edit_comment` may only edit comment IDs
+  authored by this orchestrator during the current loop (`review_loops.bot_comment_ids_json`). Every
+  coding subagent spawn is confined to `loop.worktree_cwd`, pinned to `loop.worker_agent` or the
+  server-selected reviewer from `cfg.reviewers`, and re-checked via `structuredAgentProblem`
+  (`allow_unattended`); `send_instruction` is refused in terminal states and during
+  `awaiting_reviewer` and may target ONLY `loop.worker_session_id` (or a session sharing
+  `worker_agent_session_id` in the ticket worktree). Subagents **never** accept a `skipPermissions`
+  tool argument from the LLM: **workers** inherit `skipPermissions` only when **both** the webhook's
+  `skipPermissions` AND the explicit, off-by-default `reviewLoop.workersInheritSkipPermissions`
+  opt-in are enabled (refusing to reuse bypassed pre-approval workers when off, and recording actual
+  worker bypass status bidirectionally on `review_loops`), while **reviewers always run supervised**
+  (`skipPermissions: false`). Reviewer spawns fail closed when no git baseline can be captured and
+  past `maxRounds` (with `max_rounds_reached` derived durably from `max_rounds_hit` and
+  `last_review_verdict`); `RunQueue` holds the worktree while `state === 'awaiting_reviewer'`; any
+  change to `HEAD`, `git status --porcelain --untracked-files=all`, or `git for-each-ref` (via
+  `execSafeGit`) immediately halts the loop (`state = 'reviewer_modified_tree'`), suppresses mailbox
+  delivery, appends an error notice, sends a privacy-safe Web Push, and settles the delivery as
+  `failed`; and boot reconciliation clears any loop stranded in `awaiting_reviewer` with no watch
+  row so `awaitingReviewerTreeRoots()` cannot hold the tree indefinitely. Enabling `reviewLoop`
+  requires non-empty `filter.excludeActors`; live-loop forwarding and synchronous dispatch claims
+  run before `capReason` (so human updates are never throttled under `maxConcurrent: 1` and
+  concurrent qualifying deliveries never race into duplicate chats), delivering sanitized,
+  fully-fenced (`<<<JIRA …>>>`) updates through the durable idle `planner_mailbox`
+  (`kind: 'jira_event'`) rather than steering `planner_prompt_queue` (preserving PA-122); and
+  finishing without `In Review` transition or `agent-ready` removal when Jira MCP is enabled emits
+  a warning notice and delivery warning reason. Asserted in `apps/server/tests/review-loop.test.ts`
   and `apps/server/tests/webhook-template.test.ts`.
 - **Epic orchestration branch minting, one-agent-per-tree locking, Jira MCP prefetch / ledger
   guards, scaled budget freeze, and epic+child echo suppression (PA-200).** Epic worktree branches
