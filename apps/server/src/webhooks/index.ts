@@ -2134,7 +2134,7 @@ export class WebhookService {
     });
 
     if (prefetch.mode === 'truncated_error') {
-      void this.opts.plannerChats
+      await this.opts.plannerChats
         .appendNotice(chat.id, 'error', prefetch.reason)
         .catch(() => undefined);
       updateWebhookDelivery(this.db, deliveryId, {
@@ -2148,7 +2148,7 @@ export class WebhookService {
     }
 
     if (prefetch.mode === 'empty_error') {
-      void this.opts.plannerChats
+      await this.opts.plannerChats
         .appendNotice(chat.id, 'error', prefetch.reason)
         .catch(() => undefined);
       updateWebhookDelivery(this.db, deliveryId, {
@@ -2166,7 +2166,7 @@ export class WebhookService {
       const noteNonce = crypto.randomBytes(8).toString('hex');
       const fencedReason = `<<<UNTRUSTED prefetch.note ${noteNonce}>>>\n${prefetch.reason}\n<<<END ${noteNonce}>>>`;
       deliveryNote = `Unverified epic orchestration mode (model-supplied child plan; Jira writes scoped to ${frozen.subjectKey} only): ${prefetch.reason}`;
-      void this.opts.plannerChats
+      await this.opts.plannerChats
         .appendNotice(
           chat.id,
           'warn',
@@ -2177,7 +2177,7 @@ export class WebhookService {
       const summary = prefetch.externallyBlocked
         .map((b) => `${b.childKey} (blocked by ${b.blockers.join(', ')})`)
         .join('; ');
-      void this.opts.plannerChats
+      await this.opts.plannerChats
         .appendNotice(
           chat.id,
           'info',

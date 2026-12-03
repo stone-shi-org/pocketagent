@@ -794,6 +794,8 @@ export class EpicOrchestrationService {
    * guard across `resolveDeliveryRoute` / `worktrees.create` / `plannerChats.create`.
    */
   private readonly claimingKeys = new Map<string, string>();
+  /** Deliveries waiting on a final warning notice write before calling `deliverySettler`. */
+  private readonly settlingDeliveryIds = new Set<string>();
   /**
    * Human Jira updates arriving while another qualifying delivery holds the
    * synchronous dispatch claim (before `openOrResetOrchestration` commits the
@@ -3084,7 +3086,7 @@ export class EpicOrchestrationService {
     const epic = readEpicOrchestrationByChatId(this.db, chatId);
     if (!epic) return;
     if (!isLiveEpicOrchestrationState(epic.state)) {
-      if (epic.delivery_id) {
+      if (epic.delivery_id && !this.settlingDeliveryIds.has(epic.delivery_id)) {
         const failed = epic.state === 'reviewer_modified_tree' || epic.state === 'failed';
         this.deliverySettler?.(
           epic.delivery_id,
@@ -3178,13 +3180,16 @@ export class EpicOrchestrationService {
     markEpicEchoKeysSettled(this.db, epic.id, now);
 
     const warnings: string[] = [];
+    const noticePromises: Promise<unknown>[] = [];
     if (partialSummary !== null) {
       warnings.push(partialSummary);
       this.deps.logger?.warn(
         { epicId: epic.id, epicKey: epic.epic_key, chatId, blockedCount: blockedEntries.length },
         'epic orchestration settled partially with blocked/waiting children',
       );
-      void this.deps.plannerChats.appendNotice(chatId, 'warn', partialSummary).catch(() => undefined);
+      noticePromises.push(
+        this.deps.plannerChats.appendNotice(chatId, 'warn', partialSummary).catch(() => undefined),
+      );
       void this.postBlockedChildrenSummaryOnEpic(epic, partialSummary);
     }
     if (epic.prefetch_mode === 'unverified' && epic.prefetch_note) {
@@ -3205,13 +3210,29 @@ export class EpicOrchestrationService {
           { epicId: epic.id, epicKey: epic.epic_key, chatId, handoffWarn },
           'epic orchestration settled without completing Jira finalization',
         );
-        void this.deps.plannerChats.appendNotice(chatId, 'warn', handoffWarn).catch(() => undefined);
+        noticePromises.push(
+          this.deps.plannerChats.appendNotice(chatId, 'warn', handoffWarn).catch(() => undefined),
+        );
       }
     }
     const warningReason = warnings.length > 0 ? warnings.join(' ') : null;
 
-    if (epic.delivery_id) {
-      this.deliverySettler?.(epic.delivery_id, epic.webhook_id, 'succeeded', null, warningReason);
+    const settle = (): void => {
+      if (epic.delivery_id) {
+        this.deliverySettler?.(epic.delivery_id, epic.webhook_id, 'succeeded', null, warningReason);
+      }
+    };
+
+    if (noticePromises.length > 0) {
+      // Persist warning notices before settling the delivery so readers
+      // observing settlement immediately see the notices in chat history.
+      if (epic.delivery_id) this.settlingDeliveryIds.add(epic.delivery_id);
+      void Promise.all(noticePromises).finally(() => {
+        if (epic.delivery_id) this.settlingDeliveryIds.delete(epic.delivery_id);
+        settle();
+      });
+    } else {
+      settle();
     }
   }
 

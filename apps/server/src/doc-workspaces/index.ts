@@ -2248,6 +2248,11 @@ export class DocWorkspaceService {
    * Prunes any `doc_files` rows in `workspaceId` with `sha256` whose `rel_path`
    * no longer exists on disk (completing a rename/move). Returns the moved
    * source `rel_path` when one was matched, or `null` otherwise.
+   *
+   * When invoked from `runBackgroundScan`, `scanContext` supplies the walked
+   * `seenFiles` set (and, for non-truncated scans, pre-indexed rows missing from
+   * disk by `sha256`), avoiding O(N²) `fs.existsSync` scans when a vault contains
+   * thousands of identical files (e.g. empty notes or shared templates).
    */
   private pruneMovedRowsWithSameHash(
     workspaceId: string,
@@ -2255,12 +2260,24 @@ export class DocWorkspaceService {
     sha256: string,
     keepRelPath: string,
     recordExternalMove = false,
+    scanContext?: {
+      seenFiles: ReadonlySet<string>;
+      missingCandidatesByHash: Map<string, Array<{ rel_path: string; size: number }>> | null;
+    },
   ): string | null {
     let movedFrom: string | null = null;
-    const sameHashRows = this.db
-      .prepare('SELECT rel_path, size FROM doc_files WHERE workspace_id = ? AND sha256 = ? AND rel_path != ?')
-      .all(workspaceId, sha256, keepRelPath) as Array<{ rel_path: string; size: number }>;
+    let sameHashRows: Array<{ rel_path: string; size: number }>;
+    if (scanContext?.missingCandidatesByHash) {
+      const bucket = scanContext.missingCandidatesByHash.get(sha256);
+      if (!bucket || bucket.length === 0) return null;
+      sameHashRows = bucket.filter((r) => r.rel_path !== keepRelPath);
+    } else {
+      sameHashRows = this.db
+        .prepare('SELECT rel_path, size FROM doc_files WHERE workspace_id = ? AND sha256 = ? AND rel_path != ?')
+        .all(workspaceId, sha256, keepRelPath) as Array<{ rel_path: string; size: number }>;
+    }
     for (const r of sameHashRows) {
+      if (scanContext?.seenFiles.has(r.rel_path)) continue;
       const candidateAbs = path.join(realRoot, ...r.rel_path.split('/'));
       if (!fs.existsSync(candidateAbs)) {
         if (movedFrom === null) {
@@ -2290,6 +2307,14 @@ export class DocWorkspaceService {
         }
         this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, r.rel_path);
         this.db.prepare('DELETE FROM doc_files WHERE workspace_id = ? AND rel_path = ?').run(workspaceId, r.rel_path);
+        if (scanContext?.missingCandidatesByHash) {
+          const bucket = scanContext.missingCandidatesByHash.get(sha256);
+          if (bucket) {
+            const idx = bucket.findIndex((b) => b.rel_path === r.rel_path);
+            if (idx !== -1) bucket.splice(idx, 1);
+            if (bucket.length === 0) scanContext.missingCandidatesByHash.delete(sha256);
+          }
+        }
       }
     }
     return movedFrom;
@@ -2348,6 +2373,10 @@ export class DocWorkspaceService {
       suppressExternalVersion?: boolean;
       forceHashCheck?: boolean;
       onMovedFrom?: (fromRelPath: string) => void;
+      scanContext?: {
+        seenFiles: ReadonlySet<string>;
+        missingCandidatesByHash: Map<string, Array<{ rel_path: string; size: number }>> | null;
+      };
     },
   ): Promise<DocFileRow | null> {
     const suppressExternalVersion = opts?.suppressExternalVersion ?? false;
@@ -2442,6 +2471,7 @@ export class DocWorkspaceService {
         sha256,
         relPath,
         !suppressExternalVersion && !existing,
+        opts?.scanContext,
       );
       if (movedFrom) opts?.onMovedFrom?.(movedFrom);
       await this.syncFileChunks(workspaceId, absPath, row);
@@ -2477,6 +2507,7 @@ export class DocWorkspaceService {
         sha256,
         relPath,
         !suppressExternalVersion && !existing,
+        opts?.scanContext,
       );
       if (movedFrom) opts?.onMovedFrom?.(movedFrom);
       await this.syncFileChunks(workspaceId, absPath, row);
@@ -2881,6 +2912,25 @@ export class DocWorkspaceService {
       });
     }
 
+    // Pre-index rows absent from disk by `sha256` when the walk completed so
+    // `pruneMovedRowsWithSameHash` runs in O(1) instead of O(N²) across
+    // thousands of identical files (e.g. empty notes or shared templates).
+    const missingCandidatesByHash = !walked.truncated
+      ? new Map<string, Array<{ rel_path: string; size: number }>>()
+      : null;
+    if (missingCandidatesByHash) {
+      for (const oldRow of existingRows) {
+        if (seenFiles.has(oldRow.rel_path)) continue;
+        let bucket = missingCandidatesByHash.get(oldRow.sha256);
+        if (!bucket) {
+          bucket = [];
+          missingCandidatesByHash.set(oldRow.sha256, bucket);
+        }
+        bucket.push({ rel_path: oldRow.rel_path, size: oldRow.size });
+      }
+    }
+    const scanContext = { seenFiles, missingCandidatesByHash };
+
     const batchEvents: NoteVaultEvent[] = [];
     let completed = 0;
     for (const { relPath, forceHashCheck } of staleFiles) {
@@ -2889,6 +2939,7 @@ export class DocWorkspaceService {
       let movedFrom: string | null = null;
       const freshRow = await this.ensureFileFresh(workspaceId, relPath, {
         forceHashCheck,
+        scanContext,
         onMovedFrom: (from) => {
           movedFrom = from;
         },
@@ -2941,6 +2992,11 @@ export class DocWorkspaceService {
         completed,
         extracting: Math.max(0, staleFiles.length - completed),
       });
+      // Yield periodically so large background vault scans never starve HTTP,
+      // WebSocket, or child-process I/O on the Node event loop.
+      if (completed % 25 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
 
     this.scanProgress.delete(workspaceId);

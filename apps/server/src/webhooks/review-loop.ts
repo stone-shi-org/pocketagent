@@ -681,6 +681,8 @@ export class ReviewLoopService {
    * while the claim holder itself is excluded from its own overlap check.
    */
   private readonly claimingKeys = new Map<string, string>();
+  /** Deliveries waiting on a final warning notice write before calling `deliverySettler`. */
+  private readonly settlingDeliveryIds = new Set<string>();
   /**
    * Human Jira updates arriving while a qualifying delivery holds a synchronous
    * dispatch claim (before `openOrResetLoop` creates/attaches the orchestrator
@@ -2076,8 +2078,9 @@ export class ReviewLoopService {
     const loop = readReviewLoopByChatId(this.db, chatId);
     if (!loop) return;
     if (!isLiveReviewLoopState(loop.state)) {
-      // Ensure any still-open delivery row for an already-terminal loop settles.
-      if (loop.delivery_id) {
+      // Ensure any still-open delivery row for an already-terminal loop settles
+      // (unless an async notice flush is already about to settle this delivery).
+      if (loop.delivery_id && !this.settlingDeliveryIds.has(loop.delivery_id)) {
         const failed = loop.state === 'reviewer_modified_tree' || loop.state === 'failed';
         this.deliverySettler?.(
           loop.delivery_id,
@@ -2145,18 +2148,34 @@ export class ReviewLoopService {
           { loopId: loop.id, issueKey: loop.issue_key, chatId, warningReason },
           'review loop settled without completing Jira finalization',
         );
-        void this.deps.plannerChats.appendNotice(chatId, 'warn', warningReason).catch(() => undefined);
       }
     }
 
-    if (loop.delivery_id) {
-      this.deliverySettler?.(
-        loop.delivery_id,
-        loop.webhook_id,
-        'succeeded',
-        null,
-        warningReason,
-      );
+    const settle = (): void => {
+      if (loop.delivery_id) {
+        this.deliverySettler?.(
+          loop.delivery_id,
+          loop.webhook_id,
+          'succeeded',
+          null,
+          warningReason,
+        );
+      }
+    };
+
+    if (warningReason) {
+      // Persist the transcript warning notice before settling the delivery so
+      // clients/tests observing settlement always see the notice in chat history.
+      if (loop.delivery_id) this.settlingDeliveryIds.add(loop.delivery_id);
+      void this.deps.plannerChats
+        .appendNotice(chatId, 'warn', warningReason)
+        .catch(() => undefined)
+        .finally(() => {
+          if (loop.delivery_id) this.settlingDeliveryIds.delete(loop.delivery_id);
+          settle();
+        });
+    } else {
+      settle();
     }
   }
 
