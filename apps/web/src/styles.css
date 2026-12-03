@@ -3836,6 +3836,17 @@ button.chat-rate-limit-badge {
   padding: 10px calc(16px + var(--safe-right)) 10px calc(16px + var(--safe-left));
 }
 
+.usage-host-label {
+  flex: none;
+  max-width: 9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--text-dim);
+}
+
 .usage-agent-group {
   display: flex;
   flex-direction: column;

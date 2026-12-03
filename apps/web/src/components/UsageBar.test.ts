@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { AgentUsageInfo, UsageWindowInfo } from '@pocketagent/protocol';
 import { agentAbbreviation, collapsedWindows, gaugeRings, ringWindows } from './UsageBar.js';
@@ -135,5 +136,31 @@ describe('gaugeRings (PA-156)', () => {
       { window: legacyAgy[0], r: 19, width: 3.5 },
       { window: legacyAgy[1], r: 13.5, width: 3 },
     ]);
+  });
+});
+
+describe('which host the usage bar reads', () => {
+  // Regression: both home layouts rendered `<UsageBar />` outside every
+  // per-host HostProvider, so behind a Hub it fell back to the context default
+  // and always showed the *default* host's usage, whichever host was selected.
+  // And `useUsage` built its poll with an empty dependency list, so even a
+  // correct provider change would have kept polling the first host. The web
+  // project has no DOM to mount a polling component in, so this pins the
+  // source shape, as `hosts/host-scoping.test.ts` does.
+  const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+  it.each(['../pages/ProjectsPage.tsx', '../pages/DesktopShell.tsx'])(
+    '%s renders it under the selected host’s provider',
+    (rel) => {
+      const source = read(rel);
+      expect(source).toMatch(
+        /<HostProvider key=\{here\} endpoint=\{nav\.endpointFor\(here\)\}>\s*<UsageBar hostLabel=/,
+      );
+      expect(source.match(/<UsageBar\b/g)).toHaveLength(1);
+    },
+  );
+
+  it('re-polls when the host client changes', () => {
+    expect(read('./UsageBar.tsx')).toMatch(/setUsage\(\(await api\.getUsage\(\)\)\.usage\);[\s\S]*?\}, \[api\]\);/);
   });
 });

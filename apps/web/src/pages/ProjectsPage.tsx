@@ -334,7 +334,12 @@ export function ProjectsPage({
         })}
       </div>
 
-      <UsageBar />
+      {/* Usage is per machine, so the bar belongs to one host: the selected one,
+          or the default host in the all-hosts view. It used to sit outside every
+          HostProvider and so always showed the default host, whichever was selected. */}
+      <HostProvider key={here} endpoint={nav.endpointFor(here)}>
+        <UsageBar hostLabel={singleHost ? null : (hosts.find((h) => h.endpoint.id === here)?.label ?? here)} />
+      </HostProvider>
 
       <div className="home-dock">
         <SearchField value={search} onChange={setSearch} />

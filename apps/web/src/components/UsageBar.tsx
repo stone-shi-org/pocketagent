@@ -29,7 +29,10 @@ export function useUsage(): AgentUsageInfo[] | null {
     } catch {
       // Silently ignored — see the doc comment above.
     }
-  }, []);
+    // `api` is a dependency, not a constant: with an empty list the poll kept
+    // asking whichever host the bar first mounted under, even after the
+    // provider above it moved to another one.
+  }, [api]);
 
   useEffect(() => {
     void refresh();
@@ -155,7 +158,17 @@ function saveExpanded(value: boolean): void {
  * remembered. Renders nothing while loading and nothing for an agent whose
  * usage could not be read.
  */
-export function UsageBar(): JSX.Element | null {
+export interface UsageBarProps {
+  /**
+   * Which host these readings are from, shown once more than one host is
+   * registered. Usage is per machine (each host polls its own CLIs with its
+   * own logins), so an unlabelled bar beside several hosts' chats reads as
+   * fleet-wide when it is one host's.
+   */
+  hostLabel?: string | null;
+}
+
+export function UsageBar({ hostLabel = null }: UsageBarProps = {}): JSX.Element | null {
   const usage = useUsage();
   const [expanded, setExpanded] = useState(loadExpanded);
   const rows =
@@ -180,8 +193,9 @@ export function UsageBar(): JSX.Element | null {
         className="usage-rings"
         onClick={toggle}
         aria-expanded={expanded}
-        aria-label={`Agent usage — ${expanded ? 'hide details' : 'show every window'}`}
+        aria-label={`Agent usage${hostLabel ? ` on ${hostLabel}` : ''} — ${expanded ? 'hide details' : 'show every window'}`}
       >
+        {hostLabel && <span className="usage-host-label">{hostLabel}</span>}
         {rows.map((u) => (
           <UsageRing key={u.agent} usage={u} />
         ))}
