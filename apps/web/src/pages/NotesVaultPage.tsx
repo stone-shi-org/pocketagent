@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   chatDotState,
   plannerChatDotState,
+  spliceFrontmatterIcon,
   type ChatDotState,
   type DocFileEntry,
   type DocFilePreviewResponse,
@@ -45,6 +46,11 @@ import { FloatingVaultChatPanel } from '../components/FloatingVaultChatPanel.js'
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree } from '../components/VaultFileTree.js';
+import { VaultIcon } from '../components/VaultIcon.js';
+import {
+  VaultIconPickerDialog,
+  type VaultIconPickerTarget,
+} from '../components/VaultIconPickerDialog.js';
 import { VaultQuickSwitcher } from '../components/VaultQuickSwitcher.js';
 import { VaultTagsView } from '../components/VaultTagsView.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
@@ -101,6 +107,7 @@ import {
   type UnsavedEditorSnapshot,
 } from '../notes/unsaved-guard.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
+import { useVaultIcons } from '../notes/vault-icons-store.js';
 import { useMermaidHydration } from '../notes/useMermaidHydration.js';
 import {
   emitVaultTagFilter,
@@ -313,6 +320,8 @@ export function NotesVaultPage({
   const [embeddedNotes, setEmbeddedNotes] = useState<Map<string, string>>(() => new Map());
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const [searchIndexDialogOpen, setSearchIndexDialogOpen] = useState(false);
+  const [iconPickerTarget, setIconPickerTarget] = useState<VaultIconPickerTarget | null>(null);
+  const { iconsData, refresh: refreshIcons } = useVaultIcons(api, endpoint.id, vaultId);
   const [pendingEmbeddingsDisclosure, setPendingEmbeddingsDisclosure] = useState(false);
   const [updatingIndexMode, setUpdatingIndexMode] = useState(false);
 
@@ -427,7 +436,8 @@ export function NotesVaultPage({
     } catch {
       // Non-fatal; vault config banner stays hidden if endpoint unavailable.
     }
-  }, [api, vaultId]);
+    void refreshIcons();
+  }, [api, vaultId, refreshIcons]);
 
   const loadTree = useCallback(async (): Promise<DocFileEntry[] | null> => {
     try {
@@ -1070,6 +1080,7 @@ export function NotesVaultPage({
           case 'refresh_tree':
             scheduleTreeRefresh();
             scheduleBacklinksRefresh();
+            void refreshIcons();
             break;
 
           case 'refresh_embed':
@@ -2588,6 +2599,69 @@ export function NotesVaultPage({
   const showDesktopDockedOutline = isDesktop && Boolean(doc) && outlinePref.open && outlinePref.mode === 'docked';
   const showDesktopFloatingOutline =
     isDesktop && active && Boolean(doc) && outlinePref.open && outlinePref.mode === 'floating';
+  const handleOpenIconPickerForEntry = useCallback(
+    (entry: DocFileEntry) => {
+      setIconPickerTarget({
+        path: entry.path,
+        label: entry.isDir ? entry.name : stripMarkdownExtension(entry.name),
+        isDir: entry.isDir,
+        currentIcon: iconsData?.icons[entry.path] ?? null,
+      });
+    },
+    [iconsData],
+  );
+
+  const handleOpenCurrentNoteIconPicker = useCallback(() => {
+    if (!notePath) return;
+    const baseName = notePath.split('/').pop() ?? notePath;
+    setIconPickerTarget({
+      path: notePath,
+      label: stripMarkdownExtension(baseName),
+      isDir: false,
+      currentIcon: iconsData?.icons[notePath] ?? null,
+    });
+  }, [notePath, iconsData]);
+
+  const handleApplyIconPicker = useCallback(
+    async (icon: string | null, color: string | null): Promise<void> => {
+      if (!iconPickerTarget) return;
+      if (iconPickerTarget.isDir) {
+        const cfg = await api.getVaultConfig(vaultId);
+        const nextVal = icon ? (color ? { icon, color } : { icon }) : null;
+        const updated = await api.patchVaultConfig(vaultId, {
+          baseVersion: cfg.version,
+          patch: { folderIcons: { [iconPickerTarget.path]: nextVal } },
+        });
+        setVaultConfig(updated);
+      } else if (
+        iconPickerTarget.path === activePathRef.current &&
+        isMarkdownPath(iconPickerTarget.path) &&
+        draftRef.current !== savedContentRef.current
+      ) {
+        // Active note has unsaved edits: splice frontmatter directly into the live draft
+        // so zero unsaved edits are lost and autosave persists cleanly.
+        const nextDraft = spliceFrontmatterIcon(
+          draftRef.current,
+          { icon, color },
+          iconsData?.frontmatterFields,
+        );
+        handleDraftChange(nextDraft);
+      } else {
+        await api.setVaultFileIcon(vaultId, {
+          path: iconPickerTarget.path,
+          icon,
+          color,
+        });
+        if (iconPickerTarget.path === activePathRef.current) {
+          await reloadActiveNoteInPlace(iconPickerTarget.path, true);
+        }
+      }
+      await refreshIcons();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+    },
+    [api, endpoint.id, handleDraftChange, iconPickerTarget, iconsData?.frontmatterFields, refreshIcons, reloadActiveNoteInPlace, vaultId],
+  );
+
   const showDesktopDockedBacklinks = isDesktop && Boolean(notePath) && !loadingNote && backlinksOpen;
   const rightDockOpen = showDesktopDockedOutline || showDesktopDockedBacklinks;
   const rightDockWidth = rightDockOpen ? outlinePref.width : 0;
@@ -2632,6 +2706,22 @@ export function NotesVaultPage({
         )}
 
         <div className="notes-topbar-title">
+          {notePath && (
+            <button
+              type="button"
+              className="notes-header-icon-btn"
+              onClick={handleOpenCurrentNoteIconPicker}
+              title={iconsData?.icons[notePath] ? `Change icon (${iconsData.icons[notePath]!.icon})` : 'Add icon to note'}
+              aria-label="Change note icon"
+            >
+              <VaultIcon
+                icon={iconsData?.icons[notePath]}
+                svgs={iconsData?.svgs}
+                fallback={isImagePath(notePath) ? 'attach' : 'file'}
+                size={16}
+              />
+            </button>
+          )}
           {!isDesktop && notePath ? (
             <strong title={notePath}>{notePath.split('/').pop() ?? notePath}</strong>
           ) : (
@@ -3186,6 +3276,8 @@ export function NotesVaultPage({
                     onDeleteEntry={handleDeleteEntry}
                     onRestoreTrash={handleRestoreTrash}
                     onUploadAttachment={handleUploadAttachment}
+                    iconsData={iconsData}
+                    onChangeIcon={handleOpenIconPickerForEntry}
                   />
                 )}
               </>
@@ -3570,6 +3662,7 @@ export function NotesVaultPage({
                 loading={loadingBacklinks}
                 error={backlinksError}
                 open={backlinksOpen}
+                iconsData={iconsData}
                 onToggleOpen={() => setBacklinksOpen((v) => !v)}
                 onOpenNote={(target) => void handleNavigateFile(target)}
               />
@@ -3608,6 +3701,7 @@ export function NotesVaultPage({
                 open
                 docked
                 inTabbedDock={inTabbedDock}
+                iconsData={iconsData}
                 onToggleOpen={() => setBacklinksOpen(false)}
                 onOpenNote={(target) => void handleNavigateFile(target)}
               />
@@ -3734,6 +3828,7 @@ export function NotesVaultPage({
           recentPaths={recentNotePaths}
           obsidianConfig={vault.obsidianConfig}
           currentNotePath={notePath ?? null}
+          iconsData={iconsData}
           onSelectNote={(p) => void handleNavigateFile(p)}
           onCreateNote={(relPath) => {
             const title = stripMarkdownExtension(relPath.split('/').pop() ?? 'Untitled');
@@ -3743,6 +3838,20 @@ export function NotesVaultPage({
             });
           }}
           onClose={() => setQuickSwitcherOpen(false)}
+        />
+      )}
+
+      {iconPickerTarget && (
+        <VaultIconPickerDialog
+          api={api}
+          vaultId={vaultId}
+          target={iconPickerTarget}
+          iconsData={iconsData}
+          onSelect={handleApplyIconPicker}
+          onCustomIconsChanged={async () => {
+            await refreshIcons();
+          }}
+          onClose={() => setIconPickerTarget(null)}
         />
       )}
 

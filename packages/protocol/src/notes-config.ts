@@ -21,8 +21,39 @@ export const VAULT_CONFIG_FORMAT_ID = 'vault-config' as const;
 export const VAULT_CONFIG_SUPPORTED_VERSION = SUPPORTED_FORMAT_VERSIONS['vault-config'];
 export const MAX_VAULT_CONFIG_BYTES = 512 * 1024;
 
-export const VaultFolderIcons = z.record(z.string().min(1).max(1024), z.string().min(1).max(200));
+export const VaultFolderIconObject = z.object({
+  icon: z.string().trim().min(1).max(200),
+  color: z.string().trim().min(1).max(64).optional(),
+});
+export type VaultFolderIconObject = z.infer<typeof VaultFolderIconObject>;
+
+/**
+ * PA-205: `folderIcons` entries are stored canonically as `{ "icon": "...", "color": "..." }`
+ * (with `color` omitted when default). Legacy string values written by PA-203 remain accepted
+ * for backwards compatibility.
+ */
+export const VaultFolderIconValue = z.union([
+  z.string().trim().min(1).max(200),
+  VaultFolderIconObject,
+]);
+export type VaultFolderIconValue = z.infer<typeof VaultFolderIconValue>;
+
+export const VaultFolderIcons = z.record(z.string().min(1).max(1024), VaultFolderIconValue);
 export type VaultFolderIcons = z.infer<typeof VaultFolderIcons>;
+
+export function normalizeVaultFolderIconValue(
+  value: VaultFolderIconValue | undefined,
+): { icon: string; color: string | null } | null {
+  if (!value) return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? { icon: trimmed, color: null } : null;
+  }
+  const icon = value.icon.trim();
+  if (!icon) return null;
+  const color = typeof value.color === 'string' && value.color.trim().length > 0 ? value.color.trim() : null;
+  return { icon, color };
+}
 
 export const VaultDashboardsConfig = z.record(z.string().min(1).max(200), z.unknown());
 export type VaultDashboardsConfig = z.infer<typeof VaultDashboardsConfig>;

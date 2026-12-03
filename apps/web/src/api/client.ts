@@ -218,6 +218,14 @@ import type {
   DiscardVaultWorktreeRequest,
   VaultConfigResponse,
   PatchVaultConfigRequest,
+  VaultIconsResponse,
+  VaultIconCatalogResponse,
+  VaultIconSvgBatchRequest,
+  VaultIconSvgBatchResponse,
+  UploadCustomIconRequest,
+  UploadCustomIconResponse,
+  SetNoteFileIconRequest,
+  SetNoteFileIconResponse,
   NoteTasksQueryResponse,
   ToggleNoteTaskRequest,
   ToggleNoteTaskResponse,
@@ -2082,6 +2090,49 @@ export function createApiClient(endpoint: HostEndpoint) {
     patchVaultConfig: (id: string, body: PatchVaultConfigRequest) =>
       request<VaultConfigResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/config`, {
         method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-205 (Notes v2 3): Resolved icons map, discovered Iconize packs, custom SVGs, and preloaded data URLs. */
+    getVaultIcons: (id: string) =>
+      request<VaultIconsResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/icons`),
+
+    /** PA-205 (Notes v2 3): Search vault Iconize packs and custom SVGs for the icon picker. */
+    searchVaultIconCatalog: (id: string, opts?: { q?: string; pack?: string; limit?: number }) => {
+      const qs = new URLSearchParams();
+      if (opts?.q) qs.set('q', opts.q);
+      if (opts?.pack) qs.set('pack', opts.pack);
+      if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request<VaultIconCatalogResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/icons/catalog${suffix}`,
+      );
+    },
+
+    /** PA-205 (Notes v2 3): Batch fetch sanitized SVG data URLs for picker previews or un-preloaded icons. */
+    getVaultIconSvgBatch: (id: string, body: VaultIconSvgBatchRequest) =>
+      request<VaultIconSvgBatchResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/icons/svg-batch`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-205 (Notes v2 3): Upload a custom SVG icon to `.pocketagent-notes/icons/<name>.svg`. */
+    uploadVaultCustomIcon: (id: string, body: UploadCustomIconRequest) =>
+      request<UploadCustomIconResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/icons/custom`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-205 (Notes v2 3): Delete an uploaded custom SVG icon. */
+    deleteVaultCustomIcon: (id: string, name: string) =>
+      request<void>(`/api/notes/vaults/${encodeURIComponent(id)}/icons/custom/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+      }),
+
+    /** PA-205 (Notes v2 3): Set or remove an icon on a note/file (frontmatter splice for Markdown, vault.json for non-md). */
+    setVaultFileIcon: (id: string, body: SetNoteFileIconRequest) =>
+      request<SetNoteFileIconResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/icons/file`, {
+        method: 'PUT',
         body: JSON.stringify(body),
       }),
 

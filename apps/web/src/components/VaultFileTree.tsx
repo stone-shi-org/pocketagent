@@ -13,6 +13,7 @@ import type {
   DocWorkspaceTruncationReason,
   NoteRenamePreviewResponse,
   ObsidianVaultConfig,
+  VaultIconsResponse,
 } from '@pocketagent/protocol';
 import {
   baseNameOf,
@@ -26,6 +27,7 @@ import {
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
 import { MenuItem, MenuSeparator } from './MenuItem.js';
+import { VaultIcon } from './VaultIcon.js';
 import {
   computeContextMenuPosition,
   PortalContextMenu,
@@ -160,6 +162,10 @@ interface Props {
   onDeleteEntry: (path: string) => Promise<void>;
   onRestoreTrash: (versionId: string) => Promise<void>;
   onUploadAttachment: (file: File, dir: string) => Promise<void>;
+  /** PA-205: Resolved folder/file icons and preloaded sanitized SVG data URLs. */
+  iconsData?: VaultIconsResponse | null;
+  /** PA-205: Opens the icon picker for a folder or file from the tree context menu. */
+  onChangeIcon?: (entry: DocFileEntry) => void;
 }
 
 export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function VaultFileTree(
@@ -187,6 +193,8 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     onDeleteEntry,
     onRestoreTrash,
     onUploadAttachment,
+    iconsData = null,
+    onChangeIcon,
   },
   ref,
 ): JSX.Element {
@@ -584,10 +592,22 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             {node.isDir ? (
               <>
                 <Icon name="chevron-down" size={14} className={`project-caret${isCollapsed ? ' closed' : ''}`} />
-                <Icon name="folder" size={15} className="vault-tree-icon" />
+                <VaultIcon
+                  icon={iconsData?.icons[node.path]}
+                  svgs={iconsData?.svgs}
+                  fallback="folder"
+                  size={15}
+                  className="vault-tree-icon"
+                />
               </>
             ) : (
-              <Icon name={isMd ? 'file' : isImg ? 'attach' : 'file'} size={15} className="vault-tree-icon" />
+              <VaultIcon
+                icon={iconsData?.icons[node.path]}
+                svgs={iconsData?.svgs}
+                fallback={isMd ? 'file' : isImg ? 'attach' : 'file'}
+                size={15}
+                className="vault-tree-icon"
+              />
             )}
             <span className="vault-tree-label">{label}</span>
             {!node.isDir && !isMd && (
@@ -640,6 +660,16 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         label="Move…"
         onClick={() => openModal({ kind: 'move', entry: openMenu.node.entry })}
       />
+      {onChangeIcon && (
+        <MenuItem
+          label="Change icon…"
+          onClick={() => {
+            const target = openMenu.node.entry;
+            setOpenMenu(null);
+            onChangeIcon(target);
+          }}
+        />
+      )}
       <MenuSeparator />
       <MenuItem
         label="Delete"
@@ -838,7 +868,13 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                       onClick={() => onSelectFile(entry.path)}
                       title={entry.path}
                     >
-                      <Icon name={isMd ? 'file' : 'attach'} size={15} className="vault-tree-icon" />
+                      <VaultIcon
+                        icon={iconsData?.icons[entry.path]}
+                        svgs={iconsData?.svgs}
+                        fallback={isMd ? 'file' : 'attach'}
+                        size={15}
+                        className="vault-tree-icon"
+                      />
                       <span className="vault-tree-label">{entry.path}</span>
                     </button>
                     <button

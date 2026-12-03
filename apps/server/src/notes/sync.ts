@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   appendTimestampedCapture,
   VAULT_CONFIG_REL_PATH,
+  VAULT_CUSTOM_ICONS_DIR,
   type DocWorkspace,
   type ResolveVaultSyncConflictsRequest,
   type TimestampedCaptureBlock,
@@ -1454,7 +1455,9 @@ export class NotesSyncService {
             (p) =>
               p &&
               !isObsidianPath(p) &&
-              (!isProtectedWorkspacePath(p) || (allowVaultConfig && p === VAULT_CONFIG_REL_PATH)),
+              (!isProtectedWorkspacePath(p) ||
+                (allowVaultConfig &&
+                  (p === VAULT_CONFIG_REL_PATH || p.startsWith(`${VAULT_CUSTOM_ICONS_DIR}/`)))),
           ),
       ),
     ];
@@ -1501,6 +1504,7 @@ export class NotesSyncService {
     relPaths: readonly string[],
     message: string,
     heldLockToken?: VaultWriteLockToken,
+    opts?: { allowVaultConfig?: boolean },
   ): Promise<string | null> {
     const existingRow = readNoteVaultSync(this.db, vaultId);
     if (parseConflictJson(existingRow?.conflict_json ?? null)) {
@@ -1524,7 +1528,9 @@ export class NotesSyncService {
           }
           await ensureWorktreesExcluded(vaultRealPath);
 
-          const stageList = await this.filterStageablePaths(vaultRealPath, relPaths);
+          const stageList = await this.filterStageablePaths(vaultRealPath, relPaths, {
+            allowVaultConfig: opts?.allowVaultConfig,
+          });
           if (stageList.length === 0) return null;
 
           await this.runGit(vaultRealPath, ['add', '-A', '--', ...stageList]);

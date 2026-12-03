@@ -7,6 +7,7 @@ import { zipSync } from 'fflate';
 import {
   formatTruncationDetail,
   sanitizeUntrustedText,
+  VAULT_CONFIG_REL_PATH,
   type CreateDocWorkspaceRequest,
   type DocFileEntry,
   type DocFileExtractStatus,
@@ -2107,6 +2108,60 @@ export class DocWorkspaceService {
         'Version store is unavailable for this workspace; refusing to mutate workspace files without version backup',
       );
     }
+  }
+
+  private storeBlobFromBytes(workspaceId: string, bytes: Buffer): { sha256: string; size: number } {
+    this.assertVersionStoreAvailable(workspaceId);
+    if (bytes.byteLength > MAX_VERSION_BLOB_BYTES) {
+      throw new DocWorkspaceValidationError(
+        `Buffer exceeds maximum versioned blob size (${MAX_VERSION_BLOB_BYTES} bytes)`,
+      );
+    }
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    const dest = this.versionBlobPath(workspaceId, sha256);
+    if (!fs.existsSync(dest)) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const tmp = `${dest}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+      try {
+        fs.writeFileSync(tmp, bytes);
+        fs.renameSync(tmp, dest);
+      } catch (err) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
+    }
+    return { sha256, size: bytes.byteLength };
+  }
+
+  /**
+   * PA-205: Records a `.pocketagent-notes/vault.json` mutation inside an existing
+   * PA-193 `changeId` (`turn_id` in `doc_file_versions`) so a single rename undo
+   * or mid-way rollback restores both renamed files and `vault.json` together.
+   */
+  recordVaultConfigChangeVersion(
+    workspaceId: string,
+    opts: { prevBytes: Buffer | null; nextBytes: Buffer; changeId: string; summary: string },
+  ): void {
+    if (!this.isVersionStoreAvailable(workspaceId)) return;
+    const prevBlob = opts.prevBytes !== null ? this.storeBlobFromBytes(workspaceId, opts.prevBytes) : null;
+    const nextBlob = this.storeBlobFromBytes(workspaceId, opts.nextBytes);
+    this.insertVersionRow({
+      workspaceId,
+      relPath: VAULT_CONFIG_REL_PATH,
+      sha256: nextBlob.sha256,
+      prevSha256: prevBlob ? prevBlob.sha256 : null,
+      fromRelPath: null,
+      size: nextBlob.size,
+      prevSize: prevBlob ? prevBlob.size : null,
+      actor: {
+        actor: 'user',
+        chatId: null,
+        turnId: opts.changeId,
+        toolUseId: null,
+      },
+      summary: opts.summary,
+      tombstone: false,
+    });
   }
 
   private storeBlobFromFile(workspaceId: string, absPath: string, knownSha256?: string): { sha256: string; size: number } {
@@ -6526,15 +6581,21 @@ export class DocWorkspaceService {
 
       for (const track of trackedByCurrentPath.values()) {
         const { initialRelPath, finalRelPath } = track;
-        const { absPath: finalAbsPath } = this.resolveCreatablePath(workspaceId, finalRelPath);
-        const { absPath: initialAbsPath } = this.resolveCreatablePath(workspaceId, initialRelPath);
+        const isVaultCfg =
+          finalRelPath === VAULT_CONFIG_REL_PATH && initialRelPath === VAULT_CONFIG_REL_PATH;
+        const finalAbsPath = isVaultCfg
+          ? path.join(realRoot, VAULT_CONFIG_REL_PATH)
+          : this.resolveCreatablePath(workspaceId, finalRelPath).absPath;
+        const initialAbsPath = isVaultCfg
+          ? path.join(realRoot, VAULT_CONFIG_REL_PATH)
+          : this.resolveCreatablePath(workspaceId, initialRelPath).absPath;
 
         if (isTrackAlreadyRestored(track, finalAbsPath, initialAbsPath)) {
           alreadyRestoredCount++;
           continue;
         }
 
-        if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
+        if (!isVaultCfg && fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
           await this.ensureFileFresh(workspaceId, finalRelPath);
         }
 

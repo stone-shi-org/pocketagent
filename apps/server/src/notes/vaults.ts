@@ -83,6 +83,7 @@ import {
 } from './obsidian-config.js';
 import { NotesSyncError, type NotesSyncService } from './sync.js';
 import type { NotesWorktreeService } from './worktrees.js';
+import type { NotesIconService } from './icons.js';
 
 const GIT_CLONE_TIMEOUT_MS = 120_000;
 const GIT_INIT_TIMEOUT_MS = 15_000;
@@ -248,6 +249,7 @@ export class NotesVaultService {
   >();
   /** Deferred locked rollbacks scheduled when synchronous rollback timed out behind a stuck lock holder. */
   private readonly pendingBackgroundRollbacks = new Set<Promise<void>>();
+  private notesIcons: NotesIconService | null = null;
 
   constructor(opts: NotesVaultServiceOptions) {
     this.db = opts.db;
@@ -296,6 +298,11 @@ export class NotesVaultService {
   attachSyncServices(sync: NotesSyncService, vaultWorktrees: NotesWorktreeService): void {
     this.sync = sync;
     this.vaultWorktrees = vaultWorktrees;
+  }
+
+  /** PA-205: Attach icon service so note search hits carry resolved icons. */
+  attachIconService(notesIcons: NotesIconService): void {
+    this.notesIcons = notesIcons;
   }
 
   /** PA-191: Attach project, session, and planner chat services for vault chat listing. */
@@ -849,13 +856,36 @@ export class NotesVaultService {
    * a named subset (`vaults?: string[]`), with optional `path` and `tag` filters.
    */
   async searchNotes(input: NotesSearchRequest): Promise<NotesSearchResponse> {
-    return this.docWorkspaces.searchNotes({
+    const res = await this.docWorkspaces.searchNotes({
       query: input.query,
       vaults: input.vaults,
       path: input.path,
       tag: input.tag,
       limit: input.limit,
     });
+    if (!this.notesIcons || res.results.length === 0) {
+      return res;
+    }
+    const pathsByVault = new Map<string, Set<string>>();
+    for (const hit of res.results) {
+      let set = pathsByVault.get(hit.vaultId);
+      if (!set) {
+        set = new Set();
+        pathsByVault.set(hit.vaultId, set);
+      }
+      set.add(hit.path);
+    }
+    const iconByVaultAndPath = new Map<string, Map<string, NonNullable<(typeof res.results)[number]['icon']>>>();
+    for (const [vId, paths] of pathsByVault) {
+      iconByVaultAndPath.set(vId, this.notesIcons.resolveIconsForPaths(vId, [...paths]));
+    }
+    return {
+      ...res,
+      results: res.results.map((hit) => {
+        const icon = iconByVaultAndPath.get(hit.vaultId)?.get(hit.path);
+        return icon ? { ...hit, icon } : hit;
+      }),
+    };
   }
 
   /**

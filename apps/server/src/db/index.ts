@@ -342,10 +342,11 @@ export const NOTE_LINK_INDEX_DDL = `
     rel_path       TEXT NOT NULL,
     sha256         TEXT NOT NULL,
     title          TEXT NOT NULL,
-    aliases_json   TEXT NOT NULL DEFAULT '[]',
-    headings_json  TEXT NOT NULL DEFAULT '[]',
-    blocks_json    TEXT NOT NULL DEFAULT '[]',
-    updated_at     INTEGER NOT NULL,
+    aliases_json            TEXT NOT NULL DEFAULT '[]',
+    headings_json           TEXT NOT NULL DEFAULT '[]',
+    blocks_json             TEXT NOT NULL DEFAULT '[]',
+    frontmatter_scalars_json TEXT,
+    updated_at              INTEGER NOT NULL,
     PRIMARY KEY (workspace_id, rel_path)
   );
   CREATE INDEX IF NOT EXISTS idx_note_file_meta_ws_sha
@@ -2897,6 +2898,14 @@ export function openDatabase(databasePath: string): Db {
   );
   if (noteLinkColumns.size > 0 && !noteLinkColumns.has('target_key')) {
     db.exec("ALTER TABLE note_links ADD COLUMN target_key TEXT NOT NULL DEFAULT ''");
+  }
+  const noteFileMetaColumns = new Set(
+    (db.prepare('PRAGMA table_info(note_file_meta)').all() as { name: string }[]).map(
+      (column) => column.name,
+    ),
+  );
+  if (noteFileMetaColumns.size > 0 && !noteFileMetaColumns.has('frontmatter_scalars_json')) {
+    db.exec('ALTER TABLE note_file_meta ADD COLUMN frontmatter_scalars_json TEXT');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_note_links_ws_target_key ON note_links (workspace_id, target_key)');
   // PA-195 (Notes 8), same positional-migration hazard: ensure `note_captures`

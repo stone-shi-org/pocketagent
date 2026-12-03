@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { LIMITS } from './limits.js';
 import { HubHostId } from './hub-registry.js';
+import { ResolvedVaultIcon } from './notes-icons.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
@@ -592,6 +593,8 @@ export const NoteSearchHit = z.object({
   /** Relevance score normalized to `[0, 1]` for cross-vault and Hub (PA-196) merging. */
   score: z.number().min(0).max(1),
   matchType: DocSearchMatchType,
+  /** PA-205: Optional resolved icon for this note (frontmatter / vault.json / Iconize). */
+  icon: ResolvedVaultIcon.nullable().optional(),
 });
 export type NoteSearchHit = z.infer<typeof NoteSearchHit>;
 
@@ -857,6 +860,8 @@ export const HubNotesSearchHit = z.object({
   matchType: DocSearchMatchType,
   /** Hub-origin deep link `/#/h/<hostId>/notes/<vaultId>/<path>` opening the note via the proxy. */
   deepLink: z.string(),
+  /** PA-205: Optional resolved icon for this note. */
+  icon: ResolvedVaultIcon.nullable().optional(),
 });
 export type HubNotesSearchHit = z.infer<typeof HubNotesSearchHit>;
 

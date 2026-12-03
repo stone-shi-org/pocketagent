@@ -15,10 +15,13 @@ import {
   PatchVaultConfigRequest,
   ResolveVaultSyncConflictsRequest,
   SaveNoteRequest,
+  SetNoteFileIconRequest,
   ToggleNoteTaskRequest,
   UndoVaultChangeRequest,
   UpdateNoteTaskRequest,
   UpdateVaultRequest,
+  UploadCustomIconRequest,
+  VaultIconSvgBatchRequest,
   type NoteVaultListResponse,
   type RescanVaultResponse,
   type TriggerVaultSyncResponse,
@@ -31,11 +34,13 @@ import {
   DocWorkspaceValidationError,
 } from '../doc-workspaces/index.js';
 import { NoteRenamePartialRollbackError } from '../notes/link-index.js';
+import { NotesIconError } from '../notes/icons.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { NotesSyncError } from '../notes/sync.js';
 import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
 import { attachmentPrincipal, sendAttachmentError } from './attachments.js';
+import { SVG_ICON_CSP } from '../security-headers.js';
 import { auditConfigChange } from './shared.js';
 import { openSseStream } from './sse.js';
 
@@ -68,6 +73,14 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
         code: err.code,
         message: err.message,
         ...(err.details ?? {}),
+      },
+    });
+  }
+  if (err instanceof NotesIconError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
       },
     });
   }
@@ -630,6 +643,121 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         sections: Object.keys(parsed.data.patch),
         version: result.version,
       });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-205 (Notes v2 3): Iconize-compatible folder & file icons ---------
+
+  app.get('/api/notes/vaults/:id/icons', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const result = app.pocket.notesIcons.getVaultIcons(id);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/icons/catalog', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { q?: string; pack?: string; limit?: string };
+    const parsedLimit = query.limit !== undefined ? Number(query.limit) : undefined;
+    try {
+      const result = app.pocket.notesIcons.searchCatalog(id, {
+        query: typeof query.q === 'string' ? query.q : '',
+        pack: typeof query.pack === 'string' ? query.pack : '',
+        ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/icons/svg/:iconId', async (request, reply) => {
+    const { id, iconId } = request.params as { id: string; iconId: string };
+    try {
+      const loaded = app.pocket.notesIcons.getSanitizedSvg(id, iconId);
+      if (!loaded) {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: `Icon "${iconId}" not found.` },
+        });
+      }
+      return reply
+        .header('Content-Type', 'image/svg+xml; charset=utf-8')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Content-Security-Policy', SVG_ICON_CSP)
+        .header('Cache-Control', 'private, max-age=300')
+        .send(loaded.svg);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/icons/svg-batch', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = VaultIconSvgBatchRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = app.pocket.notesIcons.getSvgBatch(id, parsed.data.iconIds);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/icons/custom', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = UploadCustomIconRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesIcons.uploadCustomIcon(id, parsed.data);
+      auditConfigChange(request, 'notes custom icon uploaded', {
+        vaultId: id,
+        iconId: result.iconId,
+        sizeBytes: result.sizeBytes,
+      });
+      return noStore(reply).code(201).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.delete('/api/notes/vaults/:id/icons/custom/:name', async (request, reply) => {
+    const { id, name } = request.params as { id: string; name: string };
+    try {
+      await app.pocket.notesIcons.deleteCustomIcon(id, name);
+      auditConfigChange(request, 'notes custom icon deleted', {
+        vaultId: id,
+        name,
+      });
+      return reply.code(204).send();
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.put('/api/notes/vaults/:id/icons/file', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = SetNoteFileIconRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesIcons.setFileIcon(id, parsed.data);
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

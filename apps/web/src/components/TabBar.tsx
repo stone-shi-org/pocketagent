@@ -25,6 +25,8 @@ export interface Tab {
    * chats open side by side with nothing else to tell them apart.
    */
   hostLabel?: string | null;
+  /** PA-205: Optional leading icon element (e.g. resolved note icon on Notes tabs). */
+  icon?: JSX.Element | null;
 }
 
 interface Props {
@@ -195,6 +197,7 @@ export function TabBar({
                     }}
                   >
                     <ChatStatusDot state={tab.status} />
+                    {tab.icon}
                     <span className="tab-list-item-title">
                       {tab.hostLabel ? `${tab.hostLabel} · ${tab.title}` : tab.title}
                     </span>
@@ -231,6 +234,7 @@ export function TabBar({
             title={tab.title}
           >
             <ChatStatusDot state={tab.status} />
+            {tab.icon}
             {tab.hostLabel && <span className="tab-host">{tab.hostLabel}</span>}
             <span className="tab-title">{tab.title}</span>
             <button

@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ObsidianVaultConfig, VaultIndexNoteItem } from '@pocketagent/protocol';
+import type { ObsidianVaultConfig, VaultIconsResponse, VaultIndexNoteItem } from '@pocketagent/protocol';
 import { rankQuickSwitcherNotes } from '../notes/fuzzy-match.js';
 import { parentDirOf, resolveNewNotePath } from '../notes/wikilink-resolver.js';
 import { Icon } from './Icon.js';
+import { VaultIcon } from './VaultIcon.js';
 
 interface Props {
   vaultName: string;
@@ -11,6 +12,7 @@ interface Props {
   recentPaths: readonly string[];
   obsidianConfig: ObsidianVaultConfig;
   currentNotePath: string | null;
+  iconsData?: VaultIconsResponse | null;
   onSelectNote: (path: string) => void;
   onCreateNote: (relPath: string) => void;
   onClose: () => void;
@@ -52,6 +54,7 @@ export function VaultQuickSwitcher({
   recentPaths,
   obsidianConfig,
   currentNotePath,
+  iconsData = null,
   onSelectNote,
   onCreateNote,
   onClose,
@@ -183,8 +186,10 @@ export function VaultQuickSwitcher({
                     onMouseEnter={() => setSelectedIdx(idx)}
                     onClick={() => activateIndex(idx)}
                   >
-                    <Icon
-                      name={hit.note.isMarkdown ? 'file' : 'attach'}
+                    <VaultIcon
+                      icon={iconsData?.icons[hit.note.path]}
+                      svgs={iconsData?.svgs}
+                      fallback={hit.note.isMarkdown ? 'file' : 'attach'}
                       size={15}
                       className="notes-switcher-item-icon"
                     />

@@ -234,11 +234,19 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
         app.pocket.docWorkspaces.withWorkspaceEntryLocks(
           id,
           [parsed.data.fromPath, parsed.data.toPath],
-          async () =>
-            app.pocket.docWorkspaces.rename(id, parsed.data.fromPath, parsed.data.toPath, {
+          async () => {
+            const renamed = app.pocket.docWorkspaces.rename(id, parsed.data.fromPath, parsed.data.toPath, {
               actor: 'user',
               baseVersion: parsed.data.baseVersion,
-            }),
+            });
+            const ws = app.pocket.docWorkspaces.get(id);
+            if (ws?.kind === 'notes') {
+              await app.pocket.notesVaultConfig
+                .applyFolderIconsRename(id, renamed.fromPath, renamed.toPath, { skipSyncLock: true })
+                .catch(() => undefined);
+            }
+            return renamed;
+          },
           { mapRenameTo: parsed.data.toPath },
         ),
       );
@@ -256,12 +264,19 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = await runWithVaultLockIfNotes(id, () =>
-        app.pocket.docWorkspaces.withWorkspaceEntryLocks(id, [query.path!], async () =>
-          app.pocket.docWorkspaces.deleteFile(id, query.path!, {
+        app.pocket.docWorkspaces.withWorkspaceEntryLocks(id, [query.path!], async () => {
+          const deleted = app.pocket.docWorkspaces.deleteFile(id, query.path!, {
             actor: 'user',
             baseVersion: query.baseVersion,
-          }),
-        ),
+          });
+          const ws = app.pocket.docWorkspaces.get(id);
+          if (ws?.kind === 'notes') {
+            await app.pocket.notesVaultConfig
+              .removeFolderIconsForPath(id, deleted.path, { skipSyncLock: true })
+              .catch(() => undefined);
+          }
+          return deleted;
+        }),
       );
       return noStore(reply).send({ ok: true, path: result.path });
     } catch (err) {

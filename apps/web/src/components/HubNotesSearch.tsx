@@ -6,7 +6,9 @@ import type {
 import { ApiError } from '../api/client.js';
 import { searchHubNotes } from '../api/hub.js';
 import { findHostByManageId, hostDotClass, type HostRecord } from '../hosts/host-status.js';
+import { getCachedVaultIcons } from '../notes/vault-icons-store.js';
 import { Icon } from './Icon.js';
+import { VaultIcon } from './VaultIcon.js';
 
 export interface HostNoteResultGroup {
   readonly host: string;
@@ -360,28 +362,40 @@ export function HubNotesSearch({
                           </span>
                         </header>
                         <div className="hub-notes-hit-list">
-                          {group.hits.map((hit) => (
-                            <a
-                              key={`${hit.host}:${hit.vaultId}:${hit.path}:${hit.ordinal}`}
-                              className="hub-notes-hit"
-                              href={hit.deepLink}
-                              onClick={(e) => handleOpenHit(e, hit)}
-                            >
-                              <div className="hub-notes-hit-top">
-                                <span className="hub-notes-vault-pill">{hit.vault}</span>
-                                <span className="hub-notes-hit-path">{hit.path}</span>
-                                {hit.location && (
-                                  <span className="hub-notes-hit-loc">{hit.location}</span>
+                          {group.hits.map((hit) => {
+                            const routingHostId = hostRecord?.endpoint.id ?? hit.host;
+                            const cachedIcons = getCachedVaultIcons(routingHostId, hit.vaultId);
+                            const resolvedIcon = hit.icon ?? cachedIcons?.icons[hit.path] ?? null;
+                            return (
+                              <a
+                                key={`${hit.host}:${hit.vaultId}:${hit.path}:${hit.ordinal}`}
+                                className="hub-notes-hit"
+                                href={hit.deepLink}
+                                onClick={(e) => handleOpenHit(e, hit)}
+                              >
+                                <div className="hub-notes-hit-top">
+                                  <VaultIcon
+                                    icon={resolvedIcon}
+                                    svgs={cachedIcons?.svgs}
+                                    fallback="file"
+                                    size={14}
+                                    className="hub-notes-hit-icon"
+                                  />
+                                  <span className="hub-notes-vault-pill">{hit.vault}</span>
+                                  <span className="hub-notes-hit-path">{hit.path}</span>
+                                  {hit.location && (
+                                    <span className="hub-notes-hit-loc">{hit.location}</span>
+                                  )}
+                                  <span className="hub-notes-hit-score" title={`Match type: ${hit.matchType}`}>
+                                    {Math.round(hit.score * 100)}%
+                                  </span>
+                                </div>
+                                {hit.snippet && (
+                                  <p className="hub-notes-hit-snippet">{hit.snippet}</p>
                                 )}
-                                <span className="hub-notes-hit-score" title={`Match type: ${hit.matchType}`}>
-                                  {Math.round(hit.score * 100)}%
-                                </span>
-                              </div>
-                              {hit.snippet && (
-                                <p className="hub-notes-hit-snippet">{hit.snippet}</p>
-                              )}
-                            </a>
-                          ))}
+                              </a>
+                            );
+                          })}
                         </div>
                       </section>
                     );

@@ -2,6 +2,7 @@ import {
   DocFileKind,
   DocSearchMatchType,
   NoteSearchVaultSummary,
+  ResolvedVaultIcon,
   sanitizeUntrustedText,
   type HubNotesSearchErrorHost,
   type HubNotesSearchHit,
@@ -147,6 +148,7 @@ export interface RawBackendNoteHit {
   snippet?: unknown;
   score?: unknown;
   matchType?: unknown;
+  icon?: unknown;
 }
 
 export interface RawHostNotesSearchPayload {
@@ -457,6 +459,7 @@ function normalizeHostHits(row: HubHostRow, rawResults: unknown): HubNotesSearch
     const rawSnippet = typeof item.snippet === 'string' ? item.snippet : '';
     const unwrappedSnippet = unwrapBackendFileFence(rawSnippet);
 
+    const parsedIcon = item.icon ? ResolvedVaultIcon.safeParse(item.icon) : null;
     hits.push({
       host: row.id,
       hostLabel: row.label,
@@ -471,6 +474,7 @@ function normalizeHostHits(row: HubHostRow, rawResults: unknown): HubNotesSearch
       score: clampScore(item.score),
       matchType,
       deepLink: deepLinkNote(row.id, rawVaultId, rawPath),
+      ...(parsedIcon?.success ? { icon: parsedIcon.data } : {}),
     });
   }
   return hits;

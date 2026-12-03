@@ -111,6 +111,7 @@ import { NotesSyncService } from './notes/sync.js';
 import { NotesWorktreeService } from './notes/worktrees.js';
 import { NotesLinkIndexService } from './notes/link-index.js';
 import { NotesVaultConfigService } from './notes/vault-config.js';
+import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
@@ -125,7 +126,7 @@ import { AttachmentStaging } from './attachments/index.js';
 import { AttachmentRetentionService } from './attachments/retention.js';
 import { attachmentRoutes } from './routes/attachments.js';
 import { VERSION, VERSION_WARNING } from './version.js';
-import { APP_CSP, ARTIFACT_CSP, PDF_PREVIEW_CSP } from './security-headers.js';
+import { APP_CSP, ARTIFACT_CSP, PDF_PREVIEW_CSP, SVG_ICON_CSP } from './security-headers.js';
 
 /**
  * Re-exported so `server.ts` and every existing importer keep their one import
@@ -687,6 +688,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     logger: app.log,
   });
+  notesLinks.attachVaultConfigService(notesVaultConfig);
+  const notesIcons = new NotesIconService({
+    docWorkspaces,
+    notesLinks,
+    notesVaultConfig,
+    logger: app.log,
+  });
+  notesVaults.attachIconService(notesIcons);
   const notesTasks = new NotesTaskIndexService({
     db,
     docWorkspaces,
@@ -945,6 +954,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesVaults.attachChatServices({ projects, sessions, plannerChats });
   notesLinks.attachSyncService(notesSync);
   notesVaultConfig.attachSyncService(notesSync);
+  notesIcons.attachSyncService(notesSync);
   notesTasks.attachSyncService(notesSync);
   plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
@@ -1070,6 +1080,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesWorktrees,
     notesLinks,
     notesVaultConfig,
+    notesIcons,
     notesTasks,
     plannerChats,
     plannerMemory,
@@ -1213,7 +1224,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // anything else gets the app's. Matched on the exact value, so no route
     // can loosen the app policy by setting a header of its own.
     const existingCsp = reply.getHeader('Content-Security-Policy');
-    if (existingCsp !== ARTIFACT_CSP && existingCsp !== PDF_PREVIEW_CSP) {
+    if (existingCsp !== ARTIFACT_CSP && existingCsp !== PDF_PREVIEW_CSP && existingCsp !== SVG_ICON_CSP) {
       reply.header('Content-Security-Policy', APP_CSP);
     }
     return payload;
@@ -1448,6 +1459,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesLinks.close();
     notesTasks.close();
     notesVaultConfig.close();
+    notesIcons.close();
     await notesSync.stop();
     docWorkspaces.close();
     usage.stop();

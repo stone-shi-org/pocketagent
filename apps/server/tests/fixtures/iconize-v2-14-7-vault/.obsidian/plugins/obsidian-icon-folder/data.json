@@ -1,0 +1,60 @@
+{
+  "settings": {
+    "migrated": 2,
+    "iconPacksPath": ".obsidian/icons",
+    "fontSize": 16,
+    "emojiStyle": "native",
+    "iconColor": null,
+    "recentlyUsedIcons": [
+      "LiArchive",
+      "SiGoogle",
+      "🚀"
+    ],
+    "recentlyUsedIconsSize": 5,
+    "rules": [
+      {
+        "rule": "^meeting-",
+        "icon": "LiCalendar",
+        "order": 0,
+        "color": "#30a46c",
+        "useFilePath": false,
+        "for": "files"
+      }
+    ],
+    "extraMargin": {
+      "top": 0,
+      "right": 4,
+      "bottom": 0,
+      "left": 0
+    },
+    "iconInTabsEnabled": true,
+    "iconInTitleEnabled": true,
+    "iconInTitlePosition": "inline",
+    "iconsBackgroundCheckEnabled": false,
+    "iconInFrontmatterEnabled": true,
+    "iconInFrontmatterFieldName": "icon",
+    "iconColorInFrontmatterFieldName": "iconColor",
+    "iconsInNotesEnabled": true,
+    "iconsInLinksEnabled": true,
+    "iconIdentifier": ":",
+    "lucideIconPackType": "native",
+    "debugMode": false,
+    "useInternalPlugins": false
+  },
+  "Archive": "LiArchive",
+  "Projects": {
+    "iconName": "SiGoogle",
+    "iconColor": "#4285f4"
+  },
+  "Projects/Backend": {
+    "iconName": "FasServer",
+    "iconColor": "#f76b15"
+  },
+  "Scratch": "🚀",
+  "MissingPackFolder": "TiUnknown",
+  "Projects/roadmap.md": {
+    "iconName": "LiMap",
+    "iconColor": "#6366f1"
+  },
+  "Projects/override.md": "LiFileText"
+}

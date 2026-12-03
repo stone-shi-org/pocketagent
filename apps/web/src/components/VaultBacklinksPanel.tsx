@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import type { NoteBacklinksResponse } from '@pocketagent/protocol';
+import type { NoteBacklinksResponse, VaultIconsResponse } from '@pocketagent/protocol';
 import { parentDirOf } from '../notes/wikilink-resolver.js';
 import { Icon } from './Icon.js';
+import { VaultIcon } from './VaultIcon.js';
 
 interface Props {
   backlinks: NoteBacklinksResponse | null;
@@ -12,6 +13,8 @@ interface Props {
   docked?: boolean;
   /** PA-204: Hide redundant title when rendered inside a tabbed right-side dock. */
   inTabbedDock?: boolean;
+  /** PA-205: Resolved icons for source notes in the vault. */
+  iconsData?: VaultIconsResponse | null;
   onToggleOpen: () => void;
   onOpenNote: (path: string) => void;
 }
@@ -46,6 +49,7 @@ export function VaultBacklinksPanel({
   open,
   docked = false,
   inTabbedDock = false,
+  iconsData = null,
   onToggleOpen,
   onOpenNote,
 }: Props): JSX.Element {
@@ -177,6 +181,13 @@ export function VaultBacklinksPanel({
                                 onClick={() => onOpenNote(group.sourcePath)}
                                 title={group.sourcePath}
                               >
+                                <VaultIcon
+                                  icon={iconsData?.icons[group.sourcePath]}
+                                  svgs={iconsData?.svgs}
+                                  fallback="file"
+                                  size={14}
+                                  className="notes-backlink-file-icon"
+                                />
                                 <span className="notes-backlink-file-title">{group.sourceTitle}</span>
                                 {folder && <span className="notes-backlink-file-dir">{folder}</span>}
                               </button>
@@ -263,6 +274,13 @@ export function VaultBacklinksPanel({
                                 onClick={() => onOpenNote(group.sourcePath)}
                                 title={group.sourcePath}
                               >
+                                <VaultIcon
+                                  icon={iconsData?.icons[group.sourcePath]}
+                                  svgs={iconsData?.svgs}
+                                  fallback="file"
+                                  size={14}
+                                  className="notes-backlink-file-icon"
+                                />
                                 <span className="notes-backlink-file-title">{group.sourceTitle}</span>
                                 {folder && <span className="notes-backlink-file-dir">{folder}</span>}
                               </button>

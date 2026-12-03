@@ -2,26 +2,27 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
-import type {
-  DocWorkspace,
-  NoteBacklinkFileGroup,
-  NoteBacklinkMatch,
-  NoteBacklinksResponse,
-  NoteBacklinkSyntax,
-  NoteRenameAffectedNotePreview,
-  NoteRenamePartialRollbackDetail,
-  NoteRenamePreviewResponse,
-  NoteRenameResponse,
-  NoteUnlinkedMentionFileGroup,
-  NoteVaultEvent,
-  NoteVersionConflictDetail,
-  ObsidianLinkStyle,
-  UndoTurnConflict,
-  UndoVaultChangeResponse,
-  VaultIndexNoteItem,
-  VaultIndexNotesResponse,
-  VaultTagItem,
-  VaultTagsResponse,
+import {
+  VAULT_CONFIG_REL_PATH,
+  type DocWorkspace,
+  type NoteBacklinkFileGroup,
+  type NoteBacklinkMatch,
+  type NoteBacklinksResponse,
+  type NoteBacklinkSyntax,
+  type NoteRenameAffectedNotePreview,
+  type NoteRenamePartialRollbackDetail,
+  type NoteRenamePreviewResponse,
+  type NoteRenameResponse,
+  type NoteUnlinkedMentionFileGroup,
+  type NoteVaultEvent,
+  type NoteVersionConflictDetail,
+  type ObsidianLinkStyle,
+  type UndoTurnConflict,
+  type UndoVaultChangeResponse,
+  type VaultIndexNoteItem,
+  type VaultIndexNotesResponse,
+  type VaultTagItem,
+  type VaultTagsResponse,
 } from '@pocketagent/protocol';
 import {
   DocVersionConflictError,
@@ -53,6 +54,7 @@ import {
 } from './link-parser.js';
 import { isObsidianPath, readObsidianLinkFormat, readObsidianVaultConfig } from './obsidian-config.js';
 import type { NotesSyncService, VaultWriteLockToken } from './sync.js';
+import type { NotesVaultConfigService } from './vault-config.js';
 import { normalizeNoteTag } from './tags.js';
 
 /**
@@ -131,6 +133,7 @@ interface NoteFileMetaRow {
   aliases_json: string;
   headings_json: string;
   blocks_json: string;
+  frontmatter_scalars_json: string | null;
   updated_at: number;
 }
 
@@ -210,6 +213,7 @@ export class NotesLinkIndexService {
   private readonly docWorkspaces: DocWorkspaceService;
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   private notesSync: NotesSyncService | null = null;
+  private notesVaultConfig: NotesVaultConfigService | null = null;
   private readonly unsubscribeEvents: () => void;
   private readonly unsubscribeDeleted: () => void;
 
@@ -266,6 +270,62 @@ export class NotesLinkIndexService {
 
   attachSyncService(notesSync: NotesSyncService): void {
     this.notesSync = notesSync;
+  }
+
+  attachVaultConfigService(notesVaultConfig: NotesVaultConfigService): void {
+    this.notesVaultConfig = notesVaultConfig;
+  }
+
+  /**
+   * PA-205: Returns frontmatter `icon` and `iconColor` values for all indexed
+   * Markdown notes in `vaultId` from `note_file_meta.frontmatter_scalars_json`
+   * without re-reading unchanged files on disk.
+   */
+  getFrontmatterIcons(
+    vaultId: string,
+    fieldNames?: { icon?: string; color?: string },
+    opts?: { skipIndex?: boolean },
+  ): Map<string, { icon: string; color: string | null }> {
+    if (!opts?.skipIndex) {
+      this.ensureVaultIndexed(vaultId);
+    }
+    const iconKey = (fieldNames?.icon ?? 'icon').trim().toLowerCase() || 'icon';
+    const colorKey = (fieldNames?.color ?? 'iconColor').trim().toLowerCase() || 'iconcolor';
+    const rows = this.db
+      .prepare(
+        `SELECT rel_path, frontmatter_scalars_json
+         FROM note_file_meta
+         WHERE workspace_id = ? AND frontmatter_scalars_json IS NOT NULL AND frontmatter_scalars_json != '{}'`,
+      )
+      .all(vaultId) as Array<{ rel_path: string; frontmatter_scalars_json: string }>;
+
+    const out = new Map<string, { icon: string; color: string | null }>();
+    for (const row of rows) {
+      try {
+        const scalars = JSON.parse(row.frontmatter_scalars_json) as Record<string, unknown>;
+        if (!scalars || typeof scalars !== 'object' || Array.isArray(scalars)) continue;
+        const rawIcon =
+          typeof scalars[iconKey] === 'string'
+            ? scalars[iconKey]
+            : iconKey !== 'icon' && typeof scalars.icon === 'string'
+              ? scalars.icon
+              : null;
+        if (!rawIcon || !rawIcon.trim()) continue;
+        const rawColor =
+          typeof scalars[colorKey] === 'string'
+            ? scalars[colorKey]
+            : colorKey !== 'iconcolor' && typeof scalars.iconcolor === 'string'
+              ? scalars.iconcolor
+              : null;
+        out.set(row.rel_path, {
+          icon: rawIcon.trim(),
+          color: rawColor ? rawColor.trim() : null,
+        });
+      } catch {
+        // Ignore malformed cache JSON.
+      }
+    }
+    return out;
   }
 
   clearVaultCache(vaultId: string): void {
@@ -601,8 +661,16 @@ export class NotesLinkIndexService {
       .prepare('SELECT * FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?')
       .get(vaultId, relPath) as NoteFileMetaRow | undefined;
 
+    const existingHasFrontmatterScalars =
+      existingMeta !== undefined && existingMeta.frontmatter_scalars_json !== null;
+
     // Fast path 1: caller already supplied a verified `sha256` (e.g. from Notes 2 event).
-    if (opts?.knownSha256 && existingMeta && existingMeta.sha256 === opts.knownSha256) {
+    if (
+      opts?.knownSha256 &&
+      existingMeta &&
+      existingHasFrontmatterScalars &&
+      existingMeta.sha256 === opts.knownSha256
+    ) {
       this.stats.skippedUnchanged++;
       return { changed: false, reparsed: false, aliasesChanged: false };
     }
@@ -642,7 +710,7 @@ export class NotesLinkIndexService {
     }
 
     // Fast path 2: `doc_files` matches `(size, mtime_ms)` and `note_file_meta.sha256` matches `doc_files.sha256`.
-    if (!opts?.forceHashCheck && existingMeta) {
+    if (!opts?.forceHashCheck && existingMeta && existingHasFrontmatterScalars) {
       const docFileRow = this.db
         .prepare('SELECT size, mtime_ms, sha256 FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
         .get(vaultId, relPath) as { size: number; mtime_ms: number; sha256: string } | undefined;
@@ -667,7 +735,7 @@ export class NotesLinkIndexService {
       return { changed: deleted, reparsed: false, aliasesChanged: deleted };
     }
     const sha256 = sha256Buffer(buf);
-    if (existingMeta && existingMeta.sha256 === sha256) {
+    if (existingMeta && existingHasFrontmatterScalars && existingMeta.sha256 === sha256) {
       this.stats.skippedUnchanged++;
       return { changed: false, reparsed: false, aliasesChanged: false };
     }
@@ -683,8 +751,15 @@ export class NotesLinkIndexService {
       .get(sha256) as { parsed_json: string } | undefined;
     if (cachedRow) {
       try {
-        parsed = JSON.parse(cachedRow.parsed_json) as ParsedNoteContent;
-        this.stats.cacheHits++;
+        const candidate = JSON.parse(cachedRow.parsed_json) as ParsedNoteContent;
+        if (candidate.frontmatterScalars === undefined) {
+          parsed = parseNoteContent(text);
+          reparsed = true;
+          this.stats.filesParsed++;
+        } else {
+          parsed = candidate;
+          this.stats.cacheHits++;
+        }
       } catch {
         parsed = parseNoteContent(text);
         reparsed = true;
@@ -721,8 +796,9 @@ export class NotesLinkIndexService {
       this.db
         .prepare(
           `INSERT OR REPLACE INTO note_file_meta (
-             workspace_id, rel_path, sha256, title, aliases_json, headings_json, blocks_json, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             workspace_id, rel_path, sha256, title, aliases_json, headings_json, blocks_json,
+             frontmatter_scalars_json, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           vaultId,
@@ -732,6 +808,7 @@ export class NotesLinkIndexService {
           JSON.stringify(parsed.aliases),
           JSON.stringify(parsed.headings),
           JSON.stringify(parsed.blocks),
+          JSON.stringify(parsed.frontmatterScalars ?? {}),
           now,
         );
 
@@ -1713,6 +1790,7 @@ export class NotesLinkIndexService {
       const changeId = `rename_${crypto.randomUUID()}`;
 
       const updatedNotePaths: string[] = [];
+      let vaultConfigUpdated = false;
       let lockPaths = collectPlanLockPaths(plan);
 
       const maxPlanAttempts = 3;
@@ -1770,6 +1848,17 @@ export class NotesLinkIndexService {
                   { fileLockToken },
                 );
                 updatedNotePaths.push(rw.newPath);
+              }
+
+              // 2b. PA-205: Update `.pocketagent-notes/vault.json` `folderIcons` under the exact
+              // same `changeId` so one undo reverts both the rename and `folderIcons`.
+              if (this.notesVaultConfig) {
+                vaultConfigUpdated = await this.notesVaultConfig.applyFolderIconsRename(
+                  vaultId,
+                  plan.fromPath,
+                  plan.toPath,
+                  { changeId, skipSyncLock: true },
+                );
               }
             } catch (err) {
               if (renameCompleted) {
@@ -1874,12 +1963,17 @@ export class NotesLinkIndexService {
         for (const p of updatedNotePaths) {
           touchedPaths.push(p);
         }
+        if (vaultConfigUpdated) {
+          touchedPaths.push(VAULT_CONFIG_REL_PATH);
+        }
         const linkSuffix =
           updatedNotePaths.length > 0
             ? ` (updated links in ${updatedNotePaths.length} ${updatedNotePaths.length === 1 ? 'note' : 'notes'})`
             : '';
         const commitMsg = `Rename ${plan.fromPath} → ${plan.toPath}${linkSuffix}`;
-        commitSha = await this.notesSync.commitScopedPaths(vaultId, touchedPaths, commitMsg, lockToken);
+        commitSha = await this.notesSync.commitScopedPaths(vaultId, touchedPaths, commitMsg, lockToken, {
+          allowVaultConfig: vaultConfigUpdated,
+        });
       }
 
       return {
@@ -1932,6 +2026,7 @@ export class NotesLinkIndexService {
         } catch {
           // Best-effort index refresh on error exit.
         }
+        this.notesVaultConfig?.checkVaultConfigChanged(vaultId);
       }
 
       let commitSha: string | null = null;
@@ -1942,6 +2037,7 @@ export class NotesLinkIndexService {
           res.touchedPaths,
           `Undo vault rename (${count} ${count === 1 ? 'file' : 'files'} restored)`,
           lockToken,
+          { allowVaultConfig: res.touchedPaths.includes(VAULT_CONFIG_REL_PATH) },
         );
       }
 

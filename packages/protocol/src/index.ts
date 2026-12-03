@@ -21,6 +21,7 @@ export * from './format-version.js';
 export * from './note-context.js';
 export * from './notes.js';
 export * from './notes-config.js';
+export * from './notes-icons.js';
 export * from './notes-tasks.js';
 export * from './notes-daily.js';
 export * from './gemini-live.js';

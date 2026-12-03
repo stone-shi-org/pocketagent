@@ -66,3 +66,9 @@ export const PDF_PREVIEW_CSP = [
   "form-action 'none'",
 ].join('; ');
 
+/**
+ * PA-205: Strictly sandboxed zero-script CSP for sanitized vault icon SVGs
+ * served directly from `GET /api/notes/vaults/:id/icons/svg/:iconId`.
+ */
+export const SVG_ICON_CSP = "default-src 'none'; sandbox";
+

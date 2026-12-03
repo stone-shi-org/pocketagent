@@ -79,6 +79,8 @@ export interface ParsedNoteContent {
   headings: ParsedHeading[];
   blocks: ParsedBlock[];
   links: ParsedRawLink[];
+  /** PA-205: Top-level YAML frontmatter scalar values keyed by lowercased key (bounded). */
+  frontmatterScalars?: Record<string, string>;
 }
 
 export interface TextRange {
@@ -990,6 +992,8 @@ export function parseNoteContent(source: string): ParsedNoteContent {
   const headings: ParsedHeading[] = [];
   const blocks: ParsedBlock[] = [];
   const links: ParsedRawLink[] = [];
+  const frontmatterScalars: Record<string, string> = {};
+  let frontmatterScalarCount = 0;
 
   const fm = parseFrontmatterSpan(source);
   const bodyStart = fm ? fm.bodyStart : 0;
@@ -1052,6 +1056,17 @@ export function parseNoteContent(source: string): ParsedNoteContent {
         }
 
         currentListKey = rest.length === 0 ? 'other' : null;
+        // PA-205: Capture bounded top-level scalar string frontmatter values (e.g. `icon`, `iconColor`)
+        // so icon resolution requires zero extra disk reads.
+        if (rest.length > 0 && frontmatterScalarCount < 40 && key.length <= 64 && !(key in frontmatterScalars)) {
+          if (!rest.startsWith('[') && !rest.startsWith('{')) {
+            const { value } = unquoteYamlScalar(rest);
+            if (value.length > 0 && value.length <= 200 && value !== 'null' && value !== '~') {
+              frontmatterScalars[key] = value;
+              frontmatterScalarCount++;
+            }
+          }
+        }
         // Scan non-tag/non-alias property values for frontmatter `[[wikilinks]]`.
         if (rest.length > 0) {
           scanFrontmatterWikilinksOnLine(source, lineStarts, lStart, lEnd, links);
@@ -1326,7 +1341,7 @@ export function parseNoteContent(source: string): ParsedNoteContent {
     }
   }
 
-  return { aliases, tags, headings, blocks, links };
+  return { aliases, tags, headings, blocks, links, frontmatterScalars };
 }
 
 function scanWikilinkAt(

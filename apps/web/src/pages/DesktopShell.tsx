@@ -51,6 +51,8 @@ import { ShellSection } from '../components/ShellSection.js';
 import { NotesSection } from '../components/NotesSection.js';
 import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
+import { VaultIcon } from '../components/VaultIcon.js';
+import { getCachedVaultIcons, subscribeVaultIcons } from '../notes/vault-icons-store.js';
 import { UsageBar } from '../components/UsageBar.js';
 import { OverflowMenu, menuHandlers } from './ProjectsPage.js';
 import { ComposerPage } from './ComposerPage.js';
@@ -686,6 +688,32 @@ export function DesktopShell({
     return hosts.find((host) => host.endpoint.id === hostId)?.label ?? hostId;
   };
 
+  // PA-205: Re-render tab bar icons whenever an open `notes-vault` tab's vault
+  // icons cache updates.
+  const [, setVaultIconTabTick] = useState(0);
+  const openVaultTabKeys = openTabs
+    .filter((t): t is typeof t & { route: { name: 'notes-vault'; vaultId: string; notePath?: string } } =>
+      t.route.name === 'notes-vault',
+    )
+    .map((t) => `${t.hostId}\0${t.route.vaultId}`)
+    .join('\n');
+  useEffect(() => {
+    if (!openVaultTabKeys) return;
+    const unsubs: Array<() => void> = [];
+    const seen = new Set<string>();
+    for (const pair of openVaultTabKeys.split('\n')) {
+      if (!pair || seen.has(pair)) continue;
+      seen.add(pair);
+      const [hId, vId] = pair.split('\0');
+      if (hId && vId) {
+        unsubs.push(subscribeVaultIcons(hId, vId, () => setVaultIconTabTick((n) => n + 1)));
+      }
+    }
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [openVaultTabKeys]);
+
   const tabsForBar: Tab[] = openTabs.map((tab) => {
     // The shared admin-page tab (settings/cron/webhooks/planner and each
     // one's own detail route, PA-36 round 2) has a fixed title per
@@ -723,12 +751,24 @@ export function DesktopShell({
       const vaultId = tab.route.vaultId;
       const vaultInfo = fleet.vaultsFor(tab.hostId).find((v) => v.id === vaultId);
       const vaultTitle = vaultInfo?.name ?? vaultId;
+      const notePath = tab.route.notePath;
+      const cachedIcons = getCachedVaultIcons(tab.hostId, vaultId);
+      const noteIcon = notePath ? (cachedIcons?.icons[notePath] ?? null) : null;
       return {
         id: tab.id,
         title: `Notes · ${vaultTitle}`,
         status: null,
         preview: tab.preview ?? false,
         hostLabel: hostLabelFor(tab.hostId),
+        icon: noteIcon ? (
+          <VaultIcon
+            icon={noteIcon}
+            svgs={cachedIcons?.svgs}
+            fallback="file"
+            size={14}
+            className="tab-icon"
+          />
+        ) : null,
       };
     }
     const found = chatById.get(tab.id) ?? knownTitles.current.get(tab.id);

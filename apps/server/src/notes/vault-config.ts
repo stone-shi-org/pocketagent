@@ -6,6 +6,7 @@ import {
   describeRequiredFormatRelease,
   extractSectionFormatStamp,
   isUnsafeConfigKey,
+  isValidIconColor,
   MAX_VAULT_CONFIG_BYTES,
   readerTier,
   spliceVaultConfigJson,
@@ -19,6 +20,7 @@ import {
   type ReaderTier,
   type VaultConfigData,
   type VaultConfigResponse,
+  type VaultFolderIconValue,
 } from '@pocketagent/protocol';
 import {
   DocWorkspaceNotFoundError,
@@ -98,13 +100,24 @@ function boundedRaw(rawText: string | null): string | null {
     : rawText;
 }
 
-function sanitizeFolderIcons(raw: unknown): Record<string, string> {
+function sanitizeFolderIcons(raw: unknown): Record<string, VaultFolderIconValue> {
   if (!isPlainObject(raw)) return {};
-  const out: Record<string, string> = {};
+  const out: Record<string, VaultFolderIconValue> = {};
   for (const [k, v] of Object.entries(raw)) {
     if (isUnsafeConfigKey(k) || !k) continue;
-    if (typeof v === 'string' && v.length > 0 && v.length <= 200) {
+    if (typeof v === 'string' && v.trim().length > 0 && v.length <= 200) {
       out[k] = v;
+    } else if (isPlainObject(v)) {
+      const iconRaw = v.icon;
+      if (typeof iconRaw !== 'string' || iconRaw.trim().length === 0 || iconRaw.length > 200) {
+        continue;
+      }
+      const colorRaw = v.color;
+      if (typeof colorRaw === 'string' && colorRaw.trim().length > 0 && isValidIconColor(colorRaw)) {
+        out[k] = { icon: iconRaw.trim(), color: colorRaw.trim() };
+      } else {
+        out[k] = { icon: iconRaw.trim() };
+      }
     }
   }
   return out;
@@ -137,9 +150,42 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
         throw new VaultConfigError(`Forbidden config key "${entryKey}".`, 'bad_request', 400);
       }
       if (section === 'folderIcons' && entryVal !== null) {
-        if (typeof entryVal !== 'string' || entryVal.trim().length === 0 || entryVal.length > 200) {
+        if (typeof entryVal === 'string') {
+          if (entryVal.trim().length === 0 || entryVal.length > 200) {
+            throw new VaultConfigError(
+              `folderIcons["${entryKey}"] must be a non-empty string (<= 200 chars), { icon, color? }, or null to delete.`,
+              'bad_request',
+              400,
+            );
+          }
+        } else if (isPlainObject(entryVal)) {
+          const allowedKeys = Object.keys(entryVal).every((k) => k === 'icon' || k === 'color');
+          const iconVal = entryVal.icon;
+          const colorVal = entryVal.color;
+          if (
+            !allowedKeys ||
+            typeof iconVal !== 'string' ||
+            iconVal.trim().length === 0 ||
+            iconVal.length > 200
+          ) {
+            throw new VaultConfigError(
+              `folderIcons["${entryKey}"] object must have a non-empty string "icon" (<= 200 chars) and optional valid CSS "color".`,
+              'bad_request',
+              400,
+            );
+          }
+          if (colorVal !== undefined) {
+            if (typeof colorVal !== 'string' || !isValidIconColor(colorVal)) {
+              throw new VaultConfigError(
+                `folderIcons["${entryKey}"].color must be a valid CSS color string.`,
+                'bad_request',
+                400,
+              );
+            }
+          }
+        } else {
           throw new VaultConfigError(
-            `folderIcons["${entryKey}"] must be a non-empty string (<= 200 chars) or null to delete.`,
+            `folderIcons["${entryKey}"] must be a non-empty string (<= 200 chars), { icon, color? }, or null to delete.`,
             'bad_request',
             400,
           );
@@ -587,7 +633,11 @@ export class NotesVaultConfigService {
     return this.buildResponseFromRaw(vaultId, raw).response;
   }
 
-  private async runWithVaultMutex<T>(vaultId: string, fn: () => Promise<T>): Promise<T> {
+  private async runWithVaultMutex<T>(
+    vaultId: string,
+    fn: () => Promise<T>,
+    opts?: { skipSyncLock?: boolean },
+  ): Promise<T> {
     const prev = this.writeLocks.get(vaultId) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -597,7 +647,7 @@ export class NotesVaultConfigService {
     this.writeLocks.set(vaultId, tail);
     await prev.catch(() => undefined);
     try {
-      if (this.notesSync) {
+      if (this.notesSync && !opts?.skipSyncLock) {
         return await this.notesSync.withVaultWriteLock(vaultId, fn);
       }
       return await fn();
@@ -609,11 +659,21 @@ export class NotesVaultConfigService {
     }
   }
 
-  async patchConfig(vaultId: string, request: PatchVaultConfigRequest): Promise<VaultConfigResponse> {
+  async patchConfig(
+    vaultId: string,
+    request: PatchVaultConfigRequest,
+    internalOpts?: {
+      skipSyncLock?: boolean;
+      changeId?: string;
+      changeSummary?: string;
+    },
+  ): Promise<VaultConfigResponse> {
     validatePatchPayload(request.patch);
     this.requireNotesVaultRealPath(vaultId);
 
-    return this.runWithVaultMutex(vaultId, async () => {
+    return this.runWithVaultMutex(
+      vaultId,
+      async () => {
       const { realRoot } = this.requireNotesVaultRealPath(vaultId);
       const raw = this.readRawFile(realRoot);
       const { response: current, existingV, existingMin } = this.buildResponseFromRaw(vaultId, raw);
@@ -759,6 +819,15 @@ export class NotesVaultConfigService {
       }
 
       const afterRaw = this.readRawFile(realRoot);
+      if (internalOpts?.changeId) {
+        const prevBytes = raw.rawText !== null ? Buffer.from(raw.rawText, 'utf8') : null;
+        this.docWorkspaces.recordVaultConfigChangeVersion(vaultId, {
+          prevBytes,
+          nextBytes,
+          changeId: internalOpts.changeId,
+          summary: internalOpts.changeSummary ?? 'Updated vault.json folderIcons',
+        });
+      }
       this.lastFingerprintByVault.set(vaultId, afterRaw.fingerprint);
       this.docWorkspaces.syncVaultConfigWatcher(vaultId);
       this.docWorkspaces.publishWorkspaceEvent(vaultId, {
@@ -769,7 +838,111 @@ export class NotesVaultConfigService {
       });
 
       return this.buildResponseFromRaw(vaultId, afterRaw).response;
-    });
+    }, { skipSyncLock: internalOpts?.skipSyncLock });
+  }
+
+  /**
+   * PA-205: Updates `vault.json` `folderIcons` keys matching `fromPath` or
+   * nested under `${fromPath}/` when a file or folder is renamed/moved.
+   * Participates in the caller's PA-193 `changeId` so one undo reverts both the
+   * file/folder rename and the `vault.json` edit, and returns `true` when
+   * `vault.json` was modified so the caller stages it in the same git commit.
+   */
+  async applyFolderIconsRename(
+    vaultId: string,
+    fromPath: string,
+    toPath: string,
+    opts?: { changeId?: string; skipSyncLock?: boolean },
+  ): Promise<boolean> {
+    const normFrom = fromPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const normTo = toPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!normFrom || !normTo || normFrom === normTo) return false;
+
+    const current = this.getConfig(vaultId);
+    if (
+      !current.exists ||
+      current.malformed ||
+      current.readOnly ||
+      current.readOnlySections.includes('folderIcons')
+    ) {
+      return false;
+    }
+
+    const prefix = `${normFrom}/`;
+    const patchEntries: Record<string, VaultFolderIconValue | null> = {};
+    let changed = false;
+    for (const [key, val] of Object.entries(current.config.folderIcons)) {
+      if (key === normFrom) {
+        patchEntries[key] = null;
+        patchEntries[normTo] = val;
+        changed = true;
+      } else if (key.startsWith(prefix)) {
+        const nextKey = `${normTo}/${key.slice(prefix.length)}`;
+        patchEntries[key] = null;
+        patchEntries[nextKey] = val;
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+
+    const res = await this.patchConfig(
+      vaultId,
+      {
+        baseVersion: current.version,
+        patch: { folderIcons: patchEntries },
+      },
+      {
+        skipSyncLock: opts?.skipSyncLock,
+        changeId: opts?.changeId,
+        changeSummary: `Updated folderIcons for rename ${normFrom} → ${normTo}`,
+      },
+    );
+    return !res.unchanged;
+  }
+
+  /**
+   * PA-205: Removes `vault.json` `folderIcons` entries matching `relPath` or
+   * nested under `${relPath}/` when a file or folder is deleted. Never creates
+   * `vault.json` if absent and skips read-only/malformed configs cleanly.
+   */
+  async removeFolderIconsForPath(
+    vaultId: string,
+    relPath: string,
+    opts?: { skipSyncLock?: boolean },
+  ): Promise<boolean> {
+    const norm = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!norm) return false;
+
+    const current = this.getConfig(vaultId);
+    if (
+      !current.exists ||
+      current.malformed ||
+      current.readOnly ||
+      current.readOnlySections.includes('folderIcons')
+    ) {
+      return false;
+    }
+
+    const prefix = `${norm}/`;
+    const patchEntries: Record<string, null> = {};
+    let matched = false;
+    for (const key of Object.keys(current.config.folderIcons)) {
+      if (key === norm || key.startsWith(prefix)) {
+        patchEntries[key] = null;
+        matched = true;
+      }
+    }
+    if (!matched) return false;
+
+    const res = await this.patchConfig(
+      vaultId,
+      {
+        baseVersion: current.version,
+        patch: { folderIcons: patchEntries },
+      },
+      { skipSyncLock: opts?.skipSyncLock },
+    );
+    return !res.unchanged;
   }
 
   /**

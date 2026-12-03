@@ -10,6 +10,7 @@ import type {
 import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
+import { useVaultIcons } from '../notes/vault-icons-store.js';
 import {
   emitVaultTreeChanged,
   subscribeVaultTagFilter,
@@ -18,6 +19,10 @@ import {
 import { stripMarkdownExtension } from '../notes/wikilink-resolver.js';
 import { Icon } from './Icon.js';
 import { VaultFileTree, type VaultFileTreeHandle } from './VaultFileTree.js';
+import {
+  VaultIconPickerDialog,
+  type VaultIconPickerTarget,
+} from './VaultIconPickerDialog.js';
 import { VaultTagsView } from './VaultTagsView.js';
 
 const TREE_REFRESH_DEBOUNCE_MS = 180;
@@ -63,6 +68,9 @@ export function VaultSidebarExplorer({
   const [loadingTags, setLoadingTags] = useState(false);
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const [tagMatchingPaths, setTagMatchingPaths] = useState<Set<string> | null>(null);
+  const [iconPickerTarget, setIconPickerTarget] = useState<VaultIconPickerTarget | null>(null);
+
+  const { iconsData, refresh: refreshIcons } = useVaultIcons(api, hostId, vaultId);
 
   const [lastRenameUndo, setLastRenameUndo] = useState<{
     changeId: string;
@@ -125,8 +133,9 @@ export function VaultSidebarExplorer({
       refreshTimerRef.current = null;
       void loadTree();
       void loadTags();
+      void refreshIcons();
     }, TREE_REFRESH_DEBOUNCE_MS);
-  }, [loadTree, loadTags]);
+  }, [loadTree, loadTags, refreshIcons]);
 
   useEffect(() => {
     setLoadingTree(true);
@@ -149,7 +158,8 @@ export function VaultSidebarExplorer({
         event.type === 'file_deleted' ||
         event.type === 'file_renamed' ||
         event.type === 'tree_changed' ||
-        event.type === 'vault_resync'
+        event.type === 'vault_resync' ||
+        event.type === 'config_changed'
       ) {
         scheduleRefresh();
       }
@@ -218,6 +228,35 @@ export function VaultSidebarExplorer({
   const handleCreateFolder = async (relPath: string): Promise<void> => {
     await api.mkdirDocWorkspaceFile(vaultId, { path: relPath });
     await loadTree();
+    emitVaultTreeChanged({ hostId, vaultId });
+  };
+
+  const handleOpenIconPicker = (entry: DocFileEntry): void => {
+    setIconPickerTarget({
+      path: entry.path,
+      label: entry.isDir ? entry.name : stripMarkdownExtension(entry.name),
+      isDir: entry.isDir,
+      currentIcon: iconsData?.icons[entry.path] ?? null,
+    });
+  };
+
+  const handleApplyIcon = async (icon: string | null, color: string | null): Promise<void> => {
+    if (!iconPickerTarget) return;
+    if (iconPickerTarget.isDir) {
+      const cfg = await api.getVaultConfig(vaultId);
+      const nextVal = icon ? (color ? { icon, color } : { icon }) : null;
+      await api.patchVaultConfig(vaultId, {
+        baseVersion: cfg.version,
+        patch: { folderIcons: { [iconPickerTarget.path]: nextVal } },
+      });
+    } else {
+      await api.setVaultFileIcon(vaultId, {
+        path: iconPickerTarget.path,
+        icon,
+        color,
+      });
+    }
+    await refreshIcons();
     emitVaultTreeChanged({ hostId, vaultId });
   };
 
@@ -474,9 +513,25 @@ export function VaultSidebarExplorer({
             onDeleteEntry={handleDeleteEntry}
             onRestoreTrash={handleRestoreTrash}
             onUploadAttachment={handleUploadAttachment}
+            iconsData={iconsData}
+            onChangeIcon={handleOpenIconPicker}
           />
         )}
       </div>
+
+      {iconPickerTarget && (
+        <VaultIconPickerDialog
+          api={api}
+          vaultId={vaultId}
+          target={iconPickerTarget}
+          iconsData={iconsData}
+          onSelect={handleApplyIcon}
+          onCustomIconsChanged={async () => {
+            await refreshIcons();
+          }}
+          onClose={() => setIconPickerTarget(null)}
+        />
+      )}
     </div>
   );
 }

@@ -16,6 +16,7 @@
     "@codemirror/language": "^6.13.1",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
+    "@iconify-json/lucide": "^1.2.163",
     "@lezer/highlight": "^1.2.5",
     "@lezer/markdown": "^1.8.2",
     "@pocketagent/protocol": "workspace:*",
