@@ -250,6 +250,39 @@ async function startFakeLlmServer() {
         return;
       }
 
+      // PA-217: Tab 2 MVCC answer
+      if (lastUser.includes('MVCC')) {
+        const mvccTokens = ['MVCC ', 'keeps ', 'row ', 'versions ', 'so ', 'readers ', 'never ', 'block ', 'writers.'];
+        for (const tok of mvccTokens) {
+          sendChunk(tok);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        finish(mvccTokens.length);
+        return;
+      }
+
+      // PA-217: Region-limited Bloom filter answer
+      if (lastUser.includes('bloom filter')) {
+        const bloomTokens = ['Bloom ', 'filters ', 'set ', 'k ', 'hash ', 'bits ', 'with ', 'zero ', 'false ', 'negatives.'];
+        for (const tok of bloomTokens) {
+          sendChunk(tok);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        finish(bloomTokens.length);
+        return;
+      }
+
+      // PA-217: Manual "Answer this" two-phase commit answer
+      if (lastUser.includes('two-phase commit')) {
+        const tpcTokens = ['Two-phase ', 'commit ', 'uses ', 'prepare ', 'and ', 'commit ', 'phases ', 'for ', 'atomicity.'];
+        for (const tok of tpcTokens) {
+          sendChunk(tok);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        finish(tpcTokens.length);
+        return;
+      }
+
       // Stage 2 DOM answer (consistent hashing)
       const answerTokens = [
         'Consistent ',
@@ -307,7 +340,10 @@ async function startTestPageServer() {
   <body>
     <main>
       <h1 id="room-title">Technical Interview Room</h1>
-      <section id="feed">
+      <aside id="outside-region">
+        <p data-message-id="out-0">Sidebar announcements and unrelated links.</p>
+      </aside>
+      <section id="feed" style="padding: 16px; min-height: 80px; border: 1px solid #cbd5e1;">
         <p data-message-id="m-0">Interviewer: Welcome! Let us begin in a moment.</p>
       </section>
       <form id="sensitive-form">
@@ -323,6 +359,12 @@ async function startTestPageServer() {
         p.setAttribute('data-message-id', id);
         p.textContent = text;
         document.getElementById('feed').appendChild(p);
+      };
+      window.addOutsideNote = function (id, text) {
+        const p = document.createElement('p');
+        p.setAttribute('data-message-id', id);
+        p.textContent = text;
+        document.getElementById('outside-region').appendChild(p);
       };
       window.playClip = async function (clipPath) {
         const res = await fetch(clipPath);
@@ -351,6 +393,30 @@ async function startTestPageServer() {
   </body>
 </html>`;
 
+  const tab2Html = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Coding Whiteboard</title>
+  </head>
+  <body>
+    <main>
+      <h1>Coding Whiteboard</h1>
+      <section id="board">
+        <p data-message-id="wb-0">Shared problem workspace ready.</p>
+      </section>
+    </main>
+    <script>
+      window.addBoardQuestion = function (id, text) {
+        const p = document.createElement('p');
+        p.setAttribute('data-message-id', id);
+        p.textContent = text;
+        document.getElementById('board').appendChild(p);
+      };
+    </script>
+  </body>
+</html>`;
+
   const server = http.createServer((req, res) => {
     if (req.url === '/audio/question.wav') {
       res.writeHead(200, { 'content-type': 'audio/wav' });
@@ -368,7 +434,15 @@ async function startTestPageServer() {
       return;
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(req.url === '/frame' ? frameHtml : html);
+    if (req.url === '/frame') {
+      res.end(frameHtml);
+      return;
+    }
+    if (req.url === '/tab2') {
+      res.end(tab2Html);
+      return;
+    }
+    res.end(html);
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -547,6 +621,23 @@ async function main() {
     assert(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(pairingCode), `Unexpected pairing code: ${pairingCode}`);
     console.log(`   Minted short pairing code in Settings: ${pairingCode}`);
 
+    // PA-217: Create a custom Page Watch preset via Settings UI before pairing
+    await settingsPage.getByTestId('page-watch-new-preset-btn').click();
+    await settingsPage.locator('#pw-preset-name').fill('Demo Custom Preset');
+    await settingsPage.locator('#pw-preset-description').fill('Custom preset created in Settings for PA-217 demo.');
+    await settingsPage.locator('#pw-preset-extraction').fill(
+      'Extract explicit technical questions appearing on any watched tab.',
+    );
+    await settingsPage.locator('#pw-preset-answer').fill(
+      'Provide a concise 1-sentence answer suitable for a narrow side panel.',
+    );
+    await settingsPage.getByTestId('page-watch-preset-save-btn').click();
+    await settingsPage.getByTestId('page-watch-preset-row-page-watch-demo-custom-preset').waitFor({
+      state: 'visible',
+      timeout: 10_000,
+    });
+    console.log('   Created custom preset "Demo Custom Preset" in Settings -> Page Watch.');
+
     // Step 4: Pair extension via real side panel UI
     console.log('4) Pairing Chrome extension via sidepanel.html...');
     const sidePanelPage = await chrome.context.newPage();
@@ -562,12 +653,19 @@ async function main() {
     await sidePanelPage.locator('#watch-panel:not(.hidden)').waitFor({ state: 'visible', timeout: 10_000 });
 
     await sidePanelPage.waitForFunction(
-      () => document.querySelectorAll('#preset-select option').length >= 2,
+      () => document.querySelectorAll('#preset-select option').length >= 3,
       undefined,
       { timeout: 10_000 },
     );
+    const presetValues = await sidePanelPage.evaluate(() =>
+      [...document.querySelectorAll('#preset-select option')].map((o) => o.value),
+    );
+    assert(
+      presetValues.includes('page-watch-demo-custom-preset'),
+      `Custom preset missing from side panel picker: ${JSON.stringify(presetValues)}`,
+    );
     await sidePanelPage.locator('#preset-select').selectOption('page-watch-interview-practice');
-    console.log('   Extension paired and loaded presets (Interview practice, General Q&A).');
+    console.log('   Extension paired and loaded presets (including custom preset from Settings).');
 
     // Step 5: Open the local test page tab and start watching it (Phase 1 DOM)
     console.log('5) Opening local test page and starting Watch Tab...');
@@ -653,6 +751,153 @@ async function main() {
     await sidePanelPage.locator('#rebaseline-btn').click();
     await new Promise((r) => setTimeout(r, 400));
     assert(fakeLlm.receivedBodies.length === llmCallsBeforeRebaseline, 'Re-baseline should not trigger LLM call');
+
+    // Step 7b: PA-217 Phase 3 — Two tabs in one watch + Region-limited watch + Manual "Answer this" + Pin/Dismiss
+    console.log('7b) Phase 3 checks: two tabs in one watch, region picker, manual selection & pin/dismiss...');
+    const tab2Url = `${testSite.url.replace(/\/$/, '')}/tab2`;
+    const tab2Page = await chrome.context.newPage();
+    await tab2Page.goto(tab2Url, { waitUntil: 'networkidle' });
+
+    const tab2Id = await chrome.sw.evaluate(async (url) => {
+      const tabs = await chrome.tabs.query({});
+      const found = tabs.find((t) => t.url === url);
+      return found?.id ?? null;
+    }, tab2Url);
+    assert(typeof tab2Id === 'number' && tab2Id !== targetTabId, 'Could not locate second watched tab ID');
+
+    const addTabRes = await sidePanelPage.evaluate(async (tid) => {
+      return chrome.runtime.sendMessage({ type: 'ADD_TAB_TO_WATCH', tabId: tid });
+    }, tab2Id);
+    assert(addTabRes?.ok, `ADD_TAB_TO_WATCH failed: ${JSON.stringify(addTabRes)}`);
+
+    // Both tabs must have visible ON badges and appear in #live-sources
+    const tab2Badge = await chrome.sw.evaluate(async (tid) => {
+      return chrome.action.getBadgeText?.({ tabId: tid }) ?? '';
+    }, tab2Id);
+    assert(tab2Badge === 'ON', `Expected ON badge on second tab, got "${tab2Badge}"`);
+    const multiTabSources = (await sidePanelPage.locator('#live-sources').innerText()) || '';
+    assert(
+      multiTabSources.includes(`Tab #${targetTabId}`) && multiTabSources.includes(`Tab #${tab2Id}`),
+      `Expected both tabs in live sources, got: ${multiTabSources}`,
+    );
+
+    // Mutate Tab 2 -> delta labelled with Tab 2 feeds the SAME watch chat!
+    await tab2Page.evaluate(() => {
+      window.addBoardQuestion('wb-1', 'How does MVCC prevent read-write blocking?');
+    });
+    const mvccDeadline = Date.now() + 12_000;
+    while (Date.now() < mvccDeadline) {
+      const text = (await embedFrame.locator('body').innerText().catch(() => '')) || '';
+      if (text.includes('readers never block writers.')) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert(
+      (await embedFrame.locator('body').innerText()).includes('readers never block writers.'),
+      'Tab 2 question answer missing in shared watch chat',
+    );
+    const tab2Cards = await embedFrame
+      .locator(`details.page-delta-card[data-page-delta-tab-id="${tab2Id}"]`)
+      .count();
+    assert(tab2Cards >= 1, `Expected page_delta card labelled with Tab #${tab2Id}`);
+    console.log(`   Verified two tabs (#${targetTabId} + #${tab2Id}) feeding one watch with tab labels.`);
+
+    // Region-limited watch: activate interactive region picker on Tab 1 and click `#feed`
+    const pickRes = await sidePanelPage.evaluate(async (tid) => {
+      return chrome.runtime.sendMessage({ type: 'START_REGION_PICKER', tabId: tid });
+    }, targetTabId);
+    assert(pickRes?.ok, `START_REGION_PICKER failed: ${JSON.stringify(pickRes)}`);
+    await targetPage.bringToFront();
+    await targetPage.locator('[data-pa-region-picker="true"]').first().waitFor({ state: 'attached', timeout: 5_000 });
+    await targetPage.locator('#feed').click({ position: { x: 8, y: 8 } });
+    await sidePanelPage.waitForFunction(
+      () => (document.getElementById('live-sources')?.textContent ?? '').includes('section#feed'),
+      undefined,
+      { timeout: 8_000 },
+    );
+
+    // Mutate OUTSIDE `#feed` -> must produce ZERO LLM calls!
+    const llmBeforeOutside = fakeLlm.receivedBodies.length;
+    await targetPage.evaluate(() => {
+      window.addOutsideNote('out-1', 'Should an outside sidebar question be ignored?');
+    });
+    await new Promise((r) => setTimeout(r, 700));
+    assert(
+      fakeLlm.receivedBodies.length === llmBeforeOutside,
+      `Mutation outside picked region triggered unexpected LLM calls (${fakeLlm.receivedBodies.length - llmBeforeOutside})`,
+    );
+
+    // Mutate INSIDE `#feed` -> triggers region-scoped delta & answer!
+    await targetPage.evaluate(() => {
+      window.addQuestion('m-region-1', 'How does a bloom filter avoid false negatives?');
+    });
+    const bloomDeadline = Date.now() + 12_000;
+    while (Date.now() < bloomDeadline) {
+      const text = (await embedFrame.locator('body').innerText().catch(() => '')) || '';
+      if (text.includes('zero false negatives.')) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert(
+      (await embedFrame.locator('body').innerText()).includes('zero false negatives.'),
+      'Inside-region question did not trigger answer',
+    );
+    const regionCards = await embedFrame
+      .locator('details.page-delta-card[data-page-delta-region="section#feed"]')
+      .count();
+    assert(regionCards >= 1, 'Expected region-scoped page_delta card (section#feed)');
+    console.log('   Verified click-to-pick region-limited watch (outside ignored, inside #feed answered).');
+
+    // Manual "Answer this" selection bypasses Stage-1 extraction (adds exactly 1 LLM call)
+    const llmBeforeManual = fakeLlm.receivedBodies.length;
+    const manualRes = await sidePanelPage.evaluate(async (tid) => {
+      return chrome.runtime.sendMessage({
+        type: 'ANSWER_SELECTION',
+        tabId: tid,
+        text: 'Explain two-phase commit.',
+      });
+    }, tab2Id);
+    assert(manualRes?.ok, `ANSWER_SELECTION failed: ${JSON.stringify(manualRes)}`);
+    const manualDeadline = Date.now() + 12_000;
+    while (Date.now() < manualDeadline) {
+      const text = (await embedFrame.locator('body').innerText().catch(() => '')) || '';
+      if (text.includes('prepare and commit phases for atomicity.')) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert(
+      fakeLlm.receivedBodies.length === llmBeforeManual + 1,
+      `Manual selection should bypass Stage-1 (expected +1 LLM call, saw +${fakeLlm.receivedBodies.length - llmBeforeManual})`,
+    );
+
+    // Pin & Dismiss in side panel + verify dismissed question is NOT re-extracted
+    await sidePanelPage.locator('#questions-panel:not(.hidden)').waitFor({ state: 'visible', timeout: 8_000 });
+    const firstPinBtn = sidePanelPage.locator('#questions-list .question-item button', { hasText: 'Pin' }).first();
+    await firstPinBtn.click();
+    await sidePanelPage.waitForFunction(
+      () => document.querySelectorAll('#questions-list .question-item[data-question-pinned="true"]').length >= 1,
+      undefined,
+      { timeout: 5_000 },
+    );
+
+    const bloomItem = sidePanelPage.locator('#questions-list .question-item', { hasText: 'bloom filter' }).first();
+    await bloomItem.getByRole('button', { name: 'Dismiss' }).click();
+    await sidePanelPage.waitForFunction(
+      () => (document.getElementById('questions-dismissed')?.textContent ?? '').includes('1 dismissed'),
+      undefined,
+      { timeout: 5_000 },
+    );
+
+    // Re-inject the dismissed bloom filter question -> Stage-1 extracts it, dedup suppresses it (0 Stage-2 answer calls!)
+    const llmBeforeDismissReplay = fakeLlm.receivedBodies.length;
+    await targetPage.evaluate(() => {
+      window.addQuestion('m-region-replay', 'How does a bloom filter avoid false negatives?');
+    });
+    await new Promise((r) => setTimeout(r, 900));
+    assert(
+      fakeLlm.receivedBodies.length <= llmBeforeDismissReplay + 1,
+      'Dismissed question must NOT dispatch a new answer turn',
+    );
+    await tab2Page.close();
+    await new Promise((r) => setTimeout(r, 250));
+    console.log('   Verified manual "Answer this", Pin/Dismiss UI, and dismissed-question dedup.');
 
     // Step 8: Phase 2 Speech — tabCapture into offscreen doc, filler/thump drop, recorded question streaming + latency
     console.log('8) Phase 2 Speech: starting tab audio capture on watched tab...');
@@ -990,7 +1235,10 @@ async function main() {
     assert(!logDump.includes('consistent hashing'), 'Page question text leaked into server logs!');
     assert(!logDump.includes('SuperSecretPass123!'), 'Password leaked into server logs!');
     assert(!logDump.includes('Raft elect a leader'), 'Speech transcript leaked into server logs!');
-    console.log('   Verified browser redaction and zero page/speech text or audio in server logs.');
+    assert(!logDump.includes('MVCC'), 'Tab 2 page text leaked into server logs!');
+    assert(!logDump.includes('bloom filter'), 'Region-limited page text leaked into server logs!');
+    assert(!logDump.includes('two-phase commit'), 'Manual selection text leaked into server logs!');
+    console.log('   Verified browser redaction and zero page/speech/manual text or audio in server logs.');
 
     // Step 9: Teardown checks — Stop Watch, Tab Close, and Token Revocation each end capture!
     console.log('9) Verifying capture teardown on Stop Watch, Tab Close, and Token Revocation...');
@@ -1068,7 +1316,7 @@ async function main() {
     console.log('   Verified token revocation immediately ended capture and closed offscreen document.');
 
     console.log(
-      `\nPASS: pnpm demo:page-watch verified Phase 1 DOM + Phase 2 Speech end-to-end in real Chrome 155` +
+      `\nPASS: pnpm demo:page-watch verified Phase 1 DOM + Phase 2 Speech + Phase 3 (multi-tab, custom presets, region picker, manual selection, pin/dismiss) end-to-end in real Chrome 155` +
         ` (tabCapture=${speechCapturedViaTabCapture ? 'direct' : 'offscreen-worklet-harness'}, STUBBED live-stt).`,
     );
   } finally {

@@ -18,6 +18,9 @@ declare namespace chrome {
       id?: string;
       url?: string;
     }
+    const onInstalled: {
+      addListener(callback: () => void): void;
+    };
     const onMessage: {
       addListener(
         callback: (
@@ -68,10 +71,33 @@ declare namespace chrome {
   }
 
   namespace scripting {
-    function executeScript(injection: {
-      target: { tabId: number; allFrames?: boolean };
+    interface InjectionResult<T = unknown> {
+      frameId: number;
+      result?: T;
+    }
+    function executeScript<T = unknown>(injection: {
+      target: { tabId: number; allFrames?: boolean; frameIds?: number[] };
       files?: string[];
-    }): Promise<unknown[]>;
+      func?: () => T;
+    }): Promise<Array<InjectionResult<T>>>;
+  }
+
+  namespace contextMenus {
+    interface CreateProperties {
+      id: string;
+      title: string;
+      contexts?: string[];
+    }
+    interface OnClickData {
+      menuItemId: string | number;
+      selectionText?: string;
+      pageUrl?: string;
+    }
+    function create(createProperties: CreateProperties, callback?: () => void): void;
+    function removeAll(callback?: () => void): void;
+    const onClicked: {
+      addListener(callback: (info: OnClickData, tab?: tabs.Tab) => void): void;
+    };
   }
 
   namespace tabCapture {

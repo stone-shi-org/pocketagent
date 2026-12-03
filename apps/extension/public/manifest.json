@@ -5,6 +5,7 @@
   "description": "Real-time AI responder for watched browser tabs via PocketAgent.",
   "permissions": [
     "activeTab",
+    "contextMenus",
     "sidePanel",
     "offscreen",
     "tabCapture",

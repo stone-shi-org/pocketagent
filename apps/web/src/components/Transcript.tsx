@@ -625,15 +625,21 @@ function PageDeltaCard({ item }: { item: TranscriptItem & { type: 'page_delta' }
   } catch {
     hostLabel = item.url.slice(0, 40);
   }
+  const cleanTitle = (item.title ?? '').trim().slice(0, 48);
+  const tabLabel = cleanTitle ? `Tab #${item.tabId} · ${cleanTitle}` : `Tab #${item.tabId}`;
 
   return (
     <details
       className="page-delta-card"
       data-page-delta-source={item.source}
       data-page-delta-speaker={item.speaker ?? (item.source === 'tab-audio' ? 'other' : item.source === 'mic' ? 'user' : '')}
+      data-page-delta-tab-id={String(item.tabId)}
+      data-page-delta-region={item.regionLabel ?? ''}
     >
       <summary>
         <span className="page-delta-badge">{sourceLabel}</span>
+        <span className="page-delta-tab">{tabLabel}</span>
+        {item.regionLabel && <span className="page-delta-region">{item.regionLabel}</span>}
         {counts.length > 0 && <span className="page-delta-counts">{counts.join(', ')}</span>}
         {hostLabel && <span className="page-delta-host">{hostLabel}</span>}
       </summary>

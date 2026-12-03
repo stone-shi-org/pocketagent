@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  captureDomSnapshot,
+  describeRegionElement,
   diffSnapshots,
+  DomWatchObserver,
   isRedactedElement,
   isVolatileOnlyChange,
   normalizeBlockText,
+  StableKeyAssigner,
   type PageSnapshot,
 } from './dom-diff.js';
 
@@ -107,5 +111,131 @@ describe('dom-diff pure core (PA-214)', () => {
     // Regular non-sensitive block is not redacted
     const normalBlock = fakeEl('p');
     expect(isRedactedElement(normalBlock, activeInput)).toBe(false);
+  });
+
+  it('limits captureDomSnapshot and DomWatchObserver strictly to a picked region subtree (PA-217)', () => {
+    interface FakeEl {
+      nodeType: number;
+      tagName: string;
+      attrs: Record<string, string>;
+      children: FakeEl[];
+      childNodes: Array<FakeEl | { nodeType: number; nodeValue: string }>;
+      isConnected: boolean;
+      classList: { contains: (c: string) => boolean };
+      getAttribute: (name: string) => string | null;
+      hasAttribute: (name: string) => boolean;
+      contains: (other: unknown) => boolean;
+      querySelector: () => null;
+      querySelectorAll: () => never[];
+    }
+
+    const mkEl = (
+      tag: string,
+      attrs: Record<string, string> = {},
+      textOrChildren: Array<string | FakeEl> = [],
+    ): FakeEl => {
+      const children: FakeEl[] = [];
+      const childNodes: Array<FakeEl | { nodeType: number; nodeValue: string }> = [];
+      for (const item of textOrChildren) {
+        if (typeof item === 'string') {
+          childNodes.push({ nodeType: 3, nodeValue: item });
+        } else {
+          children.push(item);
+          childNodes.push(item);
+        }
+      }
+      const classSet = new Set((attrs['class'] ?? '').split(/\s+/).filter(Boolean));
+      const el: FakeEl = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        attrs,
+        children,
+        childNodes,
+        isConnected: true,
+        classList: { contains: (c: string) => classSet.has(c) },
+        getAttribute: (name: string) => attrs[name] ?? null,
+        hasAttribute: (name: string) => name in attrs,
+        contains: (other: unknown) =>
+          other === el || children.some((c) => c === other || c.contains(other)),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      return el;
+    };
+
+    const outsideP = mkEl('p', { 'data-message-id': 'out-1' }, ['Sidebar navigation noise']);
+    const insideP1 = mkEl('p', { 'data-message-id': 'in-1' }, ['Initial prompt inside region']);
+    const pickerOverlay = mkEl('div', { 'data-pa-region-picker': 'true' }, ['PocketAgent overlay']);
+    const feedSection = mkEl('section', { id: 'feed', class: 'chat-log primary' }, [insideP1]);
+    const body = mkEl('body', {}, [outsideP, feedSection, pickerOverlay]);
+    const fakeDoc = {
+      body,
+      documentElement: body,
+      activeElement: null,
+      location: { href: 'https://example.test/room' },
+      title: 'Room',
+    } as unknown as Document;
+
+    // Region descriptor is structural only (tag + #id, never page text)
+    expect(describeRegionElement(feedSection as unknown as Element)).toBe('section#feed');
+    expect(describeRegionElement(mkEl('div', { class: 'chat-list main extra' }, ['Secret text']) as unknown as Element)).toBe(
+      'div.chat-list.main',
+    );
+
+    // Full document snapshot includes both outside and inside, but NEVER the picker overlay
+    const assigner = new StableKeyAssigner();
+    const fullSnap = captureDomSnapshot(fakeDoc, assigner, 1000);
+    expect(fullSnap.blocks.map((b) => b.key)).toEqual(['data-message-id:out-1', 'data-message-id:in-1']);
+
+    // Region-scoped snapshot includes ONLY blocks inside #feed and tags diagnostics.regionLabel
+    const regionSnap = captureDomSnapshot(fakeDoc, assigner, 1001, {
+      rootElement: feedSection as unknown as Element,
+    });
+    expect(regionSnap.blocks.map((b) => b.key)).toEqual(['data-message-id:in-1']);
+    expect(regionSnap.diagnostics.regionLabel).toBe('section#feed');
+
+    // DomWatchObserver.setRootElement ignores mutations outside the picked region and captures inside
+    const emitted: Array<{ baseline?: boolean; added: Array<{ key: string; text: string }>; regionLabel?: string }> = [];
+    const obs = new DomWatchObserver(fakeDoc, {
+      tabId: 5,
+      emitBaselineFlag: true,
+      onDelta: (delta) => {
+        emitted.push({
+          baseline: delta.baseline,
+          added: delta.added.map((b) => ({ key: b.key, text: b.text })),
+          regionLabel: delta.diagnostics?.regionLabel,
+        });
+      },
+    });
+    obs.start();
+    obs.setRootElement(feedSection as unknown as Element);
+    expect(emitted.at(-1)?.baseline).toBe(true);
+    expect(emitted.at(-1)?.regionLabel).toBe('section#feed');
+
+    // Mutate outside #feed -> flush emits NO delta
+    const countBeforeOutside = emitted.length;
+    const outsideP2 = mkEl('p', { 'data-message-id': 'out-2' }, ['Outside mutation ignored?']);
+    body.children.push(outsideP2);
+    body.childNodes.push(outsideP2);
+    obs.flush();
+    expect(emitted.length).toBe(countBeforeOutside);
+
+    // Mutate inside #feed -> flush emits delta scoped to #feed
+    const insideP2 = mkEl('p', { 'data-message-id': 'in-2' }, ['How does Paxos achieve consensus?']);
+    feedSection.children.push(insideP2);
+    feedSection.childNodes.push(insideP2);
+    obs.flush();
+    expect(emitted.length).toBe(countBeforeOutside + 1);
+    expect(emitted.at(-1)?.added).toEqual([
+      { key: 'data-message-id:in-2', text: 'How does Paxos achieve consensus?' },
+    ]);
+    expect(emitted.at(-1)?.regionLabel).toBe('section#feed');
+
+    // Clearing region returns to full document and re-baselines cleanly
+    obs.setRootElement(null);
+    expect(obs.getRootElement()).toBeNull();
+    expect(obs.getRegionLabel()).toBeNull();
+    expect(emitted.at(-1)?.baseline).toBe(true);
+    expect(emitted.at(-1)?.regionLabel).toBeUndefined();
   });
 });

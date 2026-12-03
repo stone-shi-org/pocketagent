@@ -3,17 +3,17 @@ import { PAGE_WATCH_SPEECH_VAD_OPTIONS, TabAudioUtteranceBuffer } from './audio-
 import type { ExtensionMessage } from './messages.js';
 
 /**
- * PA-214 / PA-216 (Page Watch Phase 2): offscreen document for speech capture.
+ * PA-214 / PA-216 / PA-217 (Page Watch): offscreen document for speech capture.
  *
- * - Captures the watched tab's audio stream via `chrome.tabCapture`
- *   (`chromeMediaSource: 'tab'`) and immediately re-routes it to
- *   `AudioContext.destination` so the tab is NOT muted for the user.
+ * - Captures one or more watched tabs' audio streams via `chrome.tabCapture`
+ *   (`chromeMediaSource: 'tab'`) and immediately re-routes each to
+ *   `AudioContext.destination` so NO tab is muted for the user.
  * - Optionally captures the local microphone in the same offscreen document
  *   (NEVER routed to `AudioContext.destination`, preventing local echo).
  * - Runs the shared `@pocketagent/protocol` `SpeechEndpointer` (via
  *   `TabAudioUtteranceBuffer`, 500ms default hangover) + 16kHz mono PCM16
  *   encoder on each source independently:
- *     - `tab-audio` -> speaker `'other'`
+ *     - `tab-audio` -> speaker `'other'`, tagged with its `tabId`
  *     - `mic`       -> speaker `'user'`
  * - Forwards endpointed utterances to the service worker, which uploads them
  *   to `POST /api/page-watch/:id/audio` using the paired `pax_` bearer token.
@@ -24,6 +24,7 @@ import type { ExtensionMessage } from './messages.js';
 interface AudioChannel {
   sourceKind: 'tab-audio' | 'mic';
   speaker: PageWatchSpeaker;
+  tabId?: number;
   stream: MediaStream;
   sourceNode: MediaStreamAudioSourceNode;
   worklet: AudioWorkletNode;
@@ -33,14 +34,14 @@ interface AudioChannel {
 
 interface OffscreenSession {
   context: AudioContext;
-  tabChannel: AudioChannel | null;
+  tabChannels: Map<number, AudioChannel>;
   micChannel: AudioChannel | null;
   hangoverMs: number;
 }
 
 let session: OffscreenSession | null = null;
 
-function teardownChannel(channel: AudioChannel | null): void {
+function teardownChannel(channel: AudioChannel | null | undefined): void {
   if (!channel) return;
   try {
     channel.worklet.port.onmessage = null;
@@ -80,7 +81,7 @@ async function ensureAudioContext(hangoverMs: number): Promise<OffscreenSession>
   await context.audioWorklet.addModule(chrome.runtime.getURL('pcm-worklet-processor.js'));
   session = {
     context,
-    tabChannel: null,
+    tabChannels: new Map(),
     micChannel: null,
     hangoverMs,
   };
@@ -92,6 +93,7 @@ function wireChannel(
   stream: MediaStream,
   sourceKind: 'tab-audio' | 'mic',
   routeToDestination: boolean,
+  tabId?: number,
 ): AudioChannel {
   const speaker: PageWatchSpeaker = sourceKind === 'mic' ? 'user' : 'other';
   const sourceNode = activeSession.context.createMediaStreamSource(stream);
@@ -108,6 +110,7 @@ function wireChannel(
   const channel: AudioChannel = {
     sourceKind,
     speaker,
+    ...(tabId !== undefined ? { tabId } : {}),
     stream,
     sourceNode,
     worklet,
@@ -117,7 +120,7 @@ function wireChannel(
 
   worklet.port.onmessage = (event: MessageEvent<Float32Array>) => {
     if (!session) return;
-    if (sourceKind === 'tab-audio' && session.tabChannel !== channel) return;
+    if (sourceKind === 'tab-audio' && (tabId === undefined || session.tabChannels.get(tabId) !== channel)) return;
     if (sourceKind === 'mic' && session.micChannel !== channel) return;
 
     const utterance = buffer.pushFrame(event.data, performance.now(), Date.now());
@@ -128,6 +131,7 @@ function wireChannel(
         type: 'OFFSCREEN_AUDIO_UTTERANCE',
         source: sourceKind,
         speaker,
+        ...(tabId !== undefined ? { tabId } : {}),
         audioBase64: utterance.audioBase64,
         pcmBytes: utterance.pcmBytes,
         durationMs: utterance.durationMs,
@@ -142,15 +146,25 @@ function wireChannel(
   for (const track of stream.getAudioTracks()) {
     track.addEventListener('ended', () => {
       if (!session) return;
-      if (sourceKind === 'tab-audio' && session.tabChannel === channel) {
+      if (sourceKind === 'tab-audio' && tabId !== undefined && session.tabChannels.get(tabId) === channel) {
         teardownChannel(channel);
-        session.tabChannel = null;
+        session.tabChannels.delete(tabId);
+        if (session.tabChannels.size === 0 && !session.micChannel) {
+          void stopAllCapture();
+        }
         void chrome.runtime
-          .sendMessage({ type: 'OFFSCREEN_TRACK_ENDED', source: 'tab-audio' } satisfies ExtensionMessage)
+          .sendMessage({
+            type: 'OFFSCREEN_TRACK_ENDED',
+            source: 'tab-audio',
+            tabId,
+          } satisfies ExtensionMessage)
           .catch(() => {});
       } else if (sourceKind === 'mic' && session.micChannel === channel) {
         teardownChannel(channel);
         session.micChannel = null;
+        if (session.tabChannels.size === 0) {
+          void stopAllCapture();
+        }
         void chrome.runtime
           .sendMessage({ type: 'OFFSCREEN_TRACK_ENDED', source: 'mic' } satisfies ExtensionMessage)
           .catch(() => {});
@@ -166,9 +180,24 @@ async function stopAllCapture(): Promise<void> {
   if (!session) return;
   const current = session;
   session = null;
-  teardownChannel(current.tabChannel);
+  for (const ch of current.tabChannels.values()) {
+    teardownChannel(ch);
+  }
+  current.tabChannels.clear();
   teardownChannel(current.micChannel);
   await current.context.close().catch(() => {});
+}
+
+async function stopSingleTabCapture(tabId: number): Promise<void> {
+  if (!session) return;
+  const ch = session.tabChannels.get(tabId);
+  if (ch) {
+    teardownChannel(ch);
+    session.tabChannels.delete(tabId);
+  }
+  if (session.tabChannels.size === 0 && !session.micChannel) {
+    await stopAllCapture();
+  }
 }
 
 async function setMicEnabled(
@@ -179,7 +208,7 @@ async function setMicEnabled(
     if (session?.micChannel) {
       teardownChannel(session.micChannel);
       session.micChannel = null;
-      if (!session.tabChannel) {
+      if (session.tabChannels.size === 0) {
         await stopAllCapture();
       }
     }
@@ -212,11 +241,10 @@ async function setMicEnabled(
 
 async function startTabCapture(
   streamId: string,
+  tabId: number,
   includeMic: boolean,
   hangoverMs = PAGE_WATCH_SPEECH_VAD_OPTIONS.hangoverMs,
 ): Promise<{ ok: boolean; micEnabled?: boolean; error?: string }> {
-  await stopAllCapture();
-
   try {
     // Chrome MV3 tabCapture uses legacy mandatory constraints on getUserMedia.
     const constraints = {
@@ -231,11 +259,19 @@ async function startTabCapture(
 
     const tabStream = await navigator.mediaDevices.getUserMedia(constraints);
     const activeSession = await ensureAudioContext(hangoverMs);
-    // Re-route tab audio to `context.destination` so the user still hears the tab.
-    activeSession.tabChannel = wireChannel(activeSession, tabStream, 'tab-audio', true);
 
-    let micEnabled = false;
-    if (includeMic) {
+    // Replace only this tab's existing channel (keeping sibling watched tabs alive).
+    const prev = activeSession.tabChannels.get(tabId);
+    if (prev) teardownChannel(prev);
+
+    // Re-route tab audio to `context.destination` so the user still hears the tab.
+    activeSession.tabChannels.set(
+      tabId,
+      wireChannel(activeSession, tabStream, 'tab-audio', true, tabId),
+    );
+
+    let micEnabled = activeSession.micChannel !== null;
+    if (includeMic && !micEnabled) {
       const micResult = await setMicEnabled(true, hangoverMs);
       micEnabled = micResult.micEnabled;
       if (!micResult.ok && micResult.error) {
@@ -250,7 +286,9 @@ async function startTabCapture(
 
     return { ok: true, micEnabled };
   } catch (err) {
-    await stopAllCapture();
+    if (session && session.tabChannels.size === 0 && !session.micChannel) {
+      await stopAllCapture();
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Unable to capture tab audio.',
@@ -263,7 +301,11 @@ chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
   if (!msg || typeof msg !== 'object' || !('type' in msg)) return;
 
   if (msg.type === 'OFFSCREEN_START_AUDIO') {
-    void startTabCapture(msg.streamId, msg.includeMic === true, msg.hangoverMs).then(sendResponse);
+    void startTabCapture(msg.streamId, msg.tabId, msg.includeMic === true, msg.hangoverMs).then(sendResponse);
+    return true;
+  }
+  if (msg.type === 'OFFSCREEN_STOP_TAB_AUDIO') {
+    void stopSingleTabCapture(msg.tabId).then(() => sendResponse({ ok: true }));
     return true;
   }
   if (msg.type === 'OFFSCREEN_SET_MIC') {

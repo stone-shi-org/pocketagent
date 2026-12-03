@@ -4305,7 +4305,7 @@ Telegram, or interactive turns stranded until a human notices.
   Terminal sessions and Gemini Live sessions are out of scope. `POST /api/admin/restart` still
   blocks on mid-turn work unless `force: true` and `RestartRequest` keeps `{ force }` only.
 
-### Page Watch (PA-213 / PA-214 / PA-215 / PA-216)
+### Page Watch (PA-213 / PA-214 / PA-215 / PA-216 / PA-217)
 
 A thin Chrome MV3 extension (`apps/extension`) that watches user-selected browser tabs, sends
 incremental redacted DOM diffs and live speech utterances (tab audio + optional mic) to
@@ -4372,6 +4372,30 @@ browser/phone viewing the same chat.
   The side panel displays a visible, non-stealthy capture indicator and live sources (tab, mic
   on/off), and Stop Watch, Tab Close, or `401` token revocation all immediately stop capture and
   close the offscreen document.
+- **Phase 3 — multi-tab watches, custom presets in Settings, region picker, "Answer this" & pin/dismiss (PA-217):**
+  Multiple tabs (both DOM and tab audio) can feed one active watch via explicit per-tab user
+  gestures (`+ Add Tab` / `ADD_TAB_TO_WATCH`; each watched tab gets its own `ON`/`REC` badge and
+  appears with a per-tab remove button in `#live-sources`). Integer tab IDs are tracked in
+  `page_watch_tabs` (zero page text in SQLite), and every delta carries its sanitized tab label
+  inside the per-delivery nonce fence (`[TAB tab=#N title="…" url="…"]`) and on the plain-text
+  `PageDeltaCard` in `Transcript.tsx`. Custom presets (global `SKILL.md` skills with both
+  `## Extraction` and `## Answer` sections + `speech_mode` YAML frontmatter, read via
+  `SkillRegistryService.loadSkillRaw`) are validated (`validatePageWatchPresetInput` /
+  `validatePageWatchPresetMarkdown` — both sections required, min/max section & total size caps,
+  valid `speech_mode`, safe slug) and editable in **Settings → Page Watch**
+  (`/api/auth/page-watch/presets`, cookie/operator-authenticated; refuses `pax_` and MCP), appearing
+  immediately in the extension preset picker. The click-to-pick **Region Picker** (`content.ts` +
+  `DomWatchObserver.setRootElement`) limits DOM snapshots and `MutationObserver` strictly to the
+  picked subtree, ignores its own `data-pa-region-picker` overlay, and tags deltas with a safe
+  structural descriptor (`section#feed`, never page text). Right-click context menu
+  (`PocketAgent: Answer this`) and side-panel **Answer Selection** submit highlighted text to
+  `POST /api/page-watch/watches/:id/questions/manual`, bypassing Stage-1 extraction while keeping
+  full `sanitizeUntrustedText` + fresh per-delivery nonce fencing. Tracked questions appear in the
+  side panel's **Questions** strip with **Pin** and **Dismiss** controls
+  (`/api/page-watch/watches/:id/questions{,/:qid/pin,/:qid/dismiss}`, pinned Origin + `pax_` gate):
+  pin/dismiss state is stored as `state` (`active | pinned | dismissed`) alongside the sha256 digest
+  in `page_watch_seen_questions` (zero page text in SQLite), and dismissed questions (exact digest
+  and near-duplicate token overlap) are never re-extracted or dispatched to the LLM.
 
 ## Invariants
 
@@ -5794,25 +5818,29 @@ These are load-bearing. Several were bugs first.
   (validated strictly against `/^[a-p]{32}$/`). When `POCKETAGENT_EXTENSION_ID` is unset they remain
   unframeable, and every other route (`/`, `/health`, `/api/*`, `/embed/other`, `/embedded`) keeps
   `frame-ancestors 'none'` + `X-Frame-Options: DENY`. Asserted in `apps/server/tests/embed-framing.test.ts`.
-- **`page_delta` & Page Watch untrusted-input / privacy invariants (PA-215 / PA-216).** `page_delta`
+- **`page_delta` & Page Watch untrusted-input / privacy invariants (PA-215 / PA-216 / PA-217).** `page_delta`
   is a planner-only `AgentEvent` (never reaches `/api/ws`, no `PROTOCOL_VERSION` bump) skipped by
   `eventsToLlmMessages`; `text_delta` forwarded to per-chat `observe()` listeners is never persisted
-  to JSONL transcripts. Page/speech text is untrusted: always passed through `sanitizeUntrustedText`
-  and wrapped in a per-delivery cryptographic nonce fence (`apps/server/src/page-watch/fence.ts`),
-  never reaches a file path, branch name, or shell command, and is **never logged** (log watch id,
-  delta/PCM byte sizes, and counts only) or stored in SQLite (only sha256 dedup digests in
-  `page_watch_seen_questions`; deltas live only in the chat's JSONL history and die with the chat).
-  Audio bytes uploaded to `POST /api/page-watch/:id/audio` live only in memory for the `live-stt`
-  request and are **never stored or logged**; only passing transcript lines reach the chat.
-  Watch chats are restricted to `readOnly` tools and never set `skipToolApprovalsEnabled` (no new
-  approval override). Watching and audio capture start only from explicit user gestures (`activeTab`
-  / `tabCapture`), display a visible `ON`/`REC` badge and non-stealthy side-panel capture indicator
-  with live sources while active, terminate immediately on Stop Watch, Tab Close, or `401` token
-  revocation, redact passwords, `autocomplete="cc-*"`, and actively-typed fields in the browser
-  before sending, hold no LLM key in the extension, and include no stealth or proctoring-evasion
-  features. Asserted in `apps/server/tests/page-watch-pipeline.test.ts`,
-  `apps/server/tests/page-watch-speech.test.ts`, `apps/extension/src/dom-diff.test.ts`,
-  `apps/extension/src/audio-pipeline.test.ts`, and `apps/extension/src/watch-lifecycle.test.ts`.
+  to JSONL transcripts. Page/speech text, manually selected "Answer this" text, and tab titles/URLs
+  used as labels are all untrusted: always passed through `sanitizeUntrustedText` and wrapped in a
+  per-delivery cryptographic nonce fence (`apps/server/src/page-watch/fence.ts`), never reach a file
+  path, branch name, or shell command, and are **never logged** (log watch id, delta/PCM/text byte
+  sizes, and counts only) or stored in SQLite (only sha256 dedup digests + `active|pinned|dismissed`
+  state in `page_watch_seen_questions` and integer tab IDs in `page_watch_tabs`; deltas live only in
+  the chat's JSONL history and die with the chat). Audio bytes uploaded to
+  `POST /api/page-watch/:id/audio` live only in memory for the `live-stt` request and are **never
+  stored or logged**; only passing transcript lines reach the chat. Watch chats are restricted to
+  `readOnly` tools and never set `skipToolApprovalsEnabled` (no new approval override). Watching
+  (including every additional tab added to a multi-tab watch), region picking, manual "Answer this",
+  and audio capture start only from explicit user gestures (`activeTab` / `tabCapture` /
+  `contextMenus`), display a visible `ON`/`REC` badge on every watched tab and a non-stealthy
+  side-panel capture indicator with live sources while active, terminate immediately on Stop Watch,
+  last Tab Close, or `401` token revocation, redact passwords, `autocomplete="cc-*"`, and
+  actively-typed fields in the browser before sending, hold no LLM key in the extension, and include
+  no stealth or proctoring-evasion features. Asserted in `apps/server/tests/page-watch-pipeline.test.ts`,
+  `apps/server/tests/page-watch-speech.test.ts`, `apps/server/tests/page-watch-phase3.test.ts`,
+  `apps/extension/src/dom-diff.test.ts`, `apps/extension/src/audio-pipeline.test.ts`, and
+  `apps/extension/src/watch-lifecycle.test.ts`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
 

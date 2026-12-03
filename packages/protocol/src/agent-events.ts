@@ -629,6 +629,7 @@ export const PageDeltaEvent = z.object({
   tabId: z.number().int().nonnegative(),
   url: z.string().max(4096),
   title: z.string().max(512).optional(),
+  regionLabel: z.string().max(128).optional(),
   seq: z.number().int().nonnegative().optional(),
   capturedAt: z.number().int().nonnegative().optional(),
   added: z.array(PageBlock).default([]),

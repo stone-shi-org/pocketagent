@@ -3,25 +3,62 @@ import type { ExtensionMessage } from './messages.js';
 import { PageWatchController, type TabSummary } from './watch-lifecycle.js';
 
 /**
- * PA-214 / PA-215 / PA-216 (Page Watch): MV3 service worker.
+ * PA-214 / PA-215 / PA-216 / PA-217 (Page Watch): MV3 service worker.
  *
  * Thin Chrome API adapter around `PageWatchController` (`watch-lifecycle.ts`):
  * - Pairing (`POST /api/page-watch/pair/exchange`) and `pax_` token storage in
  *   `chrome.storage.local` (the extension holds NO LLM API keys)
  * - Side panel opening on extension icon click
- * - Explicit user-gesture DOM watching (`activeTab` + `chrome.scripting.executeScript`
- *   with `allFrames: true` + visible `ON` action badge)
- * - Explicit user-gesture tab audio + optional mic capture via `chrome.tabCapture`
- *   + offscreen document (`USER_MEDIA`, `AUDIO_PLAYBACK`) with visible `REC` badge
- * - Teardown of ALL capture on Stop Watch, Tab Close, or Token Revocation (401)
+ * - Explicit user-gesture multi-tab DOM watching (`activeTab` +
+ *   `chrome.scripting.executeScript` with `allFrames: true` + visible `ON`
+ *   action badge on every watched tab)
+ * - Interactive Region Picker per watched tab
+ * - Context-menu ("PocketAgent: Answer this") and side-panel "Answer Selection"
+ *   for user-selected text (sent as a manual question, bypassing extraction)
+ * - Pin / dismiss tracked questions in the side panel
+ * - Explicit user-gesture multi-tab audio + optional mic capture via
+ *   `chrome.tabCapture` + offscreen document (`USER_MEDIA`, `AUDIO_PLAYBACK`)
+ *   with visible `REC` badge
+ * - Teardown of ALL capture on Stop Watch, last Tab Close, or Token Revocation (401)
  * - Never logs page text, audio bytes, or speech transcripts (PA-213 invariant).
  */
 
 const OFFSCREEN_PATH = 'offscreen.html';
+const ANSWER_SELECTION_MENU_ID = 'pocketagent-answer-selection';
 
 void chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {
   // Older Chromium builds or headless contexts without sidePanel action hook.
 });
+
+function registerContextMenus(): void {
+  if (!chrome.contextMenus?.create) return;
+  try {
+    chrome.contextMenus.removeAll(() => {
+      try {
+        chrome.contextMenus.create(
+          {
+            id: ANSWER_SELECTION_MENU_ID,
+            title: 'PocketAgent: Answer this',
+            contexts: ['selection'],
+          },
+          () => {
+            // Read lastError to avoid unchecked runtime error warning on reload.
+            void chrome.runtime?.lastError;
+          },
+        );
+      } catch {
+        // Ignore in restricted environments.
+      }
+    });
+  } catch {
+    // Ignore if contextMenus unavailable.
+  }
+}
+
+chrome.runtime?.onInstalled?.addListener(() => {
+  registerContextMenus();
+});
+registerContextMenus();
 
 async function resolveTargetTab(explicitTabId?: number): Promise<TabSummary | null> {
   if (explicitTabId !== undefined) {
@@ -61,6 +98,18 @@ const controller = new PageWatchController({
       });
     }
   },
+  readTabSelection: async (tabId) => {
+    try {
+      const results = await chrome.scripting.executeScript<string>({
+        target: { tabId },
+        func: () => (window.getSelection ? window.getSelection()?.toString() ?? '' : ''),
+      });
+      const text = results[0]?.result;
+      return typeof text === 'string' ? text : null;
+    } catch {
+      return null;
+    }
+  },
   sendTabMessage: async (tabId, message) => {
     await chrome.tabs.sendMessage(tabId, message);
   },
@@ -93,6 +142,21 @@ const controller = new PageWatchController({
     chrome.runtime.sendMessage<T>(message),
 });
 
+chrome.contextMenus?.onClicked?.addListener((info, tab) => {
+  if (info.menuItemId !== ANSWER_SELECTION_MENU_ID) return;
+  const text = (info.selectionText ?? '').trim();
+  if (!text) return;
+  if (tab?.id !== undefined) {
+    void chrome.sidePanel?.open?.({ tabId: tab.id }).catch(() => {});
+  }
+  void controller.answerSelection({
+    text,
+    tabId: tab?.id,
+    url: info.pageUrl ?? tab?.url,
+    title: tab?.title,
+  });
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   void controller.handleTabRemoved(tabId);
 });
@@ -119,11 +183,52 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
         .startWatch({ tabId: msg.tabId, agentId: msg.agentId, preset: msg.preset })
         .then(sendResponse);
       return true;
+    case 'ADD_TAB_TO_WATCH':
+      void controller.addTabToWatch({ tabId: msg.tabId }).then(sendResponse);
+      return true;
+    case 'REMOVE_TAB_FROM_WATCH':
+      void controller.removeTabFromWatch(msg.tabId).then(sendResponse);
+      return true;
     case 'REBASELINE_WATCH':
       void controller.rebaselineWatch().then(sendResponse);
       return true;
     case 'STOP_WATCH':
       void controller.stopWatch(msg.tabId).then(sendResponse);
+      return true;
+    case 'START_REGION_PICKER':
+      void controller.startRegionPicker(msg.tabId).then(sendResponse);
+      return true;
+    case 'CLEAR_REGION':
+      void controller.clearRegion(msg.tabId).then(sendResponse);
+      return true;
+    case 'CONTENT_REGION_SELECTED':
+      controller.handleRegionSelected(sender.tab?.id ?? msg.tabId, msg.regionLabel);
+      sendResponse({ ok: true });
+      return false;
+    case 'CONTENT_REGION_CANCELLED':
+      controller.handleRegionCancelled();
+      sendResponse({ ok: true });
+      return false;
+    case 'ANSWER_SELECTION':
+      void controller
+        .answerSelection({
+          text: msg.text,
+          tabId: msg.tabId,
+          url: msg.url,
+          title: msg.title,
+          agentId: msg.agentId,
+          preset: msg.preset,
+        })
+        .then(sendResponse);
+      return true;
+    case 'REFRESH_QUESTIONS':
+      void controller.refreshQuestions().then(sendResponse);
+      return true;
+    case 'PIN_QUESTION':
+      void controller.pinQuestion(msg.questionId, msg.pinned).then(sendResponse);
+      return true;
+    case 'DISMISS_QUESTION':
+      void controller.dismissQuestion(msg.questionId).then(sendResponse);
       return true;
     case 'PAGE_DELTA': {
       const frameSuffix =
@@ -167,7 +272,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
         .then(sendResponse);
       return true;
     case 'STOP_TAB_AUDIO':
-      void controller.stopTabAudio().then(sendResponse);
+      void controller.stopTabAudio(msg.tabId).then(sendResponse);
       return true;
     case 'SET_MIC_ENABLED':
       void controller.setMicEnabled(msg.enabled).then(sendResponse);
@@ -177,6 +282,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
         .handleAudioUtterance({
           source: msg.source,
           speaker: msg.speaker,
+          tabId: msg.tabId,
           audioBase64: msg.audioBase64,
           pcmBytes: msg.pcmBytes,
           durationMs: msg.durationMs,
@@ -186,7 +292,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
         .then(sendResponse);
       return true;
     case 'OFFSCREEN_TRACK_ENDED':
-      void controller.handleOffscreenTrackEnded(msg.source).then(() => sendResponse({ ok: true }));
+      void controller.handleOffscreenTrackEnded(msg.source, msg.tabId).then(() => sendResponse({ ok: true }));
       return true;
     default:
       return;

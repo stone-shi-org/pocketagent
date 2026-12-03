@@ -610,6 +610,59 @@ export class SkillRegistryService {
   }
 
   /**
+   * PA-217: write a global skill from already-formatted `SKILL.md` markdown
+   * (preserving extra frontmatter keys such as `speech_mode` for Page Watch
+   * presets). Re-validates the slug and `SKILL.md` frontmatter before writing
+   * inside `this.skillsRoot`.
+   */
+  async writeGlobalSkillMarkdown(opts: {
+    slug: string;
+    markdown: string;
+    overwrite?: boolean;
+  }): Promise<SkillSummary> {
+    const slug = opts.slug.trim();
+    if (!isValidSkillSlug(slug)) {
+      throw new SkillRegistryError(
+        'A skill slug is lowercase letters, digits and hyphens.',
+        'invalid',
+        400,
+      );
+    }
+    const parsed = parseSkillFile(opts.markdown);
+    if (!parsed || !parsed.body.trim()) {
+      throw new SkillRegistryError(
+        'Skill markdown must include valid frontmatter (name, description) and a body.',
+        'invalid',
+        400,
+      );
+    }
+
+    const dir = path.join(this.skillsRoot, slug);
+    const existing = await fsp.stat(dir).catch(() => null);
+    if (existing && opts.overwrite !== true) {
+      throw new SkillRegistryError(
+        `A global skill named "${slug}" already exists.`,
+        'skill_exists',
+        409,
+      );
+    }
+
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(path.join(dir, 'SKILL.md'), opts.markdown.endsWith('\n') ? opts.markdown : `${opts.markdown}\n`, 'utf8');
+
+    this.refresh();
+    const summary = this.get(mintSkillId('global', slug));
+    if (!summary) {
+      throw new SkillRegistryError('Wrote the skill, but it could not be re-read.', 'invalid', 500);
+    }
+    this.logger.info(
+      { skill: summary.id, overwrote: existing !== null },
+      'Global skill written from markdown',
+    );
+    return summary;
+  }
+
+  /**
    * PA-38 round 2: "You can have a UI, globally scan and user can choose to
    * import" — scans every *project* workspace's own `.claude/skills/`
    * (Claude Code's convention) and `.agents/skills/` (the newer cross-tool
@@ -880,6 +933,35 @@ export class SkillRegistryService {
       throw new SkillRegistryError(`"${live.summary.name}"'s SKILL.md is no longer valid.`, 'invalid', 500);
     }
     return truncate(parsed.body, MAX_FILE_READ_BYTES);
+  }
+
+  /**
+   * PA-217: Like `loadSkillBody`, with the exact same `realpath` + `isTrusted`
+   * containment checks, but returns the raw `SKILL.md` including YAML
+   * frontmatter so Page Watch presets can read `speech_mode: single-call | two-stage`.
+   */
+  async loadSkillRaw(id: string): Promise<string> {
+    const live = this.find(id);
+    if (!live) throw new SkillRegistryError(`No such skill: ${id}`, 'not_found', 404);
+    let real: string;
+    try {
+      real = await fsp.realpath(live.dirPath);
+    } catch {
+      throw new SkillRegistryError(`"${live.summary.name}"'s directory no longer exists.`, 'not_found', 404);
+    }
+    if (!this.isTrusted(real)) {
+      throw new SkillRegistryError(`"${live.summary.name}"'s directory is no longer inside a trusted root.`, 'forbidden', 403);
+    }
+    let raw: string;
+    try {
+      raw = await fsp.readFile(path.join(real, 'SKILL.md'), 'utf8');
+    } catch {
+      throw new SkillRegistryError(`"${live.summary.name}"'s SKILL.md could not be read.`, 'not_found', 404);
+    }
+    if (!parseSkillFile(raw)) {
+      throw new SkillRegistryError(`"${live.summary.name}"'s SKILL.md is no longer valid.`, 'invalid', 500);
+    }
+    return truncate(raw, MAX_FILE_READ_BYTES);
   }
 }
 

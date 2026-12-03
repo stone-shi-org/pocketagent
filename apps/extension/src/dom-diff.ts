@@ -13,6 +13,7 @@ export interface SnapshotDiagnostics {
   canvasDetected: boolean;
   virtualizedDetected: boolean;
   redactedCount: number;
+  regionLabel?: string;
 }
 
 export interface PageSnapshot {
@@ -225,6 +226,7 @@ function isEditableElement(el: Element): boolean {
 
 function isHiddenElement(el: Element): boolean {
   if (SKIP_TAGS.has(el.tagName)) return true;
+  if (el.hasAttribute('data-pa-region-picker')) return true;
   if (el.hasAttribute('hidden')) return true;
   if (el.getAttribute('aria-hidden') === 'true') return true;
   if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
@@ -234,6 +236,33 @@ function isHiddenElement(el: Element): boolean {
     }
   }
   return false;
+}
+
+/**
+ * PA-217: Build a short, safe structural descriptor for a picked region element
+ * (tag + `#id` or up to 2 CSS class names — NEVER page text).
+ */
+export function describeRegionElement(el: Element): string {
+  const tag = (el.tagName || 'div').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'div';
+  const id = (el.getAttribute('id') ?? '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+  if (id) return `${tag}#${id}`.slice(0, 80);
+  const testId = (el.getAttribute('data-testid') ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 40);
+  if (testId) return `${tag}[data-testid="${testId}"]`.slice(0, 80);
+  const classAttr = (el.getAttribute('class') ?? '').trim();
+  if (classAttr) {
+    const classes = classAttr
+      .split(/\s+/)
+      .map((c) => c.replace(/[^a-zA-Z0-9_-]/g, ''))
+      .filter((c) => c.length > 0)
+      .slice(0, 2);
+    if (classes.length > 0) {
+      return `${tag}.${classes.join('.')}`.slice(0, 80);
+    }
+  }
+  return tag;
 }
 
 function isBlockCandidate(el: Element): boolean {
@@ -335,21 +364,36 @@ export interface CaptureSnapshotOptions {
   frameKeyPrefix?: string;
   /** Suppress live typing-indicator status banners (`role="status"`). */
   suppressStatusTypingNoise?: boolean;
+  /** PA-217: Optional picked region root element — limits snapshot strictly to this subtree. */
+  rootElement?: Element | null;
+  /** PA-217: Optional safe structural descriptor for the picked region (e.g. `section#feed`). */
+  regionLabel?: string | null;
 }
 
-/** Captures a block-level visible text snapshot of `doc` (defaults to `document`). */
+/** Captures a block-level visible text snapshot of `doc` (or a picked `rootElement` subtree). */
 export function captureDomSnapshot(
   doc: Document,
   keyAssigner: StableKeyAssigner,
   now: number = Date.now(),
   options: CaptureSnapshotOptions = {},
 ): PageSnapshot {
-  const root = doc.body ?? doc.documentElement;
+  const hasExplicitRoot = options.rootElement !== undefined && options.rootElement !== null;
+  const explicitDisconnected =
+    hasExplicitRoot &&
+    'isConnected' in options.rootElement! &&
+    options.rootElement!.isConnected === false;
+  const root = hasExplicitRoot
+    ? explicitDisconnected
+      ? null
+      : options.rootElement!
+    : (doc.body ?? doc.documentElement);
   const blocks: PageBlock[] = [];
   const usedKeys = new Set<string>();
   const state = { redactedCount: 0 };
   const activeElement = doc.activeElement;
   const keyPrefix = options.frameKeyPrefix ?? '';
+  const regionLabel =
+    options.regionLabel ?? (hasExplicitRoot ? describeRegionElement(options.rootElement!) : undefined);
 
   let canvasDetected = false;
   let virtualizedDetected = false;
@@ -357,11 +401,11 @@ export function captureDomSnapshot(
   if (root) {
     // Detect canvas-rendered documents (e.g. Google Docs `.kix-canvas-tile-content`
     // or large <canvas> elements dominating viewport area).
-    const canvases = root.querySelectorAll('canvas');
+    const canvases = typeof root.querySelectorAll === 'function' ? root.querySelectorAll('canvas') : [];
     for (const c of Array.from(canvases)) {
-      const rect = c.getBoundingClientRect();
+      const rect = typeof c.getBoundingClientRect === 'function' ? c.getBoundingClientRect() : { width: 0, height: 0 };
       if (
-        c.classList.contains('kix-canvas-tile-content') ||
+        c.classList?.contains('kix-canvas-tile-content') ||
         rect.width * rect.height >= 120_000 ||
         (c.width >= 400 && c.height >= 300)
       ) {
@@ -372,9 +416,10 @@ export function captureDomSnapshot(
 
     // Detect virtualised editors/lists (Monaco, CodeMirror viewport, react-window).
     if (
-      root.querySelector('.monaco-editor .view-lines') ||
-      root.querySelector('[data-virtualized="true"]') ||
-      root.querySelector('.ReactVirtualized__Grid')
+      typeof root.querySelector === 'function' &&
+      (root.querySelector('.monaco-editor .view-lines') ||
+        root.querySelector('[data-virtualized="true"]') ||
+        root.querySelector('.ReactVirtualized__Grid'))
     ) {
       virtualizedDetected = true;
     }
@@ -429,6 +474,7 @@ export function captureDomSnapshot(
       canvasDetected,
       virtualizedDetected,
       redactedCount: state.redactedCount,
+      ...(regionLabel ? { regionLabel } : {}),
     },
   };
 }
@@ -438,6 +484,10 @@ export interface DomWatchOptions extends SnapshotDiffOptions {
   tabId?: number;
   /** Optional prefix applied to every block key (for `all_frames` iframes). */
   frameKeyPrefix?: string;
+  /** PA-217: Optional initial picked region root element. */
+  rootElement?: Element | null;
+  /** PA-217: Optional safe structural descriptor for the picked region. */
+  regionLabel?: string | null;
   /**
    * When true, the initial `start()` snapshot and any explicit `rebaseline()`
    * emit `baseline: true` so the server updates telemetry without extracting
@@ -458,15 +508,67 @@ export class DomWatchObserver {
   private observer: MutationObserver | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private seq = 0;
+  private rootElement: Element | null;
+  private regionLabel: string | null;
+  private started = false;
 
   constructor(
     private readonly doc: Document,
     private readonly opts: DomWatchOptions,
-  ) {}
+  ) {
+    this.rootElement = opts.rootElement ?? null;
+    this.regionLabel =
+      opts.regionLabel ?? (this.rootElement ? describeRegionElement(this.rootElement) : null);
+  }
+
+  getRootElement(): Element | null {
+    return this.rootElement;
+  }
+
+  getRegionLabel(): string | null {
+    return this.regionLabel;
+  }
 
   start(): PageSnapshot {
+    this.started = true;
     const initial = this.captureAndEmit(this.opts.emitBaselineFlag === true);
-    const target = this.doc.body ?? this.doc.documentElement;
+    this.attachObserver();
+    return initial;
+  }
+
+  stop(): void {
+    this.started = false;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.observer?.disconnect();
+    this.observer = null;
+  }
+
+  /**
+   * PA-217: Limit watching to a picked DOM subtree (or pass `null` to return
+   * to full-document watching). Re-attaches the MutationObserver to the new
+   * root and emits a fresh baseline snapshot for that subtree.
+   */
+  setRootElement(el: Element | null, regionLabel?: string | null): PageSnapshot {
+    this.rootElement = el;
+    this.regionLabel = el ? (regionLabel ?? describeRegionElement(el)) : null;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.prevSnapshot = null;
+    if (this.started) {
+      this.attachObserver();
+    }
+    return this.captureAndEmit(true);
+  }
+
+  private attachObserver(): void {
+    this.observer?.disconnect();
+    this.observer = null;
+    const target = this.rootElement ?? this.doc.body ?? this.doc.documentElement;
     if (target && typeof MutationObserver !== 'undefined') {
       this.observer = new MutationObserver(() => {
         this.scheduleCapture();
@@ -480,16 +582,6 @@ export class DomWatchObserver {
         characterData: true,
       });
     }
-    return initial;
-  }
-
-  stop(): void {
-    if (this.timer !== null) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    this.observer?.disconnect();
-    this.observer = null;
   }
 
   /**
@@ -526,6 +618,8 @@ export class DomWatchObserver {
     const next = captureDomSnapshot(this.doc, this.keys, Date.now(), {
       frameKeyPrefix: this.opts.frameKeyPrefix,
       suppressStatusTypingNoise: this.opts.suppressVolatileClockUpdates === true,
+      ...(this.rootElement ? { rootElement: this.rootElement } : {}),
+      ...(this.regionLabel ? { regionLabel: this.regionLabel } : {}),
     });
     const diff = diffSnapshots(this.prevSnapshot, next, {
       suppressVolatileClockUpdates: this.opts.suppressVolatileClockUpdates,
@@ -557,6 +651,7 @@ export class DomWatchObserver {
           canvasDetected: next.diagnostics.canvasDetected,
           virtualizedDetected: next.diagnostics.virtualizedDetected,
           redactedCount: next.diagnostics.redactedCount,
+          ...(next.diagnostics.regionLabel ? { regionLabel: next.diagnostics.regionLabel } : {}),
         },
       };
       this.opts.onDelta(delta, diff);

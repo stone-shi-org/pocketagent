@@ -2,23 +2,39 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AUTH_COOKIE_NAME,
   CreatePageWatchPairingCodeRequest,
+  CreatePageWatchPresetRequest,
   CreatePageWatchRequest,
   ExchangePageWatchPairingCodeRequest,
   LIMITS,
+  ManualPageWatchQuestionRequest,
   PageDelta,
   PageWatchAudioUploadRequest,
+  PinPageWatchQuestionRequest,
+  UpdatePageWatchPresetRequest,
   judgeUtterance,
   type CreatePageWatchPairingCodeResponse,
   type CreatePageWatchResponse,
   type ExchangePageWatchPairingCodeResponse,
+  type ManualPageWatchQuestionResponse,
   type PageWatchAudioUploadResponse,
   type PageWatchConfigResponse,
   type PageWatchListResponse,
+  type PageWatchPresetListResponse,
+  type PageWatchPresetResponse,
+  type PageWatchQuestionActionResponse,
+  type PageWatchQuestionListResponse,
   type PageWatchTokenListResponse,
   type PostPageWatchDeltaResponse,
 } from '@pocketagent/protocol';
 import { resolveSpeakerForSource } from '../page-watch/fence.js';
+import {
+  createGlobalPreset,
+  deleteGlobalPreset,
+  listPresetDetailsForWorkspace,
+  updateGlobalPreset,
+} from '../page-watch/presets.js';
 import { PageWatchError } from '../page-watch/service.js';
+import { SkillRegistryError } from '../planner/skills.js';
 import { auditConfigChange } from './shared.js';
 import { transcribeVoiceAudioInput } from './voice.js';
 
@@ -44,7 +60,7 @@ import { transcribeVoiceAudioInput } from './voice.js';
  *    - `POST /api/page-watch/watches/:id/stop`
  */
 export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
-  const { auth, config, pageWatchTokens, pageWatch } = app.pocket;
+  const { auth, config, pageWatchTokens, pageWatch, plannerWorkspaces, skills } = app.pocket;
 
   // ---- Settings management routes (cookie session) -------------------------
 
@@ -110,6 +126,103 @@ export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
       extensionTokenId: request.params.id,
     });
     return reply.code(204).send();
+  });
+
+  // ---- Settings preset management routes (cookie / operator auth; never pax_) --
+
+  app.get('/api/auth/page-watch/presets', async (request, reply) => {
+    if (request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: { code: 'forbidden', message: 'MCP clients cannot manage Page Watch presets.' },
+      });
+    }
+    const workspaces = plannerWorkspaces.list();
+    const defaultWs = workspaces.find((w) => w.isDefault) ?? workspaces[0] ?? null;
+    const presets = await listPresetDetailsForWorkspace(skills, defaultWs?.id ?? null);
+    const body: PageWatchPresetListResponse = { presets };
+    return reply.send(body);
+  });
+
+  app.post('/api/auth/page-watch/presets', async (request, reply) => {
+    if (request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: { code: 'forbidden', message: 'MCP clients cannot create Page Watch presets.' },
+      });
+    }
+    const parsed = CreatePageWatchPresetRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid Page Watch preset.',
+        },
+      });
+    }
+    try {
+      const preset = await createGlobalPreset(skills, parsed.data);
+      auditConfigChange(request, 'page watch preset created', {
+        slug: preset.slug,
+        speechMode: preset.speechMode,
+      });
+      const body: PageWatchPresetResponse = { preset };
+      return reply.code(201).send(body);
+    } catch (err) {
+      if (err instanceof SkillRegistryError) {
+        return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+      }
+      throw err;
+    }
+  });
+
+  app.put<{ Params: { slug: string } }>('/api/auth/page-watch/presets/:slug', async (request, reply) => {
+    if (request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: { code: 'forbidden', message: 'MCP clients cannot edit Page Watch presets.' },
+      });
+    }
+    const parsed = UpdatePageWatchPresetRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid Page Watch preset.',
+        },
+      });
+    }
+    try {
+      const preset = await updateGlobalPreset(skills, request.params.slug, parsed.data);
+      auditConfigChange(request, 'page watch preset updated', {
+        slug: preset.slug,
+        speechMode: preset.speechMode,
+      });
+      const body: PageWatchPresetResponse = { preset };
+      return reply.send(body);
+    } catch (err) {
+      if (err instanceof SkillRegistryError) {
+        return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+      }
+      throw err;
+    }
+  });
+
+  app.delete<{ Params: { slug: string } }>('/api/auth/page-watch/presets/:slug', async (request, reply) => {
+    if (request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: { code: 'forbidden', message: 'MCP clients cannot delete Page Watch presets.' },
+      });
+    }
+    try {
+      await deleteGlobalPreset(skills, request.params.slug);
+      auditConfigChange(request, 'page watch preset deleted', {
+        slug: request.params.slug,
+      });
+      return reply.code(204).send();
+    } catch (err) {
+      if (err instanceof SkillRegistryError) {
+        return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+      }
+      throw err;
+    }
   });
 
   // ---- Extension pairing exchange (pinned extension Origin + rate limit) ---
@@ -344,6 +457,96 @@ export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
       try {
         const watch = pageWatch.stopWatch(request.params.id);
         return reply.send({ watch });
+      } catch (err) {
+        if (err instanceof PageWatchError) {
+          return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+    },
+  );
+
+  // ---- PA-217: Manual "Answer this" + Pin / Dismiss question routes --------
+
+  app.get<{ Params: { id: string } }>(
+    '/api/page-watch/watches/:id/questions',
+    async (request, reply) => {
+      try {
+        const body: PageWatchQuestionListResponse = pageWatch.listQuestions(request.params.id);
+        return reply.send(body);
+      } catch (err) {
+        if (err instanceof PageWatchError) {
+          return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/page-watch/watches/:id/questions/manual',
+    async (request, reply) => {
+      const parsed = ManualPageWatchQuestionRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Selected text is required.',
+          },
+        });
+      }
+      try {
+        const body: ManualPageWatchQuestionResponse = await pageWatch.submitManualQuestion(
+          request.params.id,
+          parsed.data,
+        );
+        return reply.code(201).send(body);
+      } catch (err) {
+        if (err instanceof PageWatchError) {
+          return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string; questionId: string } }>(
+    '/api/page-watch/watches/:id/questions/:questionId/pin',
+    async (request, reply) => {
+      const parsed = PinPageWatchQuestionRequest.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid pin payload.',
+          },
+        });
+      }
+      try {
+        const body: PageWatchQuestionActionResponse = pageWatch.pinQuestion(
+          request.params.id,
+          request.params.questionId,
+          parsed.data.pinned,
+        );
+        return reply.send(body);
+      } catch (err) {
+        if (err instanceof PageWatchError) {
+          return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string; questionId: string } }>(
+    '/api/page-watch/watches/:id/questions/:questionId/dismiss',
+    async (request, reply) => {
+      try {
+        const body: PageWatchQuestionActionResponse = pageWatch.dismissQuestion(
+          request.params.id,
+          request.params.questionId,
+        );
+        return reply.send(body);
       } catch (err) {
         if (err instanceof PageWatchError) {
           return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });

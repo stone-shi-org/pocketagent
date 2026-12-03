@@ -203,6 +203,7 @@ export interface PageDeltaItem {
   tabId: number;
   url: string;
   title?: string;
+  regionLabel?: string;
   capturedAt?: number;
   added: PageBlock[];
   updated: PageBlock[];
@@ -561,6 +562,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
             tabId: event.tabId,
             url: event.url,
             ...(event.title ? { title: event.title } : {}),
+            ...(event.regionLabel ? { regionLabel: event.regionLabel } : {}),
             ...(event.capturedAt !== undefined ? { capturedAt: event.capturedAt } : {}),
             added: event.added,
             updated: event.updated,

@@ -936,4 +936,46 @@ describe('PA-191 note & selection prompt context parsing', () => {
       text: 'It uses randomized election timeouts.',
     });
   });
+
+  it('preserves multi-tab labels and regionLabel on page_delta events (PA-217)', () => {
+    let state = applyEvent(emptyTranscript(), {
+      kind: 'page_delta',
+      id: 'pd-tab1',
+      source: 'dom',
+      tabId: 101,
+      url: 'https://tab1.example/chat',
+      title: 'Interview Chat',
+      regionLabel: 'section#feed',
+      seq: 1,
+      capturedAt: 1_700_000_003_000,
+      added: [{ key: 'm1', tag: 'p', text: 'What is MVCC?' }],
+      updated: [],
+      removedKeys: [],
+    });
+    state = applyEvent(state, {
+      kind: 'page_delta',
+      id: 'pd-tab2',
+      source: 'dom',
+      tabId: 202,
+      url: 'https://tab2.example/pad',
+      title: 'Coding Whiteboard',
+      seq: 1,
+      capturedAt: 1_700_000_004_000,
+      added: [{ key: 'w1', tag: 'p', text: 'Explain B-trees.' }],
+      updated: [],
+      removedKeys: [],
+    });
+    expect(state.items).toHaveLength(2);
+    expect(state.items[0]).toMatchObject({
+      type: 'page_delta',
+      tabId: 101,
+      title: 'Interview Chat',
+      regionLabel: 'section#feed',
+    });
+    expect(state.items[1]).toMatchObject({
+      type: 'page_delta',
+      tabId: 202,
+      title: 'Coding Whiteboard',
+    });
+  });
 });

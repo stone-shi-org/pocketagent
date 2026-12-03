@@ -975,8 +975,18 @@ export const PAGE_WATCH_DDL = `
     watch_id    TEXT NOT NULL REFERENCES page_watches (id) ON DELETE CASCADE,
     fingerprint TEXT NOT NULL,
     question_id TEXT NOT NULL,
+    state       TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'pinned', 'dismissed')),
     created_at  INTEGER NOT NULL,
+    updated_at  INTEGER,
     PRIMARY KEY (watch_id, fingerprint)
+  );
+  CREATE INDEX IF NOT EXISTS idx_page_watch_seen_questions_qid ON page_watch_seen_questions (watch_id, question_id);
+
+  CREATE TABLE IF NOT EXISTS page_watch_tabs (
+    watch_id    TEXT NOT NULL REFERENCES page_watches (id) ON DELETE CASCADE,
+    tab_id      INTEGER NOT NULL,
+    added_at    INTEGER NOT NULL,
+    PRIMARY KEY (watch_id, tab_id)
   );
 `;
 
@@ -3204,8 +3214,21 @@ export function openDatabase(databasePath: string): Db {
   ) {
     db.exec('ALTER TABLE webhooks ADD COLUMN epic_orchestration_json TEXT');
   }
-  // PA-215, same positional-migration hazard: ensure Page Watch tables exist.
+  // PA-215 / PA-217, same positional-migration hazard: ensure Page Watch tables & columns exist.
   db.exec(PAGE_WATCH_DDL);
+  const seenQuestionCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(page_watch_seen_questions)').all() as { name: string }[]
+    ).map((r) => r.name),
+  );
+  if (seenQuestionCols.size > 0 && !seenQuestionCols.has('state')) {
+    db.exec(
+      `ALTER TABLE page_watch_seen_questions ADD COLUMN state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'pinned', 'dismissed'))`,
+    );
+  }
+  if (seenQuestionCols.size > 0 && !seenQuestionCols.has('updated_at')) {
+    db.exec('ALTER TABLE page_watch_seen_questions ADD COLUMN updated_at INTEGER');
+  }
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;
@@ -3813,12 +3836,21 @@ export interface PageWatchRow {
   stopped_at: number | null;
 }
 
-/** PA-215: sha256 fingerprint of a previously extracted question for a watch. */
+/** PA-215 / PA-217: sha256 fingerprint & pin/dismiss state of a previously extracted question for a watch (zero page text). */
 export interface PageWatchSeenQuestionRow {
   watch_id: string;
   fingerprint: string;
   question_id: string;
+  state: 'active' | 'pinned' | 'dismissed';
   created_at: number;
+  updated_at: number | null;
+}
+
+/** PA-217: integer tab ID contributing to a multi-tab Page Watch session (zero page text). */
+export interface PageWatchTabRow {
+  watch_id: string;
+  tab_id: number;
+  added_at: number;
 }
 
 /** PA-215: one-time seed flag for built-in Page Watch preset skills. */

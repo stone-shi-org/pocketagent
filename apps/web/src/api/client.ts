@@ -34,7 +34,11 @@ import type {
   McpClientTokenListResponse,
   CreatePageWatchPairingCodeRequest,
   CreatePageWatchPairingCodeResponse,
+  CreatePageWatchPresetRequest,
+  PageWatchPresetListResponse,
+  PageWatchPresetResponse,
   PageWatchTokenListResponse,
+  UpdatePageWatchPresetRequest,
   FleetMcpAttachState,
   WebhookRoutingState,
   MeResponse,
@@ -576,6 +580,26 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     revokePageWatchToken: (id: string) =>
       request<void>(`/api/auth/page-watch/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+    /** PA-217: Page Watch custom preset skills (editable in Settings -> Page Watch). */
+    listPageWatchPresets: () => request<PageWatchPresetListResponse>('/api/auth/page-watch/presets'),
+
+    createPageWatchPreset: (body: CreatePageWatchPresetRequest) =>
+      request<PageWatchPresetResponse>('/api/auth/page-watch/presets', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    updatePageWatchPreset: (slug: string, body: UpdatePageWatchPresetRequest) =>
+      request<PageWatchPresetResponse>(`/api/auth/page-watch/presets/${encodeURIComponent(slug)}`, {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      }),
+
+    deletePageWatchPreset: (slug: string) =>
+      request<void>(`/api/auth/page-watch/presets/${encodeURIComponent(slug)}`, {
+        method: 'DELETE',
+      }),
 
     listSessions: () => request<{ sessions: SessionInfo[] }>('/api/sessions'),
 

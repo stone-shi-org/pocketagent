@@ -305,3 +305,151 @@ describe('PageWatchController capture lifecycle & teardown invariants (PA-216)',
     expect(calls.badges.at(-1)).toEqual({ tabId: 7, text: '', color: undefined });
   });
 });
+
+describe('PageWatchController Phase 3: multi-tab, region picker, manual selection & pin/dismiss (PA-217)', () => {
+  it('supports adding a second tab into the same watch, re-baselining both, keeping remaining tab on single tab close, and full teardown on Stop Watch', async () => {
+    const injectedTabs: number[] = [];
+    const { host, calls } = createFakeHost({
+      tabs: [
+        { id: 7, url: 'https://chat.example/room', title: 'Chat Tab' },
+        { id: 8, url: 'https://pad.example/code', title: 'CoderPad Tab' },
+      ],
+    });
+    host.injectContentScript = async (tabId) => {
+      injectedTabs.push(tabId);
+    };
+    const ctrl = new PageWatchController(host);
+
+    const started = await ctrl.startWatch({ tabId: 7 });
+    expect(started.ok).toBe(true);
+    const added = await ctrl.addTabToWatch({ tabId: 8 });
+    expect(added.ok).toBe(true);
+    expect(injectedTabs).toEqual([7, 8]);
+
+    const st = await ctrl.getStatus();
+    expect(st.watchedTabs.map((t) => t.tabId)).toEqual([7, 8]);
+    expect(calls.badges.some((b) => b.tabId === 7 && b.text === 'ON')).toBe(true);
+    expect(calls.badges.some((b) => b.tabId === 8 && b.text === 'ON')).toBe(true);
+
+    // Re-baseline reaches both watched tabs
+    await ctrl.rebaselineWatch();
+    expect(calls.tabMessages.some((m) => m.tabId === 7 && m.message.type === 'CONTENT_REBASELINE')).toBe(true);
+    expect(calls.tabMessages.some((m) => m.tabId === 8 && m.message.type === 'CONTENT_REBASELINE')).toBe(true);
+
+    // Region picker selects and clears per-tab region
+    const pickStart = await ctrl.startRegionPicker(7);
+    expect(pickStart.ok).toBe(true);
+    expect(calls.tabMessages.some((m) => m.tabId === 7 && m.message.type === 'CONTENT_START_REGION_PICKER')).toBe(true);
+    ctrl.handleRegionSelected(7, 'section#feed');
+    expect((await ctrl.getStatus()).watchedTabs.find((t) => t.tabId === 7)?.regionLabel).toBe('section#feed');
+    await ctrl.clearRegion(7);
+    expect((await ctrl.getStatus()).watchedTabs.find((t) => t.tabId === 7)?.regionLabel).toBeNull();
+
+    // Closing tab 8 removes only tab 8 while keeping tab 7 watching the same watch
+    await ctrl.handleTabRemoved(8);
+    const afterClose8 = await ctrl.getStatus();
+    expect(afterClose8.watchId).toBe('watch-1');
+    expect(afterClose8.watchedTabs.map((t) => t.tabId)).toEqual([7]);
+
+    // Closing the last remaining tab (tab 7) stops the whole watch
+    await ctrl.handleTabRemoved(7);
+    const afterClose7 = await ctrl.getStatus();
+    expect(afterClose7.watchId).toBeNull();
+    expect(afterClose7.watchedTabs).toEqual([]);
+  });
+
+  it('submits manual "Answer this" selections and supports pinning/dismissing questions', async () => {
+    const { host, calls } = createFakeHost({
+      fetchHandler: async (url, init) => {
+        if (url.endsWith('/api/page-watch/watches') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              watch: {
+                id: 'watch-1',
+                chatId: 'chat-1',
+                workspaceId: 'ws-1',
+                preset: 'page-watch-interview-practice',
+                status: 'active',
+                tabId: 7,
+                tabIds: [7],
+                createdAt: 1000,
+                lastDeltaAt: null,
+                stoppedAt: null,
+                deltaCount: 0,
+                questionCount: 0,
+              },
+            }),
+            { status: 201, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/questions/manual') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              watchId: 'watch-1',
+              chatId: 'chat-1',
+              question: {
+                id: 'pwq_manual1',
+                text: 'What is Raft log compaction?',
+                source: 'manual',
+                tabId: 7,
+                tabLabel: 'Tab #7 · Mock Interview',
+                state: 'active',
+                pinned: false,
+                dismissed: false,
+                createdAt: 5000,
+                updatedAt: 5000,
+              },
+            }),
+            { status: 201, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/questions/pwq_manual1/pin') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              watchId: 'watch-1',
+              questionId: 'pwq_manual1',
+              state: 'pinned',
+              pinned: true,
+              dismissed: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/questions/pwq_manual1/dismiss') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              watchId: 'watch-1',
+              questionId: 'pwq_manual1',
+              state: 'dismissed',
+              pinned: false,
+              dismissed: true,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    host.readTabSelection = async () => 'What is Raft log compaction?';
+    const ctrl = new PageWatchController(host);
+
+    const ans = await ctrl.answerSelection({});
+    expect(ans.ok).toBe(true);
+    expect(ans.watchId).toBe('watch-1');
+    expect((await ctrl.getStatus()).trackedQuestions).toHaveLength(1);
+    expect(calls.fetches.some((f) => f.url.endsWith('/api/page-watch/watches/watch-1/questions/manual'))).toBe(true);
+
+    // Pin updates tracked question state
+    expect((await ctrl.pinQuestion('pwq_manual1', true)).ok).toBe(true);
+    expect((await ctrl.getStatus()).trackedQuestions[0]?.pinned).toBe(true);
+
+    // Dismiss removes from trackedQuestions and increments dismissedQuestionCount
+    expect((await ctrl.dismissQuestion('pwq_manual1')).ok).toBe(true);
+    const afterDismiss = await ctrl.getStatus();
+    expect(afterDismiss.trackedQuestions).toHaveLength(0);
+    expect(afterDismiss.dismissedQuestionCount).toBe(1);
+  });
+});

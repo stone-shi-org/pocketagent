@@ -2,18 +2,24 @@ import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   PAGE_WATCH_NO_QUESTION_SENTINEL,
+  sanitizeUntrustedText,
   type CreatePageWatchRequest,
   type ExtractedPageQuestion,
+  type ManualPageWatchQuestionRequest,
+  type ManualPageWatchQuestionResponse,
   type PageBlock,
   type PageDelta,
   type PageDeltaEvent,
   type PageWatchConfigResponse,
+  type PageWatchQuestionActionResponse,
+  type PageWatchQuestionListResponse,
   type PageWatchSessionSummary,
   type PageWatchSpeechMode,
+  type PageWatchTrackedQuestion,
   type PostPageWatchDeltaResponse,
 } from '@pocketagent/protocol';
 import type { Config } from '../config/index.js';
-import type { Db, PageWatchRow } from '../db/index.js';
+import type { Db, PageWatchRow, PageWatchSeenQuestionRow } from '../db/index.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import { readPlannerModels } from '../planner/store.js';
 import type { SkillRegistryService } from '../planner/skills.js';
@@ -21,13 +27,17 @@ import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import {
   buildAnswerPrompt,
   buildExtractionMessages,
+  buildManualQuestionPrompt,
   buildSingleCallSpeechPrompt,
+  formatSafeTabDisplayLabel,
   isNearDuplicateQuestion,
   parseExtractedQuestions,
   questionFingerprint,
   questionTokens,
   resolveSpeakerForSource,
   sanitizePageUrlForPrompt,
+  sanitizeRegionLabel,
+  sanitizeTabTitleForPrompt,
   type SpeechContextLine,
 } from './fence.js';
 import { listPresetsForWorkspace, resolvePresetForWorkspace } from './presets.js';
@@ -36,7 +46,7 @@ export class PageWatchError extends Error {
   override readonly name = 'PageWatchError';
   constructor(
     message: string,
-    readonly code: 'not_found' | 'invalid' | 'stopped',
+    readonly code: 'not_found' | 'invalid' | 'stopped' | 'conflict',
     readonly statusCode: number,
   ) {
     super(message);
@@ -57,18 +67,27 @@ export interface PageWatchServiceOptions {
 }
 
 /**
- * PA-215: Page Watch orchestration service.
+ * PA-215 / PA-216 / PA-217: Page Watch orchestration service.
  *
  * A watch is a real Pocket Agent chat:
  * - Creating a watch creates a chat in the chosen Pocket Agent workspace and
  *   marks it in `page_watches`, which restricts that chat to read-only tools
  *   (`PlannerChatService.setPageWatchChatChecker`) and never sets
  *   `skipToolApprovalsEnabled`.
+ * - Several tabs and audio sources can feed one watch; integer tab IDs are
+ *   tracked in `page_watch_tabs` (zero page text in SQLite) and every delta
+ *   carries a sanitized tab label inside its nonce fence and transcript card.
  * - Each non-baseline DOM/speech delta appends a `page_delta` event to the
  *   chat transcript (never persisted to SQLite, never logged), runs Stage-1
- *   fast-model JSON question extraction with `sanitizeUntrustedText` + nonce
- *   fencing, deduplicates against previously seen questions, and dispatches
- *   each new question as a normal Pocket Agent turn on the chat's main model.
+ *   fast-model JSON question extraction (or single-call speech mode) with
+ *   `sanitizeUntrustedText` + nonce fencing, deduplicates against seen and
+ *   dismissed questions, and dispatches each new question as a normal Pocket
+ *   Agent turn on the chat's main model.
+ * - Manual "Answer this" selections bypass Stage-1 extraction while keeping
+ *   full `sanitizeUntrustedText` + per-delivery nonce fencing.
+ * - Pin / dismiss state is persisted as sha256 digests + state in
+ *   `page_watch_seen_questions` (zero page text in SQLite), and dismissed
+ *   questions are never re-extracted.
  * - Page text is NEVER logged: only watch id, chat id, delta byte size, and
  *   item counts ever reach the logger.
  */
@@ -79,6 +98,10 @@ export class PageWatchService {
   private readonly watchChatIds = new Set<string>();
   /** In-memory token sets for fuzzy near-duplicate filtering within a live watch. */
   private readonly seenTokenSetsByWatch = new Map<string, Set<string>[]>();
+  /** In-memory token sets for dismissed questions so near-duplicate rephrasings stay suppressed. */
+  private readonly dismissedTokenSetsByWatch = new Map<string, Set<string>[]>();
+  /** In-memory tracked question cards for the live side panel (never stored in SQLite). */
+  private readonly trackedQuestionsByWatch = new Map<string, PageWatchTrackedQuestion[]>();
   /** In-memory rolling speech context (last 6 sanitized utterances per watch, never stored in SQLite or logged). */
   private readonly recentSpeechByWatch = new Map<string, SpeechContextLine[]>();
   /** Optional per-watch speech mode override supplied at `createWatch`. */
@@ -133,12 +156,12 @@ export class PageWatchService {
             .all(status)
         : this.opts.db.prepare('SELECT * FROM page_watches ORDER BY created_at DESC LIMIT 50').all()
     ) as PageWatchRow[];
-    return rows.map(summaryOf);
+    return rows.map((row) => this.summaryOf(row));
   }
 
   getWatch(id: string): PageWatchSessionSummary | null {
     const row = this.readWatchRow(id);
-    return row ? summaryOf(row) : null;
+    return row ? this.summaryOf(row) : null;
   }
 
   async createWatch(req: CreatePageWatchRequest, now = Date.now()): Promise<PageWatchSessionSummary> {
@@ -180,6 +203,10 @@ export class PageWatchService {
         now,
       );
 
+    if (typeof req.tabId === 'number' && req.tabId >= 0) {
+      this.recordWatchTab(id, req.tabId, now);
+    }
+
     this.watchChatIds.add(chat.id);
     if (req.speechMode) {
       this.speechModeOverrideByWatch.set(id, req.speechMode);
@@ -190,7 +217,7 @@ export class PageWatchService {
     );
     const created = this.readWatchRow(id);
     if (!created) throw new Error('Just-created page watch could not be read back.');
-    return summaryOf(created);
+    return this.summaryOf(created);
   }
 
   stopWatch(id: string, now = Date.now()): PageWatchSessionSummary {
@@ -215,7 +242,246 @@ export class PageWatchService {
       );
     }
     const updated = this.readWatchRow(id)!;
-    return summaryOf(updated);
+    return this.summaryOf(updated);
+  }
+
+  /**
+   * PA-217: Return live tracked questions for the side panel (pinned first,
+   * then active newest-first; dismissed items excluded and counted separately).
+   */
+  listQuestions(watchId: string): PageWatchQuestionListResponse {
+    const watch = this.readWatchRow(watchId);
+    if (!watch) {
+      throw new PageWatchError('Page watch not found.', 'not_found', 404);
+    }
+
+    const dismissedRow = this.opts.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM page_watch_seen_questions WHERE watch_id = ? AND state = 'dismissed'`)
+      .get(watchId) as { cnt: number };
+
+    const tracked = this.trackedQuestionsByWatch.get(watchId) ?? [];
+    const visible = tracked
+      .filter((q) => !q.dismissed)
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.updatedAt - a.updatedAt;
+      });
+
+    return {
+      watchId,
+      questions: visible,
+      dismissedCount: dismissedRow.cnt,
+    };
+  }
+
+  /**
+   * PA-217: "Answer this" manual question from selected text.
+   * Bypasses Stage-1 extraction completely while enforcing full untrusted-text
+   * sanitization + per-delivery nonce fencing, read-only tools, and zero page
+   * text logging / SQLite storage.
+   */
+  async submitManualQuestion(
+    watchId: string,
+    req: ManualPageWatchQuestionRequest,
+    now = Date.now(),
+  ): Promise<ManualPageWatchQuestionResponse> {
+    const watch = this.readWatchRow(watchId);
+    if (!watch) {
+      throw new PageWatchError('Page watch not found.', 'not_found', 404);
+    }
+    if (watch.status !== 'active') {
+      throw new PageWatchError('Page watch has already stopped.', 'stopped', 409);
+    }
+    if (!this.opts.plannerChats.get(watch.chat_id)) {
+      throw new PageWatchError('Underlying chat no longer exists.', 'not_found', 404);
+    }
+
+    const cleanText = sanitizeUntrustedText(req.text).trim().slice(0, 4000);
+    if (!cleanText) {
+      throw new PageWatchError('Selected text is empty after sanitization.', 'invalid', 400);
+    }
+
+    if (typeof req.tabId === 'number' && req.tabId >= 0) {
+      this.recordWatchTab(watchId, req.tabId, now);
+    }
+
+    const preset = await resolvePresetForWorkspace(this.opts.skills, watch.workspace_id, watch.preset);
+    const questionId = `pwq_${crypto.randomBytes(6).toString('hex')}`;
+    const fp = questionFingerprint(cleanText);
+
+    // Record digest in SQLite (zero page text). An explicit human "Answer this"
+    // gesture intentionally answers the selection even if previously seen.
+    this.opts.db
+      .prepare(
+        `INSERT INTO page_watch_seen_questions (watch_id, fingerprint, question_id, state, created_at, updated_at)
+         VALUES (?, ?, ?, 'active', ?, ?)
+         ON CONFLICT(watch_id, fingerprint) DO UPDATE
+           SET question_id = excluded.question_id,
+               state = 'active',
+               updated_at = excluded.updated_at`,
+      )
+      .run(watchId, fp, questionId, now, now);
+
+    this.opts.db
+      .prepare('UPDATE page_watches SET question_count = question_count + 1, last_delta_at = ? WHERE id = ?')
+      .run(now, watchId);
+
+    const seenTokenSets = this.seenTokenSetsByWatch.get(watchId) ?? [];
+    seenTokenSets.push(questionTokens(cleanText));
+    this.seenTokenSetsByWatch.set(watchId, seenTokenSets);
+
+    const tracked: PageWatchTrackedQuestion = {
+      id: questionId,
+      text: cleanText,
+      source: 'manual',
+      tabId: typeof req.tabId === 'number' ? req.tabId : null,
+      tabLabel:
+        typeof req.tabId === 'number' || req.title || req.url
+          ? formatSafeTabDisplayLabel({ tabId: req.tabId, title: req.title, url: req.url })
+          : null,
+      state: 'active',
+      pinned: false,
+      dismissed: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.upsertTrackedQuestion(watchId, tracked);
+
+    const { prompt } = buildManualQuestionPrompt({
+      selectedText: cleanText,
+      questionId,
+      answerInstructions: preset.answerPrompt,
+      presetName: preset.name,
+      tabId: req.tabId,
+      url: req.url,
+      title: req.title,
+    });
+    this.enqueueAnswerTurn(watchId, watch.chat_id, prompt);
+
+    // Log ONLY safe metadata — never selected text, title, or URL query strings.
+    this.opts.logger.info(
+      {
+        watchId,
+        chatId: watch.chat_id,
+        questionId,
+        tabId: req.tabId ?? null,
+        textBytes: Buffer.byteLength(cleanText, 'utf8'),
+      },
+      'page watch manual question queued',
+    );
+
+    return {
+      ok: true,
+      watchId,
+      chatId: watch.chat_id,
+      question: tracked,
+    };
+  }
+
+  /**
+   * PA-217: Pin or unpin a tracked question in the watch's side panel.
+   */
+  pinQuestion(
+    watchId: string,
+    questionId: string,
+    pinned: boolean,
+    now = Date.now(),
+  ): PageWatchQuestionActionResponse {
+    const watch = this.readWatchRow(watchId);
+    if (!watch) {
+      throw new PageWatchError('Page watch not found.', 'not_found', 404);
+    }
+
+    const row = this.opts.db
+      .prepare('SELECT * FROM page_watch_seen_questions WHERE watch_id = ? AND question_id = ?')
+      .get(watchId, questionId) as PageWatchSeenQuestionRow | undefined;
+    if (!row) {
+      throw new PageWatchError('Question not found for this watch.', 'not_found', 404);
+    }
+    if (row.state === 'dismissed') {
+      throw new PageWatchError('Cannot pin a dismissed question.', 'conflict', 409);
+    }
+
+    const nextState: 'active' | 'pinned' = pinned ? 'pinned' : 'active';
+    this.opts.db
+      .prepare(
+        'UPDATE page_watch_seen_questions SET state = ?, updated_at = ? WHERE watch_id = ? AND question_id = ?',
+      )
+      .run(nextState, now, watchId, questionId);
+
+    const list = this.trackedQuestionsByWatch.get(watchId);
+    if (list) {
+      const item = list.find((q) => q.id === questionId);
+      if (item) {
+        item.state = nextState;
+        item.pinned = pinned;
+        item.updatedAt = now;
+      }
+    }
+
+    this.opts.logger.info({ watchId, questionId, pinned }, 'page watch question pin updated');
+    return {
+      ok: true,
+      watchId,
+      questionId,
+      state: nextState,
+      pinned,
+      dismissed: false,
+    };
+  }
+
+  /**
+   * PA-217: Dismiss a question in the watch's side panel. Dismissed questions
+   * are marked `state = 'dismissed'` in `page_watch_seen_questions` (sha256
+   * digest only) and added to the in-memory dismissed token set so neither exact
+   * repeats nor near-duplicate rephrasings are ever re-extracted.
+   */
+  dismissQuestion(
+    watchId: string,
+    questionId: string,
+    now = Date.now(),
+  ): PageWatchQuestionActionResponse {
+    const watch = this.readWatchRow(watchId);
+    if (!watch) {
+      throw new PageWatchError('Page watch not found.', 'not_found', 404);
+    }
+
+    const row = this.opts.db
+      .prepare('SELECT * FROM page_watch_seen_questions WHERE watch_id = ? AND question_id = ?')
+      .get(watchId, questionId) as PageWatchSeenQuestionRow | undefined;
+    if (!row) {
+      throw new PageWatchError('Question not found for this watch.', 'not_found', 404);
+    }
+
+    this.opts.db
+      .prepare(
+        `UPDATE page_watch_seen_questions SET state = 'dismissed', updated_at = ? WHERE watch_id = ? AND question_id = ?`,
+      )
+      .run(now, watchId, questionId);
+
+    const list = this.trackedQuestionsByWatch.get(watchId);
+    if (list) {
+      const item = list.find((q) => q.id === questionId);
+      if (item) {
+        item.state = 'dismissed';
+        item.pinned = false;
+        item.dismissed = true;
+        item.updatedAt = now;
+        const dismissedTokens = this.dismissedTokenSetsByWatch.get(watchId) ?? [];
+        dismissedTokens.push(questionTokens(item.text));
+        this.dismissedTokenSetsByWatch.set(watchId, dismissedTokens);
+      }
+    }
+
+    this.opts.logger.info({ watchId, questionId }, 'page watch question dismissed');
+    return {
+      ok: true,
+      watchId,
+      questionId,
+      state: 'dismissed',
+      pinned: false,
+      dismissed: true,
+    };
   }
 
   /**
@@ -223,9 +489,9 @@ export class PageWatchService {
    * - Never logs page text (counts/sizes/ids only)
    * - Baseline snapshots update telemetry without running LLM extraction
    * - Non-baseline deltas append a `page_delta` card to the chat transcript,
-   *   extract questions via the fast model + preset extraction prompt,
-   *   deduplicate against seen questions, and enqueue one normal chat turn per
-   *   new question.
+   *   extract questions via the fast model + preset extraction prompt (or run
+   *   single-call speech mode), deduplicate against seen and dismissed
+   *   questions, and enqueue one normal chat turn per new question.
    */
   async ingestDelta(
     watchId: string,
@@ -276,6 +542,7 @@ export class PageWatchService {
          WHERE id = ?`,
       )
       .run(now, delta.tabId, watchId);
+    this.recordWatchTab(watchId, delta.tabId, now);
 
     // Baseline / re-baseline captures establish the snapshot without extracting questions.
     if (delta.baseline === true) {
@@ -287,6 +554,7 @@ export class PageWatchService {
         extractedCount: 0,
         dispatchedCount: 0,
         deduplicatedCount: 0,
+        dismissedDedupCount: 0,
         questions: [],
       };
     }
@@ -305,11 +573,19 @@ export class PageWatchService {
         extractedCount: 0,
         dispatchedCount: 0,
         deduplicatedCount: 0,
+        dismissedDedupCount: 0,
         questions: [],
       };
     }
 
     const speaker = resolveSpeakerForSource(delta.source, delta.speaker);
+    const safeTitle = sanitizeTabTitleForPrompt(delta.title);
+    const safeRegion = sanitizeRegionLabel(delta.diagnostics?.regionLabel);
+    const tabLabel = formatSafeTabDisplayLabel({
+      tabId: delta.tabId,
+      title: safeTitle,
+      url: delta.url,
+    });
 
     // Persist `page_delta` into the chat transcript (and notify live observers).
     const pageDeltaEvent: PageDeltaEvent = {
@@ -319,7 +595,8 @@ export class PageWatchService {
       ...(speaker ? { speaker } : {}),
       tabId: delta.tabId,
       url: sanitizePageUrlForPrompt(delta.url),
-      ...(delta.title ? { title: delta.title.slice(0, 200) } : {}),
+      ...(safeTitle ? { title: safeTitle } : {}),
+      ...(safeRegion ? { regionLabel: safeRegion } : {}),
       seq: delta.seq,
       capturedAt: delta.capturedAt,
       added: delta.added,
@@ -340,6 +617,35 @@ export class PageWatchService {
     if (isSpeech && effectiveSpeechMode === 'single-call' && delta.text?.trim()) {
       const speechSource = delta.source as 'tab-audio' | 'mic';
       const resolvedSpeaker = speaker ?? (speechSource === 'mic' ? 'user' : 'other');
+
+      // PA-217: suppress spoken utterances matching a dismissed question before any LLM call.
+      const speechFp = questionFingerprint(delta.text);
+      const existingSpeechRow = this.opts.db
+        .prepare('SELECT state FROM page_watch_seen_questions WHERE watch_id = ? AND fingerprint = ?')
+        .get(watchId, speechFp) as { state: string } | undefined;
+      const dismissedTokenSets = this.dismissedTokenSetsByWatch.get(watchId) ?? [];
+      if (
+        existingSpeechRow?.state === 'dismissed' ||
+        isNearDuplicateQuestion(delta.text, dismissedTokenSets)
+      ) {
+        this.opts.logger.info(
+          { watchId, chatId: watch.chat_id, source: speechSource, speaker: resolvedSpeaker },
+          'page watch single-call speech suppressed (dismissed question)',
+        );
+        return {
+          ok: true,
+          watchId,
+          chatId: watch.chat_id,
+          baseline: false,
+          extractedCount: 0,
+          dispatchedCount: 0,
+          deduplicatedCount: 1,
+          dismissedDedupCount: 1,
+          questions: [],
+          mode: 'single-call',
+        };
+      }
+
       const priorLines = [...(this.recentSpeechByWatch.get(watchId) ?? [])];
 
       const { prompt } = buildSingleCallSpeechPrompt({
@@ -351,6 +657,8 @@ export class PageWatchService {
         answerInstructions: preset.answerPrompt,
         presetName: preset.name,
         url: delta.url,
+        tabId: delta.tabId,
+        title: safeTitle,
       });
 
       const nextLines: SpeechContextLine[] = [
@@ -359,9 +667,36 @@ export class PageWatchService {
       ];
       this.recentSpeechByWatch.set(watchId, nextLines);
 
+      const cleanSpeechText = sanitizeUntrustedText(delta.text).trim().slice(0, 4000);
       this.enqueueAnswerTurn(watchId, watch.chat_id, prompt, {
         suppressIfSentinel: PAGE_WATCH_NO_QUESTION_SENTINEL,
         incrementQuestionOnReply: true,
+        onReplied: () => {
+          if (!cleanSpeechText) return;
+          const qId = `pwq_${crypto.randomBytes(6).toString('hex')}`;
+          const ts = Date.now();
+          this.opts.db
+            .prepare(
+              `INSERT OR IGNORE INTO page_watch_seen_questions (watch_id, fingerprint, question_id, state, created_at, updated_at)
+               VALUES (?, ?, ?, 'active', ?, ?)`,
+            )
+            .run(watchId, speechFp, qId, ts, ts);
+          const seenTokens = this.seenTokenSetsByWatch.get(watchId) ?? [];
+          seenTokens.push(questionTokens(cleanSpeechText));
+          this.seenTokenSetsByWatch.set(watchId, seenTokens);
+          this.upsertTrackedQuestion(watchId, {
+            id: qId,
+            text: cleanSpeechText,
+            source: speechSource,
+            tabId: delta.tabId,
+            tabLabel,
+            state: 'active',
+            pinned: false,
+            dismissed: false,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        },
       });
 
       this.opts.logger.info(
@@ -383,6 +718,7 @@ export class PageWatchService {
         extractedCount: 0,
         dispatchedCount: 1,
         deduplicatedCount: 0,
+        dismissedDedupCount: 0,
         questions: [],
         mode: 'single-call',
       };
@@ -420,32 +756,69 @@ export class PageWatchService {
         extractedCount: 0,
         dispatchedCount: 0,
         deduplicatedCount: 0,
+        dismissedDedupCount: 0,
         questions: [],
       };
     }
 
-    // Deduplicate against seen questions (exact sha256 in SQLite + in-memory fuzzy token overlap).
+    // Deduplicate against seen & dismissed questions (exact sha256 in SQLite + in-memory fuzzy token overlap).
     const accepted: ExtractedPageQuestion[] = [];
+    const acceptedTracked: PageWatchTrackedQuestion[] = [];
     let deduplicatedCount = 0;
+    let dismissedDedupCount = 0;
     const seenTokenSets = this.seenTokenSetsByWatch.get(watchId) ?? [];
+    const dismissedTokenSets = this.dismissedTokenSetsByWatch.get(watchId) ?? [];
 
     for (const q of extracted) {
       const fp = questionFingerprint(q.text);
-      const alreadyInDb = this.opts.db
-        .prepare('SELECT 1 AS ok FROM page_watch_seen_questions WHERE watch_id = ? AND fingerprint = ?')
-        .get(watchId, fp) as { ok: number } | undefined;
-      if (alreadyInDb || isNearDuplicateQuestion(q.text, seenTokenSets)) {
+      const existingRow = this.opts.db
+        .prepare('SELECT state FROM page_watch_seen_questions WHERE watch_id = ? AND fingerprint = ?')
+        .get(watchId, fp) as { state: string } | undefined;
+
+      if (existingRow) {
+        deduplicatedCount++;
+        if (existingRow.state === 'dismissed') dismissedDedupCount++;
+        continue;
+      }
+      if (isNearDuplicateQuestion(q.text, dismissedTokenSets)) {
+        deduplicatedCount++;
+        dismissedDedupCount++;
+        continue;
+      }
+      if (isNearDuplicateQuestion(q.text, seenTokenSets)) {
         deduplicatedCount++;
         continue;
       }
+
+      const questionId = `pwq_${crypto.randomBytes(6).toString('hex')}`;
       this.opts.db
         .prepare(
-          `INSERT OR IGNORE INTO page_watch_seen_questions (watch_id, fingerprint, question_id, created_at)
-           VALUES (?, ?, ?, ?)`,
+          `INSERT OR IGNORE INTO page_watch_seen_questions (watch_id, fingerprint, question_id, state, created_at, updated_at)
+           VALUES (?, ?, ?, 'active', ?, ?)`,
         )
-        .run(watchId, fp, q.id, now);
+        .run(watchId, fp, questionId, now, now);
       seenTokenSets.push(questionTokens(q.text));
-      accepted.push(q);
+
+      const stamped: ExtractedPageQuestion = {
+        ...q,
+        id: questionId,
+      };
+      accepted.push(stamped);
+
+      const tracked: PageWatchTrackedQuestion = {
+        id: questionId,
+        text: stamped.text,
+        source: delta.source,
+        tabId: delta.tabId,
+        tabLabel,
+        state: 'active',
+        pinned: false,
+        dismissed: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.upsertTrackedQuestion(watchId, tracked);
+      acceptedTracked.push(tracked);
     }
     this.seenTokenSetsByWatch.set(watchId, seenTokenSets);
 
@@ -476,6 +849,9 @@ export class PageWatchService {
           presetName: preset.name,
           source: delta.source,
           url: delta.url,
+          tabId: delta.tabId,
+          title: safeTitle,
+          regionLabel: safeRegion,
         });
         this.enqueueAnswerTurn(watchId, watch.chat_id, prompt);
       }
@@ -487,6 +863,7 @@ export class PageWatchService {
         chatId: watch.chat_id,
         extractedCount: extracted.length,
         deduplicatedCount,
+        dismissedDedupCount,
         dispatchedCount: accepted.length,
       },
       'page watch delta processed',
@@ -500,7 +877,9 @@ export class PageWatchService {
       extractedCount: extracted.length,
       dispatchedCount: accepted.length,
       deduplicatedCount,
+      dismissedDedupCount,
       questions: accepted,
+      trackedQuestions: acceptedTracked,
       mode: 'two-stage',
     };
   }
@@ -518,6 +897,36 @@ export class PageWatchService {
     this.stopped = true;
   }
 
+  private upsertTrackedQuestion(watchId: string, item: PageWatchTrackedQuestion): void {
+    const list = this.trackedQuestionsByWatch.get(watchId) ?? [];
+    const idx = list.findIndex((q) => q.id === item.id);
+    if (idx >= 0) {
+      list[idx] = item;
+    } else {
+      list.push(item);
+      // Bound in-memory question list per watch to 200 entries (evict oldest unpinned first).
+      if (list.length > 200) {
+        const unpinnedIdx = list.findIndex((q) => !q.pinned);
+        list.splice(unpinnedIdx >= 0 ? unpinnedIdx : 0, 1);
+      }
+    }
+    this.trackedQuestionsByWatch.set(watchId, list);
+  }
+
+  private recordWatchTab(watchId: string, tabId: number, now: number): void {
+    if (!Number.isInteger(tabId) || tabId < 0) return;
+    this.opts.db
+      .prepare('INSERT OR IGNORE INTO page_watch_tabs (watch_id, tab_id, added_at) VALUES (?, ?, ?)')
+      .run(watchId, tabId, now);
+  }
+
+  private readWatchTabIds(watchId: string): number[] {
+    const rows = this.opts.db
+      .prepare('SELECT tab_id FROM page_watch_tabs WHERE watch_id = ? ORDER BY added_at ASC, tab_id ASC')
+      .all(watchId) as Array<{ tab_id: number }>;
+    return rows.map((r) => r.tab_id);
+  }
+
   /**
    * Serializes answer turns per watch so each extracted question becomes its
    * own normal Pocket Agent turn (`user_prompt` -> streamed `text_delta` ->
@@ -528,7 +937,11 @@ export class PageWatchService {
     watchId: string,
     chatId: string,
     prompt: string,
-    turnOpts: { suppressIfSentinel?: string; incrementQuestionOnReply?: boolean } = {},
+    turnOpts: {
+      suppressIfSentinel?: string;
+      incrementQuestionOnReply?: boolean;
+      onReplied?: () => void;
+    } = {},
   ): void {
     const prev = this.dispatchChains.get(watchId) ?? Promise.resolve();
     const next = prev
@@ -571,6 +984,9 @@ export class PageWatchService {
               .prepare('UPDATE page_watches SET question_count = question_count + 1 WHERE id = ?')
               .run(watchId);
           }
+          if (!suppressed && sawTurnEvent && turnOpts.onReplied) {
+            turnOpts.onReplied();
+          }
           if (suppressed) {
             this.opts.logger.info(
               { watchId, chatId, sentinel: turnOpts.suppressIfSentinel },
@@ -599,20 +1015,25 @@ export class PageWatchService {
       | undefined;
     return row ?? null;
   }
-}
 
-function summaryOf(row: PageWatchRow): PageWatchSessionSummary {
-  return {
-    id: row.id,
-    chatId: row.chat_id,
-    workspaceId: row.workspace_id,
-    preset: row.preset,
-    status: row.status,
-    tabId: row.tab_id,
-    createdAt: row.created_at,
-    lastDeltaAt: row.last_delta_at,
-    stoppedAt: row.stopped_at,
-    deltaCount: row.delta_count,
-    questionCount: row.question_count,
-  };
+  private summaryOf(row: PageWatchRow): PageWatchSessionSummary {
+    const tabIds = this.readWatchTabIds(row.id);
+    if (tabIds.length === 0 && row.tab_id !== null) {
+      tabIds.push(row.tab_id);
+    }
+    return {
+      id: row.id,
+      chatId: row.chat_id,
+      workspaceId: row.workspace_id,
+      preset: row.preset,
+      status: row.status,
+      tabId: row.tab_id,
+      tabIds,
+      createdAt: row.created_at,
+      lastDeltaAt: row.last_delta_at,
+      stoppedAt: row.stopped_at,
+      deltaCount: row.delta_count,
+      questionCount: row.question_count,
+    };
+  }
 }

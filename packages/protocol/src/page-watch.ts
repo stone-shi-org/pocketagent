@@ -19,6 +19,14 @@ export const PAGE_WATCH_TOKEN_PREFIX_LENGTH = PAGE_WATCH_TOKEN_SCHEME_PREFIX.len
 export const PAGE_WATCH_PRESET_INTERVIEW_SLUG = 'page-watch-interview-practice';
 export const PAGE_WATCH_PRESET_GENERAL_QA_SLUG = 'page-watch-general-qa';
 
+/** PA-217: Page Watch preset validation limits (shared across server & web UI). */
+export const PAGE_WATCH_PRESET_MAX_NAME_CHARS = 80;
+export const PAGE_WATCH_PRESET_MAX_DESCRIPTION_CHARS = 400;
+export const PAGE_WATCH_PRESET_MIN_SECTION_CHARS = 10;
+export const PAGE_WATCH_PRESET_MAX_SECTION_CHARS = 8_000;
+export const PAGE_WATCH_PRESET_MAX_BODY_CHARS = 20_000;
+export const PAGE_WATCH_PRESET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
 /**
  * PA-214 / PA-216: exact sentinel returned by single-call speech mode when an
  * utterance contains banter/acknowledgement/non-question and should produce no
@@ -64,6 +72,8 @@ export const PageDelta = z.object({
       canvasDetected: z.boolean().optional(),
       virtualizedDetected: z.boolean().optional(),
       redactedCount: z.number().int().nonnegative().optional(),
+      /** PA-217: safe structural descriptor (tag + id/class) when watching a picked region subtree. */
+      regionLabel: z.string().max(128).optional(),
     })
     .optional(),
 });
@@ -136,6 +146,44 @@ export const PageWatchPresetSummary = z.object({
 });
 export type PageWatchPresetSummary = z.infer<typeof PageWatchPresetSummary>;
 
+/** PA-217: full editable preset detail returned to Settings -> Page Watch. */
+export const PageWatchPresetDetail = PageWatchPresetSummary.extend({
+  extractionPrompt: z.string(),
+  answerPrompt: z.string(),
+  builtIn: z.boolean(),
+  source: z.string(),
+});
+export type PageWatchPresetDetail = z.infer<typeof PageWatchPresetDetail>;
+
+export const PageWatchPresetListResponse = z.object({
+  presets: z.array(PageWatchPresetDetail),
+});
+export type PageWatchPresetListResponse = z.infer<typeof PageWatchPresetListResponse>;
+
+export const CreatePageWatchPresetRequest = z.object({
+  slug: z.string().trim().max(64).optional(),
+  name: z.string().trim().min(1).max(PAGE_WATCH_PRESET_MAX_NAME_CHARS),
+  description: z.string().trim().min(1).max(PAGE_WATCH_PRESET_MAX_DESCRIPTION_CHARS),
+  speechMode: PageWatchSpeechMode.default('single-call'),
+  extractionPrompt: z.string().trim().min(PAGE_WATCH_PRESET_MIN_SECTION_CHARS).max(PAGE_WATCH_PRESET_MAX_SECTION_CHARS),
+  answerPrompt: z.string().trim().min(PAGE_WATCH_PRESET_MIN_SECTION_CHARS).max(PAGE_WATCH_PRESET_MAX_SECTION_CHARS),
+});
+export type CreatePageWatchPresetRequest = z.infer<typeof CreatePageWatchPresetRequest>;
+
+export const UpdatePageWatchPresetRequest = z.object({
+  name: z.string().trim().min(1).max(PAGE_WATCH_PRESET_MAX_NAME_CHARS),
+  description: z.string().trim().min(1).max(PAGE_WATCH_PRESET_MAX_DESCRIPTION_CHARS),
+  speechMode: PageWatchSpeechMode.default('single-call'),
+  extractionPrompt: z.string().trim().min(PAGE_WATCH_PRESET_MIN_SECTION_CHARS).max(PAGE_WATCH_PRESET_MAX_SECTION_CHARS),
+  answerPrompt: z.string().trim().min(PAGE_WATCH_PRESET_MIN_SECTION_CHARS).max(PAGE_WATCH_PRESET_MAX_SECTION_CHARS),
+});
+export type UpdatePageWatchPresetRequest = z.infer<typeof UpdatePageWatchPresetRequest>;
+
+export const PageWatchPresetResponse = z.object({
+  preset: PageWatchPresetDetail,
+});
+export type PageWatchPresetResponse = z.infer<typeof PageWatchPresetResponse>;
+
 export const PageWatchAgentSummary = z.object({
   id: z.string(),
   name: z.string(),
@@ -152,6 +200,8 @@ export const PageWatchSessionSummary = z.object({
   preset: z.string(),
   status: PageWatchStatus,
   tabId: z.number().int().nonnegative().nullable(),
+  /** PA-217: all tab IDs that have fed deltas into this watch (integers only; zero page text in SQLite). */
+  tabIds: z.array(z.number().int().nonnegative()).default([]),
   createdAt: z.number().int(),
   lastDeltaAt: z.number().int().nullable(),
   stoppedAt: z.number().int().nullable(),
@@ -197,6 +247,66 @@ export const ExtractedPageQuestion = z.object({
 });
 export type ExtractedPageQuestion = z.infer<typeof ExtractedPageQuestion>;
 
+export const PageWatchQuestionState = z.enum(['active', 'pinned', 'dismissed']);
+export type PageWatchQuestionState = z.infer<typeof PageWatchQuestionState>;
+
+export const PageWatchQuestionSource = z.enum(['dom', 'tab-audio', 'mic', 'manual']);
+export type PageWatchQuestionSource = z.infer<typeof PageWatchQuestionSource>;
+
+/** PA-217: live tracked question entry returned to the extension side panel for pin/dismiss. */
+export const PageWatchTrackedQuestion = z.object({
+  id: z.string().min(1).max(128),
+  text: z.string().min(1).max(4000),
+  source: PageWatchQuestionSource,
+  tabId: z.number().int().nonnegative().nullable(),
+  tabLabel: z.string().max(256).nullable(),
+  state: PageWatchQuestionState,
+  pinned: z.boolean(),
+  dismissed: z.boolean(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type PageWatchTrackedQuestion = z.infer<typeof PageWatchTrackedQuestion>;
+
+export const PageWatchQuestionListResponse = z.object({
+  watchId: z.string(),
+  questions: z.array(PageWatchTrackedQuestion),
+  dismissedCount: z.number().int().nonnegative(),
+});
+export type PageWatchQuestionListResponse = z.infer<typeof PageWatchQuestionListResponse>;
+
+/** PA-217: "Answer this" manual question from selected text (bypasses Stage-1 extraction). */
+export const ManualPageWatchQuestionRequest = z.object({
+  text: z.string().trim().min(1).max(4000),
+  tabId: z.number().int().nonnegative().optional(),
+  url: z.string().max(4096).optional(),
+  title: z.string().max(512).optional(),
+});
+export type ManualPageWatchQuestionRequest = z.infer<typeof ManualPageWatchQuestionRequest>;
+
+export const ManualPageWatchQuestionResponse = z.object({
+  ok: z.literal(true),
+  watchId: z.string(),
+  chatId: z.string(),
+  question: PageWatchTrackedQuestion,
+});
+export type ManualPageWatchQuestionResponse = z.infer<typeof ManualPageWatchQuestionResponse>;
+
+export const PinPageWatchQuestionRequest = z.object({
+  pinned: z.boolean().default(true),
+});
+export type PinPageWatchQuestionRequest = z.infer<typeof PinPageWatchQuestionRequest>;
+
+export const PageWatchQuestionActionResponse = z.object({
+  ok: z.literal(true),
+  watchId: z.string(),
+  questionId: z.string(),
+  state: PageWatchQuestionState,
+  pinned: z.boolean(),
+  dismissed: z.boolean(),
+});
+export type PageWatchQuestionActionResponse = z.infer<typeof PageWatchQuestionActionResponse>;
+
 export const PostPageWatchDeltaResponse = z.object({
   ok: z.literal(true),
   watchId: z.string(),
@@ -205,7 +315,9 @@ export const PostPageWatchDeltaResponse = z.object({
   extractedCount: z.number().int().nonnegative(),
   dispatchedCount: z.number().int().nonnegative(),
   deduplicatedCount: z.number().int().nonnegative(),
+  dismissedDedupCount: z.number().int().nonnegative().optional(),
   questions: z.array(ExtractedPageQuestion),
+  trackedQuestions: z.array(PageWatchTrackedQuestion).optional(),
   mode: PageWatchSpeechMode.optional(),
 });
 export type PostPageWatchDeltaResponse = z.infer<typeof PostPageWatchDeltaResponse>;
