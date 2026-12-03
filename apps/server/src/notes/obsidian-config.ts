@@ -4,6 +4,7 @@ import {
   CALENDAR_WEEK_START_OPTIONS,
   DEFAULT_OBSIDIAN_CALENDAR_PLUGIN_CONFIG,
   DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG,
+  DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG,
   DEFAULT_WEEKLY_NOTE_FORMAT,
   type CalendarWeekStart,
   type DayPlannerEventFormat,
@@ -11,6 +12,7 @@ import {
   type ObsidianCalendarPluginConfig,
   type ObsidianDailyNotesConfig,
   type ObsidianDayPlannerConfig,
+  type ObsidianExcalidrawConfig,
   type ObsidianNewFileLocation,
   type ObsidianVaultConfig,
 } from '@pocketagent/protocol';
@@ -24,6 +26,8 @@ import { isContained } from '../workspaces/index.js';
  */
 
 const MAX_OBSIDIAN_JSON_BYTES = 64 * 1024;
+/** Excalidraw's `data.json` can embed stencil libraries and custom pens (often > 64 KiB). */
+const MAX_EXCALIDRAW_DATA_JSON_BYTES = 2 * 1024 * 1024;
 
 export const DEFAULT_OBSIDIAN_VAULT_CONFIG: ObsidianVaultConfig = {
   newFileLocation: 'root',
@@ -105,7 +109,11 @@ function sanitizeAttachmentFolder(raw: unknown): string {
   return relativeToCurrent ? `./${parts.join('/')}` : parts.join('/');
 }
 
-function readObsidianJsonFile(vaultRealPath: string, ...relSegments: string[]): Record<string, unknown> | null {
+function readObsidianJsonFileWithLimit(
+  vaultRealPath: string,
+  maxBytes: number,
+  ...relSegments: string[]
+): Record<string, unknown> | null {
   const obsidianDir = path.join(vaultRealPath, '.obsidian');
   let obsidianReal: string;
   try {
@@ -140,7 +148,7 @@ function readObsidianJsonFile(vaultRealPath: string, ...relSegments: string[]): 
   }
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_OBSIDIAN_JSON_BYTES) {
+    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) {
       return null;
     }
     const buf = Buffer.allocUnsafe(stat.size);
@@ -153,6 +161,10 @@ function readObsidianJsonFile(vaultRealPath: string, ...relSegments: string[]): 
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function readObsidianJsonFile(vaultRealPath: string, ...relSegments: string[]): Record<string, unknown> | null {
+  return readObsidianJsonFileWithLimit(vaultRealPath, MAX_OBSIDIAN_JSON_BYTES, ...relSegments);
 }
 
 function parseNewFileLocation(raw: unknown): ObsidianNewFileLocation {
@@ -321,5 +333,68 @@ export function readObsidianDayPlannerConfig(vaultRealPath: string): ObsidianDay
     showCompletedTasks:
       typeof raw.showCompletedTasks === 'boolean' ? raw.showCompletedTasks : true,
     firstDayOfWeek,
+  };
+}
+
+/**
+ * PA-209 (Notes v2 7): Strictly read-only reader for Zsolt Viczian's Excalidraw
+ * plugin v2.29.4 (`.obsidian/plugins/obsidian-excalidraw-plugin/data.json`).
+ *
+ * Defaults match v2.29.4 `src/core/settingsDefaults.ts`:
+ * - `folder`: `"Excalidraw"`
+ * - `drawingFilenamePrefix`: `"Drawing "`
+ * - `drawingFilenameDateTime`: `"YYYY-MM-DD HH.mm.ss"`
+ * - `useExcalidrawExtension`: `true`
+ * - `compress`: `true`
+ * - `compatibilityMode`: `false`
+ */
+export function readObsidianExcalidrawConfig(vaultRealPath: string): ObsidianExcalidrawConfig {
+  const raw = readObsidianJsonFileWithLimit(
+    vaultRealPath,
+    MAX_EXCALIDRAW_DATA_JSON_BYTES,
+    'plugins',
+    'obsidian-excalidraw-plugin',
+    'data.json',
+  );
+  if (!raw) {
+    return { ...DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG };
+  }
+
+  // `folder` can be explicitly `""` (vault root) or a subfolder path.
+  const folder =
+    typeof raw.folder === 'string'
+      ? raw.folder.trim() === '' || raw.folder.trim() === '/'
+        ? ''
+        : sanitizeRelativeFolder(raw.folder) || DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG.folder
+      : DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG.folder;
+
+  // Preserve intentional trailing space in prefix (e.g. `"Drawing "`).
+  const drawingFilenamePrefix =
+    typeof raw.drawingFilenamePrefix === 'string'
+      ? raw.drawingFilenamePrefix.replace(/[\x00-\x1f\x7f/\\]/g, '').slice(0, 80)
+      : DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG.drawingFilenamePrefix;
+
+  const drawingFilenameDateTime =
+    typeof raw.drawingFilenameDateTime === 'string'
+      ? raw.drawingFilenameDateTime.replace(/[\x00-\x1f\x7f/\\]/g, '').slice(0, 80)
+      : DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG.drawingFilenameDateTime;
+
+  return {
+    present: true,
+    folder,
+    drawingFilenamePrefix,
+    drawingFilenameDateTime,
+    useExcalidrawExtension:
+      typeof raw.useExcalidrawExtension === 'boolean'
+        ? raw.useExcalidrawExtension
+        : DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG.useExcalidrawExtension,
+    compress:
+      typeof raw.compress === 'boolean'
+        ? raw.compress
+        : DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG.compress,
+    compatibilityMode:
+      typeof raw.compatibilityMode === 'boolean'
+        ? raw.compatibilityMode
+        : DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG.compatibilityMode,
   };
 }

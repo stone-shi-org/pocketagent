@@ -196,7 +196,13 @@ export function resolveWikilinkTarget(
   const targetNoExt = stripMarkdownExtension(target);
   const targetNoExtLower = targetNoExt.toLowerCase();
   const targetHasSlash = target.includes('/');
-  const targetHasExplicitNonMdExt = Boolean(fileExtension(target)) && !isMarkdownPath(target);
+  // Obsidian Excalidraw files are commonly stored as `Name.excalidraw.md` and
+  // embedded/linked as `![[Name.excalidraw]]`, so `.excalidraw` targets must
+  // match both `.excalidraw` and `.excalidraw.md` files.
+  const targetHasExplicitNonMdExt =
+    Boolean(fileExtension(target)) &&
+    !isMarkdownPath(target) &&
+    !targetLower.endsWith('.excalidraw');
   const sourceDir = sourcePath ? parentDirOf(sourcePath) : '';
 
   const files = entries.filter((e) => !e.isDir);

@@ -85,6 +85,7 @@ import type { SessionManager } from '../sessions/manager.js';
 import { isContained, WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
 import {
   isObsidianPath,
+  readObsidianExcalidrawConfig,
   readObsidianLinkFormat,
   readObsidianVaultConfig,
   readRawObsidianDailyNotesFolder,
@@ -436,6 +437,7 @@ export class NotesVaultService {
     const gitBranch = isRepo ? await readGitBranch(realPath) : null;
     const gitStatus = isRepo ? await this.gitStatus.get(realPath) : null;
     const obsidianConfig = readObsidianVaultConfig(realPath);
+    const excalidrawConfig = readObsidianExcalidrawConfig(realPath);
     if (obsidianConfig.dailyNotes) {
       const rawDailyFolder = readRawObsidianDailyNotesFolder(realPath);
       if (rawDailyFolder && !validateCaptureFolderPath(rawDailyFolder, { allowEmpty: true }).ok) {
@@ -472,6 +474,7 @@ export class NotesVaultService {
       gitBranch,
       gitStatus,
       obsidianConfig,
+      excalidrawConfig,
     };
   }
 

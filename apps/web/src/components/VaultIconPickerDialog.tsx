@@ -7,8 +7,8 @@ import {
   type VaultIconCatalogItem,
   type VaultIconsResponse,
 } from '@pocketagent/protocol';
-import type { ApiClient } from '../api/client.js';
 import { ApiError } from '../api/client.js';
+import { useHostApi } from '../hosts/HostContext.js';
 import {
   ICON_COLOR_SWATCHES,
   loadRecentIcons,
@@ -34,7 +34,6 @@ export interface VaultIconPickerTarget {
 }
 
 interface Props {
-  api: ApiClient;
   vaultId: string;
   target: VaultIconPickerTarget;
   iconsData: VaultIconsResponse | null;
@@ -53,7 +52,6 @@ interface Props {
  * and remove action.
  */
 export function VaultIconPickerDialog({
-  api,
   vaultId,
   target,
   iconsData,
@@ -61,6 +59,7 @@ export function VaultIconPickerDialog({
   onCustomIconsChanged,
   onClose,
 }: Props): JSX.Element {
+  const api = useHostApi();
   const [query, setQuery] = useState('');
   const [activeTab, setActiveTab] = useState<PickerTab>('all');
   const [selectedPackFilter, setSelectedPackFilter] = useState<string>('');

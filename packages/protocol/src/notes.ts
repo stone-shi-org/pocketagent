@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { LIMITS } from './limits.js';
 import { HubHostId } from './hub-registry.js';
 import { ResolvedVaultIcon } from './notes-icons.js';
+import { ObsidianExcalidrawConfig } from './notes-excalidraw.js';
 import { IsoDateString, TaskPriority } from './notes-tasks.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
@@ -258,6 +259,8 @@ export const NoteVaultInfo = z.object({
   gitBranch: z.string().nullable(),
   gitStatus: GitStatus.nullable(),
   obsidianConfig: ObsidianVaultConfig,
+  /** PA-209: Strictly read-only subset of `.obsidian/plugins/obsidian-excalidraw-plugin/data.json`. */
+  excalidrawConfig: ObsidianExcalidrawConfig.optional(),
 });
 export type NoteVaultInfo = z.infer<typeof NoteVaultInfo>;
 

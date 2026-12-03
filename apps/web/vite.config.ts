@@ -1,6 +1,69 @@
 import { execSync } from 'node:child_process';
-import { defineConfig } from 'vite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+
+const require = createRequire(import.meta.url);
+
+/**
+ * PA-209: Self-hosts `@excalidraw/excalidraw`'s font assets at
+ * `/excalidraw-assets/fonts/...` in both dev and production builds so Excalidraw
+ * never reaches out to external CDNs (blocked by `APP_CSP` `font-src 'self' data:`).
+ */
+function excalidrawAssetsPlugin(): Plugin {
+  let fontsSrcDir: string | null = null;
+  try {
+    const entryPath = require.resolve('@excalidraw/excalidraw');
+    const candidate = path.join(path.dirname(entryPath), 'fonts');
+    if (fs.existsSync(candidate)) fontsSrcDir = candidate;
+  } catch {
+    fontsSrcDir = null;
+  }
+
+  let rootDir = process.cwd();
+  let outDir = 'dist';
+  return {
+    name: 'pocketagent-excalidraw-assets',
+    configResolved(cfg) {
+      rootDir = cfg.root;
+      outDir = cfg.build.outDir;
+    },
+    configureServer(server) {
+      if (!fontsSrcDir) return;
+      const srcDir = fontsSrcDir;
+      server.middlewares.use('/excalidraw-assets/fonts', (req, res, next) => {
+        const reqPath = (req.url ?? '').split('?')[0] ?? '';
+        const rel = decodeURIComponent(reqPath).replace(/^\/+/, '');
+        if (!rel || rel.includes('..') || rel.includes('\0')) return next();
+        const abs = path.resolve(srcDir, rel);
+        if (!abs.startsWith(srcDir + path.sep)) return next();
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return next();
+        const ext = path.extname(abs).toLowerCase();
+        const mime =
+          ext === '.woff2'
+            ? 'font/woff2'
+            : ext === '.woff'
+              ? 'font/woff'
+              : ext === '.ttf'
+                ? 'font/ttf'
+                : ext === '.css'
+                  ? 'text/css; charset=utf-8'
+                  : 'application/octet-stream';
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        fs.createReadStream(abs).pipe(res);
+      });
+    },
+    closeBundle() {
+      if (!fontsSrcDir) return;
+      const destDir = path.resolve(rootDir, outDir, 'excalidraw-assets', 'fonts');
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.cpSync(fontsSrcDir, destDir, { recursive: true, force: true });
+    },
+  };
+}
 
 const API_TARGET = process.env.POCKETAGENT_API ?? 'http://127.0.0.1:8787';
 
@@ -50,7 +113,7 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(appVersion()),
     __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
   },
-  plugins: [react()],
+  plugins: [react(), excalidrawAssetsPlugin()],
   server: {
     host: process.env.VITE_HOST ?? '127.0.0.1',
     port: 5173,

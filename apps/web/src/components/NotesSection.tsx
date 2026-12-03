@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'react';
-import type { NoteCaptureResponse, NoteVaultInfo, PlannerWorkspace } from '@pocketagent/protocol';
+import {
+  buildNewExcalidrawPath,
+  createNewExcalidrawContent,
+  type NoteCaptureResponse,
+  type NoteVaultInfo,
+  type PlannerWorkspace,
+} from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import type { HostRecord } from '../hosts/host-status.js';
@@ -11,7 +17,7 @@ import {
 } from '../hosts/tree-pref.js';
 import { describeCaptureSyncOutcome } from '../notes/capture-pref.js';
 import { describeVaultSyncBadge } from '../notes/sync-format.js';
-import { subscribeVaultTagFilter } from '../notes/vault-sidebar-bus.js';
+import { emitVaultTreeChanged, subscribeVaultTagFilter } from '../notes/vault-sidebar-bus.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { CreateVaultDialog } from './CreateVaultDialog.js';
 import { HubNotesSearch } from './HubNotesSearch.js';
@@ -244,6 +250,34 @@ export function NotesSection({
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not update sync pause state.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  /** PA-209: Creates a new Excalidraw drawing in the plugin's configured folder and naming pattern. */
+  const handleNewDrawing = async (vault: NoteVaultInfo): Promise<void> => {
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      let existingPaths: string[] = [];
+      try {
+        const tree = await api.getVaultTree(vault.id);
+        existingPaths = tree.entries.map((e) => e.path);
+      } catch {
+        // Proceed with timestamped filename if tree listing is unavailable.
+      }
+      const relPath = buildNewExcalidrawPath(vault.excalidrawConfig, { existingPaths });
+      const created = await api.createNote(vault.id, {
+        path: relPath,
+        content: createNewExcalidrawContent(vault.excalidrawConfig),
+      });
+      emitVaultTreeChanged({ hostId, vaultId: vault.id });
+      if (inlineVaultExplorer) expandVault(vault.id);
+      onOpenVault(vault.id, created.path);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not create Excalidraw drawing.');
     } finally {
       setBusyId(null);
     }
@@ -546,6 +580,13 @@ export function NotesSection({
                         setOpenMenu(null);
                         setLastCapture(null);
                         setCaptureModal({ open: true, vaultId: vault.id });
+                      }}
+                    />
+                    <MenuItem
+                      label="New drawing"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void handleNewDrawing(vault);
                       }}
                     />
                     {vault.isGitRepo && (

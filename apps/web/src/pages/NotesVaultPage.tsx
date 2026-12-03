@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   CALENDAR_VIRTUAL_PATH,
   chatDotState,
+  createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
   plannerChatDotState,
   spliceFrontmatterIcon,
@@ -111,6 +112,7 @@ import {
 } from '../notes/unsaved-guard.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
 import { useVaultIcons } from '../notes/vault-icons-store.js';
+import { useExcalidrawEmbedHydration } from '../notes/useExcalidrawEmbedHydration.js';
 import { useMermaidHydration } from '../notes/useMermaidHydration.js';
 import {
   emitVaultTagFilter,
@@ -1801,6 +1803,30 @@ export function NotesVaultPage({
     });
   };
 
+  /** PA-209: Creates a new Excalidraw drawing in the plugin's configured encoding and opens it in Drawing view. */
+  const handleCreateDrawing = async (relPath: string): Promise<void> => {
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
+      const created = await api.createNote(vaultId, {
+        path: relPath,
+        content: createNewExcalidrawContent(vault?.excalidrawConfig),
+      });
+      await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+      activePathRef.current = created.path;
+      skipNextLoadPathRef.current = created.path;
+      setDoc(created);
+      setDraft(created.content);
+      draftRef.current = created.content;
+      savedContentRef.current = created.content;
+      versionRef.current = created.version;
+      setConflict(null);
+      setSaveState('saved');
+      setCustomViewBypass(false);
+      setMode('read');
+      onSelectNote(created.path);
+    });
+  };
+
   /** PA-206: Syncs explicit baseVersion saves made by a registered view (e.g. KanbanBoardView) without triggering autosave. */
   const handleCustomViewNoteSaved = useCallback(
     (saved: { content: string; version: string }) => {
@@ -2470,6 +2496,12 @@ export function NotesVaultPage({
   }, [doc, mode, parsedFrontmatter.body, renderNoteMarkdownHtml]);
 
   useMermaidHydration(articleRef, [renderedHtml, mode], { enabled: mode === 'read' });
+  useExcalidrawEmbedHydration(articleRef, [renderedHtml, mode], {
+    enabled: mode === 'read',
+    entries,
+    embeddedNotes,
+    resolveDownloadUrl: resolveVaultDownloadUrl,
+  });
 
   // PA-204: Extract outline headings immediately when opening/switching notes, and debounce live while typing.
   useEffect(() => {
@@ -3361,6 +3393,8 @@ export function NotesVaultPage({
                     onSelectFile={(p) => void handleNavigateFile(p)}
                     onCreateNote={(p) => handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`)}
                     onCreateBoard={handleCreateBoard}
+                    onCreateDrawing={handleCreateDrawing}
+                    excalidrawConfig={vault.excalidrawConfig}
                     onCreateFolder={handleCreateFolder}
                     onPreviewRename={handlePreviewRename}
                     onRenameEntry={handleRenameEntry}
@@ -3959,7 +3993,6 @@ export function NotesVaultPage({
 
       {iconPickerTarget && (
         <VaultIconPickerDialog
-          api={api}
           vaultId={vaultId}
           target={iconPickerTarget}
           iconsData={iconsData}

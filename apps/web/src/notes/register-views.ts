@@ -1,5 +1,7 @@
 import {
   CALENDAR_VIRTUAL_PATH,
+  EXCALIDRAW_EXTENSIONS,
+  EXCALIDRAW_FRONTMATTER_KEY,
   KANBAN_FRONTMATTER_KEY,
   MINDMAP_FENCE_LANGUAGES,
   MINDMAP_FRONTMATTER_KEY,
@@ -73,6 +75,39 @@ export function registerBuiltInNoteViews(): void {
       languages: MINDMAP_FENCE_LANGUAGES,
     },
     loader: () => import('../components/MindMapBlockView.js'),
+  });
+
+  // PA-209: Obsidian Excalidraw plugin v2.29.4 drawings (`.excalidraw.md` and
+  // plain `.excalidraw` JSON files, plus `.md` files with `excalidraw-plugin: parsed`
+  // frontmatter). Lazily loads `@excalidraw/excalidraw` so main bundle is unaffected.
+  // Borrowed plugin format — intentionally omits `formatVersion` (no PA stamp).
+  const excalidrawLoader = () => import('../components/ExcalidrawView.js');
+  defaultNoteViewRegistry.registerNoteView({
+    id: 'excalidraw',
+    label: 'Drawing',
+    priority: 25,
+    match: {
+      kind: 'extension',
+      extensions: EXCALIDRAW_EXTENSIONS,
+    },
+    loader: excalidrawLoader,
+  });
+
+  defaultNoteViewRegistry.registerNoteView({
+    id: 'excalidraw-frontmatter',
+    label: 'Drawing',
+    priority: 20,
+    match: {
+      kind: 'frontmatter',
+      key: EXCALIDRAW_FRONTMATTER_KEY,
+      matchValue: (prop) => {
+        if (prop.value.kind === 'null') return false;
+        if (prop.value.kind === 'boolean') return prop.value.value;
+        if (prop.value.kind === 'string') return prop.value.value.trim().length > 0;
+        return true;
+      },
+    },
+    loader: excalidrawLoader,
   });
 }
 

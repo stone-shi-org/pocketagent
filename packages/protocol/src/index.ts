@@ -24,6 +24,7 @@ export * from './notes-config.js';
 export * from './notes-icons.js';
 export * from './notes-kanban.js';
 export * from './notes-mindmap.js';
+export * from './notes-excalidraw.js';
 export * from './notes-tasks.js';
 export * from './notes-daily.js';
 export * from './notes-calendar.js';

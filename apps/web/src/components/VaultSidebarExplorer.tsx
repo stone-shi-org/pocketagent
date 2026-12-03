@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CALENDAR_VIRTUAL_PATH,
+  createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
   type DocFileEntry,
   type DocTrashEntry,
@@ -231,6 +232,16 @@ export function VaultSidebarExplorer({
     const created = await api.createNote(vaultId, {
       path: relPath,
       content: createNewKanbanBoardMarkdown(),
+    });
+    await loadTree();
+    emitVaultTreeChanged({ hostId, vaultId });
+    onSelectNote(created.path);
+  };
+
+  const handleCreateDrawing = async (relPath: string): Promise<void> => {
+    const created = await api.createNote(vaultId, {
+      path: relPath,
+      content: createNewExcalidrawContent(vault.excalidrawConfig),
     });
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
@@ -530,6 +541,8 @@ export function VaultSidebarExplorer({
             onSelectFile={(p) => onSelectNote(p)}
             onCreateNote={handleCreateNote}
             onCreateBoard={handleCreateBoard}
+            onCreateDrawing={handleCreateDrawing}
+            excalidrawConfig={vault.excalidrawConfig}
             onCreateFolder={handleCreateFolder}
             onPreviewRename={handlePreviewRename}
             onRenameEntry={handleRenameEntry}
@@ -544,7 +557,6 @@ export function VaultSidebarExplorer({
 
       {iconPickerTarget && (
         <VaultIconPickerDialog
-          api={api}
           vaultId={vaultId}
           target={iconPickerTarget}
           iconsData={iconsData}

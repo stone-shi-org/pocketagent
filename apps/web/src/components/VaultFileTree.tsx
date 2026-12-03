@@ -7,13 +7,17 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type {
-  DocFileEntry,
-  DocTrashEntry,
-  DocWorkspaceTruncationReason,
-  NoteRenamePreviewResponse,
-  ObsidianVaultConfig,
-  VaultIconsResponse,
+import {
+  buildNewExcalidrawFilename,
+  buildNewExcalidrawPath,
+  DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG,
+  type DocFileEntry,
+  type DocTrashEntry,
+  type DocWorkspaceTruncationReason,
+  type NoteRenamePreviewResponse,
+  type ObsidianExcalidrawConfig,
+  type ObsidianVaultConfig,
+  type VaultIconsResponse,
 } from '@pocketagent/protocol';
 import {
   baseNameOf,
@@ -119,6 +123,7 @@ function buildTree(entries: readonly DocFileEntry[]): TreeNode[] {
 type ModalAction =
   | { kind: 'new-note'; folder: string }
   | { kind: 'new-board'; folder: string }
+  | { kind: 'new-drawing'; folder: string | null }
   | { kind: 'new-folder'; folder: string }
   | { kind: 'rename'; entry: DocFileEntry }
   | { kind: 'move'; entry: DocFileEntry };
@@ -126,6 +131,7 @@ type ModalAction =
 export interface VaultFileTreeHandle {
   openNewNote: (folder?: string) => void;
   openNewBoard: (folder?: string) => void;
+  openNewDrawing: (folder?: string | null) => void;
   openNewFolder: (folder?: string) => void;
   triggerUpload: () => void;
 }
@@ -160,6 +166,10 @@ interface Props {
   onCreateNote: (relPath: string) => Promise<void>;
   /** PA-206: Creates a new Obsidian Kanban board in the plugin's template shape. */
   onCreateBoard?: (relPath: string) => Promise<void>;
+  /** PA-209: Creates a new Excalidraw drawing in the plugin's folder/naming pattern. */
+  onCreateDrawing?: (relPath: string) => Promise<void>;
+  /** PA-209: Read-only Excalidraw plugin settings for default folder & filename pattern. */
+  excalidrawConfig?: ObsidianExcalidrawConfig;
   onCreateFolder: (relPath: string) => Promise<void>;
   onPreviewRename: (fromPath: string, toPath: string) => Promise<NoteRenamePreviewResponse>;
   onRenameEntry: (fromPath: string, toPath: string, updateLinks: boolean) => Promise<void>;
@@ -192,6 +202,8 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     onSelectFile,
     onCreateNote,
     onCreateBoard,
+    onCreateDrawing,
+    excalidrawConfig = DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG,
     onCreateFolder,
     onPreviewRename,
     onRenameEntry,
@@ -281,6 +293,8 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     setModal(action);
     if (action.kind === 'new-note' || action.kind === 'new-board') {
       setInputVal('');
+    } else if (action.kind === 'new-drawing') {
+      setInputVal(buildNewExcalidrawFilename(excalidrawConfig));
     } else if (action.kind === 'new-folder') {
       setInputVal('');
     } else if (action.kind === 'rename') {
@@ -295,10 +309,11 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     () => ({
       openNewNote: (folder = '') => openModal({ kind: 'new-note', folder }),
       openNewBoard: (folder = '') => openModal({ kind: 'new-board', folder }),
+      openNewDrawing: (folder = null) => openModal({ kind: 'new-drawing', folder }),
       openNewFolder: (folder = '') => openModal({ kind: 'new-folder', folder }),
       triggerUpload: () => uploadInputRef.current?.click(),
     }),
-    [],
+    [excalidrawConfig],
   );
 
   const openNodeMenu = (node: TreeNode, buttonEl: HTMLButtonElement): void => {
@@ -504,6 +519,19 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           await onCreateNote(relPath);
         }
         setModal(null);
+      } else if (modal.kind === 'new-drawing') {
+        const raw = inputVal.trim();
+        const relPath = buildNewExcalidrawPath(excalidrawConfig, {
+          folderOverride: modal.folder,
+          customName: raw || null,
+          existingPaths: entries.map((e) => e.path),
+        });
+        if (onCreateDrawing) {
+          await onCreateDrawing(relPath);
+        } else {
+          await onCreateNote(relPath);
+        }
+        setModal(null);
       } else if (modal.kind === 'new-folder') {
         const raw = inputVal.trim().replace(/^\/+|\/+$/g, '');
         if (!raw) {
@@ -672,18 +700,34 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
               onClick={() => openModal({ kind: 'new-board', folder: openMenu.node.path })}
             />
           )}
+          {onCreateDrawing && (
+            <MenuItem
+              label="New drawing"
+              onClick={() => openModal({ kind: 'new-drawing', folder: openMenu.node.path })}
+            />
+          )}
           <MenuItem
             label="New subfolder"
             onClick={() => openModal({ kind: 'new-folder', folder: openMenu.node.path })}
           />
           <MenuSeparator />
         </>
-      ) : onCreateBoard ? (
+      ) : onCreateBoard || onCreateDrawing ? (
         <>
-          <MenuItem
-            label="New board"
-            onClick={() => openModal({ kind: 'new-board', folder: parentDirOf(openMenu.node.path) })}
-          />
+          {onCreateBoard && (
+            <MenuItem
+              label="New board"
+              onClick={() => openModal({ kind: 'new-board', folder: parentDirOf(openMenu.node.path) })}
+            />
+          )}
+          {onCreateDrawing && (
+            <MenuItem
+              label="New drawing"
+              onClick={() =>
+                openModal({ kind: 'new-drawing', folder: parentDirOf(openMenu.node.path) })
+              }
+            />
+          )}
           <MenuSeparator />
         </>
       ) : null}
@@ -747,6 +791,17 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             >
               <Icon name="plus" size={14} />
               <span>Board</span>
+            </button>
+          )}
+          {onCreateDrawing && (
+            <button
+              type="button"
+              className="notes-btn small"
+              onClick={() => openModal({ kind: 'new-drawing', folder: null })}
+              title="New Excalidraw drawing"
+            >
+              <Icon name="plus" size={14} />
+              <span>Drawing</span>
             </button>
           )}
           <button
@@ -959,11 +1014,13 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                       ? 'New note'
                       : modal.kind === 'new-board'
                         ? 'New board'
-                        : modal.kind === 'new-folder'
-                          ? 'New folder'
-                          : modal.kind === 'rename'
-                            ? 'Rename'
-                            : 'Move'
+                        : modal.kind === 'new-drawing'
+                          ? 'New drawing'
+                          : modal.kind === 'new-folder'
+                            ? 'New folder'
+                            : modal.kind === 'rename'
+                              ? 'Rename'
+                              : 'Move'
                   }
                 >
             <h2>
@@ -971,11 +1028,13 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                 ? 'New note'
                 : modal.kind === 'new-board'
                   ? 'New board'
-                  : modal.kind === 'new-folder'
-                    ? 'New folder'
-                    : modal.kind === 'rename'
-                      ? `Rename ${modal.entry.name}`
-                      : `Move ${modal.entry.name}`}
+                  : modal.kind === 'new-drawing'
+                    ? 'New drawing'
+                    : modal.kind === 'new-folder'
+                      ? 'New folder'
+                      : modal.kind === 'rename'
+                        ? `Rename ${modal.entry.name}`
+                        : `Move ${modal.entry.name}`}
             </h2>
             {modalError && (
               <div className="error-box" role="alert">
@@ -1053,9 +1112,11 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                       ? 'Note title or path'
                       : modal.kind === 'new-board'
                         ? 'Board name'
-                        : modal.kind === 'new-folder'
-                          ? 'Folder name'
-                          : 'New name'}
+                        : modal.kind === 'new-drawing'
+                          ? `Drawing name (in ${modal.folder !== null ? (modal.folder || 'vault root') : (excalidrawConfig.folder || 'vault root')})`
+                          : modal.kind === 'new-folder'
+                            ? 'Folder name'
+                            : 'New name'}
                   </span>
                   <input
                     type="text"
@@ -1066,9 +1127,11 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                         ? 'Meeting notes'
                         : modal.kind === 'new-board'
                           ? 'Project board'
-                          : modal.kind === 'new-folder'
-                            ? 'Projects'
-                            : ''
+                          : modal.kind === 'new-drawing'
+                            ? buildNewExcalidrawFilename(excalidrawConfig)
+                            : modal.kind === 'new-folder'
+                              ? 'Projects'
+                              : ''
                     }
                     autoFocus
                     required
@@ -1097,13 +1160,14 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                       ? updateLinksChecked
                         ? `${modal.kind === 'move' ? 'Move' : 'Rename'} & update links`
                         : `${modal.kind === 'move' ? 'Move' : 'Rename'} only`
-                      : modal.kind === 'new-note'
+                      : modal.kind === 'new-note' ||
+                          modal.kind === 'new-board' ||
+                          modal.kind === 'new-drawing' ||
+                          modal.kind === 'new-folder'
                         ? 'Create'
-                        : modal.kind === 'new-folder'
-                          ? 'Create'
-                          : modal.kind === 'rename'
-                            ? 'Rename'
-                            : 'Move'}
+                        : modal.kind === 'rename'
+                          ? 'Rename'
+                          : 'Move'}
                 </button>
               </div>
             </form>

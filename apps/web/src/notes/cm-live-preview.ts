@@ -18,9 +18,19 @@ import {
   type DecorationSet,
   type ViewUpdate,
 } from '@codemirror/view';
-import type { DocFileEntry } from '@pocketagent/protocol';
+import {
+  hasExcalidrawFrontmatter,
+  isExcalidrawPath,
+  parseExcalidrawDocument,
+  type DocFileEntry,
+} from '@pocketagent/protocol';
 import { renderMarkdown } from '../agent/markdown.js';
 import { MermaidDiagram } from '../components/MermaidDiagram.js';
+import {
+  renderExcalidrawRichSvgDataUrl,
+  renderExcalidrawStaticSvgDataUrl,
+  stripExcalidrawExtension,
+} from './excalidraw-svg.js';
 import { parseFrontmatter, type FrontmatterProperty } from './frontmatter.js';
 import {
   findFencedCodeBlocks,
@@ -38,6 +48,7 @@ import {
 import { extractHeadingSection } from './note-markdown.js';
 import {
   baseNameOf,
+  isImagePath,
   parseWikilinkInner,
   resolveRelativeVaultHref,
   resolveWikilinkTarget,
@@ -582,6 +593,156 @@ class ImageEmbedWidget extends WidgetType {
   }
 }
 
+class ExcalidrawEmbedWidget extends WidgetType {
+  constructor(
+    readonly targetPath: string,
+    readonly title: string,
+    readonly width: number | null,
+    readonly embeddedContent: string | undefined,
+    readonly editPos: number,
+    readonly isBlock: boolean,
+    readonly ctx: LivePreviewContext,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof ExcalidrawEmbedWidget &&
+      other.targetPath === this.targetPath &&
+      other.title === this.title &&
+      other.width === this.width &&
+      other.embeddedContent === this.embeddedContent &&
+      other.editPos === this.editPos &&
+      other.isBlock === this.isBlock
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const card = document.createElement(this.isBlock ? 'figure' : 'span');
+    card.className = this.isBlock
+      ? 'cm-note-embed-excalidraw cm-note-embed-block'
+      : 'cm-note-embed-excalidraw cm-note-embed-inline';
+    card.setAttribute('data-cm-block', 'embed-excalidraw');
+    card.setAttribute('data-embed-path', this.targetPath);
+
+    if (this.isBlock) {
+      const head = document.createElement('figcaption');
+      head.className = 'cm-note-embed-head';
+
+      const link = document.createElement('a');
+      link.href = '#';
+      link.className = 'note-wikilink';
+      link.textContent = this.title;
+      link.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      link.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.altKey) {
+          focusPosInView(view, this.editPos);
+        } else {
+          this.ctx.onNavigateNote(this.targetPath, null);
+        }
+      });
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'cm-note-block-edit-btn';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        focusPosInView(view, this.editPos);
+      });
+
+      head.append(link, editBtn);
+      card.appendChild(head);
+    }
+
+    const body = document.createElement('div');
+    body.className = 'cm-note-embed-excalidraw-body';
+
+    if (this.embeddedContent === undefined) {
+      const muted = document.createElement('div');
+      muted.className = 'note-embed-muted';
+      muted.textContent = 'Loading drawing preview…';
+      body.appendChild(muted);
+    } else {
+      const parsed = parseExcalidrawDocument(this.embeddedContent, { filePath: this.targetPath });
+      if (!parsed.ok) {
+        const muted = document.createElement('div');
+        muted.className = 'note-embed-muted';
+        muted.textContent = `Could not preview drawing (${parsed.error}). Click to open.`;
+        body.appendChild(muted);
+      } else {
+        const img = document.createElement('img');
+        img.className = 'note-embed-excalidraw-img';
+        img.alt = this.title;
+        img.loading = 'lazy';
+        img.src = renderExcalidrawStaticSvgDataUrl(parsed.scene);
+        if (this.width !== null) {
+          img.width = this.width;
+          img.style.width = `${this.width}px`;
+        }
+        body.appendChild(img);
+
+        // Lazily upgrade with sanitized high-fidelity `exportToSvg` in browser.
+        void renderExcalidrawRichSvgDataUrl(parsed, {
+          resolveImageDataUrl: async (target) => {
+            const targetNoFrag = target.split('#')[0]?.trim() ?? '';
+            if (!targetNoFrag) return null;
+            const hit = resolveWikilinkTarget(targetNoFrag, this.ctx.entries, this.targetPath);
+            if (!hit.resolved || !isImagePath(hit.path)) return null;
+            const resp = await fetch(this.ctx.resolveDownloadUrl(hit.path, true), {
+              credentials: 'same-origin',
+            });
+            if (!resp.ok) return null;
+            const blob = await resp.blob();
+            const dataURL = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () =>
+                typeof reader.result === 'string'
+                  ? resolve(reader.result)
+                  : reject(new Error('read error'));
+              reader.onerror = () => reject(reader.error ?? new Error('read error'));
+              reader.readAsDataURL(blob);
+            });
+            return { dataURL, mimeType: blob.type || 'image/png' };
+          },
+        }).then((richUrl) => {
+          if (richUrl && img.isConnected) {
+            img.src = richUrl;
+          }
+        });
+      }
+    }
+
+    body.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    body.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.altKey) {
+        focusPosInView(view, this.editPos);
+      } else {
+        this.ctx.onNavigateNote(this.targetPath, null);
+      }
+    });
+
+    card.appendChild(body);
+    return card;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
 class NoteEmbedWidget extends WidgetType {
   constructor(
     readonly targetPath: string,
@@ -1040,6 +1201,27 @@ function buildObsidianEmbedWidget(
     const width = parseEmbedWidth(parsed.alias);
     const alt = width !== null ? baseNameOf(resolved.path) : (parsed.alias ?? baseNameOf(resolved.path));
     return new ImageEmbedWidget(url, alt, width, editPos, isBlock);
+  }
+  const embeddedRaw = ctx.embeddedNotes.get(resolved.path);
+  if (
+    resolved.path !== ctx.sourcePath &&
+    (isExcalidrawPath(resolved.path) ||
+      (embeddedRaw !== undefined && hasExcalidrawFrontmatter(embeddedRaw)))
+  ) {
+    const width = parseEmbedWidth(parsed.alias);
+    const title =
+      width !== null
+        ? stripExcalidrawExtension(baseNameOf(resolved.path))
+        : (parsed.alias ?? stripExcalidrawExtension(baseNameOf(resolved.path)));
+    return new ExcalidrawEmbedWidget(
+      resolved.path,
+      title,
+      width,
+      embeddedRaw,
+      editPos,
+      isBlock,
+      ctx,
+    );
   }
   if (resolved.isMarkdown && resolved.path !== ctx.sourcePath) {
     const title = parsed.alias ?? stripMarkdownExtension(baseNameOf(resolved.path));
@@ -1545,6 +1727,27 @@ function buildDecorationsFromCache(
       continue;
     }
 
+    const relVault = resolveRelativeVaultHref(embed.href, ctx.entries, ctx.sourcePath);
+    if (relVault && isExcalidrawPath(relVault.path) && relVault.path !== ctx.sourcePath) {
+      const title = embed.alt.trim() || stripExcalidrawExtension(baseNameOf(relVault.path));
+      const widget = new ExcalidrawEmbedWidget(
+        relVault.path,
+        title,
+        null,
+        ctx.embeddedNotes.get(relVault.path),
+        embed.from,
+        true,
+        ctx,
+      );
+      if (!active) {
+        excludedLines.add(embed.line);
+        ranges.push(Decoration.replace({ widget, block: true }).range(embed.from, embed.to));
+      } else {
+        ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(embed.to));
+      }
+      continue;
+    }
+
     const url = resolveMarkdownImageUrl(embed.href, ctx);
     if (url) {
       const widget = new ImageEmbedWidget(url, embed.alt, null, embed.from, true);
@@ -1871,6 +2074,26 @@ export function buildInlineDecorationsForLine(
       if (inProtected(from, to)) continue;
       const alt = m[1] ?? '';
       const href = m[2] ?? '';
+      const relVault = resolveRelativeVaultHref(href, ctx.entries, ctx.sourcePath);
+      if (!isActive && relVault && isExcalidrawPath(relVault.path) && relVault.path !== ctx.sourcePath) {
+        const title = alt.trim() || stripExcalidrawExtension(baseNameOf(relVault.path));
+        claimReplace(
+          from,
+          to,
+          Decoration.replace({
+            widget: new ExcalidrawEmbedWidget(
+              relVault.path,
+              title,
+              null,
+              ctx.embeddedNotes.get(relVault.path),
+              from + 2,
+              false,
+              ctx,
+            ),
+          }),
+        );
+        continue;
+      }
       const url = resolveMarkdownImageUrl(href, ctx);
       if (!isActive && url) {
         claimReplace(

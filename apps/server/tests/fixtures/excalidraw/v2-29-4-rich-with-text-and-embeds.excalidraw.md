@@ -1,0 +1,46 @@
+---
+
+excalidraw-plugin: parsed
+tags: [excalidraw, architecture]
+author: stone
+
+---
+==⚠  Switch to EXCALIDRAW VIEW in the MORE OPTIONS menu of this document. ⚠== You can decompress Drawing data with the command palette: 'Decompress current Excalidraw file'. For more info check in plugin settings under 'Saving'
+
+# Notes
+Custom back-of-card section that must survive edits.
+
+# Excalidraw Data
+
+## Text Elements
+System Architecture
+Phase 2 ^txt00001
+
+## Element Links
+rect0001: [[Architecture/Overview]]
+
+## Embedded Files
+filehash01: [[Assets/diagram-logo.png]] {"#000000":"#111111"}
+
+eqhash0002: $$E = mc^2$$
+
+linkhash03: https://excalidraw.com/example.png
+
+%%
+## Drawing
+```compressed-json
+N4KAkARALgngDgUwgLgAQQQDwMYEMA2AlgCYBOuA7hADTgQBuCpAzoQPYB2KqATLZMzYBXUtiRoIACyhQ4zZAHoFAc0JRJQgEYA6bGwC2CgF7N6hbEcK4OCtptbErHALRY8RMpWdx8Q1TdIEfARcZgRmBShcZQUebR4ATm0AFho6IIR9BA4oZm4AbXAwUDBSiBJuCEDsKAAGeoBGNNLIWERK6qiOZWDmssxuBtr+MphuHmGiyAoSdXHkyZapBEJl
+
+aUGJkchrHvFURbLmKFI2AGsEAGE2fDZSSoBiBoQnp77ITVxsU+UToQ5iK43O4Se7EWqaABmULeEAhhHw+AAyrBehJJJ8NIEYUcTucAOqzSTjLYQHFnBDImCo9CCDww35rDjhPJoBokthwT5qMas+okn7COAASWILNQ+QAuiSIeQsiLuBwhAiSb9/kzmGKSks2nsAMxTAC+JLCCGIg1qbKmDCYrE43GSJMYLHYHAAcpwxONanwrYRmAARDJQU3cCE
+
+EMIkzTCf4AUWCWRyYsKLWKUzKOsqwcwUDeZQqEig2fqjQgaYNUylVqEcGIuGDZtZAHZdbri22+VaiBxTpV8vkAIKiSRqBA1EQIBQAeSdZgQFAlEphNy+IbQYfwEat6OYABUsFAADKEbuh8MIEnYIRHAz+uu4bhasp2BxOHfRSp6QLOKMDQ1FI1FI+5QNughZ1MWTQkhmBb7jCAxoK2JI8qgABsBzTISXrocsqzrGgPAAKwkjs1LYWS5yArcDwvM8
+
+SCRp83yqgC1xUQW5AcMwnKBDkMJwgilLUqS1wVMaxzkgSxBzPhom4hSKJ7EJdIqsIjLMoM7Kctg3LmthArViKSaVksMq4HKIGKsqVpMeqYoWfgxoIKuqCtrqjo2i6xJWk6tpuh6ewLA6voBkGTnrpuSxRn8xBxpk2S5AqSr2VWNZ1k5DTNq27aNCSXY9mgdk5WwK4gWF55WlmOYSIiMBHJkqCDtgw7BmOgQADocAACtuCC8PSlB7tmlTVbV+j1UO
+
+I4tQg7VdaEPU8DCtyrMeBADZV6DDcGo0NU1o5QOO03db10qcFAiKEEYeybFaEInQAYqZ8LIZa2r7v2RDKFwEhiDkTAwk6UDmAQb2rJ96D6CQxC9BeJ24MeTDyhInQQTCuBCFAbAAErhOdezHEIZVLF2CAABIrGsa0NPERFbqEq1Hiea5nv+IxAfm6CEPoyhtpB5XwApHPRHRVrwc5HZLMhV1LDMklEqyaEkpIZN4agDSS2UJF7GRYkUSxwKgexnG
+
+4NxOb0V8en/JRevQAbXFxbx8JIvJlS0iJVrkQgElSbwMnkgJCku2ayl+JINnqVaHJcrAOn8r8wqigURllCZZkJZZSzWWp+WJQ5TkEbU1NLN5Hmsm5zqcO6HCemgaEoSSfqBsE9anhuBNlJFsbxnFtnZ8ltZN02LZZfUPqE8eeWoAVnZFecJVnqJdZXs7uCMIH13wggCPoHxCDbpIFrYu4ezJi0z0nxW/7gEZEC4HAcDIqlD5FBAPwkGdF1eiMDCE
+
+HOABCDHm8xIEDwoQgIhH0aAissiVHeusT+z4SBOAuFedG+h77BkfksOAx4mTEA6tkbg+pSjljAABSA29NTlgNEAA
+```
+%%
