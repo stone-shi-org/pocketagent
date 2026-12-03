@@ -216,6 +216,48 @@ describe('GET /api/usage', () => {
       expect(probedIn).toBe(fs.realpathSync(os.tmpdir()));
     });
 
+    it('runs /usage without CLAUDE_CODE_OAUTH_TOKEN, so it reads the full login', async () => {
+      // A setup token is inference-only: with it set, the CLI ignores the
+      // login file and `/usage` prints no rate limits at all.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-fake-claude-env-'));
+      const bin = path.join(dir, 'claude');
+      const envFile = path.join(dir, 'env.json');
+      fs.writeFileSync(
+        bin,
+        `#!/usr/bin/env node\n` +
+          `require('node:fs').writeFileSync(${JSON.stringify(envFile)}, JSON.stringify({ token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, home: process.env.HOME ?? null }));\n` +
+          `process.stdout.write(JSON.stringify({ result: 'Current session: 1% used \u00b7 resets Aug 13, 4:29pm (UTC)' }));\n`,
+        { mode: 0o755 },
+      );
+      fakes.push({ cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) });
+      const previous = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      process.env.CLAUDE_CODE_OAUTH_TOKEN = 'sk-ant-oat01-test-setup-token';
+      try {
+        t = await createTestApp({ ...NO_CODEX, ...NO_AGY, POCKETAGENT_CLAUDE_BIN: bin });
+        const res = await t.app.inject({ method: 'GET', url: '/api/usage', headers: headers(t) });
+        expect(res.statusCode).toBe(200);
+      } finally {
+        if (previous === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+        else process.env.CLAUDE_CODE_OAUTH_TOKEN = previous;
+      }
+      const seen = JSON.parse(fs.readFileSync(envFile, 'utf8')) as { token: string | null; home: string | null };
+      expect(seen.token).toBeNull();
+      // Only that one variable goes: the rest of the environment still arrives.
+      expect(seen.home).toBe(process.env.HOME ?? null);
+    });
+
+    it('says a full login is needed when /usage prints only the cost summary', async () => {
+      const fake = makeFakeClaude(
+        'Estimated cost:        $0.0000\nTotal duration (API):  0s\nUsage:                 0 input, 0 output',
+      );
+      fakes.push(fake);
+      t = await createTestApp({ ...NO_CODEX, ...NO_AGY, POCKETAGENT_CLAUDE_BIN: fake.bin });
+      const res = await t.app.inject({ method: 'GET', url: '/api/usage', headers: headers(t) });
+      const claude = findAgent(res.json().usage, 'claude') as Record<string, unknown>;
+      expect(claude.available).toBe(false);
+      expect(String(claude.error)).toMatch(/claude auth login/);
+    });
+
     it('reports unavailable, rather than failing the request, when the binary cannot run', async () => {
       t = await createTestApp({ ...NO_CODEX, ...NO_AGY, POCKETAGENT_CLAUDE_BIN: '/no/such/claude-binary' });
       const res = await t.app.inject({ method: 'GET', url: '/api/usage', headers: headers(t) });

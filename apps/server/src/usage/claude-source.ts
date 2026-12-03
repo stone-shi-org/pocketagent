@@ -18,6 +18,26 @@ const TIMEOUT_MS = 15_000;
 // "Current week (all models): 30% used · resets …". The parenthesised scope of
 // a "Current week" line is captured so a per-model weekly limit stays
 // distinguishable from the all-models one.
+/**
+ * Removed from the probe's environment so `/usage` answers from the CLI's own
+ * login (`~/.claude/.credentials.json`) rather than a setup token. The CLI
+ * prefers this variable over the login whenever it is set, and a
+ * `claude setup-token` token is inference-only: Anthropic refuses it on the
+ * usage endpoint ("Invalid bearer token"), so `/usage` falls back to a
+ * cost-only summary with no rate-limit lines and the source reports nothing.
+ * Found on Agent 02 (2026-12-03): the container environment carried a setup
+ * token while the operator had signed in with `claude auth login`, and usage
+ * stayed blank. Sessions are untouched — they still get the token, which is
+ * fine for inference. With no login at all the probe fails exactly as it did
+ * with the token, so dropping it can only help.
+ */
+const USAGE_PROBE_STRIPPED_ENV = ['CLAUDE_CODE_OAUTH_TOKEN'] as const;
+
+/** `/usage` printed no rate limits: almost always "not signed in with a full login". */
+const NO_USAGE_LINE_ERROR =
+  'Could not find a usage line in `claude /usage` output. Rate limits need a full `claude auth login` ' +
+  'on this host; a setup token cannot read them.';
+
 const USAGE_LINE_GLOBAL =
   /(Current session|Session limit|Current week(?:\s*\(([^)]*)\))?|Weekly limit|7-day limit|5-hour limit|Weekly):\s*(\d+)%\s*used\s*·\s*resets\s+(.+?)\s*\(([^)]+)\)/gi;
 
@@ -49,12 +69,14 @@ export function createClaudeUsageSource(opts: ClaudeUsageSourceOptions): Polled<
     // in the agent's own history, keyed by this path. See probe-cwd.ts.
     const cwd = usageProbeCwd();
     try {
+      const env = buildChildEnv({ cwd });
+      for (const key of USAGE_PROBE_STRIPPED_ENV) delete env[key];
       const { stdout } = await execFileAsync(
         opts.claudeBin,
         ['-p', '/usage', '--output-format', 'json'],
         {
           cwd,
-          env: buildChildEnv({ cwd }),
+          env,
           timeout: TIMEOUT_MS,
           maxBuffer: 1024 * 1024,
         },
@@ -66,7 +88,7 @@ export function createClaudeUsageSource(opts: ClaudeUsageSourceOptions): Polled<
           : '';
 
       const matches = Array.from(text.matchAll(USAGE_LINE_GLOBAL));
-      if (matches.length === 0) return unavailable('Could not find a usage line in `claude /usage` output.');
+      if (matches.length === 0) return unavailable(NO_USAGE_LINE_ERROR);
 
       const windows: UsageWindowInfo[] = matches.map((match) => {
         const rawName = match[1] ?? '';
