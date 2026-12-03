@@ -5,8 +5,77 @@ import {
   VoiceTestSttRequest,
   VoiceTestTtsRequest,
 } from '@pocketagent/protocol';
-import { createLiveSttClient, LiveSttError } from '../voice/live-stt-client.js';
+import type { Config } from '../config/index.js';
+import { createLiveSttClient, LiveSttError, type TranscriptionResult } from '../voice/live-stt-client.js';
 import { getTestUtterancePcm16 } from '../voice/fixtures/test-utterance.js';
+
+export type TranscribeAudioOutcome =
+  | { ok: true; result: TranscriptionResult; pcmBytes: number; durationMs: number }
+  | { ok: false; statusCode: number; code: string; message: string };
+
+/**
+ * Shared live-stt transcription core reused by `/api/voice/transcribe`,
+ * `/api/sessions/:id/voice/transcribe`, `/api/planner/chats/:id/voice/transcribe`,
+ * and PA-216's `POST /api/page-watch/:id/audio`.
+ *
+ * `liveSttUrl` is read fresh from `config` on every call so live Settings
+ * updates take effect without a restart. Decoded PCM16 bytes live only in
+ * memory for the duration of the `live-stt` request — never stored or logged.
+ */
+export async function transcribeVoiceAudioInput(
+  config: Pick<Config, 'liveSttUrl' | 'liveSttModel'>,
+  rawBody: unknown,
+  fetchImpl?: typeof fetch,
+): Promise<TranscribeAudioOutcome> {
+  const client = config.liveSttUrl ? createLiveSttClient(config.liveSttUrl, fetchImpl) : null;
+  if (!client) {
+    return {
+      ok: false,
+      statusCode: 503,
+      code: 'voice_disabled',
+      message: 'Voice input is not configured on this server.',
+    };
+  }
+
+  const parsed = VoiceTranscribeRequest.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'bad_request',
+      message: parsed.error.issues[0]?.message ?? 'Invalid body.',
+    };
+  }
+
+  const pcm16 = Buffer.from(parsed.data.audio.data, 'base64');
+  // Defense in depth: the schema bounds the base64 string length, check decoded bytes too.
+  if (pcm16.length > LIMITS.maxVoiceAudioBytes) {
+    return { ok: false, statusCode: 400, code: 'bad_request', message: 'Audio exceeds the size limit.' };
+  }
+  if (pcm16.length === 0) {
+    return { ok: false, statusCode: 400, code: 'bad_request', message: 'Audio is empty.' };
+  }
+
+  try {
+    const result = await client.transcribe(pcm16, config.liveSttModel);
+    return {
+      ok: true,
+      result,
+      pcmBytes: pcm16.length,
+      durationMs: parsed.data.audio.durationMs,
+    };
+  } catch (err) {
+    if (err instanceof LiveSttError) {
+      return {
+        ok: false,
+        statusCode: err.retryable ? 503 : 502,
+        code: err.retryable ? 'voice_service_busy' : 'voice_service_error',
+        message: err.message,
+      };
+    }
+    throw err;
+  }
+}
 
 /**
  * PA-20 Phase 1: push-to-talk transcription.
@@ -28,58 +97,19 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
     request: FastifyRequest,
     reply: FastifyReply,
   ) => {
-    // `liveSttUrl` is a live (no-restart) `SETTINGS_FIELDS` entry (PA-20),
-    // so this is re-derived per request rather than captured once at plugin
-    // registration — a route plugin's setup body runs exactly once at boot,
-    // which would otherwise pin every future request to whatever the value
-    // was then. Constructing a `LiveSttClient` is cheap (wraps `fetch`,
-    // opens nothing eagerly), so there's no cost to not caching it.
-    const client = config.liveSttUrl ? createLiveSttClient(config.liveSttUrl) : null;
-    if (!client) {
-      return reply.code(503).send({
-        error: { code: 'voice_disabled', message: 'Voice input is not configured on this server.' },
+    // PA-85: `words`/`durationSec` are forwarded verbatim rather than judged
+    // here for interactive push-to-talk / live-listen.
+    const outcome = await transcribeVoiceAudioInput(config, request.body);
+    if (!outcome.ok) {
+      return reply.code(outcome.statusCode).send({
+        error: { code: outcome.code, message: outcome.message },
       });
     }
-
-    const parsed = VoiceTranscribeRequest.safeParse(request.body);
-    if (!parsed.success) {
-      return reply.code(400).send({
-        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
-      });
-    }
-
-    const pcm16 = Buffer.from(parsed.data.audio.data, 'base64');
-    // Defense in depth: the schema already bounds the base64 *string* length
-    // (`LIMITS.maxVoiceAudioBase64Chars`), but that's an upper bound on the
-    // encoded form, not an exact one — check the decoded byte count too.
-    if (pcm16.length > LIMITS.maxVoiceAudioBytes) {
-      return reply.code(400).send({ error: { code: 'bad_request', message: 'Audio exceeds the size limit.' } });
-    }
-    if (pcm16.length === 0) {
-      return reply.code(400).send({ error: { code: 'bad_request', message: 'Audio is empty.' } });
-    }
-
-    try {
-      // PA-85: `words`/`durationSec` are forwarded verbatim rather than
-      // judged here. The harness that acts on them lives in the browser
-      // because that is where the *other* half of the evidence is — the
-      // endpointer's measured voiced duration, and whether the agent's
-      // talk-back is currently playing (a barge-in). Splitting the decision
-      // across two processes would mean neither could see all of it.
-      const result = await client.transcribe(pcm16, config.liveSttModel);
-      return reply.send({
-        text: result.text,
-        ...(result.words ? { words: result.words } : {}),
-        ...(result.durationSec !== undefined ? { durationSec: result.durationSec } : {}),
-      });
-    } catch (err) {
-      if (err instanceof LiveSttError) {
-        return reply.code(err.retryable ? 503 : 502).send({
-          error: { code: err.retryable ? 'voice_service_busy' : 'voice_service_error', message: err.message },
-        });
-      }
-      throw err;
-    }
+    return reply.send({
+      text: outcome.result.text,
+      ...(outcome.result.words ? { words: outcome.result.words } : {}),
+      ...(outcome.result.durationSec !== undefined ? { durationSec: outcome.result.durationSec } : {}),
+    });
   };
 
   const handleTranscribe = async (

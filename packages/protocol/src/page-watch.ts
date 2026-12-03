@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { VoiceAudioUpload } from './voice-audio.js';
 
 /**
  * PA-214 / PA-215 (Page Watch): wire schemas shared between the MV3 extension
@@ -18,8 +19,22 @@ export const PAGE_WATCH_TOKEN_PREFIX_LENGTH = PAGE_WATCH_TOKEN_SCHEME_PREFIX.len
 export const PAGE_WATCH_PRESET_INTERVIEW_SLUG = 'page-watch-interview-practice';
 export const PAGE_WATCH_PRESET_GENERAL_QA_SLUG = 'page-watch-general-qa';
 
+/**
+ * PA-214 / PA-216: exact sentinel returned by single-call speech mode when an
+ * utterance contains banter/acknowledgement/non-question and should produce no
+ * chat turn.
+ */
+export const PAGE_WATCH_NO_QUESTION_SENTINEL = 'NO_QUESTION';
+
 export const PageDeltaSource = z.enum(['dom', 'tab-audio', 'mic']);
 export type PageDeltaSource = z.infer<typeof PageDeltaSource>;
+
+/** PA-216: speaker role tag for speech deltas (`tab-audio` -> other, `mic` -> user). */
+export const PageWatchSpeaker = z.enum(['other', 'user']);
+export type PageWatchSpeaker = z.infer<typeof PageWatchSpeaker>;
+
+export const PageWatchSpeechMode = z.enum(['single-call', 'two-stage']);
+export type PageWatchSpeechMode = z.infer<typeof PageWatchSpeechMode>;
 
 export const PageBlock = z.object({
   key: z.string().min(1).max(256),
@@ -30,6 +45,7 @@ export type PageBlock = z.infer<typeof PageBlock>;
 
 export const PageDelta = z.object({
   source: PageDeltaSource,
+  speaker: PageWatchSpeaker.optional(),
   tabId: z.number().int().nonnegative(),
   url: z.string().max(4096),
   title: z.string().max(512).optional(),
@@ -55,6 +71,8 @@ export type PageDelta = z.infer<typeof PageDelta>;
 
 export const TabAudioLatencySample = z.object({
   utteranceSeq: z.number().int().nonnegative(),
+  source: z.enum(['tab-audio', 'mic']).optional(),
+  speaker: PageWatchSpeaker.optional(),
   voicedMs: z.number().nonnegative(),
   durationMs: z.number().nonnegative(),
   pcmBytes: z.number().int().nonnegative(),
@@ -114,6 +132,7 @@ export const PageWatchPresetSummary = z.object({
   slug: z.string(),
   name: z.string(),
   description: z.string(),
+  speechMode: PageWatchSpeechMode.default('single-call'),
 });
 export type PageWatchPresetSummary = z.infer<typeof PageWatchPresetSummary>;
 
@@ -145,6 +164,7 @@ export const PageWatchConfigResponse = z.object({
   agents: z.array(PageWatchAgentSummary),
   presets: z.array(PageWatchPresetSummary),
   activeWatches: z.array(PageWatchSessionSummary),
+  voiceEnabled: z.boolean().default(false),
 });
 export type PageWatchConfigResponse = z.infer<typeof PageWatchConfigResponse>;
 
@@ -155,6 +175,7 @@ export const CreatePageWatchRequest = z.object({
   url: z.string().max(4096).optional(),
   modelId: z.string().min(1).max(200).optional(),
   extractionModelId: z.string().min(1).max(200).optional(),
+  speechMode: PageWatchSpeechMode.optional(),
 });
 export type CreatePageWatchRequest = z.infer<typeof CreatePageWatchRequest>;
 
@@ -185,5 +206,39 @@ export const PostPageWatchDeltaResponse = z.object({
   dispatchedCount: z.number().int().nonnegative(),
   deduplicatedCount: z.number().int().nonnegative(),
   questions: z.array(ExtractedPageQuestion),
+  mode: PageWatchSpeechMode.optional(),
 });
 export type PostPageWatchDeltaResponse = z.infer<typeof PostPageWatchDeltaResponse>;
+
+/**
+ * PA-216: speech utterance uploaded from the extension offscreen document to
+ * `POST /api/page-watch/:id/audio`. Audio bytes are transcribed in memory via
+ * `live-stt` and immediately discarded — never stored or logged.
+ */
+export const PageWatchAudioUploadRequest = z.object({
+  audio: VoiceAudioUpload,
+  source: z.enum(['tab-audio', 'mic']).default('tab-audio'),
+  speaker: PageWatchSpeaker.optional(),
+  tabId: z.number().int().nonnegative().default(0),
+  url: z.string().max(4096).default(''),
+  title: z.string().max(512).optional(),
+  seq: z.number().int().nonnegative().default(0),
+  capturedAt: z.number().int().nonnegative().optional(),
+  voicedMs: z.number().nonnegative().optional(),
+  /** Default true: ingest passing transcripts directly as a `page_delta` in the same round-trip. */
+  ingest: z.boolean().optional(),
+});
+export type PageWatchAudioUploadRequest = z.infer<typeof PageWatchAudioUploadRequest>;
+
+export const PageWatchAudioUploadResponse = z.object({
+  ok: z.literal(true),
+  watchId: z.string(),
+  source: z.enum(['tab-audio', 'mic']),
+  speaker: PageWatchSpeaker,
+  verdict: z.enum(['send', 'review', 'drop']),
+  reason: z.string(),
+  ingested: z.boolean(),
+  transcribeMs: z.number().nonnegative(),
+  delta: PostPageWatchDeltaResponse.optional(),
+});
+export type PageWatchAudioUploadResponse = z.infer<typeof PageWatchAudioUploadResponse>;

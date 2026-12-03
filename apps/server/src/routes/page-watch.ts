@@ -1,20 +1,26 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AUTH_COOKIE_NAME,
   CreatePageWatchPairingCodeRequest,
   CreatePageWatchRequest,
   ExchangePageWatchPairingCodeRequest,
+  LIMITS,
   PageDelta,
+  PageWatchAudioUploadRequest,
+  judgeUtterance,
   type CreatePageWatchPairingCodeResponse,
   type CreatePageWatchResponse,
   type ExchangePageWatchPairingCodeResponse,
+  type PageWatchAudioUploadResponse,
   type PageWatchConfigResponse,
   type PageWatchListResponse,
   type PageWatchTokenListResponse,
   type PostPageWatchDeltaResponse,
 } from '@pocketagent/protocol';
+import { resolveSpeakerForSource } from '../page-watch/fence.js';
 import { PageWatchError } from '../page-watch/service.js';
 import { auditConfigChange } from './shared.js';
+import { transcribeVoiceAudioInput } from './voice.js';
 
 /**
  * PA-215 (Page Watch Phase 1):
@@ -204,6 +210,132 @@ export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
         throw err;
       }
     },
+  );
+
+  /**
+   * PA-216: speech audio upload for an active watch (`POST /api/page-watch/:id/audio`,
+   * plus `/api/page-watch/watches/:id/audio` alias).
+   *
+   * Reuses `routes/voice.ts`'s `transcribeVoiceAudioInput` (`live-stt`), gates
+   * with the shared `@pocketagent/protocol` `judgeUtterance` harness to drop
+   * filler/hallucinations before any `page_delta` or LLM call, and ingests
+   * passing transcripts with speaker tags (`tab-audio` -> `other`, `mic` -> `user`).
+   * Audio bytes and transcript text are NEVER stored on disk or logged.
+   */
+  const audioBodyLimit = LIMITS.maxVoiceAudioBase64Chars + 64 * 1024;
+  const handleWatchAudio = async (
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply,
+  ) => {
+    const watchId = request.params.id;
+    const watch = pageWatch.getWatch(watchId);
+    if (!watch) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'Page watch not found.' } });
+    }
+    if (watch.status !== 'active') {
+      return reply.code(409).send({ error: { code: 'stopped', message: 'Page watch has already stopped.' } });
+    }
+
+    const parsed = PageWatchAudioUploadRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid audio payload.' },
+      });
+    }
+
+    const startedAt = performance.now();
+    const transcribed = await transcribeVoiceAudioInput(config, { audio: parsed.data.audio });
+    if (!transcribed.ok) {
+      return reply.code(transcribed.statusCode).send({
+        error: { code: transcribed.code, message: transcribed.message },
+      });
+    }
+    const transcribeMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+    const judgement = judgeUtterance({
+      text: transcribed.result.text,
+      words: transcribed.result.words,
+      durationSec: transcribed.result.durationSec,
+      durationMs: transcribed.durationMs,
+      voicedMs: parsed.data.voicedMs,
+    });
+
+    const source = parsed.data.source;
+    const speaker = resolveSpeakerForSource(source, parsed.data.speaker) ?? (source === 'mic' ? 'user' : 'other');
+    const shouldIngest = judgement.verdict === 'send' && parsed.data.ingest !== false;
+
+    // Log ONLY safe metadata (never audio bytes, never transcript text, never URL queries).
+    request.log.info(
+      {
+        watchId,
+        source,
+        speaker,
+        pcmBytes: transcribed.pcmBytes,
+        durationMs: Math.round(transcribed.durationMs),
+        transcribeMs,
+        verdict: judgement.verdict,
+        ingested: shouldIngest,
+      },
+      'page watch audio transcribed',
+    );
+
+    if (!shouldIngest) {
+      const body: PageWatchAudioUploadResponse = {
+        ok: true,
+        watchId,
+        source,
+        speaker,
+        verdict: judgement.verdict,
+        reason: judgement.reason,
+        ingested: false,
+        transcribeMs,
+      };
+      return reply.send(body);
+    }
+
+    try {
+      const deltaResult = await pageWatch.ingestDelta(watchId, {
+        source,
+        speaker,
+        tabId: parsed.data.tabId,
+        url: parsed.data.url,
+        ...(parsed.data.title ? { title: parsed.data.title } : {}),
+        seq: parsed.data.seq,
+        capturedAt: parsed.data.capturedAt ?? Date.now(),
+        added: [],
+        updated: [],
+        removedKeys: [],
+        text: transcribed.result.text,
+      });
+      const body: PageWatchAudioUploadResponse = {
+        ok: true,
+        watchId,
+        source,
+        speaker,
+        verdict: judgement.verdict,
+        reason: judgement.reason,
+        ingested: true,
+        transcribeMs,
+        delta: deltaResult,
+      };
+      return reply.send(body);
+    } catch (err) {
+      if (err instanceof PageWatchError) {
+        return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+      }
+      throw err;
+    }
+  };
+
+  app.post<{ Params: { id: string } }>(
+    '/api/page-watch/:id/audio',
+    { bodyLimit: audioBodyLimit },
+    handleWatchAudio,
+  );
+  app.post<{ Params: { id: string } }>(
+    '/api/page-watch/watches/:id/audio',
+    { bodyLimit: audioBodyLimit },
+    handleWatchAudio,
   );
 
   app.post<{ Params: { id: string } }>(

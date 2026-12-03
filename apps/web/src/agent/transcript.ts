@@ -16,6 +16,7 @@ import type {
   NotePromptContext,
   PageBlock,
   PageDeltaSource,
+  PageWatchSpeaker,
   PermissionRequestEvent,
   PromptAttachment,
   PromptImage,
@@ -198,6 +199,7 @@ export interface PageDeltaItem {
   type: 'page_delta';
   key: string;
   source: PageDeltaSource;
+  speaker?: PageWatchSpeaker;
   tabId: number;
   url: string;
   title?: string;
@@ -555,6 +557,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
             type: 'page_delta',
             key: `pd_${event.id}`,
             source: event.source,
+            ...(event.speaker ? { speaker: event.speaker } : {}),
             tabId: event.tabId,
             url: event.url,
             ...(event.title ? { title: event.title } : {}),

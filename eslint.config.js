@@ -89,6 +89,7 @@ export default tseslint.config(
       'apps/server/scripts/attachments-ui-demo.mjs',
       'apps/server/scripts/browser-view-ui-demo.mjs',
       'apps/hub/scripts/hub-demo.mjs',
+      'apps/server/scripts/page-watch-demo.mjs',
       'apps/extension/scripts/spike-bench.mjs',
     ],
     languageOptions: { globals: { ...globals.node, ...globals.browser } },

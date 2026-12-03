@@ -892,4 +892,48 @@ describe('PA-191 note & selection prompt context parsing', () => {
       removedKeys: [],
     });
   });
+
+  it('folds tab-audio and mic page_delta events with speaker tags (PA-216)', () => {
+    let state = applyEvent(emptyTranscript(), {
+      kind: 'page_delta',
+      id: 'pd-audio-1',
+      source: 'tab-audio',
+      speaker: 'other',
+      tabId: 42,
+      url: 'https://meet.example.com/call',
+      seq: 1,
+      capturedAt: 1_700_000_001_000,
+      added: [],
+      updated: [],
+      removedKeys: [],
+      text: 'How does Raft elect a leader?',
+    });
+    state = applyEvent(state, {
+      kind: 'page_delta',
+      id: 'pd-mic-1',
+      source: 'mic',
+      speaker: 'user',
+      tabId: 42,
+      url: 'https://meet.example.com/call',
+      seq: 2,
+      capturedAt: 1_700_000_002_000,
+      added: [],
+      updated: [],
+      removedKeys: [],
+      text: 'It uses randomized election timeouts.',
+    });
+    expect(state.items).toHaveLength(2);
+    expect(state.items[0]).toMatchObject({
+      type: 'page_delta',
+      source: 'tab-audio',
+      speaker: 'other',
+      text: 'How does Raft elect a leader?',
+    });
+    expect(state.items[1]).toMatchObject({
+      type: 'page_delta',
+      source: 'mic',
+      speaker: 'user',
+      text: 'It uses randomized election timeouts.',
+    });
+  });
 });

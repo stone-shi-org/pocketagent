@@ -604,7 +604,15 @@ function CompactionDivider({ item }: { item: TranscriptItem & { type: 'compactio
  */
 function PageDeltaCard({ item }: { item: TranscriptItem & { type: 'page_delta' } }): JSX.Element {
   const sourceLabel =
-    item.source === 'tab-audio' ? 'Tab audio' : item.source === 'mic' ? 'Mic' : 'Page changed';
+    item.source === 'tab-audio'
+      ? item.speaker === 'user'
+        ? 'Tab audio · You'
+        : 'Tab audio · Other'
+      : item.source === 'mic'
+        ? item.speaker === 'other'
+          ? 'Mic · Other'
+          : 'Mic · You'
+        : 'Page changed';
   const counts: string[] = [];
   if (item.added.length > 0) counts.push(`+${item.added.length} added`);
   if (item.updated.length > 0) counts.push(`${item.updated.length} updated`);
@@ -619,7 +627,11 @@ function PageDeltaCard({ item }: { item: TranscriptItem & { type: 'page_delta' }
   }
 
   return (
-    <details className="page-delta-card" data-page-delta-source={item.source}>
+    <details
+      className="page-delta-card"
+      data-page-delta-source={item.source}
+      data-page-delta-speaker={item.speaker ?? (item.source === 'tab-audio' ? 'other' : item.source === 'mic' ? 'user' : '')}
+    >
       <summary>
         <span className="page-delta-badge">{sourceLabel}</span>
         {counts.length > 0 && <span className="page-delta-counts">{counts.join(', ')}</span>}

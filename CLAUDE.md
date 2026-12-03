@@ -25,7 +25,7 @@ pnpm demo:browser-view    # PA-178: a login handed to a person through the live 
 pnpm demo:notes-ui        # PA-194: Obsidian-style CodeMirror 6 live preview, wikilink navigation, image paste, desktop + phone — real Chrome
 pnpm demo:notes-capture-ui  # PA-195: phone & desktop quick capture to daily note or inbox, staged photo, push-to-talk, git sync — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes + Hub search UI + killed-host degradation — real Chrome
-pnpm demo:page-watch      # PA-215: scratch server + fake LLM + local test page + unpacked Chrome extension; pairing, DOM watch, live streaming in side panel & phone viewport — real Chrome
+pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked Chrome extension; pairing, DOM + speech watch, filler drop, single-call streaming, capture teardown — real Chrome
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -196,7 +196,7 @@ pnpm demo:browser-view    # PA-178: scratch server + fake LLM + a local login si
 pnpm demo:notes-ui        # PA-194: scratch server + fixture vault; CodeMirror 6 live preview, wikilink navigation, image paste, phone fallback
 pnpm demo:notes-capture-ui  # PA-195: scratch server + bare git remote + Obsidian clone + stub live-stt; phone & desktop quick capture — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes (full + narrowed tokens), Hub Notes search UI, killed-host error — real Chrome
-pnpm demo:page-watch      # PA-215: scratch server + fake LLM + local test page + unpacked extension; pairing, DOM diff, extraction, live token streaming in side panel & phone viewport — real Chrome
+pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked extension; pairing, DOM + speech, single-call streaming, capture teardown — real Chrome
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -355,16 +355,21 @@ kills `mac01` and verifies that both `fleet_search_notes` and the Hub UI still r
 results alongside a clear error entry for `mac01`. Like `demo:fleet`, it needs
 `PLAYWRIGHT_BROWSERS_PATH` pointing at a directory with the Chromium revision Playwright expects.
 
-`pnpm demo:page-watch` covers PA-215's acceptance criteria in real Chrome for Testing with the
-built unpacked MV3 extension (`apps/extension/dist`), a scratch PocketAgent backend
-(`POCKETAGENT_EXTENSION_ID` pinned to the discovered extension ID), a fake OpenAI-compatible
-streaming LLM, and a local test page: signs in via the real web UI, mints a short pairing code in
-Settings → Page Watch, pairs the extension for a `pax_` token, starts watching the test page
-(`allFrames: true`, visible `ON` badge), mounts `/embed/#/planner/<chatId>` in the side-panel
-iframe alongside the same chat in a phone viewport (`390×844`), adds a question while typing in a
-sensitive field, asserts browser redaction, collapsible `page_delta` rendering, live token-by-token
-`text_delta` streaming in **both** viewports, zero page text in server logs, Re-baseline now,
-Stop Watch, and immediate `pax_` revocation.
+`pnpm demo:page-watch` covers PA-215 and PA-216's acceptance criteria in real Chrome for Testing
+with the built unpacked MV3 extension (`apps/extension/dist`), a scratch PocketAgent backend
+(`POCKETAGENT_EXTENSION_ID` pinned to the discovered extension ID, `POCKETAGENT_LIVE_STT_URL`
+pointed at a local **stubbed** `live-stt` server — clearly labeled as stubbed, not real-STT
+latency), a fake OpenAI-compatible streaming LLM, and a local test page serving recorded WAV clips:
+signs in via the real web UI, mints a short pairing code in Settings → Page Watch, pairs the
+extension for a `pax_` token, starts watching the test page (`allFrames: true`, visible `ON` badge),
+mounts `/embed/#/planner/<chatId>` in the side-panel iframe alongside the same chat in a phone
+viewport (`390×844`), verifies DOM redaction, collapsible `page_delta` rendering, live `text_delta`
+streaming in both viewports, Re-baseline now, Phase 2 speech (80 ms thump rejected by shared VAD,
+filler `"yeah"` dropped by shared `judgeUtterance`, real 1.5 s LibriSpeech question clip uploaded
+to `POST /api/page-watch/:id/audio` → speaker-tagged `tab-audio`/`other` `page_delta` → single-call
+speech streaming within PA-214's 2.0 s p50 target with stubbed STT, optional mic toggle with
+visible capture indicator & live sources), zero audio/page/speech text in server logs, and capture
+teardown on Stop Watch, Tab Close, and immediate `pax_` revocation.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -4300,12 +4305,13 @@ Telegram, or interactive turns stranded until a human notices.
   Terminal sessions and Gemini Live sessions are out of scope. `POST /api/admin/restart` still
   blocks on mid-turn work unless `force: true` and `RestartRequest` keeps `{ force }` only.
 
-### Page Watch (PA-213 / PA-214 / PA-215)
+### Page Watch (PA-213 / PA-214 / PA-215 / PA-216)
 
 A thin Chrome MV3 extension (`apps/extension`) that watches user-selected browser tabs, sends
-incremental redacted DOM diffs to PocketAgent, extracts likely questions using a fast model and
-preset skill, and streams answers live in a Chrome Side Panel (`<iframe src="<server>/embed/#/planner/<chatId>">`)
-and any other browser/phone viewing the same chat.
+incremental redacted DOM diffs and live speech utterances (tab audio + optional mic) to
+PocketAgent, extracts or single-call-answers questions using preset skills, and streams answers
+live in a Chrome Side Panel (`<iframe src="<server>/embed/#/planner/<chatId>">`) and any other
+browser/phone viewing the same chat.
 
 - **A watch is a Pocket Agent chat:** `PageWatchService` (`apps/server/src/page-watch/service.ts`)
   creates a real Pocket Agent chat for each watch (`page_watches` table), inheriting models,
@@ -4345,6 +4351,27 @@ and any other browser/phone viewing the same chat.
   (`routes/sse.ts`) and `preClose` teardown. `PlannerChatPane.tsx` tracks active tab-owned POST
   streams (`activeStreamCountRef`) so observer `text_delta` streams live for externally started
   turns without duplicating tokens for turns started in the same tab.
+- **Phase 2 speech — shared audio module, `POST /api/page-watch/:id/audio`, speaker tags & single-call mode (PA-216):**
+  The pure VAD endpointer (`SpeechEndpointer`, `rms`, `PAGE_WATCH_SPEECH_VAD_OPTIONS` with PA-214's
+  500 ms hangover), PCM resampling/encoding helpers, and `judgeUtterance` utterance harness live in
+  `packages/protocol/src/audio/{vad,pcm,utterance-harness}.ts` and are re-exported by
+  `apps/web/src/audio/*` and imported directly by `apps/extension/src/audio-pipeline.ts` and
+  `apps/server/src/routes/page-watch.ts` (one shared module, never copied). `apps/extension/src/offscreen.ts`
+  captures `chrome.tabCapture` (`USER_MEDIA` + `AUDIO_PLAYBACK`) and immediately routes tab audio
+  to `AudioContext.destination` so the tab is never muted, plus optional microphone capture in the
+  same offscreen document (never routed to `destination`), tagging utterances `tab-audio`/`other`
+  and `mic`/`user`. The service worker (`watch-lifecycle.ts`) uploads utterances to
+  `POST /api/page-watch/:id/audio` (under the pinned extension Origin + `pax_` gate), which reuses
+  `transcribeVoiceAudioInput` from `routes/voice.ts` (`live-stt`), drops filler/hallucinations via
+  shared `judgeUtterance` before any `page_delta` or LLM call, and records passing transcripts as
+  speaker-tagged `page_delta` events. Speech presets (`speech_mode: single-call`, default for
+  speech) skip Stage-1 JSON extraction and run one streaming turn via `PlannerChatService.sendMessage`
+  with `suppressIfSentinel: 'NO_QUESTION'` (`SentinelStreamGate` buffers only while the opening
+  prefix could still match `NO_QUESTION` — 0 ms delay on immediate answers — and suppresses
+  `user_prompt`, `text_delta`, `text`, and `turn_complete` completely when `NO_QUESTION` is returned).
+  The side panel displays a visible, non-stealthy capture indicator and live sources (tab, mic
+  on/off), and Stop Watch, Tab Close, or `401` token revocation all immediately stop capture and
+  close the offscreen document.
 
 ## Invariants
 
@@ -5767,20 +5794,25 @@ These are load-bearing. Several were bugs first.
   (validated strictly against `/^[a-p]{32}$/`). When `POCKETAGENT_EXTENSION_ID` is unset they remain
   unframeable, and every other route (`/`, `/health`, `/api/*`, `/embed/other`, `/embedded`) keeps
   `frame-ancestors 'none'` + `X-Frame-Options: DENY`. Asserted in `apps/server/tests/embed-framing.test.ts`.
-- **`page_delta` & Page Watch untrusted-input / privacy invariants (PA-215).** `page_delta` is a
-  planner-only `AgentEvent` (never reaches `/api/ws`, no `PROTOCOL_VERSION` bump) skipped by
+- **`page_delta` & Page Watch untrusted-input / privacy invariants (PA-215 / PA-216).** `page_delta`
+  is a planner-only `AgentEvent` (never reaches `/api/ws`, no `PROTOCOL_VERSION` bump) skipped by
   `eventsToLlmMessages`; `text_delta` forwarded to per-chat `observe()` listeners is never persisted
   to JSONL transcripts. Page/speech text is untrusted: always passed through `sanitizeUntrustedText`
   and wrapped in a per-delivery cryptographic nonce fence (`apps/server/src/page-watch/fence.ts`),
   never reaches a file path, branch name, or shell command, and is **never logged** (log watch id,
-  delta size, and counts only) or stored in SQLite (only sha256 dedup digests in
+  delta/PCM byte sizes, and counts only) or stored in SQLite (only sha256 dedup digests in
   `page_watch_seen_questions`; deltas live only in the chat's JSONL history and die with the chat).
+  Audio bytes uploaded to `POST /api/page-watch/:id/audio` live only in memory for the `live-stt`
+  request and are **never stored or logged**; only passing transcript lines reach the chat.
   Watch chats are restricted to `readOnly` tools and never set `skipToolApprovalsEnabled` (no new
-  approval override). Watching starts only from an explicit user gesture (`activeTab`), displays a
-  visible `ON` badge while active, redacts passwords, `autocomplete="cc-*"`, and actively-typed
-  fields in the browser before sending, holds no LLM key in the extension, and includes no stealth
-  or proctoring-evasion features. Asserted in `apps/server/tests/page-watch-pipeline.test.ts` and
-  `apps/extension/src/dom-diff.test.ts`.
+  approval override). Watching and audio capture start only from explicit user gestures (`activeTab`
+  / `tabCapture`), display a visible `ON`/`REC` badge and non-stealthy side-panel capture indicator
+  with live sources while active, terminate immediately on Stop Watch, Tab Close, or `401` token
+  revocation, redact passwords, `autocomplete="cc-*"`, and actively-typed fields in the browser
+  before sending, hold no LLM key in the extension, and include no stealth or proctoring-evasion
+  features. Asserted in `apps/server/tests/page-watch-pipeline.test.ts`,
+  `apps/server/tests/page-watch-speech.test.ts`, `apps/extension/src/dom-diff.test.ts`,
+  `apps/extension/src/audio-pipeline.test.ts`, and `apps/extension/src/watch-lifecycle.test.ts`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
 

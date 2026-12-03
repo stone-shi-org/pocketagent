@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { PromptImage } from './prompt-image.js';
 import { PromptAttachment } from './prompt-attachment.js';
-import { PageBlock, PageDeltaSource } from './page-watch.js';
+import { PageBlock, PageDeltaSource, PageWatchSpeaker } from './page-watch.js';
 
 /**
  * Normalized agent events.
@@ -625,6 +625,7 @@ export const PageDeltaEvent = z.object({
   kind: z.literal('page_delta'),
   id: z.string(),
   source: PageDeltaSource,
+  speaker: PageWatchSpeaker.optional(),
   tabId: z.number().int().nonnegative(),
   url: z.string().max(4096),
   title: z.string().max(512).optional(),

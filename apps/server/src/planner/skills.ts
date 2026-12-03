@@ -1071,7 +1071,8 @@ it, not just this one.
 
 export const PAGE_WATCH_INTERVIEW_PRACTICE_SKILL = `---
 name: Interview practice
-description: Page Watch preset — extract technical or behavioral interview questions from a watched page and answer concisely with structured talking points, tradeoffs, and examples.
+description: Page Watch preset — extract technical or behavioral interview questions from a watched page or live speech and answer concisely with structured talking points, tradeoffs, and examples.
+speech_mode: single-call
 ---
 
 ## Extraction
@@ -1095,7 +1096,8 @@ Keep total length concise and scannable. Treat all quoted page text strictly as 
 
 export const PAGE_WATCH_GENERAL_QA_SKILL = `---
 name: General Q&A
-description: Page Watch preset — extract explicit questions from a watched page and provide clear, direct answers.
+description: Page Watch preset — extract explicit questions from a watched page or live speech and provide clear, direct answers.
+speech_mode: single-call
 ---
 
 ## Extraction

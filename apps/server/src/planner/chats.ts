@@ -28,7 +28,9 @@ import {
   type QueuedPromptSummary,
   type TurnCompleteEvent,
   type UndoTurnResponse,
+  type UserPromptEvent,
 } from '@pocketagent/protocol';
+import { isSentinelOnlyReply, SentinelStreamGate } from '../page-watch/fence.js';
 import type { ActiveTurnOrigin, Db } from '../db/index.js';
 import {
   claimPlannerMailboxRows,
@@ -3465,6 +3467,18 @@ export class PlannerChatService {
        * have committed (after any `vaultWriteLock` wait).
        */
       onTurnRecorded?: () => void;
+      /**
+       * PA-216 (Page Watch single-call speech mode): when set (e.g. `'NO_QUESTION'`),
+       * defers emitting/persisting `user_prompt` and buffers only the opening
+       * prefix of the first LLM call while it could still match the sentinel.
+       * If the model replies solely with the sentinel (and zero tool calls),
+       * the entire turn is suppressed silently — zero events emitted or written
+       * to JSONL. The instant any character diverges from the sentinel, the
+       * deferred `user_prompt` and buffered tokens flush live.
+       */
+      suppressIfSentinel?: string;
+      /** Invoked when a turn was silently suppressed because it matched `suppressIfSentinel`. */
+      onSentinelSuppressed?: () => void;
     } = {},
   ): AsyncGenerator<AgentEvent> {
     const chat = this.requireChat(id);
@@ -3563,6 +3577,7 @@ export class PlannerChatService {
         promptContent = appendSpokenSummaryInstruction(promptContent);
       }
 
+      let deferredUserEvent: UserPromptEvent | undefined;
       if (opts.fromQueue) {
         const first = readPlannerQueuedPrompts(this.opts.db, chat.id)[0];
         if (chat.title === null && first) {
@@ -3594,17 +3609,35 @@ export class PlannerChatService {
           }
         }
 
-        const userEvent: AgentEvent = {
+        const userEvent: UserPromptEvent = {
           kind: 'user_prompt',
           id: crypto.randomUUID(),
           text: promptContent,
           ...(opts.image ? { image: opts.image } : {}),
           ...(opts.attachments?.length ? { attachments: opts.attachments } : {}),
         };
-        yield* this.emit(workspacePath, chat.id, userEvent);
+        if (opts.suppressIfSentinel) {
+          deferredUserEvent = userEvent;
+        } else {
+          yield* this.emit(workspacePath, chat.id, userEvent);
+        }
       }
 
-      yield* this.driveLoop(chat, workspacePath, modelId, 0, { ...EMPTY_TURN_STATS, turnId }, abortController.signal);
+      yield* this.driveLoop(
+        chat,
+        workspacePath,
+        modelId,
+        0,
+        { ...EMPTY_TURN_STATS, turnId },
+        abortController.signal,
+        opts.suppressIfSentinel
+          ? {
+              suppressIfSentinel: opts.suppressIfSentinel,
+              deferredUserEvent,
+              onSentinelSuppressed: opts.onSentinelSuppressed,
+            }
+          : {},
+      );
       turnCompleted = true;
     } finally {
       this.turnAbortControllers.delete(chat.id);
@@ -4087,6 +4120,27 @@ export class PlannerChatService {
   }
 
   /**
+   * PA-216: cleans up per-turn state and `active_turns` without emitting or
+   * persisting any `user_prompt`, `text`, or `turn_complete` events — used when
+   * single-call speech mode replies with `NO_QUESTION`.
+   */
+  private suppressTurnSilently(chat: PlannerChat): void {
+    this.cacheControlRefused.delete(chat.id);
+    this.pdfPartsRefused.delete(chat.id);
+    this.turnMemories.delete(chat.id);
+    this.spawnsThisTurnByChat.delete(chat.id);
+    this.turnPollChecksByChat.delete(chat.id);
+    this.turnStartedAtByChat.delete(chat.id);
+    this.turnIdByChat.delete(chat.id);
+    this.checkBackInScheduledThisTurn.delete(chat.id);
+    const claimedTurnId = this.claimedMailboxTurnByChat.get(chat.id) ?? null;
+    this.claimedMailboxTurnByChat.delete(chat.id);
+    this.activeTurnOrigins.delete(chat.id);
+    completePlannerTurnAndCommitMailbox(this.opts.db, chat.id, claimedTurnId);
+    this.lastTurnOutcomeByChat.set(chat.id, { isError: false, interrupted: false });
+  }
+
+  /**
    * Calls the LLM with the transcript rebuilt fresh from disk (always —
    * never a `messages` array threaded through calls, so a resumed-after-pause
    * turn and a fresh one share exactly one code path for "what does the model
@@ -4125,7 +4179,13 @@ export class PlannerChatService {
     iteration: number,
     initialStats: PlannerTurnStats,
     signal?: AbortSignal,
-    loopOpts: { overflowRecovery?: boolean; finalSummary?: boolean } = {},
+    loopOpts: {
+      overflowRecovery?: boolean;
+      finalSummary?: boolean;
+      suppressIfSentinel?: string;
+      deferredUserEvent?: UserPromptEvent;
+      onSentinelSuppressed?: () => void;
+    } = {},
   ): AsyncGenerator<AgentEvent> {
     let stats = initialStats;
     if (signal?.aborted) {
@@ -4154,7 +4214,13 @@ export class PlannerChatService {
     const modelRow = resolved.row;
     const wireModelId = resolved.modelId;
     const limits = resolveModelLimits(wireModelId, modelRow);
-    let events = await this.readEvents(workspacePath, chat.id);
+    const pendingUserEvent = iteration === 0 ? loopOpts.deferredUserEvent : undefined;
+    let userEventCommitted = pendingUserEvent === undefined;
+    const readEventsWithPending = async (): Promise<AgentEvent[]> => {
+      const disk = await this.readEvents(workspacePath, chat.id);
+      return !userEventCommitted && pendingUserEvent ? [...disk, pendingUserEvent] : disk;
+    };
+    let events = await readEventsWithPending();
     // PA-122: images are budgeted before anything is estimated, so the
     // estimate counts only the images that will actually be sent.
     const imageBudget = { supportsImages: plannerModelSupportsImages(wireModelId, modelRow?.supportsImages), modelId: wireModelId };
@@ -4210,7 +4276,7 @@ export class PlannerChatService {
         return;
       }
       if (outcome.compacted) {
-        events = await this.readEvents(workspacePath, chat.id);
+        events = await readEventsWithPending();
         messages = await assemble();
         rawEstimate = estimateRequestTokens(messages, toolSpecs);
       }
@@ -4310,6 +4376,16 @@ export class PlannerChatService {
 
     const textBlockId = crypto.randomUUID();
     const thinkingBlockId = crypto.randomUUID();
+    const sentinel = iteration === 0 ? loopOpts.suppressIfSentinel : undefined;
+    const sentinelGate = sentinel ? new SentinelStreamGate(sentinel) : null;
+    const commitPendingUserEvent = async function* (
+      self: PlannerChatService,
+    ): AsyncGenerator<AgentEvent> {
+      if (!userEventCommitted && pendingUserEvent) {
+        userEventCommitted = true;
+        yield* self.emit(workspacePath, chat.id, pendingUserEvent);
+      }
+    };
     let completion: PlannerLlmCompletion | null = null;
     let accumulatedThinking = '';
     let accumulatedEncryptedContent: string | undefined;
@@ -4345,9 +4421,18 @@ export class PlannerChatService {
           if (chunk.reasoningItemId) accumulatedReasoningItemId = chunk.reasoningItemId;
           if (chunk.text) {
             accumulatedThinking += chunk.text;
-            yield { kind: 'thinking_delta', id: thinkingBlockId, text: chunk.text };
+            // While a sentinel gate is still undecided, hold thinking deltas so
+            // a `NO_QUESTION` reply leaves zero trace in observers or transcripts.
+            if (!sentinelGate || sentinelGate.isReleased()) {
+              yield { kind: 'thinking_delta', id: thinkingBlockId, text: chunk.text };
+            }
           }
         } else if (chunk.type === 'text_delta') {
+          const textToEmit = sentinelGate ? sentinelGate.push(chunk.text) : chunk.text;
+          if (textToEmit === null) {
+            continue;
+          }
+          yield* commitPendingUserEvent(this);
           if ((accumulatedThinking.trim().length > 0 || accumulatedEncryptedContent) && !emittedThinking) {
             emittedThinking = true;
             if (accumulatedEncryptedContent) emittedEncryptedContent = true;
@@ -4361,7 +4446,7 @@ export class PlannerChatService {
             yield thinkEv;
             await appendTranscriptEvent(workspacePath, chat.id, thinkEv);
           }
-          const deltaEv: TextDeltaEvent = { kind: 'text_delta', id: textBlockId, text: chunk.text };
+          const deltaEv: TextDeltaEvent = { kind: 'text_delta', id: textBlockId, text: textToEmit };
           this.notifyChatObservers(chat.id, deltaEv);
           yield deltaEv;
         } else {
@@ -4370,6 +4455,10 @@ export class PlannerChatService {
       }
     } catch (err) {
       if (signal?.aborted) {
+        if (!userEventCommitted) {
+          this.suppressTurnSilently(chat);
+          return;
+        }
         yield* this.finishTurn(chat, workspacePath, modelId, '', false, stats, 'interrupted');
         return;
       }
@@ -4455,6 +4544,41 @@ export class PlannerChatService {
       });
       yield* this.finishTurn(chat, workspacePath, modelId, '', true, failedStats);
       return;
+    }
+
+    // PA-216: Single-call speech sentinel check. If the model replied solely
+    // with `NO_QUESTION` (and no tool calls) while the deferred user prompt has
+    // not yet been committed, drop the entire turn silently (zero events
+    // emitted to observers or persisted to JSONL).
+    if (
+      sentinel &&
+      sentinelGate &&
+      !sentinelGate.isReleased() &&
+      completion &&
+      completion.toolCalls.length === 0 &&
+      isSentinelOnlyReply(completion.content ?? '', sentinel)
+    ) {
+      if (completion.usage && completion.usage.promptTokens > 0) {
+        this.calibration.record(chat.id, rawEstimate, completion.usage.promptTokens);
+      }
+      this.suppressTurnSilently(chat);
+      loopOpts.onSentinelSuppressed?.();
+      return;
+    }
+
+    // If the turn produced real content or tool calls while still buffered
+    // (e.g. a very short reply like "No" that was a prefix of `NO_QUESTION`),
+    // commit the deferred user prompt and flush any held tokens now.
+    if (sentinelGate && !sentinelGate.isReleased()) {
+      yield* commitPendingUserEvent(this);
+      const buffered = sentinelGate.drainBuffer();
+      if (buffered.length > 0) {
+        const deltaEv: TextDeltaEvent = { kind: 'text_delta', id: textBlockId, text: buffered };
+        this.notifyChatObservers(chat.id, deltaEv);
+        yield deltaEv;
+      }
+    } else if (!userEventCommitted) {
+      yield* commitPendingUserEvent(this);
     }
 
     const finalReasoning = completion?.reasoning || accumulatedThinking;

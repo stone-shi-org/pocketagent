@@ -35,6 +35,7 @@
         display: flex;
         align-items: center;
         gap: 6px;
+        flex-wrap: wrap;
       }
       input[type='text'],
       select {
@@ -71,6 +72,11 @@
         border-color: #15803d;
         color: #ffffff;
       }
+      button.recording {
+        background: #dc2626;
+        border-color: #b91c1c;
+        color: #ffffff;
+      }
       button.danger {
         background: #fee2e2;
         border-color: #fca5a5;
@@ -78,6 +84,60 @@
       }
       .hidden {
         display: none !important;
+      }
+      .capture-indicator {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid #86efac;
+        background: #f0fdf4;
+        color: #14532d;
+        font-size: 11px;
+      }
+      .capture-indicator.capturing-audio {
+        border-color: #fca5a5;
+        background: #fef2f2;
+        color: #7f1d1d;
+      }
+      .capture-header {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 600;
+      }
+      .capture-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #16a34a;
+        flex: 0 0 auto;
+      }
+      .capture-indicator.capturing-audio .capture-dot {
+        background: #dc2626;
+        animation: pa-pulse 1.2s ease-in-out infinite;
+      }
+      @keyframes pa-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+      }
+      .source-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .source-pill {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.07);
+        font-size: 10.5px;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .meta {
         font-size: 11px;
@@ -147,8 +207,16 @@
           <select id="agent-select" aria-label="Pocket Agent"></select>
           <select id="preset-select" aria-label="Preset"></select>
         </div>
-        <div class="row">
+        <div class="row" style="margin-bottom: 6px">
           <button id="watch-btn" type="button" class="primary">Watch Tab</button>
+          <button id="audio-btn" type="button" title="Capture tab audio (other speaker) via live-stt">
+            Tab Audio
+          </button>
+          <button id="mic-btn" type="button" disabled title="Include your microphone (tagged as You)">
+            Mic: Off
+          </button>
+        </div>
+        <div class="row">
           <button id="rebaseline-btn" type="button" disabled>Re-baseline now</button>
           <button id="open-tab-btn" type="button" title="Open this chat in a full browser tab">
             Open in tab
@@ -158,6 +226,21 @@
           </button>
         </div>
       </section>
+
+      <!-- Visible, non-stealthy capture indicator shown for as long as DOM/audio capture runs -->
+      <div
+        id="capture-indicator"
+        class="capture-indicator hidden"
+        role="status"
+        aria-live="polite"
+        data-testid="page-watch-capture-indicator"
+      >
+        <div class="capture-header">
+          <span class="capture-dot" aria-hidden="true"></span>
+          <span id="capture-label">Capturing</span>
+        </div>
+        <div id="live-sources" class="source-list" data-testid="page-watch-live-sources"></div>
+      </div>
 
       <div id="error-box" class="error-line hidden" role="alert"></div>
       <div id="warn-box" class="warn-line hidden" role="status"></div>

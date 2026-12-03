@@ -2,6 +2,7 @@ import type {
   PageDelta,
   PageWatchAgentSummary,
   PageWatchPresetSummary,
+  PageWatchSpeaker,
   TabAudioLatencySample,
 } from '@pocketagent/protocol';
 
@@ -16,6 +17,7 @@ export interface WatchStatus {
   serverUrl: string;
   tokenPrefix: string | null;
   tokenLabel: string | null;
+  voiceEnabled: boolean;
   watchId: string | null;
   chatId: string | null;
   agentId: string | null;
@@ -24,6 +26,9 @@ export interface WatchStatus {
   watchingUrl: string | null;
   watchingTitle: string | null;
   audioTabId: number | null;
+  audioTabTitle: string | null;
+  audioTabUrl: string | null;
+  micEnabled: boolean;
   deltaCount: number;
   lastDeltaBytes: number;
   questionCount: number;
@@ -37,7 +42,18 @@ export interface ExtensionConfigPayload {
   ok: boolean;
   agents?: PageWatchAgentSummary[];
   presets?: PageWatchPresetSummary[];
+  voiceEnabled?: boolean;
   error?: string;
+}
+
+export interface OffscreenAudioUtterancePayload {
+  source: 'tab-audio' | 'mic';
+  speaker: PageWatchSpeaker;
+  audioBase64: string;
+  pcmBytes: number;
+  durationMs: number;
+  voicedMs: number;
+  speechEndedAtMs: number;
 }
 
 export type ExtensionMessage =
@@ -51,10 +67,20 @@ export type ExtensionMessage =
   | { type: 'CONTENT_STOP_WATCH' }
   | { type: 'CONTENT_REBASELINE' }
   | { type: 'PAGE_DELTA'; delta: PageDelta }
-  | { type: 'START_TAB_AUDIO'; tabId?: number; serverUrl: string; chatId?: string }
+  | { type: 'START_TAB_AUDIO'; tabId?: number; includeMic?: boolean; agentId?: string; preset?: string }
   | { type: 'STOP_TAB_AUDIO' }
-  | { type: 'OFFSCREEN_START_AUDIO'; streamId: string; tabId: number; serverUrl: string; chatId?: string }
+  | { type: 'SET_MIC_ENABLED'; enabled: boolean }
+  | {
+      type: 'OFFSCREEN_START_AUDIO';
+      streamId: string;
+      tabId: number;
+      includeMic?: boolean;
+      hangoverMs?: number;
+    }
+  | { type: 'OFFSCREEN_SET_MIC'; enabled: boolean; hangoverMs?: number }
   | { type: 'OFFSCREEN_STOP_AUDIO' }
+  | ({ type: 'OFFSCREEN_AUDIO_UTTERANCE' } & OffscreenAudioUtterancePayload)
+  | { type: 'OFFSCREEN_TRACK_ENDED'; source: 'tab-audio' | 'mic' }
   | { type: 'AUDIO_METRIC'; sample: TabAudioLatencySample }
   | { type: 'AUDIO_ERROR'; message: string }
   | { type: 'STATUS_UPDATED'; status: WatchStatus };

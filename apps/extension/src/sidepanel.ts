@@ -1,16 +1,20 @@
 import type { ExtensionConfigPayload, ExtensionMessage, WatchStatus } from './messages.js';
 
 /**
- * PA-214 / PA-215 (Page Watch): Side panel UI hosting `<iframe src="<server>/embed/...">`.
+ * PA-214 / PA-215 / PA-216 (Page Watch): Side panel UI hosting
+ * `<iframe src="<server>/embed/...">`.
  *
  * - Pairs via a short one-time code minted in Settings -> Page Watch (stored as
  *   a `pax_` token in `chrome.storage.local`).
  * - Requests runtime `host_permissions` (`chrome.permissions.request`) for any
  *   non-localhost PocketAgent server URL inside the user gesture so
  *   `SameSite=Strict` cookies work inside the `/embed/` iframe (PA-214 finding).
- * - Starts/stops tab DOM watching from a user gesture, supports "Re-baseline now",
- *   and always keeps an "Open in tab" (`#/planner/<chatId>`) fallback.
- * - Clearly shows live watched-tab status and extension ID (no stealth features).
+ * - Starts/stops tab DOM watching, Tab Audio capture (`chrome.tabCapture`,
+ *   tagged as Other speaker), and optional Mic capture (tagged as You) strictly
+ *   from user gestures.
+ * - Prominently displays live capture sources (which tab, tab audio on/off,
+ *   mic on/off) and a visible capture indicator for as long as capture runs
+ *   (no stealth features).
  */
 
 const DEFAULT_SERVER_URL = 'http://127.0.0.1:8787';
@@ -23,9 +27,14 @@ const pairBtn = document.getElementById('pair-btn') as HTMLButtonElement;
 const agentSelect = document.getElementById('agent-select') as HTMLSelectElement;
 const presetSelect = document.getElementById('preset-select') as HTMLSelectElement;
 const watchBtn = document.getElementById('watch-btn') as HTMLButtonElement;
+const audioBtn = document.getElementById('audio-btn') as HTMLButtonElement;
+const micBtn = document.getElementById('mic-btn') as HTMLButtonElement;
 const rebaselineBtn = document.getElementById('rebaseline-btn') as HTMLButtonElement;
 const openTabBtn = document.getElementById('open-tab-btn') as HTMLButtonElement;
 const unpairBtn = document.getElementById('unpair-btn') as HTMLButtonElement;
+const captureIndicator = document.getElementById('capture-indicator') as HTMLDivElement;
+const captureLabel = document.getElementById('capture-label') as HTMLSpanElement;
+const liveSourcesEl = document.getElementById('live-sources') as HTMLDivElement;
 const errorBox = document.getElementById('error-box') as HTMLDivElement;
 const warnBox = document.getElementById('warn-box') as HTMLDivElement;
 const statusText = document.getElementById('status-text') as HTMLSpanElement;
@@ -38,6 +47,7 @@ let currentStatus: WatchStatus = {
   serverUrl: DEFAULT_SERVER_URL,
   tokenPrefix: null,
   tokenLabel: null,
+  voiceEnabled: false,
   watchId: null,
   chatId: null,
   agentId: null,
@@ -46,6 +56,9 @@ let currentStatus: WatchStatus = {
   watchingUrl: null,
   watchingTitle: null,
   audioTabId: null,
+  audioTabTitle: null,
+  audioTabUrl: null,
+  micEnabled: false,
   deltaCount: 0,
   lastDeltaBytes: 0,
   questionCount: 0,
@@ -76,6 +89,20 @@ function buildTabUrl(serverUrl: string, chatId: string | null): string {
   return cleanChat ? `${base}/#/planner/${encodeURIComponent(cleanChat)}` : `${base}/`;
 }
 
+function describeTab(tabId: number | null, title: string | null, url: string | null): string {
+  if (tabId === null) return 'none';
+  const cleanTitle = (title ?? '').trim();
+  if (cleanTitle) return `Tab #${tabId} · ${cleanTitle.slice(0, 32)}`;
+  if (url) {
+    try {
+      return `Tab #${tabId} · ${new URL(url).hostname}`;
+    } catch {
+      return `Tab #${tabId}`;
+    }
+  }
+  return `Tab #${tabId}`;
+}
+
 function showError(msg: string | null): void {
   if (msg) {
     errorBox.textContent = msg;
@@ -104,12 +131,6 @@ function syncFrame(serverUrl: string, chatId: string | null): void {
   }
 }
 
-/**
- * PA-214 mandatory requirement: `SameSite=Strict` cookies inside `/embed/`
- * require Chrome `host_permissions` for the server origin. Localhost is in the
- * static manifest; any remote/Tailscale origin is requested here inside the
- * Pair button's user gesture.
- */
 async function ensureHostPermission(serverUrl: string): Promise<boolean> {
   let originPattern: string;
   try {
@@ -127,6 +148,28 @@ async function ensureHostPermission(serverUrl: string): Promise<boolean> {
     return granted === true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Chrome MV3 offscreen documents cannot display a microphone permission prompt;
+ * priming `getUserMedia({ audio: true })` here inside the visible side panel's
+ * click gesture grants the extension origin permission, then immediately
+ * releases the temporary stream so the offscreen document owns capture.
+ */
+async function ensureMicPermissionInGesture(): Promise<{ ok: boolean; error?: string }> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return { ok: false, error: 'Microphone capture is unavailable in this browser context.' };
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    for (const track of stream.getTracks()) track.stop();
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Microphone permission was denied.',
+    };
   }
 }
 
@@ -163,6 +206,39 @@ async function refreshConfig(): Promise<void> {
   }
 }
 
+function renderCaptureIndicator(next: WatchStatus): void {
+  const watching = next.watchingTabId !== null;
+  const tabAudioOn = next.audioTabId !== null;
+  const micOn = next.micEnabled;
+  const anyCapture = watching || tabAudioOn || micOn;
+  const anyAudio = tabAudioOn || micOn;
+
+  captureIndicator.classList.toggle('hidden', !anyCapture);
+  captureIndicator.classList.toggle('capturing-audio', anyAudio);
+  if (!anyCapture) return;
+
+  captureLabel.textContent = anyAudio ? 'LIVE CAPTURE ACTIVE (REC)' : 'WATCHING TAB (DOM)';
+  liveSourcesEl.innerHTML = '';
+
+  const pills: string[] = [];
+  if (watching) {
+    pills.push(`DOM: ${describeTab(next.watchingTabId, next.watchingTitle, next.watchingUrl)}`);
+  }
+  if (tabAudioOn) {
+    pills.push(
+      `Tab Audio (Other): ${describeTab(next.audioTabId, next.audioTabTitle ?? next.watchingTitle, next.audioTabUrl ?? next.watchingUrl)}`,
+    );
+  }
+  pills.push(micOn ? 'Mic (You): ON' : 'Mic: OFF');
+
+  for (const text of pills) {
+    const span = document.createElement('span');
+    span.className = 'source-pill';
+    span.textContent = text;
+    liveSourcesEl.appendChild(span);
+  }
+}
+
 function renderStatus(next: WatchStatus): void {
   const wasPaired = currentStatus.paired;
   currentStatus = next;
@@ -175,19 +251,34 @@ function renderStatus(next: WatchStatus): void {
   }
 
   const watching = next.watchingTabId !== null;
+  const tabAudioOn = next.audioTabId !== null;
+  const micOn = next.micEnabled;
+
   watchBtn.textContent = watching ? 'Stop Watch' : 'Watch Tab';
   watchBtn.classList.toggle('active', watching);
   watchBtn.classList.toggle('primary', !watching);
+
+  audioBtn.textContent = tabAudioOn ? 'Stop Audio' : 'Tab Audio';
+  audioBtn.classList.toggle('recording', tabAudioOn);
+
+  micBtn.textContent = micOn ? 'Mic: On' : 'Mic: Off';
+  micBtn.classList.toggle('recording', micOn);
+  micBtn.disabled = !watching && !tabAudioOn && !micOn;
+
   rebaselineBtn.disabled = !watching;
-  agentSelect.disabled = watching;
-  presetSelect.disabled = watching;
+  agentSelect.disabled = watching || tabAudioOn;
+  presetSelect.disabled = watching || tabAudioOn;
 
   const activeChatId = next.chatId || explicitQueryChatId || null;
   openTabBtn.disabled = !next.serverUrl;
 
+  renderCaptureIndicator(next);
+
   const parts: string[] = [];
-  if (watching) {
-    parts.push(`Watching tab #${next.watchingTabId}`);
+  if (tabAudioOn) {
+    parts.push(`Audio tab #${next.audioTabId}${micOn ? ' + Mic' : ''}`);
+  } else if (watching) {
+    parts.push(`Watching tab #${next.watchingTabId}${micOn ? ' + Mic' : ''}`);
   } else if (next.paired) {
     parts.push(`Paired (${next.tokenPrefix ?? 'pax_'}…)`);
   } else {
@@ -197,15 +288,22 @@ function renderStatus(next: WatchStatus): void {
 
   const metrics: string[] = [];
   if (next.deltaCount > 0) metrics.push(`Δ${next.deltaCount} (${next.lastDeltaBytes}B)`);
+  if (next.audioUtteranceCount > 0) {
+    const sample = next.lastAudioSample;
+    const msPart = sample ? ` ${sample.endOfSpeechToTranscriptMs}ms` : '';
+    metrics.push(`STT:${next.audioUtteranceCount}${msPart}`);
+  }
   if (next.questionCount > 0) metrics.push(`Q:${next.questionCount}`);
   telemetryText.textContent = metrics.join(' · ');
 
   showError(next.lastError);
 
   if (next.diagnostics?.canvasDetected) {
-    showWarning('Canvas-rendered page detected — DOM text may be incomplete.');
+    showWarning('Canvas-rendered page detected — use Tab Audio for spoken content.');
   } else if (next.diagnostics?.virtualizedDetected) {
     showWarning('Virtualized editor detected — only visible lines are watched.');
+  } else if ((tabAudioOn || micOn) && !next.voiceEnabled) {
+    showWarning('live-stt is not configured in PocketAgent Settings — speech uploads will fail until set.');
   } else {
     showWarning(null);
   }
@@ -276,6 +374,66 @@ watchBtn.addEventListener('click', async () => {
     }
   } finally {
     watchBtn.disabled = false;
+  }
+});
+
+audioBtn.addEventListener('click', async () => {
+  showError(null);
+  audioBtn.disabled = true;
+  try {
+    if (currentStatus.audioTabId !== null) {
+      await chrome.runtime.sendMessage({ type: 'STOP_TAB_AUDIO' } satisfies ExtensionMessage);
+    } else {
+      const res = await chrome.runtime.sendMessage<{
+        ok?: boolean;
+        watchId?: string;
+        chatId?: string;
+        error?: string;
+      }>({
+        type: 'START_TAB_AUDIO',
+        includeMic: currentStatus.micEnabled,
+        ...(agentSelect.value ? { agentId: agentSelect.value } : {}),
+        ...(presetSelect.value ? { preset: presetSelect.value } : {}),
+      } satisfies ExtensionMessage);
+      if (!res?.ok) {
+        showError(res?.error ?? 'Could not start tab audio capture.');
+      } else if (res.chatId) {
+        syncFrame(currentStatus.serverUrl, res.chatId);
+      }
+    }
+  } finally {
+    audioBtn.disabled = false;
+  }
+});
+
+micBtn.addEventListener('click', async () => {
+  showError(null);
+  const nextEnabled = !currentStatus.micEnabled;
+  micBtn.disabled = true;
+  try {
+    if (nextEnabled) {
+      const perm = await ensureMicPermissionInGesture();
+      if (!perm.ok) {
+        showError(perm.error ?? 'Microphone permission denied.');
+        return;
+      }
+    }
+    const res = await chrome.runtime.sendMessage<{
+      ok?: boolean;
+      micEnabled?: boolean;
+      error?: string;
+    }>({
+      type: 'SET_MIC_ENABLED',
+      enabled: nextEnabled,
+    } satisfies ExtensionMessage);
+    if (!res?.ok && res?.error) {
+      showError(res.error);
+    }
+  } finally {
+    micBtn.disabled =
+      currentStatus.watchingTabId === null &&
+      currentStatus.audioTabId === null &&
+      !currentStatus.micEnabled;
   }
 });
 

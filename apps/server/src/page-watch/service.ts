@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
+  PAGE_WATCH_NO_QUESTION_SENTINEL,
   type CreatePageWatchRequest,
   type ExtractedPageQuestion,
   type PageBlock,
@@ -8,8 +9,10 @@ import {
   type PageDeltaEvent,
   type PageWatchConfigResponse,
   type PageWatchSessionSummary,
+  type PageWatchSpeechMode,
   type PostPageWatchDeltaResponse,
 } from '@pocketagent/protocol';
+import type { Config } from '../config/index.js';
 import type { Db, PageWatchRow } from '../db/index.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import { readPlannerModels } from '../planner/store.js';
@@ -18,11 +21,14 @@ import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import {
   buildAnswerPrompt,
   buildExtractionMessages,
+  buildSingleCallSpeechPrompt,
   isNearDuplicateQuestion,
   parseExtractedQuestions,
   questionFingerprint,
   questionTokens,
+  resolveSpeakerForSource,
   sanitizePageUrlForPrompt,
+  type SpeechContextLine,
 } from './fence.js';
 import { listPresetsForWorkspace, resolvePresetForWorkspace } from './presets.js';
 
@@ -39,6 +45,7 @@ export class PageWatchError extends Error {
 
 export interface PageWatchServiceOptions {
   db: Db;
+  config?: Pick<Config, 'liveSttUrl'>;
   plannerWorkspaces: PlannerWorkspaceRegistry;
   plannerChats: PlannerChatService;
   skills: SkillRegistryService;
@@ -72,6 +79,10 @@ export class PageWatchService {
   private readonly watchChatIds = new Set<string>();
   /** In-memory token sets for fuzzy near-duplicate filtering within a live watch. */
   private readonly seenTokenSetsByWatch = new Map<string, Set<string>[]>();
+  /** In-memory rolling speech context (last 6 sanitized utterances per watch, never stored in SQLite or logged). */
+  private readonly recentSpeechByWatch = new Map<string, SpeechContextLine[]>();
+  /** Optional per-watch speech mode override supplied at `createWatch`. */
+  private readonly speechModeOverrideByWatch = new Map<string, PageWatchSpeechMode>();
   /** Per-watch serialized turn dispatch chain so each extracted question gets its own turn. */
   private readonly dispatchChains = new Map<string, Promise<void>>();
   private stopped = false;
@@ -110,6 +121,7 @@ export class PageWatchService {
       agents: workspaces.map((w) => ({ id: w.id, name: w.name })),
       presets: await listPresetsForWorkspace(this.opts.skills, defaultWs?.id ?? null),
       activeWatches: this.listWatches('active'),
+      voiceEnabled: Boolean(this.opts.config?.liveSttUrl),
     };
   }
 
@@ -169,6 +181,9 @@ export class PageWatchService {
       );
 
     this.watchChatIds.add(chat.id);
+    if (req.speechMode) {
+      this.speechModeOverrideByWatch.set(id, req.speechMode);
+    }
     this.opts.logger.info(
       { watchId: id, chatId: chat.id, workspaceId: workspace.id, preset: preset.slug },
       'page watch started',
@@ -187,6 +202,8 @@ export class PageWatchService {
       this.opts.db
         .prepare(`UPDATE page_watches SET status = 'stopped', stopped_at = ? WHERE id = ?`)
         .run(now, id);
+      this.recentSpeechByWatch.delete(id);
+      this.speechModeOverrideByWatch.delete(id);
       this.opts.logger.info(
         {
           watchId: id,
@@ -292,11 +309,14 @@ export class PageWatchService {
       };
     }
 
+    const speaker = resolveSpeakerForSource(delta.source, delta.speaker);
+
     // Persist `page_delta` into the chat transcript (and notify live observers).
     const pageDeltaEvent: PageDeltaEvent = {
       kind: 'page_delta',
       id: crypto.randomUUID(),
       source: delta.source,
+      ...(speaker ? { speaker } : {}),
       tabId: delta.tabId,
       url: sanitizePageUrlForPrompt(delta.url),
       ...(delta.title ? { title: delta.title.slice(0, 200) } : {}),
@@ -309,8 +329,66 @@ export class PageWatchService {
     };
     await this.opts.plannerChats.appendPageDelta(watch.chat_id, pageDeltaEvent);
 
-    // Stage 1: fast-model JSON question extraction with nonce-fenced untrusted delta.
     const preset = await resolvePresetForWorkspace(this.opts.skills, watch.workspace_id, watch.preset);
+    const isSpeech = delta.source === 'tab-audio' || delta.source === 'mic';
+    const effectiveSpeechMode: PageWatchSpeechMode =
+      this.speechModeOverrideByWatch.get(watchId) ?? preset.speechMode;
+
+    // PA-214 / PA-216: speech deltas on single-call presets bypass Stage-1 JSON
+    // extraction and run a single streaming call with the `NO_QUESTION` sentinel
+    // to stay within the <= 2.0 s p50 end-of-speech latency budget.
+    if (isSpeech && effectiveSpeechMode === 'single-call' && delta.text?.trim()) {
+      const speechSource = delta.source as 'tab-audio' | 'mic';
+      const resolvedSpeaker = speaker ?? (speechSource === 'mic' ? 'user' : 'other');
+      const priorLines = [...(this.recentSpeechByWatch.get(watchId) ?? [])];
+
+      const { prompt } = buildSingleCallSpeechPrompt({
+        transcript: delta.text,
+        source: speechSource,
+        speaker: resolvedSpeaker,
+        recentLines: priorLines,
+        extractionInstructions: preset.extractionPrompt,
+        answerInstructions: preset.answerPrompt,
+        presetName: preset.name,
+        url: delta.url,
+      });
+
+      const nextLines: SpeechContextLine[] = [
+        ...priorLines.slice(-5),
+        { source: speechSource, speaker: resolvedSpeaker, text: delta.text.slice(0, 1000) },
+      ];
+      this.recentSpeechByWatch.set(watchId, nextLines);
+
+      this.enqueueAnswerTurn(watchId, watch.chat_id, prompt, {
+        suppressIfSentinel: PAGE_WATCH_NO_QUESTION_SENTINEL,
+        incrementQuestionOnReply: true,
+      });
+
+      this.opts.logger.info(
+        {
+          watchId,
+          chatId: watch.chat_id,
+          source: speechSource,
+          speaker: resolvedSpeaker,
+          mode: 'single-call',
+        },
+        'page watch single-call speech turn queued',
+      );
+
+      return {
+        ok: true,
+        watchId,
+        chatId: watch.chat_id,
+        baseline: false,
+        extractedCount: 0,
+        dispatchedCount: 1,
+        deduplicatedCount: 0,
+        questions: [],
+        mode: 'single-call',
+      };
+    }
+
+    // Stage 1: fast-model JSON question extraction with nonce-fenced untrusted delta.
     const { messages } = buildExtractionMessages({
       delta,
       extractionInstructions: preset.extractionPrompt,
@@ -423,6 +501,7 @@ export class PageWatchService {
       dispatchedCount: accepted.length,
       deduplicatedCount,
       questions: accepted,
+      mode: 'two-stage',
     };
   }
 
@@ -445,7 +524,12 @@ export class PageWatchService {
    * `text` -> `turn_complete`), waiting cleanly if a human or prior question
    * turn is currently running in that chat.
    */
-  private enqueueAnswerTurn(watchId: string, chatId: string, prompt: string): void {
+  private enqueueAnswerTurn(
+    watchId: string,
+    chatId: string,
+    prompt: string,
+    turnOpts: { suppressIfSentinel?: string; incrementQuestionOnReply?: boolean } = {},
+  ): void {
     const prev = this.dispatchChains.get(watchId) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
@@ -465,10 +549,33 @@ export class PageWatchService {
         const stillActive = this.readWatchRow(watchId);
         if (!stillActive || stillActive.status !== 'active') return;
 
+        let suppressed = false;
+        let sawTurnEvent = false;
         try {
-          for await (const _event of this.opts.plannerChats.sendMessage(chatId, prompt)) {
+          for await (const _event of this.opts.plannerChats.sendMessage(chatId, prompt, {
+            ...(turnOpts.suppressIfSentinel
+              ? {
+                  suppressIfSentinel: turnOpts.suppressIfSentinel,
+                  onSentinelSuppressed: () => {
+                    suppressed = true;
+                  },
+                }
+              : {}),
+          })) {
+            sawTurnEvent = true;
             // Drained in background — every event (including `text_delta`) is
             // already forwarded to per-chat observers via `PlannerChatService`.
+          }
+          if (turnOpts.incrementQuestionOnReply && !suppressed && sawTurnEvent) {
+            this.opts.db
+              .prepare('UPDATE page_watches SET question_count = question_count + 1 WHERE id = ?')
+              .run(watchId);
+          }
+          if (suppressed) {
+            this.opts.logger.info(
+              { watchId, chatId, sentinel: turnOpts.suppressIfSentinel },
+              'page watch single-call speech suppressed (no question)',
+            );
           }
         } catch (err) {
           this.opts.logger.warn(

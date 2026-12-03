@@ -922,9 +922,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // before the server accepts its first request.
   plannerChats.attachRunServices({ webhooks, cron });
 
-  // PA-215: Page Watch service (watches = Pocket Agent chats with read-only tools).
+  // PA-215 / PA-216: Page Watch service (watches = Pocket Agent chats with read-only tools).
   const pageWatch = new PageWatchService({
     db,
+    config,
     plannerWorkspaces,
     plannerChats,
     skills,

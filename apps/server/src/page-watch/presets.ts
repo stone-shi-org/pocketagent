@@ -2,6 +2,7 @@ import {
   PAGE_WATCH_PRESET_GENERAL_QA_SLUG,
   PAGE_WATCH_PRESET_INTERVIEW_SLUG,
   type PageWatchPresetSummary,
+  type PageWatchSpeechMode,
 } from '@pocketagent/protocol';
 import {
   PAGE_WATCH_GENERAL_QA_SKILL,
@@ -14,6 +15,7 @@ export interface ResolvedPageWatchPreset {
   slug: string;
   name: string;
   description: string;
+  speechMode: PageWatchSpeechMode;
   extractionPrompt: string;
   answerPrompt: string;
 }
@@ -43,11 +45,14 @@ const BUILTIN_FALLBACKS: ReadonlyMap<
 
 /**
  * Parses a Page Watch preset `SKILL.md` into its two required sections:
- * `## Extraction` (Stage 1) and `## Answer` (Stage 2).
+ * `## Extraction` (Stage 1) and `## Answer` (Stage 2), plus optional
+ * `speech_mode: single-call | two-stage` YAML frontmatter (defaults to
+ * `single-call` for speech per PA-214's latency decision).
  */
 export function parsePresetSkillSections(
   markdown: string,
-): { extraction: string; answer: string } | null {
+): { extraction: string; answer: string; speechMode: PageWatchSpeechMode } | null {
+  const speechMode = parsePresetSpeechMode(markdown);
   const body = stripYamlFrontmatter(markdown);
   const lines = body.split(/\r?\n/);
 
@@ -80,7 +85,15 @@ export function parsePresetSkillSections(
   const extraction = sections.extraction.join('\n').trim();
   const answer = sections.answer.join('\n').trim();
   if (!extraction || !answer) return null;
-  return { extraction, answer };
+  return { extraction, answer, speechMode };
+}
+
+function parsePresetSpeechMode(raw: string): PageWatchSpeechMode {
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
+  if (!fmMatch?.[1]) return 'single-call';
+  const modeMatch = /^(?:speech_mode|speechMode)\s*:\s*['"]?([a-z-]+)['"]?\s*$/im.exec(fmMatch[1]);
+  if (modeMatch?.[1]?.toLowerCase() === 'two-stage') return 'two-stage';
+  return 'single-call';
 }
 
 function stripYamlFrontmatter(raw: string): string {
@@ -102,21 +115,22 @@ export async function listPresetsForWorkspace(
 
   for (const skill of skills.listKnownSkills(workspaceId)) {
     const isNamedPreset = skill.slug.startsWith('page-watch-');
-    let hasBothSections = false;
+    let parsedSections: ReturnType<typeof parsePresetSkillSections> = null;
     try {
       const body = await skills.loadSkillBody(skill.id);
-      hasBothSections = parsePresetSkillSections(body) !== null;
+      parsedSections = parsePresetSkillSections(body);
     } catch {
-      hasBothSections = false;
+      parsedSections = null;
     }
-    if (!isNamedPreset && !hasBothSections) continue;
-    if (!hasBothSections) continue;
+    if (!isNamedPreset && !parsedSections) continue;
+    if (!parsedSections) continue;
     seenSlugs.add(skill.slug);
     found.push({
       id: skill.id,
       slug: skill.slug,
       name: skill.name,
       description: skill.description,
+      speechMode: parsedSections.speechMode,
     });
   }
 
@@ -130,6 +144,7 @@ export async function listPresetsForWorkspace(
         slug,
         name: fb.name,
         description: fb.description,
+        speechMode: 'single-call',
       });
     }
   }
@@ -164,6 +179,7 @@ export async function resolvePresetForWorkspace(
           slug: match.slug,
           name: match.name,
           description: match.description,
+          speechMode: parsed.speechMode,
           extractionPrompt: parsed.extraction,
           answerPrompt: parsed.answer,
         };
@@ -184,6 +200,7 @@ export async function resolvePresetForWorkspace(
     slug: fbSlug,
     name: fb.name,
     description: fb.description,
+    speechMode: parsed.speechMode,
     extractionPrompt: parsed.extraction,
     answerPrompt: parsed.answer,
   };
