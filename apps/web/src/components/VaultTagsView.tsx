@@ -2,6 +2,11 @@ import { useMemo, useState } from 'react';
 import type { VaultTagItem } from '@pocketagent/protocol';
 import { buildTagTree, filterTagTree, type TagSortMode, type TagTreeNode } from '../notes/tag-tree.js';
 import { Icon } from './Icon.js';
+import {
+  PortalContextMenu,
+  positionFromContextMenuEvent,
+  type ContextMenuPosition,
+} from './PortalContextMenu.js';
 
 interface Props {
   tags: readonly VaultTagItem[];
@@ -25,6 +30,12 @@ export function VaultTagsView({
   const [filter, setFilter] = useState('');
   const [sortBy, setSortBy] = useState<TagSortMode>('count');
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [tagMenu, setTagMenu] = useState<{
+    node: TagTreeNode;
+    isCollapsed: boolean;
+    isActive: boolean;
+    pos: ContextMenuPosition;
+  } | null>(null);
 
   const tree = useMemo(() => buildTagTree(tags, sortBy), [tags, sortBy]);
   const visibleTree = useMemo(() => filterTagTree(tree, filter), [tree, filter]);
@@ -48,6 +59,10 @@ export function VaultTagsView({
         <div
           className={`vault-tag-row${isActive ? ' active' : ''}`}
           style={{ paddingLeft: `${8 + depth * 14}px` }}
+          onContextMenu={(e) => {
+            const pos = positionFromContextMenuEvent(e, hasChildren ? 96 : 56, 188);
+            setTagMenu({ node, isCollapsed, isActive, pos });
+          }}
         >
           {hasChildren ? (
             <button
@@ -128,6 +143,40 @@ export function VaultTagsView({
           visibleTree.map((node) => renderNode(node, 0))
         )}
       </div>
+
+      {tagMenu && (
+        <PortalContextMenu
+          pos={tagMenu.pos}
+          onClose={() => setTagMenu(null)}
+          ariaLabel={`Actions for #${tagMenu.node.fullTag}`}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = tagMenu;
+              setTagMenu(null);
+              if (target.isActive) onClearTag();
+              else onSelectTag(target.node.fullTag);
+            }}
+          >
+            {tagMenu.isActive ? `Clear #${tagMenu.node.fullTag} filter` : `Filter by #${tagMenu.node.fullTag}`}
+          </button>
+          {tagMenu.node.children.length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const fullTag = tagMenu.node.fullTag;
+                setTagMenu(null);
+                toggleNode(fullTag);
+              }}
+            >
+              {tagMenu.isCollapsed ? 'Expand subtags' : 'Collapse subtags'}
+            </button>
+          )}
+        </PortalContextMenu>
+      )}
     </div>
   );
 }

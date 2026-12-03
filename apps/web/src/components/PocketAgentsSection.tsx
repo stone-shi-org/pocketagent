@@ -6,6 +6,12 @@ import { Icon } from './Icon.js';
 import { BrowserTreeRow, pocketBrowserIdFor, useOpenBrowser } from './BrowserButton.js';
 import { codeServerLink } from './ProjectList.js';
 import { PlannerDirectoryPicker } from './PlannerDirectoryPicker.js';
+import {
+  PortalContextMenu,
+  positionFromContextMenuEvent,
+  positionFromTriggerElement,
+  type ContextMenuPosition,
+} from './PortalContextMenu.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
   loadPocketAgentsCollapsed,
@@ -97,9 +103,14 @@ export function PocketAgentsSection({
   const [collapsed, setCollapsed] = useState<Set<string>>(() => loadPocketAgentsTreeState(hostId).collapsed);
   const [cronCollapsed, setCronCollapsed] = useState<Set<string>>(() => loadPocketAgentsTreeState(hostId).cronCollapsed);
   const [busy, setBusy] = useState<Set<string>>(() => new Set());
-  // Which workspace's "..." menu is open, keyed by workspace id — same
-  // one-at-a-time, keyed-by-owner pattern `ProjectList`'s `menuFor` uses.
-  const [menuFor, setMenuFor] = useState<string | null>(null);
+  // Which item's context menu is open (via `...` trigger or right-click).
+  const [contextMenu, setContextMenu] = useState<
+    | { kind: 'workspace'; workspace: PlannerWorkspace; chatCount: number; codeServerHref: string | null; pos: ContextMenuPosition }
+    | { kind: 'doc-workspace'; docWs: DocWorkspace; codeServerHref: string | null; pos: ContextMenuPosition }
+    | { kind: 'chat'; chat: PlannerChat; pos: ContextMenuPosition }
+    | { kind: 'cron-group'; workspaceId: string; expanded: boolean; pos: ContextMenuPosition }
+    | null
+  >(null);
   const [pickingDocWorkspaceDir, setPickingDocWorkspaceDir] = useState(false);
   const [renamingDocWorkspace, setRenamingDocWorkspace] = useState<{ id: string; name: string } | null>(null);
 
@@ -110,18 +121,6 @@ export function PocketAgentsSection({
     setCollapsed(loaded.collapsed);
     setCronCollapsed(loaded.cronCollapsed);
   }, [hostId]);
-
-  // Same dismiss-on-Escape as `ProjectMenu` — only wired while a menu is
-  // actually open, so this section doesn't eat every Escape keypress on the
-  // page.
-  useEffect(() => {
-    if (menuFor === null) return;
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setMenuFor(null);
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [menuFor]);
 
   const toggle = (id: string): void =>
     setCollapsed((prev) => {
@@ -235,7 +234,7 @@ export function PocketAgentsSection({
   };
 
   const toggleDocWorkspaceAutoApprove = (docWs: DocWorkspace): void => {
-    setMenuFor(null);
+    setContextMenu(null);
     void (async () => {
       try {
         await api.updateDocWorkspace(docWs.id, { autoApproveEdits: !docWs.autoApproveEdits });
@@ -247,7 +246,7 @@ export function PocketAgentsSection({
   };
 
   const removeDocWorkspace = (docWorkspaceId: string): void => {
-    setMenuFor(null);
+    setContextMenu(null);
     void (async () => {
       try {
         await api.deleteDocWorkspace(docWorkspaceId);
@@ -284,7 +283,7 @@ export function PocketAgentsSection({
    * `DeleteAllPlannerChatsResponse`'s doc comment), so this clears every chat
    * in the workspace. */
   const deleteAllChats = (workspaceId: string): void => {
-    setMenuFor(null);
+    setContextMenu(null);
     setBusy((prev) => new Set(prev).add(workspaceId));
     // PA-58 / PA-166: close any open tabs belonging to the agent's own chats before clearing
     const wsChats = chats.filter(
@@ -363,7 +362,13 @@ export function PocketAgentsSection({
           const children = wsChats.filter((c) => c.parentChatId === chat.id);
           return (
             <div key={chat.id} className="planner-chat-group">
-              <div className="chat-line master-chat-line">
+              <div
+                className="chat-line master-chat-line"
+                onContextMenu={(e) => {
+                  const pos = positionFromContextMenuEvent(e, 92, 184);
+                  setContextMenu({ kind: 'chat', chat, pos });
+                }}
+              >
                 <button
                   type="button"
                   className={`chat-row${activeChatId === chat.id ? ' active' : ''}`}
@@ -396,7 +401,14 @@ export function PocketAgentsSection({
                 </button>
               </div>
               {children.map((sub) => (
-                <div key={sub.id} className="chat-line subagent-chat-line">
+                <div
+                  key={sub.id}
+                  className="chat-line subagent-chat-line"
+                  onContextMenu={(e) => {
+                    const pos = positionFromContextMenuEvent(e, 92, 184);
+                    setContextMenu({ kind: 'chat', chat: sub, pos });
+                  }}
+                >
                   <button
                     type="button"
                     className={`chat-row subagent-chat-row${activeChatId === sub.id ? ' active' : ''}`}
@@ -432,7 +444,19 @@ export function PocketAgentsSection({
 
         return (
           <div key={ws.id}>
-            <div className="project-head">
+            <div
+              className="project-head"
+              onContextMenu={(e) => {
+                const pos = positionFromContextMenuEvent(e, 180, 210);
+                setContextMenu({
+                  kind: 'workspace',
+                  workspace: ws,
+                  chatCount: wsChats.length,
+                  codeServerHref,
+                  pos,
+                });
+              }}
+            >
               <button
                 type="button"
                 className="project-name"
@@ -472,42 +496,25 @@ export function PocketAgentsSection({
               <button
                 type="button"
                 className="round-btn plain"
-                onClick={() => setMenuFor(menuFor === ws.id ? null : ws.id)}
+                onClick={(e) => {
+                  if (contextMenu?.kind === 'workspace' && contextMenu.workspace.id === ws.id) {
+                    setContextMenu(null);
+                    return;
+                  }
+                  const pos = positionFromTriggerElement(e.currentTarget, 180, 210);
+                  setContextMenu({
+                    kind: 'workspace',
+                    workspace: ws,
+                    chatCount: wsChats.length,
+                    codeServerHref,
+                    pos,
+                  });
+                }}
                 aria-label={`Options for ${ws.name}`}
-                aria-expanded={menuFor === ws.id}
+                aria-expanded={contextMenu?.kind === 'workspace' && contextMenu.workspace.id === ws.id}
               >
                 <Icon name="ellipsis" size={18} />
               </button>
-              {menuFor === ws.id && (
-                <>
-                  <div className="menu-backdrop" onClick={() => setMenuFor(null)} role="presentation" />
-                  <div className="menu project-menu" role="menu">
-                    {browsers && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="menu-item-icon"
-                        onClick={() => {
-                          setMenuFor(null);
-                          openBrowser(pocketBrowserIdFor(ws.id));
-                        }}
-                      >
-                        <Icon name="globe" size={16} /> Open browser
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      role="menuitem"
-                      disabled={wsChats.length === 0 || busy.has(ws.id)}
-                      onClick={() => deleteAllChats(ws.id)}
-                    >
-                      {wsChats.length === 0
-                        ? 'Nothing finished to clear'
-                        : `Clear ${wsChats.length} finished chat${wsChats.length === 1 ? '' : 's'}`}
-                    </button>
-                  </div>
-                </>
-              )}
             </div>
             {!isCollapsed && regularChats.length === 0 && cronChats.length === 0 && !browserRow && (
               <div className="project-empty">No chats yet</div>
@@ -516,7 +523,18 @@ export function PocketAgentsSection({
             {!isCollapsed && regularChats.map(renderChatGroup)}
             {!isCollapsed && cronChats.length > 0 && (
               <div className="subagents-group scheduled-jobs-group">
-                <div className="subagents-head project-head">
+                <div
+                  className="subagents-head project-head"
+                  onContextMenu={(e) => {
+                    const pos = positionFromContextMenuEvent(e, 56, 176);
+                    setContextMenu({
+                      kind: 'cron-group',
+                      workspaceId: ws.id,
+                      expanded: isCronExpanded,
+                      pos,
+                    });
+                  }}
+                >
                   <button
                     type="button"
                     className="project-name subagents-toggle"
@@ -549,7 +567,14 @@ export function PocketAgentsSection({
             )}
             {!isCollapsed &&
               orphanSubagentChats.map((chat) => (
-                <div key={chat.id} className="chat-line subagent-chat-line">
+                <div
+                  key={chat.id}
+                  className="chat-line subagent-chat-line"
+                  onContextMenu={(e) => {
+                    const pos = positionFromContextMenuEvent(e, 92, 184);
+                    setContextMenu({ kind: 'chat', chat, pos });
+                  }}
+                >
                   <button
                     type="button"
                     className={`chat-row subagent-chat-row${activeChatId === chat.id ? ' active' : ''}`}
@@ -603,7 +628,14 @@ export function PocketAgentsSection({
 
           return (
             <div key={docWs.id} className="doc-workspace-block">
-              <div className="project-head">
+              <div
+                className="project-head"
+                onContextMenu={(e) => {
+                  if (renamingDocWorkspace?.id === docWs.id) return;
+                  const pos = positionFromContextMenuEvent(e, 220, 224);
+                  setContextMenu({ kind: 'doc-workspace', docWs, codeServerHref, pos });
+                }}
+              >
                 {renamingDocWorkspace?.id === docWs.id ? (
                   <form
                     className="doc-ws-rename-form"
@@ -686,55 +718,19 @@ export function PocketAgentsSection({
                 <button
                   type="button"
                   className="round-btn plain"
-                  onClick={() => setMenuFor(menuFor === collapseKey ? null : collapseKey)}
+                  onClick={(e) => {
+                    if (contextMenu?.kind === 'doc-workspace' && contextMenu.docWs.id === docWs.id) {
+                      setContextMenu(null);
+                      return;
+                    }
+                    const pos = positionFromTriggerElement(e.currentTarget, 220, 224);
+                    setContextMenu({ kind: 'doc-workspace', docWs, codeServerHref, pos });
+                  }}
                   aria-label={`Options for ${docWs.name}`}
-                  aria-expanded={menuFor === collapseKey}
+                  aria-expanded={contextMenu?.kind === 'doc-workspace' && contextMenu.docWs.id === docWs.id}
                 >
                   <Icon name="ellipsis" size={18} />
                 </button>
-                {menuFor === collapseKey && (
-                  <>
-                    <div
-                      className="menu-backdrop"
-                      onClick={() => setMenuFor(null)}
-                      role="presentation"
-                    />
-                    <div className="menu project-menu" role="menu">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuFor(null);
-                          setRenamingDocWorkspace({ id: docWs.id, name: docWs.name });
-                        }}
-                      >
-                        Rename workspace
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={!docWs.autoApproveEdits && docWs.versionStoreAvailable === false}
-                        title={
-                          docWs.versionStoreAvailable === false
-                            ? 'Version store is unavailable; auto-approve edits requires automatic versions'
-                            : undefined
-                        }
-                        onClick={() => toggleDocWorkspaceAutoApprove(docWs)}
-                      >
-                        {docWs.autoApproveEdits
-                          ? 'Require approval for workspace edits'
-                          : 'Auto-approve workspace edits'}
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => removeDocWorkspace(docWs.id)}
-                      >
-                        Remove workspace
-                      </button>
-                    </div>
-                  </>
-                )}
               </div>
 
               {!isCollapsed && attachedChats.length === 0 && (
@@ -745,7 +741,13 @@ export function PocketAgentsSection({
                   const children = chats.filter((c) => c.parentChatId === chat.id);
                   return (
                     <div key={chat.id} className="planner-chat-group">
-                      <div className="chat-line master-chat-line">
+                      <div
+                        className="chat-line master-chat-line"
+                        onContextMenu={(e) => {
+                          const pos = positionFromContextMenuEvent(e, 92, 184);
+                          setContextMenu({ kind: 'chat', chat, pos });
+                        }}
+                      >
                         <button
                           type="button"
                           className={`chat-row${activeChatId === chat.id ? ' active' : ''}`}
@@ -771,7 +773,14 @@ export function PocketAgentsSection({
                         </button>
                       </div>
                       {children.map((sub) => (
-                        <div key={sub.id} className="chat-line subagent-chat-line">
+                        <div
+                          key={sub.id}
+                          className="chat-line subagent-chat-line"
+                          onContextMenu={(e) => {
+                            const pos = positionFromContextMenuEvent(e, 92, 184);
+                            setContextMenu({ kind: 'chat', chat: sub, pos });
+                          }}
+                        >
                           <button
                             type="button"
                             className={`chat-row subagent-chat-row${activeChatId === sub.id ? ' active' : ''}`}
@@ -805,6 +814,178 @@ export function PocketAgentsSection({
         })}
       </div>
         </>
+      )}
+
+      {contextMenu && (
+        <PortalContextMenu
+          pos={contextMenu.pos}
+          onClose={() => setContextMenu(null)}
+          ariaLabel={
+            contextMenu.kind === 'workspace'
+              ? `Options for ${contextMenu.workspace.name}`
+              : contextMenu.kind === 'doc-workspace'
+                ? `Options for ${contextMenu.docWs.name}`
+                : contextMenu.kind === 'chat'
+                  ? `Options for ${contextMenu.chat.title ?? 'Untitled chat'}`
+                  : 'Scheduled jobs options'
+          }
+        >
+          {contextMenu.kind === 'workspace' && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy.has(contextMenu.workspace.id)}
+                onClick={() => {
+                  const wsId = contextMenu.workspace.id;
+                  setContextMenu(null);
+                  newChat(wsId);
+                }}
+              >
+                New chat
+              </button>
+              {contextMenu.codeServerHref && (
+                <a
+                  role="menuitem"
+                  href={contextMenu.codeServerHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setContextMenu(null)}
+                >
+                  Open in code-server
+                </a>
+              )}
+              {browsers && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="menu-item-icon"
+                  onClick={() => {
+                    const wsId = contextMenu.workspace.id;
+                    setContextMenu(null);
+                    openBrowser(pocketBrowserIdFor(wsId));
+                  }}
+                >
+                  <Icon name="globe" size={16} /> Open browser
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={contextMenu.chatCount === 0 || busy.has(contextMenu.workspace.id)}
+                onClick={() => deleteAllChats(contextMenu.workspace.id)}
+              >
+                {contextMenu.chatCount === 0
+                  ? 'Nothing finished to clear'
+                  : `Clear ${contextMenu.chatCount} finished chat${contextMenu.chatCount === 1 ? '' : 's'}`}
+              </button>
+            </>
+          )}
+          {contextMenu.kind === 'doc-workspace' && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy.has(contextMenu.docWs.id)}
+                onClick={() => {
+                  const id = contextMenu.docWs.id;
+                  setContextMenu(null);
+                  newDocWorkspaceChat(id);
+                }}
+              >
+                New chat
+              </button>
+              {contextMenu.codeServerHref && (
+                <a
+                  role="menuitem"
+                  href={contextMenu.codeServerHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setContextMenu(null)}
+                >
+                  Open in code-server
+                </a>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = contextMenu.docWs;
+                  setContextMenu(null);
+                  setRenamingDocWorkspace({ id: target.id, name: target.name });
+                }}
+              >
+                Rename workspace
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={
+                  !contextMenu.docWs.autoApproveEdits &&
+                  contextMenu.docWs.versionStoreAvailable === false
+                }
+                title={
+                  contextMenu.docWs.versionStoreAvailable === false
+                    ? 'Version store is unavailable; auto-approve edits requires automatic versions'
+                    : undefined
+                }
+                onClick={() => toggleDocWorkspaceAutoApprove(contextMenu.docWs)}
+              >
+                {contextMenu.docWs.autoApproveEdits
+                  ? 'Require approval for workspace edits'
+                  : 'Auto-approve workspace edits'}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="danger"
+                onClick={() => removeDocWorkspace(contextMenu.docWs.id)}
+              >
+                Remove workspace
+              </button>
+            </>
+          )}
+          {contextMenu.kind === 'chat' && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const id = contextMenu.chat.id;
+                  setContextMenu(null);
+                  onOpenChat(id);
+                }}
+              >
+                Open chat
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="danger"
+                onClick={() => {
+                  const id = contextMenu.chat.id;
+                  setContextMenu(null);
+                  removeChat(id);
+                }}
+              >
+                Delete chat
+              </button>
+            </>
+          )}
+          {contextMenu.kind === 'cron-group' && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const wsId = contextMenu.workspaceId;
+                setContextMenu(null);
+                toggleCron(wsId);
+              }}
+            >
+              {contextMenu.expanded ? 'Collapse scheduled jobs' : 'Expand scheduled jobs'}
+            </button>
+          )}
+        </PortalContextMenu>
       )}
 
       {pickingDocWorkspaceDir && (

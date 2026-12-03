@@ -11,6 +11,11 @@ import {
 } from './RecreateShellDialog.js';
 import { useHostEndpoint } from '../hosts/HostContext.js';
 import { loadShellCollapsed, saveShellCollapsed } from '../hosts/tree-pref.js';
+import {
+  PortalContextMenu,
+  positionFromContextMenuEvent,
+  type ContextMenuPosition,
+} from './PortalContextMenu.js';
 
 interface Props {
   state: ProjectsState;
@@ -68,6 +73,10 @@ export function ShellSection({
   const [recreatePrompt, setRecreatePrompt] = useState<{
     shell: ShellSessionSummary;
     sessionName: string;
+  } | null>(null);
+  const [shellMenu, setShellMenu] = useState<{
+    shell: ShellSessionSummary;
+    pos: ContextMenuPosition;
   } | null>(null);
   const { shells } = state;
 
@@ -159,7 +168,14 @@ export function ShellSection({
 
       {!isCollapsed &&
         visible.map((shell) => (
-          <div key={shell.id} className="chat-line">
+          <div
+            key={shell.id}
+            className="chat-line"
+            onContextMenu={(e) => {
+              const pos = positionFromContextMenuEvent(e, 160, 196);
+              setShellMenu({ shell, pos });
+            }}
+          >
             <button
               type="button"
               className={`chat-row shell-row${activeSessionId && activeSessionId === shell.sessionId ? ' active' : ''}`}
@@ -229,6 +245,78 @@ export function ShellSection({
             )}
           </div>
         ))}
+
+      {shellMenu && (
+        <PortalContextMenu
+          pos={shellMenu.pos}
+          onClose={() => setShellMenu(null)}
+          ariaLabel={`Actions for ${shellMenu.shell.title}`}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = shellMenu.shell;
+              setShellMenu(null);
+              open(target, { preview: true });
+            }}
+          >
+            Open terminal
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = shellMenu.shell;
+              setShellMenu(null);
+              open(target, { preview: false });
+            }}
+          >
+            Open in permanent tab
+          </button>
+          {shellMenu.shell.live && (
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                const target = shellMenu.shell;
+                setShellMenu(null);
+                void state.detachChat(target);
+              }}
+            >
+              {shellMenu.shell.adopted ? 'Detach tmux session' : 'Stop shell'}
+            </button>
+          )}
+          {!shellMenu.shell.live && shellMenu.shell.adoptTargetId && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = shellMenu.shell;
+                setShellMenu(null);
+                void handleReattach(target);
+              }}
+            >
+              Re-attach tmux pane
+            </button>
+          )}
+          {!shellMenu.shell.live && (
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                const target = shellMenu.shell;
+                setShellMenu(null);
+                void state.removeChat(target);
+              }}
+            >
+              Remove from list
+            </button>
+          )}
+        </PortalContextMenu>
+      )}
 
       {recreatePrompt && (
         <RecreateShellDialog

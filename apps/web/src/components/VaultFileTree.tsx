@@ -25,6 +25,41 @@ import {
 } from '../notes/wikilink-resolver.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
+import {
+  computeContextMenuPosition,
+  PortalContextMenu,
+  positionFromContextMenuEvent,
+  type ContextMenuPosition,
+} from './PortalContextMenu.js';
+
+export { computeContextMenuPosition, type ContextMenuPosition };
+
+const VAULT_DND_MIME = 'application/x-pocketagent-vault-entry';
+const DRAG_EXPAND_DELAY_MS = 550;
+
+/**
+ * Computes the destination folder and target relative path when dropping a
+ * dragged vault file or folder onto a tree node (or onto vault root when
+ * `targetPath` is `null`). Returns `null` when the drop is a no-op or would
+ * move a folder into itself or one of its descendants.
+ */
+export function resolveVaultDropTarget(
+  sourcePath: string,
+  sourceIsDir: boolean,
+  targetPath: string | null,
+  targetIsDir: boolean,
+): { targetDir: string; toPath: string } | null {
+  if (!sourcePath) return null;
+  const targetDir = targetPath === null ? '' : targetIsDir ? targetPath : parentDirOf(targetPath);
+  if (sourceIsDir && (targetDir === sourcePath || targetDir.startsWith(`${sourcePath}/`))) {
+    return null;
+  }
+  const name = baseNameOf(sourcePath);
+  if (!name) return null;
+  const toPath = targetDir ? `${targetDir}/${name}` : name;
+  if (toPath === sourcePath) return null;
+  return { targetDir, toPath };
+}
 
 interface TreeNode {
   path: string;
@@ -83,48 +118,6 @@ type ModalAction =
   | { kind: 'new-folder'; folder: string }
   | { kind: 'rename'; entry: DocFileEntry }
   | { kind: 'move'; entry: DocFileEntry };
-
-export interface ContextMenuPosition {
-  left: number;
-  top?: number;
-  bottom?: number;
-  openUpward: boolean;
-}
-
-const CONTEXT_MENU_WIDTH = 188;
-const CONTEXT_MENU_MARGIN = 8;
-
-/**
- * PA-201: Computes fixed viewport coordinates for a portaled tree context menu
- * so it is never clipped by a sidebar scroll container or viewport edge.
- * Flips upward when there is not enough room below the trigger button.
- */
-export function computeContextMenuPosition(
-  triggerRect: { top: number; bottom: number; right: number },
-  viewport: { width: number; height: number },
-  estimatedHeight: number,
-  menuWidth = CONTEXT_MENU_WIDTH,
-): ContextMenuPosition {
-  const maxLeft = Math.max(CONTEXT_MENU_MARGIN, viewport.width - menuWidth - CONTEXT_MENU_MARGIN);
-  const left = Math.round(
-    Math.max(CONTEXT_MENU_MARGIN, Math.min(triggerRect.right - menuWidth, maxLeft)),
-  );
-  const spaceBelow = viewport.height - triggerRect.bottom - CONTEXT_MENU_MARGIN;
-  const spaceAbove = triggerRect.top - CONTEXT_MENU_MARGIN;
-  const openUpward = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
-  if (openUpward) {
-    return {
-      left,
-      bottom: Math.round(Math.max(CONTEXT_MENU_MARGIN, viewport.height - triggerRect.top + 4)),
-      openUpward: true,
-    };
-  }
-  return {
-    left,
-    top: Math.round(Math.max(CONTEXT_MENU_MARGIN, triggerRect.bottom + 4)),
-    openUpward: false,
-  };
-}
 
 export interface VaultFileTreeHandle {
   openNewNote: (folder?: string) => void;
@@ -207,8 +200,29 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   const [confirmDelete, setConfirmDelete] = useState<DocFileEntry | null>(null);
   const [busy, setBusy] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [dragSource, setDragSource] = useState<{ path: string; isDir: boolean } | null>(null);
+  const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
+  const [dndError, setDndError] = useState<string | null>(null);
+  const dragSourceRef = useRef<{ path: string; isDir: boolean } | null>(null);
+  const expandTimerRef = useRef<{ dir: string; timer: ReturnType<typeof setTimeout> } | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+
+  const clearExpandTimer = (): void => {
+    if (expandTimerRef.current) {
+      clearTimeout(expandTimerRef.current.timer);
+      expandTimerRef.current = null;
+    }
+  };
+
+  const clearDragState = (): void => {
+    clearExpandTimer();
+    dragSourceRef.current = null;
+    setDragSource(null);
+    setDropTargetDir(null);
+  };
+
+  useEffect(() => clearExpandTimer, []);
 
   useEffect(() => {
     if (embedded && !showFilter && filter) {
@@ -218,24 +232,6 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       filterInputRef.current?.focus();
     }
   }, [embedded, showFilter, filter]);
-
-  useEffect(() => {
-    if (!openMenu) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setOpenMenu(null);
-    };
-    const onScrollOrResize = (): void => {
-      setOpenMenu(null);
-    };
-    window.addEventListener('keydown', onKey);
-    window.addEventListener('resize', onScrollOrResize);
-    window.addEventListener('scroll', onScrollOrResize, true);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', onScrollOrResize);
-      window.removeEventListener('scroll', onScrollOrResize, true);
-    };
-  }, [openMenu]);
 
   const tree = useMemo(() => buildTree(entries), [entries]);
   const allFolders = useMemo(
@@ -303,6 +299,162 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       estimatedHeight,
     );
     setOpenMenu({ node, pos });
+  };
+
+  const openNodeContextMenu = (node: TreeNode, e: React.MouseEvent): void => {
+    const estimatedHeight = node.isDir ? 216 : 136;
+    const pos = positionFromContextMenuEvent(e, estimatedHeight, 188);
+    setOpenMenu({ node, pos });
+  };
+
+  const executeDirectMove = async (fromPath: string, toPath: string): Promise<void> => {
+    const sourceEntry = entries.find((item) => item.path === fromPath);
+    setBusy(true);
+    setDndError(null);
+    try {
+      const preview = await onPreviewRename(fromPath, toPath);
+      if (preview.affectedNoteCount > 0 && sourceEntry) {
+        setModalError(null);
+        setMoveDestDir(parentDirOf(toPath));
+        setRenamePreview(preview);
+        setUpdateLinksChecked(true);
+        setModal({ kind: 'move', entry: sourceEntry });
+        return;
+      }
+      await onRenameEntry(preview.fromPath, preview.toPath, true);
+    } catch (err) {
+      setDndError(err instanceof Error ? err.message : 'Could not move item.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const readDraggedSource = (
+    dataTransfer: DataTransfer | null,
+  ): { path: string; isDir: boolean } | null => {
+    if (dragSourceRef.current) return dragSourceRef.current;
+    if (!dataTransfer) return null;
+    try {
+      const raw = dataTransfer.getData(VAULT_DND_MIME);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { path?: unknown; isDir?: unknown };
+      if (typeof parsed.path === 'string' && typeof parsed.isDir === 'boolean') {
+        return { path: parsed.path, isDir: parsed.isDir };
+      }
+    } catch {
+      /* ignore non-vault drag payloads */
+    }
+    return null;
+  };
+
+  const scheduleDirExpand = (dirPath: string): void => {
+    if (!collapsedDirs.has(dirPath)) {
+      clearExpandTimer();
+      return;
+    }
+    if (expandTimerRef.current?.dir === dirPath) return;
+    clearExpandTimer();
+    expandTimerRef.current = {
+      dir: dirPath,
+      timer: setTimeout(() => {
+        expandTimerRef.current = null;
+        setCollapsedDirs((prev) => {
+          if (!prev.has(dirPath)) return prev;
+          const next = new Set(prev);
+          next.delete(dirPath);
+          return next;
+        });
+      }, DRAG_EXPAND_DELAY_MS),
+    };
+  };
+
+  const handleDragStart = (e: React.DragEvent, node: TreeNode): void => {
+    if (busy) {
+      e.preventDefault();
+      return;
+    }
+    setOpenMenu(null);
+    setDndError(null);
+    const source = { path: node.path, isDir: node.isDir };
+    dragSourceRef.current = source;
+    setDragSource(source);
+    e.dataTransfer.effectAllowed = 'move';
+    try {
+      e.dataTransfer.setData(VAULT_DND_MIME, JSON.stringify(source));
+      e.dataTransfer.setData('text/plain', node.path);
+    } catch {
+      /* synthetic drag events in tests may lack full DataTransfer */
+    }
+  };
+
+  const handleRowDragOver = (e: React.DragEvent, node: TreeNode): void => {
+    const source = dragSourceRef.current;
+    if (!source) return;
+    // Always stop propagation on rows so hovering an invalid target (e.g. a
+    // nested folder over its own parent or descendant) does not fall through
+    // to the container's root-drop handler.
+    e.stopPropagation();
+    const resolved = resolveVaultDropTarget(source.path, source.isDir, node.path, node.isDir);
+    if (!resolved) {
+      clearExpandTimer();
+      if (dropTargetDir !== null) setDropTargetDir(null);
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (dropTargetDir !== resolved.targetDir) setDropTargetDir(resolved.targetDir);
+    if (node.isDir) scheduleDirExpand(node.path);
+    else clearExpandTimer();
+  };
+
+  const handleRowDrop = (e: React.DragEvent, node: TreeNode): void => {
+    const source = readDraggedSource(e.dataTransfer);
+    if (!source) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const resolved = resolveVaultDropTarget(source.path, source.isDir, node.path, node.isDir);
+    clearDragState();
+    if (!resolved) return;
+    if (resolved.targetDir) {
+      setCollapsedDirs((prev) => {
+        if (!prev.has(resolved.targetDir)) return prev;
+        const next = new Set(prev);
+        next.delete(resolved.targetDir);
+        return next;
+      });
+    }
+    void executeDirectMove(source.path, resolved.toPath);
+  };
+
+  const handleRootDragOver = (e: React.DragEvent): void => {
+    const source = dragSourceRef.current;
+    if (!source) return;
+    const resolved = resolveVaultDropTarget(source.path, source.isDir, null, true);
+    if (!resolved) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    clearExpandTimer();
+    if (dropTargetDir !== '') setDropTargetDir('');
+  };
+
+  const handleRootDrop = (e: React.DragEvent): void => {
+    const source = readDraggedSource(e.dataTransfer);
+    if (!source) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const resolved = resolveVaultDropTarget(source.path, source.isDir, null, true);
+    clearDragState();
+    if (!resolved) return;
+    void executeDirectMove(source.path, resolved.toPath);
+  };
+
+  const handleTreeDragLeave = (e: React.DragEvent<HTMLDivElement>): void => {
+    if (!dragSourceRef.current) return;
+    const nextTarget = e.relatedTarget as Node | null;
+    if (nextTarget && e.currentTarget.contains(nextTarget)) return;
+    clearExpandTimer();
+    setDropTargetDir(null);
   };
 
   const handleModalSubmit = async (e: React.FormEvent): Promise<void> => {
@@ -390,17 +542,42 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     const isMd = !node.isDir && isMarkdownPath(node.path);
     const isImg = !node.isDir && isImagePath(node.path);
     const label = isMd ? stripMarkdownExtension(node.name) : node.name;
+    const isDragging = dragSource?.path === node.path;
+    const isDropTarget = node.isDir && dropTargetDir === node.path;
 
     return (
       <div key={node.path} className="vault-tree-branch">
         <div
-          className={`vault-tree-row${isSelected ? ' active' : ''}`}
+          className={[
+            'vault-tree-row',
+            isSelected ? 'active' : '',
+            isDragging ? 'vault-tree-row--dragging' : '',
+            isDropTarget ? 'vault-tree-row--drop-target' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
           style={{ paddingLeft: `${8 + depth * 14}px` }}
+          draggable={!busy}
+          onDragStart={(e) => handleDragStart(e, node)}
+          onDragOver={(e) => handleRowDragOver(e, node)}
+          onDrop={(e) => handleRowDrop(e, node)}
+          onDragEnd={clearDragState}
+          onContextMenu={(e) => openNodeContextMenu(node, e)}
         >
-          <button
-            type="button"
+          <div
+            role="treeitem"
+            tabIndex={0}
+            aria-selected={isSelected}
+            aria-expanded={node.isDir ? !isCollapsed : undefined}
             className="vault-tree-item-btn"
             onClick={() => (node.isDir ? toggleDir(node.path) : onSelectFile(node.path))}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                if (node.isDir) toggleDir(node.path);
+                else onSelectFile(node.path);
+              }
+            }}
             title={node.path}
           >
             {node.isDir ? (
@@ -415,7 +592,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             {!node.isDir && !isMd && (
               <span className="vault-tree-ext-badge">{node.name.split('.').pop()?.toLowerCase()}</span>
             )}
-          </button>
+          </div>
 
           <button
             type="button"
@@ -435,74 +612,58 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
 
   const portalTarget = typeof document !== 'undefined' ? document.body : null;
 
-  const menuPortal =
-    openMenu && portalTarget
-      ? createPortal(
-          <>
-            <div
-              className="menu-backdrop vault-portal-backdrop"
-              onClick={() => setOpenMenu(null)}
-              role="presentation"
-            />
-            <div
-              className="menu project-menu vault-tree-portal-menu"
-              role="menu"
-              style={{
-                left: `${openMenu.pos.left}px`,
-                ...(openMenu.pos.openUpward
-                  ? { bottom: `${openMenu.pos.bottom}px`, top: 'auto' }
-                  : { top: `${openMenu.pos.top}px`, bottom: 'auto' }),
-              }}
-            >
-              {openMenu.node.isDir && (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => openModal({ kind: 'new-note', folder: openMenu.node.path })}
-                  >
-                    New note here
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => openModal({ kind: 'new-folder', folder: openMenu.node.path })}
-                  >
-                    New subfolder
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => openModal({ kind: 'rename', entry: openMenu.node.entry })}
-              >
-                Rename…
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => openModal({ kind: 'move', entry: openMenu.node.entry })}
-              >
-                Move…
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="danger"
-                onClick={() => {
-                  const target = openMenu.node.entry;
-                  setOpenMenu(null);
-                  setConfirmDelete(target);
-                }}
-              >
-                Delete
-              </button>
-            </div>
-          </>,
-          portalTarget,
-        )
-      : null;
+  const menuPortal = openMenu ? (
+    <PortalContextMenu
+      pos={openMenu.pos}
+      onClose={() => setOpenMenu(null)}
+      ariaLabel={`Actions for ${openMenu.node.name}`}
+    >
+      {openMenu.node.isDir && (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => openModal({ kind: 'new-note', folder: openMenu.node.path })}
+          >
+            New note here
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => openModal({ kind: 'new-folder', folder: openMenu.node.path })}
+          >
+            New subfolder
+          </button>
+        </>
+      )}
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => openModal({ kind: 'rename', entry: openMenu.node.entry })}
+      >
+        Rename…
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => openModal({ kind: 'move', entry: openMenu.node.entry })}
+      >
+        Move…
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="danger"
+        onClick={() => {
+          const target = openMenu.node.entry;
+          setOpenMenu(null);
+          setConfirmDelete(target);
+        }}
+      >
+        Delete
+      </button>
+    </PortalContextMenu>
+  ) : null;
 
   return (
     <div className={`vault-tree${embedded ? ' vault-tree--embedded' : ''}`}>
@@ -632,7 +793,37 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           )}
         </div>
       ) : (
-        <div className="vault-tree-scroll" role="tree" aria-label="Vault files">
+        <div
+          className={`vault-tree-scroll${dropTargetDir === '' ? ' vault-tree-scroll--drop-root' : ''}`}
+          role="tree"
+          aria-label="Vault files"
+          onDragOver={handleRootDragOver}
+          onDragLeave={handleTreeDragLeave}
+          onDrop={handleRootDrop}
+        >
+          {dndError && (
+            <div className="vault-tree-dnd-error" role="alert">
+              <span>{dndError}</span>
+              <button
+                type="button"
+                className="vault-tree-dnd-error-close"
+                onClick={() => setDndError(null)}
+                aria-label="Dismiss move error"
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+          )}
+          {dragSource && parentDirOf(dragSource.path) !== '' && !filteredEntries && (
+            <div
+              className={`vault-tree-root-dropzone${dropTargetDir === '' ? ' active' : ''}`}
+              onDragOver={handleRootDragOver}
+              onDrop={handleRootDrop}
+            >
+              <Icon name="folder" size={13} />
+              <span>Drop here to move to vault root</span>
+            </div>
+          )}
           {filteredEntries ? (
             filteredEntries.length === 0 ? (
               <div className="project-empty">No matching files.</div>
@@ -651,6 +842,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                     key={entry.path}
                     className={`vault-tree-row${selectedPath === entry.path ? ' active' : ''}`}
                     style={{ paddingLeft: '10px' }}
+                    onContextMenu={(e) => openNodeContextMenu(syntheticNode, e)}
                   >
                     <button
                       type="button"

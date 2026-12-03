@@ -18,6 +18,11 @@ import {
 } from '../components/ProjectList.js';
 import { HostRail } from '../components/HostRail.js';
 import { HostGroup } from '../components/HostGroup.js';
+import {
+  PortalContextMenu,
+  positionFromContextMenuEvent,
+  type ContextMenuPosition,
+} from '../components/PortalContextMenu.js';
 import { HostSheet } from '../components/HostSheet.js';
 import { AddHostDialog } from '../components/AddHostDialog.js';
 import { BindHostDialog } from '../components/BindHostDialog.js';
@@ -1646,6 +1651,10 @@ function HubSidebar({
   onAddHost: () => void;
   canManage: boolean;
 }): JSX.Element {
+  const [hostMenu, setHostMenu] = useState<{
+    host: HostRecord;
+    pos: ContextMenuPosition;
+  } | null>(null);
   const templates = route.name === 'hub-templates' || route.name === 'hub-template';
   const notesSearch = route.name === 'hub-notes-search';
   // Anything else is the overview — including a host route on a Hub with no
@@ -1688,6 +1697,10 @@ function HubSidebar({
             type="button"
             className="hub-sidebar-host"
             onClick={() => onOpenHost(host.endpoint.id)}
+            onContextMenu={(e) => {
+              const pos = positionFromContextMenuEvent(e, 56, 176);
+              setHostMenu({ host, pos });
+            }}
             title={host.message ?? `Open ${host.label}`}
           >
             <span className={hostDotClass(host.status)} aria-hidden="true" />
@@ -1695,6 +1708,25 @@ function HubSidebar({
             <span className="hub-sidebar-host-status">{hostStatusSummary(host)}</span>
           </button>
         ))}
+        {hostMenu && (
+          <PortalContextMenu
+            pos={hostMenu.pos}
+            onClose={() => setHostMenu(null)}
+            ariaLabel={`Actions for ${hostMenu.host.label}`}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const id = hostMenu.host.endpoint.id;
+                setHostMenu(null);
+                onOpenHost(id);
+              }}
+            >
+              Open {hostMenu.host.label}
+            </button>
+          </PortalContextMenu>
+        )}
         {canManage && (
           <button type="button" className="hub-sidebar-host add" onClick={onAddHost}>
             <Icon name="plus" size={15} />

@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { DocWorkspaceTruncationReason, ObsidianVaultConfig } from '@pocketagent/protocol';
-import { computeContextMenuPosition, VaultFileTree } from './VaultFileTree.js';
+import type {
+  DocFileEntry,
+  DocWorkspaceTruncationReason,
+  ObsidianVaultConfig,
+} from '@pocketagent/protocol';
+import {
+  computeContextMenuPosition,
+  resolveVaultDropTarget,
+  VaultFileTree,
+} from './VaultFileTree.js';
 
 const DEFAULT_OBSIDIAN_CONFIG: ObsidianVaultConfig = {
   newFileLocation: 'root',
@@ -127,5 +135,107 @@ describe('computeContextMenuPosition (PA-201)', () => {
       140,
     );
     expect(clampedLeft.left).toBe(8);
+  });
+});
+
+describe('VaultFileTree drag-and-drop moves', () => {
+  it('resolves valid file and folder drops across folders, sibling files, and vault root', () => {
+    // Move root file into folder
+    expect(resolveVaultDropTarget('Test1.md', false, 'Interview', true)).toEqual({
+      targetDir: 'Interview',
+      toPath: 'Interview/Test1.md',
+    });
+
+    // Move root file onto a file inside Interview -> lands in Interview/
+    expect(resolveVaultDropTarget('Test1.md', false, 'Interview/Notes.md', false)).toEqual({
+      targetDir: 'Interview',
+      toPath: 'Interview/Test1.md',
+    });
+
+    // Move nested file back to vault root (explicit root drop or root file drop)
+    expect(resolveVaultDropTarget('Interview/Test1.md', false, null, true)).toEqual({
+      targetDir: '',
+      toPath: 'Test1.md',
+    });
+    expect(resolveVaultDropTarget('Interview/Test1.md', false, 'README.md', false)).toEqual({
+      targetDir: '',
+      toPath: 'Test1.md',
+    });
+
+    // Move folder into another folder (including shared-prefix sibling folder)
+    expect(resolveVaultDropTarget('Interview', true, 'Archive', true)).toEqual({
+      targetDir: 'Archive',
+      toPath: 'Archive/Interview',
+    });
+    expect(resolveVaultDropTarget('Interview', true, 'Interview2', true)).toEqual({
+      targetDir: 'Interview2',
+      toPath: 'Interview2/Interview',
+    });
+
+    // Move nested folder back to root
+    expect(resolveVaultDropTarget('Archive/Interview', true, null, true)).toEqual({
+      targetDir: '',
+      toPath: 'Interview',
+    });
+  });
+
+  it('rejects no-op drops and dropping a folder into itself or a descendant', () => {
+    // Same parent (no-op)
+    expect(resolveVaultDropTarget('Test1.md', false, null, true)).toBeNull();
+    expect(resolveVaultDropTarget('Interview/Test1.md', false, 'Interview', true)).toBeNull();
+    expect(resolveVaultDropTarget('Interview/Test1.md', false, 'Interview/Other.md', false)).toBeNull();
+
+    // Folder into self or descendant
+    expect(resolveVaultDropTarget('Interview', true, 'Interview', true)).toBeNull();
+    expect(resolveVaultDropTarget('Interview', true, 'Interview/Sub', true)).toBeNull();
+    expect(resolveVaultDropTarget('Interview', true, 'Interview/Sub/Note.md', false)).toBeNull();
+  });
+
+  it('marks rendered file and folder tree rows as draggable', () => {
+    const makeEntry = (
+      overrides: Pick<DocFileEntry, 'path' | 'name' | 'isDir' | 'size' | 'mtimeMs'>,
+    ): DocFileEntry => ({
+      ...overrides,
+      kind: overrides.isDir ? 'other' : 'text',
+      extractStatus: 'none',
+      extractError: null,
+      extractedChars: null,
+      pages: null,
+      totalPages: null,
+      truncated: false,
+    });
+    const html = renderToStaticMarkup(
+      <VaultFileTree
+        entries={[
+          makeEntry({ path: 'Interview', name: 'Interview', isDir: true, size: 0, mtimeMs: 1 }),
+          makeEntry({ path: 'Test1.md', name: 'Test1.md', isDir: false, size: 12, mtimeMs: 2 }),
+        ]}
+        obsidianConfig={DEFAULT_OBSIDIAN_CONFIG}
+        selectedPath={null}
+        trashEntries={[]}
+        trashOpen={false}
+        onToggleTrash={vi.fn()}
+        onSelectFile={vi.fn()}
+        onCreateNote={vi.fn(async () => undefined)}
+        onCreateFolder={vi.fn(async () => undefined)}
+        onPreviewRename={vi.fn(async () => ({
+          fromPath: 'Test1.md',
+          toPath: 'Interview/Test1.md',
+          isDir: false,
+          linkStyle: 'wikilink' as const,
+          movedFileCount: 1,
+          affectedNoteCount: 0,
+          affectedNotes: [],
+          totalLinkUpdates: 0,
+        }))}
+        onRenameEntry={vi.fn(async () => undefined)}
+        onDeleteEntry={vi.fn(async () => undefined)}
+        onRestoreTrash={vi.fn(async () => undefined)}
+        onUploadAttachment={vi.fn(async () => undefined)}
+      />,
+    );
+
+    const draggableCount = (html.match(/draggable="true"/g) ?? []).length;
+    expect(draggableCount).toBe(2);
   });
 });

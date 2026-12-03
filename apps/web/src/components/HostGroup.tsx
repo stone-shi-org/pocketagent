@@ -1,4 +1,10 @@
+import { useState } from 'react';
 import { Icon } from './Icon.js';
+import {
+  PortalContextMenu,
+  positionFromContextMenuEvent,
+  type ContextMenuPosition,
+} from './PortalContextMenu.js';
 import {
   hostDotClass,
   hostDriftMessage,
@@ -52,6 +58,7 @@ export function HostGroup({
   actions?: React.ReactNode;
   children: React.ReactNode;
 }): JSX.Element {
+  const [menuPos, setMenuPos] = useState<ContextMenuPosition | null>(null);
   if (!show) return <>{children}</>;
 
   const unusable = host.status === 'offline' || host.status === 'incompatible';
@@ -59,7 +66,10 @@ export function HostGroup({
 
   return (
     <section className={`host-group${collapsed ? ' collapsed' : ''}`}>
-      <div className="host-group-head">
+      <div
+        className="host-group-head"
+        onContextMenu={(e) => setMenuPos(positionFromContextMenuEvent(e, 96, 184))}
+      >
         <button
           type="button"
           className="host-group-toggle"
@@ -90,6 +100,34 @@ export function HostGroup({
         </button>
         {actions}
       </div>
+      {menuPos && (
+        <PortalContextMenu
+          pos={menuPos}
+          onClose={() => setMenuPos(null)}
+          ariaLabel={`Actions for ${host.label}`}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setMenuPos(null);
+              onSelect();
+            }}
+          >
+            Focus {host.label}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setMenuPos(null);
+              onToggle();
+            }}
+          >
+            {collapsed ? 'Expand host' : 'Collapse host'}
+          </button>
+        </PortalContextMenu>
+      )}
       {!collapsed &&
         (unusable ? (
           // The "legible state" the acceptance criteria ask for. Deliberately

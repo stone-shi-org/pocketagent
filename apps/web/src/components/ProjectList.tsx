@@ -25,6 +25,12 @@ import { isMissingAdoptTargetError } from './RecreateShellDialog.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { BrowserTreeRow, useOpenBrowser } from './BrowserButton.js';
 import {
+  PortalContextMenu,
+  positionFromContextMenuEvent,
+  positionFromTriggerElement,
+  type ContextMenuPosition,
+} from './PortalContextMenu.js';
+import {
   loadProjectsCollapsed,
   loadProjectTreeState,
   saveCollapsedProjects,
@@ -641,7 +647,7 @@ export function ProjectList({
   const [expandedChats, setExpandedChats] = useState<Set<string>>(
     () => loadProjectTreeState(hostId).expandedChats,
   );
-  const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [menuState, setMenuState] = useState<{ cwd: string; pos: ContextMenuPosition } | null>(null);
   // A delete flow can outlive its three-dot menu closing (it opens its own
   // dialogs), so it is not reusing `menuFor`'s state — but like `menuFor`,
   // only one can be open at a time, keyed by the worktree's own `cwd`.
@@ -740,8 +746,8 @@ export function ProjectList({
     toggleQueued,
     expandedChats,
     showMoreChats,
-    menuFor,
-    setMenuFor,
+    menuState,
+    setMenuState,
     deleteFlowFor,
     setDeleteFlowFor,
     onCompose,
@@ -851,8 +857,8 @@ interface ProjectSectionProps {
   toggleQueued: (cwd: string) => void;
   expandedChats: Set<string>;
   showMoreChats: (cwd: string) => void;
-  menuFor: string | null;
-  setMenuFor: (cwd: string | null) => void;
+  menuState: { cwd: string; pos: ContextMenuPosition } | null;
+  setMenuState: (next: { cwd: string; pos: ContextMenuPosition } | null) => void;
   deleteFlowFor: string | null;
   setDeleteFlowFor: (cwd: string | null) => void;
   onCompose: (cwd: string) => void;
@@ -888,8 +894,8 @@ function ProjectSection({
   toggleQueued,
   expandedChats,
   showMoreChats,
-  menuFor,
-  setMenuFor,
+  menuState,
+  setMenuState,
   deleteFlowFor,
   setDeleteFlowFor,
   onCompose,
@@ -907,6 +913,16 @@ function ProjectSection({
   const [continuationError, setContinuationError] = useState<string | null>(null);
   const [confirmingDeleteAllDeleted, setConfirmingDeleteAllDeleted] = useState(false);
   const [isDeletingAll, setIsDeletingAll] = useState(false);
+  const [rowMenu, setRowMenu] = useState<
+    | { kind: 'chat'; chat: ChatSummary; pos: ContextMenuPosition }
+    | { kind: 'cron'; jobId: string; name: string; pos: ContextMenuPosition }
+    | { kind: 'webhook'; webhookId: string; name: string; pos: ContextMenuPosition }
+    | { kind: 'queued'; item: QueuedRunSummary; pos: ContextMenuPosition }
+    | { kind: 'subagents-group'; expanded: boolean; pos: ContextMenuPosition }
+    | { kind: 'queued-group'; expanded: boolean; pos: ContextMenuPosition }
+    | { kind: 'deleted-group'; expanded: boolean; pos: ContextMenuPosition }
+    | null
+  >(null);
   const limitMenuRef = useRef<HTMLSpanElement>(null);
   // A search that hid a folder's other chats should not also hide the ones it
   // matched, so collapsing is ignored while searching.
@@ -960,12 +976,49 @@ function ProjectSection({
     }
   };
 
+  const openQueuedItem = (item: QueuedRunSummary): void => {
+    // A waiting delivery has no transcript to open, so its row
+    // goes to the webhook that created it; a waiting prompt
+    // belongs to a chat, which does.
+    if (item.kind === 'prompt' && item.sessionId !== null) {
+      open({
+        id: item.sessionId,
+        sessionId: item.sessionId,
+        conversationId: null,
+        title: item.title,
+        agent: item.agent,
+        agentDisplayName: item.agentDisplayName,
+        transport: 'structured',
+        status: null,
+        live: true,
+        updatedAt: item.queuedAt,
+        messageCount: null,
+        directoryBusy: true,
+        busySince: null,
+        adoptTargetId: null,
+        cronJobId: null,
+        webhookId: null,
+        rateLimit: null,
+        plannerChatId: null,
+      });
+    } else if (onOpenWebhook && item.webhookId !== null) {
+      onOpenWebhook(item.webhookId);
+    }
+  };
+
   return (
     <section
       className={`project${nested ? ' project--worktree' : ''}${project.isDeleted ? ' project--deleted' : ''}`}
       data-project={project.cwd}
     >
-      <div className="project-head">
+      <div
+        className="project-head"
+        onContextMenu={(e) => {
+          if (isVirtualWebhooks) return;
+          const pos = positionFromContextMenuEvent(e, 260, 214);
+          setMenuState({ cwd: project.cwd, pos });
+        }}
+      >
         <button
           type="button"
           className="project-name"
@@ -1093,42 +1146,59 @@ function ProjectSection({
           <button
             type="button"
             className="round-btn plain"
-            onClick={() => setMenuFor(menuFor === project.cwd ? null : project.cwd)}
+            onClick={(e) => {
+              if (menuState?.cwd === project.cwd) {
+                setMenuState(null);
+                return;
+              }
+              const pos = positionFromTriggerElement(e.currentTarget, 260, 214);
+              setMenuState({ cwd: project.cwd, pos });
+            }}
             aria-label={`Options for ${project.name}`}
-            aria-expanded={menuFor === project.cwd}
+            aria-expanded={menuState?.cwd === project.cwd}
           >
             <Icon name="ellipsis" size={18} />
           </button>
         )}
-        {menuFor === project.cwd && !isVirtualWebhooks && (
+        {menuState?.cwd === project.cwd && !isVirtualWebhooks && (
           <ProjectMenu
             project={project}
             nested={nested}
-            onClose={() => setMenuFor(null)}
+            pos={menuState.pos}
+            codeServerHref={codeServerHref}
+            onClose={() => setMenuState(null)}
+            onNewChat={
+              project.isDeleted
+                ? undefined
+                : () => {
+                    setMenuState(null);
+                    onCompose(project.cwd);
+                  }
+            }
             onClear={() => {
-              setMenuFor(null);
+              setMenuState(null);
               void state.clearFinished(project);
             }}
             onHide={() => {
-              setMenuFor(null);
+              setMenuState(null);
               void state.hideProject(project.cwd);
             }}
             onRemove={() => {
-              setMenuFor(null);
+              setMenuState(null);
               void state.removeProject(project.cwd);
             }}
             onNewTmuxSession={
               project.isDeleted
                 ? undefined
                 : () => {
-                    setMenuFor(null);
+                    setMenuState(null);
                     void state.newTmuxSession(project);
                   }
             }
             onOpenBrowser={
               project.browserId && state.browsers && !project.isDeleted
                 ? () => {
-                    setMenuFor(null);
+                    setMenuState(null);
                     openBrowser(project.browserId!);
                   }
                 : undefined
@@ -1136,7 +1206,7 @@ function ProjectSection({
             onDeleteWorktree={
               nested && !project.isDeleted
                 ? () => {
-                    setMenuFor(null);
+                    setMenuState(null);
                     setDeleteFlowFor(project.cwd);
                   }
                 : undefined
@@ -1172,7 +1242,14 @@ function ProjectSection({
       {!isCollapsed &&
         onOpenCronJob &&
         project.cronJobs.map((job) => (
-          <div key={job.id} className="chat-line cron-line">
+          <div
+            key={job.id}
+            className="chat-line cron-line"
+            onContextMenu={(e) => {
+              const pos = positionFromContextMenuEvent(e, 56, 184);
+              setRowMenu({ kind: 'cron', jobId: job.id, name: job.name, pos });
+            }}
+          >
             <button
               type="button"
               className={`chat-row cron-job-row${job.enabled ? '' : ' paused'}`}
@@ -1221,7 +1298,14 @@ function ProjectSection({
       {!isCollapsed &&
         onOpenWebhook &&
         project.webhooks.map((hook) => (
-          <div key={hook.id} className="chat-line cron-line">
+          <div
+            key={hook.id}
+            className="chat-line cron-line"
+            onContextMenu={(e) => {
+              const pos = positionFromContextMenuEvent(e, 56, 184);
+              setRowMenu({ kind: 'webhook', webhookId: hook.id, name: hook.name, pos });
+            }}
+          >
             <button
               type="button"
               className={`chat-row cron-job-row${hook.enabled ? '' : ' paused'}`}
@@ -1276,6 +1360,10 @@ function ProjectSection({
             type="button"
             className="project-name queued-toggle"
             onClick={() => toggleQueued(project.cwd)}
+            onContextMenu={(e) => {
+              const pos = positionFromContextMenuEvent(e, 56, 176);
+              setRowMenu({ kind: 'queued-group', expanded: isQueuedExpanded, pos });
+            }}
             aria-expanded={isQueuedExpanded}
             title="Waiting for another agent to finish in this directory"
           >
@@ -1291,39 +1379,18 @@ function ProjectSection({
           </button>
           {isQueuedExpanded &&
             project.queued.map((item) => (
-              <div key={item.id} className="chat-line queued-line">
+              <div
+                key={item.id}
+                className="chat-line queued-line"
+                onContextMenu={(e) => {
+                  const pos = positionFromContextMenuEvent(e, 128, 196);
+                  setRowMenu({ kind: 'queued', item, pos });
+                }}
+              >
                 <button
                   type="button"
                   className="chat-row queued-row"
-                  onClick={() => {
-                    // A waiting delivery has no transcript to open, so its row
-                    // goes to the webhook that created it; a waiting prompt
-                    // belongs to a chat, which does.
-                    if (item.kind === 'prompt' && item.sessionId !== null) {
-                      open({
-                        id: item.sessionId,
-                        sessionId: item.sessionId,
-                        conversationId: null,
-                        title: item.title,
-                        agent: item.agent,
-                        agentDisplayName: item.agentDisplayName,
-                        transport: 'structured',
-                        status: null,
-                        live: true,
-                        updatedAt: item.queuedAt,
-                        messageCount: null,
-                        directoryBusy: true,
-                        busySince: null,
-                        adoptTargetId: null,
-                        cronJobId: null,
-                        webhookId: null,
-                        rateLimit: null,
-                        plannerChatId: null,
-                      });
-                    } else if (onOpenWebhook && item.webhookId !== null) {
-                      onOpenWebhook(item.webhookId);
-                    }
-                  }}
+                  onClick={() => openQueuedItem(item)}
                   title={
                     item.kind === 'webhook'
                       ? `${item.title} — queued by ${item.webhookName ?? 'a webhook'}`
@@ -1409,7 +1476,14 @@ function ProjectSection({
           !isCollapsed && (
             <>
               {shown.map((chat) => (
-                <div key={chat.id} className={`chat-line${chat.live ? ' live' : ''}`}>
+                <div
+                  key={chat.id}
+                  className={`chat-line${chat.live ? ' live' : ''}`}
+                  onContextMenu={(e) => {
+                    const pos = positionFromContextMenuEvent(e, 160, 206);
+                    setRowMenu({ kind: 'chat', chat, pos });
+                  }}
+                >
                   <button
                     type="button"
                     className={[
@@ -1553,7 +1627,13 @@ function ProjectSection({
       {/* PA-75: Collapsible Subagents group */}
       {!isCollapsed && project.subagents && project.subagents.length > 0 && (
         <div className="subagents-group">
-          <div className="subagents-head project-head">
+          <div
+            className="subagents-head project-head"
+            onContextMenu={(e) => {
+              const pos = positionFromContextMenuEvent(e, 56, 176);
+              setRowMenu({ kind: 'subagents-group', expanded: isSubagentsExpanded, pos });
+            }}
+          >
             <button
               type="button"
               className="project-name subagents-toggle"
@@ -1574,7 +1654,14 @@ function ProjectSection({
           </div>
           {isSubagentsExpanded &&
             project.subagents.map((chat) => (
-              <div key={chat.id} className={`chat-line${chat.live ? ' live' : ''}`}>
+              <div
+                key={chat.id}
+                className={`chat-line${chat.live ? ' live' : ''}`}
+                onContextMenu={(e) => {
+                  const pos = positionFromContextMenuEvent(e, 160, 206);
+                  setRowMenu({ kind: 'chat', chat, pos });
+                }}
+              >
                 <button
                   type="button"
                   className={[
@@ -1664,8 +1751,8 @@ function ProjectSection({
                   toggleQueued={toggleQueued}
                   expandedChats={expandedChats}
                   showMoreChats={showMoreChats}
-                  menuFor={menuFor}
-                  setMenuFor={setMenuFor}
+                  menuState={menuState}
+                  setMenuState={setMenuState}
                   deleteFlowFor={deleteFlowFor}
                   setDeleteFlowFor={setDeleteFlowFor}
                   onCompose={onCompose}
@@ -1680,7 +1767,13 @@ function ProjectSection({
 
               {deletedWorktrees.length > 0 && (
                 <div className="deleted-worktrees-group">
-                  <div className="deleted-worktrees-head project-head">
+                  <div
+                    className="deleted-worktrees-head project-head"
+                    onContextMenu={(e) => {
+                      const pos = positionFromContextMenuEvent(e, 96, 224);
+                      setRowMenu({ kind: 'deleted-group', expanded: isDeletedExpanded, pos });
+                    }}
+                  >
                     <button
                       type="button"
                       className="project-name deleted-worktrees-toggle"
@@ -1729,8 +1822,8 @@ function ProjectSection({
                         toggleQueued={toggleQueued}
                         expandedChats={expandedChats}
                         showMoreChats={showMoreChats}
-                        menuFor={menuFor}
-                        setMenuFor={setMenuFor}
+                        menuState={menuState}
+                        setMenuState={setMenuState}
                         deleteFlowFor={deleteFlowFor}
                         setDeleteFlowFor={setDeleteFlowFor}
                         onCompose={onCompose}
@@ -1772,6 +1865,213 @@ function ProjectSection({
             </>
           );
         })()}
+
+      {rowMenu && (
+        <PortalContextMenu
+          pos={rowMenu.pos}
+          onClose={() => setRowMenu(null)}
+          ariaLabel={
+            rowMenu.kind === 'chat'
+              ? `Actions for ${rowMenu.chat.title}`
+              : rowMenu.kind === 'cron'
+                ? `Actions for ${rowMenu.name}`
+                : rowMenu.kind === 'webhook'
+                  ? `Actions for ${rowMenu.name}`
+                  : rowMenu.kind === 'queued'
+                    ? `Actions for ${rowMenu.item.title}`
+                    : 'Group options'
+          }
+        >
+          {rowMenu.kind === 'chat' && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = rowMenu.chat;
+                  setRowMenu(null);
+                  open(target, { preview: true });
+                }}
+              >
+                Open chat
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = rowMenu.chat;
+                  setRowMenu(null);
+                  open(target, { preview: false });
+                }}
+              >
+                Open in permanent tab
+              </button>
+              {rowMenu.chat.plannerChatId !== null && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const parentId = rowMenu.chat.plannerChatId!;
+                    setRowMenu(null);
+                    if (onOpenPlannerChat) onOpenPlannerChat(parentId);
+                    else window.location.hash = `#/planner/${encodeURIComponent(parentId)}`;
+                  }}
+                >
+                  Open parent Pocket Agent
+                </button>
+              )}
+              {rateLimitLabel(rowMenu.chat) && rowMenu.chat.sessionId && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={continuationFor === rowMenu.chat.id}
+                  onClick={() => {
+                    const target = rowMenu.chat;
+                    setRowMenu(null);
+                    void scheduleContinuation(target);
+                  }}
+                >
+                  Continue after limit reset
+                </button>
+              )}
+              {!rowMenu.chat.live && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="danger"
+                  onClick={() => {
+                    const target = rowMenu.chat;
+                    setRowMenu(null);
+                    void state.removeChat(target);
+                  }}
+                >
+                  Remove from list
+                </button>
+              )}
+            </>
+          )}
+          {rowMenu.kind === 'cron' && onOpenCronJob && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const id = rowMenu.jobId;
+                setRowMenu(null);
+                onOpenCronJob(id);
+              }}
+            >
+              Edit scheduled job
+            </button>
+          )}
+          {rowMenu.kind === 'webhook' && onOpenWebhook && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const id = rowMenu.webhookId;
+                setRowMenu(null);
+                onOpenWebhook(id);
+              }}
+            >
+              Edit webhook
+            </button>
+          )}
+          {rowMenu.kind === 'queued' && (
+            <>
+              {((rowMenu.item.kind === 'prompt' && rowMenu.item.sessionId !== null) ||
+                (onOpenWebhook && rowMenu.item.webhookId !== null)) && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const target = rowMenu.item;
+                    setRowMenu(null);
+                    openQueuedItem(target);
+                  }}
+                >
+                  Open
+                </button>
+              )}
+              {rowMenu.item.kind === 'webhook' && rowMenu.item.position > 1 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const target = rowMenu.item;
+                    setRowMenu(null);
+                    void state.resolveQueued(target, 'front');
+                  }}
+                >
+                  Run next
+                </button>
+              )}
+              {rowMenu.item.kind === 'webhook' && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="danger"
+                  onClick={() => {
+                    const target = rowMenu.item;
+                    setRowMenu(null);
+                    void state.resolveQueued(target, 'cancel');
+                  }}
+                >
+                  Remove from queue
+                </button>
+              )}
+            </>
+          )}
+          {rowMenu.kind === 'subagents-group' && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setRowMenu(null);
+                toggleSubagents(project.cwd);
+              }}
+            >
+              {rowMenu.expanded ? 'Collapse subagents' : 'Expand subagents'}
+            </button>
+          )}
+          {rowMenu.kind === 'queued-group' && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setRowMenu(null);
+                toggleQueued(project.cwd);
+              }}
+            >
+              {rowMenu.expanded ? 'Collapse queued' : 'Expand queued'}
+            </button>
+          )}
+          {rowMenu.kind === 'deleted-group' && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setRowMenu(null);
+                  toggleDeleted(project.cwd);
+                }}
+              >
+                {rowMenu.expanded ? 'Collapse deleted worktrees' : 'Expand deleted worktrees'}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="danger"
+                onClick={() => {
+                  setRowMenu(null);
+                  setConfirmingDeleteAllDeleted(true);
+                }}
+              >
+                Delete all in deleted worktrees…
+              </button>
+            </>
+          )}
+        </PortalContextMenu>
+      )}
     </section>
   );
 }
@@ -1942,7 +2242,10 @@ export function SearchField({
 function ProjectMenu({
   project,
   nested,
+  pos,
+  codeServerHref,
   onClose,
+  onNewChat,
   onClear,
   onHide,
   onRemove,
@@ -1953,7 +2256,10 @@ function ProjectMenu({
   project: ProjectInfo;
   /** A folded worktree row — see `ProjectSection`'s own `nested` doc comment. */
   nested: boolean;
+  pos: ContextMenuPosition;
+  codeServerHref?: string | null;
   onClose: () => void;
+  onNewChat?: (() => void) | undefined;
   onClear: () => void;
   onHide: () => void;
   onRemove: () => void;
@@ -1964,54 +2270,57 @@ function ProjectMenu({
   /** Undefined unless `nested` — a main checkout has no worktree/branch of its own to delete this way. */
   onDeleteWorktree: (() => void) | undefined;
 }): JSX.Element {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
   const finished = project.chats.filter((c) => !c.live).length;
 
-  // The backdrop stays fixed to the viewport to catch the outside click, but
-  // the menu itself is positioned against the folder row it belongs to.
   return (
-    <>
-      <div className="menu-backdrop" onClick={onClose} role="presentation" />
-      <div className="menu project-menu" role="menu">
-        <button type="button" role="menuitem" disabled={finished === 0} onClick={onClear}>
-          {finished === 0
-            ? 'Nothing finished to clear'
-            : `Clear ${finished} finished chat${finished === 1 ? '' : 's'}`}
+    <PortalContextMenu pos={pos} onClose={onClose} ariaLabel={`Options for ${project.name}`}>
+      {onNewChat && (
+        <button type="button" role="menuitem" onClick={onNewChat}>
+          New chat
         </button>
-        {onOpenBrowser && (
-          <button type="button" role="menuitem" className="menu-item-icon" onClick={onOpenBrowser}>
-            <Icon name="globe" size={16} /> Open browser
-          </button>
-        )}
-        {onNewTmuxSession && (
-          <button type="button" role="menuitem" onClick={onNewTmuxSession}>
-            New tmux session
-          </button>
-        )}
-        {/* A folder you added can be removed outright. A directory that merely
-            had a session run in it is not yours to remove — only to hide. */}
-        {project.isWorkspace ? (
-          <button type="button" role="menuitem" onClick={onRemove}>
-            Remove this folder
-          </button>
-        ) : (
-          <button type="button" role="menuitem" onClick={onHide}>
-            Hide this project
-          </button>
-        )}
-        {nested && onDeleteWorktree && (
-          <button type="button" role="menuitem" className="danger" onClick={onDeleteWorktree}>
-            Delete worktree…
-          </button>
-        )}
-      </div>
-    </>
+      )}
+      {codeServerHref && (
+        <a
+          role="menuitem"
+          href={codeServerHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={onClose}
+        >
+          Open in code-server
+        </a>
+      )}
+      <button type="button" role="menuitem" disabled={finished === 0} onClick={onClear}>
+        {finished === 0
+          ? 'Nothing finished to clear'
+          : `Clear ${finished} finished chat${finished === 1 ? '' : 's'}`}
+      </button>
+      {onOpenBrowser && (
+        <button type="button" role="menuitem" className="menu-item-icon" onClick={onOpenBrowser}>
+          <Icon name="globe" size={16} /> Open browser
+        </button>
+      )}
+      {onNewTmuxSession && (
+        <button type="button" role="menuitem" onClick={onNewTmuxSession}>
+          New tmux session
+        </button>
+      )}
+      {/* A folder you added can be removed outright. A directory that merely
+          had a session run in it is not yours to remove — only to hide. */}
+      {project.isWorkspace ? (
+        <button type="button" role="menuitem" onClick={onRemove}>
+          Remove this folder
+        </button>
+      ) : (
+        <button type="button" role="menuitem" onClick={onHide}>
+          Hide this project
+        </button>
+      )}
+      {nested && onDeleteWorktree && (
+        <button type="button" role="menuitem" className="danger" onClick={onDeleteWorktree}>
+          Delete worktree…
+        </button>
+      )}
+    </PortalContextMenu>
   );
 }

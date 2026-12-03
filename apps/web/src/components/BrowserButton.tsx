@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { BrowserInfo, BrowserTreeEntry } from '@pocketagent/protocol';
 import { Icon } from './Icon.js';
+import {
+  PortalContextMenu,
+  positionFromContextMenuEvent,
+  type ContextMenuPosition,
+} from './PortalContextMenu.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
 import { locationToHash, parseLocation } from '../hooks/useHashRoute.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
@@ -90,10 +95,14 @@ export function pocketBrowserIdFor(workspaceId: string): string {
  */
 export function BrowserTreeRow({ entry }: { entry: BrowserTreeEntry }): JSX.Element {
   const open = useOpenBrowser();
+  const [menuPos, setMenuPos] = useState<ContextMenuPosition | null>(null);
   const waiting = entry.pendingHelp > 0;
   const status = waiting ? 'needs you' : entry.state === 'running' ? 'running' : entry.state === 'starting' ? 'starting…' : 'stopping…';
   return (
-    <div className="chat-line cron-line browser-line">
+    <div
+      className="chat-line cron-line browser-line"
+      onContextMenu={(e) => setMenuPos(positionFromContextMenuEvent(e, 56, 176))}
+    >
       <button
         type="button"
         className="chat-row cron-job-row browser-tree-row"
@@ -113,6 +122,25 @@ export function BrowserTreeRow({ entry }: { entry: BrowserTreeEntry }): JSX.Elem
         </span>
         <span className={`cron-line-when${waiting ? ' browser-needs-you' : ''}`}>{status}</span>
       </button>
+      {menuPos && (
+        <PortalContextMenu
+          pos={menuPos}
+          onClose={() => setMenuPos(null)}
+          ariaLabel={`Actions for ${entry.label} browser`}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item-icon"
+            onClick={() => {
+              setMenuPos(null);
+              open(entry.id);
+            }}
+          >
+            <Icon name="globe" size={16} /> Open browser
+          </button>
+        </PortalContextMenu>
+      )}
     </div>
   );
 }
