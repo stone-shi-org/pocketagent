@@ -51,6 +51,7 @@ import { headingSlug, isImagePath } from '../notes/wikilink-resolver.js';
 export interface CodeMirrorNoteEditorHandle {
   getSelection: () => { start: number; end: number };
   getScrollTop: () => number;
+  getTopVisibleLine: () => number;
   hasFocus: () => boolean;
   applyExternalContent: (
     nextContent: string,
@@ -59,6 +60,7 @@ export interface CodeMirrorNoteEditorHandle {
     restoreFocus: boolean,
   ) => void;
   scrollToHeading: (heading: string) => void;
+  scrollToLine: (lineNumber: number) => void;
   focus: () => void;
 }
 
@@ -85,6 +87,8 @@ export interface CodeMirrorNoteEditorProps {
   onToggleReadMode?: () => void;
   onSaveNow?: () => void;
   onToggleChatPanel?: () => void;
+  onToggleOutline?: () => void;
+  onScrollTopLineChange?: (lineNumber: number) => void;
 }
 
 const remoteUpdateAnnotation = Annotation.define<boolean>();
@@ -150,12 +154,36 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const lineSepCompartmentRef = useRef(new Compartment());
     const lastContentRef = useRef<string>(props.content);
     const mountedNotePathRef = useRef<string | null>(null);
+    const lastTopLineRef = useRef<number>(1);
+    const scrollRafRef = useRef<number | null>(null);
     const [uploadingCount, setUploadingCount] = useState(0);
     const [dragOver, setDragOver] = useState(false);
 
     // Keep latest callbacks in a ref so CM6 listeners never hold stale closures.
     const propsRef = useRef(props);
     propsRef.current = props;
+
+    const readTopVisibleLine = (view: EditorView): number => {
+      try {
+        const block = view.lineBlockAtHeight(view.scrollDOM.scrollTop + 24);
+        return view.state.doc.lineAt(block.from).number;
+      } catch {
+        return 1;
+      }
+    };
+
+    const scheduleReportTopLine = (view: EditorView): void => {
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        if (viewRef.current !== view) return;
+        const topLine = readTopVisibleLine(view);
+        if (topLine !== lastTopLineRef.current) {
+          lastTopLineRef.current = topLine;
+          propsRef.current.onScrollTopLineChange?.(topLine);
+        }
+      });
+    };
 
     const buildLiveContext = (p: CodeMirrorNoteEditorProps): LivePreviewContext => ({
       vaultId: p.vaultId,
@@ -236,6 +264,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             onToggleReadMode: () => propsRef.current.onToggleReadMode?.(),
             onSaveNow: () => propsRef.current.onSaveNow?.(),
             onToggleChatPanel: () => propsRef.current.onToggleChatPanel?.(),
+            onToggleOutline: () => propsRef.current.onToggleOutline?.(),
           }),
           keymap.of([indentWithTab, ...markdownKeymap, ...defaultKeymap, ...historyKeymap]),
           EditorView.updateListener.of((update) => {
@@ -265,8 +294,15 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
                 propsRef.current.onSelectionChange(extracted);
               }
             }
+            if (update.viewportChanged || update.geometryChanged || update.docChanged) {
+              scheduleReportTopLine(update.view);
+            }
           }),
           EditorView.domEventHandlers({
+            scroll(_event, view) {
+              scheduleReportTopLine(view);
+              return false;
+            },
             paste(event, view) {
               const images = extractImageFilesFromDataTransfer(event.clipboardData);
               if (images.length === 0) return false;
@@ -319,18 +355,38 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         const state = createEditorState(propsRef.current);
         lastContentRef.current = propsRef.current.content;
         mountedNotePathRef.current = propsRef.current.notePath;
+        lastTopLineRef.current = 1;
         viewRef.current = new EditorView({ state, parent: host });
+        scheduleReportTopLine(viewRef.current);
       } else if (mountedNotePathRef.current !== props.notePath) {
         const state = createEditorState(propsRef.current);
         lastContentRef.current = propsRef.current.content;
         mountedNotePathRef.current = props.notePath;
+        lastTopLineRef.current = 1;
         viewRef.current.setState(state);
+        scheduleReportTopLine(viewRef.current);
       }
+    }, [props.notePath]);
+
+    // Attach a direct scroll listener on CM6's scrollDOM because `scroll` does not bubble.
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const scroller = view.scrollDOM;
+      const onScroll = (): void => {
+        scheduleReportTopLine(view);
+      };
+      scroller.addEventListener('scroll', onScroll, { passive: true });
+      return () => scroller.removeEventListener('scroll', onScroll);
     }, [props.notePath]);
 
     // Cleanup on unmount
     useEffect(
       () => () => {
+        if (scrollRafRef.current !== null) {
+          cancelAnimationFrame(scrollRafRef.current);
+          scrollRafRef.current = null;
+        }
         if (viewRef.current) {
           viewRef.current.destroy();
           viewRef.current = null;
@@ -408,6 +464,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           return { start: main.from, end: main.to };
         },
         getScrollTop: () => viewRef.current?.scrollDOM.scrollTop ?? 0,
+        getTopVisibleLine: () => (viewRef.current ? readTopVisibleLine(viewRef.current) : 1),
         hasFocus: () => viewRef.current?.hasFocus ?? false,
         applyExternalContent: (nextContent, cursor, scrollTop, restoreFocus) => {
           const view = viewRef.current;
@@ -443,7 +500,35 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           if (!hit) return;
           view.dispatch({
             selection: { anchor: hit.from },
-            effects: EditorView.scrollIntoView(hit.from, { y: 'start' }),
+            effects: EditorView.scrollIntoView(hit.from, { y: 'start', yMargin: 16 }),
+          });
+        },
+        scrollToLine: (lineNumber) => {
+          const view = viewRef.current;
+          if (!view) return;
+          const clamped = Math.max(1, Math.min(lineNumber, view.state.doc.lines));
+          const line = view.state.doc.line(clamped);
+          view.dispatch({
+            selection: { anchor: line.from },
+            effects: EditorView.scrollIntoView(line.from, { y: 'start', yMargin: 16 }),
+          });
+          // Live Preview can re-measure offscreen widgets/wrapping after jumping far
+          // in a long document; refine scrollTop on the next frame so the target
+          // heading sits cleanly at the top edge.
+          requestAnimationFrame(() => {
+            if (viewRef.current !== view) return;
+            try {
+              const targetPos = Math.min(line.from, view.state.doc.length);
+              const block = view.lineBlockAt(targetPos);
+              const desired = Math.max(0, block.top - 16);
+              const maxScroll = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight);
+              const clampedScroll = Math.min(desired, maxScroll);
+              if (Math.abs(view.scrollDOM.scrollTop - clampedScroll) > 8) {
+                view.scrollDOM.scrollTop = clampedScroll;
+              }
+            } catch {
+              /* ignore if view state changed mid-frame */
+            }
           });
         },
         focus: () => {

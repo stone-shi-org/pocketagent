@@ -82,6 +82,9 @@ describe('Icon component', () => {
       'maximize',
       'expand',
       'sparkles',
+      'outline',
+      'dock-right',
+      'float-window',
     ];
 
     for (const name of iconNames) {

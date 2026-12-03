@@ -22,6 +22,8 @@ const RESIZE_HANDLES: readonly {
 export interface FloatingVaultChatPanelProps extends Omit<VaultChatPanelProps, 'onClose' | 'hideCloseButton'> {
   open: boolean;
   dotState: ChatDotState | null;
+  /** PA-204: Extra right inset (px) when a desktop right-side dock is open so default chat placement never overlaps it. */
+  rightInset?: number;
   onOpenChange: (open: boolean) => void;
   onFocusPanel?: () => void;
 }
@@ -35,6 +37,7 @@ export interface FloatingVaultChatPanelProps extends Omit<VaultChatPanelProps, '
 export function FloatingVaultChatPanel({
   open,
   dotState,
+  rightInset = 0,
   onOpenChange,
   onFocusPanel,
   ...chatProps
@@ -79,7 +82,9 @@ export function FloatingVaultChatPanel({
         style={
           hasLauncherPos
             ? { left: launcherX, top: launcherY, right: 'auto', bottom: 'auto' }
-            : undefined
+            : rightInset > 0
+              ? { right: 20 + rightInset }
+              : undefined
         }
         onPointerDown={panel.startLauncherDrag}
         onClick={() => {
@@ -113,7 +118,11 @@ export function FloatingVaultChatPanel({
       style={{
         ['--notes-floating-top-inset' as string]: `${panel.topInset}px`,
         ...(maximized ? {} : { width: panelWidth, height: panelHeight }),
-        ...(hasWindowPos ? { left: panelX, top: panelY, right: 'auto', bottom: 'auto' } : {}),
+        ...(hasWindowPos
+          ? { left: panelX, top: panelY, right: 'auto', bottom: 'auto' }
+          : !maximized && rightInset > 0
+            ? { right: 20 + rightInset }
+            : {}),
       }}
       role="region"
       aria-label="Vault AI chat"

@@ -1,0 +1,177 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  clampOutlineWidth,
+  OUTLINE_PANEL_MAX_WIDTH,
+  OUTLINE_PANEL_MIN_WIDTH,
+} from '../notes/outline-panel-pref.js';
+import { Icon } from './Icon.js';
+
+export type NotesRightDockTab = 'outline' | 'backlinks';
+
+export interface NotesRightDockProps {
+  showOutline: boolean;
+  showBacklinks: boolean;
+  activeTab: NotesRightDockTab;
+  onSelectTab: (tab: NotesRightDockTab) => void;
+  width: number;
+  onResizeWidth: (width: number) => void;
+  outlineCount: number;
+  backlinksCount: number;
+  renderOutline: (inTabbedDock: boolean) => JSX.Element;
+  renderBacklinks: (inTabbedDock: boolean) => JSX.Element;
+}
+
+/**
+ * PA-204 (Notes v2): Desktop right-side inspector dock hosting docked Outline
+ * and Backlinks side-by-side with the note content pane. When both panels are
+ * open simultaneously they tab cleanly (`Outline | Backlinks`) instead of
+ * overlapping or squeezing vertically.
+ */
+export function NotesRightDock({
+  showOutline,
+  showBacklinks,
+  activeTab,
+  onSelectTab,
+  width,
+  onResizeWidth,
+  outlineCount,
+  backlinksCount,
+  renderOutline,
+  renderBacklinks,
+}: NotesRightDockProps): JSX.Element | null {
+  const [resizing, setResizing] = useState(false);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    },
+    [],
+  );
+
+  const startResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const handle = e.currentTarget;
+      const startX = e.clientX;
+      const startW = width;
+      setResizing(true);
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.userSelect = 'none';
+      try {
+        handle.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+
+      let pendingX: number | null = null;
+      const apply = (clientX: number): void => {
+        const nextW = clampOutlineWidth(startW + (startX - clientX));
+        onResizeWidth(nextW);
+      };
+
+      const onMove = (ev: PointerEvent): void => {
+        pendingX = ev.clientX;
+        if (rafRef.current !== null) return;
+        rafRef.current = requestAnimationFrame(() => {
+          rafRef.current = null;
+          if (pendingX !== null) apply(pendingX);
+        });
+      };
+
+      const onEnd = (ev: PointerEvent): void => {
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onEnd);
+        handle.removeEventListener('pointercancel', onEnd);
+        try {
+          handle.releasePointerCapture(ev.pointerId);
+        } catch {
+          /* ignore */
+        }
+        if (rafRef.current !== null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
+        apply(ev.clientX);
+        document.body.style.userSelect = prevUserSelect;
+        setResizing(false);
+      };
+
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onEnd);
+      handle.addEventListener('pointercancel', onEnd);
+    },
+    [width, onResizeWidth],
+  );
+
+  if (!showOutline && !showBacklinks) return null;
+
+  const tabbed = showOutline && showBacklinks;
+  const resolvedTab: NotesRightDockTab = tabbed
+    ? activeTab
+    : showOutline
+      ? 'outline'
+      : 'backlinks';
+
+  return (
+    <aside
+      className={`notes-right-dock${resizing ? ' is-resizing' : ''}`}
+      style={{ width: `${clampOutlineWidth(width)}px` }}
+      aria-label="Note inspector"
+      data-testid="notes-right-dock"
+    >
+      <div
+        className="notes-right-dock-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize right panel"
+        aria-valuemin={OUTLINE_PANEL_MIN_WIDTH}
+        aria-valuemax={OUTLINE_PANEL_MAX_WIDTH}
+        aria-valuenow={clampOutlineWidth(width)}
+        tabIndex={0}
+        onPointerDown={startResize}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            onResizeWidth(clampOutlineWidth(width + 16));
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            onResizeWidth(clampOutlineWidth(width - 16));
+          }
+        }}
+      />
+
+      {tabbed && (
+        <div className="notes-right-dock-tabs" role="tablist" aria-label="Right panel tabs">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={resolvedTab === 'outline'}
+            className={`notes-right-dock-tab${resolvedTab === 'outline' ? ' active' : ''}`}
+            onClick={() => onSelectTab('outline')}
+          >
+            <Icon name="outline" size={13} />
+            <span>Outline</span>
+            <span className="project-count">{outlineCount}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={resolvedTab === 'backlinks'}
+            className={`notes-right-dock-tab${resolvedTab === 'backlinks' ? ' active' : ''}`}
+            onClick={() => onSelectTab('backlinks')}
+          >
+            <Icon name="link" size={13} />
+            <span>Backlinks</span>
+            <span className="project-count">{backlinksCount}</span>
+          </button>
+        </div>
+      )}
+
+      <div className="notes-right-dock-body">
+        {resolvedTab === 'outline' ? renderOutline(tabbed) : renderBacklinks(tabbed)}
+      </div>
+    </aside>
+  );
+}

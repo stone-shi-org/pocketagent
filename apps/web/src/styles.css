@@ -4523,7 +4523,9 @@ button.chat-rate-limit-badge {
      later sibling that has a positive z-index, hiding the menu behind its
      own backdrop. */
   z-index: 31;
+  width: max-content;
   min-width: 216px;
+  max-width: calc(100vw - 16px - var(--safe-left) - var(--safe-right));
   display: flex;
   flex-direction: column;
   padding: 6px;
@@ -4536,7 +4538,8 @@ button.chat-rate-limit-badge {
 .menu button,
 .menu a {
   display: block;
-  padding: 11px 12px;
+  width: 100%;
+  padding: 10px 12px;
   background: none;
   border: none;
   border-radius: 9px;
@@ -4544,6 +4547,43 @@ button.chat-rate-limit-badge {
   font: inherit;
   text-align: left;
   text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.menu .menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.menu .menu-item-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu .menu-item-value {
+  flex: 0 0 auto;
+  font-size: 0.9em;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.menu .menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+  flex: none;
+}
+
+.menu button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .menu button:hover:not(:disabled),
@@ -12435,6 +12475,15 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .notes-topbar-title strong {
   font-size: 15px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 720px) {
+  .notes-topbar {
+    gap: 5px;
+    padding: 8px 8px;
+  }
 }
 
 .notes-topbar-path {
@@ -17529,4 +17578,396 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   .notes-floating-chat-launcher:hover {
     transform: none;
   }
+  .notes-outline-floating {
+    animation: none;
+    transition: none;
+  }
+}
+
+/* ---- 5. PA-204: Right-Side Inspector Dock & Note Outline Panel ---- */
+
+.notes-right-dock {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 200px;
+  max-width: 420px;
+  min-height: 0;
+  border-left: 1px solid var(--border);
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.notes-right-dock-resizer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 5px;
+  cursor: ew-resize;
+  z-index: 2;
+  touch-action: none;
+}
+
+.notes-right-dock-resizer:hover,
+.notes-right-dock-resizer:focus-visible,
+.notes-right-dock.is-resizing .notes-right-dock-resizer {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  outline: none;
+}
+
+.notes-right-dock-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 6px 8px 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+  flex: none;
+}
+
+.notes-right-dock-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px 8px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.notes-right-dock-tab:hover {
+  color: var(--text);
+  background: rgb(0 0 0 / 3%);
+}
+
+.notes-right-dock-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.notes-right-dock-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.notes-backlinks-panel.docked {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  border-top: none;
+  background: transparent;
+}
+
+.notes-backlinks-dock-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+.notes-backlinks-dock-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.notes-outline-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--text);
+}
+
+.notes-outline-docked {
+  flex: 1;
+  height: 100%;
+  background: transparent;
+}
+
+.notes-outline-floating {
+  position: fixed;
+  z-index: 65;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+  animation: notes-floating-pop 0.14s ease-out;
+}
+
+.notes-outline-floating.is-dragging {
+  box-shadow:
+    0 8px 24px rgb(15 23 42 / 18%),
+    0 20px 44px rgb(15 23 42 / 22%);
+}
+
+.notes-outline-floating.is-collapsed {
+  border-radius: 999px;
+}
+
+.notes-outline-floating.is-collapsed .notes-outline-header {
+  border-bottom: none;
+  padding: 6px 8px 6px 12px;
+}
+
+.notes-outline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 8px 8px 12px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+.notes-outline-drag-handle {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.notes-outline-floating.is-dragging .notes-outline-drag-handle {
+  cursor: grabbing;
+}
+
+.notes-outline-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.notes-outline-subtitle {
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.notes-outline-grip {
+  color: var(--text-dim);
+  opacity: 0.7;
+  flex: none;
+}
+
+.notes-outline-collapsed-current {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.notes-outline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.notes-outline-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.notes-outline-icon-btn:hover {
+  background: var(--bg-elev);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.notes-outline-levels {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+.notes-outline-level-btn {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.notes-outline-level-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong, var(--border));
+}
+
+.notes-outline-level-btn.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  color: var(--accent);
+}
+
+.notes-outline-empty {
+  padding: 16px 12px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.notes-outline-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 6px 10px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.notes-outline-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: 7px;
+}
+
+.notes-outline-item:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.notes-outline-item.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.notes-outline-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 22px;
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  border-radius: 5px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.notes-outline-caret:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.notes-outline-caret-spacer {
+  width: 20px;
+  height: 22px;
+  flex: none;
+}
+
+.notes-outline-link {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding: 5px 8px 5px 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.notes-outline-item.level-1 .notes-outline-link {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.notes-outline-item.level-2 .notes-outline-link {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.notes-outline-link:hover {
+  color: var(--text);
+}
+
+.notes-outline-link.active {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.notes-outline-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* Phone outline modal sheet */
+.notes-outline-sheet-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.notes-outline-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgb(15 23 42 / 42%);
+}
+
+.notes-outline-sheet {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  max-height: 75vh;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  border-radius: 16px 16px 0 0;
+  box-shadow: var(--shadow-md);
+  padding-bottom: var(--safe-bottom);
+  overflow: hidden;
 }

@@ -7,7 +7,8 @@ import {
   type TransactionSpec,
 } from '@codemirror/state';
 import type { VaultIndexNoteItem } from '@pocketagent/protocol';
-import { baseNameOf, headingSlug, stripMarkdownExtension } from './wikilink-resolver.js';
+import { extractOutlineHeadings } from './outline.js';
+import { baseNameOf, stripMarkdownExtension } from './wikilink-resolver.js';
 
 /**
  * PA-194 (Notes 7): Pure helpers shared by CodeMirror 6 live-preview
@@ -397,32 +398,20 @@ export function isLineInsideCodeOrFrontmatter(doc: Text, lineNumber: number): bo
 }
 
 /**
- * Extracts ATX headings (`#`..`######`) outside frontmatter and fenced code blocks.
+ * Extracts ATX (`#`..`######`) and Setext (`===` / `---`) headings outside
+ * frontmatter and fenced code blocks.
  */
 export function extractDocHeadings(doc: Text): DocHeadingItem[] {
-  const fm = findFrontmatterSpan(doc);
-  const startLn = fm ? fm.endLine + 1 : 1;
-  const codeBlocks = findFencedCodeBlocks(doc, startLn);
-  const inCode = (ln: number): boolean =>
-    codeBlocks.some((b) => ln >= b.startLine && ln <= b.endLine);
-
-  const headings: DocHeadingItem[] = [];
-  for (let ln = startLn; ln <= doc.lines; ln++) {
-    if (inCode(ln)) continue;
-    const line = doc.line(ln);
-    const m = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(line.text);
-    if (!m) continue;
-    const text = m[2]!.trim();
-    if (!text) continue;
-    headings.push({
-      level: m[1]!.length,
-      text,
-      slug: headingSlug(text),
-      lineNumber: ln,
-      from: line.from,
-    });
-  }
-  return headings;
+  const parsed = extractOutlineHeadings(doc.toString());
+  return parsed
+    .filter((h) => h.lineNumber >= 1 && h.lineNumber <= doc.lines)
+    .map((h) => ({
+      level: h.level,
+      text: h.rawText,
+      slug: h.slug,
+      lineNumber: h.lineNumber,
+      from: doc.line(h.lineNumber).from,
+    }));
 }
 
 /**

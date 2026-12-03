@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { VaultTagItem } from '@pocketagent/protocol';
 import { buildTagTree, filterTagTree, type TagSortMode, type TagTreeNode } from '../notes/tag-tree.js';
 import { Icon } from './Icon.js';
+import { MenuItem } from './MenuItem.js';
 import {
   PortalContextMenu,
   positionFromContextMenuEvent,
@@ -150,30 +151,28 @@ export function VaultTagsView({
           onClose={() => setTagMenu(null)}
           ariaLabel={`Actions for #${tagMenu.node.fullTag}`}
         >
-          <button
-            type="button"
-            role="menuitem"
+          <MenuItem
+            label={
+              tagMenu.isActive
+                ? `Clear #${tagMenu.node.fullTag} filter`
+                : `Filter by #${tagMenu.node.fullTag}`
+            }
             onClick={() => {
               const target = tagMenu;
               setTagMenu(null);
               if (target.isActive) onClearTag();
               else onSelectTag(target.node.fullTag);
             }}
-          >
-            {tagMenu.isActive ? `Clear #${tagMenu.node.fullTag} filter` : `Filter by #${tagMenu.node.fullTag}`}
-          </button>
+          />
           {tagMenu.node.children.length > 0 && (
-            <button
-              type="button"
-              role="menuitem"
+            <MenuItem
+              label={tagMenu.isCollapsed ? 'Expand subtags' : 'Collapse subtags'}
               onClick={() => {
                 const fullTag = tagMenu.node.fullTag;
                 setTagMenu(null);
                 toggleNode(fullTag);
               }}
-            >
-              {tagMenu.isCollapsed ? 'Expand subtags' : 'Collapse subtags'}
-            </button>
+            />
           )}
         </PortalContextMenu>
       )}

@@ -25,6 +25,7 @@ import {
 } from '../notes/wikilink-resolver.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
+import { MenuItem, MenuSeparator } from './MenuItem.js';
 import {
   computeContextMenuPosition,
   PortalContextMenu,
@@ -620,48 +621,35 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     >
       {openMenu.node.isDir && (
         <>
-          <button
-            type="button"
-            role="menuitem"
+          <MenuItem
+            label="New note here"
             onClick={() => openModal({ kind: 'new-note', folder: openMenu.node.path })}
-          >
-            New note here
-          </button>
-          <button
-            type="button"
-            role="menuitem"
+          />
+          <MenuItem
+            label="New subfolder"
             onClick={() => openModal({ kind: 'new-folder', folder: openMenu.node.path })}
-          >
-            New subfolder
-          </button>
+          />
+          <MenuSeparator />
         </>
       )}
-      <button
-        type="button"
-        role="menuitem"
+      <MenuItem
+        label="Rename…"
         onClick={() => openModal({ kind: 'rename', entry: openMenu.node.entry })}
-      >
-        Rename…
-      </button>
-      <button
-        type="button"
-        role="menuitem"
+      />
+      <MenuItem
+        label="Move…"
         onClick={() => openModal({ kind: 'move', entry: openMenu.node.entry })}
-      >
-        Move…
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        className="danger"
+      />
+      <MenuSeparator />
+      <MenuItem
+        label="Delete"
+        danger
         onClick={() => {
           const target = openMenu.node.entry;
           setOpenMenu(null);
           setConfirmDelete(target);
         }}
-      >
-        Delete
-      </button>
+      />
     </PortalContextMenu>
   ) : null;
 

@@ -263,6 +263,7 @@ export interface ObsidianShortcutHandlers {
   onToggleReadMode?: () => void;
   onSaveNow?: () => void;
   onToggleChatPanel?: () => void;
+  onToggleOutline?: () => void;
 }
 
 /**
@@ -305,6 +306,13 @@ export function obsidianShortcutsExtension(handlers: ObsidianShortcutHandlers): 
         run: () => {
           handlers.onToggleChatPanel?.();
           return Boolean(handlers.onToggleChatPanel);
+        },
+      },
+      {
+        key: 'Mod-Shift-o',
+        run: () => {
+          handlers.onToggleOutline?.();
+          return Boolean(handlers.onToggleOutline);
         },
       },
     ]),

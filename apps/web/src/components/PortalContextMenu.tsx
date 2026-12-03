@@ -1,4 +1,4 @@
-import { useEffect, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 export interface ContextMenuPosition {
@@ -121,6 +121,20 @@ export function PortalContextMenu({
   ariaLabel,
   children,
 }: PortalContextMenuProps): JSX.Element | null {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [clampedLeft, setClampedLeft] = useState<number>(pos.left);
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el || typeof window === 'undefined') {
+      setClampedLeft(pos.left);
+      return;
+    }
+    const width = el.getBoundingClientRect().width;
+    const maxLeft = Math.max(MENU_MARGIN, window.innerWidth - width - MENU_MARGIN);
+    setClampedLeft(Math.round(Math.max(MENU_MARGIN, Math.min(pos.left, maxLeft))));
+  }, [pos.left]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') onClose();
@@ -152,11 +166,12 @@ export function PortalContextMenu({
         role="presentation"
       />
       <div
+        ref={menuRef}
         className="menu project-menu vault-tree-portal-menu"
         role="menu"
         aria-label={ariaLabel}
         style={{
-          left: `${pos.left}px`,
+          left: `${clampedLeft}px`,
           ...(pos.openUpward
             ? { bottom: `${pos.bottom}px`, top: 'auto' }
             : { top: `${pos.top}px`, bottom: 'auto' }),

@@ -1,0 +1,156 @@
+import { clampPosition, type ViewportBounds } from './floating-panel.js';
+
+/**
+ * PA-204 (Notes v2): Per-vault Outline panel UI preferences stored in `localStorage`.
+ *
+ * Mirrors `chat-panel-pref.ts` — degrades silently when storage is unavailable
+ * (private browsing, SSR/test mocks) and clamps persisted dimensions/positions on read.
+ */
+
+export type OutlineDockMode = 'docked' | 'floating';
+
+export interface OutlinePanelPref {
+  open: boolean;
+  mode: OutlineDockMode;
+  /** When floating, collapses the body down to a compact movable header pill. */
+  collapsed: boolean;
+  /** Viewport left (px) for the floating panel once dragged by the user. */
+  x?: number;
+  /** Viewport top (px) for the floating panel once dragged by the user. */
+  y?: number;
+  /** Panel width in px (used for both docked right column and floating box). */
+  width: number;
+  /** Panel max/explicit height in px when floating. */
+  height: number;
+}
+
+export const OUTLINE_PANEL_MIN_WIDTH = 200;
+export const OUTLINE_PANEL_MAX_WIDTH = 420;
+export const OUTLINE_PANEL_DEFAULT_WIDTH = 264;
+
+export const OUTLINE_PANEL_MIN_HEIGHT = 180;
+export const OUTLINE_PANEL_DEFAULT_HEIGHT = 440;
+export const OUTLINE_FLOATING_MARGIN = 16;
+
+const PREF_KEY_PREFIX = 'pocketagent:vault-outline:';
+
+export const DEFAULT_OUTLINE_PANEL_PREF: OutlinePanelPref = {
+  open: false,
+  mode: 'docked',
+  collapsed: false,
+  width: OUTLINE_PANEL_DEFAULT_WIDTH,
+  height: OUTLINE_PANEL_DEFAULT_HEIGHT,
+};
+
+function prefKey(hostId: string, vaultId: string): string {
+  return `${PREF_KEY_PREFIX}${hostId}:${vaultId}`;
+}
+
+export function clampOutlineWidth(width: number): number {
+  if (!Number.isFinite(width)) return OUTLINE_PANEL_DEFAULT_WIDTH;
+  return Math.round(Math.min(OUTLINE_PANEL_MAX_WIDTH, Math.max(OUTLINE_PANEL_MIN_WIDTH, width)));
+}
+
+export function clampOutlineHeight(height: number, maxHeight = 900): number {
+  if (!Number.isFinite(height)) return OUTLINE_PANEL_DEFAULT_HEIGHT;
+  const upper = Math.max(OUTLINE_PANEL_MIN_HEIGHT, maxHeight);
+  return Math.round(Math.min(upper, Math.max(OUTLINE_PANEL_MIN_HEIGHT, height)));
+}
+
+export function clampOutlinePrefPosition(
+  pref: OutlinePanelPref,
+  bounds: ViewportBounds,
+): OutlinePanelPref {
+  if (typeof pref.x !== 'number' || typeof pref.y !== 'number') return pref;
+  const itemHeight = pref.collapsed ? 42 : pref.height;
+  const clamped = clampPosition(pref.x, pref.y, pref.width, itemHeight, {
+    ...bounds,
+    margin: bounds.margin ?? OUTLINE_FLOATING_MARGIN,
+  });
+  if (clamped.x === pref.x && clamped.y === pref.y) return pref;
+  return { ...pref, x: clamped.x, y: clamped.y };
+}
+
+export function parseOutlinePanelPref(
+  raw: string | null | undefined,
+  bounds?: ViewportBounds,
+): OutlinePanelPref {
+  if (!raw) return { ...DEFAULT_OUTLINE_PANEL_PREF };
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_OUTLINE_PANEL_PREF };
+    }
+    const rec = parsed as Record<string, unknown>;
+    const maxH = bounds
+      ? Math.max(OUTLINE_PANEL_MIN_HEIGHT, bounds.height - (bounds.topInset ?? 0) - 2 * OUTLINE_FLOATING_MARGIN)
+      : 900;
+    const base: OutlinePanelPref = {
+      open: rec.open === true,
+      mode: rec.mode === 'floating' ? 'floating' : 'docked',
+      collapsed: rec.collapsed === true,
+      width: clampOutlineWidth(typeof rec.width === 'number' ? rec.width : OUTLINE_PANEL_DEFAULT_WIDTH),
+      height: clampOutlineHeight(
+        typeof rec.height === 'number' ? rec.height : OUTLINE_PANEL_DEFAULT_HEIGHT,
+        maxH,
+      ),
+    };
+    if (
+      typeof rec.x === 'number' &&
+      Number.isFinite(rec.x) &&
+      typeof rec.y === 'number' &&
+      Number.isFinite(rec.y)
+    ) {
+      base.x = Math.round(rec.x);
+      base.y = Math.round(rec.y);
+      return bounds ? clampOutlinePrefPosition(base, bounds) : base;
+    }
+    return base;
+  } catch {
+    return { ...DEFAULT_OUTLINE_PANEL_PREF };
+  }
+}
+
+export function serializeOutlinePanelPref(pref: OutlinePanelPref): string {
+  const payload: OutlinePanelPref = {
+    open: Boolean(pref.open),
+    mode: pref.mode === 'floating' ? 'floating' : 'docked',
+    collapsed: Boolean(pref.collapsed),
+    width: clampOutlineWidth(pref.width),
+    height: clampOutlineHeight(pref.height),
+  };
+  if (
+    typeof pref.x === 'number' &&
+    Number.isFinite(pref.x) &&
+    typeof pref.y === 'number' &&
+    Number.isFinite(pref.y)
+  ) {
+    payload.x = Math.round(pref.x);
+    payload.y = Math.round(pref.y);
+  }
+  return JSON.stringify(payload);
+}
+
+export function loadOutlinePanelPref(
+  hostId: string,
+  vaultId: string,
+  bounds?: ViewportBounds,
+): OutlinePanelPref {
+  try {
+    return parseOutlinePanelPref(localStorage.getItem(prefKey(hostId, vaultId)), bounds);
+  } catch {
+    return { ...DEFAULT_OUTLINE_PANEL_PREF };
+  }
+}
+
+export function saveOutlinePanelPref(
+  hostId: string,
+  vaultId: string,
+  pref: OutlinePanelPref,
+): void {
+  try {
+    localStorage.setItem(prefKey(hostId, vaultId), serializeOutlinePanelPref(pref));
+  } catch {
+    /* private browsing */
+  }
+}

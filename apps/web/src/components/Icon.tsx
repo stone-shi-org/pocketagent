@@ -73,7 +73,10 @@ export type IconName =
   | 'minus'
   | 'maximize'
   | 'expand'
-  | 'sparkles';
+  | 'sparkles'
+  | 'outline'
+  | 'dock-right'
+  | 'float-window';
 
 interface Props {
   name: IconName;
@@ -629,6 +632,30 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M17.5 4.5h3" />
       <path d="M5 17v3" />
       <path d="M3.5 18.5h3" />
+    </>
+  ),
+  // PA-204: Indented heading hierarchy list for the Note Outline toggle.
+  outline: (
+    <>
+      <path d="M4 6h16" />
+      <path d="M8 12h12" />
+      <path d="M8 18h10" />
+      <circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none" />
+      <circle cx="4.5" cy="18" r="1" fill="currentColor" stroke="none" />
+    </>
+  ),
+  // PA-204: Dock panel into the right-hand rail.
+  'dock-right': (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M15 4v16" />
+    </>
+  ),
+  // PA-204: Pop panel out into a floating movable window.
+  'float-window': (
+    <>
+      <rect x="4" y="5" width="13" height="11" rx="2" />
+      <path d="M8 19h10a2 2 0 0 0 2-2V9" />
     </>
   ),
 };

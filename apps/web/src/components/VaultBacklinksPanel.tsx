@@ -8,6 +8,10 @@ interface Props {
   loading: boolean;
   error: string | null;
   open: boolean;
+  /** PA-204: Render full-height inside the desktop right-side dock instead of the bottom drawer. */
+  docked?: boolean;
+  /** PA-204: Hide redundant title when rendered inside a tabbed right-side dock. */
+  inTabbedDock?: boolean;
   onToggleOpen: () => void;
   onOpenNote: (path: string) => void;
 }
@@ -40,6 +44,8 @@ export function VaultBacklinksPanel({
   loading,
   error,
   open,
+  docked = false,
+  inTabbedDock = false,
   onToggleOpen,
   onOpenNote,
 }: Props): JSX.Element {
@@ -61,26 +67,56 @@ export function VaultBacklinksPanel({
 
   return (
     <section
-      className={`notes-backlinks-panel${open ? ' open' : ' collapsed'}`}
+      className={`notes-backlinks-panel${open ? ' open' : ' collapsed'}${docked ? ' docked' : ''}`}
       aria-label="Backlinks"
     >
-      <button
-        type="button"
-        className="notes-backlinks-header"
-        onClick={onToggleOpen}
-        aria-expanded={open}
-      >
-        <Icon name="chevron-down" size={14} className={`project-caret${open ? '' : ' closed'}`} />
-        <Icon name="link" size={14} />
-        <strong className="notes-backlinks-title">Backlinks</strong>
-        <span className="notes-backlinks-pill">
-          {linkedCount} linked
-        </span>
-        <span className="notes-backlinks-pill muted">
-          {unlinkedCount} unlinked
-        </span>
-        {loading && <span className="notes-backlinks-loading">Updating…</span>}
-      </button>
+      {docked ? (
+        <div className="notes-backlinks-dock-header">
+          {!inTabbedDock ? (
+            <div className="notes-backlinks-dock-title">
+              <Icon name="link" size={14} />
+              <strong className="notes-backlinks-title">Backlinks</strong>
+              <span className="notes-backlinks-pill">{linkedCount}</span>
+              {unlinkedCount > 0 && (
+                <span className="notes-backlinks-pill muted">{unlinkedCount}</span>
+              )}
+            </div>
+          ) : (
+            <div className="notes-backlinks-dock-title">
+              <span className="notes-backlinks-pill">{linkedCount} linked</span>
+              <span className="notes-backlinks-pill muted">{unlinkedCount} unlinked</span>
+            </div>
+          )}
+          {loading && <span className="notes-backlinks-loading">Updating…</span>}
+          <button
+            type="button"
+            className="notes-outline-icon-btn"
+            onClick={onToggleOpen}
+            aria-label="Close backlinks"
+            title="Close backlinks"
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="notes-backlinks-header"
+          onClick={onToggleOpen}
+          aria-expanded={open}
+        >
+          <Icon name="chevron-down" size={14} className={`project-caret${open ? '' : ' closed'}`} />
+          <Icon name="link" size={14} />
+          <strong className="notes-backlinks-title">Backlinks</strong>
+          <span className="notes-backlinks-pill">
+            {linkedCount} linked
+          </span>
+          <span className="notes-backlinks-pill muted">
+            {unlinkedCount} unlinked
+          </span>
+          {loading && <span className="notes-backlinks-loading">Updating…</span>}
+        </button>
+      )}
 
       {open && (
         <div className="notes-backlinks-body">

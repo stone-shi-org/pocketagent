@@ -32,11 +32,14 @@ import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDial
 import { Icon } from '../components/Icon.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
+import { NoteOutlinePanel } from '../components/NoteOutlinePanel.js';
+import { NotesRightDock, type NotesRightDockTab } from '../components/NotesRightDock.js';
 import {
   NoteReadContent,
   RegisteredNoteViewHost,
   VaultConfigStatusBanner,
 } from '../components/NoteViewHost.js';
+import { VaultActionsMenu } from '../components/VaultActionsMenu.js';
 import { VaultBacklinksPanel } from '../components/VaultBacklinksPanel.js';
 import { FloatingVaultChatPanel } from '../components/FloatingVaultChatPanel.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
@@ -65,6 +68,18 @@ import {
   type ActiveNoteContext,
 } from '../notes/note-context.js';
 import { extractEmbeddedNotePaths } from '../notes/note-markdown.js';
+import {
+  extractOutlineHeadings,
+  findActiveHeadingIndexByLine,
+  findActiveHeadingIndexByOffsets,
+  type OutlineHeading,
+} from '../notes/outline.js';
+import {
+  loadOutlinePanelPref,
+  saveOutlinePanelPref,
+  type OutlineDockMode,
+  type OutlinePanelPref,
+} from '../notes/outline-panel-pref.js';
 import {
   describeVaultSyncBadge,
   formatAheadBehind,
@@ -103,6 +118,7 @@ import {
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const TREE_REFRESH_DEBOUNCE_MS = 150;
+const OUTLINE_DEBOUNCE_MS = 200;
 
 /**
  * PA-194 (Notes 7): Lazily load CodeMirror 6 only on desktop (`useIsDesktop()`)
@@ -163,6 +179,24 @@ function formatTime(epochMs: number): string {
   } catch {
     return '';
   }
+}
+
+function collectReadModeHeadings(article: HTMLElement): HTMLElement[] {
+  return Array.from(article.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).filter(
+    (el) => !el.closest('.note-embed-body') && !el.closest('.notes-block-view-host'),
+  );
+}
+
+function findReadModeHeadingElement(
+  article: HTMLElement,
+  heading: OutlineHeading,
+  headingIndex: number,
+): HTMLElement | null {
+  const all = collectReadModeHeadings(article);
+  const bySlug = all.filter((el) => el.id === heading.slug);
+  if (bySlug[heading.slugIndex]) return bySlug[heading.slugIndex]!;
+  if (all[headingIndex]?.tagName === `H${heading.level}`) return all[headingIndex]!;
+  return bySlug[0] ?? all[headingIndex] ?? null;
 }
 
 /**
@@ -296,6 +330,33 @@ export function NotesVaultPage({
   const [loadingBacklinks, setLoadingBacklinks] = useState(false);
   const [backlinksError, setBacklinksError] = useState<string | null>(null);
   const [backlinksOpen, setBacklinksOpen] = useState(false);
+
+  // PA-204 (Notes v2): Outline panel state (per-vault persisted open/floating/docked/position) + right-side dock tab
+  const [outlinePref, setOutlinePrefState] = useState<OutlinePanelPref>(() =>
+    loadOutlinePanelPref(endpoint.id, vaultId),
+  );
+  const [rightDockTab, setRightDockTab] = useState<NotesRightDockTab>('outline');
+  const [outlineHeadings, setOutlineHeadings] = useState<OutlineHeading[]>([]);
+  const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
+  const outlineHeadingsRef = useRef<OutlineHeading[]>([]);
+  outlineHeadingsRef.current = outlineHeadings;
+  const lastOutlineDocPathRef = useRef<string | null>(null);
+  const outlineClickLockUntilRef = useRef<number>(0);
+
+  const updateOutlinePref = useCallback(
+    (updater: (prev: OutlinePanelPref) => OutlinePanelPref) => {
+      setOutlinePrefState((prev) => {
+        const next = updater(prev);
+        saveOutlinePanelPref(endpoint.id, vaultId, next);
+        return next;
+      });
+    },
+    [endpoint.id, vaultId],
+  );
+
+  useEffect(() => {
+    setOutlinePrefState(loadOutlinePanelPref(endpoint.id, vaultId));
+  }, [endpoint.id, vaultId]);
   const [lastRenameUndo, setLastRenameUndo] = useState<{
     changeId: string;
     fromPath: string;
@@ -1506,9 +1567,39 @@ export function NotesVaultPage({
     }
   }, []);
 
-  // Keyboard shortcuts: Ctrl/Cmd+O opens Quick Switcher; Ctrl/Cmd+E toggles Read/Edit (Live on desktop);
-  // Ctrl/Cmd+S saves immediately; Ctrl/Cmd+Shift+L toggles AI chat panel.
+  // Keyboard shortcuts: Ctrl/Cmd+O opens Quick Switcher; Ctrl/Cmd+Shift+O toggles Outline;
+  // Ctrl/Cmd+E toggles Read/Edit (Live on desktop); Ctrl/Cmd+S saves immediately;
+  // Ctrl/Cmd+Shift+L toggles AI chat panel.
   // Gated on `active` so hidden desktop vault tabs never hijack shortcuts.
+  const toggleOutline = useCallback(() => {
+    if (!doc) return;
+    if (isDesktop && outlinePref.open && outlinePref.mode === 'docked' && backlinksOpen && rightDockTab !== 'outline') {
+      setRightDockTab('outline');
+      return;
+    }
+    updateOutlinePref((prev) => {
+      const nextOpen = !prev.open;
+      if (nextOpen && prev.mode === 'docked') {
+        setRightDockTab('outline');
+      }
+      return { ...prev, open: nextOpen };
+    });
+  }, [doc, isDesktop, outlinePref.open, outlinePref.mode, backlinksOpen, rightDockTab, updateOutlinePref]);
+
+  const toggleBacklinks = useCallback(() => {
+    if (isDesktop && backlinksOpen && outlinePref.open && outlinePref.mode === 'docked' && doc && rightDockTab !== 'backlinks') {
+      setRightDockTab('backlinks');
+      return;
+    }
+    setBacklinksOpen((prev) => {
+      const next = !prev;
+      if (next && isDesktop) {
+        setRightDockTab('backlinks');
+      }
+      return next;
+    });
+  }, [isDesktop, backlinksOpen, outlinePref.open, outlinePref.mode, doc, rightDockTab]);
+
   useEffect(() => {
     if (!active) return;
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -1522,6 +1613,9 @@ export function NotesVaultPage({
           if (next) void loadLinkIndexData();
           return next;
         });
+      } else if (key === 'o' && e.shiftKey && !e.altKey && doc) {
+        e.preventDefault();
+        toggleOutline();
       } else if (key === 'l' && e.shiftKey) {
         e.preventDefault();
         setChatPanelOpen((v) => !v);
@@ -1543,7 +1637,7 @@ export function NotesVaultPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active, doc, mode, cancelDebounce, runSave, setChatPanelOpen, loadLinkIndexData]);
+  }, [active, doc, mode, cancelDebounce, runSave, setChatPanelOpen, loadLinkIndexData, toggleOutline]);
 
   const handleChatPromptSent = useCallback(() => {
     // PA-191: Selection context is one-shot per prompt so subsequent prompts
@@ -2307,11 +2401,196 @@ export function NotesVaultPage({
 
   useMermaidHydration(articleRef, [renderedHtml, mode], { enabled: mode === 'read' });
 
+  // PA-204: Extract outline headings immediately when opening/switching notes, and debounce live while typing.
+  useEffect(() => {
+    if (!doc) {
+      lastOutlineDocPathRef.current = null;
+      setOutlineHeadings([]);
+      setActiveHeadingId(null);
+      return;
+    }
+    if (lastOutlineDocPathRef.current !== doc.path) {
+      lastOutlineDocPathRef.current = doc.path;
+      const next = extractOutlineHeadings(draft);
+      setOutlineHeadings(next);
+      setActiveHeadingId(next[0]?.id ?? null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const next = extractOutlineHeadings(draft);
+      setOutlineHeadings(next);
+      setActiveHeadingId((prev) => {
+        if (prev && next.some((h) => h.id === prev)) return prev;
+        return next[0]?.id ?? null;
+      });
+    }, OUTLINE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [doc?.path, draft]);
+
+  // PA-204: Track heading in view while scrolling in Read mode.
+  useEffect(() => {
+    if (mode !== 'read' || !doc || loadingNote || outlineHeadings.length === 0) return;
+    const container = readerScrollRef.current;
+    const article = articleRef.current;
+    if (!container || !article) return;
+
+    let rafId: number | null = null;
+    const syncActive = (): void => {
+      rafId = null;
+      if (Date.now() < outlineClickLockUntilRef.current) return;
+      const headings = outlineHeadingsRef.current;
+      if (headings.length === 0) return;
+      const containerRect = container.getBoundingClientRect();
+      const tops: number[] = [];
+      const matchedHeadings: OutlineHeading[] = [];
+      for (let i = 0; i < headings.length; i++) {
+        const el = findReadModeHeadingElement(article, headings[i]!, i);
+        if (!el) continue;
+        tops.push(el.getBoundingClientRect().top - containerRect.top);
+        matchedHeadings.push(headings[i]!);
+      }
+      const activeIdx = findActiveHeadingIndexByOffsets(tops, 48);
+      if (activeIdx >= 0 && matchedHeadings[activeIdx]) {
+        setActiveHeadingId(matchedHeadings[activeIdx]!.id);
+      }
+    };
+
+    const onScroll = (): void => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(syncActive);
+    };
+    const releaseClickLock = (): void => {
+      outlineClickLockUntilRef.current = 0;
+    };
+
+    syncActive();
+    container.addEventListener('scroll', onScroll, { passive: true });
+    container.addEventListener('wheel', releaseClickLock, { passive: true });
+    container.addEventListener('touchstart', releaseClickLock, { passive: true });
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      container.removeEventListener('scroll', onScroll);
+      container.removeEventListener('wheel', releaseClickLock);
+      container.removeEventListener('touchstart', releaseClickLock);
+    };
+  }, [mode, doc?.path, renderedHtml, outlineHeadings, loadingNote]);
+
+  // PA-204: Track heading in view while scrolling in Live/Source mode (CodeMirror 6).
+  const handleCmScrollTopLineChange = useCallback((topLine: number) => {
+    if (Date.now() < outlineClickLockUntilRef.current) return;
+    const headings = outlineHeadingsRef.current;
+    const idx = findActiveHeadingIndexByLine(headings, topLine);
+    if (idx >= 0 && headings[idx]) {
+      setActiveHeadingId(headings[idx]!.id);
+    }
+  }, []);
+
+  // PA-204: Sync active heading when switching into Live/Source mode or when headings refresh.
+  useEffect(() => {
+    if (mode === 'read' || !doc || loadingNote || outlineHeadings.length === 0) return;
+    if (isDesktop && cmEditorRef.current) {
+      const topLine = cmEditorRef.current.getTopVisibleLine();
+      const idx = findActiveHeadingIndexByLine(outlineHeadings, topLine);
+      if (idx >= 0 && outlineHeadings[idx]) {
+        setActiveHeadingId(outlineHeadings[idx]!.id);
+      }
+    }
+  }, [mode, isDesktop, doc?.path, loadingNote, outlineHeadings]);
+
+  // PA-204: Track heading in view while scrolling in Phone plain-textarea Edit mode.
+  const handlePlainTextareaScroll = useCallback(() => {
+    if (Date.now() < outlineClickLockUntilRef.current) return;
+    const ta = editorTextareaRef.current;
+    const headings = outlineHeadingsRef.current;
+    if (!ta || headings.length === 0) return;
+    const lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 22;
+    const topLine = Math.max(1, Math.floor(ta.scrollTop / lineHeight) + 1);
+    const idx = findActiveHeadingIndexByLine(headings, topLine);
+    if (idx >= 0 && headings[idx]) {
+      setActiveHeadingId(headings[idx]!.id);
+    }
+  }, []);
+
+  // PA-204: Jump to clicked outline heading in Read, Live, Source, or Phone textarea modes.
+  const handleSelectOutlineHeading = useCallback((heading: OutlineHeading) => {
+    setActiveHeadingId(heading.id);
+    outlineClickLockUntilRef.current = Date.now() + 700;
+    const headings = outlineHeadingsRef.current;
+    const idx = headings.findIndex((h) => h.id === heading.id);
+
+    if (modeRef.current === 'read') {
+      const container = readerScrollRef.current;
+      const article = articleRef.current;
+      if (!container || !article) return;
+      const targetEl = findReadModeHeadingElement(article, heading, Math.max(0, idx));
+      if (!targetEl) return;
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const targetTop = Math.max(0, container.scrollTop + (targetRect.top - containerRect.top) - 16);
+      container.scrollTo({ top: targetTop });
+      return;
+    }
+
+    if (isDesktopRef.current && cmEditorRef.current) {
+      cmEditorRef.current.scrollToLine(heading.lineNumber);
+      return;
+    }
+
+    const ta = editorTextareaRef.current;
+    if (ta) {
+      ta.focus();
+      ta.setSelectionRange(heading.from, heading.from);
+      const lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 22;
+      ta.scrollTop = Math.max(0, (heading.lineNumber - 1) * lineHeight - 16);
+    }
+  }, []);
+
+  const handleChangeOutlineMode = useCallback(
+    (nextMode: OutlineDockMode) => {
+      updateOutlinePref((prev) => ({
+        ...prev,
+        mode: nextMode,
+        collapsed: nextMode === 'docked' ? false : prev.collapsed,
+      }));
+      if (nextMode === 'docked') {
+        setRightDockTab('outline');
+      }
+    },
+    [updateOutlinePref],
+  );
+
+  const handleChangeOutlineCollapsed = useCallback(
+    (collapsed: boolean) => {
+      updateOutlinePref((prev) => ({ ...prev, collapsed }));
+    },
+    [updateOutlinePref],
+  );
+
+  const handleMoveFloatingOutline = useCallback(
+    (x: number, y: number) => {
+      updateOutlinePref((prev) => ({ ...prev, x, y }));
+    },
+    [updateOutlinePref],
+  );
+
+  const handleResizeRightDock = useCallback(
+    (width: number) => {
+      updateOutlinePref((prev) => ({ ...prev, width }));
+    },
+    [updateOutlinePref],
+  );
+
   // PA-201: On desktop, the vault's Files/Tags explorer lives inside the main
   // left sidebar (`NotesSection` -> `VaultSidebarExplorer`), so NotesVaultPage
   // only renders its inline tree pane on mobile (`!isDesktop && !notePath`).
   const showTreePane = !isDesktop && !notePath;
   const showContentPane = isDesktop || Boolean(notePath);
+  const showDesktopDockedOutline = isDesktop && Boolean(doc) && outlinePref.open && outlinePref.mode === 'docked';
+  const showDesktopFloatingOutline =
+    isDesktop && active && Boolean(doc) && outlinePref.open && outlinePref.mode === 'floating';
+  const showDesktopDockedBacklinks = isDesktop && Boolean(notePath) && !loadingNote && backlinksOpen;
+  const rightDockOpen = showDesktopDockedOutline || showDesktopDockedBacklinks;
+  const rightDockWidth = rightDockOpen ? outlinePref.width : 0;
 
   useEffect(() => {
     return subscribeVaultTreeChanged((notice) => {
@@ -2353,13 +2632,19 @@ export function NotesVaultPage({
         )}
 
         <div className="notes-topbar-title">
-          <strong>{vault?.name ?? 'Notes'}</strong>
-          {notePath && <span className="notes-topbar-path">{notePath}</span>}
+          {!isDesktop && notePath ? (
+            <strong title={notePath}>{notePath.split('/').pop() ?? notePath}</strong>
+          ) : (
+            <>
+              <strong>{vault?.name ?? 'Notes'}</strong>
+              {notePath && <span className="notes-topbar-path">{notePath}</span>}
+            </>
+          )}
         </div>
 
         <span className="spacer" />
 
-        {vault?.isGitRepo && syncBadge && (
+        {vault?.isGitRepo && syncBadge && (isDesktop || !notePath) && (
           <div className="notes-sync-anchor">
             <button
               type="button"
@@ -2490,17 +2775,19 @@ export function NotesVaultPage({
 
         {doc && (
           <>
-            <span className={`notes-save-pill state-${saveState}`} aria-live="polite">
-              {saveState === 'saving'
-                ? 'Saving…'
-                : saveState === 'dirty'
-                  ? 'Unsaved'
-                  : saveState === 'conflict'
-                    ? 'Conflict'
-                    : saveState === 'error'
-                      ? 'Save error'
-                      : 'Saved'}
-            </span>
+            {(isDesktop || saveState !== 'saved') && (
+              <span className={`notes-save-pill state-${saveState}`} aria-live="polite">
+                {saveState === 'saving'
+                  ? 'Saving…'
+                  : saveState === 'dirty'
+                    ? 'Unsaved'
+                    : saveState === 'conflict'
+                      ? 'Conflict'
+                      : saveState === 'error'
+                        ? 'Save error'
+                        : 'Saved'}
+              </span>
+            )}
             {isDesktop ? (
               <div className="notes-mode-switch" role="group" aria-label="Editor mode">
                 <button
@@ -2567,17 +2854,35 @@ export function NotesVaultPage({
           </button>
         )}
 
+        {doc && (
+          <button
+            type="button"
+            className={`notes-btn small${outlinePref.open ? ' primary' : ''}`}
+            onClick={toggleOutline}
+            aria-expanded={outlinePref.open}
+            aria-label="Toggle outline"
+            title="Toggle outline (Ctrl/Cmd+Shift+O)"
+          >
+            <Icon name="outline" size={14} />
+            {isDesktop && <span>Outline</span>}
+            {isDesktop && outlineHeadings.length > 0 && (
+              <span className="notes-topbar-count">{outlineHeadings.length}</span>
+            )}
+          </button>
+        )}
+
         {notePath && (
           <button
             type="button"
             className={`notes-btn small${backlinksOpen ? ' primary' : ''}`}
-            onClick={() => setBacklinksOpen((v) => !v)}
+            onClick={toggleBacklinks}
             aria-expanded={backlinksOpen}
+            aria-label="Toggle backlinks"
             title="Toggle Backlinks panel"
           >
             <Icon name="link" size={14} />
             {isDesktop && <span>Backlinks</span>}
-            {backlinks && backlinks.linkedCount > 0 && (
+            {isDesktop && backlinks && backlinks.linkedCount > 0 && (
               <span className="notes-topbar-count">{backlinks.linkedCount}</span>
             )}
           </button>
@@ -2589,6 +2894,7 @@ export function NotesVaultPage({
             className={`notes-btn small notes-chat-toggle-btn${chatPanelOpen ? ' primary' : ''}`}
             onClick={() => setChatPanelOpen((v) => !v)}
             aria-expanded={chatPanelOpen}
+            aria-label="Toggle AI chat"
             title={
               chatPanelOpen
                 ? 'Hide AI chat panel (Ctrl/Cmd+Shift+L)'
@@ -2596,7 +2902,7 @@ export function NotesVaultPage({
             }
           >
             <Icon name="agents" size={15} />
-            <span>AI Chat</span>
+            {isDesktop && <span>AI Chat</span>}
             {vaultChatDot && <ChatStatusDot state={vaultChatDot} />}
           </button>
         )}
@@ -2615,105 +2921,21 @@ export function NotesVaultPage({
             {actionsMenuOpen && (
               <>
                 <div className="menu-backdrop" onClick={() => setActionsMenuOpen(false)} role="presentation" />
-                <div className="menu project-menu" role="menu">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setActionsMenuOpen(false);
-                      openChatPanelForNew('coding', vault.path);
-                    }}
-                  >
-                    New coding chat in panel
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setActionsMenuOpen(false);
-                      openChatPanelForNew('pocket');
-                    }}
-                  >
-                    New Pocket Agent chat in panel
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setActionsMenuOpen(false);
-                      onComposeInVault(vault.path);
-                    }}
-                  >
-                    Open full-page composer…
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={!vault.versionStoreAvailable || togglingAutoApprove}
-                    onClick={() => void handleToggleAutoApproveEdits()}
-                  >
-                    Auto-approve Pocket Agent edits: {vault.autoApproveEdits && vault.versionStoreAvailable ? 'On' : 'Off'}
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setActionsMenuOpen(false);
-                      setSearchIndexDialogOpen(true);
-                    }}
-                  >
-                    Search index:{' '}
-                    {vault.indexMode === 'embeddings'
-                      ? 'Keyword + Embeddings'
-                      : vault.indexMode === 'off'
-                        ? 'Off'
-                        : 'Keyword only'}
-                  </button>
-                  {vault.isGitRepo && (
-                    <>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setActionsMenuOpen(false);
-                          void handleSyncNow();
-                        }}
-                      >
-                        Sync now
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setActionsMenuOpen(false);
-                          void handleTogglePauseSync();
-                        }}
-                      >
-                        {syncStatus?.paused ? 'Resume sync' : 'Pause sync'}
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setActionsMenuOpen(false);
-                          setCreateWorktreeOpen(true);
-                        }}
-                      >
-                        Reorganize in worktree…
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setActionsMenuOpen(false);
-                      void loadTree();
-                    }}
-                  >
-                    Refresh file tree
-                  </button>
-                </div>
+                <VaultActionsMenu
+                  vault={vault}
+                  syncPaused={Boolean(syncStatus?.paused)}
+                  togglingAutoApprove={togglingAutoApprove}
+                  onClose={() => setActionsMenuOpen(false)}
+                  onNewCodingChat={() => openChatPanelForNew('coding', vault.path)}
+                  onNewPocketChat={() => openChatPanelForNew('pocket')}
+                  onOpenFullComposer={() => onComposeInVault(vault.path)}
+                  onToggleAutoApprove={() => void handleToggleAutoApproveEdits()}
+                  onOpenSearchIndex={() => setSearchIndexDialogOpen(true)}
+                  onSyncNow={() => void handleSyncNow()}
+                  onTogglePauseSync={() => void handleTogglePauseSync()}
+                  onOpenCreateWorktree={() => setCreateWorktreeOpen(true)}
+                  onRefreshTree={() => void loadTree()}
+                />
               </>
             )}
           </div>
@@ -3281,6 +3503,8 @@ export function NotesVaultPage({
                         void runSave();
                       }}
                       onToggleChatPanel={() => setChatPanelOpen((v) => !v)}
+                      onToggleOutline={toggleOutline}
+                      onScrollTopLineChange={handleCmScrollTopLineChange}
                     />
                   </Suspense>
                 </div>
@@ -3294,6 +3518,7 @@ export function NotesVaultPage({
                     onSelect={captureEditorSelection}
                     onMouseUp={captureEditorSelection}
                     onKeyUp={captureEditorSelection}
+                    onScroll={handlePlainTextareaScroll}
                     aria-label={`Edit ${doc.name}`}
                     spellCheck
                   />
@@ -3339,7 +3564,7 @@ export function NotesVaultPage({
               </div>
             ) : null}
 
-            {notePath && !loadingNote && (
+            {!isDesktop && notePath && !loadingNote && (
               <VaultBacklinksPanel
                 backlinks={backlinks}
                 loading={loadingBacklinks}
@@ -3351,12 +3576,79 @@ export function NotesVaultPage({
             )}
           </section>
         )}
+
+        {isDesktop && (
+          <NotesRightDock
+            showOutline={showDesktopDockedOutline}
+            showBacklinks={showDesktopDockedBacklinks}
+            activeTab={rightDockTab}
+            onSelectTab={setRightDockTab}
+            width={outlinePref.width}
+            onResizeWidth={handleResizeRightDock}
+            outlineCount={outlineHeadings.length}
+            backlinksCount={(backlinks?.linkedCount ?? 0) + (backlinks?.unlinkedCount ?? 0)}
+            renderOutline={(inTabbedDock) => (
+              <NoteOutlinePanel
+                variant="docked"
+                headings={outlineHeadings}
+                activeHeadingId={activeHeadingId}
+                noteKey={doc?.path ?? ''}
+                pref={outlinePref}
+                inTabbedDock={inTabbedDock}
+                onSelectHeading={handleSelectOutlineHeading}
+                onChangeMode={handleChangeOutlineMode}
+                onClose={() => updateOutlinePref((prev) => ({ ...prev, open: false }))}
+              />
+            )}
+            renderBacklinks={(inTabbedDock) => (
+              <VaultBacklinksPanel
+                backlinks={backlinks}
+                loading={loadingBacklinks}
+                error={backlinksError}
+                open
+                docked
+                inTabbedDock={inTabbedDock}
+                onToggleOpen={() => setBacklinksOpen(false)}
+                onOpenNote={(target) => void handleNavigateFile(target)}
+              />
+            )}
+          />
+        )}
       </div>
+
+      {showDesktopFloatingOutline && doc && (
+        <NoteOutlinePanel
+          variant="floating"
+          headings={outlineHeadings}
+          activeHeadingId={activeHeadingId}
+          noteKey={doc.path}
+          pref={outlinePref}
+          rightInset={rightDockWidth}
+          onSelectHeading={handleSelectOutlineHeading}
+          onChangeMode={handleChangeOutlineMode}
+          onChangeCollapsed={handleChangeOutlineCollapsed}
+          onMoveFloating={handleMoveFloatingOutline}
+          onClose={() => updateOutlinePref((prev) => ({ ...prev, open: false }))}
+        />
+      )}
+
+      {!isDesktop && doc && outlinePref.open && (
+        <NoteOutlinePanel
+          variant="sheet"
+          headings={outlineHeadings}
+          activeHeadingId={activeHeadingId}
+          noteKey={doc.path}
+          pref={outlinePref}
+          onSelectHeading={handleSelectOutlineHeading}
+          onClose={() => updateOutlinePref((prev) => ({ ...prev, open: false }))}
+        />
+      )}
 
       {isDesktop && active && vault && (
         <FloatingVaultChatPanel
           open={chatPanelOpen}
           dotState={vaultChatDot}
+          rightInset={rightDockWidth}
           onOpenChange={setChatPanelOpen}
           onFocusPanel={flushDirtyDraftForChat}
           vault={vault}

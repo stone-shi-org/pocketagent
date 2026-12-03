@@ -1,0 +1,98 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  clampOutlineHeight,
+  clampOutlinePrefPosition,
+  clampOutlineWidth,
+  DEFAULT_OUTLINE_PANEL_PREF,
+  loadOutlinePanelPref,
+  OUTLINE_PANEL_DEFAULT_WIDTH,
+  OUTLINE_PANEL_MAX_WIDTH,
+  OUTLINE_PANEL_MIN_HEIGHT,
+  OUTLINE_PANEL_MIN_WIDTH,
+  parseOutlinePanelPref,
+  saveOutlinePanelPref,
+} from './outline-panel-pref.js';
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (key: string) => store.get(key) ?? null,
+    key: (index: number) => Array.from(store.keys())[index] ?? null,
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+  };
+}
+
+describe('outline-panel-pref (PA-204)', () => {
+  beforeEach(() => {
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: createMemoryStorage(),
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  it('persists open/closed, docked/floating, collapsed, and position per vault', () => {
+    expect(loadOutlinePanelPref('local', 'v1')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
+
+    saveOutlinePanelPref('local', 'v1', {
+      open: true,
+      mode: 'floating',
+      collapsed: true,
+      x: 820,
+      y: 120,
+      width: 300,
+      height: 480,
+    });
+
+    expect(loadOutlinePanelPref('local', 'v1')).toEqual({
+      open: true,
+      mode: 'floating',
+      collapsed: true,
+      x: 820,
+      y: 120,
+      width: 300,
+      height: 480,
+    });
+
+    // Different vault or host stays isolated
+    expect(loadOutlinePanelPref('local', 'v2')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
+    expect(loadOutlinePanelPref('mac01', 'v1')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
+  });
+
+  it('clamps width, height, and floating coordinates within viewport bounds', () => {
+    expect(clampOutlineWidth(50)).toBe(OUTLINE_PANEL_MIN_WIDTH);
+    expect(clampOutlineWidth(900)).toBe(OUTLINE_PANEL_MAX_WIDTH);
+    expect(clampOutlineWidth(Number.NaN)).toBe(OUTLINE_PANEL_DEFAULT_WIDTH);
+    expect(clampOutlineHeight(50)).toBe(OUTLINE_PANEL_MIN_HEIGHT);
+
+    const clamped = clampOutlinePrefPosition(
+      {
+        open: true,
+        mode: 'floating',
+        collapsed: false,
+        x: 5000,
+        y: -40,
+        width: 260,
+        height: 400,
+      },
+      { width: 1200, height: 800, topInset: 48 },
+    );
+    expect(clamped.x).toBe(1200 - 260 - 16);
+    expect(clamped.y).toBe(48 + 16);
+  });
+
+  it('falls back safely on malformed JSON', () => {
+    expect(parseOutlinePanelPref('{not-json')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
+    expect(parseOutlinePanelPref('[]')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
+    expect(parseOutlinePanelPref(null)).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
+  });
+});
