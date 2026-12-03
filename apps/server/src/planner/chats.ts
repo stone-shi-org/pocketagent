@@ -15,6 +15,7 @@ import {
   type GeminiLiveToolCall,
   type GeminiLiveToolCallResult,
   type GeminiLiveTranscriptRequest,
+  type PageDeltaEvent,
   type PlannerChat,
   type PlannerContextPreviewResponse,
   type PlannerMemory,
@@ -22,6 +23,7 @@ import {
   type PlannerSystemPromptSection,
   type PlannerToolApprovalChoice,
   type SessionInfo,
+  type TextDeltaEvent,
   type ThinkingEvent,
   type QueuedPromptSummary,
   type TurnCompleteEvent,
@@ -82,6 +84,7 @@ import {
   readGlobalDisabledToolNames,
   readPlannerChat,
   readPlannerModelById,
+  readPlannerModels,
   readPlannerChatMemoryFoldedTurns,
   readPlannerChats,
   readPlannerChatsByParentId,
@@ -1159,6 +1162,9 @@ export class PlannerChatService {
 
   /** PA-122: `whenIdle` callbacks — see there. */
   private readonly idleWaiters = new Map<string, Set<() => void>>();
+
+  /** PA-215: identifies chats owned by Page Watch so they stay read-only. */
+  private pageWatchChatChecker: ((chatId: string) => boolean) | null = null;
   private readonly turnAbortControllers = new Map<string, AbortController>();
   /** PA-121: per-chat correction of the token estimate — see `TokenCalibration`. */
   private readonly calibration = new TokenCalibration();
@@ -1357,6 +1363,66 @@ export class PlannerChatService {
   }
 
   /**
+   * PA-215: append a `page_delta` card into a Page Watch chat's transcript and
+   * notify live observers. Skipped by `eventsToLlmMessages` so raw unfenced
+   * page text never reaches an LLM prompt without `sanitizeUntrustedText` +
+   * per-delivery nonce fencing.
+   */
+  async appendPageDelta(chatId: string, event: PageDeltaEvent): Promise<void> {
+    const chat = this.get(chatId);
+    if (!chat) return;
+    const workspacePath = this.workspacePathFor(chat);
+    await this.persist(workspacePath, chat.id, event);
+  }
+
+  /**
+   * PA-215: run a single non-tool completion on a fast model (extraction stage
+   * of Page Watch) using the same provider resolution and auth machinery as
+   * `generateAiTitle`, so OpenAI-compatible, Claude OAuth, Codex OAuth, and
+   * Antigravity providers all work uniformly.
+   */
+  async completeFastPrompt(opts: {
+    chatId: string;
+    modelRef?: string | null;
+    messages: PlannerChatMessage[];
+    signal?: AbortSignal;
+  }): Promise<{ content: string; modelId: string } | null> {
+    const chat = readPlannerChat(this.opts.db, opts.chatId);
+    const ws = chat?.workspaceId ? this.opts.plannerWorkspaces.get(chat.workspaceId) : null;
+    const configuredFast = readPlannerSettings(this.opts.db).titleModelId;
+    const configuredFastRow = configuredFast ? readPlannerModelById(this.opts.db, configuredFast) : null;
+    const candidates = [
+      opts.modelRef ?? null,
+      configuredFastRow?.id ?? null,
+      chat?.lastModelId ?? null,
+      ws?.defaultModelId ?? null,
+      readPlannerModels(this.opts.db)[0]?.id ?? null,
+    ];
+    let resolved: ReturnType<typeof resolvePlannerModel> | null = null;
+    for (const ref of candidates) {
+      if (!ref) continue;
+      const attempt = resolvePlannerModel(this.opts.db, ref);
+      if (attempt.modelId && attempt.provider) {
+        resolved = attempt;
+        break;
+      }
+    }
+    if (!resolved || !resolved.modelId || !resolved.provider) return null;
+    const client = this.clientForProvider(resolved.provider);
+    let content = '';
+    for await (const chunk of client.streamComplete(
+      resolved.modelId,
+      opts.messages,
+      undefined,
+      opts.signal,
+      { thinking: false, chatId: opts.chatId, forbidToolCalls: true },
+    )) {
+      if (chunk.type === 'done') content = chunk.content ?? '';
+    }
+    return { content, modelId: resolved.modelId };
+  }
+
+  /**
    * PA-199: close out any unresolved `permission_request` / `browser_help_request`
    * left at the tail of a chat transcript after a restart/crash, so the UI drops
    * unclickable stale cards and the model sees an explicit error result saying
@@ -1508,6 +1574,11 @@ export class PlannerChatService {
     });
   }
 
+  /** PA-215: identify Page Watch chats so tool catalog & gate enforce read-only tools. */
+  setPageWatchChatChecker(checker: (chatId: string) => boolean): void {
+    this.pageWatchChatChecker = checker;
+  }
+
   private wireBeforeDeliverCodingSubagent(): void {
     this.supervisor.setBeforeDeliverCodingSubagent(async (parentChatId, sessionId, outcome) => {
       if (this.epicOrchestrations?.isOrchestratorChat(parentChatId)) {
@@ -1640,6 +1711,16 @@ export class PlannerChatService {
         this.opts.logger?.warn({ err, chatId }, 'planner chat global observer threw');
       }
     }
+    this.notifyChatObservers(chatId, event);
+  }
+
+  /**
+   * PA-215: notify per-chat `observe()` listeners without persisting to the
+   * transcript or spamming global observers. Used for transient `text_delta`
+   * tokens so `GET /api/planner/chats/:id/events` streams answers token-by-token
+   * for turns started by any trigger (Page Watch, Telegram, cron, another tab).
+   */
+  private notifyChatObservers(chatId: string, event: AgentEvent): void {
     const set = this.observers.get(chatId);
     if (!set) return;
     for (const listener of [...set]) {
@@ -1725,7 +1806,7 @@ export class PlannerChatService {
       signal,
       { thinking: false, chatId },
     )) {
-      if (chunk.type === 'done') content = chunk.content;
+      if (chunk.type === 'done') content = chunk.content ?? '';
     }
     const title = sanitizeAiTitle(content);
     if (!title) return;
@@ -3050,6 +3131,7 @@ export class PlannerChatService {
       chatId !== undefined && (this.reviewLoops?.isOrchestratorChat(chatId) ?? false);
     const isEpicOrchestrator =
       chatId !== undefined && (this.epicOrchestrations?.isOrchestratorChat(chatId) ?? false);
+    const isPageWatch = chatId !== undefined && (this.pageWatchChatChecker?.(chatId) ?? false);
     // PA-37 round three: `list_mcp_tools`/`call_mcp_tool` are deliberately
     // exempt from the ordinary global/per-agent deny-list, even though they
     // are plain `PLANNER_TOOLS` entries like any other. They are the *only*
@@ -3091,6 +3173,15 @@ export class PlannerChatService {
           t.name !== GET_EPIC_LEDGER_TOOL_NAME &&
           t.name !== UPDATE_EPIC_LEDGER_TOOL_NAME &&
           (t.readOnly || ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(t.name)),
+      );
+    } else if (isPageWatch) {
+      // PA-215 invariant: Page Watch chats default to read-only tools only.
+      tools = tools.filter(
+        (t) =>
+          t.readOnly &&
+          t.name !== GET_REVIEW_LOOP_TOOL_NAME &&
+          t.name !== GET_EPIC_LEDGER_TOOL_NAME &&
+          t.name !== UPDATE_EPIC_LEDGER_TOOL_NAME,
       );
     } else {
       tools = tools.filter(
@@ -3270,6 +3361,8 @@ export class PlannerChatService {
       if (!found.readOnly && !ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(found.name)) {
         return `Tool "${name}" is not available in review-loop orchestration chats (limited to subagent tools, Jira MCP, and read-only tools).`;
       }
+    } else if (chatId && this.pageWatchChatChecker?.(chatId) && !found.readOnly) {
+      return `Tool "${name}" is not available in Page Watch chats (restricted to read-only tools).`;
     } else if (name === GET_REVIEW_LOOP_TOOL_NAME) {
       return 'This chat is not orchestrating a review loop.';
     } else if (name === GET_EPIC_LEDGER_TOOL_NAME || name === UPDATE_EPIC_LEDGER_TOOL_NAME) {
@@ -4268,7 +4361,9 @@ export class PlannerChatService {
             yield thinkEv;
             await appendTranscriptEvent(workspacePath, chat.id, thinkEv);
           }
-          yield { kind: 'text_delta', id: textBlockId, text: chunk.text };
+          const deltaEv: TextDeltaEvent = { kind: 'text_delta', id: textBlockId, text: chunk.text };
+          this.notifyChatObservers(chat.id, deltaEv);
+          yield deltaEv;
         } else {
           completion = chunk;
         }
@@ -4742,6 +4837,12 @@ export class PlannerChatService {
     }
     const gateName = mcpIdentity?.name ?? tool.name;
     const gateReadOnly = mcpIdentity?.readOnly ?? tool.readOnly;
+    if (this.pageWatchChatChecker?.(chat.id) && !gateReadOnly) {
+      return {
+        kind: 'unavailable',
+        message: `Tool "${gateName}" is not available in Page Watch chats (restricted to read-only tools).`,
+      };
+    }
     if (gateReadOnly) return { kind: 'run', tool };
     if (this.isArtifactsOperation(chat, tool.name, prepared.args)) {
       return { kind: 'run', tool };

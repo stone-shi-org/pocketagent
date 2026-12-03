@@ -32,6 +32,9 @@ import type {
   CreateMcpClientTokenRequest,
   CreateMcpClientTokenResponse,
   McpClientTokenListResponse,
+  CreatePageWatchPairingCodeRequest,
+  CreatePageWatchPairingCodeResponse,
+  PageWatchTokenListResponse,
   FleetMcpAttachState,
   WebhookRoutingState,
   MeResponse,
@@ -561,6 +564,18 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     revokeMcpToken: (id: string) =>
       request<void>(`/api/mcp/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+    /** PA-215: Page Watch Chrome extension pairing & `pax_` tokens. */
+    listPageWatchTokens: () => request<PageWatchTokenListResponse>('/api/auth/page-watch/tokens'),
+
+    createPageWatchPairingCode: (body: CreatePageWatchPairingCodeRequest) =>
+      request<CreatePageWatchPairingCodeResponse>('/api/auth/page-watch/pair-code', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    revokePageWatchToken: (id: string) =>
+      request<void>(`/api/auth/page-watch/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
     listSessions: () => request<{ sessions: SessionInfo[] }>('/api/sessions'),
 

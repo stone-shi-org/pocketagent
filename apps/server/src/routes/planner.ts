@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
-import { openSseStream } from './sse.js';
+import { openSseStream, type SseStream } from './sse.js';
 import {
   CALL_MCP_TOOL_NAME,
   ClaudeOAuthExchangeRequest,
@@ -2134,47 +2134,35 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
   });
 
   /**
-   * PA-76: Subscribe-only SSE stream for chat events, backed by
-   * PlannerChatService.observe(). Surfaces background turns (cron, webhooks,
-   * Telegram, subagent wake) live in the UI without requiring page reloads.
+   * PA-76 / PA-215: Subscribe-only SSE stream for chat events, backed by
+   * PlannerChatService.observe(). Surfaces background turns (Page Watch, cron,
+   * webhooks, Telegram, subagent wake) live token-by-token (`text_delta`
+   * forwarded to per-chat observers without persisting) using `openSseStream`
+   * with a 15 s heartbeat consistent with `routes/sse.ts`.
    */
+  const activeObserverStreams = new Set<SseStream>();
+  app.addHook('preClose', async () => {
+    for (const stream of activeObserverStreams) stream.end();
+    activeObserverStreams.clear();
+  });
+
   app.get('/api/planner/chats/:id/events', async (request, reply) => {
     const { id } = request.params as { id: string };
     const chat = app.pocket.plannerChats.get(id);
     if (!chat) return notFound(reply, 'Chat not found.');
 
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'content-type': 'text/event-stream',
-      'cache-control': 'no-store',
-      connection: 'keep-alive',
+    let unsubscribe: (() => void) | null = null;
+    const stream = openSseStream(request, reply, {
+      heartbeatMs: 15_000,
+      onClose: () => {
+        activeObserverStreams.delete(stream);
+        unsubscribe?.();
+      },
     });
+    activeObserverStreams.add(stream);
 
-    const write = (event: AgentEvent): void => {
-      try {
-        reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
-      } catch {
-        // connection closed
-      }
-    };
-
-    const unsubscribe = app.pocket.plannerChats.observe(id, (event) => {
-      write(event);
-    });
-
-    reply.raw.write(': connected\n\n');
-
-    const heartbeat = setInterval(() => {
-      try {
-        reply.raw.write(': ping\n\n');
-      } catch {
-        // connection closed
-      }
-    }, 15000);
-
-    request.raw.on('close', () => {
-      clearInterval(heartbeat);
-      unsubscribe();
+    unsubscribe = app.pocket.plannerChats.observe(id, (event) => {
+      stream.write(event);
     });
   });
 

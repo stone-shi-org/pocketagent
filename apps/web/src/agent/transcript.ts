@@ -14,6 +14,8 @@ import type {
   EffortLevel,
   ModelInfo,
   NotePromptContext,
+  PageBlock,
+  PageDeltaSource,
   PermissionRequestEvent,
   PromptAttachment,
   PromptImage,
@@ -188,6 +190,24 @@ export interface CommandOutputItem {
   text: string;
 }
 
+/**
+ * PA-215: a Page Watch delta received from a watched browser tab. Rendered as
+ * a collapsible "Page changed" card in the transcript.
+ */
+export interface PageDeltaItem {
+  type: 'page_delta';
+  key: string;
+  source: PageDeltaSource;
+  tabId: number;
+  url: string;
+  title?: string;
+  capturedAt?: number;
+  added: PageBlock[];
+  updated: PageBlock[];
+  removedKeys: string[];
+  text?: string;
+}
+
 export type TranscriptItem =
   | TextItem
   | ThinkingItem
@@ -195,7 +215,8 @@ export type TranscriptItem =
   | NoticeItem
   | TurnItem
   | CommandOutputItem
-  | CompactionItem;
+  | CompactionItem
+  | PageDeltaItem;
 
 export interface ContextUsageState {
   usedTokens: number;
@@ -521,6 +542,27 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
             tokensBefore: event.tokensBefore,
             tokensAfter: event.tokensAfter,
             reason: event.reason,
+          },
+        ],
+      };
+
+    case 'page_delta':
+      return {
+        ...state,
+        items: [
+          ...state.items,
+          {
+            type: 'page_delta',
+            key: `pd_${event.id}`,
+            source: event.source,
+            tabId: event.tabId,
+            url: event.url,
+            ...(event.title ? { title: event.title } : {}),
+            ...(event.capturedAt !== undefined ? { capturedAt: event.capturedAt } : {}),
+            added: event.added,
+            updated: event.updated,
+            removedKeys: event.removedKeys,
+            ...(event.text ? { text: event.text } : {}),
           },
         ],
       };

@@ -1,0 +1,223 @@
+import type { FastifyPluginAsync } from 'fastify';
+import {
+  AUTH_COOKIE_NAME,
+  CreatePageWatchPairingCodeRequest,
+  CreatePageWatchRequest,
+  ExchangePageWatchPairingCodeRequest,
+  PageDelta,
+  type CreatePageWatchPairingCodeResponse,
+  type CreatePageWatchResponse,
+  type ExchangePageWatchPairingCodeResponse,
+  type PageWatchConfigResponse,
+  type PageWatchListResponse,
+  type PageWatchTokenListResponse,
+  type PostPageWatchDeltaResponse,
+} from '@pocketagent/protocol';
+import { PageWatchError } from '../page-watch/service.js';
+import { auditConfigChange } from './shared.js';
+
+/**
+ * PA-215 (Page Watch Phase 1):
+ *
+ * 1. Settings management routes under `/api/auth/page-watch/*` (behind the
+ *    normal browser-session auth gate; `pax_` tokens are 401 here):
+ *    - `GET /api/auth/page-watch/tokens` — list paired extensions (prefix only, no reveal)
+ *    - `POST /api/auth/page-watch/pair-code` — create short one-time pairing code (cookie session ONLY)
+ *    - `DELETE /api/auth/page-watch/tokens/:id` — immediate revocation
+ *
+ * 2. Extension runtime routes under `/api/page-watch/*` (guarded by `app.ts` to
+ *    accept ONLY the pinned `chrome-extension://<POCKETAGENT_EXTENSION_ID>`
+ *    Origin and a `pax_` bearer token — except `pair/exchange`, which redeems a
+ *    one-time pairing code under the same pinned Origin gate + rate limit):
+ *    - `POST /api/page-watch/pair/exchange`
+ *    - `GET /api/page-watch/config`
+ *    - `GET /api/page-watch/watches`
+ *    - `POST /api/page-watch/watches`
+ *    - `GET /api/page-watch/watches/:id`
+ *    - `POST /api/page-watch/watches/:id/deltas`
+ *    - `POST /api/page-watch/watches/:id/stop`
+ */
+export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
+  const { auth, config, pageWatchTokens, pageWatch } = app.pocket;
+
+  // ---- Settings management routes (cookie session) -------------------------
+
+  app.get('/api/auth/page-watch/tokens', async (request, reply) => {
+    if (request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: { code: 'forbidden', message: 'MCP clients cannot manage Page Watch extension tokens.' },
+      });
+    }
+    const body: PageWatchTokenListResponse = {
+      tokens: pageWatchTokens.list(),
+      extensionId: config.extensionId ?? null,
+    };
+    return reply.send(body);
+  });
+
+  app.post('/api/auth/page-watch/pair-code', async (request, reply) => {
+    // PA-215 invariant: `pax_` tokens may be minted ONLY by a real cookie session
+    // (never by a Hub credential, an MCP token, or an existing `pax_` token).
+    const cookieSession = auth.validateSession(request.cookies[AUTH_COOKIE_NAME]);
+    if (!cookieSession || request.hubPrincipal || request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: {
+          code: 'cookie_session_required',
+          message: 'Page Watch pairing codes can only be created from an authenticated browser session.',
+        },
+      });
+    }
+
+    const parsed = CreatePageWatchPairingCodeRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'A label is required.' },
+      });
+    }
+
+    const pairing = pageWatchTokens.createPairingCode(parsed.data.label);
+    auditConfigChange(request, 'page watch pairing code created', {
+      label: pairing.label,
+      expiresAt: pairing.expiresAt,
+    });
+    const body: CreatePageWatchPairingCodeResponse = {
+      code: pairing.code,
+      label: pairing.label,
+      expiresAt: pairing.expiresAt,
+    };
+    return reply.code(201).send(body);
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/auth/page-watch/tokens/:id', async (request, reply) => {
+    if (request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: { code: 'forbidden', message: 'MCP clients cannot revoke Page Watch extension tokens.' },
+      });
+    }
+    const removed = pageWatchTokens.revoke(request.params.id);
+    if (!removed) {
+      return reply.code(404).send({
+        error: { code: 'not_found', message: 'No such Page Watch extension token.' },
+      });
+    }
+    auditConfigChange(request, 'page watch extension token revoked', {
+      extensionTokenId: request.params.id,
+    });
+    return reply.code(204).send();
+  });
+
+  // ---- Extension pairing exchange (pinned extension Origin + rate limit) ---
+
+  app.post(
+    '/api/page-watch/pair/exchange',
+    { config: { rateLimit: { max: 8, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const parsed = ExchangePageWatchPairingCodeRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'A pairing code is required.' },
+        });
+      }
+
+      const exchanged = pageWatchTokens.exchangePairingCode(
+        parsed.data.code,
+        request.ip,
+        parsed.data.label,
+      );
+      if (!exchanged) {
+        request.log.warn({ ip: request.ip }, 'failed page watch pairing code exchange');
+        return reply.code(401).send({
+          error: { code: 'invalid_pairing_code', message: 'Invalid or expired pairing code.' },
+        });
+      }
+
+      request.log.info(
+        { ip: request.ip, extensionTokenId: exchanged.client.id, label: exchanged.client.label },
+        'page watch extension paired',
+      );
+      const body: ExchangePageWatchPairingCodeResponse = {
+        token: exchanged.minted.token,
+        client: exchanged.client,
+      };
+      return reply.code(201).send(body);
+    },
+  );
+
+  // ---- Extension runtime routes (pinned Origin + `pax_` bearer) ------------
+
+  app.get('/api/page-watch/config', async (_request, reply) => {
+    const body: PageWatchConfigResponse = await pageWatch.getConfig();
+    return reply.send(body);
+  });
+
+  app.get('/api/page-watch/watches', async (_request, reply) => {
+    const body: PageWatchListResponse = { watches: pageWatch.listWatches() };
+    return reply.send(body);
+  });
+
+  app.post('/api/page-watch/watches', async (request, reply) => {
+    const parsed = CreatePageWatchRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid request.' },
+      });
+    }
+    try {
+      const watch = await pageWatch.createWatch(parsed.data);
+      const body: CreatePageWatchResponse = { watch };
+      return reply.code(201).send(body);
+    } catch (err) {
+      if (err instanceof PageWatchError) {
+        return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+      }
+      throw err;
+    }
+  });
+
+  app.get<{ Params: { id: string } }>('/api/page-watch/watches/:id', async (request, reply) => {
+    const watch = pageWatch.getWatch(request.params.id);
+    if (!watch) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'Page watch not found.' } });
+    }
+    return reply.send({ watch });
+  });
+
+  app.post<{ Params: { id: string } }>(
+    '/api/page-watch/watches/:id/deltas',
+    async (request, reply) => {
+      const parsed = PageDelta.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid delta payload.' },
+        });
+      }
+      try {
+        const result: PostPageWatchDeltaResponse = await pageWatch.ingestDelta(
+          request.params.id,
+          parsed.data,
+        );
+        return reply.send(result);
+      } catch (err) {
+        if (err instanceof PageWatchError) {
+          return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/page-watch/watches/:id/stop',
+    async (request, reply) => {
+      try {
+        const watch = pageWatch.stopWatch(request.params.id);
+        return reply.send({ watch });
+      } catch (err) {
+        if (err instanceof PageWatchError) {
+          return reply.code(err.statusCode).send({ error: { code: err.code, message: err.message } });
+        }
+        throw err;
+      }
+    },
+  );
+};

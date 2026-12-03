@@ -556,6 +556,8 @@ function Item({
       return <div className="command-output">{item.text}</div>;
     case 'compaction':
       return <CompactionDivider item={item} />;
+    case 'page_delta':
+      return <PageDeltaCard item={item} />;
     case 'turn':
       return (
         <TurnFooter
@@ -591,6 +593,52 @@ function CompactionDivider({ item }: { item: TranscriptItem & { type: 'compactio
         {item.tokensAfter.toLocaleString()} tokens)
       </summary>
       <div className="compaction-summary">{item.summary}</div>
+    </details>
+  );
+}
+
+/**
+ * PA-215: collapsible "Page changed" card for `page_delta` events. Collapsed by
+ * default so answers dominate the narrow side panel, and rendered strictly as
+ * plain text (never markdown/HTML) because page content is untrusted.
+ */
+function PageDeltaCard({ item }: { item: TranscriptItem & { type: 'page_delta' } }): JSX.Element {
+  const sourceLabel =
+    item.source === 'tab-audio' ? 'Tab audio' : item.source === 'mic' ? 'Mic' : 'Page changed';
+  const counts: string[] = [];
+  if (item.added.length > 0) counts.push(`+${item.added.length} added`);
+  if (item.updated.length > 0) counts.push(`${item.updated.length} updated`);
+  if (item.removedKeys.length > 0) counts.push(`-${item.removedKeys.length} removed`);
+  if (counts.length === 0 && item.text) counts.push('transcript');
+
+  let hostLabel = '';
+  try {
+    hostLabel = new URL(item.url).hostname;
+  } catch {
+    hostLabel = item.url.slice(0, 40);
+  }
+
+  return (
+    <details className="page-delta-card" data-page-delta-source={item.source}>
+      <summary>
+        <span className="page-delta-badge">{sourceLabel}</span>
+        {counts.length > 0 && <span className="page-delta-counts">{counts.join(', ')}</span>}
+        {hostLabel && <span className="page-delta-host">{hostLabel}</span>}
+      </summary>
+      <div className="page-delta-body">
+        {item.url && <div className="page-delta-url">{item.url}</div>}
+        {item.added.map((block) => (
+          <div key={`add_${block.key}`} className="page-delta-block page-delta-added">
+            <span className="page-delta-key">+ [{block.tag}]</span> {block.text}
+          </div>
+        ))}
+        {item.updated.map((block) => (
+          <div key={`upd_${block.key}`} className="page-delta-block page-delta-updated">
+            <span className="page-delta-key">~ [{block.tag}]</span> {block.text}
+          </div>
+        ))}
+        {item.text && <div className="page-delta-block">{item.text}</div>}
+      </div>
     </details>
   );
 }

@@ -198,14 +198,27 @@ export function isRedactedElement(el: Element, activeElement: Element | null): b
   if (ac.startsWith('cc-') || ac === 'current-password' || ac === 'new-password') return true;
   if (el.hasAttribute('data-pa-redact') || el.hasAttribute('data-sensitive')) return true;
 
-  // Never ship text from an actively typed field (PA-213 invariant).
-  if (activeElement && (el === activeElement || el.contains(activeElement))) {
+  // Never ship text from an actively typed field (PA-213 invariant): covers
+  // focused <input>, <textarea>, and [contenteditable] (including nested
+  // block children inside an active contenteditable composer).
+  if (activeElement) {
     const activeTag = activeElement.tagName;
-    const isEditable =
+    const activeEditable =
       activeTag === 'INPUT' ||
       activeTag === 'TEXTAREA' ||
-      (activeElement instanceof HTMLElement && activeElement.isContentEditable);
-    if (isEditable && el === activeElement) return true;
+      isEditableElement(activeElement);
+    if (activeEditable && (el === activeElement || activeElement.contains(el))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEditableElement(el: Element): boolean {
+  const ce = el.getAttribute('contenteditable');
+  if (ce !== null && ce.toLowerCase() !== 'false') return true;
+  if (typeof HTMLElement !== 'undefined' && el instanceof HTMLElement && el.isContentEditable) {
+    return true;
   }
   return false;
 }
@@ -317,17 +330,26 @@ export class StableKeyAssigner {
   }
 }
 
+export interface CaptureSnapshotOptions {
+  /** Optional prefix applied to every block key (used for `all_frames` iframes). */
+  frameKeyPrefix?: string;
+  /** Suppress live typing-indicator status banners (`role="status"`). */
+  suppressStatusTypingNoise?: boolean;
+}
+
 /** Captures a block-level visible text snapshot of `doc` (defaults to `document`). */
 export function captureDomSnapshot(
   doc: Document,
   keyAssigner: StableKeyAssigner,
   now: number = Date.now(),
+  options: CaptureSnapshotOptions = {},
 ): PageSnapshot {
   const root = doc.body ?? doc.documentElement;
   const blocks: PageBlock[] = [];
   const usedKeys = new Set<string>();
   const state = { redactedCount: 0 };
   const activeElement = doc.activeElement;
+  const keyPrefix = options.frameKeyPrefix ?? '';
 
   let canvasDetected = false;
   let virtualizedDetected = false;
@@ -367,7 +389,14 @@ export function captureDomSnapshot(
       if (isBlockCandidate(el)) {
         const { text } = extractLeafBlockText(el, activeElement, state);
         if (text.length > 0) {
-          let key = keyAssigner.keyFor(el);
+          if (
+            options.suppressStatusTypingNoise &&
+            el.getAttribute('role') === 'status' &&
+            /\btyping\.{0,3}\b/i.test(text)
+          ) {
+            return;
+          }
+          let key = `${keyPrefix}${keyAssigner.keyFor(el)}`;
           if (usedKeys.has(key)) {
             let suffix = 2;
             while (usedKeys.has(`${key}#${suffix}`)) suffix++;
@@ -407,6 +436,14 @@ export function captureDomSnapshot(
 export interface DomWatchOptions extends SnapshotDiffOptions {
   debounceMs?: number;
   tabId?: number;
+  /** Optional prefix applied to every block key (for `all_frames` iframes). */
+  frameKeyPrefix?: string;
+  /**
+   * When true, the initial `start()` snapshot and any explicit `rebaseline()`
+   * emit `baseline: true` so the server updates telemetry without extracting
+   * questions from pre-existing page text.
+   */
+  emitBaselineFlag?: boolean;
   onDelta: (delta: PageDelta, rawDiff: SnapshotDiffResult) => void;
 }
 
@@ -428,7 +465,7 @@ export class DomWatchObserver {
   ) {}
 
   start(): PageSnapshot {
-    const initial = this.captureAndEmit();
+    const initial = this.captureAndEmit(this.opts.emitBaselineFlag === true);
     const target = this.doc.body ?? this.doc.documentElement;
     if (target && typeof MutationObserver !== 'undefined') {
       this.observer = new MutationObserver(() => {
@@ -455,32 +492,53 @@ export class DomWatchObserver {
     this.observer = null;
   }
 
+  /**
+   * PA-215: "Re-baseline now" — capture the current page as the fresh baseline
+   * without sending its blocks as a question-triggering delta.
+   */
+  rebaseline(): PageSnapshot {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.prevSnapshot = null;
+    return this.captureAndEmit(true);
+  }
+
   /** Force an immediate snapshot + diff check (useful in tests/harnesses). */
   flush(): PageSnapshot {
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    return this.captureAndEmit();
+    return this.captureAndEmit(false);
   }
 
   private scheduleCapture(): void {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = null;
-      this.captureAndEmit();
+      this.captureAndEmit(false);
     }, this.opts.debounceMs ?? 400);
   }
 
-  private captureAndEmit(): PageSnapshot {
-    const next = captureDomSnapshot(this.doc, this.keys);
+  private captureAndEmit(isBaseline: boolean): PageSnapshot {
+    const next = captureDomSnapshot(this.doc, this.keys, Date.now(), {
+      frameKeyPrefix: this.opts.frameKeyPrefix,
+      suppressStatusTypingNoise: this.opts.suppressVolatileClockUpdates === true,
+    });
     const diff = diffSnapshots(this.prevSnapshot, next, {
       suppressVolatileClockUpdates: this.opts.suppressVolatileClockUpdates,
     });
     const isInitial = this.prevSnapshot === null;
     this.prevSnapshot = next;
 
-    const hasChange = isInitial || diff.added.length > 0 || diff.updated.length > 0 || diff.removedKeys.length > 0;
+    const hasChange =
+      isBaseline ||
+      isInitial ||
+      diff.added.length > 0 ||
+      diff.updated.length > 0 ||
+      diff.removedKeys.length > 0;
     if (hasChange) {
       const delta: PageDelta = {
         source: 'dom',
@@ -489,12 +547,13 @@ export class DomWatchObserver {
         title: next.title,
         seq: this.seq++,
         capturedAt: next.capturedAt,
-        added: diff.added,
-        updated: diff.updated,
-        removedKeys: diff.removedKeys,
+        ...(isBaseline ? { baseline: true } : {}),
+        added: isBaseline ? [] : diff.added,
+        updated: isBaseline ? [] : diff.updated,
+        removedKeys: isBaseline ? [] : diff.removedKeys,
         diagnostics: {
           totalBlocks: next.diagnostics.totalBlocks,
-          deltaBytes: diff.deltaBytes,
+          deltaBytes: isBaseline ? 0 : diff.deltaBytes,
           canvasDetected: next.diagnostics.canvasDetected,
           virtualizedDetected: next.diagnostics.virtualizedDetected,
           redactedCount: next.diagnostics.redactedCount,

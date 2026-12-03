@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PromptImage } from './prompt-image.js';
 import { PromptAttachment } from './prompt-attachment.js';
+import { PageBlock, PageDeltaSource } from './page-watch.js';
 
 /**
  * Normalized agent events.
@@ -610,6 +611,32 @@ export const BrowserHelpResolvedEvent = z.object({
 });
 export type BrowserHelpResolvedEvent = z.infer<typeof BrowserHelpResolvedEvent>;
 
+/**
+ * PA-215 (Page Watch): a watched browser tab emitted a DOM or speech delta into
+ * a Pocket Agent watch chat. Rendered in the transcript as a collapsible "page
+ * changed" card and skipped by `eventsToLlmMessages` so raw unfenced page text
+ * never enters an LLM prompt without `sanitizeUntrustedText` + nonce fencing.
+ *
+ * Planner-only, like `context_compaction` and `browser_help_request`: no
+ * structured session emits it, so it never reaches a `/api/ws` frame and needs
+ * no `PROTOCOL_VERSION` bump.
+ */
+export const PageDeltaEvent = z.object({
+  kind: z.literal('page_delta'),
+  id: z.string(),
+  source: PageDeltaSource,
+  tabId: z.number().int().nonnegative(),
+  url: z.string().max(4096),
+  title: z.string().max(512).optional(),
+  seq: z.number().int().nonnegative().optional(),
+  capturedAt: z.number().int().nonnegative().optional(),
+  added: z.array(PageBlock).default([]),
+  updated: z.array(PageBlock).default([]),
+  removedKeys: z.array(z.string().min(1).max(256)).default([]),
+  text: z.string().max(32_768).optional(),
+});
+export type PageDeltaEvent = z.infer<typeof PageDeltaEvent>;
+
 export const AgentEvent = z.discriminatedUnion('kind', [
   SessionStartedEvent,
   TextEvent,
@@ -638,6 +665,7 @@ export const AgentEvent = z.discriminatedUnion('kind', [
   PromptQueueEvent,
   BrowserHelpRequestEvent,
   BrowserHelpResolvedEvent,
+  PageDeltaEvent,
 ]);
 export type AgentEvent = z.infer<typeof AgentEvent>;
 

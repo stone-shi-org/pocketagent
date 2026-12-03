@@ -12,6 +12,7 @@ import { TelegramSection } from '../components/TelegramSection.js';
 import { HostAdminSection } from '../components/HostAdminSection.js';
 import { HubsSection } from '../components/HubsSection.js';
 import { McpClientsSection } from '../components/McpClientsSection.js';
+import { PageWatchSection } from '../components/PageWatchSection.js';
 import { getTerminalFontOverride, setTerminalFontOverride } from '../agent/terminal-font-pref.js';
 import { getVoiceDirectSendPref, setVoiceDirectSendPref } from '../agent/voice-prefs.js';
 import { formatBuildInfo } from '../version.js';
@@ -684,6 +685,14 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
             desc="Tokens that let another agent use this machine over MCP: browse projects, run coding agents and Pocket Agents, read their answers."
           >
             <McpClientsSection onApiError={onApiError} />
+          </SectionCard>
+
+          <SectionCard
+            title="Page Watch (Chrome extension)"
+            icon="eye"
+            desc="Pair the unpacked Chrome extension with a short one-time code to watch tabs and stream real-time answers."
+          >
+            <PageWatchSection onApiError={onApiError} />
           </SectionCard>
 
           {/* PA-110: the Hub's config-templates card used to sit here, on a

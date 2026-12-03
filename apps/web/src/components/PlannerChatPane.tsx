@@ -1190,10 +1190,24 @@ export function PlannerChatPane({
     onTurnCompleteRef.current = onTurnComplete;
   }, [onTurnComplete]);
 
+  /** PA-215: count of active POST/approval/browser-help streams owned by THIS
+      tab, so observer `text_delta`/`thinking_delta` frames are skipped while
+      this tab is already reading the active turn stream directly (preventing
+      doubled tokens), and applied live whenever an external trigger (Page
+      Watch, Telegram, cron, another tab) drives the turn. */
+  const activeStreamCountRef = useRef(0);
+
   /** Folds one streamed event into the live transcript — same reducer a
       structured session's WebSocket events go through. */
-  const onStreamEvent = useCallback(
-    (event: AgentEvent): void => {
+  const handleStreamEvent = useCallback(
+    (event: AgentEvent, source: 'active' | 'observer'): void => {
+      if (
+        source === 'observer' &&
+        activeStreamCountRef.current > 0 &&
+        (event.kind === 'text_delta' || event.kind === 'thinking_delta')
+      ) {
+        return;
+      }
       if (event.kind === 'tts_audio') {
         if (voiceOwnedRef.current) {
           ttsQueueRef.current?.enqueue(event.chunk.data, event.chunk.sampleRateHz);
@@ -1244,13 +1258,23 @@ export function PlannerChatPane({
     [chatId, refreshSubagents, refreshArtifacts, refreshDocWorkspaceFiles, isEventSeen, markEventSeen],
   );
 
+  const onActiveStreamEvent = useCallback(
+    (event: AgentEvent): void => handleStreamEvent(event, 'active'),
+    [handleStreamEvent],
+  );
+
+  const onObserverStreamEvent = useCallback(
+    (event: AgentEvent): void => handleStreamEvent(event, 'observer'),
+    [handleStreamEvent],
+  );
+
   useEffect(() => {
     if (!shouldStream) return;
-    const unsubscribe = api.subscribePlannerChatEvents(chatId, onStreamEvent);
+    const unsubscribe = api.subscribePlannerChatEvents(chatId, onObserverStreamEvent);
     return () => {
       unsubscribe();
     };
-  }, [chatId, shouldStream, onStreamEvent]);
+  }, [chatId, shouldStream, onObserverStreamEvent]);
 
   // PA-76 + PA-191: Refetch chat, transcript, and attached doc workspace state
   // when the tab or vault panel becomes active/visible again so standing
@@ -1509,6 +1533,7 @@ export function PlannerChatPane({
     const controller = new AbortController();
     sendAbortControllerRef.current = controller;
     void (async () => {
+      activeStreamCountRef.current += 1;
       try {
         ttsQueueRef.current?.arm();
         await api.sendPlannerMessage(
@@ -1521,7 +1546,7 @@ export function PlannerChatPane({
             effort: chat?.lastEffort ?? undefined,
             thinking: chat?.thinkingEnabled !== false,
           },
-          onStreamEvent,
+          onActiveStreamEvent,
           controller.signal,
         );
         if (wasUntitled) {
@@ -1548,6 +1573,7 @@ export function PlannerChatPane({
             : 'Could not reach Pocket Agent. Your message was not sent.',
         );
       } finally {
+        activeStreamCountRef.current = Math.max(0, activeStreamCountRef.current - 1);
         if (sendAbortControllerRef.current === controller) {
           sendAbortControllerRef.current = null;
         }
@@ -1803,8 +1829,9 @@ export function PlannerChatPane({
     setSending(true);
     setError(null);
     void (async () => {
+      activeStreamCountRef.current += 1;
       try {
-        await api.resolvePlannerBrowserHelp(chatId, help.id, outcome, onStreamEvent);
+        await api.resolvePlannerBrowserHelp(chatId, help.id, outcome, onActiveStreamEvent);
       } catch (err) {
         // Already answered elsewhere (the viewer, another tab) or lost to a
         // restart: either way nothing is waiting any more.
@@ -1815,6 +1842,7 @@ export function PlannerChatPane({
           setError(err instanceof ApiError ? err.message : 'Could not record that answer.');
         }
       } finally {
+        activeStreamCountRef.current = Math.max(0, activeStreamCountRef.current - 1);
         setSending(false);
       }
     })();
@@ -1826,15 +1854,17 @@ export function PlannerChatPane({
     setSending(true);
     setError(null);
     void (async () => {
+      activeStreamCountRef.current += 1;
       try {
         // PA-96: see `GeminiLiveController.flushSpeech` — keeps what Gemini
         // said while waiting ahead of the result in the transcript.
         if (geminiRef.current?.hasParkedCalls()) await geminiRef.current.flushSpeech();
-        await api.resolvePlannerApproval(chatId, pending.id, decision, onStreamEvent);
+        await api.resolvePlannerApproval(chatId, pending.id, decision, onActiveStreamEvent);
       } catch (err) {
         onApiError(err);
         setError(err instanceof ApiError ? err.message : 'Could not record that decision.');
       } finally {
+        activeStreamCountRef.current = Math.max(0, activeStreamCountRef.current - 1);
         setSending(false);
         void refreshSubagents();
         void refreshArtifacts();

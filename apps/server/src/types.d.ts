@@ -17,6 +17,8 @@ import type { PiTranscriptStore } from './conversations/pi.js';
 import type { AdoptionService } from './adopt/index.js';
 import type { ProjectService } from './projects/index.js';
 import type { McpTokenStore, McpClientIdentity } from './auth/mcp-tokens.js';
+import type { PageWatchClientIdentity, PageWatchTokenStore } from './auth/page-watch-tokens.js';
+import type { PageWatchService } from './page-watch/service.js';
 import type { FleetMcpAttachStore } from './mcp-server/fleet-attach.js';
 import type { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
 import type { WebhookRoutingStore } from './webhooks/routing-store.js';
@@ -157,6 +159,10 @@ export interface PocketContext {
   webhookRouting: WebhookRoutingStore;
   /** PA-178: the shared browsers agents log in with, and the live viewer's source. */
   browsers: BrowserService;
+  /** PA-215: `pax_` extension tokens and pairing codes. */
+  pageWatchTokens: PageWatchTokenStore;
+  /** PA-215: Page Watch sessions and question-extraction pipeline. */
+  pageWatch: PageWatchService;
 }
 
 declare module 'fastify' {
@@ -185,5 +191,11 @@ declare module 'fastify' {
      * by exactly one decision: an MCP principal may not manage MCP tokens.
      */
     mcpPrincipal?: McpClientIdentity;
+    /**
+     * PA-215: set by `app.ts`'s single auth gate when a `pax_` Chrome extension
+     * token authenticated a `/api/page-watch/*` request from the pinned
+     * extension Origin.
+     */
+    pageWatchPrincipal?: PageWatchClientIdentity;
   }
 }

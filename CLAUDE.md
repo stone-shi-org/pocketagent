@@ -25,6 +25,7 @@ pnpm demo:browser-view    # PA-178: a login handed to a person through the live 
 pnpm demo:notes-ui        # PA-194: Obsidian-style CodeMirror 6 live preview, wikilink navigation, image paste, desktop + phone — real Chrome
 pnpm demo:notes-capture-ui  # PA-195: phone & desktop quick capture to daily note or inbox, staged photo, push-to-talk, git sync — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes + Hub search UI + killed-host degradation — real Chrome
+pnpm demo:page-watch      # PA-215: scratch server + fake LLM + local test page + unpacked Chrome extension; pairing, DOM watch, live streaming in side panel & phone viewport — real Chrome
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -195,6 +196,7 @@ pnpm demo:browser-view    # PA-178: scratch server + fake LLM + a local login si
 pnpm demo:notes-ui        # PA-194: scratch server + fixture vault; CodeMirror 6 live preview, wikilink navigation, image paste, phone fallback
 pnpm demo:notes-capture-ui  # PA-195: scratch server + bare git remote + Obsidian clone + stub live-stt; phone & desktop quick capture — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes (full + narrowed tokens), Hub Notes search UI, killed-host error — real Chrome
+pnpm demo:page-watch      # PA-215: scratch server + fake LLM + local test page + unpacked extension; pairing, DOM diff, extraction, live token streaming in side panel & phone viewport — real Chrome
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -352,6 +354,17 @@ through the Hub proxy, including default-host `/#/h/<defaultHostId>/notes/...` d
 kills `mac01` and verifies that both `fleet_search_notes` and the Hub UI still return `dev01`'s
 results alongside a clear error entry for `mac01`. Like `demo:fleet`, it needs
 `PLAYWRIGHT_BROWSERS_PATH` pointing at a directory with the Chromium revision Playwright expects.
+
+`pnpm demo:page-watch` covers PA-215's acceptance criteria in real Chrome for Testing with the
+built unpacked MV3 extension (`apps/extension/dist`), a scratch PocketAgent backend
+(`POCKETAGENT_EXTENSION_ID` pinned to the discovered extension ID), a fake OpenAI-compatible
+streaming LLM, and a local test page: signs in via the real web UI, mints a short pairing code in
+Settings → Page Watch, pairs the extension for a `pax_` token, starts watching the test page
+(`allFrames: true`, visible `ON` badge), mounts `/embed/#/planner/<chatId>` in the side-panel
+iframe alongside the same chat in a phone viewport (`390×844`), adds a question while typing in a
+sensitive field, asserts browser redaction, collapsible `page_delta` rendering, live token-by-token
+`text_delta` streaming in **both** viewports, zero page text in server logs, Re-baseline now,
+Stop Watch, and immediate `pax_` revocation.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -4287,6 +4300,52 @@ Telegram, or interactive turns stranded until a human notices.
   Terminal sessions and Gemini Live sessions are out of scope. `POST /api/admin/restart` still
   blocks on mid-turn work unless `force: true` and `RestartRequest` keeps `{ force }` only.
 
+### Page Watch (PA-213 / PA-214 / PA-215)
+
+A thin Chrome MV3 extension (`apps/extension`) that watches user-selected browser tabs, sends
+incremental redacted DOM diffs to PocketAgent, extracts likely questions using a fast model and
+preset skill, and streams answers live in a Chrome Side Panel (`<iframe src="<server>/embed/#/planner/<chatId>">`)
+and any other browser/phone viewing the same chat.
+
+- **A watch is a Pocket Agent chat:** `PageWatchService` (`apps/server/src/page-watch/service.ts`)
+  creates a real Pocket Agent chat for each watch (`page_watches` table), inheriting models,
+  streaming, compaction, phone view, status dot, and approvals. Watch chats are restricted to
+  `readOnly` tools (`PlannerChatService.setPageWatchChatChecker`, enforced in both `toolsFor` and
+  `gateToolCall`), and `skipToolApprovalsEnabled` is never set.
+- **Display (`/embed/` iframe side panel):** Phase 0 (`docs/page-watch-phase0-findings.md`) gave a
+  GO on framing `PlannerChatPane` (`embedded={true}`) at 360–400 px inside the side panel. Exact
+  `GET /embed` and `GET /embed/` omit `X-Frame-Options: DENY` and send `buildEmbedCsp(extensionId)`
+  (`frame-ancestors chrome-extension://<POCKETAGENT_EXTENSION_ID>`). When `POCKETAGENT_EXTENSION_ID`
+  is unset, `/embed/` stays fail-closed (`frame-ancestors 'none'` + `DENY`). Because Chrome strips
+  `SameSite=Strict` iframe cookies without `host_permissions`, the extension's pairing button
+  requests `chrome.permissions.request({ origins: ['<serverOrigin>/*'] })` inside the user gesture
+  and retains an explicit `#/planner/<chatId>` "Open in tab" fallback.
+- **Fourth credential class (`pax_`):** `PageWatchTokenStore` (`apps/server/src/auth/page-watch-tokens.ts`)
+  and `routes/page-watch.ts` split Settings management (`/api/auth/page-watch/*`, cookie-authenticated;
+  `POST /api/auth/page-watch/pair-code` strictly requires a real browser cookie session and rejects
+  Hub/MCP/`pax_` credentials) from extension runtime routes (`/api/page-watch/*`). Pairing exchanges
+  a short-lived single-use code (`XXXX-XXXX`, 5 min TTL, in-memory, rate-limited 8/min) for a `pax_`
+  token stored as `sha256(token)` + clear 12-char prefix (no reveal, no expiry, read fresh per
+  request for immediate revocation). The extension holds no LLM API key.
+- **Two-stage DOM pipeline & preset skills:** Non-baseline deltas persist a planner-only
+  `page_delta` event (`PageDeltaEvent` in `packages/protocol/src/agent-events.ts`, rendered in
+  `Transcript.tsx` as a collapsible plain-text "Page changed" card and ignored by
+  `eventsToLlmMessages`). Stage 1 (`page-watch/fence.ts` + `PlannerChatService.completeFastPrompt`)
+  fences page blocks with `sanitizeUntrustedText` + per-delivery random nonce and extracts
+  `{ id, text, sourceRefs, confidence }` JSON via the fast model (`titleModelId` fallback); seen
+  questions are deduplicated by sha256 fingerprint in `page_watch_seen_questions` (zero page text in
+  SQLite) plus in-memory token overlap; each new question becomes a normal Pocket Agent turn fenced
+  with a fresh nonce. Two built-in preset skills (`Interview practice` and `General Q&A`, each with
+  `## Extraction` and `## Answer` sections) are seeded once via `seedDefaultSkills`
+  (`PLANNER_PAGE_WATCH_PRESETS_SEEDED_KEY`) and read live from `SkillRegistryService` so edits and
+  Hub provisioning take effect immediately.
+- **Observer `text_delta` streaming:** `PlannerChatService.driveLoop` forwards transient
+  `text_delta` events to per-chat `observe()` listeners (never persisted to JSONL, never sent to
+  `observeAll`), and `GET /api/planner/chats/:id/events` uses `openSseStream` with a 15 s heartbeat
+  (`routes/sse.ts`) and `preClose` teardown. `PlannerChatPane.tsx` tracks active tab-owned POST
+  streams (`activeStreamCountRef`) so observer `text_delta` streams live for externally started
+  turns without duplicating tokens for turns started in the same tab.
+
 ## Invariants
 
 These are load-bearing. Several were bugs first.
@@ -5694,6 +5753,34 @@ These are load-bearing. Several were bugs first.
   `apps/server/tests/epic-orchestration.test.ts` and `apps/server/tests/webhook-template.test.ts`.
 - **Terminal I/O is never logged or persisted.** SQLite holds session metadata only; buffers
   are in-memory.
+- **`pax_` credential class (PA-215).** Page Watch extension tokens (`page_watch_tokens`,
+  `auth/page-watch-tokens.ts`) are stored as `sha256(token)` + clear prefix only (no reveal, no
+  expiry), read fresh from SQLite on every request for immediate revocation, and minted **only** by
+  a real browser cookie session via a short-lived one-time pairing code (`POST /api/auth/page-watch/pair-code`
+  refuses Hub credentials, MCP tokens, and `pax_` tokens). A `pax_` token is accepted **only** on
+  `/api/page-watch/*` with the Origin gate accepting only `chrome-extension://<POCKETAGENT_EXTENSION_ID>`
+  (fail-closed when unset; exact Origin required on every non-GET/HEAD request and any non-matching
+  Origin rejected on GET/HEAD). A `pax_` token on any route outside `/api/page-watch/*` is always
+  a `401`. Asserted in `apps/server/tests/page-watch-auth.test.ts`.
+- **`/embed/` framing exception (PA-214 / PA-215).** Exact `GET /embed` and `GET /embed/` are the
+  sole routes that omit `X-Frame-Options: DENY` and send `frame-ancestors chrome-extension://<POCKETAGENT_EXTENSION_ID>`
+  (validated strictly against `/^[a-p]{32}$/`). When `POCKETAGENT_EXTENSION_ID` is unset they remain
+  unframeable, and every other route (`/`, `/health`, `/api/*`, `/embed/other`, `/embedded`) keeps
+  `frame-ancestors 'none'` + `X-Frame-Options: DENY`. Asserted in `apps/server/tests/embed-framing.test.ts`.
+- **`page_delta` & Page Watch untrusted-input / privacy invariants (PA-215).** `page_delta` is a
+  planner-only `AgentEvent` (never reaches `/api/ws`, no `PROTOCOL_VERSION` bump) skipped by
+  `eventsToLlmMessages`; `text_delta` forwarded to per-chat `observe()` listeners is never persisted
+  to JSONL transcripts. Page/speech text is untrusted: always passed through `sanitizeUntrustedText`
+  and wrapped in a per-delivery cryptographic nonce fence (`apps/server/src/page-watch/fence.ts`),
+  never reaches a file path, branch name, or shell command, and is **never logged** (log watch id,
+  delta size, and counts only) or stored in SQLite (only sha256 dedup digests in
+  `page_watch_seen_questions`; deltas live only in the chat's JSONL history and die with the chat).
+  Watch chats are restricted to `readOnly` tools and never set `skipToolApprovalsEnabled` (no new
+  approval override). Watching starts only from an explicit user gesture (`activeTab`), displays a
+  visible `ON` badge while active, redacts passwords, `autocomplete="cc-*"`, and actively-typed
+  fields in the browser before sending, holds no LLM key in the extension, and includes no stealth
+  or proctoring-evasion features. Asserted in `apps/server/tests/page-watch-pipeline.test.ts` and
+  `apps/extension/src/dom-diff.test.ts`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
 

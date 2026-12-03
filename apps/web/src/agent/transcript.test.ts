@@ -863,4 +863,33 @@ describe('PA-191 note & selection prompt context parsing', () => {
       });
     }
   });
+
+  it('folds page_delta events into collapsible PageDeltaItem cards (PA-215)', () => {
+    const state = applyEvent(emptyTranscript(), {
+      kind: 'page_delta',
+      id: 'pd-1',
+      source: 'dom',
+      tabId: 42,
+      url: 'https://interview.example.com/room',
+      title: 'Interview Room',
+      seq: 3,
+      capturedAt: 1_700_000_000_000,
+      added: [{ key: 'msg:1', tag: 'p', text: 'Explain consistent hashing.' }],
+      updated: [],
+      removedKeys: [],
+    });
+    expect(state.items).toHaveLength(1);
+    expect(state.items[0]).toEqual({
+      type: 'page_delta',
+      key: 'pd_pd-1',
+      source: 'dom',
+      tabId: 42,
+      url: 'https://interview.example.com/room',
+      title: 'Interview Room',
+      capturedAt: 1_700_000_000_000,
+      added: [{ key: 'msg:1', tag: 'p', text: 'Explain consistent hashing.' }],
+      updated: [],
+      removedKeys: [],
+    });
+  });
 });

@@ -36,13 +36,16 @@
         align-items: center;
         gap: 6px;
       }
-      input[type='text'] {
+      input[type='text'],
+      select {
         flex: 1 1 auto;
         min-width: 0;
         padding: 4px 6px;
         border: 1px solid #cbd5e1;
         border-radius: 4px;
         font-size: 12px;
+        background: #ffffff;
+        color: #0f172a;
       }
       button {
         padding: 4px 8px;
@@ -54,25 +57,54 @@
         font-size: 12px;
         white-space: nowrap;
       }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      button.primary {
+        background: #2563eb;
+        border-color: #1d4ed8;
+        color: #ffffff;
+      }
       button.active {
         background: #16a34a;
         border-color: #15803d;
         color: #ffffff;
       }
-      button.rec {
-        background: #dc2626;
-        border-color: #b91c1c;
-        color: #ffffff;
+      button.danger {
+        background: #fee2e2;
+        border-color: #fca5a5;
+        color: #991b1b;
+      }
+      .hidden {
+        display: none !important;
       }
       .meta {
         font-size: 11px;
         color: #475569;
         display: flex;
         justify-content: space-between;
+        align-items: center;
         gap: 8px;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+      .error-line {
+        font-size: 11px;
+        color: #b91c1c;
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+        border-radius: 4px;
+        padding: 4px 6px;
+      }
+      .warn-line {
+        font-size: 11px;
+        color: #92400e;
+        background: #fffbeb;
+        border: 1px solid #fde68a;
+        border-radius: 4px;
+        padding: 4px 6px;
       }
       #pa-frame {
         flex: 1 1 auto;
@@ -84,19 +116,56 @@
   </head>
   <body>
     <header class="bar">
-      <div class="row">
-        <input id="server-url" type="text" placeholder="http://127.0.0.1:8787" aria-label="PocketAgent Server URL" />
-        <input id="chat-id" type="text" placeholder="chatId (optional)" aria-label="Planner Chat ID" style="max-width: 110px" />
-        <button id="load-btn" type="button">Load</button>
-      </div>
-      <div class="row">
-        <button id="watch-btn" type="button">Watch Tab</button>
-        <button id="audio-btn" type="button">Tab Audio</button>
-        <span id="status-text" class="meta">Idle</span>
-      </div>
+      <!-- Pairing view (shown when unpaired) -->
+      <section id="pair-panel" class="hidden">
+        <div class="row" style="margin-bottom: 6px">
+          <input
+            id="server-url"
+            type="text"
+            placeholder="http://127.0.0.1:8787"
+            aria-label="PocketAgent Server URL"
+          />
+        </div>
+        <div class="row" style="margin-bottom: 6px">
+          <input
+            id="pair-code"
+            type="text"
+            placeholder="Pairing code (XXXX-XXXX)"
+            aria-label="Pairing code"
+            autocomplete="off"
+          />
+          <button id="pair-btn" type="button" class="primary">Pair</button>
+        </div>
+        <div class="meta">
+          <span>Get a short code in PocketAgent Settings → Page Watch</span>
+        </div>
+      </section>
+
+      <!-- Paired watch controls -->
+      <section id="watch-panel" class="hidden">
+        <div class="row" style="margin-bottom: 6px">
+          <select id="agent-select" aria-label="Pocket Agent"></select>
+          <select id="preset-select" aria-label="Preset"></select>
+        </div>
+        <div class="row">
+          <button id="watch-btn" type="button" class="primary">Watch Tab</button>
+          <button id="rebaseline-btn" type="button" disabled>Re-baseline now</button>
+          <button id="open-tab-btn" type="button" title="Open this chat in a full browser tab">
+            Open in tab
+          </button>
+          <button id="unpair-btn" type="button" class="danger" title="Unpair this extension">
+            Unpair
+          </button>
+        </div>
+      </section>
+
+      <div id="error-box" class="error-line hidden" role="alert"></div>
+      <div id="warn-box" class="warn-line hidden" role="status"></div>
+
       <div class="meta">
-        <span id="ext-id"></span>
+        <span id="status-text">Idle</span>
         <span id="telemetry-text"></span>
+        <span id="ext-id"></span>
       </div>
     </header>
     <iframe id="pa-frame" title="PocketAgent Embed" allow="clipboard-write"></iframe>

@@ -10747,6 +10747,68 @@ button.hub-cap-chip.hub-cap-more:hover {
 /* PA-121: a Pocket Agent chat's compaction point — quiet, expandable. */
 .compaction-divider { margin: 12px 0; border-top: 1px dashed var(--border-strong); padding-top: 6px; color: var(--text-dim); font-size: 13px; }
 .compaction-divider > summary { cursor: pointer; }
+
+/* PA-215: collapsible Page Watch delta card */
+.page-delta-card {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle, var(--surface));
+  color: var(--text-dim);
+  font-size: 12px;
+}
+.page-delta-card > summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  user-select: none;
+}
+.page-delta-card > summary::-webkit-details-marker { display: none; }
+.page-delta-badge {
+  font-weight: 600;
+  color: var(--text);
+}
+.page-delta-counts {
+  color: var(--text-dim);
+}
+.page-delta-host {
+  margin-left: auto;
+  color: var(--text-dim);
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 140px;
+}
+.page-delta-body {
+  border-top: 1px solid var(--border);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.page-delta-url {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+.page-delta-block {
+  font-size: 12px;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.page-delta-key {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
 .compaction-summary { white-space: pre-wrap; margin-top: 6px; padding: 8px 10px; background: var(--bg-elev); border-radius: 8px; color: var(--text); font-size: 13px; }
 .planner-model-limit { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; font-size: 12px; color: var(--text-dim); }
 .planner-model-limit input { width: 92px; padding: 2px 6px; font-size: 12px; }

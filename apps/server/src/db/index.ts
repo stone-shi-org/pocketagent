@@ -935,6 +935,51 @@ export const EPIC_ORCHESTRATIONS_DDL = `
   CREATE INDEX IF NOT EXISTS idx_epic_echo_keys_issue ON epic_orchestration_echo_keys (issue_key, settled_at DESC);
 `;
 
+/**
+ * PA-215 (Page Watch Phase 1): `pax_` extension tokens, active/stopped watch
+ * metadata, and sha256 question deduplication fingerprints.
+ *
+ * Page text is deliberately never stored in SQLite: deltas live only in the
+ * owning chat's JSONL transcript (`page_delta` events) and die with the chat.
+ */
+export const PAGE_WATCH_DDL = `
+  CREATE TABLE IF NOT EXISTS page_watch_tokens (
+    id           TEXT PRIMARY KEY,
+    label        TEXT NOT NULL,
+    token_sha256 TEXT NOT NULL UNIQUE,
+    token_prefix TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    last_seen_ip TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_page_watch_tokens_created_at ON page_watch_tokens (created_at);
+
+  CREATE TABLE IF NOT EXISTS page_watches (
+    id                  TEXT PRIMARY KEY,
+    chat_id             TEXT NOT NULL UNIQUE,
+    workspace_id        TEXT NOT NULL,
+    preset              TEXT NOT NULL,
+    extraction_model_id TEXT,
+    status              TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'stopped')),
+    tab_id              INTEGER,
+    delta_count         INTEGER NOT NULL DEFAULT 0,
+    question_count      INTEGER NOT NULL DEFAULT 0,
+    created_at          INTEGER NOT NULL,
+    last_delta_at       INTEGER,
+    stopped_at          INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_page_watches_chat_id ON page_watches (chat_id);
+  CREATE INDEX IF NOT EXISTS idx_page_watches_status ON page_watches (status);
+
+  CREATE TABLE IF NOT EXISTS page_watch_seen_questions (
+    watch_id    TEXT NOT NULL REFERENCES page_watches (id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    question_id TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (watch_id, fingerprint)
+  );
+`;
+
 const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
   { column: 'model', ddl: 'ALTER TABLE sessions ADD COLUMN model TEXT' },
   { column: 'effort', ddl: 'ALTER TABLE sessions ADD COLUMN effort TEXT' },
@@ -2299,6 +2344,10 @@ export const MIGRATIONS: readonly string[] = [
   `,
   // PA-203 (Notes v2 Foundation): derived per-vault task index tables.
   NOTE_TASK_INDEX_DDL,
+  // PA-215: Page Watch extension tokens, watch metadata, and seen-question digests.
+  `
+  ${PAGE_WATCH_DDL}
+  `,
 ];
 
 /**
@@ -3155,6 +3204,8 @@ export function openDatabase(databasePath: string): Db {
   ) {
     db.exec('ALTER TABLE webhooks ADD COLUMN epic_orchestration_json TEXT');
   }
+  // PA-215, same positional-migration hazard: ensure Page Watch tables exist.
+  db.exec(PAGE_WATCH_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;
@@ -3734,6 +3785,44 @@ export interface McpOwnedWorkRow {
   depth: number;
   created_at: number;
 }
+
+/** PA-215: row in `page_watch_tokens` (`pax_` credential class). */
+export interface PageWatchTokenRow {
+  id: string;
+  label: string;
+  token_sha256: string;
+  token_prefix: string;
+  created_at: number;
+  last_seen_at: number | null;
+  last_seen_ip: string | null;
+}
+
+/** PA-215: row in `page_watches` linking a watch session to its Pocket Agent chat. */
+export interface PageWatchRow {
+  id: string;
+  chat_id: string;
+  workspace_id: string;
+  preset: string;
+  extraction_model_id: string | null;
+  status: 'active' | 'stopped';
+  tab_id: number | null;
+  delta_count: number;
+  question_count: number;
+  created_at: number;
+  last_delta_at: number | null;
+  stopped_at: number | null;
+}
+
+/** PA-215: sha256 fingerprint of a previously extracted question for a watch. */
+export interface PageWatchSeenQuestionRow {
+  watch_id: string;
+  fingerprint: string;
+  question_id: string;
+  created_at: number;
+}
+
+/** PA-215: one-time seed flag for built-in Page Watch preset skills. */
+export const PLANNER_PAGE_WATCH_PRESETS_SEEDED_KEY = 'planner_page_watch_presets_seeded';
 
 /** PA-118: record that an MCP client started `targetId`. Idempotent. */
 export function recordMcpOwnedWork(

@@ -14,12 +14,14 @@ import {
   MCP_SCOPES,
   MCP_SERVER_API_ALIAS,
   MCP_SERVER_PATH,
+  PAGE_WATCH_TOKEN_SCHEME_PREFIX,
   SERVER_PROTOCOL_RANGE,
 } from '@pocketagent/protocol';
 import type { Config } from './config/index.js';
 import { AuthService, bearerTokenFrom, isOriginAllowed } from './auth/index.js';
 import { HubCredentialStore } from './auth/hub-credentials.js';
 import { McpTokenStore, type McpClientIdentity } from './auth/mcp-tokens.js';
+import { PageWatchTokenStore } from './auth/page-watch-tokens.js';
 import { InternalApiClient } from './mcp-server/internal-api.js';
 import { McpWorkService } from './mcp-server/work.js';
 import { McpServerService } from './mcp-server/server.js';
@@ -118,6 +120,8 @@ import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
 import { SkillRegistryService, resolvePlannerSkillsRoot, seedDefaultSkills } from './planner/skills.js';
+import { PageWatchService } from './page-watch/service.js';
+import { pageWatchRoutes } from './routes/page-watch.js';
 import { McpRegistryService } from './planner/mcp/registry-service.js';
 import { PlannerLlmClient } from './planner/llm-client.js';
 import { MemoryConsolidationService } from './planner/memory-consolidation.js';
@@ -195,6 +199,15 @@ const PUBLIC_API_PATHS = new Set([
  * surface.
  */
 const WEBHOOK_DELIVERY_PREFIX = '/api/hooks/';
+
+/**
+ * PA-215: extension-facing Page Watch API prefix. Every path here enforces the
+ * pinned Chrome extension Origin (`chrome-extension://<POCKETAGENT_EXTENSION_ID>`)
+ * and accepts ONLY `pax_` bearer tokens (except `pair/exchange`, which redeems
+ * a short-lived one-time pairing code under the same pinned Origin gate).
+ */
+const PAGE_WATCH_API_PREFIX = '/api/page-watch/';
+const PAGE_WATCH_PAIR_EXCHANGE_PATH = '/api/page-watch/pair/exchange';
 
 function isWebhookDelivery(url: string, method: string): boolean {
   // Method-gated, so `GET /api/hooks/foo` still meets the cookie gate and 401s
@@ -388,6 +401,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const hubCredentials = new HubCredentialStore(db);
   // PA-118: the third credential class. See `auth/mcp-tokens.ts`.
   const mcpTokens = new McpTokenStore(db);
+  // PA-215: the fourth credential class (`pax_`). See `auth/page-watch-tokens.ts`.
+  const pageWatchTokens = new PageWatchTokenStore(db);
   // PA-169: the Hub's `/mcp` for sessions started with "attach Fleet MCP".
   const fleetMcp = new FleetMcpAttachStore({ db, encKey: config.settingsEncKey, logger: app.log });
   // PA-192 (Notes 5): in-memory session-scoped read-only Notes MCP tokens for vault sessions.
@@ -907,6 +922,16 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // before the server accepts its first request.
   plannerChats.attachRunServices({ webhooks, cron });
 
+  // PA-215: Page Watch service (watches = Pocket Agent chats with read-only tools).
+  const pageWatch = new PageWatchService({
+    db,
+    plannerWorkspaces,
+    plannerChats,
+    skills,
+    logger: app.log,
+  });
+  plannerChats.setPageWatchChatChecker((chatId) => pageWatch.isWatchChat(chatId));
+
   // PA-20 Phase 3: one instance, shared across every session — it looks up
   // `sessions.isVoiceModeEnabled` live rather than caching it, so a toggle
   // takes effect on the very next event with no extra wiring. The client
@@ -1121,6 +1146,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     fleetMcp,
     notesMcpAttach,
     webhookRouting,
+    pageWatchTokens,
+    pageWatch,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
   };
@@ -1224,7 +1251,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   // ---- Security headers -----------------------------------------------------
   const embedCsp = config.extensionId ? buildEmbedCsp(config.extensionId) : null;
-  app.addHook('onSend', async (_request, reply, payload) => {
+  const pinnedExtensionOrigin = config.extensionId ? `chrome-extension://${config.extensionId}` : null;
+  app.addHook('onSend', async (request, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
     const existingCsp = reply.getHeader('Content-Security-Policy');
     const isEmbedReply = embedCsp !== null && existingCsp === embedCsp;
@@ -1232,6 +1260,18 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       reply.header('X-Frame-Options', 'DENY');
     }
     reply.header('Referrer-Policy', 'no-referrer');
+    // PA-215: expose CORS header ONLY on `/api/page-watch/*` for the single
+    // pinned extension Origin so extension fetches succeed without opening
+    // any other route or origin.
+    const reqPath = request.url.split('?')[0] ?? '';
+    if (
+      pinnedExtensionOrigin !== null &&
+      reqPath.startsWith(PAGE_WATCH_API_PREFIX) &&
+      request.headers.origin === pinnedExtensionOrigin
+    ) {
+      reply.header('Access-Control-Allow-Origin', pinnedExtensionOrigin);
+      reply.header('Vary', 'Origin');
+    }
     // An inline artifact carries its own sandboxed policy (`ARTIFACT_CSP`),
     // an inline workspace PDF preview carries `PDF_PREVIEW_CSP`, a vault icon
     // SVG carries `SVG_ICON_CSP` (PA-205), and `/embed/`
@@ -1284,6 +1324,77 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // server-to-server POST whose authenticity comes from a signature over the
     // payload instead. Re-adding either check here rejects every real delivery.
     if (isWebhookDelivery(url, request.method)) return;
+
+    // PA-215: `/api/page-watch/*` is exclusively for the pinned Chrome
+    // extension (`chrome-extension://<POCKETAGENT_EXTENSION_ID>`). Both Origin
+    // and credential checks are closed here so no other origin or token class
+    // reaches Page Watch routes, and `pax_` tokens are rejected with 401 on
+    // every route outside `/api/page-watch/*`.
+    if (url.startsWith(PAGE_WATCH_API_PREFIX)) {
+      if (pinnedExtensionOrigin === null) {
+        return reply.code(403).send({
+          error: {
+            code: 'extension_not_configured',
+            message: 'POCKETAGENT_EXTENSION_ID is not configured on this server.',
+          },
+        });
+      }
+      const origin = request.headers.origin;
+      const isReadMethod = request.method === 'GET' || request.method === 'HEAD';
+      // Chrome MV3 omits `Origin` on `GET` requests to hosts covered by
+      // `host_permissions` (standard Fetch bypass), while ALWAYS sending
+      // `Origin: chrome-extension://<id>` on state-changing requests and whenever
+      // CORS applies. Require exact pinned extension Origin on every non-GET/HEAD
+      // request, and reject any non-matching Origin on GET/HEAD too.
+      if (origin !== undefined ? origin !== pinnedExtensionOrigin : !isReadMethod) {
+        return reply.code(403).send({
+          error: {
+            code: 'forbidden_origin',
+            message: 'Origin must match the pinned Chrome extension.',
+          },
+        });
+      }
+      if (request.method === 'OPTIONS') {
+        return reply
+          .code(204)
+          .header('Access-Control-Allow-Origin', pinnedExtensionOrigin)
+          .header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+          .header('Access-Control-Allow-Headers', 'authorization, content-type')
+          .header('Access-Control-Max-Age', '600')
+          .header('Vary', 'Origin')
+          .send();
+      }
+      if (url === PAGE_WATCH_PAIR_EXCHANGE_PATH && request.method === 'POST') {
+        return;
+      }
+      const bearer = bearerTokenFrom(request.headers.authorization);
+      const client = pageWatchTokens.validate(bearer, request.ip);
+      if (client !== null) {
+        request.pageWatchPrincipal = client;
+        return;
+      }
+      return reply
+        .code(401)
+        .header('www-authenticate', 'Bearer realm="pocketagent-page-watch"')
+        .send({
+          error: {
+            code: 'unauthorized',
+            message: 'A Page Watch extension token is required (Authorization: Bearer pax_…).',
+          },
+        });
+    }
+
+    // PA-215: a `pax_` token presented on any route outside `/api/page-watch/*`
+    // is ALWAYS a 401 (never accepted by `/mcp`, `/api/*`, or alongside cookies).
+    const presentedBearer = bearerTokenFrom(request.headers.authorization);
+    if (presentedBearer?.startsWith(PAGE_WATCH_TOKEN_SCHEME_PREFIX)) {
+      return reply.code(401).send({
+        error: {
+          code: 'unauthorized',
+          message: 'Page Watch extension tokens are accepted only on /api/page-watch/*.',
+        },
+      });
+    }
 
     // CSRF: SameSite=Strict already blocks cross-site cookie sends, but browsers
     // vary. An explicit Origin check on state-changing verbs closes the gap.
@@ -1412,6 +1523,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(usageRoutes);
   await app.register(voiceRoutes);
   await app.register(browserRoutes);
+  await app.register(pageWatchRoutes);
   await app.register(websocketRoutes);
 
   // ---- Static frontend ------------------------------------------------------
@@ -1498,6 +1610,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     memoryConsolidation.stop();
     telegramPoller.stop();
     telegramBridge.stop();
+    pageWatch.stop();
 
     // PA-199 (Round 4 §3): synchronous cutoff point — snapshot active turns and
     // stop scheduling/accepting new triggers BEFORE closing shared browsers so

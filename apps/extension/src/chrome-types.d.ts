@@ -1,6 +1,6 @@
 /**
  * Minimal strict TypeScript declarations for Chrome MV3 extension APIs used by
- * the Page Watch Phase 0 spike, avoiding an external `@types/chrome` dependency.
+ * Page Watch, avoiding an external `@types/chrome` dependency.
  */
 declare namespace chrome {
   namespace runtime {
@@ -46,6 +46,11 @@ declare namespace chrome {
     function open(options: { tabId?: number; windowId?: number }): Promise<void>;
   }
 
+  namespace permissions {
+    function contains(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
+    function request(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
+  }
+
   namespace tabs {
     interface Tab {
       id?: number;
@@ -55,6 +60,7 @@ declare namespace chrome {
       windowId?: number;
     }
     function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
+    function create(createProperties: { url: string }): Promise<Tab>;
     function sendMessage<T = unknown>(tabId: number, message: unknown): Promise<T>;
     const onRemoved: {
       addListener(callback: (tabId: number) => void): void;
@@ -63,7 +69,7 @@ declare namespace chrome {
 
   namespace scripting {
     function executeScript(injection: {
-      target: { tabId: number };
+      target: { tabId: number; allFrames?: boolean };
       files?: string[];
     }): Promise<unknown[]>;
   }
@@ -85,6 +91,7 @@ declare namespace chrome {
     interface StorageArea {
       get(keys: string | string[] | Record<string, unknown>): Promise<Record<string, unknown>>;
       set(items: Record<string, unknown>): Promise<void>;
+      remove(keys: string | string[]): Promise<void>;
     }
     const local: StorageArea;
   }

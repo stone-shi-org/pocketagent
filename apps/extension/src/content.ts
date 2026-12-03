@@ -2,18 +2,32 @@ import { DomWatchObserver } from './dom-diff.js';
 import type { ExtensionMessage } from './messages.js';
 
 /**
- * PA-214 (Page Watch Phase 0): content script injected on user gesture via
- * `chrome.scripting.executeScript`.
+ * PA-214 / PA-215 (Page Watch): content script injected on user gesture via
+ * `chrome.scripting.executeScript({ target: { tabId, allFrames: true } })`.
  *
- * Observes visible block text with a debounced MutationObserver and posts
- * structured `PAGE_DELTA` messages to the background service worker.
+ * Runs in both the top document and same-origin / `all_frames` iframes.
+ * Snapshots visible block text with stable frame-scoped keys, redacts
+ * passwords / `autocomplete=cc-*` / actively-typed fields before sending, and
+ * emits incremental `PAGE_DELTA` messages to the background service worker.
  * Never logs page text (PA-213 invariant).
  */
 
 declare global {
   interface Window {
     __pocketAgentPageWatchObserver?: DomWatchObserver;
+    __pocketAgentPageWatchListenerRegistered?: boolean;
   }
+}
+
+function computeFrameKeyPrefix(): string {
+  try {
+    if (window === window.top) return '';
+  } catch {
+    // Cross-origin frame — definitely a subframe.
+  }
+  const host = (window.location?.host ?? 'frame').replace(/[^a-z0-9.-]/gi, '').slice(0, 32) || 'frame';
+  const name = (window.name ?? '').replace(/[^a-z0-9_-]/gi, '').slice(0, 24);
+  return name ? `frame:${host}:${name}:` : `frame:${host}:`;
 }
 
 function startWatching(): void {
@@ -24,6 +38,8 @@ function startWatching(): void {
   const observer = new DomWatchObserver(document, {
     debounceMs: 400,
     suppressVolatileClockUpdates: true,
+    frameKeyPrefix: computeFrameKeyPrefix(),
+    emitBaselineFlag: true,
     onDelta: (delta) => {
       const msg: ExtensionMessage = { type: 'PAGE_DELTA', delta };
       chrome.runtime.sendMessage(msg).catch(() => {
@@ -42,11 +58,16 @@ function stopWatching(): void {
   window.__pocketAgentPageWatchObserver = undefined;
 }
 
-chrome.runtime.onMessage.addListener((raw) => {
-  const msg = raw as ExtensionMessage | undefined;
-  if (msg?.type === 'CONTENT_STOP_WATCH') {
-    stopWatching();
-  }
-});
+if (!window.__pocketAgentPageWatchListenerRegistered) {
+  window.__pocketAgentPageWatchListenerRegistered = true;
+  chrome.runtime.onMessage.addListener((raw) => {
+    const msg = raw as ExtensionMessage | undefined;
+    if (msg?.type === 'CONTENT_STOP_WATCH') {
+      stopWatching();
+    } else if (msg?.type === 'CONTENT_REBASELINE') {
+      window.__pocketAgentPageWatchObserver?.rebaseline();
+    }
+  });
+}
 
 startWatching();

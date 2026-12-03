@@ -48,7 +48,15 @@ async function writeSkill(
  * without touching the assertions those tests actually care about.
  */
 async function removeSeededSkillCreator(t: TestApp): Promise<void> {
-  await t.context.skills.removeGlobalSkill('global:skill-creator');
+  for (const id of [
+    'global:skill-creator',
+    'global:page-watch-interview-practice',
+    'global:page-watch-general-qa',
+  ]) {
+    if (t.context.skills.get(id)) {
+      await t.context.skills.removeGlobalSkill(id);
+    }
+  }
 }
 
 function depsFor(t: TestApp, workspaceId?: string | null): PlannerToolDeps {
@@ -333,6 +341,7 @@ describe('skill routes', () => {
 
   it('PATCH /api/planner/skills/:id/global-enabled toggles the global switch', async () => {
     t = await createTestApp();
+    await removeSeededSkillCreator(t);
     await writeSkill(t.context.plannerSkillsRoot, 'greeter', { name: 'Greeter', description: 'Says hello.' });
     t.context.skills.refresh();
     const res = await patch('/api/planner/skills/global:greeter/global-enabled', { enabled: false });

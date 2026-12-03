@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   diffSnapshots,
+  isRedactedElement,
   isVolatileOnlyChange,
   normalizeBlockText,
   type PageSnapshot,
@@ -63,5 +64,48 @@ describe('dom-diff pure core (PA-214)', () => {
     const filtered = diffSnapshots(a, b, { suppressVolatileClockUpdates: true });
     expect(filtered.updated).toHaveLength(0);
     expect(filtered.suppressedNoiseCount).toBe(1);
+  });
+
+  it('redacts password, hidden, autocomplete=cc-*, sensitive attributes, and actively-typed fields (PA-215)', () => {
+    const fakeEl = (
+      tagName: string,
+      attrs: Record<string, string> = {},
+      children: Element[] = [],
+    ): Element => {
+      const el = {
+        tagName: tagName.toUpperCase(),
+        getAttribute: (name: string) => attrs[name] ?? null,
+        hasAttribute: (name: string) => name in attrs,
+        contains: (other: Node | null) => other === (el as unknown as Node) || children.includes(other as Element),
+      } as unknown as Element;
+      return el;
+    };
+
+    expect(isRedactedElement(fakeEl('input', { type: 'password' }), null)).toBe(true);
+    expect(isRedactedElement(fakeEl('input', { type: 'hidden' }), null)).toBe(true);
+    expect(isRedactedElement(fakeEl('input', { type: 'text', autocomplete: 'cc-number' }), null)).toBe(true);
+    expect(isRedactedElement(fakeEl('input', { type: 'text', autocomplete: 'cc-csc' }), null)).toBe(true);
+    expect(isRedactedElement(fakeEl('input', { type: 'text', autocomplete: 'cc-exp' }), null)).toBe(true);
+    expect(isRedactedElement(fakeEl('input', { type: 'text', autocomplete: 'current-password' }), null)).toBe(true);
+    expect(isRedactedElement(fakeEl('div', { 'data-pa-redact': 'true' }), null)).toBe(true);
+    expect(isRedactedElement(fakeEl('div', { 'data-sensitive': '1' }), null)).toBe(true);
+
+    // Actively-typed <input>, <textarea>, and [contenteditable] (including nested child)
+    const activeInput = fakeEl('input', { type: 'text' });
+    const otherInput = fakeEl('input', { type: 'text' });
+    expect(isRedactedElement(activeInput, activeInput)).toBe(true);
+    expect(isRedactedElement(otherInput, activeInput)).toBe(false);
+
+    const activeTextarea = fakeEl('textarea');
+    expect(isRedactedElement(activeTextarea, activeTextarea)).toBe(true);
+
+    const innerParagraph = fakeEl('p');
+    const activeContentEditable = fakeEl('div', { contenteditable: 'true' }, [innerParagraph]);
+    expect(isRedactedElement(activeContentEditable, activeContentEditable)).toBe(true);
+    expect(isRedactedElement(innerParagraph, activeContentEditable)).toBe(true);
+
+    // Regular non-sensitive block is not redacted
+    const normalBlock = fakeEl('p');
+    expect(isRedactedElement(normalBlock, activeInput)).toBe(false);
   });
 });
