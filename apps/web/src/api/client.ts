@@ -194,6 +194,7 @@ import type {
   NotesSearchRequest,
   NotesSearchResponse,
   NoteBacklinksResponse,
+  NoteLocalLinksResponse,
   VaultTagsResponse,
   VaultIndexNotesResponse,
   NoteRenamePreviewRequest,
@@ -2077,6 +2078,15 @@ export function createApiClient(endpoint: HostEndpoint) {
       if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
       return request<NoteBacklinksResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/backlinks?${qs.toString()}`,
+      );
+    },
+
+    /** PA-211 (Notes v2 9): Local link graph neighborhood (incoming & outgoing links) for a note. */
+    getVaultLocalLinks: (id: string, notePath: string, opts?: { limit?: number }) => {
+      const qs = new URLSearchParams({ path: notePath });
+      if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+      return request<NoteLocalLinksResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/links?${qs.toString()}`,
       );
     },
 

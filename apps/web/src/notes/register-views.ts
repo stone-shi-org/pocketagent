@@ -1,11 +1,18 @@
 import {
   CALENDAR_VIRTUAL_PATH,
   CANVAS_EXTENSIONS,
+  DASHBOARD_FORMAT_ID,
+  DASHBOARD_FRONTMATTER_KEY,
+  DASHBOARD_SUPPORTED_VERSION,
   EXCALIDRAW_EXTENSIONS,
   EXCALIDRAW_FRONTMATTER_KEY,
   KANBAN_FRONTMATTER_KEY,
   MINDMAP_FENCE_LANGUAGES,
   MINDMAP_FRONTMATTER_KEY,
+  TASKS_FENCE_LANGUAGE,
+  WIDGET_FENCE_LANGUAGE,
+  WIDGET_FORMAT_ID,
+  WIDGET_SUPPORTED_VERSION,
 } from '@pocketagent/protocol';
 import { defaultNoteViewRegistry } from './view-registry.js';
 
@@ -122,6 +129,58 @@ export function registerBuiltInNoteViews(): void {
       extensions: CANVAS_EXTENSIONS,
     },
     loader: () => import('../components/JsonCanvasView.js'),
+  });
+
+  // PA-211: Dashboards (`pa-dashboard: "1.0"`, `pa-dashboard-min: "1.0"`).
+  // PocketAgent-defined format — uses two-version compatibility gate via `formatVersion`.
+  defaultNoteViewRegistry.registerNoteView({
+    id: 'dashboard',
+    label: 'Dashboard',
+    priority: 22,
+    match: {
+      kind: 'frontmatter',
+      key: DASHBOARD_FRONTMATTER_KEY,
+      matchValue: (prop) => {
+        if (prop.value.kind === 'null') return false;
+        if (prop.value.kind === 'boolean') return prop.value.value;
+        if (prop.value.kind === 'string') return prop.value.value.trim().length > 0;
+        return true;
+      },
+    },
+    formatVersion: {
+      formatId: DASHBOARD_FORMAT_ID,
+      frontmatterKey: DASHBOARD_FRONTMATTER_KEY,
+      supportedVersion: DASHBOARD_SUPPORTED_VERSION,
+    },
+    loader: () => import('../components/DashboardView.js'),
+  });
+
+  // PA-211: Native Obsidian Tasks plugin fenced block (`tasks`) in ordinary notes.
+  // Borrowed plugin format — intentionally omits `formatVersion`.
+  defaultNoteViewRegistry.registerBlockView({
+    id: 'tasks-block',
+    label: 'Tasks',
+    match: {
+      kind: 'fenced-block',
+      languages: [TASKS_FENCE_LANGUAGE],
+    },
+    loader: () => import('../components/TasksBlockView.js'),
+  });
+
+  // PA-211: PocketAgent fenced widget block (`pa-widget`) in ordinary notes.
+  // PocketAgent-defined format — uses two-version compatibility gate via `formatVersion`.
+  defaultNoteViewRegistry.registerBlockView({
+    id: 'pa-widget-block',
+    label: 'Widget',
+    match: {
+      kind: 'fenced-block',
+      languages: [WIDGET_FENCE_LANGUAGE],
+    },
+    formatVersion: {
+      formatId: WIDGET_FORMAT_ID,
+      supportedVersion: WIDGET_SUPPORTED_VERSION,
+    },
+    loader: () => import('../components/PaWidgetBlockView.js'),
   });
 }
 

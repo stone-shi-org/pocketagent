@@ -690,6 +690,26 @@ export const NoteBacklinksResponse = z.object({
 });
 export type NoteBacklinksResponse = z.infer<typeof NoteBacklinksResponse>;
 
+/**
+ * PA-211 (Notes v2 9): Local link graph neighborhood for a note (incoming
+ * backlinks and outgoing links from the PA-193 link index).
+ */
+export const NoteLocalLinkNode = z.object({
+  path: z.string(),
+  title: z.string(),
+  count: z.number().int().positive(),
+});
+export type NoteLocalLinkNode = z.infer<typeof NoteLocalLinkNode>;
+
+export const NoteLocalLinksResponse = z.object({
+  vaultId: z.string(),
+  targetPath: z.string(),
+  targetTitle: z.string(),
+  incoming: z.array(NoteLocalLinkNode),
+  outgoing: z.array(NoteLocalLinkNode),
+});
+export type NoteLocalLinksResponse = z.infer<typeof NoteLocalLinksResponse>;
+
 export const VaultTagItem = z.object({
   /** Normalized lowercase tag path without leading `#` (e.g. `project/alpha`). */
   tag: z.string(),

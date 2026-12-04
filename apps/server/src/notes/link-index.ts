@@ -9,6 +9,8 @@ import {
   type NoteBacklinkMatch,
   type NoteBacklinksResponse,
   type NoteBacklinkSyntax,
+  type NoteLocalLinkNode,
+  type NoteLocalLinksResponse,
   type NoteRenameAffectedNotePreview,
   type NoteRenamePartialRollbackDetail,
   type NoteRenamePreviewResponse,
@@ -1389,6 +1391,104 @@ export class NotesLinkIndexService {
     };
   }
 
+  /**
+   * PA-211 (Notes v2 9): Returns the local link graph neighborhood (incoming
+   * backlinks and outgoing resolved links) for a note from the PA-193 SQLite
+   * link index.
+   */
+  getLocalLinks(
+    vaultId: string,
+    targetPathRaw: string,
+    opts?: { limit?: number | undefined },
+  ): NoteLocalLinksResponse {
+    const { allFiles } = this.ensureVaultIndexed(vaultId);
+    const allFilePaths = allFiles.map((f) => f.relPath);
+    const index = this.buildResolutionIndex(vaultId, allFilePaths);
+
+    const cleanedTarget = normalizeRelInput(targetPathRaw);
+    if (
+      !cleanedTarget ||
+      isObsidianPath(cleanedTarget) ||
+      isProtectedWorkspacePath(cleanedTarget) ||
+      isHiddenWorkspacePath(cleanedTarget)
+    ) {
+      throw new DocWorkspaceValidationError(`Invalid note path: "${targetPathRaw}".`);
+    }
+
+    let targetPath: string | null = null;
+    if (allFilePaths.includes(cleanedTarget)) {
+      targetPath = cleanedTarget;
+    } else {
+      const lower = cleanedTarget.toLowerCase();
+      const ciHit = allFilePaths.find((p) => p.toLowerCase() === lower);
+      if (ciHit) {
+        targetPath = ciHit;
+      } else {
+        const resolved = resolveObsidianLinkTarget(
+          { syntax: 'wikilink', rawTarget: cleanedTarget, heading: null, blockRef: null },
+          '',
+          index,
+        );
+        targetPath = resolved?.targetPath ?? null;
+      }
+    }
+
+    if (!targetPath) {
+      throw new DocWorkspaceValidationError(`Note not found in vault: "${targetPathRaw}".`);
+    }
+
+    const metaRow = this.db
+      .prepare('SELECT title FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?')
+      .get(vaultId, targetPath) as { title: string } | undefined;
+    const targetTitle = metaRow?.title ?? noteTitleFromPath(targetPath);
+
+    const limit = Math.max(1, Math.min(MAX_BACKLINK_LIMIT, Math.floor(opts?.limit ?? 50)));
+
+    const incomingRows = this.db
+      .prepare(
+        `SELECT source_path AS path, COUNT(*) AS count
+         FROM note_links
+         WHERE workspace_id = ? AND target_path = ? AND source_path != ?
+         GROUP BY source_path
+         ORDER BY count DESC, source_path ASC
+         LIMIT ?`,
+      )
+      .all(vaultId, targetPath, targetPath, limit) as Array<{ path: string; count: number }>;
+
+    const outgoingRows = this.db
+      .prepare(
+        `SELECT target_path AS path, COUNT(*) AS count
+         FROM note_links
+         WHERE workspace_id = ? AND source_path = ? AND target_path IS NOT NULL AND target_path != ?
+         GROUP BY target_path
+         ORDER BY count DESC, target_path ASC
+         LIMIT ?`,
+      )
+      .all(vaultId, targetPath, targetPath, limit) as Array<{ path: string; count: number }>;
+
+    const titleByPath = new Map(
+      (
+        this.db
+          .prepare('SELECT rel_path, title FROM note_file_meta WHERE workspace_id = ?')
+          .all(vaultId) as Array<{ rel_path: string; title: string }>
+      ).map((r) => [r.rel_path, r.title]),
+    );
+
+    const mapNode = (row: { path: string; count: number }): NoteLocalLinkNode => ({
+      path: row.path,
+      title: titleByPath.get(row.path) ?? noteTitleFromPath(row.path),
+      count: row.count,
+    });
+
+    return {
+      vaultId,
+      targetPath,
+      targetTitle,
+      incoming: incomingRows.map(mapNode),
+      outgoing: outgoingRows.map(mapNode),
+    };
+  }
+
   // ---- Nested Tags View & Filtering -----------------------------------------
 
   private queryPathsForTag(vaultId: string, normalizedTag: string, pathFilter: string): Set<string> {
@@ -1850,15 +1950,23 @@ export class NotesLinkIndexService {
                 updatedNotePaths.push(rw.newPath);
               }
 
-              // 2b. PA-205: Update `.pocketagent-notes/vault.json` `folderIcons` under the exact
-              // same `changeId` so one undo reverts both the rename and `folderIcons`.
+              // 2b. PA-205 / PA-211: Update `.pocketagent-notes/vault.json` `folderIcons`
+              // and `dashboards.pinned` under the exact same `changeId` so one undo reverts
+              // both the rename and `vault.json`.
               if (this.notesVaultConfig) {
-                vaultConfigUpdated = await this.notesVaultConfig.applyFolderIconsRename(
+                const iconsUpdated = await this.notesVaultConfig.applyFolderIconsRename(
                   vaultId,
                   plan.fromPath,
                   plan.toPath,
                   { changeId, skipSyncLock: true },
                 );
+                const dashboardsUpdated = await this.notesVaultConfig.applyDashboardsRename(
+                  vaultId,
+                  plan.fromPath,
+                  plan.toPath,
+                  { changeId, skipSyncLock: true },
+                );
+                vaultConfigUpdated = iconsUpdated || dashboardsUpdated;
               }
             } catch (err) {
               if (renameCompleted) {

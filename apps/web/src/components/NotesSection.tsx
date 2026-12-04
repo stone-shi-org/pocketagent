@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   buildNewCanvasPath,
+  buildNewDashboardPath,
   buildNewExcalidrawPath,
   createNewCanvasContent,
+  createNewDashboardMarkdown,
   createNewExcalidrawContent,
+  normalizeVaultDashboardsConfig,
   type NoteCaptureResponse,
   type NoteVaultInfo,
   type PlannerWorkspace,
@@ -308,6 +311,59 @@ export function NotesSection({
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not create canvas.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  /** PA-211: Creates a new dashboard note from starter template and pins it in `vault.json`. */
+  const handleNewDashboard = async (vault: NoteVaultInfo): Promise<void> => {
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      let existingPaths = new Set<string>();
+      try {
+        const tree = await api.getVaultTree(vault.id);
+        existingPaths = new Set(tree.entries.map((e) => e.path.toLowerCase()));
+      } catch {
+        // Proceed with default filename if tree listing is unavailable.
+      }
+      let baseName = 'Dashboard';
+      let suffix = 1;
+      while (existingPaths.has(buildNewDashboardPath('', baseName).toLowerCase())) {
+        suffix++;
+        baseName = `Dashboard ${suffix}`;
+      }
+      const relPath = buildNewDashboardPath('', baseName);
+      const created = await api.createNote(vault.id, {
+        path: relPath,
+        content: createNewDashboardMarkdown(baseName),
+      });
+      try {
+        const cfg = await api.getVaultConfig(vault.id);
+        if (!cfg.readOnly && !cfg.readOnlySections.includes('dashboards')) {
+          const current = normalizeVaultDashboardsConfig(cfg.config.dashboards);
+          if (!current.pinned.some((p) => p.path === created.path)) {
+            await api.patchVaultConfig(vault.id, {
+              baseVersion: cfg.version,
+              patch: {
+                dashboards: {
+                  pinned: [...current.pinned, { path: created.path }],
+                  ...(current.landingPage ? { landingPage: true } : {}),
+                },
+              },
+            });
+          }
+        }
+      } catch {
+        // Non-fatal: dashboard note was created even if pinning failed transiently.
+      }
+      emitVaultTreeChanged({ hostId, vaultId: vault.id });
+      if (inlineVaultExplorer) expandVault(vault.id);
+      onOpenVault(vault.id, created.path);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not create dashboard.');
     } finally {
       setBusyId(null);
     }
@@ -624,6 +680,13 @@ export function NotesSection({
                       onClick={() => {
                         setOpenMenu(null);
                         void handleNewCanvas(vault);
+                      }}
+                    />
+                    <MenuItem
+                      label="New dashboard"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void handleNewDashboard(vault);
                       }}
                     />
                     {vault.isGitRepo && (

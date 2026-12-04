@@ -8,6 +8,7 @@ import {
   isUnsafeConfigKey,
   isValidIconColor,
   MAX_VAULT_CONFIG_BYTES,
+  normalizeVaultDashboardsConfig,
   readerTier,
   spliceVaultConfigJson,
   stampOnWrite,
@@ -20,7 +21,9 @@ import {
   type ReaderTier,
   type VaultConfigData,
   type VaultConfigResponse,
+  type VaultDashboardsConfig,
   type VaultFolderIconValue,
+  type VaultPinnedDashboard,
 } from '@pocketagent/protocol';
 import {
   DocWorkspaceNotFoundError,
@@ -123,7 +126,10 @@ function sanitizeFolderIcons(raw: unknown): Record<string, VaultFolderIconValue>
   return out;
 }
 
-function sanitizeDashboards(raw: unknown): Record<string, unknown> {
+function sanitizeDashboards(raw: unknown): VaultDashboardsConfig {
+  if (Array.isArray(raw)) {
+    return normalizeVaultDashboardsConfig(raw).pinned;
+  }
   if (!isPlainObject(raw)) return {};
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw)) {
@@ -189,6 +195,69 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
             'bad_request',
             400,
           );
+        }
+      }
+      if (section === 'dashboards' && entryVal !== null) {
+        if (entryKey === 'landingPage') {
+          if (typeof entryVal !== 'boolean') {
+            throw new VaultConfigError(
+              'dashboards.landingPage must be a boolean or null.',
+              'bad_request',
+              400,
+            );
+          }
+        } else if (entryKey === 'pinned') {
+          if (!Array.isArray(entryVal) || entryVal.length > 200) {
+            throw new VaultConfigError(
+              'dashboards.pinned must be an array of { path, icon?, color? } entries (max 200).',
+              'bad_request',
+              400,
+            );
+          }
+          for (const item of entryVal) {
+            if (!isPlainObject(item)) {
+              throw new VaultConfigError(
+                'Each entry in dashboards.pinned must be an object { path, icon?, color? }.',
+                'bad_request',
+                400,
+              );
+            }
+            const allowedKeys = Object.keys(item).every(
+              (k) => k === 'path' || k === 'icon' || k === 'color',
+            );
+            const pathVal = item.path;
+            const iconVal = item.icon;
+            const colorVal = item.color;
+            if (
+              !allowedKeys ||
+              typeof pathVal !== 'string' ||
+              pathVal.trim().length === 0 ||
+              pathVal.length > 1024
+            ) {
+              throw new VaultConfigError(
+                'Each entry in dashboards.pinned must have a non-empty string "path" (<= 1024 chars) and optional "icon" / "color".',
+                'bad_request',
+                400,
+              );
+            }
+            if (
+              iconVal !== undefined &&
+              (typeof iconVal !== 'string' || iconVal.trim().length === 0 || iconVal.length > 200)
+            ) {
+              throw new VaultConfigError(
+                'dashboards.pinned[].icon must be a non-empty string (<= 200 chars).',
+                'bad_request',
+                400,
+              );
+            }
+            if (colorVal !== undefined && (typeof colorVal !== 'string' || !isValidIconColor(colorVal))) {
+              throw new VaultConfigError(
+                'dashboards.pinned[].color must be a valid CSS color string.',
+                'bad_request',
+                400,
+              );
+            }
+          }
         }
       }
       if (section === 'quickTask' && entryVal !== null) {
@@ -978,6 +1047,70 @@ export class NotesVaultConfigService {
         skipSyncLock: opts?.skipSyncLock,
         changeId: opts?.changeId,
         changeSummary: `Updated folderIcons for rename ${normFrom} → ${normTo}`,
+      },
+    );
+    return !res.unchanged;
+  }
+
+  /**
+   * PA-211: Updates `vault.json` `dashboards.pinned` entries matching `fromPath`
+   * or nested under `${fromPath}/` when a pinned dashboard note or parent folder
+   * is renamed/moved. Participates in the caller's PA-193 `changeId` batch so
+   * one undo reverts both the rename and `vault.json`.
+   */
+  async applyDashboardsRename(
+    vaultId: string,
+    fromPath: string,
+    toPath: string,
+    opts?: { changeId?: string; skipSyncLock?: boolean },
+  ): Promise<boolean> {
+    const normFrom = fromPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const normTo = toPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!normFrom || !normTo || normFrom === normTo) return false;
+
+    const current = this.getConfig(vaultId);
+    if (
+      !current.exists ||
+      current.malformed ||
+      current.readOnly ||
+      current.readOnlySections.includes('dashboards')
+    ) {
+      return false;
+    }
+
+    const normalized = normalizeVaultDashboardsConfig(current.config.dashboards);
+    if (normalized.pinned.length === 0) return false;
+
+    const prefix = `${normFrom}/`;
+    let changed = false;
+    const nextPinned: VaultPinnedDashboard[] = normalized.pinned.map((entry) => {
+      if (entry.path === normFrom) {
+        changed = true;
+        return { ...entry, path: normTo };
+      }
+      if (entry.path.startsWith(prefix)) {
+        changed = true;
+        return { ...entry, path: `${normTo}/${entry.path.slice(prefix.length)}` };
+      }
+      return entry;
+    });
+    if (!changed) return false;
+
+    const res = await this.patchConfig(
+      vaultId,
+      {
+        baseVersion: current.version,
+        patch: {
+          dashboards: {
+            pinned: nextPinned,
+            ...(normalized.landingPage ? { landingPage: true } : {}),
+          },
+        },
+      },
+      {
+        skipSyncLock: opts?.skipSyncLock,
+        changeId: opts?.changeId,
+        changeSummary: `Updated pinned dashboards for rename ${normFrom} → ${normTo}`,
       },
     );
     return !res.unchanged;

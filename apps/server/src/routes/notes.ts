@@ -612,6 +612,25 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
+  app.get('/api/notes/vaults/:id/links', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { path?: string; limit?: string };
+    if (!query.path || !query.path.trim()) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required path query parameter.' },
+      });
+    }
+    const parsedLimit = query.limit !== undefined ? Number(query.limit) : undefined;
+    try {
+      const result = app.pocket.notesLinks.getLocalLinks(id, query.path, {
+        ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
   app.get('/api/notes/vaults/:id/tags', async (request, reply) => {
     const { id } = request.params as { id: string };
     const query = request.query as { tag?: string };

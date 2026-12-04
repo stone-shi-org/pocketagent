@@ -3,8 +3,10 @@ import {
   CALENDAR_VIRTUAL_PATH,
   chatDotState,
   createNewCanvasContent,
+  createNewDashboardMarkdown,
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
+  normalizeVaultDashboardsConfig,
   plannerChatDotState,
   spliceFrontmatterIcon,
   type ChatDotState,
@@ -56,6 +58,7 @@ import {
   VaultIconPickerDialog,
   type VaultIconPickerTarget,
 } from '../components/VaultIconPickerDialog.js';
+import { VaultPinnedDashboards } from '../components/VaultPinnedDashboards.js';
 import { VaultQuickSwitcher } from '../components/VaultQuickSwitcher.js';
 import { VaultTagsView } from '../components/VaultTagsView.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
@@ -413,6 +416,7 @@ export function NotesVaultPage({
   const hasMountedNoteEffectRef = useRef(false);
   const onSelectNoteRef = useRef(onSelectNote);
   onSelectNoteRef.current = onSelectNote;
+  const landingAppliedVaultRef = useRef<string | null>(null);
   const externalNavSeqRef = useRef(0);
   const unmountedRef = useRef(false);
   const pageHideFlushPromiseRef = useRef<Promise<unknown> | null>(null);
@@ -488,6 +492,22 @@ export function NotesVaultPage({
     void loadWorktrees();
     void loadVaultConfig();
   }, [api, vaultId, loadWorktrees, loadVaultConfig]);
+
+  // PA-211: Auto-open the first pinned dashboard when `dashboards.landingPage`
+  // is enabled and the vault was opened without an explicit note path. Runs at
+  // most once per vault visit so phone users can still navigate back to the file tree.
+  useEffect(() => {
+    if (notePath) {
+      landingAppliedVaultRef.current = vaultId;
+      return;
+    }
+    if (!vaultConfig || landingAppliedVaultRef.current === vaultId) return;
+    const { pinned, landingPage } = normalizeVaultDashboardsConfig(vaultConfig.config.dashboards);
+    landingAppliedVaultRef.current = vaultId;
+    if (landingPage && pinned.length > 0 && pinned[0]?.path) {
+      onSelectNoteRef.current(pinned[0].path);
+    }
+  }, [vaultId, notePath, vaultConfig]);
 
   const loadLinkIndexData = useCallback(async () => {
     setLoadingTags(true);
@@ -1852,6 +1872,51 @@ export function NotesVaultPage({
     });
   };
 
+  /** PA-211: Creates a new dashboard note from starter template, pins it in `vault.json`, and opens it. */
+  const handleCreateDashboard = async (relPath: string): Promise<void> => {
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
+      const title = stripMarkdownExtension(relPath.split('/').pop() ?? 'Dashboard');
+      const created = await api.createNote(vaultId, {
+        path: relPath,
+        content: createNewDashboardMarkdown(title),
+      });
+      try {
+        const cfg = await api.getVaultConfig(vaultId);
+        if (!cfg.readOnly && !cfg.readOnlySections.includes('dashboards')) {
+          const current = normalizeVaultDashboardsConfig(cfg.config.dashboards);
+          if (!current.pinned.some((p) => p.path === created.path)) {
+            const updated = await api.patchVaultConfig(vaultId, {
+              baseVersion: cfg.version,
+              patch: {
+                dashboards: {
+                  pinned: [...current.pinned, { path: created.path }],
+                  ...(current.landingPage ? { landingPage: true } : {}),
+                },
+              },
+            });
+            setVaultConfig(updated);
+          }
+        }
+      } catch {
+        // Non-fatal: dashboard note was created even if pinning failed transiently.
+      }
+      await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+      activePathRef.current = created.path;
+      skipNextLoadPathRef.current = created.path;
+      setDoc(created);
+      setDraft(created.content);
+      draftRef.current = created.content;
+      savedContentRef.current = created.content;
+      versionRef.current = created.version;
+      setConflict(null);
+      setSaveState('saved');
+      setCustomViewBypass(false);
+      setMode('read');
+      onSelectNote(created.path);
+    });
+  };
+
   /** PA-206: Syncs explicit baseVersion saves made by a registered view (e.g. KanbanBoardView) without triggering autosave. */
   const handleCustomViewNoteSaved = useCallback(
     (saved: { content: string; version: string }) => {
@@ -2791,9 +2856,10 @@ export function NotesVaultPage({
     return subscribeVaultTreeChanged((notice) => {
       if (notice.hostId === endpoint.id && notice.vaultId === vaultId) {
         scheduleTreeRefresh();
+        void loadVaultConfig();
       }
     });
-  }, [endpoint.id, vaultId, scheduleTreeRefresh]);
+  }, [endpoint.id, vaultId, scheduleTreeRefresh, loadVaultConfig]);
 
   return (
     <div className="app notes-vault-page">
@@ -3383,6 +3449,18 @@ export function NotesVaultPage({
                   </button>
                 </div>
 
+                <VaultPinnedDashboards
+                  vaultId={vaultId}
+                  vaultConfig={vaultConfig}
+                  iconsData={iconsData}
+                  selectedPath={notePath ?? null}
+                  phone
+                  onSelectDashboard={(p) => void handleNavigateFile(p)}
+                  onVaultConfigUpdated={setVaultConfig}
+                  onRefreshIcons={refreshIcons}
+                  onApiError={onApiError}
+                />
+
                 <button
                   type="button"
                   className={`vault-virtual-entry phone${notePath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
@@ -3421,6 +3499,7 @@ export function NotesVaultPage({
                     onCreateDrawing={handleCreateDrawing}
                     excalidrawConfig={vault.excalidrawConfig}
                     onCreateCanvas={handleCreateCanvas}
+                    onCreateDashboard={handleCreateDashboard}
                     onCreateFolder={handleCreateFolder}
                     onPreviewRename={handlePreviewRename}
                     onRenameEntry={handleRenameEntry}

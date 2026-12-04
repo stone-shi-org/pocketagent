@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { BrowserService } from '../browser/service.js';
 import {
   appendSpokenSummaryInstruction,
+  DASHBOARD_AGENT_FORMAT_GUIDE,
   isViewerNavigableUrl,
   type BrowserHelpPending,
   stripSpokenSummary,
@@ -313,6 +314,7 @@ export function basePlannerSystemPrompt(
                   'path, heading location, version hash, and fenced snippet. Use get_backlinks(path, vault?, includeUnlinked?) ' +
                   'to inspect linked and unlinked mentions pointing to a note, and query_tasks(query?, vault?, limit?) ' +
                   'to search indexed Markdown tasks across the vault.',
+                `- ${DASHBOARD_AGENT_FORMAT_GUIDE}`,
               ]
             : []),
           // Prod chat b5defce8: asked for one .txt per PDF, the model had

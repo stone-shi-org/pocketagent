@@ -2,13 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CALENDAR_VIRTUAL_PATH,
   createNewCanvasContent,
+  createNewDashboardMarkdown,
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
+  normalizeVaultDashboardsConfig,
   type DocFileEntry,
   type DocTrashEntry,
   type DocWorkspaceTruncationReason,
   type NoteRenamePreviewResponse,
   type NoteVaultInfo,
+  type VaultConfigResponse,
   type VaultTagItem,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
@@ -27,6 +30,7 @@ import {
   VaultIconPickerDialog,
   type VaultIconPickerTarget,
 } from './VaultIconPickerDialog.js';
+import { VaultPinnedDashboards } from './VaultPinnedDashboards.js';
 import { VaultTagsView } from './VaultTagsView.js';
 
 const TREE_REFRESH_DEBOUNCE_MS = 180;
@@ -73,6 +77,7 @@ export function VaultSidebarExplorer({
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const [tagMatchingPaths, setTagMatchingPaths] = useState<Set<string> | null>(null);
   const [iconPickerTarget, setIconPickerTarget] = useState<VaultIconPickerTarget | null>(null);
+  const [vaultConfig, setVaultConfig] = useState<VaultConfigResponse | null>(null);
 
   const { iconsData, refresh: refreshIcons } = useVaultIcons(api, hostId, vaultId);
 
@@ -131,27 +136,38 @@ export function VaultSidebarExplorer({
     [api, vaultId],
   );
 
+  const loadVaultConfig = useCallback(async (): Promise<void> => {
+    try {
+      const cfg = await api.getVaultConfig(vaultId);
+      setVaultConfig(cfg);
+    } catch {
+      // Non-fatal config load failure
+    }
+  }, [api, vaultId]);
+
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
     refreshTimerRef.current = setTimeout(() => {
       refreshTimerRef.current = null;
       void loadTree();
       void loadTags();
+      void loadVaultConfig();
       void refreshIcons();
     }, TREE_REFRESH_DEBOUNCE_MS);
-  }, [loadTree, loadTags, refreshIcons]);
+  }, [loadTree, loadTags, loadVaultConfig, refreshIcons]);
 
   useEffect(() => {
     setLoadingTree(true);
     void loadTree();
     void loadTags();
+    void loadVaultConfig();
     return () => {
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
     };
-  }, [loadTree, loadTags]);
+  }, [loadTree, loadTags, loadVaultConfig]);
 
   useVaultEvents({
     api,
@@ -254,6 +270,38 @@ export function VaultSidebarExplorer({
       path: relPath,
       content: createNewCanvasContent(),
     });
+    await loadTree();
+    emitVaultTreeChanged({ hostId, vaultId });
+    onSelectNote(created.path);
+  };
+
+  /** PA-211: Creates a new dashboard note from starter template and pins it in `vault.json`. */
+  const handleCreateDashboard = async (relPath: string): Promise<void> => {
+    const title = stripMarkdownExtension(relPath.split('/').pop() ?? 'Dashboard');
+    const created = await api.createNote(vaultId, {
+      path: relPath,
+      content: createNewDashboardMarkdown(title),
+    });
+    try {
+      const cfg = await api.getVaultConfig(vaultId);
+      if (!cfg.readOnly && !cfg.readOnlySections.includes('dashboards')) {
+        const current = normalizeVaultDashboardsConfig(cfg.config.dashboards);
+        if (!current.pinned.some((p) => p.path === created.path)) {
+          const updated = await api.patchVaultConfig(vaultId, {
+            baseVersion: cfg.version,
+            patch: {
+              dashboards: {
+                pinned: [...current.pinned, { path: created.path }],
+                ...(current.landingPage ? { landingPage: true } : {}),
+              },
+            },
+          });
+          setVaultConfig(updated);
+        }
+      }
+    } catch {
+      // Non-fatal: dashboard note was created even if pinning failed transiently.
+    }
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
     onSelectNote(created.path);
@@ -424,6 +472,15 @@ export function VaultSidebarExplorer({
               <button
                 type="button"
                 className="vault-sidebar-icon-btn"
+                onClick={() => treeRef.current?.openNewDashboard()}
+                title="New dashboard"
+                aria-label={`New dashboard in ${vault.name}`}
+              >
+                <Icon name="dashboard" size={13} />
+              </button>
+              <button
+                type="button"
+                className="vault-sidebar-icon-btn"
                 onClick={() => treeRef.current?.openNewFolder()}
                 title="New folder"
                 aria-label={`New folder in ${vault.name}`}
@@ -511,6 +568,16 @@ export function VaultSidebarExplorer({
       )}
 
       <div className="vault-sidebar-explorer-body">
+        <VaultPinnedDashboards
+          vaultId={vaultId}
+          vaultConfig={vaultConfig}
+          iconsData={iconsData}
+          selectedPath={selectedPath}
+          onSelectDashboard={(p) => onSelectNote(p)}
+          onVaultConfigUpdated={setVaultConfig}
+          onRefreshIcons={refreshIcons}
+          onApiError={onApiError}
+        />
         <button
           type="button"
           className={`vault-virtual-entry${selectedPath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
@@ -555,6 +622,7 @@ export function VaultSidebarExplorer({
             onCreateDrawing={handleCreateDrawing}
             excalidrawConfig={vault.excalidrawConfig}
             onCreateCanvas={handleCreateCanvas}
+            onCreateDashboard={handleCreateDashboard}
             onCreateFolder={handleCreateFolder}
             onPreviewRename={handlePreviewRename}
             onRenameEntry={handleRenameEntry}

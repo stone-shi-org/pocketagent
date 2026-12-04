@@ -55,8 +55,76 @@ export function normalizeVaultFolderIconValue(
   return { icon, color };
 }
 
-export const VaultDashboardsConfig = z.record(z.string().min(1).max(200), z.unknown());
+/**
+ * PA-211 (Notes v2 9): Pinned dashboard entry stored under `dashboards.pinned`
+ * in `.pocketagent-notes/vault.json`.
+ */
+export const VaultPinnedDashboard = z.object({
+  path: z.string().trim().min(1).max(1024),
+  icon: z.string().trim().min(1).max(200).optional(),
+  color: z.string().trim().min(1).max(64).optional(),
+});
+export type VaultPinnedDashboard = z.infer<typeof VaultPinnedDashboard>;
+
+export interface NormalizedVaultDashboardsConfig {
+  pinned: VaultPinnedDashboard[];
+  /** When true and `pinned.length > 0`, opening the vault lands on `pinned[0].path`. */
+  landingPage: boolean;
+}
+
+export const VaultDashboardsConfig = z.union([
+  z.record(z.string().min(1).max(200), z.unknown()),
+  z.array(VaultPinnedDashboard),
+]);
 export type VaultDashboardsConfig = z.infer<typeof VaultDashboardsConfig>;
+
+function normalizePinnedDashboardArray(raw: unknown): VaultPinnedDashboard[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: VaultPinnedDashboard[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const rawPath = typeof obj.path === 'string' ? obj.path.trim().replace(/\\/g, '/').replace(/^\/+/, '') : '';
+    if (!rawPath || rawPath.length > 1024 || seen.has(rawPath)) continue;
+    seen.add(rawPath);
+    const icon = typeof obj.icon === 'string' && obj.icon.trim().length > 0 && obj.icon.length <= 200
+      ? obj.icon.trim()
+      : undefined;
+    const color = typeof obj.color === 'string' && obj.color.trim().length > 0 && obj.color.length <= 64
+      ? obj.color.trim()
+      : undefined;
+    out.push({
+      path: rawPath,
+      ...(icon ? { icon } : {}),
+      ...(color ? { color } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Normalizes `vault.json`'s `dashboards` section into `{ pinned, landingPage }`.
+ * Accepts both the canonical object shape (`{ pinned: [...], landingPage?: boolean }`)
+ * and a hand-authored bare array (`[{ path, icon }]`) for git interoperability.
+ */
+export function normalizeVaultDashboardsConfig(
+  raw: VaultDashboardsConfig | unknown,
+): NormalizedVaultDashboardsConfig {
+  if (Array.isArray(raw)) {
+    return {
+      pinned: normalizePinnedDashboardArray(raw),
+      landingPage: false,
+    };
+  }
+  if (!raw || typeof raw !== 'object') {
+    return { pinned: [], landingPage: false };
+  }
+  const obj = raw as Record<string, unknown>;
+  const pinned = normalizePinnedDashboardArray(obj.pinned ?? obj.items);
+  const landingPage = obj.landingPage === true;
+  return { pinned, landingPage };
+}
 
 /**
  * PA-206 (Notes v2 4): Per-vault Quick Task preferences stored under `quickTask`

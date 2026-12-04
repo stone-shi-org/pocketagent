@@ -61,6 +61,8 @@ interface Props {
   initialBoardPath?: string | null;
   /** PA-206: Optional pre-selected Kanban lane title. */
   initialBoardLane?: string | null;
+  /** PA-211: Optional pre-selected daily-note heading for task captures. */
+  initialDailyHeading?: string | null;
   onClose: () => void;
   onCaptured: (result: NoteCaptureResponse) => void;
   onApiError: (error: unknown) => void;
@@ -86,6 +88,7 @@ export function NotesQuickCaptureSheet({
   initialTaskDestination,
   initialBoardPath = null,
   initialBoardLane = null,
+  initialDailyHeading = null,
   onClose,
   onCaptured,
   onApiError,
@@ -117,7 +120,10 @@ export function NotesQuickCaptureSheet({
     () => initialBoardLane ?? initialPref.taskByVault?.[vaultId]?.boardLane ?? '',
   );
   const [dailyHeading, setDailyHeading] = useState<string>(
-    () => initialPref.taskByVault?.[vaultId]?.dailyHeading ?? DEFAULT_QUICK_TASK_DAILY_HEADING,
+    () =>
+      initialDailyHeading?.trim() ||
+      initialPref.taskByVault?.[vaultId]?.dailyHeading ||
+      DEFAULT_QUICK_TASK_DAILY_HEADING,
   );
   const [taskDue, setTaskDue] = useState<string>('');
   const [taskPriority, setTaskPriority] = useState<TaskPriority | ''>('');
@@ -279,6 +285,7 @@ export function NotesQuickCaptureSheet({
           (nextBoards.length > 0 ? 'board' : 'daily');
 
         const desiredHeading =
+          (useInitial && initialDailyHeading?.trim() ? initialDailyHeading.trim() : undefined) ||
           cfgQuick?.dailyHeading?.trim() ||
           localQuick?.dailyHeading?.trim() ||
           DEFAULT_QUICK_TASK_DAILY_HEADING;

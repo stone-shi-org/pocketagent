@@ -9,6 +9,7 @@ import {
 import { createPortal } from 'react-dom';
 import {
   buildNewCanvasPath,
+  buildNewDashboardPath,
   buildNewExcalidrawFilename,
   buildNewExcalidrawPath,
   DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG,
@@ -126,6 +127,7 @@ type ModalAction =
   | { kind: 'new-board'; folder: string }
   | { kind: 'new-drawing'; folder: string | null }
   | { kind: 'new-canvas'; folder: string }
+  | { kind: 'new-dashboard'; folder: string }
   | { kind: 'new-folder'; folder: string }
   | { kind: 'rename'; entry: DocFileEntry }
   | { kind: 'move'; entry: DocFileEntry };
@@ -135,6 +137,7 @@ export interface VaultFileTreeHandle {
   openNewBoard: (folder?: string) => void;
   openNewDrawing: (folder?: string | null) => void;
   openNewCanvas: (folder?: string) => void;
+  openNewDashboard: (folder?: string) => void;
   openNewFolder: (folder?: string) => void;
   triggerUpload: () => void;
 }
@@ -175,6 +178,8 @@ interface Props {
   excalidrawConfig?: ObsidianExcalidrawConfig;
   /** PA-210: Creates a new JSON Canvas 1.0 (`.canvas`) file. */
   onCreateCanvas?: (relPath: string) => Promise<void>;
+  /** PA-211: Creates a new Dashboard note from starter template and pins it in `vault.json`. */
+  onCreateDashboard?: (relPath: string) => Promise<void>;
   onCreateFolder: (relPath: string) => Promise<void>;
   onPreviewRename: (fromPath: string, toPath: string) => Promise<NoteRenamePreviewResponse>;
   onRenameEntry: (fromPath: string, toPath: string, updateLinks: boolean) => Promise<void>;
@@ -210,6 +215,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     onCreateDrawing,
     excalidrawConfig = DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG,
     onCreateCanvas,
+    onCreateDashboard,
     onCreateFolder,
     onPreviewRename,
     onRenameEntry,
@@ -297,8 +303,15 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     setRenamePreview(null);
     setUpdateLinksChecked(true);
     setModal(action);
-    if (action.kind === 'new-note' || action.kind === 'new-board' || action.kind === 'new-canvas') {
+    if (
+      action.kind === 'new-note' ||
+      action.kind === 'new-board' ||
+      action.kind === 'new-canvas'
+    ) {
       setInputVal('');
+    } else if (action.kind === 'new-dashboard') {
+      setInputVal('');
+      setMoveDestDir(action.folder);
     } else if (action.kind === 'new-drawing') {
       setInputVal(buildNewExcalidrawFilename(excalidrawConfig));
     } else if (action.kind === 'new-folder') {
@@ -317,6 +330,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       openNewBoard: (folder = '') => openModal({ kind: 'new-board', folder }),
       openNewDrawing: (folder = null) => openModal({ kind: 'new-drawing', folder }),
       openNewCanvas: (folder = '') => openModal({ kind: 'new-canvas', folder }),
+      openNewDashboard: (folder = '') => openModal({ kind: 'new-dashboard', folder }),
       openNewFolder: (folder = '') => openModal({ kind: 'new-folder', folder }),
       triggerUpload: () => uploadInputRef.current?.click(),
     }),
@@ -552,6 +566,15 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           await onCreateNote(relPath);
         }
         setModal(null);
+      } else if (modal.kind === 'new-dashboard') {
+        const raw = inputVal.trim();
+        const relPath = buildNewDashboardPath(moveDestDir, raw || 'Dashboard');
+        if (onCreateDashboard) {
+          await onCreateDashboard(relPath);
+        } else {
+          await onCreateNote(relPath);
+        }
+        setModal(null);
       } else if (modal.kind === 'new-folder') {
         const raw = inputVal.trim().replace(/^\/+|\/+$/g, '');
         if (!raw) {
@@ -732,13 +755,19 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
               onClick={() => openModal({ kind: 'new-canvas', folder: openMenu.node.path })}
             />
           )}
+          {onCreateDashboard && (
+            <MenuItem
+              label="New dashboard"
+              onClick={() => openModal({ kind: 'new-dashboard', folder: openMenu.node.path })}
+            />
+          )}
           <MenuItem
             label="New subfolder"
             onClick={() => openModal({ kind: 'new-folder', folder: openMenu.node.path })}
           />
           <MenuSeparator />
         </>
-      ) : onCreateBoard || onCreateDrawing || onCreateCanvas ? (
+      ) : onCreateBoard || onCreateDrawing || onCreateCanvas || onCreateDashboard ? (
         <>
           {onCreateBoard && (
             <MenuItem
@@ -759,6 +788,14 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
               label="New canvas"
               onClick={() =>
                 openModal({ kind: 'new-canvas', folder: parentDirOf(openMenu.node.path) })
+              }
+            />
+          )}
+          {onCreateDashboard && (
+            <MenuItem
+              label="New dashboard"
+              onClick={() =>
+                openModal({ kind: 'new-dashboard', folder: parentDirOf(openMenu.node.path) })
               }
             />
           )}
@@ -847,6 +884,17 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             >
               <Icon name="plus" size={14} />
               <span>Canvas</span>
+            </button>
+          )}
+          {onCreateDashboard && (
+            <button
+              type="button"
+              className="notes-btn small"
+              onClick={() => openModal({ kind: 'new-dashboard', folder: '' })}
+              title="New dashboard (creates and pins)"
+            >
+              <Icon name="dashboard" size={14} />
+              <span>Dashboard</span>
             </button>
           )}
           <button
@@ -1063,11 +1111,13 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                           ? 'New drawing'
                           : modal.kind === 'new-canvas'
                             ? 'New canvas'
-                            : modal.kind === 'new-folder'
-                              ? 'New folder'
-                              : modal.kind === 'rename'
-                                ? 'Rename'
-                                : 'Move'
+                            : modal.kind === 'new-dashboard'
+                              ? 'New dashboard'
+                              : modal.kind === 'new-folder'
+                                ? 'New folder'
+                                : modal.kind === 'rename'
+                                  ? 'Rename'
+                                  : 'Move'
                   }
                 >
             <h2>
@@ -1079,11 +1129,13 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                     ? 'New drawing'
                     : modal.kind === 'new-canvas'
                       ? 'New canvas'
-                      : modal.kind === 'new-folder'
-                        ? 'New folder'
-                        : modal.kind === 'rename'
-                          ? `Rename ${modal.entry.name}`
-                          : `Move ${modal.entry.name}`}
+                      : modal.kind === 'new-dashboard'
+                        ? 'New dashboard'
+                        : modal.kind === 'new-folder'
+                          ? 'New folder'
+                          : modal.kind === 'rename'
+                            ? `Rename ${modal.entry.name}`
+                            : `Move ${modal.entry.name}`}
             </h2>
             {modalError && (
               <div className="error-box" role="alert">
@@ -1154,6 +1206,35 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                       ))}
                   </select>
                 </label>
+              ) : modal.kind === 'new-dashboard' ? (
+                <>
+                  <label className="notes-field">
+                    <span>Dashboard name</span>
+                    <input
+                      type="text"
+                      value={inputVal}
+                      onChange={(e) => setInputVal(e.target.value)}
+                      placeholder="Home"
+                      autoFocus
+                      disabled={busy}
+                    />
+                  </label>
+                  <label className="notes-field">
+                    <span>Folder</span>
+                    <select
+                      value={moveDestDir}
+                      onChange={(e) => setMoveDestDir(e.target.value)}
+                      disabled={busy}
+                    >
+                      <option value="">/ (Vault root)</option>
+                      {allFolders.map((dir) => (
+                        <option key={dir} value={dir}>
+                          {dir}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </>
               ) : (
                 <label className="notes-field">
                   <span>
@@ -1201,7 +1282,36 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                   >
                     Back
                   </button>
-                ) : (
+                ) : modal.kind === 'new-dashboard' ? (
+                <>
+                  <label className="notes-field">
+                    <span>Dashboard name</span>
+                    <input
+                      type="text"
+                      value={inputVal}
+                      onChange={(e) => setInputVal(e.target.value)}
+                      placeholder="Home"
+                      autoFocus
+                      disabled={busy}
+                    />
+                  </label>
+                  <label className="notes-field">
+                    <span>Folder</span>
+                    <select
+                      value={moveDestDir}
+                      onChange={(e) => setMoveDestDir(e.target.value)}
+                      disabled={busy}
+                    >
+                      <option value="">/ (Vault root)</option>
+                      {allFolders.map((dir) => (
+                        <option key={dir} value={dir}>
+                          {dir}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </>
+              ) : (
                   <button type="button" onClick={() => setModal(null)} disabled={busy}>
                     Cancel
                   </button>
@@ -1217,6 +1327,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                           modal.kind === 'new-board' ||
                           modal.kind === 'new-drawing' ||
                           modal.kind === 'new-canvas' ||
+                          modal.kind === 'new-dashboard' ||
                           modal.kind === 'new-folder'
                         ? 'Create'
                         : modal.kind === 'rename'
