@@ -24,6 +24,8 @@ export type IconName =
   | 'ellipsis'
   | 'stepper'
   | 'arrow-up'
+  | 'arrow-left'
+  | 'arrow-right'
   | 'stop'
   | 'laptop'
   | 'host'
@@ -200,6 +202,20 @@ const PATHS: Record<IconName, JSX.Element> = {
     <>
       <path d="M12 19V5.5" />
       <path d="m6 11.5 6-6 6 6" />
+    </>
+  ),
+
+  'arrow-left': (
+    <>
+      <path d="M19 12H5.5" />
+      <path d="m11.5 6-6 6 6 6" />
+    </>
+  ),
+
+  'arrow-right': (
+    <>
+      <path d="M5 12h13.5" />
+      <path d="m12.5 6 6 6-6 6" />
     </>
   ),
 

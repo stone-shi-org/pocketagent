@@ -601,6 +601,61 @@ try {
     'open, edit+undo, and save leaves Architecture.md byte-identical',
   );
 
+  heading('Browser-style Back/Forward navigation and breadcrumb trail');
+  const navBar = page.locator('[data-testid="notes-nav-bar"]');
+  const backBtn = navBar.locator('[data-note-nav="back"]');
+  const fwdBtn = navBar.locator('[data-note-nav="forward"]');
+  check(await navBar.isVisible(), 'notes navigation bar is visible');
+  const crumbsAfterLink = await navBar
+    .locator('.notes-breadcrumb-link, .notes-breadcrumb-current')
+    .allInnerTexts();
+  check(
+    crumbsAfterLink.join(' > ') === 'Welcome > Architecture',
+    'breadcrumb trail shows Welcome > Architecture after wikilink jump',
+    JSON.stringify(crumbsAfterLink),
+  );
+  check(
+    (await backBtn.isEnabled()) && (await fwdBtn.isDisabled()),
+    'Back is enabled and Forward is disabled after jumping to a linked note',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'notes-nav-breadcrumbs.png') });
+
+  await backBtn.click();
+  const wentBack = await until(async () => {
+    const pathLabel = await page.locator('.notes-topbar-path').innerText();
+    return pathLabel.trim() === 'Welcome.md';
+  }, 6000);
+  check(wentBack, 'clicking Back returns to Welcome.md');
+  check(
+    await page.locator('.cm-notes-mode-live .cm-editor').isVisible(),
+    'Back navigation keeps Live Preview open',
+  );
+  check(
+    (await backBtn.isDisabled()) && (await fwdBtn.isEnabled()),
+    'after stepping Back, Back is disabled and Forward is enabled',
+  );
+
+  await fwdBtn.click();
+  const wentForward = await until(async () => {
+    const pathLabel = await page.locator('.notes-topbar-path').innerText();
+    return pathLabel.trim() === 'Topics/Architecture.md';
+  }, 6000);
+  check(wentForward, 'clicking Forward returns to Topics/Architecture.md');
+  check(
+    (await backBtn.isEnabled()) && (await fwdBtn.isDisabled()),
+    'after stepping Forward, Back is enabled and Forward is disabled',
+  );
+
+  await navBar.locator('.notes-breadcrumb-link[data-note-crumb-path="Welcome.md"]').click();
+  const jumpedViaCrumb = await until(async () => {
+    const pathLabel = await page.locator('.notes-topbar-path').innerText();
+    return pathLabel.trim() === 'Welcome.md';
+  }, 6000);
+  check(
+    jumpedViaCrumb && (await fwdBtn.isEnabled()),
+    'clicking earlier breadcrumb jumps directly to Welcome.md and preserves Forward history',
+  );
+
   await desktopCtx.close();
 
   // ---- Phone viewport session (desktop-only gating) ----
@@ -613,6 +668,10 @@ try {
   await phonePage.fill('input[type="password"]', MASTER);
   await phonePage.click('button[type="submit"]');
   await phonePage.waitForSelector('.notes-reader', { timeout: 15_000 });
+  check(
+    await phonePage.locator('[data-testid="notes-nav-bar"]').isVisible(),
+    'notes navigation bar is visible on phone',
+  );
 
   check(
     (await phonePage.locator('.notes-mode-switch').count()) === 0,

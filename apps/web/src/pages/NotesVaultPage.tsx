@@ -83,6 +83,21 @@ import {
 } from '../notes/note-context.js';
 import { extractEmbeddedNotePaths } from '../notes/note-markdown.js';
 import {
+  buildNoteBreadcrumbs,
+  canGoBack,
+  canGoForward,
+  emptyNoteNavHistory,
+  formatNoteNavLabel,
+  jumpNoteHistory,
+  peekBackPath,
+  peekForwardPath,
+  pushNoteHistory,
+  removeHistoryPaths,
+  rewriteHistoryPaths,
+  stepNoteHistory,
+  type NoteNavHistory,
+} from '../notes/note-nav-history.js';
+import {
   extractOutlineHeadings,
   findActiveHeadingIndexByLine,
   findActiveHeadingIndexByOffsets,
@@ -136,6 +151,15 @@ import {
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const TREE_REFRESH_DEBOUNCE_MS = 150;
 const OUTLINE_DEBOUNCE_MS = 200;
+
+const resolveVirtualNavLabel = (path: string): string | null =>
+  defaultNoteViewRegistry.matchVirtualView(path)?.label ?? null;
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
 
 /**
  * PA-194 (Notes 7): Lazily load CodeMirror 6 only on desktop (`useIsDesktop()`)
@@ -328,6 +352,9 @@ export function NotesVaultPage({
   const [confirmDiscardBranch, setConfirmDiscardBranch] = useState<string | null>(null);
   const [syncActionError, setSyncActionError] = useState<string | null>(null);
   const [pendingHeading, setPendingHeading] = useState<string | null>(null);
+  const [navHistory, setNavHistory] = useState<NoteNavHistory>(() =>
+    notePath ? pushNoteHistory(emptyNoteNavHistory(), notePath) : emptyNoteNavHistory(),
+  );
   const [embeddedNotes, setEmbeddedNotes] = useState<Map<string, string>>(() => new Map());
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const [searchIndexDialogOpen, setSearchIndexDialogOpen] = useState(false);
@@ -416,6 +443,13 @@ export function NotesVaultPage({
   const hasMountedNoteEffectRef = useRef(false);
   const onSelectNoteRef = useRef(onSelectNote);
   onSelectNoteRef.current = onSelectNote;
+  const notePathRef = useRef<string | undefined>(notePath);
+  notePathRef.current = notePath;
+  const navHistoryRef = useRef<NoteNavHistory>(navHistory);
+  navHistoryRef.current = navHistory;
+  const lastHistoryVaultIdRef = useRef(vaultId);
+  const pendingHistoryTargetRef = useRef<string | null>(null);
+  const breadcrumbsNavRef = useRef<HTMLElement | null>(null);
   const landingAppliedVaultRef = useRef<string | null>(null);
   const externalNavSeqRef = useRef(0);
   const unmountedRef = useRef(false);
@@ -431,6 +465,44 @@ export function NotesVaultPage({
   compareOpenRef.current = compareOpen;
   modeRef.current = mode;
   isDesktopRef.current = isDesktop;
+
+  const updateNavHistory = useCallback((updater: (prev: NoteNavHistory) => NoteNavHistory) => {
+    setNavHistory((prev) => {
+      const next = updater(prev);
+      navHistoryRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const recordNoteVisit = useCallback(
+    (targetPath: string) => {
+      if (!targetPath) return;
+      if (pendingHistoryTargetRef.current === targetPath) {
+        pendingHistoryTargetRef.current = null;
+        return;
+      }
+      pendingHistoryTargetRef.current = null;
+      updateNavHistory((prev) => pushNoteHistory(prev, targetPath));
+    },
+    [updateNavHistory],
+  );
+
+  useEffect(() => {
+    if (lastHistoryVaultIdRef.current === vaultId) return;
+    lastHistoryVaultIdRef.current = vaultId;
+    pendingHistoryTargetRef.current = null;
+    const reset = notePath
+      ? pushNoteHistory(emptyNoteNavHistory(), notePath)
+      : emptyNoteNavHistory();
+    navHistoryRef.current = reset;
+    setNavHistory(reset);
+  }, [vaultId, notePath]);
+
+  useEffect(() => {
+    const navEl = breadcrumbsNavRef.current;
+    if (!navEl) return;
+    navEl.scrollLeft = navEl.scrollWidth;
+  }, [navHistory.index, navHistory.entries.length, notePath]);
 
   const loadWorktrees = useCallback(async () => {
     try {
@@ -759,6 +831,7 @@ export function NotesVaultPage({
       setDeletedNotice(null);
       setCustomViewBypass(false);
       activePathRef.current = targetPath;
+      recordNoteVisit(targetPath);
 
       if (defaultNoteViewRegistry.matchVirtualView(targetPath)) {
         setDoc(null);
@@ -847,7 +920,7 @@ export function NotesVaultPage({
         }
       }
     },
-    [api, vaultId, cancelDebounce, onApiError],
+    [api, vaultId, cancelDebounce, onApiError, recordNoteVisit],
   );
 
   /**
@@ -1159,6 +1232,7 @@ export function NotesVaultPage({
           case 'follow_active_rename':
             activePathRef.current = action.toPath;
             skipNextLoadPathRef.current = action.toPath;
+            updateNavHistory((prev) => rewriteHistoryPaths(prev, action.fromPath, action.toPath, false));
             setDoc((prev) =>
               prev && prev.path === action.fromPath
                 ? { ...prev, path: action.toPath, name: action.toPath.split('/').pop() ?? prev.name }
@@ -1216,6 +1290,7 @@ export function NotesVaultPage({
       scheduleBacklinksRefresh,
       scheduleTreeRefresh,
       syncActiveNoteWithDisk,
+      updateNavHistory,
     ],
   );
   applyLiveReloadActionsRef.current = applyLiveReloadActions;
@@ -1654,10 +1729,76 @@ export function NotesVaultPage({
     });
   }, [isDesktop, backlinksOpen, outlinePref.open, outlinePref.mode, doc, rightDockTab]);
 
+  const handleHistoryStep = useCallback(
+    async (delta: -1 | 1): Promise<void> => {
+      if (!stepNoteHistory(navHistoryRef.current, delta)) return;
+      await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+        const stepped = stepNoteHistory(navHistoryRef.current, delta);
+        if (!stepped) return;
+        setPendingHeading(null);
+        navHistoryRef.current = stepped.history;
+        setNavHistory(stepped.history);
+        if (stepped.path !== notePathRef.current) {
+          pendingHistoryTargetRef.current = stepped.path;
+          onSelectNoteRef.current(stepped.path);
+        }
+      });
+    },
+    [guardBeforeLeavingNote],
+  );
+
+  const handleHistoryJump = useCallback(
+    async (targetIndex: number): Promise<void> => {
+      if (!jumpNoteHistory(navHistoryRef.current, targetIndex)) return;
+      await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+        const jumped = jumpNoteHistory(navHistoryRef.current, targetIndex);
+        if (!jumped) return;
+        setPendingHeading(null);
+        navHistoryRef.current = jumped.history;
+        setNavHistory(jumped.history);
+        if (jumped.path !== notePathRef.current) {
+          pendingHistoryTargetRef.current = jumped.path;
+          onSelectNoteRef.current(jumped.path);
+        }
+      });
+    },
+    [guardBeforeLeavingNote],
+  );
+
   useEffect(() => {
     if (!active) return;
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.defaultPrevented) return;
+      if ((e.metaKey || e.ctrlKey) && e.altKey && !e.shiftKey) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          void handleHistoryStep(-1);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          void handleHistoryStep(1);
+          return;
+        }
+      }
+      if (
+        e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        !isEditableKeyboardTarget(e.target)
+      ) {
+        if (e.key === 'ArrowLeft' && canGoBack(navHistoryRef.current)) {
+          e.preventDefault();
+          void handleHistoryStep(-1);
+          return;
+        }
+        if (e.key === 'ArrowRight' && canGoForward(navHistoryRef.current)) {
+          e.preventDefault();
+          void handleHistoryStep(1);
+          return;
+        }
+      }
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
       if (key === 'o' && !e.shiftKey && !e.altKey) {
@@ -1691,7 +1832,17 @@ export function NotesVaultPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active, doc, mode, cancelDebounce, runSave, setChatPanelOpen, loadLinkIndexData, toggleOutline]);
+  }, [
+    active,
+    doc,
+    mode,
+    cancelDebounce,
+    runSave,
+    setChatPanelOpen,
+    loadLinkIndexData,
+    toggleOutline,
+    handleHistoryStep,
+  ]);
 
   const handleChatPromptSent = useCallback(() => {
     // PA-191: Selection context is one-shot per prompt so subsequent prompts
@@ -1796,6 +1947,7 @@ export function NotesVaultPage({
       setConflict(null);
       setSaveState('saved');
       setMode(lastEditModeRef.current);
+      recordNoteVisit(created.path);
       onSelectNote(created.path);
     });
   };
@@ -1820,6 +1972,7 @@ export function NotesVaultPage({
       setSaveState('saved');
       setCustomViewBypass(false);
       setMode('read');
+      recordNoteVisit(created.path);
       onSelectNote(created.path);
     });
   };
@@ -1844,6 +1997,7 @@ export function NotesVaultPage({
       setSaveState('saved');
       setCustomViewBypass(false);
       setMode('read');
+      recordNoteVisit(created.path);
       onSelectNote(created.path);
     });
   };
@@ -1868,6 +2022,7 @@ export function NotesVaultPage({
       setSaveState('saved');
       setCustomViewBypass(false);
       setMode('read');
+      recordNoteVisit(created.path);
       onSelectNote(created.path);
     });
   };
@@ -1913,6 +2068,7 @@ export function NotesVaultPage({
       setSaveState('saved');
       setCustomViewBypass(false);
       setMode('read');
+      recordNoteVisit(created.path);
       onSelectNote(created.path);
     });
   };
@@ -2036,11 +2192,17 @@ export function NotesVaultPage({
         if (freshEntries && notePath) {
           const entryPaths = new Set(freshEntries.map((e) => e.path));
           if (notePath === err.partialRename.fromPath && !entryPaths.has(notePath) && entryPaths.has(err.partialRename.toPath)) {
+            updateNavHistory((prev) =>
+              rewriteHistoryPaths(prev, err.partialRename!.fromPath, err.partialRename!.toPath, false),
+            );
             activePathRef.current = err.partialRename.toPath;
             onSelectNote(err.partialRename.toPath);
           } else if (notePath.startsWith(`${err.partialRename.fromPath}/`)) {
             const nextNote = `${err.partialRename.toPath}/${notePath.slice(err.partialRename.fromPath.length + 1)}`;
             if (!entryPaths.has(notePath) && entryPaths.has(nextNote)) {
+              updateNavHistory((prev) =>
+                rewriteHistoryPaths(prev, err.partialRename!.fromPath, err.partialRename!.toPath, true),
+              );
               activePathRef.current = nextNote;
               onSelectNote(nextNote);
             }
@@ -2060,6 +2222,7 @@ export function NotesVaultPage({
       affectedCount: res.updatedNotePaths.length,
       linkCount: res.totalLinkUpdates,
     });
+    updateNavHistory((prev) => rewriteHistoryPaths(prev, res.fromPath, res.toPath, res.isDir));
     await Promise.all([loadTree(), loadLinkIndexData()]);
     if (notePath === res.fromPath) {
       activePathRef.current = res.toPath;
@@ -2094,6 +2257,7 @@ export function NotesVaultPage({
               ? !entryPaths.has(target.toPath) && entryPaths.has(target.fromPath)
               : assumeRestoredIfUnknown;
         if (restored) {
+          updateNavHistory((prev) => rewriteHistoryPaths(prev, target.toPath, target.fromPath, false));
           activePathRef.current = target.fromPath;
           onSelectNote(target.fromPath);
         }
@@ -2106,6 +2270,7 @@ export function NotesVaultPage({
               ? !entryPaths.has(notePath) && entryPaths.has(restoredPath)
               : assumeRestoredIfUnknown;
         if (restored) {
+          updateNavHistory((prev) => rewriteHistoryPaths(prev, notePath, restoredPath, false));
           activePathRef.current = restoredPath;
           onSelectNote(restoredPath);
         }
@@ -2152,6 +2317,9 @@ export function NotesVaultPage({
         return;
       }
       setLastRenameUndo(null);
+      updateNavHistory((prev) =>
+        rewriteHistoryPaths(prev, target.toPath, target.fromPath, target.isDir),
+      );
       const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]);
       await followUndoneNote(null, freshEntries, true);
       scheduleBacklinksRefresh();
@@ -2202,7 +2370,11 @@ export function NotesVaultPage({
   }, []);
 
   const handleDeleteEntry = async (targetPath: string): Promise<void> => {
+    const isDir =
+      entries.some((e) => e.path === targetPath && e.isDir) ||
+      entries.some((e) => e.path.startsWith(`${targetPath}/`));
     await api.deleteDocWorkspaceFile(vaultId, targetPath);
+    updateNavHistory((prev) => removeHistoryPaths(prev, targetPath, isDir));
     await loadTree();
     if (notePath === targetPath || (notePath && notePath.startsWith(`${targetPath}/`))) {
       activePathRef.current = null;
@@ -2324,6 +2496,7 @@ export function NotesVaultPage({
   const handleSaveRenamedToNew = async (toPath: string, baseVersion: string): Promise<void> => {
     setSaveState('saving');
     setSaveError(null);
+    const prevPath = activePathRef.current;
     try {
       const res = await api.saveNote(vaultId, {
         path: toPath,
@@ -2332,6 +2505,9 @@ export function NotesVaultPage({
       });
       activePathRef.current = toPath;
       skipNextLoadPathRef.current = toPath;
+      if (prevPath) {
+        updateNavHistory((prev) => rewriteHistoryPaths(prev, prevPath, toPath, false));
+      }
       savedContentRef.current = draftRef.current;
       versionRef.current = res.version;
       setDoc((prev) =>
@@ -2847,6 +3023,34 @@ export function NotesVaultPage({
     () => (notePath ? defaultNoteViewRegistry.matchVirtualView(notePath) : null),
     [notePath],
   );
+  const canNavigateBack = canGoBack(navHistory);
+  const canNavigateForward = canGoForward(navHistory);
+  const backTargetPath = peekBackPath(navHistory);
+  const forwardTargetPath = peekForwardPath(navHistory);
+  const backTargetLabel = backTargetPath
+    ? formatNoteNavLabel(backTargetPath, resolveVirtualNavLabel)
+    : null;
+  const forwardTargetLabel = forwardTargetPath
+    ? formatNoteNavLabel(forwardTargetPath, resolveVirtualNavLabel)
+    : null;
+  const navBreadcrumbs = useMemo(() => {
+    const items = buildNoteBreadcrumbs(navHistory, {
+      maxVisible: isDesktop ? 5 : 4,
+      resolveVirtualLabel: resolveVirtualNavLabel,
+    });
+    if (items.length === 0 && notePath) {
+      return [
+        {
+          kind: 'entry' as const,
+          index: 0,
+          path: notePath,
+          label: formatNoteNavLabel(notePath, resolveVirtualNavLabel),
+          current: true,
+        },
+      ];
+    }
+    return items;
+  }, [navHistory, isDesktop, notePath]);
   const showDesktopDockedBacklinks =
     isDesktop && Boolean(notePath) && !matchedVirtualView && !loadingNote && backlinksOpen;
   const rightDockOpen = showDesktopDockedOutline || showDesktopDockedBacklinks;
@@ -3517,6 +3721,86 @@ export function NotesVaultPage({
 
         {showContentPane && (
           <section className="notes-content-pane">
+            {notePath && (
+              <div className="notes-nav-bar" data-testid="notes-nav-bar">
+                <div className="notes-nav-controls" role="group" aria-label="Note history">
+                  <button
+                    type="button"
+                    className="notes-nav-btn"
+                    disabled={!canNavigateBack}
+                    onClick={() => void handleHistoryStep(-1)}
+                    aria-label={backTargetLabel ? `Back to ${backTargetLabel}` : 'Back'}
+                    title={backTargetLabel ? `Back to ${backTargetLabel}` : 'No previous note'}
+                    data-note-nav="back"
+                  >
+                    <Icon name="arrow-left" size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="notes-nav-btn"
+                    disabled={!canNavigateForward}
+                    onClick={() => void handleHistoryStep(1)}
+                    aria-label={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'Forward'}
+                    title={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'No next note'}
+                    data-note-nav="forward"
+                  >
+                    <Icon name="arrow-right" size={15} />
+                  </button>
+                </div>
+
+                <nav
+                  ref={breadcrumbsNavRef}
+                  className="notes-breadcrumbs"
+                  aria-label="Note navigation history"
+                >
+                  <ol className="notes-breadcrumbs-list">
+                    {navBreadcrumbs.map((item, idx) => (
+                      <li
+                        key={item.kind === 'ellipsis' ? 'ellipsis' : `${item.index}:${item.path}`}
+                        className="notes-breadcrumb-item"
+                      >
+                        {idx > 0 && (
+                          <Icon name="chevron-right" size={12} className="notes-breadcrumb-sep" />
+                        )}
+                        {item.kind === 'ellipsis' ? (
+                          <span
+                            className="notes-breadcrumb-ellipsis"
+                            title={`${item.hiddenCount} earlier ${item.hiddenCount === 1 ? 'note' : 'notes'}: ${item.hiddenPaths.map((p) => formatNoteNavLabel(p, resolveVirtualNavLabel)).join(' › ')}`}
+                            aria-label={`${item.hiddenCount} earlier notes`}
+                          >
+                            …
+                          </span>
+                        ) : item.current ? (
+                          <span
+                            className="notes-breadcrumb-current"
+                            aria-current="page"
+                            title={matchedVirtualView ? matchedVirtualView.label : item.path}
+                          >
+                            {item.label}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="notes-breadcrumb-link"
+                            onClick={() => void handleHistoryJump(item.index)}
+                            title={resolveVirtualNavLabel(item.path) ?? item.path}
+                            data-note-crumb-path={item.path}
+                          >
+                            {item.label}
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                </nav>
+
+                {isDesktop && !matchedVirtualView && (
+                  <span className="notes-nav-path" title={notePath}>
+                    {notePath}
+                  </span>
+                )}
+              </div>
+            )}
             <VaultConfigStatusBanner vaultConfig={vaultConfig} />
             {conflict && conflict.kind === 'modified' && (
               <div className="notes-conflict-banner" role="alert">
@@ -3641,6 +3925,9 @@ export function NotesVaultPage({
                     type="button"
                     className="notes-btn small"
                     onClick={() => {
+                      updateNavHistory((prev) =>
+                        rewriteHistoryPaths(prev, conflict.fromPath, conflict.toPath, false),
+                      );
                       setConflict(null);
                       onSelectNote(conflict.toPath);
                     }}
@@ -3851,6 +4138,8 @@ export function NotesVaultPage({
                       }}
                       onToggleChatPanel={() => setChatPanelOpen((v) => !v)}
                       onToggleOutline={toggleOutline}
+                      onNavigateBack={() => void handleHistoryStep(-1)}
+                      onNavigateForward={() => void handleHistoryStep(1)}
                       onScrollTopLineChange={handleCmScrollTopLineChange}
                     />
                   </Suspense>

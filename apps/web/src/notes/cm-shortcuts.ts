@@ -264,6 +264,8 @@ export interface ObsidianShortcutHandlers {
   onSaveNow?: () => void;
   onToggleChatPanel?: () => void;
   onToggleOutline?: () => void;
+  onNavigateBack?: () => void;
+  onNavigateForward?: () => void;
 }
 
 /**
@@ -313,6 +315,20 @@ export function obsidianShortcutsExtension(handlers: ObsidianShortcutHandlers): 
         run: () => {
           handlers.onToggleOutline?.();
           return Boolean(handlers.onToggleOutline);
+        },
+      },
+      {
+        key: 'Mod-Alt-ArrowLeft',
+        run: () => {
+          handlers.onNavigateBack?.();
+          return Boolean(handlers.onNavigateBack);
+        },
+      },
+      {
+        key: 'Mod-Alt-ArrowRight',
+        run: () => {
+          handlers.onNavigateForward?.();
+          return Boolean(handlers.onNavigateForward);
         },
       },
     ]),

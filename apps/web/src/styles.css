@@ -12741,6 +12741,173 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   background: var(--bg);
 }
 
+/* Browser-style note history controls + breadcrumb trail */
+
+.notes-nav-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  min-height: 34px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elev) 48%, var(--bg));
+  flex: none;
+}
+
+.notes-nav-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding-right: 6px;
+  border-right: 1px solid var(--border);
+}
+
+.notes-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.notes-nav-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.notes-nav-btn:active:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+}
+
+.notes-nav-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.notes-nav-btn:disabled {
+  color: var(--text-dim);
+  opacity: 0.36;
+  cursor: default;
+}
+
+.notes-breadcrumbs {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.notes-breadcrumbs::-webkit-scrollbar {
+  display: none;
+}
+
+.notes-breadcrumbs-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  white-space: nowrap;
+}
+
+.notes-breadcrumb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.notes-breadcrumb-sep {
+  color: var(--text-dim);
+  opacity: 0.65;
+  flex: none;
+}
+
+.notes-breadcrumb-link {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 3px 6px;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.2;
+  color: var(--text-dim);
+  cursor: pointer;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.notes-breadcrumb-link:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+}
+
+.notes-breadcrumb-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.notes-breadcrumb-current {
+  padding: 3px 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-breadcrumb-ellipsis {
+  padding: 2px 5px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  user-select: none;
+}
+
+.notes-nav-path {
+  flex: 0 1 auto;
+  max-width: 280px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 8px;
+}
+
+@media (max-width: 960px) {
+  .notes-nav-path {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .notes-nav-bar {
+    padding: 4px 8px;
+    gap: 6px;
+  }
+
+  .notes-nav-btn {
+    width: 28px;
+    height: 28px;
+  }
+}
+
 /* Vault file tree */
 
 .vault-tree {

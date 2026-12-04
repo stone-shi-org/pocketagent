@@ -89,6 +89,8 @@ export interface CodeMirrorNoteEditorProps {
   onSaveNow?: () => void;
   onToggleChatPanel?: () => void;
   onToggleOutline?: () => void;
+  onNavigateBack?: () => void;
+  onNavigateForward?: () => void;
   onScrollTopLineChange?: (lineNumber: number) => void;
 }
 
@@ -267,6 +269,8 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             onSaveNow: () => propsRef.current.onSaveNow?.(),
             onToggleChatPanel: () => propsRef.current.onToggleChatPanel?.(),
             onToggleOutline: () => propsRef.current.onToggleOutline?.(),
+            onNavigateBack: () => propsRef.current.onNavigateBack?.(),
+            onNavigateForward: () => propsRef.current.onNavigateForward?.(),
           }),
           keymap.of([indentWithTab, ...markdownKeymap, ...defaultKeymap, ...historyKeymap]),
           EditorView.updateListener.of((update) => {
