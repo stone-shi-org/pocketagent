@@ -45,6 +45,41 @@ import {
 const CHAT_PAGE_SIZE = 5;
 
 /**
+ * How many project folders the Projects section shows before a "More" row.
+ * A folder with anything live in it (any status dot) is always shown on top
+ * of this, so the cap can hide idle folders but never running work.
+ */
+export const PROJECT_PAGE_SIZE = 5;
+
+/** A project is active when any chat in it, its subagents or its worktrees has a status dot. */
+export function isProjectActive(project: ProjectInfo): boolean {
+  return allChats([project]).some((chat) => chatDotState(chat) !== null);
+}
+
+/**
+ * The folders shown while the list is collapsed: every active one, plus idle
+ * ones in their existing order until `PROJECT_PAGE_SIZE` is reached. Order is
+ * preserved, so expanding never reshuffles what was already on screen.
+ */
+export function limitProjects(
+  projects: ProjectInfo[],
+  pageSize = PROJECT_PAGE_SIZE,
+): { shown: ProjectInfo[]; hidden: number } {
+  if (projects.length <= pageSize) return { shown: projects, hidden: 0 };
+  const active = new Set(projects.filter(isProjectActive));
+  let idleSlots = Math.max(0, pageSize - active.size);
+  const shown = projects.filter((p) => {
+    if (active.has(p)) return true;
+    if (idleSlots > 0) {
+      idleSlots -= 1;
+      return true;
+    }
+    return false;
+  });
+  return { shown, hidden: projects.length - shown.length };
+}
+
+/**
  * The `cwd` sent alongside an `adoptTargetId`, which the server discards.
  * `POST /api/sessions` takes an adopted session's directory from the resolved
  * pane (`body.cwd = target.cwd`) before it validates anything, so this value
@@ -672,6 +707,16 @@ export function ProjectList({
   }, [projects, search, liveOnly]);
   const searching = search.trim().length > 0;
 
+  // Not persisted: a reload returning to the short list is the point of it.
+  const [showAllProjects, setShowAllProjects] = useState(false);
+  const { shown: shownProjects, hidden: hiddenProjects } = useMemo(
+    () =>
+      searching || liveOnly || showAllProjects
+        ? { shown: visible, hidden: 0 }
+        : limitProjects(visible),
+    [visible, searching, liveOnly, showAllProjects],
+  );
+
   // PA-178: one tree row per running browser, under the first top-level
   // folder that uses it (a project's subdirectories and worktrees share one).
   const browserRows = useMemo(() => {
@@ -825,7 +870,7 @@ export function ProjectList({
       )}
 
       {!isSectionCollapsed &&
-        visible.map((project) => (
+        shownProjects.map((project) => (
           <ProjectSection
             key={project.cwd}
             project={project}
@@ -834,6 +879,26 @@ export function ProjectList({
             {...sectionProps}
           />
         ))}
+      {!isSectionCollapsed && hiddenProjects > 0 && (
+        <button
+          type="button"
+          className="chats-more projects-more"
+          onClick={() => setShowAllProjects(true)}
+        >
+          <Icon name="chevron-down" size={16} />
+          More ({hiddenProjects})
+        </button>
+      )}
+      {!isSectionCollapsed && showAllProjects && !searching && !liveOnly && visible.length > PROJECT_PAGE_SIZE && (
+        <button
+          type="button"
+          className="chats-more projects-more"
+          onClick={() => setShowAllProjects(false)}
+        >
+          <Icon name="chevron-down" size={16} className="projects-less-caret" />
+          Less
+        </button>
+      )}
     </div>
   );
 }

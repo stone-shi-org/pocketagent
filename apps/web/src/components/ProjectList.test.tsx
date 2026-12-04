@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ProjectInfo } from '@pocketagent/protocol';
-import { isShortGitBranch, ProjectList, resolveChatOpenTarget, type ProjectsState } from './ProjectList.js';
+import { isShortGitBranch, limitProjects, ProjectList, resolveChatOpenTarget, type ProjectsState } from './ProjectList.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { hostEndpoint } from '../api/host.js';
 import { saveCollapsedProjects, saveProjectsCollapsed } from '../hosts/tree-pref.js';
@@ -460,5 +460,49 @@ describe('ProjectList tree status (PA-117)', () => {
     );
 
     expect(html).toContain('resume failed — open to continue or cancel');
+  });
+});
+
+describe('limitProjects', () => {
+  const chat = (live: boolean, extra: Record<string, unknown> = {}) => ({
+    live,
+    busySince: null,
+    ...extra,
+  });
+  const project = (name: string, chats: unknown[] = [], worktrees: ProjectInfo[] = []): ProjectInfo =>
+    ({ name, cwd: `/r/${name}`, chats, subagents: [], worktrees, cronJobs: [], webhooks: [], queued: [] }) as unknown as ProjectInfo;
+  const names = (ps: ProjectInfo[]) => ps.map((p) => p.name);
+
+  it('shows everything when there are five or fewer', () => {
+    const ps = ['a', 'b', 'c', 'd', 'e'].map((n) => project(n));
+    expect(limitProjects(ps)).toEqual({ shown: ps, hidden: 0 });
+  });
+
+  it('caps idle folders at five, keeping order', () => {
+    const ps = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((n) => project(n));
+    const { shown, hidden } = limitProjects(ps);
+    expect(names(shown)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(hidden).toBe(2);
+  });
+
+  it('always includes active folders, filling the rest with idle ones', () => {
+    const ps = [
+      project('a'),
+      project('b'),
+      project('c'),
+      project('d'),
+      project('e'),
+      project('f', [chat(true)]),
+      project('g', [], [project('g-wt', [chat(true, { busySince: 1 })])]),
+    ];
+    expect(names(limitProjects(ps).shown)).toEqual(['a', 'b', 'c', 'f', 'g']);
+  });
+
+  it('shows every active folder even past five', () => {
+    const ps = ['a', 'b', 'c', 'd', 'e', 'f'].map((n) => project(n, [chat(true)]));
+    ps.push(project('idle'));
+    const { shown, hidden } = limitProjects(ps);
+    expect(names(shown)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    expect(hidden).toBe(1);
   });
 });

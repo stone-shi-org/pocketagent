@@ -22717,3 +22717,13 @@ a.json-canvas-file-title:hover {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Projects section's own "More"/"Less" row: same look as a chat list's
+   "Show N more", but at folder level, so no chat-row indent in the sidebar. */
+.sidebar .projects-more {
+  padding-left: 10px;
+}
+
+.projects-less-caret {
+  transform: rotate(180deg);
+}
