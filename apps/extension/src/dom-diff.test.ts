@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildRegionSelector,
   captureDomSnapshot,
   describeRegionElement,
   diffSnapshots,
@@ -7,6 +8,7 @@ import {
   isRedactedElement,
   isVolatileOnlyChange,
   normalizeBlockText,
+  resolveRegionElement,
   StableKeyAssigner,
   type PageSnapshot,
 } from './dom-diff.js';
@@ -237,5 +239,209 @@ describe('dom-diff pure core (PA-214)', () => {
     expect(obs.getRegionLabel()).toBeNull();
     expect(emitted.at(-1)?.baseline).toBe(true);
     expect(emitted.at(-1)?.regionLabel).toBeUndefined();
+  });
+
+  it('suppresses subframe DomWatchObserver while a tab region is active and re-baselines cleanly when restored (PA-217)', () => {
+    interface FakeEl {
+      nodeType: number;
+      tagName: string;
+      attrs: Record<string, string>;
+      children: FakeEl[];
+      childNodes: Array<FakeEl | { nodeType: number; nodeValue: string }>;
+      isConnected: boolean;
+      classList: { contains: (c: string) => boolean };
+      getAttribute: (name: string) => string | null;
+      hasAttribute: (name: string) => boolean;
+      contains: (other: unknown) => boolean;
+      querySelector: () => null;
+      querySelectorAll: () => never[];
+    }
+
+    const mkEl = (
+      tag: string,
+      attrs: Record<string, string> = {},
+      textOrChildren: Array<string | FakeEl> = [],
+    ): FakeEl => {
+      const children: FakeEl[] = [];
+      const childNodes: Array<FakeEl | { nodeType: number; nodeValue: string }> = [];
+      for (const item of textOrChildren) {
+        if (typeof item === 'string') {
+          childNodes.push({ nodeType: 3, nodeValue: item });
+        } else {
+          children.push(item);
+          childNodes.push(item);
+        }
+      }
+      const classSet = new Set((attrs['class'] ?? '').split(/\s+/).filter(Boolean));
+      const el: FakeEl = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        attrs,
+        children,
+        childNodes,
+        isConnected: true,
+        classList: { contains: (c: string) => classSet.has(c) },
+        getAttribute: (name: string) => attrs[name] ?? null,
+        hasAttribute: (name: string) => name in attrs,
+        contains: (other: unknown) =>
+          other === el || children.some((c) => c === other || c.contains(other)),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      return el;
+    };
+
+    const p0 = mkEl('p', { 'data-message-id': 'if-0' }, ['Initial iframe text']);
+    const body = mkEl('body', {}, [p0]);
+    const fakeSubframeDoc = {
+      body,
+      documentElement: body,
+      activeElement: null,
+      location: { href: 'https://example.test/frame' },
+      title: 'Subframe',
+    } as unknown as Document;
+
+    const emitted: Array<{ baseline?: boolean; added: Array<{ key: string; text: string }> }> = [];
+    const subObs = new DomWatchObserver(fakeSubframeDoc, {
+      tabId: 5,
+      frameKeyPrefix: 'frame:example.test:',
+      emitBaselineFlag: true,
+      onDelta: (delta) => {
+        emitted.push({
+          baseline: delta.baseline,
+          added: delta.added.map((b) => ({ key: b.key, text: b.text })),
+        });
+      },
+    });
+
+    subObs.start();
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.baseline).toBe(true);
+
+    // Suppress subframe observer while a region is active in the top frame.
+    subObs.setSuppressed(true);
+    expect(subObs.isSuppressed()).toBe(true);
+
+    // Mutate inside the subframe while suppressed -> flush() and rebaseline() emit NOTHING.
+    const secretWhileSuppressed = mkEl('p', { 'data-message-id': 'if-secret' }, ['PRIVATE_IFRAME_TEXT_MUST_NOT_LEAVE?']);
+    body.children.push(secretWhileSuppressed);
+    body.childNodes.push(secretWhileSuppressed);
+    expect(subObs.flush()).toBeNull();
+    expect(subObs.rebaseline()).toBeNull();
+    expect(emitted).toHaveLength(1);
+
+    // Restore subframe observer when region is cleared -> emits a fresh baseline (added: [])
+    // so text accumulated during suppression does not fire as a delta.
+    subObs.setSuppressed(false);
+    expect(subObs.isSuppressed()).toBe(false);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1]?.baseline).toBe(true);
+    expect(emitted[1]?.added).toEqual([]);
+
+    // Subsequent mutations after clearing the region resume emitting deltas normally.
+    const afterRestore = mkEl('p', { 'data-message-id': 'if-after' }, ['New iframe question after region cleared?']);
+    body.children.push(afterRestore);
+    body.childNodes.push(afterRestore);
+    subObs.flush();
+    expect(emitted).toHaveLength(3);
+    expect(emitted[2]?.added).toEqual([
+      {
+        key: 'frame:example.test:data-message-id:if-after',
+        text: 'New iframe question after region cleared?',
+      },
+    ]);
+
+    // An observer started already suppressed emits zero deltas until unsuppressed.
+    const suppressedAtStartEmitted: unknown[] = [];
+    const preSuppressed = new DomWatchObserver(fakeSubframeDoc, {
+      suppressed: true,
+      emitBaselineFlag: true,
+      onDelta: (d) => suppressedAtStartEmitted.push(d),
+    });
+    preSuppressed.start();
+    preSuppressed.flush();
+    expect(suppressedAtStartEmitted).toHaveLength(0);
+  });
+
+  it('builds structural-only region selectors and safely re-resolves only unique connected elements (PA-217)', () => {
+    interface NodeStub {
+      tagName: string;
+      attrs: Record<string, string>;
+      children: NodeStub[];
+      parentElement: NodeStub | null;
+      isConnected: boolean;
+      getAttribute(name: string): string | null;
+      closest(sel: string): NodeStub | null;
+    }
+
+    const mkNode = (
+      tag: string,
+      attrs: Record<string, string> = {},
+      children: NodeStub[] = [],
+      isConnected = true,
+    ): NodeStub => {
+      const node: NodeStub = {
+        tagName: tag.toUpperCase(),
+        attrs,
+        children,
+        parentElement: null,
+        isConnected,
+        getAttribute: (name: string) => attrs[name] ?? null,
+        closest: (sel: string) => {
+          if (sel === '[data-pa-region-picker="true"]') {
+            let cur: NodeStub | null = node;
+            while (cur) {
+              if (cur.attrs['data-pa-region-picker'] === 'true') return cur;
+              cur = cur.parentElement;
+            }
+          }
+          return null;
+        },
+      };
+      for (const c of children) c.parentElement = node;
+      return node;
+    };
+
+    const feed = mkNode('section', { id: 'feed' });
+    const testIdPanel = mkNode('div', { 'data-testid': 'chat-panel' });
+    const plain1 = mkNode('div', {});
+    const plain2 = mkNode('div', {});
+    const main = mkNode('main', {}, [feed, testIdPanel, plain1, plain2]);
+    const overlay = mkNode('div', { 'data-pa-region-picker': 'true', id: 'picker-ui' });
+    const body = mkNode('body', {}, [main, overlay]);
+
+    const selectorMap = new Map<string, NodeStub[]>([
+      ['section#feed', [feed]],
+      ['div[data-testid="chat-panel"]', [testIdPanel]],
+      ['body > main:nth-of-type(1) > div:nth-of-type(3)', [plain2]],
+      ['div.ambiguous', [plain1, plain2]],
+      ['div#picker-ui', [overlay]],
+      ['body', [body]],
+    ]);
+
+    const doc = {
+      body,
+      documentElement: body,
+      querySelectorAll: (sel: string) => selectorMap.get(sel) ?? [],
+    } as unknown as Document;
+
+    expect(buildRegionSelector(feed as unknown as Element, doc)).toBe('section#feed');
+    expect(buildRegionSelector(testIdPanel as unknown as Element, doc)).toBe(
+      'div[data-testid="chat-panel"]',
+    );
+    expect(buildRegionSelector(plain2 as unknown as Element, doc)).toBe(
+      'body > main:nth-of-type(1) > div:nth-of-type(3)',
+    );
+    expect(buildRegionSelector(body as unknown as Element, doc)).toBeNull();
+
+    // Unique connected match resolves; missing, ambiguous, body, overlay, and disconnected return null.
+    expect(resolveRegionElement(doc, 'section#feed')).toBe(feed);
+    expect(resolveRegionElement(doc, 'div[data-testid="chat-panel"]')).toBe(testIdPanel);
+    expect(resolveRegionElement(doc, 'section#does-not-exist')).toBeNull();
+    expect(resolveRegionElement(doc, 'div.ambiguous')).toBeNull();
+    expect(resolveRegionElement(doc, 'body')).toBeNull();
+    expect(resolveRegionElement(doc, 'div#picker-ui')).toBeNull();
+    feed.isConnected = false;
+    expect(resolveRegionElement(doc, 'section#feed')).toBeNull();
   });
 });

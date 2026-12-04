@@ -11,7 +11,7 @@ import {
 interface RecordedCalls {
   fetches: Array<{ url: string; method: string; auth?: string; body?: unknown }>;
   injectedTabs: number[];
-  tabMessages: Array<{ tabId: number; message: ExtensionMessage }>;
+  tabMessages: Array<{ tabId: number; message: ExtensionMessage; frameId?: number }>;
   offscreenMessages: ExtensionMessage[];
   badges: Array<{ tabId: number; text: string; color?: string }>;
   offscreenCreated: number;
@@ -26,6 +26,11 @@ function createFakeHost(opts: {
   storage?: Map<string, unknown>;
   sessionStorage?: Map<string, unknown>;
   injectContentScript?: (tabId: number) => Promise<void>;
+  sendTabMessageHandler?: (
+    tabId: number,
+    message: ExtensionMessage,
+    options?: { frameId?: number },
+  ) => Promise<unknown> | unknown;
   hasOffscreenDocument?: () => Promise<boolean>;
   offscreenMessageHandler?: (message: ExtensionMessage) => Promise<unknown> | unknown;
 } = {}): {
@@ -168,8 +173,20 @@ function createFakeHost(opts: {
         await opts.injectContentScript(tabId);
       }
     },
-    sendTabMessage: async (tabId, message) => {
-      calls.tabMessages.push({ tabId, message });
+    sendTabMessage: async <T = unknown>(
+      tabId: number,
+      message: ExtensionMessage,
+      options?: { frameId?: number },
+    ): Promise<T> => {
+      calls.tabMessages.push({
+        tabId,
+        message,
+        ...(options?.frameId !== undefined ? { frameId: options.frameId } : {}),
+      });
+      if (opts.sendTabMessageHandler) {
+        return (await opts.sendTabMessageHandler(tabId, message, options)) as T;
+      }
+      return undefined as T;
     },
     setBadge: async (tabId, text, color) => {
       calls.badges.push({ tabId, text, color });
@@ -383,8 +400,16 @@ describe('PageWatchController Phase 3: multi-tab, region picker, manual selectio
     const pickStart = await ctrl.startRegionPicker(7);
     expect(pickStart.ok).toBe(true);
     expect(calls.tabMessages.some((m) => m.tabId === 7 && m.message.type === 'CONTENT_START_REGION_PICKER')).toBe(true);
-    ctrl.handleRegionSelected(7, 'section#feed');
+    await ctrl.handleRegionSelected(7, 'section#feed', 'section#feed');
     expect((await ctrl.getStatus()).watchedTabs.find((t) => t.tabId === 7)?.regionLabel).toBe('section#feed');
+    expect(
+      calls.tabMessages.some(
+        (m) =>
+          m.tabId === 7 &&
+          m.message.type === 'CONTENT_SET_REGION_STATE' &&
+          m.message.active === true,
+      ),
+    ).toBe(true);
     await ctrl.clearRegion(7);
     expect((await ctrl.getStatus()).watchedTabs.find((t) => t.tabId === 7)?.regionLabel).toBeNull();
 
@@ -1116,5 +1141,256 @@ describe('PageWatchController orphaned audio teardown & startup reconciliation (
     expect(second.calls.offscreenMessages).toContainEqual({ type: 'OFFSCREEN_SET_MIC', enabled: false });
     expect(second.calls.badges).toContainEqual({ tabId: 99, text: '', color: undefined });
     expect(second.calls.badges).toContainEqual({ tabId: 7, text: 'REC', color: '#dc2626' });
+  });
+});
+
+describe('PageWatchController region subframe suppression, persistence & navigation (PA-217)', () => {
+  it('drops subframe PAGE_DELTA while a region is active, broadcasts suppression, and restores subframes after clear', async () => {
+    const { host, calls } = createFakeHost();
+    const ctrl = new PageWatchController(host);
+
+    await ctrl.startWatch({ tabId: 7 });
+
+    // Before picking a region, subframe deltas (frameId > 0) are forwarded normally.
+    const beforePick = await ctrl.forwardPageDelta(
+      samplePageDelta({ tabId: 7, seq: 1, added: [{ key: 'frame:f1:p1', tag: 'p', text: 'Before region' }] }),
+      7,
+      1,
+    );
+    expect(beforePick.ok).toBe(true);
+    expect(calls.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(1);
+
+    // Pick a region on tab 7 -> Layer (a) broadcasts CONTENT_SET_REGION_STATE { active: true }.
+    await ctrl.handleRegionSelected(7, 'section#feed', 'section#feed');
+    expect(calls.tabMessages).toContainEqual({
+      tabId: 7,
+      message: { type: 'CONTENT_SET_REGION_STATE', active: true },
+    });
+
+    // Top-frame delta (frameId = 0) is accepted while region is active.
+    const topRes = await ctrl.forwardPageDelta(
+      samplePageDelta({
+        tabId: 7,
+        seq: 2,
+        diagnostics: {
+          totalBlocks: 1,
+          deltaBytes: 64,
+          canvasDetected: false,
+          virtualizedDetected: false,
+          redactedCount: 0,
+          regionLabel: 'section#feed',
+        },
+      }),
+      7,
+      0,
+    );
+    expect(topRes.ok).toBe(true);
+    expect(calls.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(2);
+
+    // Subframe delta (frameId > 0) is dropped by Layer (b) and NEVER reaches the server.
+    const deltaCountBeforeSubframe = (await ctrl.getStatus()).deltaCount;
+    const subRes = await ctrl.forwardPageDelta(
+      samplePageDelta({
+        tabId: 7,
+        seq: 3,
+        added: [{ key: 'frame:sub:secret', tag: 'p', text: 'SECRET_IFRAME_TEXT_SHOULD_BE_DROPPED?' }],
+      }),
+      7,
+      2,
+    );
+    expect(subRes).toEqual({ ok: false, dropped: true });
+    expect(calls.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(2);
+    expect((await ctrl.getStatus()).deltaCount).toBe(deltaCountBeforeSubframe);
+    // Re-broadcasts suppression to the tab as defense-in-depth.
+    expect(calls.tabMessages.at(-1)).toEqual({
+      tabId: 7,
+      message: { type: 'CONTENT_SET_REGION_STATE', active: true },
+    });
+
+    // Clearing the region broadcasts CONTENT_CLEAR_REGION and allows subframe deltas again.
+    await ctrl.clearRegion(7);
+    expect(calls.tabMessages.at(-1)).toEqual({
+      tabId: 7,
+      message: { type: 'CONTENT_CLEAR_REGION' },
+    });
+    const statusAfterClear = await ctrl.getStatus();
+    expect(statusAfterClear.watchedTabs[0]?.regionActive).toBe(false);
+    expect(statusAfterClear.watchedTabs[0]?.regionLabel).toBeNull();
+
+    const afterClearSub = await ctrl.forwardPageDelta(
+      samplePageDelta({ tabId: 7, seq: 4, added: [{ key: 'frame:sub:after', tag: 'p', text: 'Subframe restored' }] }),
+      7,
+      2,
+    );
+    expect(afterClearSub.ok).toBe(true);
+    expect(calls.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(3);
+  });
+
+  it('tracks region state independently per tab in a multi-tab watch', async () => {
+    const { host, calls } = createFakeHost({
+      tabs: [
+        { id: 7, url: 'https://chat.example/room', title: 'Chat Tab' },
+        { id: 8, url: 'https://pad.example/code', title: 'Pad Tab' },
+      ],
+    });
+    const ctrl = new PageWatchController(host);
+
+    await ctrl.startWatch({ tabId: 7 });
+    await ctrl.addTabToWatch({ tabId: 8 });
+
+    // Activate region on tab 7 ONLY.
+    await ctrl.handleRegionSelected(7, 'section#feed', 'section#feed');
+
+    // Tab 7 subframe delta is dropped.
+    const tab7Sub = await ctrl.forwardPageDelta(samplePageDelta({ tabId: 7, seq: 1 }), 7, 1);
+    expect(tab7Sub).toEqual({ ok: false, dropped: true });
+
+    // Tab 8 has no region active -> its subframe delta IS forwarded normally.
+    const tab8Sub = await ctrl.forwardPageDelta(samplePageDelta({ tabId: 8, seq: 1 }), 8, 1);
+    expect(tab8Sub.ok).toBe(true);
+    expect(calls.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(1);
+
+    // Activate a separate region on tab 8 -> now tab 8's subframe deltas are also dropped.
+    await ctrl.handleRegionSelected(8, 'section#board', 'section#board');
+    const tab8SubBlocked = await ctrl.forwardPageDelta(samplePageDelta({ tabId: 8, seq: 2 }), 8, 1);
+    expect(tab8SubBlocked).toEqual({ ok: false, dropped: true });
+
+    // Clearing tab 7's region restores tab 7's subframes while keeping tab 8's region active.
+    await ctrl.clearRegion(7);
+    const st = await ctrl.getStatus();
+    expect(st.watchedTabs.find((t) => t.tabId === 7)?.regionActive).toBe(false);
+    expect(st.watchedTabs.find((t) => t.tabId === 8)?.regionActive).toBe(true);
+    expect(st.watchedTabs.find((t) => t.tabId === 8)?.regionLabel).toBe('section#board');
+
+    expect((await ctrl.forwardPageDelta(samplePageDelta({ tabId: 7, seq: 2 }), 7, 1)).ok).toBe(true);
+    expect(await ctrl.forwardPageDelta(samplePageDelta({ tabId: 8, seq: 3 }), 8, 1)).toEqual({
+      ok: false,
+      dropped: true,
+    });
+  });
+
+  it('persists per-tab region state across a simulated MV3 service-worker restart without storing page text', async () => {
+    const sharedLocal = new Map<string, unknown>([
+      ['serverUrl', 'http://127.0.0.1:8787'],
+      ['paxToken', 'pax_testtoken1234567890abcdef'],
+      ['tokenPrefix', 'pax_testtoke'],
+      ['tokenLabel', 'Test Chrome'],
+    ]);
+    const sharedSession = new Map<string, unknown>();
+
+    const first = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+    const ctrl1 = new PageWatchController(first.host);
+    await ctrl1.startWatch({ tabId: 7 });
+    await ctrl1.handleRegionSelected(7, 'section#feed', 'section#feed');
+
+    // Persisted session state carries IDs/flags/structural selector only — never page text.
+    const persistedRaw = JSON.stringify(sharedSession.get(WATCH_SESSION_STORAGE_KEY));
+    expect(persistedRaw).toContain('"regionActive":true');
+    expect(persistedRaw).toContain('"regionLabel":"section#feed"');
+    expect(persistedRaw).toContain('"regionSelector":"section#feed"');
+
+    // Brand-new controller simulates service-worker restart.
+    const second = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+    const ctrl2 = new PageWatchController(second.host);
+
+    // Immediately deliver a subframe delta on wake (before getStatus() is called): must be dropped!
+    const dropped = await ctrl2.forwardPageDelta(
+      samplePageDelta({
+        tabId: 7,
+        seq: 10,
+        added: [{ key: 'frame:f1:secret', tag: 'p', text: 'POST_RESTART_IFRAME_LEAK?' }],
+      }),
+      7,
+      1,
+    );
+    expect(dropped).toEqual({ ok: false, dropped: true });
+    expect(second.calls.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(0);
+
+    // Top-frame delta still forwards after restart.
+    const topOk = await ctrl2.forwardPageDelta(samplePageDelta({ tabId: 7, seq: 11 }), 7, 0);
+    expect(topOk.ok).toBe(true);
+    expect(second.calls.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(1);
+
+    const st = await ctrl2.getStatus();
+    expect(st.watchedTabs[0]?.regionActive).toBe(true);
+    expect(st.watchedTabs[0]?.regionLabel).toBe('section#feed');
+  });
+
+  it('re-applies region and keeps subframes suppressed on navigation when selector resolves, or clears region with visible status notice when invalid', async () => {
+    let selectorResolves = true;
+    const { host, calls, sessionStorage } = createFakeHost({
+      sendTabMessageHandler: (_tabId, msg) => {
+        if (msg.type === 'CONTENT_APPLY_REGION') {
+          return selectorResolves
+            ? { ok: true, applied: true, regionLabel: msg.regionLabel }
+            : { ok: true, applied: false };
+        }
+        return undefined;
+      },
+    });
+    const ctrl = new PageWatchController(host);
+    await ctrl.startWatch({ tabId: 7 });
+    await ctrl.handleRegionSelected(7, 'section#feed', 'section#feed');
+
+    // Case 1: Watched tab navigates to another page where `section#feed` still resolves uniquely.
+    calls.tabMessages.length = 0;
+    const navOk = await ctrl.handleTabUpdated(
+      7,
+      { status: 'complete' },
+      { id: 7, url: 'https://meet.example/call/part-2', title: 'Part 2' },
+    );
+    expect(navOk.action).toBe('reinjected');
+    expect(calls.tabMessages).toContainEqual({
+      tabId: 7,
+      frameId: 0,
+      message: {
+        type: 'CONTENT_APPLY_REGION',
+        selector: 'section#feed',
+        regionLabel: 'section#feed',
+      },
+    });
+    expect(calls.tabMessages).toContainEqual({
+      tabId: 7,
+      message: { type: 'CONTENT_SET_REGION_STATE', active: true },
+    });
+    const stReapplied = await ctrl.getStatus();
+    expect(stReapplied.watchedTabs[0]?.regionActive).toBe(true);
+    expect(stReapplied.watchedTabs[0]?.regionLabel).toBe('section#feed');
+    expect(stReapplied.statusNotice).toBeNull();
+    // Subframes remain suppressed while re-applied region is active.
+    expect(await ctrl.forwardPageDelta(samplePageDelta({ tabId: 7, seq: 20 }), 7, 1)).toEqual({
+      ok: false,
+      dropped: true,
+    });
+
+    // Case 2: Watched tab navigates to a page where `section#feed` no longer exists.
+    // Must NOT silently widen the watch: clears region, restores subframes, and sets visible statusNotice.
+    selectorResolves = false;
+    calls.tabMessages.length = 0;
+    const navCleared = await ctrl.handleTabUpdated(
+      7,
+      { status: 'complete' },
+      { id: 7, url: 'https://meet.example/different-layout', title: 'Different Page' },
+    );
+    expect(navCleared.action).toBe('reinjected');
+    expect(calls.tabMessages).toContainEqual({
+      tabId: 7,
+      message: { type: 'CONTENT_CLEAR_REGION' },
+    });
+
+    const stCleared = await ctrl.getStatus();
+    expect(stCleared.watchedTabs[0]?.regionActive).toBe(false);
+    expect(stCleared.watchedTabs[0]?.regionLabel).toBeNull();
+    expect(stCleared.watchedTabs[0]?.regionSelector).toBeNull();
+    expect(stCleared.statusNotice).toContain('section#feed');
+    expect(stCleared.statusNotice).toContain('Tab #7');
+    expect(stCleared.statusNotice).toContain('cleared region');
+    expect(JSON.stringify(sessionStorage.get(WATCH_SESSION_STORAGE_KEY))).toContain('"regionActive":false');
+
+    // Subframes are NO LONGER suppressed once the region is cleared.
+    const subAfterNavClear = await ctrl.forwardPageDelta(samplePageDelta({ tabId: 7, seq: 21 }), 7, 1);
+    expect(subAfterNavClear.ok).toBe(true);
+    // Forwarding a normal delta must NOT erase the visible region-cleared notice.
+    expect((await ctrl.getStatus()).statusNotice).toContain('section#feed');
   });
 });

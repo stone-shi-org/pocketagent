@@ -265,6 +265,119 @@ export function describeRegionElement(el: Element): string {
   return tag;
 }
 
+const SAFE_CSS_IDENT_RE = /^[a-zA-Z_-][a-zA-Z0-9_-]{0,63}$/;
+const SAFE_TESTID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const MAX_REGION_SELECTOR_LENGTH = 256;
+
+function matchesElementUniquely(doc: Document | undefined, selector: string, el: Element): boolean {
+  if (!doc || typeof doc.querySelectorAll !== 'function') return true;
+  try {
+    const matches = doc.querySelectorAll(selector);
+    return matches.length === 1 && matches[0] === el;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * PA-217: Build a strictly structural CSS selector (tag, `#id`, `[data-testid]`,
+ * `:nth-of-type(N)` — NEVER page text or value attributes) so a picked region
+ * can be safely re-resolved after navigation/re-injection.
+ */
+export function buildRegionSelector(el: Element, doc?: Document): string | null {
+  const tag = (el.tagName || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (!tag || tag === 'body' || tag === 'html') return null;
+
+  const rawId = (el.getAttribute('id') ?? '').trim();
+  if (rawId && SAFE_CSS_IDENT_RE.test(rawId)) {
+    const byId = `${tag}#${rawId}`;
+    if (matchesElementUniquely(doc, byId, el)) return byId;
+  }
+
+  const rawTestId = (el.getAttribute('data-testid') ?? '').trim();
+  if (rawTestId && SAFE_TESTID_RE.test(rawTestId)) {
+    const byTestId = `${tag}[data-testid="${rawTestId}"]`;
+    if (matchesElementUniquely(doc, byTestId, el)) return byTestId;
+  }
+
+  // Fall back to a structural ancestor path using `:nth-of-type(N)` up to a
+  // uniquely-identified ancestor or `body`.
+  const segments: string[] = [];
+  let cur: Element | null = el;
+  for (let depth = 0; cur && depth < 8; depth++) {
+    const curTag = (cur.tagName || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (!curTag || curTag === 'html') break;
+    if (curTag === 'body') {
+      segments.unshift('body');
+      break;
+    }
+
+    if (depth > 0) {
+      const ancId = (cur.getAttribute('id') ?? '').trim();
+      if (ancId && SAFE_CSS_IDENT_RE.test(ancId)) {
+        const ancSel = `${curTag}#${ancId}`;
+        if (matchesElementUniquely(doc, ancSel, cur)) {
+          segments.unshift(ancSel);
+          break;
+        }
+      }
+      const ancTestId = (cur.getAttribute('data-testid') ?? '').trim();
+      if (ancTestId && SAFE_TESTID_RE.test(ancTestId)) {
+        const ancSel = `${curTag}[data-testid="${ancTestId}"]`;
+        if (matchesElementUniquely(doc, ancSel, cur)) {
+          segments.unshift(ancSel);
+          break;
+        }
+      }
+    }
+
+    const parent: Element | null = cur.parentElement ?? null;
+    if (parent && parent.children) {
+      let index = 1;
+      for (const sibling of Array.from(parent.children)) {
+        if (sibling === cur) break;
+        if ((sibling.tagName || '').toLowerCase() === curTag) index++;
+      }
+      segments.unshift(`${curTag}:nth-of-type(${index})`);
+    } else {
+      segments.unshift(curTag);
+      break;
+    }
+    cur = parent;
+  }
+
+  if (segments.length === 0) return null;
+  const candidate = segments.join(' > ');
+  if (candidate.length > MAX_REGION_SELECTOR_LENGTH) return null;
+  return matchesElementUniquely(doc, candidate, el) ? candidate : null;
+}
+
+/**
+ * PA-217: Safely re-resolve a persisted structural region selector inside `doc`.
+ * Requires an exact, unambiguous single match (never widens to `body`/`html` or
+ * picks arbitrarily among multiple matches).
+ */
+export function resolveRegionElement(doc: Document, selector: string): Element | null {
+  const clean = selector.trim();
+  if (!clean || clean.length > MAX_REGION_SELECTOR_LENGTH || /[\r\n\0]/.test(clean)) {
+    return null;
+  }
+  if (typeof doc.querySelectorAll !== 'function') return null;
+  try {
+    const matches = doc.querySelectorAll(clean);
+    if (matches.length !== 1) return null;
+    const el = matches[0];
+    if (!el || el === doc.body || el === doc.documentElement) return null;
+    if ('isConnected' in el && el.isConnected === false) return null;
+    if (typeof el.closest === 'function' && el.closest('[data-pa-region-picker="true"]')) {
+      return null;
+    }
+    return el;
+  } catch {
+    return null;
+  }
+}
+
 function isBlockCandidate(el: Element): boolean {
   if (BLOCK_TAGS.has(el.tagName)) return true;
   const role = el.getAttribute('role');
@@ -488,6 +601,8 @@ export interface DomWatchOptions extends SnapshotDiffOptions {
   rootElement?: Element | null;
   /** PA-217: Optional safe structural descriptor for the picked region. */
   regionLabel?: string | null;
+  /** PA-217: When true, start suppressed (used by subframes while a tab-level region is active). */
+  suppressed?: boolean;
   /**
    * When true, the initial `start()` snapshot and any explicit `rebaseline()`
    * emit `baseline: true` so the server updates telemetry without extracting
@@ -510,6 +625,7 @@ export class DomWatchObserver {
   private seq = 0;
   private rootElement: Element | null;
   private regionLabel: string | null;
+  private suppressed: boolean;
   private started = false;
 
   constructor(
@@ -519,6 +635,7 @@ export class DomWatchObserver {
     this.rootElement = opts.rootElement ?? null;
     this.regionLabel =
       opts.regionLabel ?? (this.rootElement ? describeRegionElement(this.rootElement) : null);
+    this.suppressed = opts.suppressed === true;
   }
 
   getRootElement(): Element | null {
@@ -529,8 +646,61 @@ export class DomWatchObserver {
     return this.regionLabel;
   }
 
+  isSuppressed(): boolean {
+    return this.suppressed;
+  }
+
+  /**
+   * PA-217: Suppress or restore observation for this frame. Used by subframe
+   * content scripts when the tab has an active picked region so subframe text
+   * never leaves the tab; clearing suppression re-attaches the MutationObserver
+   * and emits a fresh baseline snapshot.
+   */
+  setSuppressed(suppressed: boolean): PageSnapshot | null {
+    if (suppressed) {
+      this.suppressed = true;
+      if (this.timer !== null) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      this.observer?.disconnect();
+      this.observer = null;
+      this.prevSnapshot = null;
+      return null;
+    }
+
+    if (!this.suppressed) {
+      return this.prevSnapshot;
+    }
+    this.suppressed = false;
+    this.prevSnapshot = null;
+    if (this.started) {
+      this.attachObserver();
+      return this.captureAndEmit(true);
+    }
+    return null;
+  }
+
+  private emptySnapshot(): PageSnapshot {
+    return {
+      url: this.doc.location?.href ?? '',
+      title: this.doc.title ?? '',
+      capturedAt: Date.now(),
+      blocks: [],
+      diagnostics: {
+        totalBlocks: 0,
+        canvasDetected: false,
+        virtualizedDetected: false,
+        redactedCount: 0,
+      },
+    };
+  }
+
   start(): PageSnapshot {
     this.started = true;
+    if (this.suppressed) {
+      return this.emptySnapshot();
+    }
     const initial = this.captureAndEmit(this.opts.emitBaselineFlag === true);
     this.attachObserver();
     return initial;
@@ -554,6 +724,7 @@ export class DomWatchObserver {
   setRootElement(el: Element | null, regionLabel?: string | null): PageSnapshot {
     this.rootElement = el;
     this.regionLabel = el ? (regionLabel ?? describeRegionElement(el)) : null;
+    this.suppressed = false;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -568,6 +739,7 @@ export class DomWatchObserver {
   private attachObserver(): void {
     this.observer?.disconnect();
     this.observer = null;
+    if (this.suppressed) return;
     const target = this.rootElement ?? this.doc.body ?? this.doc.documentElement;
     if (target && typeof MutationObserver !== 'undefined') {
       this.observer = new MutationObserver(() => {
@@ -588,25 +760,28 @@ export class DomWatchObserver {
    * PA-215: "Re-baseline now" — capture the current page as the fresh baseline
    * without sending its blocks as a question-triggering delta.
    */
-  rebaseline(): PageSnapshot {
+  rebaseline(): PageSnapshot | null {
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.suppressed) return null;
     this.prevSnapshot = null;
     return this.captureAndEmit(true);
   }
 
   /** Force an immediate snapshot + diff check (useful in tests/harnesses). */
-  flush(): PageSnapshot {
+  flush(): PageSnapshot | null {
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.suppressed) return null;
     return this.captureAndEmit(false);
   }
 
   private scheduleCapture(): void {
+    if (this.suppressed) return;
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = null;
@@ -615,6 +790,7 @@ export class DomWatchObserver {
   }
 
   private captureAndEmit(isBaseline: boolean): PageSnapshot {
+    if (this.suppressed) return this.emptySnapshot();
     const next = captureDomSnapshot(this.doc, this.keys, Date.now(), {
       frameKeyPrefix: this.opts.frameKeyPrefix,
       suppressStatusTypingNoise: this.opts.suppressVolatileClockUpdates === true,

@@ -72,7 +72,11 @@ declare namespace chrome {
     }
     function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
     function create(createProperties: { url: string }): Promise<Tab>;
-    function sendMessage<T = unknown>(tabId: number, message: unknown): Promise<T>;
+    function sendMessage<T = unknown>(
+      tabId: number,
+      message: unknown,
+      options?: { frameId?: number },
+    ): Promise<T>;
     const onRemoved: {
       addListener(callback: (tabId: number) => void): void;
     };

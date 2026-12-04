@@ -9,7 +9,7 @@ interface MockChromeHarness {
   localStore: Map<string, unknown>;
   sessionStore: Map<string, unknown>;
   executeScriptCalls: Array<{ tabId: number; allFrames?: boolean; files?: string[] }>;
-  tabMessages: Array<{ tabId: number; message: unknown }>;
+  tabMessages: Array<{ tabId: number; message: unknown; frameId?: number }>;
   runtimeMessages: unknown[];
   badges: Array<{ tabId?: number; text: string; color?: string }>;
   fetches: Array<{ url: string; method: string }>;
@@ -54,6 +54,11 @@ function createMockChrome(opts: {
   tabs?: chrome.tabs.Tab[];
   hasOffscreenDocument?: boolean;
   runtimeMessageHandler?: (message: unknown) => unknown;
+  tabMessageHandler?: (
+    tabId: number,
+    message: unknown,
+    options?: { frameId?: number },
+  ) => unknown;
 } = {}): MockChromeHarness {
   const localStore =
     opts.localStore ??
@@ -218,8 +223,15 @@ function createMockChrome(opts: {
       query: async (q: { active?: boolean; currentWindow?: boolean }) =>
         q.active ? tabs.filter((t) => t.active) : tabs,
       create: async ({ url }: { url: string }) => ({ id: 99, url }),
-      sendMessage: async (tabId: number, message: unknown) => {
-        tabMessages.push({ tabId, message });
+      sendMessage: async (tabId: number, message: unknown, options?: { frameId?: number }) => {
+        tabMessages.push({
+          tabId,
+          message,
+          ...(options?.frameId !== undefined ? { frameId: options.frameId } : {}),
+        });
+        if (opts.tabMessageHandler) {
+          return opts.tabMessageHandler(tabId, message, options) as never;
+        }
         return undefined as never;
       },
       onRemoved: {
@@ -476,5 +488,122 @@ describe('background.ts MV3 service-worker wiring (PA-215)', () => {
     expect(sw.runtimeMessages).toContainEqual({ type: 'OFFSCREEN_STOP_AUDIO' });
     expect(sw.getOffscreenClosedCount()).toBe(1);
     expect(sw.badges).toContainEqual({ tabId: 11, text: '', color: undefined });
+  });
+
+  it('drops subframe PAGE_DELTA while a region is active, survives SW restart, handles navigation clear, and restores on CLEAR_REGION (PA-217)', async () => {
+    const sw1 = createMockChrome();
+    const started = await sw1.dispatchMessage<{ ok: boolean }>({
+      type: 'START_WATCH',
+      tabId: 11,
+    });
+    expect(started.ok).toBe(true);
+
+    // Subframe cannot forge CONTENT_REGION_SELECTED.
+    const forged = await sw1.dispatchMessage<{ ok: boolean }>(
+      { type: 'CONTENT_REGION_SELECTED', regionLabel: 'div#forged', regionSelector: 'div#forged' },
+      { tab: { id: 11 }, frameId: 1 },
+    );
+    expect(forged.ok).toBe(false);
+
+    // Top frame picks region `section#feed`.
+    const picked = await sw1.dispatchMessage<{ ok: boolean }>(
+      { type: 'CONTENT_REGION_SELECTED', regionLabel: 'section#feed', regionSelector: 'section#feed' },
+      { tab: { id: 11 }, frameId: 0 },
+    );
+    expect(picked.ok).toBe(true);
+    expect(sw1.tabMessages).toContainEqual({
+      tabId: 11,
+      message: { type: 'CONTENT_SET_REGION_STATE', active: true },
+    });
+
+    // Subframe delta (frameId = 1) is dropped in the service worker; top-frame delta (frameId = 0) forwards.
+    const subDropped = await sw1.dispatchMessage<{ ok: boolean; dropped?: boolean }>(deltaMsg(11), {
+      tab: { id: 11 },
+      frameId: 1,
+    });
+    expect(subDropped).toEqual({ ok: false, dropped: true });
+    expect(sw1.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(0);
+
+    const topForwarded = await sw1.dispatchMessage<{ ok: boolean }>(deltaMsg(11), {
+      tab: { id: 11 },
+      frameId: 0,
+    });
+    expect(topForwarded.ok).toBe(true);
+    expect(sw1.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(1);
+
+    // Simulate MV3 service worker restart sharing the same local + session storage.
+    let allowReapply = false;
+    const sw2 = createMockChrome({
+      localStore: sw1.localStore,
+      sessionStore: sw1.sessionStore,
+      tabMessageHandler: (_tabId, message) => {
+        if ((message as ExtensionMessage).type === 'CONTENT_APPLY_REGION') {
+          return { ok: true, applied: allowReapply, regionLabel: 'section#feed' };
+        }
+        return undefined;
+      },
+    });
+
+    // Immediately after restart, subframe delta is STILL dropped.
+    const subDroppedAfterRestart = await sw2.dispatchMessage<{ ok: boolean; dropped?: boolean }>(
+      deltaMsg(11),
+      { tab: { id: 11 }, frameId: 1 },
+    );
+    expect(subDroppedAfterRestart).toEqual({ ok: false, dropped: true });
+    expect(sw2.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(0);
+
+    // Navigate watched tab to a page where `section#feed` does not resolve -> clears region with visible notice.
+    allowReapply = false;
+    await sw2.emitTabUpdated(
+      11,
+      { status: 'complete' },
+      { id: 11, url: 'https://docs.example/other-page', title: 'Other Page' },
+    );
+    expect(sw2.tabMessages).toContainEqual({
+      tabId: 11,
+      frameId: 0,
+      message: {
+        type: 'CONTENT_APPLY_REGION',
+        selector: 'section#feed',
+        regionLabel: 'section#feed',
+      },
+    });
+    expect(sw2.tabMessages).toContainEqual({
+      tabId: 11,
+      message: { type: 'CONTENT_CLEAR_REGION' },
+    });
+    const statusAfterNav = await sw2.dispatchMessage<WatchStatus>({ type: 'GET_STATUS' });
+    expect(statusAfterNav.watchedTabs[0]?.regionActive).toBe(false);
+    expect(statusAfterNav.statusNotice).toContain('section#feed');
+
+    // Subframe delta now forwards again after region was cleared by navigation.
+    const subRestoredAfterNav = await sw2.dispatchMessage<{ ok: boolean }>(deltaMsg(11), {
+      tab: { id: 11 },
+      frameId: 1,
+    });
+    expect(subRestoredAfterNav.ok).toBe(true);
+    expect(sw2.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(1);
+
+    // Re-pick region then explicitly CLEAR_REGION -> restores subframe forwarding.
+    await sw2.dispatchMessage<{ ok: boolean }>(
+      { type: 'CONTENT_REGION_SELECTED', regionLabel: 'section#feed', regionSelector: 'section#feed' },
+      { tab: { id: 11 }, frameId: 0 },
+    );
+    expect(
+      await sw2.dispatchMessage<{ ok: boolean; dropped?: boolean }>(deltaMsg(11), {
+        tab: { id: 11 },
+        frameId: 1,
+      }),
+    ).toEqual({ ok: false, dropped: true });
+
+    const cleared = await sw2.dispatchMessage<{ ok: boolean }>({ type: 'CLEAR_REGION', tabId: 11 });
+    expect(cleared.ok).toBe(true);
+    expect(
+      await sw2.dispatchMessage<{ ok: boolean }>(deltaMsg(11), {
+        tab: { id: 11 },
+        frameId: 1,
+      }),
+    ).toEqual({ ok: true });
+    expect(sw2.fetches.filter((f) => f.url.endsWith('/deltas'))).toHaveLength(2);
   });
 });

@@ -1,4 +1,9 @@
-import { describeRegionElement, DomWatchObserver } from './dom-diff.js';
+import {
+  buildRegionSelector,
+  describeRegionElement,
+  DomWatchObserver,
+  resolveRegionElement,
+} from './dom-diff.js';
 import type { ExtensionMessage } from './messages.js';
 
 /**
@@ -49,10 +54,17 @@ function startWatching(): void {
     emitBaselineFlag: true,
     onDelta: (delta) => {
       const msg: ExtensionMessage = { type: 'PAGE_DELTA', delta };
-      chrome.runtime.sendMessage(msg).catch(() => {
-        // Extension reloaded or service worker unavailable; stop observing cleanly.
-        observer.stop();
-      });
+      chrome.runtime
+        .sendMessage<{ ok?: boolean; dropped?: boolean }>(msg)
+        .then((res) => {
+          if (res?.dropped && !isTopFrame()) {
+            observer.setSuppressed(true);
+          }
+        })
+        .catch(() => {
+          // Extension reloaded or service worker unavailable; stop observing cleanly.
+          observer.stop();
+        });
     },
   });
 
@@ -160,15 +172,17 @@ function startRegionPicker(): void {
     cleanup();
 
     const regionLabel = describeRegionElement(el);
+    const regionSelector = buildRegionSelector(el, document) ?? undefined;
     if (!window.__pocketAgentPageWatchObserver) {
       startWatching();
     }
-    window.__pocketAgentPageWatchObserver?.setRootElement(el, regionLabel);
     const msg: ExtensionMessage = {
       type: 'CONTENT_REGION_SELECTED',
       regionLabel,
+      ...(regionSelector ? { regionSelector } : {}),
     };
     chrome.runtime.sendMessage(msg).catch(() => {});
+    window.__pocketAgentPageWatchObserver?.setRootElement(el, regionLabel);
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
@@ -195,7 +209,7 @@ function stopWatching(): void {
 
 if (!window.__pocketAgentPageWatchListenerRegistered) {
   window.__pocketAgentPageWatchListenerRegistered = true;
-  chrome.runtime.onMessage.addListener((raw) => {
+  chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
     const msg = raw as ExtensionMessage | undefined;
     if (msg?.type === 'CONTENT_STOP_WATCH') {
       stopWatching();
@@ -203,10 +217,40 @@ if (!window.__pocketAgentPageWatchListenerRegistered) {
       window.__pocketAgentPageWatchObserver?.rebaseline();
     } else if (msg?.type === 'CONTENT_START_REGION_PICKER') {
       startRegionPicker();
+    } else if (msg?.type === 'CONTENT_SET_REGION_STATE') {
+      if (!isTopFrame()) {
+        window.__pocketAgentPageWatchObserver?.setSuppressed(msg.active);
+      }
+    } else if (msg?.type === 'CONTENT_APPLY_REGION') {
+      if (!isTopFrame()) {
+        window.__pocketAgentPageWatchObserver?.setSuppressed(true);
+        return;
+      }
+      const el = resolveRegionElement(document, msg.selector);
+      if (!el) {
+        sendResponse({ ok: true, applied: false });
+        return false;
+      }
+      const resolvedLabel = msg.regionLabel?.trim() || describeRegionElement(el);
+      if (!window.__pocketAgentPageWatchObserver) {
+        startWatching();
+      }
+      window.__pocketAgentPageWatchObserver?.setRootElement(el, resolvedLabel);
+      sendResponse({ ok: true, applied: true, regionLabel: resolvedLabel });
+      return false;
     } else if (msg?.type === 'CONTENT_CLEAR_REGION') {
       cancelRegionPicker(false);
       if (isTopFrame()) {
         window.__pocketAgentPageWatchObserver?.setRootElement(null, null);
+      } else {
+        const obs = window.__pocketAgentPageWatchObserver;
+        if (obs) {
+          if (obs.isSuppressed()) {
+            obs.setSuppressed(false);
+          } else {
+            obs.rebaseline();
+          }
+        }
       }
     }
   });

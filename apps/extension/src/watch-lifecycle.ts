@@ -102,7 +102,11 @@ export interface ExtensionRuntimeHost {
   broadcastStatus(status: WatchStatus): void;
   queryActiveTab(explicitTabId?: number): Promise<TabSummary | null>;
   injectContentScript(tabId: number): Promise<void>;
-  sendTabMessage(tabId: number, message: ExtensionMessage): Promise<void>;
+  sendTabMessage<T = unknown>(
+    tabId: number,
+    message: ExtensionMessage,
+    options?: { frameId?: number },
+  ): Promise<T>;
   setBadge(tabId: number, text: string, color?: string): Promise<void>;
   getTabCaptureStreamId(tabId: number): Promise<string>;
   hasOffscreenDocument?(): Promise<boolean>;
@@ -122,6 +126,18 @@ function sortTrackedQuestions(items: readonly PageWatchTrackedQuestion[]): PageW
     });
 }
 
+function isTabRegionActive(tab: WatchedTabSummary | undefined): boolean {
+  if (!tab) return false;
+  return tab.regionActive === true || Boolean(tab.regionLabel);
+}
+
+function sanitizeRegionSelector(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (!clean || clean.length > 256 || /[\r\n\0]/.test(clean)) return null;
+  return clean;
+}
+
 function parsePersistedWatchState(raw: unknown): PersistedWatchState | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -136,11 +152,19 @@ function parsePersistedWatchState(raw: unknown): PersistedWatchState | null {
       if (!item || typeof item !== 'object') continue;
       const t = item as Record<string, unknown>;
       if (typeof t['tabId'] !== 'number' || !Number.isInteger(t['tabId'])) continue;
+      const regionLabel =
+        typeof t['regionLabel'] === 'string' && t['regionLabel'].trim()
+          ? t['regionLabel'].trim().slice(0, 128)
+          : null;
+      const regionActive = t['regionActive'] === true || Boolean(regionLabel);
+      const regionSelector = regionActive ? sanitizeRegionSelector(t['regionSelector']) : null;
       watchedTabs.push({
         tabId: t['tabId'],
         url: typeof t['url'] === 'string' ? t['url'] : null,
         title: typeof t['title'] === 'string' ? t['title'] : null,
-        regionLabel: typeof t['regionLabel'] === 'string' ? t['regionLabel'].slice(0, 128) : null,
+        regionActive,
+        regionLabel,
+        regionSelector,
       });
     }
   }
@@ -216,6 +240,7 @@ export class PageWatchController {
     audioUtteranceCount: 0,
     lastAudioSample: null,
     diagnostics: null,
+    statusNotice: null,
     lastError: null,
   };
 
@@ -298,12 +323,17 @@ export class PageWatchController {
     const payload: PersistedWatchState = {
       watchId: this.status.watchId,
       chatId: this.status.chatId,
-      watchedTabs: this.status.watchedTabs.map((t) => ({
-        tabId: t.tabId,
-        url: t.url,
-        title: t.title,
-        regionLabel: t.regionLabel,
-      })),
+      watchedTabs: this.status.watchedTabs.map((t) => {
+        const regionActive = isTabRegionActive(t);
+        return {
+          tabId: t.tabId,
+          url: t.url,
+          title: t.title,
+          regionActive,
+          regionLabel: regionActive ? t.regionLabel : null,
+          regionSelector: regionActive ? (t.regionSelector ?? null) : null,
+        };
+      }),
       audioTabs: this.status.audioTabs.map((t) => ({
         tabId: t.tabId,
         url: t.url,
@@ -481,7 +511,14 @@ export class PageWatchController {
         this.status.micEnabled);
 
     if (stillActiveCapture) {
-      for (const t of this.status.watchedTabs) badgeTabsToRefresh.add(t.tabId);
+      for (const t of this.status.watchedTabs) {
+        badgeTabsToRefresh.add(t.tabId);
+        if (isTabRegionActive(t)) {
+          await this.host
+            .sendTabMessage(t.tabId, { type: 'CONTENT_SET_REGION_STATE', active: true })
+            .catch(() => {});
+        }
+      }
       for (const t of this.status.audioTabs) badgeTabsToRefresh.add(t.tabId);
     }
 
@@ -590,6 +627,7 @@ export class PageWatchController {
     this.status.trackedQuestions = [];
     this.status.dismissedQuestionCount = 0;
     this.status.diagnostics = null;
+    this.status.statusNotice = null;
     this.status.lastError = reason ?? null;
     this.syncPrimaryTabs();
 
@@ -815,6 +853,7 @@ export class PageWatchController {
       trackedQuestions: this.status.trackedQuestions.map((q) => ({ ...q })),
       dismissedQuestionCount: this.status.dismissedQuestionCount,
       diagnostics: this.status.diagnostics,
+      statusNotice: this.status.statusNotice,
     };
 
     // Populate watchId and watchedTabs BEFORE injecting content.js so an
@@ -829,7 +868,9 @@ export class PageWatchController {
         tabId: tab.id,
         url: tab.url ?? null,
         title: tab.title ?? null,
+        regionActive: false,
         regionLabel: null,
+        regionSelector: null,
       },
     ];
     this.status.regionPickerActive = false;
@@ -839,6 +880,7 @@ export class PageWatchController {
     this.status.trackedQuestions = [];
     this.status.dismissedQuestionCount = 0;
     this.status.diagnostics = null;
+    this.status.statusNotice = null;
     this.status.lastError = null;
     this.syncPrimaryTabs();
 
@@ -857,6 +899,7 @@ export class PageWatchController {
       this.status.trackedQuestions = prevState.trackedQuestions;
       this.status.dismissedQuestionCount = prevState.dismissedQuestionCount;
       this.status.diagnostics = prevState.diagnostics;
+      this.status.statusNotice = prevState.statusNotice;
       this.syncPrimaryTabs();
       if (createdNewWatch && watchId) {
         await this.apiFetch(`/api/page-watch/watches/${encodeURIComponent(watchId)}/stop`, {
@@ -919,7 +962,9 @@ export class PageWatchController {
       tabId: tab.id,
       url: tab.url ?? null,
       title: tab.title ?? null,
+      regionActive: false,
       regionLabel: null,
+      regionSelector: null,
     });
     this.syncPrimaryTabs();
 
@@ -1007,6 +1052,7 @@ export class PageWatchController {
     try {
       await this.host.sendTabMessage(targetTabId, { type: 'CONTENT_START_REGION_PICKER' });
       this.status.regionPickerActive = true;
+      this.status.statusNotice = null;
       this.status.lastError = null;
       this.broadcastStatus();
       return { ok: true, tabId: targetTabId };
@@ -1018,17 +1064,33 @@ export class PageWatchController {
     }
   }
 
-  handleRegionSelected(tabId: number | undefined, regionLabel: string): void {
+  async handleRegionSelected(
+    tabId: number | undefined,
+    regionLabel: string,
+    regionSelector?: string,
+  ): Promise<void> {
+    await this.ensureHydrated();
     const clean = regionLabel.trim().slice(0, 128);
+    const cleanSelector = sanitizeRegionSelector(regionSelector);
     const entry =
-      (tabId !== undefined ? this.status.watchedTabs.find((t) => t.tabId === tabId) : null) ??
-      this.status.watchedTabs[0] ??
-      null;
+      tabId !== undefined
+        ? (this.status.watchedTabs.find((t) => t.tabId === tabId) ?? null)
+        : (this.status.watchedTabs[0] ?? null);
     if (entry) {
-      entry.regionLabel = clean || null;
+      entry.regionActive = true;
+      entry.regionLabel = clean || 'region';
+      entry.regionSelector = cleanSelector;
     }
     this.status.regionPickerActive = false;
-    void this.persistWatchState();
+    this.status.statusNotice = null;
+    await this.persistWatchState();
+    if (entry) {
+      // Layer (a): broadcast region-active state to all frames of this tab so
+      // subframe observers stop emitting while the picked region is active.
+      await this.host
+        .sendTabMessage(entry.tabId, { type: 'CONTENT_SET_REGION_STATE', active: true })
+        .catch(() => {});
+    }
     this.broadcastStatus();
   }
 
@@ -1045,19 +1107,32 @@ export class PageWatchController {
     let targetTabId = tabId;
     if (targetTabId === undefined) {
       const active = await this.host.queryActiveTab().catch(() => null);
-      if (active?.id !== undefined && this.status.watchedTabs.some((t) => t.tabId === active.id)) {
-        targetTabId = active.id;
+      const activeWatched =
+        active?.id !== undefined
+          ? this.status.watchedTabs.find((t) => t.tabId === active.id)
+          : undefined;
+      if (activeWatched && isTabRegionActive(activeWatched)) {
+        targetTabId = activeWatched.tabId;
       } else {
-        targetTabId = this.status.watchedTabs[0]!.tabId;
+        const firstRegionTab = this.status.watchedTabs.find((t) => isTabRegionActive(t));
+        targetTabId = firstRegionTab?.tabId ?? activeWatched?.tabId ?? this.status.watchedTabs[0]!.tabId;
       }
     }
     const entry = this.status.watchedTabs.find((t) => t.tabId === targetTabId);
     if (!entry) return { ok: false, error: 'Tab is not being watched.' };
 
-    await this.host.sendTabMessage(targetTabId, { type: 'CONTENT_CLEAR_REGION' }).catch(() => {});
+    // Clear and persist region state BEFORE broadcasting CONTENT_CLEAR_REGION so
+    // restored subframe baseline deltas are not dropped by Layer (b).
+    entry.regionActive = false;
     entry.regionLabel = null;
+    entry.regionSelector = null;
     this.status.regionPickerActive = false;
+    this.status.statusNotice = null;
+    if (this.status.diagnostics?.regionLabel) {
+      this.status.diagnostics = { ...this.status.diagnostics, regionLabel: undefined };
+    }
     await this.persistWatchState();
+    await this.host.sendTabMessage(targetTabId, { type: 'CONTENT_CLEAR_REGION' }).catch(() => {});
     this.broadcastStatus();
     return { ok: true };
   }
@@ -1297,6 +1372,7 @@ export class PageWatchController {
     this.status.watchId = null;
     this.status.regionPickerActive = false;
     this.status.diagnostics = null;
+    this.status.statusNotice = null;
     this.syncPrimaryTabs();
     await this.clearPersistedWatchState();
 
@@ -1309,7 +1385,11 @@ export class PageWatchController {
     return { ok: true };
   }
 
-  async forwardPageDelta(delta: PageDelta, senderTabId?: number): Promise<{ ok: boolean }> {
+  async forwardPageDelta(
+    delta: PageDelta,
+    senderTabId?: number,
+    senderFrameId?: number,
+  ): Promise<{ ok: boolean; dropped?: boolean }> {
     await this.ensureHydrated();
     const targetTabId = senderTabId ?? (delta.tabId > 0 ? delta.tabId : undefined);
     const watched =
@@ -1328,6 +1408,17 @@ export class PageWatchController {
       return { ok: false };
     }
 
+    const isSubframe = typeof senderFrameId === 'number' && senderFrameId > 0;
+    if (isSubframe && watched && isTabRegionActive(watched)) {
+      // Layer (b) defense-in-depth: drop subframe deltas while a region-limited
+      // watch is active on this tab, and re-broadcast suppression so any subframe
+      // that missed the initial message stops observing immediately.
+      await this.host
+        .sendTabMessage(watched.tabId, { type: 'CONTENT_SET_REGION_STATE', active: true })
+        .catch(() => {});
+      return { ok: false, dropped: true };
+    }
+
     this.status.deltaCount++;
     this.status.lastDeltaBytes = delta.diagnostics?.deltaBytes ?? 0;
     if (delta.diagnostics) {
@@ -1338,11 +1429,12 @@ export class PageWatchController {
         regionLabel: delta.diagnostics.regionLabel,
       };
     }
-    if (watched) {
+    if (watched && !isSubframe) {
       if (delta.url) watched.url = delta.url;
       if (delta.title) watched.title = delta.title;
-      if (delta.diagnostics?.regionLabel !== undefined) {
-        watched.regionLabel = delta.diagnostics.regionLabel ?? null;
+      if (delta.diagnostics?.regionLabel) {
+        watched.regionActive = true;
+        watched.regionLabel = delta.diagnostics.regionLabel.slice(0, 128);
       }
     }
     await this.persistWatchState();
@@ -1743,6 +1835,9 @@ export class PageWatchController {
     }
 
     const watchIdBeforeInject = this.status.watchId;
+    const hadActiveRegion = Boolean(watched && isTabRegionActive(watched));
+    const savedRegionSelector = watched?.regionSelector ?? null;
+    const savedRegionLabel = watched?.regionLabel ?? null;
     try {
       await this.host.injectContentScript(tabId);
     } catch (err) {
@@ -1776,7 +1871,67 @@ export class PageWatchController {
       return { action: 'ignored' };
     }
 
-    await this.host.sendTabMessage(tabId, { type: 'CONTENT_REBASELINE' }).catch(() => {});
+    if (hadActiveRegion) {
+      // PA-217: Never silently widen a region-limited watch to the whole page
+      // after navigation. Re-resolve the structural selector in the top frame;
+      // if it still matches uniquely, keep subframes suppressed; otherwise clear
+      // the region, restore subframes cleanly, and surface a visible notice.
+      let reapplied = false;
+      let resolvedLabel = savedRegionLabel;
+      if (savedRegionSelector) {
+        const applyRes = await this.host
+          .sendTabMessage<{ ok?: boolean; applied?: boolean; regionLabel?: string } | undefined>(
+            tabId,
+            {
+              type: 'CONTENT_APPLY_REGION',
+              selector: savedRegionSelector,
+              regionLabel: savedRegionLabel ?? savedRegionSelector,
+            },
+            { frameId: 0 },
+          )
+          .catch(() => null);
+        if (applyRes?.applied === true) {
+          reapplied = true;
+          if (typeof applyRes.regionLabel === 'string' && applyRes.regionLabel.trim()) {
+            resolvedLabel = applyRes.regionLabel.trim().slice(0, 128);
+          }
+        }
+      }
+
+      const stillActiveAfterApply =
+        this.status.watchId === watchIdBeforeInject &&
+        this.status.watchedTabs.some((t) => t.tabId === tabId);
+      if (!stillActiveAfterApply) {
+        await this.host.sendTabMessage(tabId, { type: 'CONTENT_STOP_WATCH' }).catch(() => {});
+        await this.updateTabBadge(tabId);
+        return { action: 'ignored' };
+      }
+
+      const currentWatched = this.status.watchedTabs.find((t) => t.tabId === tabId);
+      if (reapplied && currentWatched) {
+        currentWatched.regionActive = true;
+        currentWatched.regionLabel = resolvedLabel ?? savedRegionSelector ?? 'region';
+        currentWatched.regionSelector = savedRegionSelector;
+        await this.host
+          .sendTabMessage(tabId, { type: 'CONTENT_SET_REGION_STATE', active: true })
+          .catch(() => {});
+      } else {
+        if (currentWatched) {
+          currentWatched.regionActive = false;
+          currentWatched.regionLabel = null;
+          currentWatched.regionSelector = null;
+        }
+        if (this.status.diagnostics?.regionLabel) {
+          this.status.diagnostics = { ...this.status.diagnostics, regionLabel: undefined };
+        }
+        const labelPart = savedRegionLabel ? ` "${savedRegionLabel}"` : '';
+        this.status.statusNotice = `Picked region${labelPart} was not found on Tab #${tabId} after navigation — cleared region and resumed full-page watch.`;
+        await this.persistWatchState();
+        await this.host.sendTabMessage(tabId, { type: 'CONTENT_CLEAR_REGION' }).catch(() => {});
+      }
+    } else {
+      await this.host.sendTabMessage(tabId, { type: 'CONTENT_REBASELINE' }).catch(() => {});
+    }
     // Chrome resets per-tab action badges on cross-document navigation; restore ON/REC.
     await this.updateTabBadge(tabId);
     this.syncPrimaryTabs();

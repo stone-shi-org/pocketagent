@@ -132,8 +132,15 @@ export function registerBackgroundServiceWorker(
         return null;
       }
     },
-    sendTabMessage: async (tabId, message) => {
-      await chromeApi.tabs.sendMessage(tabId, message);
+    sendTabMessage: async <T = unknown>(
+      tabId: number,
+      message: ExtensionMessage,
+      options?: { frameId?: number },
+    ): Promise<T> => {
+      if (options?.frameId !== undefined) {
+        return chromeApi.tabs.sendMessage<T>(tabId, message, { frameId: options.frameId });
+      }
+      return chromeApi.tabs.sendMessage<T>(tabId, message);
     },
     setBadge: async (tabId, text, color) => {
       if (color) {
@@ -232,9 +239,14 @@ export function registerBackgroundServiceWorker(
         void controller.clearRegion(msg.tabId).then(sendResponse);
         return true;
       case 'CONTENT_REGION_SELECTED':
-        controller.handleRegionSelected(sender.tab?.id ?? msg.tabId, msg.regionLabel);
-        sendResponse({ ok: true });
-        return false;
+        if (typeof sender.frameId === 'number' && sender.frameId > 0) {
+          sendResponse({ ok: false });
+          return false;
+        }
+        void controller
+          .handleRegionSelected(sender.tab?.id ?? msg.tabId, msg.regionLabel, msg.regionSelector)
+          .then(() => sendResponse({ ok: true }));
+        return true;
       case 'CONTENT_REGION_CANCELLED':
         controller.handleRegionCancelled();
         sendResponse({ ok: true });
@@ -290,7 +302,7 @@ export function registerBackgroundServiceWorker(
           sendResponse({ ok: false });
           return;
         }
-        void controller.forwardPageDelta(parsed.data, sender.tab?.id).then(sendResponse);
+        void controller.forwardPageDelta(parsed.data, sender.tab?.id, sender.frameId).then(sendResponse);
         return true;
       }
       case 'START_TAB_AUDIO':

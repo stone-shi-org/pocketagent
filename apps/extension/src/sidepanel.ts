@@ -79,6 +79,7 @@ let currentStatus: WatchStatus = {
   audioUtteranceCount: 0,
   lastAudioSample: null,
   diagnostics: null,
+  statusNotice: null,
   lastError: null,
 };
 
@@ -254,7 +255,8 @@ function renderCaptureIndicator(next: WatchStatus): void {
     const labelSpan = document.createElement('span');
     labelSpan.className = 'source-pill-text';
     const base = `DOM: ${describeTab(tab.tabId, tab.title, tab.url)}`;
-    labelSpan.textContent = tab.regionLabel ? `${base} [${tab.regionLabel}]` : base;
+    const regionBadge = tab.regionLabel ?? (tab.regionActive ? 'region' : null);
+    labelSpan.textContent = regionBadge ? `${base} [${regionBadge}]` : base;
     pill.appendChild(labelSpan);
 
     const removeBtn = document.createElement('button');
@@ -396,7 +398,7 @@ function renderStatus(next: WatchStatus): void {
   const watching = watchedTabs.length > 0 || next.watchingTabId !== null;
   const tabAudioOn = audioTabs.length > 0 || next.audioTabId !== null;
   const micOn = next.micEnabled;
-  const hasAnyRegion = watchedTabs.some((t) => Boolean(t.regionLabel));
+  const hasAnyRegion = watchedTabs.some((t) => Boolean(t.regionActive || t.regionLabel));
 
   watchBtn.textContent = watching ? 'Stop Watch' : 'Watch Tab';
   watchBtn.classList.toggle('active', watching);
@@ -460,7 +462,9 @@ function renderStatus(next: WatchStatus): void {
 
   showError(next.lastError);
 
-  if (next.diagnostics?.canvasDetected) {
+  if (next.statusNotice) {
+    showWarning(next.statusNotice);
+  } else if (next.diagnostics?.canvasDetected) {
     showWarning('Canvas-rendered page detected — use Tab Audio for spoken content.');
   } else if (next.diagnostics?.virtualizedDetected) {
     showWarning('Virtualized editor detected — only visible lines are watched.');

@@ -390,6 +390,14 @@ async function startTestPageServer() {
 <html lang="en">
   <body>
     <div id="iframe-notes"><p data-message-id="iframe-0">Shared whiteboard ready.</p></div>
+    <script>
+      window.addIframeNote = function (id, text) {
+        const p = document.createElement('p');
+        p.setAttribute('data-message-id', id);
+        p.textContent = text;
+        document.getElementById('iframe-notes').appendChild(p);
+      };
+    </script>
   </body>
 </html>`;
 
@@ -820,10 +828,27 @@ async function main() {
     await targetPage.evaluate(() => {
       window.addOutsideNote('out-1', 'Should an outside sidebar question be ignored?');
     });
-    await new Promise((r) => setTimeout(r, 700));
+    // PA-217: Also mutate inside `<iframe id="subframe">` (outside `#feed`) -> subframe
+    // observer must be suppressed and ZERO iframe text may leave the tab or reach the server!
+    const iframeSentinel = 'IFRAME_OUTSIDE_REGION_SECRET_991';
+    const subFrame = targetPage.frames().find((f) => f.url().endsWith('/frame'));
+    assert(subFrame, 'Expected /frame subframe on test page');
+    await subFrame.evaluate((sentinel) => {
+      window.addIframeNote('iframe-secret-1', `${sentinel}: Should iframe text outside the picked region leak?`);
+    }, iframeSentinel);
+    await new Promise((r) => setTimeout(r, 750));
     assert(
       fakeLlm.receivedBodies.length === llmBeforeOutside,
-      `Mutation outside picked region triggered unexpected LLM calls (${fakeLlm.receivedBodies.length - llmBeforeOutside})`,
+      `Mutation outside picked region (or in iframe) triggered unexpected LLM calls (${fakeLlm.receivedBodies.length - llmBeforeOutside})`,
+    );
+    const chatAfterOutsideRes = await fetch(`${serverBase}/api/planner/chats/${encodeURIComponent(chatId)}`, {
+      headers: { cookie: cookieHeader },
+    });
+    assert(chatAfterOutsideRes.ok, `Failed to inspect watch chat after iframe mutation (${chatAfterOutsideRes.status})`);
+    const chatAfterOutsideJson = await chatAfterOutsideRes.text();
+    assert(
+      !chatAfterOutsideJson.includes(iframeSentinel),
+      'Iframe text outside picked region leaked into watch chat on the server!',
     );
 
     // Mutate INSIDE `#feed` -> triggers region-scoped delta & answer!
@@ -844,7 +869,9 @@ async function main() {
       .locator('details.page-delta-card[data-page-delta-region="section#feed"]')
       .count();
     assert(regionCards >= 1, 'Expected region-scoped page_delta card (section#feed)');
-    console.log('   Verified click-to-pick region-limited watch (outside ignored, inside #feed answered).');
+    console.log(
+      '   Verified click-to-pick region-limited watch (outside DOM & iframe suppressed, inside #feed answered).',
+    );
 
     // Manual "Answer this" selection bypasses Stage-1 extraction (adds exactly 1 LLM call)
     const llmBeforeManual = fakeLlm.receivedBodies.length;
@@ -1228,8 +1255,9 @@ async function main() {
       '4111-1111-1111-9999',
       'ACTIVE_DRAFT_SECRET_777',
       'PASSWORD_SECRET_888',
+      'IFRAME_OUTSIDE_REGION_SECRET_991',
     ]) {
-      assert(!llmDump.includes(secret), `Redacted secret leaked to LLM: ${secret}`);
+      assert(!llmDump.includes(secret), `Redacted/suppressed secret leaked to LLM: ${secret}`);
     }
     const logDump = logLines.join('\n');
     assert(!logDump.includes('consistent hashing'), 'Page question text leaked into server logs!');
@@ -1238,6 +1266,7 @@ async function main() {
     assert(!logDump.includes('MVCC'), 'Tab 2 page text leaked into server logs!');
     assert(!logDump.includes('bloom filter'), 'Region-limited page text leaked into server logs!');
     assert(!logDump.includes('two-phase commit'), 'Manual selection text leaked into server logs!');
+    assert(!logDump.includes('IFRAME_OUTSIDE_REGION_SECRET_991'), 'Suppressed iframe text leaked into server logs!');
     console.log('   Verified browser redaction and zero page/speech/manual text or audio in server logs.');
 
     // Step 9: Teardown checks — Stop Watch, Tab Close, and Token Revocation each end capture!

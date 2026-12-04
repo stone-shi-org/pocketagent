@@ -18,7 +18,11 @@ export interface WatchedTabSummary {
   tabId: number;
   url: string | null;
   title: string | null;
+  /** True while a region-limited watch is active on this tab (subframes are suppressed). */
+  regionActive?: boolean;
   regionLabel: string | null;
+  /** Safe structural CSS selector (never page text) for re-applying region after navigation. */
+  regionSelector?: string | null;
 }
 
 export interface AudioTabSummary {
@@ -59,6 +63,8 @@ export interface WatchStatus {
   audioUtteranceCount: number;
   lastAudioSample: TabAudioLatencySample | null;
   diagnostics: WatchDiagnostics | null;
+  /** Non-error informational status banner (e.g. region cleared after navigation). */
+  statusNotice?: string | null;
   lastError: string | null;
 }
 
@@ -97,7 +103,9 @@ export type ExtensionMessage =
   | { type: 'CONTENT_REBASELINE' }
   | { type: 'CONTENT_START_REGION_PICKER' }
   | { type: 'CONTENT_CLEAR_REGION' }
-  | { type: 'CONTENT_REGION_SELECTED'; tabId?: number; regionLabel: string }
+  | { type: 'CONTENT_SET_REGION_STATE'; active: boolean }
+  | { type: 'CONTENT_APPLY_REGION'; selector: string; regionLabel: string }
+  | { type: 'CONTENT_REGION_SELECTED'; tabId?: number; regionLabel: string; regionSelector?: string }
   | { type: 'CONTENT_REGION_CANCELLED' }
   | { type: 'PAGE_DELTA'; delta: PageDelta }
   | {
