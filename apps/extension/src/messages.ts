@@ -125,6 +125,7 @@ export type ExtensionMessage =
   | { type: 'OFFSCREEN_STOP_TAB_AUDIO'; tabId: number }
   | { type: 'OFFSCREEN_SET_MIC'; enabled: boolean; hangoverMs?: number }
   | { type: 'OFFSCREEN_STOP_AUDIO' }
+  | { type: 'OFFSCREEN_GET_STATE' }
   | ({ type: 'OFFSCREEN_AUDIO_UTTERANCE' } & OffscreenAudioUtterancePayload)
   | { type: 'OFFSCREEN_TRACK_ENDED'; source: 'tab-audio' | 'mic'; tabId?: number }
   | { type: 'AUDIO_METRIC'; sample: TabAudioLatencySample }

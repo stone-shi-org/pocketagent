@@ -10,8 +10,10 @@ interface MockChromeHarness {
   sessionStore: Map<string, unknown>;
   executeScriptCalls: Array<{ tabId: number; allFrames?: boolean; files?: string[] }>;
   tabMessages: Array<{ tabId: number; message: unknown }>;
+  runtimeMessages: unknown[];
   badges: Array<{ tabId?: number; text: string; color?: string }>;
   fetches: Array<{ url: string; method: string }>;
+  getOffscreenClosedCount(): number;
   dispatchMessage<T = unknown>(
     message: ExtensionMessage,
     sender?: chrome.runtime.MessageSender,
@@ -23,6 +25,7 @@ interface MockChromeHarness {
   ): Promise<void>;
   emitTabRemoved(tabId: number): Promise<void>;
   setRejectExecuteScript(fn: ((tabId: number) => Error | null) | null): void;
+  flushMicrotasks(): Promise<void>;
 }
 
 function makeStorageArea(map: Map<string, unknown>): chrome.storage.StorageArea {
@@ -49,6 +52,8 @@ function createMockChrome(opts: {
   localStore?: Map<string, unknown>;
   sessionStore?: Map<string, unknown>;
   tabs?: chrome.tabs.Tab[];
+  hasOffscreenDocument?: boolean;
+  runtimeMessageHandler?: (message: unknown) => unknown;
 } = {}): MockChromeHarness {
   const localStore =
     opts.localStore ??
@@ -65,9 +70,12 @@ function createMockChrome(opts: {
 
   const executeScriptCalls: MockChromeHarness['executeScriptCalls'] = [];
   const tabMessages: MockChromeHarness['tabMessages'] = [];
+  const runtimeMessages: unknown[] = [];
   const badges: MockChromeHarness['badges'] = [];
   const fetches: MockChromeHarness['fetches'] = [];
   let rejectExecuteScript: ((tabId: number) => Error | null) | null = null;
+  let offscreenAlive = opts.hasOffscreenDocument === true;
+  let offscreenClosedCount = 0;
 
   const messageListeners: Array<
     (
@@ -120,6 +128,32 @@ function createMockChrome(opts: {
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
+    if (url.includes('/audio') && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          watchId: 'watch-bg-1',
+          source: 'tab-audio',
+          speaker: 'other',
+          verdict: 'send',
+          reason: 'passed',
+          ingested: true,
+          transcribeMs: 12,
+          delta: {
+            ok: true,
+            watchId: 'watch-bg-1',
+            chatId: 'chat-bg-1',
+            baseline: false,
+            extractedCount: 0,
+            dispatchedCount: 0,
+            deduplicatedCount: 0,
+            questions: [],
+            mode: 'single-call',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
     return new Response(JSON.stringify({ ok: true }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -132,9 +166,24 @@ function createMockChrome(opts: {
       id: 'abcdefghijklmnopabcdefghijklmnop',
       lastError: undefined,
       getURL: (p: string) => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${p}`,
-      sendMessage: async () => ({ ok: true }),
-      getContexts: async () => [],
+      sendMessage: async (message: unknown) => {
+        runtimeMessages.push(message);
+        if (opts.runtimeMessageHandler) {
+          return opts.runtimeMessageHandler(message);
+        }
+        return { ok: true };
+      },
+      getContexts: async () =>
+        offscreenAlive
+          ? [
+              {
+                contextType: 'OFFSCREEN_DOCUMENT',
+                documentUrl: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/offscreen.html',
+              },
+            ]
+          : [],
       onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
       onMessage: {
         addListener: (
           cb: (
@@ -210,8 +259,13 @@ function createMockChrome(opts: {
       getMediaStreamId: async () => 'stream-1',
     },
     offscreen: {
-      createDocument: async () => {},
-      closeDocument: async () => {},
+      createDocument: async () => {
+        offscreenAlive = true;
+      },
+      closeDocument: async () => {
+        offscreenAlive = false;
+        offscreenClosedCount++;
+      },
     },
     storage: {
       local: makeStorageArea(localStore),
@@ -222,9 +276,10 @@ function createMockChrome(opts: {
   registerBackgroundServiceWorker(chromeApi, mockFetch);
 
   const flushMicrotasks = async () => {
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 20; i++) {
       await Promise.resolve();
     }
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
   };
 
   return {
@@ -233,11 +288,14 @@ function createMockChrome(opts: {
     sessionStore,
     executeScriptCalls,
     tabMessages,
+    runtimeMessages,
     badges,
     fetches,
+    getOffscreenClosedCount: () => offscreenClosedCount,
     setRejectExecuteScript: (fn) => {
       rejectExecuteScript = fn;
     },
+    flushMicrotasks,
     dispatchMessage: <T = unknown>(message: ExtensionMessage, sender: chrome.runtime.MessageSender = {}) =>
       new Promise<T>((resolve) => {
         for (const listener of messageListeners) {
@@ -334,5 +392,89 @@ describe('background.ts MV3 service-worker wiring (PA-215)', () => {
     expect(res.ok).toBe(false);
     expect(sw.tabMessages).toEqual([{ tabId: 11, message: { type: 'CONTENT_STOP_WATCH' } }]);
     expect(sw.badges).toEqual([{ tabId: 11, text: '', color: undefined }]);
+  });
+
+  it('reconciles orphaned offscreen document on service-worker startup when no watch is persisted', async () => {
+    const sw = createMockChrome({ hasOffscreenDocument: true });
+    await sw.flushMicrotasks();
+
+    expect(sw.runtimeMessages).toContainEqual({ type: 'OFFSCREEN_STOP_AUDIO' });
+    expect(sw.getOffscreenClosedCount()).toBe(1);
+  });
+
+  it('reconciles active audio+mic state on service-worker startup, restores REC badge, and uploads utterances', async () => {
+    const sw1 = createMockChrome({
+      runtimeMessageHandler: (msg) => {
+        const m = msg as ExtensionMessage;
+        if (m.type === 'OFFSCREEN_START_AUDIO') {
+          return { ok: true, micEnabled: m.includeMic === true };
+        }
+        return { ok: true };
+      },
+    });
+    const started = await sw1.dispatchMessage<{ ok: boolean }>({
+      type: 'START_TAB_AUDIO',
+      tabId: 11,
+      includeMic: true,
+    });
+    expect(started.ok).toBe(true);
+
+    // Simulate MV3 service worker restart while the offscreen document stays alive.
+    const sw2 = createMockChrome({
+      localStore: sw1.localStore,
+      sessionStore: sw1.sessionStore,
+      hasOffscreenDocument: true,
+      runtimeMessageHandler: (msg) => {
+        const m = msg as ExtensionMessage;
+        if (m.type === 'OFFSCREEN_GET_STATE') {
+          return { ok: true, activeTabIds: [11], micEnabled: true };
+        }
+        return { ok: true };
+      },
+    });
+    await sw2.flushMicrotasks();
+
+    expect(sw2.getOffscreenClosedCount()).toBe(0);
+    expect(sw2.badges).toContainEqual({ tabId: 11, text: 'REC', color: '#dc2626' });
+    const statusBroadcast = sw2.runtimeMessages.find(
+      (m) => typeof m === 'object' && m !== null && (m as ExtensionMessage).type === 'STATUS_UPDATED',
+    ) as Extract<ExtensionMessage, { type: 'STATUS_UPDATED' }> | undefined;
+    expect(statusBroadcast?.status.audioTabId).toBe(11);
+    expect(statusBroadcast?.status.micEnabled).toBe(true);
+
+    const utteranceRes = await sw2.dispatchMessage<{ ok: boolean }>({
+      type: 'OFFSCREEN_AUDIO_UTTERANCE',
+      source: 'tab-audio',
+      speaker: 'other',
+      tabId: 11,
+      audioBase64: 'AAAA',
+      pcmBytes: 3200,
+      durationMs: 1000,
+      voicedMs: 800,
+      speechEndedAtMs: Date.now() - 50,
+    });
+    expect(utteranceRes.ok).toBe(true);
+    expect(sw2.fetches.some((f) => f.url.endsWith('/api/page-watch/watch-bg-1/audio'))).toBe(true);
+  });
+
+  it('tears down stale offscreen capture and clears badge when OFFSCREEN_AUDIO_UTTERANCE arrives with no watch', async () => {
+    const sw = createMockChrome();
+    await sw.flushMicrotasks();
+
+    const res = await sw.dispatchMessage<{ ok: boolean; stopCapture?: boolean }>({
+      type: 'OFFSCREEN_AUDIO_UTTERANCE',
+      source: 'tab-audio',
+      speaker: 'other',
+      tabId: 11,
+      audioBase64: 'AAAA',
+      pcmBytes: 3200,
+      durationMs: 1000,
+      voicedMs: 800,
+      speechEndedAtMs: Date.now() - 50,
+    });
+    expect(res).toEqual({ ok: false, stopCapture: true });
+    expect(sw.runtimeMessages).toContainEqual({ type: 'OFFSCREEN_STOP_AUDIO' });
+    expect(sw.getOffscreenClosedCount()).toBe(1);
+    expect(sw.badges).toContainEqual({ tabId: 11, text: '', color: undefined });
   });
 });

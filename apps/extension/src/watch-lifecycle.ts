@@ -105,6 +105,7 @@ export interface ExtensionRuntimeHost {
   sendTabMessage(tabId: number, message: ExtensionMessage): Promise<void>;
   setBadge(tabId: number, text: string, color?: string): Promise<void>;
   getTabCaptureStreamId(tabId: number): Promise<string>;
+  hasOffscreenDocument?(): Promise<boolean>;
   ensureOffscreenDocument(): Promise<void>;
   closeOffscreenDocument(): Promise<void>;
   sendOffscreenMessage<T = unknown>(message: ExtensionMessage): Promise<T>;
@@ -333,6 +334,167 @@ export class PageWatchController {
     await this.hydratePromise;
   }
 
+  async reconcileCaptureState(): Promise<void> {
+    const wasHydrated = this.hydrated;
+    await this.ensureHydrated();
+    if (wasHydrated) {
+      await this.reconcileCaptureStateInternal();
+    }
+  }
+
+  private async reconcileCaptureStateInternal(
+    extraClearedBadgeTabIds?: ReadonlySet<number>,
+  ): Promise<void> {
+    if (extraClearedBadgeTabIds && extraClearedBadgeTabIds.size > 0) {
+      for (const tabId of extraClearedBadgeTabIds) {
+        await this.host.setBadge(tabId, '').catch(() => {});
+      }
+    }
+
+    const hasActiveWatch = Boolean(this.status.watchId && this.paxToken);
+    let stateMutated = false;
+    const badgeTabsToRefresh = new Set<number>();
+
+    // Never allow persisted watch/audio/mic flags to survive without both an active watch and token.
+    if (
+      !hasActiveWatch &&
+      (this.status.watchedTabs.length > 0 || this.status.audioTabs.length > 0 || this.status.micEnabled)
+    ) {
+      for (const t of this.status.watchedTabs) badgeTabsToRefresh.add(t.tabId);
+      for (const t of this.status.audioTabs) badgeTabsToRefresh.add(t.tabId);
+      this.status.watchedTabs = [];
+      this.status.audioTabs = [];
+      this.status.micEnabled = false;
+      this.syncPrimaryTabs();
+      await this.clearPersistedWatchState();
+      stateMutated = true;
+    }
+
+    const expectsAudio =
+      hasActiveWatch && (this.status.audioTabs.length > 0 || this.status.micEnabled);
+    const hasDomWatch = hasActiveWatch && this.status.watchedTabs.length > 0;
+
+    const hasOffscreenCheck = typeof this.host.hasOffscreenDocument === 'function';
+    const offscreenExists = hasOffscreenCheck
+      ? await this.host.hasOffscreenDocument!().catch(() => false)
+      : null;
+
+    if (!expectsAudio) {
+      if (offscreenExists === true) {
+        // Persisted state says no audio capture is active, yet an offscreen
+        // document exists (e.g. orphaned across a service-worker restart).
+        // Stop and close it immediately so capture never runs without an indicator.
+        await this.host.sendOffscreenMessage({ type: 'OFFSCREEN_STOP_AUDIO' }).catch(() => {});
+        await this.host.closeOffscreenDocument().catch(() => {});
+        stateMutated = true;
+      }
+    } else if (offscreenExists === false) {
+      // Persisted state claims audio/mic capture is active, but the offscreen
+      // document is gone. Clear stale audio state so badges and side-panel UI
+      // match reality.
+      for (const t of this.status.audioTabs) badgeTabsToRefresh.add(t.tabId);
+      for (const t of this.status.watchedTabs) badgeTabsToRefresh.add(t.tabId);
+      this.status.audioTabs = [];
+      this.status.micEnabled = false;
+      if (this.status.watchedTabs.length === 0) {
+        this.status.watchId = null;
+        this.status.regionPickerActive = false;
+        this.status.diagnostics = null;
+        this.syncPrimaryTabs();
+        await this.clearPersistedWatchState();
+      } else {
+        this.syncPrimaryTabs();
+        await this.persistWatchState();
+      }
+      stateMutated = true;
+    } else if (offscreenExists === true) {
+      // Verify live offscreen capture channels when the offscreen document
+      // answers OFFSCREEN_GET_STATE so unindicated sources are stopped and dead
+      // channels are pruned.
+      const offscreenState = await this.host
+        .sendOffscreenMessage<{ ok?: boolean; activeTabIds?: number[]; micEnabled?: boolean }>({
+          type: 'OFFSCREEN_GET_STATE',
+        })
+        .catch(() => null);
+
+      if (
+        offscreenState?.ok === true &&
+        Array.isArray(offscreenState.activeTabIds) &&
+        typeof offscreenState.micEnabled === 'boolean'
+      ) {
+        const liveTabIds = new Set<number>(offscreenState.activeTabIds);
+        const persistedAudioIds = new Set<number>(this.status.audioTabs.map((t) => t.tabId));
+
+        for (const liveTabId of liveTabIds) {
+          if (!persistedAudioIds.has(liveTabId)) {
+            await this.host
+              .sendOffscreenMessage({ type: 'OFFSCREEN_STOP_TAB_AUDIO', tabId: liveTabId })
+              .catch(() => {});
+            badgeTabsToRefresh.add(liveTabId);
+          }
+        }
+        if (offscreenState.micEnabled && !this.status.micEnabled) {
+          await this.host
+            .sendOffscreenMessage({ type: 'OFFSCREEN_SET_MIC', enabled: false })
+            .catch(() => {});
+        }
+
+        const remainingAudioTabs = this.status.audioTabs.filter((t) => liveTabIds.has(t.tabId));
+        if (remainingAudioTabs.length !== this.status.audioTabs.length) {
+          for (const t of this.status.audioTabs) {
+            if (!liveTabIds.has(t.tabId)) badgeTabsToRefresh.add(t.tabId);
+          }
+          this.status.audioTabs = remainingAudioTabs;
+          stateMutated = true;
+        }
+        if (this.status.micEnabled && !offscreenState.micEnabled) {
+          this.status.micEnabled = false;
+          for (const t of this.status.watchedTabs) badgeTabsToRefresh.add(t.tabId);
+          stateMutated = true;
+        }
+
+        if (this.status.audioTabs.length === 0 && !this.status.micEnabled) {
+          await this.host.sendOffscreenMessage({ type: 'OFFSCREEN_STOP_AUDIO' }).catch(() => {});
+          await this.host.closeOffscreenDocument().catch(() => {});
+          if (this.status.watchedTabs.length === 0) {
+            this.status.watchId = null;
+            this.status.regionPickerActive = false;
+            this.status.diagnostics = null;
+            this.syncPrimaryTabs();
+            await this.clearPersistedWatchState();
+          } else {
+            this.syncPrimaryTabs();
+            await this.persistWatchState();
+          }
+          stateMutated = true;
+        } else if (stateMutated) {
+          this.syncPrimaryTabs();
+          await this.persistWatchState();
+        }
+      }
+    }
+
+    const stillActiveCapture =
+      Boolean(this.status.watchId && this.paxToken) &&
+      (this.status.watchedTabs.length > 0 ||
+        this.status.audioTabs.length > 0 ||
+        this.status.micEnabled);
+
+    if (stillActiveCapture) {
+      for (const t of this.status.watchedTabs) badgeTabsToRefresh.add(t.tabId);
+      for (const t of this.status.audioTabs) badgeTabsToRefresh.add(t.tabId);
+    }
+
+    for (const tabId of badgeTabsToRefresh) {
+      await this.updateTabBadge(tabId);
+    }
+
+    if (stillActiveCapture || stateMutated || hasDomWatch) {
+      this.syncPrimaryTabs();
+      this.broadcastStatus();
+    }
+  }
+
   private async hydrateInternal(): Promise<void> {
     try {
       const stored = await this.host.storageGet(STORAGE_KEYS);
@@ -356,6 +518,7 @@ export class PageWatchController {
       // Storage unavailable in isolated contexts
     }
 
+    const clearedUnpairedTabIds = new Set<number>();
     try {
       const sessionStored = await this.sessionStorageGet([WATCH_SESSION_STORAGE_KEY]);
       const persisted = parsePersistedWatchState(sessionStored[WATCH_SESSION_STORAGE_KEY]);
@@ -373,11 +536,15 @@ export class PageWatchController {
         this.audioSeq = persisted.audioSeq;
         this.syncPrimaryTabs();
       } else if (persisted && !this.paxToken) {
+        for (const t of persisted.watchedTabs) clearedUnpairedTabIds.add(t.tabId);
+        for (const t of persisted.audioTabs) clearedUnpairedTabIds.add(t.tabId);
         await this.clearPersistedWatchState();
       }
     } catch {
       // Session storage unavailable in isolated contexts
     }
+
+    await this.reconcileCaptureStateInternal(clearedUnpairedTabIds);
   }
 
   async getStatus(): Promise<WatchStatus> {
@@ -1107,8 +1274,13 @@ export class PageWatchController {
       ...(explicitTabId !== undefined ? [explicitTabId] : []),
     ]);
 
-    // Always tear down audio capture when stopping the watch.
-    if (this.status.audioTabs.length > 0 || this.status.micEnabled) {
+    // Always tear down audio capture when stopping the watch (including any stray offscreen doc).
+    if (
+      this.status.audioTabs.length > 0 ||
+      this.status.micEnabled ||
+      (typeof this.host.hasOffscreenDocument === 'function' &&
+        (await this.host.hasOffscreenDocument().catch(() => false)))
+    ) {
       await this.stopTabAudio();
     }
 
@@ -1332,6 +1504,9 @@ export class PageWatchController {
       this.broadcastStatus();
       return { ok: true, micEnabled: true };
     } catch (err) {
+      if (this.status.audioTabs.length === 0 && !this.status.micEnabled) {
+        await this.host.closeOffscreenDocument().catch(() => {});
+      }
       const message = err instanceof Error ? err.message : 'Failed to enable microphone.';
       this.status.lastError = message;
       this.broadcastStatus();
@@ -1404,11 +1579,35 @@ export class PageWatchController {
    * Handles one endpointed utterance from the offscreen document and uploads it
    * to `POST /api/page-watch/:id/audio` using the paired `pax_` bearer token.
    */
-  async handleAudioUtterance(utterance: OffscreenAudioUtterancePayload): Promise<{ ok: boolean }> {
+  async handleAudioUtterance(
+    utterance: OffscreenAudioUtterancePayload,
+  ): Promise<{ ok: boolean; stopCapture?: boolean }> {
     await this.ensureHydrated();
     const watchId = this.status.watchId;
     if (!watchId || !this.paxToken) {
-      return { ok: false };
+      // Safety net: an orphaned offscreen document (e.g. after a service-worker
+      // restart when no watch is active or the token was cleared) must be told
+      // to stop all tab/mic capture, closed, and have the source tab's badge
+      // cleared so capture never runs without an active watch and indicator.
+      const staleBadgeTabs = new Set<number>(this.status.audioTabs.map((t) => t.tabId));
+      if (utterance.tabId !== undefined) {
+        staleBadgeTabs.add(utterance.tabId);
+      }
+      const stateChanged = this.status.audioTabs.length > 0 || this.status.micEnabled;
+      this.status.audioTabs = [];
+      this.status.micEnabled = false;
+      this.syncPrimaryTabs();
+
+      await this.host.sendOffscreenMessage({ type: 'OFFSCREEN_STOP_AUDIO' }).catch(() => {});
+      await this.host.closeOffscreenDocument().catch(() => {});
+      for (const tabId of staleBadgeTabs) {
+        await this.host.setBadge(tabId, '').catch(() => {});
+      }
+      if (stateChanged) {
+        await this.persistWatchState();
+        this.broadcastStatus();
+      }
+      return { ok: false, stopCapture: true };
     }
 
     const seq = this.audioSeq++;

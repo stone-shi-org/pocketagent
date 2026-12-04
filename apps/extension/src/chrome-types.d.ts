@@ -21,6 +21,9 @@ declare namespace chrome {
     const onInstalled: {
       addListener(callback: () => void): void;
     };
+    const onStartup: {
+      addListener(callback: () => void): void;
+    };
     const onMessage: {
       addListener(
         callback: (

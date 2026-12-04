@@ -76,6 +76,19 @@ export function registerBackgroundServiceWorker(
     return first ? { id: first.id, url: first.url, title: first.title } : null;
   }
 
+  async function hasOffscreenDocument(): Promise<boolean> {
+    try {
+      const offscreenUrl = chromeApi.runtime.getURL(OFFSCREEN_PATH);
+      const existing = await chromeApi.runtime.getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'],
+        documentUrls: [offscreenUrl],
+      });
+      return existing.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
   const sessionStorageArea = chromeApi.storage.session ?? chromeApi.storage.local;
 
   const controller = new PageWatchController({
@@ -129,13 +142,9 @@ export function registerBackgroundServiceWorker(
       await chromeApi.action.setBadgeText({ tabId, text });
     },
     getTabCaptureStreamId: (tabId) => chromeApi.tabCapture.getMediaStreamId({ targetTabId: tabId }),
+    hasOffscreenDocument,
     ensureOffscreenDocument: async () => {
-      const offscreenUrl = chromeApi.runtime.getURL(OFFSCREEN_PATH);
-      const existing = await chromeApi.runtime.getContexts({
-        contextTypes: ['OFFSCREEN_DOCUMENT'],
-        documentUrls: [offscreenUrl],
-      });
-      if (existing.length > 0) return;
+      if (await hasOffscreenDocument()) return;
 
       await chromeApi.offscreen.createDocument({
         url: OFFSCREEN_PATH,
@@ -321,6 +330,14 @@ export function registerBackgroundServiceWorker(
         return;
     }
   });
+
+  // Reconcile persisted watch/audio state with any surviving offscreen document
+  // on every MV3 service-worker startup (idle restart or browser startup) so
+  // orphaned audio/mic capture never runs without an active watch and indicator.
+  chromeApi.runtime?.onStartup?.addListener(() => {
+    void controller.reconcileCaptureState();
+  });
+  void controller.reconcileCaptureState();
 
   return controller;
 }

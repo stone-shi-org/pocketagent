@@ -26,6 +26,8 @@ function createFakeHost(opts: {
   storage?: Map<string, unknown>;
   sessionStorage?: Map<string, unknown>;
   injectContentScript?: (tabId: number) => Promise<void>;
+  hasOffscreenDocument?: () => Promise<boolean>;
+  offscreenMessageHandler?: (message: ExtensionMessage) => Promise<unknown> | unknown;
 } = {}): {
   host: ExtensionRuntimeHost;
   calls: RecordedCalls;
@@ -173,6 +175,7 @@ function createFakeHost(opts: {
       calls.badges.push({ tabId, text, color });
     },
     getTabCaptureStreamId: async () => 'stream-id-123',
+    ...(opts.hasOffscreenDocument ? { hasOffscreenDocument: opts.hasOffscreenDocument } : {}),
     ensureOffscreenDocument: async () => {
       calls.offscreenCreated++;
     },
@@ -181,6 +184,9 @@ function createFakeHost(opts: {
     },
     sendOffscreenMessage: async <T = unknown>(message: ExtensionMessage): Promise<T> => {
       calls.offscreenMessages.push(message);
+      if (opts.offscreenMessageHandler) {
+        return (await opts.offscreenMessageHandler(message)) as T;
+      }
       if (message.type === 'OFFSCREEN_START_AUDIO') {
         return { ok: true, micEnabled: message.includeMic === true } as T;
       }
@@ -858,5 +864,257 @@ describe('PageWatchController MV3 service-worker persistence & navigation (PA-21
       expect(calls.badges.at(-1)).toEqual({ tabId: 8, text: '', color: undefined });
       expect(calls.fetches.some((f) => f.url.endsWith('/stop'))).toBe(false);
     }
+  });
+});
+
+describe('PageWatchController orphaned audio teardown & startup reconciliation (PA-216)', () => {
+  it('stops offscreen capture, closes offscreen doc, and clears source tab badge when an utterance arrives with no active watch', async () => {
+    const { host, calls } = createFakeHost();
+    const ctrl = new PageWatchController(host);
+
+    const res = await ctrl.handleAudioUtterance({
+      source: 'tab-audio',
+      speaker: 'other',
+      tabId: 19,
+      audioBase64: 'AAAA',
+      pcmBytes: 3200,
+      durationMs: 1000,
+      voicedMs: 800,
+      speechEndedAtMs: 4950,
+    });
+
+    expect(res).toEqual({ ok: false, stopCapture: true });
+    expect(calls.fetches.some((f) => f.url.includes('/audio'))).toBe(false);
+    expect(calls.offscreenMessages).toContainEqual({ type: 'OFFSCREEN_STOP_AUDIO' });
+    expect(calls.offscreenClosed).toBe(1);
+    expect(calls.badges).toContainEqual({ tabId: 19, text: '', color: undefined });
+  });
+
+  it('stops offscreen capture, closes offscreen doc, and clears badges when an utterance arrives with no paired token', async () => {
+    const sharedSession = new Map<string, unknown>([
+      [
+        WATCH_SESSION_STORAGE_KEY,
+        {
+          watchId: 'watch-stale',
+          chatId: 'chat-stale',
+          watchedTabs: [{ tabId: 7, url: 'https://meet.example', title: 'Call', regionLabel: null }],
+          audioTabs: [{ tabId: 7, url: 'https://meet.example', title: 'Call' }],
+          micEnabled: true,
+          deltaCount: 0,
+          lastDeltaBytes: 0,
+          questionCount: 0,
+          dismissedQuestionCount: 0,
+          audioUtteranceCount: 0,
+          audioSeq: 2,
+        },
+      ],
+    ]);
+    const { host, calls } = createFakeHost({
+      storage: new Map<string, unknown>([['serverUrl', 'http://127.0.0.1:8787']]),
+      sessionStorage: sharedSession,
+    });
+    const ctrl = new PageWatchController(host);
+
+    const res = await ctrl.handleAudioUtterance({
+      source: 'mic',
+      speaker: 'user',
+      tabId: 7,
+      audioBase64: 'BBBB',
+      pcmBytes: 2400,
+      durationMs: 900,
+      voicedMs: 700,
+      speechEndedAtMs: 4960,
+    });
+
+    expect(res).toEqual({ ok: false, stopCapture: true });
+    expect(calls.fetches.some((f) => f.url.includes('/audio'))).toBe(false);
+    expect(calls.offscreenMessages).toContainEqual({ type: 'OFFSCREEN_STOP_AUDIO' });
+    expect(calls.offscreenClosed).toBeGreaterThanOrEqual(1);
+    expect(calls.badges.some((b) => b.tabId === 7 && b.text === '')).toBe(true);
+    expect(sharedSession.has(WATCH_SESSION_STORAGE_KEY)).toBe(false);
+  });
+
+  it('reconciles on startup: stops and closes an orphaned offscreen document when persisted state says no audio capture', async () => {
+    // Case 1: completely idle (no watch persisted) but offscreen doc survived restart
+    {
+      let offscreenAlive = true;
+      const { host, calls } = createFakeHost({
+        hasOffscreenDocument: async () => offscreenAlive,
+      });
+      const origClose = host.closeOffscreenDocument;
+      host.closeOffscreenDocument = async () => {
+        offscreenAlive = false;
+        await origClose();
+      };
+
+      const ctrl = new PageWatchController(host);
+      await ctrl.reconcileCaptureState();
+
+      expect(calls.offscreenMessages).toContainEqual({ type: 'OFFSCREEN_STOP_AUDIO' });
+      expect(calls.offscreenClosed).toBe(1);
+      expect(offscreenAlive).toBe(false);
+    }
+
+    // Case 2: DOM-only watch persisted, no audio/mic expected, yet offscreen doc exists
+    {
+      const sharedLocal = new Map<string, unknown>([
+        ['serverUrl', 'http://127.0.0.1:8787'],
+        ['paxToken', 'pax_testtoken1234567890abcdef'],
+        ['tokenPrefix', 'pax_testtoke'],
+        ['tokenLabel', 'Test Chrome'],
+      ]);
+      const sharedSession = new Map<string, unknown>();
+      const first = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+      const ctrl1 = new PageWatchController(first.host);
+      await ctrl1.startWatch({ tabId: 7 });
+
+      let offscreenAlive = true;
+      const second = createFakeHost({
+        storage: sharedLocal,
+        sessionStorage: sharedSession,
+        hasOffscreenDocument: async () => offscreenAlive,
+      });
+      const origClose = second.host.closeOffscreenDocument;
+      second.host.closeOffscreenDocument = async () => {
+        offscreenAlive = false;
+        await origClose();
+      };
+
+      const ctrl2 = new PageWatchController(second.host);
+      await ctrl2.reconcileCaptureState();
+
+      expect(second.calls.offscreenMessages).toContainEqual({ type: 'OFFSCREEN_STOP_AUDIO' });
+      expect(second.calls.offscreenClosed).toBe(1);
+      expect(second.calls.badges.at(-1)).toEqual({ tabId: 7, text: 'ON', color: '#16a34a' });
+      const st = await ctrl2.getStatus();
+      expect(st.watchId).toBe('watch-1');
+      expect(st.audioTabs).toEqual([]);
+      expect(st.micEnabled).toBe(false);
+    }
+  });
+
+  it('reconciles on startup: preserves active audio/mic status, restores REC badge, broadcasts indicator, and continues uploading utterances', async () => {
+    const sharedLocal = new Map<string, unknown>([
+      ['serverUrl', 'http://127.0.0.1:8787'],
+      ['paxToken', 'pax_testtoken1234567890abcdef'],
+      ['tokenPrefix', 'pax_testtoke'],
+      ['tokenLabel', 'Test Chrome'],
+    ]);
+    const sharedSession = new Map<string, unknown>();
+
+    const first = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+    const ctrl1 = new PageWatchController(first.host);
+    await ctrl1.startTabAudio({ tabId: 7, includeMic: true });
+
+    // Simulate SW restart while offscreen document is still actively capturing tab 7 + mic.
+    const second = createFakeHost({
+      storage: sharedLocal,
+      sessionStorage: sharedSession,
+      hasOffscreenDocument: async () => true,
+      offscreenMessageHandler: (msg) => {
+        if (msg.type === 'OFFSCREEN_GET_STATE') {
+          return { ok: true, activeTabIds: [7], micEnabled: true };
+        }
+        return { ok: true };
+      },
+    });
+    const ctrl2 = new PageWatchController(second.host);
+    await ctrl2.reconcileCaptureState();
+
+    // Must NOT have stopped offscreen capture.
+    expect(second.calls.offscreenMessages.some((m) => m.type === 'OFFSCREEN_STOP_AUDIO')).toBe(false);
+    expect(second.calls.offscreenClosed).toBe(0);
+    // Visible REC badge and broadcast status must reflect active tab audio + mic.
+    expect(second.calls.badges).toContainEqual({ tabId: 7, text: 'REC', color: '#dc2626' });
+    const lastBroadcast = second.calls.statusUpdates.at(-1);
+    expect(lastBroadcast?.audioTabId).toBe(7);
+    expect(lastBroadcast?.micEnabled).toBe(true);
+    expect(lastBroadcast?.watchId).toBe('watch-1');
+
+    // Subsequent utterance uploads normally after restart.
+    const upload = await ctrl2.handleAudioUtterance({
+      source: 'mic',
+      speaker: 'user',
+      tabId: 7,
+      audioBase64: 'CCCC',
+      pcmBytes: 1600,
+      durationMs: 700,
+      voicedMs: 600,
+      speechEndedAtMs: 4980,
+    });
+    expect(upload.ok).toBe(true);
+    expect(second.calls.fetches.some((f) => f.url.endsWith('/api/page-watch/watch-1/audio'))).toBe(true);
+
+    // Teardown after SW restart still cleanly stops everything.
+    await ctrl2.stopWatch();
+    expect(second.calls.offscreenMessages).toContainEqual({ type: 'OFFSCREEN_STOP_AUDIO' });
+    expect(second.calls.offscreenClosed).toBeGreaterThanOrEqual(1);
+    expect(sharedSession.has(WATCH_SESSION_STORAGE_KEY)).toBe(false);
+  });
+
+  it('reconciles on startup: clears stale audio/mic flags and downgrades badge when persisted audio is active but offscreen doc is gone', async () => {
+    const sharedLocal = new Map<string, unknown>([
+      ['serverUrl', 'http://127.0.0.1:8787'],
+      ['paxToken', 'pax_testtoken1234567890abcdef'],
+      ['tokenPrefix', 'pax_testtoke'],
+      ['tokenLabel', 'Test Chrome'],
+    ]);
+    const sharedSession = new Map<string, unknown>();
+
+    const first = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+    const ctrl1 = new PageWatchController(first.host);
+    await ctrl1.startTabAudio({ tabId: 7, includeMic: true });
+
+    // Offscreen document died while SW was suspended; DOM watch on tab 7 remains.
+    const second = createFakeHost({
+      storage: sharedLocal,
+      sessionStorage: sharedSession,
+      hasOffscreenDocument: async () => false,
+    });
+    const ctrl2 = new PageWatchController(second.host);
+    await ctrl2.reconcileCaptureState();
+
+    const st = await ctrl2.getStatus();
+    expect(st.watchId).toBe('watch-1');
+    expect(st.watchedTabs.map((t) => t.tabId)).toEqual([7]);
+    expect(st.audioTabs).toEqual([]);
+    expect(st.micEnabled).toBe(false);
+    // Badge downgraded from REC to ON for the remaining DOM watch.
+    expect(second.calls.badges.at(-1)).toEqual({ tabId: 7, text: 'ON', color: '#16a34a' });
+  });
+
+  it('reconciles on startup: stops unindicated offscreen sources when offscreen state diverges from persisted state', async () => {
+    const sharedLocal = new Map<string, unknown>([
+      ['serverUrl', 'http://127.0.0.1:8787'],
+      ['paxToken', 'pax_testtoken1234567890abcdef'],
+      ['tokenPrefix', 'pax_testtoke'],
+      ['tokenLabel', 'Test Chrome'],
+    ]);
+    const sharedSession = new Map<string, unknown>();
+
+    const first = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+    const ctrl1 = new PageWatchController(first.host);
+    // Persisted state has tab 7 audio ONLY (micEnabled = false).
+    await ctrl1.startTabAudio({ tabId: 7, includeMic: false });
+
+    // Offscreen doc unexpectedly has extra tab 99 + mic open.
+    const second = createFakeHost({
+      storage: sharedLocal,
+      sessionStorage: sharedSession,
+      hasOffscreenDocument: async () => true,
+      offscreenMessageHandler: (msg) => {
+        if (msg.type === 'OFFSCREEN_GET_STATE') {
+          return { ok: true, activeTabIds: [7, 99], micEnabled: true };
+        }
+        return { ok: true };
+      },
+    });
+    const ctrl2 = new PageWatchController(second.host);
+    await ctrl2.reconcileCaptureState();
+
+    expect(second.calls.offscreenMessages).toContainEqual({ type: 'OFFSCREEN_STOP_TAB_AUDIO', tabId: 99 });
+    expect(second.calls.offscreenMessages).toContainEqual({ type: 'OFFSCREEN_SET_MIC', enabled: false });
+    expect(second.calls.badges).toContainEqual({ tabId: 99, text: '', color: undefined });
+    expect(second.calls.badges).toContainEqual({ tabId: 7, text: 'REC', color: '#dc2626' });
   });
 });
