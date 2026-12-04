@@ -1,5 +1,5 @@
 import type { ExtensionConfigPayload, ExtensionMessage, WatchStatus } from './messages.js';
-import { ensureActiveTabWatchPermission } from './tab-permission.js';
+import { ensureActiveTabWatchPermission, ensureSidePanelMicPermission } from './tab-permission.js';
 
 /**
  * PA-214 / PA-215 / PA-216 / PA-217 (Page Watch): Side panel UI hosting
@@ -168,25 +168,13 @@ async function ensureHostPermission(serverUrl: string): Promise<boolean> {
 }
 
 /**
- * Chrome MV3 offscreen documents cannot display a microphone permission prompt;
- * priming `getUserMedia({ audio: true })` here inside the visible side panel's
- * click gesture grants the extension origin permission, then immediately
- * releases the temporary stream so the offscreen document owns capture.
+ * Chrome MV3 suppresses `getUserMedia` permission prompts inside both Side
+ * Panels and Offscreen Documents (`NotAllowedError: Permission dismissed`).
+ * Delegate to `ensureSidePanelMicPermission`, which verifies already-granted
+ * permission inline or opens the one-time `mic-permission.html` extension tab.
  */
-async function ensureMicPermissionInGesture(): Promise<{ ok: boolean; error?: string }> {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    return { ok: false, error: 'Microphone capture is unavailable in this browser context.' };
-  }
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-    for (const track of stream.getTracks()) track.stop();
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Microphone permission was denied.',
-    };
-  }
+async function ensureMicPermissionInGesture() {
+  return ensureSidePanelMicPermission(chrome, navigator);
 }
 
 async function refreshConfig(): Promise<void> {
@@ -623,7 +611,11 @@ micBtn.addEventListener('click', async () => {
     if (nextEnabled) {
       const perm = await ensureMicPermissionInGesture();
       if (!perm.ok) {
-        showError(perm.error ?? 'Microphone permission denied.');
+        if (perm.openedTab) {
+          showWarning(perm.notice);
+        } else {
+          showError(perm.error ?? 'Microphone permission denied.');
+        }
         return;
       }
     }

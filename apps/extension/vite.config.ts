@@ -22,6 +22,7 @@ export default defineConfig({
       input: {
         sidepanel: resolve(__dirname, 'sidepanel.html'),
         offscreen: resolve(__dirname, 'offscreen.html'),
+        micPermission: resolve(__dirname, 'mic-permission.html'),
         background: resolve(__dirname, 'src/background.ts'),
       },
       output: {

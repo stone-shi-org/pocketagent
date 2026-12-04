@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   classifyWatchableTabUrl,
   ensureActiveTabWatchPermission,
+  ensureSidePanelMicPermission,
   formatContentScriptInjectError,
   formatTabAudioCaptureError,
+  type MicPermissionNavigatorLike,
   type TabPermissionChromeLike,
 } from './tab-permission.js';
 
@@ -109,5 +111,50 @@ describe('tab-permission helpers', () => {
 
     const chromeMsg = formatTabAudioCaptureError(activeTabErr, 'chrome://extensions');
     expect(chromeMsg).toContain('chrome://');
+  });
+
+  it('opens mic-permission.html when microphone state is prompt or getUserMedia throws Permission dismissed', async () => {
+    const createTab = vi.fn(async () => ({}));
+    const chromeApi: TabPermissionChromeLike = {
+      runtime: { getURL: (p) => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${p}` },
+      tabs: { query: vi.fn(async () => []), create: createTab },
+    };
+
+    const promptNav: MicPermissionNavigatorLike = {
+      permissions: { query: vi.fn(async () => ({ state: 'prompt' as PermissionState })) },
+      mediaDevices: { getUserMedia: vi.fn(async () => ({ getTracks: () => [] })) },
+    };
+    const promptRes = await ensureSidePanelMicPermission(chromeApi, promptNav);
+    expect(promptRes.ok).toBe(false);
+    if (!promptRes.ok && promptRes.openedTab) {
+      expect(promptRes.notice).toContain('Allow');
+    } else {
+      throw new Error('Expected openedTab result');
+    }
+    expect(createTab).toHaveBeenCalledWith({
+      url: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/mic-permission.html',
+    });
+    expect(promptNav.mediaDevices?.getUserMedia).not.toHaveBeenCalled();
+
+    // When already granted, succeeds inline and stops tracks without opening a tab.
+    createTab.mockClear();
+    const stop = vi.fn();
+    const grantedNav: MicPermissionNavigatorLike = {
+      permissions: { query: vi.fn(async () => ({ state: 'granted' as PermissionState })) },
+      mediaDevices: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop }] })) },
+    };
+    const grantedRes = await ensureSidePanelMicPermission(chromeApi, grantedNav);
+    expect(grantedRes).toEqual({ ok: true });
+    expect(stop).toHaveBeenCalledOnce();
+    expect(createTab).not.toHaveBeenCalled();
+
+    // Fallback when Permissions API is absent and Side Panel throws Permission dismissed.
+    const dismissedErr = Object.assign(new Error('Permission dismissed'), { name: 'NotAllowedError' });
+    const fallbackNav: MicPermissionNavigatorLike = {
+      mediaDevices: { getUserMedia: vi.fn(async () => { throw dismissedErr; }) },
+    };
+    const fallbackRes = await ensureSidePanelMicPermission(chromeApi, fallbackNav);
+    expect(fallbackRes.ok).toBe(false);
+    expect(createTab).toHaveBeenCalledOnce();
   });
 });

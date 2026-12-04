@@ -56,10 +56,14 @@ export function classifyWatchableTabUrl(rawUrl: string | undefined | null): TabU
 }
 
 export interface TabPermissionChromeLike {
+  runtime?: {
+    getURL(path: string): string;
+  };
   tabs?: {
     query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<
       Array<{ id?: number; url?: string; title?: string }>
     >;
+    create?(createProperties: { url: string }): Promise<unknown>;
   };
   permissions?: {
     contains(permissions: { origins?: string[] }): Promise<boolean>;
@@ -145,4 +149,77 @@ export function formatTabAudioCaptureError(err: unknown, tabUrl?: string | null)
     return 'Chrome requires invoking the extension on this tab before capturing its audio. Right-click anywhere on the page and choose "PocketAgent: Capture Tab Audio" (or close & reopen the PocketAgent toolbar icon while on this tab).';
   }
   return raw;
+}
+
+export interface MicPermissionNavigatorLike {
+  permissions?: {
+    query(descriptor: { name: PermissionName }): Promise<{ state: PermissionState }>;
+  };
+  mediaDevices?: {
+    getUserMedia(constraints: MediaStreamConstraints): Promise<{ getTracks(): Array<{ stop(): void }> }>;
+  };
+}
+
+export type SidePanelMicPermissionResult =
+  | { ok: true }
+  | { ok: false; openedTab: true; notice: string }
+  | { ok: false; openedTab?: false; error: string };
+
+/**
+ * Chrome MV3 suppresses `getUserMedia` permission prompts inside both Side
+ * Panels and Offscreen Documents, immediately rejecting with
+ * `NotAllowedError: Permission dismissed`. When microphone access is not yet
+ * granted for the extension origin, open the full extension tab
+ * `mic-permission.html` so Chrome displays its standard address-bar prompt.
+ */
+export async function ensureSidePanelMicPermission(
+  chromeApi: TabPermissionChromeLike,
+  navigatorApi: MicPermissionNavigatorLike = navigator,
+): Promise<SidePanelMicPermissionResult> {
+  if (!navigatorApi.mediaDevices?.getUserMedia) {
+    return { ok: false, error: 'Microphone capture is unavailable in this browser context.' };
+  }
+
+  const openHelperTab = async (denied: boolean): Promise<SidePanelMicPermissionResult> => {
+    const url = chromeApi.runtime?.getURL?.('mic-permission.html');
+    if (url && chromeApi.tabs?.create) {
+      await chromeApi.tabs.create({ url }).catch(() => {});
+      return {
+        ok: false,
+        openedTab: true,
+        notice: denied
+          ? 'Microphone access is blocked for this extension. Opened a tab where you can allow Microphone via Chrome’s site settings icon.'
+          : 'Chrome cannot prompt for microphone inside a Side Panel. Opened a tab to grant one-time microphone permission — click Allow there to enable Mic automatically.',
+      };
+    }
+    return {
+      ok: false,
+      error: 'Microphone permission is required. Open the extension microphone settings and allow microphone access.',
+    };
+  };
+
+  let permState: PermissionState | null = null;
+  try {
+    const status = await navigatorApi.permissions?.query?.({ name: 'microphone' as PermissionName });
+    if (status) permState = status.state;
+  } catch {
+    // Permissions API may not support 'microphone' in all browsers; fall through to getUserMedia.
+  }
+
+  if (permState === 'prompt' || permState === 'denied') {
+    return openHelperTab(permState === 'denied');
+  }
+
+  try {
+    const stream = await navigatorApi.mediaDevices.getUserMedia({ audio: true, video: false });
+    for (const track of stream.getTracks()) track.stop();
+    return { ok: true };
+  } catch (err) {
+    const name = err instanceof Error ? err.name : '';
+    const msg = err instanceof Error ? err.message : 'Microphone permission was denied.';
+    if (name === 'NotAllowedError' || /Permission dismissed|Permission denied/i.test(msg)) {
+      return openHelperTab(/denied/i.test(msg));
+    }
+    return { ok: false, error: msg };
+  }
 }
