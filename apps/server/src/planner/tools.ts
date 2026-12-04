@@ -437,6 +437,14 @@ export interface PlannerSubagentDeps {
    */
   wakeBudgetExhausted?(): boolean;
   /**
+   * Why `wakeBudgetExhausted` refused, when the budget is not the wake turn's
+   * own: a review-loop or epic orchestration chat is held to its ledger (and
+   * refuses outright once that run is over). Null for an ordinary wake budget.
+   * Without it the refusal blamed "wake-driven turns" in a chat whose epic had
+   * simply finished, which sent a person looking for a budget to raise.
+   */
+  actionBudgetReason?(): string | null;
+  /**
    * PA-78: Checks whether get_subagent_status has already been called for this subagent
    * during the current turn with no change in state.
    */
@@ -745,6 +753,17 @@ export function lastMessageSummary(events: readonly AgentEvent[]): string {
  * Over the cap it keeps the head, where the verdicts are, plus the
  * `## RESULT` tail, rather than the tail alone.
  */
+/**
+ * The refusal text for an exhausted subagent action budget, or null when there
+ * is budget left. An orchestration chat's own reason wins over the wake
+ * fallback, because its budget is the run's ledger, not the wake turn's.
+ */
+function subagentBudgetRefusal(deps: PlannerToolDeps, wakeFallback: string): string | null {
+  if (!deps.subagents.wakeBudgetExhausted?.()) return null;
+  const reason = deps.subagents.actionBudgetReason?.();
+  return reason ? `Refusing: ${reason}` : wakeFallback;
+}
+
 export function lastMessageFullText(
   events: readonly AgentEvent[],
   max: number = MAX_TOOL_RESULT_CHARS,
@@ -3154,9 +3173,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     },
     readOnly: false,
     async execute(deps, args) {
-      if (deps.subagents.wakeBudgetExhausted?.()) {
-        return 'Subagent action budget for wake-driven turns has been exhausted. Wait for a human to continue.';
-      }
+      const budgetRefusal = subagentBudgetRefusal(
+        deps,
+        'Subagent action budget for wake-driven turns has been exhausted. Wait for a human to continue.',
+      );
+      if (budgetRefusal) return budgetRefusal;
 
       const sessionId = String(args.sessionId ?? '');
       const prompt = String(args.prompt ?? '').trim();
@@ -3376,12 +3397,12 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         );
       }
 
-      if (deps.subagents.wakeBudgetExhausted?.()) {
-        return (
-          'Refusing: subagent spawn budget for wake-driven turns has been exhausted. ' +
-          'Wait for existing subagents to finish or end your turn.'
-        );
-      }
+      const budgetRefusal = subagentBudgetRefusal(
+        deps,
+        'Refusing: subagent spawn budget for wake-driven turns has been exhausted. ' +
+          'Wait for existing subagents to finish or end your turn.',
+      );
+      if (budgetRefusal) return budgetRefusal;
 
       const promptWithTrailer = prompt.includes(SUBAGENT_RESULT_TRAILER) ? prompt : prompt + SUBAGENT_RESULT_TRAILER;
 
@@ -3605,9 +3626,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (!Number.isInteger(seconds) || seconds < 1 || seconds > 300) {
         return 'seconds must be an integer between 1 and 300.';
       }
-      if (deps.subagents.wakeBudgetExhausted?.()) {
-        return 'Cannot schedule check_back_in: subagent action budget for wake-driven turns is exhausted.';
-      }
+      const budgetRefusal = subagentBudgetRefusal(
+        deps,
+        'Cannot schedule check_back_in: subagent action budget for wake-driven turns is exhausted.',
+      );
+      if (budgetRefusal) return budgetRefusal;
       if (!deps.subagents.scheduleCheckBackIn) {
         return 'check_back_in is not available in this environment.';
       }

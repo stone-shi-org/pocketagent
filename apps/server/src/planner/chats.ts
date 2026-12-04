@@ -5349,6 +5349,13 @@ export class PlannerChatService {
             this.wakeActionBudgetByChat.set(chat.id, Math.max(0, budget - 1));
           }
         },
+        actionBudgetReason: () => {
+          const loopBudget = this.reviewLoops?.checkActionBudgetForChat(chat.id);
+          if (loopBudget) return loopBudget.exhausted ? (loopBudget.reason ?? null) : null;
+          const epicBudget = this.epicOrchestrations?.checkActionBudgetForChat(chat.id);
+          if (epicBudget) return epicBudget.exhausted ? (epicBudget.reason ?? null) : null;
+          return null;
+        },
         wakeBudgetExhausted: () => {
           const loopBudget = this.reviewLoops?.checkActionBudgetForChat(chat.id);
           if (loopBudget !== null && loopBudget !== undefined) {

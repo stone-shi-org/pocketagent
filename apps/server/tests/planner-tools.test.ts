@@ -2258,6 +2258,27 @@ describe('check_back_in', () => {
     expect(result).toMatch(/wake-driven turns is exhausted/);
   });
 
+  it("names an orchestration run's own reason instead of the wake budget", async () => {
+    t = await createTestApp();
+    const reason = 'Epic orchestration is in terminal state "completed" and cannot run further subagent actions.';
+    for (const [name, args] of [
+      ['check_back_in', { seconds: 10 }],
+      ['start_subagent_session', { kind: 'coding_agent', prompt: 'merge the epic branch', cwd: '/tmp' }],
+      ['send_instruction', { sessionId: 's1', prompt: 'merge' }],
+    ] as const) {
+      const deps = depsFor(t, undefined, {
+        subagents: {
+          ...SUBAGENTS_UNAVAILABLE,
+          wakeBudgetExhausted: () => true,
+          actionBudgetReason: () => reason,
+        },
+      });
+      const result = await findPlannerTool(name)!.execute(deps, args as Record<string, unknown>);
+      expect(result, name).toBe(`Refusing: ${reason}`);
+      expect(result, name).not.toMatch(/wake-driven/);
+    }
+  });
+
   it('reports error when scheduleCheckBackIn fails', async () => {
     t = await createTestApp();
     const tool = findPlannerTool('check_back_in')!;

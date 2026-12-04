@@ -1162,7 +1162,7 @@ export class ReviewLoopService {
     if (!isLiveReviewLoopState(loop.state)) {
       return {
         exhausted: true,
-        reason: `Review loop is in terminal state "${loop.state}" and cannot run further subagent actions.`,
+        reason: `Review loop is in terminal state "${loop.state}" and cannot run further subagent actions. This run is over, so follow-up work (a merge, a fix) belongs in a new chat or coding session in its worktree; or re-add "agent-ready" on the ticket to start a fresh loop.`,
       };
     }
     if (loop.actions_used >= loop.max_actions) {

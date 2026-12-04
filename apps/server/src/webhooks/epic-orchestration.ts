@@ -1915,7 +1915,7 @@ export class EpicOrchestrationService {
     if (!isLiveEpicOrchestrationState(epic.state)) {
       return {
         exhausted: true,
-        reason: `Epic orchestration is in terminal state "${epic.state}" and cannot run further subagent actions.`,
+        reason: `Epic orchestration is in terminal state "${epic.state}" and cannot run further subagent actions. This run is over, so follow-up work (a merge, a fix) belongs in a new chat or coding session in its worktree; or re-add "agent-ready" on the epic to start a fresh run.`,
       };
     }
     if (epic.actions_used >= epic.max_actions) {
