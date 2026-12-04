@@ -7,7 +7,11 @@ import {
 } from '@pocketagent/protocol';
 import type { TranscriptItem, TranscriptState, TurnNode } from '../agent/transcript.js';
 import { groupIntoTurns } from '../agent/transcript.js';
-import { HEADLINE_SEPARATOR, promptHeadline, promptHeadlineParts } from '../agent/prompt-headline.js';
+import {
+  HEADLINE_SEPARATOR,
+  promptHeadlineParts,
+  type PromptHeadlineParts,
+} from '../agent/prompt-headline.js';
 import { renderMarkdown } from '../agent/markdown.js';
 import { useMermaidHydration } from '../notes/useMermaidHydration.js';
 import { enhanceCodeBlocks, handleCodeBlockClick } from '../agent/code-blocks.js';
@@ -363,6 +367,41 @@ function useStackedOffsets(keys: string[]): {
   return { tops, heights, setHeaderRef, turnAnchorsRef: refs, recompute };
 }
 
+export function promptHasHiddenContent(
+  prompt: NonNullable<TurnNode['prompt']>,
+  headline: PromptHeadlineParts | null,
+): boolean {
+  const promptText = prompt.text ?? '';
+  const fullPromptText = prompt.rawText ?? promptText;
+  if (prompt.noteContext) return true;
+  if (fullPromptText.includes('\n')) return true;
+  if (!promptText || !headline) return false;
+  const collapsed = headline.change
+    ? `${headline.lead}${HEADLINE_SEPARATOR}${headline.change}`
+    : headline.lead;
+  return fullPromptText.trim() !== collapsed;
+}
+
+function isTextNodeClipped(el: HTMLElement): boolean {
+  const elRect = el.getBoundingClientRect();
+  if (elRect.width <= 0) return false;
+  if (el.scrollWidth > el.clientWidth + 1) return true;
+  if (
+    el.childNodes.length === 1 &&
+    el.firstChild?.nodeType === 3 &&
+    typeof document.createRange === 'function'
+  ) {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return range.getBoundingClientRect().width > elRect.width + 0.5;
+  }
+  for (let i = 0; i < el.children.length; i++) {
+    const child = el.children[i] as HTMLElement;
+    if (isTextNodeClipped(child)) return true;
+  }
+  return false;
+}
+
 function TurnPanel({
   turn,
   sticky,
@@ -399,11 +438,13 @@ function TurnPanel({
   busy?: boolean;
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false);
+  const [isOverflowing, setIsOverflowing] = useState(false);
+  const promptTextRef = useRef<HTMLDivElement | null>(null);
   const promptText = turn.prompt?.text ?? '';
   const fullPromptText = turn.prompt?.rawText ?? promptText;
-  const isMultiline =
-    Boolean(turn.prompt?.noteContext) || fullPromptText.includes('\n') || fullPromptText.length > 80;
   const headline = useMemo(() => (promptText ? promptHeadlineParts(promptText) : null), [promptText]);
+  const hasHiddenContent = turn.prompt ? promptHasHiddenContent(turn.prompt, headline) : false;
+  const canExpand = hasHiddenContent || expanded || isOverflowing;
   const derivedCodingFiles = useMemo(
     () =>
       vaultRootPath
@@ -420,9 +461,37 @@ function TurnPanel({
     setExpanded((v) => !v);
   };
 
+  const hasPrompt = Boolean(turn.prompt);
+
+  const measureOverflow = useCallback((): void => {
+    const el = promptTextRef.current;
+    if (!el || !hasPrompt || expanded || hasHiddenContent) {
+      if (hasHiddenContent) setIsOverflowing(false);
+      return;
+    }
+    const next = isTextNodeClipped(el);
+    setIsOverflowing((prev) => (prev === next ? prev : next));
+  }, [hasPrompt, expanded, hasHiddenContent]);
+
+  useLayoutEffect(() => {
+    measureOverflow();
+  }, [measureOverflow, promptText, fullPromptText]);
+
+  useEffect(() => {
+    const el = promptTextRef.current;
+    if (!el || !hasPrompt || expanded || hasHiddenContent) return;
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measureOverflow);
+      return () => window.removeEventListener('resize', measureOverflow);
+    }
+    const observer = new ResizeObserver(() => measureOverflow());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [measureOverflow, hasPrompt, expanded, hasHiddenContent]);
+
   useLayoutEffect(() => {
     onHeightChange?.();
-  }, [expanded, onHeightChange]);
+  }, [expanded, canExpand, onHeightChange]);
 
   return (
     <>
@@ -437,7 +506,10 @@ function TurnPanel({
           className={`turn-header${sticky ? ' pinned' : ''}${expanded ? ' expanded' : ''}`}
           style={sticky ? { top: (top ?? 0) + TOP_INSET } : undefined}
         >
-          <div className={`prompt-text${expanded ? ' expanded' : ''}${!expanded && headline?.change ? ' has-change' : ''}`}>
+          <div
+            ref={promptTextRef}
+            className={`prompt-text${expanded ? ' expanded' : ''}${!expanded && headline?.change ? ' has-change' : ''}`}
+          >
             {turn.prompt.text
               ? expanded
                 ? fullPromptText
@@ -450,7 +522,7 @@ function TurnPanel({
                       <span className="prompt-change">{HEADLINE_SEPARATOR}{headline.change}</span>
                     </>
                   )
-                  : promptHeadline(turn.prompt.text)
+                  : (headline?.lead ?? '')
               : turn.prompt.image
                 ? 'Sent an image'
                 : turn.prompt.files?.length
@@ -462,7 +534,7 @@ function TurnPanel({
                     : ''}
           </div>
           {fullPromptText && <CopyButton text={fullPromptText} label="Copy prompt" />}
-          {isMultiline && (
+          {canExpand && (
             <button
               type="button"
               className="prompt-expand-btn"

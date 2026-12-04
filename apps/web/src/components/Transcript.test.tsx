@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { emptyTranscript, type TurnNode } from '../agent/transcript.js';
-import { Transcript, transcriptToMarkdown } from './Transcript.js';
+import { Transcript, promptHasHiddenContent, transcriptToMarkdown } from './Transcript.js';
+import { promptHeadlineParts } from '../agent/prompt-headline.js';
 
 describe('transcriptToMarkdown', () => {
   it('converts turns into markdown format', () => {
@@ -206,5 +207,49 @@ describe('Transcript component', () => {
     expect(pocketHtml).toContain('Welcome.md');
     expect(pocketHtml).toContain('>Diff</button>');
     expect(pocketHtml).toContain('Undo this turn');
+  });
+
+  it('renders full single-line prompts beyond 80 chars without JS truncation so CSS clips to panel width', async () => {
+    const { applyEvents } = await import('../agent/transcript.js');
+    const longSingleLine =
+      "improvement on note editor UI, let's add line number at left col when in live/source mode (no need display in read mode)";
+    const state = applyEvents(emptyTranscript(), [
+      { kind: 'user_prompt', id: 'u1', text: longSingleLine },
+    ]);
+
+    const html = renderToStaticMarkup(<Transcript state={state} />);
+    expect(html).toContain(longSingleLine.replace(/'/g, '&#x27;'));
+    expect(html).not.toContain('live/s…');
+    expect(
+      promptHasHiddenContent(
+        { type: 'text', key: 'p1', role: 'user', text: longSingleLine, streaming: false },
+        promptHeadlineParts(longSingleLine),
+      ),
+    ).toBe(false);
+  });
+
+  it('marks multiline, note-context, and webhook prompts as always expandable', async () => {
+    const { applyEvents } = await import('../agent/transcript.js');
+    const multiline = 'First line\nSecond line';
+    const webhookPrompt = 'Issue: PA-42\nSummary: Fix prompt headline width handling';
+    const state = applyEvents(emptyTranscript(), [
+      { kind: 'user_prompt', id: 'u1', text: multiline },
+      { kind: 'user_prompt', id: 'u2', text: webhookPrompt },
+    ]);
+
+    const html = renderToStaticMarkup(<Transcript state={state} />);
+    expect(html).toContain('aria-label="Expand prompt"');
+    expect(
+      promptHasHiddenContent(
+        { type: 'text', key: 'p1', role: 'user', text: multiline, streaming: false },
+        promptHeadlineParts(multiline),
+      ),
+    ).toBe(true);
+    expect(
+      promptHasHiddenContent(
+        { type: 'text', key: 'p2', role: 'user', text: webhookPrompt, streaming: false },
+        promptHeadlineParts(webhookPrompt),
+      ),
+    ).toBe(true);
   });
 });
