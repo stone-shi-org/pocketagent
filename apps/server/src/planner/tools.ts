@@ -733,6 +733,41 @@ export function lastMessageSummary(events: readonly AgentEvent[]): string {
   return truncateTail(summarizeEvents(events), MAX_TOOL_RESULT_CHARS);
 }
 
+/**
+ * The subagent's whole last answer, `## RESULT` section included, or `null`
+ * when it wrote none.
+ *
+ * `lastMessageSummary` keeps only the `## RESULT` section, which is right for
+ * a worker (its trailer says what it changed and verified) and wrong for a
+ * reviewer: a review loop's reviewer writes its per-child verdicts and
+ * findings *above* that trailer, and handing on the trailer alone dropped
+ * every verdict (PA-213, 2026-12-03: two review rounds read as "no verdicts").
+ * Over the cap it keeps the head, where the verdicts are, plus the
+ * `## RESULT` tail, rather than the tail alone.
+ */
+export function lastMessageFullText(
+  events: readonly AgentEvent[],
+  max: number = MAX_TOOL_RESULT_CHARS,
+): string | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]!;
+    if (ev.kind === 'text' && !ev.interim) {
+      const text = ev.text;
+      if (text.length <= max) return text;
+      const result = extractResultSummary(text);
+      const tail = result ? `\n\n## RESULT\n${result}` : '';
+      const tailBudget = Math.min(tail.length, Math.floor(max / 4));
+      const headBudget = Math.max(0, max - tailBudget);
+      const omitted = text.length - headBudget - tailBudget;
+      return (
+        `${text.slice(0, headBudget)}\n…(truncated, ${omitted} characters)…` +
+        (tailBudget > 0 ? tail.slice(-tailBudget) : '')
+      );
+    }
+  }
+  return null;
+}
+
 /** Exported for direct unit testing — see `tests/planner-tools.test.ts`. */
 export function summarizeEvents(events: readonly AgentEvent[]): string {
   const lines: string[] = [];

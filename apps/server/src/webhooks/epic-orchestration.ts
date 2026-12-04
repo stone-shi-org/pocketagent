@@ -2877,7 +2877,7 @@ export class EpicOrchestrationService {
   async onBeforeDeliverCodingSubagent(
     parentChatId: string,
     sessionId: string,
-    outcome: { status: string; summary: string; isError?: boolean },
+    outcome: { status: string; summary: string; isError?: boolean; fullText?: string | null },
   ): Promise<{ allowDelivery: boolean; summary?: string }> {
     const epic = readEpicOrchestrationByChatId(this.db, parentChatId);
     if (!epic) return { allowDelivery: true };
@@ -2931,8 +2931,11 @@ export class EpicOrchestrationService {
         return { allowDelivery: false };
       }
 
+      // The reviewer's per-child verdicts and findings sit ABOVE the generic
+      // `## RESULT` trailer every subagent prompt carries, so the whole answer
+      // is what is judged and delivered, never the trailer alone (PA-213).
+      let summary = outcome.fullText?.trim() ? outcome.fullText : outcome.summary;
       // Enforce same-model-family opening warning if reviewer matches any worker family.
-      let summary = outcome.summary;
       if (epic.reviewer_agent) {
         const children = readEpicOrchestrationChildren(this.db, epic.id);
         const workers = this.participatingWorkers(epic, children);

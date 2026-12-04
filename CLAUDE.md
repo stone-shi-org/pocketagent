@@ -989,6 +989,10 @@ transitions as a signaling channel:
   re-checks `structuredAgentProblem` (`allow_unattended`) on every spawn. If none differs in family,
   the first entry runs and `onBeforeDeliverCodingSubagent` enforces the opening bold warning
   `**⚠ Same-model-family review: <reviewer> reviews <worker>.**`.
+  A reviewer's verdict is judged from its **whole** final message (`lastMessageFullText`, passed
+  to `onBeforeDeliverCodingSubagent` as `fullText`), never from `lastMessageSummary`'s `## RESULT`
+  section alone: every subagent prompt carries PA-76's `## RESULT` trailer, a reviewer writes its
+  verdicts above it, and judging the trailer alone dropped every verdict (PA-213, both review loops).
 - **Durable ledger & server-enforced caps:** `review_loops` (keyed by `(webhook_id, issue_key)`)
   stores the orchestrator chat ID, worktree path, worker and reviewer session IDs, `round` /
   `max_rounds`, durable `actions_used` / `max_actions` (`(maxRounds + 1) × 2`, replacing the

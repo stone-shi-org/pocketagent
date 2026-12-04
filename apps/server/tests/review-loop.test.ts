@@ -2780,7 +2780,13 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
       if (prompt.includes('Review PA-68')) {
         return {
           mode: 'complete',
-          text: '**Verdict:** `CHANGES_REQUESTED`\n**Blocking findings:**\n1. Missing validation.',
+          // Every subagent prompt carries the PA-76 `## RESULT` trailer, so a
+          // real reviewer writes its verdict ABOVE that section. The verdict
+          // must still be judged from the whole answer (PA-213 regression).
+          text:
+            '**Verdict:** `CHANGES_REQUESTED`\n**Blocking findings:**\n1. Missing validation.\n\n' +
+            '## RESULT\n- What changed: nothing, read-only review.\n- What was verified: read the diff.\n' +
+            '- What could not be done or remains open: did not run tests.',
         };
       }
       if (prompt.includes('Review PA-69')) {

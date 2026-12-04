@@ -1907,7 +1907,7 @@ export class ReviewLoopService {
   async onBeforeDeliverCodingSubagent(
     parentChatId: string,
     sessionId: string,
-    outcome: { status: string; summary: string },
+    outcome: { status: string; summary: string; isError?: boolean; fullText?: string | null },
   ): Promise<{ allowDelivery: boolean; summary?: string }> {
     const loop = readReviewLoopByChatId(this.db, parentChatId);
     if (!loop) return { allowDelivery: true };
@@ -1973,8 +1973,11 @@ export class ReviewLoopService {
       }
 
       // Tree is verified unchanged. Ensure same-model-family warning is present
-      // when reviewer and worker share a model family.
-      let summary = outcome.summary;
+      // when reviewer and worker share a model family. The reviewer's verdict
+      // and findings sit ABOVE the generic `## RESULT` trailer, so the whole
+      // answer is judged and delivered, never the trailer alone (PA-213).
+      const reviewText = outcome.fullText?.trim() ? outcome.fullText : outcome.summary;
+      let summary = reviewText;
       if (loop.reviewer_agent) {
         const workerEffModel = this.resolveEffectiveCodingModel(
           loop.worker_agent,
@@ -1998,7 +2001,7 @@ export class ReviewLoopService {
         }
       }
 
-      const verdict = parseReviewVerdict(outcome.summary);
+      const verdict = parseReviewVerdict(reviewText);
       updateReviewLoop(this.db, loop.id, {
         state: 'running',
         last_review_verdict: verdict,

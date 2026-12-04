@@ -4,7 +4,14 @@ import {
   insertPlannerMailboxMessage,
   readAllPlannerMailboxForChat,
 } from '../src/db/index.js';
-import { truncate, truncateTail, extractResultSummary, lastMessageSummary, findPlannerTool } from '../src/planner/tools.js';
+import {
+  truncate,
+  truncateTail,
+  extractResultSummary,
+  lastMessageFullText,
+  lastMessageSummary,
+  findPlannerTool,
+} from '../src/planner/tools.js';
 import { SubagentSupervisor } from '../src/planner/supervisor.js';
 import { buildWakePrompt } from '../src/planner/chats.js';
 import { createTestApp, type TestApp } from './helpers.js';
@@ -81,6 +88,31 @@ describe('PA-76: head vs tail truncate and result extraction', () => {
       },
     ];
     expect(lastMessageSummary(eventsWithoutTrailer)).toBe('Finished task without trailer.');
+  });
+
+  it('lastMessageFullText keeps a reviewer verdict written above the ## RESULT trailer (PA-213)', () => {
+    const review =
+      '**Per-child verdicts:**\n- PA-214: Complete\n- PA-215: Needs changes\n\n' +
+      '## RESULT\n- What changed: nothing, read-only review.';
+    const events: AgentEvent[] = [
+      { kind: 'text', id: '1', text: 'Reading files…', interim: true },
+      { kind: 'text', id: '2', text: review },
+    ];
+    // The worker-facing summary is the trailer only…
+    expect(lastMessageSummary(events)).toBe('- What changed: nothing, read-only review.');
+    // …while the full text carries the verdicts.
+    expect(lastMessageFullText(events)).toBe(review);
+    expect(lastMessageFullText([])).toBeNull();
+  });
+
+  it('lastMessageFullText keeps the head and the ## RESULT tail when over the cap', () => {
+    const head = '- PA-215: Needs changes\n';
+    const text = head + 'x'.repeat(5_000) + '\n\n## RESULT\nDone.';
+    const out = lastMessageFullText([{ kind: 'text', id: '1', text }], 1_000)!;
+    expect(out.length).toBeLessThanOrEqual(1_100);
+    expect(out.startsWith(head)).toBe(true);
+    expect(out).toContain('## RESULT\nDone.');
+    expect(out).toContain('truncated');
   });
 });
 

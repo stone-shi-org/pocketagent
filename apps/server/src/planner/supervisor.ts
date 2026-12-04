@@ -11,7 +11,7 @@ import {
 } from '../db/index.js';
 import type { SessionManager } from '../sessions/manager.js';
 import { readSessionHistory, type SessionHistoryDeps } from '../sessions/history.js';
-import { lastMessageSummary, truncateTail, type SubagentChatStatus } from './tools.js';
+import { lastMessageFullText, lastMessageSummary, truncateTail, type SubagentChatStatus } from './tools.js';
 import { stripAnsi } from '../terminal/classifier.js';
 
 export interface MailboxMessage {
@@ -42,7 +42,17 @@ export interface SubagentSupervisorDeps {
   onBeforeDeliverCodingSubagent?: (
     parentChatId: string,
     sessionId: string,
-    outcome: { status: string; summary: string; isError?: boolean },
+    outcome: {
+      status: string;
+      summary: string;
+      isError?: boolean;
+      /**
+       * The subagent's whole last answer, `## RESULT` included (see
+       * `lastMessageFullText`). A reviewer's verdicts live above that
+       * section, so a hook judging a reviewer must read this, not `summary`.
+       */
+      fullText?: string | null;
+    },
   ) => Promise<{ allowDelivery: boolean; summary?: string }>;
   /**
    * PA-200: optional callback notified when a coding subagent enters or clears
@@ -391,7 +401,7 @@ export class SubagentSupervisor {
           const check = await this.beforeDeliverCodingSubagent(
             watch.parent_chat_id,
             watch.subagent_id,
-            { status, summary, isError: turnOutcome.isError },
+            { status, summary, isError: turnOutcome.isError, fullText: turnOutcome.fullText },
           );
           if (!check.allowDelivery) {
             this.suppressDelivery('coding_agent', watch.subagent_id);
@@ -556,6 +566,7 @@ export class SubagentSupervisor {
           status,
           summary,
           isError: turnOutcome.isError,
+          fullText: turnOutcome.fullText,
         });
         if (!check.allowDelivery) {
           if ((this.watchGeneration.get(key) ?? 0) === gen) {
@@ -678,7 +689,7 @@ export class SubagentSupervisor {
 
   private async readCodingSubagentTurnOutcome(
     sessionId: string,
-  ): Promise<{ summary: string; isError: boolean }> {
+  ): Promise<{ summary: string; isError: boolean; fullText: string | null }> {
     try {
       const live = this.deps.sessions.get(sessionId);
       if (live) {
@@ -688,6 +699,7 @@ export class SubagentSupervisor {
           return {
             summary: text.length === 0 ? '(terminal output)' : truncateTail(text, 20_000),
             isError: false,
+            fullText: null,
           };
         }
         const buffered = live.buffer.replayAfter(0).events.map((e) => e.event);
@@ -696,15 +708,17 @@ export class SubagentSupervisor {
         return {
           summary: lastMessageSummary(allEvents),
           isError: lastTurnCompletedWithError(allEvents),
+          fullText: lastMessageFullText(allEvents),
         };
       }
       const { events } = await readSessionHistory(this.deps.historyDeps, sessionId);
       return {
         summary: lastMessageSummary(events),
         isError: lastTurnCompletedWithError(events),
+        fullText: lastMessageFullText(events),
       };
     } catch {
-      return { summary: '(subagent output unavailable)', isError: false };
+      return { summary: '(subagent output unavailable)', isError: false, fullText: null };
     }
   }
 }
