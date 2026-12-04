@@ -1,8 +1,40 @@
 import fs from 'node:fs';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BAMBOO_SAMPLE_PAYLOAD } from '@pocketagent/protocol';
 import { readWebhookDeliveries } from '../src/db/index.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
+
+// Stub the Claude Agent SDK so deliveries stay mid-turn until terminated
+// instead of spawning the real `claude` binary, which returns an auth-error
+// `turn_complete` after ~500 ms and races directory-queue assertions.
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: ({ options }: { options?: { abortController?: AbortController } } = {}) => ({
+    [Symbol.asyncIterator]() {
+      return {
+        next: () =>
+          new Promise<IteratorResult<never>>((resolve) => {
+            const signal = options?.abortController?.signal;
+            if (!signal) return;
+            if (signal.aborted) {
+              resolve({ value: undefined as never, done: true });
+              return;
+            }
+            signal.addEventListener(
+              'abort',
+              () => resolve({ value: undefined as never, done: true }),
+              { once: true },
+            );
+          }),
+      };
+    },
+    interrupt: async () => {},
+    setPermissionMode: async () => {},
+    supportedModels: async () => [],
+    supportedCommands: async () => [],
+    setModel: async () => {},
+    applyFlagSettings: async () => {},
+  }),
+}));
 
 /**
  * What differs for a `type: 'bamboo'` webhook, on top of the fully generic

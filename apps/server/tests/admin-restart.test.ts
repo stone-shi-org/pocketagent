@@ -3,6 +3,38 @@ import { RestartRequest } from '@pocketagent/protocol';
 import { RESTART_EXIT_CODE } from '../src/admin/index.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
 
+// Stub the Claude Agent SDK so `startBusySession()` stays mid-turn until
+// terminated instead of spawning the real `claude` CLI binary, which returns
+// an auth-error `turn_complete` after ~500 ms and races drain-blocker checks.
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: ({ options }: { options?: { abortController?: AbortController } } = {}) => ({
+    [Symbol.asyncIterator]() {
+      return {
+        next: () =>
+          new Promise<IteratorResult<never>>((resolve) => {
+            const signal = options?.abortController?.signal;
+            if (!signal) return;
+            if (signal.aborted) {
+              resolve({ value: undefined as never, done: true });
+              return;
+            }
+            signal.addEventListener(
+              'abort',
+              () => resolve({ value: undefined as never, done: true }),
+              { once: true },
+            );
+          }),
+      };
+    },
+    interrupt: async () => {},
+    setPermissionMode: async () => {},
+    supportedModels: async () => [],
+    supportedCommands: async () => [],
+    setModel: async () => {},
+    applyFlagSettings: async () => {},
+  }),
+}));
+
 /**
  * PA-69: drain-then-exit restart.
  *

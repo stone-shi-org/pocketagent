@@ -3,6 +3,38 @@ import type { StructuredLikeSession } from '../src/sessions/manager.js';
 import { readQueuedPrompts } from '../src/db/index.js';
 import { createTestApp, type TestApp } from './helpers.js';
 
+// Stub the Claude Agent SDK so sessions stay mid-turn until terminated instead
+// of spawning the real `claude` CLI binary, which fails with an auth-error
+// `turn_complete` after ~500 ms and races prompt-queue occupancy checks.
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: ({ options }: { options?: { abortController?: AbortController } } = {}) => ({
+    [Symbol.asyncIterator]() {
+      return {
+        next: () =>
+          new Promise<IteratorResult<never>>((resolve) => {
+            const signal = options?.abortController?.signal;
+            if (!signal) return;
+            if (signal.aborted) {
+              resolve({ value: undefined as never, done: true });
+              return;
+            }
+            signal.addEventListener(
+              'abort',
+              () => resolve({ value: undefined as never, done: true }),
+              { once: true },
+            );
+          }),
+      };
+    },
+    interrupt: async () => {},
+    setPermissionMode: async () => {},
+    supportedModels: async () => [],
+    supportedCommands: async () => [],
+    setModel: async () => {},
+    applyFlagSettings: async () => {},
+  }),
+}));
+
 /**
  * A human's own follow-up prompt, waiting for a busy working tree (PA-11).
  *

@@ -31,6 +31,40 @@ const CODEX_FIXTURE = path.resolve(
   'fixtures/fake-codex-app-server.mjs',
 );
 
+// Stub the Claude Agent SDK so webhook tests stay deterministic and never
+// spawn the real `claude` CLI binary. Without a mock, an unauthenticated CLI
+// emits an error `turn_complete` after ~500 ms, clearing `busySince` and
+// racing any test that expects a running session to hold its working tree
+// across subsequent deliveries (e.g. component worktree / PA-11 queueing).
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: ({ options }: { options?: { abortController?: AbortController } } = {}) => ({
+    [Symbol.asyncIterator]() {
+      return {
+        next: () =>
+          new Promise<IteratorResult<never>>((resolve) => {
+            const signal = options?.abortController?.signal;
+            if (!signal) return;
+            if (signal.aborted) {
+              resolve({ value: undefined as never, done: true });
+              return;
+            }
+            signal.addEventListener(
+              'abort',
+              () => resolve({ value: undefined as never, done: true }),
+              { once: true },
+            );
+          }),
+      };
+    },
+    interrupt: async () => {},
+    setPermissionMode: async () => {},
+    supportedModels: async () => [],
+    supportedCommands: async () => [],
+    setModel: async () => {},
+    applyFlagSettings: async () => {},
+  }),
+}));
+
 /**
  * The inbound webhook surface.
  *
