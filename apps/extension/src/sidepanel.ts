@@ -1,4 +1,5 @@
 import type { ExtensionConfigPayload, ExtensionMessage, WatchStatus } from './messages.js';
+import { ensureActiveTabWatchPermission } from './tab-permission.js';
 
 /**
  * PA-214 / PA-215 / PA-216 / PA-217 (Page Watch): Side panel UI hosting
@@ -531,6 +532,11 @@ watchBtn.addEventListener('click', async () => {
     if (currentStatus.watchingTabId !== null || currentStatus.watchedTabs.length > 0) {
       await chrome.runtime.sendMessage({ type: 'STOP_WATCH' } satisfies ExtensionMessage);
     } else {
+      const perm = await ensureActiveTabWatchPermission(chrome);
+      if (!perm.ok) {
+        showError(perm.error);
+        return;
+      }
       const res = await chrome.runtime.sendMessage<{
         ok?: boolean;
         watchId?: string;
@@ -538,6 +544,7 @@ watchBtn.addEventListener('click', async () => {
         error?: string;
       }>({
         type: 'START_WATCH',
+        ...(perm.tabId !== undefined ? { tabId: perm.tabId } : {}),
         ...(agentSelect.value ? { agentId: agentSelect.value } : {}),
         ...(presetSelect.value ? { preset: presetSelect.value } : {}),
       } satisfies ExtensionMessage);
@@ -556,8 +563,14 @@ addTabBtn.addEventListener('click', async () => {
   showError(null);
   addTabBtn.disabled = true;
   try {
+    const perm = await ensureActiveTabWatchPermission(chrome);
+    if (!perm.ok) {
+      showError(perm.error);
+      return;
+    }
     const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
       type: 'ADD_TAB_TO_WATCH',
+      ...(perm.tabId !== undefined ? { tabId: perm.tabId } : {}),
     } satisfies ExtensionMessage);
     if (!res?.ok && res?.error) {
       showError(res.error);
@@ -661,12 +674,18 @@ answerSelectionBtn.addEventListener('click', async () => {
   showError(null);
   answerSelectionBtn.disabled = true;
   try {
+    const perm = await ensureActiveTabWatchPermission(chrome);
+    if (!perm.ok) {
+      showError(perm.error);
+      return;
+    }
     const res = await chrome.runtime.sendMessage<{
       ok?: boolean;
       chatId?: string;
       error?: string;
     }>({
       type: 'ANSWER_SELECTION',
+      ...(perm.tabId !== undefined ? { tabId: perm.tabId } : {}),
       ...(agentSelect.value ? { agentId: agentSelect.value } : {}),
       ...(presetSelect.value ? { preset: presetSelect.value } : {}),
     } satisfies ExtensionMessage);

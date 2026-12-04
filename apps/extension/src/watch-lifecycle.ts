@@ -18,6 +18,7 @@ import type {
   WatchedTabSummary,
   WatchStatus,
 } from './messages.js';
+import { formatContentScriptInjectError } from './tab-permission.js';
 
 /**
  * PA-215 / PA-216 / PA-217 (Page Watch): Pure dependency-injected lifecycle
@@ -907,7 +908,7 @@ export class PageWatchController {
         }).catch(() => {});
       }
       await this.persistWatchState();
-      const message = err instanceof Error ? err.message : 'Failed to inject content script.';
+      const message = formatContentScriptInjectError(err, tab.url);
       this.status.lastError = message;
       this.broadcastStatus();
       return { ok: false, error: message };
@@ -973,7 +974,7 @@ export class PageWatchController {
     } catch (err) {
       this.status.watchedTabs = this.status.watchedTabs.filter((t) => t.tabId !== tab.id);
       this.syncPrimaryTabs();
-      const message = err instanceof Error ? err.message : 'Failed to inject content script into tab.';
+      const message = formatContentScriptInjectError(err, tab.url);
       this.status.lastError = message;
       this.broadcastStatus();
       return { ok: false, error: message };
