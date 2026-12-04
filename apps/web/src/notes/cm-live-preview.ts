@@ -2692,11 +2692,124 @@ const livePreviewInlinePlugin = ViewPlugin.fromClass(
   },
 );
 
+const livePreviewAsyncMeasurePlugin = ViewPlugin.fromClass(
+  class {
+    private readonly resizeObserver: ResizeObserver | null;
+    private readonly observed = new Set<Element>();
+    private readonly lastHeights = new WeakMap<Element, number>();
+    private remeasureSeq = 0;
+    private disposed = false;
+    private rafId: number | null = null;
+
+    constructor(private readonly view: EditorView) {
+      this.resizeObserver =
+        typeof ResizeObserver === 'function'
+          ? new ResizeObserver((entries) => {
+              if (this.disposed) return;
+              let changedWidget: Element | null = null;
+              for (const entry of entries) {
+                const nextHeight = Math.round(entry.target.getBoundingClientRect().height * 10);
+                if (this.lastHeights.get(entry.target) !== nextHeight) {
+                  this.lastHeights.set(entry.target, nextHeight);
+                  changedWidget = entry.target;
+                }
+              }
+              if (changedWidget) {
+                this.scheduleRemeasure(changedWidget);
+              }
+            })
+          : null;
+
+      this.onMediaLoad = this.onMediaLoad.bind(this);
+      this.view.contentDOM.addEventListener('load', this.onMediaLoad, true);
+      this.view.contentDOM.addEventListener('error', this.onMediaLoad, true);
+
+      if (typeof requestAnimationFrame === 'function') {
+        this.rafId = requestAnimationFrame(() => {
+          this.rafId = null;
+          if (!this.disposed) this.syncObservedWidgets();
+        });
+      }
+
+      if (typeof document !== 'undefined' && document.fonts?.ready) {
+        void document.fonts.ready.then(() => {
+          if (!this.disposed) this.scheduleRemeasure();
+        });
+      }
+    }
+
+    private onMediaLoad(event: Event): void {
+      if (this.disposed) return;
+      const target = event.target as Element | null;
+      const widgetEl = target?.closest?.('.cm-note-block-host, .cm-note-embed-inline') ?? null;
+      this.scheduleRemeasure(widgetEl);
+    }
+
+    private scheduleRemeasure(targetWidget?: Element | null): void {
+      if (this.disposed) return;
+      // CM6 skips re-measuring line heights when `contentDOM` stays pinned at `min-height: 100%`
+      // unless `DOMObserver` sees a DOM mutation inside `contentDOM`. Updating an attribute on a
+      // widget host sets `mustMeasureContent = true` without marking text tiles dirty.
+      const host =
+        targetWidget ??
+        this.view.contentDOM.querySelector('.cm-note-block-host, .cm-note-embed-inline') ??
+        this.view.contentDOM;
+      host.setAttribute('data-cm-remeasure', String(++this.remeasureSeq));
+      this.view.requestMeasure();
+    }
+
+    syncObservedWidgets(): void {
+      if (this.disposed || !this.resizeObserver) return;
+      const current = new Set<Element>(
+        this.view.contentDOM.querySelectorAll('.cm-note-block-host, .cm-note-embed-inline'),
+      );
+      for (const el of this.observed) {
+        if (!current.has(el)) {
+          this.resizeObserver.unobserve(el);
+          this.observed.delete(el);
+        }
+      }
+      for (const el of current) {
+        if (!this.observed.has(el)) {
+          this.resizeObserver.observe(el);
+          this.observed.add(el);
+        }
+      }
+    }
+
+    destroy(): void {
+      this.disposed = true;
+      if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this.view.contentDOM.removeEventListener('load', this.onMediaLoad, true);
+      this.view.contentDOM.removeEventListener('error', this.onMediaLoad, true);
+      this.resizeObserver?.disconnect();
+      this.observed.clear();
+    }
+  },
+);
+
+const livePreviewAsyncMeasureSyncListener = EditorView.updateListener.of((update) => {
+  const contextChanged = update.transactions.some((tr) =>
+    tr.effects.some((e) => e.is(setLivePreviewContextEffect)),
+  );
+  if (update.docChanged || update.viewportChanged || update.selectionSet || contextChanged) {
+    update.view.plugin(livePreviewAsyncMeasurePlugin)?.syncObservedWidgets();
+  }
+});
+
 /**
  * Returns the complete CodeMirror 6 extension bundle for Live Preview mode.
  * Mount inside a `Compartment` alongside `livePreviewContextField` so switching
  * between Live and Source toggles decorations cleanly without unmounting CM6.
  */
 export function livePreviewDecorationsExtension(): Extension {
-  return [livePreviewBlockField, livePreviewInlinePlugin];
+  return [
+    livePreviewBlockField,
+    livePreviewInlinePlugin,
+    livePreviewAsyncMeasurePlugin,
+    livePreviewAsyncMeasureSyncListener,
+  ];
 }

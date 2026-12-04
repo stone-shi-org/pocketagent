@@ -396,6 +396,20 @@ try {
   }, 8000);
   check(noteEmbedLoaded, 'inline ![[Summary]] note embed renders live content');
 
+  // Verify clicking a line below rendered blocks & async embeds places the cursor on that exact line.
+  const endLineRect = await page.locator('.cm-content .cm-line', { hasText: 'End of note.' }).first().evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, bottom: r.bottom };
+  });
+  await page.mouse.click(endLineRect.left + 20, (endLineRect.top + endLineRect.bottom) / 2);
+  await sleep(80);
+  const clickedEndGutter = await page.locator('.cm-activeLineGutter').innerText();
+  check(
+    clickedEndGutter.trim() === '28',
+    'clicking line below embeds lands cursor on exact target line',
+    `activeLineGutter=${clickedEndGutter.trim()}`,
+  );
+
   await page.screenshot({ path: path.join(SHOTS, 'notes-live-preview.png') });
 
   heading('Click-to-edit table & code block, and active-line syntax reveal');

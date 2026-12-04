@@ -26,6 +26,7 @@ import {
   buildLivePreviewInlineDecorations,
   livePreviewBlockField,
   livePreviewContextField,
+  livePreviewDecorationsExtension,
   scanBlockStructure,
   type LivePreviewContext,
 } from './cm-live-preview.js';
@@ -884,5 +885,16 @@ describe('CodeMirror 6 Live Preview — LaTeX Math', () => {
     expect(nextLayout.cache.mathBlocks[0]!.startLine).toBe(3);
     expect(nextLayout.cache.mathBlocks[0]!.endLine).toBe(5);
     expect(findMathBlocks(tr.state.doc, [[7, 11]]).length).toBe(2);
+  });
+
+  it('assembles complete livePreviewDecorationsExtension without browser globals in Node', () => {
+    const state = EditorState.create({
+      doc: '# Title\n\n![[diagram.png]]\n\nBody',
+      extensions: [
+        livePreviewContextField.init(() => makeLiveContext()),
+        livePreviewDecorationsExtension(),
+      ],
+    });
+    expect(state.field(livePreviewBlockField).cache.standaloneEmbeds.length).toBe(1);
   });
 });
