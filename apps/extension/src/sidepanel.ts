@@ -587,6 +587,11 @@ audioBtn.addEventListener('click', async () => {
     if (currentStatus.audioTabId !== null || currentStatus.audioTabs.length > 0) {
       await chrome.runtime.sendMessage({ type: 'STOP_TAB_AUDIO' } satisfies ExtensionMessage);
     } else {
+      const perm = await ensureActiveTabWatchPermission(chrome);
+      if (!perm.ok) {
+        showError(perm.error);
+        return;
+      }
       const res = await chrome.runtime.sendMessage<{
         ok?: boolean;
         watchId?: string;
@@ -594,6 +599,7 @@ audioBtn.addEventListener('click', async () => {
         error?: string;
       }>({
         type: 'START_TAB_AUDIO',
+        ...(perm.tabId !== undefined ? { tabId: perm.tabId } : {}),
         includeMic: currentStatus.micEnabled,
         ...(agentSelect.value ? { agentId: agentSelect.value } : {}),
         ...(presetSelect.value ? { preset: presetSelect.value } : {}),

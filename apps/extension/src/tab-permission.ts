@@ -130,3 +130,19 @@ export function formatContentScriptInjectError(err: unknown, tabUrl?: string | n
   }
   return raw;
 }
+
+/**
+ * Enhances Chrome's `tabCapture.getMediaStreamId` `activeTab` error with the
+ * exact user action needed to grant tab-audio capture on the active tab.
+ */
+export function formatTabAudioCaptureError(err: unknown, tabUrl?: string | null): string {
+  const raw = err instanceof Error ? err.message : 'Failed to start tab audio capture.';
+  if (/Extension has not been invoked for the current page|activeTab/i.test(raw)) {
+    const classified = classifyWatchableTabUrl(tabUrl);
+    if (classified.kind === 'restricted') {
+      return classified.error;
+    }
+    return 'Chrome requires invoking the extension on this tab before capturing its audio. Right-click anywhere on the page and choose "PocketAgent: Capture Tab Audio" (or close & reopen the PocketAgent toolbar icon while on this tab).';
+  }
+  return raw;
+}

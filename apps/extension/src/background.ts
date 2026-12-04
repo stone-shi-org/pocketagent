@@ -25,6 +25,7 @@ import { PageWatchController, type TabSummary } from './watch-lifecycle.js';
 
 const OFFSCREEN_PATH = 'offscreen.html';
 const ANSWER_SELECTION_MENU_ID = 'pocketagent-answer-selection';
+const CAPTURE_TAB_AUDIO_MENU_ID = 'pocketagent-capture-tab-audio';
 
 export function registerBackgroundServiceWorker(
   chromeApi: typeof chrome = chrome,
@@ -47,6 +48,16 @@ export function registerBackgroundServiceWorker(
             },
             () => {
               // Read lastError to avoid unchecked runtime error warning on reload.
+              void chromeApi.runtime?.lastError;
+            },
+          );
+          chromeApi.contextMenus.create(
+            {
+              id: CAPTURE_TAB_AUDIO_MENU_ID,
+              title: 'PocketAgent: Capture Tab Audio',
+              contexts: ['page', 'audio', 'video'],
+            },
+            () => {
               void chromeApi.runtime?.lastError;
             },
           );
@@ -168,6 +179,13 @@ export function registerBackgroundServiceWorker(
   });
 
   chromeApi.contextMenus?.onClicked?.addListener((info, tab) => {
+    if (info.menuItemId === CAPTURE_TAB_AUDIO_MENU_ID) {
+      if (tab?.id !== undefined) {
+        void chromeApi.sidePanel?.open?.({ tabId: tab.id }).catch(() => {});
+        void controller.startTabAudio({ tabId: tab.id });
+      }
+      return;
+    }
     if (info.menuItemId !== ANSWER_SELECTION_MENU_ID) return;
     const text = (info.selectionText ?? '').trim();
     if (!text) return;

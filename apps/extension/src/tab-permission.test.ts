@@ -3,6 +3,7 @@ import {
   classifyWatchableTabUrl,
   ensureActiveTabWatchPermission,
   formatContentScriptInjectError,
+  formatTabAudioCaptureError,
   type TabPermissionChromeLike,
 } from './tab-permission.js';
 
@@ -96,5 +97,17 @@ describe('tab-permission helpers', () => {
       'file:///tmp/test.html',
     );
     expect(fileMsg).toContain('Allow access to file URLs');
+  });
+
+  it('enhances raw Chrome activeTab audio capture errors with context-menu instructions', () => {
+    const activeTabErr = new Error(
+      'Extension has not been invoked for the current page (see activeTab permission). Chrome pages cannot be captured.',
+    );
+
+    const webMsg = formatTabAudioCaptureError(activeTabErr, 'https://meet.google.com/abc');
+    expect(webMsg).toContain('PocketAgent: Capture Tab Audio');
+
+    const chromeMsg = formatTabAudioCaptureError(activeTabErr, 'chrome://extensions');
+    expect(chromeMsg).toContain('chrome://');
   });
 });

@@ -18,7 +18,7 @@ import type {
   WatchedTabSummary,
   WatchStatus,
 } from './messages.js';
-import { formatContentScriptInjectError } from './tab-permission.js';
+import { formatContentScriptInjectError, formatTabAudioCaptureError } from './tab-permission.js';
 
 /**
  * PA-215 / PA-216 / PA-217 (Page Watch): Pure dependency-injected lifecycle
@@ -1479,6 +1479,19 @@ export class PageWatchController {
     const tab = await this.host.queryActiveTab(targetTabId);
     if (!tab?.id) return { ok: false, error: 'No active tab for audio capture.' };
 
+    // Acquire the tabCapture streamId BEFORE creating a server watch so an
+    // activeTab rejection fails fast without stranding a new watch session,
+    // and while Chrome's invocation context is fresh.
+    let streamId: string;
+    try {
+      streamId = await this.host.getTabCaptureStreamId(tab.id);
+    } catch (err) {
+      const message = formatTabAudioCaptureError(err, tab.url);
+      this.status.lastError = message;
+      this.broadcastStatus();
+      return { ok: false, error: message };
+    }
+
     // Ensure there is an active watch session (and Pocket Agent chat) to receive
     // speech transcripts. If not watching yet, create the watch inside this user gesture.
     if (!this.status.watchId) {
@@ -1493,7 +1506,6 @@ export class PageWatchController {
     }
 
     try {
-      const streamId = await this.host.getTabCaptureStreamId(tab.id);
       await this.host.ensureOffscreenDocument();
       const res = await this.host.sendOffscreenMessage<{
         ok?: boolean;
@@ -1503,7 +1515,7 @@ export class PageWatchController {
         type: 'OFFSCREEN_START_AUDIO',
         streamId,
         tabId: tab.id,
-        includeMic: opts.includeMic === true,
+        includeMic: opts.includeMic ?? this.status.micEnabled,
       });
       if (!res?.ok) {
         if (this.status.audioTabs.length === 0 && !this.status.micEnabled) {
@@ -1542,7 +1554,7 @@ export class PageWatchController {
       if (this.status.audioTabs.length === 0 && !this.status.micEnabled) {
         await this.host.closeOffscreenDocument().catch(() => {});
       }
-      const message = err instanceof Error ? err.message : 'Failed to start tab audio capture.';
+      const message = formatTabAudioCaptureError(err, tab.url);
       this.status.lastError = message;
       this.broadcastStatus();
       return { ok: false, error: message };
