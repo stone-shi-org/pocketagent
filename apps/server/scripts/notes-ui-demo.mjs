@@ -301,6 +301,10 @@ try {
   check(await page.locator('[data-note-mode="read"]').isVisible(), 'Read mode button visible');
   check(await page.locator('[data-note-mode="live"]').isVisible(), 'Live mode button visible');
   check(await page.locator('[data-note-mode="source"]').isVisible(), 'Source mode button visible');
+  check(
+    (await page.locator('.cm-lineNumbers').count()) === 0,
+    'Read mode hides editor line numbers',
+  );
 
   heading('Live Preview: block widgets, hidden syntax, --console code block, and inline embeds');
   await page.click('[data-note-mode="live"]');
@@ -310,6 +314,46 @@ try {
   await page.locator('.cm-content').click();
   await page.keyboard.press('Control+End');
   await sleep(250);
+
+  const liveLineNums = await page.locator('.cm-notes-mode-live .cm-lineNumbers').evaluate((el) => {
+    const gutterEls = Array.from(el.querySelectorAll('.cm-gutterElement'))
+      .map((n) => ({
+        text: (n.textContent ?? '').trim(),
+        hidden: getComputedStyle(n).visibility === 'hidden',
+        active: n.classList.contains('cm-activeLineGutter'),
+        rect: n.getBoundingClientRect(),
+      }))
+      .filter((x) => !x.hidden && x.text.length > 0);
+    const gutterRect = el.getBoundingClientRect();
+    const scroller = el.closest('.cm-scroller');
+    const content = scroller?.querySelector('.cm-content');
+    const contentRect = content?.getBoundingClientRect();
+    const lastLineRect = content?.querySelector('.cm-line:last-of-type')?.getBoundingClientRect();
+    const lastGutter = gutterEls[gutterEls.length - 1];
+    const lastLineTopDrift =
+      lastGutter && lastLineRect ? Math.abs(lastGutter.rect.top - lastLineRect.top) : 999;
+    return {
+      visible: gutterRect.width > 0 && gutterRect.height > 0,
+      leftOfContent: Boolean(contentRect && gutterRect.right <= contentRect.left + 1),
+      noHorizontalOverflow: Boolean(scroller && scroller.scrollWidth <= scroller.clientWidth + 1),
+      firstText: gutterEls[0]?.text ?? null,
+      lastText: lastGutter?.text ?? null,
+      hasActive: gutterEls.some((x) => x.active),
+      lastLineTopDrift: Math.round(lastLineTopDrift * 10) / 10,
+      count: gutterEls.length,
+    };
+  });
+  check(
+    liveLineNums.visible &&
+      liveLineNums.leftOfContent &&
+      liveLineNums.noHorizontalOverflow &&
+      liveLineNums.firstText === '1' &&
+      liveLineNums.hasActive &&
+      liveLineNums.lastLineTopDrift <= 3 &&
+      liveLineNums.count > 5,
+    'Live mode displays aligned left-column line numbers without horizontal overflow',
+    JSON.stringify(liveLineNums),
+  );
 
   check(
     await page.locator('.cm-note-properties-widget').isVisible(),
@@ -487,6 +531,26 @@ try {
     (await page.locator('.cm-note-properties-widget').count()) === 0 &&
       (await page.locator('.cm-note-code-widget').count()) === 0,
     'Source mode removes live-preview block widgets and displays raw markdown',
+  );
+  const sourceLineNums = await page.locator('.cm-notes-mode-source .cm-lineNumbers').evaluate((el) => {
+    const nums = Array.from(el.querySelectorAll('.cm-gutterElement'))
+      .filter((n) => getComputedStyle(n).visibility !== 'hidden')
+      .map((n) => (n.textContent ?? '').trim())
+      .filter((t) => t.length > 0);
+    const gutterRect = el.getBoundingClientRect();
+    const scroller = el.closest('.cm-scroller');
+    const contentRect = scroller?.querySelector('.cm-content')?.getBoundingClientRect();
+    return {
+      visible: gutterRect.width > 0 && gutterRect.height > 0,
+      leftOfContent: Boolean(contentRect && gutterRect.right <= contentRect.left + 1),
+      consecutiveFromOne: nums.length > 5 && nums.every((t, i) => t === String(i + 1)),
+      count: nums.length,
+    };
+  });
+  check(
+    sourceLineNums.visible && sourceLineNums.leftOfContent && sourceLineNums.consecutiveFromOne,
+    'Source mode displays consecutive left-column line numbers',
+    JSON.stringify(sourceLineNums),
   );
   await page.screenshot({ path: path.join(SHOTS, 'notes-source-mode.png') });
 

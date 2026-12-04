@@ -147,6 +147,19 @@ function serializePropertiesKey(props: readonly FrontmatterProperty[]): string {
   return JSON.stringify(props);
 }
 
+/**
+ * CodeMirror 6 measures block-widget heights via `getBoundingClientRect().height`
+ * on the root element returned by `toDOM`, ignoring outer CSS margins. Wrapping
+ * block widgets in a marginless flow-root host with vertical padding keeps CM6's
+ * height map and left-column line numbers aligned down the entire document.
+ */
+function wrapBlockWidget(inner: HTMLElement): HTMLElement {
+  const host = document.createElement('div');
+  host.className = 'cm-note-block-host';
+  host.appendChild(inner);
+  return host;
+}
+
 // ---- Block Widgets ----------------------------------------------------------
 
 class FrontmatterPropertiesWidget extends WidgetType {
@@ -284,6 +297,7 @@ class FrontmatterPropertiesWidget extends WidgetType {
       toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
       caret.textContent = open ? '▾' : '▸';
       grid.style.display = open ? '' : 'none';
+      view.requestMeasure();
     });
 
     grid.addEventListener('mousedown', (e) => {
@@ -293,7 +307,7 @@ class FrontmatterPropertiesWidget extends WidgetType {
       focusPosInView(view, this.editPos);
     });
 
-    return card;
+    return wrapBlockWidget(card);
   }
 
   override ignoreEvent(event: Event): boolean {
@@ -375,7 +389,7 @@ class CodeBlockWidget extends WidgetType {
     });
 
     wrap.append(header, pre);
-    return wrap;
+    return wrapBlockWidget(wrap);
   }
 
   override ignoreEvent(event: Event): boolean {
@@ -410,15 +424,16 @@ class MermaidBlockWidget extends WidgetType {
     const host = document.createElement('div');
     host.className = 'cm-note-mermaid-widget dg-mermaid-host';
     host.setAttribute('data-cm-block', 'mermaid');
+    const outer = wrapBlockWidget(host);
     const root = createRoot(host);
-    mermaidWidgetRoots.set(host, root);
+    mermaidWidgetRoots.set(outer, root);
     root.render(
       createElement(MermaidDiagram, {
         code: this.code,
         onEdit: () => focusPosInView(view, this.bodyFrom),
       }),
     );
-    return host;
+    return outer;
   }
 
   override destroy(dom: HTMLElement): void {
@@ -540,7 +555,7 @@ class TableWidget extends WidgetType {
       focusPosInView(view, targetPos);
     });
 
-    return wrap;
+    return wrapBlockWidget(wrap);
   }
 
   override ignoreEvent(event: Event): boolean {
@@ -592,7 +607,7 @@ class ImageEmbedWidget extends WidgetType {
       focusPosInView(view, this.editPos);
     });
 
-    return container;
+    return this.isBlock ? wrapBlockWidget(container) : container;
   }
 
   override ignoreEvent(event: Event): boolean {
@@ -742,7 +757,7 @@ class ExcalidrawEmbedWidget extends WidgetType {
     });
 
     card.appendChild(body);
-    return card;
+    return this.isBlock ? wrapBlockWidget(card) : card;
   }
 
   override ignoreEvent(event: Event): boolean {
@@ -870,7 +885,7 @@ class NoteEmbedWidget extends WidgetType {
     });
 
     card.appendChild(body);
-    return card;
+    return wrapBlockWidget(card);
   }
 
   override ignoreEvent(event: Event): boolean {
@@ -1217,7 +1232,7 @@ class MathBlockWidget extends WidgetType {
       e.stopPropagation();
       focusPosInView(view, this.bodyFrom);
     });
-    return el;
+    return wrapBlockWidget(el);
   }
 
   override ignoreEvent(event: Event): boolean {
@@ -1373,7 +1388,7 @@ class CanvasEmbedWidget extends WidgetType {
     });
 
     card.appendChild(body);
-    return card;
+    return this.isBlock ? wrapBlockWidget(card) : card;
   }
 
   override ignoreEvent(event: Event): boolean {

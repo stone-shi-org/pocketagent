@@ -30,6 +30,7 @@ import {
   findFrontmatterSpan,
   serializeEditorDoc,
 } from '../notes/cm-helpers.js';
+import { noteLineNumbersExtension } from '../notes/cm-line-numbers.js';
 import {
   livePreviewContextField,
   livePreviewDecorationsExtension,
@@ -242,6 +243,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         doc: p.content,
         extensions: [
           lineSepCompartmentRef.current.of(EditorState.lineSeparator.of(lineSep)),
+          noteLineNumbersExtension(),
           history(),
           drawSelection(),
           EditorView.lineWrapping,
@@ -404,6 +406,8 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           props.mode === 'live' ? livePreviewDecorationsExtension() : [],
         ),
       });
+      // Re-measure document top padding and line heights when switching Live <-> Source typography.
+      view.requestMeasure();
     }, [props.mode]);
 
     // Propagate updated vault entries, embedded notes, aliases, index notes, and tags.
