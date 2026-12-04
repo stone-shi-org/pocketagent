@@ -9,6 +9,7 @@ import {
   type DocFileEntry,
 } from '@pocketagent/protocol';
 import { renderArtifactImage, renderArtifactLink, type ArtifactResolver } from '../agent/artifact-refs.js';
+import { createMathExtensions } from '../agent/math.js';
 import { renderCanvasStaticSvgDataUrl } from './canvas-svg.js';
 import {
   renderExcalidrawStaticSvgDataUrl,
@@ -440,7 +441,7 @@ export function createNoteMarked(
 
   const instance = new Marked({ gfm: true, breaks: true });
   instance.use({
-    extensions: [obsidianEmbed, obsidianWikilink, obsidianTag],
+    extensions: [...createMathExtensions(), obsidianEmbed, obsidianWikilink, obsidianTag],
     renderer: {
       heading(token: Tokens.Heading) {
         const inner = this.parser.parseInline(token.tokens);

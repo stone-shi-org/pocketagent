@@ -28,6 +28,7 @@ import {
   type DocFileEntry,
 } from '@pocketagent/protocol';
 import { renderMarkdown } from '../agent/markdown.js';
+import { findNextInlineMath, renderKatexFragment } from '../agent/math.js';
 import { MermaidDiagram } from '../components/MermaidDiagram.js';
 import { renderCanvasStaticSvgDataUrl } from './canvas-svg.js';
 import {
@@ -41,6 +42,7 @@ import {
   findFrontmatterSpan,
   findGfmTables,
   findGfmTablesInRange,
+  findMathBlocks,
   getActiveLineRanges,
   hasTablePipe,
   isBlockInActiveRanges,
@@ -48,6 +50,7 @@ import {
   type FencedCodeBlockSpan,
   type FrontmatterSpan,
   type GfmTableSpan,
+  type MathBlockSpan,
 } from './cm-helpers.js';
 import { extractHeadingSection } from './note-markdown.js';
 import {
@@ -1186,6 +1189,82 @@ class TagWidget extends WidgetType {
   }
 }
 
+class MathBlockWidget extends WidgetType {
+  constructor(
+    readonly tex: string,
+    readonly bodyFrom: number,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof MathBlockWidget &&
+      other.tex === this.tex &&
+      other.bodyFrom === this.bodyFrom
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const el = document.createElement('div');
+    el.className = 'md-math-block cm-note-math-block';
+    el.setAttribute('data-cm-block', 'math');
+    el.title = 'Click to edit LaTeX math';
+    // KaTeX runs with `trust: false` and `throwOnError: false`.
+    el.innerHTML = renderKatexFragment(this.tex, true);
+    el.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      focusPosInView(view, this.bodyFrom);
+    });
+    return el;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
+class InlineMathWidget extends WidgetType {
+  constructor(
+    readonly tex: string,
+    readonly displayMode: boolean,
+    readonly editPos: number,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof InlineMathWidget &&
+      other.tex === this.tex &&
+      other.displayMode === this.displayMode &&
+      other.editPos === this.editPos
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const span = document.createElement('span');
+    span.className = this.displayMode
+      ? 'md-math-inline md-math-inline-display cm-note-math-inline'
+      : 'md-math-inline cm-note-math-inline';
+    span.setAttribute('data-cm-inline', 'math');
+    span.title = 'Click to edit LaTeX math';
+    // KaTeX runs with `trust: false` and `throwOnError: false`.
+    span.innerHTML = renderKatexFragment(this.tex, this.displayMode);
+    span.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      focusPosInView(view, this.editPos);
+    });
+    return span;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
 // ---- Embed widget factory ---------------------------------------------------
 
 class CanvasEmbedWidget extends WidgetType {
@@ -1394,6 +1473,7 @@ const STANDALONE_OBSIDIAN_EMBED_RE = /^[ \t]*!\[\[([^[\]\n]+)\]\][ \t]*$/;
 const STANDALONE_MD_IMAGE_RE = /^[ \t]*!\[([^\]\n]*)\]\(([^)\n]+)\)[ \t]*$/;
 const FRONTMATTER_OPEN_RE = /^\uFEFF?---[ \t]*$/;
 const FENCE_CANDIDATE_RE = /^[ \t]{0,3}(?:`{3,}|~{3,})/;
+const MATH_BLOCK_CANDIDATE_RE = /^[ \t]{0,3}(?:\$\$|\\\[|\\\])/;
 
 export type StandaloneEmbedSpan =
   | {
@@ -1417,6 +1497,7 @@ export type StandaloneEmbedSpan =
 export interface BlockStructureCache {
   frontmatter: FrontmatterSpan | null;
   codeBlocks: readonly FencedCodeBlockSpan[];
+  mathBlocks: readonly MathBlockSpan[];
   tables: readonly GfmTableSpan[];
   standaloneEmbeds: readonly StandaloneEmbedSpan[];
 }
@@ -1436,6 +1517,7 @@ export interface BlockLayoutAnalysis {
 const EMPTY_BLOCK_CACHE: BlockStructureCache = {
   frontmatter: null,
   codeBlocks: [],
+  mathBlocks: [],
   tables: [],
   standaloneEmbeds: [],
 };
@@ -1500,14 +1582,33 @@ export function scanBlockStructure(doc: Text): BlockStructureCache {
   const excludedRanges: Array<[number, number]> = [];
   if (fm) excludedRanges.push([fm.startLine, fm.endLine]);
   for (const b of codeBlocks) excludedRanges.push([b.startLine, b.endLine]);
+  const mathBlocks = findMathBlocks(doc, excludedRanges);
+  for (const m of mathBlocks) excludedRanges.push([m.startLine, m.endLine]);
   const tables = findGfmTables(doc, excludedRanges);
   for (const t of tables) excludedRanges.push([t.startLine, t.endLine]);
   const standaloneEmbeds = scanStandaloneEmbedsInRange(doc, startLn, doc.lines, excludedRanges);
   return {
     frontmatter: fm,
     codeBlocks,
+    mathBlocks,
     tables,
     standaloneEmbeds,
+  };
+}
+
+function shiftMathBlock(
+  m: MathBlockSpan,
+  lineDelta: number,
+  posDelta: number,
+): MathBlockSpan {
+  if (lineDelta === 0 && posDelta === 0) return m;
+  return {
+    from: m.from + posDelta,
+    to: m.to + posDelta,
+    startLine: m.startLine + lineDelta,
+    endLine: m.endLine + lineDelta,
+    tex: m.tex,
+    bodyFrom: m.bodyFrom + posDelta,
   };
 }
 
@@ -1612,15 +1713,17 @@ export function updateBlockStructureCache(
     return scanBlockStructure(newDoc);
   }
 
-  // 2. Fence delimiter check: any touched line matching ``` or ~~~ before or
-  //    after the edit can create, close, or merge code blocks across the file.
+  // 2. Fence / display-math delimiter check: any touched line matching ```, ~~~,
+  //    $$, \[, or \] before or after the edit can create, close, or merge blocks.
   for (let ln = minLineA; ln <= maxLineA; ln++) {
-    if (FENCE_CANDIDATE_RE.test(oldDoc.line(ln).text)) {
+    const lineText = oldDoc.line(ln).text;
+    if (FENCE_CANDIDATE_RE.test(lineText) || MATH_BLOCK_CANDIDATE_RE.test(lineText)) {
       return scanBlockStructure(newDoc);
     }
   }
   for (let ln = minLineB; ln <= maxLineB; ln++) {
-    if (FENCE_CANDIDATE_RE.test(newDoc.line(ln).text)) {
+    const lineText = newDoc.line(ln).text;
+    if (FENCE_CANDIDATE_RE.test(lineText) || MATH_BLOCK_CANDIDATE_RE.test(lineText)) {
       return scanBlockStructure(newDoc);
     }
   }
@@ -1650,6 +1753,9 @@ export function updateBlockStructureCache(
         if (idx === i) return updatedBlock;
         return shiftCodeBlock(blk, lineDelta, posDelta);
       });
+      const mathBlocks = prevCache.mathBlocks.map((m) =>
+        m.startLine > b.endLine ? shiftMathBlock(m, lineDelta, posDelta) : m,
+      );
       const tables = prevCache.tables.map((t) =>
         t.startLine > b.endLine ? shiftTable(t, lineDelta, posDelta) : t,
       );
@@ -1659,6 +1765,7 @@ export function updateBlockStructureCache(
       return {
         frontmatter: prevCache.frontmatter,
         codeBlocks,
+        mathBlocks,
         tables,
         standaloneEmbeds,
       };
@@ -1668,9 +1775,16 @@ export function updateBlockStructureCache(
     }
   }
 
-  // 4. Edit lies strictly in prose / table / embed lines outside frontmatter
-  //    and fenced code blocks. Shift trailing code blocks and only rescan the
-  //    local dirty window expanded across contiguous pipe lines.
+  // 3b. Any edit touching an existing display math block rescans cleanly.
+  for (const m of prevCache.mathBlocks) {
+    if (m.startLine <= maxLineA && m.endLine >= minLineA) {
+      return scanBlockStructure(newDoc);
+    }
+  }
+
+  // 4. Edit lies strictly in prose / table / embed lines outside frontmatter,
+  //    fenced code blocks, and display math blocks. Shift trailing blocks and
+  //    only rescan the local dirty window expanded across contiguous pipe lines.
   let segMinB = prevCache.frontmatter ? prevCache.frontmatter.endLine + 1 : 1;
   let segMaxB = newDoc.lines;
   const codeBlocks: FencedCodeBlockSpan[] = [];
@@ -1681,6 +1795,17 @@ export function updateBlockStructureCache(
     } else {
       const shifted = shiftCodeBlock(b, lineDelta, posDelta);
       codeBlocks.push(shifted);
+      if (shifted.startLine - 1 < segMaxB) segMaxB = shifted.startLine - 1;
+    }
+  }
+  const mathBlocks: MathBlockSpan[] = [];
+  for (const m of prevCache.mathBlocks) {
+    if (m.endLine < minLineA) {
+      mathBlocks.push(m);
+      if (m.endLine + 1 > segMinB) segMinB = m.endLine + 1;
+    } else {
+      const shifted = shiftMathBlock(m, lineDelta, posDelta);
+      mathBlocks.push(shifted);
       if (shifted.startLine - 1 < segMaxB) segMaxB = shifted.startLine - 1;
     }
   }
@@ -1737,6 +1862,7 @@ export function updateBlockStructureCache(
   return {
     frontmatter: prevCache.frontmatter,
     codeBlocks,
+    mathBlocks,
     tables,
     standaloneEmbeds,
   };
@@ -1759,6 +1885,10 @@ function computeActiveBlockKey(
   parts.push('|');
   for (const b of cache.codeBlocks) {
     parts.push(isBlockInActiveRanges(b.startLine, b.endLine, activeRanges) ? '1' : '0');
+  }
+  parts.push('|');
+  for (const m of cache.mathBlocks) {
+    parts.push(isBlockInActiveRanges(m.startLine, m.endLine, activeRanges) ? '1' : '0');
   }
   parts.push('|');
   for (const t of cache.tables) {
@@ -1824,6 +1954,23 @@ function buildDecorationsFromCache(
           block: true,
         }).range(block.from, block.to),
       );
+    }
+  }
+
+  // 2b. Display Math Blocks (`$$...$$` and `\[...\]`)
+  for (const block of cache.mathBlocks) {
+    for (let ln = block.startLine; ln <= block.endLine; ln++) excludedLines.add(ln);
+
+    const widget = new MathBlockWidget(block.tex, block.bodyFrom);
+    if (isBlockInActiveRanges(block.startLine, block.endLine, activeRanges)) {
+      for (let ln = block.startLine; ln <= block.endLine; ln++) {
+        const line = doc.line(ln);
+        ranges.push(Decoration.line({ class: 'cm-note-math-source-line' }).range(line.from));
+      }
+      // Show a live KaTeX preview right below the block while editing.
+      ranges.push(Decoration.widget({ widget, block: true, side: 1 }).range(block.to));
+    } else {
+      ranges.push(Decoration.replace({ widget, block: true }).range(block.from, block.to));
     }
   }
 
@@ -2163,8 +2310,50 @@ export function buildInlineDecorationsForLine(
     }
   }
 
+  // Pass A2: Inline LaTeX math (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) —
+  // protected spans skipped by later passes so `_` / `*` / `#` inside math
+  // are never misinterpreted as emphasis or tags.
+  const mathSpans: SpanClaim[] = [];
+  {
+    let pos = scanStartOffset;
+    while (pos < text.length) {
+      const m = findNextInlineMath(text, pos);
+      if (!m) break;
+      const from = line.from + m.start;
+      const to = line.from + m.end;
+      if (overlapsAny(from, to, codeSpans) || overlapsAny(from, to, claimedReplace)) {
+        pos = m.start + 1;
+        continue;
+      }
+      mathSpans.push({ from, to });
+      if (!isActive) {
+        claimReplace(
+          from,
+          to,
+          Decoration.replace({
+            widget: new InlineMathWidget(m.tex, m.displayMode, from + m.openLen),
+          }),
+        );
+      } else {
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(from, from + m.openLen));
+        if (from + m.openLen < to - m.closeLen) {
+          ranges.push(
+            Decoration.mark({ class: 'cm-note-math-active' }).range(
+              from + m.openLen,
+              to - m.closeLen,
+            ),
+          );
+        }
+        ranges.push(Decoration.mark({ class: 'cm-note-syntax-muted' }).range(to - m.closeLen, to));
+      }
+      pos = m.end;
+    }
+  }
+
   const inProtected = (from: number, to: number): boolean =>
-    overlapsAny(from, to, codeSpans) || overlapsAny(from, to, claimedReplace);
+    overlapsAny(from, to, codeSpans) ||
+    overlapsAny(from, to, mathSpans) ||
+    overlapsAny(from, to, claimedReplace);
 
   // Pass B: Inline Obsidian embeds `![[...]]`
   {
@@ -2349,6 +2538,8 @@ export function buildInlineDecorationsForLine(
       if (
         overlapsAny(openFrom, openTo, codeSpans) ||
         overlapsAny(closeFrom, closeTo, codeSpans) ||
+        overlapsAny(openFrom, openTo, mathSpans) ||
+        overlapsAny(closeFrom, closeTo, mathSpans) ||
         overlapsAny(openFrom, openTo, claimedReplace) ||
         overlapsAny(closeFrom, closeTo, claimedReplace)
       ) {

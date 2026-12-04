@@ -108,6 +108,11 @@ function noteBasename(relPath: string): string {
   return idx >= 0 ? relPath.slice(idx + 1) : relPath;
 }
 
+function noteDirname(relPath: string): string | null {
+  const idx = relPath.lastIndexOf('/');
+  return idx > 0 ? relPath.slice(0, idx) : null;
+}
+
 /**
  * PA-191 (Notes 4): Visible, removable IDE-style context chips shown above the
  * vault chat composer for the currently open note and any active text selection.
@@ -133,6 +138,7 @@ export function PendingNoteContextChips({
 
   const sel = showSelectionChip ? context.selection! : null;
   const selLabel = sel ? formatSelectionChipLabel(sel) : '';
+  const noteDir = showNoteChip && context.notePath ? noteDirname(context.notePath) : null;
 
   return (
     <div className="note-context-chips-wrap">
@@ -145,9 +151,7 @@ export function PendingNoteContextChips({
             <span className="file-chip-link">
               <Icon name="book" size={14} />
               <span className="file-chip-name">{noteBasename(context.notePath)}</span>
-              {context.notePath.includes('/') && (
-                <span className="file-chip-detail">{context.notePath}</span>
-              )}
+              {noteDir && <span className="file-chip-detail">{noteDir}</span>}
             </span>
             {onDismissNote && (
               <button
@@ -248,6 +252,7 @@ export function SentNoteContextChips({
   if (!context.notePath && !context.selection) return null;
   const sel = context.selection;
   const selLabel = sel ? formatSelectionChipLabel(sel) : '';
+  const noteDir = context.notePath ? noteDirname(context.notePath) : null;
 
   return (
     <div className="note-context-sent-wrap">
@@ -263,17 +268,13 @@ export function SentNoteContextChips({
               >
                 <Icon name="book" size={14} />
                 <span className="file-chip-name">{noteBasename(context.notePath)}</span>
-                {context.notePath.includes('/') && (
-                  <span className="file-chip-detail">{context.notePath}</span>
-                )}
+                {noteDir && <span className="file-chip-detail">{noteDir}</span>}
               </button>
             ) : (
               <span className="file-chip-link">
                 <Icon name="book" size={14} />
                 <span className="file-chip-name">{noteBasename(context.notePath)}</span>
-                {context.notePath.includes('/') && (
-                  <span className="file-chip-detail">{context.notePath}</span>
-                )}
+                {noteDir && <span className="file-chip-detail">{noteDir}</span>}
               </span>
             )}
           </span>

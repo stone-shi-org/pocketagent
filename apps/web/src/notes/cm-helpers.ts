@@ -7,6 +7,7 @@ import {
   type TransactionSpec,
 } from '@codemirror/state';
 import type { VaultIndexNoteItem } from '@pocketagent/protocol';
+import { matchBlockMath } from '../agent/math.js';
 import { extractOutlineHeadings } from './outline.js';
 import { baseNameOf, stripMarkdownExtension } from './wikilink-resolver.js';
 
@@ -43,6 +44,16 @@ export interface GfmTableSpan {
   rawText: string;
   /** Document offset of each line in the table (0-indexed relative to startLine). */
   lineStarts: number[];
+}
+
+export interface MathBlockSpan {
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+  tex: string;
+  /** Offset of the first content line (or inside opening delimiter for single-line) for click-to-edit. */
+  bodyFrom: number;
 }
 
 export interface DocHeadingItem {
@@ -260,6 +271,84 @@ export function findFencedCodeBlocks(
     }
   }
 
+  return blocks;
+}
+
+const MATH_DOLLAR_OPEN_ONLY_RE = /^[ \t]{0,3}\$\$[ \t]*$/;
+const MATH_BRACKET_OPEN_ONLY_RE = /^[ \t]{0,3}\\\[[ \t]*$/;
+const MATH_BRACKET_CLOSE_ONLY_RE = /^[ \t]{0,3}\\\][ \t]*$/;
+
+/**
+ * Scans display math blocks (`$$...$$` and `\[...\]`, single-line or
+ * multi-line) outside `excludedLineRanges` (frontmatter and fenced code blocks).
+ */
+export function findMathBlocks(
+  doc: Text,
+  excludedLineRanges: readonly [number, number][],
+): MathBlockSpan[] {
+  const isExcluded = (ln: number): boolean => {
+    for (const [a, b] of excludedLineRanges) {
+      if (ln >= a && ln <= b) return true;
+    }
+    return false;
+  };
+
+  const blocks: MathBlockSpan[] = [];
+  let ln = 1;
+  while (ln <= doc.lines) {
+    if (isExcluded(ln)) {
+      ln++;
+      continue;
+    }
+    const line = doc.line(ln);
+    const isMultiDollar = MATH_DOLLAR_OPEN_ONLY_RE.test(line.text);
+    const isMultiBracket = !isMultiDollar && MATH_BRACKET_OPEN_ONLY_RE.test(line.text);
+    if (isMultiDollar || isMultiBracket) {
+      const closeRe = isMultiDollar ? MATH_DOLLAR_OPEN_ONLY_RE : MATH_BRACKET_CLOSE_ONLY_RE;
+      const bodyLines: string[] = [];
+      let foundEnd = -1;
+      for (let endLn = ln + 1; endLn <= doc.lines; endLn++) {
+        if (isExcluded(endLn)) break;
+        const endLine = doc.line(endLn);
+        if (closeRe.test(endLine.text)) {
+          foundEnd = endLn;
+          break;
+        }
+        bodyLines.push(endLine.text);
+      }
+      if (foundEnd !== -1) {
+        const tex = bodyLines.join('\n');
+        if (tex.trim().length > 0) {
+          blocks.push({
+            from: line.from,
+            to: doc.line(foundEnd).to,
+            startLine: ln,
+            endLine: foundEnd,
+            tex,
+            bodyFrom: ln + 1 < foundEnd ? doc.line(ln + 1).from : line.to,
+          });
+          ln = foundEnd + 1;
+          continue;
+        }
+      }
+      ln++;
+      continue;
+    }
+
+    const single = matchBlockMath(line.text);
+    if (single) {
+      const delimOffset = line.text.search(/\$\$|\\\[/);
+      blocks.push({
+        from: line.from,
+        to: line.to,
+        startLine: ln,
+        endLine: ln,
+        tex: single.tex,
+        bodyFrom: delimOffset >= 0 ? line.from + delimOffset + 2 : line.from,
+      });
+    }
+    ln++;
+  }
   return blocks;
 }
 

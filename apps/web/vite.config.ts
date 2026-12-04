@@ -136,6 +136,7 @@ export default defineConfig({
       output: {
         manualChunks: {
           vendor: ['react', 'react-dom'],
+          katex: ['katex'],
           xterm: ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-web-links'],
           codemirror: [
             '@codemirror/state',

@@ -1,6 +1,12 @@
 import { Marked, type Tokens } from 'marked';
 import DOMPurify from 'dompurify';
 import { renderArtifactImage, renderArtifactLink, type ArtifactResolver } from './artifact-refs.js';
+import {
+  createMathExtensions,
+  createMathSlotCollector,
+  hydrateMathSlots,
+  withMathSlotCollector,
+} from './math.js';
 import { createNoteMarked, type NoteRenderContext } from '../notes/note-markdown.js';
 
 export type { NoteRenderContext } from '../notes/note-markdown.js';
@@ -24,6 +30,7 @@ function markedFor(resolve: ArtifactResolver | null): Marked {
   }
   const instance = new Marked({ gfm: true, breaks: true });
   instance.use({
+    extensions: createMathExtensions(),
     renderer: {
       image(token: Tokens.Image) {
         return renderArtifactImage(token.href, token.text, resolve) ?? false;
@@ -65,8 +72,11 @@ export function renderMarkdown(
   resolveArtifact: ArtifactResolver | null = null,
   noteContext: NoteRenderContext | null = null,
 ): string {
-  const html = markdownToHtml(source, resolveArtifact, noteContext);
-  return DOMPurify.sanitize(html, {
+  const mathCollector = createMathSlotCollector();
+  const html = withMathSlotCollector(mathCollector, () =>
+    markdownToHtml(source, resolveArtifact, noteContext),
+  );
+  const sanitized = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
     ADD_ATTR: [
       'target',
@@ -79,10 +89,12 @@ export function renderMarkdown(
       'data-note-create',
       'data-note-tag',
       'data-embed-path',
+      'data-math-slot',
     ],
     FORBID_TAGS: ['style', 'form', 'input', 'button'],
     FORBID_ATTR: ['style', 'onerror', 'onload'],
   });
+  return hydrateMathSlots(sanitized, mathCollector);
 }
 
 /** Plain-text preview for notifications and list rows. */

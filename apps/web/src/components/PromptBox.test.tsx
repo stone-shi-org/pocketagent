@@ -717,7 +717,10 @@ describe('PromptBox push-to-talk recording and transcribing preservation (PA-138
     );
 
     expect(htmlWithChips).toContain('aria-label="Current note context"');
-    expect(htmlWithChips).toContain('Roadmap.md');
+    expect(htmlWithChips).toContain('<span class="file-chip-name">Roadmap.md</span>');
+    expect(htmlWithChips).toContain('<span class="file-chip-detail">Projects</span>');
+    expect(htmlWithChips).not.toContain('<span class="file-chip-detail">Projects/Roadmap.md</span>');
+    expect(htmlWithChips).toContain('title="Current note attached to prompt: Projects/Roadmap.md"');
     expect(htmlWithChips).toContain('Selection');
     expect(htmlWithChips).toContain('L12–14');
     expect(htmlWithChips).toContain('aria-label="Remove selection context"');

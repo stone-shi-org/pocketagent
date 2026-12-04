@@ -17,6 +17,7 @@ import {
   findFencedCodeBlocks,
   findFrontmatterSpan,
   findGfmTables,
+  findMathBlocks,
   serializeEditorDoc,
   shortestWikilinkTarget,
 } from './cm-helpers.js';
@@ -799,5 +800,89 @@ describe('PA-194 Autocomplete ([[ wikilinks, ![[ embeds, and # tags)', () => {
     const sClosedCode = makeAutocompleteState('```md\n#pro\n```');
     expect(tagCompletionSource(new CompletionContext(sClosedCode, 10, false))).toBeNull();
     expect(sCode.doc.length).toBeGreaterThan(0);
+  });
+});
+
+describe('CodeMirror 6 Live Preview — LaTeX Math', () => {
+  it('replaces inline $...$ math with a widget when inactive and reveals muted delimiters when active', () => {
+    const doc = '- **logQ Correction:** Subtract $\\log Q(v)$ and $a_1 + b_2$.\nSecond line';
+    const inactiveState = createLiveState(doc, doc.length);
+    const inactiveDecos = collectDecorations(
+      buildLivePreviewInlineDecorations(inactiveState, [{ from: 0, to: inactiveState.doc.length }]),
+    );
+
+    const mathWidgets = inactiveDecos.filter(
+      (d) => d.spec.widget && (d.spec.widget as { tex?: string }).tex !== undefined,
+    );
+    expect(mathWidgets.map((w) => (w.spec.widget as { tex: string }).tex)).toEqual([
+      '\\log Q(v)',
+      'a_1 + b_2',
+    ]);
+    // Underscores inside `$a_1 + b_2$` must never produce italic emphasis marks.
+    expect(inactiveDecos.some((d) => d.spec.class === 'cm-note-em')).toBe(false);
+
+    // Cursor on line 1 reveals raw TeX with `cm-note-math-active` and muted `$` delimiters.
+    const activeState = createLiveState(doc, 10);
+    const activeDecos = collectDecorations(
+      buildLivePreviewInlineDecorations(activeState, [{ from: 0, to: activeState.doc.length }]),
+    );
+    expect(activeDecos.some((d) => d.spec.class === 'cm-note-math-active')).toBe(true);
+    expect(
+      activeDecos.some(
+        (d) => d.spec.widget && (d.spec.widget as { tex?: string }).tex !== undefined,
+      ),
+    ).toBe(false);
+  });
+
+  it('detects and decorates multi-line and single-line display math blocks and ignores fenced code', () => {
+    const doc = [
+      'Intro',
+      '$$',
+      '\\mathcal{L} = -\\log Q(v)',
+      '$$',
+      '$$E = mc^2$$',
+      '```tex',
+      '$$',
+      'x = 1',
+      '$$',
+      '```',
+      'Outro',
+    ].join('\n');
+
+    const state = createLiveState(doc, doc.length);
+    const cache = scanBlockStructure(state.doc);
+    expect(cache.mathBlocks.length).toBe(2);
+    expect(cache.mathBlocks[0]!.tex).toBe('\\mathcal{L} = -\\log Q(v)');
+    expect(cache.mathBlocks[1]!.tex).toBe('E = mc^2');
+
+    // Inactive: both math blocks are replaced by MathBlockWidget.
+    const inactiveLayout = buildLivePreviewBlockLayout(state);
+    const inactiveBlockDecos = collectDecorations(inactiveLayout.decorations);
+    const mathBlockWidgets = inactiveBlockDecos.filter(
+      (d) => d.spec.block === true && d.spec.widget && (d.spec.widget as { tex?: string }).tex !== undefined,
+    );
+    expect(mathBlockWidgets.length).toBe(2);
+
+    // Active: cursor inside line 3 shows source lines + live preview widget below.
+    const activePos = state.doc.line(3).from + 2;
+    const activeState = createLiveState(doc, activePos);
+    const activeLayout = buildLivePreviewBlockLayout(activeState);
+    const activeBlockDecos = collectDecorations(activeLayout.decorations);
+    expect(activeBlockDecos.some((d) => d.spec.class === 'cm-note-math-source-line')).toBe(true);
+    expect(
+      activeBlockDecos.some(
+        (d) =>
+          d.spec.side === 1 &&
+          d.spec.widget &&
+          (d.spec.widget as { tex?: string }).tex === '\\mathcal{L} = -\\log Q(v)',
+      ),
+    ).toBe(true);
+
+    // Editing prose before the math block shifts cached math block offsets incrementally.
+    const tr = state.update({ changes: { from: 0, insert: 'Header\n' } });
+    const nextLayout = tr.state.field(livePreviewBlockField);
+    expect(nextLayout.cache.mathBlocks[0]!.startLine).toBe(3);
+    expect(nextLayout.cache.mathBlocks[0]!.endLine).toBe(5);
+    expect(findMathBlocks(tr.state.doc, [[7, 11]]).length).toBe(2);
   });
 });
