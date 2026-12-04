@@ -231,7 +231,10 @@ export const CreateDayPlannerBlockRequest = z.object({
   startMinutes: z.number().int().min(0).max(1439),
   endMinutes: z.number().int().min(1).max(1440),
   title: z.string().trim().min(1).max(1000),
-  /** Optional SHA-256 of the daily note when already loaded; `null`/omitted creates note if missing. */
+  /**
+   * Required SHA-256 of the daily note when it already exists (missing or stale
+   * values return 409). May only be `null`/omitted when creating a missing daily note.
+   */
   baseVersion: z.string().trim().min(8).max(128).nullable().optional(),
   timeZone: z.string().trim().min(1).max(120).optional(),
   timezoneOffsetMinutes: z.number().int().min(-840).max(840).optional(),

@@ -686,15 +686,18 @@ export class NotesCalendarService {
       }
 
       const existing = await this.docWorkspaces.readTextFile(vaultId, daily.relPath);
-      if (request.baseVersion !== undefined && request.baseVersion !== null) {
-        if (existing.version !== request.baseVersion) {
-          throw new DocVersionConflictError(`Daily note "${existing.path}" changed since last read.`, {
+      if (!request.baseVersion || existing.version !== request.baseVersion) {
+        throw new DocVersionConflictError(
+          request.baseVersion
+            ? `Daily note "${existing.path}" changed since last read.`
+            : `Daily note "${existing.path}" already exists; baseVersion is required.`,
+          {
             currentVersion: existing.version,
             actor: existing.lastActor ?? 'external',
             actorLabel: existing.lastActor ?? 'external',
             changedAt: existing.lastUpdatedAt ?? Math.floor(existing.mtimeMs),
-          });
-        }
+          },
+        );
       }
 
       const inserted = spliceInsertDayPlannerBlockInMarkdown(existing.content, {
@@ -707,7 +710,7 @@ export class NotesCalendarService {
         vaultId,
         existing.path,
         inserted.content,
-        existing.version,
+        request.baseVersion,
         'user',
       );
       const parsed = parseDayPlannerBlocksFromMarkdown(inserted.content, {
@@ -759,6 +762,30 @@ export class NotesCalendarService {
 
     const configs = this.readConfigs(vaultId, realPath);
 
+    // Restrict Day Planner block updates to resolved daily notes (never arbitrary vault files).
+    const normalizedReqPath = request.path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const extractedDate = /\d{4}-\d{2}-\d{2}/.exec(normalizedReqPath)?.[0];
+    const candidateDate =
+      request.date ?? (extractedDate && isValidIsoDate(extractedDate) ? extractedDate : null);
+    if (!candidateDate) {
+      throw new DocWorkspaceValidationError(
+        `Path "${request.path}" does not resolve to a daily note (provide "date" for non-ISO daily note formats).`,
+      );
+    }
+    const dailyCheck = validateDailyNoteDestination(
+      configs.dailyNotes,
+      isoDateToLocalDateParts(candidateDate),
+      configs.rawDailyFolder,
+    );
+    if (
+      !dailyCheck.ok ||
+      dailyCheck.resolved.relPath.toLowerCase() !== normalizedReqPath.toLowerCase()
+    ) {
+      throw new DocWorkspaceValidationError(
+        `Path "${request.path}" does not match the daily note path for ${candidateDate}.`,
+      );
+    }
+
     return this.runUnderSyncLock(vaultId, async () => {
       const existing = await this.docWorkspaces.readTextFile(vaultId, request.path);
       if (existing.version !== request.baseVersion) {
@@ -801,12 +828,8 @@ export class NotesCalendarService {
       );
 
       // Re-parse the edited block to return canonical updated fields.
-      const extractedDate = /\d{4}-\d{2}-\d{2}/.exec(existing.path)?.[0];
-      const blockDate =
-        request.date ??
-        (extractedDate && isValidIsoDate(extractedDate) ? extractedDate : '2026-01-01');
       const parsed = parseDayPlannerBlocksFromMarkdown(nextContent, {
-        date: blockDate,
+        date: candidateDate,
         path: existing.path,
         fileVersion: saved.version,
         settings: configs.dayPlanner,
@@ -816,7 +839,7 @@ export class NotesCalendarService {
         // Fallback when plannerHeading differs or file is outside heading scope:
         // re-parse with empty plannerHeading so line metadata is still returned accurately.
         const unscoped = parseDayPlannerBlocksFromMarkdown(nextContent, {
-          date: blockDate,
+          date: candidateDate,
           path: existing.path,
           fileVersion: saved.version,
           settings: { ...configs.dayPlanner, plannerHeading: '' },

@@ -488,6 +488,111 @@ describe('PA-207: Calendar HTTP API, fixture vault integration, templates, and t
     expect(dec4Disk).toContain('Date: 2026-12-04');
     expect(dec4Disk).toContain('## Day planner');
     expect(dec4Disk).toContain('- [ ] 09:00 - 10:00 Sprint planning');
+
+    // 5. Creating a block on an ALREADY-EXISTING daily note requires a valid baseVersion (409 on missing/null/stale)
+    const dec4Before = fs.readFileSync(path.join(vault.path, 'Daily', '2026-12-04.md'), 'utf8');
+
+    const missingVersionRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/calendar/blocks`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        date: '2026-12-04',
+        startMinutes: 10 * 60 + 30,
+        endMinutes: 11 * 60,
+        title: 'Should fail without baseVersion',
+      },
+    });
+    expect(missingVersionRes.statusCode).toBe(409);
+    expect(missingVersionRes.json()).toMatchObject({
+      error: {
+        code: 'version_conflict',
+        conflict: { currentVersion: created.version },
+      },
+    });
+
+    const nullVersionRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/calendar/blocks`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        date: '2026-12-04',
+        startMinutes: 10 * 60 + 30,
+        endMinutes: 11 * 60,
+        title: 'Should fail with null baseVersion',
+        baseVersion: null,
+      },
+    });
+    expect(nullVersionRes.statusCode).toBe(409);
+    expect(nullVersionRes.json()).toMatchObject({
+      error: {
+        code: 'version_conflict',
+        conflict: { currentVersion: created.version },
+      },
+    });
+
+    const staleCreateRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/calendar/blocks`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        date: '2026-12-04',
+        startMinutes: 10 * 60 + 30,
+        endMinutes: 11 * 60,
+        title: 'Should fail with stale baseVersion',
+        baseVersion: '0000000000000000',
+      },
+    });
+    expect(staleCreateRes.statusCode).toBe(409);
+    expect(staleCreateRes.json()).toMatchObject({
+      error: {
+        code: 'version_conflict',
+        conflict: { currentVersion: created.version },
+      },
+    });
+    // Disk remains completely untouched after all 409 rejections
+    expect(fs.readFileSync(path.join(vault.path, 'Daily', '2026-12-04.md'), 'utf8')).toBe(dec4Before);
+
+    // Valid baseVersion appends cleanly to the existing daily note
+    const appendExistingRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/calendar/blocks`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        date: '2026-12-04',
+        startMinutes: 10 * 60 + 30,
+        endMinutes: 11 * 60,
+        title: 'Code review',
+        baseVersion: created.version,
+      },
+    });
+    expect(appendExistingRes.statusCode).toBe(201);
+    const appended = appendExistingRes.json<CreateDayPlannerBlockResponse>();
+    expect(appended.createdNote).toBe(false);
+    expect(appended.block.title).toBe('Code review');
+    expect(fs.readFileSync(path.join(vault.path, 'Daily', '2026-12-04.md'), 'utf8')).toContain(
+      '- [ ] 10:30 - 11:00 Code review',
+    );
+
+    // 6. Hardening: PATCH /calendar/blocks refuses non-daily note paths
+    const roadmapDocRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${vault.id}/note?path=${encodeURIComponent('Projects/Roadmap.md')}`,
+      headers: authHeaders(t.cookie),
+    });
+    const roadmapDoc = roadmapDocRes.json<NoteDocumentResponse>();
+    const nonDailyPatchRes = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/calendar/blocks`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        path: 'Projects/Roadmap.md',
+        line: 3,
+        baseVersion: roadmapDoc.version,
+        toggleCompleted: true,
+      },
+    });
+    expect(nonDailyPatchRes.statusCode).toBe(400);
   });
 
   it('opens/creates daily, weekly, and opt-in vault.json monthly notes with templates without touching .obsidian/', async () => {
