@@ -26,275 +26,305 @@ import { PageWatchController, type TabSummary } from './watch-lifecycle.js';
 const OFFSCREEN_PATH = 'offscreen.html';
 const ANSWER_SELECTION_MENU_ID = 'pocketagent-answer-selection';
 
-void chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {
-  // Older Chromium builds or headless contexts without sidePanel action hook.
-});
-
-function registerContextMenus(): void {
-  if (!chrome.contextMenus?.create) return;
-  try {
-    chrome.contextMenus.removeAll(() => {
-      try {
-        chrome.contextMenus.create(
-          {
-            id: ANSWER_SELECTION_MENU_ID,
-            title: 'PocketAgent: Answer this',
-            contexts: ['selection'],
-          },
-          () => {
-            // Read lastError to avoid unchecked runtime error warning on reload.
-            void chrome.runtime?.lastError;
-          },
-        );
-      } catch {
-        // Ignore in restricted environments.
-      }
-    });
-  } catch {
-    // Ignore if contextMenus unavailable.
-  }
-}
-
-chrome.runtime?.onInstalled?.addListener(() => {
-  registerContextMenus();
-});
-registerContextMenus();
-
-async function resolveTargetTab(explicitTabId?: number): Promise<TabSummary | null> {
-  if (explicitTabId !== undefined) {
-    const all = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
-    const exact = all.find((t) => t.id === explicitTabId);
-    if (exact) return { id: exact.id, url: exact.url, title: exact.title };
-    return { id: explicitTabId };
-  }
-  const active = await chrome.tabs.query({ active: true, currentWindow: true });
-  const first = active[0];
-  return first ? { id: first.id, url: first.url, title: first.title } : null;
-}
-
-const controller = new PageWatchController({
-  fetch: (...args) => fetch(...args),
-  storageGet: (keys) => chrome.storage.local.get([...keys]),
-  storageSet: (items) => chrome.storage.local.set(items),
-  storageRemove: (keys) => chrome.storage.local.remove([...keys]),
-  broadcastStatus: (status) => {
-    const msg: ExtensionMessage = { type: 'STATUS_UPDATED', status };
-    chrome.runtime.sendMessage(msg).catch(() => {
-      // Side panel not open — normal.
-    });
-  },
-  queryActiveTab: resolveTargetTab,
-  injectContentScript: async (tabId) => {
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId, allFrames: true },
-        files: ['content.js'],
-      });
-    } catch {
-      // Fallback to top frame if a restricted subframe rejects injection.
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ['content.js'],
-      });
-    }
-  },
-  readTabSelection: async (tabId) => {
-    try {
-      const results = await chrome.scripting.executeScript<string>({
-        target: { tabId },
-        func: () => (window.getSelection ? window.getSelection()?.toString() ?? '' : ''),
-      });
-      const text = results[0]?.result;
-      return typeof text === 'string' ? text : null;
-    } catch {
-      return null;
-    }
-  },
-  sendTabMessage: async (tabId, message) => {
-    await chrome.tabs.sendMessage(tabId, message);
-  },
-  setBadge: async (tabId, text, color) => {
-    if (color) {
-      await chrome.action.setBadgeBackgroundColor({ tabId, color });
-    }
-    await chrome.action.setBadgeText({ tabId, text });
-  },
-  getTabCaptureStreamId: (tabId) => chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }),
-  ensureOffscreenDocument: async () => {
-    const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_PATH);
-    const existing = await chrome.runtime.getContexts({
-      contextTypes: ['OFFSCREEN_DOCUMENT'],
-      documentUrls: [offscreenUrl],
-    });
-    if (existing.length > 0) return;
-
-    await chrome.offscreen.createDocument({
-      url: OFFSCREEN_PATH,
-      reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
-      justification:
-        'Capture tab audio via chrome.tabCapture and optional microphone, play tab audio back so the tab is not muted, and run shared VAD before uploading speech utterances.',
-    });
-  },
-  closeOffscreenDocument: async () => {
-    await chrome.offscreen.closeDocument();
-  },
-  sendOffscreenMessage: <T = unknown>(message: ExtensionMessage) =>
-    chrome.runtime.sendMessage<T>(message),
-});
-
-chrome.contextMenus?.onClicked?.addListener((info, tab) => {
-  if (info.menuItemId !== ANSWER_SELECTION_MENU_ID) return;
-  const text = (info.selectionText ?? '').trim();
-  if (!text) return;
-  if (tab?.id !== undefined) {
-    void chrome.sidePanel?.open?.({ tabId: tab.id }).catch(() => {});
-  }
-  void controller.answerSelection({
-    text,
-    tabId: tab?.id,
-    url: info.pageUrl ?? tab?.url,
-    title: tab?.title,
+export function registerBackgroundServiceWorker(
+  chromeApi: typeof chrome = chrome,
+  fetchImpl: typeof fetch = (...args) => fetch(...args),
+): PageWatchController {
+  void chromeApi.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {
+    // Older Chromium builds or headless contexts without sidePanel action hook.
   });
-});
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  void controller.handleTabRemoved(tabId);
-});
-
-chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
-  const msg = raw as ExtensionMessage | undefined;
-  if (!msg || typeof msg !== 'object' || !('type' in msg)) return;
-
-  switch (msg.type) {
-    case 'GET_STATUS':
-      void controller.getStatus().then(sendResponse);
-      return true;
-    case 'PAIR_EXTENSION':
-      void controller.pairExtension(msg.serverUrl, msg.code, msg.label).then(sendResponse);
-      return true;
-    case 'UNPAIR_EXTENSION':
-      void controller.unpairExtension().then(sendResponse);
-      return true;
-    case 'FETCH_CONFIG':
-      void controller.fetchConfig().then(sendResponse);
-      return true;
-    case 'START_WATCH':
-      void controller
-        .startWatch({ tabId: msg.tabId, agentId: msg.agentId, preset: msg.preset })
-        .then(sendResponse);
-      return true;
-    case 'ADD_TAB_TO_WATCH':
-      void controller.addTabToWatch({ tabId: msg.tabId }).then(sendResponse);
-      return true;
-    case 'REMOVE_TAB_FROM_WATCH':
-      void controller.removeTabFromWatch(msg.tabId).then(sendResponse);
-      return true;
-    case 'REBASELINE_WATCH':
-      void controller.rebaselineWatch().then(sendResponse);
-      return true;
-    case 'STOP_WATCH':
-      void controller.stopWatch(msg.tabId).then(sendResponse);
-      return true;
-    case 'START_REGION_PICKER':
-      void controller.startRegionPicker(msg.tabId).then(sendResponse);
-      return true;
-    case 'CLEAR_REGION':
-      void controller.clearRegion(msg.tabId).then(sendResponse);
-      return true;
-    case 'CONTENT_REGION_SELECTED':
-      controller.handleRegionSelected(sender.tab?.id ?? msg.tabId, msg.regionLabel);
-      sendResponse({ ok: true });
-      return false;
-    case 'CONTENT_REGION_CANCELLED':
-      controller.handleRegionCancelled();
-      sendResponse({ ok: true });
-      return false;
-    case 'ANSWER_SELECTION':
-      void controller
-        .answerSelection({
-          text: msg.text,
-          tabId: msg.tabId,
-          url: msg.url,
-          title: msg.title,
-          agentId: msg.agentId,
-          preset: msg.preset,
-        })
-        .then(sendResponse);
-      return true;
-    case 'REFRESH_QUESTIONS':
-      void controller.refreshQuestions().then(sendResponse);
-      return true;
-    case 'PIN_QUESTION':
-      void controller.pinQuestion(msg.questionId, msg.pinned).then(sendResponse);
-      return true;
-    case 'DISMISS_QUESTION':
-      void controller.dismissQuestion(msg.questionId).then(sendResponse);
-      return true;
-    case 'PAGE_DELTA': {
-      const frameSuffix =
-        typeof sender.frameId === 'number' && sender.frameId > 0 ? `f${sender.frameId}:` : '';
-      const rawDelta = msg.delta;
-      const prefixedDelta =
-        frameSuffix && rawDelta
-          ? {
-              ...rawDelta,
-              tabId: sender.tab?.id ?? rawDelta.tabId,
-              added: rawDelta.added.map((b) => ({
-                ...b,
-                key: b.key.startsWith('frame:') ? b.key : `${frameSuffix}${b.key}`,
-              })),
-              updated: rawDelta.updated.map((b) => ({
-                ...b,
-                key: b.key.startsWith('frame:') ? b.key : `${frameSuffix}${b.key}`,
-              })),
-              removedKeys: rawDelta.removedKeys.map((k) => (k.startsWith('frame:') ? k : `${frameSuffix}${k}`)),
-            }
-          : {
-              ...rawDelta,
-              tabId: sender.tab?.id ?? rawDelta.tabId,
-            };
-      const parsed = PageDeltaSchema.safeParse(prefixedDelta);
-      if (!parsed.success) {
-        sendResponse({ ok: false });
-        return;
-      }
-      void controller.forwardPageDelta(parsed.data).then(sendResponse);
-      return true;
+  function registerContextMenus(): void {
+    if (!chromeApi.contextMenus?.create) return;
+    try {
+      chromeApi.contextMenus.removeAll(() => {
+        try {
+          chromeApi.contextMenus.create(
+            {
+              id: ANSWER_SELECTION_MENU_ID,
+              title: 'PocketAgent: Answer this',
+              contexts: ['selection'],
+            },
+            () => {
+              // Read lastError to avoid unchecked runtime error warning on reload.
+              void chromeApi.runtime?.lastError;
+            },
+          );
+        } catch {
+          // Ignore in restricted environments.
+        }
+      });
+    } catch {
+      // Ignore if contextMenus unavailable.
     }
-    case 'START_TAB_AUDIO':
-      void controller
-        .startTabAudio({
-          tabId: msg.tabId,
-          includeMic: msg.includeMic,
-          agentId: msg.agentId,
-          preset: msg.preset,
-        })
-        .then(sendResponse);
-      return true;
-    case 'STOP_TAB_AUDIO':
-      void controller.stopTabAudio(msg.tabId).then(sendResponse);
-      return true;
-    case 'SET_MIC_ENABLED':
-      void controller.setMicEnabled(msg.enabled).then(sendResponse);
-      return true;
-    case 'OFFSCREEN_AUDIO_UTTERANCE':
-      void controller
-        .handleAudioUtterance({
-          source: msg.source,
-          speaker: msg.speaker,
-          tabId: msg.tabId,
-          audioBase64: msg.audioBase64,
-          pcmBytes: msg.pcmBytes,
-          durationMs: msg.durationMs,
-          voicedMs: msg.voicedMs,
-          speechEndedAtMs: msg.speechEndedAtMs,
-        })
-        .then(sendResponse);
-      return true;
-    case 'OFFSCREEN_TRACK_ENDED':
-      void controller.handleOffscreenTrackEnded(msg.source, msg.tabId).then(() => sendResponse({ ok: true }));
-      return true;
-    default:
-      return;
   }
-});
+
+  chromeApi.runtime?.onInstalled?.addListener(() => {
+    registerContextMenus();
+  });
+  registerContextMenus();
+
+  async function resolveTargetTab(explicitTabId?: number): Promise<TabSummary | null> {
+    if (explicitTabId !== undefined) {
+      const all = await chromeApi.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
+      const exact = all.find((t) => t.id === explicitTabId);
+      if (exact) return { id: exact.id, url: exact.url, title: exact.title };
+      return { id: explicitTabId };
+    }
+    const active = await chromeApi.tabs.query({ active: true, currentWindow: true });
+    const first = active[0];
+    return first ? { id: first.id, url: first.url, title: first.title } : null;
+  }
+
+  const sessionStorageArea = chromeApi.storage.session ?? chromeApi.storage.local;
+
+  const controller = new PageWatchController({
+    fetch: fetchImpl,
+    storageGet: (keys) => chromeApi.storage.local.get([...keys]),
+    storageSet: (items) => chromeApi.storage.local.set(items),
+    storageRemove: (keys) => chromeApi.storage.local.remove([...keys]),
+    sessionStorageGet: (keys) => sessionStorageArea.get([...keys]),
+    sessionStorageSet: (items) => sessionStorageArea.set(items),
+    sessionStorageRemove: (keys) => sessionStorageArea.remove([...keys]),
+    broadcastStatus: (status) => {
+      const msg: ExtensionMessage = { type: 'STATUS_UPDATED', status };
+      chromeApi.runtime.sendMessage(msg).catch(() => {
+        // Side panel not open — normal.
+      });
+    },
+    queryActiveTab: resolveTargetTab,
+    injectContentScript: async (tabId) => {
+      try {
+        await chromeApi.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          files: ['content.js'],
+        });
+      } catch {
+        // Fallback to top frame if a restricted subframe rejects injection.
+        await chromeApi.scripting.executeScript({
+          target: { tabId },
+          files: ['content.js'],
+        });
+      }
+    },
+    readTabSelection: async (tabId) => {
+      try {
+        const results = await chromeApi.scripting.executeScript<string>({
+          target: { tabId },
+          func: () => (window.getSelection ? window.getSelection()?.toString() ?? '' : ''),
+        });
+        const text = results[0]?.result;
+        return typeof text === 'string' ? text : null;
+      } catch {
+        return null;
+      }
+    },
+    sendTabMessage: async (tabId, message) => {
+      await chromeApi.tabs.sendMessage(tabId, message);
+    },
+    setBadge: async (tabId, text, color) => {
+      if (color) {
+        await chromeApi.action.setBadgeBackgroundColor({ tabId, color });
+      }
+      await chromeApi.action.setBadgeText({ tabId, text });
+    },
+    getTabCaptureStreamId: (tabId) => chromeApi.tabCapture.getMediaStreamId({ targetTabId: tabId }),
+    ensureOffscreenDocument: async () => {
+      const offscreenUrl = chromeApi.runtime.getURL(OFFSCREEN_PATH);
+      const existing = await chromeApi.runtime.getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'],
+        documentUrls: [offscreenUrl],
+      });
+      if (existing.length > 0) return;
+
+      await chromeApi.offscreen.createDocument({
+        url: OFFSCREEN_PATH,
+        reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
+        justification:
+          'Capture tab audio via chrome.tabCapture and optional microphone, play tab audio back so the tab is not muted, and run shared VAD before uploading speech utterances.',
+      });
+    },
+    closeOffscreenDocument: async () => {
+      await chromeApi.offscreen.closeDocument();
+    },
+    sendOffscreenMessage: <T = unknown>(message: ExtensionMessage) =>
+      chromeApi.runtime.sendMessage<T>(message),
+  });
+
+  chromeApi.contextMenus?.onClicked?.addListener((info, tab) => {
+    if (info.menuItemId !== ANSWER_SELECTION_MENU_ID) return;
+    const text = (info.selectionText ?? '').trim();
+    if (!text) return;
+    if (tab?.id !== undefined) {
+      void chromeApi.sidePanel?.open?.({ tabId: tab.id }).catch(() => {});
+    }
+    void controller.answerSelection({
+      text,
+      tabId: tab?.id,
+      url: info.pageUrl ?? tab?.url,
+      title: tab?.title,
+    });
+  });
+
+  chromeApi.tabs.onRemoved.addListener((tabId) => {
+    void controller.handleTabRemoved(tabId);
+  });
+
+  chromeApi.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
+    void controller.handleTabUpdated(
+      tabId,
+      {
+        status: changeInfo.status,
+        url: changeInfo.url,
+        title: changeInfo.title,
+      },
+      tab ? { id: tab.id, url: tab.url, title: tab.title } : undefined,
+    );
+  });
+
+  chromeApi.runtime.onMessage.addListener((raw, sender, sendResponse) => {
+    const msg = raw as ExtensionMessage | undefined;
+    if (!msg || typeof msg !== 'object' || !('type' in msg)) return;
+
+    switch (msg.type) {
+      case 'GET_STATUS':
+        void controller.getStatus().then(sendResponse);
+        return true;
+      case 'PAIR_EXTENSION':
+        void controller.pairExtension(msg.serverUrl, msg.code, msg.label).then(sendResponse);
+        return true;
+      case 'UNPAIR_EXTENSION':
+        void controller.unpairExtension().then(sendResponse);
+        return true;
+      case 'FETCH_CONFIG':
+        void controller.fetchConfig().then(sendResponse);
+        return true;
+      case 'START_WATCH':
+        void controller
+          .startWatch({ tabId: msg.tabId, agentId: msg.agentId, preset: msg.preset })
+          .then(sendResponse);
+        return true;
+      case 'ADD_TAB_TO_WATCH':
+        void controller.addTabToWatch({ tabId: msg.tabId }).then(sendResponse);
+        return true;
+      case 'REMOVE_TAB_FROM_WATCH':
+        void controller.removeTabFromWatch(msg.tabId).then(sendResponse);
+        return true;
+      case 'REBASELINE_WATCH':
+        void controller.rebaselineWatch().then(sendResponse);
+        return true;
+      case 'STOP_WATCH':
+        void controller.stopWatch(msg.tabId).then(sendResponse);
+        return true;
+      case 'START_REGION_PICKER':
+        void controller.startRegionPicker(msg.tabId).then(sendResponse);
+        return true;
+      case 'CLEAR_REGION':
+        void controller.clearRegion(msg.tabId).then(sendResponse);
+        return true;
+      case 'CONTENT_REGION_SELECTED':
+        controller.handleRegionSelected(sender.tab?.id ?? msg.tabId, msg.regionLabel);
+        sendResponse({ ok: true });
+        return false;
+      case 'CONTENT_REGION_CANCELLED':
+        controller.handleRegionCancelled();
+        sendResponse({ ok: true });
+        return false;
+      case 'ANSWER_SELECTION':
+        void controller
+          .answerSelection({
+            text: msg.text,
+            tabId: msg.tabId,
+            url: msg.url,
+            title: msg.title,
+            agentId: msg.agentId,
+            preset: msg.preset,
+          })
+          .then(sendResponse);
+        return true;
+      case 'REFRESH_QUESTIONS':
+        void controller.refreshQuestions().then(sendResponse);
+        return true;
+      case 'PIN_QUESTION':
+        void controller.pinQuestion(msg.questionId, msg.pinned).then(sendResponse);
+        return true;
+      case 'DISMISS_QUESTION':
+        void controller.dismissQuestion(msg.questionId).then(sendResponse);
+        return true;
+      case 'PAGE_DELTA': {
+        const frameSuffix =
+          typeof sender.frameId === 'number' && sender.frameId > 0 ? `f${sender.frameId}:` : '';
+        const rawDelta = msg.delta;
+        const prefixedDelta =
+          frameSuffix && rawDelta
+            ? {
+                ...rawDelta,
+                tabId: sender.tab?.id ?? rawDelta.tabId,
+                added: rawDelta.added.map((b) => ({
+                  ...b,
+                  key: b.key.startsWith('frame:') ? b.key : `${frameSuffix}${b.key}`,
+                })),
+                updated: rawDelta.updated.map((b) => ({
+                  ...b,
+                  key: b.key.startsWith('frame:') ? b.key : `${frameSuffix}${b.key}`,
+                })),
+                removedKeys: rawDelta.removedKeys.map((k) =>
+                  k.startsWith('frame:') ? k : `${frameSuffix}${k}`,
+                ),
+              }
+            : {
+                ...rawDelta,
+                tabId: sender.tab?.id ?? rawDelta.tabId,
+              };
+        const parsed = PageDeltaSchema.safeParse(prefixedDelta);
+        if (!parsed.success) {
+          sendResponse({ ok: false });
+          return;
+        }
+        void controller.forwardPageDelta(parsed.data, sender.tab?.id).then(sendResponse);
+        return true;
+      }
+      case 'START_TAB_AUDIO':
+        void controller
+          .startTabAudio({
+            tabId: msg.tabId,
+            includeMic: msg.includeMic,
+            agentId: msg.agentId,
+            preset: msg.preset,
+          })
+          .then(sendResponse);
+        return true;
+      case 'STOP_TAB_AUDIO':
+        void controller.stopTabAudio(msg.tabId).then(sendResponse);
+        return true;
+      case 'SET_MIC_ENABLED':
+        void controller.setMicEnabled(msg.enabled).then(sendResponse);
+        return true;
+      case 'OFFSCREEN_AUDIO_UTTERANCE':
+        void controller
+          .handleAudioUtterance({
+            source: msg.source,
+            speaker: msg.speaker,
+            tabId: msg.tabId,
+            audioBase64: msg.audioBase64,
+            pcmBytes: msg.pcmBytes,
+            durationMs: msg.durationMs,
+            voicedMs: msg.voicedMs,
+            speechEndedAtMs: msg.speechEndedAtMs,
+          })
+          .then(sendResponse);
+        return true;
+      case 'OFFSCREEN_TRACK_ENDED':
+        void controller.handleOffscreenTrackEnded(msg.source, msg.tabId).then(() => sendResponse({ ok: true }));
+        return true;
+      default:
+        return;
+    }
+  });
+
+  return controller;
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+  registerBackgroundServiceWorker(chrome);
+}

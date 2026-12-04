@@ -1,9 +1,16 @@
+import type { PageDelta } from '@pocketagent/protocol';
 import { describe, expect, it } from 'vitest';
 import type { ExtensionMessage, WatchStatus } from './messages.js';
-import { PageWatchController, type ExtensionRuntimeHost, type TabSummary } from './watch-lifecycle.js';
+import {
+  PageWatchController,
+  WATCH_SESSION_STORAGE_KEY,
+  type ExtensionRuntimeHost,
+  type TabSummary,
+} from './watch-lifecycle.js';
 
 interface RecordedCalls {
   fetches: Array<{ url: string; method: string; auth?: string; body?: unknown }>;
+  injectedTabs: number[];
   tabMessages: Array<{ tabId: number; message: ExtensionMessage }>;
   offscreenMessages: ExtensionMessage[];
   badges: Array<{ tabId: number; text: string; color?: string }>;
@@ -16,19 +23,31 @@ function createFakeHost(opts: {
   fetchHandler?: (url: string, init?: RequestInit) => Promise<Response> | Response;
   tabs?: TabSummary[];
   initialStorage?: Record<string, unknown>;
-} = {}): { host: ExtensionRuntimeHost; calls: RecordedCalls; storage: Map<string, unknown> } {
-  const storage = new Map<string, unknown>(
-    Object.entries({
-      serverUrl: 'http://127.0.0.1:8787',
-      paxToken: 'pax_testtoken1234567890abcdef',
-      tokenPrefix: 'pax_testtoke',
-      tokenLabel: 'Test Chrome',
-      ...opts.initialStorage,
-    }),
-  );
+  storage?: Map<string, unknown>;
+  sessionStorage?: Map<string, unknown>;
+  injectContentScript?: (tabId: number) => Promise<void>;
+} = {}): {
+  host: ExtensionRuntimeHost;
+  calls: RecordedCalls;
+  storage: Map<string, unknown>;
+  sessionStorage: Map<string, unknown>;
+} {
+  const storage =
+    opts.storage ??
+    new Map<string, unknown>(
+      Object.entries({
+        serverUrl: 'http://127.0.0.1:8787',
+        paxToken: 'pax_testtoken1234567890abcdef',
+        tokenPrefix: 'pax_testtoke',
+        tokenLabel: 'Test Chrome',
+        ...opts.initialStorage,
+      }),
+    );
+  const sessionStorage = opts.sessionStorage ?? new Map<string, unknown>();
 
   const calls: RecordedCalls = {
     fetches: [],
+    injectedTabs: [],
     tabMessages: [],
     offscreenMessages: [],
     badges: [],
@@ -123,12 +142,30 @@ function createFakeHost(opts: {
     storageRemove: async (keys) => {
       for (const k of keys) storage.delete(k);
     },
+    sessionStorageGet: async (keys) => {
+      const out: Record<string, unknown> = {};
+      for (const k of keys) {
+        if (sessionStorage.has(k)) out[k] = sessionStorage.get(k);
+      }
+      return out;
+    },
+    sessionStorageSet: async (items) => {
+      for (const [k, v] of Object.entries(items)) sessionStorage.set(k, v);
+    },
+    sessionStorageRemove: async (keys) => {
+      for (const k of keys) sessionStorage.delete(k);
+    },
     broadcastStatus: (s) => calls.statusUpdates.push(s),
     queryActiveTab: async (explicitTabId) => {
       if (explicitTabId !== undefined) return tabs.find((t) => t.id === explicitTabId) ?? { id: explicitTabId };
       return tabs[0] ?? null;
     },
-    injectContentScript: async () => {},
+    injectContentScript: async (tabId) => {
+      calls.injectedTabs.push(tabId);
+      if (opts.injectContentScript) {
+        await opts.injectContentScript(tabId);
+      }
+    },
     sendTabMessage: async (tabId, message) => {
       calls.tabMessages.push({ tabId, message });
     },
@@ -154,7 +191,7 @@ function createFakeHost(opts: {
     },
   };
 
-  return { host, calls, storage };
+  return { host, calls, storage, sessionStorage };
 }
 
 describe('PageWatchController capture lifecycle & teardown invariants (PA-216)', () => {
@@ -451,5 +488,375 @@ describe('PageWatchController Phase 3: multi-tab, region picker, manual selectio
     const afterDismiss = await ctrl.getStatus();
     expect(afterDismiss.trackedQuestions).toHaveLength(0);
     expect(afterDismiss.dismissedQuestionCount).toBe(1);
+  });
+});
+
+function samplePageDelta(overrides: Partial<PageDelta> = {}): PageDelta {
+  return {
+    tabId: 7,
+    url: 'https://meet.example/call',
+    title: 'Mock Interview',
+    source: 'dom',
+    seq: 1,
+    capturedAt: 5000,
+    added: [{ key: 'p-1', tag: 'p', text: 'Explain consistent hashing and virtual nodes.' }],
+    updated: [],
+    removedKeys: [],
+    diagnostics: {
+      totalBlocks: 1,
+      deltaBytes: 96,
+      canvasDetected: false,
+      virtualizedDetected: false,
+      redactedCount: 0,
+    },
+    ...overrides,
+  };
+}
+
+describe('PageWatchController MV3 service-worker persistence & navigation (PA-215)', () => {
+  it('rehydrates watch state after a simulated service-worker restart and forwards deltas without dropping them', async () => {
+    const sharedLocal = new Map<string, unknown>([
+      ['serverUrl', 'http://127.0.0.1:8787'],
+      ['paxToken', 'pax_testtoken1234567890abcdef'],
+      ['tokenPrefix', 'pax_testtoke'],
+      ['tokenLabel', 'Test Chrome'],
+    ]);
+    const sharedSession = new Map<string, unknown>();
+
+    const deltaResponse = () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          watchId: 'watch-1',
+          chatId: 'chat-1',
+          baseline: false,
+          extractedCount: 1,
+          dispatchedCount: 1,
+          deduplicatedCount: 0,
+          questions: [
+            {
+              id: 'q1',
+              text: 'Explain consistent hashing',
+              sourceRefs: ['p-1'],
+              confidence: 0.95,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    const first = createFakeHost({
+      storage: sharedLocal,
+      sessionStorage: sharedSession,
+      tabs: [
+        { id: 7, url: 'https://meet.example/call', title: 'Mock Interview' },
+        { id: 8, url: 'https://pad.example/code', title: 'CoderPad' },
+      ],
+      fetchHandler: async (url, init) => {
+        if (url.endsWith('/api/page-watch/watches') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              watch: {
+                id: 'watch-1',
+                chatId: 'chat-1',
+                workspaceId: 'ws-1',
+                preset: 'page-watch-interview-practice',
+                status: 'active',
+                tabId: 7,
+                createdAt: 1000,
+                lastDeltaAt: null,
+                stoppedAt: null,
+                deltaCount: 0,
+                questionCount: 0,
+              },
+            }),
+            { status: 201, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/deltas') && init?.method === 'POST') {
+          return deltaResponse();
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    const ctrl1 = new PageWatchController(first.host);
+    await ctrl1.startTabAudio({ tabId: 7, includeMic: true });
+    await ctrl1.addTabToWatch({ tabId: 8 });
+    const firstDelta = await ctrl1.forwardPageDelta(
+      samplePageDelta({
+        tabId: 7,
+        added: [{ key: 'p-1', tag: 'p', text: 'SUPER_SECRET_PAGE_CONTENT_NEVER_PERSIST' }],
+      }),
+      7,
+    );
+    expect(firstDelta.ok).toBe(true);
+
+    // Privacy check: persisted state must never contain page text, question text, or audio bytes.
+    expect(sharedSession.has(WATCH_SESSION_STORAGE_KEY)).toBe(true);
+    const serialized = JSON.stringify(sharedSession.get(WATCH_SESSION_STORAGE_KEY));
+    expect(serialized).not.toContain('SUPER_SECRET_PAGE_CONTENT_NEVER_PERSIST');
+    expect(serialized).not.toContain('Explain consistent hashing');
+    // Legacy stray chatId must not be written into local storage.
+    expect(sharedLocal.has('chatId')).toBe(false);
+
+    // Simulate MV3 service worker suspension and restart: brand-new controller instance
+    // backed by the same storage maps.
+    const second = createFakeHost({
+      storage: sharedLocal,
+      sessionStorage: sharedSession,
+      tabs: [
+        { id: 7, url: 'https://meet.example/call', title: 'Mock Interview' },
+        { id: 8, url: 'https://pad.example/code', title: 'CoderPad' },
+      ],
+      fetchHandler: async (url, init) => {
+        if (url.endsWith('/deltas') && init?.method === 'POST') {
+          return deltaResponse();
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    const ctrl2 = new PageWatchController(second.host);
+
+    // Immediately forward a PAGE_DELTA on wake (before GET_STATUS is ever called).
+    const postRestartDelta = await ctrl2.forwardPageDelta(samplePageDelta({ tabId: 7, seq: 2 }), 7);
+    expect(postRestartDelta.ok).toBe(true);
+    expect(second.calls.fetches.some((f) => f.url.endsWith('/api/page-watch/watches/watch-1/deltas'))).toBe(true);
+    expect(second.calls.tabMessages.some((m) => m.message.type === 'CONTENT_STOP_WATCH')).toBe(false);
+
+    // GET_STATUS after restart accurately reflects the active watch and all sources.
+    const status = await ctrl2.getStatus();
+    expect(status.watchId).toBe('watch-1');
+    expect(status.chatId).toBe('chat-1');
+    expect(status.watchedTabs.map((t) => t.tabId)).toEqual([7, 8]);
+    expect(status.audioTabs.map((t) => t.tabId)).toEqual([7]);
+    expect(status.micEnabled).toBe(true);
+    expect(status.deltaCount).toBe(2);
+    expect(status.questionCount).toBe(2);
+  });
+
+  it('sends CONTENT_STOP_WATCH and clears badge instead of returning ok:true when a PAGE_DELTA arrives with no active watch', async () => {
+    const { host, calls } = createFakeHost();
+    const ctrl = new PageWatchController(host);
+
+    const res = await ctrl.forwardPageDelta(samplePageDelta({ tabId: 42 }), 42);
+    expect(res.ok).toBe(false);
+    expect(calls.fetches.some((f) => f.url.includes('/deltas'))).toBe(false);
+    expect(calls.tabMessages).toEqual([{ tabId: 42, message: { type: 'CONTENT_STOP_WATCH' } }]);
+    expect(calls.badges).toEqual([{ tabId: 42, text: '', color: undefined }]);
+    expect((await ctrl.getStatus()).deltaCount).toBe(0);
+  });
+
+  it('clears persisted watch state on stopWatch, last-tab close, and 401 revocation', async () => {
+    // 1. stopWatch (even when called on a freshly restarted controller)
+    {
+      const sharedLocal = new Map<string, unknown>([
+        ['serverUrl', 'http://127.0.0.1:8787'],
+        ['paxToken', 'pax_testtoken1234567890abcdef'],
+        ['tokenPrefix', 'pax_testtoke'],
+        ['tokenLabel', 'Test Chrome'],
+      ]);
+      const sharedSession = new Map<string, unknown>();
+      const first = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+      const ctrl1 = new PageWatchController(first.host);
+      await ctrl1.startWatch({ tabId: 7 });
+      expect(sharedSession.has(WATCH_SESSION_STORAGE_KEY)).toBe(true);
+
+      const second = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+      const ctrl2 = new PageWatchController(second.host);
+      await ctrl2.stopWatch();
+      expect(sharedSession.has(WATCH_SESSION_STORAGE_KEY)).toBe(false);
+      expect(second.calls.fetches.some((f) => f.url.endsWith('/api/page-watch/watches/watch-1/stop'))).toBe(true);
+      expect(second.calls.tabMessages.some((m) => m.tabId === 7 && m.message.type === 'CONTENT_STOP_WATCH')).toBe(
+        true,
+      );
+      expect(second.calls.badges.at(-1)).toEqual({ tabId: 7, text: '', color: undefined });
+    }
+
+    // 2. Last-tab close
+    {
+      const { host, sessionStorage } = createFakeHost();
+      const ctrl = new PageWatchController(host);
+      await ctrl.startWatch({ tabId: 7 });
+      expect(sessionStorage.has(WATCH_SESSION_STORAGE_KEY)).toBe(true);
+
+      await ctrl.handleTabRemoved(7);
+      expect(sessionStorage.has(WATCH_SESSION_STORAGE_KEY)).toBe(false);
+    }
+
+    // 3. 401 revocation
+    {
+      let revoked = false;
+      const { host, sessionStorage, storage } = createFakeHost({
+        fetchHandler: async (url, init) => {
+          if (url.endsWith('/api/page-watch/watches') && init?.method === 'POST') {
+            return new Response(
+              JSON.stringify({
+                watch: {
+                  id: 'watch-1',
+                  chatId: 'chat-1',
+                  workspaceId: 'ws-1',
+                  preset: 'page-watch-interview-practice',
+                  status: 'active',
+                  tabId: 7,
+                  createdAt: 1000,
+                  lastDeltaAt: null,
+                  stoppedAt: null,
+                  deltaCount: 0,
+                  questionCount: 0,
+                },
+              }),
+              { status: 201, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (revoked) {
+            return new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'Revoked' } }), {
+              status: 401,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      const ctrl = new PageWatchController(host);
+      await ctrl.startWatch({ tabId: 7 });
+      expect(sessionStorage.has(WATCH_SESSION_STORAGE_KEY)).toBe(true);
+
+      revoked = true;
+      const deltaRes = await ctrl.forwardPageDelta(samplePageDelta({ tabId: 7 }), 7);
+      expect(deltaRes.ok).toBe(false);
+      expect(sessionStorage.has(WATCH_SESSION_STORAGE_KEY)).toBe(false);
+      expect(storage.has('paxToken')).toBe(false);
+    }
+  });
+
+  it('re-injects content script, re-baselines, and restores badge when a watched tab navigates (and ignores unwatched tabs)', async () => {
+    const sharedLocal = new Map<string, unknown>([
+      ['serverUrl', 'http://127.0.0.1:8787'],
+      ['paxToken', 'pax_testtoken1234567890abcdef'],
+      ['tokenPrefix', 'pax_testtoke'],
+      ['tokenLabel', 'Test Chrome'],
+    ]);
+    const sharedSession = new Map<string, unknown>();
+    const first = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+    const ctrl1 = new PageWatchController(first.host);
+
+    await ctrl1.startWatch({ tabId: 7 });
+    expect(first.calls.injectedTabs).toEqual([7]);
+
+    // Simulate SW restart before navigation arrives
+    const second = createFakeHost({ storage: sharedLocal, sessionStorage: sharedSession });
+    const ctrl2 = new PageWatchController(second.host);
+
+    // Unwatched tab navigation must be completely ignored (user-gesture invariant).
+    const unwatchedRes = await ctrl2.handleTabUpdated(
+      99,
+      { status: 'complete', url: 'https://other.example/' },
+      { id: 99, url: 'https://other.example/', title: 'Unwatched' },
+    );
+    expect(unwatchedRes.action).toBe('ignored');
+    expect(second.calls.injectedTabs).toEqual([]);
+
+    // Mid-load (`status: 'loading'`) updates metadata without prematurely injecting.
+    const loadingRes = await ctrl2.handleTabUpdated(
+      7,
+      { status: 'loading', url: 'https://meet.example/problem-2' },
+      { id: 7, url: 'https://meet.example/problem-2', title: 'Loading...' },
+    );
+    expect(loadingRes.action).toBe('metadata');
+    expect(second.calls.injectedTabs).toEqual([]);
+
+    // Cross-document load completion re-injects, re-baselines, and restores ON badge.
+    const completeRes = await ctrl2.handleTabUpdated(
+      7,
+      { status: 'complete' },
+      { id: 7, url: 'https://meet.example/problem-2', title: 'Problem 2' },
+    );
+    expect(completeRes.action).toBe('reinjected');
+    expect(second.calls.injectedTabs).toEqual([7]);
+    expect(second.calls.tabMessages).toEqual([{ tabId: 7, message: { type: 'CONTENT_REBASELINE' } }]);
+    expect(second.calls.badges.at(-1)).toEqual({ tabId: 7, text: 'ON', color: '#16a34a' });
+
+    const st = await ctrl2.getStatus();
+    expect(st.watchedTabs[0]?.url).toBe('https://meet.example/problem-2');
+    expect(st.watchedTabs[0]?.title).toBe('Problem 2');
+
+    // SPA URL change (no `status: 'loading'`) also triggers re-inject + re-baseline.
+    const spaRes = await ctrl2.handleTabUpdated(
+      7,
+      { url: 'https://meet.example/problem-3' },
+      { id: 7, url: 'https://meet.example/problem-3', title: 'Problem 3' },
+    );
+    expect(spaRes.action).toBe('reinjected');
+    expect(second.calls.injectedTabs).toEqual([7, 7]);
+    expect(second.calls.tabMessages.filter((m) => m.message.type === 'CONTENT_REBASELINE')).toHaveLength(2);
+  });
+
+  it('removes tab and clears badge (stopping watch if last tab) when re-injection fails after navigation', async () => {
+    // Single-tab watch: failed re-inject removes tab, clears badge, stops watch, clears persisted state.
+    {
+      let denyInjection = false;
+      const { host, calls, sessionStorage } = createFakeHost({
+        injectContentScript: async () => {
+          if (denyInjection) {
+            throw new Error('Cannot access contents of url "https://restricted.example/"');
+          }
+        },
+      });
+      const ctrl = new PageWatchController(host);
+      await ctrl.startWatch({ tabId: 7 });
+      expect(sessionStorage.has(WATCH_SESSION_STORAGE_KEY)).toBe(true);
+
+      denyInjection = true;
+      const res = await ctrl.handleTabUpdated(
+        7,
+        { status: 'complete' },
+        { id: 7, url: 'https://restricted.example/', title: 'Restricted' },
+      );
+      expect(res.action).toBe('removed');
+
+      const st = await ctrl.getStatus();
+      expect(st.watchId).toBeNull();
+      expect(st.watchedTabs).toEqual([]);
+      expect(st.watchingTabId).toBeNull();
+      expect(st.lastError).toContain('could not be re-watched after navigation');
+      expect(sessionStorage.has(WATCH_SESSION_STORAGE_KEY)).toBe(false);
+      expect(calls.badges.at(-1)).toEqual({ tabId: 7, text: '', color: undefined });
+      expect(calls.fetches.some((f) => f.url.endsWith('/api/page-watch/watches/watch-1/stop'))).toBe(true);
+    }
+
+    // Multi-tab watch: failed re-inject on tab 8 removes only tab 8 and clears its badge while keeping tab 7.
+    {
+      let denyTab8 = false;
+      const { host, calls, sessionStorage } = createFakeHost({
+        tabs: [
+          { id: 7, url: 'https://meet.example/call', title: 'Call' },
+          { id: 8, url: 'https://pad.example/code', title: 'Pad' },
+        ],
+        injectContentScript: async (tabId) => {
+          if (tabId === 8 && denyTab8) {
+            throw new Error('Missing host permission');
+          }
+        },
+      });
+      const ctrl = new PageWatchController(host);
+      await ctrl.startWatch({ tabId: 7 });
+      await ctrl.addTabToWatch({ tabId: 8 });
+
+      denyTab8 = true;
+      const res = await ctrl.handleTabUpdated(
+        8,
+        { status: 'complete' },
+        { id: 8, url: 'chrome://settings', title: 'Settings' },
+      );
+      expect(res.action).toBe('removed');
+
+      const st = await ctrl.getStatus();
+      expect(st.watchId).toBe('watch-1');
+      expect(st.watchedTabs.map((t) => t.tabId)).toEqual([7]);
+      expect(sessionStorage.has(WATCH_SESSION_STORAGE_KEY)).toBe(true);
+      expect(calls.badges.at(-1)).toEqual({ tabId: 8, text: '', color: undefined });
+      expect(calls.fetches.some((f) => f.url.endsWith('/stop'))).toBe(false);
+    }
   });
 });

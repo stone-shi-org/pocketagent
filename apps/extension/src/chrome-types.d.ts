@@ -62,11 +62,19 @@ declare namespace chrome {
       active?: boolean;
       windowId?: number;
     }
+    interface TabChangeInfo {
+      status?: 'loading' | 'complete' | 'unloaded';
+      url?: string;
+      title?: string;
+    }
     function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
     function create(createProperties: { url: string }): Promise<Tab>;
     function sendMessage<T = unknown>(tabId: number, message: unknown): Promise<T>;
     const onRemoved: {
       addListener(callback: (tabId: number) => void): void;
+    };
+    const onUpdated: {
+      addListener(callback: (tabId: number, changeInfo: TabChangeInfo, tab: Tab) => void): void;
     };
   }
 
@@ -120,5 +128,6 @@ declare namespace chrome {
       remove(keys: string | string[]): Promise<void>;
     }
     const local: StorageArea;
+    const session: StorageArea | undefined;
   }
 }

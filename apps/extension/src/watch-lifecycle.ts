@@ -39,6 +39,37 @@ import type {
 
 export const DEFAULT_SERVER_URL = 'http://127.0.0.1:8787';
 
+/**
+ * Storage key for ephemeral active-watch state persisted in
+ * `chrome.storage.session` (with fallback to `chrome.storage.local`) so an MV3
+ * service-worker suspension/restart preserves active watches.
+ *
+ * Privacy invariant: stores ONLY IDs, tab URLs/titles/structural region labels
+ * already shown in the side panel, counts, and flags — NEVER page text, audio
+ * bytes, or speech/question text.
+ */
+export const WATCH_SESSION_STORAGE_KEY = 'pageWatchSessionState';
+
+export interface PersistedWatchState {
+  watchId: string | null;
+  chatId: string | null;
+  watchedTabs: WatchedTabSummary[];
+  audioTabs: AudioTabSummary[];
+  micEnabled: boolean;
+  deltaCount: number;
+  lastDeltaBytes: number;
+  questionCount: number;
+  dismissedQuestionCount: number;
+  audioUtteranceCount: number;
+  audioSeq: number;
+}
+
+export interface TabUpdateInfo {
+  status?: 'loading' | 'complete' | 'unloaded';
+  url?: string;
+  title?: string;
+}
+
 const STORAGE_KEYS = [
   'serverUrl',
   'paxToken',
@@ -60,6 +91,14 @@ export interface ExtensionRuntimeHost {
   storageGet(keys: readonly string[]): Promise<Record<string, unknown>>;
   storageSet(items: Record<string, unknown>): Promise<void>;
   storageRemove(keys: readonly string[]): Promise<void>;
+  /**
+   * Optional session storage (`chrome.storage.session`) for active watch state
+   * that must survive MV3 service-worker restarts within a browser session.
+   * Falls back to `storageGet`/`storageSet`/`storageRemove` when omitted.
+   */
+  sessionStorageGet?(keys: readonly string[]): Promise<Record<string, unknown>>;
+  sessionStorageSet?(items: Record<string, unknown>): Promise<void>;
+  sessionStorageRemove?(keys: readonly string[]): Promise<void>;
   broadcastStatus(status: WatchStatus): void;
   queryActiveTab(explicitTabId?: number): Promise<TabSummary | null>;
   injectContentScript(tabId: number): Promise<void>;
@@ -82,9 +121,70 @@ function sortTrackedQuestions(items: readonly PageWatchTrackedQuestion[]): PageW
     });
 }
 
+function parsePersistedWatchState(raw: unknown): PersistedWatchState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const watchId =
+    typeof obj['watchId'] === 'string' && obj['watchId'].trim() ? obj['watchId'] : null;
+  const chatId =
+    typeof obj['chatId'] === 'string' && obj['chatId'].trim() ? obj['chatId'] : null;
+
+  const watchedTabs: WatchedTabSummary[] = [];
+  if (Array.isArray(obj['watchedTabs'])) {
+    for (const item of obj['watchedTabs']) {
+      if (!item || typeof item !== 'object') continue;
+      const t = item as Record<string, unknown>;
+      if (typeof t['tabId'] !== 'number' || !Number.isInteger(t['tabId'])) continue;
+      watchedTabs.push({
+        tabId: t['tabId'],
+        url: typeof t['url'] === 'string' ? t['url'] : null,
+        title: typeof t['title'] === 'string' ? t['title'] : null,
+        regionLabel: typeof t['regionLabel'] === 'string' ? t['regionLabel'].slice(0, 128) : null,
+      });
+    }
+  }
+
+  const audioTabs: AudioTabSummary[] = [];
+  if (Array.isArray(obj['audioTabs'])) {
+    for (const item of obj['audioTabs']) {
+      if (!item || typeof item !== 'object') continue;
+      const t = item as Record<string, unknown>;
+      if (typeof t['tabId'] !== 'number' || !Number.isInteger(t['tabId'])) continue;
+      audioTabs.push({
+        tabId: t['tabId'],
+        url: typeof t['url'] === 'string' ? t['url'] : null,
+        title: typeof t['title'] === 'string' ? t['title'] : null,
+      });
+    }
+  }
+
+  const micEnabled = obj['micEnabled'] === true;
+  if (!watchId && watchedTabs.length === 0 && audioTabs.length === 0 && !micEnabled) {
+    return null;
+  }
+
+  const nonNegInt = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+
+  return {
+    watchId,
+    chatId,
+    watchedTabs,
+    audioTabs,
+    micEnabled,
+    deltaCount: nonNegInt(obj['deltaCount']),
+    lastDeltaBytes: nonNegInt(obj['lastDeltaBytes']),
+    questionCount: nonNegInt(obj['questionCount']),
+    dismissedQuestionCount: nonNegInt(obj['dismissedQuestionCount']),
+    audioUtteranceCount: nonNegInt(obj['audioUtteranceCount']),
+    audioSeq: nonNegInt(obj['audioSeq']),
+  };
+}
+
 export class PageWatchController {
   private paxToken: string | null = null;
   private hydrated = false;
+  private hydratePromise: Promise<void> | null = null;
   private audioSeq = 0;
 
   private readonly status: WatchStatus = {
@@ -154,9 +254,86 @@ export class PageWatchController {
     this.host.broadcastStatus(this.snapshotStatus());
   }
 
+  private sessionStorageGet(keys: readonly string[]): Promise<Record<string, unknown>> {
+    return this.host.sessionStorageGet
+      ? this.host.sessionStorageGet(keys)
+      : this.host.storageGet(keys);
+  }
+
+  private sessionStorageSet(items: Record<string, unknown>): Promise<void> {
+    return this.host.sessionStorageSet
+      ? this.host.sessionStorageSet(items)
+      : this.host.storageSet(items);
+  }
+
+  private sessionStorageRemove(keys: readonly string[]): Promise<void> {
+    return this.host.sessionStorageRemove
+      ? this.host.sessionStorageRemove(keys)
+      : this.host.storageRemove(keys);
+  }
+
+  private async clearPersistedWatchState(): Promise<void> {
+    await this.sessionStorageRemove([WATCH_SESSION_STORAGE_KEY]).catch(() => {});
+    // Also clean up any legacy local `chatId` key written by older builds.
+    await this.host.storageRemove(['chatId']).catch(() => {});
+  }
+
+  /**
+   * Persists ONLY non-content watch metadata (IDs, tab summaries already shown
+   * in the panel, counts, and flags) so MV3 service-worker restarts do not lose
+   * active watches. Clears persisted state when no watch/source is active.
+   */
+  private async persistWatchState(): Promise<void> {
+    const hasActiveState =
+      Boolean(this.status.watchId) ||
+      this.status.watchedTabs.length > 0 ||
+      this.status.audioTabs.length > 0 ||
+      this.status.micEnabled;
+    if (!hasActiveState) {
+      await this.clearPersistedWatchState();
+      return;
+    }
+
+    const payload: PersistedWatchState = {
+      watchId: this.status.watchId,
+      chatId: this.status.chatId,
+      watchedTabs: this.status.watchedTabs.map((t) => ({
+        tabId: t.tabId,
+        url: t.url,
+        title: t.title,
+        regionLabel: t.regionLabel,
+      })),
+      audioTabs: this.status.audioTabs.map((t) => ({
+        tabId: t.tabId,
+        url: t.url,
+        title: t.title,
+      })),
+      micEnabled: this.status.micEnabled,
+      deltaCount: this.status.deltaCount,
+      lastDeltaBytes: this.status.lastDeltaBytes,
+      questionCount: this.status.questionCount,
+      dismissedQuestionCount: this.status.dismissedQuestionCount,
+      audioUtteranceCount: this.status.audioUtteranceCount,
+      audioSeq: this.audioSeq,
+    };
+    await this.sessionStorageSet({ [WATCH_SESSION_STORAGE_KEY]: payload }).catch(() => {});
+  }
+
   async ensureHydrated(): Promise<void> {
     if (this.hydrated) return;
-    this.hydrated = true;
+    if (!this.hydratePromise) {
+      // Share one in-flight hydration promise so concurrent service-worker wake
+      // events (e.g. PAGE_DELTA + GET_STATUS + tabs.onUpdated) never observe
+      // half-hydrated state.
+      this.hydratePromise = this.hydrateInternal().finally(() => {
+        this.hydrated = true;
+        this.hydratePromise = null;
+      });
+    }
+    await this.hydratePromise;
+  }
+
+  private async hydrateInternal(): Promise<void> {
     try {
       const stored = await this.host.storageGet(STORAGE_KEYS);
       if (typeof stored['serverUrl'] === 'string' && stored['serverUrl'].trim()) {
@@ -177,6 +354,29 @@ export class PageWatchController {
       }
     } catch {
       // Storage unavailable in isolated contexts
+    }
+
+    try {
+      const sessionStored = await this.sessionStorageGet([WATCH_SESSION_STORAGE_KEY]);
+      const persisted = parsePersistedWatchState(sessionStored[WATCH_SESSION_STORAGE_KEY]);
+      if (persisted && this.paxToken) {
+        this.status.watchId = persisted.watchId;
+        this.status.chatId = persisted.chatId;
+        this.status.watchedTabs = persisted.watchedTabs;
+        this.status.audioTabs = persisted.audioTabs;
+        this.status.micEnabled = persisted.micEnabled;
+        this.status.deltaCount = persisted.deltaCount;
+        this.status.lastDeltaBytes = persisted.lastDeltaBytes;
+        this.status.questionCount = persisted.questionCount;
+        this.status.dismissedQuestionCount = persisted.dismissedQuestionCount;
+        this.status.audioUtteranceCount = persisted.audioUtteranceCount;
+        this.audioSeq = persisted.audioSeq;
+        this.syncPrimaryTabs();
+      } else if (persisted && !this.paxToken) {
+        await this.clearPersistedWatchState();
+      }
+    } catch {
+      // Session storage unavailable in isolated contexts
     }
   }
 
@@ -215,6 +415,7 @@ export class PageWatchController {
     this.status.tokenPrefix = null;
     this.status.tokenLabel = null;
     this.status.watchId = null;
+    this.status.chatId = null;
     this.status.watchedTabs = [];
     this.status.audioTabs = [];
     this.status.micEnabled = false;
@@ -235,6 +436,7 @@ export class PageWatchController {
     await this.host.sendOffscreenMessage({ type: 'OFFSCREEN_STOP_AUDIO' }).catch(() => {});
     await this.host.closeOffscreenDocument().catch(() => {});
     await this.host.storageRemove(['paxToken', 'tokenPrefix', 'tokenLabel']).catch(() => {});
+    await this.clearPersistedWatchState();
     this.broadcastStatus();
   }
 
@@ -420,6 +622,7 @@ export class PageWatchController {
 
     let watchId = this.status.watchId;
     let chatId = this.status.chatId;
+    const createdNewWatch = !watchId;
     if (!watchId) {
       const created = await this.createServerWatch({
         agentId: opts.agentId,
@@ -432,20 +635,24 @@ export class PageWatchController {
       chatId = created.chatId;
     }
 
-    try {
-      await this.host.injectContentScript(tab.id);
-    } catch (err) {
-      if (watchId && this.status.watchedTabs.length === 0) {
-        await this.apiFetch(`/api/page-watch/watches/${encodeURIComponent(watchId)}/stop`, {
-          method: 'POST',
-        }).catch(() => {});
-      }
-      const message = err instanceof Error ? err.message : 'Failed to inject content script.';
-      this.status.lastError = message;
-      this.broadcastStatus();
-      return { ok: false, error: message };
-    }
+    const prevState = {
+      watchId: this.status.watchId,
+      chatId: this.status.chatId,
+      agentId: this.status.agentId,
+      preset: this.status.preset,
+      watchedTabs: this.status.watchedTabs.map((t) => ({ ...t })),
+      regionPickerActive: this.status.regionPickerActive,
+      deltaCount: this.status.deltaCount,
+      lastDeltaBytes: this.status.lastDeltaBytes,
+      questionCount: this.status.questionCount,
+      trackedQuestions: this.status.trackedQuestions.map((q) => ({ ...q })),
+      dismissedQuestionCount: this.status.dismissedQuestionCount,
+      diagnostics: this.status.diagnostics,
+    };
 
+    // Populate watchId and watchedTabs BEFORE injecting content.js so an
+    // immediate baseline PAGE_DELTA sent during executeScript is accepted
+    // rather than treated as an orphan by the dropped-delta safety net.
     this.status.watchId = watchId;
     this.status.chatId = chatId;
     this.status.agentId = opts.agentId ?? this.status.agentId;
@@ -468,13 +675,41 @@ export class PageWatchController {
     this.status.lastError = null;
     this.syncPrimaryTabs();
 
+    try {
+      await this.host.injectContentScript(tab.id);
+    } catch (err) {
+      this.status.watchId = prevState.watchId;
+      this.status.chatId = prevState.chatId;
+      this.status.agentId = prevState.agentId;
+      this.status.preset = prevState.preset;
+      this.status.watchedTabs = prevState.watchedTabs;
+      this.status.regionPickerActive = prevState.regionPickerActive;
+      this.status.deltaCount = prevState.deltaCount;
+      this.status.lastDeltaBytes = prevState.lastDeltaBytes;
+      this.status.questionCount = prevState.questionCount;
+      this.status.trackedQuestions = prevState.trackedQuestions;
+      this.status.dismissedQuestionCount = prevState.dismissedQuestionCount;
+      this.status.diagnostics = prevState.diagnostics;
+      this.syncPrimaryTabs();
+      if (createdNewWatch && watchId) {
+        await this.apiFetch(`/api/page-watch/watches/${encodeURIComponent(watchId)}/stop`, {
+          method: 'POST',
+        }).catch(() => {});
+      }
+      await this.persistWatchState();
+      const message = err instanceof Error ? err.message : 'Failed to inject content script.';
+      this.status.lastError = message;
+      this.broadcastStatus();
+      return { ok: false, error: message };
+    }
+
     await this.host
       .storageSet({
         ...(this.status.agentId ? { selectedAgentId: this.status.agentId } : {}),
         ...(this.status.preset ? { selectedPreset: this.status.preset } : {}),
-        ...(chatId ? { chatId } : {}),
       })
       .catch(() => {});
+    await this.persistWatchState();
 
     await this.updateTabBadge(tab.id);
     this.broadcastStatus();
@@ -506,28 +741,34 @@ export class PageWatchController {
     if (existing) {
       existing.url = tab.url ?? existing.url;
       existing.title = tab.title ?? existing.title;
+      await this.persistWatchState();
       await this.updateTabBadge(tab.id);
       this.broadcastStatus();
       return { ok: true, tabId: tab.id };
     }
 
-    try {
-      await this.host.injectContentScript(tab.id);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to inject content script into tab.';
-      this.status.lastError = message;
-      this.broadcastStatus();
-      return { ok: false, error: message };
-    }
-
+    // Register tab before injecting so immediate baseline PAGE_DELTA is accepted.
     this.status.watchedTabs.push({
       tabId: tab.id,
       url: tab.url ?? null,
       title: tab.title ?? null,
       regionLabel: null,
     });
-    this.status.lastError = null;
     this.syncPrimaryTabs();
+
+    try {
+      await this.host.injectContentScript(tab.id);
+    } catch (err) {
+      this.status.watchedTabs = this.status.watchedTabs.filter((t) => t.tabId !== tab.id);
+      this.syncPrimaryTabs();
+      const message = err instanceof Error ? err.message : 'Failed to inject content script into tab.';
+      this.status.lastError = message;
+      this.broadcastStatus();
+      return { ok: false, error: message };
+    }
+
+    this.status.lastError = null;
+    await this.persistWatchState();
     await this.updateTabBadge(tab.id);
     this.broadcastStatus();
     return { ok: true, tabId: tab.id };
@@ -538,6 +779,7 @@ export class PageWatchController {
    * active source (no DOM tabs and no audio tabs remain), stops the whole watch.
    */
   async removeTabFromWatch(tabId: number): Promise<{ ok: boolean }> {
+    await this.ensureHydrated();
     const wasDom = this.status.watchedTabs.some((t) => t.tabId === tabId);
     if (wasDom) {
       await this.host.sendTabMessage(tabId, { type: 'CONTENT_STOP_WATCH' }).catch(() => {});
@@ -555,11 +797,14 @@ export class PageWatchController {
       return this.stopWatch();
     }
 
+    this.syncPrimaryTabs();
+    await this.persistWatchState();
     this.broadcastStatus();
     return { ok: true };
   }
 
   async rebaselineWatch(): Promise<{ ok: boolean; error?: string }> {
+    await this.ensureHydrated();
     if (this.status.watchedTabs.length === 0) {
       return { ok: false, error: 'Not watching any tab.' };
     }
@@ -616,6 +861,7 @@ export class PageWatchController {
       entry.regionLabel = clean || null;
     }
     this.status.regionPickerActive = false;
+    void this.persistWatchState();
     this.broadcastStatus();
   }
 
@@ -625,6 +871,7 @@ export class PageWatchController {
   }
 
   async clearRegion(tabId?: number): Promise<{ ok: boolean; error?: string }> {
+    await this.ensureHydrated();
     if (this.status.watchedTabs.length === 0) {
       return { ok: false, error: 'Not watching any tab.' };
     }
@@ -643,6 +890,7 @@ export class PageWatchController {
     await this.host.sendTabMessage(targetTabId, { type: 'CONTENT_CLEAR_REGION' }).catch(() => {});
     entry.regionLabel = null;
     this.status.regionPickerActive = false;
+    await this.persistWatchState();
     this.broadcastStatus();
     return { ok: true };
   }
@@ -699,9 +947,9 @@ export class PageWatchController {
         .storageSet({
           ...(this.status.agentId ? { selectedAgentId: this.status.agentId } : {}),
           ...(this.status.preset ? { selectedPreset: this.status.preset } : {}),
-          ...(created.chatId ? { chatId: created.chatId } : {}),
         })
         .catch(() => {});
+      await this.persistWatchState();
     }
 
     const watchId = this.status.watchId;
@@ -735,6 +983,7 @@ export class PageWatchController {
     this.status.questionCount++;
     this.mergeTrackedQuestions([parsed.data.question]);
     this.status.lastError = null;
+    await this.persistWatchState();
     this.broadcastStatus();
     return {
       ok: true,
@@ -821,6 +1070,7 @@ export class PageWatchController {
       this.status.trackedQuestions = this.status.trackedQuestions.filter((q) => q.id !== questionId);
       if (existed) this.status.dismissedQuestionCount++;
       this.status.lastError = null;
+      await this.persistWatchState();
       this.broadcastStatus();
     }
     return { ok: true };
@@ -840,6 +1090,7 @@ export class PageWatchController {
    * tabs, ALL active tab audio + mic capture, and closes the offscreen document.
    */
   async stopWatch(explicitTabId?: number): Promise<{ ok: boolean }> {
+    await this.ensureHydrated();
     if (
       explicitTabId !== undefined &&
       (this.status.watchedTabs.length > 1 || this.status.audioTabs.length > 1)
@@ -870,10 +1121,12 @@ export class PageWatchController {
 
     this.status.watchedTabs = [];
     this.status.audioTabs = [];
+    this.status.micEnabled = false;
     this.status.watchId = null;
     this.status.regionPickerActive = false;
     this.status.diagnostics = null;
     this.syncPrimaryTabs();
+    await this.clearPersistedWatchState();
 
     if (activeWatchId && this.paxToken) {
       await this.apiFetch(`/api/page-watch/watches/${encodeURIComponent(activeWatchId)}/stop`, {
@@ -884,7 +1137,25 @@ export class PageWatchController {
     return { ok: true };
   }
 
-  async forwardPageDelta(delta: PageDelta): Promise<{ ok: boolean }> {
+  async forwardPageDelta(delta: PageDelta, senderTabId?: number): Promise<{ ok: boolean }> {
+    await this.ensureHydrated();
+    const targetTabId = senderTabId ?? (delta.tabId > 0 ? delta.tabId : undefined);
+    const watched =
+      targetTabId !== undefined
+        ? this.status.watchedTabs.find((t) => t.tabId === targetTabId)
+        : undefined;
+
+    if (!this.status.watchId || !this.paxToken || (targetTabId !== undefined && !watched)) {
+      // Safety net: an orphaned content script (e.g. from a stopped/revoked watch
+      // or a tab no longer being watched) must be instructed to stop observing
+      // and have its badge cleared rather than silently reporting ok:true.
+      if (targetTabId !== undefined) {
+        await this.host.sendTabMessage(targetTabId, { type: 'CONTENT_STOP_WATCH' }).catch(() => {});
+        await this.updateTabBadge(targetTabId);
+      }
+      return { ok: false };
+    }
+
     this.status.deltaCount++;
     this.status.lastDeltaBytes = delta.diagnostics?.deltaBytes ?? 0;
     if (delta.diagnostics) {
@@ -895,7 +1166,6 @@ export class PageWatchController {
         regionLabel: delta.diagnostics.regionLabel,
       };
     }
-    const watched = this.status.watchedTabs.find((t) => t.tabId === delta.tabId);
     if (watched) {
       if (delta.url) watched.url = delta.url;
       if (delta.title) watched.title = delta.title;
@@ -903,11 +1173,8 @@ export class PageWatchController {
         watched.regionLabel = delta.diagnostics.regionLabel ?? null;
       }
     }
+    await this.persistWatchState();
     this.broadcastStatus();
-
-    if (!this.status.watchId || !this.paxToken) {
-      return { ok: true };
-    }
 
     const res = await this.apiFetch(
       `/api/page-watch/watches/${encodeURIComponent(this.status.watchId)}/deltas`,
@@ -928,6 +1195,9 @@ export class PageWatchController {
         this.mergeTrackedQuestions(parsed.data.trackedQuestions);
       }
       this.status.lastError = null;
+      if (parsed.data.dispatchedCount > 0) {
+        await this.persistWatchState();
+      }
       this.broadcastStatus();
     }
     return { ok: true };
@@ -994,6 +1264,7 @@ export class PageWatchController {
       this.status.micEnabled = res.micEnabled === true || this.status.micEnabled;
       this.status.lastError = null;
       this.syncPrimaryTabs();
+      await this.persistWatchState();
 
       await this.updateTabBadge(tab.id);
       this.broadcastStatus();
@@ -1024,6 +1295,7 @@ export class PageWatchController {
       for (const tab of this.status.watchedTabs) {
         await this.updateTabBadge(tab.tabId);
       }
+      await this.persistWatchState();
       this.broadcastStatus();
       return { ok: true, micEnabled: false };
     }
@@ -1056,6 +1328,7 @@ export class PageWatchController {
       for (const tab of this.status.watchedTabs) {
         await this.updateTabBadge(tab.tabId);
       }
+      await this.persistWatchState();
       this.broadcastStatus();
       return { ok: true, micEnabled: true };
     } catch (err) {
@@ -1067,6 +1340,7 @@ export class PageWatchController {
   }
 
   async stopTabAudio(explicitTabId?: number): Promise<{ ok: boolean }> {
+    await this.ensureHydrated();
     if (explicitTabId !== undefined) {
       const remaining = this.status.audioTabs.filter((t) => t.tabId !== explicitTabId);
       this.status.audioTabs = remaining;
@@ -1075,6 +1349,7 @@ export class PageWatchController {
           .sendOffscreenMessage({ type: 'OFFSCREEN_STOP_TAB_AUDIO', tabId: explicitTabId })
           .catch(() => {});
         this.syncPrimaryTabs();
+        await this.persistWatchState();
         await this.updateTabBadge(explicitTabId);
         this.broadcastStatus();
         return { ok: true };
@@ -1089,6 +1364,7 @@ export class PageWatchController {
     this.status.audioTabs = [];
     this.status.micEnabled = false;
     this.syncPrimaryTabs();
+    await this.persistWatchState();
 
     for (const tabId of new Set<number>([...prevAudioTabIds, ...prevDomTabIds])) {
       await this.updateTabBadge(tabId);
@@ -1098,6 +1374,7 @@ export class PageWatchController {
   }
 
   async handleOffscreenTrackEnded(source: 'tab-audio' | 'mic', tabId?: number): Promise<void> {
+    await this.ensureHydrated();
     if (source === 'tab-audio') {
       const removedIds =
         tabId !== undefined
@@ -1119,6 +1396,7 @@ export class PageWatchController {
         await this.updateTabBadge(tab.tabId);
       }
     }
+    await this.persistWatchState();
     this.broadcastStatus();
   }
 
@@ -1198,8 +1476,114 @@ export class PageWatchController {
       this.status.questionCount += parsed.data.delta.dispatchedCount;
     }
     this.status.lastError = null;
+    await this.persistWatchState();
     this.broadcastStatus();
     return { ok: true };
+  }
+
+  /**
+   * PA-215: Re-injects the content script and re-baselines when a watched tab
+   * navigates (`status === 'complete'` or a URL change). Preserves the
+   * user-gesture invariant by acting ONLY on tabs the user already added.
+   * If re-injection fails (e.g. permission to the new origin was lost or the
+   * tab navigated to a restricted URL), removes the tab from the watch and
+   * clears its badge so the indicator matches reality.
+   */
+  async handleTabUpdated(
+    tabId: number,
+    changeInfo: TabUpdateInfo,
+    tab?: TabSummary,
+  ): Promise<{ action: 'ignored' | 'metadata' | 'reinjected' | 'removed' }> {
+    await this.ensureHydrated();
+    const watched = this.status.watchedTabs.find((t) => t.tabId === tabId);
+    const audioTab = this.status.audioTabs.find((t) => t.tabId === tabId);
+    if (!watched && !audioTab) {
+      return { action: 'ignored' };
+    }
+
+    const nextUrl = changeInfo.url ?? tab?.url;
+    const nextTitle = changeInfo.title ?? tab?.title;
+    let metadataChanged = false;
+    if (watched) {
+      if (typeof nextUrl === 'string' && nextUrl !== watched.url) {
+        watched.url = nextUrl;
+        metadataChanged = true;
+      }
+      if (typeof nextTitle === 'string' && nextTitle !== watched.title) {
+        watched.title = nextTitle;
+        metadataChanged = true;
+      }
+    }
+    if (audioTab) {
+      if (typeof nextUrl === 'string' && nextUrl !== audioTab.url) {
+        audioTab.url = nextUrl;
+        metadataChanged = true;
+      }
+      if (typeof nextTitle === 'string' && nextTitle !== audioTab.title) {
+        audioTab.title = nextTitle;
+        metadataChanged = true;
+      }
+    }
+
+    const shouldReinject =
+      Boolean(watched) &&
+      (changeInfo.status === 'complete' ||
+        (typeof changeInfo.url === 'string' && changeInfo.status !== 'loading'));
+
+    if (!shouldReinject) {
+      if (audioTab && changeInfo.status === 'complete') {
+        // Chrome resets per-tab action badges on cross-document navigation.
+        await this.updateTabBadge(tabId);
+      }
+      if (metadataChanged) {
+        this.syncPrimaryTabs();
+        await this.persistWatchState();
+        this.broadcastStatus();
+      }
+      return { action: metadataChanged ? 'metadata' : 'ignored' };
+    }
+
+    const watchIdBeforeInject = this.status.watchId;
+    try {
+      await this.host.injectContentScript(tabId);
+    } catch (err) {
+      const stillWatched = this.status.watchedTabs.some((t) => t.tabId === tabId);
+      if (!stillWatched) {
+        await this.updateTabBadge(tabId);
+        return { action: 'removed' };
+      }
+      this.status.watchedTabs = this.status.watchedTabs.filter((t) => t.tabId !== tabId);
+      const reason = err instanceof Error ? err.message : 'Cannot watch navigated page.';
+      this.status.lastError = `Tab #${tabId} could not be re-watched after navigation (${reason}) — removed from watch.`;
+      await this.updateTabBadge(tabId);
+
+      if (this.status.watchedTabs.length === 0 && this.status.audioTabs.length === 0) {
+        await this.stopWatch();
+      } else {
+        this.syncPrimaryTabs();
+        await this.persistWatchState();
+        this.broadcastStatus();
+      }
+      return { action: 'removed' };
+    }
+
+    // Guard against the watch being stopped or tab removed while injection was in flight.
+    const stillActive =
+      this.status.watchId === watchIdBeforeInject &&
+      this.status.watchedTabs.some((t) => t.tabId === tabId);
+    if (!stillActive) {
+      await this.host.sendTabMessage(tabId, { type: 'CONTENT_STOP_WATCH' }).catch(() => {});
+      await this.updateTabBadge(tabId);
+      return { action: 'ignored' };
+    }
+
+    await this.host.sendTabMessage(tabId, { type: 'CONTENT_REBASELINE' }).catch(() => {});
+    // Chrome resets per-tab action badges on cross-document navigation; restore ON/REC.
+    await this.updateTabBadge(tabId);
+    this.syncPrimaryTabs();
+    await this.persistWatchState();
+    this.broadcastStatus();
+    return { action: 'reinjected' };
   }
 
   /**
@@ -1208,6 +1592,7 @@ export class PageWatchController {
    * entire watch & audio/mic capture and closes the offscreen document.
    */
   async handleTabRemoved(tabId: number): Promise<void> {
+    await this.ensureHydrated();
     const matchesDom = this.status.watchedTabs.some((t) => t.tabId === tabId);
     const matchesAudio = this.status.audioTabs.some((t) => t.tabId === tabId);
     if (!matchesDom && !matchesAudio) return;
@@ -1221,6 +1606,7 @@ export class PageWatchController {
     if (this.status.watchedTabs.length === 0 && this.status.audioTabs.length === 0) {
       await this.stopWatch();
     } else {
+      await this.persistWatchState();
       this.broadcastStatus();
     }
   }
