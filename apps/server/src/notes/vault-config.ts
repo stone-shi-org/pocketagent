@@ -1103,7 +1103,6 @@ export class NotesVaultConfigService {
         patch: {
           dashboards: {
             pinned: nextPinned,
-            ...(normalized.landingPage ? { landingPage: true } : {}),
           },
         },
       },
@@ -1159,6 +1158,210 @@ export class NotesVaultConfigService {
       { skipSyncLock: opts?.skipSyncLock },
     );
     return !res.unchanged;
+  }
+
+  /**
+   * PA-211: Removes `vault.json` `dashboards.pinned` entries matching `relPath`
+   * or nested under `${relPath}/` when a dashboard note or parent folder is
+   * deleted, and clears `landingPage` if it pointed at a removed path. Never
+   * creates `vault.json` if absent and skips malformed/read-only configs cleanly.
+   */
+  async removeDashboardsForPath(
+    vaultId: string,
+    relPath: string,
+    opts?: { skipSyncLock?: boolean },
+  ): Promise<boolean> {
+    const norm = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!norm) return false;
+
+    const current = this.getConfig(vaultId);
+    if (
+      !current.exists ||
+      current.malformed ||
+      current.readOnly ||
+      current.readOnlySections.includes('dashboards')
+    ) {
+      return false;
+    }
+
+    const dashboardsPatch = this.computeDashboardsDeletePatch(current.config.dashboards, norm);
+    if (!dashboardsPatch) return false;
+
+    const res = await this.patchConfig(
+      vaultId,
+      {
+        baseVersion: current.version,
+        patch: { dashboards: dashboardsPatch },
+      },
+      { skipSyncLock: opts?.skipSyncLock },
+    );
+    return !res.unchanged;
+  }
+
+  /**
+   * PA-211: Updates both `folderIcons` and `dashboards.pinned` in a single
+   * atomic `vault.json` write when a file or folder is renamed/moved. Respects
+   * per-section read-only tiers (leaving refused sections untouched byte-for-byte),
+   * never creates `vault.json` when absent, and participates in `opts.changeId`
+   * when provided so one undo reverts both the rename and `vault.json`.
+   */
+  async applyPathRename(
+    vaultId: string,
+    fromPath: string,
+    toPath: string,
+    opts?: { changeId?: string; skipSyncLock?: boolean },
+  ): Promise<boolean> {
+    const normFrom = fromPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const normTo = toPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!normFrom || !normTo || normFrom === normTo) return false;
+
+    const current = this.getConfig(vaultId);
+    if (!current.exists || current.malformed || current.readOnly) {
+      return false;
+    }
+
+    const patch: Record<string, Record<string, unknown>> = {};
+    const prefix = `${normFrom}/`;
+
+    if (!current.readOnlySections.includes('folderIcons')) {
+      const folderEntries: Record<string, VaultFolderIconValue | null> = {};
+      let folderChanged = false;
+      for (const [key, val] of Object.entries(current.config.folderIcons)) {
+        if (key === normFrom) {
+          folderEntries[key] = null;
+          folderEntries[normTo] = val;
+          folderChanged = true;
+        } else if (key.startsWith(prefix)) {
+          const nextKey = `${normTo}/${key.slice(prefix.length)}`;
+          folderEntries[key] = null;
+          folderEntries[nextKey] = val;
+          folderChanged = true;
+        }
+      }
+      if (folderChanged) {
+        patch.folderIcons = folderEntries;
+      }
+    }
+
+    if (!current.readOnlySections.includes('dashboards')) {
+      const normalized = normalizeVaultDashboardsConfig(current.config.dashboards);
+      if (normalized.pinned.length > 0) {
+        let dashChanged = false;
+        const nextPinned: VaultPinnedDashboard[] = normalized.pinned.map((entry) => {
+          if (entry.path === normFrom) {
+            dashChanged = true;
+            return { ...entry, path: normTo };
+          }
+          if (entry.path.startsWith(prefix)) {
+            dashChanged = true;
+            return { ...entry, path: `${normTo}/${entry.path.slice(prefix.length)}` };
+          }
+          return entry;
+        });
+        if (dashChanged) {
+          patch.dashboards = {
+            pinned: nextPinned,
+          };
+        }
+      }
+    }
+
+    if (Object.keys(patch).length === 0) return false;
+
+    const sectionsLabel = Object.keys(patch).join(' & ');
+    const res = await this.patchConfig(
+      vaultId,
+      {
+        baseVersion: current.version,
+        patch,
+      },
+      {
+        skipSyncLock: opts?.skipSyncLock,
+        changeId: opts?.changeId,
+        changeSummary: `Updated ${sectionsLabel} for rename ${normFrom} → ${normTo}`,
+      },
+    );
+    return !res.unchanged;
+  }
+
+  /**
+   * PA-211: Prunes both `folderIcons` and `dashboards.pinned` (clearing
+   * `landingPage` if it pointed at a removed path) in a single atomic
+   * `vault.json` write when a file or folder is deleted. Never creates
+   * `vault.json` if absent and skips malformed/read-only configs/sections.
+   */
+  async removePathEntries(
+    vaultId: string,
+    relPath: string,
+    opts?: { skipSyncLock?: boolean },
+  ): Promise<boolean> {
+    const norm = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!norm) return false;
+
+    const current = this.getConfig(vaultId);
+    if (!current.exists || current.malformed || current.readOnly) {
+      return false;
+    }
+
+    const patch: Record<string, Record<string, unknown>> = {};
+    const prefix = `${norm}/`;
+
+    if (!current.readOnlySections.includes('folderIcons')) {
+      const folderEntries: Record<string, null> = {};
+      let folderMatched = false;
+      for (const key of Object.keys(current.config.folderIcons)) {
+        if (key === norm || key.startsWith(prefix)) {
+          folderEntries[key] = null;
+          folderMatched = true;
+        }
+      }
+      if (folderMatched) {
+        patch.folderIcons = folderEntries;
+      }
+    }
+
+    if (!current.readOnlySections.includes('dashboards')) {
+      const dashboardsPatch = this.computeDashboardsDeletePatch(current.config.dashboards, norm);
+      if (dashboardsPatch) {
+        patch.dashboards = dashboardsPatch;
+      }
+    }
+
+    if (Object.keys(patch).length === 0) return false;
+
+    const res = await this.patchConfig(
+      vaultId,
+      {
+        baseVersion: current.version,
+        patch,
+      },
+      { skipSyncLock: opts?.skipSyncLock },
+    );
+    return !res.unchanged;
+  }
+
+  private computeDashboardsDeletePatch(
+    rawDashboards: VaultDashboardsConfig,
+    normRelPath: string,
+  ): Record<string, unknown> | null {
+    const normalized = normalizeVaultDashboardsConfig(rawDashboards);
+    if (normalized.pinned.length === 0) return null;
+
+    const prefix = `${normRelPath}/`;
+    const matchesDeleted = (p: string): boolean => p === normRelPath || p.startsWith(prefix);
+    const nextPinned = normalized.pinned.filter((entry) => !matchesDeleted(entry.path));
+    if (nextPinned.length === normalized.pinned.length) return null;
+
+    const landingTargetRemoved =
+      normalized.landingPage &&
+      normalized.pinned[0] !== undefined &&
+      matchesDeleted(normalized.pinned[0].path);
+
+    const patch: Record<string, unknown> = { pinned: nextPinned };
+    if (landingTargetRemoved || (normalized.landingPage && nextPinned.length === 0)) {
+      patch.landingPage = false;
+    }
+    return patch;
   }
 
   /**

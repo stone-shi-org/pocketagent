@@ -608,4 +608,278 @@ describe('PA-211 server: pinned dashboards in vault.json, git portability, renam
     expect(fullSystemText).toContain('day-planner');
     expect(fullSystemText).toContain('bookmarks');
   });
+
+  it('prunes dashboards.pinned & clears landingPage on DELETE of a pinned note or parent folder, preserving unrelated pins and unknown keys byte-for-byte', async () => {
+    const vault = await createVault('DeletePruneVault');
+
+    // Create three dashboard notes across two folders + one root dashboard
+    for (const rel of ['Dashboards/Home.md', 'Dashboards/Team.md', 'Other/Keep.md']) {
+      const res = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/note`,
+        headers: authHeaders(t.cookie),
+        payload: { path: rel, content: createNewDashboardMarkdown(rel) },
+      });
+      expect(res.statusCode).toBe(201);
+    }
+
+    // Seed vault.json with pinned dashboards, landingPage: true, folderIcons, and unknown keys
+    const cfgPath = path.join(vault.path, VAULT_CONFIG_REL_PATH);
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    const unknownSlice = '"futureExt": {"keep": [3, 2, 1], "ratio": 1.00}';
+    const initialRaw = [
+      '{',
+      '  "dashboards": {',
+      '    "customDashMeta": {"preserved": true},',
+      '    "landingPage": true,',
+      '    "pinned": [',
+      '      {',
+      '        "icon": "LiHome",',
+      '        "path": "Dashboards/Home.md"',
+      '      },',
+      '      {',
+      '        "icon": "LiUsers",',
+      '        "path": "Dashboards/Team.md"',
+      '      },',
+      '      {',
+      '        "icon": "LiStar",',
+      '        "path": "Other/Keep.md"',
+      '      }',
+      '    ]',
+      '  },',
+      '  "folderIcons": {',
+      '    "Dashboards": "LiFolder",',
+      '    "Other": "LiArchive"',
+      '  },',
+      '  "formatVersion": "1.0",',
+      `  ${unknownSlice},`,
+      '  "minReaderVersion": "1.0"',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(cfgPath, initialRaw, 'utf8');
+
+    // 1. Delete the landing-page pinned dashboard -> removes pin and clears landingPage
+    const delHome = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/doc-workspaces/${vault.id}/files?path=${encodeURIComponent('Dashboards/Home.md')}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(delHome.statusCode).toBe(200);
+    expect(fs.existsSync(path.join(vault.path, 'Dashboards/Home.md'))).toBe(false);
+
+    const afterHomeRaw = fs.readFileSync(cfgPath, 'utf8');
+    expect(afterHomeRaw).toContain(unknownSlice);
+    expect(afterHomeRaw).toContain('"customDashMeta": {"preserved": true}');
+    const afterHomeCfg = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/config`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<VaultConfigResponse>();
+    expect(normalizeVaultDashboardsConfig(afterHomeCfg.config.dashboards)).toEqual({
+      landingPage: false,
+      pinned: [
+        { path: 'Dashboards/Team.md', icon: 'LiUsers' },
+        { path: 'Other/Keep.md', icon: 'LiStar' },
+      ],
+    });
+
+    // Re-enable landingPage on Dashboards/Team.md, then delete parent folder `Dashboards`
+    const rePin = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/config`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        baseVersion: afterHomeCfg.version,
+        patch: { dashboards: { landingPage: true } },
+      },
+    });
+    expect(rePin.statusCode).toBe(200);
+
+    // 2. Delete parent folder `Dashboards` -> prunes Dashboards/Team.md, clears landingPage,
+    //    AND removes Dashboards folderIcon in one combined write while keeping Other/Keep.md & unknown keys
+    const delFolder = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/doc-workspaces/${vault.id}/files?path=${encodeURIComponent('Dashboards')}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(delFolder.statusCode).toBe(200);
+    expect(fs.existsSync(path.join(vault.path, 'Dashboards'))).toBe(false);
+
+    const afterFolderRaw = fs.readFileSync(cfgPath, 'utf8');
+    expect(afterFolderRaw).toContain(unknownSlice);
+    expect(afterFolderRaw).toContain('"customDashMeta": {"preserved": true}');
+    const afterFolderCfg = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/config`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<VaultConfigResponse>();
+    expect(normalizeVaultDashboardsConfig(afterFolderCfg.config.dashboards)).toEqual({
+      landingPage: false,
+      pinned: [{ path: 'Other/Keep.md', icon: 'LiStar' }],
+    });
+    expect(afterFolderCfg.config.folderIcons).toEqual({ Other: 'LiArchive' });
+  });
+
+  it('keeps file deletion resilient when vault.json is absent, malformed, or read-only unsupported version', async () => {
+    const vault = await createVault('ResilientDeleteVault');
+    const cfgPath = path.join(vault.path, VAULT_CONFIG_REL_PATH);
+
+    // 1. Absent vault.json: delete succeeds and never creates vault.json
+    const c1 = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/note`,
+      headers: authHeaders(t.cookie),
+      payload: { path: 'A.md', content: '# A\n' },
+    });
+    expect(c1.statusCode).toBe(201);
+    const d1 = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/doc-workspaces/${vault.id}/files?path=${encodeURIComponent('A.md')}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(d1.statusCode).toBe(200);
+    expect(fs.existsSync(path.join(vault.path, 'A.md'))).toBe(false);
+    expect(fs.existsSync(cfgPath)).toBe(false);
+
+    // 2. Malformed vault.json: delete still deletes file and leaves vault.json byte-for-byte untouched
+    const malformedText = '{ "dashboards": [BROKEN JSON ';
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(cfgPath, malformedText, 'utf8');
+    const c2 = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/note`,
+      headers: authHeaders(t.cookie),
+      payload: { path: 'B.md', content: '# B\n' },
+    });
+    expect(c2.statusCode).toBe(201);
+    const d2 = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/doc-workspaces/${vault.id}/files?path=${encodeURIComponent('B.md')}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(d2.statusCode).toBe(200);
+    expect(fs.existsSync(path.join(vault.path, 'B.md'))).toBe(false);
+    expect(fs.readFileSync(cfgPath, 'utf8')).toBe(malformedText);
+
+    // 3. Unsupported future minReaderVersion (read-only): delete still deletes file and leaves vault.json untouched
+    const futureText = JSON.stringify(
+      {
+        formatVersion: '2.0',
+        minReaderVersion: '2.0',
+        folderIcons: {},
+        dashboards: { pinned: [{ path: 'C.md' }], landingPage: true },
+      },
+      null,
+      2,
+    );
+    fs.writeFileSync(cfgPath, futureText, 'utf8');
+    const c3 = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/note`,
+      headers: authHeaders(t.cookie),
+      payload: { path: 'C.md', content: '# C\n' },
+    });
+    expect(c3.statusCode).toBe(201);
+    const d3 = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/doc-workspaces/${vault.id}/files?path=${encodeURIComponent('C.md')}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(d3.statusCode).toBe(200);
+    expect(fs.existsSync(path.join(vault.path, 'C.md'))).toBe(false);
+    expect(fs.readFileSync(cfgPath, 'utf8')).toBe(futureText);
+  });
+
+  it('updates pinned dashboards and folderIcons via generic POST /api/doc-workspaces/:id/files/rename', async () => {
+    const vault = await createVault('GenericRenameVault');
+
+    const createRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/note`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        path: 'Boards/Main.md',
+        content: createNewDashboardMarkdown('Main'),
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+
+    const cfgPath = path.join(vault.path, VAULT_CONFIG_REL_PATH);
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    const unknownSlice = '"unknownBlob": {"z": 9, "a": 1}';
+    fs.writeFileSync(
+      cfgPath,
+      [
+        '{',
+        '  "dashboards": {',
+        '    "landingPage": true,',
+        '    "pinned": [',
+        '      {',
+        '        "icon": "LiLayoutDashboard",',
+        '        "path": "Boards/Main.md"',
+        '      }',
+        '    ]',
+        '  },',
+        '  "folderIcons": {',
+        '    "Boards": "LiFolder"',
+        '  },',
+        '  "formatVersion": "1.0",',
+        '  "minReaderVersion": "1.0",',
+        `  ${unknownSlice}`,
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 1. Rename individual dashboard note through generic doc-workspaces route
+    const renameFile = await t.app.inject({
+      method: 'POST',
+      url: `/api/doc-workspaces/${vault.id}/files/rename`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'Boards/Main.md', toPath: 'Boards/Overview.md' },
+    });
+    expect(renameFile.statusCode).toBe(200);
+
+    let cfg = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/config`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<VaultConfigResponse>();
+    expect(normalizeVaultDashboardsConfig(cfg.config.dashboards)).toEqual({
+      landingPage: true,
+      pinned: [{ path: 'Boards/Overview.md', icon: 'LiLayoutDashboard' }],
+    });
+    expect(fs.readFileSync(cfgPath, 'utf8')).toContain(unknownSlice);
+
+    // 2. Rename parent folder through generic doc-workspaces route -> updates both folderIcons and pinned path
+    const renameFolder = await t.app.inject({
+      method: 'POST',
+      url: `/api/doc-workspaces/${vault.id}/files/rename`,
+      headers: authHeaders(t.cookie),
+      payload: { fromPath: 'Boards', toPath: 'Hubs' },
+    });
+    expect(renameFolder.statusCode).toBe(200);
+
+    cfg = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/config`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<VaultConfigResponse>();
+    expect(normalizeVaultDashboardsConfig(cfg.config.dashboards)).toEqual({
+      landingPage: true,
+      pinned: [{ path: 'Hubs/Overview.md', icon: 'LiLayoutDashboard' }],
+    });
+    expect(cfg.config.folderIcons).toEqual({ Hubs: 'LiFolder' });
+    expect(fs.readFileSync(cfgPath, 'utf8')).toContain(unknownSlice);
+  });
 });

@@ -423,13 +423,14 @@ export default function DashboardView({
     setPinBusy(true);
     setStatusError(null);
     try {
-      const cfg = await api.getVaultConfig(vaultId);
+      const cfg = localVaultConfig ?? (await api.getVaultConfig(vaultId));
       const current = normalizeVaultDashboardsConfig(cfg.config.dashboards);
       let nextPinned: VaultPinnedDashboard[];
       let nextLanding = current.landingPage;
       if (current.pinned.some((p) => p.path === path)) {
+        const removingLandingTarget = current.landingPage && current.pinned[0]?.path === path;
         nextPinned = current.pinned.filter((p) => p.path !== path);
-        if (nextPinned.length === 0) nextLanding = false;
+        if (removingLandingTarget || nextPinned.length === 0) nextLanding = false;
       } else {
         const existingIcon = iconsData?.icons[path]?.icon;
         nextPinned = [
@@ -449,7 +450,18 @@ export default function DashboardView({
       setLocalVaultConfig(updated);
       emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
     } catch (err) {
-      setStatusError(err instanceof ApiError ? err.message : 'Could not update pinned dashboards.');
+      if (err instanceof ApiError && err.status === 409) {
+        try {
+          const fresh = await api.getVaultConfig(vaultId);
+          setLocalVaultConfig(fresh);
+          emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+        } catch {
+          // Ignore reload error.
+        }
+        setStatusError('Vault config changed elsewhere. Reloaded the latest state; please try again.');
+      } else {
+        setStatusError(err instanceof ApiError ? err.message : 'Could not update pinned dashboards.');
+      }
     } finally {
       setPinBusy(false);
     }
@@ -460,7 +472,7 @@ export default function DashboardView({
     setPinBusy(true);
     setStatusError(null);
     try {
-      const cfg = await api.getVaultConfig(vaultId);
+      const cfg = localVaultConfig ?? (await api.getVaultConfig(vaultId));
       const current = normalizeVaultDashboardsConfig(cfg.config.dashboards);
       const existing = current.pinned.find((p) => p.path === path);
       const rest = current.pinned.filter((p) => p.path !== path);
@@ -486,7 +498,18 @@ export default function DashboardView({
       setLocalVaultConfig(updated);
       emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
     } catch (err) {
-      setStatusError(err instanceof ApiError ? err.message : 'Could not update landing page.');
+      if (err instanceof ApiError && err.status === 409) {
+        try {
+          const fresh = await api.getVaultConfig(vaultId);
+          setLocalVaultConfig(fresh);
+          emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+        } catch {
+          // Ignore reload error.
+        }
+        setStatusError('Vault config changed elsewhere. Reloaded the latest state; please try again.');
+      } else {
+        setStatusError(err instanceof ApiError ? err.message : 'Could not update landing page.');
+      }
     } finally {
       setPinBusy(false);
     }

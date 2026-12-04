@@ -242,7 +242,7 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
             const ws = app.pocket.docWorkspaces.get(id);
             if (ws?.kind === 'notes') {
               await app.pocket.notesVaultConfig
-                .applyFolderIconsRename(id, renamed.fromPath, renamed.toPath, { skipSyncLock: true })
+                .applyPathRename(id, renamed.fromPath, renamed.toPath, { skipSyncLock: true })
                 .catch(() => undefined);
             }
             return renamed;
@@ -272,7 +272,7 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
           const ws = app.pocket.docWorkspaces.get(id);
           if (ws?.kind === 'notes') {
             await app.pocket.notesVaultConfig
-              .removeFolderIconsForPath(id, deleted.path, { skipSyncLock: true })
+              .removePathEntries(id, deleted.path, { skipSyncLock: true })
               .catch(() => undefined);
           }
           return deleted;

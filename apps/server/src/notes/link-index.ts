@@ -1951,22 +1951,15 @@ export class NotesLinkIndexService {
               }
 
               // 2b. PA-205 / PA-211: Update `.pocketagent-notes/vault.json` `folderIcons`
-              // and `dashboards.pinned` under the exact same `changeId` so one undo reverts
-              // both the rename and `vault.json`.
+              // and `dashboards.pinned` in a single atomic write under the exact same
+              // `changeId` so one undo reverts both the rename and `vault.json`.
               if (this.notesVaultConfig) {
-                const iconsUpdated = await this.notesVaultConfig.applyFolderIconsRename(
+                vaultConfigUpdated = await this.notesVaultConfig.applyPathRename(
                   vaultId,
                   plan.fromPath,
                   plan.toPath,
                   { changeId, skipSyncLock: true },
                 );
-                const dashboardsUpdated = await this.notesVaultConfig.applyDashboardsRename(
-                  vaultId,
-                  plan.fromPath,
-                  plan.toPath,
-                  { changeId, skipSyncLock: true },
-                );
-                vaultConfigUpdated = iconsUpdated || dashboardsUpdated;
               }
             } catch (err) {
               if (renameCompleted) {

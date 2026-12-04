@@ -83,9 +83,9 @@ export function VaultPinnedDashboards({
     if (busy || readOnly) return;
     setBusy(true);
     try {
-      const latestCfg = await api.getVaultConfig(vaultId);
+      const baseVersion = vaultConfig ? vaultConfig.version : (await api.getVaultConfig(vaultId)).version;
       const updated = await api.patchVaultConfig(vaultId, {
-        baseVersion: latestCfg.version,
+        baseVersion,
         patch: {
           dashboards: {
             pinned: nextPinned,
@@ -96,6 +96,15 @@ export function VaultPinnedDashboards({
       onVaultConfigUpdated?.(updated);
       emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        try {
+          const fresh = await api.getVaultConfig(vaultId);
+          onVaultConfigUpdated?.(fresh);
+          emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+        } catch {
+          // Non-fatal reload error; surface the original 409 below.
+        }
+      }
       if (err instanceof ApiError || err instanceof Error) {
         onApiError?.(err);
       }
@@ -106,8 +115,9 @@ export function VaultPinnedDashboards({
 
   const handleUnpin = async (targetPath: string): Promise<void> => {
     setOpenMenu(null);
+    const removingLandingTarget = landingPage && pinned[0]?.path === targetPath;
     const nextPinned = pinned.filter((p) => p.path !== targetPath);
-    const nextLanding = nextPinned.length > 0 ? landingPage : false;
+    const nextLanding = removingLandingTarget || nextPinned.length === 0 ? false : landingPage;
     await patchDashboards(nextPinned, nextLanding);
   };
 
