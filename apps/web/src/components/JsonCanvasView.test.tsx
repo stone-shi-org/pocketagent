@@ -363,4 +363,45 @@ describe('PA-210: JSON Canvas view registration, static SVG embeds, reusable ren
     );
     expect(html).toContain('title="New JSON Canvas"');
   });
+
+  it('handles prototype-property colors (constructor/toString/valueOf/hasOwnProperty/__proto__) safely in static SVG and embeds', () => {
+    const hostileColorsCanvas = JSON.stringify({
+      nodes: [
+        { id: 'g1', type: 'group', label: 'Proto Group', x: -20, y: -40, width: 640, height: 340, color: 'constructor' },
+        { id: 'n1', type: 'text', text: 'Card 1', x: 0, y: 0, width: 200, height: 100, color: 'toString' },
+        { id: 'n2', type: 'file', file: 'Notes/Backend.md', x: 260, y: 0, width: 220, height: 100, color: 'valueOf' },
+        { id: 'n3', type: 'link', url: 'https://jsoncanvas.org/', x: 0, y: 140, width: 200, height: 100, color: 'hasOwnProperty' },
+        { id: 'n4', type: 'text', text: 'Card 4', x: 260, y: 140, width: 200, height: 100, color: '__proto__' },
+      ],
+      edges: [
+        { id: 'e1', fromNode: 'n1', toNode: 'n2', color: 'constructor', label: 'c' },
+        { id: 'e2', fromNode: 'n2', toNode: 'n3', color: 'toString', label: 't' },
+        { id: 'e3', fromNode: 'n3', toNode: 'n4', color: 'valueOf', label: 'v' },
+        { id: 'e4', fromNode: 'n4', toNode: 'n1', color: 'hasOwnProperty', label: 'h' },
+        { id: 'e5', fromNode: 'n1', toNode: 'n4', color: '__proto__', label: 'p' },
+      ],
+    });
+
+    const parsed = parseCanvasDocument(hostileColorsCanvas);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const svg = renderCanvasStaticSvg(parsed.document);
+    expect(svg).toContain('<svg ');
+    expect(svg).not.toContain('undefined');
+    expect(svg).not.toContain('function ');
+
+    const dataUrl = renderCanvasStaticSvgDataUrl(parsed.document);
+    expect(dataUrl).not.toBeNull();
+    expect(dataUrl?.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true);
+
+    const embedHtml = markdownToHtml('![[Boards/Arch.canvas]]', null, {
+      entries: SAMPLE_ENTRIES,
+      sourcePath: 'Notes/Overview.md',
+      resolveDownloadUrl: (p) => `/download/${encodeURIComponent(p)}`,
+      embeddedNotes: new Map([['Boards/Arch.canvas', hostileColorsCanvas]]),
+    });
+    expect(embedHtml).toContain('class="note-embed note-embed-canvas"');
+    expect(embedHtml).toContain('src="data:image/svg+xml;charset=utf-8,');
+  });
 });

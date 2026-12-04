@@ -270,7 +270,7 @@ export function resolveCanvasColor(raw: string | undefined | null): CanvasResolv
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (trimmed in CANVAS_COLOR_PRESETS) {
+  if (Object.hasOwn(CANVAS_COLOR_PRESETS, trimmed)) {
     return CANVAS_COLOR_PRESETS[trimmed as CanvasPresetColorId];
   }
   if (HEX_COLOR_RE.test(trimmed)) {
@@ -347,11 +347,11 @@ function detectCanvasFormat(
   const hasNodesKey = Object.prototype.hasOwnProperty.call(rootObj, 'nodes');
   const hasEdgesKey = Object.prototype.hasOwnProperty.call(rootObj, 'edges');
 
-  const nodeKeyOrders: Record<string, string[]> = {};
+  const nodeKeyOrders = Object.create(null) as Record<string, string[]>;
   for (const n of nodes) {
     nodeKeyOrders[n.id] = Object.keys(n);
   }
-  const edgeKeyOrders: Record<string, string[]> = {};
+  const edgeKeyOrders = Object.create(null) as Record<string, string[]>;
   for (const e of edges) {
     edgeKeyOrders[e.id] = Object.keys(e);
   }
@@ -635,7 +635,7 @@ function orderRecordKeys<T extends Record<string, unknown>>(
   const out: Record<string, unknown> = {};
   const seen = new Set<string>();
 
-  if (originalOrder) {
+  if (Array.isArray(originalOrder)) {
     for (const k of originalOrder) {
       if (Object.prototype.hasOwnProperty.call(record, k) && record[k] !== undefined) {
         out[k] = record[k];
@@ -664,10 +664,18 @@ function buildOrderedRootForSerialization(
 ): Record<string, unknown> {
   const { format } = parsed;
   const orderedNodes = nextDoc.nodes.map((node) =>
-    orderRecordKeys(node, format.nodeKeyOrders[node.id], CANONICAL_NODE_KEY_ORDER),
+    orderRecordKeys(
+      node,
+      Object.hasOwn(format.nodeKeyOrders, node.id) ? format.nodeKeyOrders[node.id] : undefined,
+      CANONICAL_NODE_KEY_ORDER,
+    ),
   );
   const orderedEdges = nextDoc.edges.map((edge) =>
-    orderRecordKeys(edge, format.edgeKeyOrders[edge.id], CANONICAL_EDGE_KEY_ORDER),
+    orderRecordKeys(
+      edge,
+      Object.hasOwn(format.edgeKeyOrders, edge.id) ? format.edgeKeyOrders[edge.id] : undefined,
+      CANONICAL_EDGE_KEY_ORDER,
+    ),
   );
 
   // Merge root unknown keys from both baseline and nextDoc (nextDoc wins on conflict).

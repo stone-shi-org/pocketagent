@@ -289,6 +289,27 @@ describe('PA-210: JSON Canvas 1.0 parser, serializer, and edit primitives', () =
     expect(resolveCanvasColor('#3b82f6')?.stroke).toBe('#3b82f6');
     expect(resolveCanvasColor('url(https://evil.example/x)')).toBeNull();
     expect(resolveCanvasColor('javascript:alert(1)')).toBeNull();
+    // Prototype properties must never match `CANVAS_COLOR_PRESETS`
+    for (const protoKey of ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__']) {
+      expect(resolveCanvasColor(protoKey), protoKey).toBeNull();
+    }
+
+    // Prototype-key node and edge IDs must serialize safely without throwing
+    const protoIdCanvas = JSON.stringify({
+      nodes: [
+        { id: 'constructor', type: 'text', text: 'A', x: 0, y: 0, width: 120, height: 80, color: 'toString' },
+        { id: '__proto__', type: 'text', text: 'B', x: 200, y: 0, width: 120, height: 80, color: 'constructor' },
+      ],
+      edges: [
+        { id: 'valueOf', fromNode: 'constructor', toNode: '__proto__', color: 'hasOwnProperty' },
+      ],
+    });
+    const parsedProto = parseCanvasDocument(protoIdCanvas);
+    expect(parsedProto.ok).toBe(true);
+    if (parsedProto.ok) {
+      const moved = moveCanvasNode(parsedProto.document, 'constructor', 50, 60);
+      expect(() => serializeCanvasDocument(parsedProto, moved)).not.toThrow();
+    }
 
     expect(isSafeCanvasUrl('https://jsoncanvas.org/')).toBe(true);
     expect(isSafeCanvasUrl('http://localhost:3000/test')).toBe(true);

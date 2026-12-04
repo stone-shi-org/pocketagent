@@ -31,8 +31,9 @@ const DEFAULT_GROUP_BG = '#f4f4f6';
 const DEFAULT_TEXT = '#0b0b0d';
 const DEFAULT_MUTED = '#64646c';
 
-function escapeXml(value: string): string {
-  return value
+function escapeXml(value: unknown): string {
+  const str = typeof value === 'string' ? value : value == null ? '' : String(value);
+  return str
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
