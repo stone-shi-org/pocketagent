@@ -568,26 +568,28 @@ export function VaultSidebarExplorer({
       )}
 
       <div className="vault-sidebar-explorer-body">
-        <VaultPinnedDashboards
-          vaultId={vaultId}
-          vaultConfig={vaultConfig}
-          iconsData={iconsData}
-          selectedPath={selectedPath}
-          onSelectDashboard={(p) => onSelectNote(p)}
-          onVaultConfigUpdated={setVaultConfig}
-          onRefreshIcons={refreshIcons}
-          onApiError={onApiError}
-        />
-        <button
-          type="button"
-          className={`vault-virtual-entry${selectedPath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
-          data-virtual-entry="calendar"
-          aria-current={selectedPath === CALENDAR_VIRTUAL_PATH ? 'page' : undefined}
-          onClick={() => onSelectNote(CALENDAR_VIRTUAL_PATH)}
-        >
-          <Icon name="calendar" size={14} className="vault-virtual-entry-icon" />
-          <span>Calendar</span>
-        </button>
+        <div className="vault-sidebar-shortcuts">
+          <VaultPinnedDashboards
+            vaultId={vaultId}
+            vaultConfig={vaultConfig}
+            iconsData={iconsData}
+            selectedPath={selectedPath}
+            onSelectDashboard={(p) => onSelectNote(p)}
+            onVaultConfigUpdated={setVaultConfig}
+            onRefreshIcons={refreshIcons}
+            onApiError={onApiError}
+          />
+          <button
+            type="button"
+            className={`vault-virtual-entry${selectedPath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
+            data-virtual-entry="calendar"
+            aria-current={selectedPath === CALENDAR_VIRTUAL_PATH ? 'page' : undefined}
+            onClick={() => onSelectNote(CALENDAR_VIRTUAL_PATH)}
+          >
+            <Icon name="calendar" size={14} className="vault-virtual-entry-icon" />
+            <span>Calendar</span>
+          </button>
+        </div>
         {loadingTree ? (
           <div className="vault-sidebar-loading">Loading files…</div>
         ) : tab === 'tags' ? (

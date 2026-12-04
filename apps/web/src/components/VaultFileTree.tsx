@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -646,6 +647,8 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     const isDragging = dragSource?.path === node.path;
     const isDropTarget = node.isDir && dropTargetDir === node.path;
 
+    const depthStyle = { '--vault-tree-depth': depth } as CSSProperties;
+
     return (
       <div key={node.path} className="vault-tree-branch">
         <div
@@ -657,7 +660,9 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           ]
             .filter(Boolean)
             .join(' ')}
-          style={{ paddingLeft: `${8 + depth * 14}px` }}
+          style={depthStyle}
+          data-tree-path={node.path}
+          data-tree-kind={node.isDir ? 'dir' : 'file'}
           draggable={!busy}
           onDragStart={(e) => handleDragStart(e, node)}
           onDragOver={(e) => handleRowDragOver(e, node)}
@@ -681,26 +686,25 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             }}
             title={node.path}
           >
-            {node.isDir ? (
-              <>
-                <Icon name="chevron-down" size={14} className={`project-caret${isCollapsed ? ' closed' : ''}`} />
-                <VaultIcon
-                  icon={iconsData?.icons[node.path]}
-                  svgs={iconsData?.svgs}
-                  fallback="folder"
-                  size={15}
-                  className="vault-tree-icon"
+            {/* Every row reserves the same disclosure column so sibling files
+                and folders share one icon/label axis and child files always
+                indent strictly to the right of their parent folder's icon. */}
+            <span className="vault-tree-caret-slot" aria-hidden="true">
+              {node.isDir ? (
+                <Icon
+                  name="chevron-down"
+                  size={13}
+                  className={`project-caret${isCollapsed ? ' closed' : ''}`}
                 />
-              </>
-            ) : (
-              <VaultIcon
-                icon={iconsData?.icons[node.path]}
-                svgs={iconsData?.svgs}
-                fallback={isMd ? 'file' : isImg ? 'attach' : 'file'}
-                size={15}
-                className="vault-tree-icon"
-              />
-            )}
+              ) : null}
+            </span>
+            <VaultIcon
+              icon={iconsData?.icons[node.path]}
+              svgs={iconsData?.svgs}
+              fallback={node.isDir ? 'folder' : isMd ? 'file' : isImg ? 'attach' : 'file'}
+              size={15}
+              className="vault-tree-icon"
+            />
             <span className="vault-tree-label">{label}</span>
             {!node.isDir && !isMd && (
               <span className="vault-tree-ext-badge">{node.name.split('.').pop()?.toLowerCase()}</span>
@@ -718,7 +722,11 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           </button>
         </div>
 
-        {node.isDir && !isCollapsed && node.children.map((child) => renderNode(child, depth + 1))}
+        {node.isDir && !isCollapsed && node.children.length > 0 && (
+          <div className="vault-tree-children" role="group" style={depthStyle}>
+            {node.children.map((child) => renderNode(child, depth + 1))}
+          </div>
+        )}
       </div>
     );
   };

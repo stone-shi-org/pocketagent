@@ -602,6 +602,31 @@ try {
   );
 
   heading('Browser-style Back/Forward navigation and breadcrumb trail');
+  const measureTreeRow = async (treePath) =>
+    page.locator(`.vault-tree-row[data-tree-path="${treePath}"]`).evaluate((row) => {
+      const icon = row.querySelector('.vault-tree-icon')?.getBoundingClientRect();
+      const label = row.querySelector('.vault-tree-label')?.getBoundingClientRect();
+      return icon && label ? { iconLeft: icon.left, labelLeft: label.left } : null;
+    });
+  const treeAlignment = {
+    topics: await measureTreeRow('Topics'),
+    welcome: await measureTreeRow('Welcome.md'),
+    arch: await measureTreeRow('Topics/Architecture.md'),
+  };
+  check(
+    Boolean(
+      treeAlignment.topics &&
+        treeAlignment.welcome &&
+        treeAlignment.arch &&
+        Math.abs(treeAlignment.topics.iconLeft - treeAlignment.welcome.iconLeft) <= 1 &&
+        Math.abs(treeAlignment.topics.labelLeft - treeAlignment.welcome.labelLeft) <= 1 &&
+        treeAlignment.arch.iconLeft >= treeAlignment.topics.iconLeft + 14 &&
+        treeAlignment.arch.labelLeft >= treeAlignment.topics.labelLeft + 14,
+    ),
+    'file tree aligns sibling folder/file icons and indents child files right of parent folder',
+    JSON.stringify(treeAlignment),
+  );
+
   const navBar = page.locator('[data-testid="notes-nav-bar"]');
   const backBtn = navBar.locator('[data-note-nav="back"]');
   const fwdBtn = navBar.locator('[data-note-nav="forward"]');

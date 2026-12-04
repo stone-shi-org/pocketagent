@@ -238,4 +238,59 @@ describe('VaultFileTree drag-and-drop moves', () => {
     const draggableCount = (html.match(/draggable="true"/g) ?? []).length;
     expect(draggableCount).toBe(2);
   });
+
+  it('reserves a caret column on both folders and files and wraps non-empty folder children for indent guides', () => {
+    const makeEntry = (
+      overrides: Pick<DocFileEntry, 'path' | 'name' | 'isDir' | 'size' | 'mtimeMs'>,
+    ): DocFileEntry => ({
+      ...overrides,
+      kind: overrides.isDir ? 'other' : 'text',
+      extractStatus: 'none',
+      extractError: null,
+      extractedChars: null,
+      pages: null,
+      totalPages: null,
+      truncated: false,
+    });
+    const html = renderToStaticMarkup(
+      <VaultFileTree
+        entries={[
+          makeEntry({ path: 'Topics', name: 'Topics', isDir: true, size: 0, mtimeMs: 1 }),
+          makeEntry({ path: 'Topics/Architecture.md', name: 'Architecture.md', isDir: false, size: 10, mtimeMs: 2 }),
+          makeEntry({ path: 'EmptyFolder', name: 'EmptyFolder', isDir: true, size: 0, mtimeMs: 3 }),
+          makeEntry({ path: 'Welcome.md', name: 'Welcome.md', isDir: false, size: 12, mtimeMs: 4 }),
+        ]}
+        obsidianConfig={DEFAULT_OBSIDIAN_CONFIG}
+        selectedPath={null}
+        trashEntries={[]}
+        trashOpen={false}
+        onToggleTrash={vi.fn()}
+        onSelectFile={vi.fn()}
+        onCreateNote={vi.fn(async () => undefined)}
+        onCreateFolder={vi.fn(async () => undefined)}
+        onPreviewRename={vi.fn(async () => ({
+          fromPath: 'Welcome.md',
+          toPath: 'Topics/Welcome.md',
+          isDir: false,
+          linkStyle: 'wikilink' as const,
+          movedFileCount: 1,
+          affectedNoteCount: 0,
+          affectedNotes: [],
+          totalLinkUpdates: 0,
+        }))}
+        onRenameEntry={vi.fn(async () => undefined)}
+        onDeleteEntry={vi.fn(async () => undefined)}
+        onRestoreTrash={vi.fn(async () => undefined)}
+        onUploadAttachment={vi.fn(async () => undefined)}
+      />,
+    );
+
+    // Every tree row (2 folders + 2 files) gets a caret slot for vertical icon/label alignment
+    expect((html.match(/class="vault-tree-caret-slot"/g) ?? []).length).toBe(4);
+    // Only non-empty expanded folder (`Topics`) renders the `.vault-tree-children` group wrapper
+    expect((html.match(/class="vault-tree-children"/g) ?? []).length).toBe(1);
+    expect(html).toContain('data-tree-path="Topics"');
+    expect(html).toContain('data-tree-path="Topics/Architecture.md"');
+    expect(html).toContain('--vault-tree-depth:1');
+  });
 });
