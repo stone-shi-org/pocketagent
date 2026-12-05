@@ -35,6 +35,7 @@ import { currentHostId, resolveSelection } from './hosts/selected-host.js';
 import { endpointFor, hostSegmentFor, type HostNav } from './hosts/HostNav.js';
 import { hubViewActive, isHubRoute } from './hosts/hub-view.js';
 import { HubHomePage } from './pages/HubHomePage.js';
+import { isEmbedPath, syncEmbedModeClass } from './embed-mode.js';
 
 /** Shared fallback while a lazily-loaded page's chunk is still fetching —
     same spinner the auth check above uses, so there's no visual seam
@@ -64,6 +65,10 @@ export function App(): JSX.Element {
   }, []);
 
   useEffect(() => {
+    syncEmbedModeClass();
+  }, []);
+
+  useEffect(() => {
     return registerAudioUnlockListeners();
   }, []);
 
@@ -80,11 +85,6 @@ export function App(): JSX.Element {
   // below the auth gate in its own component rather than being started and torn
   // down around the login screen.
   return <AuthenticatedApp onAnonymous={() => setAuth('anonymous')} />;
-}
-
-function isEmbedPath(): boolean {
-  if (typeof window === 'undefined') return false;
-  return window.location.pathname === '/embed' || window.location.pathname === '/embed/';
 }
 
 function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Element {

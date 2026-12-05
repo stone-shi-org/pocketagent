@@ -23078,3 +23078,441 @@ a.json-canvas-file-title:hover {
 .projects-less-caret {
   transform: rotate(180deg);
 }
+
+/* ============================================================================
+   PA-214: Extension side-panel (`/embed/`) desktop-compact density
+   ============================================================================
+   The Chrome extension embeds `/embed/` in a narrow (~360-420px) desktop side
+   panel and explicitly opts out of `DesktopShell` (`!embedMode`). Without a
+   dedicated scope, the iframe falls through to the mobile-first phone layout
+   (26px section headings, 18px folders, 16.5px chat rows, 16px iOS anti-zoom
+   inputs), which looks oversized beside the extension's 11-12px toolbar.
+
+   Base element overrides use `:where(html.embed-mode)` so their specificity
+   stays at `(0, 0, 1)` and never overrides class-styled controls. */
+
+:where(html.embed-mode) body {
+  font-size: 13.5px;
+  line-height: 1.48;
+}
+
+/* Chrome's side panel only runs on desktop Chrome (never iOS Safari), so 16px
+   touch anti-zoom minimums are unnecessary here. */
+:where(html.embed-mode) input,
+:where(html.embed-mode) textarea,
+:where(html.embed-mode) select {
+  font-size: 13.5px;
+}
+
+:where(html.embed-mode) button {
+  padding: 7px 11px;
+}
+
+/* Home / project list (`ProjectsPage`) — match desktop `.sidebar` density */
+html.embed-mode .home-bar {
+  min-height: 40px;
+  padding: 6px 10px;
+}
+
+html.embed-mode .home-bar .round-btn {
+  width: 30px;
+  height: 30px;
+}
+
+html.embed-mode .home-title strong {
+  font-size: 14px;
+}
+
+html.embed-mode .host-chip {
+  font-size: 11.5px;
+}
+
+html.embed-mode .home-scroll {
+  padding: 4px 12px 14px;
+}
+
+html.embed-mode .live-only-toggle {
+  font-size: 12px;
+  padding: 2px 4px 6px;
+}
+
+html.embed-mode .projects-page .agents-section {
+  margin-top: 0;
+}
+
+html.embed-mode .projects-page .sidebar-segment {
+  position: relative;
+  margin: 0 -6px;
+  padding: 6px 6px 5px;
+  border-radius: 8px;
+}
+
+html.embed-mode .projects-page .sidebar-segment + .sidebar-segment {
+  margin-top: 6px;
+}
+
+html.embed-mode .projects-page .sidebar-segment + .sidebar-segment::before {
+  content: '';
+  position: absolute;
+  top: -3px;
+  left: 8px;
+  right: 8px;
+  height: 1px;
+  background: color-mix(in srgb, var(--border) 88%, transparent);
+  pointer-events: none;
+}
+
+html.embed-mode .projects-page .section-heading {
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin: 8px 4px 4px;
+}
+
+html.embed-mode .projects-page .segment-head {
+  gap: 4px;
+  min-height: 26px;
+}
+
+html.embed-mode .projects-page .segment-head > .section-heading {
+  margin: 0;
+}
+
+html.embed-mode .projects-page .segment-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border-radius: 7px;
+}
+
+html.embed-mode .projects-page .segment-icon {
+  width: 14px;
+  height: 14px;
+  opacity: 0.72;
+}
+
+html.embed-mode .projects-page .segment-toggle .project-caret,
+html.embed-mode .projects-page .shell-head-toggle .project-caret {
+  width: 13px;
+  height: 13px;
+}
+
+html.embed-mode .projects-page .segment-toggle .project-count {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-dim);
+  line-height: 1.3;
+  letter-spacing: 0;
+}
+
+html.embed-mode .projects-page .doc-workspaces-group .section-heading {
+  font-size: 11px;
+  margin: 8px 6px 4px;
+  opacity: 0.85;
+}
+
+html.embed-mode .projects-page .section-head-action {
+  width: 24px;
+  height: 24px;
+  margin-top: 0;
+}
+
+html.embed-mode .projects-page .section-head-action .icon {
+  width: 15px;
+  height: 15px;
+}
+
+html.embed-mode .projects-page .shell-head-action {
+  font-size: 11.5px;
+}
+
+html.embed-mode .projects-page .notes-capture-btn {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+html.embed-mode .projects-page .project {
+  margin-top: 6px;
+}
+
+html.embed-mode .projects-page .project-name {
+  font-size: 13.5px;
+  gap: 6px;
+  padding: 5px 4px;
+}
+
+html.embed-mode .projects-page .project-name .icon.folder,
+html.embed-mode .projects-page .shell-row .icon.folder {
+  width: 16px;
+  height: 16px;
+}
+
+html.embed-mode .projects-page .project-caret {
+  width: 13px;
+  height: 13px;
+}
+
+html.embed-mode .projects-page .project-git-badge {
+  min-width: 72px;
+  max-width: 115px;
+  padding: 1px 6px;
+  font-size: 11px;
+}
+
+html.embed-mode .projects-page .project-git-badge--short {
+  min-width: auto;
+  max-width: none;
+}
+
+html.embed-mode .projects-page .project--worktree,
+html.embed-mode .projects-page .deleted-worktrees-group,
+html.embed-mode .projects-page .subagents-group,
+html.embed-mode .projects-page .queued-group {
+  padding-left: 16px;
+}
+
+html.embed-mode .projects-page .project--worktree .project-name,
+html.embed-mode .projects-page .deleted-worktrees-group .project-name,
+html.embed-mode .projects-page .subagents-group .project-name {
+  font-size: 13px;
+}
+
+html.embed-mode .projects-page .chat-row {
+  font-size: 13px;
+  padding: 5px 8px 5px 24px;
+}
+
+html.embed-mode .projects-page .chat-row.shell-row {
+  gap: 8px;
+  padding: 6px 8px 6px 4px;
+}
+
+html.embed-mode .projects-page .shell-row-meta {
+  font-size: 11.5px;
+}
+
+html.embed-mode .projects-page .project-empty {
+  padding: 4px 8px 4px 24px;
+  font-size: 12.5px;
+}
+
+html.embed-mode .projects-page .chats-more {
+  font-size: 12.5px;
+  padding: 5px 8px 5px 24px;
+}
+
+html.embed-mode .projects-page .projects-more {
+  padding-left: 8px;
+}
+
+html.embed-mode .projects-page .project-head .round-btn.plain {
+  width: 26px;
+  height: 26px;
+}
+
+html.embed-mode .projects-page .usage-bars {
+  padding: 6px 12px;
+}
+
+html.embed-mode .projects-page .usage-rings {
+  gap: 10px;
+}
+
+html.embed-mode .home-dock {
+  gap: 8px;
+  padding: 6px 10px 8px;
+}
+
+html.embed-mode .search-pill {
+  height: 36px;
+  padding: 0 12px;
+}
+
+html.embed-mode .search-pill input {
+  font-size: 13px;
+}
+
+html.embed-mode .compose-fab {
+  width: 38px;
+  height: 38px;
+}
+
+html.embed-mode .compose-fab .icon {
+  width: 18px;
+  height: 18px;
+}
+
+/* Embedded chat, transcript, and composer */
+html.embed-mode .topbar {
+  min-height: 40px;
+  padding: 6px 10px;
+  gap: 6px;
+}
+
+html.embed-mode .topbar .title strong {
+  font-size: 13.5px;
+}
+
+html.embed-mode .topbar .title span {
+  font-size: 11.5px;
+}
+
+html.embed-mode .planner-chat-header {
+  padding: 6px 10px;
+  gap: 6px;
+}
+
+html.embed-mode .planner-chat-title,
+html.embed-mode .planner-chat-title-input {
+  font-size: 13.5px;
+}
+
+html.embed-mode .turn-header {
+  padding: 6px 8px;
+  margin: 8px calc(8px + var(--safe-right)) 0 calc(8px + var(--safe-left));
+}
+
+html.embed-mode .turn-body {
+  padding: 0 calc(8px + var(--safe-right)) 0 calc(14px + var(--safe-left));
+}
+
+html.embed-mode .prompt-text {
+  font-size: 13px;
+}
+
+html.embed-mode .answer {
+  margin: 8px 0;
+}
+
+html.embed-mode .answer h1,
+html.embed-mode .answer h2,
+html.embed-mode .answer h3 {
+  font-size: 14.5px;
+  margin: 12px 0 6px;
+}
+
+html.embed-mode .answer p {
+  margin: 6px 0;
+  line-height: 1.5;
+}
+
+html.embed-mode .answer ul,
+html.embed-mode .answer ol {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+html.embed-mode .answer code {
+  font-size: 12px;
+}
+
+html.embed-mode .answer pre,
+html.embed-mode .code-block-container pre {
+  font-size: 11.5px;
+  padding: 9px 10px;
+}
+
+html.embed-mode .code-block-header {
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+html.embed-mode .answer table {
+  font-size: 12px;
+}
+
+html.embed-mode .promptbar {
+  padding: 8px 10px 6px 12px;
+  border-radius: 18px;
+  margin: 0 8px 8px;
+}
+
+html.embed-mode .promptbar.recording,
+html.embed-mode .promptbar.transcribing {
+  min-height: 42px;
+  padding: 5px 10px;
+}
+
+html.embed-mode .promptbar textarea,
+html.embed-mode .promptbar-input-row textarea {
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+@media (max-width: 600px) {
+  html.embed-mode .promptbar-input-row textarea {
+    min-height: 32px;
+    font-size: 13.5px;
+  }
+}
+
+html.embed-mode .promptbar button.primary {
+  width: 32px;
+  height: 32px;
+}
+
+html.embed-mode .planner-approval-card {
+  margin: 6px 8px;
+  padding: 9px 10px;
+}
+
+html.embed-mode .planner-approval-title {
+  font-size: 13px;
+}
+
+html.embed-mode .approval-title {
+  font-size: 15px;
+}
+
+html.embed-mode .question-text {
+  font-size: 13.5px;
+}
+
+/* Other phone-routed surfaces reachable inside `/embed/` */
+html.embed-mode .login-wrap {
+  padding: 14px;
+}
+
+html.embed-mode .login-card {
+  padding: 20px 18px;
+  border-radius: 14px;
+}
+
+html.embed-mode .login-card h1 {
+  font-size: 18px;
+}
+
+html.embed-mode .selector-row {
+  font-size: 14.5px;
+  padding: 8px 0;
+  gap: 10px;
+}
+
+html.embed-mode .composer-submit {
+  padding: 10px 14px;
+  font-size: 14px;
+}
+
+html.embed-mode .sheet-option {
+  padding: 9px 12px;
+  font-size: 13.5px;
+}
+
+html.embed-mode .menu button,
+html.embed-mode .menu a {
+  padding: 7px 10px;
+  font-size: 13px;
+}
+
+html.embed-mode .planner-head h2 {
+  font-size: 16px;
+}
