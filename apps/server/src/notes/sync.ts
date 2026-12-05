@@ -636,7 +636,7 @@ export class NotesSyncService {
     const ws = this.requireVault(vaultId);
     let row = readNoteVaultSync(this.db, vaultId);
 
-    if (refreshLocal && !this.syncingVaults.has(vaultId)) {
+    if (refreshLocal && !this.syncingVaults.has(vaultId) && !this.activeOps.has(vaultId)) {
       try {
         const realPath = await this.resolveValidatedVaultDir(ws);
         if ((await resolveGitDir(realPath)) !== null) {
@@ -1629,6 +1629,8 @@ export class NotesSyncService {
     attributions: readonly SyncAttribution[] = [],
   ): Promise<VaultSyncStatus> {
     const vaultId = ws.id;
+    let effectiveTrigger: SyncTrigger = trigger;
+    let effectiveAttributions: SyncAttribution[] = [...attributions];
     const now = Date.now();
     const existingRow = readNoteVaultSync(this.db, vaultId);
     const paused = (existingRow?.paused ?? 0) === 1;
@@ -1689,7 +1691,7 @@ export class NotesSyncService {
     const deferForOccupancy = (pendingAttrs: readonly SyncAttribution[]): VaultSyncStatus => {
       const prev = this.deferredUntilIdle.get(vaultId);
       this.deferredUntilIdle.set(vaultId, {
-        trigger: trigger === 'manual' ? 'manual' : (prev?.trigger ?? trigger),
+        trigger: effectiveTrigger === 'manual' ? 'manual' : (prev?.trigger ?? effectiveTrigger),
         attributions: this.mergeAttributions(prev?.attributions ?? [], pendingAttrs),
       });
       this.syncingVaults.delete(vaultId);
@@ -1700,7 +1702,7 @@ export class NotesSyncService {
 
     // Never during a turn: fast pre-check before emitting `syncing`.
     if (this.isVaultOccupied(vaultId, vaultRealPath)) {
-      return deferForOccupancy(attributions);
+      return deferForOccupancy(effectiveAttributions);
     }
 
     const treeKey = treeRootOf(vaultRealPath);
@@ -1731,7 +1733,19 @@ export class NotesSyncService {
       }
     };
 
-    this.deferredUntilIdle.delete(vaultId);
+    // Subsume any deferred sync entry atomically before marking `syncing`: a
+    // post-turn sync that cleared occupancy after the turn ended satisfies the
+    // deferred trigger too, while preserving any `manual` priority or earlier
+    // turn attributions in case Phase 1 has to defer again.
+    const pendingDeferred = this.deferredUntilIdle.get(vaultId);
+    if (pendingDeferred) {
+      this.deferredUntilIdle.delete(vaultId);
+      if (pendingDeferred.trigger === 'manual') effectiveTrigger = 'manual';
+      effectiveAttributions = this.mergeAttributions(
+        pendingDeferred.attributions,
+        effectiveAttributions,
+      );
+    }
     this.syncingVaults.add(vaultId);
 
     try {
@@ -1799,9 +1813,11 @@ export class NotesSyncService {
 
         if (gitInfo.status.dirtyCount > 0) {
           const pendingTurnAttrs = this.takePendingTurnAttributions(vaultId);
-          const phase1Attributions = this.mergeAttributions(attributions, pendingTurnAttrs);
+          const phase1Attributions = this.mergeAttributions(effectiveAttributions, pendingTurnAttrs);
           const phase1Trigger =
-            pendingTurnAttrs.length > 0 && attributions.length === 0 ? 'post_turn' : trigger;
+            pendingTurnAttrs.length > 0 && effectiveAttributions.length === 0
+              ? 'post_turn'
+              : effectiveTrigger;
           try {
             await this.stageAndCommitDirty(
               vaultId,
@@ -1856,7 +1872,7 @@ export class NotesSyncService {
       });
 
       if (phase1Outcome.deferred) {
-        return deferForOccupancy(attributions);
+        return deferForOccupancy(effectiveAttributions);
       }
       if (phase1Outcome.value.done) {
         return phase1Outcome.value.status;
@@ -3262,8 +3278,7 @@ export class NotesSyncService {
 
   private async flushDeferredForVault(vaultId: string): Promise<void> {
     if (this.stopped) return;
-    const deferred = this.deferredUntilIdle.get(vaultId);
-    if (!deferred) return;
+    if (!this.deferredUntilIdle.has(vaultId)) return;
     const ws = this.docWorkspaces.get(vaultId);
     if (!ws || ws.kind !== 'notes') {
       this.deferredUntilIdle.delete(vaultId);
@@ -3271,7 +3286,21 @@ export class NotesSyncService {
     }
     try {
       const vaultReal = await this.resolveValidatedVaultDir(ws);
+      // Wait for any in-flight sync op (e.g. `handlePlannerTurnComplete` fired
+      // on `turn_complete` right before `onAnyChatIdle`) instead of pushing a
+      // stale deferred trigger into `queuedFollowUp`. If that op runs a full
+      // sync it consumes `deferredUntilIdle` (and its attributions); if it
+      // deferred or skipped (e.g. paused + post_turn), `deferredUntilIdle`
+      // stays populated and we start one clean sync once `activeOps` is empty.
+      while (!this.stopped) {
+        const existingOp = this.activeOps.get(vaultId);
+        if (!existingOp) break;
+        await existingOp.catch(() => undefined);
+      }
+      if (this.stopped) return;
       if (this.isVaultOccupied(vaultId, vaultReal)) return;
+      const deferred = this.deferredUntilIdle.get(vaultId);
+      if (!deferred) return;
       this.deferredUntilIdle.delete(vaultId);
       await this.syncVault(vaultId, deferred.trigger, deferred.attributions);
     } catch (err) {

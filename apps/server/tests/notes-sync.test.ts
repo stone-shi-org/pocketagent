@@ -2899,5 +2899,145 @@ describe('PA-190 (Notes 3): git sync engine, conflicts & opt-in worktrees', () =
         'Arrived after fetch 1',
       );
     });
+
+    it('does not queue a redundant follow-up sync when onAnyChatIdle races a post-turn sync resolving the vault dir', async () => {
+      const fixture = createBareAndPeerFixture();
+      cleanups.push(fixture.cleanup);
+
+      let releaseSecondLlmCall!: () => void;
+      let secondCallEntered!: () => void;
+      const secondCallStarted = new Promise<void>((r) => {
+        secondCallEntered = r;
+      });
+      let step = 0;
+
+      const llmFetch = vi.fn().mockImplementation(async () => {
+        step += 1;
+        if (step === 1) {
+          return fakeToolCallResponse(
+            'write_file',
+            { path: 'IdleRaceNote.md', content: '# Created during idle race test\n' },
+            'call_idle_race_1',
+          );
+        }
+        secondCallEntered();
+        await new Promise<void>((r) => {
+          releaseSecondLlmCall = r;
+        });
+        return fakeCompletionResponse('Done.');
+      });
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        llmFetch as unknown as typeof fetch,
+      );
+      cleanups.push(t.cleanup);
+
+      await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: authHeaders(t.cookie),
+        payload: { baseUrl: 'https://api.example.com' },
+      });
+
+      const vault = await cloneVaultViaApi(t, fixture.bareRemote);
+      await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(t.cookie),
+        payload: { autoApproveEdits: true },
+      });
+
+      const chatRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { title: 'Idle Race Chat', docWorkspaceId: vault.id, modelId: 'gpt-4o' },
+      });
+      expect(chatRes.statusCode).toBe(201);
+      const chat = chatRes.json<PlannerChat>();
+
+      const turnPromise = (async () => {
+        for await (const _ev of t.context.plannerChats.sendMessage(chat.id, 'Write IdleRaceNote.md')) {
+          // drain turn stream
+        }
+      })();
+      await secondCallStarted;
+
+      // Defer a manual sync while the Pocket Agent turn is in flight.
+      const duringTurn = await t.context.notesSync.syncVault(vault.id, 'manual');
+      expect(duringTurn.waitingForTurn).toBe(true);
+
+      // Force the exact CI race: pause `handlePlannerTurnComplete`'s post-turn
+      // sync inside `resolveValidatedVaultDir` until `onAnyChatIdle`'s
+      // `flushDeferredForVault` has also entered and resolved the directory.
+      let resolveCalls = 0;
+      let releasePostTurnResolve!: () => void;
+      const postTurnPaused = new Promise<void>((r) => {
+        releasePostTurnResolve = r;
+      });
+      let flushEntered!: () => void;
+      const flushReached = new Promise<void>((r) => {
+        flushEntered = r;
+      });
+
+      const origResolve = t.context.notesSync.resolveValidatedVaultDir.bind(t.context.notesSync);
+      const resolveSpy = vi
+        .spyOn(t.context.notesSync, 'resolveValidatedVaultDir')
+        .mockImplementation(async (ws) => {
+          resolveCalls += 1;
+          const callNum = resolveCalls;
+          const realPath = await origResolve(ws);
+          if (callNum === 1) {
+            // Post-turn sync started on `turn_complete` before `onAnyChatIdle`.
+            await postTurnPaused;
+          } else if (callNum === 2) {
+            // `flushDeferredForVault` from `onAnyChatIdle` resolved while op1 is still active.
+            flushEntered();
+          }
+          return realPath;
+        });
+
+      let fetchCalls = 0;
+      const origRunGit = t.context.notesSync.runGit.bind(t.context.notesSync);
+      const runGitSpy = vi
+        .spyOn(t.context.notesSync, 'runGit')
+        .mockImplementation(async (cwd, argv, opts) => {
+          if (argv[0] === 'fetch') fetchCalls += 1;
+          return origRunGit(cwd, argv, opts);
+        });
+
+      releaseSecondLlmCall();
+      await turnPromise;
+      await flushReached;
+      // Let `flushDeferredForVault` hit the `activeOps` wait before releasing op1.
+      await new Promise((r) => setTimeout(r, 20));
+      releasePostTurnResolve();
+
+      await waitForCondition(async () => {
+        if (!git(fixture.bareRemote, ['ls-tree', '-r', '--name-only', 'main']).includes('IdleRaceNote.md')) {
+          return false;
+        }
+        const st = await t.context.notesSync.getSyncStatus(vault.id, false);
+        return !st.waitingForTurn && st.state === 'idle';
+      });
+      // Give any hypothetical spurious follow-up sync a chance to start.
+      await new Promise((r) => setTimeout(r, 80));
+
+      const statusAfter = await t.context.notesSync.getSyncStatus(vault.id, true);
+      resolveSpy.mockRestore();
+      runGitSpy.mockRestore();
+
+      expect(statusAfter.waitingForTurn).toBe(false);
+      expect(statusAfter.state).toBe('idle');
+      expect(fetchCalls).toBe(1);
+
+      const logLine = git(vault.path, ['log', '-1', '--format=%an|%s']);
+      expect(logLine).toContain('Pocket Agent');
+      expect(logLine).toContain(chat.id);
+    });
   });
 });
