@@ -5,7 +5,7 @@
  * viewports:
  * - Desktop Read | Live | Source segmented switch backed by CodeMirror 6.
  * - Live preview: hidden markdown syntax off the active line, revealed on the
- *   active line/selection; Properties frontmatter block; `--console` code block;
+ *   active line/selection; Properties frontmatter block; light syntax-highlighted code block;
  *   rendered GFM table editable on click; interactive checkbox toggle; inline
  *   image & `![[note]]` embeds.
  * - `[[` wikilink autocomplete & `#` tag autocomplete from Notes 6's index.
@@ -305,8 +305,29 @@ try {
     (await page.locator('.cm-lineNumbers').count()) === 0,
     'Read mode hides editor line numbers',
   );
+  const readCodeCheck = await page.locator('.notes-reader .code-block-container').first().evaluate((el) => {
+    const pre = el.querySelector('pre');
+    const kw = el.querySelector('.note-syn-keyword');
+    const str = el.querySelector('.note-syn-string');
+    const preCs = pre ? getComputedStyle(pre) : null;
+    return {
+      bg: preCs?.backgroundColor ?? null,
+      fg: preCs?.color ?? null,
+      kwColor: kw ? getComputedStyle(kw).color : null,
+      strColor: str ? getComputedStyle(str).color : null,
+    };
+  });
+  check(
+    readCodeCheck.bg === 'rgb(246, 247, 249)' &&
+      readCodeCheck.fg === 'rgb(31, 35, 40)' &&
+      Boolean(readCodeCheck.kwColor && readCodeCheck.kwColor !== readCodeCheck.fg) &&
+      Boolean(readCodeCheck.strColor && readCodeCheck.strColor !== readCodeCheck.fg),
+    'Read mode code block uses light gray surface, normal dark ink, and syntax highlighting',
+    JSON.stringify(readCodeCheck),
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'notes-read-mode.png') });
 
-  heading('Live Preview: block widgets, hidden syntax, --console code block, and inline embeds');
+  heading('Live Preview: block widgets, hidden syntax, highlighted code block, and inline embeds');
   await page.click('[data-note-mode="live"]');
   await page.waitForSelector('.cm-notes-mode-live .cm-editor', { timeout: 15_000 });
 
@@ -370,12 +391,22 @@ try {
 
   const codeColors = await page.locator('.cm-note-code-widget').evaluate((el) => {
     const cs = getComputedStyle(el);
-    return { bg: cs.backgroundColor, fg: cs.color };
+    const kw = el.querySelector('.note-syn-keyword');
+    const str = el.querySelector('.note-syn-string');
+    return {
+      bg: cs.backgroundColor,
+      fg: cs.color,
+      kwColor: kw ? getComputedStyle(kw).color : null,
+      strColor: str ? getComputedStyle(str).color : null,
+    };
   });
   check(
-    codeColors.bg === 'rgb(11, 14, 19)' && codeColors.fg === 'rgb(230, 237, 243)',
-    'code block follows --console / --console-text rule',
-    `${codeColors.bg} / ${codeColors.fg}`,
+    codeColors.bg === 'rgb(246, 247, 249)' &&
+      codeColors.fg === 'rgb(31, 35, 40)' &&
+      Boolean(codeColors.kwColor && codeColors.kwColor !== codeColors.fg) &&
+      Boolean(codeColors.strColor && codeColors.strColor !== codeColors.fg),
+    'Live Preview code block uses light gray surface, normal dark ink, and syntax highlighting',
+    JSON.stringify(codeColors),
   );
 
   check(
@@ -427,12 +458,19 @@ try {
     .first()
     .evaluate((el) => {
       const cs = getComputedStyle(el);
-      return { bg: cs.backgroundColor, fg: cs.color };
+      const kw = el.querySelector('.note-syn-keyword');
+      return {
+        bg: cs.backgroundColor,
+        fg: cs.color,
+        kwColor: kw ? getComputedStyle(kw).color : null,
+      };
     });
   check(
-    activeCodeColors.bg === 'rgb(11, 14, 19)' && activeCodeColors.fg === 'rgb(230, 237, 243)',
-    'active code block lines keep --console / --console-text styling',
-    `${activeCodeColors.bg} / ${activeCodeColors.fg}`,
+    activeCodeColors.bg === 'rgb(246, 247, 249)' &&
+      activeCodeColors.fg === 'rgb(31, 35, 40)' &&
+      Boolean(activeCodeColors.kwColor && activeCodeColors.kwColor !== activeCodeColors.fg),
+    'active code block lines keep light gray surface and live syntax highlighting',
+    JSON.stringify(activeCodeColors),
   );
 
   heading('Checkbox toggle updates only [ ] -> [x] and leaves quirky markdown byte-identical');

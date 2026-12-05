@@ -11,6 +11,7 @@ import {
 import { renderArtifactImage, renderArtifactLink, type ArtifactResolver } from '../agent/artifact-refs.js';
 import { createMathExtensions } from '../agent/math.js';
 import { renderCanvasStaticSvgDataUrl } from './canvas-svg.js';
+import { highlightCodeToHtml } from './code-highlight.js';
 import {
   renderExcalidrawStaticSvgDataUrl,
   stripExcalidrawExtension,
@@ -443,6 +444,16 @@ export function createNoteMarked(
   instance.use({
     extensions: [...createMathExtensions(), obsidianEmbed, obsidianWikilink, obsidianTag],
     renderer: {
+      code(token: Tokens.Code) {
+        const lang = (token.lang ?? '').trim().split(/\s+/)[0] ?? '';
+        // Preserve raw `<pre><code class="language-mermaid">` for `useMermaidHydration`.
+        if (lang.toLowerCase() === 'mermaid') {
+          return false;
+        }
+        const classAttr = lang ? ` class="language-${escapeHtml(lang)}"` : '';
+        const highlighted = highlightCodeToHtml(token.text, lang);
+        return `<pre><code${classAttr}>${highlighted}</code></pre>\n`;
+      },
       heading(token: Tokens.Heading) {
         const inner = this.parser.parseInline(token.tokens);
         const slug = headingSlug(token.text);

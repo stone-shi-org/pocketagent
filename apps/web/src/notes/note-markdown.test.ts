@@ -110,6 +110,24 @@ describe('markdownToHtml with Obsidian noteContext (PA-188)', () => {
     expect(html).toContain('&lt;img');
   });
 
+  it('syntax-highlights fenced code blocks while preserving raw mermaid fences for hydration', () => {
+    const md = [
+      '```ts',
+      'export const mode = "read";',
+      '```',
+      '',
+      '```mermaid',
+      'graph TD',
+      '  A --> B',
+      '```',
+    ].join('\n');
+    const html = markdownToHtml(md, null, makeCtx());
+    expect(html).toContain('<code class="language-ts">');
+    expect(html).toContain('<span class="note-syn-keyword">export</span>');
+    expect(html).toContain('<span class="note-syn-string">&quot;read&quot;</span>');
+    expect(html).toContain('<code class="language-mermaid">graph TD');
+  });
+
   it('extracts embedded markdown note paths while ignoring fenced code blocks and images', () => {
     const md = [
       '![[Architecture]]',

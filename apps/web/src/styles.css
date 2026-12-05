@@ -76,6 +76,31 @@
   --console: #0b0e13;
   --console-text: #e6edf3;
 
+  /* Note code block surface & light syntax highlight palette (gray-ish ground,
+     normal dark ink, accessible contrast on light pages). */
+  --note-code-bg: #f6f7f9;
+  --note-code-header-bg: #eceff3;
+  --note-code-border: #e2e5eb;
+  --note-code-text: #1f2328;
+  --note-syn-comment: #656d76;
+  --note-syn-keyword: #cf222e;
+  --note-syn-string: #116329;
+  --note-syn-number: #0550ae;
+  --note-syn-type: #953800;
+  --note-syn-function: #6639ba;
+  --note-syn-constant: #0550ae;
+  --note-syn-property: #0550ae;
+  --note-syn-operator: #57606a;
+  --note-syn-punctuation: #57606a;
+  --note-syn-variable: #953800;
+  --note-syn-tag: #116329;
+  --note-syn-attr: #0550ae;
+  --note-syn-meta: #8250df;
+  --note-syn-addition: #116329;
+  --note-syn-addition-bg: #dafbe1;
+  --note-syn-deletion: #cf222e;
+  --note-syn-deletion-bg: #ffebe9;
+
   /* Safe-area insets so the control bar clears the iPhone home indicator. */
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -13381,8 +13406,9 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   max-height: 320px;
   overflow: auto;
   border-radius: 8px;
-  background: var(--console);
-  color: var(--console-text);
+  border: 1px solid var(--note-code-border);
+  background: var(--note-code-bg);
+  color: var(--note-code-text);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
   line-height: 1.45;
@@ -13566,6 +13592,78 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 /* Obsidian markdown extensions inside Read mode */
+
+.notes-reader pre {
+  background: var(--note-code-bg);
+  color: var(--note-code-text);
+  border: 1px solid var(--note-code-border);
+  font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.notes-reader .code-block-container {
+  border: 1px solid var(--note-code-border);
+  background: var(--note-code-bg);
+  box-shadow: none;
+}
+
+.notes-reader .code-block-header {
+  background: var(--note-code-header-bg);
+  border-bottom: 1px solid var(--note-code-border);
+  color: var(--text-dim);
+}
+
+.notes-reader .code-block-lang {
+  color: var(--text-dim);
+}
+
+.notes-reader .code-copy-btn {
+  color: var(--text-dim);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.notes-reader .code-copy-btn:hover {
+  color: var(--text);
+  background: var(--bg);
+  border-color: var(--border-strong);
+}
+
+.notes-reader .code-copy-btn.copied {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 12%, var(--bg));
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.notes-reader .code-block-container pre {
+  border: none;
+  background: var(--note-code-bg);
+  color: var(--note-code-text);
+}
+
+.notes-reader .dg-mermaid-source,
+.cm-note-mermaid-widget .dg-mermaid-source {
+  border: 1px solid var(--note-code-border);
+  background: var(--note-code-bg);
+  color: var(--note-code-text);
+}
+
+/* Syntax highlighting tokens shared by Notes Read mode & Live Preview */
+.note-syn-comment { color: var(--note-syn-comment); font-style: italic; }
+.note-syn-keyword { color: var(--note-syn-keyword); font-weight: 500; }
+.note-syn-string { color: var(--note-syn-string); }
+.note-syn-number { color: var(--note-syn-number); }
+.note-syn-type { color: var(--note-syn-type); }
+.note-syn-function { color: var(--note-syn-function); }
+.note-syn-constant { color: var(--note-syn-constant); }
+.note-syn-property { color: var(--note-syn-property); }
+.note-syn-operator { color: var(--note-syn-operator); }
+.note-syn-punctuation { color: var(--note-syn-punctuation); }
+.note-syn-variable { color: var(--note-syn-variable); }
+.note-syn-tag { color: var(--note-syn-tag); }
+.note-syn-attr { color: var(--note-syn-attr); }
+.note-syn-meta { color: var(--note-syn-meta); }
+.note-syn-addition { color: var(--note-syn-addition); background: var(--note-syn-addition-bg); border-radius: 2px; }
+.note-syn-deletion { color: var(--note-syn-deletion); background: var(--note-syn-deletion-bg); border-radius: 2px; }
 
 .notes-reader .note-wikilink {
   color: var(--accent);
@@ -16262,13 +16360,13 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   padding-right: 10px !important;
 }
 
-/* Fenced code blocks — MUST follow the standing `--console` / `--console-text` rule. */
+/* Fenced code blocks in Notes Live Preview — light gray surface + syntax tokens. */
 .cm-note-code-widget {
   margin: 10px 0;
   border-radius: 8px;
-  border: 1px solid var(--border-strong);
-  background: var(--console);
-  color: var(--console-text);
+  border: 1px solid var(--note-code-border);
+  background: var(--note-code-bg);
+  color: var(--note-code-text);
   overflow: hidden;
   cursor: text;
 }
@@ -16278,16 +16376,17 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   align-items: center;
   justify-content: space-between;
   padding: 5px 10px;
-  background: rgb(255 255 255 / 5%);
-  border-bottom: 1px solid rgb(255 255 255 / 10%);
-  color: var(--console-text);
+  background: var(--note-code-header-bg);
+  border-bottom: 1px solid var(--note-code-border);
+  color: var(--text-dim);
   font-size: 11.5px;
 }
 
 .cm-note-code-lang {
   font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 500;
   text-transform: lowercase;
-  opacity: 0.78;
+  color: var(--text-dim);
 }
 
 .cm-note-code-actions {
@@ -16299,24 +16398,26 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .cm-note-code-btn {
   padding: 2px 8px;
   border-radius: 5px;
-  border: 1px solid rgb(255 255 255 / 20%);
-  background: rgb(255 255 255 / 8%);
-  color: var(--console-text);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-dim);
   font-size: 11px;
   line-height: 1.4;
+  cursor: pointer;
 }
 
 .cm-note-code-btn:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: rgb(255 255 255 / 15%);
+  border-color: var(--border-strong);
+  color: var(--text);
+  background: var(--bg);
 }
 
 .cm-note-code-pre {
   margin: 0;
   padding: 12px 14px;
   overflow-x: auto;
-  background: var(--console);
-  color: var(--console-text);
+  background: var(--note-code-bg);
+  color: var(--note-code-text);
   font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;
   line-height: 1.55;
@@ -16330,30 +16431,34 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .cm-note-code-line {
-  background: var(--console);
-  color: var(--console-text);
+  background: var(--note-code-bg);
+  color: var(--note-code-text);
+  border-left: 1px solid var(--note-code-border);
+  border-right: 1px solid var(--note-code-border);
   font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;
   line-height: 1.55;
   padding-left: 14px !important;
   padding-right: 14px !important;
-  caret-color: var(--console-text);
+  caret-color: var(--text);
 }
 
 .cm-note-code-line-first {
+  border-top: 1px solid var(--note-code-border);
   border-top-left-radius: 8px;
   border-top-right-radius: 8px;
   padding-top: 8px !important;
 }
 
 .cm-note-code-line-last {
+  border-bottom: 1px solid var(--note-code-border);
   border-bottom-left-radius: 8px;
   border-bottom-right-radius: 8px;
   padding-bottom: 8px !important;
 }
 
 .cm-note-code-fence-line {
-  color: rgb(230 237 243 / 62%);
+  color: var(--text-dim);
 }
 
 /* GFM tables widget + active raw pipe lines */

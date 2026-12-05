@@ -408,7 +408,7 @@ describe('PA-194 CodeMirror 6 Live Preview — Block & Inline Decorations', () =
     expect(blockWidgets.some((d) => d.from === tables[0]!.from && d.to === tables[0]!.to)).toBe(true);
   });
 
-  it('reveals raw YAML, table pipes, and --console code lines when cursor enters each block', () => {
+  it('reveals raw YAML, table pipes, and syntax-highlighted code lines when cursor enters each block', () => {
     // Cursor inside frontmatter (line 2)
     let state = createLiveState(SAMPLE_DOC, SAMPLE_DOC.indexOf('title: Demo'));
     let decos = collectDecorations(buildLivePreviewBlockLayout(state).decorations);
@@ -420,6 +420,8 @@ describe('PA-194 CodeMirror 6 Live Preview — Block & Inline Decorations', () =
     decos = collectDecorations(buildLivePreviewBlockLayout(state).decorations);
     const codeLines = decos.filter((d) => String(d.spec.class ?? '').includes('cm-note-code-line'));
     expect(codeLines.length).toBe(3);
+    expect(decos.some((d) => d.spec.class === 'note-syn-keyword')).toBe(true);
+    expect(decos.some((d) => d.spec.class === 'note-syn-number')).toBe(true);
 
     // Cursor inside table
     state = createLiveState(SAMPLE_DOC, SAMPLE_DOC.indexOf('Alice'));

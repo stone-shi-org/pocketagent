@@ -31,6 +31,7 @@ import {
   type VaultWorktreeInfo,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
+import { enhanceCodeBlocks, handleCodeBlockClick } from '../agent/code-blocks.js';
 import { renderMarkdown } from '../agent/markdown.js';
 import { ChatStatusDot } from '../components/ChatStatusDot.js';
 import type { CodeMirrorNoteEditorHandle } from '../components/CodeMirrorNoteEditor.js';
@@ -2411,6 +2412,7 @@ export function NotesVaultPage({
   };
 
   const handleArticleClick = (e: React.MouseEvent<HTMLElement>): void => {
+    handleCodeBlockClick(e);
     const target = e.target as HTMLElement | null;
     if (!target) return;
 
@@ -2760,6 +2762,11 @@ export function NotesVaultPage({
     if (!doc || mode !== 'read') return '';
     return renderNoteMarkdownHtml(parsedFrontmatter.body);
   }, [doc, mode, parsedFrontmatter.body, renderNoteMarkdownHtml]);
+
+  useEffect(() => {
+    if (mode !== 'read') return;
+    enhanceCodeBlocks(articleRef.current);
+  }, [renderedHtml, mode]);
 
   useMermaidHydration(articleRef, [renderedHtml, mode], { enabled: mode === 'read' });
   useExcalidrawEmbedHydration(articleRef, [renderedHtml, mode], {

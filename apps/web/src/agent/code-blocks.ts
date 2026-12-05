@@ -18,6 +18,7 @@ export function enhanceCodeBlocks(container: HTMLElement | null): void {
     if (pre.parentElement?.classList?.contains('code-block-container')) return;
     if (pre.getAttribute?.('data-mermaid-hydrated') === '1') return;
     if (pre.classList?.contains('dg-mermaid-source') || pre.closest?.('.dg-mermaid-host')) return;
+    if (pre.closest?.('.notes-block-view-host')) return;
 
     const codeEl = pre.querySelector('code');
     const langMatch = codeEl?.className.match(/language-([a-zA-Z0-9_+-]+)/);

@@ -31,6 +31,7 @@ import { renderMarkdown } from '../agent/markdown.js';
 import { findNextInlineMath, renderKatexFragment } from '../agent/math.js';
 import { MermaidDiagram } from '../components/MermaidDiagram.js';
 import { renderCanvasStaticSvgDataUrl } from './canvas-svg.js';
+import { renderHighlightedCodeInto, tokenizeCode } from './code-highlight.js';
 import {
   renderExcalidrawRichSvgDataUrl,
   renderExcalidrawStaticSvgDataUrl,
@@ -76,8 +77,8 @@ import {
  *   ranges (plus exported pure builder for unit testing on `EditorState`).
  * - Markdown syntax is hidden except on lines intersecting the active cursor
  *   or selection.
- * - Code blocks strictly follow `styles.css`'s `--console` / `--console-text`
- *   rule in both rendered-widget and active-editing states.
+ * - Code blocks use the light gray `--note-code-*` surface with syntax
+ *   highlighting in both rendered-widget and active-editing states.
  */
 
 export interface LivePreviewContext {
@@ -380,7 +381,7 @@ class CodeBlockWidget extends WidgetType {
     const pre = document.createElement('pre');
     pre.className = 'cm-note-code-pre';
     const codeEl = document.createElement('code');
-    codeEl.textContent = this.code;
+    renderHighlightedCodeInto(codeEl, this.code, this.lang);
     pre.appendChild(codeEl);
 
     pre.addEventListener('mousedown', (e) => {
@@ -1947,7 +1948,7 @@ function buildDecorationsFromCache(
     }
   }
 
-  // 2. Fenced Code Blocks (follow `--console` / `--console-text` rule)
+  // 2. Fenced Code Blocks (light gray note code surface + live syntax highlighting)
   for (const block of cache.codeBlocks) {
     for (let ln = block.startLine; ln <= block.endLine; ln++) excludedLines.add(ln);
 
@@ -1958,6 +1959,23 @@ function buildDecorationsFromCache(
         if (ln === block.startLine) classes.push('cm-note-code-line-first', 'cm-note-code-fence-line');
         if (ln === block.endLine) classes.push('cm-note-code-line-last', 'cm-note-code-fence-line');
         ranges.push(Decoration.line({ class: classes.join(' ') }).range(line.from));
+      }
+      if (block.code.length > 0 && block.endLine > block.startLine + 1) {
+        const bodyEnd = doc.line(block.endLine - 1).to;
+        for (const tok of tokenizeCode(block.code, block.lang)) {
+          if (tok.kind === 'plain') continue;
+          let offset = tok.from;
+          while (offset < tok.to) {
+            const nl = block.code.indexOf('\n', offset);
+            const segEnd = nl === -1 || nl > tok.to ? tok.to : nl;
+            const from = block.bodyFrom + offset;
+            const to = Math.min(bodyEnd, block.bodyFrom + segEnd);
+            if (to > from) {
+              ranges.push(Decoration.mark({ class: `note-syn-${tok.kind}` }).range(from, to));
+            }
+            offset = segEnd + 1;
+          }
+        }
       }
     } else {
       const isMermaid = block.lang.trim().toLowerCase() === 'mermaid';
