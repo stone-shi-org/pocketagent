@@ -451,6 +451,32 @@ try {
     'clicking rendered table reveals raw pipe table for editing',
   );
 
+  // Drag-selecting directly on the rendered code widget selects text without collapsing it
+  const codeWidgetRect = await page
+    .locator('.cm-note-code-widget pre code')
+    .first()
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top, bottom: r.bottom, width: r.width };
+    });
+  const dragY = (codeWidgetRect.top + codeWidgetRect.bottom) / 2;
+  await page.mouse.move(codeWidgetRect.left + 2, dragY);
+  await page.mouse.down();
+  await page.mouse.move(codeWidgetRect.left + Math.min(120, codeWidgetRect.width - 2), dragY, {
+    steps: 6,
+  });
+  await page.mouse.up();
+  const widgetSelectedText = await page
+    .locator('.cm-note-code-widget pre')
+    .first()
+    .evaluate((el) => el.ownerDocument.defaultView?.getSelection()?.toString() ?? '');
+  check(
+    widgetSelectedText.length > 0 && (await page.locator('.cm-note-code-widget').isVisible()),
+    'drag-selecting inside rendered code widget selects text cleanly',
+    JSON.stringify(widgetSelectedText),
+  );
+
+  // Plain click enters edit mode and active-line selection paints visibly above the code background
   await page.locator('.cm-note-code-widget pre').click();
   await page.waitForSelector('.cm-note-code-line', { timeout: 5000 });
   const activeCodeColors = await page
@@ -472,6 +498,46 @@ try {
     'active code block lines keep light gray surface and live syntax highlighting',
     JSON.stringify(activeCodeColors),
   );
+
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Shift+End');
+  await sleep(100);
+  const codeSelOverlay = await page
+    .locator('.cm-notes-mode-live .cm-editor')
+    .evaluate((editor) => {
+      const layer = editor.querySelector('.cm-selectionLayer');
+      const selBg = editor.querySelector('.cm-selectionLayer .cm-selectionBackground');
+      const codeLine = editor.querySelector('.cm-note-code-line:not(.cm-note-code-fence-line)');
+      const layerCs = layer ? getComputedStyle(layer) : null;
+      const selCs = selBg ? getComputedStyle(selBg) : null;
+      const selRect = selBg?.getBoundingClientRect();
+      const lineRect = codeLine?.getBoundingClientRect();
+      const overlaps =
+        Boolean(selRect && lineRect) &&
+        selRect.width > 10 &&
+        selRect.height > 8 &&
+        selRect.bottom > lineRect.top &&
+        selRect.top < lineRect.bottom;
+      return {
+        layerZIndex: layerCs ? Number(layerCs.zIndex) : null,
+        layerPointerEvents: layerCs?.pointerEvents ?? null,
+        selBgColor: selCs?.backgroundColor ?? null,
+        overlaps,
+      };
+    });
+  check(
+    Boolean(
+      codeSelOverlay.layerZIndex !== null &&
+        codeSelOverlay.layerZIndex > 0 &&
+        codeSelOverlay.layerPointerEvents === 'none' &&
+        codeSelOverlay.overlaps &&
+        codeSelOverlay.selBgColor &&
+        codeSelOverlay.selBgColor !== 'rgba(0, 0, 0, 0)',
+    ),
+    'selection layer paints visibly above active code block lines',
+    JSON.stringify(codeSelOverlay),
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'notes-live-code-selection.png') });
 
   heading('Checkbox toggle updates only [ ] -> [x] and leaves quirky markdown byte-identical');
   // Move cursor back to bottom so checkbox widget is shown

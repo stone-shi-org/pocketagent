@@ -384,9 +384,27 @@ class CodeBlockWidget extends WidgetType {
     renderHighlightedCodeInto(codeEl, this.code, this.lang);
     pre.appendChild(codeEl);
 
-    pre.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      focusPosInView(view, this.bodyFrom);
+    pre.addEventListener('click', (e) => {
+      if (e.detail > 1) return;
+      const sel = pre.ownerDocument.defaultView?.getSelection() ?? null;
+      if (sel && !sel.isCollapsed && pre.contains(sel.anchorNode)) {
+        return;
+      }
+      let targetPos = this.bodyFrom;
+      if (sel?.anchorNode && codeEl.contains(sel.anchorNode)) {
+        try {
+          const range = pre.ownerDocument.createRange();
+          range.setStart(codeEl, 0);
+          range.setEnd(sel.anchorNode, sel.anchorOffset);
+          targetPos = Math.min(
+            this.bodyFrom + this.code.length,
+            this.bodyFrom + range.toString().length,
+          );
+        } catch {
+          targetPos = this.bodyFrom;
+        }
+      }
+      focusPosInView(view, targetPos);
     });
 
     wrap.append(header, pre);
@@ -394,7 +412,16 @@ class CodeBlockWidget extends WidgetType {
   }
 
   override ignoreEvent(event: Event): boolean {
-    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+    return (
+      event.type === 'mousedown' ||
+      event.type === 'mousemove' ||
+      event.type === 'mouseup' ||
+      event.type === 'click' ||
+      event.type === 'dblclick' ||
+      event.type === 'pointerdown' ||
+      event.type === 'selectionchange' ||
+      event.type === 'copy'
+    );
   }
 }
 

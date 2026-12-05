@@ -16122,9 +16122,21 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   border-left-color: var(--text);
 }
 
-.cm-notes-editor .cm-selectionBackground,
-.cm-notes-editor .cm-focused .cm-selectionBackground {
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
+/* Raise CM6's selection layer above `.cm-content` (still below `.cm-cursorLayer`
+   at 150 and `.cm-gutters` at 200) using translucent highlight colors so opaque
+   line backgrounds like `.cm-note-code-line` and `.cm-note-frontmatter-source-line`
+   never hide active text selections. */
+.cm-notes-editor .cm-editor > .cm-scroller > .cm-selectionLayer {
+  z-index: 2 !important;
+  pointer-events: none;
+}
+
+.cm-notes-editor .cm-editor > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background: color-mix(in srgb, var(--text) 10%, transparent) !important;
+}
+
+.cm-notes-editor .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background: color-mix(in srgb, var(--accent) 22%, transparent) !important;
 }
 
 /* Headings */
@@ -16430,6 +16442,12 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;
   line-height: 1.55;
+  user-select: text;
+}
+
+.cm-note-code-pre::selection,
+.cm-note-code-pre ::selection {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .cm-note-code-pre code {
