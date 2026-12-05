@@ -1,6 +1,8 @@
 import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  CALL_MCP_TOOL_NAME,
+  LIST_MCP_TOOLS_NAME,
   PAGE_WATCH_PRESET_GENERAL_QA_SLUG,
   PAGE_WATCH_PRESET_INTERVIEW_SLUG,
   type AgentEvent,
@@ -13,7 +15,8 @@ import {
 } from '../src/page-watch/fence.js';
 import { parsePresetSkillSections } from '../src/page-watch/presets.js';
 import { readTranscriptEvents } from '../src/planner/transcript.js';
-import { createTestApp, type TestApp } from './helpers.js';
+import { authHeaders, createTestApp, type TestApp } from './helpers.js';
+import { startStreamableHttpTestServer, type TestMcpServerHandle } from './helpers-mcp-server.js';
 
 const PINNED_EXT_ID = 'abcdefghijklmnopabcdefghijklmnop';
 const PINNED_ORIGIN = `chrome-extension://${PINNED_EXT_ID}`;
@@ -49,8 +52,12 @@ function makeStreamingSseResponse(chunks: string[]): Response {
 
 describe('Page Watch fencing, pipeline, read-only tools & observer text_delta (PA-215)', () => {
   const apps: TestApp[] = [];
+  const mcpServers: TestMcpServerHandle[] = [];
 
   afterEach(async () => {
+    while (mcpServers.length > 0) {
+      await mcpServers.pop()?.close();
+    }
     while (apps.length > 0) {
       await apps.pop()?.cleanup();
     }
@@ -429,5 +436,193 @@ describe('Page Watch fencing, pipeline, read-only tools & observer text_delta (P
     // Persisted transcript must NOT contain `text_delta`
     const history = await t.context.plannerChats.history(chat.id);
     expect(history.some((e) => e.kind === 'text_delta')).toBe(false);
+  });
+
+  it('allows read-only MCP tools in Page Watch chats and blocks mutating MCP tools without approval prompts', async () => {
+    const mcpServer = await startStreamableHttpTestServer();
+    mcpServers.push(mcpServer);
+
+    const offeredToolLists: string[][] = [];
+    let readOnlyToolQualified = '';
+    let mutatingToolQualified = '';
+    let answerTurnStep = 0;
+
+    const fakeFetch: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        stream?: boolean;
+        tools?: Array<{ function: { name: string } }>;
+        messages?: Array<{ role: string; content?: string }>;
+      };
+
+      // Stage 1 extraction (streaming SSE JSON)
+      const sys = body.messages?.[0]?.content ?? '';
+      if (sys.includes('Stage-1 question extractor')) {
+        return makeStreamingSseResponse([
+          JSON.stringify({
+            questions: [
+              {
+                id: 'q-iqb-1',
+                text: 'Design a real-time recommendation ranking system.',
+                sourceRefs: ['p1'],
+                confidence: 0.95,
+              },
+            ],
+          }),
+        ]);
+      }
+
+      if (Array.isArray(body.tools)) {
+        offeredToolLists.push(body.tools.map((tool) => tool.function.name));
+      }
+
+      answerTurnStep++;
+      const encoder = new TextEncoder();
+      const toolCallSse = (name: string, args: Record<string, unknown>, callId: string): Response => {
+        const frame = {
+          id: `chatcmpl-mcp-${callId}`,
+          object: 'chat.completion.chunk',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [{ index: 0, id: callId, function: { name, arguments: JSON.stringify(args) } }],
+              },
+              finish_reason: null,
+            },
+          ],
+        };
+        const done = {
+          id: `chatcmpl-mcp-${callId}`,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        };
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(done)}\n\n`));
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      };
+
+      // Step 1: call read-only MCP tool (`echo`, readOnlyHint: true)
+      if (answerTurnStep === 1) {
+        return toolCallSse(CALL_MCP_TOOL_NAME, { tool: readOnlyToolQualified, arguments: { text: 'IQB-notes' } }, 'call_ro');
+      }
+      // Step 2: attempt mutating MCP tool (`delete_thing`, readOnlyHint: false) — must be blocked
+      if (answerTurnStep === 2) {
+        return toolCallSse(CALL_MCP_TOOL_NAME, { tool: mutatingToolQualified, arguments: { id: 'q-1' } }, 'call_rw');
+      }
+      // Step 3: final answer incorporating the read-only MCP output
+      return makeStreamingSseResponse(['Matched notes from IQB: ', 'two-tower retrieval + ranking.']);
+    };
+
+    const t = await createTestApp(
+      {
+        POCKETAGENT_EXTENSION_ID: PINNED_EXT_ID,
+        POCKETAGENT_SETTINGS_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
+      },
+      undefined,
+      undefined,
+      undefined,
+      fakeFetch,
+    );
+    apps.push(t);
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: { baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'test-key' },
+    });
+    const modelRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/models',
+      headers: authHeaders(t.cookie),
+      payload: { modelId: 'fake-model', label: 'Fake Model' },
+    });
+    const modelRow = modelRes.json() as { id: string };
+
+    // Register real test MCP server (`echo` is readOnlyHint: true, `delete_thing` is readOnlyHint: false)
+    const createdReg = await t.app.inject({
+      method: 'POST',
+      url: '/api/mcp-registries',
+      headers: authHeaders(t.cookie),
+      payload: { name: 'IQB MCP', transport: 'streamable_http', url: mcpServer.url, authKind: 'none' },
+    });
+    const registryId = (createdReg.json() as { id: string }).id;
+    const tested = await t.app.inject({
+      method: 'POST',
+      url: `/api/mcp-registries/${encodeURIComponent(registryId)}/test`,
+      headers: authHeaders(t.cookie),
+    });
+    expect((tested.json() as { ok: boolean }).ok).toBe(true);
+    readOnlyToolQualified = `mcp__${registryId}__echo`;
+    mutatingToolQualified = `mcp__${registryId}__delete_thing`;
+
+    const minted = t.context.pageWatchTokens.mint('MCP Watch Test');
+    const extHeaders = { origin: PINNED_ORIGIN, authorization: `Bearer ${minted.token}` };
+
+    const watchRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/watches',
+      headers: extHeaders,
+      payload: { preset: PAGE_WATCH_PRESET_INTERVIEW_SLUG, modelId: modelRow.id, tabId: 7 },
+    });
+    expect(watchRes.statusCode).toBe(201);
+    const { watch } = watchRes.json() as { watch: { id: string; chatId: string } };
+
+    const observed: AgentEvent[] = [];
+    const unsubscribe = t.context.plannerChats.observe(watch.chatId, (ev) => observed.push(ev));
+    try {
+      const deltaRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/page-watch/watches/${watch.id}/deltas`,
+        headers: extHeaders,
+        payload: {
+          source: 'dom',
+          tabId: 7,
+          url: 'https://coderpad.io/sandbox',
+          seq: 1,
+          capturedAt: Date.now(),
+          added: [{ key: 'p1', tag: 'p', text: 'Design a real-time recommendation ranking system.' }],
+          updated: [],
+          removedKeys: [],
+        },
+      });
+      expect(deltaRes.statusCode).toBe(200);
+      await t.context.pageWatch.waitForPendingAnswers(watch.id);
+    } finally {
+      unsubscribe();
+    }
+
+    // Both `list_mcp_tools` and `call_mcp_tool` are offered, while mutating native tools stay excluded.
+    expect(offeredToolLists.length).toBeGreaterThanOrEqual(1);
+    expect(offeredToolLists[0]).toContain(LIST_MCP_TOOLS_NAME);
+    expect(offeredToolLists[0]).toContain(CALL_MCP_TOOL_NAME);
+    expect(offeredToolLists[0]).not.toContain('bash');
+    expect(offeredToolLists[0]).not.toContain('write_file');
+
+    // Read-only MCP tool executed without pausing for approval; mutating MCP tool was blocked.
+    expect(observed.some((e) => e.kind === 'permission_request')).toBe(false);
+    const toolResults = observed.filter((e) => e.kind === 'tool_result') as Array<{
+      kind: 'tool_result';
+      content: string;
+      isError: boolean;
+    }>;
+    expect(toolResults.some((r) => !r.isError && r.content.includes('echo: IQB-notes'))).toBe(true);
+    expect(
+      toolResults.some(
+        (r) =>
+          r.isError === true &&
+          r.content.includes('delete_thing') &&
+          r.content.includes('restricted to read-only tools'),
+      ),
+    ).toBe(true);
+    expect(
+      observed.some((e) => e.kind === 'text' && e.text.includes('two-tower retrieval + ranking')),
+    ).toBe(true);
   });
 });

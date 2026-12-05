@@ -249,6 +249,9 @@ export function formatSpeakerLabel(source: PageDeltaSource, speaker?: PageWatchS
   return 'Page';
 }
 
+export const MAX_RECENT_SPEECH_LINES = 20;
+export const MAX_RECENT_SPEECH_CONTEXT_CHARS = 6_000;
+
 export interface SpeechContextLine {
   source: 'tab-audio' | 'mic';
   speaker: PageWatchSpeaker;
@@ -293,15 +296,30 @@ export function buildSingleCallSpeechPrompt(opts: {
     }),
   ];
   if (opts.recentLines && opts.recentLines.length > 0) {
-    bodyLines.push('Recent speech context (oldest to newest):');
-    for (const line of opts.recentLines.slice(-4)) {
+    // Walk newest-to-oldest within the char budget so multi-minute user
+    // answers retain as much recent explanation as possible without overflowing
+    // the prompt, then restore chronological (oldest-to-newest) order.
+    const selectedReversed: string[] = [];
+    let usedChars = 0;
+    for (const line of [...opts.recentLines.slice(-MAX_RECENT_SPEECH_LINES)].reverse()) {
       const cleanLine = stripPageWatchFenceMarkers(sanitizeUntrustedText(line.text), nonce)
         .trim()
         .slice(0, 1000);
       if (!cleanLine) continue;
-      bodyLines.push(`- [${formatSpeakerLabel(line.source, line.speaker)}] ${cleanLine}`);
+      const formatted = `- [${formatSpeakerLabel(line.source, line.speaker)}] ${cleanLine}`;
+      if (selectedReversed.length > 0 && usedChars + formatted.length + 1 > MAX_RECENT_SPEECH_CONTEXT_CHARS) {
+        break;
+      }
+      selectedReversed.push(formatted);
+      usedChars += formatted.length + 1;
     }
-    bodyLines.push('');
+    if (selectedReversed.length > 0) {
+      bodyLines.push('Recent speech context (oldest to newest):');
+      for (const formatted of selectedReversed.reverse()) {
+        bodyLines.push(formatted);
+      }
+      bodyLines.push('');
+    }
   }
 
   const cleanTranscript = stripPageWatchFenceMarkers(sanitizeUntrustedText(opts.transcript), nonce)
@@ -313,7 +331,7 @@ export function buildSingleCallSpeechPrompt(opts: {
   const { fenced } = fenceUntrustedPageText(bodyLines.join('\n'), {
     nonce,
     label: `source=${opts.source} speaker=${speaker}${typeof opts.tabId === 'number' ? ` tab=${opts.tabId}` : ''} page=${safeUrl}`,
-    maxChars: 12_000,
+    maxChars: 16_000,
   });
 
   const tabHint = typeof opts.tabId === 'number' ? ` (Tab #${opts.tabId})` : '';

@@ -8,6 +8,8 @@ import {
   type AgentEvent,
 } from '@pocketagent/protocol';
 import {
+  MAX_RECENT_SPEECH_CONTEXT_CHARS,
+  MAX_RECENT_SPEECH_LINES,
   buildSingleCallSpeechPrompt,
   isSentinelOnlyReply,
   SentinelStreamGate,
@@ -151,6 +153,51 @@ describe('Page Watch Phase 2 speech — audio route, filler gating, speaker tags
       expect(prompt).toContain(`<<<PAGE_WATCH_UNTRUSTED source=tab-audio speaker=other page=https://meet.example/call nonce=${nonce}>>>`);
       expect(prompt).not.toContain('secret=xyz');
       expect(prompt).not.toContain('\u202E');
+    });
+
+    it('keeps up to MAX_RECENT_SPEECH_LINES in chronological order and prioritizes newest lines within the char budget', () => {
+      const manyLines = Array.from({ length: MAX_RECENT_SPEECH_LINES + 5 }, (_, idx) => ({
+        source: idx % 2 === 0 ? ('mic' as const) : ('tab-audio' as const),
+        speaker: idx % 2 === 0 ? ('user' as const) : ('other' as const),
+        text: `utterance-marker-${idx + 1}`,
+      }));
+
+      const { prompt } = buildSingleCallSpeechPrompt({
+        transcript: 'Can you elaborate on feature freshness?',
+        source: 'tab-audio',
+        recentLines: manyLines,
+        extractionInstructions: 'Detect follow-up questions.',
+        answerInstructions: 'Be concise.',
+        presetName: 'Interview practice',
+        url: 'https://zoom.us/wc/123',
+      });
+
+      // Oldest 5 beyond MAX_RECENT_SPEECH_LINES are dropped; the newest 20 stay in chronological order.
+      expect(prompt).not.toContain('utterance-marker-1\n');
+      expect(prompt).not.toContain('utterance-marker-5\n');
+      const idx6 = prompt.indexOf('utterance-marker-6');
+      const idx25 = prompt.indexOf(`utterance-marker-${MAX_RECENT_SPEECH_LINES + 5}`);
+      expect(idx6).toBeGreaterThan(-1);
+      expect(idx25).toBeGreaterThan(idx6);
+
+      // When lines exceed MAX_RECENT_SPEECH_CONTEXT_CHARS, oldest lines drop first so newest explanation stays intact.
+      const longLines = Array.from({ length: 12 }, (_, idx) => ({
+        source: 'mic' as const,
+        speaker: 'user' as const,
+        text: `chunk-${idx + 1} ${'x'.repeat(800)}`,
+      }));
+      expect(longLines.length * 800).toBeGreaterThan(MAX_RECENT_SPEECH_CONTEXT_CHARS);
+      const { prompt: budgeted } = buildSingleCallSpeechPrompt({
+        transcript: 'What about cold start?',
+        source: 'tab-audio',
+        recentLines: longLines,
+        extractionInstructions: 'Detect follow-up questions.',
+        answerInstructions: 'Be concise.',
+        presetName: 'Interview practice',
+        url: 'https://zoom.us/wc/123',
+      });
+      expect(budgeted).toContain('chunk-12 ');
+      expect(budgeted).not.toContain('chunk-1 ');
     });
 
     it('parses speech_mode frontmatter from preset skills (defaulting to single-call)', () => {

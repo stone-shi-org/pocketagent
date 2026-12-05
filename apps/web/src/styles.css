@@ -23516,3 +23516,153 @@ html.embed-mode .menu a {
 html.embed-mode .planner-head h2 {
   font-size: 16px;
 }
+
+/* ============================================================================
+   Pinned reference notes pane (docked above live chat transcript)
+   ============================================================================ */
+
+.pin-notes-btn.pinned {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.pin-notes-btn.pinned:hover:not(:disabled) {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.pinned-notes-pane {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 3.5%, var(--bg-elev));
+  z-index: 4;
+}
+
+.pinned-notes-pane.resizing {
+  user-select: none;
+}
+
+.pinned-notes-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-elev));
+}
+
+.pinned-notes-pane.collapsed .pinned-notes-header {
+  border-bottom: none;
+}
+
+.pinned-notes-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pinned-notes-toggle:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  border-color: transparent;
+}
+
+.pinned-notes-icon {
+  color: var(--accent);
+  flex: none;
+}
+
+.pinned-notes-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pinned-notes-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.pinned-notes-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.pinned-notes-close:hover:not(:disabled) {
+  background: var(--bg-elev);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.pinned-notes-body {
+  overflow-y: auto;
+  padding: 8px 14px 10px;
+  background: var(--bg);
+}
+
+.pinned-notes-body > .answer {
+  margin: 0;
+}
+
+.pinned-notes-resizer {
+  height: 7px;
+  cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-elev);
+  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  touch-action: none;
+}
+
+.pinned-notes-resizer::after {
+  content: '';
+  width: 32px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  transition: background 120ms ease;
+}
+
+.pinned-notes-resizer:hover::after,
+.pinned-notes-resizer:focus-visible::after,
+.pinned-notes-pane.resizing .pinned-notes-resizer::after {
+  background: var(--accent);
+}
+
+html.embed-mode .pinned-notes-header {
+  padding: 4px 8px;
+}
+
+html.embed-mode .pinned-notes-toggle {
+  font-size: 12px;
+}
+
+html.embed-mode .pinned-notes-body {
+  padding: 6px 10px 8px;
+}

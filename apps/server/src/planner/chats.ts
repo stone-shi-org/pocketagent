@@ -3178,9 +3178,12 @@ export class PlannerChatService {
       );
     } else if (isPageWatch) {
       // PA-215 invariant: Page Watch chats default to read-only tools only.
+      // `call_mcp_tool` carries static `readOnly: false` as a fail-closed
+      // fallback, so allow the wrapper here and let `gateToolCall` enforce
+      // that the resolved underlying MCP tool declares `readOnlyHint: true`.
       tools = tools.filter(
         (t) =>
-          t.readOnly &&
+          (t.readOnly || t.name === CALL_MCP_TOOL_NAME) &&
           t.name !== GET_REVIEW_LOOP_TOOL_NAME &&
           t.name !== GET_EPIC_LEDGER_TOOL_NAME &&
           t.name !== UPDATE_EPIC_LEDGER_TOOL_NAME,
@@ -3198,8 +3201,14 @@ export class PlannerChatService {
     // registry's tools (see `tools.ts`'s own "MCP" section doc comment) —
     // omitted entirely when this agent has nothing enabled behind them. An
     // agent with no MCP registries configured must see no difference at all
-    // from before this feature existed.
-    if (this.opts.mcpRegistry.listEnabledTools(workspaceId).length === 0) {
+    // from before this feature existed. In Page Watch chats, require at least
+    // one read-only MCP tool (`readOnlyHint: true`) so registries that only
+    // expose mutating tools do not advertise a dead wrapper.
+    const enabledMcpTools = this.opts.mcpRegistry.listEnabledTools(workspaceId);
+    const hasEligibleMcpTools = isPageWatch
+      ? enabledMcpTools.some((t) => t.readOnly)
+      : enabledMcpTools.length > 0;
+    if (!hasEligibleMcpTools) {
       tools = tools.filter((t) => t.name !== LIST_MCP_TOOLS_NAME && t.name !== CALL_MCP_TOOL_NAME);
     }
 
@@ -3347,6 +3356,9 @@ export class PlannerChatService {
     const found = findPlannerTool(name);
     if (!found) return `Unknown tool: ${name}`;
     if (name === LIST_MCP_TOOLS_NAME || name === CALL_MCP_TOOL_NAME) {
+      if (chatId && this.pageWatchChatChecker?.(chatId)) {
+        return 'No read-only MCP tools are currently enabled for this agent in Page Watch chats.';
+      }
       return 'No MCP tools are currently enabled for this agent.';
     }
     if (chatId && this.epicOrchestrations?.isOrchestratorChat(chatId)) {

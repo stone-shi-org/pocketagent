@@ -25,6 +25,7 @@ import { readPlannerModels } from '../planner/store.js';
 import type { SkillRegistryService } from '../planner/skills.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import {
+  MAX_RECENT_SPEECH_LINES,
   buildAnswerPrompt,
   buildExtractionMessages,
   buildManualQuestionPrompt,
@@ -102,7 +103,7 @@ export class PageWatchService {
   private readonly dismissedTokenSetsByWatch = new Map<string, Set<string>[]>();
   /** In-memory tracked question cards for the live side panel (never stored in SQLite). */
   private readonly trackedQuestionsByWatch = new Map<string, PageWatchTrackedQuestion[]>();
-  /** In-memory rolling speech context (last 6 sanitized utterances per watch, never stored in SQLite or logged). */
+  /** In-memory rolling speech context (last MAX_RECENT_SPEECH_LINES sanitized utterances per watch, never stored in SQLite or logged). */
   private readonly recentSpeechByWatch = new Map<string, SpeechContextLine[]>();
   /** Optional per-watch speech mode override supplied at `createWatch`. */
   private readonly speechModeOverrideByWatch = new Map<string, PageWatchSpeechMode>();
@@ -662,7 +663,7 @@ export class PageWatchService {
       });
 
       const nextLines: SpeechContextLine[] = [
-        ...priorLines.slice(-5),
+        ...priorLines.slice(-(MAX_RECENT_SPEECH_LINES - 1)),
         { source: speechSource, speaker: resolvedSpeaker, text: delta.text.slice(0, 1000) },
       ];
       this.recentSpeechByWatch.set(watchId, nextLines);

@@ -40,10 +40,19 @@ import {
   type BackgroundTaskItem,
 } from './BackgroundTasksBar.js';
 import { Transcript } from './Transcript.js';
+import { PinnedNotesPane } from './PinnedNotesPane.js';
 import { PromptBox } from './PromptBox.js';
 import { WorkspacePanel } from './WorkspacePanel.js';
 import { PlannerDirectoryPicker } from './PlannerDirectoryPicker.js';
 import { plannerPromptHistoryKey } from '../agent/prompt-history.js';
+import {
+  DEFAULT_PINNED_NOTES_HEIGHT,
+  derivePinnedNoteTitle,
+  loadPinnedChatNote,
+  pinnedNotesStorageKey,
+  savePinnedChatNote,
+  type PinnedChatNote,
+} from '../agent/pinned-notes-pref.js';
 import { toPlannerModelInfos } from '../agent/planner-models.js';
 import { applyEvent, applyEvents, emptyTranscript, markTurnUndone, type TranscriptState } from '../agent/transcript.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -507,6 +516,67 @@ export function PlannerChatPane({
   }, [geminiAvailable, liveProvider, geminiSelected, chatId]);
 
   const seenPermanentKeys = useRef<Set<string>>(new Set());
+  const chatMainRef = useRef<HTMLDivElement | null>(null);
+  const [pinnedNote, setPinnedNote] = useState<PinnedChatNote | null>(() => loadPinnedChatNote(chatId));
+
+  useEffect(() => {
+    setPinnedNote(loadPinnedChatNote(chatId));
+  }, [chatId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const targetKey = pinnedNotesStorageKey(chatId);
+    const onStorage = (e: StorageEvent): void => {
+      if (e.key === targetKey || e.key === null) {
+        setPinnedNote(loadPinnedChatNote(chatId));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [chatId]);
+
+  const updatePinnedNote = useCallback(
+    (updater: (prev: PinnedChatNote | null) => PinnedChatNote | null) => {
+      setPinnedNote((prev) => {
+        const next = updater(prev);
+        savePinnedChatNote(chatId, next);
+        return next;
+      });
+    },
+    [chatId],
+  );
+
+  const handleTogglePinNotes = useCallback(
+    ({ key, markdown }: { key: string; markdown: string }) => {
+      updatePinnedNote((prev) => {
+        if (prev?.messageKey === key) return null;
+        return {
+          messageKey: key,
+          title: derivePinnedNoteTitle(markdown),
+          markdown,
+          collapsed: false,
+          heightPx: prev?.heightPx ?? DEFAULT_PINNED_NOTES_HEIGHT,
+          updatedAt: Date.now(),
+        };
+      });
+    },
+    [updatePinnedNote],
+  );
+
+  const handleTogglePinnedNotesCollapse = useCallback(() => {
+    updatePinnedNote((prev) => (prev ? { ...prev, collapsed: !prev.collapsed, updatedAt: Date.now() } : null));
+  }, [updatePinnedNote]);
+
+  const handleResizePinnedNotes = useCallback(
+    (heightPx: number) => {
+      updatePinnedNote((prev) => (prev ? { ...prev, heightPx, updatedAt: Date.now() } : null));
+    },
+    [updatePinnedNote],
+  );
+
+  const handleUnpinNotes = useCallback(() => {
+    updatePinnedNote(() => null);
+  }, [updatePinnedNote]);
   const seenEphemeralKeys = useRef<Map<string, number>>(new Map());
   const liveEventsBuffer = useRef<AgentEvent[]>([]);
   const loadingRef = useRef(false);
@@ -2196,7 +2266,7 @@ export function PlannerChatPane({
       </div>
 
       <div className="planner-chat-body">
-        <div className="planner-chat-main">
+        <div className="planner-chat-main" ref={chatMainRef}>
           <DisclosureDrawer
             id={disclosuresDrawerId}
             items={disclosures}
@@ -2270,6 +2340,18 @@ export function PlannerChatPane({
         </div>
       )}
 
+      {pinnedNote && (
+        <ArtifactHrefContext.Provider value={artifactHref}>
+          <PinnedNotesPane
+            note={pinnedNote}
+            containerRef={chatMainRef}
+            onToggleCollapse={handleTogglePinnedNotesCollapse}
+            onResize={handleResizePinnedNotes}
+            onUnpin={handleUnpinNotes}
+          />
+        </ArtifactHrefContext.Provider>
+      )}
+
       {transcript === null ? (
         <div className="spinner">Loading…</div>
       ) : (
@@ -2291,6 +2373,8 @@ export function PlannerChatPane({
               }
               onOpenChangedFileNote={onOpenChangedFileNote}
               onOpenChangedFileDiff={onOpenChangedFileDiff}
+              pinnedNoteKey={pinnedNote?.messageKey ?? null}
+              onPinNotes={handleTogglePinNotes}
             />
           </ArtifactHrefContext.Provider>
         </AttachmentHrefContext.Provider>

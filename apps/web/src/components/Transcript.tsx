@@ -77,6 +77,8 @@ export function Transcript({
   sessionCwd,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
+  pinnedNoteKey,
+  onPinNotes,
 }: {
   state: TranscriptState;
   /** Messages from the conversation being resumed, shown above this session. */
@@ -100,6 +102,10 @@ export function Transcript({
   onOpenChangedFileNote?: (relPath: string) => void;
   /** PA-191: open the diff viewer for a vault file modified in a Pocket Agent or coding-agent turn. */
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
+  /** Transcript item key currently pinned in the Pinned Notes pane. */
+  pinnedNoteKey?: string | null;
+  /** Called when the user clicks "Pin notes" / "Pinned" on an assistant reply. */
+  onPinNotes?: (payload: { key: string; markdown: string }) => void;
 }): JSX.Element {
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -239,6 +245,8 @@ export function Transcript({
             transcriptCwd={state.cwd ?? undefined}
             onOpenChangedFileNote={onOpenChangedFileNote}
             onOpenChangedFileDiff={onOpenChangedFileDiff}
+            pinnedNoteKey={pinnedNoteKey}
+            onPinNotes={onPinNotes}
             busy={state.busy}
           />
         );
@@ -270,6 +278,8 @@ export function Transcript({
             transcriptCwd={state.cwd ?? undefined}
             onOpenChangedFileNote={onOpenChangedFileNote}
             onOpenChangedFileDiff={onOpenChangedFileDiff}
+            pinnedNoteKey={pinnedNoteKey}
+            onPinNotes={onPinNotes}
             busy={state.busy}
           />
         );
@@ -418,6 +428,8 @@ function TurnPanel({
   transcriptCwd,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
+  pinnedNoteKey,
+  onPinNotes,
   busy,
 }: {
   turn: TurnNode;
@@ -435,6 +447,8 @@ function TurnPanel({
   transcriptCwd?: string;
   onOpenChangedFileNote?: (relPath: string) => void;
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
+  pinnedNoteKey?: string | null;
+  onPinNotes?: (payload: { key: string; markdown: string }) => void;
   busy?: boolean;
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false);
@@ -574,6 +588,8 @@ function TurnPanel({
             derivedCodingFiles={derivedCodingFiles}
             onOpenChangedFileNote={onOpenChangedFileNote}
             onOpenChangedFileDiff={onOpenChangedFileDiff}
+            pinnedNoteKey={pinnedNoteKey}
+            onPinNotes={onPinNotes}
             busy={busy}
           />
         ))}
@@ -600,6 +616,8 @@ function Item({
   derivedCodingFiles,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
+  pinnedNoteKey,
+  onPinNotes,
   busy,
 }: {
   item: TranscriptItem;
@@ -610,6 +628,8 @@ function Item({
   derivedCodingFiles?: readonly DerivedTurnChangedFile[];
   onOpenChangedFileNote?: (relPath: string) => void;
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
+  pinnedNoteKey?: string | null;
+  onPinNotes?: (payload: { key: string; markdown: string }) => void;
   busy?: boolean;
 }): JSX.Element | null {
   switch (item.type) {
@@ -617,7 +637,7 @@ function Item({
       // A user-role text item is always a turn's `prompt` — groupIntoTurns
       // pulls it out of the leaves list, so it renders via TurnPanel's
       // header, never through here.
-      return <AssistantText item={item} />;
+      return <AssistantText item={item} pinnedNoteKey={pinnedNoteKey} onPinNotes={onPinNotes} />;
     case 'thinking':
       return <Thinking text={item.text} streaming={item.streaming} />;
     case 'tool':
@@ -749,7 +769,15 @@ function PageDeltaCard({ item }: { item: TranscriptItem & { type: 'page_delta' }
  * `TranscriptState` and only the view hides it. The copy action uses the same
  * text, so what you copy is what you saw.
  */
-function AssistantText({ item }: { item: TranscriptItem & { type: 'text' } }): JSX.Element {
+function AssistantText({
+  item,
+  pinnedNoteKey,
+  onPinNotes,
+}: {
+  item: TranscriptItem & { type: 'text' };
+  pinnedNoteKey?: string | null;
+  onPinNotes?: (payload: { key: string; markdown: string }) => void;
+}): JSX.Element {
   // `streaming` matters for a finished reply: a `<speak>` the model opened and
   // never closed is hidden only while it may still close, and shown after.
   const cleanedText = useMemo(() => cleanCompactionErrorMessage(item.text), [item.text]);
@@ -765,6 +793,7 @@ function AssistantText({ item }: { item: TranscriptItem & { type: 'text' } }): J
   // content shown by `stripSpokenSummary`'s own empty-bubble guard, so a
   // toggle there would expand to a duplicate of the message above it.
   const hasSpoken = spoken !== null && spoken !== shown;
+  const isPinned = pinnedNoteKey !== undefined && pinnedNoteKey !== null && pinnedNoteKey === item.key;
 
   return (
     <div
@@ -789,6 +818,23 @@ function AssistantText({ item }: { item: TranscriptItem & { type: 'text' } }): J
             </button>
           )}
           <CopyButton text={shown} label="Copy answer" />
+          {onPinNotes && shown.trim().length > 0 && (
+            <button
+              type="button"
+              className={`copy-btn pin-notes-btn${isPinned ? ' pinned' : ''}`}
+              onClick={() => onPinNotes({ key: item.key, markdown: shown })}
+              aria-pressed={isPinned}
+              aria-label={isPinned ? 'Unpin notes' : 'Pin as notes'}
+              title={
+                isPinned
+                  ? 'Unpin from Pinned Notes pane'
+                  : 'Keep visible in Pinned Notes pane while chat continues'
+              }
+            >
+              <Icon name="pin" size={14} />
+              <span className="copy-label">{isPinned ? 'Pinned' : 'Pin notes'}</span>
+            </button>
+          )}
         </div>
       )}
       {/* Plain text, never markdown: this is the string handed to the
@@ -804,7 +850,7 @@ function AssistantText({ item }: { item: TranscriptItem & { type: 'text' } }): J
   );
 }
 
-function Markdown({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
+export function Markdown({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
   const resolveArtifact = useContext(ArtifactHrefContext);
   const html = useMemo(() => renderMarkdown(text, resolveArtifact), [text, resolveArtifact]);
   const containerRef = useRef<HTMLDivElement>(null);
