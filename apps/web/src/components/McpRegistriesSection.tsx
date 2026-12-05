@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import type {
   McpAuthKind,
   McpRegistrySummary,
@@ -66,6 +66,68 @@ function formFor(registry: McpRegistrySummary): FormState {
   };
 }
 
+/** Above this (or with a line break) a description is clamped to two lines
+    with a "Show more" toggle — server-reported `instructions` routinely run to
+    a couple of thousand characters and made the registry list very long. */
+const CLAMP_THRESHOLD_CHARS = 160;
+
+function needsClamp(text: string): boolean {
+  return text.length > CLAMP_THRESHOLD_CHARS || text.includes('\n');
+}
+
+export function ClampedText({ text, className }: { text: string; className: string }): JSX.Element {
+  const [expanded, setExpanded] = useState(false);
+  const clampable = needsClamp(text);
+  return (
+    <div className={className}>
+      <span className={clampable && !expanded ? 'mcp-registry-clamped' : 'mcp-registry-expanded'}>{text}</span>
+      {clampable && (
+        <button
+          type="button"
+          className="mcp-registry-more"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? 'Show less' : 'Show more'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** The add/edit form as a modal — it used to render below the whole registry
+    list, so "Edit" on the first card opened a form far off-screen. Escape
+    closes it (not while saving); the backdrop does not, so a stray click
+    can't throw away a half-typed URL or token. */
+export function McpRegistryDialog({
+  title,
+  busy,
+  onClose,
+  children,
+}: {
+  title: string;
+  busy: boolean;
+  onClose: () => void;
+  children: ReactNode;
+}): JSX.Element {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, busy]);
+
+  return (
+    <div className="dialog-backdrop" role="presentation">
+      <div className="dialog mcp-registry-dialog" role="dialog" aria-modal="true" aria-label={title}>
+        <h2>{title}</h2>
+        {children}
+      </div>
+    </div>
+  );
+}
+
 /**
  * PA-37: manage MCP (Model Context Protocol) registries — remote servers
  * whose tools join the planner's own tool-calling loop through the
@@ -104,6 +166,7 @@ export function McpRegistriesSection({ onApiError, onChanged }: Props): JSX.Elem
   const [form, setForm] = useState<FormState>(blankForm);
   const [confirmingDelete, setConfirmingDelete] = useState<McpRegistrySummary | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestMcpRegistryResponse | 'testing'>>({});
+  const editingRegistry = editing && editing !== 'new' ? registries?.find((x) => x.id === editing) ?? null : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -385,7 +448,7 @@ export function McpRegistriesSection({ onApiError, onChanged }: Props): JSX.Elem
         </div>
       )}
 
-      {error && (
+      {error && editing === null && (
         <div className="error-box" role="alert">
           {error}
         </div>
@@ -455,14 +518,13 @@ export function McpRegistriesSection({ onApiError, onChanged }: Props): JSX.Elem
                 </div>
 
                 <div className="mcp-registry-card-body">
-                  {r.description && (
-                    <div className="mcp-registry-description" title={r.description}>
-                      {r.description}
-                    </div>
-                  )}
+                  {r.description && <ClampedText className="mcp-registry-description" text={r.description} />}
                   {!r.description && r.reportedInstructions && (
                     <div className="mcp-registry-suggestion">
-                      <span>Server suggestion: &ldquo;{r.reportedInstructions}&rdquo;</span>
+                      <div className="mcp-registry-suggestion-text">
+                        <span className="mcp-registry-suggestion-label">Server suggestion</span>
+                        <ClampedText className="mcp-registry-description" text={r.reportedInstructions} />
+                      </div>
                       <button
                         type="button"
                         className="planner-btn"
@@ -533,41 +595,49 @@ export function McpRegistriesSection({ onApiError, onChanged }: Props): JSX.Elem
         </div>
       )}
 
-      {editing === null ? (
-        <div className="planner-inline" style={{ marginTop: 12, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          <button type="button" className="planner-btn" disabled={busy} onClick={openCreate}>
-            <Icon name="plus" size={14} /> Add MCP registry
-          </button>
+      <div className="planner-inline" style={{ marginTop: 12, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+        <button type="button" className="planner-btn" disabled={busy} onClick={openCreate}>
+          <Icon name="plus" size={14} /> Add MCP registry
+        </button>
+        <button
+          type="button"
+          className="planner-btn"
+          disabled={busy || !registries || registries.length === 0}
+          onClick={exportAllRegistries}
+        >
+          <Icon name="download" size={14} /> Export all JSON
+        </button>
+        <button
+          type="button"
+          className="planner-btn"
+          disabled={busy}
+          onClick={triggerImport}
+        >
+          <Icon name="upload" size={14} /> Import JSON
+        </button>
+        {hubAvailable && (
           <button
             type="button"
             className="planner-btn"
             disabled={busy || !registries || registries.length === 0}
-            onClick={exportAllRegistries}
+            onClick={() => setExportTemplateOpen(true)}
           >
-            <Icon name="download" size={14} /> Export all JSON
+            <Icon name="template" size={14} /> Export to template…
           </button>
-          <button
-            type="button"
-            className="planner-btn"
-            disabled={busy}
-            onClick={triggerImport}
-          >
-            <Icon name="upload" size={14} /> Import JSON
-          </button>
-          {hubAvailable && (
-            <button
-              type="button"
-              className="planner-btn"
-              disabled={busy || !registries || registries.length === 0}
-              onClick={() => setExportTemplateOpen(true)}
-            >
-              <Icon name="template" size={14} /> Export to template…
-            </button>
+        )}
+      </div>
+
+      {editing !== null && (
+        <McpRegistryDialog
+          title={editing === 'new' ? 'New MCP registry' : `Edit ${editingRegistry?.name ?? 'MCP registry'}`}
+          busy={busy}
+          onClose={() => setEditing(null)}
+        >
+          {error && (
+            <div className="error-box" role="alert">
+              {error}
+            </div>
           )}
-        </div>
-      ) : (
-        <div className="planner-section" style={{ marginTop: 12 }}>
-          <h3>{editing === 'new' ? 'New MCP registry' : 'Edit MCP registry'}</h3>
 
           <div className="planner-field">
             <label htmlFor="mcp-name">Name</label>
@@ -583,20 +653,31 @@ export function McpRegistriesSection({ onApiError, onChanged }: Props): JSX.Elem
 
           <div className="planner-field">
             <label htmlFor="mcp-description">Description</label>
-            <input
+            <textarea
               id="mcp-description"
-              type="text"
+              rows={4}
               placeholder="Manages the *arr stack (Sonarr/Radarr/Lidarr) — TV, movie, and music downloads"
               value={form.description}
               disabled={busy}
               onChange={(e) => patch({ description: e.target.value })}
             />
             <p className="planner-row-meta">
-              What this server is *for*, in a sentence — every agent's <code>list_mcp_tools</code> reads
-              this to decide whether to load this registry's tools at all, before ever seeing one of
-              their schemas. Optional, but a registry with no description is easy for an agent to
-              overlook.
+              What this server is *for* — every agent's <code>list_mcp_tools</code> reads this to decide
+              whether to load this registry's tools at all, before ever seeing one of their schemas.
+              Leave it blank to use the server's own instructions (when it reports any); anything
+              written here replaces them.
             </p>
+            {editingRegistry?.reportedInstructions && form.description.trim() !== '' && (
+              <button
+                type="button"
+                className="planner-btn"
+                style={{ padding: '1px 6px', fontSize: '11px', alignSelf: 'flex-start' }}
+                disabled={busy}
+                onClick={() => patch({ description: '' })}
+              >
+                Clear (use the server's instructions)
+              </button>
+            )}
           </div>
 
           <div className="planner-field">
@@ -701,20 +782,20 @@ export function McpRegistriesSection({ onApiError, onChanged }: Props): JSX.Elem
 
           {problem !== null && <p className="planner-row-meta">{problem}</p>}
 
-          <div className="planner-inline" style={{ marginTop: 10 }}>
+          <div className="dialog-actions">
+            <button type="button" disabled={busy} onClick={() => setEditing(null)}>
+              Cancel
+            </button>
             <button
               type="button"
-              className="planner-btn"
+              className="primary"
               disabled={busy || problem !== null}
               onClick={() => void save()}
             >
               {busy ? 'Saving…' : 'Save registry'}
             </button>
-            <button type="button" className="planner-btn" disabled={busy} onClick={() => setEditing(null)}>
-              Cancel
-            </button>
           </div>
-        </div>
+        </McpRegistryDialog>
       )}
 
       {confirmingDelete && (
