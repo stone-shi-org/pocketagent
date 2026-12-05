@@ -22,6 +22,8 @@ import {
 } from '../hosts/tree-pref.js';
 import { describeCaptureSyncOutcome } from '../notes/capture-pref.js';
 import { describeVaultSyncBadge } from '../notes/sync-format.js';
+import { getLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
+import { resolveVaultTitleNotePath } from '../notes/vault-title-target.js';
 import { emitVaultTreeChanged, subscribeVaultTagFilter } from '../notes/vault-sidebar-bus.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { CreateVaultDialog } from './CreateVaultDialog.js';
@@ -57,6 +59,8 @@ interface Props {
   onOpenHubNote?: (routingHostId: string, vaultId: string, notePath: string) => void;
   onOpenHubNotesSearch?: (query?: string) => void;
   onOpenVault: (vaultId: string, notePath?: string) => void;
+  /** PA-219: Clicking the vault title itself opens the vault according to landing/recent note rules. */
+  onOpenVaultTitle?: (vaultId: string) => void;
   onComposeInVault: (cwd: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
   onRefresh: () => Promise<void>;
@@ -86,6 +90,7 @@ export function NotesSection({
   onOpenHubNote,
   onOpenHubNotesSearch,
   onOpenVault,
+  onOpenVaultTitle,
   onComposeInVault,
   onOpenPlannerChat,
   onRefresh,
@@ -152,6 +157,25 @@ export function NotesSection({
       saveCollapsedVaults(hostId, next);
       return next;
     });
+  };
+
+  const handleOpenVaultTitle = (vaultId: string): void => {
+    if (onOpenVaultTitle) {
+      onOpenVaultTitle(vaultId);
+      return;
+    }
+    const lastOpenedNotePath = getLastOpenedNotePath(hostId, vaultId);
+    void (async () => {
+      let rawDashboards: unknown;
+      try {
+        const cfg = await api.getVaultConfig(vaultId);
+        rawDashboards = cfg.config.dashboards;
+      } catch {
+        // Non-fatal: fall back to last opened note or vault root if config fails.
+      }
+      const targetPath = resolveVaultTitleNotePath({ rawDashboards, lastOpenedNotePath });
+      onOpenVault(vaultId, targetPath);
+    })();
   };
 
   const needle = search.trim().toLowerCase();
@@ -556,76 +580,80 @@ export function NotesSection({
                     </button>
                   </form>
                 ) : (
-                  <button
-                    type="button"
-                    className={`project-name notes-vault-btn${isActive ? ' active' : ''}`}
-                    onClick={() => {
-                      if (inlineVaultExplorer) {
-                        toggleVaultCollapsed(vault.id);
-                      } else {
-                        onOpenVault(vault.id);
-                      }
-                    }}
-                    aria-expanded={inlineVaultExplorer ? !vaultCollapsed : undefined}
-                    title={vault.path}
-                  >
-                    <span className="project-icon">
-                      <Icon name="book" className="folder" />
-                    </span>
-                    <span className="project-label">{vault.name}</span>
-                    {vault.isGitRepo &&
-                      (() => {
-                        const branchText = vault.gitBranch ?? 'HEAD';
-                        const shortMod = isShortGitBranch(branchText) ? ' project-git-badge--short' : '';
-                        const statusMod = vault.gitStatus ? ` project-git-badge--${vault.gitStatus}` : '';
-                        const statusLabel = vault.gitStatus ? GIT_STATUS_LABEL[vault.gitStatus] : null;
+                  <>
+                    <button
+                      type="button"
+                      className={`project-name notes-vault-btn${isActive ? ' active' : ''}`}
+                      onClick={() => handleOpenVaultTitle(vault.id)}
+                      title={vault.path}
+                    >
+                      <span className="project-icon">
+                        <Icon name="book" className="folder" />
+                      </span>
+                      <span className="project-label">{vault.name}</span>
+                      {vault.isGitRepo &&
+                        (() => {
+                          const branchText = vault.gitBranch ?? 'HEAD';
+                          const shortMod = isShortGitBranch(branchText) ? ' project-git-badge--short' : '';
+                          const statusMod = vault.gitStatus ? ` project-git-badge--${vault.gitStatus}` : '';
+                          const statusLabel = vault.gitStatus ? GIT_STATUS_LABEL[vault.gitStatus] : null;
+                          return (
+                            <span
+                              className={`project-git-badge${shortMod}${statusMod}`}
+                              title={[branchText, statusLabel].filter(Boolean).join(' · ')}
+                            >
+                              <Icon name="branch" size={12} className="project-git-icon" />
+                              <span className="project-git-branch">{branchText}</span>
+                              {vault.gitStatus && (
+                                <span
+                                  className={`project-git-status project-git-status--${vault.gitStatus}`}
+                                  role="img"
+                                  aria-label={statusLabel ?? vault.gitStatus}
+                                />
+                              )}
+                            </span>
+                          );
+                        })()}
+                      {(() => {
+                        const badge = describeVaultSyncBadge(vault.syncStatus);
+                        if (!badge || vault.syncStatus?.state === 'no_remote') return null;
                         return (
                           <span
-                            className={`project-git-badge${shortMod}${statusMod}`}
-                            title={[branchText, statusLabel].filter(Boolean).join(' · ')}
+                            className={`notes-sync-badge tone-${badge.tone}`}
+                            title={badge.title}
                           >
-                            <Icon name="branch" size={12} className="project-git-icon" />
-                            <span className="project-git-branch">{branchText}</span>
-                            {vault.gitStatus && (
-                              <span
-                                className={`project-git-status project-git-status--${vault.gitStatus}`}
-                                role="img"
-                                aria-label={statusLabel ?? vault.gitStatus}
-                              />
+                            <span>{badge.label}</span>
+                            {badge.aheadBehind && (
+                              <span className="notes-sync-ab">{badge.aheadBehind}</span>
                             )}
                           </span>
                         );
                       })()}
-                    {(() => {
-                      const badge = describeVaultSyncBadge(vault.syncStatus);
-                      if (!badge || vault.syncStatus?.state === 'no_remote') return null;
-                      return (
+                      {vault.watcherStatus?.state === 'degraded' && (
                         <span
-                          className={`notes-sync-badge tone-${badge.tone}`}
-                          title={badge.title}
+                          className="notes-watcher-badge degraded"
+                          title={vault.watcherStatus.message ?? 'File watcher degraded; using periodic rescans.'}
                         >
-                          <span>{badge.label}</span>
-                          {badge.aheadBehind && (
-                            <span className="notes-sync-ab">{badge.aheadBehind}</span>
-                          )}
+                          Polling
                         </span>
-                      );
-                    })()}
-                    {vault.watcherStatus?.state === 'degraded' && (
-                      <span
-                        className="notes-watcher-badge degraded"
-                        title={vault.watcherStatus.message ?? 'File watcher degraded; using periodic rescans.'}
-                      >
-                        Polling
-                      </span>
-                    )}
+                      )}
+                    </button>
                     {inlineVaultExplorer && (
-                      <Icon
-                        name="chevron-down"
-                        className={`project-caret${vaultCollapsed ? ' closed' : ''}`}
-                      />
+                      <button
+                        type="button"
+                        className="notes-vault-caret-btn"
+                        onClick={() => toggleVaultCollapsed(vault.id)}
+                        aria-label={vaultCollapsed ? `Expand ${vault.name} files` : `Collapse ${vault.name} files`}
+                        aria-expanded={!vaultCollapsed}
+                        title={vaultCollapsed ? 'Expand vault files' : 'Collapse vault files'}
+                      >
+                        <Icon
+                          name="chevron-down"
+                          className={`project-caret${vaultCollapsed ? ' closed' : ''}`}
+                        />
+                      </button>
                     )}
-                  </button>
+                  </>
                 )}
 
                 <button

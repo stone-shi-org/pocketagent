@@ -139,6 +139,7 @@ import {
   emitVaultTreeChanged,
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
+import { setLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
 import { defaultNoteViewRegistry } from '../notes/view-registry.js';
 import '../notes/register-views.js';
 import {
@@ -1612,6 +1613,7 @@ export function NotesVaultPage({
     setNoteChipDismissed(false);
     setSelectionChipDismissed(false);
     if (notePath) {
+      setLastOpenedNotePath(endpoint.id, vaultId, notePath);
       setRecentNotePaths((prev) => [notePath, ...prev.filter((p) => p !== notePath)].slice(0, 25));
       void loadBacklinks(notePath);
     } else {

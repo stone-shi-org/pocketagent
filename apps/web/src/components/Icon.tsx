@@ -77,6 +77,7 @@ export type IconName =
   | 'expand'
   | 'sparkles'
   | 'outline'
+  | 'dock-left'
   | 'dock-right'
   | 'float-window'
   | 'calendar'
@@ -661,6 +662,13 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M8 18h10" />
       <circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none" />
       <circle cx="4.5" cy="18" r="1" fill="currentColor" stroke="none" />
+    </>
+  ),
+  // PA-219: Dock / collapse left sidebar panel.
+  'dock-left': (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9 4v16" />
     </>
   ),
   // PA-204: Dock panel into the right-hand rail.

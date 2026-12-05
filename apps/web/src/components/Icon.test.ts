@@ -83,6 +83,7 @@ describe('Icon component', () => {
       'expand',
       'sparkles',
       'outline',
+      'dock-left',
       'dock-right',
       'float-window',
     ];

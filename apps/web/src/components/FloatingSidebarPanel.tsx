@@ -1,0 +1,555 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  chatDotState,
+  plannerChatDotState,
+  type ChatDotState,
+  type NoteVaultInfo,
+} from '@pocketagent/protocol';
+import type { Route } from '../hooks/useHashRoute.js';
+import type { HostRecord } from '../hosts/host-status.js';
+import type { HostFleet } from '../hosts/useHostFleet.js';
+import {
+  clampFloatingSidebarPos,
+  FLOATING_SIDEBAR_FALLBACK_HEIGHT,
+  FLOATING_SIDEBAR_MARGIN,
+  FLOATING_SIDEBAR_WIDTH,
+  loadFloatingSidebarPos,
+  saveFloatingSidebarPos,
+  type FloatingSidebarPos,
+} from '../agent/floating-sidebar-pref.js';
+import { DRAG_CLICK_THRESHOLD, moveFromDrag } from '../notes/floating-panel.js';
+import { ChatStatusDot } from './ChatStatusDot.js';
+import { Icon } from './Icon.js';
+import { allChats } from './ProjectList.js';
+
+interface Props {
+  hubView: boolean;
+  route: Route;
+  here: string;
+  hosts: readonly HostRecord[];
+  visible: readonly HostRecord[];
+  singleHost: boolean;
+  showRail: boolean;
+  fleet: Pick<HostFleet, 'stateFor' | 'plannerFor' | 'vaultsFor'>;
+  onExpandSidebar: () => void;
+  onCompose: (hostId: string) => void;
+  onNewShell: (hostId: string) => void;
+  onOpenAgents: (hostId: string) => void;
+  onOpenSession: (hostId: string, sessionId: string) => void;
+  onOpenPlannerChat: (hostId: string, chatId: string) => void;
+  onOpenVaultTitle: (hostId: string, vaultId: string) => void;
+  onHubOverview: () => void;
+  onHubTemplates: () => void;
+  onHubNotesSearch: () => void;
+  onOpenHost: (hostId: string) => void;
+}
+
+interface RunningEntry {
+  key: string;
+  kind: 'session' | 'planner';
+  hostId: string;
+  hostLabel: string;
+  targetId: string;
+  title: string;
+  subtitle: string;
+  dot: ChatDotState | null;
+  active: boolean;
+}
+
+const KEYBOARD_STEP = 20;
+
+function headerInset(): number {
+  if (typeof document === 'undefined') return 0;
+  const bar = document.querySelector('.tab-bar');
+  if (!bar) return 0;
+  const bottom = bar.getBoundingClientRect().bottom;
+  return bottom > 0 ? Math.round(bottom) : 0;
+}
+
+function isInteractiveDragTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest('button, a, input, select, textarea, [role="button"], [data-no-drag]'),
+  );
+}
+
+/**
+ * PA-219: Compact, draggable floating replacement for the collapsed desktop
+ * left sidebar. Shows the active agent/context, tiny icon-only action buttons
+ * (New chat, Shell, Agents), actively running sessions, and clickable Note
+ * vault titles (without inline tree detail).
+ */
+export function FloatingSidebarPanel({
+  hubView,
+  route,
+  here,
+  hosts,
+  visible,
+  singleHost,
+  showRail,
+  fleet,
+  onExpandSidebar,
+  onCompose,
+  onNewShell,
+  onOpenAgents,
+  onOpenSession,
+  onOpenPlannerChat,
+  onOpenVaultTitle,
+  onHubOverview,
+  onHubTemplates,
+  onHubNotesSearch,
+  onOpenHost,
+}: Props): JSX.Element {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const railWidth = showRail ? 56 : 0;
+  const measureSize = useCallback(() => {
+    const rect = panelRef.current?.getBoundingClientRect();
+    return {
+      width: rect && rect.width > 0 ? Math.round(rect.width) : FLOATING_SIDEBAR_WIDTH,
+      height:
+        rect && rect.height > 0 ? Math.round(rect.height) : FLOATING_SIDEBAR_FALLBACK_HEIGHT,
+    };
+  }, []);
+
+  const currentBounds = useCallback(
+    () => ({
+      width: typeof window === 'undefined' ? 1280 : window.innerWidth,
+      height: typeof window === 'undefined' ? 800 : window.innerHeight,
+      topInset: headerInset(),
+      margin: FLOATING_SIDEBAR_MARGIN,
+    }),
+    [],
+  );
+
+  const [pos, setPos] = useState<FloatingSidebarPos>(() =>
+    loadFloatingSidebarPos(
+      {
+        width: typeof window === 'undefined' ? 1280 : window.innerWidth,
+        height: typeof window === 'undefined' ? 800 : window.innerHeight,
+        topInset: headerInset(),
+        margin: FLOATING_SIDEBAR_MARGIN,
+      },
+      { width: FLOATING_SIDEBAR_WIDTH, height: FLOATING_SIDEBAR_FALLBACK_HEIGHT },
+      { railWidth },
+    ),
+  );
+  const posRef = useRef(pos);
+  posRef.current = pos;
+
+  // Keep position clamped within viewport bounds when mounted, resized, or tab strip appears/disappears.
+  const reclamp = useCallback(() => {
+    const next = clampFloatingSidebarPos(posRef.current, measureSize(), currentBounds());
+    setPos((prev) => (prev.x === next.x && prev.y === next.y ? prev : next));
+  }, [measureSize, currentBounds]);
+
+  useEffect(() => {
+    reclamp();
+  }, [reclamp, route.name, hubView]);
+
+  useEffect(() => {
+    window.addEventListener('resize', reclamp);
+    return () => window.removeEventListener('resize', reclamp);
+  }, [reclamp]);
+
+  useEffect(() => {
+    if (isDragging) return;
+    saveFloatingSidebarPos(pos);
+  }, [pos, isDragging]);
+
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    },
+    [],
+  );
+
+  const handleHeaderPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (isInteractiveDragTarget(e.target)) return;
+      e.preventDefault();
+      const startPointer = { x: e.clientX, y: e.clientY };
+      const startPos = posRef.current;
+      const size = measureSize();
+      let moved = false;
+
+      const onMove = (moveEvent: PointerEvent): void => {
+        const dx = moveEvent.clientX - startPointer.x;
+        const dy = moveEvent.clientY - startPointer.y;
+        if (!moved && Math.hypot(dx, dy) < DRAG_CLICK_THRESHOLD) return;
+        if (!moved) {
+          moved = true;
+          setIsDragging(true);
+        }
+        const next = moveFromDrag(startPos, dx, dy, size, currentBounds());
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+        rafRef.current = requestAnimationFrame(() => {
+          setPos(next);
+          rafRef.current = null;
+        });
+      };
+
+      const onUp = (upEvent: PointerEvent): void => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        if (rafRef.current !== null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
+        if (moved) {
+          const dx = upEvent.clientX - startPointer.x;
+          const dy = upEvent.clientY - startPointer.y;
+          const finalPos = moveFromDrag(startPos, dx, dy, size, currentBounds());
+          setPos(finalPos);
+          saveFloatingSidebarPos(finalPos);
+          setIsDragging(false);
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [measureSize, currentBounds],
+  );
+
+  const handleDragKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      let dx = 0;
+      let dy = 0;
+      if (e.key === 'ArrowLeft') dx = -KEYBOARD_STEP;
+      else if (e.key === 'ArrowRight') dx = KEYBOARD_STEP;
+      else if (e.key === 'ArrowUp') dy = -KEYBOARD_STEP;
+      else if (e.key === 'ArrowDown') dy = KEYBOARD_STEP;
+      else return;
+      e.preventDefault();
+      const next = moveFromDrag(posRef.current, dx, dy, measureSize(), currentBounds());
+      setPos(next);
+    },
+    [measureSize, currentBounds],
+  );
+
+  const currentContextLabel = useMemo(() => {
+    if (hubView) return 'Hub';
+    const hostLabel = hosts.find((h) => h.endpoint.id === here)?.label;
+    const hereState = fleet.stateFor(here);
+    const herePlanner = fleet.plannerFor(here);
+
+    if (route.name === 'planner-chat') {
+      const chat = herePlanner.chats.find((c) => c.id === route.chatId);
+      if (chat) return chat.workspaceName || chat.title || 'Pocket Agent';
+      return 'Pocket Agent';
+    }
+    if (route.name === 'terminal') {
+      const chat = allChats(hereState.projects ?? []).find((c) => c.sessionId === route.sessionId);
+      if (chat) return chat.agentDisplayName || chat.title;
+      const shell = (hereState.shells ?? []).find((s) => s.sessionId === route.sessionId);
+      if (shell) return `Shell · ${shell.cwdLabel}`;
+      return 'Session';
+    }
+    if (route.name === 'chat') {
+      const chat = allChats(hereState.projects ?? []).find(
+        (c) => c.conversationId === route.conversationId,
+      );
+      if (chat) return chat.agentDisplayName || chat.title;
+      return 'Chat';
+    }
+    if (route.name === 'notes-vault') {
+      const vault = fleet.vaultsFor(here).find((v) => v.id === route.vaultId);
+      if (vault) return vault.name;
+      return 'Notes';
+    }
+    if (route.name === 'agents') return 'Agents';
+    if (!singleHost && hostLabel) return hostLabel;
+    return 'PocketAgent';
+  }, [hubView, hosts, here, fleet, route, singleHost]);
+
+  const runningEntries = useMemo<RunningEntry[]>(() => {
+    if (hubView) return [];
+    const items: RunningEntry[] = [];
+    const multiVisible = visible.length > 1;
+
+    for (const host of visible) {
+      const hostId = host.endpoint.id;
+      const state = fleet.stateFor(hostId);
+      const planner = fleet.plannerFor(hostId);
+
+      // 1. Actively running / attention-needing Pocket Agent chats (and active planner chat)
+      for (const chat of planner.chats) {
+        const dot = plannerChatDotState(chat);
+        const isCurrent =
+          hostId === here && route.name === 'planner-chat' && route.chatId === chat.id;
+        if (!dot && !isCurrent) continue;
+        items.push({
+          key: `planner:${hostId}:${chat.id}`,
+          kind: 'planner',
+          hostId,
+          hostLabel: host.label,
+          targetId: chat.id,
+          title: chat.title?.trim() || chat.workspaceName || 'Pocket Agent',
+          subtitle: multiVisible ? `${chat.workspaceName} · ${host.label}` : chat.workspaceName,
+          dot,
+          active: isCurrent,
+        });
+      }
+
+      // 2. Live coding agent sessions across projects/worktrees
+      const seenSessions = new Set<string>();
+      for (const project of state.projects ?? []) {
+        const projectRows = allChats([project]);
+        for (const chat of projectRows) {
+          if (!chat.live || !chat.sessionId || seenSessions.has(chat.sessionId)) continue;
+          seenSessions.add(chat.sessionId);
+          const isCurrent =
+            hostId === here && route.name === 'terminal' && route.sessionId === chat.sessionId;
+          items.push({
+            key: `session:${hostId}:${chat.sessionId}`,
+            kind: 'session',
+            hostId,
+            hostLabel: host.label,
+            targetId: chat.sessionId,
+            title: chat.title,
+            subtitle: multiVisible
+              ? `${chat.agentDisplayName} · ${project.name} · ${host.label}`
+              : `${chat.agentDisplayName} · ${project.name}`,
+            dot: chatDotState(chat),
+            active: isCurrent,
+          });
+        }
+      }
+
+      // 3. Live shell sessions
+      for (const shell of state.shells ?? []) {
+        if (!shell.live || !shell.sessionId || seenSessions.has(shell.sessionId)) continue;
+        seenSessions.add(shell.sessionId);
+        const isCurrent =
+          hostId === here && route.name === 'terminal' && route.sessionId === shell.sessionId;
+        items.push({
+          key: `shell:${hostId}:${shell.sessionId}`,
+          kind: 'session',
+          hostId,
+          hostLabel: host.label,
+          targetId: shell.sessionId,
+          title: shell.title,
+          subtitle: multiVisible
+            ? `Shell · ${shell.cwdLabel} · ${host.label}`
+            : `Shell · ${shell.cwdLabel}`,
+          dot: chatDotState(shell),
+          active: isCurrent,
+        });
+      }
+    }
+
+    return items;
+  }, [hubView, visible, fleet, here, route]);
+
+  const vaultEntries = useMemo<Array<{ hostId: string; hostLabel: string; vault: NoteVaultInfo }>>(
+    () => {
+      if (hubView) return [];
+      const out: Array<{ hostId: string; hostLabel: string; vault: NoteVaultInfo }> = [];
+      for (const host of visible) {
+        const hostId = host.endpoint.id;
+        for (const vault of fleet.vaultsFor(hostId)) {
+          out.push({ hostId, hostLabel: host.label, vault });
+        }
+      }
+      return out;
+    },
+    [hubView, visible, fleet],
+  );
+
+  return (
+    <aside
+      ref={panelRef}
+      className={`floating-sidebar-panel${isDragging ? ' is-dragging' : ''}`}
+      style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
+      aria-label="Compact workspace panel"
+    >
+      <div
+        className="floating-sidebar-header"
+        onPointerDown={handleHeaderPointerDown}
+        onKeyDown={handleDragKeyDown}
+        tabIndex={0}
+        role="group"
+        aria-label="Drag compact panel or expand sidebar"
+        title="Drag to reposition panel"
+      >
+        <Icon name="grip" size={14} className="floating-sidebar-grip" />
+        <span className="floating-sidebar-context" title={currentContextLabel}>
+          {currentContextLabel}
+        </span>
+        <button
+          type="button"
+          className="floating-sidebar-expand-btn"
+          onClick={onExpandSidebar}
+          aria-label="Expand left sidebar"
+          title="Expand left sidebar"
+        >
+          <Icon name="dock-left" size={15} />
+        </button>
+      </div>
+
+      {hubView ? (
+        <div className="floating-sidebar-body">
+          <div className="floating-sidebar-section">
+            <div className="floating-sidebar-section-label">Hub</div>
+            <div className="floating-sidebar-list">
+              <button
+                type="button"
+                className={`floating-sidebar-row${
+                  route.name !== 'hub-templates' &&
+                  route.name !== 'hub-template' &&
+                  route.name !== 'hub-notes-search'
+                    ? ' active'
+                    : ''
+                }`}
+                onClick={onHubOverview}
+              >
+                <Icon name="hub" size={14} />
+                <span className="floating-sidebar-row-title">Overview</span>
+              </button>
+              <button
+                type="button"
+                className={`floating-sidebar-row${
+                  route.name === 'hub-templates' || route.name === 'hub-template' ? ' active' : ''
+                }`}
+                onClick={onHubTemplates}
+              >
+                <Icon name="template" size={14} />
+                <span className="floating-sidebar-row-title">Config templates</span>
+              </button>
+              <button
+                type="button"
+                className={`floating-sidebar-row${route.name === 'hub-notes-search' ? ' active' : ''}`}
+                onClick={onHubNotesSearch}
+              >
+                <Icon name="search" size={14} />
+                <span className="floating-sidebar-row-title">Search notes</span>
+              </button>
+            </div>
+          </div>
+          {hosts.length > 0 && (
+            <div className="floating-sidebar-section">
+              <div className="floating-sidebar-section-label">Hosts</div>
+              <div className="floating-sidebar-list">
+                {hosts.map((host) => (
+                  <button
+                    key={host.endpoint.id}
+                    type="button"
+                    className="floating-sidebar-row"
+                    onClick={() => onOpenHost(host.endpoint.id)}
+                  >
+                    <Icon name="host" size={14} />
+                    <span className="floating-sidebar-row-title">{host.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="floating-sidebar-body">
+          <div className="floating-sidebar-actions" role="toolbar" aria-label="Quick actions">
+            <button
+              type="button"
+              className="floating-sidebar-icon-btn floating-sidebar-icon-btn--primary"
+              onClick={() => onCompose(here)}
+              aria-label="New chat"
+              title="New chat"
+            >
+              <Icon name="compose" size={15} />
+            </button>
+            <button
+              type="button"
+              className="floating-sidebar-icon-btn"
+              onClick={() => onNewShell(here)}
+              aria-label="New shell"
+              title="Shell"
+            >
+              <Icon name="agent-shell" size={15} />
+            </button>
+            <button
+              type="button"
+              className={`floating-sidebar-icon-btn${route.name === 'agents' ? ' active' : ''}`}
+              onClick={() => onOpenAgents(here)}
+              aria-label="Agents"
+              aria-pressed={route.name === 'agents'}
+              title="Agents"
+            >
+              <Icon name="agents" size={15} />
+            </button>
+          </div>
+
+          <div className="floating-sidebar-section">
+            <div className="floating-sidebar-section-label">
+              <span>Running</span>
+              {runningEntries.length > 0 && (
+                <span className="floating-sidebar-count">{runningEntries.length}</span>
+              )}
+            </div>
+            {runningEntries.length === 0 ? (
+              <div className="floating-sidebar-empty">Nothing running</div>
+            ) : (
+              <div className="floating-sidebar-list">
+                {runningEntries.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`floating-sidebar-row${item.active ? ' active' : ''}`}
+                    onClick={() =>
+                      item.kind === 'planner'
+                        ? onOpenPlannerChat(item.hostId, item.targetId)
+                        : onOpenSession(item.hostId, item.targetId)
+                    }
+                    title={`${item.title} — ${item.subtitle}`}
+                  >
+                    <span className="floating-sidebar-dot">
+                      <ChatStatusDot state={item.dot} />
+                    </span>
+                    <span className="floating-sidebar-row-text">
+                      <span className="floating-sidebar-row-title">{item.title}</span>
+                      <span className="floating-sidebar-row-sub">{item.subtitle}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {vaultEntries.length > 0 && (
+            <div className="floating-sidebar-section">
+              <div className="floating-sidebar-section-label">Notes</div>
+              <div className="floating-sidebar-list">
+                {vaultEntries.map(({ hostId, hostLabel, vault }) => {
+                  const isActiveVault =
+                    hostId === here && route.name === 'notes-vault' && route.vaultId === vault.id;
+                  return (
+                    <button
+                      key={`${hostId}:${vault.id}`}
+                      type="button"
+                      className={`floating-sidebar-row${isActiveVault ? ' active' : ''}`}
+                      onClick={() => onOpenVaultTitle(hostId, vault.id)}
+                      title={visible.length > 1 ? `${vault.name} (${hostLabel})` : vault.name}
+                    >
+                      <Icon name="book" size={14} className="floating-sidebar-vault-icon" />
+                      <span className="floating-sidebar-row-text">
+                        <span className="floating-sidebar-row-title">{vault.name}</span>
+                        {visible.length > 1 && (
+                          <span className="floating-sidebar-row-sub">{hostLabel}</span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </aside>
+  );
+}

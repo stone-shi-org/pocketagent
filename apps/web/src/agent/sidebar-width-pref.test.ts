@@ -2,10 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clampSidebarWidth,
   DEFAULT_SIDEBAR_WIDTH,
+  getSidebarCollapsedPref,
   getSidebarWidthPref,
   MAX_SIDEBAR_WIDTH,
   MIN_SIDEBAR_WIDTH,
+  setSidebarCollapsedPref,
   setSidebarWidthPref,
+  shouldCollapseSidebarOnDrag,
+  SIDEBAR_COLLAPSE_THRESHOLD,
 } from './sidebar-width-pref.js';
 
 function fakeStorage(): Storage {
@@ -57,5 +61,24 @@ describe('sidebar width preference', () => {
     vi.stubGlobal('localStorage', undefined);
     expect(() => setSidebarWidthPref(350)).not.toThrow();
     expect(getSidebarWidthPref()).toBe(DEFAULT_SIDEBAR_WIDTH);
+    expect(() => setSidebarCollapsedPref(true)).not.toThrow();
+    expect(getSidebarCollapsedPref()).toBe(false);
+  });
+
+  it('detects snap-collapse threshold when dragging far left', () => {
+    expect(shouldCollapseSidebarOnDrag(SIDEBAR_COLLAPSE_THRESHOLD - 1)).toBe(true);
+    expect(shouldCollapseSidebarOnDrag(0)).toBe(true);
+    expect(shouldCollapseSidebarOnDrag(SIDEBAR_COLLAPSE_THRESHOLD)).toBe(false);
+    expect(shouldCollapseSidebarOnDrag(MIN_SIDEBAR_WIDTH)).toBe(false);
+    expect(shouldCollapseSidebarOnDrag(Number.NaN)).toBe(false);
+  });
+
+  it('persists collapsed preference in localStorage', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+    expect(getSidebarCollapsedPref()).toBe(false);
+    setSidebarCollapsedPref(true);
+    expect(getSidebarCollapsedPref()).toBe(true);
+    setSidebarCollapsedPref(false);
+    expect(getSidebarCollapsedPref()).toBe(false);
   });
 });

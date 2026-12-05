@@ -9,12 +9,19 @@
 export const DEFAULT_SIDEBAR_WIDTH = 312;
 export const MIN_SIDEBAR_WIDTH = 200;
 export const MAX_SIDEBAR_WIDTH = 600;
+/** Dragging the sidebar resizer narrower than this collapses into the floating panel (PA-219). */
+export const SIDEBAR_COLLAPSE_THRESHOLD = 120;
 
 const KEY = 'pocketagent:desktop-sidebar-width';
+const COLLAPSED_KEY = 'pocketagent:desktop-sidebar-collapsed';
 
 export function clampSidebarWidth(width: number): number {
   if (!Number.isFinite(width)) return DEFAULT_SIDEBAR_WIDTH;
   return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(width)));
+}
+
+export function shouldCollapseSidebarOnDrag(draggedWidth: number): boolean {
+  return Number.isFinite(draggedWidth) && draggedWidth < SIDEBAR_COLLAPSE_THRESHOLD;
 }
 
 export function getSidebarWidthPref(): number {
@@ -32,6 +39,23 @@ export function setSidebarWidthPref(width: number): void {
   try {
     const clamped = clampSidebarWidth(width);
     localStorage.setItem(KEY, clamped.toString());
+  } catch {
+    /* private browsing, or no storage at all — best effort only */
+  }
+}
+
+export function getSidebarCollapsedPref(): boolean {
+  try {
+    return localStorage.getItem(COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setSidebarCollapsedPref(collapsed: boolean): void {
+  try {
+    if (collapsed) localStorage.setItem(COLLAPSED_KEY, '1');
+    else localStorage.removeItem(COLLAPSED_KEY);
   } catch {
     /* private browsing, or no storage at all — best effort only */
   }

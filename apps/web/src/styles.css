@@ -4926,6 +4926,11 @@ button.chat-rate-limit-badge {
   min-height: 0;
   background: var(--bg-elev);
   border-right: 1px solid var(--border);
+  transition: opacity 120ms ease;
+}
+
+.sidebar.will-collapse {
+  opacity: 0.68;
 }
 
 .sidebar-resizer {
@@ -4953,6 +4958,10 @@ button.chat-rate-limit-badge {
 .sidebar-resizer:hover::after,
 .sidebar-resizer.resizing::after {
   background: var(--accent);
+}
+
+.sidebar-resizer.will-collapse::after {
+  background: var(--warn);
 }
 
 /* Segment 1 of the desktop sidebar: anchored host info, primary actions, and
@@ -23770,4 +23779,258 @@ html.embed-mode .pinned-notes-toggle {
 
 html.embed-mode .pinned-notes-body {
   padding: 6px 10px 8px;
+}
+
+/* PA-219: Vault title clickable + dedicated caret toggle in NotesSection */
+.notes-vault-btn {
+  cursor: pointer;
+}
+
+.notes-vault-btn:hover .project-label {
+  color: var(--accent);
+}
+
+.notes-vault-caret-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.notes-vault-caret-btn:hover,
+.notes-vault-caret-btn:focus-visible {
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* PA-219: Compact draggable floating sidebar panel when desktop sidebar is collapsed */
+.floating-sidebar-panel {
+  position: fixed;
+  z-index: 65;
+  width: 248px;
+  max-width: calc(100vw - 24px);
+  max-height: min(440px, calc(100vh - 64px));
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in srgb, var(--bg-elev) 96%, transparent);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 12px;
+  box-shadow: var(--shadow-md, 0 10px 30px rgb(0 0 0 / 22%));
+  overflow: hidden;
+}
+
+.floating-sidebar-panel.is-dragging {
+  user-select: none;
+  box-shadow: 0 14px 36px rgb(0 0 0 / 30%);
+  border-color: var(--accent);
+}
+
+.floating-sidebar-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px 7px 9px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 55%, var(--bg-elev));
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.floating-sidebar-panel.is-dragging .floating-sidebar-header {
+  cursor: grabbing;
+}
+
+.floating-sidebar-grip {
+  color: var(--text-dim);
+  opacity: 0.7;
+  flex: none;
+}
+
+.floating-sidebar-context {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.floating-sidebar-expand-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.floating-sidebar-expand-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.floating-sidebar-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.floating-sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.floating-sidebar-icon-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev-2, var(--bg));
+  color: var(--text);
+  cursor: pointer;
+}
+
+.floating-sidebar-icon-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.floating-sidebar-icon-btn.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+}
+
+.floating-sidebar-icon-btn--primary {
+  background: var(--ink);
+  color: var(--on-ink);
+  border-color: transparent;
+}
+
+.floating-sidebar-icon-btn--primary:hover {
+  color: var(--on-ink);
+  opacity: 0.9;
+}
+
+.floating-sidebar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.floating-sidebar-section-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 4px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.floating-sidebar-count {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.floating-sidebar-empty {
+  padding: 3px 6px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.floating-sidebar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.floating-sidebar-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 6px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.floating-sidebar-row:hover {
+  background: var(--bg);
+}
+
+.floating-sidebar-row.active {
+  background: var(--bg);
+  box-shadow: var(--shadow-sm);
+}
+
+.floating-sidebar-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  flex: none;
+}
+
+.floating-sidebar-vault-icon {
+  color: var(--text-dim);
+  flex: none;
+}
+
+.floating-sidebar-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.floating-sidebar-row-title {
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.floating-sidebar-row-sub {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

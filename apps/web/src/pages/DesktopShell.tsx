@@ -42,7 +42,7 @@ import {
 import { useFleetEntry, useOpenFleetChat } from '../hosts/fleet.js';
 import { hubViewActive, overflowMenuItems } from '../hosts/hub-view.js';
 import { BuildVersions } from '../components/BuildVersions.js';
-import { HostProvider } from '../hosts/HostContext.js';
+import { HostProvider, clientFor } from '../hosts/HostContext.js';
 import { useHostFleet } from '../hosts/useHostFleet.js';
 import { currentHostId, visibleHosts } from '../hosts/selected-host.js';
 import { loadCollapsedHosts, toggleCollapsedHost } from '../hosts/collapsed-pref.js';
@@ -57,7 +57,10 @@ import { NotesSection } from '../components/NotesSection.js';
 import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
 import { VaultIcon } from '../components/VaultIcon.js';
+import { FloatingSidebarPanel } from '../components/FloatingSidebarPanel.js';
 import { getCachedVaultIcons, subscribeVaultIcons } from '../notes/vault-icons-store.js';
+import { getLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
+import { resolveVaultTitleNotePath } from '../notes/vault-title-target.js';
 import { UsageBar } from '../components/UsageBar.js';
 import { OverflowMenu, menuHandlers } from './ProjectsPage.js';
 import { ComposerPage } from './ComposerPage.js';
@@ -96,6 +99,9 @@ import {
   MAX_SIDEBAR_WIDTH,
   getSidebarWidthPref,
   setSidebarWidthPref,
+  getSidebarCollapsedPref,
+  setSidebarCollapsedPref,
+  shouldCollapseSidebarOnDrag,
 } from '../agent/sidebar-width-pref.js';
 
 import { ShellDialog } from '../components/ShellDialog.js';
@@ -556,6 +562,44 @@ export function DesktopShell({
     [navOn],
   );
 
+  /** PA-219: Clicking a Note vault title (full sidebar or floating panel)
+      lands on the first pinned dashboard if `landingPage` is enabled, else the
+      currently opened note in that vault tab, else the first pinned dashboard,
+      else the last opened note in that vault. */
+  const openVaultByTitle = useCallback(
+    (hostId: string, vaultId: string) => {
+      const existing = openTabsRef.current.find(
+        (t) => t.id === tabIdFor({ name: 'notes-vault', vaultId }, hostId),
+      );
+      const openedNotePath =
+        existing?.route.name === 'notes-vault' ? (existing.route.notePath ?? null) : null;
+      const lastOpenedNotePath = getLastOpenedNotePath(hostId, vaultId);
+      const hostApi = clientFor(nav.endpointFor(hostId));
+
+      void (async () => {
+        let rawDashboards: unknown;
+        try {
+          const cfg = await hostApi.getVaultConfig(vaultId);
+          rawDashboards = cfg.config.dashboards;
+        } catch {
+          // Non-fatal: fall back to opened/recent note if vault config fails to load.
+        }
+        const targetPath = resolveVaultTitleNotePath({
+          rawDashboards,
+          openedNotePath,
+          lastOpenedNotePath,
+        });
+        openPermanentTab(
+          hostId,
+          targetPath
+            ? { name: 'notes-vault', vaultId, notePath: targetPath }
+            : { name: 'notes-vault', vaultId },
+        );
+      })();
+    },
+    [nav, openPermanentTab],
+  );
+
   /** Replaces an existing tab in place with a new route (e.g. promoting a preview
       tab or superseded session to a newly created session). */
   const replaceTab = useCallback(
@@ -828,38 +872,68 @@ export function DesktopShell({
   }, 0);
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(getSidebarWidthPref);
+  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(getSidebarCollapsedPref);
+  const [snapCollapsePreview, setSnapCollapsePreview] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
   const isResizingRef = useRef(false);
 
-  const handleResizerMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    isResizingRef.current = true;
-    setIsResizing(true);
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-
-    const onMouseMove = (moveEvent: MouseEvent) => {
-      if (!isResizingRef.current) return;
-      const newWidth = clampSidebarWidth(moveEvent.clientX);
-      setSidebarWidth(newWidth);
-    };
-
-    const onMouseUp = (upEvent: MouseEvent) => {
-      if (!isResizingRef.current) return;
-      isResizingRef.current = false;
-      setIsResizing(false);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-      const finalWidth = clampSidebarWidth(upEvent.clientX);
-      setSidebarWidth(finalWidth);
-      setSidebarWidthPref(finalWidth);
-    };
-
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
+  const setSidebarCollapsed = useCallback((collapsedNext: boolean) => {
+    setSidebarCollapsedState(collapsedNext);
+    setSidebarCollapsedPref(collapsedNext);
+    if (collapsedNext) setMenuOpen(false);
   }, []);
+
+  const handleResizerMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      isResizingRef.current = true;
+      setIsResizing(true);
+      setSnapCollapsePreview(false);
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const sidebarLeft =
+        e.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
+      const widthBeforeDrag = sidebarWidth;
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        if (!isResizingRef.current) return;
+        const rawWidth = moveEvent.clientX - sidebarLeft;
+        if (shouldCollapseSidebarOnDrag(rawWidth)) {
+          setSnapCollapsePreview(true);
+          setSidebarWidth(MIN_SIDEBAR_WIDTH);
+        } else {
+          setSnapCollapsePreview(false);
+          setSidebarWidth(clampSidebarWidth(rawWidth));
+        }
+      };
+
+      const onMouseUp = (upEvent: MouseEvent) => {
+        if (!isResizingRef.current) return;
+        isResizingRef.current = false;
+        setIsResizing(false);
+        setSnapCollapsePreview(false);
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+
+        const rawWidth = upEvent.clientX - sidebarLeft;
+        if (shouldCollapseSidebarOnDrag(rawWidth)) {
+          setSidebarWidth(widthBeforeDrag);
+          setSidebarCollapsed(true);
+          return;
+        }
+        const finalWidth = clampSidebarWidth(rawWidth);
+        setSidebarWidth(finalWidth);
+        setSidebarWidthPref(finalWidth);
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [sidebarWidth, setSidebarCollapsed],
+  );
 
   const handleResizerDoubleClick = useCallback(() => {
     setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
@@ -903,11 +977,15 @@ export function DesktopShell({
 
   return (
     <div
-      className={`desktop-shell${showRail ? ' with-rail' : ''}`}
+      className={`desktop-shell${showRail ? ' with-rail' : ''}${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}
       style={{
-        gridTemplateColumns: showRail
-          ? `var(--host-rail-width) ${sidebarWidth}px minmax(0, 1fr)`
-          : `${sidebarWidth}px minmax(0, 1fr)`,
+        gridTemplateColumns: sidebarCollapsed
+          ? showRail
+            ? 'var(--host-rail-width) minmax(0, 1fr)'
+            : 'minmax(0, 1fr)'
+          : showRail
+            ? `var(--host-rail-width) ${sidebarWidth}px minmax(0, 1fr)`
+            : `${sidebarWidth}px minmax(0, 1fr)`,
       }}
     >
       {showRail && (
@@ -921,9 +999,10 @@ export function DesktopShell({
           hub={hubMode ? { active: hubView, onSelect: openHub } : null}
         />
       )}
-      <aside className="sidebar">
+      {!sidebarCollapsed && (
+      <aside className={`sidebar${snapCollapsePreview ? ' will-collapse' : ''}`}>
         <div
-          className={`sidebar-resizer${isResizing ? ' resizing' : ''}`}
+          className={`sidebar-resizer${isResizing ? ' resizing' : ''}${snapCollapsePreview ? ' will-collapse' : ''}`}
           onMouseDown={handleResizerMouseDown}
           onDoubleClick={handleResizerDoubleClick}
           onKeyDown={handleResizerKeyDown}
@@ -934,7 +1013,7 @@ export function DesktopShell({
           aria-valuenow={sidebarWidth}
           aria-valuemin={MIN_SIDEBAR_WIDTH}
           aria-valuemax={MAX_SIDEBAR_WIDTH}
-          title="Drag or use arrow keys to resize sidebar (double-click or Home to reset)"
+          title="Drag to resize or pull far left to collapse (double-click or Home to reset)"
         />
         <div className="sidebar-info">
           <header className="sidebar-head">
@@ -981,6 +1060,15 @@ export function DesktopShell({
             })()}
           </div>
           <PushToggle compact />
+          <button
+            type="button"
+            className="round-btn plain sidebar-collapse-btn"
+            onClick={() => setSidebarCollapsed(true)}
+            aria-label="Collapse sidebar"
+            title="Collapse sidebar"
+          >
+            <Icon name="dock-left" size={18} />
+          </button>
           <button
             type="button"
             className="round-btn plain"
@@ -1202,6 +1290,7 @@ export function DesktopShell({
                         notePath ? { name: 'notes-vault', vaultId, notePath } : { name: 'notes-vault', vaultId },
                       )
                     }
+                    onOpenVaultTitle={(vaultId) => openVaultByTitle(hostId, vaultId)}
                     onComposeInVault={(cwd) => nav.openOn(hostId, { name: 'compose', cwd })}
                     onOpenPlannerChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
                     onRefresh={() => fleet.refreshHost(hostId)}
@@ -1236,6 +1325,35 @@ export function DesktopShell({
         </>
         )}
       </aside>
+      )}
+
+      {sidebarCollapsed && (
+        <FloatingSidebarPanel
+          hubView={hubView}
+          route={route}
+          here={here}
+          hosts={hosts}
+          visible={visible}
+          singleHost={singleHost}
+          showRail={showRail}
+          fleet={fleet}
+          onExpandSidebar={() => setSidebarCollapsed(false)}
+          onCompose={(hostId) => nav.openOn(hostId, { name: 'compose' })}
+          onNewShell={(hostId) => setShowShell(hostId)}
+          onOpenAgents={(hostId) => openPermanentTab(hostId, { name: 'agents' })}
+          onOpenSession={(hostId, sessionId) =>
+            openPermanentTab(hostId, { name: 'terminal', sessionId })
+          }
+          onOpenPlannerChat={(hostId, chatId) =>
+            openPermanentTab(hostId, { name: 'planner-chat', chatId })
+          }
+          onOpenVaultTitle={openVaultByTitle}
+          onHubOverview={openHub}
+          onHubTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
+          onHubNotesSearch={() => openHubNotesSearch()}
+          onOpenHost={(hostId) => nav.goToHost(hostId)}
+        />
+      )}
 
       <main className="workspace">
         {tabsAvailable && openTabs.length > 0 && (
