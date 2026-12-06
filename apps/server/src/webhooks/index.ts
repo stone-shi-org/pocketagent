@@ -469,6 +469,13 @@ interface FrozenRun {
    * a spec frozen before it existed reads as local.
    */
   hostId?: string | null;
+  /**
+   * Sanitized component-derived shared branch (`feature/<component>`) when a
+   * Jira delivery uses `worktreeMode: 'new-branch'` with a component, or null
+   * when a fresh unique branch should be minted. Optional so specs frozen
+   * before this existed read as null.
+   */
+  sharedBranchName?: string | null;
 }
 
 export class WebhookService {
@@ -1291,6 +1298,7 @@ export class WebhookService {
         skippedByLabel: directoryPolicy.skippedByLabel,
         autoRoutedReason: route.autoRoutedReason,
         hostId: route.hostId,
+        sharedBranchName: built?.sharedBranchName ?? null,
       };
       updateWebhookDelivery(this.db, deliveryId, {
         rendered_prompt: prompt.text,
@@ -3061,9 +3069,12 @@ export class WebhookService {
 
   /**
    * The Hub dispatch for a frozen run. Every field is structured and decided
-   * here: the title is the webhook's name and the validated subject key, the
-   * branch base is minted from the same (the target mints the final name), and
-   * Jira text crosses only inside the already-fenced prompt.
+   * here: the title is the webhook's name and the validated subject key, a
+   * component-shared Jira branch (`feature/<component>`, already sanitized by
+   * `resolveComponentBranchName`) is passed as `branchName` so the target
+   * creates or reuses that exact worktree, otherwise `branchBase` is minted
+   * from the webhook name and subject key, and Jira text crosses inside the
+   * already-fenced prompt.
    */
   private remoteSpecFor(hook: WebhookRow, frozen: FrozenRun, hostId: string): RemoteStartSpec {
     const title = `${hook.name} · ${frozen.subjectKey}`.slice(0, 200);
@@ -3087,6 +3098,8 @@ export class WebhookService {
       };
     }
     const run = frozen.spec.run;
+    const isNewBranch = run.worktree.mode === 'new-branch';
+    const sharedBranchName = isNewBranch ? (frozen.sharedBranchName ?? null) : null;
     return {
       kind: 'coding',
       hostId,
@@ -3096,8 +3109,9 @@ export class WebhookService {
       model: run.model ?? null,
       // `current-branch` is refused for a remote row at the route; a spec that
       // still carries it (saved before the row was made remote) runs in place.
-      worktree: run.worktree.mode === 'new-branch' ? 'new-branch' : 'none',
-      branchBase: remoteBranchBase(hook.name, frozen.subjectKey),
+      worktree: isNewBranch ? 'new-branch' : 'none',
+      branchName: sharedBranchName,
+      branchBase: sharedBranchName === null ? remoteBranchBase(hook.name, frozen.subjectKey) : null,
       prompt: frozen.prompt,
     };
   }
@@ -3768,7 +3782,7 @@ export class WebhookService {
     hook: WebhookRow,
     facts: AnyEventFacts,
     cwd: string,
-  ): { spec: Omit<RunSpec, 'prompt'>; sharedTree: string | null } {
+  ): { spec: Omit<RunSpec, 'prompt'>; sharedTree: string | null; sharedBranchName: string | null } {
     const type = hook.type as WebhookType;
     const subjectKey = subjectKeyOf(type, facts);
     let worktreeBranchName = mintBranchName(`${hook.name}-${subjectKey}`, 'UTC', this.now(), 'webhook');
@@ -3817,6 +3831,7 @@ export class WebhookService {
           'A webhook run needs a structured session, but a terminal one was created.',
       },
       sharedTree,
+      sharedBranchName: hook.worktree_mode === 'new-branch' && branchIsShared ? worktreeBranchName : null,
     };
   }
 

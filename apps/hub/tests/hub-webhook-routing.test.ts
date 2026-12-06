@@ -1,4 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { JIRA_SAMPLE_PAYLOAD } from '@pocketagent/protocol';
 import { authHeaders } from '../../server/tests/helpers.js';
@@ -259,6 +262,94 @@ describe('a signed Jira delivery routed to the second backend', () => {
     // The chat really is on mac01, and not on dev01.
     expect(target().app.context.plannerChats.get(String(settled.plannerChatId))).toBeTruthy();
     expect(source().app.context.plannerChats.get(String(settled.plannerChatId))).toBeFalsy();
+  });
+
+  it('uses and reuses the Jira component feature/<component> worktree on mac01 for remote new-branch coding runs', async () => {
+    await enable();
+    const repoDir = path.join(target().app.workspaceRoot, `comp-repo-${crypto.randomUUID().slice(0, 8)}`);
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    const created = await source().app.app.inject({
+      method: 'POST',
+      url: '/api/webhooks',
+      headers: authHeaders(source().app.cookie),
+      payload: {
+        name: 'Task and feature',
+        slug: 'routed-component-branch',
+        cwd: source().app.projectDir,
+        agent: 'claude',
+        worktreeMode: 'new-branch',
+        overlapPolicy: 'allow',
+        config: {
+          type: 'jira',
+          filter: {},
+          projectMap: [{ projectKey: 'LS', cwd: repoDir, hostId: 'mac01' }],
+        },
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const { webhook, secret } = created.json();
+
+    const deliverIssue = async (issueKey: string, component: string) => {
+      const sample = structuredClone(JIRA_SAMPLE_PAYLOAD) as Record<string, unknown> & {
+        issue: { key: string; fields: { project: { key: string }; components?: { name: string }[] } };
+      };
+      sample.issue.key = issueKey;
+      sample.issue.fields.project.key = 'LS';
+      sample.issue.fields.components = [{ name: component }];
+      const body = JSON.stringify({ ...sample, timestamp: Date.now() });
+      const signature = `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
+      const res = await fetch(`${source().url}/api/hooks/routed-component-branch`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-hub-signature': signature },
+        body,
+      });
+      expect(res.status).toBe(202);
+    };
+
+    const expectedCwd = path.join(fs.realpathSync(repoDir), '.worktrees', 'feature-model-support');
+    try {
+      await deliverIssue('LS-21', 'model-support');
+      const d1 = await waitFor(async () => {
+        const list = await source().app.app.inject({
+          method: 'GET',
+          url: `/api/webhooks/${webhook.id}/deliveries`,
+          headers: authHeaders(source().app.cookie),
+        });
+        const d = (list.json().deliveries as Record<string, unknown>[]).find((x) => x.issueKey === 'LS-21');
+        return d && d.remoteRef ? d : null;
+      });
+      expect(d1).toMatchObject({ remoteHostId: 'mac01', cwd: expectedCwd });
+      expect(target().app.context.sessions.find(String(d1.sessionId))?.cwd).toBe(expectedCwd);
+      expect(
+        execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: expectedCwd, encoding: 'utf8' }).trim(),
+      ).toBe('feature/model-support');
+
+      // A second ticket in the same component reuses the exact same worktree and queues behind LS-21.
+      await deliverIssue('LS-22', 'model-support');
+      const d2 = await waitFor(async () => {
+        const list = await source().app.app.inject({
+          method: 'GET',
+          url: `/api/webhooks/${webhook.id}/deliveries`,
+          headers: authHeaders(source().app.cookie),
+        });
+        const d = (list.json().deliveries as Record<string, unknown>[]).find((x) => x.issueKey === 'LS-22');
+        return d && d.remoteRef ? d : null;
+      });
+      expect(d2).toMatchObject({ remoteHostId: 'mac01', cwd: expectedCwd, remoteState: 'queued' });
+    } finally {
+      for (const s of target().app.context.sessions.list()) {
+        try {
+          target().app.context.sessions.terminate(s.id);
+        } catch {
+          /* already gone */
+        }
+      }
+    }
   });
 });
 

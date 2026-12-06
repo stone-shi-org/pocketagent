@@ -715,10 +715,18 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
         worktree: {
           type: 'string',
           enum: ['none', 'new-branch'],
-          description: '"new-branch" works in a fresh git worktree on a newly minted branch. Default "none".',
+          description:
+            '"new-branch" works in a git worktree (on a newly minted branch, or creating/reusing `branchName` when set). Default "none".',
         },
         title: { type: 'string', maxLength: 200 },
         model: { type: 'string', maxLength: 200 },
+        branchName: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 120,
+          description:
+            'Exact branch name to create or reuse with worktree "new-branch" (e.g. a shared component branch like "feature/model-support"). Takes precedence over branchBase.',
+        },
         branchBase: {
           type: 'string',
           maxLength: 60,
@@ -746,6 +754,9 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
             title: typeof args.title === 'string' && args.title.length > 0 ? args.title : `Fleet · ${ctx.principal.label}`,
             ...(args.worktree === 'new-branch' ? { worktree: 'new-branch' } : {}),
             ...(typeof args.model === 'string' && args.model.length > 0 ? { model: args.model } : {}),
+            ...(args.worktree === 'new-branch' && typeof args.branchName === 'string' && args.branchName.length > 0
+              ? { branchName: args.branchName }
+              : {}),
             ...(typeof args.branchBase === 'string' && args.branchBase.length > 0 ? { branchBase: args.branchBase } : {}),
           },
           { depth: ctx.depth, signal: ctx.signal, timeoutMs: 60_000, meta },

@@ -72,7 +72,7 @@ async function startFakeHub(): Promise<FakeHub> {
     for (const name of ['dispatch_coding_task', 'dispatch_pocket_task', 'dispatch_prompt', 'wait'] as const) {
       server.registerTool(
         name,
-        { description: name, inputSchema: { ...loose, ref: z.string().optional(), cwd: z.string().optional(), agent: z.string().optional(), prompt: z.string().optional(), title: z.string().optional(), worktree: z.string().optional(), model: z.string().optional(), branchBase: z.string().optional(), pocketAgentId: z.string().optional(), modelId: z.string().optional(), timeoutSeconds: z.number().optional() } },
+        { description: name, inputSchema: { ...loose, ref: z.string().optional(), cwd: z.string().optional(), agent: z.string().optional(), prompt: z.string().optional(), title: z.string().optional(), worktree: z.string().optional(), model: z.string().optional(), branchName: z.string().optional(), branchBase: z.string().optional(), pocketAgentId: z.string().optional(), modelId: z.string().optional(), timeoutSeconds: z.number().optional() } },
         async (args: Record<string, unknown>) => {
           hub.calls.push({ name, args });
           const out = hub.handlers[name](args);
@@ -349,6 +349,54 @@ describe('remote runs (PA-171)', () => {
     });
     expect(String(dispatch?.args.prompt)).toContain('XY-7');
     expect(Object.keys(dispatch?.args ?? {})).not.toContain('skipPermissions');
+    expect(dispatch?.args.branchName).toBeUndefined();
+  });
+
+  it('forwards a Jira component branch as branchName instead of a random branchBase on remote new-branch runs', async () => {
+    await enableRouting();
+    const { id, slug, secret } = await createWebhook({ worktreeMode: 'new-branch' });
+
+    const withComponent = (issueKey: string, componentName: string): string => {
+      const parsed = JSON.parse(payloadFor(issueKey)) as {
+        issue: { fields: { components?: { name: string }[] } };
+      };
+      parsed.issue.fields.components = [{ name: componentName }];
+      return JSON.stringify(parsed);
+    };
+
+    const res = await deliver(slug, secret, withComponent('XY-21', 'model-support'));
+    expect(res.statusCode).toBe(202);
+    await deliveryFor(id, 'XY-21', (d) => d.status === 'succeeded');
+
+    const dispatch1 = hub.calls.find((c) => c.name === 'dispatch_coding_task');
+    expect(dispatch1?.args).toMatchObject({
+      host: 'mac01',
+      cwd: '/srv/xy',
+      worktree: 'new-branch',
+      branchName: 'feature/model-support',
+    });
+    expect(dispatch1?.args.branchBase).toBeUndefined();
+
+    // Special characters in the component name are sanitized identically to local runs.
+    const res2 = await deliver(slug, secret, withComponent('XY-22', 'My Feature / V2'));
+    expect(res2.statusCode).toBe(202);
+    await deliveryFor(id, 'XY-22', (d) => d.status === 'succeeded');
+    const dispatches = hub.calls.filter((c) => c.name === 'dispatch_coding_task');
+    expect(dispatches[1]?.args).toMatchObject({
+      worktree: 'new-branch',
+      branchName: 'feature/My-Feature-V2',
+    });
+    expect(dispatches[1]?.args.branchBase).toBeUndefined();
+
+    // With worktreeMode 'none', no branchName or branchBase is sent even when a component is present.
+    const hookNone = await createWebhook({ slug: 'triage-none', worktreeMode: 'none' });
+    const res3 = await deliver(hookNone.slug, hookNone.secret, withComponent('XY-23', 'model-support'));
+    expect(res3.statusCode).toBe(202);
+    await deliveryFor(hookNone.id, 'XY-23', (d) => d.status === 'succeeded');
+    const dispatch3 = hub.calls.filter((c) => c.name === 'dispatch_coding_task')[2];
+    expect(dispatch3?.args.worktree).toBe('none');
+    expect(dispatch3?.args.branchName).toBeUndefined();
+    expect(dispatch3?.args.branchBase).toBeUndefined();
   });
 
   it('runs a local row here and a remote row there, from one webhook', async () => {

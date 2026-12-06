@@ -36,6 +36,12 @@ export type RemoteStartSpec =
       title: string;
       model: string | null;
       worktree: 'none' | 'new-branch';
+      /**
+       * Exact branch name to create or reuse on the target (e.g. a Jira
+       * component-shared `feature/<component>` branch). When set, takes
+       * precedence over `branchBase`.
+       */
+      branchName?: string | null;
       /** A readable base only; the target mints the branch name itself. */
       branchBase: string | null;
       prompt: string;
@@ -263,10 +269,11 @@ function toolFor(spec: RemoteStartSpec): string {
 }
 
 /**
- * The structured fields the Hub's tools take. Jira text crosses only inside
- * `prompt` (already fenced by the renderer); the title is the webhook's own
- * name and the validated subject key, and the branch base is minted from the
- * same — never from Jira text.
+ * The structured fields the Hub's tools take. Jira text crosses inside `prompt`
+ * (already fenced by the renderer); the title is the webhook's own name and the
+ * validated subject key. A component-derived `branchName` is already sanitized
+ * to `feature/<segment>` by `resolveComponentBranchName` and re-validated by
+ * git on the target; otherwise `branchBase` is derived from webhook name + key.
  */
 function argsFor(spec: RemoteStartSpec): Record<string, unknown> {
   switch (spec.kind) {
@@ -279,6 +286,7 @@ function argsFor(spec: RemoteStartSpec): Record<string, unknown> {
         title: spec.title,
         worktree: spec.worktree,
         ...(spec.model ? { model: spec.model } : {}),
+        ...(spec.worktree === 'new-branch' && spec.branchName ? { branchName: spec.branchName } : {}),
         ...(spec.worktree === 'new-branch' && spec.branchBase ? { branchBase: spec.branchBase } : {}),
       };
     case 'pocket':

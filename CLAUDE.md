@@ -925,10 +925,12 @@ and never returned. The rules that carry the design:
   (`remote_host_not_allowed`). The target's own `start_session` re-resolves it against its own
   folders. A row naming this server's own Hub id is local, containment included. The agent is
   checked locally only when some target is local. `current-branch` cannot cross
-  (`remote_worktree_mode`), because the target mints every branch itself: `branchBase` is minted
-  here from the webhook name and the *validated* subject key, never from Jira text. A
-  component-shared `feature/<component>` branch is not expressible remotely, so a remote
-  `new-branch` run always gets a fresh one.
+  (`remote_worktree_mode`), because the target creates its own worktrees: a Jira
+  component-shared `feature/<component>` branch (already sanitized by
+  `resolveComponentBranchName`) is passed as an explicit `branchName` so the target
+  creates or reuses `.worktrees/feature-<component>` (serialized by the target's
+  `promptQueue`); without a component, `branchBase` is minted here from the webhook
+  name and the *validated* subject key and the target mints a fresh suffixed branch.
 - **No local fallback.** A dispatch can fail because routing is not set up here, the Hub is
   unreachable, it rejects the token, it refuses the host, or the target refuses the folder. Each
   fails the delivery with its own reason, answered 2xx and retryable (PA-125). "Route XY to mac01"
@@ -4005,8 +4007,10 @@ backend half (routing, settling, per-issue) is in "Inbound webhooks" above. The 
 - **`dispatch_prompt(host, ref, prompt)`** (scope `dispatch`, target-scoped like every
   `dispatch_*`) is the per-issue follow-up. It calls the target's `send_prompt` (now on
   `BACKEND_TOOL_ALLOWLIST`) or `send_pocket_message`, and returns the new ref when the target
-  resumed a finished session. `dispatch_coding_task` gained an optional `branchBase`, passed
-  through to `start_session`, which still mints the branch.
+  resumed a finished session. `dispatch_coding_task` accepts optional `branchName`
+  (exact branch to create or reuse, e.g. a Jira component `feature/<component>`)
+  and `branchBase` (readable base for a newly minted branch), passed through to
+  `start_session`.
 - **A webhook token dispatches with the per-host tokens a client uses.** `depsFor` gives it
   first-use minting, and the Fleet agent's disable keeps them while one exists.
 

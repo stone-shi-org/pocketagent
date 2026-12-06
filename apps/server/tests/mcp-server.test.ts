@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -529,6 +530,73 @@ describeEachEra('driving coding agents', () => {
     const started = await call(client, 'start_session', { cwd: t.projectDir, agent: 'claude', prompt: 'mine' });
     expect(started.data.state).toBe('queued');
     expect(started.data.queuePosition).toBe(1);
+  });
+
+  it('creates and reuses an explicit branchName worktree (and still mints when only branchBase is given)', async () => {
+    const repoDir = path.join(t.workspaceRoot, `git-repo-${crypto.randomUUID().slice(0, 8)}`);
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    const { token } = await mint();
+    const client = await connect(token);
+
+    // Explicit branchName creates the exact branch & worktree path.
+    const first = await call(client, 'start_session', {
+      cwd: repoDir,
+      agent: 'claude',
+      prompt: 'first ticket',
+      worktree: 'new-branch',
+      branchName: 'feature/model-support',
+    });
+    expect(first.isError, first.text).toBe(false);
+    const expectedCwd = path.join(fs.realpathSync(repoDir), '.worktrees', 'feature-model-support');
+    expect(first.data.cwd).toBe(expectedCwd);
+    expect(first.data.state).toBe('running');
+    expect(
+      execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: expectedCwd, encoding: 'utf8' }).trim(),
+    ).toBe('feature/model-support');
+
+    // A second session with the same branchName reuses that worktree and queues behind the active turn.
+    const second = await call(client, 'start_session', {
+      cwd: repoDir,
+      agent: 'claude',
+      prompt: 'second ticket in same component',
+      worktree: 'new-branch',
+      branchName: 'feature/model-support',
+    });
+    expect(second.isError, second.text).toBe(false);
+    expect(second.data.cwd).toBe(expectedCwd);
+    expect(second.data.state).toBe('queued');
+    expect(second.data.queuePosition).toBe(1);
+
+    // Without branchName, branchBase still mints a fresh unique worktree.
+    const minted = await call(client, 'start_session', {
+      cwd: repoDir,
+      agent: 'claude',
+      prompt: 'independent ticket',
+      worktree: 'new-branch',
+      branchBase: 'triage-xy-1',
+    });
+    expect(minted.isError, minted.text).toBe(false);
+    expect(String(minted.data.cwd)).toMatch(/\.worktrees\/triage-xy-1-\d{8}-\d{4}-[0-9a-f]{6}$/);
+
+    // Invalid branch names are refused without creating a worktree (use a fresh
+    // client so the per-client live-session cap cannot mask the branch check).
+    const validationClient = await connect((await mint(['read', 'sessions'], 'branch-validator')).token);
+    for (const bad of ['-flag', '@', 'feature/..', 'bad branch', '   ']) {
+      const res = await call(validationClient, 'start_session', {
+        cwd: repoDir,
+        agent: 'claude',
+        prompt: 'nope',
+        worktree: 'new-branch',
+        branchName: bad,
+      });
+      expect(res.isError, `expected ${JSON.stringify(bad)} to be rejected`).toBe(true);
+      expect(res.text, `expected invalid branch error for ${JSON.stringify(bad)}`).toMatch(/not a valid branch name/i);
+    }
   });
 });
 

@@ -116,6 +116,7 @@ export interface StartSessionInput {
   model?: string;
   effort?: EffortLevel | null;
   worktree?: 'none' | 'new-branch';
+  branchName?: string;
   branchBase?: string;
   resumeConversationId?: string;
   /** PA-137: ids from `upload_attachment`, claimed by this client only. */
@@ -288,18 +289,43 @@ export class McpWorkService {
       throw err;
     }
 
+    let explicitBranch: string | null = null;
+    if (input.worktree === 'new-branch' && input.branchName !== undefined) {
+      const trimmed = input.branchName.trim();
+      if (trimmed.length === 0 || trimmed.startsWith('-') || trimmed === '@' || hasControlOrSpace(trimmed)) {
+        throw new McpWorkError(`"${input.branchName}" is not a valid branch name.`, 'invalid_branch');
+      }
+      explicitBranch = trimmed;
+    }
+
     // PA-137: claimed before anything is created, so an expired or foreign id
     // refuses the call with nothing started; landed into the tree the
     // session will run in, and removed again if it never starts.
     const staged = this.claimAttachments(principal, input.attachments);
 
     if (input.worktree === 'new-branch') {
-      // Minted, never literal — the repeating-job invariant's reason applies to
-      // any caller that can ask twice.
-      const base = (input.branchBase ?? input.title ?? 'mcp').toLowerCase().replace(/[^a-z0-9-]+/g, '-');
-      const branchName = mintBranchName(base.replace(/^-+|-+$/g, '') || 'mcp', 'UTC', Date.now());
+      // When an explicit `branchName` is supplied (e.g. a Jira component-shared
+      // `feature/<component>` branch), create or reuse that exact branch and
+      // worktree so multiple tickets in the same component share one checkout
+      // (serialized by `promptQueue` below). Otherwise mint a unique suffixed
+      // name so repeated calls never collide on `branch_exists`.
+      const branchName =
+        explicitBranch ??
+        mintBranchName(
+          (input.branchBase ?? input.title ?? 'mcp')
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'mcp',
+          'UTC',
+          Date.now(),
+        );
       try {
-        const created = await this.opts.worktrees.create({ projectCwd: cwd, branchMode: 'new', branchName });
+        const created = await this.opts.worktrees.create({
+          projectCwd: cwd,
+          branchMode: 'new',
+          branchName,
+          ...(explicitBranch !== null ? { reuseExisting: true } : {}),
+        });
         cwd = created.cwd;
       } catch (err) {
         this.opts.attachmentStaging?.release(staged);
@@ -991,4 +1017,12 @@ function withNotes(prompt: string, notes: readonly string[]): string {
   if (notes.length === 0) return prompt;
   const block = notes.join('\n');
   return prompt ? `${prompt}\n\n${block}` : block;
+}
+
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
 }

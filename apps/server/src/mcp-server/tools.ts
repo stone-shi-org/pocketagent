@@ -1037,7 +1037,15 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       worktree: z
         .enum(['none', 'new-branch'])
         .optional()
-        .describe('"new-branch" works in a fresh git worktree on a newly minted branch. Default "none".'),
+        .describe(
+          '"new-branch" works in a git worktree (on a newly minted branch, or creating/reusing `branchName` when set). Default "none".',
+        ),
+      branchName: z
+        .string()
+        .min(1)
+        .max(120)
+        .optional()
+        .describe('Exact branch name to create or reuse with worktree "new-branch". Takes precedence over branchBase.'),
       branchBase: z.string().max(60).optional().describe('Readable base for the minted branch name.'),
       resumeConversationId: z.string().max(200).optional().describe('Continue an existing conversation (claude).'),
       attachments: attachmentsInput,
@@ -1093,6 +1101,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       model: z.string().max(200).optional(),
       effort: EffortLevel.nullable().optional(),
       worktree: z.enum(['none', 'new-branch']).optional(),
+      branchName: z.string().min(1).max(120).optional(),
       branchBase: z.string().max(60).optional(),
       attachments: attachmentsInput,
       timeoutSeconds: waitSeconds,
@@ -1504,6 +1513,7 @@ function startInput(args: Record<string, unknown>): StartSessionInput {
     ...(args.worktree === 'new-branch' || args.worktree === 'none'
       ? { worktree: args.worktree as 'new-branch' | 'none' }
       : {}),
+    ...(typeof args.branchName === 'string' ? { branchName: args.branchName } : {}),
     ...(typeof args.branchBase === 'string' ? { branchBase: args.branchBase } : {}),
     ...(typeof args.resumeConversationId === 'string' ? { resumeConversationId: args.resumeConversationId } : {}),
     ...(attachmentIds(args).length > 0 ? { attachments: attachmentIds(args) } : {}),
