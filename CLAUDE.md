@@ -1148,8 +1148,9 @@ child tickets of an Epic:
   their dependents forever, and could not be repaired (`in_review` is server-owned, and the settled
   run's ledger is frozen). `openOrResetOrchestration` now snapshots the previous run's `in_review` /
   `complete` children (in memory, `carryoverChildren`) and the verified prefetch keeps one — state,
-  commits, worker session/agent/model and verdict — only when Jira has not reopened it (status
-  category "To Do"), it is not Done or `agent-ready`, and at least one recorded commit is still an
+  commits, worker session/agent/model and verdict — unless it is Done or `agent-ready` in Jira
+  (Jira's "To Do" is not consulted: workers never transition children, so delivered ones stay To Do),
+  and only while at least one recorded commit is still an
   ancestor of the epic worktree's `HEAD` (`git merge-base --is-ancestor`, so a reset branch drops
   it). Carried children count toward the action budget (a review can send them back for rework) and
   are never re-dispatched. `base_commit` still advances per run; the carried commit lists are what

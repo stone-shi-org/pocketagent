@@ -348,17 +348,6 @@ function toChildLedger(row: EpicOrchestrationChildRow): EpicOrchestrationChildLe
  * `new`). Used only to detect a reopened child on a re-run; absent metadata
  * answers false so unknown shapes never discard delivered work.
  */
-function isJiraStatusNotStarted(statusVal: unknown): boolean {
-  const rec = asRecord(statusVal);
-  const category = str(rec['category']).trim().toLowerCase();
-  if (category) return category === 'to do' || category === 'new';
-  const statusCategory = asRecord(rec['statusCategory']);
-  const catKey = str(statusCategory['key']).trim().toLowerCase();
-  const catName = str(statusCategory['name']).trim().toLowerCase();
-  if (catKey || catName) return catKey === 'new' || catName === 'to do';
-  return false;
-}
-
 /**
  * Capture the epic worktree's initial `HEAD` commit hash so commit detection
  * for child tickets stays strictly scoped to `<baseCommit>..HEAD` on the epic
@@ -476,7 +465,6 @@ export interface ParsedJiraChild {
   dependsOnDetails: ParsedJiraBlockerLink[];
   isDone: boolean;
   /** Jira status is back in the "To Do" category (a child reopened after delivery). */
-  isNotStarted: boolean;
 }
 
 export type EpicPrefetchResult =
@@ -590,7 +578,6 @@ export function parseJiraSearchPage(
 
     const statusVal = fields['status'] ?? rec['status'];
     const isDone = isJiraStatusDone(statusVal);
-    const isNotStarted = !isDone && isJiraStatusNotStarted(statusVal);
 
     const rawLabels = Array.isArray(fields['labels'])
       ? fields['labels']
@@ -644,7 +631,6 @@ export function parseJiraSearchPage(
       dependsOn: dependsOnDetails.map((d) => d.key),
       dependsOnDetails,
       isDone,
-      isNotStarted,
     });
   }
 
@@ -1632,7 +1618,11 @@ export class EpicOrchestrationService {
         let childError: string | null = null;
         let carried: EpicOrchestrationChildRow | null = null;
         const prev = carryover.get(c.childKey);
-        if (prev && !c.isDone && !c.isNotStarted && !hasAgentReady) {
+        // Jira's status is deliberately NOT consulted: workers leave child tickets
+        // "To Do" (the orchestrator workflow never transitions them), so a To Do
+        // gate here disabled carry-over for exactly the children it exists for.
+        // Reachable commits on the epic branch are the evidence of delivery.
+        if (prev && !c.isDone && !hasAgentReady) {
           const stillThere = await commitsReachableFromHead(
             epic.worktree_cwd,
             parseJsonStringArray(prev.commits_json),

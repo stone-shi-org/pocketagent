@@ -3758,7 +3758,6 @@ describe('PA-200 epic orchestration end-to-end', () => {
   });
 
   it('re-run after an external blocker clears keeps the previous run\'s delivered children (no reset to pending) and dispatches the unblocked dependent', async () => {
-    const inReview = { name: 'In Review', category: 'In Progress', color: 'inprogress' };
     const toDo = { name: 'To Do', category: 'To Do', color: 'default' };
     const open = { name: 'In Review', category: 'In Progress', color: 'inprogress' };
     const done = { name: 'Done', category: 'Done', color: 'success' };
@@ -3871,13 +3870,9 @@ describe('PA-200 epic orchestration end-to-end', () => {
     const run1Commit = JSON.parse(run1Kids.get('PA-1001')!.commits_json) as string[];
     expect(run1Commit).toHaveLength(1);
 
-    // Jira moves on: the delivered child sits In Review (not Done); the external blocker is Done.
-    issues[0]!['status'] = inReview;
+    // Jira moves on only for the external blocker. The delivered child stays "To Do":
+    // workers never transition children, so carry-over must not depend on Jira status.
     (blocker.fields as { status: unknown }).status = done;
-    (
-      (issues[1]!['issuelinks'] as Array<{ inward_issue: { fields: { status: unknown } } }>)[0]!
-        .inward_issue.fields as { status: unknown }
-    ).status = inReview;
 
     runNum = 2;
     step = 0;
