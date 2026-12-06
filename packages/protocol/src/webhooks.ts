@@ -13,8 +13,8 @@ import { HubHostId } from './hub-registry.js';
  * outside the trust boundary carrying text a stranger wrote.
  */
 
-/** Extensible by design: a second provider adds a member, not a new shape. */
-export const WebhookType = z.enum(['jira', 'bamboo']);
+/** Extensible by design: a new provider adds a member, not a new shape. */
+export const WebhookType = z.enum(['jira', 'bamboo', 'forgejo-actions', 'forgejo-issue']);
 export type WebhookType = z.infer<typeof WebhookType>;
 
 /**
@@ -109,10 +109,23 @@ export type WebhookRouteCacheEntry = z.infer<typeof WebhookRouteCacheEntry>;
  */
 export const JIRA_PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{0,15}$/;
 
+/**
+ * Validated Forgejo repository full name: `owner/repo`.
+ * Used structurally for routing (`repoMap`), auto-route cache keys, and
+ * subject keys (`owner/repo#42` or `owner/repo:workflow.yml`).
+ */
+export const FORGEJO_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
 export const AcceptWebhookRouteRequest = z.object({
+  routeKey: z.string().min(1).max(200).optional(),
   cwd: z.string().min(1).max(4096).optional(),
 });
 export type AcceptWebhookRouteRequest = z.infer<typeof AcceptWebhookRouteRequest>;
+
+export const DismissWebhookRouteRequest = z.object({
+  routeKey: z.string().min(1).max(200),
+});
+export type DismissWebhookRouteRequest = z.infer<typeof DismissWebhookRouteRequest>;
 
 /**
  * More statuses than a cron run has, because most deliveries never become runs.
@@ -625,6 +638,92 @@ export const BambooPromptTemplateMapEntry = z.object({
 export type BambooPromptTemplateMapEntry = z.infer<typeof BambooPromptTemplateMapEntry>;
 
 /**
+ * Normalized build states for Forgejo Actions webhooks (Forgejo 15.0.12+).
+ * `Recovered` corresponds to Forgejo's native `action_run_recover` event (first
+ * successful build after a failure), or a promoted first-green `action_run_success`
+ * following a failed delivery for the same workflow.
+ */
+export const ForgejoActionsBuildState = z.enum([
+  'Failed',
+  'Recovered',
+  'Successful',
+  'Cancelled',
+  'Unknown',
+]);
+export type ForgejoActionsBuildState = z.infer<typeof ForgejoActionsBuildState>;
+
+/**
+ * Which Forgejo Actions build deliveries actually run — modeled after
+ * `BambooWebhookFilter`: empty/absent means no constraint, OR within a
+ * category, AND across categories.
+ */
+export const ForgejoActionsWebhookFilter = z.object({
+  repositories: z.array(z.string().min(1).max(200)).max(50).optional(),
+  workflows: z.array(z.string().min(1).max(200)).max(30).optional(),
+  branches: z.array(z.string().min(1).max(200)).max(30).optional(),
+  buildStates: z.array(ForgejoActionsBuildState).max(5).optional(),
+  excludeActors: z.array(Name).max(30).optional(),
+});
+export type ForgejoActionsWebhookFilter = z.infer<typeof ForgejoActionsWebhookFilter>;
+
+/**
+ * One row of "events for this Forgejo repository (`owner/repo`) go to this
+ * directory" — shared by `forgejo-actions` and `forgejo-issue`.
+ */
+export const ForgejoRepoMapEntry = z.object({
+  repo: z.string().min(1).max(200),
+  cwd: z.string().min(1).max(4096),
+  /** PA-171: as `JiraProjectMapEntry.hostId`. */
+  hostId: HubHostId.optional(),
+});
+export type ForgejoRepoMapEntry = z.infer<typeof ForgejoRepoMapEntry>;
+
+/**
+ * One row pairing a Forgejo Actions build state (`Failed`, `Recovered`,
+ * `Successful`, `Cancelled`, or `*` / `All states`) with a prompt template.
+ */
+export const ForgejoActionsPromptTemplateMapEntry = z.object({
+  buildState: z.string().min(1).max(64),
+  promptTemplate: z.string().min(1).max(LIMITS.maxInputChars),
+});
+export type ForgejoActionsPromptTemplateMapEntry = z.infer<
+  typeof ForgejoActionsPromptTemplateMapEntry
+>;
+
+/**
+ * Which Forgejo issue deliveries actually run — modeled after
+ * `JiraWebhookFilter`, including PA-197 self-echo suppression.
+ */
+export const ForgejoIssueWebhookFilter = z.object({
+  events: z.array(z.string().min(1).max(64)).max(20).optional(),
+  repositories: z.array(z.string().min(1).max(200)).max(50).optional(),
+  labels: z.array(Name).max(30).optional(),
+  labelMode: z.enum(['any', 'all']).optional(),
+  assignees: z.array(Name).max(30).optional(),
+  states: z.array(z.enum(['open', 'closed'])).max(2).optional(),
+  excludeActors: z.array(Name).max(30).optional(),
+  echoGraceSeconds: z.number().int().min(0).max(MAX_ECHO_GRACE_SECONDS).optional(),
+  /**
+   * Forgejo emits `issue_comment` for Pull Request conversation comments too.
+   * Excluded by default so PR discussions do not trigger an issue webhook.
+   */
+  includePullRequestComments: z.boolean().optional(),
+});
+export type ForgejoIssueWebhookFilter = z.infer<typeof ForgejoIssueWebhookFilter>;
+
+/**
+ * One row pairing a Forgejo issue label (e.g. `bug`, `enhancement`, `feature`,
+ * `task`, or `*` / `All labels`) with a prompt template.
+ */
+export const ForgejoIssuePromptTemplateMapEntry = z.object({
+  label: z.string().min(1).max(64),
+  promptTemplate: z.string().min(1).max(LIMITS.maxInputChars),
+});
+export type ForgejoIssuePromptTemplateMapEntry = z.infer<
+  typeof ForgejoIssuePromptTemplateMapEntry
+>;
+
+/**
  * Discriminated on `type` so a second provider is purely additive.
  *
  * A discriminated union cannot be `.partial()`-ed, so a PATCH replaces `config`
@@ -665,6 +764,18 @@ export const WebhookConfig = z.discriminatedUnion('type', [
     filter: BambooWebhookFilter,
     planMap: z.array(BambooPlanMapEntry).max(50).default([]),
     promptTemplateMap: z.array(BambooPromptTemplateMapEntry).max(50).default([]),
+  }),
+  z.object({
+    type: z.literal('forgejo-actions'),
+    filter: ForgejoActionsWebhookFilter,
+    repoMap: z.array(ForgejoRepoMapEntry).max(50).default([]),
+    promptTemplateMap: z.array(ForgejoActionsPromptTemplateMapEntry).max(50).default([]),
+  }),
+  z.object({
+    type: z.literal('forgejo-issue'),
+    filter: ForgejoIssueWebhookFilter,
+    repoMap: z.array(ForgejoRepoMapEntry).max(50).default([]),
+    promptTemplateMap: z.array(ForgejoIssuePromptTemplateMapEntry).max(50).default([]),
   }),
 ]);
 export type WebhookConfig = z.infer<typeof WebhookConfig>;

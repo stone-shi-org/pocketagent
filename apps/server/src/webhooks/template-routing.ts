@@ -28,7 +28,16 @@ export function resolveMappedPromptTemplate(
 
   const isWildcard = (key: string): boolean => {
     const k = key.trim().toLowerCase();
-    return k === '*' || k === 'all' || k === 'all type' || k === 'all types' || k === 'all state' || k === 'all states';
+    return (
+      k === '*' ||
+      k === 'all' ||
+      k === 'all type' ||
+      k === 'all types' ||
+      k === 'all state' ||
+      k === 'all states' ||
+      k === 'all label' ||
+      k === 'all labels'
+    );
   };
 
   // 1. Exact match, excluding wildcard rows.

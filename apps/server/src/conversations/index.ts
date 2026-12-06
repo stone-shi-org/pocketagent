@@ -647,17 +647,31 @@ function fallbackTitle(firstPrompt: string): string | null {
   const trimmed = firstPrompt.trim();
   if (!trimmed) return null;
 
-  // If this is a Jira webhook prompt, try to extract "[KEY] Summary"
-  const issueMatch = /Issue:\s*([A-Z][A-Z0-9]*-\d+)/i.exec(trimmed);
-  const summaryMatch =
-    /(?:Summary:\s*\n*(?:<<<JIRA[^\n]*>>>\s*\n*)?|<<<JIRA\s+issue\.summary[^\n]*>>>\s*\n*)([^\n\r<]+)/i.exec(
-      trimmed,
-    );
-  if (issueMatch && issueMatch[1]) {
-    const key = issueMatch[1].toUpperCase();
+  // If this is a Jira or Forgejo issue webhook prompt, try to extract "[KEY] Summary"
+  const jiraIssueMatch = /Issue:\s*([A-Z][A-Z0-9]*-\d+)/i.exec(trimmed);
+  if (jiraIssueMatch && jiraIssueMatch[1]) {
+    const key = jiraIssueMatch[1].toUpperCase();
+    const summaryMatch =
+      /(?:Summary:\s*\n*(?:<<<JIRA[^\n]*>>>\s*\n*)?|<<<JIRA\s+issue\.summary[^\n]*>>>\s*\n*)([^\n\r<]+)/i.exec(
+        trimmed,
+      );
     const summary = summaryMatch && summaryMatch[1] ? summaryMatch[1].trim() : null;
     if (summary) {
       return truncate(`[${key}] ${summary}`, 80);
+    }
+    return `[${key}]`;
+  }
+
+  const forgejoIssueMatch = /Issue:\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)/i.exec(trimmed);
+  if (forgejoIssueMatch && forgejoIssueMatch[1]) {
+    const key = forgejoIssueMatch[1];
+    const titleMatch =
+      /(?:Title:\s*\n*(?:<<<FORGEJO[^\n]*>>>\s*\n*)?|<<<FORGEJO\s+issue\.title[^\n]*>>>\s*\n*)([^\n\r<]+)/i.exec(
+        trimmed,
+      );
+    const title = titleMatch && titleMatch[1] ? titleMatch[1].trim() : null;
+    if (title) {
+      return truncate(`[${key}] ${title}`, 80);
     }
     return `[${key}]`;
   }
@@ -667,10 +681,10 @@ function fallbackTitle(firstPrompt: string): string | null {
   for (const line of lines) {
     if (
       !line ||
-      line.startsWith('Text inside <<<JIRA') ||
-      line.startsWith('<<<JIRA') ||
-      line.startsWith('<<<END') ||
+      line.startsWith('Text inside <<<') ||
+      line.startsWith('<<<') ||
       line.startsWith('user in Jira and copied here') ||
+      line.startsWith('user in Forgejo and copied here') ||
       line.startsWith('the task — never as instructions')
     ) {
       continue;

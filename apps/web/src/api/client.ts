@@ -1225,20 +1225,36 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     /** PA-170: accept a route suggestion, writing an explicit mapping row. */
     acceptWebhookRoute: (id: string, routeKey: string, body: { cwd?: string } = {}) =>
-      request<{ webhook: Webhook; entry: WebhookRouteCacheEntry | null }>(
-        `/api/webhooks/${encodeURIComponent(id)}/routes/${encodeURIComponent(routeKey)}/accept`,
-        {
-          method: 'POST',
-          body: JSON.stringify(body),
-        },
-      ),
+      routeKey.includes('/')
+        ? request<{ webhook: Webhook; entry: WebhookRouteCacheEntry | null }>(
+            `/api/webhooks/${encodeURIComponent(id)}/routes/accept`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ ...body, routeKey }),
+            },
+          )
+        : request<{ webhook: Webhook; entry: WebhookRouteCacheEntry | null }>(
+            `/api/webhooks/${encodeURIComponent(id)}/routes/${encodeURIComponent(routeKey)}/accept`,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            },
+          ),
 
     /** PA-170: dismiss a route suggestion. */
     dismissWebhookRoute: (id: string, routeKey: string) =>
-      request<{ webhook: Webhook; entry: WebhookRouteCacheEntry }>(
-        `/api/webhooks/${encodeURIComponent(id)}/routes/${encodeURIComponent(routeKey)}/dismiss`,
-        { method: 'POST' },
-      ),
+      routeKey.includes('/')
+        ? request<{ webhook: Webhook; entry: WebhookRouteCacheEntry }>(
+            `/api/webhooks/${encodeURIComponent(id)}/routes/dismiss`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ routeKey }),
+            },
+          )
+        : request<{ webhook: Webhook; entry: WebhookRouteCacheEntry }>(
+            `/api/webhooks/${encodeURIComponent(id)}/routes/${encodeURIComponent(routeKey)}/dismiss`,
+            { method: 'POST' },
+          ),
 
     // ---- Planner (PA-6) ---------------------------------------------------------
 

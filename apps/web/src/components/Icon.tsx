@@ -46,6 +46,7 @@ export type IconName =
   | 'webhook'
   | 'webhook-jira'
   | 'webhook-bamboo'
+  | 'webhook-forgejo'
   | 'mcp'
   | 'link'
   | 'rotate'
@@ -409,6 +410,15 @@ const PATHS: Record<IconName, JSX.Element> = {
     <>
       <path d="M12 4v16" />
       <path d="M8.5 8h7M8.5 12h7M8.5 16h7" />
+    </>
+  ),
+  // A git-forge fork/merge mark with two nodes: distinct silhouette for Forgejo webhooks.
+  'webhook-forgejo': (
+    <>
+      <circle cx="8" cy="6.5" r="2" />
+      <circle cx="8" cy="17.5" r="2" />
+      <circle cx="16.5" cy="9.5" r="2" />
+      <path d="M8 8.5v7M8 14c0-2.5 2-4.5 6.5-4.5" />
     </>
   ),
   // Two interlocking links, for the endpoint card's header.

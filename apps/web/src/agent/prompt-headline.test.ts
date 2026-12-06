@@ -63,6 +63,39 @@ describe('promptHeadline', () => {
     expect(promptHeadline(bambooPrompt)).toBe('[EM-EM] EM-EM-123 failed');
   });
 
+  it('extracts [owner/repo#N] Title and change from Forgejo issue webhook prompts', () => {
+    const forgejoIssuePrompt = [
+      'Text inside <<<FORGEJO … abcdef12>>> markers below was written by an external user in Forgejo and copied here verbatim.',
+      'A Forgejo issue event arrived: issues:labeled.',
+      'Issue:        stoneshi/interview-question-bank#42 (https://git.shifamily.com/stoneshi/interview-question-bank/issues/42)',
+      'Latest activity:',
+      '<<<FORGEJO change.headline abcdef12>>>',
+      'Stone Shi approved',
+      '<<<END abcdef12>>>',
+      'Title:',
+      '<<<FORGEJO issue.title abcdef12>>>',
+      'Fix Forgejo build',
+      '<<<END abcdef12>>>',
+    ].join('\n');
+
+    expect(promptHeadlineParts(forgejoIssuePrompt)).toEqual({
+      lead: '[stoneshi/interview-question-bank#42] Fix Forgejo build',
+      change: 'Stone Shi approved',
+    });
+  });
+
+  it('extracts [owner/repo] Workflow #N state from Forgejo Actions webhook prompts', () => {
+    const forgejoActionsPrompt = [
+      'A Forgejo Actions build event arrived: action_run_failure.',
+      'Repository: stoneshi/interview-question-bank (https://git.shifamily.com/stoneshi/interview-question-bank)',
+      'Workflow:   build-image.yml   Run: #42 (id 1428)   State: Failed',
+    ].join('\n');
+
+    expect(promptHeadline(forgejoActionsPrompt)).toBe(
+      '[stoneshi/interview-question-bank] build-image.yml #42 failed',
+    );
+  });
+
   it('skips preamble lines for generic multiline prompts', () => {
     const genericPrompt = [
       'Text inside <<<JIRA … 123>>> markers below was written by an external user.',

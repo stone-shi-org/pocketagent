@@ -5,7 +5,11 @@ import {
   AcceptWebhookRouteRequest,
   CreateWebhookRequest,
   DEFAULT_BAMBOO_PROMPT_TEMPLATE,
+  DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE,
+  DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE,
   DEFAULT_JIRA_PROMPT_TEMPLATE,
+  DismissWebhookRouteRequest,
+  FORGEJO_REPO_RE,
   UpdateWebhookRequest,
   WEBHOOK_RESERVED_SLUGS,
   WEBHOOK_SLUG_RE,
@@ -15,6 +19,9 @@ import {
 import type {
   BambooPlanMapEntry,
   BambooPromptTemplateMapEntry,
+  ForgejoActionsPromptTemplateMapEntry,
+  ForgejoIssuePromptTemplateMapEntry,
+  ForgejoRepoMapEntry,
   JiraEpicOrchestrationConfig,
   JiraProjectMapEntry,
   JiraPromptTemplateMapEntry,
@@ -116,8 +123,8 @@ function targetRefusal(
   return badRequest(reply, problem.error, problem.code);
 }
 
-/** Every row of a project/plan map through `resolveTarget`, keys normalised. */
-async function resolveRouteMap<K extends 'projectKey' | 'planKey'>(
+/** Every row of a project/plan/repo map through `resolveTarget`, keys normalised. */
+async function resolveRouteMap<K extends 'projectKey' | 'planKey' | 'repo'>(
   deps: WebhookUpdateDeps,
   key: K,
   entries: ({ cwd: string; hostId?: string | undefined } & Record<K, string>)[],
@@ -129,8 +136,10 @@ async function resolveRouteMap<K extends 'projectKey' | 'planKey'>(
   for (const entry of entries) {
     const target = await resolveTarget(deps, entry.cwd, entry.hostId);
     if (!target.ok) return target;
+    const normalizedKey =
+      key === 'repo' ? entry[key].trim().toLowerCase() : entry[key].trim().toUpperCase();
     map.push({
-      [key]: entry[key].trim().toUpperCase(),
+      [key]: normalizedKey,
       cwd: target.cwd,
       ...(target.hostId !== null ? { hostId: target.hostId } : {}),
     } as { cwd: string; hostId?: string } & Record<K, string>);
@@ -184,13 +193,20 @@ function remoteTargetProblem(
   return null;
 }
 
+type AnyRouteMap = JiraProjectMapEntry[] | BambooPlanMapEntry[] | ForgejoRepoMapEntry[];
+type AnyPromptTemplateMap =
+  | JiraPromptTemplateMapEntry[]
+  | BambooPromptTemplateMapEntry[]
+  | ForgejoActionsPromptTemplateMapEntry[]
+  | ForgejoIssuePromptTemplateMapEntry[];
+
 export type WebhookUpdatePatchResult =
   | {
       ok: true;
       patch: Partial<WebhookSpecCommon> & {
         filter?: WebhookSpec['filter'];
-        routeMap?: JiraProjectMapEntry[] | BambooPlanMapEntry[];
-        promptTemplateMap?: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[];
+        routeMap?: AnyRouteMap;
+        promptTemplateMap?: AnyPromptTemplateMap;
         reviewLoop?: JiraReviewLoopConfig | null;
         epicOrchestration?: JiraEpicOrchestrationConfig | null;
       };
@@ -243,11 +259,17 @@ export async function resolveWebhookUpdatePatch(
     };
   }
 
-  let routeMap: JiraProjectMapEntry[] | BambooPlanMapEntry[] | undefined;
-  let promptTemplateMap: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[] | undefined;
+  let routeMap: AnyRouteMap | undefined;
+  let promptTemplateMap: AnyPromptTemplateMap | undefined;
   let reviewLoop: JiraReviewLoopConfig | null | undefined;
   let epicOrchestration: JiraEpicOrchestrationConfig | null | undefined;
   if (body.config !== undefined) {
+    if (body.config.type !== existing.type) {
+      return {
+        ok: false,
+        error: `Cannot change webhook type from "${existing.type}" to "${body.config.type}".`,
+      };
+    }
     if (body.config.type === 'bamboo') {
       const dupProblem = checkPlanMapDuplicates(body.config.planMap);
       if (dupProblem !== null) return { ok: false, error: dupProblem };
@@ -255,6 +277,24 @@ export async function resolveWebhookUpdatePatch(
       if (!resolved.ok) return { ok: false, error: resolved.error, ...(resolved.code ? { code: resolved.code } : {}) };
       routeMap = resolved.map;
       const templateDup = checkBambooPromptTemplateMapDuplicates(body.config.promptTemplateMap);
+      if (templateDup !== null) return { ok: false, error: templateDup };
+      promptTemplateMap = body.config.promptTemplateMap;
+    } else if (body.config.type === 'forgejo-actions') {
+      const dupProblem = checkRepoMapDuplicates(body.config.repoMap);
+      if (dupProblem !== null) return { ok: false, error: dupProblem };
+      const resolved = await resolveRouteMap(deps, 'repo', body.config.repoMap);
+      if (!resolved.ok) return { ok: false, error: resolved.error, ...(resolved.code ? { code: resolved.code } : {}) };
+      routeMap = resolved.map;
+      const templateDup = checkForgejoActionsPromptTemplateMapDuplicates(body.config.promptTemplateMap);
+      if (templateDup !== null) return { ok: false, error: templateDup };
+      promptTemplateMap = body.config.promptTemplateMap;
+    } else if (body.config.type === 'forgejo-issue') {
+      const dupProblem = checkRepoMapDuplicates(body.config.repoMap);
+      if (dupProblem !== null) return { ok: false, error: dupProblem };
+      const resolved = await resolveRouteMap(deps, 'repo', body.config.repoMap);
+      if (!resolved.ok) return { ok: false, error: resolved.error, ...(resolved.code ? { code: resolved.code } : {}) };
+      routeMap = resolved.map;
+      const templateDup = checkForgejoIssuePromptTemplateMapDuplicates(body.config.promptTemplateMap);
       if (templateDup !== null) return { ok: false, error: templateDup };
       promptTemplateMap = body.config.promptTemplateMap;
     } else {
@@ -443,14 +483,18 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
     const dupProblem =
       body.config.type === 'bamboo'
         ? checkPlanMapDuplicates(body.config.planMap)
-        : checkProjectMapDuplicates(body.config.projectMap);
+        : body.config.type === 'forgejo-actions' || body.config.type === 'forgejo-issue'
+          ? checkRepoMapDuplicates(body.config.repoMap)
+          : checkProjectMapDuplicates(body.config.projectMap);
     if (dupProblem !== null) return badRequest(reply, dupProblem);
     const resolvedMap =
       body.config.type === 'bamboo'
         ? await resolveRouteMap(deps, 'planKey', body.config.planMap)
-        : await resolveRouteMap(deps, 'projectKey', body.config.projectMap);
+        : body.config.type === 'forgejo-actions' || body.config.type === 'forgejo-issue'
+          ? await resolveRouteMap(deps, 'repo', body.config.repoMap)
+          : await resolveRouteMap(deps, 'projectKey', body.config.projectMap);
     if (!resolvedMap.ok) return targetRefusal(reply, resolvedMap);
-    const routeMap = resolvedMap.map as JiraProjectMapEntry[] | BambooPlanMapEntry[];
+    const routeMap = resolvedMap.map as AnyRouteMap;
 
     const targetProblem = remoteTargetProblem(deps, {
       agent: body.agent,
@@ -464,7 +508,11 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
     const templateMapDup =
       body.config.type === 'bamboo'
         ? checkBambooPromptTemplateMapDuplicates(body.config.promptTemplateMap)
-        : checkPromptTemplateMapDuplicates(body.config.promptTemplateMap);
+        : body.config.type === 'forgejo-actions'
+          ? checkForgejoActionsPromptTemplateMapDuplicates(body.config.promptTemplateMap)
+          : body.config.type === 'forgejo-issue'
+            ? checkForgejoIssuePromptTemplateMapDuplicates(body.config.promptTemplateMap)
+            : checkPromptTemplateMapDuplicates(body.config.promptTemplateMap);
     if (templateMapDup !== null) return badRequest(reply, templateMapDup);
 
     if (body.config.type === 'jira' && body.config.reviewLoop !== undefined) {
@@ -752,8 +800,57 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
   );
 
   /**
+   * Body-based accept/dismiss endpoints so route keys containing `/` (such as
+   * Forgejo `owner/repo` keys) never break behind reverse proxies that reject
+   * or decode `%2F` in URL path segments.
+   */
+  app.post<{ Params: { id: string } }>('/api/webhooks/:id/routes/accept', async (request, reply) => {
+    const parsed = AcceptWebhookRouteRequest.safeParse(request.body ?? {});
+    if (!parsed.success || !parsed.data.routeKey) {
+      return badRequest(reply, parsed.success ? 'routeKey is required.' : (parsed.error.issues[0]?.message ?? 'Invalid body.'));
+    }
+    try {
+      const result = await webhooks.acceptRoute(request.params.id, parsed.data.routeKey, {
+        ...(parsed.data.cwd !== undefined ? { cwd: parsed.data.cwd } : {}),
+        confirmedBy: 'operator',
+      });
+      auditConfigChange(request, 'webhook route suggestion accepted', {
+        webhookId: request.params.id,
+        routeKey: parsed.data.routeKey.trim().toUpperCase(),
+        cwd: result.entry?.cwd ?? parsed.data.cwd ?? null,
+        source: result.entry?.source ?? 'manual',
+      });
+      return reply.send(result);
+    } catch (err) {
+      if (err instanceof WorkspaceError) {
+        return badRequest(reply, err.message);
+      }
+      return mapError(reply, err);
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/webhooks/:id/routes/dismiss', async (request, reply) => {
+    const parsed = DismissWebhookRouteRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
+    }
+    try {
+      const result = webhooks.dismissRoute(request.params.id, parsed.data.routeKey);
+      auditConfigChange(request, 'webhook route suggestion dismissed', {
+        webhookId: request.params.id,
+        routeKey: parsed.data.routeKey.trim().toUpperCase(),
+        cwd: result.entry.cwd,
+        source: result.entry.source,
+      });
+      return reply.send(result);
+    } catch (err) {
+      return mapError(reply, err);
+    }
+  });
+
+  /**
    * PA-170: accept a route suggestion for `:routeKey`. Writes an explicit
-   * `projectMap` / `planMap` row, stamps `confirmed_at` / `confirmed_by` in
+   * `projectMap` / `planMap` / `repoMap` row, stamps `confirmed_at` / `confirmed_by` in
    * `webhook_route_cache`, and audits the change.
    */
   app.post<{ Params: { id: string; routeKey: string } }>(
@@ -901,9 +998,39 @@ function checkPromptTemplateMapDuplicates(entries: JiraPromptTemplateMapEntry[])
   return checkTemplateMapDuplicates(entries, (e) => e.issueType, 'issue type');
 }
 
+/** Reject a blank, malformed, or duplicate Forgejo repository (`owner/repo`). */
+function checkRepoMapDuplicates(entries: { repo: string }[]): string | null {
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const raw = entry.repo.trim();
+    if (raw === '') return 'A repository mapping needs a repository name (owner/repo).';
+    if (!FORGEJO_REPO_RE.test(raw)) {
+      return `Repository "${raw}" must be formatted as owner/repo.`;
+    }
+    const key = raw.toLowerCase();
+    if (seen.has(key)) return `Repository "${raw}" is mapped more than once.`;
+    seen.add(key);
+  }
+  return null;
+}
+
 /** Reject a blank or duplicate build state in a Bamboo prompt template map. */
 function checkBambooPromptTemplateMapDuplicates(entries: BambooPromptTemplateMapEntry[]): string | null {
   return checkTemplateMapDuplicates(entries, (e) => e.buildState, 'build state');
+}
+
+/** Reject a blank or duplicate build state in a Forgejo Actions prompt template map. */
+function checkForgejoActionsPromptTemplateMapDuplicates(
+  entries: ForgejoActionsPromptTemplateMapEntry[],
+): string | null {
+  return checkTemplateMapDuplicates(entries, (e) => e.buildState, 'build state');
+}
+
+/** Reject a blank or duplicate label in a Forgejo issue prompt template map. */
+function checkForgejoIssuePromptTemplateMapDuplicates(
+  entries: ForgejoIssuePromptTemplateMapEntry[],
+): string | null {
+  return checkTemplateMapDuplicates(entries, (e) => e.label, 'label');
 }
 
 /**
@@ -1086,10 +1213,17 @@ function noStore(reply: FastifyReply): FastifyReply {
  * the same way agent-transport and slug-uniqueness checks already live at the
  * route rather than in the schema.
  */
+function defaultPromptTemplateFor(type: CreateWebhookRequest['config']['type']): string {
+  if (type === 'bamboo') return DEFAULT_BAMBOO_PROMPT_TEMPLATE;
+  if (type === 'forgejo-actions') return DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE;
+  if (type === 'forgejo-issue') return DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE;
+  return DEFAULT_JIRA_PROMPT_TEMPLATE;
+}
+
 function specFrom(
   body: CreateWebhookRequest,
-  routeMap: JiraProjectMapEntry[] | BambooPlanMapEntry[],
-  promptTemplateMap: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[],
+  routeMap: AnyRouteMap,
+  promptTemplateMap: AnyPromptTemplateMap,
   slug: string,
   cwd: string,
   hostId: string | null,
@@ -1107,9 +1241,7 @@ function specFrom(
     ...('effort' in body ? { effort: body.effort ?? null } : {}),
     skipPermissions: body.skipPermissions,
     autoSelectAgentModel: body.autoSelectAgentModel,
-    promptTemplate:
-      body.promptTemplate ??
-      (body.config.type === 'bamboo' ? DEFAULT_BAMBOO_PROMPT_TEMPLATE : DEFAULT_JIRA_PROMPT_TEMPLATE),
+    promptTemplate: body.promptTemplate ?? defaultPromptTemplateFor(body.config.type),
     conversationMode: body.conversationMode,
     overlapPolicy: body.overlapPolicy,
     directoryPolicy: body.directoryPolicy,
@@ -1127,6 +1259,24 @@ function specFrom(
       filter: body.config.filter,
       planMap: routeMap as BambooPlanMapEntry[],
       promptTemplateMap: promptTemplateMap as BambooPromptTemplateMapEntry[],
+    };
+  }
+  if (body.config.type === 'forgejo-actions') {
+    return {
+      ...common,
+      type: 'forgejo-actions',
+      filter: body.config.filter,
+      repoMap: routeMap as ForgejoRepoMapEntry[],
+      promptTemplateMap: promptTemplateMap as ForgejoActionsPromptTemplateMapEntry[],
+    };
+  }
+  if (body.config.type === 'forgejo-issue') {
+    return {
+      ...common,
+      type: 'forgejo-issue',
+      filter: body.config.filter,
+      repoMap: routeMap as ForgejoRepoMapEntry[],
+      promptTemplateMap: promptTemplateMap as ForgejoIssuePromptTemplateMapEntry[],
     };
   }
   return {

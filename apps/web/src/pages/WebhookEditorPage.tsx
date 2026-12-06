@@ -3,6 +3,9 @@ import type {
   AgentInfo,
   BambooWebhookFilter,
   CronWorktreeMode,
+  ForgejoActionsBuildState,
+  ForgejoActionsWebhookFilter,
+  ForgejoIssueWebhookFilter,
   JiraEpicOrchestrationConfig,
   JiraReviewLoopConfig,
   JiraWebhookFilter,
@@ -29,9 +32,15 @@ import {
   DEFAULT_BAMBOO_PROMPT_TEMPLATE,
   DEFAULT_ECHO_GRACE_SECONDS,
   DEFAULT_EPIC_LINK_FIELD_ID,
+  DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE,
+  DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE,
   DEFAULT_JIRA_PROMPT_TEMPLATE,
   DEFAULT_REVIEW_LOOP_MAX_ROUNDS,
   DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
+  FORGEJO_ACTIONS_PROMPT_TEMPLATES,
+  FORGEJO_ACTIONS_TEMPLATE_VARS,
+  FORGEJO_ISSUE_PROMPT_TEMPLATES,
+  FORGEJO_ISSUE_TEMPLATE_VARS,
   JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR,
   JIRA_PROMPT_TEMPLATE_EPIC_REVIEW,
   JIRA_PROMPT_TEMPLATE_ORCHESTRATOR,
@@ -42,6 +51,7 @@ import {
   MAX_REVIEW_LOOP_MAX_ROUNDS,
   WEBHOOK_SLUG_RE,
   epicOrchestrationActionBudget,
+  forgejoIssuePresetForLabel,
   inferModelFamily,
   jiraPresetForIssueType,
   parsePocketAgentId,
@@ -119,6 +129,28 @@ const BUILD_STATE_CHOICES: readonly ('Successful' | 'Failed' | 'Unknown')[] = [
   'Successful',
   'Unknown',
 ];
+
+/** Build states Forgejo Actions webhooks can report (default: Failed + Recovered). */
+const FORGEJO_BUILD_STATE_CHOICES: readonly ForgejoActionsBuildState[] = [
+  'Failed',
+  'Recovered',
+  'Successful',
+  'Cancelled',
+];
+
+/** Common Forgejo issue & comment events. */
+const FORGEJO_ISSUE_EVENT_CHOICES = [
+  { value: 'issues:opened', label: 'opened' },
+  { value: 'issues:edited', label: 'edited' },
+  { value: 'issues:labeled', label: 'labeled' },
+  { value: 'issues:assigned', label: 'assigned' },
+  { value: 'issues:reopened', label: 'reopened' },
+  { value: 'issues:closed', label: 'closed' },
+  { value: 'issue_comment:created', label: 'comment added' },
+  { value: 'issue_comment:edited', label: 'comment edited' },
+];
+
+const FORGEJO_ISSUE_STATE_CHOICES: readonly ('open' | 'closed')[] = ['open', 'closed'];
 
 /**
  * The recommended webhook body template for Bamboo's own admin UI — see
@@ -271,6 +303,34 @@ export function WebhookEditorPage({
   const [bambooPromptTemplateMap, setBambooPromptTemplateMap] = useState<
     { id: string; buildState: string; promptTemplate: string }[]
   >([]);
+
+  // ---- Forgejo Actions filter & template routing ------------------------------
+  const [forgejoRepositories, setForgejoRepositories] = useState('');
+  const [forgejoWorkflows, setForgejoWorkflows] = useState('');
+  const [forgejoBranches, setForgejoBranches] = useState('');
+  const [forgejoBuildStates, setForgejoBuildStates] = useState<ForgejoActionsBuildState[]>([
+    'Failed',
+    'Recovered',
+  ]);
+  const [forgejoExcludeActors, setForgejoExcludeActors] = useState('');
+  const [forgejoActionsPromptTemplateMap, setForgejoActionsPromptTemplateMap] = useState<
+    { id: string; buildState: string; promptTemplate: string }[]
+  >([]);
+
+  // ---- Forgejo Issue filter & template routing --------------------------------
+  const [forgejoIssueEvents, setForgejoIssueEvents] = useState<string[]>([
+    'issues:opened',
+    'issues:labeled',
+    'issue_comment:created',
+  ]);
+  const [forgejoIssueStates, setForgejoIssueStates] = useState<('open' | 'closed')[]>([]);
+  const [forgejoIncludePrComments, setForgejoIncludePrComments] = useState(false);
+  const [forgejoIssuePromptTemplateMap, setForgejoIssuePromptTemplateMap] = useState<
+    { id: string; label: string; promptTemplate: string }[]
+  >([]);
+
+  // ---- Per-repo routing (shared by forgejo-actions & forgejo-issue) -----------
+  const [repoMap, setRepoMap] = useState<MapRow<'repo'>[]>([]);
 
   // ---- Per-project routing ----------------------------------------------------
   // `id` is a client-only key for React's benefit; it never reaches the server.
@@ -444,6 +504,68 @@ export function WebhookEditorPage({
           (hook.config.promptTemplateMap ?? []).map((e) => ({
             id: crypto.randomUUID(),
             buildState: e.buildState,
+            promptTemplate: e.promptTemplate,
+          })),
+        );
+        setPromptTemplateMode(
+          (hook.config.promptTemplateMap ?? []).length > 0 ? 'by-issue-type' : 'single',
+        );
+        return;
+      }
+
+      if (hook.config.type === 'forgejo-actions') {
+        const f = hook.config.filter;
+        setForgejoRepositories((f.repositories ?? []).join(', '));
+        setForgejoWorkflows((f.workflows ?? []).join(', '));
+        setForgejoBranches((f.branches ?? []).join(', '));
+        setForgejoBuildStates(f.buildStates ?? []);
+        setForgejoExcludeActors((f.excludeActors ?? []).join(', '));
+        setRepoMap(
+          hook.config.repoMap.map((e) => ({
+            id: crypto.randomUUID(),
+            repo: e.repo,
+            cwd: e.cwd,
+            hostId: e.hostId,
+          })),
+        );
+        setDirectoryMode(hook.config.repoMap.length > 0 ? 'auto-map' : 'workspace');
+        setForgejoActionsPromptTemplateMap(
+          (hook.config.promptTemplateMap ?? []).map((e) => ({
+            id: crypto.randomUUID(),
+            buildState: e.buildState,
+            promptTemplate: e.promptTemplate,
+          })),
+        );
+        setPromptTemplateMode(
+          (hook.config.promptTemplateMap ?? []).length > 0 ? 'by-issue-type' : 'single',
+        );
+        return;
+      }
+
+      if (hook.config.type === 'forgejo-issue') {
+        const f = hook.config.filter;
+        setForgejoIssueEvents(f.events ?? []);
+        setForgejoRepositories((f.repositories ?? []).join(', '));
+        setAssignees((f.assignees ?? []).join(', '));
+        setLabels((f.labels ?? []).join(', '));
+        setLabelMode(f.labelMode ?? 'any');
+        setForgejoIssueStates(f.states ?? []);
+        setExcludeActors((f.excludeActors ?? []).join(', '));
+        setEchoGraceSeconds(f.echoGraceSeconds ?? DEFAULT_ECHO_GRACE_SECONDS);
+        setForgejoIncludePrComments(f.includePullRequestComments ?? false);
+        setRepoMap(
+          hook.config.repoMap.map((e) => ({
+            id: crypto.randomUUID(),
+            repo: e.repo,
+            cwd: e.cwd,
+            hostId: e.hostId,
+          })),
+        );
+        setDirectoryMode(hook.config.repoMap.length > 0 ? 'auto-map' : 'workspace');
+        setForgejoIssuePromptTemplateMap(
+          (hook.config.promptTemplateMap ?? []).map((e) => ({
+            id: crypto.randomUUID(),
+            label: e.label,
             promptTemplate: e.promptTemplate,
           })),
         );
@@ -707,6 +829,62 @@ export function WebhookEditorPage({
   /** Same footgun warning as `filterIsEmpty`, for a Bamboo webhook's filter. */
   const bambooFilterIsEmpty =
     Object.keys(bambooFilter).filter((k) => k !== 'excludeTriggerReasons').length === 0;
+
+  const forgejoActionsFilter = useMemo((): ForgejoActionsWebhookFilter => {
+    const f: ForgejoActionsWebhookFilter = {};
+    const repos = csvToList(forgejoRepositories);
+    if (repos.length > 0) f.repositories = repos;
+    const wfs = csvToList(forgejoWorkflows);
+    if (wfs.length > 0) f.workflows = wfs;
+    const brs = csvToList(forgejoBranches);
+    if (brs.length > 0) f.branches = brs;
+    if (forgejoBuildStates.length > 0) f.buildStates = forgejoBuildStates;
+    const ex = csvToList(forgejoExcludeActors);
+    if (ex.length > 0) f.excludeActors = ex;
+    return f;
+  }, [forgejoRepositories, forgejoWorkflows, forgejoBranches, forgejoBuildStates, forgejoExcludeActors]);
+
+  const forgejoActionsFilterIsEmpty =
+    Object.keys(forgejoActionsFilter).filter((k) => k !== 'excludeActors').length === 0;
+
+  const forgejoIssueFilter = useMemo((): ForgejoIssueWebhookFilter => {
+    const f: ForgejoIssueWebhookFilter = {};
+    if (forgejoIssueEvents.length > 0) f.events = forgejoIssueEvents;
+    const repos = csvToList(forgejoRepositories);
+    if (repos.length > 0) f.repositories = repos;
+    const asn = csvToList(assignees);
+    if (asn.length > 0) f.assignees = asn;
+    const lb = csvToList(labels);
+    if (lb.length > 0) {
+      f.labels = lb;
+      f.labelMode = labelMode;
+    }
+    if (forgejoIssueStates.length > 0) f.states = forgejoIssueStates;
+    const ex = csvToList(excludeActors);
+    if (ex.length > 0) {
+      f.excludeActors = ex;
+      if (echoGraceSeconds !== DEFAULT_ECHO_GRACE_SECONDS) {
+        f.echoGraceSeconds = echoGraceSeconds;
+      }
+    }
+    if (forgejoIncludePrComments) f.includePullRequestComments = true;
+    return f;
+  }, [
+    forgejoIssueEvents,
+    forgejoRepositories,
+    assignees,
+    labels,
+    labelMode,
+    forgejoIssueStates,
+    excludeActors,
+    echoGraceSeconds,
+    forgejoIncludePrComments,
+  ]);
+
+  const forgejoIssueFilterIsEmpty =
+    Object.keys(forgejoIssueFilter).filter(
+      (k) => k !== 'excludeActors' && k !== 'echoGraceSeconds' && k !== 'includePullRequestComments',
+    ).length === 0;
 
   const addProjectRoute = (): void => {
     // Blank, not the base `cwd`: a pre-filled row looks already-configured,
@@ -994,6 +1172,108 @@ export function WebhookEditorPage({
   const effectiveBambooPromptTemplateMap =
     promptTemplateMode === 'by-issue-type' ? cleanedBambooPromptTemplateMap : [];
 
+  // ---- Forgejo repo map & prompt template maps -------------------------------
+  const addRepoRoute = (): void => {
+    setRepoMap((prev) => [...prev, { id: crypto.randomUUID(), repo: '', cwd: '' }]);
+  };
+  const removeRepoRoute = (rowId: string): void => {
+    setRepoMap((prev) => prev.filter((r) => r.id !== rowId));
+  };
+  const updateRepoRoute = (rowId: string, patch: Partial<Omit<MapRow<'repo'>, 'id'>>): void => {
+    setRepoMap((prev) => prev.map((r) => (r.id === rowId ? { ...r, ...patch } : r)));
+  };
+  const cleanedRepoMap = useMemo(
+    () =>
+      repoMap
+        .map((r) => serializeMapRow(routing, 'repo', r.repo.trim().toLowerCase(), r.cwd.trim(), r.hostId))
+        .filter((r) => r.repo !== '' && r.cwd !== ''),
+    [repoMap, routing],
+  );
+  const repoMapDuplicate = useMemo(() => {
+    const seen = new Set<string>();
+    for (const r of cleanedRepoMap) {
+      if (seen.has(r.repo)) return r.repo;
+      seen.add(r.repo);
+    }
+    return null;
+  }, [cleanedRepoMap]);
+  const effectiveRepoMap = directoryMode === 'auto-map' ? cleanedRepoMap : [];
+
+  const addForgejoActionsPromptTemplateRoute = (): void => {
+    setForgejoActionsPromptTemplateMap((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), buildState: 'All states', promptTemplate: DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE },
+    ]);
+  };
+  const removeForgejoActionsPromptTemplateRoute = (rowId: string): void => {
+    setForgejoActionsPromptTemplateMap((prev) => prev.filter((r) => r.id !== rowId));
+  };
+  const updateForgejoActionsPromptTemplateRoute = (
+    rowId: string,
+    patch: Partial<{ buildState: string; promptTemplate: string }>,
+  ): void => {
+    setForgejoActionsPromptTemplateMap((prev) =>
+      prev.map((r) => (r.id === rowId ? { ...r, ...patch } : r)),
+    );
+  };
+  const cleanedForgejoActionsPromptTemplateMap = useMemo(
+    () =>
+      forgejoActionsPromptTemplateMap
+        .map((r) => ({ buildState: r.buildState.trim(), promptTemplate: r.promptTemplate.trim() }))
+        .filter((r) => r.buildState !== '' && r.promptTemplate !== ''),
+    [forgejoActionsPromptTemplateMap],
+  );
+  const forgejoActionsPromptTemplateMapDuplicate = useMemo(() => {
+    const seen = new Set<string>();
+    for (const r of cleanedForgejoActionsPromptTemplateMap) {
+      const key = r.buildState.toLowerCase();
+      if (seen.has(key)) return r.buildState;
+      seen.add(key);
+    }
+    return null;
+  }, [cleanedForgejoActionsPromptTemplateMap]);
+  const effectiveForgejoActionsPromptTemplateMap =
+    promptTemplateMode === 'by-issue-type' ? cleanedForgejoActionsPromptTemplateMap : [];
+
+  const addForgejoIssuePromptTemplateRoute = (): void => {
+    setForgejoIssuePromptTemplateMap((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), label: 'All labels', promptTemplate: DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE },
+    ]);
+  };
+  const removeForgejoIssuePromptTemplateRoute = (rowId: string): void => {
+    setForgejoIssuePromptTemplateMap((prev) => prev.filter((r) => r.id !== rowId));
+  };
+  const updateForgejoIssuePromptTemplateRoute = (
+    rowId: string,
+    patch: Partial<{ label: string; promptTemplate: string }>,
+  ): void => {
+    setForgejoIssuePromptTemplateMap((prev) =>
+      prev.map((r) => (r.id === rowId ? { ...r, ...patch } : r)),
+    );
+  };
+  const cleanedForgejoIssuePromptTemplateMap = useMemo(
+    () =>
+      forgejoIssuePromptTemplateMap
+        .map((r) => ({ label: r.label.trim(), promptTemplate: r.promptTemplate.trim() }))
+        .filter((r) => r.label !== '' && r.promptTemplate !== ''),
+    [forgejoIssuePromptTemplateMap],
+  );
+  const forgejoIssuePromptTemplateMapDuplicate = useMemo(() => {
+    const seen = new Set<string>();
+    for (const r of cleanedForgejoIssuePromptTemplateMap) {
+      const key = r.label.toLowerCase();
+      if (seen.has(key)) return r.label;
+      seen.add(key);
+    }
+    return null;
+  }, [cleanedForgejoIssuePromptTemplateMap]);
+  const effectiveForgejoIssuePromptTemplateMap =
+    promptTemplateMode === 'by-issue-type' ? cleanedForgejoIssuePromptTemplateMap : [];
+
+  const isForgejoType = type === 'forgejo-actions' || type === 'forgejo-issue';
+  const activeRouteMap = type === 'bamboo' ? planMap : isForgejoType ? repoMap : projectMap;
+
   // ---- PA-171: remote targets ------------------------------------------------
   /**
    * Empty unless this host's routing is configured (or a saved row already
@@ -1004,9 +1284,9 @@ export function WebhookEditorPage({
     () =>
       routingHostOptions(routing, [
         hostId,
-        ...(type === 'bamboo' ? planMap : projectMap).map((r) => r.hostId),
+        ...activeRouteMap.map((r) => r.hostId),
       ]),
-    [routing, hostId, type, planMap, projectMap],
+    [routing, hostId, activeRouteMap],
   );
   const showHostPicker = hostOptions.length > 0;
   const hostSelectOptions = useMemo(
@@ -1019,7 +1299,7 @@ export function WebhookEditorPage({
     routing,
     directoryMode,
     hostId,
-    type === 'bamboo' ? planMap : projectMap,
+    activeRouteMap,
   );
   const remoteLines = remoteDisclosure(
     remoteTargets.map(hostLabel),
@@ -1072,31 +1352,58 @@ export function WebhookEditorPage({
       return;
     }
     if (directoryMode === 'auto-map') {
-      const dup = type === 'bamboo' ? planMapDuplicate : projectMapDuplicate;
+      const dup =
+        type === 'bamboo' ? planMapDuplicate : isForgejoType ? repoMapDuplicate : projectMapDuplicate;
       if (dup !== null) {
-        const msg = `${type === 'bamboo' ? 'Plan' : 'Project'} "${dup}" is mapped more than once.`;
+        const noun = type === 'bamboo' ? 'Plan' : isForgejoType ? 'Repository' : 'Project';
+        const msg = `${noun} "${dup}" is mapped more than once.`;
         setError(msg);
         setSaveStatus({ type: 'error', message: msg });
         return;
       }
-      const empty = type === 'bamboo' ? cleanedPlanMap.length === 0 : cleanedProjectMap.length === 0;
+      const empty =
+        type === 'bamboo'
+          ? cleanedPlanMap.length === 0
+          : isForgejoType
+            ? cleanedRepoMap.length === 0
+            : cleanedProjectMap.length === 0;
       if (empty) {
-        const msg = `Add at least one ${type === 'bamboo' ? 'plan' : 'project'} mapping, or switch to Workspace mode.`;
+        const noun = type === 'bamboo' ? 'plan' : isForgejoType ? 'repository' : 'project';
+        const msg = `Add at least one ${noun} mapping, or switch to Workspace mode.`;
         setError(msg);
         setSaveStatus({ type: 'error', message: msg });
         return;
       }
     }
     if (promptTemplateMode === 'by-issue-type') {
-      const dup = type === 'bamboo' ? bambooPromptTemplateMapDuplicate : promptTemplateMapDuplicate;
+      const dup =
+        type === 'bamboo'
+          ? bambooPromptTemplateMapDuplicate
+          : type === 'forgejo-actions'
+            ? forgejoActionsPromptTemplateMapDuplicate
+            : type === 'forgejo-issue'
+              ? forgejoIssuePromptTemplateMapDuplicate
+              : promptTemplateMapDuplicate;
       if (dup !== null) {
-        const msg = `${type === 'bamboo' ? 'Build state' : 'Issue type'} "${dup}" is mapped more than once.`;
+        const noun =
+          type === 'bamboo' || type === 'forgejo-actions'
+            ? 'Build state'
+            : type === 'forgejo-issue'
+              ? 'Label'
+              : 'Issue type';
+        const msg = `${noun} "${dup}" is mapped more than once.`;
         setError(msg);
         setSaveStatus({ type: 'error', message: msg });
         return;
       }
       const empty =
-        type === 'bamboo' ? cleanedBambooPromptTemplateMap.length === 0 : cleanedPromptTemplateMap.length === 0;
+        type === 'bamboo'
+          ? cleanedBambooPromptTemplateMap.length === 0
+          : type === 'forgejo-actions'
+            ? cleanedForgejoActionsPromptTemplateMap.length === 0
+            : type === 'forgejo-issue'
+              ? cleanedForgejoIssuePromptTemplateMap.length === 0
+              : cleanedPromptTemplateMap.length === 0;
       if (empty) {
         const msg = 'Add at least one prompt template mapping, or switch to Single template mode.';
         setError(msg);
@@ -1115,8 +1422,17 @@ export function WebhookEditorPage({
       const remoteRows: { label: string; cwd: string }[] = [];
       if (topIsRemote && directoryMode === 'workspace') remoteRows.push({ label: 'The project directory', cwd });
       if (directoryMode === 'auto-map') {
-        for (const r of type === 'bamboo' ? cleanedPlanMap : cleanedProjectMap) {
-          if (r.hostId) remoteRows.push({ label: 'planKey' in r ? r.planKey : r.projectKey, cwd: r.cwd });
+        const cleaned =
+          type === 'bamboo'
+            ? cleanedPlanMap
+            : isForgejoType
+              ? cleanedRepoMap
+              : cleanedProjectMap;
+        for (const r of cleaned) {
+          if (r.hostId) {
+            const label = 'planKey' in r ? r.planKey : 'repo' in r ? r.repo : r.projectKey;
+            remoteRows.push({ label, cwd: r.cwd });
+          }
         }
       }
       for (const r of remoteRows) {
@@ -1143,16 +1459,30 @@ export function WebhookEditorPage({
               planMap: effectivePlanMap,
               promptTemplateMap: effectiveBambooPromptTemplateMap,
             }
-          : {
-              type: 'jira' as const,
-              filter,
-              projectMap: effectiveProjectMap,
-              promptTemplateMap: effectivePromptTemplateMap,
-              ...(reviewLoopEnabled || hadSavedReviewLoop ? { reviewLoop: buildReviewLoopPayload() } : {}),
-              ...(epicOrchEnabled || hadSavedEpicOrch
-                ? { epicOrchestration: buildEpicOrchestrationPayload() }
-                : {}),
-            },
+          : type === 'forgejo-actions'
+            ? {
+                type: 'forgejo-actions' as const,
+                filter: forgejoActionsFilter,
+                repoMap: effectiveRepoMap,
+                promptTemplateMap: effectiveForgejoActionsPromptTemplateMap,
+              }
+            : type === 'forgejo-issue'
+              ? {
+                  type: 'forgejo-issue' as const,
+                  filter: forgejoIssueFilter,
+                  repoMap: effectiveRepoMap,
+                  promptTemplateMap: effectiveForgejoIssuePromptTemplateMap,
+                }
+              : {
+                  type: 'jira' as const,
+                  filter,
+                  projectMap: effectiveProjectMap,
+                  promptTemplateMap: effectivePromptTemplateMap,
+                  ...(reviewLoopEnabled || hadSavedReviewLoop ? { reviewLoop: buildReviewLoopPayload() } : {}),
+                  ...(epicOrchEnabled || hadSavedEpicOrch
+                    ? { epicOrchestration: buildEpicOrchestrationPayload() }
+                    : {}),
+                },
       authMode,
       cwd: topIsRemote ? cwd.trim() : cwd,
       // PA-171: `null` rather than omitted, so moving the target back to this
@@ -1307,6 +1637,19 @@ export function WebhookEditorPage({
           })),
         );
         if (res.webhook.config.planMap.length > 0) setDirectoryMode('auto-map');
+      } else if (
+        res.webhook.config.type === 'forgejo-actions' ||
+        res.webhook.config.type === 'forgejo-issue'
+      ) {
+        setRepoMap(
+          res.webhook.config.repoMap.map((e) => ({
+            id: crypto.randomUUID(),
+            repo: e.repo,
+            cwd: e.cwd,
+            hostId: e.hostId,
+          })),
+        );
+        if (res.webhook.config.repoMap.length > 0) setDirectoryMode('auto-map');
       } else {
         setProjectMap(
           res.webhook.config.projectMap.map((e) => ({
@@ -1483,18 +1826,32 @@ export function WebhookEditorPage({
                 planMap: effectivePlanMap,
                 promptTemplateMap: effectiveBambooPromptTemplateMap,
               }
-            : {
-                type: 'jira' as const,
-                filter,
-                projectMap: effectiveProjectMap,
-                promptTemplateMap: effectivePromptTemplateMap,
-                ...(reviewLoopEnabled || hadSavedReviewLoop
-                  ? { reviewLoop: buildReviewLoopPayload() }
-                  : {}),
-                ...(epicOrchEnabled || hadSavedEpicOrch
-                  ? { epicOrchestration: buildEpicOrchestrationPayload() }
-                  : {}),
-              },
+            : type === 'forgejo-actions'
+              ? {
+                  type: 'forgejo-actions' as const,
+                  filter: forgejoActionsFilter,
+                  repoMap: effectiveRepoMap,
+                  promptTemplateMap: effectiveForgejoActionsPromptTemplateMap,
+                }
+              : type === 'forgejo-issue'
+                ? {
+                    type: 'forgejo-issue' as const,
+                    filter: forgejoIssueFilter,
+                    repoMap: effectiveRepoMap,
+                    promptTemplateMap: effectiveForgejoIssuePromptTemplateMap,
+                  }
+                : {
+                    type: 'jira' as const,
+                    filter,
+                    projectMap: effectiveProjectMap,
+                    promptTemplateMap: effectivePromptTemplateMap,
+                    ...(reviewLoopEnabled || hadSavedReviewLoop
+                      ? { reviewLoop: buildReviewLoopPayload() }
+                      : {}),
+                    ...(epicOrchEnabled || hadSavedEpicOrch
+                      ? { epicOrchestration: buildEpicOrchestrationPayload() }
+                      : {}),
+                  },
         authMode,
         cwd,
         agent,
@@ -1541,6 +1898,52 @@ export function WebhookEditorPage({
           if (imported.config.promptTemplateMap && imported.config.promptTemplateMap.length > 0) {
             setPromptTemplateMode('by-issue-type');
             setBambooPromptTemplateMap(imported.config.promptTemplateMap.map((m) => ({ id: crypto.randomUUID(), ...m })));
+          } else {
+            setPromptTemplateMode('single');
+          }
+        } else if (imported.config.type === 'forgejo-actions') {
+          setType('forgejo-actions');
+          if (imported.config.filter?.repositories) setForgejoRepositories(imported.config.filter.repositories.join(', '));
+          if (imported.config.filter?.workflows) setForgejoWorkflows(imported.config.filter.workflows.join(', '));
+          if (imported.config.filter?.branches) setForgejoBranches(imported.config.filter.branches.join(', '));
+          if (imported.config.filter?.buildStates) setForgejoBuildStates(imported.config.filter.buildStates);
+          if (imported.config.filter?.excludeActors) setForgejoExcludeActors(imported.config.filter.excludeActors.join(', '));
+          if (imported.config.repoMap && imported.config.repoMap.length > 0) {
+            setDirectoryMode('auto-map');
+            setRepoMap(imported.config.repoMap.map((m) => ({ id: crypto.randomUUID(), ...m })));
+          } else {
+            setDirectoryMode('workspace');
+          }
+          if (imported.config.promptTemplateMap && imported.config.promptTemplateMap.length > 0) {
+            setPromptTemplateMode('by-issue-type');
+            setForgejoActionsPromptTemplateMap(
+              imported.config.promptTemplateMap.map((m) => ({ id: crypto.randomUUID(), ...m })),
+            );
+          } else {
+            setPromptTemplateMode('single');
+          }
+        } else if (imported.config.type === 'forgejo-issue') {
+          setType('forgejo-issue');
+          if (imported.config.filter?.events) setForgejoIssueEvents(imported.config.filter.events);
+          if (imported.config.filter?.repositories) setForgejoRepositories(imported.config.filter.repositories.join(', '));
+          if (imported.config.filter?.assignees) setAssignees(imported.config.filter.assignees.join(', '));
+          if (imported.config.filter?.labels) setLabels(imported.config.filter.labels.join(', '));
+          if (imported.config.filter?.labelMode) setLabelMode(imported.config.filter.labelMode);
+          if (imported.config.filter?.states) setForgejoIssueStates(imported.config.filter.states);
+          if (imported.config.filter?.excludeActors) setExcludeActors(imported.config.filter.excludeActors.join(', '));
+          setEchoGraceSeconds(imported.config.filter?.echoGraceSeconds ?? DEFAULT_ECHO_GRACE_SECONDS);
+          setForgejoIncludePrComments(imported.config.filter?.includePullRequestComments ?? false);
+          if (imported.config.repoMap && imported.config.repoMap.length > 0) {
+            setDirectoryMode('auto-map');
+            setRepoMap(imported.config.repoMap.map((m) => ({ id: crypto.randomUUID(), ...m })));
+          } else {
+            setDirectoryMode('workspace');
+          }
+          if (imported.config.promptTemplateMap && imported.config.promptTemplateMap.length > 0) {
+            setPromptTemplateMode('by-issue-type');
+            setForgejoIssuePromptTemplateMap(
+              imported.config.promptTemplateMap.map((m) => ({ id: crypto.randomUUID(), ...m })),
+            );
           } else {
             setPromptTemplateMode('single');
           }
@@ -1720,18 +2123,30 @@ export function WebhookEditorPage({
             options={[
               { value: 'jira', label: 'Jira issue events' },
               { value: 'bamboo', label: 'Bamboo build events' },
+              { value: 'forgejo-actions', label: 'Forgejo build events (Actions)' },
+              { value: 'forgejo-issue', label: 'Forgejo issue events' },
             ]}
             help={!isNew ? 'Cannot be changed once a webhook is created.' : undefined}
             onChange={(v) => {
               const next = v as WebhookType;
               setType(next);
+              const defaultTemplates = new Set([
+                DEFAULT_JIRA_PROMPT_TEMPLATE,
+                DEFAULT_BAMBOO_PROMPT_TEMPLATE,
+                DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE,
+                DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE,
+              ]);
               // Swap the still-untouched default template to the new type's own —
               // but leave anything the operator actually typed alone.
               setPromptTemplate((prev) =>
-                prev === DEFAULT_JIRA_PROMPT_TEMPLATE || prev === DEFAULT_BAMBOO_PROMPT_TEMPLATE
+                defaultTemplates.has(prev)
                   ? next === 'bamboo'
                     ? DEFAULT_BAMBOO_PROMPT_TEMPLATE
-                    : DEFAULT_JIRA_PROMPT_TEMPLATE
+                    : next === 'forgejo-actions'
+                      ? DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE
+                      : next === 'forgejo-issue'
+                        ? DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE
+                        : DEFAULT_JIRA_PROMPT_TEMPLATE
                   : prev,
               );
               // Bamboo cannot compute a request signature — only bearer works.
@@ -1754,12 +2169,14 @@ export function WebhookEditorPage({
               type === 'bamboo'
                 ? 'Bamboo can only send a static custom header, not a computed signature — bearer is the only option that can work.'
                 : authMode === 'hmac'
-                  ? 'Jira signs each request with the secret. Only a sender holding the secret can produce a valid body.'
+                  ? isForgejoType
+                    ? 'Forgejo signs each request with the secret (X-Forgejo-Signature / X-Hub-Signature-256). Only a sender holding the secret can produce a valid body.'
+                    : 'Jira signs each request with the secret. Only a sender holding the secret can produce a valid body.'
                   : 'A token in a header. It proves who sent the request but nothing about the payload, and it lands in every proxy log along the way.'
             }
             onChange={(v) => setAuthMode(v as 'hmac' | 'bearer')}
           />
-          {authMode === 'bearer' && type === 'jira' && (
+          {authMode === 'bearer' && type !== 'bamboo' && (
             <div className="warn-callout" role="alert">
               A bearer token authenticates nothing about the body: anyone holding it can send any
               payload at all. Prefer a signature unless the sender cannot produce one.
@@ -1841,6 +2258,46 @@ export function WebhookEditorPage({
                 </div>
               </div>
             )}
+            {type === 'forgejo-actions' && (
+              <div className="settings-row settings-row-stacked">
+                <div className="settings-row-info">
+                  <label className="settings-row-label">Set this up in Forgejo (15.0+)</label>
+                  <p className="transport-hint">
+                    In your Forgejo repository or organization go to{' '}
+                    <strong>Settings → Webhooks → Add Webhook → Forgejo</strong>:
+                    set <strong>Target URL</strong> to the URL above,{' '}
+                    <strong>HTTP Method</strong> to <code>POST</code>,{' '}
+                    <strong>POST Content Type</strong> to <code>application/json</code>,{' '}
+                    {authMode === 'hmac'
+                      ? 'paste the Secret above into the Secret field (Forgejo signs with X-Forgejo-Signature / X-Hub-Signature-256), '
+                      : 'set Authorization Header to Bearer <token>, '}
+                    and under <strong>Trigger On → Custom Events</strong> enable{' '}
+                    <strong>Action run failure</strong> and <strong>Action run recover</strong>{' '}
+                    (first success after failure).
+                  </p>
+                </div>
+              </div>
+            )}
+            {type === 'forgejo-issue' && (
+              <div className="settings-row settings-row-stacked">
+                <div className="settings-row-info">
+                  <label className="settings-row-label">Set this up in Forgejo (15.0+)</label>
+                  <p className="transport-hint">
+                    In your Forgejo repository or organization go to{' '}
+                    <strong>Settings → Webhooks → Add Webhook → Forgejo</strong>:
+                    set <strong>Target URL</strong> to the URL above,{' '}
+                    <strong>HTTP Method</strong> to <code>POST</code>,{' '}
+                    <strong>POST Content Type</strong> to <code>application/json</code>,{' '}
+                    {authMode === 'hmac'
+                      ? 'paste the Secret above into the Secret field (Forgejo signs with X-Forgejo-Signature / X-Hub-Signature-256), '
+                      : 'set Authorization Header to Bearer <token>, '}
+                    and under <strong>Trigger On → Custom Events</strong> enable{' '}
+                    <strong>Issues</strong>, <strong>Issue Assign</strong>,{' '}
+                    <strong>Issue Label</strong>, and <strong>Issue Comment</strong>.
+                  </p>
+                </div>
+              </div>
+            )}
           </SectionCard>
         </div>
       )}
@@ -1913,6 +2370,225 @@ export function WebhookEditorPage({
                 <div className="warn-callout" role="alert">
                   Nothing is filtered. This will start an agent for every build event on every plan
                   Bamboo sends to this webhook.
+                </div>
+              )}
+            </>
+          ) : type === 'forgejo-actions' ? (
+            <>
+              <TextRow
+                label="Repositories"
+                value={forgejoRepositories}
+                busy={busy}
+                mono
+                placeholder="owner/repo"
+                help="Comma-separated Forgejo repositories (owner/repo). Empty matches every repository."
+                onChange={setForgejoRepositories}
+              />
+              <div className="settings-row settings-row-stacked">
+                <div className="settings-row-info">
+                  <label className="settings-row-label">Build state</label>
+                  <p className="transport-hint">
+                    Default: Failed and Recovered (first success after failure, from Forgejo&rsquo;s
+                    native action_run_failure and action_run_recover events).
+                  </p>
+                </div>
+                <div className="toggle-chip-group">
+                  {FORGEJO_BUILD_STATE_CHOICES.map((s) => {
+                    const on = forgejoBuildStates.includes(s);
+                    return (
+                      <button
+                        key={s}
+                        type="button"
+                        className={`toggle-chip${on ? ' active' : ''}`}
+                        disabled={busy}
+                        aria-pressed={on}
+                        onClick={() =>
+                          setForgejoBuildStates((prev) =>
+                            on ? prev.filter((v) => v !== s) : [...prev, s],
+                          )
+                        }
+                      >
+                        {s === 'Recovered' ? 'Recovered (first success)' : s}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <TextRow
+                label="Workflows"
+                value={forgejoWorkflows}
+                busy={busy}
+                mono
+                placeholder="build-image.yml, ci.yml"
+                help="Comma-separated workflow filenames/IDs. Empty matches every workflow."
+                onChange={setForgejoWorkflows}
+              />
+              <TextRow
+                label="Branches"
+                value={forgejoBranches}
+                busy={busy}
+                mono
+                placeholder="main, master"
+                help="Comma-separated branch names. Empty matches every branch."
+                onChange={setForgejoBranches}
+              />
+              <TextRow
+                label="Ignore actors"
+                value={forgejoExcludeActors}
+                busy={busy}
+                placeholder="bot-user"
+                help="Optional comma-separated usernames/names to ignore."
+                onChange={setForgejoExcludeActors}
+              />
+              {forgejoActionsFilterIsEmpty && (
+                <div className="warn-callout" role="alert">
+                  Nothing is filtered. This will start an agent for every Forgejo Actions run event
+                  sent to this webhook.
+                </div>
+              )}
+            </>
+          ) : type === 'forgejo-issue' ? (
+            <>
+              <div className="settings-row settings-row-stacked">
+                <div className="settings-row-info">
+                  <label className="settings-row-label">Events</label>
+                  <p className="transport-hint">
+                    Toggle which Forgejo issue and comment events trigger this webhook. Empty matches
+                    every issue event.
+                  </p>
+                </div>
+                <div className="toggle-chip-group">
+                  {FORGEJO_ISSUE_EVENT_CHOICES.map((ev) => {
+                    const on = forgejoIssueEvents.includes(ev.value);
+                    return (
+                      <button
+                        key={ev.value}
+                        type="button"
+                        className={`toggle-chip${on ? ' active' : ''}`}
+                        disabled={busy}
+                        aria-pressed={on}
+                        onClick={() =>
+                          setForgejoIssueEvents((prev) =>
+                            on ? prev.filter((v) => v !== ev.value) : [...prev, ev.value],
+                          )
+                        }
+                      >
+                        {ev.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <TextRow
+                label="Repositories"
+                value={forgejoRepositories}
+                busy={busy}
+                mono
+                placeholder="owner/repo"
+                help="Comma-separated Forgejo repositories (owner/repo). Empty matches every repository."
+                onChange={setForgejoRepositories}
+              />
+              <div className="settings-row settings-row-stacked">
+                <div className="settings-row-info">
+                  <label className="settings-row-label">Issue state</label>
+                  <p className="transport-hint">Leave unselected to match both open and closed issues.</p>
+                </div>
+                <div className="toggle-chip-group">
+                  {FORGEJO_ISSUE_STATE_CHOICES.map((s) => {
+                    const on = forgejoIssueStates.includes(s);
+                    return (
+                      <button
+                        key={s}
+                        type="button"
+                        className={`toggle-chip${on ? ' active' : ''}`}
+                        disabled={busy}
+                        aria-pressed={on}
+                        onClick={() =>
+                          setForgejoIssueStates((prev) =>
+                            on ? prev.filter((v) => v !== s) : [...prev, s],
+                          )
+                        }
+                      >
+                        {s}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <TextRow
+                label="Assignees"
+                value={assignees}
+                busy={busy}
+                placeholder="bamboozen"
+                help="Comma-separated Forgejo usernames or display names. Empty matches any assignee (including unassigned)."
+                onChange={setAssignees}
+              />
+              <TextRow
+                label="Required labels"
+                value={labels}
+                busy={busy}
+                placeholder="agent-ready"
+                help="Comma-separated labels. The primary control on who can trigger an agent."
+                onChange={setLabels}
+              />
+              {csvToList(labels).length > 1 && (
+                <SelectRowNative
+                  busy={busy}
+                  label="Label match"
+                  value={labelMode}
+                  options={[
+                    { value: 'any', label: 'Any of those labels' },
+                    { value: 'all', label: 'All of those labels' },
+                  ]}
+                  onChange={(v) => setLabelMode(v as 'any' | 'all')}
+                />
+              )}
+              <TextRow
+                label="Suppress echoes from"
+                value={excludeActors}
+                busy={busy}
+                placeholder="bamboozen"
+                help="Comma-separated agent/bot usernames or display names whose self-echoes are dropped while a run for the same issue is open or recently settled."
+                onChange={setExcludeActors}
+              />
+              {csvToList(excludeActors).length > 0 && (
+                <NumberRow
+                  label="Echo grace window (seconds)"
+                  value={echoGraceSeconds}
+                  min={0}
+                  max={MAX_ECHO_GRACE_SECONDS}
+                  busy={busy}
+                  help="How long after a run settles that events from those actors on the same issue are still suppressed as echoes."
+                  onChange={setEchoGraceSeconds}
+                />
+              )}
+              <div className="settings-row">
+                <div className="settings-row-main">
+                  <div className="settings-row-info">
+                    <label className="settings-row-label">Include pull request comments</label>
+                    <p className="transport-hint">
+                      Forgejo fires issue_comment for PR conversations too. Off by default so only
+                      issues trigger this webhook.
+                    </p>
+                  </div>
+                  <div className="settings-row-control">
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={forgejoIncludePrComments}
+                        disabled={busy}
+                        onChange={(e) => setForgejoIncludePrComments(e.target.checked)}
+                        aria-label="Include pull request comments"
+                      />
+                      <span className="switch-track" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+              {forgejoIssueFilterIsEmpty && (
+                <div className="warn-callout" role="alert">
+                  Nothing is filtered. This will start an agent for every Forgejo issue event sent
+                  to this webhook.
                 </div>
               )}
             </>
@@ -2073,15 +2749,22 @@ export function WebhookEditorPage({
               { value: 'single', label: 'Single prompt template' },
               {
                 value: 'by-issue-type',
-                label: type === 'bamboo' ? 'Auto pick by build state' : 'Auto pick by Jira issue type',
+                label:
+                  type === 'bamboo' || type === 'forgejo-actions'
+                    ? 'Auto pick by build state'
+                    : type === 'forgejo-issue'
+                      ? 'Auto pick by issue label'
+                      : 'Auto pick by Jira issue type',
               },
             ]}
             help={
               promptTemplateMode === 'single'
                 ? 'Every delivery uses the single template configured below.'
-                : type === 'bamboo'
+                : type === 'bamboo' || type === 'forgejo-actions'
                   ? 'Routes prompt templates by build state (or "All states" fallback).'
-                  : 'Routes prompt templates by Jira issue type (or "All type" fallback).'
+                  : type === 'forgejo-issue'
+                    ? 'Routes prompt templates by Forgejo issue label (or "All labels" fallback).'
+                    : 'Routes prompt templates by Jira issue type (or "All type" fallback).'
             }
             onChange={(v) => setPromptTemplateMode(v as 'single' | 'by-issue-type')}
           />
@@ -2103,6 +2786,68 @@ export function WebhookEditorPage({
                   }
                   onChange={(val) => {
                     const found = BAMBOO_PROMPT_TEMPLATES.find((p) => p.id === val);
+                    if (found) setPromptTemplate(found.template);
+                  }}
+                />
+                <TextRow
+                  label="Prompt template"
+                  value={promptTemplate}
+                  busy={busy}
+                  multiline
+                  rows={10}
+                  onChange={setPromptTemplate}
+                />
+              </>
+            ) : type === 'forgejo-actions' ? (
+              <>
+                <SelectRowNative
+                  busy={busy}
+                  label="Template preset"
+                  value={
+                    FORGEJO_ACTIONS_PROMPT_TEMPLATES.find((p) => p.template === promptTemplate)?.id ??
+                    'custom'
+                  }
+                  options={[
+                    ...FORGEJO_ACTIONS_PROMPT_TEMPLATES.map((p) => ({ value: p.id, label: p.name })),
+                    { value: 'custom', label: 'Custom prompt template' },
+                  ]}
+                  help={
+                    FORGEJO_ACTIONS_PROMPT_TEMPLATES.find((p) => p.template === promptTemplate)
+                      ?.description ?? 'Custom prompt instructions for the agent.'
+                  }
+                  onChange={(val) => {
+                    const found = FORGEJO_ACTIONS_PROMPT_TEMPLATES.find((p) => p.id === val);
+                    if (found) setPromptTemplate(found.template);
+                  }}
+                />
+                <TextRow
+                  label="Prompt template"
+                  value={promptTemplate}
+                  busy={busy}
+                  multiline
+                  rows={10}
+                  onChange={setPromptTemplate}
+                />
+              </>
+            ) : type === 'forgejo-issue' ? (
+              <>
+                <SelectRowNative
+                  busy={busy}
+                  label="Template preset"
+                  value={
+                    FORGEJO_ISSUE_PROMPT_TEMPLATES.find((p) => p.template === promptTemplate)?.id ??
+                    'custom'
+                  }
+                  options={[
+                    ...FORGEJO_ISSUE_PROMPT_TEMPLATES.map((p) => ({ value: p.id, label: p.name })),
+                    { value: 'custom', label: 'Custom prompt template' },
+                  ]}
+                  help={
+                    FORGEJO_ISSUE_PROMPT_TEMPLATES.find((p) => p.template === promptTemplate)
+                      ?.description ?? 'Custom prompt instructions for the agent.'
+                  }
+                  onChange={(val) => {
+                    const found = FORGEJO_ISSUE_PROMPT_TEMPLATES.find((p) => p.id === val);
                     if (found) setPromptTemplate(found.template);
                   }}
                 />
@@ -2225,6 +2970,201 @@ export function WebhookEditorPage({
               {bambooPromptTemplateMapDuplicate !== null && (
                 <div className="warn-callout" role="alert">
                   Build state &quot;{bambooPromptTemplateMapDuplicate}&quot; is mapped more than once.
+                </div>
+              )}
+            </div>
+          ) : type === 'forgejo-actions' ? (
+            <div className="settings-row settings-row-stacked">
+              <div className="settings-row-info">
+                <label className="settings-row-label">Build state template rules</label>
+                <p className="transport-hint">
+                  Incoming deliveries match build-state rules from top to bottom. Use &ldquo;All
+                  states&rdquo; as the fallback template.
+                </p>
+              </div>
+              {forgejoActionsPromptTemplateMap.length === 0 && (
+                <p className="transport-hint">
+                  No build-state prompt templates configured yet. Add at least one rule.
+                </p>
+              )}
+              {forgejoActionsPromptTemplateMap.map((row) => (
+                <div key={row.id} className="prompt-map-card">
+                  <div className="prompt-map-header">
+                    <select
+                      className="settings-select prompt-map-type-select"
+                      value={row.buildState}
+                      disabled={busy}
+                      aria-label="Build state selector"
+                      onChange={(e) =>
+                        updateForgejoActionsPromptTemplateRoute(row.id, { buildState: e.target.value })
+                      }
+                    >
+                      <option value="All states">All states (Fallback)</option>
+                      <option value="Failed">Failed</option>
+                      <option value="Recovered">Recovered (first success)</option>
+                      <option value="Successful">Successful</option>
+                      <option value="Cancelled">Cancelled</option>
+                    </select>
+                    <select
+                      className="settings-select prompt-map-preset-select"
+                      value={
+                        FORGEJO_ACTIONS_PROMPT_TEMPLATES.find((p) => p.template === row.promptTemplate)
+                          ?.id ?? 'custom'
+                      }
+                      disabled={busy}
+                      aria-label="Prompt template preset"
+                      onChange={(e) => {
+                        const preset = FORGEJO_ACTIONS_PROMPT_TEMPLATES.find(
+                          (p) => p.id === e.target.value,
+                        );
+                        if (preset) {
+                          updateForgejoActionsPromptTemplateRoute(row.id, {
+                            promptTemplate: preset.template,
+                          });
+                        }
+                      }}
+                    >
+                      {FORGEJO_ACTIONS_PROMPT_TEMPLATES.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                      <option value="custom">Custom template</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="round-btn prompt-map-remove"
+                      disabled={busy}
+                      aria-label={`Remove mapping for ${row.buildState || 'blank'}`}
+                      onClick={() => removeForgejoActionsPromptTemplateRoute(row.id)}
+                    >
+                      <Icon name="close" size={16} />
+                    </button>
+                  </div>
+                  <textarea
+                    className="settings-input settings-textarea prompt-map-textarea"
+                    rows={6}
+                    value={row.promptTemplate}
+                    disabled={busy}
+                    placeholder="Enter prompt template for this build state..."
+                    aria-label={`Prompt template for ${row.buildState || 'build state'}`}
+                    onChange={(e) =>
+                      updateForgejoActionsPromptTemplateRoute(row.id, {
+                        promptTemplate: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+              ))}
+              <button type="button" disabled={busy} onClick={addForgejoActionsPromptTemplateRoute}>
+                <Icon name="plus" size={16} />
+                Add build state template
+              </button>
+              {forgejoActionsPromptTemplateMapDuplicate !== null && (
+                <div className="warn-callout" role="alert">
+                  Build state &quot;{forgejoActionsPromptTemplateMapDuplicate}&quot; is mapped more
+                  than once.
+                </div>
+              )}
+            </div>
+          ) : type === 'forgejo-issue' ? (
+            <div className="settings-row settings-row-stacked">
+              <div className="settings-row-info">
+                <label className="settings-row-label">Label template rules</label>
+                <p className="transport-hint">
+                  Incoming issues match label rules from top to bottom. Use &ldquo;All labels&rdquo;
+                  as the fallback template.
+                </p>
+              </div>
+              {forgejoIssuePromptTemplateMap.length === 0 && (
+                <p className="transport-hint">
+                  No label prompt templates configured yet. Add at least one rule.
+                </p>
+              )}
+              {forgejoIssuePromptTemplateMap.map((row) => {
+                const matchedPreset = FORGEJO_ISSUE_PROMPT_TEMPLATES.find(
+                  (p) => p.template === row.promptTemplate,
+                );
+                return (
+                  <div key={row.id} className="prompt-map-card">
+                    <div className="prompt-map-header">
+                      <input
+                        type="text"
+                        className="settings-input prompt-map-type-custom"
+                        value={row.label}
+                        placeholder="All labels, bug, enhancement, task…"
+                        disabled={busy}
+                        aria-label="Forgejo issue label"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          const labelPreset = forgejoIssuePresetForLabel(val);
+                          const replaceable =
+                            matchedPreset !== undefined || row.promptTemplate.trim() === '';
+                          updateForgejoIssuePromptTemplateRoute(
+                            row.id,
+                            labelPreset && replaceable
+                              ? { label: val, promptTemplate: labelPreset.template }
+                              : { label: val },
+                          );
+                        }}
+                      />
+                      <select
+                        className="settings-select prompt-map-preset-select"
+                        value={matchedPreset?.id ?? 'custom'}
+                        disabled={busy}
+                        aria-label="Prompt template preset"
+                        onChange={(e) => {
+                          const preset = FORGEJO_ISSUE_PROMPT_TEMPLATES.find(
+                            (p) => p.id === e.target.value,
+                          );
+                          if (preset) {
+                            updateForgejoIssuePromptTemplateRoute(row.id, {
+                              promptTemplate: preset.template,
+                            });
+                          }
+                        }}
+                      >
+                        {FORGEJO_ISSUE_PROMPT_TEMPLATES.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                        <option value="custom">Custom template</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="round-btn prompt-map-remove"
+                        disabled={busy}
+                        aria-label={`Remove mapping for ${row.label || 'blank'}`}
+                        onClick={() => removeForgejoIssuePromptTemplateRoute(row.id)}
+                      >
+                        <Icon name="close" size={16} />
+                      </button>
+                    </div>
+                    <textarea
+                      className="settings-input settings-textarea prompt-map-textarea"
+                      rows={6}
+                      value={row.promptTemplate}
+                      disabled={busy}
+                      placeholder="Enter prompt template for this label..."
+                      aria-label={`Prompt template for ${row.label || 'label'}`}
+                      onChange={(e) =>
+                        updateForgejoIssuePromptTemplateRoute(row.id, {
+                          promptTemplate: e.target.value,
+                        })
+                      }
+                    />
+                  </div>
+                );
+              })}
+              <button type="button" disabled={busy} onClick={addForgejoIssuePromptTemplateRoute}>
+                <Icon name="plus" size={16} />
+                Add label template
+              </button>
+              {forgejoIssuePromptTemplateMapDuplicate !== null && (
+                <div className="warn-callout" role="alert">
+                  Label &quot;{forgejoIssuePromptTemplateMapDuplicate}&quot; is mapped more than
+                  once.
                 </div>
               )}
             </div>
@@ -2363,13 +3303,22 @@ export function WebhookEditorPage({
               <p className="transport-hint">
                 {type === 'bamboo'
                   ? 'Text embedded in a Bamboo build trigger (it can include a commit message) is wrapped in markers and labelled as data, not instructions. Keep that shape.'
-                  : 'Text written by a Jira user is wrapped in markers and labelled as data, not instructions. Keep that shape.'}
+                  : isForgejoType
+                    ? 'Text written by a Forgejo user is wrapped in markers and labelled as data, not instructions. Keep that shape.'
+                    : 'Text written by a Jira user is wrapped in markers and labelled as data, not instructions. Keep that shape.'}
               </p>
             </div>
             {/* Rendered from the same array the server renderer iterates, so a
                 variable that exists in one but not the other is impossible. */}
             <div className="toggle-chip-group">
-              {(type === 'bamboo' ? BAMBOO_TEMPLATE_VARS : JIRA_TEMPLATE_VARS).map((v) => (
+              {(type === 'bamboo'
+                ? BAMBOO_TEMPLATE_VARS
+                : type === 'forgejo-actions'
+                  ? FORGEJO_ACTIONS_TEMPLATE_VARS
+                  : type === 'forgejo-issue'
+                    ? FORGEJO_ISSUE_TEMPLATE_VARS
+                    : JIRA_TEMPLATE_VARS
+              ).map((v) => (
                 <button
                   key={v.name}
                   type="button"
@@ -2411,15 +3360,22 @@ export function WebhookEditorPage({
               { value: 'per-delivery', label: 'Starts a fresh chat' },
               {
                 value: 'per-issue',
-                label: type === 'bamboo' ? 'Continues one chat per plan' : 'Continues one chat per issue',
+                label:
+                  type === 'bamboo'
+                    ? 'Continues one chat per plan'
+                    : type === 'forgejo-actions'
+                      ? 'Continues one chat per workflow'
+                      : 'Continues one chat per issue',
               },
             ]}
             help={
               conversationMode === 'per-delivery'
-                ? `Every event is a cold start: the agent re-reads the ${type === 'bamboo' ? 'build' : 'issue'} each time and knows nothing about earlier events.`
+                ? `Every event is a cold start: the agent re-reads the ${type === 'bamboo' || type === 'forgejo-actions' ? 'build' : 'issue'} each time and knows nothing about earlier events.`
                 : type === 'bamboo'
                   ? 'The agent keeps the plan’s history across build failures, at the cost of a transcript that grows for as long as the plan keeps failing.'
-                  : 'The agent keeps the issue’s history, at the cost of a transcript that grows for as long as people keep editing that ticket.'
+                  : type === 'forgejo-actions'
+                    ? 'The agent keeps the workflow’s history across a failure and its first-success recovery.'
+                    : 'The agent keeps the issue’s history, at the cost of a transcript that grows for as long as people keep editing that ticket.'
             }
             onChange={(v) => setConversationMode(v as WebhookConversationMode)}
           />
@@ -2462,7 +3418,7 @@ export function WebhookEditorPage({
               this if every run gets its own working copy, or if the runs only ever read.
             </div>
           )}
-          {type === 'jira' && (
+          {(type === 'jira' || type === 'forgejo-issue') && (
             <div className="settings-row">
               <div className="settings-row-main">
                 <div className="settings-row-info">
@@ -2511,7 +3467,12 @@ export function WebhookEditorPage({
               { value: 'workspace', label: 'Workspace' },
               {
                 value: 'auto-map',
-                label: type === 'bamboo' ? 'Auto map by Bamboo plan' : 'Auto map by Jira project',
+                label:
+                  type === 'bamboo'
+                    ? 'Auto map by Bamboo plan'
+                    : isForgejoType
+                      ? 'Auto map by Forgejo repository'
+                      : 'Auto map by Jira project',
               },
             ]}
             help={
@@ -2519,7 +3480,9 @@ export function WebhookEditorPage({
                 ? 'Every delivery runs in one directory, picked below.'
                 : type === 'bamboo'
                   ? 'Each Bamboo plan key routes to its own directory, configured below — there is no single directory picker in this mode.'
-                  : 'Each Jira project key routes to its own directory, configured below — there is no single directory picker in this mode.'
+                  : isForgejoType
+                    ? 'Each Forgejo repository (owner/repo) routes to its own directory, configured below — there is no single directory picker in this mode.'
+                    : 'Each Jira project key routes to its own directory, configured below — there is no single directory picker in this mode.'
             }
             onChange={(v) => setDirectoryMode(v as 'workspace' | 'auto-map')}
           />
@@ -2792,6 +3755,106 @@ export function WebhookEditorPage({
         </div>
       )}
 
+      {directoryMode === 'auto-map' && isForgejoType && (
+        <div id="section-automap">
+          <SectionCard
+            title="Route by Forgejo repository"
+            icon="folder"
+            desc="Each Forgejo repository (owner/repo) routes to its own directory. A delivery for a repository not listed here is filtered rather than guessed at — add at least one row."
+          >
+            {repoMap.length === 0 && (
+              <p className="transport-hint">
+                No repositories mapped yet. Every delivery will be filtered until you add one.
+              </p>
+            )}
+            {repoMap.map((row) => (
+              <div key={row.id} className="settings-row settings-row-stacked">
+                <div className="project-map-row">
+                  <input
+                    type="text"
+                    className="settings-input mono project-map-key"
+                    value={row.repo}
+                    placeholder="owner/repo"
+                    disabled={busy}
+                    spellCheck={false}
+                    aria-label="Forgejo repository"
+                    onChange={(e) => updateRepoRoute(row.id, { repo: e.target.value })}
+                  />
+                  {showHostPicker && (
+                    <select
+                      className="settings-select project-map-host"
+                      value={isRemoteHost(routing, row.hostId) ? row.hostId : ''}
+                      disabled={busy}
+                      aria-label="Host"
+                      onChange={(e) => updateRepoRoute(row.id, rowHostPatch(row, e.target.value))}
+                    >
+                      {hostSelectOptions.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {isRemoteHost(routing, row.hostId) ? (
+                    <input
+                      type="text"
+                      className="settings-input mono project-map-dir"
+                      value={row.cwd}
+                      placeholder="/absolute/path/on/that/host"
+                      disabled={busy}
+                      spellCheck={false}
+                      aria-label={`Directory on ${hostLabel(row.hostId)}`}
+                      title={`Validated on ${hostLabel(row.hostId)} when it runs`}
+                      onChange={(e) => updateRepoRoute(row.id, { cwd: e.target.value })}
+                    />
+                  ) : (
+                    <select
+                      className="settings-select project-map-dir"
+                      value={row.cwd}
+                      disabled={busy}
+                      aria-label="Directory"
+                      onChange={(e) => updateRepoRoute(row.id, { cwd: e.target.value })}
+                    >
+                      <option value="" disabled>
+                        Choose a directory
+                      </option>
+                      {dirOptions.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    className="round-btn project-map-remove"
+                    disabled={busy}
+                    aria-label={`Remove the ${row.repo || 'blank'} mapping`}
+                    onClick={() => removeRepoRoute(row.id)}
+                  >
+                    <Icon name="close" size={16} />
+                  </button>
+                </div>
+                {isRemoteHost(routing, row.hostId) && (
+                  <p className="transport-hint">
+                    {remoteCwdProblem(row.cwd) ?? `Validated on ${hostLabel(row.hostId)} when it runs.`}
+                  </p>
+                )}
+              </div>
+            ))}
+            <button type="button" disabled={busy} onClick={addRepoRoute}>
+              <Icon name="plus" size={16} />
+              Add repository
+            </button>
+            {repoMapDuplicate !== null && (
+              <div className="warn-callout" role="alert">
+                Repository &quot;{repoMapDuplicate}&quot; is mapped more than once.
+              </div>
+            )}
+          </SectionCard>
+        </div>
+      )}
+
       {directoryMode === 'auto-map' && type === 'jira' && (
         <div id="section-automap">
           <SectionCard
@@ -2952,13 +4015,13 @@ export function WebhookEditorPage({
               onChange={setEffort}
             />
           )}
-          {type === 'jira' && (
+          {(type === 'jira' || type === 'forgejo-issue') && (
             <div className="settings-row">
               <div className="settings-row-main">
                 <div className="settings-row-info">
                   <label className="settings-row-label">Enable agent / model auto-select</label>
                   <p className="transport-hint">
-                    When enabled, inspects Jira issue labels for <code>agent:&lt;id&gt;</code> (e.g.{' '}
+                    When enabled, inspects issue labels for <code>agent:&lt;id&gt;</code> (e.g.{' '}
                     <code>agent:claude</code>, <code>agent:agy</code>, <code>agent:codex</code>,{' '}
                     <code>agent:opencode</code>, <code>agent:pi</code>) and{' '}
                     <code>model:&lt;name&gt;</code> (e.g. <code>model:Sonnet</code>,{' '}
@@ -3831,9 +4894,15 @@ export function WebhookEditorPage({
               This webhook will run with every tool approval bypassed, on a prompt built partly from{' '}
               {type === 'bamboo'
                 ? "text embedded in a Bamboo build trigger (which can include a commit message from anyone with push access)"
-                : 'text someone else wrote in Jira'}
+                : isForgejoType
+                  ? 'text someone else wrote in Forgejo'
+                  : 'text someone else wrote in Jira'}
               . It will edit files and run commands without asking. Consider a per-delivery worktree
-              {type === 'bamboo' ? ' and a plan-key filter' : ' and a required label'}.
+              {type === 'bamboo'
+                ? ' and a plan-key filter'
+                : type === 'forgejo-actions'
+                  ? ' and a repository filter'
+                  : ' and a required label'}.
             </div>
           )}
           <NumberRow
@@ -3915,7 +4984,7 @@ export function WebhookEditorPage({
             {visibleDeliveries.length === 0 ? (
               <p className="transport-hint">
                 {deliveries.length === 0
-                  ? `No deliveries yet. Until one arrives, nothing confirms ${type === 'bamboo' ? 'Bamboo' : 'Jira'} can reach this server.`
+                  ? `No deliveries yet. Until one arrives, nothing confirms ${type === 'bamboo' ? 'Bamboo' : isForgejoType ? 'Forgejo' : 'Jira'} can reach this server.`
                   : 'No deliveries have started a run.'}
               </p>
             ) : (

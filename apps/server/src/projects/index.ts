@@ -16,10 +16,18 @@ import type {
   WebhookSummary,
   WebhookType,
 } from '@pocketagent/protocol';
-import { BambooWebhookFilter, JiraWebhookFilter, SERVER_PROTOCOL_RANGE } from '@pocketagent/protocol';
+import {
+  BambooWebhookFilter,
+  ForgejoActionsWebhookFilter,
+  ForgejoIssueWebhookFilter,
+  JiraWebhookFilter,
+  SERVER_PROTOCOL_RANGE,
+} from '@pocketagent/protocol';
 import type { ConversationStore } from '../conversations/index.js';
 import { describeJiraFilter } from '../webhooks/jira.js';
 import { describeBambooFilter } from '../webhooks/bamboo.js';
+import { describeForgejoActionsFilter } from '../webhooks/forgejo-actions.js';
+import { describeForgejoIssueFilter } from '../webhooks/forgejo-issue.js';
 import { GitStatusTracker } from '../git/status.js';
 // `findWorktreeRoot` lives in a pure path module rather than here, so the run
 // queue can roll a cwd up to its working tree without importing this service.
@@ -823,10 +831,21 @@ function describeWebhookTrigger(type: WebhookType, filterJson: string): string {
       const parsed = BambooWebhookFilter.safeParse(raw);
       return describeBambooFilter(parsed.success ? parsed.data : {});
     }
+    if (type === 'forgejo-actions') {
+      const parsed = ForgejoActionsWebhookFilter.safeParse(raw);
+      return describeForgejoActionsFilter(parsed.success ? parsed.data : {});
+    }
+    if (type === 'forgejo-issue') {
+      const parsed = ForgejoIssueWebhookFilter.safeParse(raw);
+      return describeForgejoIssueFilter(parsed.success ? parsed.data : {});
+    }
     const parsed = JiraWebhookFilter.safeParse(raw);
     return describeJiraFilter(parsed.success ? parsed.data : {});
   } catch {
-    return type === 'bamboo' ? describeBambooFilter({}) : describeJiraFilter({});
+    if (type === 'bamboo') return describeBambooFilter({});
+    if (type === 'forgejo-actions') return describeForgejoActionsFilter({});
+    if (type === 'forgejo-issue') return describeForgejoIssueFilter({});
+    return describeJiraFilter({});
   }
 }
 

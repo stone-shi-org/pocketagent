@@ -7,7 +7,7 @@ import type {
   WebhookRouteSource,
   WebhookType,
 } from '@pocketagent/protocol';
-import { BAMBOO_PLAN_KEY_RE, JIRA_PROJECT_KEY_RE } from '@pocketagent/protocol';
+import { BAMBOO_PLAN_KEY_RE, FORGEJO_REPO_RE, JIRA_PROJECT_KEY_RE } from '@pocketagent/protocol';
 import type { Db, WebhookRouteCacheRow, WebhookRow } from '../db/index.js';
 import {
   deleteWebhookRouteCacheEntry,
@@ -23,6 +23,8 @@ import { buildChildEnv } from '../sessions/env.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { isContained } from '../workspaces/index.js';
 import { parseBambooEvent } from './bamboo.js';
+import { parseForgejoActionsEvent } from './forgejo-actions.js';
+import { parseForgejoIssueEvent } from './forgejo-issue.js';
 
 /**
  * Maximum commits or age scanned per working tree during Signal 1 (git-history)
@@ -469,12 +471,19 @@ async function detectFromPastDeliveries(
               WHERE webhook_id = ? AND UPPER(issue_key) = ?`,
           )
           .all(hook.id, keyUpper) as { cwd: string }[])
-      : (db
-          .prepare(
-            `SELECT cwd FROM webhook_issue_sessions
-              WHERE webhook_id = ? AND UPPER(issue_key) LIKE ?`,
-          )
-          .all(hook.id, `${keyUpper}-%`) as { cwd: string }[]);
+      : type === 'forgejo-actions' || type === 'forgejo-issue'
+        ? (db
+            .prepare(
+              `SELECT cwd FROM webhook_issue_sessions
+                WHERE webhook_id = ? AND (UPPER(issue_key) = ? OR UPPER(issue_key) LIKE ? OR UPPER(issue_key) LIKE ?)`,
+            )
+            .all(hook.id, keyUpper, `${keyUpper}#%`, `${keyUpper}:%`) as { cwd: string }[])
+        : (db
+            .prepare(
+              `SELECT cwd FROM webhook_issue_sessions
+                WHERE webhook_id = ? AND UPPER(issue_key) LIKE ?`,
+            )
+            .all(hook.id, `${keyUpper}-%`) as { cwd: string }[]);
 
   const counts = new Map<string, number>();
 
@@ -549,6 +558,39 @@ function findStoredBambooRepoUrl(db: Db, webhookId: string, planKey: string): st
   return null;
 }
 
+function findStoredForgejoRepoUrls(db: Db, hook: WebhookRow, repoKey: string): string[] {
+  const rows = db
+    .prepare(
+      `SELECT payload_json FROM webhook_deliveries
+        WHERE webhook_id = ? AND UPPER(project_key) = ? AND payload_json IS NOT NULL
+        ORDER BY received_at DESC LIMIT 10`,
+    )
+    .all(hook.id, repoKey.toUpperCase()) as { payload_json: string }[];
+
+  for (const r of rows) {
+    try {
+      const parsedPayload = JSON.parse(r.payload_json);
+      const parsed =
+        hook.type === 'forgejo-actions'
+          ? parseForgejoActionsEvent(parsedPayload)
+          : parseForgejoIssueEvent(parsedPayload);
+      if (parsed.ok && parsed.facts.repositoryUrls.length > 0) {
+        return parsed.facts.repositoryUrls;
+      }
+    } catch {
+      // Ignore malformed stored payloads.
+    }
+  }
+  return [];
+}
+
+function remoteMatchesRepoKey(gitRemote: string, routeKey: string): boolean {
+  const norm = normalizeGitRemoteUrl(gitRemote);
+  if (!norm) return false;
+  const suffix = `/${routeKey.toLowerCase()}`;
+  return norm.endsWith(suffix);
+}
+
 export interface DetectRouteOptions {
   db: Db;
   workspaces: WorkspaceRegistry;
@@ -556,6 +598,8 @@ export interface DetectRouteOptions {
   routeKey: string;
   /** Optional Bamboo repository URL from the live payload. */
   bambooRepositoryUrl?: string | null;
+  /** Optional Forgejo repository URLs (clone/ssh/html) from the live payload. */
+  forgejoRepositoryUrls?: readonly string[] | null;
   /** Pre-discovered candidate repos when running batch detection. */
   candidates?: CandidateRepo[];
   /** When false, clears `dismissed_at` even if the same `cwd` is re-detected. */
@@ -585,6 +629,9 @@ export async function detectRouteForKey(
     return null;
   }
   if (type === 'bamboo' && !BAMBOO_PLAN_KEY_RE.test(routeKey)) {
+    return null;
+  }
+  if ((type === 'forgejo-actions' || type === 'forgejo-issue') && !FORGEJO_REPO_RE.test(routeKey)) {
     return null;
   }
 
@@ -624,6 +671,45 @@ export async function detectRouteForKey(
         confirmed_at: null,
         confirmed_by: null,
         git_remote: top.repo.gitRemote,
+        dismissed_at: null,
+      };
+      upsertWebhookRouteCacheEntry(db, row, { preserveDismissed: opts.preserveDismissed });
+      return readWebhookRouteCacheEntry(db, hook.id, routeKey);
+    }
+  } else if (type === 'forgejo-actions' || type === 'forgejo-issue') {
+    const repoUrls =
+      opts.forgejoRepositoryUrls && opts.forgejoRepositoryUrls.length > 0
+        ? [...opts.forgejoRepositoryUrls]
+        : findStoredForgejoRepoUrls(db, hook, routeKey);
+    const wantedRemotes = new Set(
+      repoUrls.map((u) => normalizeGitRemoteUrl(u)).filter((u) => u !== ''),
+    );
+    const matches =
+      wantedRemotes.size > 0
+        ? candidates.filter(
+            (c) => c.gitRemote !== null && wantedRemotes.has(normalizeGitRemoteUrl(c.gitRemote)),
+          )
+        : candidates.filter((c) => c.gitRemote !== null && remoteMatchesRepoKey(c.gitRemote, routeKey));
+
+    if (matches.length > 0) {
+      const top = matches[0]!;
+      const isUnambiguous = matches.length === 1;
+      const label = repoUrls[0] ?? routeKey.toLowerCase();
+      const evidence = isUnambiguous
+        ? `git remote matches ${label}`
+        : `git remote ${label} matches multiple folders (${matches.map((m) => path.basename(m.cwd)).join(', ')})`;
+      const row: WebhookRouteCacheRow = {
+        webhook_id: hook.id,
+        route_key: routeKey,
+        host_id: null,
+        cwd: top.cwd,
+        source: 'git-history',
+        confidence: isUnambiguous ? 'unambiguous' : 'ambiguous',
+        evidence,
+        detected_at: now,
+        confirmed_at: null,
+        confirmed_by: null,
+        git_remote: top.gitRemote,
         dismissed_at: null,
       };
       upsertWebhookRouteCacheEntry(db, row, { preserveDismissed: opts.preserveDismissed });
@@ -798,6 +884,14 @@ export async function detectAllRoutesForWebhook(opts: {
       )
       .all(hook.id) as { issue_key: string }[];
     for (const r of dRows) keysToDetect.add(r.issue_key.toUpperCase());
+  } else if (type === 'forgejo-actions' || type === 'forgejo-issue') {
+    const dRows = db
+      .prepare(
+        `SELECT DISTINCT project_key FROM webhook_deliveries
+          WHERE webhook_id = ? AND project_key IS NOT NULL`,
+      )
+      .all(hook.id) as { project_key: string }[];
+    for (const r of dRows) keysToDetect.add(r.project_key.toUpperCase());
   } else {
     const dRows = db
       .prepare(

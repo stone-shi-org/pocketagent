@@ -1380,7 +1380,13 @@ function ProjectSection({
               <span className="chat-title">
                 <span className="cron-icon-wrap">
                   <Icon
-                    name={hook.type === 'jira' ? 'webhook-jira' : 'webhook-bamboo'}
+                    name={
+                      hook.type === 'jira'
+                        ? 'webhook-jira'
+                        : hook.type === 'bamboo'
+                          ? 'webhook-bamboo'
+                          : 'webhook-forgejo'
+                    }
                     size={15}
                     className="cron-badge-icon"
                   />

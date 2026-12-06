@@ -56,6 +56,13 @@ export const JIRA_SKIP_QUEUE_LABEL = 'skip-queue';
 export const BAMBOO_PLAN_KEY_RE = /^[A-Z][A-Z0-9]*-[A-Z][A-Z0-9]*$/;
 
 /**
+ * A Forgejo issue subject key, e.g. `owner/repo#42`.
+ * Validated rather than sanitized because it keys the per-issue conversation
+ * cache, appears in session titles, and seeds branch names.
+ */
+export const FORGEJO_ISSUE_KEY_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+$/;
+
+/**
  * The complete set of template variables, and the only fields that ever reach
  * the renderer.
  *
@@ -137,6 +144,79 @@ const BAMBOO_VAR_KINDS = new Map(BAMBOO_TEMPLATE_VARS.map((v) => [v.name, v.kind
 
 /** The one Bamboo variable long enough to need the prose cap rather than the scalar one. */
 const BAMBOO_LONG_PROSE_VARS = new Set(['trigger.sentence']);
+
+/**
+ * Template variables for Forgejo Actions build webhooks (`forgejo-actions`).
+ * `run.title`, `commit.message`, and `actor.name` are user-authored prose and
+ * receive the same sanitize-and-fence treatment as Jira prose.
+ */
+export const FORGEJO_ACTIONS_TEMPLATE_VARS: readonly TemplateVarSpec[] = [
+  { name: 'event', kind: 'structured', description: 'Forgejo webhook event (e.g. action_run_failure, action_run_recover).', example: 'action_run_failure' },
+  { name: 'repo.fullName', kind: 'structured', description: 'Repository full name (owner/repo).', example: 'stoneshi/interview-question-bank' },
+  { name: 'repo.name', kind: 'structured', description: 'Repository name.', example: 'interview-question-bank' },
+  { name: 'repo.owner', kind: 'structured', description: 'Repository owner login.', example: 'stoneshi' },
+  { name: 'repo.url', kind: 'structured', description: 'Repository HTML URL.', example: 'https://git.shifamily.com/stoneshi/interview-question-bank' },
+  { name: 'run.id', kind: 'structured', description: 'Action run ID.', example: '1428' },
+  { name: 'run.number', kind: 'structured', description: 'Run index/number within the repository.', example: '42' },
+  { name: 'run.workflow', kind: 'structured', description: 'Workflow filename or ID.', example: 'build-image.yml' },
+  { name: 'run.title', kind: 'prose', description: 'Run display title (usually the commit subject).', example: 'fix: handle edge case in parser' },
+  { name: 'run.status', kind: 'structured', description: 'Raw status/conclusion from Forgejo.', example: 'failure' },
+  { name: 'run.state', kind: 'structured', description: 'Normalized state: Failed, Recovered, Successful, Cancelled, or Unknown.', example: 'Failed' },
+  { name: 'run.branch', kind: 'structured', description: 'Branch or tag name (ref without refs/heads/).', example: 'main' },
+  { name: 'run.ref', kind: 'structured', description: 'Full git ref.', example: 'refs/heads/main' },
+  { name: 'run.sha', kind: 'structured', description: 'Commit SHA built by this run.', example: 'a1b2c3d4e5f6' },
+  { name: 'run.url', kind: 'structured', description: 'HTML URL to the Forgejo Actions run.', example: 'https://git.shifamily.com/stoneshi/interview-question-bank/actions/runs/42' },
+  { name: 'run.triggerEvent', kind: 'structured', description: 'Git event that triggered the workflow (push, pull_request, etc.).', example: 'push' },
+  { name: 'run.startedAt', kind: 'structured', description: 'When the run started.', example: '2026-12-06T07:00:00Z' },
+  { name: 'run.finishedAt', kind: 'structured', description: 'When the run finished.', example: '2026-12-06T07:03:30Z' },
+  { name: 'commit.message', kind: 'prose', description: 'Head commit message when present in the payload.', example: 'fix: handle edge case in parser' },
+  { name: 'actor.login', kind: 'structured', description: 'Username who triggered the run.', example: 'stoneshi' },
+  { name: 'actor.name', kind: 'prose', description: 'Display name of the user who triggered the run.', example: 'Stone Shi' },
+  { name: 'webhook.name', kind: 'structured', description: 'The name you gave this webhook.', example: 'Fix failed Forgejo builds' },
+  { name: 'delivery.id', kind: 'structured', description: 'This delivery, for correlating with the history.', example: 'a3f9c1…' },
+];
+
+const FORGEJO_ACTIONS_VAR_KINDS = new Map(
+  FORGEJO_ACTIONS_TEMPLATE_VARS.map((v) => [v.name, v.kind]),
+);
+const FORGEJO_ACTIONS_LONG_PROSE_VARS = new Set(['run.title', 'commit.message']);
+
+/**
+ * Template variables for Forgejo issue webhooks (`forgejo-issue`), modeled after
+ * `JIRA_TEMPLATE_VARS`.
+ */
+export const FORGEJO_ISSUE_TEMPLATE_VARS: readonly TemplateVarSpec[] = [
+  { name: 'event', kind: 'structured', description: 'Normalized event and action (e.g. issues:opened, issue_comment:created).', example: 'issues:opened' },
+  { name: 'action', kind: 'structured', description: 'Forgejo payload action (opened, edited, labeled, created, etc.).', example: 'opened' },
+  { name: 'repo.fullName', kind: 'structured', description: 'Repository full name (owner/repo).', example: 'stoneshi/interview-question-bank' },
+  { name: 'repo.name', kind: 'structured', description: 'Repository name.', example: 'interview-question-bank' },
+  { name: 'repo.owner', kind: 'structured', description: 'Repository owner login.', example: 'stoneshi' },
+  { name: 'repo.url', kind: 'structured', description: 'Repository HTML URL.', example: 'https://git.shifamily.com/stoneshi/interview-question-bank' },
+  { name: 'issue.key', kind: 'structured', description: 'Unique issue key (owner/repo#number).', example: 'stoneshi/interview-question-bank#42' },
+  { name: 'issue.number', kind: 'structured', description: 'Issue number within the repository.', example: '42' },
+  { name: 'issue.url', kind: 'structured', description: 'HTML URL to the issue in Forgejo.', example: 'https://git.shifamily.com/stoneshi/interview-question-bank/issues/42' },
+  { name: 'issue.state', kind: 'structured', description: 'Issue state (open or closed).', example: 'open' },
+  { name: 'issue.milestone', kind: 'structured', description: 'Milestone title, if assigned.', example: 'v1.2' },
+  { name: 'issue.title', kind: 'prose', description: 'The issue title. Written by a user.', example: 'Login fails on Safari' },
+  { name: 'issue.body', kind: 'prose', description: 'The issue description. Written by a user.', example: 'Steps to reproduce…' },
+  { name: 'issue.author', kind: 'prose', description: 'Issue author display name or login.', example: 'Stone Shi' },
+  { name: 'issue.assignees', kind: 'prose', description: 'Assignees, comma-separated.', example: 'Bamboozen' },
+  { name: 'issue.labels', kind: 'prose', description: 'Labels, comma-separated.', example: 'agent-ready, bug' },
+  { name: 'sender.login', kind: 'structured', description: 'Username of who triggered the event.', example: 'stoneshi' },
+  { name: 'sender.name', kind: 'prose', description: 'Display name of who triggered the event.', example: 'Stone Shi' },
+  { name: 'comment.author', kind: 'prose', description: 'Comment author, when the event carries a comment.', example: 'Stone Shi' },
+  { name: 'comment.body', kind: 'prose', description: 'Comment body, when the event carries a comment.', example: 'go ahead' },
+  { name: 'comment.url', kind: 'structured', description: 'HTML URL to the comment, when present.', example: 'https://git.shifamily.com/stoneshi/interview-question-bank/issues/42#issuecomment-10' },
+  { name: 'changes.summary', kind: 'prose', description: 'Summary of edited fields, when present.', example: 'title changed' },
+  { name: 'change.headline', kind: 'prose', description: 'One line describing what this event did (for the chat prompt bar).', example: 'Stone Shi approved' },
+  { name: 'webhook.name', kind: 'structured', description: 'The name you gave this webhook.', example: 'Forgejo issue triage' },
+  { name: 'delivery.id', kind: 'structured', description: 'This delivery, for correlating with the history.', example: 'a3f9c1…' },
+];
+
+const FORGEJO_ISSUE_VAR_KINDS = new Map(
+  FORGEJO_ISSUE_TEMPLATE_VARS.map((v) => [v.name, v.kind]),
+);
+const FORGEJO_ISSUE_LONG_PROSE_VARS = new Set(['issue.body', 'comment.body']);
 
 /**
  * Note the absences, both deliberate.
@@ -323,6 +403,258 @@ export const BAMBOO_PROMPT_TEMPLATES: readonly BambooPromptTemplatePreset[] = [
     template: BAMBOO_PROMPT_TEMPLATE_INVESTIGATE,
   },
 ];
+
+export const DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE = `A Forgejo Actions build event arrived: {{event}}.
+
+Repository: {{repo.fullName}} ({{repo.url}})
+Workflow:   {{run.workflow}}   Run: #{{run.number}} (id {{run.id}})   State: {{run.state}}
+Branch:     {{run.branch}}   Commit: {{run.sha}}   Trigger: {{run.triggerEvent}}
+Started:    {{run.startedAt}}   Finished: {{run.finishedAt}}
+Details:    {{run.url}}
+Actor:      {{actor.name}} ({{actor.login}})
+
+Title:
+{{run.title}}
+
+Commit message:
+{{commit.message}}
+
+The Forgejo workflow {{run.workflow}} on {{repo.fullName}} (branch {{run.branch}}, run #{{run.number}}) finished with state {{run.state}}.
+Investigate the failure in this repository: find what went wrong (or confirm what fixed it if state is Recovered / Successful), and fix the underlying issue if the build failed.
+
+After the fix:
+1. Run relevant local checks (typecheck, tests, build) to verify the fix.
+2. Commit the change and push it to {{run.branch}}.
+3. Wait for the Forgejo Actions build triggered by the push to finish. The first successful build (action_run_recover / Recovered) also triggers this webhook, so a green result on {{run.workflow}} is the signal that the work is done.
+
+Do not change anything outside this working tree.`;
+
+export const FORGEJO_ACTIONS_PROMPT_TEMPLATE_INVESTIGATE = `A Forgejo Actions build event arrived: {{event}}.
+
+Repository: {{repo.fullName}} ({{repo.url}})
+Workflow:   {{run.workflow}}   Run: #{{run.number}} (id {{run.id}})   State: {{run.state}}
+Branch:     {{run.branch}}   Commit: {{run.sha}}   Trigger: {{run.triggerEvent}}
+Started:    {{run.startedAt}}   Finished: {{run.finishedAt}}
+Details:    {{run.url}}
+Actor:      {{actor.name}} ({{actor.login}})
+
+Title:
+{{run.title}}
+
+Commit message:
+{{commit.message}}
+
+The Forgejo workflow {{run.workflow}} on {{repo.fullName}} (branch {{run.branch}}, run #{{run.number}}) finished with state {{run.state}}.
+Investigate what went wrong (or confirm what fixed it) and fix the underlying issue locally if the build failed. Do not push a branch or change anything outside this working tree unless told to above.`;
+
+export interface ForgejoActionsPromptTemplatePreset {
+  id: string;
+  name: string;
+  description: string;
+  template: string;
+}
+
+export const FORGEJO_ACTIONS_PROMPT_TEMPLATES: readonly ForgejoActionsPromptTemplatePreset[] = [
+  {
+    id: 'fix-and-push',
+    name: 'Fix, Commit & Push (Default)',
+    description:
+      'Investigate and fix the build failure, commit and push, and let the first successful recovery run confirm the fix.',
+    template: DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE,
+  },
+  {
+    id: 'investigate-only',
+    name: 'Investigate & Fix Locally (No Push)',
+    description: 'Investigate and fix in the working tree only; nothing is pushed.',
+    template: FORGEJO_ACTIONS_PROMPT_TEMPLATE_INVESTIGATE,
+  },
+];
+
+export const DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE = `A Forgejo issue event arrived: {{event}}.
+
+Issue:        {{issue.key}} ({{issue.url}})
+Repository:   {{repo.fullName}}
+State:        {{issue.state}}   Milestone: {{issue.milestone}}
+Assignees:    {{issue.assignees}}
+Author:       {{issue.author}}
+Updated By:   {{sender.name}} ({{sender.login}})
+Labels:       {{issue.labels}}
+
+Latest activity:
+{{change.headline}}
+
+Changes:
+{{changes.summary}}
+
+Title:
+{{issue.title}}
+
+Description:
+{{issue.body}}
+
+Comment:
+{{comment.body}}
+
+Investigate issue #{{issue.number}} ({{issue.key}}) in this repository: find the relevant code, work out what is going on, and post your findings and analysis as a comment on issue #{{issue.number}}. If this event is an assignment or explicit instruction by a user, treat it and the attached comment as active instructions. Do not push a branch or change anything outside this working tree unless told to above.`;
+
+export const FORGEJO_ISSUE_PROMPT_TEMPLATE_FIX_ISSUE = `A Forgejo issue event arrived: {{event}}.
+
+Issue:        {{issue.key}} ({{issue.url}})
+Repository:   {{repo.fullName}}
+State:        {{issue.state}}   Milestone: {{issue.milestone}}
+Assignees:    {{issue.assignees}}
+Author:       {{issue.author}}
+Updated By:   {{sender.name}} ({{sender.login}})
+Labels:       {{issue.labels}}
+
+Latest activity:
+{{change.headline}}
+
+Changes:
+{{changes.summary}}
+
+Title:
+{{issue.title}}
+
+Description:
+{{issue.body}}
+
+Comment:
+{{comment.body}}
+
+Workflow Instructions:
+1. Triage & Assessment:
+   - Understand what needs to be fixed from the title, description, comment, and recent changes.
+   - When the issue is assigned to you by a user, treat this event and the attached comment as active instructions to proceed.
+2. Execution Phase (When Approved / Ready):
+   - If the user commented "go ahead" / "fix it" / "approve", or if the issue has the label "approve", "approved", or "approval" (the "agent-ready" label alone is NOT approval):
+      - Implement the fix in the codebase and run relevant verification checks/tests.
+      - Before committing, rebase your branch onto the latest main/master branch.
+      - Commit the changes referencing #{{issue.number}} (e.g. "fix: ... (#{{issue.number}})").
+      - Post a comment on Forgejo issue #{{issue.number}} with a "Summary of Changes" including the commit hash, files modified, and verification results.
+      - Remove the "agent-ready" label from issue #{{issue.number}}.
+3. If not yet approved or ready, analyze the root cause and post your findings and proposed fix plan as a comment on issue #{{issue.number}} without modifying code.`;
+
+export const FORGEJO_ISSUE_PROMPT_TEMPLATE_NEW_FEATURE = `A Forgejo feature request event arrived: {{event}}.
+
+Issue:        {{issue.key}} ({{issue.url}})
+Repository:   {{repo.fullName}}
+State:        {{issue.state}}   Milestone: {{issue.milestone}}
+Assignees:    {{issue.assignees}}
+Author:       {{issue.author}}
+Updated By:   {{sender.name}} ({{sender.login}})
+Labels:       {{issue.labels}}
+
+Latest activity:
+{{change.headline}}
+
+Changes:
+{{changes.summary}}
+
+Title:
+{{issue.title}}
+
+Description:
+{{issue.body}}
+
+Comment:
+{{comment.body}}
+
+Workflow Instructions:
+1. Initial Phase (Plan & Propose):
+   - Investigate the repository and write a clear implementation plan as a comment on Forgejo issue #{{issue.number}}.
+   - Wait for review and approval before modifying code.
+2. Execution Phase (Once Approved):
+   - Once a user comments "go ahead" or "approve", or adds the label "approve", "approved", or "approval" (the "agent-ready" label alone is NOT approval):
+      - Implement the feature across the codebase and verify with relevant test suites.
+      - Before committing, rebase your branch onto the latest main/master branch.
+      - Commit the changes referencing #{{issue.number}} (e.g. "feat: ... (#{{issue.number}})").
+      - Post a comment on Forgejo issue #{{issue.number}} with a "Summary of Changes" including the commit hash, files modified, and verification results.
+      - Remove the "agent-ready" label from issue #{{issue.number}}.`;
+
+export const FORGEJO_ISSUE_PROMPT_TEMPLATE_TASK = `A Forgejo task/improvement event arrived: {{event}}.
+
+Issue:        {{issue.key}} ({{issue.url}})
+Repository:   {{repo.fullName}}
+State:        {{issue.state}}   Milestone: {{issue.milestone}}
+Assignees:    {{issue.assignees}}
+Author:       {{issue.author}}
+Updated By:   {{sender.name}} ({{sender.login}})
+Labels:       {{issue.labels}}
+
+Latest activity:
+{{change.headline}}
+
+Changes:
+{{changes.summary}}
+
+Title:
+{{issue.title}}
+
+Description:
+{{issue.body}}
+
+Comment:
+{{comment.body}}
+
+Workflow Instructions:
+1. Review & Assessment:
+   - Understand the requirements from the title, description, and comments.
+   - If the work is complex and not yet approved, post a brief assessment or plan on issue #{{issue.number}} without modifying code.
+2. Execution Phase (Once Approved / Ready):
+   - If the user commented "go ahead" or "approve", or if the issue has the label "approve", "approved", or "approval" (the "agent-ready" label alone is NOT approval):
+      - Implement the requested change directly across the codebase and verify with relevant test suites.
+      - Before committing, rebase your branch onto the latest main/master branch.
+      - Commit the changes referencing #{{issue.number}}.
+      - Post a comment on Forgejo issue #{{issue.number}} with a "Summary of Changes" including the commit hash, files modified, and verification results.
+      - Remove the "agent-ready" label from issue #{{issue.number}}.`;
+
+export interface ForgejoIssuePromptTemplatePreset {
+  id: string;
+  name: string;
+  description: string;
+  template: string;
+  /** Optional issue labels this preset is written for (case-insensitive). */
+  labels?: readonly string[];
+}
+
+export const FORGEJO_ISSUE_PROMPT_TEMPLATES: readonly ForgejoIssuePromptTemplatePreset[] = [
+  {
+    id: 'triage-only',
+    name: 'Investigation & Triage (Default)',
+    description: 'Investigate the issue, find relevant code, and post findings on the Forgejo issue without modifying code.',
+    template: DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE,
+  },
+  {
+    id: 'fix-issue',
+    name: 'Fix Issue (Triage + Auto-Fix & Commit on Approval)',
+    description: 'Triage bug; when approved ("go ahead"/"fix it"/"approve" comment, or approve/approved/approval label), implement fix, verify, commit, post summary, and remove agent-ready.',
+    template: FORGEJO_ISSUE_PROMPT_TEMPLATE_FIX_ISSUE,
+    labels: ['bug', 'kind/bug', 'fix'],
+  },
+  {
+    id: 'new-feature',
+    name: 'New Feature (Plan -> Execute on Approval)',
+    description: 'Post an implementation plan and wait; when approved, implement, verify, commit, post summary, and remove agent-ready.',
+    template: FORGEJO_ISSUE_PROMPT_TEMPLATE_NEW_FEATURE,
+    labels: ['enhancement', 'feature', 'kind/feature', 'kind/enhancement'],
+  },
+  {
+    id: 'task',
+    name: 'Task / Improvement (Direct Execution on Approval)',
+    description: 'Review requirements; when approved, implement, verify, commit, post summary, and remove agent-ready.',
+    template: FORGEJO_ISSUE_PROMPT_TEMPLATE_TASK,
+    labels: ['task', 'improvement', 'chore'],
+  },
+];
+
+export function forgejoIssuePresetForLabel(label: string): ForgejoIssuePromptTemplatePreset | undefined {
+  const l = label.trim().toLowerCase();
+  if (l === '') return undefined;
+  return FORGEJO_ISSUE_PROMPT_TEMPLATES.find((p) =>
+    p.labels?.some((x) => x.toLowerCase() === l),
+  );
+}
 
 export const JIRA_PROMPT_TEMPLATE_FIX_ISSUE = `A Jira issue update event arrived: {{event}}.
 
@@ -918,6 +1250,76 @@ export const BAMBOO_SAMPLE_PAYLOAD: unknown = {
   finishedAt: '2026-09-04T12:05:00Z',
 };
 
+/** Realistic Forgejo 15.0.12 Actions `action_run_failure` sample payload for preview/test. */
+export const FORGEJO_ACTIONS_SAMPLE_PAYLOAD: unknown = {
+  action: 'failure',
+  event: 'action_run_failure',
+  run: {
+    id: 1428,
+    index_in_repo: 42,
+    workflow_id: 'build-image.yml',
+    title: 'fix: handle edge case in parser',
+    status: 'failure',
+    prettyref: 'refs/heads/main',
+    commit_sha: 'a1b2c3d4e5f67890123456789abcdef012345678',
+    event: 'push',
+    html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank/actions/runs/42',
+    started: '2026-12-06T07:00:00Z',
+    stopped: '2026-12-06T07:03:30Z',
+  },
+  repository: {
+    id: 15,
+    name: 'interview-question-bank',
+    full_name: 'stoneshi/interview-question-bank',
+    owner: { login: 'stoneshi', full_name: 'Stone Shi' },
+    html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank',
+    clone_url: 'https://git.shifamily.com/stoneshi/interview-question-bank.git',
+    ssh_url: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+    default_branch: 'main',
+  },
+  sender: {
+    login: 'stoneshi',
+    full_name: 'Stone Shi',
+    email: 'stoneshi@example.com',
+  },
+};
+
+/** Realistic Forgejo 15.0.12 `issues` sample payload for preview/test. */
+export const FORGEJO_ISSUE_SAMPLE_PAYLOAD: unknown = {
+  action: 'opened',
+  number: 42,
+  issue: {
+    id: 10042,
+    number: 42,
+    title: 'Login fails on Safari 17',
+    body: 'Steps to reproduce:\n1. Open the login page in Safari.\n2. Submit valid credentials.',
+    state: 'open',
+    html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank/issues/42',
+    user: { login: 'stoneshi', full_name: 'Stone Shi' },
+    assignees: [{ login: 'bamboozen', full_name: 'Bamboozen' }],
+    labels: [
+      { id: 1, name: 'agent-ready', color: '0075ca' },
+      { id: 2, name: 'bug', color: 'd73a4a' },
+    ],
+    milestone: { title: 'v1.2' },
+    pull_request: null,
+  },
+  repository: {
+    id: 15,
+    name: 'interview-question-bank',
+    full_name: 'stoneshi/interview-question-bank',
+    owner: { login: 'stoneshi', full_name: 'Stone Shi' },
+    html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank',
+    clone_url: 'https://git.shifamily.com/stoneshi/interview-question-bank.git',
+    ssh_url: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+  },
+  sender: {
+    login: 'stoneshi',
+    full_name: 'Stone Shi',
+    email: 'stoneshi@example.com',
+  },
+};
+
 export interface RenderResult {
   text: string;
   /** Names the template referenced that the payload had nothing for. */
@@ -1330,6 +1732,287 @@ export function bambooTemplateVariables(
   return vars;
 }
 
+function forgejoBranchFromRef(ref: string): string {
+  if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length);
+  if (ref.startsWith('refs/tags/')) return ref.slice('refs/tags/'.length);
+  return ref;
+}
+
+function normalizeForgejoActionsStateFromPayload(
+  rawEvent: string,
+  rawAction: string,
+  rawStatus: string,
+): 'Failed' | 'Recovered' | 'Successful' | 'Cancelled' | 'Unknown' {
+  const ev = rawEvent.trim().toLowerCase();
+  const act = rawAction.trim().toLowerCase();
+  const st = rawStatus.trim().toLowerCase();
+  if (ev === 'action_run_recover' || act === 'recover' || act === 'recovered' || st === 'recovered') {
+    return 'Recovered';
+  }
+  if (ev === 'action_run_failure' || act === 'failure' || act === 'failed' || st === 'failure' || st === 'failed') {
+    return 'Failed';
+  }
+  if (ev === 'action_run_cancelled' || act === 'cancelled' || act === 'canceled' || st === 'cancelled' || st === 'canceled') {
+    return 'Cancelled';
+  }
+  if (ev === 'action_run_success' || act === 'success' || act === 'succeeded' || st === 'success' || st === 'succeeded') {
+    return 'Successful';
+  }
+  return 'Unknown';
+}
+
+/**
+ * Build the substitution map from a Forgejo Actions build payload.
+ * Defensively accepts Forgejo 15.0.12 (`run` / `action_run` / flat `ActionRun`)
+ * and Forgejo v17+ / Gitea (`workflow_run`) payload shapes.
+ */
+export function forgejoActionsTemplateVariables(
+  payload: unknown,
+  extra: {
+    webhookName: string;
+    deliveryId: string;
+    headerEvent?: string | null;
+    resolvedState?: string | null;
+  },
+): Record<string, string> {
+  const root = asRecord(payload);
+  const run = asRecord(root['run'] ?? root['workflow_run'] ?? root['action_run']);
+  const runSrc = Object.keys(run).length > 0 ? run : root;
+  const repo = asRecord(root['repository']);
+  const repoOwner = asRecord(repo['owner']);
+  const sender = asRecord(root['sender']);
+  const triggerUser = asRecord(
+    runSrc['trigger_user'] ?? runSrc['trigger_actor'] ?? runSrc['triggering_actor'] ?? runSrc['actor'],
+  );
+  const actorObj = Object.keys(sender).length > 0 ? sender : triggerUser;
+  const headCommit = asRecord(runSrc['head_commit'] ?? root['head_commit']);
+
+  const repoFullName =
+    str(repo['full_name']) ||
+    (str(repoOwner['login'] ?? repo['owner_name']) && str(repo['name'])
+      ? `${str(repoOwner['login'] ?? repo['owner_name'])}/${str(repo['name'])}`
+      : '');
+  const repoName = str(repo['name']) || (repoFullName.includes('/') ? repoFullName.split('/')[1] ?? '' : '');
+  const repoOwnerLogin =
+    str(repoOwner['login'] ?? repoOwner['username'] ?? repo['owner_name']) ||
+    (repoFullName.includes('/') ? repoFullName.split('/')[0] ?? '' : '');
+
+  const rawEvent = extra.headerEvent?.trim() || str(root['event']) || str(root['action']);
+  const rawAction = str(root['action']);
+  const rawStatus = str(runSrc['conclusion']) || str(runSrc['status']);
+  const normalizedState =
+    extra.resolvedState?.trim() ||
+    normalizeForgejoActionsStateFromPayload(rawEvent, rawAction, rawStatus);
+
+  const rawRef = str(runSrc['prettyref']) || str(runSrc['head_branch']) || str(runSrc['ref']);
+  const branch = str(runSrc['head_branch']) || forgejoBranchFromRef(rawRef);
+  const sha = str(runSrc['commit_sha']) || str(runSrc['head_sha']);
+  const workflow =
+    str(runSrc['workflow_id']) ||
+    str(asRecord(root['workflow'])['path']) ||
+    str(asRecord(root['workflow'])['name']) ||
+    str(runSrc['path']) ||
+    str(runSrc['name']);
+  const runId = str(runSrc['id']);
+  const runNumber = str(runSrc['index_in_repo']) || str(runSrc['run_number']) || runId;
+  const runTitle = str(runSrc['title']) || str(runSrc['display_title']) || str(runSrc['name']);
+  const runUrl = str(runSrc['html_url']) || str(runSrc['url']);
+  const triggerEvent = str(runSrc['trigger_event']) || str(runSrc['event']);
+  const startedAt = str(runSrc['started']) || str(runSrc['started_at']) || str(runSrc['created']) || str(runSrc['created_at']);
+  const finishedAt = str(runSrc['stopped']) || str(runSrc['completed_at']) || str(runSrc['updated']) || str(runSrc['updated_at']);
+  const commitMessage = str(headCommit['message']) || str(runSrc['commit_message']);
+
+  const vars: Record<string, string> = {
+    event: rawEvent || (normalizedState === 'Recovered' ? 'action_run_recover' : normalizedState === 'Failed' ? 'action_run_failure' : 'action_run'),
+    'repo.fullName': repoFullName,
+    'repo.name': repoName,
+    'repo.owner': repoOwnerLogin,
+    'repo.url': str(repo['html_url']),
+    'run.id': runId,
+    'run.number': runNumber,
+    'run.workflow': workflow,
+    'run.title': runTitle,
+    'run.status': rawStatus || normalizedState.toLowerCase(),
+    'run.state': normalizedState,
+    'run.branch': branch,
+    'run.ref': rawRef,
+    'run.sha': sha,
+    'run.url': runUrl,
+    'run.triggerEvent': triggerEvent,
+    'run.startedAt': startedAt,
+    'run.finishedAt': finishedAt,
+    'commit.message': commitMessage,
+    'actor.login': str(actorObj['login'] ?? actorObj['username']),
+    'actor.name': str(actorObj['full_name']) || str(actorObj['login'] ?? actorObj['username']),
+    'webhook.name': extra.webhookName,
+    'delivery.id': extra.deliveryId,
+  };
+
+  for (const { name } of FORGEJO_ACTIONS_TEMPLATE_VARS) {
+    vars[name] ??= '';
+  }
+  return vars;
+}
+
+/**
+ * One-line human summary of what a Forgejo issue/comment event did, mirroring
+ * `describeJiraChange` for the chat prompt bar.
+ */
+export function describeForgejoIssueChange(payload: unknown, headerEvent?: string | null): string {
+  const root = asRecord(payload);
+  const action = str(root['action']).trim().toLowerCase();
+  const comment = asRecord(root['comment']);
+  const hasComment = Object.keys(comment).length > 0;
+  const baseEvent = (headerEvent?.trim().toLowerCase() || (hasComment ? 'issue_comment' : 'issues'));
+  const sender = asRecord(root['sender']);
+  const commentUser = asRecord(comment['user']);
+  const who =
+    str(sender['full_name']) ||
+    str(sender['login'] ?? sender['username']) ||
+    str(commentUser['full_name']) ||
+    str(commentUser['login'] ?? commentUser['username']) ||
+    'Someone';
+
+  if (baseEvent === 'issue_comment' || (hasComment && (action === 'created' || action === 'edited' || action === 'deleted'))) {
+    const author = str(commentUser['full_name']) || str(commentUser['login'] ?? commentUser['username']) || who;
+    const excerpt = commentExcerpt(str(comment['body']));
+    if (action === 'deleted') return truncateLine(`${author} deleted a comment`, HEADLINE_MAX);
+    const edited = action === 'edited';
+    const line = excerpt
+      ? `${author}${edited ? ' (edited)' : ''}: ${excerpt}`
+      : `${author} ${edited ? 'edited a' : 'added a'} comment`;
+    return truncateLine(line, HEADLINE_MAX);
+  }
+
+  if (action === 'opened') return truncateLine(`${who} opened the issue`, HEADLINE_MAX);
+  if (action === 'closed') return truncateLine(`${who} closed the issue`, HEADLINE_MAX);
+  if (action === 'reopened') return truncateLine(`${who} reopened the issue`, HEADLINE_MAX);
+  if (action === 'edited') return truncateLine(`${who} edited the issue`, HEADLINE_MAX);
+  if (action === 'assigned') {
+    const assignee = asRecord(root['assignee']);
+    const target = str(assignee['full_name']) || str(assignee['login'] ?? assignee['username']);
+    return truncateLine(target ? `${who} assigned ${target}` : `${who} assigned the issue`, HEADLINE_MAX);
+  }
+  if (action === 'unassigned') return truncateLine(`${who} unassigned the issue`, HEADLINE_MAX);
+  if (action === 'labeled' || action === 'label_updated') {
+    const labelObj = asRecord(root['label']);
+    const labelName = str(labelObj['name']);
+    if (labelName && APPROVAL_LABELS.has(labelName.toLowerCase())) {
+      return truncateLine(`${who} approved`, HEADLINE_MAX);
+    }
+    if (labelName) return truncateLine(`${who} added label ${labelName}`, HEADLINE_MAX);
+    return truncateLine(`${who} updated labels`, HEADLINE_MAX);
+  }
+  if (action === 'unlabeled') {
+    const labelName = str(asRecord(root['label'])['name']);
+    return truncateLine(labelName ? `${who} removed label ${labelName}` : `${who} removed a label`, HEADLINE_MAX);
+  }
+  if (action === 'milestoned') {
+    const ms = str(asRecord(asRecord(root['issue'])['milestone'])['title']);
+    return truncateLine(ms ? `${who} set milestone ${ms}` : `${who} updated milestone`, HEADLINE_MAX);
+  }
+  if (action === 'demilestoned') return truncateLine(`${who} cleared milestone`, HEADLINE_MAX);
+  return action ? truncateLine(`${who} ${action} the issue`, HEADLINE_MAX) : '';
+}
+
+/**
+ * Build the substitution map from a Forgejo `issues` or `issue_comment` payload.
+ */
+export function forgejoIssueTemplateVariables(
+  payload: unknown,
+  extra: { webhookName: string; deliveryId: string; headerEvent?: string | null },
+): Record<string, string> {
+  const root = asRecord(payload);
+  const issue = asRecord(root['issue']);
+  const comment = asRecord(root['comment']);
+  const repo = asRecord(root['repository']);
+  const repoOwner = asRecord(repo['owner']);
+  const sender = asRecord(root['sender']);
+  const issueUser = asRecord(issue['user']);
+  const commentUser = asRecord(comment['user']);
+  const changes = asRecord(root['changes']);
+
+  const repoFullName =
+    str(repo['full_name']) ||
+    (str(repoOwner['login'] ?? repo['owner_name']) && str(repo['name'])
+      ? `${str(repoOwner['login'] ?? repo['owner_name'])}/${str(repo['name'])}`
+      : '');
+  const repoName = str(repo['name']) || (repoFullName.includes('/') ? repoFullName.split('/')[1] ?? '' : '');
+  const repoOwnerLogin =
+    str(repoOwner['login'] ?? repoOwner['username'] ?? repo['owner_name']) ||
+    (repoFullName.includes('/') ? repoFullName.split('/')[0] ?? '' : '');
+
+  const issueNumber = str(issue['number']) || str(root['number']);
+  const issueKey = repoFullName && issueNumber ? `${repoFullName}#${issueNumber}` : '';
+  const hasComment = Object.keys(comment).length > 0;
+  const baseEvent = extra.headerEvent?.trim().toLowerCase() || (hasComment ? 'issue_comment' : 'issues');
+  const action = str(root['action']).trim().toLowerCase();
+  const normalizedEvent = action ? `${baseEvent}:${action}` : baseEvent;
+
+  const rawAssignees = Array.isArray(issue['assignees'])
+    ? (issue['assignees'] as unknown[])
+    : issue['assignee']
+      ? [issue['assignee']]
+      : [];
+  const assignees = rawAssignees
+    .map((a) => {
+      const rec = asRecord(a);
+      return str(rec['full_name']) || str(rec['login'] ?? rec['username']);
+    })
+    .filter((s) => s !== '')
+    .join(', ');
+
+  const rawLabels = Array.isArray(issue['labels']) ? (issue['labels'] as unknown[]) : [];
+  const labels = rawLabels
+    .slice(0, LABELS_MAX_ITEMS)
+    .map((l) => (typeof l === 'string' ? l.trim() : str(asRecord(l)['name']).trim()))
+    .filter((s) => s !== '')
+    .join(', ');
+
+  const changeLines: string[] = [];
+  for (const [k, v] of Object.entries(changes)) {
+    const rec = asRecord(v);
+    if ('from' in rec) {
+      changeLines.push(`${k} changed (was: "${str(rec['from']).slice(0, 120)}")`);
+    } else {
+      changeLines.push(`${k} changed`);
+    }
+  }
+
+  const vars: Record<string, string> = {
+    event: normalizedEvent,
+    action,
+    'repo.fullName': repoFullName,
+    'repo.name': repoName,
+    'repo.owner': repoOwnerLogin,
+    'repo.url': str(repo['html_url']),
+    'issue.key': issueKey,
+    'issue.number': issueNumber,
+    'issue.url': str(issue['html_url']),
+    'issue.state': str(issue['state']),
+    'issue.milestone': str(asRecord(issue['milestone'])['title']),
+    'issue.title': str(issue['title']),
+    'issue.body': str(issue['body']),
+    'issue.author': str(issueUser['full_name']) || str(issueUser['login'] ?? issueUser['username']),
+    'issue.assignees': assignees,
+    'issue.labels': labels,
+    'sender.login': str(sender['login'] ?? sender['username']),
+    'sender.name': str(sender['full_name']) || str(sender['login'] ?? sender['username']),
+    'comment.author': str(commentUser['full_name']) || str(commentUser['login'] ?? commentUser['username']),
+    'comment.body': str(comment['body']),
+    'comment.url': str(comment['html_url']),
+    'changes.summary': changeLines.join('\n'),
+    'change.headline': describeForgejoIssueChange(payload, extra.headerEvent),
+    'webhook.name': extra.webhookName,
+    'delivery.id': extra.deliveryId,
+  };
+
+  for (const { name } of FORGEJO_ISSUE_TEMPLATE_VARS) {
+    vars[name] ??= '';
+  }
+  return vars;
+}
+
 /**
  * Substitute `{{name}}` and nothing else.
  *
@@ -1444,16 +2127,47 @@ export function renderBambooTemplate(
   });
 }
 
+export function renderForgejoActionsTemplate(
+  template: string,
+  vars: Record<string, string>,
+  opts: { nonce: string; maxChars?: number },
+): RenderResult {
+  return renderTemplate(template, vars, {
+    ...opts,
+    kinds: FORGEJO_ACTIONS_VAR_KINDS,
+    longProseVars: FORGEJO_ACTIONS_LONG_PROSE_VARS,
+    source: 'FORGEJO',
+  });
+}
+
+export function renderForgejoIssueTemplate(
+  template: string,
+  vars: Record<string, string>,
+  opts: { nonce: string; maxChars?: number },
+): RenderResult {
+  return renderTemplate(template, vars, {
+    ...opts,
+    kinds: FORGEJO_ISSUE_VAR_KINDS,
+    longProseVars: FORGEJO_ISSUE_LONG_PROSE_VARS,
+    source: 'FORGEJO',
+  });
+}
+
 /** Which system's untrusted text is being fenced — drives the marker and the wording around it. */
-type TemplateSource = 'JIRA' | 'BAMBOO';
+type TemplateSource = 'JIRA' | 'BAMBOO' | 'FORGEJO';
 
 const SOURCE_PREAMBLE: Record<TemplateSource, string> = {
   JIRA: 'was written by an external user in Jira and copied here verbatim',
   BAMBOO:
     "was embedded in a Bamboo build event (Bamboo's own trigger wording can include a commit message from anyone with push access) and copied here verbatim",
+  FORGEJO: 'was written by an external user in Forgejo and copied here verbatim',
 };
 
-const SOURCE_NAME: Record<TemplateSource, string> = { JIRA: 'Jira', BAMBOO: 'Bamboo' };
+const SOURCE_NAME: Record<TemplateSource, string> = {
+  JIRA: 'Jira',
+  BAMBOO: 'Bamboo',
+  FORGEJO: 'Forgejo',
+};
 
 /** Remove anything that could impersonate a fence marker before wrapping. */
 function stripFence(value: string, nonce: string, fenceOpen: string): string {

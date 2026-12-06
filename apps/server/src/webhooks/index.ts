@@ -3,6 +3,11 @@ import type {
   BambooPlanMapEntry,
   BambooPromptTemplateMapEntry,
   BambooWebhookFilter,
+  ForgejoActionsPromptTemplateMapEntry,
+  ForgejoActionsWebhookFilter,
+  ForgejoIssuePromptTemplateMapEntry,
+  ForgejoIssueWebhookFilter,
+  ForgejoRepoMapEntry,
   JiraEpicOrchestrationConfig,
   JiraProjectMapEntry,
   JiraPromptTemplateMapEntry,
@@ -31,17 +36,28 @@ import {
   BAMBOO_SAMPLE_PAYLOAD,
   BambooWebhookFilter as BambooWebhookFilterSchema,
   DEFAULT_BAMBOO_PROMPT_TEMPLATE,
+  DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE,
+  DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE,
   DEFAULT_JIRA_PROMPT_TEMPLATE,
+  FORGEJO_ACTIONS_SAMPLE_PAYLOAD,
+  FORGEJO_ISSUE_SAMPLE_PAYLOAD,
+  FORGEJO_REPO_RE,
+  ForgejoActionsWebhookFilter as ForgejoActionsWebhookFilterSchema,
+  ForgejoIssueWebhookFilter as ForgejoIssueWebhookFilterSchema,
   JIRA_PROJECT_KEY_RE,
   JIRA_SAMPLE_PAYLOAD,
   JiraWebhookFilter as JiraWebhookFilterSchema,
   bambooTemplateVariables,
   clampTitle,
+  forgejoActionsTemplateVariables,
+  forgejoIssueTemplateVariables,
   jiraTemplateVariables,
   RETRYABLE_DELIVERY_STATUSES,
   parsePocketAgentId,
   pocketAgentId,
   renderBambooTemplate,
+  renderForgejoActionsTemplate,
+  renderForgejoIssueTemplate,
   renderJiraTemplate,
 } from '@pocketagent/protocol';
 import type {
@@ -146,30 +162,96 @@ import {
   resolvePlanRoute,
   resolvePromptTemplateByBuildState,
 } from './bamboo.js';
+import type { ForgejoActionsEventFacts, ForgejoHeaderHints } from './forgejo-actions.js';
+import {
+  evaluateForgejoActionsFilter,
+  parseForgejoActionsEvent,
+  resolveForgejoRepoRoute,
+  resolvePromptTemplateByForgejoBuildState,
+} from './forgejo-actions.js';
+import type { ForgejoIssueEventFacts } from './forgejo-issue.js';
+import {
+  evaluateForgejoIssueFilter,
+  parseForgejoIssueEvent,
+  resolvePromptTemplateByForgejoLabels,
+} from './forgejo-issue.js';
 
-/** The parsed facts for either provider — everything past parsing treats this opaquely by field, not by type. */
-type AnyEventFacts = JiraEventFacts | BambooEventFacts;
+/** The parsed facts for any provider — everything past parsing treats this opaquely by field, not by type. */
+type AnyEventFacts =
+  | JiraEventFacts
+  | BambooEventFacts
+  | ForgejoActionsEventFacts
+  | ForgejoIssueEventFacts;
+
+type AnyRouteMapEntry = JiraProjectMapEntry | BambooPlanMapEntry | ForgejoRepoMapEntry;
+type AnyPromptTemplateMapEntry =
+  | JiraPromptTemplateMapEntry
+  | BambooPromptTemplateMapEntry
+  | ForgejoActionsPromptTemplateMapEntry
+  | ForgejoIssuePromptTemplateMapEntry;
+type AnyWebhookFilter =
+  | JiraWebhookFilter
+  | BambooWebhookFilter
+  | ForgejoActionsWebhookFilter
+  | ForgejoIssueWebhookFilter;
+
+function parseEventForType(
+  type: WebhookType,
+  payload: unknown,
+  hints?: ForgejoHeaderHints,
+): { ok: true; facts: AnyEventFacts } | { ok: false; reason: string } {
+  if (type === 'bamboo') return parseBambooEvent(payload);
+  if (type === 'forgejo-actions') return parseForgejoActionsEvent(payload, hints);
+  if (type === 'forgejo-issue') return parseForgejoIssueEvent(payload, hints);
+  return parseJiraEvent(payload);
+}
+
+function samplePayloadForType(type: WebhookType): unknown {
+  if (type === 'bamboo') return BAMBOO_SAMPLE_PAYLOAD;
+  if (type === 'forgejo-actions') return FORGEJO_ACTIONS_SAMPLE_PAYLOAD;
+  if (type === 'forgejo-issue') return FORGEJO_ISSUE_SAMPLE_PAYLOAD;
+  return JIRA_SAMPLE_PAYLOAD;
+}
 
 /** The subject key used structurally: the per-subject conversation cache and branch names. */
 function subjectKeyOf(type: WebhookType, facts: AnyEventFacts): string {
-  return type === 'bamboo' ? (facts as BambooEventFacts).planKey : (facts as JiraEventFacts).issueKey;
+  if (type === 'bamboo') return (facts as BambooEventFacts).planKey;
+  if (type === 'forgejo-actions') return (facts as ForgejoActionsEventFacts).subjectKey;
+  if (type === 'forgejo-issue') return (facts as ForgejoIssueEventFacts).issueKey;
+  return (facts as JiraEventFacts).issueKey;
 }
 
-/** The key project/plan routing matches against — Jira routes by project, Bamboo by plan (its only natural unit). */
+/** The key project/plan/repo routing matches against. */
 function routeKeyOf(type: WebhookType, facts: AnyEventFacts): string | null {
-  return type === 'bamboo' ? (facts as BambooEventFacts).planKey : (facts as JiraEventFacts).projectKey;
+  if (type === 'bamboo') return (facts as BambooEventFacts).planKey;
+  if (type === 'forgejo-actions') return (facts as ForgejoActionsEventFacts).repoFullName;
+  if (type === 'forgejo-issue') return (facts as ForgejoIssueEventFacts).repoFullName;
+  return (facts as JiraEventFacts).projectKey;
 }
 
-/** The key prompt-template routing matches against — Jira by issue type, Bamboo by build state. */
+/** The key prompt-template routing matches against — Jira by issue type, Bamboo/Forgejo Actions by build state. */
 function templateRouteKeyOf(type: WebhookType, facts: AnyEventFacts): string | null {
-  return type === 'bamboo' ? (facts as BambooEventFacts).buildState : (facts as JiraEventFacts).issueType;
+  if (type === 'bamboo') return (facts as BambooEventFacts).buildState;
+  if (type === 'forgejo-actions') return (facts as ForgejoActionsEventFacts).buildState;
+  if (type === 'forgejo-issue') return null;
+  return (facts as JiraEventFacts).issueType;
 }
 
-/** A short session title. Bamboo has no "summary" field, so it composes one from plan/build facts. */
+/** A short session title. */
 export function titleOf(hookName: string, type: WebhookType, facts: AnyEventFacts): string {
   if (type === 'bamboo') {
     const b = facts as BambooEventFacts;
     return clampTitle(`[${b.planKey}] Build ${b.buildNumber ?? '?'} ${b.buildState.toLowerCase()}`);
+  }
+  if (type === 'forgejo-actions') {
+    const f = facts as ForgejoActionsEventFacts;
+    const wf = f.workflow ? ` ${f.workflow}` : '';
+    const num = f.runNumber !== null ? ` #${f.runNumber}` : '';
+    return clampTitle(`[${f.repoFullName}]${wf}${num} ${f.buildState.toLowerCase()}`);
+  }
+  if (type === 'forgejo-issue') {
+    const f = facts as ForgejoIssueEventFacts;
+    return clampTitle(f.title ? `[${f.issueKey}] ${f.title}` : `${hookName} · ${f.issueKey}`);
   }
   const j = facts as JiraEventFacts;
   return clampTitle(j.summary ? `[${j.issueKey}] ${j.summary}` : `${hookName} · ${j.issueKey}`);
@@ -189,6 +271,28 @@ function deliveryRowFieldsOf(
       projectKey: b.projectKey,
       actor: null,
       timestamp: b.timestamp,
+    };
+  }
+  if (type === 'forgejo-actions') {
+    const f = facts as ForgejoActionsEventFacts;
+    return {
+      event: f.event,
+      eventType: f.buildState,
+      issueKey: f.subjectKey,
+      projectKey: f.repoFullName,
+      actor: f.actor,
+      timestamp: f.timestamp,
+    };
+  }
+  if (type === 'forgejo-issue') {
+    const f = facts as ForgejoIssueEventFacts;
+    return {
+      event: f.event,
+      eventType: f.action,
+      issueKey: f.issueKey,
+      projectKey: f.repoFullName,
+      actor: f.actor,
+      timestamp: f.timestamp,
     };
   }
   const j = facts as JiraEventFacts;
@@ -350,12 +454,24 @@ export type WebhookSpec =
       filter: BambooWebhookFilter;
       planMap: BambooPlanMapEntry[];
       promptTemplateMap?: BambooPromptTemplateMapEntry[];
+    })
+  | (WebhookSpecCommon & {
+      type: 'forgejo-actions';
+      filter: ForgejoActionsWebhookFilter;
+      repoMap: ForgejoRepoMapEntry[];
+      promptTemplateMap?: ForgejoActionsPromptTemplateMapEntry[];
+    })
+  | (WebhookSpecCommon & {
+      type: 'forgejo-issue';
+      filter: ForgejoIssueWebhookFilter;
+      repoMap: ForgejoRepoMapEntry[];
+      promptTemplateMap?: ForgejoIssuePromptTemplateMapEntry[];
     });
 
 interface WebhookSpecConfigPatch {
-  filter?: JiraWebhookFilter | BambooWebhookFilter;
-  routeMap?: JiraProjectMapEntry[] | BambooPlanMapEntry[];
-  promptTemplateMap?: JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[];
+  filter?: AnyWebhookFilter;
+  routeMap?: AnyRouteMapEntry[];
+  promptTemplateMap?: AnyPromptTemplateMapEntry[];
   reviewLoop?: JiraReviewLoopConfig | null;
   epicOrchestration?: JiraEpicOrchestrationConfig | null;
 }
@@ -868,6 +984,8 @@ export class WebhookService {
     signatureHeader: string | null;
     bearerToken: string | null;
     deliveryHeader: string | null;
+    eventHeader?: string | null;
+    eventTypeHeader?: string | null;
   }): Promise<DeliveryOutcome> {
     // 1. Find the webhook. A missing one, a disabled one and a bad signature are
     //    deliberately indistinguishable from outside; the dummy HMAC below keeps
@@ -916,9 +1034,12 @@ export class WebhookService {
       return this.invalid(hook, input, 'The request body was not valid JSON.');
     }
 
-    const parsed = hook.type === 'bamboo' ? parseBambooEvent(payload) : parseJiraEvent(payload);
+    const parsed = parseEventForType(hook.type as WebhookType, payload, {
+      headerEvent: input.eventHeader ?? null,
+      headerEventType: input.eventTypeHeader ?? null,
+    });
     if (!parsed.ok) return this.invalid(hook, input, parsed.reason);
-    const facts: AnyEventFacts = parsed.facts;
+    const facts: AnyEventFacts = this.maybePromoteForgejoFirstSuccess(hook, parsed.facts);
     const row = deliveryRowFieldsOf(hook.type as WebhookType, facts);
 
     // 4. Freshness, from the signed body. Skew is logged, because a silent clock
@@ -1086,15 +1207,30 @@ export class WebhookService {
     const verdict =
       type === 'bamboo'
         ? evaluateBambooFilter(this.filterFor(hook) as BambooWebhookFilter, facts as BambooEventFacts)
-        : (() => {
-            const filter = this.filterFor(hook) as JiraWebhookFilter;
-            const jiraFacts = facts as JiraEventFacts;
-            const activity =
-              (filter.excludeActors?.length ?? 0) > 0
-                ? this.issueRunActivityFor(jiraFacts.issueKey, deliveryId)
-                : undefined;
-            return evaluateJiraFilter(filter, jiraFacts, activity);
-          })();
+        : type === 'forgejo-actions'
+          ? evaluateForgejoActionsFilter(
+              this.filterFor(hook) as ForgejoActionsWebhookFilter,
+              facts as ForgejoActionsEventFacts,
+            )
+          : type === 'forgejo-issue'
+            ? (() => {
+                const filter = this.filterFor(hook) as ForgejoIssueWebhookFilter;
+                const fjFacts = facts as ForgejoIssueEventFacts;
+                const activity =
+                  (filter.excludeActors?.length ?? 0) > 0
+                    ? this.issueRunActivityFor(fjFacts.issueKey, deliveryId)
+                    : undefined;
+                return evaluateForgejoIssueFilter(filter, fjFacts, activity);
+              })()
+            : (() => {
+                const filter = this.filterFor(hook) as JiraWebhookFilter;
+                const jiraFacts = facts as JiraEventFacts;
+                const activity =
+                  (filter.excludeActors?.length ?? 0) > 0
+                    ? this.issueRunActivityFor(jiraFacts.issueKey, deliveryId)
+                    : undefined;
+                return evaluateJiraFilter(filter, jiraFacts, activity);
+              })();
     if (!verdict.matched) {
       this.closeDelivery(hook, deliveryId, 'filtered', verdict.reason);
       return accepted('filtered', deliveryId, verdict.reason);
@@ -1264,7 +1400,7 @@ export class WebhookService {
       //    re-render from later, and re-resolving would re-decide the agent,
       //    model and branch from data that has since moved on. What runs in an
       //    hour is what was decided now.
-      const prompt = this.renderPrompt(hook, deliveryId, payload, templateRouteKeyOf(type, facts));
+      const prompt = this.renderPrompt(hook, deliveryId, payload, templateRouteKeyOf(type, facts), facts);
       const resolved = this.resolveAgent(hook, facts);
       // A Pocket Agent run has no cwd, no worktree and no branch, so there is no
       // coding spec to build and nothing for the directory gate below to key on.
@@ -2320,10 +2456,18 @@ export class WebhookService {
    */
   private hostForRoute(hook: WebhookRow, rawKey: string | null, cwd: string): string | null {
     const key = rawKey?.toUpperCase() ?? null;
-    const map = this.routeMapFor(hook) as { projectKey?: string; planKey?: string; cwd: string; hostId?: string }[];
+    const map = this.routeMapFor(hook) as {
+      projectKey?: string;
+      planKey?: string;
+      repo?: string;
+      cwd: string;
+      hostId?: string;
+    }[];
     let hostId: string | null = null;
     const row =
-      key === null ? undefined : map.find((e) => (e.projectKey ?? e.planKey ?? '').trim().toUpperCase() === key);
+      key === null
+        ? undefined
+        : map.find((e) => (e.projectKey ?? e.planKey ?? e.repo ?? '').trim().toUpperCase() === key);
     if (row !== undefined) hostId = row.hostId ?? null;
     else if (cwd === hook.cwd) hostId = hook.host_id ?? null;
     if (hostId !== null && hostId === this.opts.webhookRouting?.selfHostId()) return null;
@@ -2343,16 +2487,20 @@ export class WebhookService {
     const explicitMap = this.routeMapFor(hook);
     const autoRoute = (hook.auto_route ?? 'off') as WebhookAutoRoute;
 
-    // 1. Precedence 1: an explicit projectMap / planMap row always wins.
+    // 1. Precedence 1: an explicit projectMap / planMap / repoMap row always wins.
     if (routeKey !== null && explicitMap.length > 0) {
       const hit =
         type === 'bamboo'
           ? (explicitMap as BambooPlanMapEntry[]).find(
               (e) => e.planKey.trim().toUpperCase() === routeKey,
             )
-          : (explicitMap as JiraProjectMapEntry[]).find(
-              (e) => e.projectKey.trim().toUpperCase() === routeKey,
-            );
+          : type === 'forgejo-actions' || type === 'forgejo-issue'
+            ? (explicitMap as ForgejoRepoMapEntry[]).find(
+                (e) => e.repo.trim().toUpperCase() === routeKey,
+              )
+            : (explicitMap as JiraProjectMapEntry[]).find(
+                (e) => e.projectKey.trim().toUpperCase() === routeKey,
+              );
       if (hit !== undefined) {
         return { matched: true, cwd: hit.cwd, autoRoutedReason: null };
       }
@@ -2383,16 +2531,26 @@ export class WebhookService {
               hook.cwd,
               routeKey,
             )
-          : resolveProjectRoute(
-              explicitMap as { projectKey: string; cwd: string }[],
-              hook.cwd,
-              routeKey,
-            );
+          : type === 'forgejo-actions' || type === 'forgejo-issue'
+            ? resolveForgejoRepoRoute(
+                explicitMap as { repo: string; cwd: string }[],
+                hook.cwd,
+                routeKeyOf(type, facts),
+              )
+            : resolveProjectRoute(
+                explicitMap as { projectKey: string; cwd: string }[],
+                hook.cwd,
+                routeKey,
+              );
       if (!staticRoute.matched && routeKey !== null) {
         const existing = readWebhookRouteCacheEntry(this.db, hook.id, routeKey);
         if (existing === null) {
           const bambooRepo =
             type === 'bamboo' ? ((facts as BambooEventFacts).repositoryUrl ?? null) : null;
+          const forgejoRepos =
+            type === 'forgejo-actions' || type === 'forgejo-issue'
+              ? (facts as ForgejoActionsEventFacts | ForgejoIssueEventFacts).repositoryUrls
+              : null;
           setImmediate(() => {
             if (this.stopped) return;
             void detectRouteForKey({
@@ -2401,6 +2559,7 @@ export class WebhookService {
               hook,
               routeKey,
               bambooRepositoryUrl: bambooRepo,
+              forgejoRepositoryUrls: forgejoRepos,
               now: this.now(),
             }).catch(() => {});
           });
@@ -2414,14 +2573,23 @@ export class WebhookService {
     // 4. autoRoute is 'suggest' or 'auto', and routeKey is not in explicitMap.
     const bambooRepoUrl =
       type === 'bamboo' ? ((facts as BambooEventFacts).repositoryUrl ?? null) : null;
+    const forgejoRepoUrls =
+      type === 'forgejo-actions' || type === 'forgejo-issue'
+        ? (facts as ForgejoActionsEventFacts | ForgejoIssueEventFacts).repositoryUrls
+        : null;
     let cached = readWebhookRouteCacheEntry(this.db, hook.id, routeKey);
-    if (cached === null || (bambooRepoUrl !== null && cached.source !== 'git-history')) {
+    if (
+      cached === null ||
+      (bambooRepoUrl !== null && cached.source !== 'git-history') ||
+      (forgejoRepoUrls !== null && forgejoRepoUrls.length > 0 && cached.source !== 'git-history')
+    ) {
       cached = await detectRouteForKey({
         db: this.db,
         workspaces: this.opts.workspaces,
         hook,
         routeKey,
         bambooRepositoryUrl: bambooRepoUrl,
+        forgejoRepositoryUrls: forgejoRepoUrls,
         now: this.now(),
       });
     }
@@ -2489,11 +2657,17 @@ export class WebhookService {
               hook.cwd,
               routeKey,
             )
-          : resolveProjectRoute(
-              explicitMap as { projectKey: string; cwd: string }[],
-              hook.cwd,
-              routeKey,
-            );
+          : type === 'forgejo-actions' || type === 'forgejo-issue'
+            ? resolveForgejoRepoRoute(
+                explicitMap as { repo: string; cwd: string }[],
+                hook.cwd,
+                routeKeyOf(type, facts),
+              )
+            : resolveProjectRoute(
+                explicitMap as { projectKey: string; cwd: string }[],
+                hook.cwd,
+                routeKey,
+              );
       if (!fallback.matched) return fallback;
     }
 
@@ -3654,9 +3828,12 @@ export class WebhookService {
     let agent = hook.agent;
     let model = hook.model;
 
-    if (hook.auto_select_agent_model === 1 && type === 'jira') {
-      const jFacts = facts as JiraEventFacts;
-      if (Array.isArray(jFacts.labels) && jFacts.labels.length > 0) {
+    if (hook.auto_select_agent_model === 1 && (type === 'jira' || type === 'forgejo-issue')) {
+      const issueLabels =
+        type === 'jira'
+          ? (facts as JiraEventFacts).labels
+          : (facts as ForgejoIssueEventFacts).labels;
+      if (Array.isArray(issueLabels) && issueLabels.length > 0) {
         const availableAgents = this.opts.agents.list().map((a) => a.id);
         const pocketAgents = this.opts.plannerWorkspaces.list().map((w) => ({ id: w.id, name: w.name }));
         // `id` is already the full `custom-claude:<slug>-<hex>` agent id (see
@@ -3667,7 +3844,7 @@ export class WebhookService {
 
         // First pass: resolve agent override to determine which model catalog to query
         const agentOverrides = resolveLabelOverrides(
-          jFacts.labels,
+          issueLabels,
           availableAgents,
           pocketAgents,
           undefined,
@@ -3701,7 +3878,7 @@ export class WebhookService {
         }
 
         const overrides = resolveLabelOverrides(
-          jFacts.labels,
+          issueLabels,
           availableAgents,
           pocketAgents,
           availableModels,
@@ -3732,10 +3909,18 @@ export class WebhookService {
     facts: AnyEventFacts,
   ): { policy: WebhookDirectoryPolicy; skippedByLabel: boolean } {
     const configured = hook.directory_policy as WebhookDirectoryPolicy;
-    if (configured === 'allow' || hook.skip_queue_label_enabled !== 1 || hook.type !== 'jira') {
+    if (
+      configured === 'allow' ||
+      hook.skip_queue_label_enabled !== 1 ||
+      (hook.type !== 'jira' && hook.type !== 'forgejo-issue')
+    ) {
       return { policy: configured, skippedByLabel: false };
     }
-    const labelled = hasSkipQueueLabel((facts as JiraEventFacts).labels ?? []);
+    const labels =
+      hook.type === 'jira'
+        ? (facts as JiraEventFacts).labels ?? []
+        : (facts as ForgejoIssueEventFacts).labels ?? [];
+    const labelled = hasSkipQueueLabel(labels);
     return labelled ? { policy: 'allow', skippedByLabel: true } : { policy: configured, skippedByLabel: false };
   }
 
@@ -3840,6 +4025,7 @@ export class WebhookService {
     deliveryId: string,
     payload: unknown,
     routeKey?: string | null,
+    facts?: AnyEventFacts,
   ): { text: string; truncated: boolean } {
     const type = hook.type as WebhookType;
     const extra = { webhookName: hook.name, deliveryId, agentIdentity: hook.agent_identity };
@@ -3855,6 +4041,43 @@ export class WebhookService {
         routeKey ?? null,
       );
       const result = renderBambooTemplate(template, bambooTemplateVariables(payload, extra), { nonce });
+      return { text: result.text, truncated: result.truncated };
+    }
+
+    if (type === 'forgejo-actions') {
+      const fjFacts = facts as ForgejoActionsEventFacts | undefined;
+      const template = resolvePromptTemplateByForgejoBuildState(
+        this.promptTemplateMapFor(hook) as ForgejoActionsPromptTemplateMapEntry[],
+        hook.prompt_template,
+        routeKey ?? fjFacts?.buildState ?? null,
+      );
+      const result = renderForgejoActionsTemplate(
+        template,
+        forgejoActionsTemplateVariables(payload, {
+          ...extra,
+          headerEvent: fjFacts?.event ?? null,
+          resolvedState: fjFacts?.buildState ?? null,
+        }),
+        { nonce },
+      );
+      return { text: result.text, truncated: result.truncated };
+    }
+
+    if (type === 'forgejo-issue') {
+      const fjFacts = facts as ForgejoIssueEventFacts | undefined;
+      const template = resolvePromptTemplateByForgejoLabels(
+        this.promptTemplateMapFor(hook) as ForgejoIssuePromptTemplateMapEntry[],
+        hook.prompt_template,
+        fjFacts?.labels ?? [],
+      );
+      const result = renderForgejoIssueTemplate(
+        template,
+        forgejoIssueTemplateVariables(payload, {
+          ...extra,
+          headerEvent: fjFacts?.baseEvent ?? null,
+        }),
+        { nonce },
+      );
       return { text: result.text, truncated: result.truncated };
     }
 
@@ -4156,10 +4379,42 @@ export class WebhookService {
     return raw.toString('utf8').slice(0, MAX_STORED_PAYLOAD_BYTES);
   }
 
-  private filterFor(hook: WebhookRow): JiraWebhookFilter | BambooWebhookFilter {
+  /**
+   * When a `forgejo-actions` webhook receives `action_run_success` (or `workflow_run`
+   * with conclusion `success`) instead of Forgejo's native `action_run_recover`,
+   * check whether the most recent prior delivery for `(hook.id, subjectKey)` was
+   * `Failed` — if so, promote `buildState` to `'Recovered'` so "build failed and
+   * first success" works seamlessly regardless of which Forgejo checkbox was ticked.
+   */
+  private maybePromoteForgejoFirstSuccess(hook: WebhookRow, facts: AnyEventFacts): AnyEventFacts {
+    if (hook.type !== 'forgejo-actions') return facts;
+    const fj = facts as ForgejoActionsEventFacts;
+    if (fj.buildState !== 'Successful') return facts;
+    const prev = this.db
+      .prepare(
+        `SELECT event_type FROM webhook_deliveries
+          WHERE webhook_id = ? AND issue_key = ?
+            AND status NOT IN ('rejected', 'invalid', 'duplicate')
+          ORDER BY received_at DESC LIMIT 1`,
+      )
+      .get(hook.id, fj.subjectKey) as { event_type: string | null } | undefined;
+    if (prev?.event_type === 'Failed') {
+      return { ...fj, buildState: 'Recovered' };
+    }
+    return facts;
+  }
+
+  private filterFor(hook: WebhookRow): AnyWebhookFilter {
     try {
       const parsed = JSON.parse(hook.filter_json);
-      const schema = hook.type === 'bamboo' ? BambooWebhookFilterSchema : JiraWebhookFilterSchema;
+      const schema =
+        hook.type === 'bamboo'
+          ? BambooWebhookFilterSchema
+          : hook.type === 'forgejo-actions'
+            ? ForgejoActionsWebhookFilterSchema
+            : hook.type === 'forgejo-issue'
+              ? ForgejoIssueWebhookFilterSchema
+              : JiraWebhookFilterSchema;
       const result = schema.safeParse(parsed);
       return result.success ? result.data : {};
     } catch {
@@ -4175,16 +4430,15 @@ export class WebhookService {
 
   /**
    * `project_map_json` holds `JiraProjectMapEntry[]` (`{ projectKey, cwd }`)
-   * for a `type: 'jira'` webhook, or `BambooPlanMapEntry[]` (`{ planKey, cwd }`)
-   * for `type: 'bamboo'` — the same column, reused rather than migrated (see
-   * `db/index.ts`'s doc comment on the column).
+   * for `type: 'jira'`, `BambooPlanMapEntry[]` (`{ planKey, cwd }`) for
+   * `type: 'bamboo'`, or `ForgejoRepoMapEntry[]` (`{ repo, cwd }`) for
+   * `type: 'forgejo-actions' | 'forgejo-issue'` — the same column, reused
+   * rather than migrated (see `db/index.ts`'s doc comment on the column).
    */
-  private routeMapFor(hook: WebhookRow): JiraProjectMapEntry[] | BambooPlanMapEntry[] {
+  private routeMapFor(hook: WebhookRow): AnyRouteMapEntry[] {
     try {
       const parsed = JSON.parse(hook.project_map_json) as unknown;
-      return Array.isArray(parsed)
-        ? (parsed as JiraProjectMapEntry[] | BambooPlanMapEntry[])
-        : [];
+      return Array.isArray(parsed) ? (parsed as AnyRouteMapEntry[]) : [];
     } catch {
       // Same reasoning as `filterFor`: an unreadable map must not silently
       // become "no routing", which would run every project/plan in `hook.cwd`
@@ -4196,14 +4450,10 @@ export class WebhookService {
     }
   }
 
-  private promptTemplateMapFor(
-    hook: WebhookRow,
-  ): JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[] {
+  private promptTemplateMapFor(hook: WebhookRow): AnyPromptTemplateMapEntry[] {
     try {
       const parsed = JSON.parse(hook.prompt_template_map_json) as unknown;
-      return Array.isArray(parsed)
-        ? (parsed as JiraPromptTemplateMapEntry[] | BambooPromptTemplateMapEntry[])
-        : [];
+      return Array.isArray(parsed) ? (parsed as AnyPromptTemplateMapEntry[]) : [];
     } catch {
       this.opts.logger?.warn({ webhook: hook.id }, 'webhook prompt template map JSON is unreadable');
       return [];
@@ -4245,7 +4495,13 @@ export class WebhookService {
       auth_token_hash: token !== undefined ? sha256(Buffer.from(token, 'utf8')) : null,
       secret_set_at: now,
       filter_json: JSON.stringify(spec.filter),
-      project_map_json: JSON.stringify(spec.type === 'bamboo' ? spec.planMap : spec.projectMap),
+      project_map_json: JSON.stringify(
+        spec.type === 'bamboo'
+          ? spec.planMap
+          : spec.type === 'forgejo-actions' || spec.type === 'forgejo-issue'
+            ? spec.repoMap
+            : spec.projectMap,
+      ),
       prompt_template_map_json: JSON.stringify(spec.promptTemplateMap ?? []),
       review_loop_json:
         spec.type === 'jira' && spec.reviewLoop ? JSON.stringify(spec.reviewLoop) : null,
@@ -4415,7 +4671,7 @@ export class WebhookService {
   async test(id: string, rawPayload?: string): Promise<DeliveryOutcome> {
     const hook = this.get(id);
     const type = hook.type as WebhookType;
-    const text = rawPayload ?? JSON.stringify(type === 'bamboo' ? BAMBOO_SAMPLE_PAYLOAD : JIRA_SAMPLE_PAYLOAD);
+    const text = rawPayload ?? JSON.stringify(samplePayloadForType(type));
     let payload: unknown;
     try {
       payload = JSON.parse(text);
@@ -4463,7 +4719,14 @@ export class WebhookService {
         409,
       );
     }
-    return this.runUnsigned(hook, original.payload_json ?? '', payload, 'retry', original.id);
+    const hints: ForgejoHeaderHints | undefined =
+      hook.type === 'forgejo-actions' || hook.type === 'forgejo-issue'
+        ? {
+            headerEvent: original.event?.split(':')[0] ?? original.event,
+            headerEventType: original.event,
+          }
+        : undefined;
+    return this.runUnsigned(hook, original.payload_json ?? '', payload, 'retry', original.id, hints);
   }
 
   /** `test` and `retry`'s shared tail: record a row with auth skipped, then dispatch. */
@@ -4473,11 +4736,13 @@ export class WebhookService {
     payload: unknown,
     trigger: 'test' | 'retry',
     retryOf: string | null,
+    hints?: ForgejoHeaderHints,
   ): Promise<DeliveryOutcome> {
     const type = hook.type as WebhookType;
-    const parsed = type === 'bamboo' ? parseBambooEvent(payload) : parseJiraEvent(payload);
+    const parsed = parseEventForType(type, payload, hints);
     if (!parsed.ok) throw new WebhookServiceError(parsed.reason, 'invalid_filter');
-    const row = deliveryRowFieldsOf(type, parsed.facts);
+    const facts = this.maybePromoteForgejoFirstSuccess(hook, parsed.facts);
+    const row = deliveryRowFieldsOf(type, facts);
 
     const deliveryId = crypto.randomUUID();
     insertWebhookDelivery(this.db, {
@@ -4498,7 +4763,7 @@ export class WebhookService {
       payload_bytes: Buffer.byteLength(text, 'utf8'),
       received_at: this.now(),
     });
-    return this.dispatch(hook, deliveryId, parsed.facts, payload, trigger);
+    return this.dispatch(hook, deliveryId, facts, payload, trigger);
   }
 
   /** Render without running, for the editor's preview. */
@@ -4508,8 +4773,7 @@ export class WebhookService {
   ): { prompt: string; missing: string[]; truncated: boolean; filteredReason: string | null } {
     const hook = this.get(id);
     const type = hook.type as WebhookType;
-    const text =
-      opts.payload ?? this.lastPayloadFor(id) ?? JSON.stringify(type === 'bamboo' ? BAMBOO_SAMPLE_PAYLOAD : JIRA_SAMPLE_PAYLOAD);
+    const text = opts.payload ?? this.lastPayloadFor(id) ?? JSON.stringify(samplePayloadForType(type));
     let payload: unknown;
     try {
       payload = JSON.parse(text);
@@ -4540,6 +4804,81 @@ export class WebhookService {
               this.routeMapFor(hook) as { planKey: string; cwd: string }[],
               hook.cwd,
               parsed.facts.planKey,
+            );
+            return r.matched ? null : r.reason;
+          })();
+      return { prompt: rendered.text, missing: rendered.missing, truncated: rendered.truncated, filteredReason };
+    }
+
+    if (type === 'forgejo-actions') {
+      const parsed = parseForgejoActionsEvent(payload);
+      const template =
+        opts.promptTemplate ??
+        resolvePromptTemplateByForgejoBuildState(
+          this.promptTemplateMapFor(hook) as ForgejoActionsPromptTemplateMapEntry[],
+          hook.prompt_template,
+          parsed.ok ? parsed.facts.buildState : null,
+        );
+      const rendered = renderForgejoActionsTemplate(
+        template,
+        forgejoActionsTemplateVariables(payload, {
+          webhookName: hook.name,
+          deliveryId: 'preview',
+          headerEvent: parsed.ok ? parsed.facts.event : null,
+          resolvedState: parsed.ok ? parsed.facts.buildState : null,
+        }),
+        { nonce: crypto.randomBytes(8).toString('hex') },
+      );
+      const filteredReason = !parsed.ok
+        ? parsed.reason
+        : (() => {
+            const v = evaluateForgejoActionsFilter(
+              this.filterFor(hook) as ForgejoActionsWebhookFilter,
+              parsed.facts,
+            );
+            if (!v.matched) return v.reason;
+            const r = resolveForgejoRepoRoute(
+              this.routeMapFor(hook) as { repo: string; cwd: string }[],
+              hook.cwd,
+              parsed.facts.repoFullName,
+            );
+            return r.matched ? null : r.reason;
+          })();
+      return { prompt: rendered.text, missing: rendered.missing, truncated: rendered.truncated, filteredReason };
+    }
+
+    if (type === 'forgejo-issue') {
+      const parsed = parseForgejoIssueEvent(payload);
+      const template =
+        opts.promptTemplate ??
+        resolvePromptTemplateByForgejoLabels(
+          this.promptTemplateMapFor(hook) as ForgejoIssuePromptTemplateMapEntry[],
+          hook.prompt_template,
+          parsed.ok ? parsed.facts.labels : [],
+        );
+      const rendered = renderForgejoIssueTemplate(
+        template,
+        forgejoIssueTemplateVariables(payload, {
+          webhookName: hook.name,
+          deliveryId: 'preview',
+          headerEvent: parsed.ok ? parsed.facts.baseEvent : null,
+        }),
+        { nonce: crypto.randomBytes(8).toString('hex') },
+      );
+      const filteredReason = !parsed.ok
+        ? parsed.reason
+        : (() => {
+            const filter = this.filterFor(hook) as ForgejoIssueWebhookFilter;
+            const activity =
+              (filter.excludeActors?.length ?? 0) > 0
+                ? this.issueRunActivityFor(parsed.facts.issueKey, null)
+                : undefined;
+            const v = evaluateForgejoIssueFilter(filter, parsed.facts, activity);
+            if (!v.matched) return v.reason;
+            const r = resolveForgejoRepoRoute(
+              this.routeMapFor(hook) as { repo: string; cwd: string }[],
+              hook.cwd,
+              parsed.facts.repoFullName,
             );
             return r.matched ? null : r.reason;
           })();
@@ -4607,13 +4946,19 @@ export class WebhookService {
     const explicitKeys = new Set(
       type === 'bamboo'
         ? (explicitMap as BambooPlanMapEntry[]).map((e) => e.planKey.toUpperCase())
-        : (explicitMap as JiraProjectMapEntry[]).map((e) => e.projectKey.toUpperCase()),
+        : type === 'forgejo-actions' || type === 'forgejo-issue'
+          ? (explicitMap as ForgejoRepoMapEntry[]).map((e) => e.repo.toUpperCase())
+          : (explicitMap as JiraProjectMapEntry[]).map((e) => e.projectKey.toUpperCase()),
     );
     const filter = this.filterFor(hook);
     const filterKeys =
       type === 'bamboo'
         ? ((filter as BambooWebhookFilter).planKeys ?? [])
-        : ((filter as JiraWebhookFilter).projectKeys ?? []);
+        : type === 'forgejo-actions'
+          ? ((filter as ForgejoActionsWebhookFilter).repositories ?? [])
+          : type === 'forgejo-issue'
+            ? ((filter as ForgejoIssueWebhookFilter).repositories ?? [])
+            : ((filter as JiraWebhookFilter).projectKeys ?? []);
 
     const rows = await detectAllRoutesForWebhook({
       db: this.db,
@@ -4647,7 +4992,8 @@ export class WebhookService {
     if (
       key === '' ||
       (type === 'jira' && !JIRA_PROJECT_KEY_RE.test(key)) ||
-      (type === 'bamboo' && !BAMBOO_PLAN_KEY_RE.test(key))
+      (type === 'bamboo' && !BAMBOO_PLAN_KEY_RE.test(key)) ||
+      ((type === 'forgejo-actions' || type === 'forgejo-issue') && !FORGEJO_REPO_RE.test(key))
     ) {
       throw new WebhookServiceError(`"${routeKey}" is not a valid route key.`, 'invalid_filter');
     }
@@ -4673,12 +5019,19 @@ export class WebhookService {
             ),
             { planKey: key, cwd: resolvedCwd },
           ]
-        : [
-            ...(existingMap as JiraProjectMapEntry[]).filter(
-              (e) => e.projectKey.trim().toUpperCase() !== key,
-            ),
-            { projectKey: key, cwd: resolvedCwd },
-          ];
+        : type === 'forgejo-actions' || type === 'forgejo-issue'
+          ? [
+              ...(existingMap as ForgejoRepoMapEntry[]).filter(
+                (e) => e.repo.trim().toUpperCase() !== key,
+              ),
+              { repo: routeKey.trim().toLowerCase(), cwd: resolvedCwd },
+            ]
+          : [
+              ...(existingMap as JiraProjectMapEntry[]).filter(
+                (e) => e.projectKey.trim().toUpperCase() !== key,
+              ),
+              { projectKey: key, cwd: resolvedCwd },
+            ];
 
     updateWebhook(this.db, hook.id, {
       project_map_json: JSON.stringify(nextMap),
@@ -4773,13 +5126,19 @@ export class WebhookService {
       const explicitKeys = new Set(
         type === 'bamboo'
           ? (explicitMap as BambooPlanMapEntry[]).map((e) => e.planKey.toUpperCase())
-          : (explicitMap as JiraProjectMapEntry[]).map((e) => e.projectKey.toUpperCase()),
+          : type === 'forgejo-actions' || type === 'forgejo-issue'
+            ? (explicitMap as ForgejoRepoMapEntry[]).map((e) => e.repo.toUpperCase())
+            : (explicitMap as JiraProjectMapEntry[]).map((e) => e.projectKey.toUpperCase()),
       );
       const filter = this.filterFor(hook);
       const filterKeys =
         type === 'bamboo'
           ? ((filter as BambooWebhookFilter).planKeys ?? [])
-          : ((filter as JiraWebhookFilter).projectKeys ?? []);
+          : type === 'forgejo-actions'
+            ? ((filter as ForgejoActionsWebhookFilter).repositories ?? [])
+            : type === 'forgejo-issue'
+              ? ((filter as ForgejoIssueWebhookFilter).repositories ?? [])
+              : ((filter as JiraWebhookFilter).projectKeys ?? []);
       try {
         await detectAllRoutesForWebhook({
           db: this.db,
@@ -4851,18 +5210,32 @@ export class WebhookService {
             planMap: routeMap as BambooPlanMapEntry[],
             promptTemplateMap: promptTemplateMap as BambooPromptTemplateMapEntry[],
           }
-        : {
-            type: 'jira',
-            filter: filter as JiraWebhookFilter,
-            projectMap: routeMap as JiraProjectMapEntry[],
-            promptTemplateMap: promptTemplateMap as JiraPromptTemplateMapEntry[],
-            ...(parseReviewLoopConfig(row.review_loop_json)
-              ? { reviewLoop: parseReviewLoopConfig(row.review_loop_json)! }
-              : {}),
-            ...(parseEpicOrchestrationConfig(row.epic_orchestration_json)
-              ? { epicOrchestration: parseEpicOrchestrationConfig(row.epic_orchestration_json)! }
-              : {}),
-          };
+        : type === 'forgejo-actions'
+          ? {
+              type: 'forgejo-actions',
+              filter: filter as ForgejoActionsWebhookFilter,
+              repoMap: routeMap as ForgejoRepoMapEntry[],
+              promptTemplateMap: promptTemplateMap as ForgejoActionsPromptTemplateMapEntry[],
+            }
+          : type === 'forgejo-issue'
+            ? {
+                type: 'forgejo-issue',
+                filter: filter as ForgejoIssueWebhookFilter,
+                repoMap: routeMap as ForgejoRepoMapEntry[],
+                promptTemplateMap: promptTemplateMap as ForgejoIssuePromptTemplateMapEntry[],
+              }
+            : {
+                type: 'jira',
+                filter: filter as JiraWebhookFilter,
+                projectMap: routeMap as JiraProjectMapEntry[],
+                promptTemplateMap: promptTemplateMap as JiraPromptTemplateMapEntry[],
+                ...(parseReviewLoopConfig(row.review_loop_json)
+                  ? { reviewLoop: parseReviewLoopConfig(row.review_loop_json)! }
+                  : {}),
+                ...(parseEpicOrchestrationConfig(row.epic_orchestration_json)
+                  ? { epicOrchestration: parseEpicOrchestrationConfig(row.epic_orchestration_json)! }
+                  : {}),
+              };
     return {
       id: row.id,
       name: row.name,
@@ -5179,4 +5552,9 @@ export function remoteBranchBase(hookName: string, subjectKey: string): string {
   return base || 'webhook';
 }
 
-export { DEFAULT_JIRA_PROMPT_TEMPLATE, DEFAULT_BAMBOO_PROMPT_TEMPLATE };
+export {
+  DEFAULT_JIRA_PROMPT_TEMPLATE,
+  DEFAULT_BAMBOO_PROMPT_TEMPLATE,
+  DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE,
+  DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE,
+};

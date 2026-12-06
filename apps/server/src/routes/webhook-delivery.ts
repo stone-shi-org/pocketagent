@@ -71,17 +71,46 @@ export const webhookDeliveryRoutes: FastifyPluginAsync = async (app) => {
     async (request, reply) => {
       const raw = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
 
+      const hubSig = firstHeader(
+        request.headers['x-hub-signature-256'] ?? request.headers['x-hub-signature'],
+      );
+      const forgejoSig = firstHeader(
+        request.headers['x-forgejo-signature'] ?? request.headers['x-gitea-signature'],
+      );
+      // Forgejo sends bare hex HMAC-SHA256 in X-Forgejo-Signature / X-Gitea-Signature
+      // (without the `sha256=` prefix that X-Hub-Signature-256 carries).
+      const signatureHeader =
+        hubSig ??
+        (forgejoSig !== null
+          ? forgejoSig.includes('=')
+            ? forgejoSig
+            : `sha256=${forgejoSig}`
+          : null);
+
       const outcome = await webhooks.deliver({
         slug: request.params.slug,
         rawBody: raw,
-        signatureHeader: firstHeader(
-          request.headers['x-hub-signature-256'] ?? request.headers['x-hub-signature'],
-        ),
+        signatureHeader,
         bearerToken: bearerTokenFrom(request.headers.authorization),
-        // Kept only for correlating with Jira's own delivery log. It is a
+        // Kept only for correlating with Jira/Forgejo's own delivery log. It is a
         // header, therefore outside the signature, therefore attacker-mutable —
         // never a defence. Replay is stopped by the body hash.
-        deliveryHeader: firstHeader(request.headers['x-atlassian-webhook-identifier']),
+        deliveryHeader: firstHeader(
+          request.headers['x-atlassian-webhook-identifier'] ??
+            request.headers['x-forgejo-delivery'] ??
+            request.headers['x-gitea-delivery'] ??
+            request.headers['x-github-delivery'],
+        ),
+        eventHeader: firstHeader(
+          request.headers['x-forgejo-event'] ??
+            request.headers['x-gitea-event'] ??
+            request.headers['x-github-event'],
+        ),
+        eventTypeHeader: firstHeader(
+          request.headers['x-forgejo-event-type'] ??
+            request.headers['x-gitea-event-type'] ??
+            request.headers['x-github-event-type'],
+        ),
       });
 
       // An unknown slug, a disabled webhook and a bad signature are answered
