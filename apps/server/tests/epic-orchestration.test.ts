@@ -23,6 +23,7 @@ import {
   openDatabase,
   readEpicOrchestration,
   readEpicOrchestrationChildren,
+  readWebhook,
   readWebhookDeliveries,
   readWebhookDelivery,
   type Db,
@@ -3941,5 +3942,370 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(delRow.rendered_prompt).toMatch(
       /<<<UNTRUSTED prefetch\.note [0-9a-f]{16}>>>[\s\S]+<<<END [0-9a-f]{16}>>>/,
     );
+  });
+
+  it('toggles reviewEnabled bidirectionally mid-run when a human adds or removes ai-review (with reference review prompt, reviewer enforcement, and stale retry/test isolation)', async () => {
+    let releaseWorker: (() => void) | null = null;
+    let workerStarted = false;
+    let releaseReviewer: (() => void) | null = null;
+    let reviewerStarted = false;
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Implement PA-996')) {
+        return {
+          mode: 'complete',
+          text: 'Implemented PA-996.',
+          gate: new Promise<void>((resolve) => {
+            workerStarted = true;
+            releaseWorker = resolve;
+          }),
+          onPrompt: (cwd) =>
+            commitFile(cwd, 'pa996.ts', 'export const ok = true;\n', '[PA-996] implement'),
+        };
+      }
+      return {
+        mode: 'complete',
+        text: 'Round 1 review: PA-996 Needs changes.',
+        gate: new Promise<void>((resolve) => {
+          reviewerStarted = true;
+          releaseReviewer = resolve;
+        }),
+      };
+    };
+
+    let step = 0;
+    let worktreeCwd = '';
+    let ledgerAfterAdd: { reviewEnabled: boolean } | null = null;
+    let reviewerStartReply = '';
+    let secondReviewerStartReply = '';
+
+    const h = await setupHarness({
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1: {
+            const ledger = JSON.parse(lastTool!) as { worktreeCwd: string; reviewEnabled: boolean };
+            expect(ledger.reviewEnabled).toBe(false);
+            worktreeCwd = ledger.worktreeCwd;
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [{ childKey: 'PA-996', summary: 'Child 996', dependsOn: [], labels: [] }],
+            });
+          }
+          case 2:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-996',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-996.',
+            });
+          case 3:
+            return textReply('Waiting on PA-996 worker.');
+          case 4:
+            // Woken after worker completes (with mid-run ai-review mailbox event): check ledger!
+            return toolCallReply('get_epic_ledger', {});
+          case 5:
+            ledgerAfterAdd = JSON.parse(lastTool!) as { reviewEnabled: boolean };
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'reviewer',
+              path: worktreeCwd,
+              agent: 'codex',
+              prompt: 'Review PA-996 changes.',
+            });
+          case 6:
+            reviewerStartReply = lastTool ?? '';
+            return textReply('Waiting on Round 1 reviewer.');
+          case 7:
+            // Woken after reviewer finishes (and after human removed ai-review): attempt a 2nd reviewer -> MUST be refused!
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'reviewer',
+              path: worktreeCwd,
+              agent: 'codex',
+              prompt: 'Start round 2 review.',
+            });
+          case 8:
+            secondReviewerStartReply = lastTool ?? '';
+            return textReply('Finalized PA-995 without further review rounds.');
+          default:
+            return textReply('Done.');
+        }
+      },
+    });
+
+    const startRes = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-995',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+      }),
+    );
+    const deliveryId = startRes.json().deliveryId as string;
+    await waitFor(() => workerStarted, 10_000);
+
+    const initialEpic = readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!;
+    expect(initialEpic.review_enabled).toBe(0);
+
+    // Record an earlier live delivery WITHOUT ai-review to retry later.
+    const earlyNoReviewRes = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-995',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+        commentBody: 'Checking in before adding ai-review.',
+      }),
+    );
+    const earlyDeliveryId = earlyNoReviewRes.json().deliveryId as string;
+
+    // Synthetic `/test` payload WITH ai-review MUST NOT flip `review_enabled`.
+    const testWithReviewRes = await post(h.app, `/api/webhooks/${encodeURIComponent(h.hookId)}/test`, {
+      payload: jiraPayload({
+        key: 'PA-995',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve', 'ai-review'],
+        actor: 'Stone Shi',
+      }),
+    });
+    expect(testWithReviewRes.statusCode, testWithReviewRes.body).toBe(202);
+    expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!.review_enabled).toBe(0);
+
+    // Live human webhook ADDING `ai-review` mid-run MUST flip `review_enabled` to 1
+    // and enqueue a server-authoritative notice + reference review prompt!
+    const addReviewRes = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-995',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve', 'ai-review'],
+        actor: 'Stone Shi',
+        changedFields: ['labels'],
+      }),
+    );
+    expect(addReviewRes.json().status).toBe('skipped');
+    expect(String(addReviewRes.json().reason)).toContain('forwarded human update');
+    expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!.review_enabled).toBe(1);
+
+    const mailboxAfterAdd = h.app.db
+      .prepare('SELECT summary FROM planner_mailbox WHERE chat_id = ? AND kind = ? ORDER BY created_at ASC')
+      .all(initialEpic.orchestrator_chat_id, 'jira_event') as Array<{ summary: string }>;
+    const enableNotice = mailboxAfterAdd.find((m) =>
+      m.summary.includes('Server ledger update (authoritative): "ai-review" was added to PA-995'),
+    );
+    expect(enableNotice).toBeTruthy();
+    expect(enableNotice!.summary).toContain('`reviewEnabled` is now `true`');
+    expect(enableNotice!.summary).toContain('### Reference Epic Review Prompt (for reviewer rounds)');
+
+    // Retrying the earlier delivery (without `ai-review`) MUST NOT flip `review_enabled` back to 0!
+    const retryRes = await post(
+      h.app,
+      `/api/webhooks/${encodeURIComponent(h.hookId)}/deliveries/${encodeURIComponent(earlyDeliveryId)}/retry`,
+    );
+    expect(retryRes.statusCode, retryRes.body).toBe(202);
+    expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!.review_enabled).toBe(1);
+
+    // Release worker -> orchestrator sees `reviewEnabled: true` and starts Round 1 reviewer!
+    releaseWorker?.();
+    await waitFor(() => reviewerStarted, 10_000);
+    expect(ledgerAfterAdd?.reviewEnabled).toBe(true);
+    expect(reviewerStartReply).not.toContain('Refusing');
+
+    // While Round 1 reviewer is running, human REMOVES `ai-review` -> flips `review_enabled` back to 0!
+    const removeReviewRes = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-995',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+        changedFields: ['labels'],
+      }),
+    );
+    expect(removeReviewRes.json().status).toBe('skipped');
+    expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!.review_enabled).toBe(0);
+
+    const mailboxAfterRemove = h.app.db
+      .prepare('SELECT summary FROM planner_mailbox WHERE chat_id = ? AND kind = ? ORDER BY created_at ASC')
+      .all(initialEpic.orchestrator_chat_id, 'jira_event') as Array<{ summary: string }>;
+    const disableNotice = mailboxAfterRemove.find((m) =>
+      m.summary.includes('Server ledger update (authoritative): "ai-review" was removed from PA-995'),
+    );
+    expect(disableNotice).toBeTruthy();
+    expect(disableNotice!.summary).toContain('`reviewEnabled` is now `false`');
+
+    // Release Round 1 reviewer -> finishes cleanly, then starting Round 2 reviewer MUST be refused!
+    releaseReviewer?.();
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
+      15_000,
+    );
+    expect(secondReviewerStartReply).toContain('does not have epic-wide review enabled');
+    const finalEpic = readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!;
+    expect(finalEpic.state).toBe('completed');
+    expect(finalEpic.review_enabled).toBe(0);
+  });
+
+  it('keeps reviewEnabled false when ai-review is added mid-run with no configured reviewers, and honors claim-window ai-review edits', async () => {
+    let releaseWorker: (() => void) | null = null;
+    let workerStarted = false;
+    sdkDecisionForPrompt = () => ({
+      mode: 'complete',
+      text: 'Done.',
+      gate: new Promise<void>((resolve) => {
+        workerStarted = true;
+        releaseWorker = resolve;
+      }),
+    });
+
+    let step = 0;
+    let worktreeCwd = '';
+    const h = await setupHarness({
+      reviewers: [],
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1:
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [{ childKey: 'PA-998', summary: 'Child 998', dependsOn: [], labels: [] }],
+            });
+          case 2:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-998',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-998.',
+            });
+          default:
+            return textReply('Finished PA-997.');
+        }
+      },
+    });
+
+    const startRes = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-997',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        actor: 'Stone Shi',
+      }),
+    );
+    const deliveryId = startRes.json().deliveryId as string;
+    await waitFor(() => workerStarted, 10_000);
+
+    const liveEpic = readEpicOrchestration(h.app.db, h.hookId, 'PA-997')!;
+    expect(liveEpic.review_enabled).toBe(0);
+
+    // Adding `ai-review` when no reviewers are configured keeps `review_enabled = 0`
+    // while still updating `current_labels_json` and informing the orchestrator.
+    await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-997',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve', 'ai-review'],
+        actor: 'Stone Shi',
+        changedFields: ['labels'],
+      }),
+    );
+    const afterAdd = readEpicOrchestration(h.app.db, h.hookId, 'PA-997')!;
+    expect(afterAdd.review_enabled).toBe(0);
+    expect(JSON.parse(afterAdd.current_labels_json ?? '[]')).toContain('ai-review');
+    const notices = h.app.db
+      .prepare('SELECT summary FROM planner_mailbox WHERE chat_id = ? AND kind = ?')
+      .all(liveEpic.orchestrator_chat_id, 'jira_event') as Array<{ summary: string }>;
+    expect(
+      notices.some((n) =>
+        n.summary.includes('has no configured reviewer coding agents, so `reviewEnabled` remains `false`'),
+      ),
+    ).toBe(true);
+
+    releaseWorker?.();
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
+      15_000,
+    );
+
+    // Verify claim-window human edit adding `ai-review` before `openOrResetOrchestration`
+    // is reflected in the opened row's `review_enabled` when reviewers are configured.
+    const hookRow = readWebhook(h.app.db, h.hookId)!;
+    const claimed = h.app.context.epicOrchestrations.tryClaimDispatch(
+      h.hookId,
+      'PA-999',
+      'claim-delivery-1',
+    );
+    expect(claimed).toBe(true);
+    const queuedInClaim = h.app.context.epicOrchestrations.forwardHumanEventToLiveEpic(
+      h.hookId,
+      'PA-999',
+      {
+        event: 'jira:issue_updated',
+        issueKey: 'PA-999',
+        projectKey: 'PA',
+        summary: 'Claim window epic',
+        issueType: 'Epic',
+        status: 'To Do',
+        labels: ['agent-ready', 'approve', 'ai-review'],
+        components: [],
+        actor: 'Stone Shi',
+        changedFields: ['labels'],
+      },
+      jiraPayload({
+        key: 'PA-999',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve', 'ai-review'],
+        actor: 'Stone Shi',
+      }),
+      { syncLabels: true },
+    );
+    expect(queuedInClaim).toBe(true);
+    const opened = h.app.context.epicOrchestrations.openOrResetOrchestration({
+      hook: hookRow,
+      epicConfig: {
+        enabled: true,
+        orchestratorAgent: `pocket-agent:${h.orchestratorWsId}`,
+        defaultWorkerAgent: 'claude',
+        reviewTriggerLabel: 'ai-review',
+        reviewers: [{ agent: 'codex' }],
+        maxRounds: 3,
+        workersInheritSkipPermissions: false,
+        epicLinkFieldId: 'parent',
+      },
+      epicKey: 'PA-999',
+      orchestratorChatId: liveEpic.orchestrator_chat_id,
+      worktreeCwd: liveEpic.worktree_cwd,
+      branchName: 'epic/pa-999',
+      baseCommit: liveEpic.base_commit,
+      reviewEnabled: false,
+      defaultWorkerAgent: 'claude',
+      defaultWorkerModel: null,
+      deliveryId: 'claim-delivery-1',
+      initialLabels: ['agent-ready', 'approve'],
+    });
+    expect(opened.review_enabled).toBe(1);
+    expect(JSON.parse(opened.current_labels_json ?? '[]')).toContain('ai-review');
   });
 });

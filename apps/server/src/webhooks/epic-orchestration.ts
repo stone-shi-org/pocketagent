@@ -654,6 +654,35 @@ export function topologicallySortJiraChildren(children: readonly ParsedJiraChild
 // Orchestrator prompt builder
 // ---------------------------------------------------------------------------
 
+function renderEpicReferenceReviewPrompt(args: {
+  hook: WebhookRow;
+  deliveryId: string;
+  payload: unknown;
+  epicConfig: JiraEpicOrchestrationConfig;
+}): { text: string; truncated: boolean } {
+  const extra = {
+    webhookName: args.hook.name,
+    deliveryId: args.deliveryId,
+    agentIdentity: args.hook.agent_identity,
+  };
+  const vars = jiraTemplateVariables(args.payload, extra);
+  const reviewTemplate =
+    args.epicConfig.reviewPromptTemplate?.trim() || JIRA_PROMPT_TEMPLATE_EPIC_REVIEW;
+  return renderJiraTemplate(reviewTemplate, vars, {
+    nonce: crypto.randomBytes(8).toString('hex'),
+  });
+}
+
+function formatReferenceReviewPromptSection(reviewPromptText: string): string {
+  return [
+    '### Reference Epic Review Prompt (for reviewer rounds)',
+    'When starting the epic reviewer subagent, include the following review instructions (plus each child’s key/commits/acceptance criteria and any same-model-family opening warning if required):',
+    '```',
+    reviewPromptText,
+    '```',
+  ].join('\n');
+}
+
 export function buildEpicOrchestratorPrompt(args: {
   hook: WebhookRow;
   deliveryId: string;
@@ -692,11 +721,12 @@ export function buildEpicOrchestratorPrompt(args: {
     args.epicConfig.orchestratorPromptTemplate?.trim() || JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR;
   const rendered = renderJiraTemplate(template, vars, { nonce });
 
-  const reviewTemplate =
-    args.epicConfig.reviewPromptTemplate?.trim() || JIRA_PROMPT_TEMPLATE_EPIC_REVIEW;
   const renderedReviewPrompt = args.reviewEnabled
-    ? renderJiraTemplate(reviewTemplate, vars, {
-        nonce: crypto.randomBytes(8).toString('hex'),
+    ? renderEpicReferenceReviewPrompt({
+        hook: args.hook,
+        deliveryId: args.deliveryId,
+        payload: args.payload,
+        epicConfig: args.epicConfig,
       })
     : null;
 
@@ -753,14 +783,7 @@ export function buildEpicOrchestratorPrompt(args: {
   ];
 
   if (renderedReviewPrompt) {
-    lines.push(
-      '',
-      '### Reference Epic Review Prompt (for reviewer rounds)',
-      'When starting the epic reviewer subagent, include the following review instructions (plus each child’s key/commits/acceptance criteria and any same-model-family opening warning if required):',
-      '```',
-      renderedReviewPrompt.text,
-      '```',
-    );
+    lines.push('', formatReferenceReviewPromptSection(renderedReviewPrompt.text));
   }
 
   return {
@@ -804,7 +827,7 @@ export class EpicOrchestrationService {
    */
   private readonly pendingHumanEventsWhileClaiming = new Map<
     string,
-    Array<{ event: string; summary: string; labels: string[] }>
+    Array<{ event: string; summary: string; labels: string[]; syncLabels: boolean }>
   >();
 
   constructor(private readonly deps: EpicOrchestrationServiceDeps) {
@@ -963,6 +986,47 @@ export class EpicOrchestrationService {
     return ids;
   }
 
+  private applyObservedLabelsToLiveEpic(
+    epic: EpicOrchestrationRow,
+    labels: readonly string[],
+  ):
+    | { kind: 'enabled'; triggerLabel: string; hook: WebhookRow; cfg: JiraEpicOrchestrationConfig }
+    | { kind: 'enable_refused_no_reviewers'; triggerLabel: string }
+    | { kind: 'disabled'; triggerLabel: string }
+    | { kind: 'unchanged' } {
+    const hook = readWebhook(this.db, epic.webhook_id);
+    const cfg = hook ? parseEpicOrchestrationConfig(hook.epic_orchestration_json) : null;
+    const triggerLabel = cfg?.reviewTriggerLabel?.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL;
+    const hasReviewLabel = hasJiraLabel(labels, triggerLabel);
+    const wasEnabled = epic.review_enabled === 1;
+
+    let nextReviewEnabled = epic.review_enabled;
+    let transition:
+      | { kind: 'enabled'; triggerLabel: string; hook: WebhookRow; cfg: JiraEpicOrchestrationConfig }
+      | { kind: 'enable_refused_no_reviewers'; triggerLabel: string }
+      | { kind: 'disabled'; triggerLabel: string }
+      | { kind: 'unchanged' } = { kind: 'unchanged' };
+
+    if (!wasEnabled && hasReviewLabel) {
+      if (hook && cfg && cfg.reviewers.length > 0) {
+        nextReviewEnabled = 1;
+        transition = { kind: 'enabled', triggerLabel, hook, cfg };
+      } else {
+        transition = { kind: 'enable_refused_no_reviewers', triggerLabel };
+      }
+    } else if (wasEnabled && !hasReviewLabel) {
+      nextReviewEnabled = 0;
+      transition = { kind: 'disabled', triggerLabel };
+    }
+
+    updateEpicOrchestration(this.db, epic.id, {
+      current_labels_json: JSON.stringify(labels),
+      ...(nextReviewEnabled !== epic.review_enabled ? { review_enabled: nextReviewEnabled } : {}),
+      updated_at: this.now(),
+    });
+    return transition;
+  }
+
   /**
    * Forward a human Jira event arriving on an epic while its orchestration is
    * live (or while a qualifying dispatch holds a synchronous claim) into the
@@ -1012,23 +1076,47 @@ export class EpicOrchestrationService {
     if (commentBody) {
       parts.push(`Comment:\n${safeFence('comment.body', commentBody)}`);
     }
-    const formattedSummary = parts.join('\n\n');
 
     if (!liveEpic) {
       const list = this.pendingHumanEventsWhileClaiming.get(key) ?? [];
-      list.push({ event: facts.event, summary: formattedSummary, labels: [...facts.labels] });
+      list.push({
+        event: facts.event,
+        summary: parts.join('\n\n'),
+        labels: [...facts.labels],
+        syncLabels: opts?.syncLabels !== false,
+      });
       this.pendingHumanEventsWhileClaiming.set(key, list);
       return true;
     }
 
-    // Keep the server's observed epic label set current with live human edits
-    // on Jira (skipped for `retry` / `test` triggers whose payloads carry stale labels).
+    // Keep the server's observed epic label set and `review_enabled` flag
+    // current with live human edits on Jira (skipped for `retry` / `test`
+    // triggers whose payloads carry stale labels).
     if (opts?.syncLabels !== false) {
-      updateEpicOrchestration(this.db, liveEpic.id, {
-        current_labels_json: JSON.stringify(facts.labels),
-        updated_at: this.now(),
-      });
+      const transition = this.applyObservedLabelsToLiveEpic(liveEpic, facts.labels);
+      if (transition.kind === 'enabled') {
+        const renderedReviewPrompt = renderEpicReferenceReviewPrompt({
+          hook: transition.hook,
+          deliveryId: liveEpic.delivery_id ?? '',
+          payload,
+          epicConfig: transition.cfg,
+        });
+        parts.push(
+          `Server ledger update (authoritative): "${transition.triggerLabel}" was added to ${epicKey}. \`reviewEnabled\` is now \`true\` in the epic ledger (up to ${liveEpic.max_rounds} review rounds; reviewer is chosen authoritatively by the server). After all reviewable children complete, call \`get_epic_ledger\` and enter the epic-wide review loop.`,
+          formatReferenceReviewPromptSection(renderedReviewPrompt.text),
+        );
+      } else if (transition.kind === 'enable_refused_no_reviewers') {
+        parts.push(
+          `Server ledger update (authoritative): "${transition.triggerLabel}" was added to ${epicKey}, but this webhook's epic orchestration has no configured reviewer coding agents, so \`reviewEnabled\` remains \`false\` in the epic ledger.`,
+        );
+      } else if (transition.kind === 'disabled') {
+        parts.push(
+          `Server ledger update (authoritative): "${transition.triggerLabel}" was removed from ${epicKey}. \`reviewEnabled\` is now \`false\` in the epic ledger; no further epic-wide review rounds will be started for this run. If a reviewer is currently running, wait for it to finish, then finalize ${epicKey} directly without starting another review round.`,
+        );
+      }
     }
+
+    const formattedSummary = parts.join('\n\n');
 
     try {
       this.deps.plannerChats.enqueueMailbox(liveEpic.orchestrator_chat_id, {
@@ -1048,10 +1136,10 @@ export class EpicOrchestrationService {
   }
 
   /**
-   * Synchronize `current_labels_json` for a live epic orchestration from an
-   * inbound non-echo human Jira delivery BEFORE webhook label filters run, so
-   * removing `agent-ready` or an approval label never leaves stale labels in
-   * the ledger (mirrors PA-198 Round 3).
+   * Synchronize `current_labels_json` and `review_enabled` for a live epic
+   * orchestration from an inbound non-echo human Jira delivery BEFORE webhook
+   * label filters run, so adding or removing `ai-review`, `agent-ready`, or
+   * approval labels never leaves stale state in the ledger.
    */
   syncObservedLabelsForLiveEpic(
     webhookId: string,
@@ -1060,10 +1148,7 @@ export class EpicOrchestrationService {
   ): void {
     const epic = readEpicOrchestration(this.db, webhookId, epicKey);
     if (!epic || !this.isOrchestrationLive(epic)) return;
-    updateEpicOrchestration(this.db, epic.id, {
-      current_labels_json: JSON.stringify(labels),
-      updated_at: this.now(),
-    });
+    this.applyObservedLabelsToLiveEpic(epic, labels);
   }
 
   resolveEffectiveCodingModel(agentId: string, explicitModel: string | null | undefined): string | null {
@@ -1158,10 +1243,17 @@ export class EpicOrchestrationService {
 
     const claimKey = this.claimKey(args.hook.id, args.epicKey);
     const pendingEvents = this.pendingHumanEventsWhileClaiming.get(claimKey) ?? [];
+    const syncedPendingEvents = pendingEvents.filter((e) => e.syncLabels);
     const latestLabels =
-      pendingEvents.length > 0
-        ? pendingEvents[pendingEvents.length - 1]!.labels
+      syncedPendingEvents.length > 0
+        ? syncedPendingEvents[syncedPendingEvents.length - 1]!.labels
         : [...(args.initialLabels ?? [])];
+    const triggerLabel =
+      args.epicConfig.reviewTriggerLabel.trim() || DEFAULT_REVIEW_LOOP_TRIGGER_LABEL;
+    const effectiveReviewEnabled =
+      syncedPendingEvents.length > 0
+        ? hasJiraLabel(latestLabels, triggerLabel) && args.epicConfig.reviewers.length > 0
+        : args.reviewEnabled;
 
     const maxRounds = args.epicConfig.maxRounds || DEFAULT_REVIEW_LOOP_MAX_ROUNDS;
     const initialMaxActions = epicOrchestrationActionBudget(1, maxRounds);
@@ -1192,7 +1284,7 @@ export class EpicOrchestrationService {
       worktree_cwd: args.worktreeCwd,
       branch_name: args.branchName,
       base_commit: args.baseCommit,
-      review_enabled: args.reviewEnabled ? 1 : 0,
+      review_enabled: effectiveReviewEnabled ? 1 : 0,
       epic_link_field_id: args.epicConfig.epicLinkFieldId?.trim() || DEFAULT_EPIC_LINK_FIELD_ID,
       default_worker_agent: args.defaultWorkerAgent,
       default_worker_model: args.defaultWorkerModel,

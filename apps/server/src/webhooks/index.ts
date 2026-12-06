@@ -1016,13 +1016,9 @@ export class WebhookService {
           return accepted('filtered', deliveryId, echoVerdict.reason);
         }
       }
-      if (isLiveWebhookDelivery) {
-        this.opts.epicOrchestrations.syncObservedLabelsForLiveEpic(
-          hook.id,
-          subjectKey,
-          jiraFacts.labels,
-        );
-      }
+      // Keep `current_labels_json` and `review_enabled` in sync atomically inside
+      // `forwardHumanEventToLiveEpic` so the mailbox note captures the exact
+      // before/after `reviewEnabled` transition (skipped for stale `retry`/`test` payloads).
       const forwarded = this.opts.epicOrchestrations.forwardHumanEventToLiveEpic(
         hook.id,
         subjectKey,
@@ -1127,6 +1123,7 @@ export class WebhookService {
           subjectKey,
           facts as JiraEventFacts,
           payload,
+          { syncLabels: isLiveWebhookDelivery },
         );
         const reason = forwarded
           ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
@@ -1185,6 +1182,7 @@ export class WebhookService {
           subjectKey,
           facts as JiraEventFacts,
           payload,
+          { syncLabels: isLiveWebhookDelivery },
         );
         const reason = forwarded
           ? `An epic orchestration for ${subjectKey} is already in progress; forwarded human update to the orchestrator.`
@@ -1225,6 +1223,7 @@ export class WebhookService {
           route,
           epicMatch.config,
           epicMatch.reviewEnabled,
+          isLiveWebhookDelivery,
         );
       }
 
@@ -1842,6 +1841,7 @@ export class WebhookService {
     route: { matched: true; cwd: string; hostId: string | null; autoRoutedReason: string | null },
     epicConfig: JiraEpicOrchestrationConfig,
     reviewEnabled: boolean,
+    isLiveWebhookDelivery = true,
   ): Promise<DeliveryOutcome> {
     const epicOrchestrations = this.opts.epicOrchestrations!;
     const fail = (error: string): DeliveryOutcome => {
@@ -1869,6 +1869,7 @@ export class WebhookService {
         epicKey,
         facts,
         payload,
+        { syncLabels: isLiveWebhookDelivery },
       );
       const reason = forwarded
         ? `An epic orchestration for ${epicKey} is already in progress; forwarded human update to the orchestrator.`
@@ -2205,7 +2206,7 @@ export class WebhookService {
             epicKey: frozen.subjectKey,
             worktreeCwd: run.worktreeCwd,
             branchName: run.branchName,
-            reviewEnabled: run.reviewEnabled,
+            reviewEnabled: postPrefetchRow.review_enabled === 1,
             defaultWorkerAgent: run.defaultWorkerAgent,
             defaultWorkerModel: run.defaultWorkerModel,
             defaultWorkerEffectiveModel,
