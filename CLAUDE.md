@@ -1030,9 +1030,14 @@ transitions as a signaling channel:
   (or a session sharing `worker_agent_session_id` in the same worktree and pinned agent). Final
   `max_rounds_reached` vs `completed` state is derived durably from `max_rounds_hit` and
   `round >= max_rounds && last_review_verdict !== 'approved'`; when Jira MCP tools are enabled on the
-  orchestrator workspace and the loop finishes without transitioning to `In Review` or removing
-  `agent-ready`, the server appends a visible `warn` notice and records the warning on the delivery
-  row.
+  orchestrator workspace and the loop finishes without removing `agent-ready`, the server removes it
+  itself (`removeAgentReadyLabel`: reads the live labels with `jira_get_issue`, writes back all but
+  `agent-ready` with `jira_update_issue`, honours `jiraMcpRegistryId`, and fails closed if the registry
+  is ambiguous or the labels cannot be read, because `labels` replaces the whole list). The delivery
+  stays open meanwhile so the bot's own label change falls inside PA-197's echo window, and an `info`
+  notice says the server did it, so the person can re-add the label for a fresh loop without removing it
+  first. Whatever it could not complete (the `In Review` transition is still the model's) gets a visible
+  `warn` notice and a warning on the delivery row.
 - **Read-only reviewer verification:** before every reviewer run, the server records `HEAD`,
   `git status --porcelain --untracked-files=all`, and `git for-each-ref` through `execSafeGit`
   (`git/safe-git.ts`) and **refuses** to start the reviewer if no baseline can be captured. While

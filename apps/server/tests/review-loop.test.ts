@@ -289,9 +289,12 @@ interface RecordedMcpCall {
 async function startJiraTestMcpServer(): Promise<{
   url: string;
   calls: RecordedMcpCall[];
+  /** Labels `jira_get_issue` reports; unset makes it error (the server then fails closed). */
+  issue: { labels: string[] | null };
   close: () => Promise<void>;
 }> {
   const calls: RecordedMcpCall[] = [];
+  const issue: { labels: string[] | null } = { labels: null };
   const sessions = new Map<string, { server: McpServer; transport: StreamableHTTPServerTransport }>();
 
   const buildServer = (): McpServer => {
@@ -384,6 +387,32 @@ async function startJiraTestMcpServer(): Promise<{
       },
     );
     server.registerTool(
+      'jira_get_issue',
+      {
+        description: 'Get a Jira issue.',
+        inputSchema: {
+          issue_key: z.string(),
+          fields: z.string().optional(),
+          comment_limit: z.number().optional(),
+        },
+        annotations: { readOnlyHint: true },
+      },
+      async (args) => {
+        calls.push({ tool: 'jira_get_issue', args });
+        if (issue.labels === null) {
+          return { isError: true, content: [{ type: 'text' as const, text: 'no such issue' }] };
+        }
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({ result: JSON.stringify({ key: args.issue_key, labels: issue.labels }) }),
+            },
+          ],
+        };
+      },
+    );
+    server.registerTool(
       'jira_delete_issue',
       {
         description: 'Destructive Jira tool (must be blocked in review-loop orchestrator chats).',
@@ -455,6 +484,7 @@ async function startJiraTestMcpServer(): Promise<{
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     calls,
+    issue,
     async close() {
       for (const { transport } of sessions.values()) {
         await transport.close().catch(() => undefined);
@@ -3370,6 +3400,127 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     ).toBe(true);
   });
 
+  it('removes agent-ready itself when the orchestrator finishes without doing it, keeping the other labels', async () => {
+    sdkDecisionForPrompt = () => ({ mode: 'complete', text: 'Plan or work done.' });
+
+    let ledger: Record<string, unknown> | null = null;
+    let step = 0;
+
+    const h = await setupHarness({
+      registerMcp: true,
+      createOpenAiCustomProvider: true,
+      // Webhook has skipPermissions=true, workersInheritSkipPermissions=false initially for triage,
+      // then we flip workersInheritSkipPermissions=true before approval!
+      webhookOverrides: { skipPermissions: true },
+      reviewLoopOverrides: { workersInheritSkipPermissions: false },
+      llmHandler: (req) => {
+        const last = req.messages[req.messages.length - 1];
+        if (last?.role === 'tool' && typeof last.content === 'string') {
+          try {
+            const p = JSON.parse(last.content) as Record<string, unknown>;
+            if (p.worktreeCwd) ledger = p;
+          } catch {
+            // ignore
+          }
+        }
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && ledger?.workerSessionId) {
+          step = 2;
+          return toolCallReply('send_instruction', {
+            sessionId: String(ledger.workerSessionId),
+            prompt: 'Execute the plan on PA-93.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        // Deliberately finish WITHOUT calling jira_transition_issue or jira_update_issue!
+        return textReply('Finished without calling Jira MCP.');
+      },
+    });
+
+    // 1. Pre-approval run creates a supervised coding worker (`skipPermissions: false` by changing webhook first).
+    await patch(h.app, `/api/webhooks/${h.hookId}`, { skipPermissions: false });
+    mcpServer!.issue.labels = ['ai-review', 'agent-ready', 'approve'];
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-93', labels: ['ai-review', 'agent-ready'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d1.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+    const cachedWorker = readWebhookIssueSession(h.app.db, h.hookId, 'PA-93')!;
+    expect(h.app.context.sessions.find(cachedWorker.session_id!)?.skipPermissionsEnabled).toBe(false);
+
+    // 2. Enable skipPermissions + workersInheritSkipPermissions=true on webhook, then approve PA-93.
+    const patchRes = await patch(h.app, `/api/webhooks/${h.hookId}`, {
+      skipPermissions: true,
+      config: {
+        type: 'jira',
+        filter: { excludeActors: ['Bamboozen'] },
+        projectMap: [{ projectKey: 'PA', cwd: h.app.projectDir }],
+        reviewLoop: {
+          enabled: true,
+          orchestratorAgent: h.orchAgentId,
+          orchestratorModel: 'gpt-4o-mini',
+          reviewers: [{ agent: h.openaiProviderId! }],
+          maxRounds: 2,
+          workersInheritSkipPermissions: true,
+          jiraMcpRegistryId: h.mcpRegistryId!,
+        },
+      },
+    });
+    expect(patchRes.statusCode, patchRes.body).toBe(200);
+
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-93', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    expect(d2.statusCode).toBe(202);
+    expect(d2.json().status, d2.body).toBe('running');
+    const d2Id = d2.json().deliveryId as string;
+    await waitFor(() => {
+      const row = readWebhookDelivery(h.app.db, d2Id);
+      if (row?.status === 'failed') throw new Error(`d2 failed: ${row.error ?? row.reason}`);
+      return row?.status === 'succeeded';
+    }, 10_000);
+
+    // Bidirectional ledger check: even though webhook had workersInheritSkipPermissions=true,
+    // reusing the supervised worker updated `workers_skip_permissions` down to 0!
+    const loop = readReviewLoop(h.app.db, h.hookId, 'PA-93')!;
+    expect(loop.workers_skip_permissions).toBe(0);
+    expect(loop.state).toBe('completed');
+
+    // The server removed agent-ready (and only it) after the orchestrator skipped it.
+    const updates = mcpServer!.calls.filter((c) => c.tool === 'jira_update_issue');
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.args.issue_key).toBe('PA-93');
+    expect(JSON.parse(String(updates[0]!.args.fields))).toEqual({ labels: ['ai-review', 'approve'] });
+    expect(readReviewLoop(h.app.db, h.hookId, 'PA-93')!.jira_removed_agent_ready).toBe(1);
+
+    // The label is gone, so the delivery no longer carries the "agent-ready was not removed" warning.
+    const delivery = readWebhookDelivery(h.app.db, d2Id)!;
+    expect(delivery.reason ?? '').not.toMatch(/agent-ready/i);
+    expect(delivery.reason ?? '').toMatch(/In Review/i);
+
+    const historyRes = await get(h.app, `/api/planner/chats/${loop.orchestrator_chat_id}/history`);
+    const events = historyRes.json().events as Array<{ kind: string; level?: string; text?: string }>;
+    expect(
+      events.some(
+        (e) => e.kind === 'notice' && typeof e.text === 'string' && /server removed the agent-ready label/i.test(e.text),
+      ),
+    ).toBe(true);
+  });
+
   // -------------------------------------------------------------------------
   // W. Round 2 Nit: Boot reconcile releases stranded awaiting_reviewer loop
   //    whose watch row is missing so awaitingReviewerTreeRoots() never wedges
@@ -3587,7 +3738,8 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
 
     expect(toolResults.some((r) => /may never include protected label "agent-ready"/i.test(r))).toBe(true);
     expect(toolResults.some((r) => /may not add protected label "approve"/i.test(r))).toBe(true);
-    expect(mcpServer?.calls).toHaveLength(0);
+    // The server's own end-of-loop label read may appear; nothing may have been written.
+    expect(mcpServer?.calls.filter((c) => c.tool !== 'jira_get_issue')).toHaveLength(0);
     expect(seenUserMessages.some((m) => m.includes('Stopping this loop for now.'))).toBe(true);
   });
 

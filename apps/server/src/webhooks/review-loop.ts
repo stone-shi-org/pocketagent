@@ -577,6 +577,32 @@ export function extractStatusNameFromMcpResult(resultContent: string): string {
   }
 }
 
+/**
+ * Read the issue's labels out of a `jira_get_issue` MCP result. mcp-atlassian
+ * answers `{"result":"<json string>"}` or the issue object itself, so both are
+ * accepted. Null means "could not tell", never "no labels": the caller must not
+ * write a label list it did not read.
+ */
+export function extractLabelsFromMcpIssueResult(text: string): string[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  for (let depth = 0; depth < 2 && typeof asRecord(parsed)['result'] === 'string'; depth++) {
+    try {
+      parsed = JSON.parse(asRecord(parsed)['result'] as string);
+    } catch {
+      return null;
+    }
+  }
+  const root = asRecord(parsed);
+  const raw = root['labels'] ?? asRecord(root['fields'])['labels'];
+  if (!Array.isArray(raw)) return null;
+  return raw.filter((l): l is string => typeof l === 'string');
+}
+
 export function parseLabelsFromUpdateArgs(inner: Record<string, unknown>): {
   hasLabels: boolean;
   valid: boolean;
@@ -2136,25 +2162,64 @@ export class ReviewLoopService {
       finished_at: now,
     });
 
-    let warningReason: string | null = null;
-    if (this.hasJiraMcpEnabledForChat(chatId)) {
-      const missing: string[] = [];
-      if (loop.jira_transitioned_in_review !== 1) {
-        missing.push(`${loop.issue_key} was not transitioned to In Review`);
-      }
-      if (loop.jira_removed_agent_ready !== 1) {
-        missing.push('the agent-ready label was not removed');
-      }
-      if (missing.length > 0) {
-        warningReason = `Review loop finished (${finalState}) without completing Jira handoff: ${missing.join('; ')}.`;
-        this.deps.logger?.warn(
-          { loopId: loop.id, issueKey: loop.issue_key, chatId, warningReason },
-          'review loop settled without completing Jira finalization',
-        );
-      }
-    }
+    const jiraEnabled = this.hasJiraMcpEnabledForChat(chatId);
+    // The model is told to remove `agent-ready` itself, but a model that skips
+    // it leaves the person to remove and re-add the label by hand before the
+    // next loop can start. So the server finishes that one step, and only that
+    // one: the delivery stays open (and inside PA-197's echo window) until it
+    // is done, so the bot's own label change cannot re-trigger a run.
+    const needsLabelRemoval = jiraEnabled && loop.jira_removed_agent_ready !== 1;
+    if (needsLabelRemoval && loop.delivery_id) this.settlingDeliveryIds.add(loop.delivery_id);
 
-    const settle = (): void => {
+    const finish = async (): Promise<void> => {
+      let serverRemoved = false;
+      if (needsLabelRemoval) {
+        serverRemoved = await this.removeAgentReadyLabel(loop.id, chatId).catch((err) => {
+          this.deps.logger?.warn(
+            { err, loopId: loop.id, issueKey: loop.issue_key },
+            'server-side agent-ready removal failed',
+          );
+          return false;
+        });
+      }
+
+      let warningReason: string | null = null;
+      if (jiraEnabled) {
+        const missing: string[] = [];
+        if (loop.jira_transitioned_in_review !== 1) {
+          missing.push(`${loop.issue_key} was not transitioned to In Review`);
+        }
+        if (needsLabelRemoval && !serverRemoved) {
+          missing.push('the agent-ready label was not removed');
+        }
+        if (missing.length > 0) {
+          warningReason = `Review loop finished (${finalState}) without completing Jira handoff: ${missing.join('; ')}.`;
+          this.deps.logger?.warn(
+            { loopId: loop.id, issueKey: loop.issue_key, chatId, warningReason },
+            'review loop settled without completing Jira finalization',
+          );
+        }
+      }
+
+      if (serverRemoved) {
+        // Visible, not silent: the model did not do it, so say who did.
+        await this.deps.plannerChats
+          .appendNotice(
+            chatId,
+            'info',
+            `The server removed the agent-ready label from ${loop.issue_key} because the orchestrator did not. Re-add it to start a fresh loop.`,
+          )
+          .catch(() => undefined);
+      }
+
+      if (warningReason) {
+        // Persist the transcript warning notice before settling the delivery so
+        // clients/tests observing settlement always see the notice in chat history.
+        await this.deps.plannerChats
+          .appendNotice(chatId, 'warn', warningReason)
+          .catch(() => undefined);
+      }
+      if (loop.delivery_id) this.settlingDeliveryIds.delete(loop.delivery_id);
       if (loop.delivery_id) {
         this.deliverySettler?.(
           loop.delivery_id,
@@ -2166,20 +2231,73 @@ export class ReviewLoopService {
       }
     };
 
-    if (warningReason) {
-      // Persist the transcript warning notice before settling the delivery so
-      // clients/tests observing settlement always see the notice in chat history.
-      if (loop.delivery_id) this.settlingDeliveryIds.add(loop.delivery_id);
-      void this.deps.plannerChats
-        .appendNotice(chatId, 'warn', warningReason)
-        .catch(() => undefined)
-        .finally(() => {
-          if (loop.delivery_id) this.settlingDeliveryIds.delete(loop.delivery_id);
-          settle();
-        });
-    } else {
-      settle();
+    // With nothing to await this runs synchronously, exactly as the old
+    // straight-line settle did.
+    void finish();
+  }
+
+  /**
+   * Remove `agent-ready` from the loop's ticket through the Jira MCP tools,
+   * keeping every other label (`ai-review` included) so re-adding
+   * `agent-ready` starts a fresh loop. Honors `jiraMcpRegistryId` and fails
+   * closed (returns false, changes nothing) when the registry is ambiguous or
+   * the live labels cannot be read, because `labels` replaces the whole list
+   * and a stale one would delete labels a person added meanwhile.
+   */
+  private async removeAgentReadyLabel(loopId: string, chatId: string): Promise<boolean> {
+    const mcp = this.deps.mcpRegistry;
+    if (!mcp) return false;
+    const chat = this.deps.plannerChats.get(chatId);
+    if (!chat) return false;
+    const loop = readReviewLoopByChatId(this.db, chatId);
+    if (!loop || loop.id !== loopId) return false;
+    const hook = readWebhook(this.db, loop.webhook_id);
+    const cfg = hook ? parseReviewLoopConfig(hook.review_loop_json) : null;
+    const designatedRegistryId = cfg?.jiraMcpRegistryId?.trim() || null;
+
+    const enabled = mcp.listEnabledTools(chat.workspaceId);
+    const find = (name: string): string | null => {
+      const matches = enabled.filter((t) => {
+        if (designatedRegistryId && t.registryId !== designatedRegistryId) return false;
+        return (mcp.resolveTool(t.qualifiedName)?.tool.name ?? '').toLowerCase() === name;
+      });
+      return matches.length === 1 ? matches[0]!.qualifiedName : null;
+    };
+    const getTool = find('jira_get_issue');
+    const updateTool = find('jira_update_issue');
+    if (!getTool || !updateTool) return false;
+
+    const got = await mcp.callTool(getTool, {
+      issue_key: loop.issue_key,
+      fields: 'labels',
+      comment_limit: 0,
+    });
+    if (got.isError || !got.text) return false;
+    const labels = extractLabelsFromMcpIssueResult(got.text);
+    if (labels === null) return false;
+
+    if (!hasJiraLabel(labels, 'agent-ready')) {
+      // A person (or the model, unseen) already removed it.
+      updateReviewLoop(this.db, loop.id, {
+        current_labels_json: JSON.stringify(labels),
+        jira_removed_agent_ready: 1,
+        updated_at: this.now(),
+      });
+      return false;
     }
+
+    const remaining = labels.filter((l) => l.trim().toLowerCase() !== 'agent-ready');
+    const res = await mcp.callTool(updateTool, {
+      issue_key: loop.issue_key,
+      fields: JSON.stringify({ labels: remaining }),
+    });
+    if (res.isError) return false;
+    updateReviewLoop(this.db, loop.id, {
+      current_labels_json: JSON.stringify(remaining),
+      jira_removed_agent_ready: 1,
+      updated_at: this.now(),
+    });
+    return true;
   }
 
   private hasJiraMcpEnabledForChat(chatId: string): boolean {
