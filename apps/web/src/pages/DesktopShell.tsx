@@ -7,6 +7,8 @@ import {
 } from '@pocketagent/protocol';
 import { Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { Route } from '../hooks/useHashRoute.js';
+import { useCanDockSidebar, useLayoutMode } from '../hooks/useMediaQuery.js';
+import { toggledLayoutMode } from '../agent/layout-mode-pref.js';
 import { NewSessionDialog } from '../components/NewSessionDialog.js';
 import { HiddenProjects } from '../components/HiddenProjects.js';
 import { AddProject } from '../components/AddProject.js';
@@ -871,17 +873,57 @@ export function DesktopShell({
     );
   }, 0);
 
+  const canDockSidebar = useCanDockSidebar();
+  const [layoutMode, setLayoutMode] = useLayoutMode();
   const [sidebarWidth, setSidebarWidth] = useState<number>(getSidebarWidthPref);
-  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(getSidebarCollapsedPref);
+  const [sidebarCollapsedPref, setSidebarCollapsedPrefState] = useState<boolean>(getSidebarCollapsedPref);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [snapCollapsePreview, setSnapCollapsePreview] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
   const isResizingRef = useRef(false);
 
   const setSidebarCollapsed = useCallback((collapsedNext: boolean) => {
-    setSidebarCollapsedState(collapsedNext);
+    setSidebarCollapsedPrefState(collapsedNext);
     setSidebarCollapsedPref(collapsedNext);
     if (collapsedNext) setMenuOpen(false);
   }, []);
+
+  // Widening back past the dock threshold clears any temporary narrow overlay drawer
+  // and restores the user's wide-screen docked/collapsed preference.
+  useEffect(() => {
+    if (canDockSidebar) setDrawerOpen(false);
+  }, [canDockSidebar]);
+
+  // Selecting a chat/note/view from the narrow overlay drawer dismisses the drawer
+  // immediately so the newly opened pane isn't left behind it.
+  useEffect(() => {
+    if (!canDockSidebar) setDrawerOpen(false);
+  }, [canDockSidebar, route]);
+
+  const isDockedSidebar = canDockSidebar && !sidebarCollapsedPref;
+  const isDrawerSidebar = !canDockSidebar && drawerOpen;
+  const showSidebar = isDockedSidebar || isDrawerSidebar;
+  const showFloatingPanel = !showSidebar;
+
+  useEffect(() => {
+    if (!isDrawerSidebar) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !menuOpen) setDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isDrawerSidebar, menuOpen]);
+
+  const handleCollapseOrCloseSidebar = useCallback(() => {
+    setMenuOpen(false);
+    if (canDockSidebar) setSidebarCollapsed(true);
+    else setDrawerOpen(false);
+  }, [canDockSidebar, setSidebarCollapsed]);
+
+  const handleExpandSidebar = useCallback(() => {
+    if (canDockSidebar) setSidebarCollapsed(false);
+    else setDrawerOpen(true);
+  }, [canDockSidebar, setSidebarCollapsed]);
 
   const handleResizerMouseDown = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -977,9 +1019,9 @@ export function DesktopShell({
 
   return (
     <div
-      className={`desktop-shell${showRail ? ' with-rail' : ''}${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}
+      className={`desktop-shell${showRail ? ' with-rail' : ''}${!isDockedSidebar ? ' sidebar-collapsed' : ''}`}
       style={{
-        gridTemplateColumns: sidebarCollapsed
+        gridTemplateColumns: !isDockedSidebar
           ? showRail
             ? 'var(--host-rail-width) minmax(0, 1fr)'
             : 'minmax(0, 1fr)'
@@ -999,22 +1041,33 @@ export function DesktopShell({
           hub={hubMode ? { active: hubView, onSelect: openHub } : null}
         />
       )}
-      {!sidebarCollapsed && (
-      <aside className={`sidebar${snapCollapsePreview ? ' will-collapse' : ''}`}>
+      {isDrawerSidebar && (
         <div
-          className={`sidebar-resizer${isResizing ? ' resizing' : ''}${snapCollapsePreview ? ' will-collapse' : ''}`}
-          onMouseDown={handleResizerMouseDown}
-          onDoubleClick={handleResizerDoubleClick}
-          onKeyDown={handleResizerKeyDown}
-          tabIndex={0}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize sidebar"
-          aria-valuenow={sidebarWidth}
-          aria-valuemin={MIN_SIDEBAR_WIDTH}
-          aria-valuemax={MAX_SIDEBAR_WIDTH}
-          title="Drag to resize or pull far left to collapse (double-click or Home to reset)"
+          className="sidebar-drawer-backdrop"
+          role="presentation"
+          onClick={() => setDrawerOpen(false)}
         />
+      )}
+      {showSidebar && (
+      <aside
+        className={`sidebar${isDrawerSidebar ? ' sidebar--drawer' : ''}${snapCollapsePreview ? ' will-collapse' : ''}`}
+      >
+        {isDockedSidebar && (
+          <div
+            className={`sidebar-resizer${isResizing ? ' resizing' : ''}${snapCollapsePreview ? ' will-collapse' : ''}`}
+            onMouseDown={handleResizerMouseDown}
+            onDoubleClick={handleResizerDoubleClick}
+            onKeyDown={handleResizerKeyDown}
+            tabIndex={0}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar"
+            aria-valuenow={sidebarWidth}
+            aria-valuemin={MIN_SIDEBAR_WIDTH}
+            aria-valuemax={MAX_SIDEBAR_WIDTH}
+            title="Drag to resize or pull far left to collapse (double-click or Home to reset)"
+          />
+        )}
         <div className="sidebar-info">
           <header className="sidebar-head">
           <div className="sidebar-brand">
@@ -1063,11 +1116,11 @@ export function DesktopShell({
           <button
             type="button"
             className="round-btn plain sidebar-collapse-btn"
-            onClick={() => setSidebarCollapsed(true)}
-            aria-label="Collapse sidebar"
-            title="Collapse sidebar"
+            onClick={handleCollapseOrCloseSidebar}
+            aria-label={isDrawerSidebar ? 'Close sidebar' : 'Collapse sidebar'}
+            title={isDrawerSidebar ? 'Close sidebar' : 'Collapse sidebar'}
           >
-            <Icon name="dock-left" size={18} />
+            <Icon name={isDrawerSidebar ? 'close' : 'dock-left'} size={18} />
           </button>
           <button
             type="button"
@@ -1087,6 +1140,7 @@ export function DesktopShell({
                 view: hubView ? 'hub' : 'host',
                 source: directory.source,
                 layout: 'desktop',
+                layoutMode,
                 runningCount,
               })}
               handlers={menuHandlers(
@@ -1101,6 +1155,7 @@ export function DesktopShell({
                       'hub-add-host': () => setShowAddHost(true),
                       'hub-templates': () => onNavigate({ name: 'hub-templates' }, { hostId: null }),
                       'hub-notes-search': () => openHubNotesSearch(),
+                      layout: () => setLayoutMode(toggledLayoutMode(layoutMode, 'desktop')),
                       signout: onLogout,
                     }
                   : {
@@ -1108,10 +1163,22 @@ export function DesktopShell({
                         void fleet.refreshAll();
                         directory.refresh();
                       },
-                      shell: () => setShowShell(here),
-                      hidden: () => setShowHidden(here),
-                      running: () => setShowRunning(here),
-                      hosts: () => setShowHostSheet(true),
+                      shell: () => {
+                        setDrawerOpen(false);
+                        setShowShell(here);
+                      },
+                      hidden: () => {
+                        setDrawerOpen(false);
+                        setShowHidden(here);
+                      },
+                      running: () => {
+                        setDrawerOpen(false);
+                        setShowRunning(here);
+                      },
+                      hosts: () => {
+                        setDrawerOpen(false);
+                        setShowHostSheet(true);
+                      },
                       // PA-36: Settings is a singleton tab — `openPermanentTab`
                       // dedups by `tabIdFor`'s id, so opening it again from here
                       // just switches to the one already open rather than adding a
@@ -1124,7 +1191,11 @@ export function DesktopShell({
                       browsers: () => onNavigate({ name: 'browsers' }),
                       planner: () => onNavigate({ name: 'planner' }),
                       providers: () => onNavigate({ name: 'providers' }),
-                      advanced: () => setShowAdvanced(here),
+                      advanced: () => {
+                        setDrawerOpen(false);
+                        setShowAdvanced(here);
+                      },
+                      layout: () => setLayoutMode(toggledLayoutMode(layoutMode, 'desktop')),
                       signout: onLogout,
                     },
               )}
@@ -1327,7 +1398,7 @@ export function DesktopShell({
       </aside>
       )}
 
-      {sidebarCollapsed && (
+      {showFloatingPanel && (
         <FloatingSidebarPanel
           hubView={hubView}
           route={route}
@@ -1337,7 +1408,7 @@ export function DesktopShell({
           singleHost={singleHost}
           showRail={showRail}
           fleet={fleet}
-          onExpandSidebar={() => setSidebarCollapsed(false)}
+          onExpandSidebar={handleExpandSidebar}
           onCompose={(hostId) => nav.openOn(hostId, { name: 'compose' })}
           onNewShell={(hostId) => setShowShell(hostId)}
           onOpenAgents={(hostId) => openPermanentTab(hostId, { name: 'agents' })}

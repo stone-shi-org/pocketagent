@@ -17,6 +17,9 @@ export interface NotesRightDockProps {
   onResizeWidth: (width: number) => void;
   outlineCount: number;
   backlinksCount: number;
+  /** Narrow desktop mode: float over the right edge of the note instead of squeezing the editor. */
+  overlay?: boolean;
+  onDismissOverlay?: () => void;
   renderOutline: (inTabbedDock: boolean) => JSX.Element;
   renderBacklinks: (inTabbedDock: boolean) => JSX.Element;
 }
@@ -36,6 +39,8 @@ export function NotesRightDock({
   onResizeWidth,
   outlineCount,
   backlinksCount,
+  overlay = false,
+  onDismissOverlay,
   renderOutline,
   renderBacklinks,
 }: NotesRightDockProps): JSX.Element | null {
@@ -115,32 +120,42 @@ export function NotesRightDock({
       : 'backlinks';
 
   return (
-    <aside
-      className={`notes-right-dock${resizing ? ' is-resizing' : ''}`}
-      style={{ width: `${clampOutlineWidth(width)}px` }}
-      aria-label="Note inspector"
-      data-testid="notes-right-dock"
-    >
-      <div
-        className="notes-right-dock-resizer"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize right panel"
-        aria-valuemin={OUTLINE_PANEL_MIN_WIDTH}
-        aria-valuemax={OUTLINE_PANEL_MAX_WIDTH}
-        aria-valuenow={clampOutlineWidth(width)}
-        tabIndex={0}
-        onPointerDown={startResize}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowLeft') {
-            e.preventDefault();
-            onResizeWidth(clampOutlineWidth(width + 16));
-          } else if (e.key === 'ArrowRight') {
-            e.preventDefault();
-            onResizeWidth(clampOutlineWidth(width - 16));
-          }
-        }}
-      />
+    <>
+      {overlay && (
+        <div
+          className="notes-right-dock-backdrop"
+          role="presentation"
+          onClick={onDismissOverlay}
+        />
+      )}
+      <aside
+        className={`notes-right-dock${overlay ? ' notes-right-dock--overlay' : ''}${resizing ? ' is-resizing' : ''}`}
+        style={{ width: `${clampOutlineWidth(width)}px` }}
+        aria-label="Note inspector"
+        data-testid="notes-right-dock"
+      >
+        {!overlay && (
+          <div
+            className="notes-right-dock-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize right panel"
+            aria-valuemin={OUTLINE_PANEL_MIN_WIDTH}
+            aria-valuemax={OUTLINE_PANEL_MAX_WIDTH}
+            aria-valuenow={clampOutlineWidth(width)}
+            tabIndex={0}
+            onPointerDown={startResize}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                onResizeWidth(clampOutlineWidth(width + 16));
+              } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                onResizeWidth(clampOutlineWidth(width - 16));
+              }
+            }}
+          />
+        )}
 
       {tabbed && (
         <div className="notes-right-dock-tabs" role="tablist" aria-label="Right panel tabs">
@@ -173,5 +188,6 @@ export function NotesRightDock({
         {resolvedTab === 'outline' ? renderOutline(tabbed) : renderBacklinks(tabbed)}
       </div>
     </aside>
+    </>
   );
 }

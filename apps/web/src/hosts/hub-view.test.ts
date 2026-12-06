@@ -85,4 +85,18 @@ describe('overflow menu (PA-110)', () => {
     );
     expect(running?.label).toBe('Active sessions (3)…');
   });
+
+  it('includes a layout toggle item before sign out reflecting current override', () => {
+    const autoPhone = overflowMenuItems({ view: 'host', source: 'local', layout: 'phone', layoutMode: 'auto' });
+    expect(autoPhone.at(-2)).toEqual({ id: 'layout', label: 'Layout: Auto (→ Desktop)' });
+    expect(autoPhone.at(-1)?.id).toBe('signout');
+
+    const forcedDesktop = overflowMenuItems({
+      view: 'hub',
+      source: 'hub',
+      layout: 'desktop',
+      layoutMode: 'desktop',
+    });
+    expect(forcedDesktop.at(-2)).toEqual({ id: 'layout', label: 'Layout: Desktop (→ Auto)' });
+  });
 });

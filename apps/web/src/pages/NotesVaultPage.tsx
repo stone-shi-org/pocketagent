@@ -64,7 +64,7 @@ import { VaultQuickSwitcher } from '../components/VaultQuickSwitcher.js';
 import { VaultTagsView } from '../components/VaultTagsView.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
-import { useIsDesktop } from '../hooks/useMediaQuery.js';
+import { useIsDesktop, useIsWidePane } from '../hooks/useMediaQuery.js';
 import {
   loadVaultChatPanelOpen,
   saveVaultChatPanelOpen,
@@ -263,6 +263,8 @@ export function NotesVaultPage({
   const api = useHostApi();
   const endpoint = useHostEndpoint();
   const isDesktop = useIsDesktop();
+  const isWidePane = useIsWidePane();
+  const showToolbarLabels = isDesktop && isWidePane;
 
   // PA-191 / PA-201: per-vault floating AI chat pill/window state & IDE note context
   const [chatPanelOpen, setChatPanelOpenState] = useState<boolean>(() =>
@@ -3063,7 +3065,8 @@ export function NotesVaultPage({
   const showDesktopDockedBacklinks =
     isDesktop && Boolean(notePath) && !matchedVirtualView && !loadingNote && backlinksOpen;
   const rightDockOpen = showDesktopDockedOutline || showDesktopDockedBacklinks;
-  const rightDockWidth = rightDockOpen ? outlinePref.width : 0;
+  const rightDockOverlay = isDesktop && !isWidePane;
+  const rightDockWidth = rightDockOpen && !rightDockOverlay ? outlinePref.width : 0;
 
   useEffect(() => {
     return subscribeVaultTreeChanged((notice) => {
@@ -3076,7 +3079,7 @@ export function NotesVaultPage({
 
   return (
     <div className="app notes-vault-page">
-      <header className="topbar notes-topbar">
+      <header className={`topbar notes-topbar${isDesktop && !isWidePane ? ' notes-topbar--compact' : ''}`}>
         {isDesktop ? null : notePath ? (
           <button
             type="button"
@@ -3281,7 +3284,7 @@ export function NotesVaultPage({
 
         {doc && (
           <>
-            {(isDesktop || saveState !== 'saved') && (
+            {(showToolbarLabels || saveState !== 'saved') && (
               <span className={`notes-save-pill state-${saveState}`} aria-live="polite">
                 {saveState === 'saving'
                   ? 'Saving…'
@@ -3356,7 +3359,7 @@ export function NotesVaultPage({
             aria-label="Quick switcher"
           >
             <Icon name="search" size={14} />
-            {isDesktop && <span>Quick open</span>}
+            {showToolbarLabels && <span>Quick open</span>}
           </button>
         )}
 
@@ -3370,7 +3373,7 @@ export function NotesVaultPage({
             title="Toggle outline (Ctrl/Cmd+Shift+O)"
           >
             <Icon name="outline" size={14} />
-            {isDesktop && <span>Outline</span>}
+            {showToolbarLabels && <span>Outline</span>}
             {isDesktop && outlineHeadings.length > 0 && (
               <span className="notes-topbar-count">{outlineHeadings.length}</span>
             )}
@@ -3387,7 +3390,7 @@ export function NotesVaultPage({
             title="Toggle Backlinks panel"
           >
             <Icon name="link" size={14} />
-            {isDesktop && <span>Backlinks</span>}
+            {showToolbarLabels && <span>Backlinks</span>}
             {isDesktop && backlinks && backlinks.linkedCount > 0 && (
               <span className="notes-topbar-count">{backlinks.linkedCount}</span>
             )}
@@ -3408,7 +3411,7 @@ export function NotesVaultPage({
             }
           >
             <Icon name="agents" size={15} />
-            {isDesktop && <span>AI Chat</span>}
+            {showToolbarLabels && <span>AI Chat</span>}
             {vaultChatDot && <ChatStatusDot state={vaultChatDot} />}
           </button>
         )}
@@ -4233,6 +4236,11 @@ export function NotesVaultPage({
             onResizeWidth={handleResizeRightDock}
             outlineCount={outlineHeadings.length}
             backlinksCount={(backlinks?.linkedCount ?? 0) + (backlinks?.unlinkedCount ?? 0)}
+            overlay={rightDockOverlay}
+            onDismissOverlay={() => {
+              if (showDesktopDockedOutline) updateOutlinePref((prev) => ({ ...prev, open: false }));
+              if (showDesktopDockedBacklinks) setBacklinksOpen(false);
+            }}
             renderOutline={(inTabbedDock) => (
               <NoteOutlinePanel
                 variant="docked"

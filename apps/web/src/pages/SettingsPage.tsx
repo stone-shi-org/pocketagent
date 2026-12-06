@@ -14,6 +14,8 @@ import { HubsSection } from '../components/HubsSection.js';
 import { McpClientsSection } from '../components/McpClientsSection.js';
 import { PageWatchSection } from '../components/PageWatchSection.js';
 import { getTerminalFontOverride, setTerminalFontOverride } from '../agent/terminal-font-pref.js';
+import { parseLayoutMode } from '../agent/layout-mode-pref.js';
+import { useLayoutMode } from '../hooks/useMediaQuery.js';
 import { getVoiceDirectSendPref, setVoiceDirectSendPref } from '../agent/voice-prefs.js';
 import { formatBuildInfo } from '../version.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -80,6 +82,7 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
   const [confirmingSkip, setConfirmingSkip] = useState(false);
   const [confirmingDispatchSkip, setConfirmingDispatchSkip] = useState(false);
   const [fontOverride, setFontOverride] = useState(() => getTerminalFontOverride() ?? '');
+  const [layoutMode, setLayoutMode] = useLayoutMode();
   const [voiceDirectSend, setVoiceDirectSend] = useState(() => getVoiceDirectSendPref());
   const { devices: audioDevices, selectedDeviceId: micDeviceId, selectDevice: selectMicDevice } =
     useAudioInputDevices();
@@ -728,6 +731,20 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           </SectionCard>
 
           <SectionCard title="Device Options" icon="laptop">
+            <SelectRow
+              label="Layout mode"
+              help="Choose how the UI adapts to this window. Auto uses Desktop on pointer devices ≥ 500px and tablets (auto-collapsing the sidebar below 900px) while keeping phones on the single-pane mobile layout. Stored locally in this browser."
+              value={layoutMode}
+              options={[
+                { value: 'auto', label: 'Auto (by screen & pointer)' },
+                { value: 'desktop', label: 'Desktop (tabs & floating sidebar)' },
+                { value: 'mobile', label: 'Mobile (single-pane)' },
+              ]}
+              busy={false}
+              onChange={(next) => {
+                setLayoutMode(parseLayoutMode(next));
+              }}
+            />
             <SelectRow
               label="Microphone"
               help="Default audio input device for push-to-talk and live stream."

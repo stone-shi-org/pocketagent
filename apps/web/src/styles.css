@@ -12801,6 +12801,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .notes-vault-body {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -23831,7 +23832,7 @@ html.embed-mode .pinned-notes-body {
 /* PA-219: Compact draggable floating sidebar panel when desktop sidebar is collapsed */
 .floating-sidebar-panel {
   position: fixed;
-  z-index: 65;
+  z-index: 45;
   width: 248px;
   max-width: calc(100vw - 24px);
   max-height: min(440px, calc(100vh - 64px));
@@ -24051,4 +24052,62 @@ html.embed-mode .pinned-notes-body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Narrow-desktop (500px-899px) overlay sidebar drawer */
+.sidebar-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background: rgb(0 0 0 / 24%);
+}
+
+.desktop-shell.with-rail .sidebar-drawer-backdrop {
+  left: var(--host-rail-width);
+}
+
+.sidebar.sidebar--drawer {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: min(312px, calc(100vw - 48px));
+  z-index: 45;
+  box-shadow: 12px 0 32px rgb(0 0 0 / 24%);
+}
+
+.desktop-shell.with-rail .sidebar.sidebar--drawer {
+  left: var(--host-rail-width);
+  width: min(312px, calc(100vw - var(--host-rail-width) - 24px));
+}
+
+/* Narrow-desktop (500px-819px) compact Notes topbar & overlay right dock */
+.notes-topbar--compact {
+  gap: 5px;
+  padding: 6px 8px;
+}
+
+.notes-topbar--compact .notes-mode-btn {
+  padding: 4px 7px;
+}
+
+.notes-topbar--compact .notes-mode-btn span {
+  display: none;
+}
+
+.notes-right-dock-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 29;
+  background: rgb(0 0 0 / 16%);
+}
+
+.notes-right-dock.notes-right-dock--overlay {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  max-width: min(320px, 85%);
+  box-shadow: -8px 0 24px rgb(0 0 0 / 18%);
 }

@@ -33,6 +33,8 @@ import { loadCollapsedHosts, toggleCollapsedHost } from '../hosts/collapsed-pref
 import type { HostDirectory } from '../hosts/directory.js';
 import type { HostNav } from '../hosts/HostNav.js';
 import { overflowMenuItems, type MenuItem, type MenuItemId } from '../hosts/hub-view.js';
+import { useLayoutMode } from '../hooks/useMediaQuery.js';
+import { toggledLayoutMode } from '../agent/layout-mode-pref.js';
 
 interface Props {
   nav: HostNav;
@@ -116,6 +118,7 @@ export function ProjectsPage({
     saveLiveOnly(on);
   };
   const [menuOpen, setMenuOpen] = useState(false);
+  const [layoutMode, setLayoutMode] = useLayoutMode();
   const [showAdvanced, setShowAdvanced] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState<string | null>(null);
@@ -204,6 +207,7 @@ export function ProjectsPage({
               view: 'host',
               source: directory.source,
               layout: 'phone',
+              layoutMode,
               runningCount,
             })}
             handlers={menuHandlers((action) => {
@@ -226,6 +230,7 @@ export function ProjectsPage({
               providers: onOpenProviders,
               advanced: () => setShowAdvanced(here),
               settings: onOpenSettings,
+              layout: () => setLayoutMode(toggledLayoutMode(layoutMode, 'phone')),
               signout: onLogout,
             })}
           />

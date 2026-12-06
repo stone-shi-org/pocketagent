@@ -6,6 +6,8 @@ import { PushToggle } from '../components/PushToggle.js';
 import { findHostByManageId } from '../hosts/host-status.js';
 import { useFleetEntry, useOpenFleetChat } from '../hosts/fleet.js';
 import { overflowMenuItems } from '../hosts/hub-view.js';
+import { useLayoutMode } from '../hooks/useMediaQuery.js';
+import { toggledLayoutMode } from '../agent/layout-mode-pref.js';
 import type { HostDirectory } from '../hosts/directory.js';
 import type { HostNav } from '../hosts/HostNav.js';
 import { BindHostDialog } from '../components/BindHostDialog.js';
@@ -40,6 +42,7 @@ export function HubHomePage({
   onLogout: () => void;
 }): JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [layoutMode, setLayoutMode] = useLayoutMode();
   const [showSheet, setShowSheet] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [bindId, setBindId] = useState<string | null>(null);
@@ -82,7 +85,12 @@ export function HubHomePage({
         {menuOpen && (
           <OverflowMenu
             onClose={() => setMenuOpen(false)}
-            items={overflowMenuItems({ view: 'hub', source: directory.source, layout: 'phone' })}
+            items={overflowMenuItems({
+              view: 'hub',
+              source: directory.source,
+              layout: 'phone',
+              layoutMode,
+            })}
             handlers={menuHandlers(
               (action) => {
                 setMenuOpen(false);
@@ -95,6 +103,7 @@ export function HubHomePage({
                 'hub-add-host': () => setShowAdd(true),
                 'hub-templates': onOpenTemplates,
                 'hub-notes-search': onOpenNotesSearch,
+                layout: () => setLayoutMode(toggledLayoutMode(layoutMode, 'phone')),
                 signout: onLogout,
               },
             )}

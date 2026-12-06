@@ -1,5 +1,9 @@
 import type { Route } from '../hooks/useHashRoute.js';
 import type { HostSource } from './directory.js';
+import {
+  layoutToggleLabel,
+  type LayoutModeOverride,
+} from '../agent/layout-mode-pref.js';
 
 /**
  * Where the Hub's own surface begins and a host's ends (PA-110).
@@ -59,6 +63,7 @@ export type MenuItemId =
   | 'hub-add-host'
   | 'hub-templates'
   | 'hub-notes-search'
+  | 'layout'
   | 'signout';
 
 export interface MenuItem {
@@ -72,6 +77,8 @@ export interface MenuContext {
   readonly view: 'hub' | 'host';
   readonly source: HostSource;
   readonly layout: 'phone' | 'desktop';
+  /** Current per-browser layout mode override (`auto` | `desktop` | `mobile`). */
+  readonly layoutMode?: LayoutModeOverride;
   /** Shown beside "Active sessions" so a growing pile is noticed before the menu is opened. */
   readonly runningCount?: number;
 }
@@ -96,6 +103,10 @@ const SIGN_OUT: MenuItem = { id: 'signout', label: 'Sign out', danger: true };
  * make unreachable from either view.
  */
 export function overflowMenuItems(context: MenuContext): MenuItem[] {
+  const layoutItem: MenuItem = {
+    id: 'layout',
+    label: layoutToggleLabel(context.layoutMode ?? 'auto', context.layout),
+  };
   if (context.view === 'hub') {
     return [
       { id: 'refresh', label: 'Refresh' },
@@ -103,6 +114,7 @@ export function overflowMenuItems(context: MenuContext): MenuItem[] {
       { id: 'hub-add-host', label: 'Add host…' },
       { id: 'hub-templates', label: 'Config templates…' },
       { id: 'hub-notes-search', label: 'Search notes…' },
+      layoutItem,
       SIGN_OUT,
     ];
   }
@@ -123,6 +135,7 @@ export function overflowMenuItems(context: MenuContext): MenuItem[] {
     { id: 'providers', label: 'Providers and Models…' },
     { id: 'advanced', label: 'More session options…' },
     { id: 'settings', label: 'Settings…' },
+    layoutItem,
     SIGN_OUT,
   ];
 }
