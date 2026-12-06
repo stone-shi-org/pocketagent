@@ -1141,6 +1141,19 @@ child tickets of an Epic:
   this orchestrator during the current run; and settling without `In Review` transition or
   `agent-ready` removal on the epic (when Jira MCP is enabled) appends a visible `warn` notice and
   delivery warning reason.
+- **A re-run continues the previous run's delivered work (carry-over).** Re-adding `agent-ready`
+  (the documented way past an external blocker) starts a fresh run that clears the ledger, and the
+  prefetch used to rebuild every child from Jira alone, where only *Done* counts as finished — so
+  children the last run had delivered (Jira *In Review*) came back `pending` with no commits, gated
+  their dependents forever, and could not be repaired (`in_review` is server-owned, and the settled
+  run's ledger is frozen). `openOrResetOrchestration` now snapshots the previous run's `in_review` /
+  `complete` children (in memory, `carryoverChildren`) and the verified prefetch keeps one — state,
+  commits, worker session/agent/model and verdict — only when Jira has not reopened it (status
+  category "To Do"), it is not Done or `agent-ready`, and at least one recorded commit is still an
+  ancestor of the epic worktree's `HEAD` (`git merge-base --is-ancestor`, so a reset branch drops
+  it). Carried children count toward the action budget (a review can send them back for rework) and
+  are never re-dispatched. `base_commit` still advances per run; the carried commit lists are what
+  keep the epic-wide review pointed at the earlier children. Unverified mode does not carry over.
 - **Parked approvals on the shared worktree:** when a child worker pauses on a human tool
   approval, `onWorkerPermissionChange` records `pending_approval = 1` in the child ledger, posts an
   info notice in the orchestrator chat, and sends a privacy-safe Web Push linking to

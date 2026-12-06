@@ -344,6 +344,22 @@ function toChildLedger(row: EpicOrchestrationChildRow): EpicOrchestrationChildLe
 }
 
 /**
+ * True when Jira reports the status as not started (category "To Do" / key
+ * `new`). Used only to detect a reopened child on a re-run; absent metadata
+ * answers false so unknown shapes never discard delivered work.
+ */
+function isJiraStatusNotStarted(statusVal: unknown): boolean {
+  const rec = asRecord(statusVal);
+  const category = str(rec['category']).trim().toLowerCase();
+  if (category) return category === 'to do' || category === 'new';
+  const statusCategory = asRecord(rec['statusCategory']);
+  const catKey = str(statusCategory['key']).trim().toLowerCase();
+  const catName = str(statusCategory['name']).trim().toLowerCase();
+  if (catKey || catName) return catKey === 'new' || catName === 'to do';
+  return false;
+}
+
+/**
  * Capture the epic worktree's initial `HEAD` commit hash so commit detection
  * for child tickets stays strictly scoped to `<baseCommit>..HEAD` on the epic
  * branch rather than scanning historical commits on `main`.
@@ -384,6 +400,27 @@ async function resolveEpicBaseRef(worktreeCwd: string, baseCommit: string | null
     }
   }
   return null;
+}
+
+/** Subset of `commits` that are still ancestors of the worktree's HEAD. */
+async function commitsReachableFromHead(worktreeCwd: string, commits: string[]): Promise<string[]> {
+  const env = buildChildEnv({ cwd: worktreeCwd });
+  const kept: string[] = [];
+  for (const sha of commits) {
+    if (!/^[0-9a-f]{7,64}$/i.test(sha)) continue;
+    try {
+      await execSafeGit(['merge-base', '--is-ancestor', sha, 'HEAD'], {
+        cwd: worktreeCwd,
+        env,
+        timeout: GIT_LOG_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      });
+      kept.push(sha);
+    } catch {
+      // not an ancestor (rewritten/reset branch) or unknown object
+    }
+  }
+  return kept;
 }
 
 /**
@@ -438,6 +475,8 @@ export interface ParsedJiraChild {
   dependsOn: string[];
   dependsOnDetails: ParsedJiraBlockerLink[];
   isDone: boolean;
+  /** Jira status is back in the "To Do" category (a child reopened after delivery). */
+  isNotStarted: boolean;
 }
 
 export type EpicPrefetchResult =
@@ -551,6 +590,7 @@ export function parseJiraSearchPage(
 
     const statusVal = fields['status'] ?? rec['status'];
     const isDone = isJiraStatusDone(statusVal);
+    const isNotStarted = !isDone && isJiraStatusNotStarted(statusVal);
 
     const rawLabels = Array.isArray(fields['labels'])
       ? fields['labels']
@@ -604,6 +644,7 @@ export function parseJiraSearchPage(
       dependsOn: dependsOnDetails.map((d) => d.key),
       dependsOnDetails,
       isDone,
+      isNotStarted,
     });
   }
 
@@ -817,6 +858,13 @@ export class EpicOrchestrationService {
    * guard across `resolveDeliveryRoute` / `worktrees.create` / `plannerChats.create`.
    */
   private readonly claimingKeys = new Map<string, string>();
+  /**
+   * Children the previous run of the same epic had already delivered
+   * (`in_review` / `complete`), keyed by orchestration id. Captured before a
+   * fresh run clears the ledger and consumed by the Jira prefetch so a re-run
+   * (e.g. after an external blocker clears) continues rather than restarting.
+   */
+  private readonly carryoverChildren = new Map<string, EpicOrchestrationChildRow[]>();
   /** Deliveries waiting on a final warning notice write before calling `deliverySettler`. */
   private readonly settlingDeliveryIds = new Set<string>();
   /**
@@ -1320,6 +1368,16 @@ export class EpicOrchestrationService {
       finished_at: null,
     });
 
+    if (existing) {
+      this.carryoverChildren.set(
+        row.id,
+        readEpicOrchestrationChildren(this.db, existing.id).filter(
+          (c) => c.state === 'in_review' || c.state === 'complete',
+        ),
+      );
+    } else {
+      this.carryoverChildren.delete(row.id);
+    }
     deleteEpicOrchestrationChildren(this.db, row.id);
     upsertEpicEchoKey(this.db, row.id, args.epicKey, null);
 
@@ -1537,6 +1595,17 @@ export class EpicOrchestrationService {
       const inEpicKeys = new Set(sorted.map((c) => c.childKey));
       const externallyBlocked: Array<{ childKey: string; blockers: string[] }> = [];
       let dispatchableCount = 0;
+      let carriedOverCount = 0;
+
+      // Work the previous run already delivered is kept, not redone: a child
+      // that was in_review/complete stays so when Jira has not reopened it and
+      // its commits are still on the epic branch. Without this a re-run (the
+      // documented way past an external blocker) reset every delivered child
+      // to `pending`, which also gated its dependents forever.
+      const carryover = new Map(
+        (this.carryoverChildren.get(epic.id) ?? []).map((c) => [c.child_key, c]),
+      );
+      this.carryoverChildren.delete(epic.id);
 
       for (let i = 0; i < sorted.length; i++) {
         const c = sorted[i]!;
@@ -1561,7 +1630,21 @@ export class EpicOrchestrationService {
         // so dependents of an already-Done child are never blocked forever.
         let state: EpicChildStateRow;
         let childError: string | null = null;
-        if (c.isDone) {
+        let carried: EpicOrchestrationChildRow | null = null;
+        const prev = carryover.get(c.childKey);
+        if (prev && !c.isDone && !c.isNotStarted && !hasAgentReady) {
+          const stillThere = await commitsReachableFromHead(
+            epic.worktree_cwd,
+            parseJsonStringArray(prev.commits_json),
+          );
+          if (stillThere.length > 0) {
+            carried = { ...prev, commits_json: JSON.stringify(stillThere) };
+          }
+        }
+        if (carried) {
+          state = carried.state;
+          carriedOverCount++;
+        } else if (c.isDone) {
           state = 'skipped_done';
         } else if (hasAgentReady) {
           state = 'skipped_agent_ready';
@@ -1584,12 +1667,12 @@ export class EpicOrchestrationService {
           depends_on_json: JSON.stringify(inEpicDeps),
           labels_json: JSON.stringify(c.labels),
           state,
-          worker_session_id: null,
-          worker_agent_session_id: null,
-          worker_agent: null,
-          worker_model: null,
-          last_verdict: null,
-          commits_json: '[]',
+          worker_session_id: carried?.worker_session_id ?? null,
+          worker_agent_session_id: carried?.worker_agent_session_id ?? null,
+          worker_agent: carried?.worker_agent ?? null,
+          worker_model: carried?.worker_model ?? null,
+          last_verdict: carried?.last_verdict ?? null,
+          commits_json: carried?.commits_json ?? '[]',
           pending_approval: 0,
           error: childError,
           created_at: now,
@@ -1599,9 +1682,16 @@ export class EpicOrchestrationService {
       }
 
       const scaledMaxActions = epicOrchestrationActionBudget(
-        Math.max(1, dispatchableCount),
+        // Carried-over children can still be sent back for rework by a review.
+        Math.max(1, dispatchableCount + carriedOverCount),
         epic.max_rounds,
       );
+      if (carriedOverCount > 0) {
+        this.deps.logger?.info(
+          { epicKey: args.epicKey, orchestrationId: epic.id, carriedOverCount },
+          'epic orchestration re-run kept children delivered by the previous run',
+        );
+      }
 
       updateEpicOrchestration(this.db, epic.id, {
         max_actions: scaledMaxActions,

@@ -3757,6 +3757,170 @@ describe('PA-200 epic orchestration end-to-end', () => {
     );
   });
 
+  it('re-run after an external blocker clears keeps the previous run\'s delivered children (no reset to pending) and dispatches the unblocked dependent', async () => {
+    const inReview = { name: 'In Review', category: 'In Progress', color: 'inprogress' };
+    const toDo = { name: 'To Do', category: 'To Do', color: 'default' };
+    const open = { name: 'In Review', category: 'In Progress', color: 'inprogress' };
+    const done = { name: 'Done', category: 'Done', color: 'success' };
+    const blocker = { key: 'ET-9', fields: { status: open as unknown } };
+    const issues: Array<Record<string, unknown>> = [
+      {
+        id: '12001',
+        key: 'PA-1001',
+        summary: 'Foundation',
+        status: toDo,
+        labels: [],
+        issuelinks: [],
+      },
+      {
+        id: '12002',
+        key: 'PA-1002',
+        summary: 'Needs foundation and external ET-9',
+        status: toDo,
+        labels: [],
+        issuelinks: [
+          {
+            type: { name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+            inward_issue: { key: 'PA-1001', fields: { status: toDo } },
+          },
+          {
+            type: { name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+            inward_issue: blocker,
+          },
+        ],
+      },
+    ];
+
+    let runNum = 1;
+    let step = 0;
+    let worktreeCwd = '';
+    const dispatched: Array<{ run: number; key: string }> = [];
+    let run2LedgerAtStart: {
+      children: Array<{ childKey: string; state: string; commits: string[] }>;
+    } | null = null;
+    sdkDecisionForPrompt = ({ prompt }) => {
+      const key = prompt.match(/Implement (PA-\d+)/)?.[1] ?? 'UNKNOWN';
+      dispatched.push({ run: runNum, key });
+      return {
+        mode: 'complete',
+        text: `Implemented ${key}.`,
+        onPrompt: (cwd) =>
+          commitFile(cwd, `${key}.ts`, `export const k = '${key}';\n`, `[${key}] implement`),
+      };
+    };
+    const h = await setupHarness({
+      withMcp: true,
+      mcpSearchIssues: issues,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (runNum === 1) {
+          switch (step++) {
+            case 0:
+              return toolCallReply('get_epic_ledger', {});
+            case 1:
+              worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+              return toolCallReply('start_subagent_session', {
+                kind: 'coding_agent',
+                role: 'worker',
+                childKey: 'PA-1001',
+                path: worktreeCwd,
+                agent: 'claude',
+                prompt: 'Implement PA-1001.',
+              });
+            case 2:
+              return textReply('Waiting on PA-1001.');
+            default:
+              return textReply('Run 1 done.');
+          }
+        }
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1:
+            run2LedgerAtStart = JSON.parse(lastTool!) as NonNullable<typeof run2LedgerAtStart>;
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-1002',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-1002.',
+            });
+          case 2:
+            return textReply('Waiting on PA-1002.');
+          default:
+            return textReply('Run 2 done.');
+        }
+      },
+    });
+
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-1000', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d1.json().deliveryId as string)?.status === 'succeeded',
+      15_000,
+    );
+    const run1 = readEpicOrchestration(h.app.db, h.hookId, 'PA-1000')!;
+    const run1Kids = new Map(readEpicOrchestrationChildren(h.app.db, run1.id).map((c) => [c.child_key, c]));
+    expect(run1Kids.get('PA-1001')?.state).toBe('in_review');
+    expect(run1Kids.get('PA-1002')?.state).toBe('blocked');
+    const run1Commit = JSON.parse(run1Kids.get('PA-1001')!.commits_json) as string[];
+    expect(run1Commit).toHaveLength(1);
+
+    // Jira moves on: the delivered child sits In Review (not Done); the external blocker is Done.
+    issues[0]!['status'] = inReview;
+    (blocker.fields as { status: unknown }).status = done;
+    (
+      (issues[1]!['issuelinks'] as Array<{ inward_issue: { fields: { status: unknown } } }>)[0]!
+        .inward_issue.fields as { status: unknown }
+    ).status = inReview;
+
+    runNum = 2;
+    step = 0;
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-1000',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        commentBody: 'Blocker is done, re-run',
+      }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d2.json().deliveryId as string)?.status === 'succeeded',
+      15_000,
+    );
+
+    // The new run started from the carried-over ledger, not from scratch.
+    const startLedger = run2LedgerAtStart as {
+      children: Array<{ childKey: string; state: string; commits: string[] }>;
+    } | null;
+    const carried = startLedger?.children.find((c) => c.childKey === 'PA-1001');
+    expect(carried?.state).toBe('in_review');
+    expect(carried?.commits).toEqual(run1Commit);
+    expect(startLedger?.children.find((c) => c.childKey === 'PA-1002')?.state).toBe('pending');
+
+    // Only the unblocked child was dispatched in run 2.
+    expect(dispatched).toEqual([
+      { run: 1, key: 'PA-1001' },
+      { run: 2, key: 'PA-1002' },
+    ]);
+    const run2 = readEpicOrchestration(h.app.db, h.hookId, 'PA-1000')!;
+    const run2Kids = new Map(readEpicOrchestrationChildren(h.app.db, run2.id).map((c) => [c.child_key, c]));
+    expect(run2Kids.get('PA-1001')?.state).toBe('in_review');
+    expect(JSON.parse(run2Kids.get('PA-1001')!.commits_json)).toEqual(run1Commit);
+    expect(run2Kids.get('PA-1002')?.state).toBe('in_review');
+    expect(readWebhookDelivery(h.app.db, d2.json().deliveryId as string)?.reason ?? '').not.toContain(
+      'Partial epic delivery',
+    );
+  });
+
   it('refuses setPlan re-adding a dropped blocker as skipped_done, restricts unverified mode Jira writes to the epic only, fences prefetchNote, and syncs labels on pre-filter human removal', async () => {
     let readdSkippedDoneReply = '';
     let unverifiedChildWriteReply = '';
