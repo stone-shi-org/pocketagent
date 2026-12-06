@@ -23829,8 +23829,12 @@ html.embed-mode .pinned-notes-body {
   color: var(--text);
 }
 
-/* PA-219: Compact draggable floating sidebar panel when desktop sidebar is collapsed */
+/* PA-219: Compact draggable floating sidebar panel when desktop sidebar is collapsed.
+   Idle opacity defaults to 0.30 (rather than 0.20) because the app's light `#fff`
+   theme makes a 20% card nearly invisible over white notes; 30% keeps underlying
+   text readable while leaving the panel frame and status dots easy to spot. */
 .floating-sidebar-panel {
+  --floating-sidebar-idle-opacity: 0.3;
   position: fixed;
   z-index: 45;
   width: 248px;
@@ -23844,12 +23848,30 @@ html.embed-mode .pinned-notes-body {
   border-radius: 12px;
   box-shadow: var(--shadow-md, 0 10px 30px rgb(0 0 0 / 22%));
   overflow: hidden;
+  opacity: 1;
+  transition: opacity 140ms ease;
+}
+
+.floating-sidebar-panel.is-idle {
+  opacity: var(--floating-sidebar-idle-opacity);
+  transition: opacity 320ms ease;
+}
+
+.floating-sidebar-panel.is-idle:hover,
+.floating-sidebar-panel.is-idle:has(:focus-visible),
+.floating-sidebar-panel.is-dragging {
+  opacity: 1;
+  transition: opacity 140ms ease;
 }
 
 .floating-sidebar-panel.is-dragging {
   user-select: none;
   box-shadow: 0 14px 36px rgb(0 0 0 / 30%);
   border-color: var(--accent);
+}
+
+.floating-sidebar-panel.is-minimized {
+  width: 224px;
 }
 
 .floating-sidebar-header {
@@ -23862,6 +23884,10 @@ html.embed-mode .pinned-notes-body {
   cursor: grab;
   user-select: none;
   touch-action: none;
+}
+
+.floating-sidebar-panel.is-minimized .floating-sidebar-header {
+  border-bottom: none;
 }
 
 .floating-sidebar-panel.is-dragging .floating-sidebar-header {
@@ -23885,7 +23911,14 @@ html.embed-mode .pinned-notes-body {
   text-overflow: ellipsis;
 }
 
-.floating-sidebar-expand-btn {
+.floating-sidebar-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.floating-sidebar-header-btn {
   display: grid;
   place-items: center;
   flex: none;
@@ -23899,7 +23932,7 @@ html.embed-mode .pinned-notes-body {
   cursor: pointer;
 }
 
-.floating-sidebar-expand-btn:hover {
+.floating-sidebar-header-btn:hover {
   border-color: var(--accent);
   color: var(--accent);
 }

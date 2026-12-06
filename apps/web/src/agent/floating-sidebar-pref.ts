@@ -13,8 +13,11 @@ export interface FloatingSidebarPos {
 
 export const FLOATING_SIDEBAR_WIDTH = 248;
 export const FLOATING_SIDEBAR_FALLBACK_HEIGHT = 280;
+export const FLOATING_SIDEBAR_MINIMIZED_HEIGHT = 40;
 export const FLOATING_SIDEBAR_MARGIN = 12;
+export const FLOATING_SIDEBAR_IDLE_MS = 10_000;
 export const FLOATING_SIDEBAR_STORAGE_KEY = 'pocketagent:floating-sidebar.pos.v1';
+export const FLOATING_SIDEBAR_MINIMIZED_KEY = 'pocketagent:floating-sidebar.minimized.v1';
 
 export function defaultFloatingSidebarPos(opts: {
   topInset?: number;
@@ -75,6 +78,23 @@ export function saveFloatingSidebarPos(pos: FloatingSidebarPos): void {
       FLOATING_SIDEBAR_STORAGE_KEY,
       JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }),
     );
+  } catch {
+    /* ignore unavailable storage */
+  }
+}
+
+export function getFloatingSidebarMinimizedPref(): boolean {
+  try {
+    return localStorage.getItem(FLOATING_SIDEBAR_MINIMIZED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setFloatingSidebarMinimizedPref(minimized: boolean): void {
+  try {
+    if (minimized) localStorage.setItem(FLOATING_SIDEBAR_MINIMIZED_KEY, '1');
+    else localStorage.removeItem(FLOATING_SIDEBAR_MINIMIZED_KEY);
   } catch {
     /* ignore unavailable storage */
   }

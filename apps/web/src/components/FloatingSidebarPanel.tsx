@@ -11,10 +11,14 @@ import type { HostFleet } from '../hosts/useHostFleet.js';
 import {
   clampFloatingSidebarPos,
   FLOATING_SIDEBAR_FALLBACK_HEIGHT,
+  FLOATING_SIDEBAR_IDLE_MS,
   FLOATING_SIDEBAR_MARGIN,
+  FLOATING_SIDEBAR_MINIMIZED_HEIGHT,
   FLOATING_SIDEBAR_WIDTH,
+  getFloatingSidebarMinimizedPref,
   loadFloatingSidebarPos,
   saveFloatingSidebarPos,
+  setFloatingSidebarMinimizedPref,
   type FloatingSidebarPos,
 } from '../agent/floating-sidebar-pref.js';
 import { DRAG_CLICK_THRESHOLD, moveFromDrag } from '../notes/floating-panel.js';
@@ -42,6 +46,10 @@ interface Props {
   onHubTemplates: () => void;
   onHubNotesSearch: () => void;
   onOpenHost: (hostId: string) => void;
+  /** Optional initial minimized state (used by tests; otherwise reads localStorage). */
+  initialMinimized?: boolean;
+  /** Optional idle fade override for testing/SSR snapshots. */
+  initialIdle?: boolean;
 }
 
 interface RunningEntry {
@@ -99,10 +107,57 @@ export function FloatingSidebarPanel({
   onHubTemplates,
   onHubNotesSearch,
   onOpenHost,
+  initialMinimized,
+  initialIdle = false,
 }: Props): JSX.Element {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isHoveredRef = useRef(false);
+  const isDraggingRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [isIdle, setIsIdle] = useState(initialIdle);
+  const [minimized, setMinimizedState] = useState<boolean>(
+    () => initialMinimized ?? getFloatingSidebarMinimizedPref(),
+  );
+
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleIdleFade = useCallback(() => {
+    clearIdleTimer();
+    if (isHoveredRef.current || isDraggingRef.current) return;
+    idleTimerRef.current = setTimeout(() => {
+      idleTimerRef.current = null;
+      if (!isHoveredRef.current && !isDraggingRef.current) {
+        setIsIdle(true);
+      }
+    }, FLOATING_SIDEBAR_IDLE_MS);
+  }, [clearIdleTimer]);
+
+  const wakePanel = useCallback(
+    (reschedule = false) => {
+      clearIdleTimer();
+      setIsIdle(false);
+      if (reschedule) scheduleIdleFade();
+    },
+    [clearIdleTimer, scheduleIdleFade],
+  );
+
+  // First detach starts at 100% opacity, then fades to translucent after 10s of idle.
+  useEffect(() => {
+    if (!initialIdle) scheduleIdleFade();
+    return clearIdleTimer;
+  }, [initialIdle, scheduleIdleFade, clearIdleTimer]);
+
+  const setMinimized = useCallback((next: boolean) => {
+    setMinimizedState(next);
+    setFloatingSidebarMinimizedPref(next);
+  }, []);
 
   const railWidth = showRail ? 56 : 0;
   const measureSize = useCallback(() => {
@@ -110,9 +165,13 @@ export function FloatingSidebarPanel({
     return {
       width: rect && rect.width > 0 ? Math.round(rect.width) : FLOATING_SIDEBAR_WIDTH,
       height:
-        rect && rect.height > 0 ? Math.round(rect.height) : FLOATING_SIDEBAR_FALLBACK_HEIGHT,
+        rect && rect.height > 0
+          ? Math.round(rect.height)
+          : minimized
+            ? FLOATING_SIDEBAR_MINIMIZED_HEIGHT
+            : FLOATING_SIDEBAR_FALLBACK_HEIGHT,
     };
-  }, []);
+  }, [minimized]);
 
   const currentBounds = useCallback(
     () => ({
@@ -147,7 +206,7 @@ export function FloatingSidebarPanel({
 
   useEffect(() => {
     reclamp();
-  }, [reclamp, route.name, hubView]);
+  }, [reclamp, route.name, hubView, minimized]);
 
   useEffect(() => {
     window.addEventListener('resize', reclamp);
@@ -182,6 +241,8 @@ export function FloatingSidebarPanel({
         if (!moved && Math.hypot(dx, dy) < DRAG_CLICK_THRESHOLD) return;
         if (!moved) {
           moved = true;
+          isDraggingRef.current = true;
+          wakePanel(false);
           setIsDragging(true);
         }
         const next = moveFromDrag(startPos, dx, dy, size, currentBounds());
@@ -206,7 +267,9 @@ export function FloatingSidebarPanel({
           const finalPos = moveFromDrag(startPos, dx, dy, size, currentBounds());
           setPos(finalPos);
           saveFloatingSidebarPos(finalPos);
+          isDraggingRef.current = false;
           setIsDragging(false);
+          scheduleIdleFade();
         }
       };
 
@@ -214,7 +277,7 @@ export function FloatingSidebarPanel({
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
     },
-    [measureSize, currentBounds],
+    [measureSize, currentBounds, wakePanel, scheduleIdleFade],
   );
 
   const handleDragKeyDown = useCallback(
@@ -227,10 +290,11 @@ export function FloatingSidebarPanel({
       else if (e.key === 'ArrowDown') dy = KEYBOARD_STEP;
       else return;
       e.preventDefault();
+      wakePanel(true);
       const next = moveFromDrag(posRef.current, dx, dy, measureSize(), currentBounds());
       setPos(next);
     },
-    [measureSize, currentBounds],
+    [measureSize, currentBounds, wakePanel],
   );
 
   const currentContextLabel = useMemo(() => {
@@ -365,9 +429,17 @@ export function FloatingSidebarPanel({
   return (
     <aside
       ref={panelRef}
-      className={`floating-sidebar-panel${isDragging ? ' is-dragging' : ''}`}
+      className={`floating-sidebar-panel${isDragging ? ' is-dragging' : ''}${minimized ? ' is-minimized' : ''}${isIdle ? ' is-idle' : ''}`}
       style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
       aria-label="Compact workspace panel"
+      onPointerEnter={() => {
+        isHoveredRef.current = true;
+        wakePanel(false);
+      }}
+      onPointerLeave={() => {
+        isHoveredRef.current = false;
+        scheduleIdleFade();
+      }}
     >
       <div
         className="floating-sidebar-header"
@@ -382,18 +454,29 @@ export function FloatingSidebarPanel({
         <span className="floating-sidebar-context" title={currentContextLabel}>
           {currentContextLabel}
         </span>
-        <button
-          type="button"
-          className="floating-sidebar-expand-btn"
-          onClick={onExpandSidebar}
-          aria-label="Expand left sidebar"
-          title="Expand left sidebar"
-        >
-          <Icon name="dock-left" size={15} />
-        </button>
+        <div className="floating-sidebar-header-actions">
+          <button
+            type="button"
+            className="floating-sidebar-header-btn"
+            onClick={() => setMinimized(!minimized)}
+            aria-label={minimized ? 'Restore from mini' : 'Minimize panel'}
+            title={minimized ? 'Restore from mini' : 'Minimize panel'}
+          >
+            <Icon name={minimized ? 'chevron-down' : 'minus'} size={14} />
+          </button>
+          <button
+            type="button"
+            className="floating-sidebar-header-btn floating-sidebar-expand-btn"
+            onClick={onExpandSidebar}
+            aria-label="Re-attach left sidebar"
+            title="Re-attach left sidebar"
+          >
+            <Icon name="dock-left" size={15} />
+          </button>
+        </div>
       </div>
 
-      {hubView ? (
+      {!minimized && (hubView ? (
         <div className="floating-sidebar-body">
           <div className="floating-sidebar-section">
             <div className="floating-sidebar-section-label">Hub</div>
@@ -549,7 +632,7 @@ export function FloatingSidebarPanel({
             </div>
           )}
         </div>
-      )}
+      ))}
     </aside>
   );
 }

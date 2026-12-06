@@ -2,10 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clampFloatingSidebarPos,
   defaultFloatingSidebarPos,
+  FLOATING_SIDEBAR_IDLE_MS,
   FLOATING_SIDEBAR_MARGIN,
   FLOATING_SIDEBAR_STORAGE_KEY,
+  getFloatingSidebarMinimizedPref,
   loadFloatingSidebarPos,
   saveFloatingSidebarPos,
+  setFloatingSidebarMinimizedPref,
 } from './floating-sidebar-pref.js';
 
 function fakeStorage(): Storage {
@@ -55,5 +58,15 @@ describe('floating-sidebar-pref (PA-219)', () => {
 
     storage.setItem(FLOATING_SIDEBAR_STORAGE_KEY, '{bad-json');
     expect(loadFloatingSidebarPos(bounds, size, { railWidth: 56 })).toEqual({ x: 68, y: 48 });
+  });
+
+  it('persists minimized state and defines a 10s idle translucency timeout', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+    expect(FLOATING_SIDEBAR_IDLE_MS).toBe(10_000);
+    expect(getFloatingSidebarMinimizedPref()).toBe(false);
+    setFloatingSidebarMinimizedPref(true);
+    expect(getFloatingSidebarMinimizedPref()).toBe(true);
+    setFloatingSidebarMinimizedPref(false);
+    expect(getFloatingSidebarMinimizedPref()).toBe(false);
   });
 });

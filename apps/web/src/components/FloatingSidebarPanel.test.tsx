@@ -147,7 +147,8 @@ describe('FloatingSidebarPanel (PA-219)', () => {
     );
 
     expect(html).toContain('Chief of Staff');
-    expect(html).toContain('aria-label="Expand left sidebar"');
+    expect(html).toContain('aria-label="Minimize panel"');
+    expect(html).toContain('aria-label="Re-attach left sidebar"');
     expect(html).toContain('aria-label="New chat"');
     expect(html).toContain('aria-label="New shell"');
     expect(html).toContain('aria-label="Agents"');
@@ -230,5 +231,68 @@ describe('FloatingSidebarPanel (PA-219)', () => {
     expect(html).toContain('Config templates');
     expect(html).toContain('Search notes');
     expect(html).toContain('Local');
+  });
+
+  it('renders only the title bar with restore-from-mini and re-attach buttons when minimized', () => {
+    const html = renderToStaticMarkup(
+      <FloatingSidebarPanel
+        hubView={false}
+        route={{ name: 'planner-chat', chatId: 'pchat-1' }}
+        here="local"
+        hosts={[host]}
+        visible={[host]}
+        singleHost
+        showRail={false}
+        fleet={fleet}
+        initialMinimized
+        onExpandSidebar={noop}
+        onCompose={noop}
+        onNewShell={noop}
+        onOpenAgents={noop}
+        onOpenSession={noop}
+        onOpenPlannerChat={noop}
+        onOpenVaultTitle={noop}
+        onHubOverview={noop}
+        onHubTemplates={noop}
+        onHubNotesSearch={noop}
+        onOpenHost={noop}
+      />,
+    );
+
+    expect(html).toContain('is-minimized');
+    expect(html).toContain('Chief of Staff');
+    expect(html).toContain('aria-label="Restore from mini"');
+    expect(html).toContain('aria-label="Re-attach left sidebar"');
+    expect(html).not.toContain('floating-sidebar-body');
+    expect(html).not.toContain('Personal Notes');
+  });
+
+  it('applies translucent idle class when idle timeout has elapsed', () => {
+    const html = renderToStaticMarkup(
+      <FloatingSidebarPanel
+        hubView={false}
+        route={{ name: 'list' }}
+        here="local"
+        hosts={[host]}
+        visible={[host]}
+        singleHost
+        showRail={false}
+        fleet={fleet}
+        initialIdle
+        onExpandSidebar={noop}
+        onCompose={noop}
+        onNewShell={noop}
+        onOpenAgents={noop}
+        onOpenSession={noop}
+        onOpenPlannerChat={noop}
+        onOpenVaultTitle={noop}
+        onHubOverview={noop}
+        onHubTemplates={noop}
+        onHubNotesSearch={noop}
+        onOpenHost={noop}
+      />,
+    );
+
+    expect(html).toContain('floating-sidebar-panel is-idle');
   });
 });
