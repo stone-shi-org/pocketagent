@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { MarkChatReadRequest } from '@pocketagent/protocol';
+import { MarkChatReadRequest, SetChatPinRequest, type SetChatPinResponse } from '@pocketagent/protocol';
+import { clearChatPin, setPinnedItem } from '../chats/pins.js';
 import { markChatRead } from '../chats/read-marks.js';
 
 /**
@@ -28,5 +29,65 @@ export const chatReadRoutes: FastifyPluginAsync = async (app) => {
     }
     markChatRead(app.pocket.db, kind, id);
     return reply.code(204).send();
+  });
+
+  /**
+   * Pin or unpin a left-tree item (coding session/conversation, shell session,
+   * Pocket Agent chat, or Notes vault). Persisted server-side so bulk
+   * clear-finished, worktree/project delete guards, desktop tabs, and phone
+   * layouts stay in sync.
+   */
+  app.post('/api/chats/pin', async (request, reply) => {
+    const parsed = SetChatPinRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' } });
+    }
+    const { kind, id, pinned, sessionId, conversationId } = parsed.data;
+    const { db, sessions, plannerChats, docWorkspaces } = app.pocket;
+
+    if (kind === 'session') {
+      const session = sessions.find(id);
+      if (pinned && !session) {
+        return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
+      }
+      if (pinned) {
+        setPinnedItem(db, 'session', id, true);
+        const convId = conversationId ?? session?.agentSessionId ?? null;
+        if (convId) setPinnedItem(db, 'conversation', convId, true);
+      } else {
+        clearChatPin(db, {
+          sessionId: id,
+          conversationId: conversationId ?? session?.agentSessionId ?? null,
+          allSessions: sessions.list(),
+        });
+      }
+    } else if (kind === 'conversation') {
+      if (pinned) {
+        setPinnedItem(db, 'conversation', id, true);
+        if (sessionId) setPinnedItem(db, 'session', sessionId, true);
+      } else {
+        clearChatPin(db, {
+          sessionId: sessionId ?? null,
+          conversationId: id,
+          allSessions: sessions.list(),
+        });
+      }
+    } else if (kind === 'planner') {
+      if (pinned && !plannerChats.get(id)) {
+        return reply.code(404).send({ error: { code: 'not_found', message: 'No such chat.' } });
+      }
+      setPinnedItem(db, 'planner', id, pinned);
+    } else if (kind === 'vault') {
+      const ws = docWorkspaces.get(id);
+      if (pinned && (!ws || ws.kind !== 'notes')) {
+        return reply.code(404).send({ error: { code: 'not_found', message: 'No such vault.' } });
+      }
+      setPinnedItem(db, 'vault', id, pinned);
+    }
+
+    const response: SetChatPinResponse = { ok: true, pinned };
+    return reply.send(response);
   });
 };

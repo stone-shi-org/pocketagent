@@ -13,6 +13,9 @@ export interface Tab {
       click on a project-tree row lands here instead of opening a new tab.
       Shown in italics, same affordance VS Code uses. */
   preview: boolean;
+  /** Pinned tabs stay grouped at the front of the tab strip and are skipped by
+      "Close All" / "Close all except this one" invoked from other tabs. */
+  pinned: boolean;
   /**
    * Which machine this tab is on, or null to say nothing (PA-67).
    *
@@ -36,8 +39,11 @@ interface Props {
   onClose: (id: string) => void;
   /** Called once, on pointer up, with the full reordered id list. */
   onReorder: (orderedIds: string[]) => void;
-  /** Right-click menu: "Close All". */
-  onCloseAll: () => void;
+  /** Right-click menu: "Pin tab" / "Unpin tab". */
+  onTogglePin: (id: string) => void;
+  /** Right-click menu: "Close All" — receives the tab that triggered it so a
+      pinned tab closes on its own "Close All" while other pinned tabs remain. */
+  onCloseAll: (sourceTabId?: string) => void;
   /** Right-click menu: "Close all except this one" — called with the id of
       the tab that was right-clicked. */
   onCloseOthers: (keepId: string) => void;
@@ -71,6 +77,7 @@ export function TabBar({
   onSelect,
   onClose,
   onReorder,
+  onTogglePin,
   onCloseAll,
   onCloseOthers,
 }: Props): JSX.Element {
@@ -132,8 +139,15 @@ export function TabBar({
     const ids = items.map((el) => el.dataset.tabId as string);
     const fromIndex = ids.indexOf(id);
     if (fromIndex === -1) return;
-    let toIndex = items.length - 1;
-    for (const [i, item] of items.entries()) {
+    const draggedTab = byId.get(id);
+    if (!draggedTab) return;
+    const pinnedCount = ids.filter((tid) => byId.get(tid)?.pinned).length;
+    const minIndex = draggedTab.pinned ? 0 : pinnedCount;
+    const maxIndex = draggedTab.pinned ? Math.max(0, pinnedCount - 1) : items.length - 1;
+    let toIndex = maxIndex;
+    for (let i = minIndex; i <= maxIndex; i++) {
+      const item = items[i];
+      if (!item) continue;
       const rect = item.getBoundingClientRect();
       if (e.clientX < rect.left + rect.width / 2) {
         toIndex = i;
@@ -188,7 +202,11 @@ export function TabBar({
                     key={tab.id}
                     type="button"
                     role="menuitem"
-                    className={[tab.id === activeId ? 'active' : '', tab.preview ? 'preview' : '']
+                    className={[
+                      tab.id === activeId ? 'active' : '',
+                      tab.preview ? 'preview' : '',
+                      tab.pinned ? 'pinned' : '',
+                    ]
                       .filter(Boolean)
                       .join(' ')}
                     onClick={() => {
@@ -196,6 +214,7 @@ export function TabBar({
                       onSelect(tab.id);
                     }}
                   >
+                    {tab.pinned && <Icon name="pin" size={12} className="tab-pin-icon" />}
                     <ChatStatusDot state={tab.status} />
                     {tab.icon}
                     <span className="tab-list-item-title">
@@ -219,6 +238,7 @@ export function TabBar({
               tab.id === activeId ? 'active' : '',
               tab.id === draggingId ? 'dragging' : '',
               tab.preview ? 'preview' : '',
+              tab.pinned ? 'pinned' : '',
             ]
               .filter(Boolean)
               .join(' ')}
@@ -231,8 +251,11 @@ export function TabBar({
               e.preventDefault();
               setContextMenu({ tabId: tab.id, x: e.clientX, y: e.clientY });
             }}
-            title={tab.title}
+            title={tab.pinned ? `${tab.title} (pinned)` : tab.title}
           >
+            {tab.pinned && (
+              <Icon name="pin" size={12} className="tab-pin-icon" aria-label="Pinned tab" />
+            )}
             <ChatStatusDot state={tab.status} />
             {tab.icon}
             {tab.hostLabel && <span className="tab-host">{tab.hostLabel}</span>}
@@ -252,38 +275,68 @@ export function TabBar({
         ))}
       </div>
 
-      {contextMenu && (
-        <>
-          <div className="menu-backdrop" onClick={() => setContextMenu(null)} role="presentation" />
-          <div
-            className="menu tab-context-menu"
-            role="menu"
-            style={{ top: contextMenu.y, left: contextMenu.x }}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setContextMenu(null);
-                onCloseAll();
-              }}
+      {contextMenu && (() => {
+        const menuTab = ordered.find((t) => t.id === contextMenu.tabId);
+        const closeableOthersCount = ordered.filter(
+          (t) => !t.pinned && t.id !== contextMenu.tabId,
+        ).length;
+        return (
+          <>
+            <div className="menu-backdrop" onClick={() => setContextMenu(null)} role="presentation" />
+            <div
+              className="menu tab-context-menu"
+              role="menu"
+              style={{ top: contextMenu.y, left: contextMenu.x }}
             >
-              Close All
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={ordered.length <= 1}
-              onClick={() => {
-                setContextMenu(null);
-                onCloseOthers(contextMenu.tabId);
-              }}
-            >
-              Close all except this one
-            </button>
-          </div>
-        </>
-      )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const targetId = contextMenu.tabId;
+                  setContextMenu(null);
+                  onTogglePin(targetId);
+                }}
+              >
+                {menuTab?.pinned ? 'Unpin tab' : 'Pin tab'}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const targetId = contextMenu.tabId;
+                  setContextMenu(null);
+                  onClose(targetId);
+                }}
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={closeableOthersCount === 0}
+                onClick={() => {
+                  const targetId = contextMenu.tabId;
+                  setContextMenu(null);
+                  onCloseOthers(targetId);
+                }}
+              >
+                Close all except this one
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const targetId = contextMenu.tabId;
+                  setContextMenu(null);
+                  onCloseAll(targetId);
+                }}
+              >
+                Close All
+              </button>
+            </div>
+          </>
+        );
+      })()}
     </>
   );
 }

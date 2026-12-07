@@ -4182,6 +4182,22 @@ button.chat-rate-limit-badge {
   background: var(--idle);
 }
 
+.project-icon-pin-overlay {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: 0 0 0 1.5px var(--bg-elev);
+  pointer-events: none;
+}
+
 .project-label {
   min-width: 0;
   overflow: hidden;
@@ -5605,6 +5621,19 @@ button.chat-rate-limit-badge {
   font-weight: 550;
 }
 
+.tab.pinned {
+  flex: 0 1 160px;
+}
+
+.tab-pin-icon {
+  flex: none;
+  color: var(--accent);
+}
+
+.tab-list-menu .tab-pin-icon {
+  margin-right: 4px;
+}
+
 .tab.dragging {
   opacity: 0.6;
 }
@@ -5814,6 +5843,30 @@ button.chat-rate-limit-badge {
   min-width: 0;
 }
 
+.chat-pin-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.chat-pin-btn:hover:not(:disabled) {
+  background: var(--bg-elev);
+  color: var(--accent);
+}
+
+.chat-pin-btn.pinned {
+  color: var(--accent);
+  opacity: 1;
+}
+
 .chat-remove {
   flex: none;
   display: grid;
@@ -5836,6 +5889,23 @@ button.chat-rate-limit-badge {
 /* With a pointer the control stays out of the way until you go looking for it.
    On touch there is no hover to reveal it, so it is always there. */
 @media (hover: hover) {
+  .chat-pin-btn:not(.pinned) {
+    width: 0;
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity 120ms ease, width 120ms ease;
+  }
+
+  .chat-line:hover .chat-pin-btn:not(.pinned),
+  .chat-pin-btn:not(.pinned):focus-visible {
+    width: 24px;
+    opacity: 0.75;
+  }
+
+  .chat-line:hover .chat-pin-btn:not(.pinned):hover {
+    opacity: 1;
+  }
+
   .chat-remove {
     opacity: 0;
     transition: opacity 120ms ease;
@@ -12220,7 +12290,19 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   opacity: 0.85;
 }
 
-/* PA-167: "Only running" switch under the search field. */
+/* PA-167 + Pinned filter switches under the search field. */
+.home-filter-toggles {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 4px 4px 8px;
+}
+
+.sidebar-search .home-filter-toggles {
+  padding-bottom: 0;
+}
+
 .live-only-toggle {
   display: flex;
   align-items: center;
@@ -12229,6 +12311,9 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   font-size: 13px;
   color: var(--text-dim, inherit);
   cursor: pointer;
+}
+.home-filter-toggles .live-only-toggle {
+  padding: 0;
 }
 .sidebar-search .live-only-toggle {
   padding-bottom: 0;

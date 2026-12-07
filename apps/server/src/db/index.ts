@@ -2358,6 +2358,15 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${PAGE_WATCH_DDL}
   `,
+  // Pinned left-tree items & tabs (sessions, conversations, planner chats, note vaults).
+  `
+  CREATE TABLE IF NOT EXISTS pinned_items (
+    kind       TEXT NOT NULL,
+    id         TEXT NOT NULL,
+    pinned_at  INTEGER NOT NULL,
+    PRIMARY KEY (kind, id)
+  );
+  `,
 ];
 
 /**

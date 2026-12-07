@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatSummary, ProjectInfo } from '@pocketagent/protocol';
-import { filterLiveOnly, filterProjects } from './search.js';
+import { filterLiveOnly, filterPinnedOnly, filterProjects, hasPinnedInProject } from './search.js';
 
 function chat(title: string): ChatSummary {
   return {
@@ -131,5 +131,27 @@ describe('filterLiveOnly (PA-167)', () => {
     expect(out[0]!.chats.map((x) => x.title)).toEqual(['running']);
     expect(out[1]!.chats).toEqual([]);
     expect(out[1]!.worktrees[0]!.chats.map((x) => x.title)).toEqual(['wt-live']);
+  });
+});
+
+describe('filterPinnedOnly and hasPinnedInProject', () => {
+  it('keeps pinned chats and nested worktrees while dropping unpinned ones', () => {
+    const pinnedChat = { ...chat('important'), pinned: true };
+    const a = project('a', ['idle']);
+    a.chats.push(pinnedChat);
+    const b = project('b', ['idle2']);
+    const wt = project('wt', []);
+    wt.chats.push({ ...chat('wt-pinned'), pinned: true });
+    const c = project('c', ['idle3'], [wt]);
+
+    expect(hasPinnedInProject(a)).toBe(true);
+    expect(hasPinnedInProject(b)).toBe(false);
+    expect(hasPinnedInProject(c)).toBe(true);
+
+    const out = filterPinnedOnly([a, b, c]);
+    expect(out.map((p) => p.name)).toEqual(['a', 'c']);
+    expect(out[0]!.chats.map((x) => x.title)).toEqual(['important']);
+    expect(out[1]!.chats).toEqual([]);
+    expect(out[1]!.worktrees[0]!.chats.map((x) => x.title)).toEqual(['wt-pinned']);
   });
 });

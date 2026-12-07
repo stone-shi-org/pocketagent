@@ -1,4 +1,4 @@
-import { loadLiveOnly, saveLiveOnly } from '../hosts/tree-pref.js';
+import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../hosts/tree-pref.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NewSessionDialog } from '../components/NewSessionDialog.js';
 import { HiddenProjects } from '../components/HiddenProjects.js';
@@ -12,7 +12,7 @@ import {
   HostCompatibilityNotice,
   ProjectList,
   SearchField,
-  LiveOnlyToggle,
+  HomeFilterToggles,
 } from '../components/ProjectList.js';
 import { UsageBar } from '../components/UsageBar.js';
 import { PocketAgentsSection } from '../components/PocketAgentsSection.js';
@@ -116,6 +116,11 @@ export function ProjectsPage({
   const setLiveOnly = (on: boolean): void => {
     setLiveOnlyState(on);
     saveLiveOnly(on);
+  };
+  const [pinnedOnly, setPinnedOnlyState] = useState(loadPinnedOnly);
+  const setPinnedOnly = (on: boolean): void => {
+    setPinnedOnlyState(on);
+    savePinnedOnly(on);
   };
   const [menuOpen, setMenuOpen] = useState(false);
   const [layoutMode, setLayoutMode] = useLayoutMode();
@@ -238,8 +243,13 @@ export function ProjectsPage({
       </header>
 
       <div className="home-scroll">
-        <LiveOnlyToggle checked={liveOnly} onChange={setLiveOnly} />
-        {directory.source === 'hub' && visible.length > 1 && onOpenNote && !liveOnly && (
+        <HomeFilterToggles
+          liveOnly={liveOnly}
+          onLiveOnlyChange={setLiveOnly}
+          pinnedOnly={pinnedOnly}
+          onPinnedOnlyChange={setPinnedOnly}
+        />
+        {directory.source === 'hub' && visible.length > 1 && onOpenNote && !liveOnly && !pinnedOnly && (
           <div className="hub-notes-home-card">
             <HubNotesSearch
               compact
@@ -287,6 +297,7 @@ export function ProjectsPage({
                   chats={planner.chats}
                   docWorkspaces={planner.docWorkspaces}
                   refresh={planner.refresh}
+                  pinnedOnly={pinnedOnly}
                   onOpenChat={(chatId) => onOpenPlannerChat(hostId, chatId)}
                   onApiError={onApiError}
                   codeServerBaseUrl={state.host?.codeServerBaseUrl}
@@ -301,6 +312,7 @@ export function ProjectsPage({
                   onNewShell={() => setShowShell(hostId)}
                   search={search}
                   liveOnly={liveOnly}
+                  pinnedOnly={pinnedOnly}
                 />
                 {/* PA-188: "Notes" sits as the fourth home category in the exact
                     same position on phone and desktop (Pocket Agents → Shell → Notes → Projects). */}
@@ -309,6 +321,7 @@ export function ProjectsPage({
                   plannerWorkspaces={planner.workspaces}
                   search={search}
                   liveOnly={liveOnly}
+                  pinnedOnly={pinnedOnly}
                   codeServerBaseUrl={state.host?.codeServerBaseUrl}
                   hubMode={directory.source === 'hub'}
                   showHubSearchBox={directory.source === 'hub' && visible.length === 1}
@@ -325,6 +338,7 @@ export function ProjectsPage({
                   state={state}
                   search={search}
                   liveOnly={liveOnly}
+                  pinnedOnly={pinnedOnly}
                   onCompose={(cwd) => onCompose(hostId, cwd)}
                   onAddProject={() => setShowAdd(hostId)}
                   onOpenCronJob={(jobId) => onOpenCronJob(hostId, jobId)}

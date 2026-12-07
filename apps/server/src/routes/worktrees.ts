@@ -1,5 +1,11 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { CreateWorktreeRequest, DeleteRemoteBranchRequest, DeleteWorktreeRequest } from '@pocketagent/protocol';
+import {
+  buildEffectiveSessionPins,
+  isSessionPinned,
+  projectHasPinnedItems,
+  readAllPinnedItems,
+} from '../chats/pins.js';
 import { WorktreeError } from '../git/worktree.js';
 import { findMainRepoCwd } from '../projects/index.js';
 import { WorkspaceError } from '../workspaces/index.js';
@@ -94,6 +100,24 @@ export const worktreeRoutes: FastifyPluginAsync = async (app) => {
     if (sessions.hasAliveSessionIn(worktreeCwd)) {
       return reply.code(409).send({
         error: { code: 'worktree_busy', message: 'Stop sessions running in this worktree first.' },
+      });
+    }
+
+    const allSessions = sessions.list();
+    const effectivePins = buildEffectiveSessionPins(readAllPinnedItems(app.pocket.db), allSessions);
+    const hasPinnedSessionInWorktree = allSessions.some(
+      (s) => s.cwd === worktreeCwd && isSessionPinned(effectivePins, s),
+    );
+    const knownProjects = await projects.list(allSessions, true);
+    const matchingWorktree = knownProjects
+      .flatMap((p) => [p, ...p.worktrees])
+      .find((p) => p.cwd === worktreeCwd);
+    if (hasPinnedSessionInWorktree || (matchingWorktree && projectHasPinnedItems(matchingWorktree))) {
+      return reply.code(409).send({
+        error: {
+          code: 'worktree_has_pinned',
+          message: 'Unpin items in this worktree before deleting it.',
+        },
       });
     }
 

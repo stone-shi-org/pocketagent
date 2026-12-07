@@ -50,6 +50,7 @@ interface Props {
   inlineVaultExplorer?: boolean;
   search?: string;
   liveOnly?: boolean;
+  pinnedOnly?: boolean;
   codeServerBaseUrl?: string | null;
   /** PA-196: true when served behind a PocketAgent Hub. */
   hubMode?: boolean;
@@ -61,6 +62,8 @@ interface Props {
   onOpenVault: (vaultId: string, notePath?: string) => void;
   /** PA-219: Clicking the vault title itself opens the vault according to landing/recent note rules. */
   onOpenVaultTitle?: (vaultId: string) => void;
+  /** Mirror a vault pin toggle onto any open tab without opening a new one. */
+  onVaultPinChanged?: (vaultId: string, pinned: boolean) => void;
   onComposeInVault: (cwd: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
   onRefresh: () => Promise<void>;
@@ -83,6 +86,7 @@ export function NotesSection({
   inlineVaultExplorer = false,
   search = '',
   liveOnly = false,
+  pinnedOnly = false,
   codeServerBaseUrl = null,
   hubMode = false,
   showHubSearchBox = false,
@@ -91,6 +95,7 @@ export function NotesSection({
   onOpenHubNotesSearch,
   onOpenVault,
   onOpenVaultTitle,
+  onVaultPinChanged,
   onComposeInVault,
   onOpenPlannerChat,
   onRefresh,
@@ -181,20 +186,37 @@ export function NotesSection({
   const needle = search.trim().toLowerCase();
   const searching = needle.length > 0;
 
-  // Under "Only running", hide Notes unless actively searching.
+  // Under "Running", hide Notes unless actively searching.
   if (liveOnly && !searching) return null;
 
   const visible = vaults.filter(
     (v) =>
-      !searching ||
-      v.name.toLowerCase().includes(needle) ||
-      v.workspaceLabel.toLowerCase().includes(needle),
+      (!pinnedOnly || Boolean(v.pinned)) &&
+      (!searching ||
+        v.name.toLowerCase().includes(needle) ||
+        v.workspaceLabel.toLowerCase().includes(needle)),
   );
 
-  // When searching and no vaults match, omit the empty section so results stay focused.
-  if (searching && visible.length === 0) return null;
+  // When searching or filtering to pinned and no vaults match, omit the empty section.
+  if ((searching || pinnedOnly) && visible.length === 0) return null;
 
-  const isCollapsed = !searching && collapsed;
+  const isCollapsed = !searching && !pinnedOnly && collapsed;
+
+  const handleToggleVaultPin = async (vault: NoteVaultInfo): Promise<void> => {
+    const nextPinned = !vault.pinned;
+    onVaultPinChanged?.(vault.id, nextPinned);
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      await api.setChatPin({ kind: 'vault', id: vault.id, pinned: nextPinned });
+      await onRefresh();
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not update vault pin.');
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const toggleCollapsed = (): void => {
     setCollapsed((prev) => {
@@ -589,6 +611,11 @@ export function NotesSection({
                     >
                       <span className="project-icon">
                         <Icon name="book" className="folder" />
+                        {vault.pinned && (
+                          <span className="project-icon-pin-overlay" aria-hidden="true">
+                            <Icon name="pin" size={9} />
+                          </span>
+                        )}
                       </span>
                       <span className="project-label">{vault.name}</span>
                       {vault.isGitRepo &&
@@ -689,6 +716,13 @@ export function NotesSection({
                       }}
                     />
                     <MenuItem
+                      label={vault.pinned ? 'Unpin vault' : 'Pin vault'}
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void handleToggleVaultPin(vault);
+                      }}
+                    />
+                    <MenuItem
                       label="Quick capture here"
                       onClick={() => {
                         setOpenMenu(null);
@@ -771,6 +805,8 @@ export function NotesSection({
                     <MenuItem
                       label="Remove vault…"
                       danger
+                      disabled={Boolean(vault.pinned)}
+                      title={vault.pinned ? 'Unpin this vault before removing it' : undefined}
                       onClick={() => {
                         setOpenMenu(null);
                         setConfirmRemove(vault);

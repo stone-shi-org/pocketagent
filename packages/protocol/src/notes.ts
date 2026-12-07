@@ -261,6 +261,8 @@ export const NoteVaultInfo = z.object({
   obsidianConfig: ObsidianVaultConfig,
   /** PA-209: Strictly read-only subset of `.obsidian/plugins/obsidian-excalidraw-plugin/data.json`. */
   excalidrawConfig: ObsidianExcalidrawConfig.optional(),
+  /** True when the user pinned this Notes vault in the tree or desktop tab strip. */
+  pinned: z.boolean().optional(),
 });
 export type NoteVaultInfo = z.infer<typeof NoteVaultInfo>;
 

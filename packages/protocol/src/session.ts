@@ -724,6 +724,8 @@ export const ChatSummary = z.object({
   resuming: z.boolean().optional(),
   /** PA-199: short human-readable boot-gate status (e.g. waiting for a free session slot). */
   resumingReason: z.string().nullable().optional(),
+  /** True when the user pinned this chat/shell in the tree or desktop tab strip. */
+  pinned: z.boolean().optional(),
 });
 export type ChatSummary = z.infer<typeof ChatSummary>;
 

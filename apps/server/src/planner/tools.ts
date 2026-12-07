@@ -25,6 +25,7 @@ import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import type { SessionManager, StructuredLikeSession } from '../sessions/manager.js';
 import { readSessionHistory, type SessionHistoryDeps } from '../sessions/history.js';
 import { stripAnsi } from '../terminal/classifier.js';
+import { buildEffectiveSessionPins, isSessionPinned, readAllPinnedItems } from '../chats/pins.js';
 import type { WorktreeService } from '../git/worktree.js';
 import { WorktreeError } from '../git/worktree.js';
 import { treeRootOf } from '../git/worktree-paths.js';
@@ -5306,6 +5307,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
       if (deps.sessions.hasAliveSessionIn(worktreeCwd)) {
         return `Refusing: a session is still running in ${requested}. Stop it first.`;
+      }
+      const allSessions = deps.sessions.list();
+      const effectivePins = buildEffectiveSessionPins(readAllPinnedItems(deps.db), allSessions);
+      if (allSessions.some((s) => s.cwd === worktreeCwd && isSessionPinned(effectivePins, s))) {
+        return `Refusing: pinned items exist in ${requested}. Unpin them first.`;
       }
       try {
         const result = await deps.worktrees.remove({ worktreeCwd });

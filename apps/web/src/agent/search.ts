@@ -94,3 +94,26 @@ export function filterLiveOnly(projects: ProjectInfo[]): ProjectInfo[] {
   }
   return out;
 }
+
+/**
+ * Keep only pinned coding-agent chats and subagents; folders/worktrees with no
+ * pinned items are dropped rather than shown empty.
+ */
+export function filterPinnedOnly(projects: ProjectInfo[]): ProjectInfo[] {
+  const out: ProjectInfo[] = [];
+  for (const project of projects) {
+    const chats = project.chats.filter((c) => Boolean(c.pinned));
+    const subagents = (project.subagents ?? []).filter((c) => Boolean(c.pinned));
+    const worktrees = filterPinnedOnly(project.worktrees);
+    if (chats.length === 0 && subagents.length === 0 && worktrees.length === 0) continue;
+    out.push({ ...project, chats, subagents, cronJobs: [], webhooks: [], queued: [], worktrees });
+  }
+  return out;
+}
+
+/** True when this project/worktree or any folded child worktree has a pinned chat/subagent. */
+export function hasPinnedInProject(project: ProjectInfo): boolean {
+  if (project.chats.some((c) => Boolean(c.pinned))) return true;
+  if ((project.subagents ?? []).some((c) => Boolean(c.pinned))) return true;
+  return project.worktrees.some((wt) => hasPinnedInProject(wt));
+}

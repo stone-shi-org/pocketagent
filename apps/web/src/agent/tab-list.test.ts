@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { fallbackAfterClose, tabIdFor, tabListReducer, type OpenTab } from './tab-list.js';
+import {
+  fallbackAfterClose,
+  tabIdFor,
+  tabListReducer,
+  tabsToCloseOnCloseAll,
+  tabsToCloseOnCloseOthers,
+  type OpenTab,
+} from './tab-list.js';
 
 /** Every fixture is on this host unless a test says otherwise. */
 const H = 'local';
@@ -399,5 +406,93 @@ describe('tabListReducer: reorder', () => {
       tabA,
       tabC,
     ]);
+  });
+
+  it('keeps pinned tabs grouped ahead of unpinned tabs during reorder', () => {
+    const pinnedA: OpenTab = { ...tabA, pinned: true };
+    const pinnedB: OpenTab = { ...tabB, pinned: true };
+    const next = tabListReducer([pinnedA, pinnedB, tabC, tabP], {
+      type: 'reorder',
+      orderedIds: [tabC.id, pinnedB.id, tabP.id, pinnedA.id],
+    });
+    expect(next).toEqual([pinnedB, pinnedA, tabC, tabP]);
+  });
+});
+
+describe('tab pinning & close-all/except semantics', () => {
+  it('moves a pinned tab to the front pinned group and clears preview', () => {
+    const previewC: OpenTab = { ...tabC, preview: true };
+    const afterPinC = tabListReducer([tabA, tabB, previewC], {
+      type: 'setPinned',
+      id: tabC.id,
+      pinned: true,
+    });
+    expect(afterPinC).toEqual([{ ...tabC, pinned: true }, tabA, tabB]);
+
+    const afterPinB = tabListReducer(afterPinC, {
+      type: 'setPinned',
+      id: tabB.id,
+      pinned: true,
+    });
+    expect(afterPinB).toEqual([{ ...tabC, pinned: true }, { ...tabB, pinned: true }, tabA]);
+
+    const afterUnpinC = tabListReducer(afterPinB, {
+      type: 'setPinned',
+      id: tabC.id,
+      pinned: false,
+    });
+    expect(afterUnpinC).toEqual([{ ...tabB, pinned: true }, tabC, tabA]);
+  });
+
+  it('opens a pinned tree item directly as a pinned permanent tab at the front', () => {
+    const previewB: OpenTab = { ...tabB, preview: true };
+    const next = tabListReducer([tabA, previewB], {
+      type: 'openPreview',
+      route: tabC.route,
+      hostId: H,
+      pinned: true,
+    });
+    expect(next).toEqual([{ ...tabC, pinned: true }, tabA, previewB]);
+  });
+
+  it('preserves pin state across replace and reconciles via syncPinned', () => {
+    const pinnedA: OpenTab = { ...tabA, pinned: true };
+    const replaced = tabListReducer([pinnedA, tabB], {
+      type: 'replace',
+      id: tabA.id,
+      route: tabC.route,
+      hostId: H,
+    });
+    expect(replaced).toEqual([{ ...tabC, pinned: true }, tabB]);
+
+    const synced = tabListReducer(replaced, {
+      type: 'syncPinned',
+      updates: new Map([
+        [tabC.id, false],
+        [tabB.id, true],
+      ]),
+    });
+    expect(synced).toEqual([{ ...tabB, pinned: true }, tabC]);
+    expect(
+      tabListReducer(synced, {
+        type: 'syncPinned',
+        updates: new Map([[tabB.id, true]]),
+      }),
+    ).toBe(synced);
+  });
+
+  it('protects pinned tabs from Close All / Close Except invoked from other tabs, while allowing own Close All', () => {
+    const p1: OpenTab = { ...tabA, pinned: true };
+    const p2: OpenTab = { ...tabB, pinned: true };
+    const list: OpenTab[] = [p1, p2, tabC, tabP];
+
+    // Close All from an unpinned tab closes only unpinned tabs
+    expect(tabsToCloseOnCloseAll(list, tabC.id).map((t) => t.id)).toEqual([tabC.id, tabP.id]);
+    // Close All from a pinned tab closes itself + unpinned tabs, leaving other pinned tabs
+    expect(tabsToCloseOnCloseAll(list, p1.id).map((t) => t.id)).toEqual([p1.id, tabC.id, tabP.id]);
+    // Close Except from an unpinned tab leaves pinned tabs + keepId open
+    expect(tabsToCloseOnCloseOthers(list, tabC.id).map((t) => t.id)).toEqual([tabP.id]);
+    // Close Except from a pinned tab leaves all pinned tabs open and closes unpinned tabs
+    expect(tabsToCloseOnCloseOthers(list, p1.id).map((t) => t.id)).toEqual([tabC.id, tabP.id]);
   });
 });

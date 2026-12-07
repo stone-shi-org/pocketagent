@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { isItemPinned } from '../chats/pins.js';
 import {
   appendTimestampedCapture,
   buildInboxCaptureContent,
@@ -475,6 +476,7 @@ export class NotesVaultService {
       gitStatus,
       obsidianConfig,
       excalidrawConfig,
+      ...(this.db && isItemPinned(this.db, 'vault', ws.id) ? { pinned: true } : {}),
     };
   }
 

@@ -219,3 +219,23 @@ export function saveLiveOnly(on: boolean): void {
     /* unavailable storage: the filter simply does not persist */
   }
 }
+
+const PINNED_ONLY_KEY = 'pocketagent:home-pinned-only';
+
+export function loadPinnedOnly(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(PINNED_ONLY_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function savePinnedOnly(on: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (on) localStorage.setItem(PINNED_ONLY_KEY, '1');
+    else localStorage.removeItem(PINNED_ONLY_KEY);
+  } catch {
+    /* unavailable storage: the filter simply does not persist */
+  }
+}

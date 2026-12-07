@@ -1098,6 +1098,8 @@ export const PlannerChat = z.object({
   docWorkspaceAutoApproveEdits: z.boolean().optional(),
   /** Pending `check_back_in` self-wake timer waiting to wake this chat, if any. */
   pendingWakeTimer: PlannerWakeTimer.nullable().optional(),
+  /** True when the user pinned this Pocket Agent chat in the tree or desktop tab strip. */
+  pinned: z.boolean().optional(),
 });
 export type PlannerChat = z.infer<typeof PlannerChat>;
 

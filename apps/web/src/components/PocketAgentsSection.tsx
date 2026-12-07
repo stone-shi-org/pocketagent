@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { BrowserTreeEntry, DocWorkspace, PlannerChat, PlannerWorkspace } from '@pocketagent/protocol';
 import { plannerChatDotState } from '@pocketagent/protocol';
 import { ChatStatusDot } from './ChatStatusDot.js';
+import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
 import { BrowserTreeRow, pocketBrowserIdFor, useOpenBrowser } from './BrowserButton.js';
 import { codeServerLink } from './ProjectList.js';
@@ -57,6 +58,10 @@ interface Props {
   /** PA-58: closes the open tab for a removed chat, matching the auto-close
       other session types execute on removal. */
   onCloseChat?: (chatId: string) => void;
+  /** Mirror a tree pin toggle onto any open tab without opening a new one. */
+  onChatPinChanged?: (chatId: string, pinned: boolean) => void;
+  /** Show only pinned Pocket Agent chats. */
+  pinnedOnly?: boolean;
   onApiError: (error: unknown) => void;
   activeChatId?: string | null;
   /** PA-130: base URL of code-server on this host (`HostInfo.codeServerBaseUrl`),
@@ -90,6 +95,8 @@ export function PocketAgentsSection({
   refresh,
   onOpenChat,
   onCloseChat,
+  onChatPinChanged,
+  pinnedOnly = false,
   onApiError,
   activeChatId,
   codeServerBaseUrl,
@@ -113,6 +120,8 @@ export function PocketAgentsSection({
   >(null);
   const [pickingDocWorkspaceDir, setPickingDocWorkspaceDir] = useState(false);
   const [renamingDocWorkspace, setRenamingDocWorkspace] = useState<{ id: string; name: string } | null>(null);
+  const [confirmDeleteChat, setConfirmDeleteChat] = useState<PlannerChat | null>(null);
+  const [deletingPinned, setDeletingPinned] = useState(false);
 
   // Sync collapsed state when switching host if this instance is reused
   useEffect(() => {
@@ -278,16 +287,38 @@ export function PocketAgentsSection({
     })();
   };
 
+  const toggleChatPin = (chat: PlannerChat): void => {
+    const nextPinned = !chat.pinned;
+    onChatPinChanged?.(chat.id, nextPinned);
+    void (async () => {
+      try {
+        await api.setChatPin({ kind: 'planner', id: chat.id, pinned: nextPinned });
+      } catch (err) {
+        onApiError(err);
+      } finally {
+        await refresh();
+      }
+    })();
+  };
+
+  const requestRemoveChat = (chat: PlannerChat): void => {
+    if (chat.pinned) {
+      setConfirmDeleteChat(chat);
+      return;
+    }
+    removeChat(chat.id);
+  };
+
   /** PA-35: "Delete N finished chats" from a workspace's "..." menu. A
    * planner chat has no `live` field to exclude (see
-   * `DeleteAllPlannerChatsResponse`'s doc comment), so this clears every chat
-   * in the workspace. */
+   * `DeleteAllPlannerChatsResponse`'s doc comment), so this clears every
+   * unpinned chat in the workspace while leaving pinned chats untouched. */
   const deleteAllChats = (workspaceId: string): void => {
     setContextMenu(null);
     setBusy((prev) => new Set(prev).add(workspaceId));
-    // PA-58 / PA-166: close any open tabs belonging to the agent's own chats before clearing
+    // PA-58 / PA-166: close any open tabs belonging to cleared chats (skip pinned)
     const wsChats = chats.filter(
-      (c) => c.workspaceId === workspaceId && !belongsToDocWorkspace(c, chatById),
+      (c) => c.workspaceId === workspaceId && !belongsToDocWorkspace(c, chatById) && !c.pinned,
     );
     for (const chat of wsChats) {
       onCloseChat?.(chat.id);
@@ -315,7 +346,18 @@ export function PocketAgentsSection({
   if (workspaces === null || workspaces.length === 0) return null;
 
   const nonNotesDocWorkspaces = docWorkspaces.filter((docWs) => docWs.kind !== 'notes');
-  const segmentCount = workspaces.length + nonNotesDocWorkspaces.length;
+  const visibleChats = pinnedOnly ? chats.filter((c) => Boolean(c.pinned)) : chats;
+  if (pinnedOnly && visibleChats.length === 0) return null;
+  const visibleWorkspaces = pinnedOnly
+    ? workspaces.filter((ws) =>
+        visibleChats.some((c) => c.workspaceId === ws.id && !belongsToDocWorkspace(c, chatById)),
+      )
+    : workspaces;
+  const visibleDocWorkspaces = pinnedOnly
+    ? nonNotesDocWorkspaces.filter((docWs) => visibleChats.some((c) => c.docWorkspaceId === docWs.id))
+    : nonNotesDocWorkspaces;
+  const segmentCount = visibleWorkspaces.length + visibleDocWorkspaces.length;
+  const isSectionCollapsed = !pinnedOnly && sectionCollapsed;
   const toggleSectionCollapsed = (): void => {
     setSectionCollapsed((prev) => {
       const next = !prev;
@@ -332,28 +374,30 @@ export function PocketAgentsSection({
             type="button"
             className="shell-head-toggle segment-toggle"
             onClick={toggleSectionCollapsed}
-            aria-expanded={!sectionCollapsed}
+            aria-expanded={!isSectionCollapsed}
           >
             <Icon name="agents" size={14} className="segment-icon" />
             <span className="segment-label">Pocket Agents</span>
-            <Icon name="chevron-down" className={`project-caret${sectionCollapsed ? ' closed' : ''}`} />
-            {sectionCollapsed && segmentCount > 0 && (
+            <Icon name="chevron-down" className={`project-caret${isSectionCollapsed ? ' closed' : ''}`} />
+            {isSectionCollapsed && segmentCount > 0 && (
               <span className="project-count">{segmentCount}</span>
             )}
           </button>
         </h2>
       </div>
-      {!sectionCollapsed && (
+      {!isSectionCollapsed && (
         <>
-          {workspaces.map((ws) => {
-        const isCollapsed = collapsed.has(ws.id);
-        const wsChats = chats.filter(
+          {visibleWorkspaces.map((ws) => {
+        const isCollapsed = !pinnedOnly && collapsed.has(ws.id);
+        const allWsChats = chats.filter(
           (c) => c.workspaceId === ws.id && !belongsToDocWorkspace(c, chatById),
         );
+        const clearableWsChatCount = allWsChats.filter((c) => !c.pinned).length;
+        const wsChats = pinnedOnly ? allWsChats.filter((c) => Boolean(c.pinned)) : allWsChats;
         const mainChats = wsChats.filter((c) => !c.parentChatId);
         const cronChats = mainChats.filter((c) => Boolean(c.cronJobId));
         const regularChats = mainChats.filter((c) => !c.cronJobId);
-        const isCronExpanded = !cronCollapsed.has(ws.id);
+        const isCronExpanded = pinnedOnly || !cronCollapsed.has(ws.id);
         const visibleCronChats = cronChats.slice(0, 10);
         const mainChatIds = new Set(mainChats.map((c) => c.id));
         const orphanSubagentChats = wsChats.filter((c) => c.parentChatId && !mainChatIds.has(c.parentChatId));
@@ -392,8 +436,25 @@ export function PocketAgentsSection({
                 </button>
                 <button
                   type="button"
+                  className={`chat-pin-btn${chat.pinned ? ' pinned' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleChatPin(chat);
+                  }}
+                  aria-label={
+                    chat.pinned
+                      ? `Unpin ${chat.title ?? 'Untitled chat'}`
+                      : `Pin ${chat.title ?? 'Untitled chat'}`
+                  }
+                  aria-pressed={Boolean(chat.pinned)}
+                  title={chat.pinned ? 'Pinned — click to unpin' : 'Pin chat'}
+                >
+                  <Icon name="pin" size={12} />
+                </button>
+                <button
+                  type="button"
                   className="chat-remove"
-                  onClick={() => removeChat(chat.id)}
+                  onClick={() => requestRemoveChat(chat)}
                   aria-label={`Delete ${chat.title ?? 'Untitled chat'}`}
                   title="Delete chat"
                 >
@@ -425,8 +486,25 @@ export function PocketAgentsSection({
                   </button>
                   <button
                     type="button"
+                    className={`chat-pin-btn${sub.pinned ? ' pinned' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleChatPin(sub);
+                    }}
+                    aria-label={
+                      sub.pinned
+                        ? `Unpin ${sub.title ?? 'Untitled chat'}`
+                        : `Pin ${sub.title ?? 'Untitled chat'}`
+                    }
+                    aria-pressed={Boolean(sub.pinned)}
+                    title={sub.pinned ? 'Pinned — click to unpin' : 'Pin chat'}
+                  >
+                    <Icon name="pin" size={12} />
+                  </button>
+                  <button
+                    type="button"
                     className="chat-remove"
-                    onClick={() => removeChat(sub.id)}
+                    onClick={() => requestRemoveChat(sub)}
                     aria-label={`Delete ${sub.title ?? 'Untitled chat'}`}
                     title="Delete chat"
                   >
@@ -451,7 +529,7 @@ export function PocketAgentsSection({
                 setContextMenu({
                   kind: 'workspace',
                   workspace: ws,
-                  chatCount: wsChats.length,
+                  chatCount: clearableWsChatCount,
                   codeServerHref,
                   pos,
                 });
@@ -505,7 +583,7 @@ export function PocketAgentsSection({
                   setContextMenu({
                     kind: 'workspace',
                     workspace: ws,
-                    chatCount: wsChats.length,
+                    chatCount: clearableWsChatCount,
                     codeServerHref,
                     pos,
                   });
@@ -591,8 +669,25 @@ export function PocketAgentsSection({
                   </button>
                   <button
                     type="button"
+                    className={`chat-pin-btn${chat.pinned ? ' pinned' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleChatPin(chat);
+                    }}
+                    aria-label={
+                      chat.pinned
+                        ? `Unpin ${chat.title ?? 'Untitled chat'}`
+                        : `Pin ${chat.title ?? 'Untitled chat'}`
+                    }
+                    aria-pressed={Boolean(chat.pinned)}
+                    title={chat.pinned ? 'Pinned — click to unpin' : 'Pin chat'}
+                  >
+                    <Icon name="pin" size={12} />
+                  </button>
+                  <button
+                    type="button"
                     className="chat-remove"
-                    onClick={() => removeChat(chat.id)}
+                    onClick={() => requestRemoveChat(chat)}
                     aria-label={`Delete ${chat.title ?? 'Untitled chat'}`}
                     title="Delete chat"
                   >
@@ -605,6 +700,7 @@ export function PocketAgentsSection({
       })}
 
       {/* PA-142 / PA-157: "Workspaces" group inside the Pocket Agents section */}
+      {(!pinnedOnly || visibleDocWorkspaces.length > 0) && (
       <div className="doc-workspaces-group">
         <div className="section-head">
           <h2 className="section-heading">Workspaces</h2>
@@ -619,10 +715,12 @@ export function PocketAgentsSection({
           </button>
         </div>
 
-        {nonNotesDocWorkspaces.map((docWs) => {
+        {visibleDocWorkspaces.map((docWs) => {
           const collapseKey = `docws:${docWs.id}`;
-          const isCollapsed = collapsed.has(collapseKey);
-          const attachedChats = chats.filter((c) => c.docWorkspaceId === docWs.id && !c.parentChatId);
+          const isCollapsed = !pinnedOnly && collapsed.has(collapseKey);
+          const attachedChats = visibleChats.filter(
+            (c) => c.docWorkspaceId === docWs.id && !c.parentChatId,
+          );
           const codeServerHref =
             codeServerBaseUrl && docWs.path ? codeServerLink(codeServerBaseUrl, docWs.path) : null;
 
@@ -738,7 +836,7 @@ export function PocketAgentsSection({
               )}
               {!isCollapsed &&
                 attachedChats.map((chat) => {
-                  const children = chats.filter((c) => c.parentChatId === chat.id);
+                  const children = visibleChats.filter((c) => c.parentChatId === chat.id);
                   return (
                     <div key={chat.id} className="planner-chat-group">
                       <div
@@ -764,8 +862,25 @@ export function PocketAgentsSection({
                         </button>
                         <button
                           type="button"
+                          className={`chat-pin-btn${chat.pinned ? ' pinned' : ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleChatPin(chat);
+                          }}
+                          aria-label={
+                            chat.pinned
+                              ? `Unpin ${chat.title ?? 'Untitled chat'}`
+                              : `Pin ${chat.title ?? 'Untitled chat'}`
+                          }
+                          aria-pressed={Boolean(chat.pinned)}
+                          title={chat.pinned ? 'Pinned — click to unpin' : 'Pin chat'}
+                        >
+                          <Icon name="pin" size={12} />
+                        </button>
+                        <button
+                          type="button"
                           className="chat-remove"
-                          onClick={() => removeChat(chat.id)}
+                          onClick={() => requestRemoveChat(chat)}
                           aria-label={`Delete ${chat.title ?? 'Untitled chat'}`}
                           title="Delete chat"
                         >
@@ -797,8 +912,25 @@ export function PocketAgentsSection({
                           </button>
                           <button
                             type="button"
+                            className={`chat-pin-btn${sub.pinned ? ' pinned' : ''}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleChatPin(sub);
+                            }}
+                            aria-label={
+                              sub.pinned
+                                ? `Unpin ${sub.title ?? 'Untitled chat'}`
+                                : `Pin ${sub.title ?? 'Untitled chat'}`
+                            }
+                            aria-pressed={Boolean(sub.pinned)}
+                            title={sub.pinned ? 'Pinned — click to unpin' : 'Pin chat'}
+                          >
+                            <Icon name="pin" size={12} />
+                          </button>
+                          <button
+                            type="button"
                             className="chat-remove"
-                            onClick={() => removeChat(sub.id)}
+                            onClick={() => requestRemoveChat(sub)}
                             aria-label={`Delete ${sub.title ?? 'Untitled chat'}`}
                             title="Delete chat"
                           >
@@ -813,6 +945,7 @@ export function PocketAgentsSection({
           );
         })}
       </div>
+      )}
         </>
       )}
 
@@ -939,6 +1072,12 @@ export function PocketAgentsSection({
                 type="button"
                 role="menuitem"
                 className="danger"
+                disabled={chats.some((c) => c.docWorkspaceId === contextMenu.docWs.id && Boolean(c.pinned))}
+                title={
+                  chats.some((c) => c.docWorkspaceId === contextMenu.docWs.id && Boolean(c.pinned))
+                    ? 'Unpin chats in this workspace first'
+                    : undefined
+                }
                 onClick={() => removeDocWorkspace(contextMenu.docWs.id)}
               >
                 Remove workspace
@@ -961,11 +1100,22 @@ export function PocketAgentsSection({
               <button
                 type="button"
                 role="menuitem"
+                onClick={() => {
+                  const target = contextMenu.chat;
+                  setContextMenu(null);
+                  toggleChatPin(target);
+                }}
+              >
+                {contextMenu.chat.pinned ? 'Unpin chat' : 'Pin chat'}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
                 className="danger"
                 onClick={() => {
-                  const id = contextMenu.chat.id;
+                  const target = contextMenu.chat;
                   setContextMenu(null);
-                  removeChat(id);
+                  requestRemoveChat(target);
                 }}
               >
                 Delete chat
@@ -986,6 +1136,32 @@ export function PocketAgentsSection({
             </button>
           )}
         </PortalContextMenu>
+      )}
+
+      {confirmDeleteChat && (
+        <ConfirmDialog
+          title="Delete pinned chat?"
+          body={`"${confirmDeleteChat.title ?? 'Untitled chat'}" is pinned. Delete it anyway?`}
+          confirmLabel="Delete"
+          danger
+          busy={deletingPinned}
+          onConfirm={async () => {
+            const target = confirmDeleteChat;
+            setDeletingPinned(true);
+            try {
+              onChatPinChanged?.(target.id, false);
+              onCloseChat?.(target.id);
+              await api.deletePlannerChat(target.id);
+              await refresh();
+            } catch (err) {
+              onApiError(err);
+            } finally {
+              setDeletingPinned(false);
+              setConfirmDeleteChat(null);
+            }
+          }}
+          onCancel={() => setConfirmDeleteChat(null)}
+        />
       )}
 
       {pickingDocWorkspaceDir && (

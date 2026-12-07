@@ -75,3 +75,27 @@ export const MarkChatReadRequest = z.object({
   id: z.string().min(1).max(200),
 });
 export type MarkChatReadRequest = z.infer<typeof MarkChatReadRequest>;
+
+/**
+ * Pinning targets across the left tree and desktop tab strip.
+ * Persisted server-side so bulk clear-finished, worktree/project deletion
+ * guards, and cross-device/phone views stay consistent.
+ */
+export const PinnedItemKind = z.enum(['session', 'conversation', 'planner', 'vault']);
+export type PinnedItemKind = z.infer<typeof PinnedItemKind>;
+
+export const SetChatPinRequest = z.object({
+  kind: PinnedItemKind,
+  id: z.string().min(1).max(200),
+  pinned: z.boolean(),
+  /** Optional companion ids for coding chats that carry both sessionId and conversationId. */
+  sessionId: z.string().min(1).max(200).nullable().optional(),
+  conversationId: z.string().min(1).max(200).nullable().optional(),
+});
+export type SetChatPinRequest = z.infer<typeof SetChatPinRequest>;
+
+export const SetChatPinResponse = z.object({
+  ok: z.literal(true),
+  pinned: z.boolean(),
+});
+export type SetChatPinResponse = z.infer<typeof SetChatPinResponse>;

@@ -51,6 +51,9 @@ export interface OpenTab {
       `openPreview`/`openPermanent` cases. Absent (not `false`) for a tab
       opened any other way, same as `dragging` on `TabBar`'s own tab state. */
   preview?: boolean;
+  /** Pinned tabs stay grouped at the front of the tab strip and are immune to
+      "Close All" / "Close all except this one" triggered from other tabs. */
+  pinned?: boolean;
 }
 
 export function isTabRoute(route: Route): route is TabRoute {
@@ -126,12 +129,39 @@ export function tabIdFor(route: TabRoute, hostId: string): string {
 }
 
 export type TabListAction =
-  | { type: 'sync'; route: Route; hostId: string }
-  | { type: 'openPreview'; route: TabRoute; hostId: string }
-  | { type: 'openPermanent'; route: TabRoute; hostId: string }
-  | { type: 'replace'; id: string; route: TabRoute; hostId: string }
+  | { type: 'sync'; route: Route; hostId: string; pinned?: boolean }
+  | { type: 'openPreview'; route: TabRoute; hostId: string; pinned?: boolean }
+  | { type: 'openPermanent'; route: TabRoute; hostId: string; pinned?: boolean }
+  | { type: 'replace'; id: string; route: TabRoute; hostId: string; pinned?: boolean }
+  | { type: 'setPinned'; id: string; pinned: boolean }
+  | { type: 'syncPinned'; updates: ReadonlyMap<string, boolean> }
   | { type: 'close'; id: string }
   | { type: 'reorder'; orderedIds: string[] };
+
+/** Keeps every pinned tab ahead of every unpinned tab while preserving relative order in each group. */
+function partitionPinned(tabs: OpenTab[]): OpenTab[] {
+  const pinned: OpenTab[] = [];
+  const unpinned: OpenTab[] = [];
+  for (const tab of tabs) {
+    if (tab.pinned) pinned.push(tab);
+    else unpinned.push(tab);
+  }
+  return [...pinned, ...unpinned];
+}
+
+/** Inserts a pinned tab at the end of the front pinned block (immediately before the first unpinned tab). */
+function insertAtEndOfPinned(tabs: OpenTab[], tab: OpenTab): OpenTab[] {
+  const firstUnpinned = tabs.findIndex((t) => !t.pinned);
+  if (firstUnpinned === -1) return [...tabs, tab];
+  return [...tabs.slice(0, firstUnpinned), tab, ...tabs.slice(firstUnpinned)];
+}
+
+/** Inserts an unpinned tab at the start of the unpinned block (immediately after the last pinned tab). */
+function insertAtStartOfUnpinned(tabs: OpenTab[], tab: OpenTab): OpenTab[] {
+  const firstUnpinned = tabs.findIndex((t) => !t.pinned);
+  if (firstUnpinned === -1) return [...tabs, tab];
+  return [...tabs.slice(0, firstUnpinned), tab, ...tabs.slice(firstUnpinned)];
+}
 
 /**
  * The open-tab list as a pure reducer, deliberately free of side effects.
@@ -161,6 +191,9 @@ export function tabListReducer(tabs: OpenTab[], action: TabListAction): OpenTab[
       const index = tabs.findIndex((t) => t.id === id);
       const existing = tabs[index];
       if (index === -1 || !existing) {
+        if (action.pinned) {
+          return insertAtEndOfPinned(tabs, { id, hostId: action.hostId, route: action.route, pinned: true });
+        }
         return [...tabs, { id, hostId: action.hostId, route: action.route }];
       }
       // A terminal/chat/planner-chat tab's own id already encodes the only
@@ -177,7 +210,17 @@ export function tabListReducer(tabs: OpenTab[], action: TabListAction): OpenTab[
       // (e.g. re-selecting a tab that's already active), which is what keeps
       // this returning the exact same array reference for that case, same as
       // before this route ever needed updating.
-      if (existing.route === action.route) return tabs;
+      const shouldPin = Boolean(action.pinned) && !existing.pinned;
+      if (existing.route === action.route && !shouldPin) return tabs;
+      if (shouldPin) {
+        const rest = tabs.filter((_, i) => i !== index);
+        return insertAtEndOfPinned(rest, {
+          id: existing.id,
+          hostId: existing.hostId,
+          route: action.route,
+          pinned: true,
+        });
+      }
       const next = tabs.slice();
       next[index] = { ...existing, route: action.route };
       return next;
@@ -188,9 +231,21 @@ export function tabListReducer(tabs: OpenTab[], action: TabListAction): OpenTab[
       // chat replaces whichever tab is *currently* marked preview, in that
       // tab's own slot, rather than appending — there is only ever one
       // preview tab, exactly like VS Code's explorer.
+      // When the underlying tree item is already pinned, opening it lands
+      // directly as a pinned permanent tab at the front instead of preview.
       const id = tabIdFor(action.route, action.hostId);
+      if (action.pinned) {
+        const index = tabs.findIndex((t) => t.id === id);
+        if (index === -1) {
+          return insertAtEndOfPinned(tabs, { id, hostId: action.hostId, route: action.route, pinned: true });
+        }
+        const existing = tabs[index]!;
+        if (existing.pinned && !existing.preview) return tabs;
+        const rest = tabs.filter((_, i) => i !== index);
+        return insertAtEndOfPinned(rest, { id, hostId: action.hostId, route: action.route, pinned: true });
+      }
       if (tabs.some((t) => t.id === id)) return tabs;
-      const previewIndex = tabs.findIndex((t) => t.preview);
+      const previewIndex = tabs.findIndex((t) => t.preview && !t.pinned);
       if (previewIndex === -1) {
         return [...tabs, { id, hostId: action.hostId, route: action.route, preview: true }];
       }
@@ -205,6 +260,15 @@ export function tabListReducer(tabs: OpenTab[], action: TabListAction): OpenTab[
       // click elsewhere. Already open and not the preview tab: nothing to do.
       const id = tabIdFor(action.route, action.hostId);
       const index = tabs.findIndex((t) => t.id === id);
+      if (action.pinned) {
+        if (index === -1) {
+          return insertAtEndOfPinned(tabs, { id, hostId: action.hostId, route: action.route, pinned: true });
+        }
+        const existing = tabs[index]!;
+        if (existing.pinned && !existing.preview) return tabs;
+        const rest = tabs.filter((_, i) => i !== index);
+        return insertAtEndOfPinned(rest, { id, hostId: action.hostId, route: action.route, pinned: true });
+      }
       if (index === -1) return [...tabs, { id, hostId: action.hostId, route: action.route }];
       if (!tabs[index]?.preview) return tabs;
       const next = tabs.slice();
@@ -214,18 +278,65 @@ export function tabListReducer(tabs: OpenTab[], action: TabListAction): OpenTab[
     case 'replace': {
       // Replaces an existing tab (e.g. promoting a preview tab or superseded
       // session to a newly created session) in-place in its same slot,
-      // cleared of the `preview` flag.
+      // cleared of the `preview` flag while preserving pin state.
       const newId = tabIdFor(action.route, action.hostId);
       const index = tabs.findIndex((t) => t.id === action.id);
       if (index === -1) {
         if (tabs.some((t) => t.id === newId)) return tabs;
+        if (action.pinned) {
+          return insertAtEndOfPinned(tabs, { id: newId, hostId: action.hostId, route: action.route, pinned: true });
+        }
         return [...tabs, { id: newId, hostId: action.hostId, route: action.route }];
       }
+      const existing = tabs[index]!;
+      const existingNew = tabs.find((t, i) => i !== index && t.id === newId);
+      const pinned = Boolean(existing.pinned || existingNew?.pinned || action.pinned);
       const filtered = tabs.filter((t, i) => i === index || t.id !== newId);
       const filteredIndex = filtered.findIndex((t) => t.id === action.id);
       const next = filtered.slice();
-      next[filteredIndex] = { id: newId, hostId: action.hostId, route: action.route };
-      return next;
+      next[filteredIndex] = pinned
+        ? { id: newId, hostId: action.hostId, route: action.route, pinned: true }
+        : { id: newId, hostId: action.hostId, route: action.route };
+      return pinned ? partitionPinned(next) : next;
+    }
+    case 'setPinned': {
+      const index = tabs.findIndex((t) => t.id === action.id);
+      if (index === -1) return tabs;
+      const current = tabs[index]!;
+      if (Boolean(current.pinned) === action.pinned && (!action.pinned || !current.preview)) {
+        return tabs;
+      }
+      const rest = tabs.filter((_, i) => i !== index);
+      if (action.pinned) {
+        return insertAtEndOfPinned(rest, {
+          id: current.id,
+          hostId: current.hostId,
+          route: current.route,
+          pinned: true,
+        });
+      }
+      return insertAtStartOfUnpinned(rest, {
+        id: current.id,
+        hostId: current.hostId,
+        route: current.route,
+      });
+    }
+    case 'syncPinned': {
+      let changed = false;
+      const next = tabs.map((tab) => {
+        const desired = action.updates.get(tab.id);
+        if (desired === undefined) return tab;
+        const currentlyPinned = Boolean(tab.pinned);
+        if (desired === currentlyPinned && (!desired || !tab.preview)) return tab;
+        changed = true;
+        if (desired) {
+          return { id: tab.id, hostId: tab.hostId, route: tab.route, pinned: true };
+        }
+        return tab.preview
+          ? { id: tab.id, hostId: tab.hostId, route: tab.route, preview: true }
+          : { id: tab.id, hostId: tab.hostId, route: tab.route };
+      });
+      return changed ? partitionPinned(next) : tabs;
     }
     case 'close':
       return tabs.filter((t) => t.id !== action.id);
@@ -235,7 +346,7 @@ export function tabListReducer(tabs: OpenTab[], action: TabListAction): OpenTab[
       // Anything not present in `orderedIds` shouldn't happen, but stays
       // appended rather than silently dropped if it ever does.
       const missing = tabs.filter((t) => !action.orderedIds.includes(t.id));
-      return [...next, ...missing];
+      return partitionPinned([...next, ...missing]);
     }
     default:
       return tabs;
@@ -252,4 +363,21 @@ export function fallbackAfterClose(tabsBeforeClose: OpenTab[], closedId: string)
   if (index === -1) return null;
   const next = tabListReducer(tabsBeforeClose, { type: 'close', id: closedId });
   return next[index] ?? next[index - 1] ?? null;
+}
+
+/**
+ * Which tabs "Close All" should close when invoked from `sourceTabId`.
+ * Pinned tabs are unaffected by "Close All" from any other tab, while a pinned
+ * tab still closes when "Close All" is invoked on itself.
+ */
+export function tabsToCloseOnCloseAll(tabs: readonly OpenTab[], sourceTabId?: string): OpenTab[] {
+  return tabs.filter((tab) => !tab.pinned || (sourceTabId !== undefined && tab.id === sourceTabId));
+}
+
+/**
+ * Which tabs "Close all except this one" should close when keeping `keepId`.
+ * Pinned tabs are always kept regardless of which tab triggered the action.
+ */
+export function tabsToCloseOnCloseOthers(tabs: readonly OpenTab[], keepId: string): OpenTab[] {
+  return tabs.filter((tab) => !tab.pinned && tab.id !== keepId);
 }

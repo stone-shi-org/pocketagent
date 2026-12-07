@@ -39,7 +39,12 @@ type Step =
  * for, as opposed to a genuinely unexpected failure that belongs in the
  * project list's generic error banner instead.
  */
-export const BLOCKING_DELETE_ERROR_CODES = new Set(['dirty', 'unmerged', 'worktree_busy']);
+export const BLOCKING_DELETE_ERROR_CODES = new Set([
+  'dirty',
+  'unmerged',
+  'worktree_busy',
+  'worktree_has_pinned',
+]);
 
 /**
  * Whether a `deleteWorktree` rejection is one of the three expected ones this

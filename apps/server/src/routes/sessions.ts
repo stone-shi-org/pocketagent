@@ -20,6 +20,7 @@ import { CronServiceError } from '../cron/index.js';
 import { readSessionHistory } from '../sessions/history.js';
 import { WorkspaceError } from '../workspaces/index.js';
 import { readAgentDefaults, readQueuedPrompt, readSessionRow } from '../db/index.js';
+import { clearChatPin, projectHasPinnedItems } from '../chats/pins.js';
 import { readChatReadMarks, sessionAttention } from '../chats/read-marks.js';
 import { deriveSetupState, refreshAgentAuthStates } from '../agents/auth-probe.js';
 import { refreshAgentVersions } from '../agents/version-probe.js';
@@ -202,6 +203,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         },
       });
     }
+    const allSessionsBeforeRemove = sessions.list();
     if (parsed.data.sessionId) {
       try {
         sessions.forget(parsed.data.sessionId);
@@ -221,6 +223,11 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
       sessions.hideChat(parsed.data.conversationId);
       sessions.forgetByConversationId(parsed.data.conversationId);
     }
+    clearChatPin(db, {
+      sessionId: parsed.data.sessionId ?? null,
+      conversationId: parsed.data.conversationId ?? null,
+      allSessions: allSessionsBeforeRemove,
+    });
 
     return reply.send({ ok: true });
   });
@@ -251,7 +258,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         removedSessions += sessions.forgetFinishedIn(p.cwd);
       }
       for (const chat of [...p.chats, ...p.subagents]) {
-        if (chat.live || chat.resuming) continue;
+        if (chat.live || chat.resuming || chat.pinned) continue;
         if (chat.conversationId) {
           sessions.hideChat(chat.conversationId);
           sessions.forgetByConversationId(chat.conversationId);
@@ -288,6 +295,14 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         error: {
           code: 'session_running',
           message: 'Stop the session running here before hiding this project.',
+        },
+      });
+    }
+    if (await hasPinnedChatAt(cwd)) {
+      return reply.code(409).send({
+        error: {
+          code: 'project_has_pinned',
+          message: 'Unpin items in this project before hiding it.',
         },
       });
     }
@@ -362,6 +377,13 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     ) ?? false;
   }
 
+  /** Whether `cwd` (or a worktree folded under it) currently has a pinned item. */
+  async function hasPinnedChatAt(cwd: string): Promise<boolean> {
+    const known = await projects.list(sessions.list(), true);
+    const match = known.find((p) => p.cwd === cwd) ?? known.flatMap((p) => p.worktrees).find((w) => w.cwd === cwd);
+    return match ? projectHasPinnedItems(match) : false;
+  }
+
   /** On a backend, always answers with itself; the Hub (PA-66) provides the multi-host registry. */
   app.get('/api/hosts', async () => ({ hosts: [projects.host()] }));
 
@@ -411,6 +433,14 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return reply.code(400).send({
         error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    if (await hasPinnedChatAt(parsed.data.path)) {
+      return reply.code(409).send({
+        error: {
+          code: 'project_has_pinned',
+          message: 'Unpin items in this project before removing it.',
+        },
       });
     }
     const removed = workspaces.remove(parsed.data.path);

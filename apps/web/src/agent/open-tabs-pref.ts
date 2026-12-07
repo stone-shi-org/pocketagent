@@ -50,7 +50,7 @@ export type StoredRouteShape =
  * than crashing the shell on boot, so the migration lives here rather than in
  * `DesktopShell`.
  */
-export type StoredTabRoute = StoredRouteShape & { hostId: string };
+export type StoredTabRoute = StoredRouteShape & { hostId: string; pinned?: true };
 
 function isStoredRouteShape(value: unknown): value is StoredRouteShape {
   if (!value || typeof value !== 'object') return false;
@@ -86,10 +86,12 @@ export function loadOpenTabRoutes(defaultHostId: string): StoredTabRoute[] {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(isStoredRouteShape).map((route) => {
-      const hostId = (route as { hostId?: unknown }).hostId;
+      const entry = route as { hostId?: unknown; pinned?: unknown };
+      const hostId = entry.hostId;
       return {
         ...route,
         hostId: typeof hostId === 'string' && hostId.length > 0 ? hostId : defaultHostId,
+        ...(entry.pinned === true ? { pinned: true as const } : {}),
       };
     });
   } catch {

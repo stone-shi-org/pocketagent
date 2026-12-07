@@ -193,6 +193,7 @@ import { roundTripCostUsd, type PlannerModelPrices } from './cost.js';
 import { budgetContextImages } from './image-budget.js';
 import { isQuotaMessage } from './llm-errors.js';
 import { AI_TITLE_TIMEOUT_MS, buildTitleMessages, sanitizeAiTitle } from './chat-title.js';
+import { deletePinnedItem, isItemPinned, readPinnedItems } from '../chats/pins.js';
 import { deleteChatReadMark, isUnread, markChatRead, readChatReadAt } from '../chats/read-marks.js';
 import {
   SUMMARIZATION_SYSTEM_PROMPT,
@@ -1748,6 +1749,7 @@ export class PlannerChatService {
       pendingWakeTimer: timerRow
         ? { dueAt: timerRow.due_at, delaySeconds: timerRow.delay_seconds }
         : null,
+      ...(isItemPinned(this.opts.db, 'planner', chat.id) ? { pinned: true } : {}),
     };
   }
 
@@ -2604,6 +2606,7 @@ export class PlannerChatService {
       'The epic orchestrator chat was deleted.',
     );
     deleteChatReadMark(this.opts.db, 'planner', id);
+    deletePinnedItem(this.opts.db, 'planner', id);
     return deletePlannerChat(this.opts.db, id);
   }
 
@@ -2630,9 +2633,11 @@ export class PlannerChatService {
       }
       return false;
     };
+    const pinnedChats = readPinnedItems(this.opts.db, 'planner');
     let removed = 0;
     for (const chat of this.list(workspaceId)) {
       if (inDocWorkspace(chat)) continue;
+      if (pinnedChats.has(chat.id)) continue;
       if (this.remove(chat.id)) removed += 1;
     }
     return removed;

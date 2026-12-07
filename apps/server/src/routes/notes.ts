@@ -40,6 +40,7 @@ import { NoteRenamePartialRollbackError } from '../notes/link-index.js';
 import { NotesIconError } from '../notes/icons.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { NotesSyncError } from '../notes/sync.js';
+import { isItemPinned } from '../chats/pins.js';
 import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
 import { attachmentPrincipal, sendAttachmentError } from './attachments.js';
@@ -257,6 +258,11 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
 
   app.delete('/api/notes/vaults/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
+    if (isItemPinned(app.pocket.db, 'vault', id)) {
+      return reply.code(409).send({
+        error: { code: 'vault_pinned', message: 'Unpin this vault before removing it.' },
+      });
+    }
     try {
       const removed = app.pocket.notesVaults.removeVault(id);
       auditConfigChange(request, 'notes vault removed', {

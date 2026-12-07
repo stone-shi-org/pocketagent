@@ -32,6 +32,7 @@ import { GitStatusTracker } from '../git/status.js';
 // `findWorktreeRoot` lives in a pure path module rather than here, so the run
 // queue can roll a cwd up to its working tree without importing this service.
 import { findWorktreeRoot } from '../git/worktree-paths.js';
+import { buildEffectiveSessionPins, isSessionPinned, readAllPinnedItems } from '../chats/pins.js';
 import { readChatReadMarks, sessionAttention, type ReadMarks } from '../chats/read-marks.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import {
@@ -225,6 +226,7 @@ export class ProjectService {
   shells(sessions: SessionInfo[]): ShellSessionSummary[] {
     const rows: ShellSessionSummary[] = [];
     const readMarks = readChatReadMarks(this.db, 'session');
+    const pinned = buildEffectiveSessionPins(readAllPinnedItems(this.db), sessions);
     // Same collapse `list()` applies, and it earns its keep here rather than
     // there: detaching and re-attaching a pane leaves several session rows
     // sharing one `adoptTargetId`, and they are one terminal.
@@ -232,6 +234,7 @@ export class ProjectService {
       if (!isShellSession(session)) continue;
       rows.push({
         ...chatFromSession(session, readMarks),
+        ...(isSessionPinned(pinned, session) ? { pinned: true } : {}),
         cwd: session.cwd,
         cwdLabel: this.workspaces.labelFor(session.cwd),
         adopted: session.adopted,
@@ -256,6 +259,7 @@ export class ProjectService {
     const removedChats = readHiddenChats(this.db);
     const visibility = readProjectVisibility(this.db);
     const readMarks = readChatReadMarks(this.db, 'session');
+    const pinned = buildEffectiveSessionPins(readAllPinnedItems(this.db), sessions);
     const byCwd = new Map<string, ChatSummary[]>();
 
     // A resumed session and the transcript it came from are one chat, not two.
@@ -388,6 +392,7 @@ export class ProjectService {
             : null,
           plannerChatId,
         ),
+        ...(isSessionPinned(pinned, session) ? { pinned: true } : {}),
         mcpClient:
           (session.agentSessionId ? mcpByConversation.get(session.agentSessionId) : undefined) ??
           mcpBySession.get(session.id) ??
@@ -455,6 +460,7 @@ export class ProjectService {
         plannerChatId: plannerChatByConversation.get(conversation.id) ?? null,
         mcpClient: mcpByConversation.get(conversation.id) ?? null,
         rateLimit: null,
+        ...(pinned.conversations.has(conversation.id) ? { pinned: true } : {}),
       });
     }
 
@@ -668,6 +674,7 @@ export class ProjectService {
     const conversations = await this.conversations.list(this.conversationLimit);
     const removedChats = readHiddenChats(this.db);
     const readMarks = readChatReadMarks(this.db, 'session');
+    const pinned = buildEffectiveSessionPins(readAllPinnedItems(this.db), sessions);
     const conversationById = new Map(conversations.map((c) => [c.id, c]));
 
     const cronByConversation = readCronRunConversationIds(this.db);
@@ -748,6 +755,7 @@ export class ProjectService {
 
       results.push({
         ...summary,
+        ...(isSessionPinned(pinned, session) ? { pinned: true } : {}),
         mcpClient:
           (session.agentSessionId ? mcpByConversation.get(session.agentSessionId) : undefined) ??
           mcpBySession.get(session.id) ??
@@ -782,6 +790,7 @@ export class ProjectService {
         plannerChatId: plannerChatByConversation.get(conversation.id) ?? null,
         mcpClient: mcpByConversation.get(conversation.id) ?? null,
         rateLimit: null,
+        ...(pinned.conversations.has(conversation.id) ? { pinned: true } : {}),
         cwd: match.effectiveCwd,
         worktreeBranch: match.isWorktree ? await getBranch(match.effectiveCwd) : null,
       });

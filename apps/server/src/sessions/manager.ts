@@ -11,6 +11,7 @@ import type {
   SessionTransport,
 } from '@pocketagent/protocol';
 import { clampTitle, isCustomClaudeProviderId } from '@pocketagent/protocol';
+import { buildEffectiveSessionPins, isSessionPinned, readAllPinnedItems } from '../chats/pins.js';
 import type { Db, SessionRow } from '../db/index.js';
 import {
   GLOBAL_SKIP_PERMISSIONS_KEY,
@@ -2742,21 +2743,34 @@ export class SessionManager {
     return this.hasResumingSessionInProvider(cwd);
   }
 
-  /** Forget every finished session in a directory. Running and resuming ones are left. */
+  /** Forget every finished session in a directory. Running, resuming, and pinned ones are left. */
   forgetFinishedIn(cwd: string): number {
+    const pinned = buildEffectiveSessionPins(readAllPinnedItems(this.opts.db), this.list());
     for (const [id, session] of this.live) {
-      if (session.spec.cwd === cwd && !session.isAlive()) this.live.delete(id);
+      if (session.spec.cwd === cwd && !session.isAlive()) {
+        if (pinned.sessions.has(id)) continue;
+        this.live.delete(id);
+      }
     }
     const rows = this.opts.db
       .prepare(
-        `SELECT id FROM sessions
+        `SELECT id, agent_session_id, adopt_target_id FROM sessions
           WHERE cwd = ? AND status NOT IN ('starting', 'running')`,
       )
-      .all(cwd) as { id: string }[];
+      .all(cwd) as { id: string; agent_session_id: string | null; adopt_target_id: string | null }[];
     const del = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?');
     let changes = 0;
     for (const row of rows) {
       if (this.resumingProvider(row.id) !== null) continue;
+      if (
+        isSessionPinned(pinned, {
+          id: row.id,
+          agentSessionId: row.agent_session_id,
+          adoptTargetId: row.adopt_target_id,
+        })
+      ) {
+        continue;
+      }
       changes += del.run(row.id).changes;
     }
     return changes;
@@ -2764,7 +2778,7 @@ export class SessionManager {
 
   /**
    * Forget every finished shell session, regardless of which real directory it
-   * ran in. Running ones are left.
+   * ran in. Running and pinned ones are left.
    *
    * Backs the "Shell" category's own clear action (PA-25). It cannot go
    * through `forgetFinishedIn`: that matches on the literal `cwd` column, and
@@ -2779,19 +2793,38 @@ export class SessionManager {
    * after its process is gone — see `toSessionInfo`'s row fallback.
    */
   forgetFinishedShells(): number {
+    const pinned = buildEffectiveSessionPins(readAllPinnedItems(this.opts.db), this.list());
     for (const [id, session] of this.live) {
       // The `transport` check has to come first for `spec.adopted` to narrow —
       // only a `PtySessionSpec` has that field at all.
       if (session.transport !== 'terminal' || session.isAlive()) continue;
-      if (session.spec.adopted === true || session.spec.agent === 'shell') this.live.delete(id);
+      if (session.spec.adopted === true || session.spec.agent === 'shell') {
+        if (pinned.sessions.has(id)) continue;
+        this.live.delete(id);
+      }
     }
-    return this.opts.db
+    const rows = this.opts.db
       .prepare(
-        `DELETE FROM sessions
+        `SELECT id, agent_session_id, adopt_target_id FROM sessions
           WHERE (adopt_target_id IS NOT NULL OR agent = 'shell')
             AND status NOT IN ('starting', 'running')`,
       )
-      .run().changes;
+      .all() as { id: string; agent_session_id: string | null; adopt_target_id: string | null }[];
+    const del = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?');
+    let changes = 0;
+    for (const row of rows) {
+      if (
+        isSessionPinned(pinned, {
+          id: row.id,
+          agentSessionId: row.agent_session_id,
+          adoptTargetId: row.adopt_target_id,
+        })
+      ) {
+        continue;
+      }
+      changes += del.run(row.id).changes;
+    }
+    return changes;
   }
 
   /**

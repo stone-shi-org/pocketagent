@@ -21,12 +21,12 @@ describe('open tabs preference', () => {
     vi.unstubAllGlobals();
   });
 
-  it('round-trips an ordered list of tab routes', () => {
+  it('round-trips an ordered list of tab routes including pinned flags', () => {
     vi.stubGlobal('localStorage', fakeStorage());
     const routes = [
-      { name: 'terminal', sessionId: 's-1', hostId: 'local' },
+      { name: 'terminal', sessionId: 's-1', hostId: 'local', pinned: true },
       { name: 'chat', conversationId: 'c-1', hostId: 'local' },
-      { name: 'planner-chat', chatId: 'p-1', hostId: 'dev02' },
+      { name: 'planner-chat', chatId: 'p-1', hostId: 'dev02', pinned: true },
       { name: 'agents', hostId: 'local' },
       { name: 'settings', hostId: 'local' },
       // PA-178

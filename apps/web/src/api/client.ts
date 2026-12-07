@@ -184,6 +184,8 @@ import type {
   UndoTurnResponse,
   ChatReadKind,
   MarkChatReadRequest,
+  SetChatPinRequest,
+  SetChatPinResponse,
   NoteVaultInfo,
   CalendarRangeResponse,
   OpenPeriodicNoteRequest,
@@ -628,6 +630,13 @@ export function createApiClient(endpoint: HostEndpoint) {
       request<void>('/api/chats/read', {
         method: 'POST',
         body: JSON.stringify({ kind, id } satisfies MarkChatReadRequest),
+      }),
+
+    /** Pins or unpins a left-tree item (session, conversation, planner chat, or note vault). */
+    setChatPin: (body: SetChatPinRequest) =>
+      request<SetChatPinResponse>('/api/chats/pin', {
+        method: 'POST',
+        body: JSON.stringify(body),
       }),
 
     /** Drops a chat from the list. Never deletes a transcript. */

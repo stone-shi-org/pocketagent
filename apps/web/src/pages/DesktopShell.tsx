@@ -1,9 +1,11 @@
-import { loadLiveOnly, saveLiveOnly } from '../hosts/tree-pref.js';
+import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../hosts/tree-pref.js';
 import {
   CALENDAR_VIRTUAL_PATH,
   chatDotState,
   plannerChatDotState,
   type ChatDotState,
+  type ChatSummary,
+  type SetChatPinRequest,
 } from '@pocketagent/protocol';
 import { Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { Route } from '../hooks/useHashRoute.js';
@@ -20,7 +22,7 @@ import {
   HostCompatibilityNotice,
   ProjectList,
   SearchField,
-  LiveOnlyToggle,
+  HomeFilterToggles,
   allChats,
 } from '../components/ProjectList.js';
 import { HostRail } from '../components/HostRail.js';
@@ -93,7 +95,15 @@ import {
   type StoredRouteShape,
   type StoredTabRoute,
 } from '../agent/open-tabs-pref.js';
-import { fallbackAfterClose, isTabRoute, tabIdFor, tabListReducer, type TabRoute } from '../agent/tab-list.js';
+import {
+  fallbackAfterClose,
+  isTabRoute,
+  tabIdFor,
+  tabListReducer,
+  tabsToCloseOnCloseAll,
+  tabsToCloseOnCloseOthers,
+  type TabRoute,
+} from '../agent/tab-list.js';
 import {
   clampSidebarWidth,
   DEFAULT_SIDEBAR_WIDTH,
@@ -308,6 +318,11 @@ export function DesktopShell({
     setLiveOnlyState(on);
     saveLiveOnly(on);
   };
+  const [pinnedOnly, setPinnedOnlyState] = useState(loadPinnedOnly);
+  const setPinnedOnly = (on: boolean): void => {
+    setPinnedOnlyState(on);
+    savePinnedOnly(on);
+  };
   const [menuOpen, setMenuOpen] = useState(false);
   // Each dialog's open-state is the *host id* it acts on, not a boolean
   // (PA-67): every one of them adds a project folder, lists tmux sessions or
@@ -371,26 +386,60 @@ export function DesktopShell({
     // default one — see `loadOpenTabRoutes`.
     loadOpenTabRoutes(DEFAULT_HOST_ID).map((stored) => {
       const tabRoute = storedToRoute(stored);
-      return { id: tabIdFor(tabRoute, stored.hostId), hostId: stored.hostId, route: tabRoute };
+      return {
+        id: tabIdFor(tabRoute, stored.hostId),
+        hostId: stored.hostId,
+        route: tabRoute,
+        ...(stored.pinned ? { pinned: true } : {}),
+      };
     }),
   );
+
+  // Fleet-derived pinned status per tab id (populated after `useHostFleet`
+  // below). Kept in a ref so `openPreviewTab`/`openPermanentTab`/`sync` can
+  // read the latest value synchronously without stale closures.
+  const pinnedByTabIdRef = useRef<ReadonlyMap<string, boolean>>(new Map());
+  const pinMetaByTabIdRef = useRef<
+    ReadonlyMap<string, { sessionId: string | null; conversationId: string | null }>
+  >(new Map());
+  const pendingPinOpsRef = useRef<Set<string>>(new Set());
 
   // Computed synchronously during render — not in an effect — so navigating to
   // a session shows its tab immediately, with no one-frame flash of the
   // welcome pane while an effect catches up.
+  const syncPinned = isTabRoute(route) && pinnedByTabIdRef.current.get(tabIdFor(route, here)) === true;
   const openTabs = useMemo(
-    () => tabListReducer(tabs, { type: 'sync', route, hostId: here }),
-    [tabs, route, here],
+    () =>
+      tabListReducer(tabs, {
+        type: 'sync',
+        route,
+        hostId: here,
+        ...(syncPinned ? { pinned: true } : {}),
+      }),
+    [tabs, route, here, syncPinned],
   );
 
   // Reconcile the persisted reducer state once the merge above actually added
   // a tab (or a close/reorder below has run).
   useEffect(() => {
-    if (openTabs !== tabs) dispatch({ type: 'sync', route, hostId: here });
-  }, [openTabs, tabs, route, here]);
+    if (openTabs !== tabs) {
+      dispatch({
+        type: 'sync',
+        route,
+        hostId: here,
+        ...(syncPinned ? { pinned: true } : {}),
+      });
+    }
+  }, [openTabs, tabs, route, here, syncPinned]);
 
   useEffect(() => {
-    saveOpenTabRoutes(tabs.map((t) => ({ ...routeToStored(t.route), hostId: t.hostId })));
+    saveOpenTabRoutes(
+      tabs.map((t) => ({
+        ...routeToStored(t.route),
+        hostId: t.hostId,
+        ...(t.pinned ? { pinned: true as const } : {}),
+      })),
+    );
   }, [tabs]);
 
   const activeTabId = isTabRoute(route) ? tabIdFor(route, here) : null;
@@ -510,27 +559,14 @@ export function DesktopShell({
     dispatch({ type: 'reorder', orderedIds });
   }, []);
 
-  /** Closes every open tab sequentially. Stops at the first guarded tab that
-      pauses on a Discard confirmation dialog so that tab stays focused with its
-      prompt visible rather than being hidden behind a later tab. */
-  const closeAllTabs = useCallback(() => {
-    const snapshot = [...openTabsRef.current];
-    void (async () => {
-      for (const tab of snapshot) {
-        const closed = await closeTabAsync(tab.id);
-        if (!closed) break;
-      }
-    })();
-  }, [closeTabAsync]);
-
-  /** Closes every open tab except `keepId`, stopping if a guarded tab pauses
-      on a Discard confirmation dialog so that prompt stays visible. */
-  const closeOtherTabs = useCallback(
-    (keepId: string) => {
-      const snapshot = [...openTabsRef.current];
+  /** Closes tabs sequentially for "Close All": unpinned tabs always close, and
+      a pinned tab closes only when "Close All" was triggered on itself. Stops
+      at the first guarded tab that pauses on a Discard confirmation dialog. */
+  const closeAllTabs = useCallback(
+    (sourceTabId?: string) => {
+      const snapshot = tabsToCloseOnCloseAll(openTabsRef.current, sourceTabId);
       void (async () => {
         for (const tab of snapshot) {
-          if (tab.id === keepId) continue;
           const closed = await closeTabAsync(tab.id);
           if (!closed) break;
         }
@@ -539,14 +575,61 @@ export function DesktopShell({
     [closeTabAsync],
   );
 
+  /** Closes every unpinned tab except `keepId` (pinned tabs stay open),
+      stopping if a guarded tab pauses on a Discard confirmation dialog. */
+  const closeOtherTabs = useCallback(
+    (keepId: string) => {
+      const snapshot = tabsToCloseOnCloseOthers(openTabsRef.current, keepId);
+      void (async () => {
+        for (const tab of snapshot) {
+          const closed = await closeTabAsync(tab.id);
+          if (!closed) break;
+        }
+      })();
+    },
+    [closeTabAsync],
+  );
+
+  /** Mirrors a left-tree pin toggle onto any already-open tab without opening a new one. */
+  const syncOpenTabPin = useCallback((tabIds: readonly string[], pinned: boolean) => {
+    let next = openTabsRef.current;
+    let changed = false;
+    for (const tabId of tabIds) {
+      if (!next.some((t) => t.id === tabId)) continue;
+      const updated = tabListReducer(next, { type: 'setPinned', id: tabId, pinned });
+      if (updated !== next) {
+        next = updated;
+        changed = true;
+      }
+    }
+    if (changed) {
+      openTabsRef.current = next;
+      for (const tabId of tabIds) {
+        dispatch({ type: 'setPinned', id: tabId, pinned });
+      }
+    }
+  }, []);
+
   /** A single click on a project-tree row: shows the chat without
       permanently adding a tab. Same ref-then-dispatch shape `closeTab` uses,
       for the same reason — a second click before this one's render commits
-      must still see the tab this one just opened, not a stale empty list. */
+      must still see the tab this one just opened, not a stale empty list.
+      If the tree item is pinned, it opens directly as a pinned tab at the front. */
   const openPreviewTab = useCallback(
     (hostId: string, tabRoute: TabRoute) => {
-      openTabsRef.current = tabListReducer(openTabsRef.current, { type: 'openPreview', route: tabRoute, hostId });
-      dispatch({ type: 'openPreview', route: tabRoute, hostId });
+      const pinned = pinnedByTabIdRef.current.get(tabIdFor(tabRoute, hostId)) === true;
+      openTabsRef.current = tabListReducer(openTabsRef.current, {
+        type: 'openPreview',
+        route: tabRoute,
+        hostId,
+        ...(pinned ? { pinned: true } : {}),
+      });
+      dispatch({
+        type: 'openPreview',
+        route: tabRoute,
+        hostId,
+        ...(pinned ? { pinned: true } : {}),
+      });
       routeRef.current = tabRoute;
       navOn(hostId, tabRoute);
     },
@@ -557,8 +640,19 @@ export function DesktopShell({
       being replaced by the next single click elsewhere in the tree. */
   const openPermanentTab = useCallback(
     (hostId: string, tabRoute: TabRoute) => {
-      openTabsRef.current = tabListReducer(openTabsRef.current, { type: 'openPermanent', route: tabRoute, hostId });
-      dispatch({ type: 'openPermanent', route: tabRoute, hostId });
+      const pinned = pinnedByTabIdRef.current.get(tabIdFor(tabRoute, hostId)) === true;
+      openTabsRef.current = tabListReducer(openTabsRef.current, {
+        type: 'openPermanent',
+        route: tabRoute,
+        hostId,
+        ...(pinned ? { pinned: true } : {}),
+      });
+      dispatch({
+        type: 'openPermanent',
+        route: tabRoute,
+        hostId,
+        ...(pinned ? { pinned: true } : {}),
+      });
       routeRef.current = tabRoute;
       navOn(hostId, tabRoute);
     },
@@ -607,12 +701,32 @@ export function DesktopShell({
       tab or superseded session to a newly created session). */
   const replaceTab = useCallback(
     (id: string, hostId: string, tabRoute: TabRoute) => {
-      openTabsRef.current = tabListReducer(openTabsRef.current, { type: 'replace', id, route: tabRoute, hostId });
-      dispatch({ type: 'replace', id, route: tabRoute, hostId });
+      const wasPinned = openTabsRef.current.some((t) => t.id === id && t.pinned);
+      openTabsRef.current = tabListReducer(openTabsRef.current, {
+        type: 'replace',
+        id,
+        route: tabRoute,
+        hostId,
+        ...(wasPinned ? { pinned: true } : {}),
+      });
+      dispatch({
+        type: 'replace',
+        id,
+        route: tabRoute,
+        hostId,
+        ...(wasPinned ? { pinned: true } : {}),
+      });
       routeRef.current = tabRoute;
       navOn(hostId, tabRoute);
+      if (wasPinned && tabRoute.name === 'terminal') {
+        void clientFor(nav.endpointFor(hostId))
+          .setChatPin({ kind: 'session', id: tabRoute.sessionId, pinned: true })
+          .catch(() => {
+            /* best effort: server may already carry the conversation pin */
+          });
+      }
     },
-    [navOn],
+    [nav, navOn],
   );
 
   const onReplaceSession = useCallback(
@@ -667,8 +781,10 @@ export function DesktopShell({
   // lists the sidebar already renders from — no separate fetch per tab. Keyed
   // by *tab id*, which is host-qualified, so two hosts' identically-titled
   // chats (or identical session ids) cannot overwrite each other's entry.
-  const chatById = useMemo(() => {
+  const { chatById, pinnedByTabId, pinMetaByTabId } = useMemo(() => {
     const map = new Map<string, { title: string; status: ChatDotState | null }>();
+    const pinnedMap = new Map<string, boolean>();
+    const metaMap = new Map<string, { sessionId: string | null; conversationId: string | null }>();
     for (const host of hosts) {
       const hostId = host.endpoint.id;
       const state = fleet.stateFor(hostId);
@@ -680,17 +796,25 @@ export function DesktopShell({
       // exists to soften and has no reason to be hit deliberately.
       const rows = [...allChats(state.projects ?? []), ...(state.shells ?? [])];
       for (const chat of rows) {
+        const isPinned = Boolean(chat.pinned);
+        const meta = { sessionId: chat.sessionId, conversationId: chat.conversationId };
         if (chat.sessionId) {
-          map.set(tabIdFor({ name: 'terminal', sessionId: chat.sessionId }, hostId), {
+          const tid = tabIdFor({ name: 'terminal', sessionId: chat.sessionId }, hostId);
+          map.set(tid, {
             title: chat.title,
             status: chatDotState(chat),
           });
+          pinnedMap.set(tid, isPinned);
+          metaMap.set(tid, meta);
         }
         if (chat.conversationId) {
-          map.set(tabIdFor({ name: 'chat', conversationId: chat.conversationId }, hostId), {
+          const cid = tabIdFor({ name: 'chat', conversationId: chat.conversationId }, hostId);
+          map.set(cid, {
             title: chat.title,
             status: chatDotState(chat),
           });
+          pinnedMap.set(cid, isPinned);
+          metaMap.set(cid, meta);
         }
       }
       // A planner chat has no process, so no "live but idle" state; it gets
@@ -700,14 +824,117 @@ export function DesktopShell({
       // tab's title never ages out of this map the way an old project chat's
       // can — see `knownTitles` below for that case.
       for (const chat of planner.chats) {
-        map.set(tabIdFor({ name: 'planner-chat', chatId: chat.id }, hostId), {
+        const pid = tabIdFor({ name: 'planner-chat', chatId: chat.id }, hostId);
+        map.set(pid, {
           title: chat.title ?? 'Untitled chat',
           status: plannerChatDotState(chat),
         });
+        pinnedMap.set(pid, Boolean(chat.pinned));
+      }
+      for (const vault of fleet.vaultsFor(hostId)) {
+        const vid = tabIdFor({ name: 'notes-vault', vaultId: vault.id }, hostId);
+        pinnedMap.set(vid, Boolean(vault.pinned));
       }
     }
-    return map;
+    return { chatById: map, pinnedByTabId: pinnedMap, pinMetaByTabId: metaMap };
   }, [hosts, fleet]);
+
+  pinnedByTabIdRef.current = pinnedByTabId;
+  pinMetaByTabIdRef.current = pinMetaByTabId;
+
+  // Keep open tabs' pinned state synchronized with server-persisted tree pins
+  // (e.g. toggled from another device, phone, or left tree). Skips any tab
+  // currently in flight inside `togglePinTab` so stale poll ticks never revert.
+  useEffect(() => {
+    if (pinnedByTabId.size === 0) return;
+    const updates = new Map<string, boolean>();
+    for (const tab of openTabsRef.current) {
+      if (pendingPinOpsRef.current.has(tab.id)) continue;
+      const serverPinned = pinnedByTabId.get(tab.id);
+      if (serverPinned !== undefined && serverPinned !== Boolean(tab.pinned)) {
+        updates.set(tab.id, serverPinned);
+      }
+    }
+    if (updates.size > 0) {
+      openTabsRef.current = tabListReducer(openTabsRef.current, { type: 'syncPinned', updates });
+      dispatch({ type: 'syncPinned', updates });
+    }
+  }, [pinnedByTabId]);
+
+  const togglePinTab = useCallback(
+    (id: string) => {
+      const target = openTabsRef.current.find((t) => t.id === id);
+      if (!target) return;
+      const nextPinned = !target.pinned;
+      openTabsRef.current = tabListReducer(openTabsRef.current, {
+        type: 'setPinned',
+        id,
+        pinned: nextPinned,
+      });
+      dispatch({ type: 'setPinned', id, pinned: nextPinned });
+
+      let req: SetChatPinRequest | null = null;
+      const companionIds: string[] = [id];
+      if (target.route.name === 'terminal') {
+        const meta = pinMetaByTabIdRef.current.get(id);
+        req = {
+          kind: 'session',
+          id: target.route.sessionId,
+          pinned: nextPinned,
+          ...(meta?.conversationId ? { conversationId: meta.conversationId } : {}),
+        };
+        if (meta?.conversationId) {
+          companionIds.push(
+            tabIdFor({ name: 'chat', conversationId: meta.conversationId }, target.hostId),
+          );
+        }
+      } else if (target.route.name === 'chat') {
+        const meta = pinMetaByTabIdRef.current.get(id);
+        req = {
+          kind: 'conversation',
+          id: target.route.conversationId,
+          pinned: nextPinned,
+          ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+        };
+        if (meta?.sessionId) {
+          companionIds.push(
+            tabIdFor({ name: 'terminal', sessionId: meta.sessionId }, target.hostId),
+          );
+        }
+      } else if (target.route.name === 'planner-chat') {
+        req = { kind: 'planner', id: target.route.chatId, pinned: nextPinned };
+      } else if (target.route.name === 'notes-vault') {
+        req = { kind: 'vault', id: target.route.vaultId, pinned: nextPinned };
+      }
+
+      if (!req) return;
+      const pinRequest = req;
+      for (const cid of companionIds) pendingPinOpsRef.current.add(cid);
+      void (async () => {
+        try {
+          await clientFor(nav.endpointFor(target.hostId)).setChatPin(pinRequest);
+          await fleet.refreshHost(target.hostId);
+        } catch (err) {
+          onApiError(err);
+        } finally {
+          for (const cid of companionIds) pendingPinOpsRef.current.delete(cid);
+        }
+      })();
+    },
+    [nav, fleet, onApiError],
+  );
+
+  const handleTreeChatPinChanged = useCallback(
+    (hostId: string, chat: ChatSummary, pinned: boolean) => {
+      const ids: string[] = [];
+      if (chat.sessionId) ids.push(tabIdFor({ name: 'terminal', sessionId: chat.sessionId }, hostId));
+      if (chat.conversationId) {
+        ids.push(tabIdFor({ name: 'chat', conversationId: chat.conversationId }, hostId));
+      }
+      if (ids.length > 0) syncOpenTabPin(ids, pinned);
+    },
+    [syncOpenTabPin],
+  );
 
   // Every title/live pair this tab bar has ever seen for a given id, kept
   // around after `chatById` stops carrying it. `ProjectService.list` only
@@ -767,6 +994,7 @@ export function DesktopShell({
   }, [openVaultTabKeys]);
 
   const tabsForBar: Tab[] = openTabs.map((tab) => {
+    const pinned = Boolean(tab.pinned);
     // The shared admin-page tab (settings/cron/webhooks/planner and each
     // one's own detail route, PA-36 round 2) has a fixed title per
     // sub-route and no live concept — never sourced from `chatById`, so
@@ -778,6 +1006,7 @@ export function DesktopShell({
         title: utilityTabTitle(tab.route),
         status: null,
         preview: tab.preview ?? false,
+        pinned,
         hostLabel: hostLabelFor(tab.hostId),
       };
     }
@@ -787,6 +1016,7 @@ export function DesktopShell({
         title: 'Agents',
         status: null,
         preview: tab.preview ?? false,
+        pinned,
         hostLabel: hostLabelFor(tab.hostId),
       };
     }
@@ -796,6 +1026,7 @@ export function DesktopShell({
         title: `Browser · ${browserLabels.get(tab.id) ?? tab.route.browserId}`,
         status: null,
         preview: tab.preview ?? false,
+        pinned,
         hostLabel: hostLabelFor(tab.hostId),
       };
     }
@@ -812,6 +1043,7 @@ export function DesktopShell({
         title: isCalendar ? `Calendar · ${vaultTitle}` : `Notes · ${vaultTitle}`,
         status: null,
         preview: tab.preview ?? false,
+        pinned,
         hostLabel: hostLabelFor(tab.hostId),
         icon: isCalendar ? (
           <Icon name="calendar" size={14} className="tab-icon" />
@@ -835,6 +1067,7 @@ export function DesktopShell({
         // the current poll draws one.
         status: chatById.has(tab.id) ? found.status : null,
         preview: tab.preview ?? false,
+        pinned,
         hostLabel: hostLabelFor(tab.hostId),
       };
     }
@@ -857,6 +1090,7 @@ export function DesktopShell({
       title: fallback,
       status: tab.route.name === 'terminal' ? 'idle' : null,
       preview: tab.preview ?? false,
+      pinned,
       hostLabel: hostLabelFor(tab.hostId),
     };
   });
@@ -1235,7 +1469,12 @@ export function DesktopShell({
 
             <div className="sidebar-search">
               <SearchField value={search} onChange={setSearch} />
-              <LiveOnlyToggle checked={liveOnly} onChange={setLiveOnly} />
+              <HomeFilterToggles
+                liveOnly={liveOnly}
+                onLiveOnlyChange={setLiveOnly}
+                pinnedOnly={pinnedOnly}
+                onPinnedOnlyChange={setPinnedOnly}
+              />
             </div>
           </>
         )}
@@ -1256,7 +1495,7 @@ export function DesktopShell({
         ) : (
         <>
         <div className="sidebar-scroll">
-          {hubMode && visible.length > 1 && !liveOnly && (
+          {hubMode && visible.length > 1 && !liveOnly && !pinnedOnly && (
             <div className="hub-notes-home-card">
               <HubNotesSearch
                 compact
@@ -1309,6 +1548,7 @@ export function DesktopShell({
                     chats={planner.chats}
                     docWorkspaces={planner.docWorkspaces}
                     refresh={planner.refresh}
+                    pinnedOnly={pinnedOnly}
                     // PA-36: a Pocket Agent chat row has no click/double-click
                     // distinction of its own today (unlike `ProjectList`'s chat
                     // rows), so this always opens a normal permanent tab rather than
@@ -1317,6 +1557,9 @@ export function DesktopShell({
                     onOpenChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
                     onCloseChat={(chatId) =>
                       closeTab(tabIdFor({ name: 'planner-chat', chatId }, hostId))
+                    }
+                    onChatPinChanged={(chatId, pinned) =>
+                      syncOpenTabPin([tabIdFor({ name: 'planner-chat', chatId }, hostId)], pinned)
                     }
                     onApiError={onApiError}
                     activeChatId={
@@ -1335,6 +1578,10 @@ export function DesktopShell({
                     activeSessionId={activeHere ? activeSessionId : null}
                     search={search}
                     liveOnly={liveOnly}
+                    pinnedOnly={pinnedOnly}
+                    onShellPinChanged={(shell, pinned) =>
+                      handleTreeChatPinChanged(hostId, shell, pinned)
+                    }
                   />
                   {/* PA-188: "Notes" sits as the fourth home category in the exact
                       same order as the phone layout (Pocket Agents → Shell → Notes → Projects). */}
@@ -1348,6 +1595,7 @@ export function DesktopShell({
                     inlineVaultExplorer
                     search={search}
                     liveOnly={liveOnly}
+                    pinnedOnly={pinnedOnly}
                     codeServerBaseUrl={hostState.host?.codeServerBaseUrl}
                     hubMode={hubMode}
                     showHubSearchBox={hubMode && visible.length === 1}
@@ -1363,6 +1611,9 @@ export function DesktopShell({
                       )
                     }
                     onOpenVaultTitle={(vaultId) => openVaultByTitle(hostId, vaultId)}
+                    onVaultPinChanged={(vaultId, pinned) =>
+                      syncOpenTabPin([tabIdFor({ name: 'notes-vault', vaultId }, hostId)], pinned)
+                    }
                     onComposeInVault={(cwd) => nav.openOn(hostId, { name: 'compose', cwd })}
                     onOpenPlannerChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
                     onRefresh={() => fleet.refreshHost(hostId)}
@@ -1372,6 +1623,8 @@ export function DesktopShell({
                     state={hostState}
                     search={search}
                     liveOnly={liveOnly}
+                    pinnedOnly={pinnedOnly}
+                    onChatPinChanged={(chat, pinned) => handleTreeChatPinChanged(hostId, chat, pinned)}
                     onCompose={(cwd) => nav.openOn(hostId, { name: 'compose', cwd })}
                     onAddProject={() => setShowAdd(hostId)}
                     activeSessionId={activeHere ? activeSessionId : null}
@@ -1442,6 +1695,7 @@ export function DesktopShell({
             }}
             onClose={closeTab}
             onReorder={reorderTabs}
+            onTogglePin={togglePinTab}
             onCloseAll={closeAllTabs}
             onCloseOthers={closeOtherTabs}
           />

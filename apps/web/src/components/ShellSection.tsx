@@ -2,6 +2,7 @@ import { chatDotState } from '@pocketagent/protocol';
 import { ChatStatusDot } from './ChatStatusDot.js';
 import { useEffect, useState } from 'react';
 import type { ShellSessionSummary } from '@pocketagent/protocol';
+import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
 import type { OpenChatOptions, ProjectsState } from './ProjectList.js';
 import {
@@ -29,6 +30,10 @@ interface Props {
   search?: string;
   /** PA-167: show only running shells. */
   liveOnly?: boolean;
+  /** Show only pinned shells. */
+  pinnedOnly?: boolean;
+  /** Mirror a tree pin toggle onto any open tab without opening a new one. */
+  onShellPinChanged?: (shell: ShellSessionSummary, pinned: boolean) => void;
 }
 
 /**
@@ -62,6 +67,8 @@ export function ShellSection({
   activeSessionId,
   search = '',
   liveOnly = false,
+  pinnedOnly = false,
+  onShellPinChanged,
 }: Props): JSX.Element | null {
   const endpoint = useHostEndpoint();
   const hostId = endpoint.id;
@@ -78,7 +85,27 @@ export function ShellSection({
     shell: ShellSessionSummary;
     pos: ContextMenuPosition;
   } | null>(null);
+  const [confirmCloseShell, setConfirmCloseShell] = useState<{
+    shell: ShellSessionSummary;
+    action: 'detach' | 'remove';
+  } | null>(null);
+  const [closingPinned, setClosingPinned] = useState(false);
   const { shells } = state;
+
+  const toggleShellPin = (shell: ShellSessionSummary): void => {
+    const nextPinned = !shell.pinned;
+    onShellPinChanged?.(shell, nextPinned);
+    void state.setChatPin(shell, nextPinned);
+  };
+
+  const requestCloseShell = (shell: ShellSessionSummary, action: 'detach' | 'remove'): void => {
+    if (shell.pinned) {
+      setConfirmCloseShell({ shell, action });
+      return;
+    }
+    if (action === 'detach') void state.detachChat(shell);
+    else void state.removeChat(shell);
+  };
 
   const handleReattach = async (shell: ShellSessionSummary) => {
     try {
@@ -102,6 +129,7 @@ export function ShellSection({
   const visible = (shells ?? []).filter(
     (shell) =>
       (!liveOnly || shell.live) &&
+      (!pinnedOnly || Boolean(shell.pinned)) &&
       (!searching ||
       shell.title.toLowerCase().includes(needle) ||
       shell.cwdLabel.toLowerCase().includes(needle)),
@@ -114,8 +142,8 @@ export function ShellSection({
   // path: `ProjectList` already draws the one "Loading…" spinner.
   if (shells === null || visible.length === 0) return null;
 
-  const isCollapsed = !searching && collapsed;
-  const liveCount = visible.filter((s) => s.live).length;
+  const isCollapsed = !searching && !pinnedOnly && collapsed;
+  const clearableCount = visible.filter((s) => !s.live && !s.pinned).length;
 
   return (
     <div className="agents-section shell-section sidebar-segment">
@@ -146,7 +174,7 @@ export function ShellSection({
         {/* Only offered when there is something to clear. Unlike a project's
             own "Clear finished chats" this discards no transcript, because a
             shell never writes one — it only drops dead session rows. */}
-        {liveCount < visible.length && (
+        {clearableCount > 0 && (
           <button
             type="button"
             className="shell-head-action"
@@ -185,6 +213,11 @@ export function ShellSection({
             >
               <span className="project-icon">
                 <Icon name="agent-shell" className="folder" />
+                {shell.pinned && (
+                  <span className="project-icon-pin-overlay" aria-hidden="true">
+                    <Icon name="pin" size={9} />
+                  </span>
+                )}
               </span>
               <span className="shell-row-body">
                 <span className="chat-title">
@@ -201,11 +234,25 @@ export function ShellSection({
               </span>
             </button>
 
+            <button
+              type="button"
+              className={`chat-pin-btn${shell.pinned ? ' pinned' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleShellPin(shell);
+              }}
+              aria-label={shell.pinned ? `Unpin ${shell.title}` : `Pin ${shell.title}`}
+              aria-pressed={Boolean(shell.pinned)}
+              title={shell.pinned ? 'Pinned — click to unpin' : 'Pin shell'}
+            >
+              <Icon name="pin" size={12} />
+            </button>
+
             {shell.live && (
               <button
                 type="button"
                 className="chat-remove"
-                onClick={() => void state.detachChat(shell)}
+                onClick={() => requestCloseShell(shell, 'detach')}
                 aria-label={`${shell.adopted ? 'Detach' : 'Stop'} ${shell.title}`}
                 title={
                   shell.adopted
@@ -236,7 +283,7 @@ export function ShellSection({
               <button
                 type="button"
                 className="chat-remove"
-                onClick={() => void state.removeChat(shell)}
+                onClick={() => requestCloseShell(shell, 'remove')}
                 aria-label={`Remove ${shell.title} from the list`}
                 title="Remove from list"
               >
@@ -274,6 +321,17 @@ export function ShellSection({
           >
             Open in permanent tab
           </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = shellMenu.shell;
+              setShellMenu(null);
+              toggleShellPin(target);
+            }}
+          >
+            {shellMenu.shell.pinned ? 'Unpin shell' : 'Pin shell'}
+          </button>
           {shellMenu.shell.live && (
             <button
               type="button"
@@ -282,7 +340,7 @@ export function ShellSection({
               onClick={() => {
                 const target = shellMenu.shell;
                 setShellMenu(null);
-                void state.detachChat(target);
+                requestCloseShell(target, 'detach');
               }}
             >
               {shellMenu.shell.adopted ? 'Detach tmux session' : 'Stop shell'}
@@ -309,13 +367,57 @@ export function ShellSection({
               onClick={() => {
                 const target = shellMenu.shell;
                 setShellMenu(null);
-                void state.removeChat(target);
+                requestCloseShell(target, 'remove');
               }}
             >
               Remove from list
             </button>
           )}
         </PortalContextMenu>
+      )}
+
+      {confirmCloseShell && (
+        <ConfirmDialog
+          title={
+            confirmCloseShell.action === 'remove'
+              ? 'Remove pinned shell?'
+              : confirmCloseShell.shell.adopted
+                ? 'Detach pinned tmux session?'
+                : 'Stop pinned shell?'
+          }
+          body={
+            confirmCloseShell.action === 'remove'
+              ? `"${confirmCloseShell.shell.title}" is pinned. Remove it from the list anyway?`
+              : confirmCloseShell.shell.adopted
+                ? `"${confirmCloseShell.shell.title}" is pinned. Detach from this tmux session anyway?`
+                : `"${confirmCloseShell.shell.title}" is pinned. Stop it anyway?`
+          }
+          confirmLabel={
+            confirmCloseShell.action === 'remove'
+              ? 'Remove'
+              : confirmCloseShell.shell.adopted
+                ? 'Detach'
+                : 'Stop'
+          }
+          danger
+          busy={closingPinned}
+          onConfirm={async () => {
+            const { shell, action } = confirmCloseShell;
+            setClosingPinned(true);
+            try {
+              if (action === 'remove') {
+                onShellPinChanged?.(shell, false);
+                await state.removeChat(shell);
+              } else {
+                await state.detachChat(shell);
+              }
+            } finally {
+              setClosingPinned(false);
+              setConfirmCloseShell(null);
+            }
+          }}
+          onCancel={() => setConfirmCloseShell(null)}
+        />
       )}
 
       {recreatePrompt && (

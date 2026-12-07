@@ -16,6 +16,7 @@ import {
   type DocWorkspaceListResponse,
   type DocWorkspaceSearchResponse,
 } from '@pocketagent/protocol';
+import { readPinnedItems } from '../chats/pins.js';
 import {
   DocVersionConflictError,
   DocWorkspaceNotFoundError,
@@ -155,6 +156,18 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     const { id } = request.params as { id: string };
     const existing = app.pocket.docWorkspaces.get(id);
     if (!existing) return notFound(reply, 'Document workspace not found.');
+    const pinnedPlanner = readPinnedItems(app.pocket.db, 'planner');
+    const hasPinnedChat = app.pocket.plannerChats
+      .list()
+      .some((c) => c.docWorkspaceId === id && pinnedPlanner.has(c.id));
+    if (hasPinnedChat) {
+      return reply.code(409).send({
+        error: {
+          code: 'workspace_has_pinned',
+          message: 'Unpin chats in this workspace before removing it.',
+        },
+      });
+    }
     app.pocket.docWorkspaces.delete(id);
     auditConfigChange(request, 'document workspace removed', {
       workspace: id,

@@ -16,7 +16,7 @@ import { hostDotClass, type HostStatus } from '../hosts/host-status.js';
 import type { HostCompatibilityState } from '../api/negotiate.js';
 import { ApiError, type ApiClient } from '../api/client.js';
 import { Icon } from '../components/Icon.js';
-import { filterLiveOnly, filterProjects } from '../agent/search.js';
+import { filterLiveOnly, filterPinnedOnly, filterProjects, hasPinnedInProject } from '../agent/search.js';
 import { formatCountdown } from '../agent/cron-format.js';
 import { formatRelative } from './StatusBadge.js';
 import { DeleteWorktreeFlow } from './DeleteWorktreeFlow.js';
@@ -235,6 +235,7 @@ export interface ProjectsState {
   error: string | null;
   refresh: () => Promise<void>;
   open: (chat: ChatSummary, opts?: OpenChatOptions) => void;
+  setChatPin: (chat: ChatSummary, pinned: boolean) => Promise<void>;
   removeChat: (chat: ChatSummary) => Promise<void>;
   detachChat: (chat: ChatSummary) => Promise<void>;
   reattachChat: (chat: ChatSummary) => Promise<void>;
@@ -342,6 +343,28 @@ export function projectActions({
     if (!target) return;
     if (target.kind === 'session') onOpen(target.sessionId, opts);
     else onOpenChat(target.conversationId, opts);
+  };
+
+  const setChatPin = async (chat: ChatSummary, pinned: boolean): Promise<void> => {
+    const req = chat.sessionId
+      ? {
+          kind: 'session' as const,
+          id: chat.sessionId,
+          pinned,
+          ...(chat.conversationId ? { conversationId: chat.conversationId } : {}),
+        }
+      : chat.conversationId
+        ? { kind: 'conversation' as const, id: chat.conversationId, pinned }
+        : null;
+    if (!req) return;
+    try {
+      await client.setChatPin(req);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not update pin state.');
+    } finally {
+      await refresh();
+    }
   };
 
   /**
@@ -609,6 +632,7 @@ export function projectActions({
 
   return {
     open,
+    setChatPin,
     removeChat,
     detachChat,
     reattachChat,
@@ -629,6 +653,10 @@ interface ListProps {
   search: string;
   /** PA-167: show only running agents. */
   liveOnly?: boolean;
+  /** Show only pinned chats/subagents. */
+  pinnedOnly?: boolean;
+  /** Optional callback so desktop can mirror a tree pin toggle onto an open tab. */
+  onChatPinChanged?: (chat: ChatSummary, pinned: boolean) => void;
   onCompose: (cwd: string) => void;
   /** Highlighted in the sidebar so you can see which chat you are reading. */
   activeSessionId?: string | null;
@@ -652,6 +680,8 @@ export function ProjectList({
   state,
   search = '',
   liveOnly = false,
+  pinnedOnly = false,
+  onChatPinChanged,
   onCompose,
   activeSessionId,
   activeConversationId,
@@ -702,19 +732,21 @@ export function ProjectList({
   const { projects, open } = state;
 
   const visible = useMemo(() => {
-    const base = liveOnly ? filterLiveOnly(projects ?? []) : (projects ?? []);
+    let base = liveOnly ? filterLiveOnly(projects ?? []) : (projects ?? []);
+    if (pinnedOnly) base = filterPinnedOnly(base);
     return filterProjects(base, search);
-  }, [projects, search, liveOnly]);
+  }, [projects, search, liveOnly, pinnedOnly]);
   const searching = search.trim().length > 0;
+  const filtering = searching || liveOnly || pinnedOnly;
 
   // Not persisted: a reload returning to the short list is the point of it.
   const [showAllProjects, setShowAllProjects] = useState(false);
   const { shown: shownProjects, hidden: hiddenProjects } = useMemo(
     () =>
-      searching || liveOnly || showAllProjects
+      searching || liveOnly || pinnedOnly || showAllProjects
         ? { shown: visible, hidden: 0 }
         : limitProjects(visible),
-    [visible, searching, liveOnly, showAllProjects],
+    [visible, searching, liveOnly, pinnedOnly, showAllProjects],
   );
 
   // PA-178: one tree row per running browser, under the first top-level
@@ -780,7 +812,7 @@ export function ProjectList({
   const sectionProps = {
     state,
     open,
-    searching,
+    searching: filtering,
     collapsed,
     toggle,
     collapsedSubagents,
@@ -801,10 +833,11 @@ export function ProjectList({
     onOpenCronJob,
     onOpenWebhook,
     onOpenPlannerChat,
+    onChatPinChanged,
     onApiError,
   };
 
-  const isSectionCollapsed = !searching && sectionCollapsed;
+  const isSectionCollapsed = !filtering && sectionCollapsed;
   const toggleSectionCollapsed = (): void => {
     setSectionCollapsed((prev) => {
       const next = !prev;
@@ -861,6 +894,10 @@ export function ProjectList({
         <div className="empty">
           {searching ? (
             <>No chats match “{search.trim()}”.</>
+          ) : liveOnly && pinnedOnly ? (
+            <>No running pinned agents.</>
+          ) : pinnedOnly ? (
+            <>No pinned chats.</>
           ) : liveOnly ? (
             <>No running agents.</>
           ) : (
@@ -889,7 +926,7 @@ export function ProjectList({
           More ({hiddenProjects})
         </button>
       )}
-      {!isSectionCollapsed && showAllProjects && !searching && !liveOnly && visible.length > PROJECT_PAGE_SIZE && (
+      {!isSectionCollapsed && showAllProjects && !filtering && visible.length > PROJECT_PAGE_SIZE && (
         <button
           type="button"
           className="chats-more projects-more"
@@ -932,6 +969,7 @@ interface ProjectSectionProps {
   onOpenCronJob?: (jobId: string) => void;
   onOpenWebhook?: (webhookId: string) => void;
   onOpenPlannerChat?: (chatId: string) => void;
+  onChatPinChanged?: (chat: ChatSummary, pinned: boolean) => void;
   onApiError: (error: unknown) => void;
 }
 
@@ -969,6 +1007,7 @@ function ProjectSection({
   onOpenCronJob,
   onOpenWebhook,
   onOpenPlannerChat,
+  onChatPinChanged,
   onApiError,
 }: ProjectSectionProps): JSX.Element {
   const api = useHostApi();
@@ -978,6 +1017,22 @@ function ProjectSection({
   const [continuationError, setContinuationError] = useState<string | null>(null);
   const [confirmingDeleteAllDeleted, setConfirmingDeleteAllDeleted] = useState(false);
   const [isDeletingAll, setIsDeletingAll] = useState(false);
+  const [confirmRemoveChat, setConfirmRemoveChat] = useState<ChatSummary | null>(null);
+  const [removingPinned, setRemovingPinned] = useState(false);
+
+  const toggleChatPin = (chat: ChatSummary): void => {
+    const nextPinned = !chat.pinned;
+    onChatPinChanged?.(chat, nextPinned);
+    void state.setChatPin(chat, nextPinned);
+  };
+
+  const requestRemoveChat = (chat: ChatSummary): void => {
+    if (chat.pinned) {
+      setConfirmRemoveChat(chat);
+      return;
+    }
+    void state.removeChat(chat);
+  };
   const [rowMenu, setRowMenu] = useState<
     | { kind: 'chat'; chat: ChatSummary; pos: ContextMenuPosition }
     | { kind: 'cron'; jobId: string; name: string; pos: ContextMenuPosition }
@@ -1671,11 +1726,24 @@ function ProjectSection({
                       )}
                     </span>
                   )}
+                  <button
+                    type="button"
+                    className={`chat-pin-btn${chat.pinned ? ' pinned' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleChatPin(chat);
+                    }}
+                    aria-label={chat.pinned ? `Unpin ${chat.title}` : `Pin ${chat.title}`}
+                    aria-pressed={Boolean(chat.pinned)}
+                    title={chat.pinned ? 'Pinned — click to unpin' : 'Pin chat'}
+                  >
+                    <Icon name="pin" size={12} />
+                  </button>
                   {!chat.live && (
                     <button
                       type="button"
                       className="chat-remove"
-                      onClick={() => void state.removeChat(chat)}
+                      onClick={() => requestRemoveChat(chat)}
                       aria-label={`Remove ${chat.title} from the list`}
                       title="Remove from list"
                     >
@@ -1778,11 +1846,24 @@ function ProjectSection({
                     {chat.title}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  className={`chat-pin-btn${chat.pinned ? ' pinned' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleChatPin(chat);
+                  }}
+                  aria-label={chat.pinned ? `Unpin ${chat.title}` : `Pin ${chat.title}`}
+                  aria-pressed={Boolean(chat.pinned)}
+                  title={chat.pinned ? 'Pinned — click to unpin' : 'Pin chat'}
+                >
+                  <Icon name="pin" size={12} />
+                </button>
                 {!chat.live && (
                   <button
                     type="button"
                     className="chat-remove"
-                    onClick={() => void state.removeChat(chat)}
+                    onClick={() => requestRemoveChat(chat)}
                     aria-label={`Remove ${chat.title} from the list`}
                     title="Remove from list"
                   >
@@ -1833,6 +1914,7 @@ function ProjectSection({
                   {...(onOpenCronJob ? { onOpenCronJob } : {})}
                   {...(onOpenWebhook ? { onOpenWebhook } : {})}
                   {...(onOpenPlannerChat ? { onOpenPlannerChat } : {})}
+                  {...(onChatPinChanged ? { onChatPinChanged } : {})}
                 />
               ))}
 
@@ -1904,6 +1986,7 @@ function ProjectSection({
                         {...(onOpenCronJob ? { onOpenCronJob } : {})}
                         {...(onOpenWebhook ? { onOpenWebhook } : {})}
                         {...(onOpenPlannerChat ? { onOpenPlannerChat } : {})}
+                        {...(onChatPinChanged ? { onChatPinChanged } : {})}
                       />
                     ))}
                   {confirmingDeleteAllDeleted && (
@@ -1977,6 +2060,17 @@ function ProjectSection({
               >
                 Open in permanent tab
               </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = rowMenu.chat;
+                  setRowMenu(null);
+                  toggleChatPin(target);
+                }}
+              >
+                {rowMenu.chat.pinned ? 'Unpin chat' : 'Pin chat'}
+              </button>
               {rowMenu.chat.plannerChatId !== null && (
                 <button
                   type="button"
@@ -2013,7 +2107,7 @@ function ProjectSection({
                   onClick={() => {
                     const target = rowMenu.chat;
                     setRowMenu(null);
-                    void state.removeChat(target);
+                    requestRemoveChat(target);
                   }}
                 >
                   Remove from list
@@ -2143,6 +2237,28 @@ function ProjectSection({
           )}
         </PortalContextMenu>
       )}
+
+      {confirmRemoveChat && (
+        <ConfirmDialog
+          title="Remove pinned chat?"
+          body={`"${confirmRemoveChat.title}" is pinned. Remove it from the list anyway?`}
+          confirmLabel="Remove"
+          danger
+          busy={removingPinned}
+          onConfirm={async () => {
+            const target = confirmRemoveChat;
+            setRemovingPinned(true);
+            try {
+              onChatPinChanged?.(target, false);
+              await state.removeChat(target);
+            } finally {
+              setRemovingPinned(false);
+              setConfirmRemoveChat(null);
+            }
+          }}
+          onCancel={() => setConfirmRemoveChat(null)}
+        />
+      )}
     </section>
   );
 }
@@ -2257,7 +2373,7 @@ export function HostCompatibilityNotice({
   );
 }
 
-/** PA-167: "Only running" switch, under the search field in both layouts. */
+/** PA-167: "Running" switch, kept for callers that only need a single filter. */
 export function LiveOnlyToggle({
   checked,
   onChange,
@@ -2268,8 +2384,42 @@ export function LiveOnlyToggle({
   return (
     <label className="live-only-toggle">
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      Only running
+      Running
     </label>
+  );
+}
+
+/** Side-by-side Running + Pinned filters under the search field in both layouts. */
+export function HomeFilterToggles({
+  liveOnly,
+  onLiveOnlyChange,
+  pinnedOnly,
+  onPinnedOnlyChange,
+}: {
+  liveOnly: boolean;
+  onLiveOnlyChange: (value: boolean) => void;
+  pinnedOnly: boolean;
+  onPinnedOnlyChange: (value: boolean) => void;
+}): JSX.Element {
+  return (
+    <div className="home-filter-toggles">
+      <label className="live-only-toggle">
+        <input
+          type="checkbox"
+          checked={liveOnly}
+          onChange={(e) => onLiveOnlyChange(e.target.checked)}
+        />
+        Running
+      </label>
+      <label className="live-only-toggle">
+        <input
+          type="checkbox"
+          checked={pinnedOnly}
+          onChange={(e) => onPinnedOnlyChange(e.target.checked)}
+        />
+        Pinned
+      </label>
+    </div>
   );
 }
 
@@ -2341,7 +2491,9 @@ function ProjectMenu({
   /** Undefined unless `nested` — a main checkout has no worktree/branch of its own to delete this way. */
   onDeleteWorktree: (() => void) | undefined;
 }): JSX.Element {
-  const finished = project.chats.filter((c) => !c.live).length;
+  const finished = project.chats.filter((c) => !c.live && !c.pinned).length;
+  const hasPinned = hasPinnedInProject(project);
+  const pinnedGuardTitle = hasPinned ? 'Unpin items here first' : undefined;
 
   return (
     <PortalContextMenu pos={pos} onClose={onClose} ariaLabel={`Options for ${project.name}`}>
@@ -2379,16 +2531,35 @@ function ProjectMenu({
       {/* A folder you added can be removed outright. A directory that merely
           had a session run in it is not yours to remove — only to hide. */}
       {project.isWorkspace ? (
-        <button type="button" role="menuitem" onClick={onRemove}>
+        <button
+          type="button"
+          role="menuitem"
+          disabled={hasPinned}
+          title={pinnedGuardTitle}
+          onClick={onRemove}
+        >
           Remove this folder
         </button>
       ) : (
-        <button type="button" role="menuitem" onClick={onHide}>
+        <button
+          type="button"
+          role="menuitem"
+          disabled={hasPinned}
+          title={pinnedGuardTitle}
+          onClick={onHide}
+        >
           Hide this project
         </button>
       )}
       {nested && onDeleteWorktree && (
-        <button type="button" role="menuitem" className="danger" onClick={onDeleteWorktree}>
+        <button
+          type="button"
+          role="menuitem"
+          className="danger"
+          disabled={hasPinned}
+          title={pinnedGuardTitle}
+          onClick={onDeleteWorktree}
+        >
           Delete worktree…
         </button>
       )}

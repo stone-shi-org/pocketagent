@@ -14,7 +14,7 @@ import { isBlockingDeleteError, stepAfterWorktreeDeleted } from './DeleteWorktre
  * introducing a new rendering harness for one component.
  */
 describe('isBlockingDeleteError', () => {
-  it.each(['dirty', 'unmerged', 'worktree_busy'])(
+  it.each(['dirty', 'unmerged', 'worktree_busy', 'worktree_has_pinned'])(
     'treats %s as a blocking, explainable rejection',
     (code) => {
       const err = new ApiError('rejected', 409, code);
