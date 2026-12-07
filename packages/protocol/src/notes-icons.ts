@@ -30,11 +30,29 @@ export type ResolvedVaultIconSource = z.infer<typeof ResolvedVaultIconSource>;
 export const ResolvedVaultIconKind = z.enum([
   'emoji',
   'lucide',
+  'phosphor',
+  'remix',
+  'simple',
   'pack',
   'custom',
   'missing',
 ]);
 export type ResolvedVaultIconKind = z.infer<typeof ResolvedVaultIconKind>;
+
+export type BundledIconKind = 'lucide' | 'phosphor' | 'remix' | 'simple';
+
+/**
+ * Iconize prefixes resolved from built-in lazy-loaded `@iconify-json/*` packs
+ * when a vault does not supply a local `.obsidian/icons/` pack of its own.
+ */
+export const BUNDLED_ICON_PREFIX_MAP: Readonly<
+  Record<string, { kind: BundledIconKind; pack: string }>
+> = {
+  li: { kind: 'lucide', pack: 'lucide-icons' },
+  ph: { kind: 'phosphor', pack: 'phosphor' },
+  ri: { kind: 'remix', pack: 'remix-icons' },
+  si: { kind: 'simple', pack: 'simple-icons' },
+};
 
 export const ResolvedVaultIcon = z.object({
   /** Icon identifier: e.g. `LiArchive`, `SiGoogle`, `custom:logo`, or an emoji `🚀`. */

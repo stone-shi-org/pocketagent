@@ -3,6 +3,7 @@ import {
   isEmojiIcon,
   MAX_CUSTOM_ICON_SVG_BYTES,
   normalizeIconColor,
+  type BundledIconKind,
   type ResolvedVaultIcon,
   type VaultIconCatalogItem,
   type VaultIconsResponse,
@@ -10,21 +11,23 @@ import {
 import { ApiError } from '../api/client.js';
 import { useHostApi } from '../hosts/HostContext.js';
 import {
+  BUNDLED_COLLECTIONS,
+  ensureBundledPackLoaded,
+  isBundledPackLoaded,
+  searchBundledIcons,
+  subscribeBundledPackLoaded,
+  type BundledIconCatalogItem,
+} from '../notes/bundled-icons.js';
+import {
   ICON_COLOR_SWATCHES,
   loadRecentIcons,
   recordRecentIcon,
   searchEmojiCatalog,
 } from '../notes/emoji-catalog.js';
-import {
-  ensureLucideLoaded,
-  isLucideLoaded,
-  searchLucideIcons,
-  subscribeLucideLoaded,
-} from '../notes/lucide-icons.js';
 import { Icon } from './Icon.js';
 import { VaultIcon, type VaultSvgMap } from './VaultIcon.js';
 
-type PickerTab = 'all' | 'lucide' | 'packs' | 'emoji' | 'custom';
+type PickerTab = 'all' | BundledIconKind | 'packs' | 'emoji' | 'custom';
 
 export interface VaultIconPickerTarget {
   path: string;
@@ -66,7 +69,7 @@ export function VaultIconPickerDialog({
   const [selectedIcon, setSelectedIcon] = useState<string | null>(target.currentIcon?.icon ?? null);
   const [selectedColor, setSelectedColor] = useState<string | null>(target.currentIcon?.color ?? null);
   const [hexInput, setHexInput] = useState(target.currentIcon?.color ?? '');
-  const [lucideTick, setLucideTick] = useState(0);
+  const [bundledTick, setBundledTick] = useState(0);
   const [recentIcons, setRecentIcons] = useState<string[]>(() =>
     loadRecentIcons(iconsData?.iconizeRecent ?? []),
   );
@@ -101,14 +104,26 @@ export function VaultIconPickerDialog({
     }
   }, [iconsData?.svgs]);
 
+  // Lazy-load bundled icon collections when the picker opens (or when switching tabs).
   useEffect(() => {
-    if (!isLucideLoaded()) {
-      const unsub = subscribeLucideLoaded(() => setLucideTick((t) => t + 1));
-      void ensureLucideLoaded();
-      return unsub;
+    const targets: BundledIconKind[] =
+      activeTab === 'all'
+        ? BUNDLED_COLLECTIONS.map((c) => c.kind)
+        : BUNDLED_COLLECTIONS.some((c) => c.kind === activeTab)
+          ? [activeTab as BundledIconKind]
+          : [];
+    if (targets.length === 0) return undefined;
+    const unsubs: Array<() => void> = [];
+    for (const kind of targets) {
+      if (!isBundledPackLoaded(kind)) {
+        unsubs.push(subscribeBundledPackLoaded(kind, () => setBundledTick((t) => t + 1)));
+        void ensureBundledPackLoaded(kind);
+      }
     }
-    return undefined;
-  }, []);
+    return () => {
+      for (const u of unsubs) u();
+    };
+  }, [activeTab]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -127,7 +142,10 @@ export function VaultIconPickerDialog({
 
   // Query vault pack & custom icon catalog whenever search/tab/pack filter changes.
   useEffect(() => {
-    if (activeTab === 'lucide' || activeTab === 'emoji') {
+    if (
+      activeTab === 'emoji' ||
+      BUNDLED_COLLECTIONS.some((c) => c.kind === activeTab)
+    ) {
       return;
     }
     let cancelled = false;
@@ -174,11 +192,16 @@ export function VaultIconPickerDialog({
     };
   }, [api, vaultId, query, activeTab, selectedPackFilter, customIcons.length]);
 
-  const lucideResults = useMemo(() => {
-    void lucideTick;
-    if (activeTab !== 'all' && activeTab !== 'lucide') return [];
-    return searchLucideIcons(query, activeTab === 'all' ? 40 : 96);
-  }, [query, activeTab, lucideTick]);
+  const bundledSections = useMemo(() => {
+    void bundledTick;
+    return BUNDLED_COLLECTIONS.filter(
+      (col) => activeTab === 'all' || activeTab === col.kind,
+    ).map((col) => ({
+      meta: col,
+      loaded: isBundledPackLoaded(col.kind),
+      items: searchBundledIcons(col.kind, query, activeTab === 'all' ? 28 : 96) as BundledIconCatalogItem[],
+    }));
+  }, [query, activeTab, bundledTick]);
 
   const emojiResults = useMemo(() => {
     if (activeTab !== 'all' && activeTab !== 'emoji') return [];
@@ -346,7 +369,7 @@ export function VaultIconPickerDialog({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search Lucide, vault packs, emoji, or paste an emoji…"
+            placeholder="Search Lucide, Phosphor, Remix, Simple Icons, emoji…"
             aria-label="Search icons"
           />
         </div>
@@ -361,15 +384,19 @@ export function VaultIconPickerDialog({
           >
             All
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'lucide'}
-            className={`notes-icon-picker-tab${activeTab === 'lucide' ? ' active' : ''}`}
-            onClick={() => setActiveTab('lucide')}
-          >
-            Lucide
-          </button>
+          {BUNDLED_COLLECTIONS.map((col) => (
+            <button
+              key={col.kind}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === col.kind}
+              className={`notes-icon-picker-tab${activeTab === col.kind ? ' active' : ''}`}
+              onClick={() => setActiveTab(col.kind)}
+              title={`${col.label} (${col.license})`}
+            >
+              {col.label}
+            </button>
+          ))}
           {hasPacks && (
             <button
               type="button"
@@ -595,18 +622,22 @@ export function VaultIconPickerDialog({
             </div>
           )}
 
-          {(activeTab === 'all' || activeTab === 'lucide') && (
-            <div className="notes-icon-picker-section">
+          {bundledSections.map(({ meta, loaded, items }) => (
+            <div key={meta.kind} className="notes-icon-picker-section">
               <div className="notes-icon-picker-section-title">
-                Lucide{!isLucideLoaded() ? ' (loading…)' : ''}
+                <span>
+                  {meta.label}
+                  {!loaded ? ' (loading…)' : ''}
+                </span>
+                <span className="notes-icon-picker-license">{meta.license}</span>
               </div>
-              {lucideResults.length === 0 ? (
+              {items.length === 0 ? (
                 <div className="notes-icon-picker-empty">
-                  {isLucideLoaded() ? 'No matching Lucide icons.' : 'Loading Lucide icons…'}
+                  {loaded ? `No matching ${meta.label} icons.` : `Loading ${meta.label} icons…`}
                 </div>
               ) : (
                 <div className="notes-icon-picker-grid">
-                  {lucideResults.map((item) => (
+                  {items.map((item) => (
                     <button
                       key={item.iconId}
                       type="button"
@@ -622,7 +653,7 @@ export function VaultIconPickerDialog({
                 </div>
               )}
             </div>
-          )}
+          ))}
 
           {(activeTab === 'all' || activeTab === 'packs') && hasPacks && (
             <div className="notes-icon-picker-section">

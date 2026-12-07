@@ -4933,6 +4933,100 @@ button.chat-rate-limit-badge {
   opacity: 0.68;
 }
 
+/* Narrow docked sidebar (`sidebarWidth <= COMPACT_SIDEBAR_THRESHOLD`):
+   reclaim horizontal space by reducing left/right chrome margins and tree
+   indents so labels remain readable before hitting the auto-collapse edge. */
+.sidebar.sidebar--compact .sidebar-head {
+  padding: 12px 8px 6px 10px;
+}
+
+.sidebar.sidebar--compact .sidebar-actions {
+  padding: 4px 8px 6px;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sidebar.sidebar--compact .new-chat-btn {
+  padding: 8px 10px;
+  font-size: 12.5px;
+  gap: 5px;
+}
+
+.sidebar.sidebar--compact .shell-nav-btn,
+.sidebar.sidebar--compact .agents-nav-btn {
+  padding: 8px 9px;
+  font-size: 12px;
+  gap: 4px;
+}
+
+.sidebar.sidebar--compact .sidebar-search {
+  padding: 0 8px 6px;
+}
+
+.sidebar.sidebar--compact .sidebar-scroll {
+  padding: 4px 6px 14px;
+}
+
+.sidebar.sidebar--compact .sidebar-segment {
+  margin: 0 -2px;
+  padding: 6px 2px 4px;
+}
+
+.sidebar.sidebar--compact .project-name {
+  padding: 5px 2px;
+  gap: 5px;
+}
+
+.sidebar.sidebar--compact .project--worktree,
+.sidebar.sidebar--compact .deleted-worktrees-group,
+.sidebar.sidebar--compact .subagents-group,
+.sidebar.sidebar--compact .queued-group {
+  padding-left: 10px;
+}
+
+.sidebar.sidebar--compact .chat-row {
+  padding: 6px 6px 6px 18px;
+}
+
+.sidebar.sidebar--compact .vault-sidebar-explorer {
+  margin: 2px 0 8px 4px;
+  padding-left: 5px;
+}
+
+.sidebar.sidebar--compact .vault-sidebar-explorer .vault-tree {
+  --vault-tree-base: 1px;
+  --vault-tree-indent: 10px;
+  --vault-tree-btn-pad-x: 2px;
+}
+
+.sidebar.sidebar--compact .vault-sidebar-explorer .vault-tree-item-btn {
+  padding: 4px 2px;
+}
+
+.sidebar.sidebar--compact .vault-virtual-entry {
+  padding: 5px 4px;
+  gap: 6px;
+}
+
+@media (hover: hover) {
+  .sidebar.sidebar--compact .vault-sidebar-explorer .vault-tree-more,
+  .sidebar.sidebar--compact .vault-virtual-entry-more {
+    width: 0;
+    padding: 0;
+    overflow: hidden;
+    opacity: 0;
+  }
+
+  .sidebar.sidebar--compact .vault-sidebar-explorer .vault-tree-row:hover .vault-tree-more,
+  .sidebar.sidebar--compact .vault-sidebar-explorer .vault-tree-more:focus-visible,
+  .sidebar.sidebar--compact .vault-sidebar-explorer .vault-tree-more.open,
+  .sidebar.sidebar--compact .vault-virtual-entry-row:hover .vault-virtual-entry-more,
+  .sidebar.sidebar--compact .vault-virtual-entry-more:focus-visible {
+    width: 22px;
+    opacity: 1;
+  }
+}
+
 .sidebar-resizer {
   position: absolute;
   top: 0;
@@ -17424,8 +17518,13 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
   padding: 2px 0 5px;
   background: transparent;
+}
+
+.vault-sidebar-explorer-bar.compact {
+  gap: 4px;
 }
 
 .vault-sidebar-segmented {
@@ -17437,6 +17536,8 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   background: color-mix(in srgb, var(--text) 6%, transparent);
   flex: 0 1 auto;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .vault-sidebar-seg-btn {
@@ -17455,7 +17556,25 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.vault-sidebar-seg-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vault-sidebar-explorer-bar.compact .vault-sidebar-seg-btn {
+  padding: 0 6px;
+  gap: 3px;
+}
+
+.vault-sidebar-explorer-bar.compact .vault-sidebar-seg-icon,
+.vault-sidebar-explorer-bar.compact .vault-sidebar-seg-count {
+  display: none;
 }
 
 .vault-sidebar-seg-btn:hover {
@@ -18838,7 +18957,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .notes-icon-picker-dialog {
-  width: min(520px, 100%);
+  width: min(560px, 100%);
   max-height: min(640px, calc(100dvh - 32px));
   display: flex;
   flex-direction: column;
@@ -18931,6 +19050,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .notes-icon-picker-tab {
+  flex: none;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
@@ -19065,11 +19185,23 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .notes-icon-picker-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--muted);
+}
+
+.notes-icon-picker-license {
+  font-size: 10px;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  opacity: 0.75;
 }
 
 .notes-icon-picker-grid {

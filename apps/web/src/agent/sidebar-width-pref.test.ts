@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clampSidebarWidth,
+  COMPACT_SIDEBAR_THRESHOLD,
   DEFAULT_SIDEBAR_WIDTH,
   getSidebarCollapsedPref,
   getSidebarWidthPref,
+  isCompactSidebarWidth,
   MAX_SIDEBAR_WIDTH,
   MIN_SIDEBAR_WIDTH,
   setSidebarCollapsedPref,
@@ -71,6 +73,14 @@ describe('sidebar width preference', () => {
     expect(shouldCollapseSidebarOnDrag(SIDEBAR_COLLAPSE_THRESHOLD)).toBe(false);
     expect(shouldCollapseSidebarOnDrag(MIN_SIDEBAR_WIDTH)).toBe(false);
     expect(shouldCollapseSidebarOnDrag(Number.NaN)).toBe(false);
+  });
+
+  it('detects compact sidebar width threshold for tighter margins', () => {
+    expect(isCompactSidebarWidth(MIN_SIDEBAR_WIDTH)).toBe(true);
+    expect(isCompactSidebarWidth(COMPACT_SIDEBAR_THRESHOLD)).toBe(true);
+    expect(isCompactSidebarWidth(COMPACT_SIDEBAR_THRESHOLD + 1)).toBe(false);
+    expect(isCompactSidebarWidth(DEFAULT_SIDEBAR_WIDTH)).toBe(false);
+    expect(isCompactSidebarWidth(Number.NaN)).toBe(false);
   });
 
   it('persists collapsed preference in localStorage', () => {

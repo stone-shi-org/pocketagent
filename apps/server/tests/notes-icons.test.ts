@@ -580,4 +580,43 @@ describe('Notes Folder & File Icons — Iconize v2.14.7 Compatible (PA-205)', ()
     expect(clearRes.statusCode).toBe(200);
     expect(fs.readFileSync(path.join(vault.path, notePath), 'utf8')).toBe(originalNote);
   });
+
+  it('classifies Phosphor (Ph*), Remix (Ri*), and Simple Icons (Si*) as built-in bundled collections without local packs', async () => {
+    const vault = await registerFixtureVault('bundled-collections-vault');
+
+    const patchRes = await patch(`/api/notes/vaults/${vault.id}/config`, {
+      baseVersion: null,
+      patch: {
+        folderIcons: {
+          PhosphorFolder: { icon: 'PhRocketLaunchDuotone', color: '#6366f1' },
+          RemixFolder: { icon: 'RiHome4Line' },
+          SimpleFolder: { icon: 'SiGithub' },
+        },
+      },
+    });
+    expect(patchRes.statusCode).toBe(200);
+
+    const iconsRes = (await get(`/api/notes/vaults/${vault.id}/icons`)).json<VaultIconsResponse>();
+    expect(iconsRes.icons['PhosphorFolder']).toEqual({
+      icon: 'PhRocketLaunchDuotone',
+      color: '#6366f1',
+      source: 'vault_config',
+      kind: 'phosphor',
+      pack: 'phosphor',
+    });
+    expect(iconsRes.icons['RemixFolder']).toEqual({
+      icon: 'RiHome4Line',
+      color: null,
+      source: 'vault_config',
+      kind: 'remix',
+      pack: 'remix-icons',
+    });
+    expect(iconsRes.icons['SimpleFolder']).toEqual({
+      icon: 'SiGithub',
+      color: null,
+      source: 'vault_config',
+      kind: 'simple',
+      pack: 'simple-icons',
+    });
+  });
 });

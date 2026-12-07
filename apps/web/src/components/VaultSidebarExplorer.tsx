@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   CALENDAR_VIRTUAL_PATH,
   createNewCanvasContent,
@@ -24,7 +24,13 @@ import {
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
 import { stripMarkdownExtension } from '../notes/wikilink-resolver.js';
-import { Icon } from './Icon.js';
+import { Icon, type IconName } from './Icon.js';
+import { MenuItem } from './MenuItem.js';
+import {
+  PortalContextMenu,
+  positionFromTriggerElement,
+  type ContextMenuPosition,
+} from './PortalContextMenu.js';
 import { VaultFileTree, type VaultFileTreeHandle } from './VaultFileTree.js';
 import {
   VaultIconPickerDialog,
@@ -34,6 +40,21 @@ import { VaultPinnedDashboards } from './VaultPinnedDashboards.js';
 import { VaultTagsView } from './VaultTagsView.js';
 
 const TREE_REFRESH_DEBOUNCE_MS = 180;
+const ACTION_SLOT_PX = 25; // 24px button + 1px gap
+const BAR_GAP_PX = 6;
+const COMPACT_BAR_WIDTH_PX = 215;
+
+interface ExplorerAction {
+  id: string;
+  icon: IconName;
+  title: string;
+  ariaLabel: string;
+  menuLabel: string;
+  active?: boolean;
+  badge?: number;
+  menuValue?: string;
+  onClick: () => void;
+}
 
 interface Props {
   vault: NoteVaultInfo;
@@ -94,6 +115,11 @@ export function VaultSidebarExplorer({
   activeTagRef.current = activeTag;
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const treeRef = useRef<VaultFileTreeHandle | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const segmentedRef = useRef<HTMLDivElement | null>(null);
+  const [maxInlineActions, setMaxInlineActions] = useState<number>(2);
+  const [compactBar, setCompactBar] = useState<boolean>(false);
+  const [actionsMenuPos, setActionsMenuPos] = useState<ContextMenuPosition | null>(null);
 
   const loadTree = useCallback(async (): Promise<void> => {
     try {
@@ -424,10 +450,116 @@ export function VaultSidebarExplorer({
     }
   };
 
+  const fileActions: ExplorerAction[] = [
+    {
+      id: 'new-note',
+      icon: 'plus',
+      title: 'New note',
+      ariaLabel: `New note in ${vault.name}`,
+      menuLabel: 'New note',
+      onClick: () => treeRef.current?.openNewNote(),
+    },
+    {
+      id: 'filter',
+      icon: 'search',
+      title: 'Filter files',
+      ariaLabel: `Filter files in ${vault.name}`,
+      menuLabel: 'Filter files',
+      active: filterOpen,
+      ...(filterOpen ? { menuValue: 'On' } : {}),
+      onClick: () => setFilterOpen((v) => !v),
+    },
+    {
+      id: 'new-folder',
+      icon: 'folder',
+      title: 'New folder',
+      ariaLabel: `New folder in ${vault.name}`,
+      menuLabel: 'New folder',
+      onClick: () => treeRef.current?.openNewFolder(),
+    },
+    {
+      id: 'upload',
+      icon: 'upload',
+      title: 'Upload attachment',
+      ariaLabel: `Upload attachment to ${vault.name}`,
+      menuLabel: 'Upload attachment',
+      onClick: () => treeRef.current?.triggerUpload(),
+    },
+    {
+      id: 'new-dashboard',
+      icon: 'dashboard',
+      title: 'New dashboard',
+      ariaLabel: `New dashboard in ${vault.name}`,
+      menuLabel: 'New dashboard',
+      onClick: () => treeRef.current?.openNewDashboard(),
+    },
+    {
+      id: 'trash',
+      icon: 'trash',
+      title: 'Trash (restorable deleted files)',
+      ariaLabel: `Trash in ${vault.name}`,
+      menuLabel: 'Trash',
+      active: trashOpen,
+      ...(trashEntries.length > 0 ? { badge: trashEntries.length } : {}),
+      ...(trashEntries.length > 0
+        ? { menuValue: String(trashEntries.length) }
+        : trashOpen
+          ? { menuValue: 'Open' }
+          : {}),
+      onClick: () => setTrashOpen((v) => !v),
+    },
+  ];
+
+  const visibleFileActions = fileActions.slice(0, maxInlineActions);
+  const overflowFileActions = fileActions.slice(maxInlineActions);
+  const overflowHasActive = overflowFileActions.some((a) => a.active);
+  const overflowBadgeTotal = overflowFileActions.reduce((sum, a) => sum + (a.badge ?? 0), 0);
+
+  useLayoutEffect(() => {
+    const measureBar = (): void => {
+      const barEl = barRef.current;
+      const segEl = segmentedRef.current;
+      if (!barEl || !segEl) return;
+      const barWidth = barEl.clientWidth;
+      if (barWidth <= 0) return;
+      const nextCompact = barWidth < COMPACT_BAR_WIDTH_PX;
+      setCompactBar(nextCompact);
+      const total = fileActions.length;
+      const available = Math.max(0, barWidth - segEl.offsetWidth - BAR_GAP_PX);
+      if (available >= total * ACTION_SLOT_PX - 1) {
+        setMaxInlineActions(total);
+      } else {
+        const slotsBeforeOverflow = Math.floor((available - ACTION_SLOT_PX) / ACTION_SLOT_PX);
+        setMaxInlineActions(Math.max(0, Math.min(total - 1, slotsBeforeOverflow)));
+      }
+    };
+
+    measureBar();
+    const barEl = barRef.current;
+    if (!barEl || typeof ResizeObserver !== 'function') return undefined;
+    const ro = new ResizeObserver(measureBar);
+    ro.observe(barEl);
+    return () => ro.disconnect();
+  }, [tab, vaultTags.length, activeTag, compactBar, fileActions.length]);
+
+  useEffect(() => {
+    if (tab !== 'files' || overflowFileActions.length === 0) {
+      setActionsMenuPos(null);
+    }
+  }, [tab, overflowFileActions.length]);
+
   return (
     <div className="vault-sidebar-explorer" data-vault-id={vaultId}>
-      <div className="vault-sidebar-explorer-bar">
-        <div className="vault-sidebar-segmented" role="tablist" aria-label={`${vault.name} views`}>
+      <div
+        ref={barRef}
+        className={`vault-sidebar-explorer-bar${compactBar ? ' compact' : ''}`}
+      >
+        <div
+          ref={segmentedRef}
+          className="vault-sidebar-segmented"
+          role="tablist"
+          aria-label={`${vault.name} views`}
+        >
           <button
             type="button"
             role="tab"
@@ -435,8 +567,8 @@ export function VaultSidebarExplorer({
             className={`vault-sidebar-seg-btn${tab === 'files' ? ' active' : ''}`}
             onClick={() => setTab('files')}
           >
-            <Icon name="folder" size={12} />
-            <span>Files</span>
+            <Icon name="folder" size={12} className="vault-sidebar-seg-icon" />
+            <span className="vault-sidebar-seg-label">Files</span>
             {activeTag && (
               <span className="vault-sidebar-tag-dot" title={`Filtered by #${activeTag}`} />
             )}
@@ -452,7 +584,7 @@ export function VaultSidebarExplorer({
             }}
           >
             <span className="vault-sidebar-hash" aria-hidden="true">#</span>
-            <span>Tags</span>
+            <span className="vault-sidebar-seg-label">Tags</span>
             {vaultTags.length > 0 && <span className="vault-sidebar-seg-count">{vaultTags.length}</span>}
           </button>
         </div>
@@ -460,65 +592,64 @@ export function VaultSidebarExplorer({
         <div className="vault-sidebar-actions">
           {tab === 'files' ? (
             <>
-              <button
-                type="button"
-                className="vault-sidebar-icon-btn"
-                onClick={() => treeRef.current?.openNewNote()}
-                title="New note"
-                aria-label={`New note in ${vault.name}`}
-              >
-                <Icon name="plus" size={13} />
-              </button>
-              <button
-                type="button"
-                className="vault-sidebar-icon-btn"
-                onClick={() => treeRef.current?.openNewDashboard()}
-                title="New dashboard"
-                aria-label={`New dashboard in ${vault.name}`}
-              >
-                <Icon name="dashboard" size={13} />
-              </button>
-              <button
-                type="button"
-                className="vault-sidebar-icon-btn"
-                onClick={() => treeRef.current?.openNewFolder()}
-                title="New folder"
-                aria-label={`New folder in ${vault.name}`}
-              >
-                <Icon name="folder" size={13} />
-              </button>
-              <button
-                type="button"
-                className="vault-sidebar-icon-btn"
-                onClick={() => treeRef.current?.triggerUpload()}
-                title="Upload attachment"
-                aria-label={`Upload attachment to ${vault.name}`}
-              >
-                <Icon name="upload" size={13} />
-              </button>
-              <button
-                type="button"
-                className={`vault-sidebar-icon-btn${filterOpen ? ' active' : ''}`}
-                onClick={() => setFilterOpen((v) => !v)}
-                title="Filter files"
-                aria-label={`Filter files in ${vault.name}`}
-                aria-pressed={filterOpen}
-              >
-                <Icon name="search" size={13} />
-              </button>
-              <button
-                type="button"
-                className={`vault-sidebar-icon-btn${trashOpen ? ' active' : ''}`}
-                onClick={() => setTrashOpen((v) => !v)}
-                title="Trash (restorable deleted files)"
-                aria-label={`Trash in ${vault.name}`}
-                aria-pressed={trashOpen}
-              >
-                <Icon name="trash" size={13} />
-                {trashEntries.length > 0 && (
-                  <span className="vault-sidebar-badge">{trashEntries.length}</span>
-                )}
-              </button>
+              {visibleFileActions.map((action) => (
+                <button
+                  key={action.id}
+                  type="button"
+                  className={`vault-sidebar-icon-btn${action.active ? ' active' : ''}`}
+                  onClick={action.onClick}
+                  title={action.title}
+                  aria-label={action.ariaLabel}
+                  aria-pressed={action.active !== undefined ? action.active : undefined}
+                >
+                  <Icon name={action.icon} size={13} />
+                  {action.badge !== undefined && action.badge > 0 && (
+                    <span className="vault-sidebar-badge">{action.badge}</span>
+                  )}
+                </button>
+              ))}
+              {overflowFileActions.length > 0 && (
+                <button
+                  type="button"
+                  className={`vault-sidebar-icon-btn${overflowHasActive || actionsMenuPos ? ' active' : ''}`}
+                  onClick={(e) => {
+                    if (actionsMenuPos) {
+                      setActionsMenuPos(null);
+                      return;
+                    }
+                    const estimatedHeight = overflowFileActions.length * 36 + 12;
+                    setActionsMenuPos(positionFromTriggerElement(e.currentTarget, estimatedHeight, 188));
+                  }}
+                  title="More actions"
+                  aria-label={`More actions in ${vault.name}`}
+                  aria-haspopup="menu"
+                  aria-expanded={actionsMenuPos !== null}
+                >
+                  <Icon name="ellipsis" size={14} />
+                  {overflowBadgeTotal > 0 && (
+                    <span className="vault-sidebar-badge">{overflowBadgeTotal}</span>
+                  )}
+                </button>
+              )}
+              {actionsMenuPos && overflowFileActions.length > 0 && (
+                <PortalContextMenu
+                  pos={actionsMenuPos}
+                  onClose={() => setActionsMenuPos(null)}
+                  ariaLabel={`Actions for ${vault.name}`}
+                >
+                  {overflowFileActions.map((action) => (
+                    <MenuItem
+                      key={action.id}
+                      label={action.menuLabel}
+                      {...(action.menuValue !== undefined ? { value: action.menuValue } : {})}
+                      onClick={() => {
+                        setActionsMenuPos(null);
+                        action.onClick();
+                      }}
+                    />
+                  ))}
+                </PortalContextMenu>
+              )}
             </>
           ) : (
             <button

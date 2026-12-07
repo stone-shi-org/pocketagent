@@ -12,6 +12,11 @@ import {
   type VaultIconsResponse,
 } from '@pocketagent/protocol';
 import { ensureLucideLoaded, getLucideIconDataUrl, searchLucideIcons } from '../notes/lucide-icons.js';
+import {
+  ensureBundledPackLoaded,
+  getBundledIconDataUrl,
+  searchBundledIcons,
+} from '../notes/bundled-icons.js';
 import { VaultIcon } from './VaultIcon.js';
 import { VaultQuickSwitcher } from './VaultQuickSwitcher.js';
 import { VaultBacklinksPanel } from './VaultBacklinksPanel.js';
@@ -257,5 +262,40 @@ describe('VaultIcon safe rendering & UI integration (PA-205)', () => {
     );
     expect(backlinksHtml).toContain('data-vault-icon-kind="emoji"');
     expect(backlinksHtml).toContain('🚀');
+  });
+
+  it('renders Phosphor, Remix, and Simple Icons collections via CSS mask-image with zero inline SVG', async () => {
+    await Promise.all([
+      ensureBundledPackLoaded('phosphor'),
+      ensureBundledPackLoaded('remix'),
+      ensureBundledPackLoaded('simple'),
+    ]);
+
+    expect(getBundledIconDataUrl('phosphor', 'PhRocketLaunchDuotone')).toMatch(
+      /^data:image\/svg\+xml;base64,/,
+    );
+    expect(getBundledIconDataUrl('remix', 'RiHome4Line')).toMatch(/^data:image\/svg\+xml;base64,/);
+    expect(getBundledIconDataUrl('simple', 'SiGithub')).toMatch(/^data:image\/svg\+xml;base64,/);
+
+    expect(searchBundledIcons('phosphor', 'rocket', 10).some((i) => i.iconId === 'PhRocketLaunchDuotone')).toBe(true);
+    expect(searchBundledIcons('remix', 'home', 10).some((i) => i.iconId === 'RiHome4Line')).toBe(true);
+    expect(searchBundledIcons('simple', 'github', 10).some((i) => i.iconId === 'SiGithub')).toBe(true);
+
+    const phHtml = renderToStaticMarkup(
+      <VaultIcon iconId="PhRocketLaunchDuotone" color="#6366f1" size={16} />,
+    );
+    expect(phHtml).toContain('data-vault-icon-kind="phosphor"');
+    expect(phHtml).toContain('vault-icon--mask');
+    expect(phHtml).not.toContain('<svg');
+
+    const riHtml = renderToStaticMarkup(<VaultIcon iconId="RiHome4Line" size={16} />);
+    expect(riHtml).toContain('data-vault-icon-kind="remix"');
+    expect(riHtml).toContain('vault-icon--mask');
+    expect(riHtml).not.toContain('<svg');
+
+    const siHtml = renderToStaticMarkup(<VaultIcon iconId="SiGithub" size={16} />);
+    expect(siHtml).toContain('data-vault-icon-kind="simple"');
+    expect(siHtml).toContain('vault-icon--mask');
+    expect(siHtml).not.toContain('<svg');
   });
 });

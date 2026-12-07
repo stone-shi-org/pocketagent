@@ -7,10 +7,12 @@
  */
 
 export const DEFAULT_SIDEBAR_WIDTH = 312;
-export const MIN_SIDEBAR_WIDTH = 200;
+export const MIN_SIDEBAR_WIDTH = 176;
 export const MAX_SIDEBAR_WIDTH = 600;
+/** Width at or below which the docked sidebar switches to tighter horizontal margins. */
+export const COMPACT_SIDEBAR_THRESHOLD = 248;
 /** Dragging the sidebar resizer narrower than this collapses into the floating panel (PA-219). */
-export const SIDEBAR_COLLAPSE_THRESHOLD = 120;
+export const SIDEBAR_COLLAPSE_THRESHOLD = 152;
 
 const KEY = 'pocketagent:desktop-sidebar-width';
 const COLLAPSED_KEY = 'pocketagent:desktop-sidebar-collapsed';
@@ -22,6 +24,10 @@ export function clampSidebarWidth(width: number): number {
 
 export function shouldCollapseSidebarOnDrag(draggedWidth: number): boolean {
   return Number.isFinite(draggedWidth) && draggedWidth < SIDEBAR_COLLAPSE_THRESHOLD;
+}
+
+export function isCompactSidebarWidth(width: number): boolean {
+  return Number.isFinite(width) && width <= COMPACT_SIDEBAR_THRESHOLD;
 }
 
 export function getSidebarWidthPref(): number {

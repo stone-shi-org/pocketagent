@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { unzipSync } from 'fflate';
 import {
+  BUNDLED_ICON_PREFIX_MAP,
   createIconPackPrefix,
   CUSTOM_ICON_NAME_RE,
   CUSTOM_ICON_PREFIX,
@@ -832,9 +833,10 @@ export class NotesIconService {
     }
 
     const split = splitIconizeName(iconId);
-    if (split && split.prefix === 'Li') {
-      // Built-in Lucide icon set (resolved on the client from bundled `@iconify-json/lucide`).
-      return { icon: iconId, color, source, kind: 'lucide', pack: 'lucide-icons' };
+    const bundled = split ? BUNDLED_ICON_PREFIX_MAP[split.prefix.toLowerCase()] : undefined;
+    if (bundled) {
+      // Built-in bundled icon set (resolved on the client from lazy-loaded `@iconify-json/*`).
+      return { icon: iconId, color, source, kind: bundled.kind, pack: bundled.pack };
     }
 
     // Missing icon pack (e.g. vault clone lacks downloaded Simple Icons pack) -> graceful fallback.

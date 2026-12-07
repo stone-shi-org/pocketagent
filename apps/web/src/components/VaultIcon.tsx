@@ -1,16 +1,18 @@
 import { useEffect, useState } from 'react';
 import {
+  BUNDLED_ICON_PREFIX_MAP,
   isEmojiIcon,
   normalizeIconColor,
   splitIconizeName,
+  type BundledIconKind,
   type ResolvedVaultIcon,
 } from '@pocketagent/protocol';
 import {
-  ensureLucideLoaded,
-  getLucideIconDataUrl,
-  isLucideLoaded,
-  subscribeLucideLoaded,
-} from '../notes/lucide-icons.js';
+  ensureBundledPackLoaded,
+  getBundledIconDataUrl,
+  isBundledPackLoaded,
+  subscribeBundledPackLoaded,
+} from '../notes/bundled-icons.js';
 import { Icon, type IconName } from './Icon.js';
 
 export type VaultSvgMap = Readonly<Record<string, { dataUrl: string; isMulticolor: boolean }>>;
@@ -71,17 +73,26 @@ export function VaultIcon({
     if (isEmojiIcon(effectiveId)) return 'emoji';
     if (svgs && effectiveId in svgs) return 'pack';
     const split = splitIconizeName(effectiveId);
-    if (split && split.prefix.toLowerCase() === 'li') return 'lucide';
+    const bundled = split ? BUNDLED_ICON_PREFIX_MAP[split.prefix.toLowerCase()] : undefined;
+    if (bundled) return bundled.kind;
     return 'missing';
   })();
 
-  const needsLucide = inferredKind === 'lucide' && !isLucideLoaded();
+  const bundledKind: BundledIconKind | null =
+    inferredKind === 'lucide' ||
+    inferredKind === 'phosphor' ||
+    inferredKind === 'remix' ||
+    inferredKind === 'simple'
+      ? inferredKind
+      : null;
+
+  const needsBundledLoad = bundledKind !== null && !isBundledPackLoaded(bundledKind);
   useEffect(() => {
-    if (!needsLucide) return;
-    const unsub = subscribeLucideLoaded(() => setLucideReadyTick((t) => t + 1));
-    void ensureLucideLoaded();
+    if (!bundledKind || !needsBundledLoad) return;
+    const unsub = subscribeBundledPackLoaded(bundledKind, () => setLucideReadyTick((t) => t + 1));
+    void ensureBundledPackLoaded(bundledKind);
     return unsub;
-  }, [needsLucide]);
+  }, [bundledKind, needsBundledLoad]);
 
   const cls = className ? `vault-icon ${className}` : 'vault-icon';
 
@@ -108,8 +119,8 @@ export function VaultIcon({
     );
   }
 
-  if (inferredKind === 'lucide') {
-    const dataUrl = getLucideIconDataUrl(effectiveId);
+  if (bundledKind) {
+    const dataUrl = getBundledIconDataUrl(bundledKind, effectiveId);
     if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/svg+xml;')) {
       return (
         <span
@@ -123,12 +134,12 @@ export function VaultIcon({
           }}
           aria-hidden="true"
           title={title}
-          data-vault-icon-kind="lucide"
+          data-vault-icon-kind={bundledKind}
           data-vault-icon-id={effectiveId}
         />
       );
     }
-    // Still loading or unknown Lucide icon name -> quiet generic fallback.
+    // Still loading or unknown icon name -> quiet generic fallback.
     return <Icon name={fallback} size={size} className={className} />;
   }
 

@@ -58,5 +58,8 @@ describe('NotesSection (PA-219)', () => {
     expect(html).toContain('Personal Notes');
     expect(html).toContain('class="notes-vault-caret-btn"');
     expect(html).toContain('aria-label="Collapse Personal Notes files"');
+    expect(html).toContain('aria-label="More actions in Personal Notes"');
+    expect(html).toContain('class="vault-sidebar-seg-label">Files</span>');
+    expect(html).toContain('class="vault-sidebar-seg-label">Tags</span>');
   });
 });

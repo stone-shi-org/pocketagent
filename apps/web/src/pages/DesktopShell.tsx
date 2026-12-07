@@ -102,6 +102,7 @@ import {
   getSidebarWidthPref,
   setSidebarWidthPref,
   getSidebarCollapsedPref,
+  isCompactSidebarWidth,
   setSidebarCollapsedPref,
   shouldCollapseSidebarOnDrag,
 } from '../agent/sidebar-width-pref.js';
@@ -1050,7 +1051,7 @@ export function DesktopShell({
       )}
       {showSidebar && (
       <aside
-        className={`sidebar${isDrawerSidebar ? ' sidebar--drawer' : ''}${snapCollapsePreview ? ' will-collapse' : ''}`}
+        className={`sidebar${isDrawerSidebar ? ' sidebar--drawer' : ''}${isDockedSidebar && isCompactSidebarWidth(sidebarWidth) ? ' sidebar--compact' : ''}${snapCollapsePreview ? ' will-collapse' : ''}`}
       >
         {isDockedSidebar && (
           <div
