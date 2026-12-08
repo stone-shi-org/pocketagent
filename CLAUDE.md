@@ -443,7 +443,7 @@ Chosen per session; both live behind one session abstraction in `sessions/manage
 `normalize.ts` is a pure function and returns `[]` for unknown message types; that is where
 SDK upgrades should land first.
 
-**PocketAgent-handled ("local") slash commands on structured sessions (PA-232, PA-233, PA-234, PA-235).** Headless/RPC
+**PocketAgent-handled ("local") slash commands on structured sessions (PA-232, PA-233, PA-234, PA-235, PA-236).** Headless/RPC
 modes omit or refuse many interactive CLI slash commands, while PocketAgent can answer them
 directly (via browser UI such as `/artifact`, `/resume`, `/export`, `/add-dir`, or via a server-side
 SDK/RPC call returning `command_output`). Shared descriptors, merge/dedupe rules (agent's own entry
@@ -497,6 +497,22 @@ picker), and `/share`'s publication-disclosure confirmation dialog. Custom comma
 keep routing through `POST /session/:id/command` (`POST /api/session/:id/command` on v2), `OpencodeSession.prompt()`
 also guards built-ins defensively so `/undo` never reaches the model as chat text, and TUI-only commands
 (`/themes`, `/editor`, `/connect`, `/details`, `/exit`) live in `TERMINAL_ONLY_COMMANDS_BY_AGENT.opencode`.
+For pi (PA-236, verified live in isolated temp dirs against `pi` v1.8.0 RPC with no paid model turns),
+`apps/server/src/sessions/pi-local-commands.ts` and `PiSession` expose RPC-backed built-ins omitted
+from `get_commands` (which returns extension commands, prompt templates, and skills only): `/model`
+(`set_model` + `AgentPane`'s existing model picker), `/thinking` (`get_available_thinking_levels` +
+`set_thinking_level` + `get_state` readback so silent clamping on non-reasoning models is reported
+honestly), `/compact` (`compact` with optional `customInstructions`), `/new` (starts a new PocketAgent
+pi session in `AgentPane`; `new_session` RPC + `session_started` persistence on server/raw WS),
+`/session` and `/stats` (`get_state` / `get_session_stats`), `/export` (`export_html` written into
+`<cwd>/.pocketagent/attachments/` via `POST /api/sessions/:id/export` and downloaded via
+`GET /api/sessions/:id/attachments/file` with `Content-Disposition: attachment`, `ARTIFACT_CSP`, and
+symlink-safe containment), and `/copy` (last assistant text via `apps/web/src/agent/clipboard.ts` in
+the browser, `get_last_assistant_text` RPC on server). `LocalCommandRegistry.tryIntercept` and
+`PiSession.prompt()` also guard built-ins and `TERMINAL_ONLY_COMMANDS_BY_AGENT.pi` (`/settings`,
+`/hotkeys`, `/theme`, `/login`, `/logout`, `/scoped-models`, `/tree`, `/reload`, `/changelog`, `/quit`)
+defensively so none of them ever reach the model as plain text while `get_commands` entries (`/llama`,
+`/mcp`, skills) continue routing through `prompt`.
 
 **A transport is not a provider.** A *custom Claude provider*
 (`agents/claude-provider.ts`, PA-19; user-managed since PA-28) is the *same* `claude` binary on

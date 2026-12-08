@@ -522,4 +522,143 @@ describe('PA-232 browser LocalCommandRegistry', () => {
       });
     }
   });
+
+  it('registers PA-236 pi RPC-backed local commands (/model, /thinking, /compact, /new, /session, /stats, /export, /copy) and terminal-only entries', () => {
+    const registry = createDefaultLocalCommandRegistry();
+    const openModelPicker = vi.fn(() => true);
+    const startNewSession = vi.fn(() => true);
+    const exportPiHtml = vi.fn(() => true);
+    const copyLastReply = vi.fn(() => true);
+    const sendLocalCommand = vi.fn(() => true);
+    const notify = vi.fn();
+
+    const ctx = makeContext({
+      agentId: 'pi',
+      sessionAlive: true,
+      openModelPicker,
+      startNewSession,
+      exportPiHtml,
+      copyLastReply,
+      sendLocalCommand,
+      notify,
+    });
+
+    // Browser UI commands: /model (/models), /new, /export, /copy
+    expect(registry.tryIntercept('/model sonnet', 'pi', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'model',
+      execution: 'browser',
+    });
+    expect(openModelPicker).toHaveBeenCalledWith('sonnet');
+
+    expect(registry.tryIntercept('/models', 'pi', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'model',
+      execution: 'browser',
+    });
+    expect(openModelPicker).toHaveBeenCalledWith('');
+
+    expect(registry.tryIntercept('/new refactor', 'pi', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'new',
+      execution: 'browser',
+    });
+    expect(startNewSession).toHaveBeenCalledWith('refactor');
+
+    expect(registry.tryIntercept('/export report', 'pi', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'export',
+      execution: 'browser',
+    });
+    expect(exportPiHtml).toHaveBeenCalledWith('report');
+
+    expect(registry.tryIntercept('/copy', 'pi', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'copy',
+      execution: 'browser',
+    });
+    expect(copyLastReply).toHaveBeenCalledTimes(1);
+
+    // Server-backed RPC commands route directly over WS local_command
+    for (const [input, expectedName, expectedArgs] of [
+      ['/thinking high', 'thinking', 'high'],
+      ['/thinking', 'thinking', ''],
+      ['/compact focus on api', 'compact', 'focus on api'],
+      ['/session', 'session', ''],
+      ['/stats', 'stats', ''],
+    ] as const) {
+      sendLocalCommand.mockClear();
+      expect(registry.tryIntercept(input, 'pi', ctx)).toEqual({
+        handled: true,
+        accepted: true,
+        command: expectedName,
+        execution: 'server',
+      });
+      expect(sendLocalCommand).toHaveBeenCalledWith(expectedName, expectedArgs);
+    }
+
+    // Stopped pi session blocks live-only commands without waking or sending plain text
+    sendLocalCommand.mockClear();
+    notify.mockClear();
+    expect(registry.tryIntercept('/export', 'pi', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: false,
+      command: 'export',
+      execution: 'browser',
+    });
+    expect(notify).toHaveBeenCalledWith('Start or resume the session before running /export.');
+
+    // Typing terminal-only commands (/settings, /hotkeys, /theme) is blocked and never sent as chat text
+    for (const termCmd of ['/settings', '/hotkeys', '/theme']) {
+      notify.mockClear();
+      sendLocalCommand.mockClear();
+      const res = registry.tryIntercept(termCmd, 'pi', ctx);
+      expect(res).toMatchObject({
+        handled: true,
+        accepted: false,
+        execution: 'browser',
+      });
+      expect(notify).toHaveBeenCalled();
+      expect(sendLocalCommand).not.toHaveBeenCalled();
+    }
+
+    // Extension/skill commands from pi's `get_commands` (/llama, /mcp, /skill:foo) pass through
+    expect(registry.tryIntercept('/llama list', 'pi', ctx)).toEqual({ handled: false });
+    expect(registry.tryIntercept('/mcp status', 'pi', ctx)).toEqual({ handled: false });
+    expect(registry.tryIntercept('/skill:brave-search test', 'pi', ctx)).toEqual({ handled: false });
+
+    // pi commands do not leak to other agents
+    expect(registry.tryIntercept('/thinking high', 'claude', makeContext({ agentId: 'claude' }))).toEqual({
+      handled: false,
+    });
+
+    // Merged list exposes all RPC-backed built-ins, preserves extension commands, and appends terminal-only entries
+    const merged = registry.mergeCommands(
+      [
+        { name: 'llama', description: 'Manage llama.cpp router models', argumentHint: '', aliases: [], source: 'plugin' },
+        { name: 'mcp', description: 'Manage MCP servers', argumentHint: '', aliases: [], source: 'plugin' },
+      ],
+      'pi',
+      ctx,
+    );
+    for (const builtin of ['model', 'thinking', 'compact', 'new', 'session', 'stats', 'export', 'copy']) {
+      expect(merged.find((c) => c.name === builtin)).toMatchObject({
+        name: builtin,
+        source: 'pocketagent',
+      });
+    }
+    expect(merged.find((c) => c.name === 'llama')?.source).toBe('plugin');
+    expect(merged.find((c) => c.name === 'mcp')?.source).toBe('plugin');
+    for (const termOnly of ['settings', 'hotkeys', 'theme']) {
+      expect(merged.find((c) => c.name === termOnly)).toMatchObject({
+        name: termOnly,
+        availability: 'terminal-only',
+      });
+    }
+  });
 });

@@ -3,6 +3,7 @@ import {
   CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
+  PI_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   TERMINAL_ONLY_COMMANDS_BY_AGENT,
   canonicalSlashCommandAgent,
   localCommandAppliesToAgent,
@@ -60,6 +61,10 @@ export interface AgentLocalCommandContext {
   readonly openMentionPicker?: (query: string) => boolean | void;
   /** PA-233/PA-234: download the current conversation transcript as Markdown for `/export`. */
   readonly exportTranscript?: (filenameArg: string) => boolean;
+  /** PA-236: export a live pi session via `export_html` into `.pocketagent/attachments/` and download it. */
+  readonly exportPiHtml?: (filenameArg: string) => boolean | Promise<boolean>;
+  /** PA-236: copy the last assistant reply to the clipboard for `/copy`. */
+  readonly copyLastReply?: () => boolean | Promise<boolean>;
   /** PA-233: validate a directory and offer "restart with this directory" for `/add-dir`. */
   readonly requestAddDir?: (dirArg: string) => boolean | Promise<boolean>;
   /** Dispatch a server-side local command over WS (`type: 'local_command'`). */
@@ -279,7 +284,25 @@ export class LocalCommandRegistry<TContext extends AgentLocalCommandContext = Ag
     ctx: TContext,
   ): LocalCommandInterceptResult {
     const matched = this.match(text, agentId, ctx);
-    if (!matched) return { handled: false };
+    if (!matched) {
+      if (!ctx.hasAttachments) {
+        const parsed = parseSlashCommandInvocation(text);
+        if (parsed) {
+          const termOnly = this.matchTerminalOnly(parsed.name, agentId, ctx);
+          if (termOnly) {
+            const reason = termOnly.reason ? ` (${termOnly.reason})` : '';
+            ctx.notify?.(`/${termOnly.name} is only available in interactive terminal mode${reason}.`);
+            return {
+              handled: true,
+              accepted: false,
+              command: termOnly.name,
+              execution: 'browser',
+            };
+          }
+        }
+      }
+      return { handled: false };
+    }
 
     if (matched.kind === 'registered' && matched.command.execution === 'browser') {
       const cmd = matched.command;
@@ -326,6 +349,28 @@ export class LocalCommandRegistry<TContext extends AgentLocalCommandContext = Ag
     }
     const sent = ctx.sendLocalCommand(canonicalName, matched.args);
     return { handled: true, accepted: sent, command: canonicalName, execution: 'server' };
+  }
+
+  private matchTerminalOnly(
+    tokenLower: string,
+    agentId: string | null | undefined,
+    ctx: TContext,
+  ): { readonly name: string; readonly reason?: string } | null {
+    const advertised = ctx.effectiveCommands;
+    if (advertised && advertised.length > 0) {
+      const found = advertised.find((cmd) => matchesNameOrAlias(cmd, tokenLower));
+      if (found) {
+        if (found.availability === 'terminal-only') {
+          return { name: found.name, reason: found.availabilityReason };
+        }
+        return null;
+      }
+    }
+    const tableEntry = this.getTerminalOnly(agentId).find((cmd) =>
+      matchesNameOrAlias(cmd, tokenLower),
+    );
+    if (!tableEntry) return null;
+    return { name: tableEntry.name, reason: tableEntry.reason };
   }
 }
 
@@ -581,6 +626,89 @@ export const OPENCODE_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefini
   })),
 ];
 
+function piDescriptorFor(name: string): LocalSlashCommandDescriptor {
+  const found = PI_LOCAL_SLASH_COMMAND_DESCRIPTORS.find((d) => d.name === name);
+  if (!found) {
+    throw new Error(`Missing PI_LOCAL_SLASH_COMMAND_DESCRIPTORS entry for "${name}"`);
+  }
+  return found;
+}
+
+/**
+ * PA-236: pi RPC-backed local slash commands registered in the browser.
+ *
+ * - `/model` (`/models`) opens PocketAgent's model picker (or switches directly
+ *   via `set_model` on an exact match).
+ * - `/new` starts a brand-new PocketAgent pi session in the same workspace
+ *   (`startNewSession`).
+ * - `/export` triggers pi's `export_html` RPC via `POST /api/sessions/:id/export`
+ *   (writing into `<cwd>/.pocketagent/attachments/`) and offers the HTML file
+ *   for download.
+ * - `/copy` copies the last assistant reply using PocketAgent's clipboard helper.
+ * - `/thinking`, `/compact`, `/session`, and `/stats` route directly over WS
+ *   `local_command` so they never reach the model as plain text.
+ */
+export const PI_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefinition<AgentLocalCommandContext>[] = [
+  {
+    ...piDescriptorFor('model'),
+    execution: 'browser',
+    allowWhenStopped: false,
+    run: (args, ctx) => {
+      if (ctx.openModelPicker) {
+        return ctx.openModelPicker(args);
+      }
+      return ctx.sendLocalCommand('model', args);
+    },
+  },
+  {
+    ...piDescriptorFor('new'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (ctx.startNewSession) {
+        return ctx.startNewSession(args);
+      }
+      if (ctx.sessionAlive && !ctx.bootResuming) {
+        return ctx.sendLocalCommand('new', args);
+      }
+      ctx.notify?.('Starting a new session is not available in this view.');
+      return false;
+    },
+  },
+  {
+    ...piDescriptorFor('export'),
+    execution: 'browser',
+    allowWhenStopped: false,
+    run: (args, ctx) => {
+      if (ctx.exportPiHtml) {
+        return ctx.exportPiHtml(args);
+      }
+      return ctx.sendLocalCommand('export', args);
+    },
+  },
+  {
+    ...piDescriptorFor('copy'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (ctx.copyLastReply) {
+        return ctx.copyLastReply();
+      }
+      if (ctx.sessionAlive && !ctx.bootResuming) {
+        return ctx.sendLocalCommand('copy', args);
+      }
+      ctx.notify?.('Copy to clipboard is not available in this view.');
+      return false;
+    },
+  },
+  ...PI_LOCAL_SLASH_COMMAND_DESCRIPTORS.filter((d) => d.execution === 'server').map<
+    BrowserLocalCommandDefinition<AgentLocalCommandContext>
+  >((descriptor) => ({
+    ...descriptor,
+    execution: 'server',
+  })),
+];
+
 export function createDefaultLocalCommandRegistry(): LocalCommandRegistry<AgentLocalCommandContext> {
   return new LocalCommandRegistry<AgentLocalCommandContext>({
     commands: [
@@ -588,6 +716,7 @@ export function createDefaultLocalCommandRegistry(): LocalCommandRegistry<AgentL
       ...CLAUDE_BROWSER_LOCAL_COMMANDS,
       ...CODEX_BROWSER_LOCAL_COMMANDS,
       ...OPENCODE_BROWSER_LOCAL_COMMANDS,
+      ...PI_BROWSER_LOCAL_COMMANDS,
     ],
   });
 }

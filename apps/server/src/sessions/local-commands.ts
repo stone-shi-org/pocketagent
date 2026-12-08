@@ -18,6 +18,7 @@ import type { UsageService } from '../usage/index.js';
 import { CLAUDE_SERVER_LOCAL_COMMANDS } from './claude-local-commands.js';
 import { CODEX_SERVER_LOCAL_COMMANDS } from './codex-local-commands.js';
 import { OPENCODE_SERVER_LOCAL_COMMANDS } from './opencode-local-commands.js';
+import { PI_SERVER_LOCAL_COMMANDS } from './pi-local-commands.js';
 
 /**
  * Shared Markdown formatter for `/help [filter]` across structured agents
@@ -230,6 +231,9 @@ export class ServerLocalCommandRegistry {
         this.register(cmd);
       }
       for (const cmd of OPENCODE_SERVER_LOCAL_COMMANDS) {
+        this.register(cmd);
+      }
+      for (const cmd of PI_SERVER_LOCAL_COMMANDS) {
         this.register(cmd);
       }
     }

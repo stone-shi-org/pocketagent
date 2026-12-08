@@ -349,6 +349,39 @@ export function saveAttachmentToWorkspace(cwd: string, image: PromptImage): stri
   ).relPath;
 }
 
+/**
+ * PA-236: Prepare a unique, symlink-safe `.html` export destination inside a
+ * session's `<cwd>/.pocketagent/attachments/` directory (ensuring
+ * `.pocketagent/.gitignore` is in place so exports never dirty `git status`).
+ *
+ * Used by `PiSession.exportHtml`, where `pi`'s `export_html` RPC writes the
+ * HTML file itself to `outputPath`.
+ */
+export function prepareSessionExportPath(
+  cwd: string,
+  filenameArg = '',
+  now = new Date(),
+): { absPath: string; relPath: string; filename: string; realDir: string } {
+  const { realRoot, realDir } = prepareLandingDir(sessionLandingTarget(cwd));
+  const raw = filenameArg.trim().replace(/^['"]|['"]$/g, '');
+  const baseSafe = raw ? sanitizeAttachmentName(raw) : 'pi-export.html';
+  const ext = path.extname(baseSafe).toLowerCase();
+  const safeHtmlName =
+    ext === '.html'
+      ? baseSafe
+      : `${ext ? baseSafe.slice(0, -ext.length) : baseSafe}.html`;
+
+  for (let attempt = 0; attempt < MAX_NAME_ATTEMPTS; attempt++) {
+    const filename = uniqueAttachmentName(safeHtmlName, now);
+    const absPath = path.join(realDir, filename);
+    if (!fs.existsSync(absPath)) {
+      const relPath = path.relative(realRoot, absPath).split(path.sep).join('/');
+      return { absPath, relPath, filename, realDir };
+    }
+  }
+  throw new AttachmentError('Could not find a free filename for the HTML export.', 'invalid');
+}
+
 // ---- Staging -----------------------------------------------------------------
 
 export interface StagedAttachment {

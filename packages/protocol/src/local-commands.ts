@@ -378,6 +378,82 @@ export const OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashComman
 ];
 
 /**
+ * PA-236: PocketAgent-handled RPC-backed built-in slash commands for pi (`pi`).
+ *
+ * `pi --mode rpc`'s `get_commands` RPC returns extension commands, prompt
+ * templates, and skills only (omitting built-in TUI commands, which pi's docs
+ * explicitly state do not execute when sent via `prompt`). Backing these
+ * through pi's own RPC methods (`set_model`, `set_thinking_level`, `compact`,
+ * `new_session`, `get_state`, `get_session_stats`, `export_html`,
+ * `get_last_assistant_text`) and PocketAgent's UI pickers/clipboard/session
+ * actions exposes them in the `/` picker and ensures they never reach the
+ * model as plain text.
+ */
+export const PI_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescriptor[] = [
+  {
+    name: 'model',
+    aliases: ['models'],
+    description: 'Open the model picker or switch models (set_model)',
+    argumentHint: '[provider/model]',
+    agents: ['pi'],
+    execution: 'browser',
+    allowWhenStopped: false,
+  },
+  {
+    name: 'thinking',
+    description: 'View or set the model thinking level (set_thinking_level)',
+    argumentHint: '[off|minimal|low|medium|high|xhigh|max]',
+    agents: ['pi'],
+    execution: 'server',
+  },
+  {
+    name: 'compact',
+    description: 'Compact conversation context to reduce token usage',
+    argumentHint: '[instructions]',
+    agents: ['pi'],
+    execution: 'server',
+  },
+  {
+    name: 'new',
+    description: 'Start a new pi session in this workspace',
+    argumentHint: '[title]',
+    agents: ['pi'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'session',
+    description: 'Show current pi session state and statistics',
+    argumentHint: '',
+    agents: ['pi'],
+    execution: 'server',
+  },
+  {
+    name: 'stats',
+    description: 'Show pi session token usage, cost, and context stats',
+    argumentHint: '',
+    agents: ['pi'],
+    execution: 'server',
+  },
+  {
+    name: 'export',
+    description: 'Export session transcript as HTML and download it',
+    argumentHint: '[filename]',
+    agents: ['pi'],
+    execution: 'browser',
+    allowWhenStopped: false,
+  },
+  {
+    name: 'copy',
+    description: 'Copy the last assistant reply to the clipboard',
+    argumentHint: '',
+    agents: ['pi'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+];
+
+/**
  * Cross-agent catalog of PocketAgent-handled local command descriptors known
  * to `@pocketagent/protocol`. Used by `isNoContextSlashCommand` so passive
  * note context is never appended to local commands even when `advertisedCommands`
@@ -391,6 +467,7 @@ export const KNOWN_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDe
   ...CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   ...CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   ...OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
+  ...PI_LOCAL_SLASH_COMMAND_DESCRIPTORS,
 ];
 
 const KNOWN_LOCAL_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
@@ -670,6 +747,66 @@ export const OPENCODE_TERMINAL_ONLY_COMMANDS: readonly TerminalOnlySlashCommand[
 ];
 
 /**
+ * PA-236: pi interactive TUI slash commands (verified against pi v1.8.0
+ * `docs/slash-commands.md` and `docs/rpc-commands.md`) that only exist in
+ * interactive terminal mode and cannot run over `pi --mode rpc`.
+ */
+export const PI_TERMINAL_ONLY_COMMANDS: readonly TerminalOnlySlashCommand[] = [
+  {
+    name: 'settings',
+    description: 'Open pi interactive settings menu',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'hotkeys',
+    description: 'Show active pi keyboard shortcuts',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'theme',
+    aliases: ['themes'],
+    description: 'Change pi color theme',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'login',
+    description: 'Add provider authentication',
+    reason: 'Requires interactive terminal login',
+  },
+  {
+    name: 'logout',
+    description: 'Remove provider authentication',
+    reason: 'Requires interactive terminal',
+  },
+  {
+    name: 'scoped-models',
+    description: 'Configure models used by interactive cycling',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'tree',
+    description: 'Navigate the interactive session tree',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'reload',
+    description: 'Reload keybindings, extensions, skills, templates, and themes',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'changelog',
+    description: 'Show pi changelog entries',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'quit',
+    aliases: ['exit'],
+    description: 'Quit pi',
+    reason: 'Use PocketAgent Stop to end a structured session',
+  },
+];
+
+/**
  * Per-agent table of CLI slash commands that only work in the interactive
  * terminal transport, feeding `SlashCommandInfo.availability = 'terminal-only'`
  * (PA-230, PA-232).
@@ -684,7 +821,7 @@ export const TERMINAL_ONLY_COMMANDS_BY_AGENT: Readonly<
   agy: [],
   codex: CODEX_TERMINAL_ONLY_COMMANDS,
   opencode: OPENCODE_TERMINAL_ONLY_COMMANDS,
-  pi: [],
+  pi: PI_TERMINAL_ONLY_COMMANDS,
 };
 
 /**

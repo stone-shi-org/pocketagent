@@ -15,18 +15,23 @@ import {
   type ContinueQueuedPromptResponse,
   type ModelInfo,
 } from '@pocketagent/protocol';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { browseDirectory, discoverFolders } from '../discover/index.js';
 import { SessionError, type StructuredLikeSession } from '../sessions/manager.js';
+import { PiSession } from '../sessions/pi-session.js';
 import { CronServiceError } from '../cron/index.js';
 import { readSessionHistory } from '../sessions/history.js';
 import {
   listSessionArtifacts,
   resolveSessionArtifactFile,
 } from '../sessions/session-artifacts.js';
-import { resolveSessionImagePath } from '../sessions/session-files.js';
+import {
+  resolveSessionAttachmentDownload,
+  resolveSessionImagePath,
+} from '../sessions/session-files.js';
 import { ARTIFACT_CSP } from '../security-headers.js';
 import { WorkspaceError } from '../workspaces/index.js';
 import {
@@ -875,6 +880,109 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         download: request.query.download,
         cwd: info.cwd,
         agyArtifactDir,
+      });
+    },
+  );
+
+  /**
+   * PA-236: Download an exported HTML transcript from a session's
+   * `.pocketagent/attachments/` directory. Always served with
+   * `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and
+   * `ARTIFACT_CSP` so exported HTML can never run script on PocketAgent's origin.
+   */
+  app.get<{ Params: { id: string }; Querystring: { name?: string } }>(
+    '/api/sessions/:id/attachments/file',
+    async (request, reply) => {
+      const info = sessions.find(request.params.id);
+      if (!info) {
+        return reply
+          .code(404)
+          .send({ error: { code: 'not_found', message: 'No such session.' } });
+      }
+      if (!request.query.name) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Missing required name query parameter.' },
+        });
+      }
+      const resolved = await resolveSessionAttachmentDownload({
+        cwd: info.cwd,
+        filename: request.query.name,
+      });
+      if (!resolved.ok) {
+        return reply
+          .code(resolved.status)
+          .send({ error: { code: resolved.code, message: resolved.message } });
+      }
+      reply.header('Content-Type', resolved.mimeType);
+      reply.header('Content-Length', resolved.size);
+      reply.header(
+        'Content-Disposition',
+        `attachment; filename="${encodeURIComponent(resolved.filename)}"`,
+      );
+      reply.header('Content-Security-Policy', ARTIFACT_CSP);
+      reply.header('X-Content-Type-Options', 'nosniff');
+      return reply.send(fs.createReadStream(resolved.filePath));
+    },
+  );
+
+  /**
+   * PA-236: Export a live pi session via its `export_html` RPC into
+   * `<cwd>/.pocketagent/attachments/`, emitting a `command_output` record into
+   * the session stream and returning metadata for immediate browser download.
+   */
+  app.post<{ Params: { id: string }; Body: { filename?: unknown } }>(
+    '/api/sessions/:id/export',
+    async (request, reply) => {
+      const live = sessions.get(request.params.id);
+      if (!live) {
+        const persisted = sessions.find(request.params.id);
+        if (!persisted) {
+          return reply
+            .code(404)
+            .send({ error: { code: 'not_found', message: 'No such session.' } });
+        }
+        return reply.code(409).send({
+          error: {
+            code: 'session_not_running',
+            message: 'Start or resume the pi session before exporting HTML.',
+          },
+        });
+      }
+      if (!(live instanceof PiSession)) {
+        return reply.code(400).send({
+          error: {
+            code: 'unsupported_agent',
+            message: 'Server-side HTML export is only supported for live pi sessions.',
+          },
+        });
+      }
+      const filenameArg =
+        request.body &&
+        typeof request.body === 'object' &&
+        typeof (request.body as { filename?: unknown }).filename === 'string'
+          ? (request.body as { filename: string }).filename
+          : '';
+      const result = await live.exportHtml(filenameArg);
+      if (!result.ok) {
+        return reply.code(400).send({
+          error: { code: 'export_failed', message: result.error },
+        });
+      }
+      const sizeLabel =
+        result.size < 1024
+          ? `${result.size} B`
+          : result.size < 1024 * 1024
+            ? `${(result.size / 1024).toFixed(1)} KB`
+            : `${(result.size / (1024 * 1024)).toFixed(2)} MB`;
+      live.emitLocalEvent({
+        kind: 'command_output',
+        id: `lcmd_${crypto.randomBytes(6).toString('hex')}`,
+        text: `Exported HTML transcript to \`${result.relPath}\` (${sizeLabel}).`,
+      });
+      return reply.send({
+        filename: result.filename,
+        relPath: result.relPath,
+        size: result.size,
       });
     },
   );

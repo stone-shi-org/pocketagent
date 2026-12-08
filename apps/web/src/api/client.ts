@@ -927,6 +927,23 @@ export function createApiClient(endpoint: HostEndpoint) {
         `/api/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}${download ? '&download=1' : ''}`,
       ),
 
+    /** PA-236: Export a live pi session via `export_html` into `.pocketagent/attachments/`. */
+    exportSessionHtml: (id: string, filename?: string) =>
+      request<{ filename: string; relPath: string; size: number }>(
+        `/api/sessions/${encodeURIComponent(id)}/export`,
+        {
+          method: 'POST',
+          body: JSON.stringify(filename?.trim() ? { filename: filename.trim() } : {}),
+        },
+      ),
+
+    /** PA-236: Host-scoped download URL for an exported HTML file in `.pocketagent/attachments/`. */
+    sessionAttachmentFileUrl: (id: string, filename: string) =>
+      hostUrl(
+        endpoint,
+        `/api/sessions/${encodeURIComponent(id)}/attachments/file?name=${encodeURIComponent(filename)}`,
+      ),
+
     /** List agent-owned artifacts for a coding session (e.g. `agy` brain directory). */
     listSessionArtifacts: (id: string) =>
       request<SessionArtifactsResponse>(`/api/sessions/${encodeURIComponent(id)}/artifacts`),

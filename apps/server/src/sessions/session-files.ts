@@ -1,6 +1,7 @@
 import type fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
+import { SESSION_ATTACHMENTS_DIR } from '../attachments/index.js';
 import { isContained } from '../workspaces/index.js';
 
 /**
@@ -161,4 +162,135 @@ export async function resolveSessionImagePath(
   }
 
   return { ok: true, filePath: realTarget, mimeType, size: stat.size };
+}
+
+/**
+ * PA-236: Extensions allowed for download from `<cwd>/.pocketagent/attachments/`.
+ * Kept intentionally narrow (HTML session exports only) so this route can never
+ * be turned into a generic workspace file reader.
+ */
+const SESSION_ATTACHMENT_DOWNLOAD_MIME: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+};
+
+export type ResolvedSessionAttachmentDownload =
+  | {
+      ok: true;
+      filePath: string;
+      filename: string;
+      mimeType: string;
+      size: number;
+    }
+  | {
+      ok: false;
+      status: 400 | 403 | 404;
+      code: 'bad_request' | 'forbidden' | 'not_found';
+      message: string;
+    };
+
+/**
+ * Resolve and authorize a downloadable exported file strictly inside
+ * `<cwd>/.pocketagent/attachments/`.
+ *
+ * Refuses path separators, traversal segments, hidden dotfiles, symlinks along
+ * the directory chain or target file, and non-HTML extensions.
+ */
+export async function resolveSessionAttachmentDownload(opts: {
+  cwd: string;
+  filename: string;
+}): Promise<ResolvedSessionAttachmentDownload> {
+  const name = opts.filename.trim();
+  if (
+    !name ||
+    name.includes('\0') ||
+    /[\u0000-\u001f\u007f]/.test(name) ||
+    name.includes('/') ||
+    name.includes('\\') ||
+    name.startsWith('.') ||
+    name === '..'
+  ) {
+    return { ok: false, status: 400, code: 'bad_request', message: 'Invalid attachment filename.' };
+  }
+
+  const ext = path.extname(name).toLowerCase();
+  const mimeType = SESSION_ATTACHMENT_DOWNLOAD_MIME[ext];
+  if (!mimeType) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'forbidden',
+      message: 'Only exported HTML files can be downloaded from session attachments.',
+    };
+  }
+
+  const realCwd = await realpathOrNull(path.resolve(opts.cwd));
+  if (!realCwd) {
+    return { ok: false, status: 404, code: 'not_found', message: 'Session directory not found.' };
+  }
+
+  // Walk each segment of `.pocketagent/attachments` without following symlinks.
+  let current = realCwd;
+  for (const segment of SESSION_ATTACHMENTS_DIR.split('/').filter(Boolean)) {
+    current = path.join(current, segment);
+    let segStat: fs.Stats;
+    try {
+      segStat = await fsPromises.lstat(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { ok: false, status: 404, code: 'not_found', message: 'Exported file not found.' };
+      }
+      return { ok: false, status: 403, code: 'forbidden', message: 'Attachment directory is not accessible.' };
+    }
+    if (segStat.isSymbolicLink() || !segStat.isDirectory()) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'forbidden',
+        message: 'Session attachments directory is not a plain directory.',
+      };
+    }
+  }
+
+  const realAttachDir = await realpathOrNull(current);
+  if (!realAttachDir || !isContained(realCwd, realAttachDir)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'forbidden',
+      message: 'Session attachments directory is outside the session root.',
+    };
+  }
+
+  const candidate = path.join(realAttachDir, name);
+  let targetLstat: fs.Stats;
+  try {
+    targetLstat = await fsPromises.lstat(candidate);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { ok: false, status: 404, code: 'not_found', message: 'Exported file not found.' };
+    }
+    return { ok: false, status: 403, code: 'forbidden', message: 'Exported file is not accessible.' };
+  }
+
+  if (targetLstat.isSymbolicLink() || !targetLstat.isFile()) {
+    return { ok: false, status: 403, code: 'forbidden', message: 'Exported file must be a regular file.' };
+  }
+
+  const realTarget = await realpathOrNull(candidate);
+  if (!realTarget || path.dirname(realTarget) !== realAttachDir) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'forbidden',
+      message: 'Requested file is outside the session attachments directory.',
+    };
+  }
+
+  return {
+    ok: true,
+    filePath: realTarget,
+    filename: path.basename(realTarget),
+    mimeType,
+    size: targetLstat.size,
+  };
 }

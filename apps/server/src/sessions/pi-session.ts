@@ -1,7 +1,19 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import type { AgentEvent, EffortLevel, PermissionRequestEvent, SessionStatus } from '@pocketagent/protocol';
+import {
+  PI_TERMINAL_ONLY_COMMANDS,
+  parseSlashCommandInvocation,
+  type AgentEvent,
+  type EffortLevel,
+  type ModelInfo,
+  type PermissionRequestEvent,
+  type SessionStatus,
+  type TerminalOnlySlashCommand,
+} from '@pocketagent/protocol';
+import { AttachmentError, prepareSessionExportPath } from '../attachments/index.js';
 import { EventBuffer } from '../terminal/event-buffer.js';
 import {
   normalizePiEvent,
@@ -11,6 +23,85 @@ import {
   piHistoryEvents,
 } from './normalize.js';
 import type { StructuredSessionEvents } from './structured-session.js';
+
+/** Documented pi thinking/reasoning levels (docs/rpc-commands.md). */
+export const PI_THINKING_LEVELS = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+export interface PiSessionState {
+  model: string | null;
+  modelDisplayName: string | null;
+  thinkingLevel: string | null;
+  isStreaming: boolean;
+  isCompacting: boolean;
+  steeringMode: string | null;
+  followUpMode: string | null;
+  sessionFile: string | null;
+  sessionId: string | null;
+  sessionName: string | null;
+  autoCompactionEnabled: boolean | null;
+  messageCount: number | null;
+  pendingMessageCount: number | null;
+}
+
+export interface PiSessionStats {
+  sessionFile: string | null;
+  sessionId: string | null;
+  userMessages: number;
+  assistantMessages: number;
+  toolCalls: number;
+  toolResults: number;
+  totalMessages: number;
+  tokens: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    total: number;
+  };
+  cost: number;
+  contextUsage: {
+    tokens: number | null;
+    contextWindow: number;
+    percent: number | null;
+  } | null;
+}
+
+export type PiSetModelResult =
+  | { ok: true; model: string }
+  | { ok: false; error: string };
+
+export type PiSetThinkingLevelResult =
+  | { ok: true; level: string; requested: string; clamped: boolean }
+  | { ok: false; error: string; availableLevels?: string[] };
+
+export type PiCompactResult =
+  | {
+      ok: true;
+      summary: string | null;
+      tokensBefore: number | null;
+      estimatedTokensAfter: number | null;
+    }
+  | { ok: false; error: string };
+
+export type PiNewSessionResult =
+  | { ok: true; sessionId: string; sessionFile: string | null }
+  | { ok: false; cancelled?: boolean; error: string };
+
+export type PiExportHtmlResult =
+  | { ok: true; absPath: string; relPath: string; filename: string; size: number }
+  | { ok: false; error: string };
+
+export type PiLastAssistantTextResult =
+  | { ok: true; text: string | null }
+  | { ok: false; error: string };
 
 export interface PiSessionSpec {
   id: string;
@@ -86,14 +177,19 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   readonly buffer: EventBuffer;
   readonly epoch: string;
 
-  /** Generated once at construction — `--session-id` both creates (fresh) and attaches (resume) by that same id. */
-  private readonly piSessionId: string;
+  /** Generated once at construction — `--session-id` both creates (fresh) and attaches (resume) by that same id. Updated if `new_session` RPC starts a fresh pi session in-place. */
+  private piSessionId: string;
   private child: ChildProcessWithoutNullStreams | null = null;
   private stdoutBuffer = '';
   private nextRequestId = 1;
   private readonly pending = new Map<string, (response: CommandResponse) => void>();
   private messageSeq = 0;
   private lastAssistant: { input: number | null; output: number | null; cost: number | null; stopReason: string | null } | null = null;
+  /** Lowercased names/aliases returned by pi's `get_commands` (extensions, prompt templates, skills). */
+  private readonly knownCommands = new Set<string>();
+  private _availableModels: ModelInfo[] = [];
+  private _currentModel: string | null = null;
+  private _currentThinkingLevel: string | null = null;
 
   private _status: SessionStatus = 'starting';
   private _startedAt: number | null = null;
@@ -164,6 +260,15 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   }
   get agentSessionId(): string | null {
     return this.piSessionId;
+  }
+  get availableModels(): readonly ModelInfo[] {
+    return this._availableModels;
+  }
+  get currentModel(): string | null {
+    return this._currentModel;
+  }
+  get currentThinkingLevel(): string | null {
+    return this._currentThinkingLevel;
   }
   get busy(): boolean {
     return this._busy;
@@ -333,32 +438,23 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
    * shape to suppress in the first place. Best-effort: a failure here just
    * means no picker, never a broken session.
    *
-   * Deliberately excludes pi's built-in TUI commands (`/model`, `/settings`,
-   * `/login`, `/new`, `/tree`, `/resume`, `/compact`, `/reload`, ... — pi's
-   * own docs list plenty more) — and this is not a gap to close later, it is
-   * what pi's docs say `get_commands` is *for*: "Built-in TUI commands
-   * (`/settings`, `/hotkeys`, etc.) are not included. They are handled only
-   * in interactive mode **and would not execute if sent via `prompt`**"
-   * (docs/rpc.md, verbatim; docs/extensions.md says the same). That last
-   * clause is the reason this class never hand-lists the *TUI slash command*
-   * the way one might be tempted to: pi's own maintainers confirm sending one
-   * through this session's `prompt()` would not do the thing its name
-   * suggests, so a picker entry for one would render but lie. What
-   * `get_commands` *does* return (extension commands, prompt templates,
-   * skills) is genuinely invocable via `prompt` and is exactly what this
-   * reports.
-   *
-   * `/model` specifically is a different story from the RPC side, not the
-   * `prompt` side: `get_available_models`/`set_model`/`set_thinking_level`
-   * (confirmed live, v0.84.1) are genuine, scriptable, non-TUI RPC methods —
-   * see `fetchInitialModels`/`setModel`/`setEffort` below. Nothing above
-   * contradicts that; it only ever ruled out reaching the *TUI command* by
-   * typing `/model` as a message, which was never the channel those use.
+   * `get_commands` intentionally excludes pi's built-in TUI commands because
+   * sending them via `prompt` would treat them as plain chat text. PA-236
+   * exposes RPC-backed built-ins (`/model`, `/thinking`, `/compact`, `/new`,
+   * `/session`, `/stats`, `/export`, `/copy`) through PocketAgent's shared
+   * local-command registry and marks TUI-only ones (`/settings`, `/hotkeys`,
+   * `/theme`, …) in `TERMINAL_ONLY_COMMANDS_BY_AGENT.pi`.
    */
   private async fetchInitialCommands(): Promise<void> {
     const res = await this.sendCommand('get_commands');
     if (!res.success || !isRecord(res.data)) return;
-    this.emitEvent({ kind: 'commands_available', commands: normalizeSlashCommands(res.data.commands, 'pi') });
+    const commands = normalizeSlashCommands(res.data.commands, 'pi');
+    this.knownCommands.clear();
+    for (const cmd of commands) {
+      this.knownCommands.add(cmd.name.toLowerCase());
+      for (const alias of cmd.aliases) this.knownCommands.add(alias.toLowerCase());
+    }
+    this.emitEvent({ kind: 'commands_available', commands });
   }
 
   /** Fetch the model catalog for the picker, via pi's own `get_available_models` RPC (docs/rpc.md). Best-effort, same discipline as `fetchInitialCommands`. */
@@ -366,6 +462,7 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
     const res = await this.sendCommand('get_available_models');
     if (!res.success || !isRecord(res.data)) return;
     const models = normalizePiModels(res.data.models);
+    this._availableModels = models;
     if (models.length > 0) this.emitEvent({ kind: 'models_available', models });
   }
 
@@ -383,8 +480,12 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
     const res = await this.sendCommand('get_state');
     if (!res.success || !isRecord(res.data)) return;
     const model = normalizePiModelValue(res.data.model);
-    if (model) this.emitEvent({ kind: 'model_changed', model });
+    if (model) {
+      this._currentModel = model;
+      this.emitEvent({ kind: 'model_changed', model });
+    }
     if (typeof res.data.thinkingLevel === 'string' && res.data.thinkingLevel) {
+      this._currentThinkingLevel = res.data.thinkingLevel;
       this.emitEvent({ kind: 'effort_changed', effort: res.data.thinkingLevel });
     }
   }
@@ -392,46 +493,53 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   /**
    * Switch the model this session uses, via pi's own `set_model` RPC
    * (docs/rpc.md: `{type: 'set_model', provider, modelId}`, confirmed live
-   * v0.84.1) — effective immediately in practice (pi applies it to the live
-   * session state), but reported with the same "next prompt" framing as
-   * every other backend's live switch since a turn already in flight is not
-   * retried against it. `model` is the composite `provider/id` value
-   * `normalizePiModel` produces; anything else is a caller bug, not a pi
-   * failure, so it is reported the same way as a real RPC error.
+   * v0.84.1 and v1.8.0). Returns a structured result for PA-236's `/model`
+   * local command while `setModel` preserves the `Promise<void>` session
+   * surface expected by WebSocket `model` frames.
    */
-  async setModel(model: string): Promise<void> {
-    if (!this.isAlive()) return;
+  async setModelWithResult(model: string): Promise<PiSetModelResult> {
+    if (!this.isAlive()) {
+      return { ok: false, error: 'pi session is not running.' };
+    }
     const slash = model.indexOf('/');
     if (slash < 0) {
+      const error = `expected "provider/id", got "${model}".`;
       this.emitEvent({
         kind: 'notice',
         level: 'warn',
-        text: `Failed to switch model: expected "provider/id", got "${model}".`,
+        text: `Failed to switch model: ${error}`,
       });
-      return;
+      return { ok: false, error };
     }
     const res = await this.sendCommand('set_model', {
       provider: model.slice(0, slash),
       modelId: model.slice(slash + 1),
     });
     if (!res.success) {
+      const error = res.error ?? 'unknown error';
       this.emitEvent({
         kind: 'notice',
         level: 'warn',
-        text: `Failed to switch model: ${res.error ?? 'unknown error'}`,
+        text: `Failed to switch model: ${error}`,
       });
-      return;
+      return { ok: false, error };
     }
+    this._currentModel = model;
     this.emitEvent({ kind: 'model_changed', model });
+    return { ok: true, model };
+  }
+
+  async setModel(model: string): Promise<void> {
+    await this.setModelWithResult(model);
   }
 
   /**
    * Switch the reasoning/thinking level, via pi's own `set_thinking_level`
-   * RPC (docs/rpc.md, confirmed live v0.84.1). `null` (the composer's
-   * "Default" option) has nothing to map onto: pi's levels are `"off"`,
-   * `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, and there
-   * is no documented "clear the override" call — `"off"` is a real, distinct
-   * level (no reasoning at all), not a synonym for "whatever the model
+   * RPC (docs/rpc.md, confirmed live v0.84.1 and v1.8.0). `null` (the
+   * composer's "Default" option) has nothing to map onto: pi's levels are
+   * `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`,
+   * and there is no documented "clear the override" call — `"off"` is a real,
+   * distinct level (no reasoning at all), not a synonym for "whatever the model
    * defaults to". Rather than silently guess one, this reports that there is
    * nothing to do, the same way a real RPC failure would be reported.
    */
@@ -454,7 +562,271 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
       });
       return;
     }
+    this._currentThinkingLevel = effort;
     this.emitEvent({ kind: 'effort_changed', effort });
+  }
+
+  // ---- PA-236: RPC-backed built-in local commands ---------------------------
+
+  /** Query pi's `get_state` RPC (docs/rpc-commands.md). */
+  async getState(): Promise<{ ok: true; state: PiSessionState } | { ok: false; error: string }> {
+    if (!this.isAlive()) return { ok: false, error: 'pi session is not running.' };
+    const res = await this.sendCommand('get_state');
+    if (!res.success || !isRecord(res.data)) {
+      return { ok: false, error: res.error ?? 'Failed to read pi session state.' };
+    }
+    const d = res.data;
+    const rawModel = isRecord(d.model) ? d.model : null;
+    const model = normalizePiModelValue(rawModel);
+    const modelDisplayName =
+      rawModel && typeof rawModel.name === 'string' && rawModel.name.trim()
+        ? rawModel.name.trim()
+        : null;
+    const thinkingLevel =
+      typeof d.thinkingLevel === 'string' && d.thinkingLevel ? d.thinkingLevel : null;
+    if (model) this._currentModel = model;
+    if (thinkingLevel) this._currentThinkingLevel = thinkingLevel;
+    return {
+      ok: true,
+      state: {
+        model,
+        modelDisplayName,
+        thinkingLevel,
+        isStreaming: d.isStreaming === true,
+        isCompacting: d.isCompacting === true,
+        steeringMode: typeof d.steeringMode === 'string' ? d.steeringMode : null,
+        followUpMode: typeof d.followUpMode === 'string' ? d.followUpMode : null,
+        sessionFile: typeof d.sessionFile === 'string' ? d.sessionFile : null,
+        sessionId: typeof d.sessionId === 'string' ? d.sessionId : null,
+        sessionName:
+          typeof d.sessionName === 'string' && d.sessionName.trim() ? d.sessionName.trim() : null,
+        autoCompactionEnabled:
+          typeof d.autoCompactionEnabled === 'boolean' ? d.autoCompactionEnabled : null,
+        messageCount: typeof d.messageCount === 'number' ? d.messageCount : null,
+        pendingMessageCount:
+          typeof d.pendingMessageCount === 'number' ? d.pendingMessageCount : null,
+      },
+    };
+  }
+
+  /** Query pi's `get_session_stats` RPC (docs/rpc-commands.md). */
+  async getSessionStats(): Promise<
+    { ok: true; stats: PiSessionStats } | { ok: false; error: string }
+  > {
+    if (!this.isAlive()) return { ok: false, error: 'pi session is not running.' };
+    const res = await this.sendCommand('get_session_stats');
+    if (!res.success || !isRecord(res.data)) {
+      return { ok: false, error: res.error ?? 'Failed to read pi session statistics.' };
+    }
+    const d = res.data;
+    const tokensRaw = isRecord(d.tokens) ? d.tokens : {};
+    const ctxRaw = isRecord(d.contextUsage) ? d.contextUsage : null;
+    return {
+      ok: true,
+      stats: {
+        sessionFile: typeof d.sessionFile === 'string' ? d.sessionFile : null,
+        sessionId: typeof d.sessionId === 'string' ? d.sessionId : null,
+        userMessages: numOrZero(d.userMessages),
+        assistantMessages: numOrZero(d.assistantMessages),
+        toolCalls: numOrZero(d.toolCalls),
+        toolResults: numOrZero(d.toolResults),
+        totalMessages: numOrZero(d.totalMessages),
+        tokens: {
+          input: numOrZero(tokensRaw.input),
+          output: numOrZero(tokensRaw.output),
+          cacheRead: numOrZero(tokensRaw.cacheRead),
+          cacheWrite: numOrZero(tokensRaw.cacheWrite),
+          total: numOrZero(tokensRaw.total),
+        },
+        cost: numOrZero(d.cost),
+        contextUsage:
+          ctxRaw && typeof ctxRaw.contextWindow === 'number'
+            ? {
+                tokens: typeof ctxRaw.tokens === 'number' ? ctxRaw.tokens : null,
+                contextWindow: ctxRaw.contextWindow,
+                percent: typeof ctxRaw.percent === 'number' ? ctxRaw.percent : null,
+              }
+            : null,
+      },
+    };
+  }
+
+  /** Query pi's `get_available_thinking_levels` RPC (docs/rpc-commands.md). */
+  async getAvailableThinkingLevels(): Promise<string[] | null> {
+    if (!this.isAlive()) return null;
+    const res = await this.sendCommand('get_available_thinking_levels');
+    if (!res.success || !isRecord(res.data) || !Array.isArray(res.data.levels)) {
+      return null;
+    }
+    const levels = res.data.levels.filter((l): l is string => typeof l === 'string' && l.length > 0);
+    return levels.length > 0 ? levels : null;
+  }
+
+  /**
+   * Validate and set pi's thinking level via `set_thinking_level` (PA-236).
+   *
+   * Live probing against pi v1.8.0 showed `set_thinking_level` returns
+   * `success: true` even for unknown strings or levels unsupported by the
+   * current model (silently clamping instead). We validate against
+   * `get_available_thinking_levels` (or the documented level list) and read
+   * back `get_state` so the user gets an honest answer.
+   */
+  async setThinkingLevel(rawLevel: string): Promise<PiSetThinkingLevelResult> {
+    if (!this.isAlive()) return { ok: false, error: 'pi session is not running.' };
+    const requested = rawLevel.trim().toLowerCase();
+    if (!requested) {
+      return { ok: false, error: 'Thinking level is required.' };
+    }
+    const available = await this.getAvailableThinkingLevels();
+    const allowed = available ?? [...PI_THINKING_LEVELS];
+    if (!allowed.includes(requested)) {
+      return {
+        ok: false,
+        error: `Unsupported thinking level "${requested}". Available for current model: ${allowed.join(', ')}.`,
+        availableLevels: allowed,
+      };
+    }
+    const res = await this.sendCommand('set_thinking_level', { level: requested });
+    if (!res.success) {
+      return {
+        ok: false,
+        error: res.error ?? 'Failed to switch thinking level.',
+        availableLevels: allowed,
+      };
+    }
+    const state = await this.getState();
+    const effective =
+      state.ok && state.state.thinkingLevel ? state.state.thinkingLevel : requested;
+    this._currentThinkingLevel = effective;
+    this.emitEvent({ kind: 'effort_changed', effort: effective });
+    return {
+      ok: true,
+      level: effective,
+      requested,
+      clamped: effective !== requested,
+    };
+  }
+
+  /** Trigger manual compaction via pi's `compact` RPC (docs/rpc-commands.md). */
+  async compactSession(customInstructions = ''): Promise<PiCompactResult> {
+    if (!this.isAlive()) return { ok: false, error: 'pi session is not running.' };
+    const trimmed = customInstructions.trim();
+    const res = await this.sendCommand(
+      'compact',
+      trimmed ? { customInstructions: trimmed } : {},
+    );
+    if (!res.success) {
+      return { ok: false, error: res.error ?? 'Compaction failed.' };
+    }
+    const data = isRecord(res.data) ? res.data : {};
+    return {
+      ok: true,
+      summary: typeof data.summary === 'string' && data.summary.trim() ? data.summary.trim() : null,
+      tokensBefore: typeof data.tokensBefore === 'number' ? data.tokensBefore : null,
+      estimatedTokensAfter:
+        typeof data.estimatedTokensAfter === 'number' ? data.estimatedTokensAfter : null,
+    };
+  }
+
+  /**
+   * Start a fresh session inside the running pi RPC process via `new_session`
+   * (docs/rpc-commands.md), refreshing `piSessionId` from `get_state` and
+   * emitting `session_started` so `SessionManager` persists the new id.
+   *
+   * Note: in the PocketAgent web UI, `/new` starts a brand-new PocketAgent
+   * session (`POST /api/sessions`) so the previous chat stays intact in the
+   * sidebar; this method backs raw WS/server `/new` invocations and tests.
+   */
+  async newSession(): Promise<PiNewSessionResult> {
+    if (!this.isAlive()) return { ok: false, error: 'pi session is not running.' };
+    const res = await this.sendCommand('new_session');
+    if (!res.success) {
+      return { ok: false, error: res.error ?? 'Failed to start a new pi session.' };
+    }
+    if (isRecord(res.data) && res.data.cancelled === true) {
+      return {
+        ok: false,
+        cancelled: true,
+        error: 'Starting a new session was cancelled by a pi extension.',
+      };
+    }
+    const state = await this.getState();
+    if (state.ok && state.state.sessionId) {
+      this.piSessionId = state.state.sessionId;
+    }
+    this.emitEvent({
+      kind: 'session_started',
+      agentSessionId: this.piSessionId,
+      model: this._currentModel,
+      cwd: this.spec.cwd,
+      tools: [],
+      permissionMode: null,
+    });
+    return {
+      ok: true,
+      sessionId: this.piSessionId,
+      sessionFile: state.ok ? state.state.sessionFile : null,
+    };
+  }
+
+  /**
+   * Export the current pi session as HTML via `export_html` RPC into
+   * `<cwd>/.pocketagent/attachments/` (PA-236).
+   */
+  async exportHtml(filenameArg = ''): Promise<PiExportHtmlResult> {
+    if (!this.isAlive()) return { ok: false, error: 'pi session is not running.' };
+    let dest: { absPath: string; relPath: string; filename: string; realDir: string };
+    try {
+      dest = prepareSessionExportPath(this.spec.cwd, filenameArg);
+    } catch (err) {
+      if (err instanceof AttachmentError) {
+        return { ok: false, error: err.message };
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Could not prepare export destination.',
+      };
+    }
+
+    const res = await this.sendCommand('export_html', { outputPath: dest.absPath });
+    if (!res.success) {
+      return { ok: false, error: res.error ?? 'HTML export failed.' };
+    }
+
+    // Verify pi actually wrote a regular file inside the prepared attachments directory.
+    try {
+      const stat = fs.lstatSync(dest.absPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        return { ok: false, error: 'Exported file is not a regular file.' };
+      }
+      const realFile = fs.realpathSync(dest.absPath);
+      if (path.dirname(realFile) !== dest.realDir) {
+        return { ok: false, error: 'Exported file landed outside the attachments directory.' };
+      }
+      return {
+        ok: true,
+        absPath: realFile,
+        relPath: dest.relPath,
+        filename: dest.filename,
+        size: stat.size,
+      };
+    } catch {
+      return { ok: false, error: 'pi reported export success, but the HTML file was not written.' };
+    }
+  }
+
+  /** Fetch the last assistant reply text via pi's `get_last_assistant_text` RPC (docs/rpc-commands.md). */
+  async getLastAssistantText(): Promise<PiLastAssistantTextResult> {
+    if (!this.isAlive()) return { ok: false, error: 'pi session is not running.' };
+    const res = await this.sendCommand('get_last_assistant_text');
+    if (!res.success) {
+      return { ok: false, error: res.error ?? 'Failed to read last assistant message.' };
+    }
+    const text =
+      isRecord(res.data) && typeof res.data.text === 'string' && res.data.text.length > 0
+        ? res.data.text
+        : null;
+    return { ok: true, text };
   }
 
   private handleChunk(chunk: Buffer): void {
@@ -575,6 +947,29 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   prompt(text: string): boolean {
     if (!this.isAlive()) return false;
     this._lastActivityAt = Date.now();
+
+    // PA-236: Defense-in-depth guard so pi built-in commands (RPC-backed or
+    // terminal-only) NEVER reach pi's `prompt` RPC as plain chat text even
+    // when `PiSession.prompt()` is called directly outside `ws/index.ts`'s
+    // `ServerLocalCommandRegistry` intercept. Commands advertised by
+    // `get_commands` (extensions, prompt templates, skills) still pass through.
+    const parsed = parseSlashCommandInvocation(text);
+    if (parsed && !this.knownCommands.has(parsed.name)) {
+      if (this.dispatchDirectBuiltinCommand(parsed.name, parsed.args)) {
+        return true;
+      }
+      const termOnly = findPiTerminalOnlyCommand(parsed.name);
+      if (termOnly) {
+        const reason = termOnly.reason ? ` (${termOnly.reason})` : '';
+        this.emitEvent({
+          kind: 'notice',
+          level: 'info',
+          text: `/${termOnly.name} is only available in pi’s interactive terminal UI${reason}.`,
+        });
+        return true;
+      }
+    }
+
     this.setBusy(true);
     this.emitEvent({ kind: 'user_prompt', id: crypto.randomBytes(6).toString('hex'), text });
 
@@ -589,6 +984,136 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
       }
     });
     return true;
+  }
+
+  /**
+   * Direct-prompt defense-in-depth dispatcher for PA-236's RPC-backed pi
+   * built-in slash commands (`/model`, `/thinking`, `/compact`, `/new`,
+   * `/session`, `/stats`, `/export`, `/copy`).
+   */
+  private dispatchDirectBuiltinCommand(name: string, args: string): boolean {
+    const emitOutput = (text: string): void => {
+      this.emitEvent({
+        kind: 'command_output',
+        id: `pi_cmd_${crypto.randomBytes(6).toString('hex')}`,
+        text,
+      });
+    };
+    switch (name) {
+      case 'model':
+      case 'models': {
+        const arg = args.trim();
+        if (arg) {
+          const exact = this._availableModels.find(
+            (m) =>
+              m.value.toLowerCase() === arg.toLowerCase() ||
+              m.displayName.toLowerCase() === arg.toLowerCase(),
+          );
+          const target = exact?.value ?? (arg.includes('/') ? arg : null);
+          if (target) {
+            void this.setModelWithResult(target).then((res) => {
+              if (res.ok) emitOutput(`Switched model to \`${res.model}\`.`);
+            });
+            return true;
+          }
+        }
+        emitOutput(
+          this._currentModel
+            ? `Current model: \`${this._currentModel}\`. Run \`/model <provider/model>\` or use PocketAgent’s model picker.`
+            : 'Run `/model <provider/model>` or use PocketAgent’s model picker.',
+        );
+        return true;
+      }
+      case 'thinking': {
+        const arg = args.trim();
+        if (!arg) {
+          void Promise.all([this.getState(), this.getAvailableThinkingLevels()]).then(
+            ([state, levels]) => {
+              const current = state.ok ? state.state.thinkingLevel ?? 'unknown' : 'unknown';
+              const list = (levels ?? [...PI_THINKING_LEVELS]).map((l) => `\`${l}\``).join(', ');
+              emitOutput(
+                `Current thinking level: \`${current}\`.\nAvailable levels: ${list}.\nRun \`/thinking <level>\` to switch.`,
+              );
+            },
+          );
+        } else {
+          void this.setThinkingLevel(arg).then((res) => {
+            if (!res.ok) {
+              this.emitEvent({ kind: 'notice', level: 'warn', text: `/thinking failed: ${res.error}` });
+            } else {
+              emitOutput(`Thinking level set to \`${res.level}\`.`);
+            }
+          });
+        }
+        return true;
+      }
+      case 'compact':
+        void this.compactSession(args).then((res) => {
+          if (!res.ok) {
+            this.emitEvent({ kind: 'notice', level: 'error', text: `/compact failed: ${res.error}` });
+          } else {
+            emitOutput('Compacted pi session context.');
+          }
+        });
+        return true;
+      case 'new':
+        void this.newSession().then((res) => {
+          if (!res.ok) {
+            this.emitEvent({
+              kind: 'notice',
+              level: res.cancelled ? 'info' : 'error',
+              text: res.cancelled ? res.error : `/new failed: ${res.error}`,
+            });
+          } else {
+            emitOutput(`Started a new pi session (\`${res.sessionId}\`).`);
+          }
+        });
+        return true;
+      case 'session':
+        void this.getState().then((res) => {
+          if (!res.ok) {
+            this.emitEvent({ kind: 'notice', level: 'error', text: `/session failed: ${res.error}` });
+          } else {
+            emitOutput(
+              `Session \`${res.state.sessionId ?? this.piSessionId}\` — model \`${res.state.model ?? 'none'}\`, thinking \`${res.state.thinkingLevel ?? 'off'}\`, messages: ${res.state.messageCount ?? 0}.`,
+            );
+          }
+        });
+        return true;
+      case 'stats':
+        void this.getSessionStats().then((res) => {
+          if (!res.ok) {
+            this.emitEvent({ kind: 'notice', level: 'error', text: `/stats failed: ${res.error}` });
+          } else {
+            emitOutput(
+              `Messages: ${res.stats.totalMessages} · Tokens: ${res.stats.tokens.total.toLocaleString()} · Cost: $${res.stats.cost.toFixed(4)}`,
+            );
+          }
+        });
+        return true;
+      case 'export':
+        void this.exportHtml(args).then((res) => {
+          if (!res.ok) {
+            this.emitEvent({ kind: 'notice', level: 'error', text: `/export failed: ${res.error}` });
+          } else {
+            emitOutput(`Exported HTML transcript to \`${res.relPath}\`.`);
+          }
+        });
+        return true;
+      case 'copy':
+        void this.getLastAssistantText().then((res) => {
+          if (!res.ok) {
+            this.emitEvent({ kind: 'notice', level: 'error', text: `/copy failed: ${res.error}` });
+          } else if (!res.text) {
+            emitOutput('No assistant reply available to copy yet.');
+          } else {
+            emitOutput(res.text);
+          }
+        });
+        return true;
+      default:
+        return false;
+    }
   }
 
   async interrupt(): Promise<void> {
@@ -657,6 +1182,19 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function numOrZero(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function findPiTerminalOnlyCommand(token: string): TerminalOnlySlashCommand | null {
+  const lower = token.toLowerCase();
+  for (const entry of PI_TERMINAL_ONLY_COMMANDS) {
+    if (entry.name.toLowerCase() === lower) return entry;
+    if (entry.aliases?.some((a) => a.toLowerCase() === lower)) return entry;
+  }
+  return null;
 }
 
 /** Never let one malformed pi payload kill the session's event handling. */

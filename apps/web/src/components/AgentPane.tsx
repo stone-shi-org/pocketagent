@@ -47,6 +47,7 @@ import {
   downloadMarkdownFile,
   formatTranscriptMarkdown,
 } from '../agent/transcript-export.js';
+import { copyText } from '../agent/clipboard.js';
 import { ApprovalSheet } from './ApprovalSheet.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { PromptBox } from './PromptBox.js';
@@ -303,6 +304,12 @@ export function AgentPane({
   const [modelPickerOptions, setModelPickerOptions] = useState<SelectorOption[]>([]);
   /** PA-235: `/share` publication-disclosure confirmation state. */
   const [confirmingShare, setConfirmingShare] = useState(false);
+  /** PA-236: latest pi `/export` HTML file offered for download. */
+  const [latestExport, setLatestExport] = useState<{
+    filename: string;
+    url: string;
+    relPath: string;
+  } | null>(null);
   /** PA-233/PA-234/PA-235: `/resume` & `/sessions` conversation/session picker state. */
   const [pickingResumeConversation, setPickingResumeConversation] = useState(false);
   const [resumeOptions, setResumeOptions] = useState<
@@ -982,6 +989,7 @@ export function AgentPane({
     setArtifacts([]);
     setArtifactsSupported(false);
     setArtifactsError(null);
+    setLatestExport(null);
   }, [sessionId]);
 
   useEffect(() => {
@@ -1567,6 +1575,49 @@ export function AgentPane({
     ],
   );
 
+  const exportPiHtml = useCallback(
+    async (filenameArg: string): Promise<boolean> => {
+      try {
+        const result = await api.exportSessionHtml(sessionId, filenameArg);
+        const url = api.sessionAttachmentFileUrl(sessionId, result.filename);
+        setLatestExport({ filename: result.filename, url, relPath: result.relPath });
+        if (typeof document !== 'undefined') {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = result.filename;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        }
+        return true;
+      } catch (err) {
+        onApiError(err);
+        setNotice(err instanceof ApiError ? err.message : 'Could not export pi session HTML.');
+        return false;
+      }
+    },
+    [api, onApiError, sessionId],
+  );
+
+  const copyLastReply = useCallback(async (): Promise<boolean> => {
+    const allItems = [...history, ...transcript.items];
+    let lastText: string | null = null;
+    for (let i = allItems.length - 1; i >= 0; i--) {
+      const item = allItems[i];
+      if (item && item.type === 'text' && item.role === 'assistant' && item.text.trim().length > 0) {
+        lastText = item.text;
+        break;
+      }
+    }
+    if (!lastText) {
+      setNotice('No assistant reply to copy yet.');
+      return true;
+    }
+    const ok = await copyText(lastText);
+    setNotice(ok ? 'Copied last assistant reply to clipboard.' : 'Could not copy to clipboard.');
+    return true;
+  }, [history, transcript.items]);
+
   const requestAddDir = useCallback(
     async (dirArg: string): Promise<boolean> => {
       try {
@@ -1658,6 +1709,8 @@ export function AgentPane({
       forkCurrentSession,
       openMentionPicker,
       exportTranscript,
+      exportPiHtml,
+      copyLastReply,
       requestAddDir,
       sendLocalCommand,
       notify: setNotice,
@@ -1677,6 +1730,8 @@ export function AgentPane({
       forkCurrentSession,
       openMentionPicker,
       exportTranscript,
+      exportPiHtml,
+      copyLastReply,
       requestAddDir,
       sendLocalCommand,
     ],
@@ -2162,6 +2217,29 @@ export function AgentPane({
               onClick={() => connRef.current?.sendInterrupt()}
             >
               Stop
+            </button>
+          </span>
+        </div>
+      )}
+      {!fatal && latestExport && (
+        <div className="notice notice--queued" role="status">
+          <span>
+            Exported HTML transcript: <code>{latestExport.relPath}</code>
+          </span>
+          <span className="notice-actions">
+            <a
+              className="link-btn"
+              href={latestExport.url}
+              download={latestExport.filename}
+            >
+              Download
+            </a>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => setLatestExport(null)}
+            >
+              Dismiss
             </button>
           </span>
         </div>
