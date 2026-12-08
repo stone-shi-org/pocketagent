@@ -39,7 +39,7 @@ describe('PA-232 browser LocalCommandRegistry', () => {
     // Enabled for agy sessions even before artifacts are discovered
     const agyCtx = makeContext({ agentId: 'agy', artifactsSupported: false });
     const merged = registry.mergeCommands(baseCommands, 'agy', agyCtx);
-    expect(merged.map((c) => c.name)).toEqual(['artifact', 'plan']);
+    expect(merged.map((c) => c.name)).toEqual(['artifact', 'model', 'mode', 'resume', 'plan']);
     expect(merged[0]).toMatchObject({
       name: 'artifact',
       aliases: ['artifacts'],
@@ -660,5 +660,179 @@ describe('PA-232 browser LocalCommandRegistry', () => {
         availability: 'terminal-only',
       });
     }
+  });
+
+  it('registers PA-237 agy PocketAgent-handled commands (/model, /mode, /resume, /artifact) alongside ACP entries', () => {
+    const registry = createDefaultLocalCommandRegistry();
+    const openModelPicker = vi.fn(() => true);
+    const openModePicker = vi.fn((query?: string) => !query || query === 'plan');
+    const openResumePicker = vi.fn(() => true);
+    const openArtifacts = vi.fn();
+    const sendLocalCommand = vi.fn(() => true);
+    const notify = vi.fn();
+
+    const ctx = makeContext({
+      agentId: 'agy',
+      sessionAlive: true,
+      artifactsSupported: false,
+      artifacts: [],
+      openModelPicker,
+      openModePicker,
+      openResumePicker,
+      openArtifacts,
+      sendLocalCommand,
+      notify,
+    });
+
+    const acpCommands: SlashCommandInfo[] = [
+      { name: 'goal', description: 'Run until finished', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'compact', description: 'Compact conversation', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'schedule', description: 'Schedule a task', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'browser', description: 'Browser subagent', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'plan', description: 'Plan before editing', argumentHint: '', aliases: [], source: 'builtin' },
+    ];
+
+    // Merged list contains all ACP commands plus /model, /mode, /resume, /artifact with source 'pocketagent'
+    const merged = registry.mergeCommands(acpCommands, 'agy', ctx);
+    for (const localName of ['model', 'mode', 'resume', 'artifact']) {
+      expect(merged.filter((c) => c.name === localName)).toHaveLength(1);
+      expect(merged.find((c) => c.name === localName)).toMatchObject({
+        name: localName,
+        source: 'pocketagent',
+      });
+    }
+    for (const acpCmd of acpCommands) {
+      expect(merged.find((c) => c.name === acpCmd.name)).toMatchObject({
+        name: acpCmd.name,
+        source: 'builtin',
+      });
+    }
+    // No terminal-only commands are currently declared for agy
+    expect(registry.getTerminalOnly('agy')).toEqual([]);
+    expect(merged.some((c) => c.availability === 'terminal-only')).toBe(false);
+
+    // Name collision: agy's own ACP entry wins its slot and metadata (no duplicate row)
+    const collidingAcp: SlashCommandInfo[] = [
+      { name: 'goal', description: 'Run until finished', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'model', description: 'ACP model selector', argumentHint: '<model-id>', aliases: [], source: 'builtin' },
+      { name: 'plan', description: 'Plan before editing', argumentHint: '', aliases: [], source: 'builtin' },
+    ];
+    const mergedColliding = registry.mergeCommands(collidingAcp, 'agy', ctx);
+    expect(mergedColliding.filter((c) => c.name === 'model')).toHaveLength(1);
+    const goalIdx = mergedColliding.findIndex((c) => c.name === 'goal');
+    const modelIdx = mergedColliding.findIndex((c) => c.name === 'model');
+    const planIdx = mergedColliding.findIndex((c) => c.name === 'plan');
+    expect(modelIdx).toBeGreaterThan(goalIdx);
+    expect(modelIdx).toBeLessThan(planIdx);
+    expect(mergedColliding[modelIdx]).toMatchObject({
+      name: 'model',
+      description: 'ACP model selector',
+      argumentHint: '<model-id>',
+      source: 'pocketagent',
+    });
+
+    // Idempotent when applied on top of server-augmented commands (zero duplicates)
+    const mergedTwice = registry.mergeCommands(merged, 'agy', ctx);
+    expect(mergedTwice).toEqual(merged);
+
+    // Picking/sending /model opens the model picker and never sends text to the agent
+    expect(registry.tryIntercept('/model', 'agy', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'model',
+      execution: 'browser',
+    });
+    expect(openModelPicker).toHaveBeenCalledWith('');
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+
+    openModelPicker.mockClear();
+    expect(registry.tryIntercept('/model gemini-flash-next', 'agy', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'model',
+      execution: 'browser',
+    });
+    expect(openModelPicker).toHaveBeenCalledWith('gemini-flash-next');
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+
+    // /mode opens mode picker when bare or exact match, and falls back to server local_command otherwise
+    expect(registry.tryIntercept('/mode', 'agy', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'mode',
+      execution: 'browser',
+    });
+    expect(openModePicker).toHaveBeenCalledWith('');
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+
+    openModePicker.mockClear();
+    expect(registry.tryIntercept('/mode plan', 'agy', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'mode',
+      execution: 'browser',
+    });
+    expect(openModePicker).toHaveBeenCalledWith('plan');
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+
+    openModePicker.mockClear();
+    expect(registry.tryIntercept('/mode status', 'agy', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'mode',
+      execution: 'browser',
+    });
+    expect(openModePicker).toHaveBeenCalledWith('status');
+    expect(sendLocalCommand).toHaveBeenCalledWith('mode', 'status');
+
+    // /resume and /artifact work even on stopped agy sessions without waking the process
+    sendLocalCommand.mockClear();
+    expect(registry.tryIntercept('/resume auth', 'agy', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'resume',
+      execution: 'browser',
+    });
+    expect(openResumePicker).toHaveBeenCalledWith('auth');
+
+    expect(registry.tryIntercept('/artifact plan.md', 'agy', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'artifact',
+      execution: 'browser',
+    });
+    expect(openArtifacts).toHaveBeenCalledWith('plan.md');
+
+    // Live-only /model and /mode are blocked on stopped sessions (never sent as plain text)
+    notify.mockClear();
+    expect(registry.tryIntercept('/model', 'agy', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: false,
+      command: 'model',
+      execution: 'browser',
+    });
+    expect(notify).toHaveBeenCalledWith('Start or resume the session before running /model.');
+
+    notify.mockClear();
+    expect(registry.tryIntercept('/mode', 'agy', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: false,
+      command: 'mode',
+      execution: 'browser',
+    });
+    expect(notify).toHaveBeenCalledWith('Start or resume the session before running /mode.');
+
+    // ACP commands pass through untouched
+    expect(registry.tryIntercept('/goal finish tests', 'agy', ctx)).toEqual({ handled: false });
+    expect(registry.tryIntercept('/compact', 'agy', ctx)).toEqual({ handled: false });
+    expect(registry.tryIntercept('/plan refactor', 'agy', ctx)).toEqual({ handled: false });
+
+    // agy-specific /mode does not leak to other agents
+    expect(registry.tryIntercept('/mode plan', 'claude', makeContext({ agentId: 'claude' }))).toEqual({
+      handled: false,
+    });
+    expect(registry.tryIntercept('/mode plan', 'pi', makeContext({ agentId: 'pi' }))).toEqual({
+      handled: false,
+    });
   });
 });

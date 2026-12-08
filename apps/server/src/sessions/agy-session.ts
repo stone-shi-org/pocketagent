@@ -10,6 +10,7 @@ import {
   type AgentModeInfo,
   type AskUserQuestionAnswer,
   type AskUserQuestionItem,
+  type ModelInfo,
   type PermissionDecision,
   type PermissionRequestEvent,
   type PromptImage,
@@ -335,6 +336,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
    */
   private _everBypassedBySettings = false;
 
+  private _availableModels: ModelInfo[] = [];
+  private _currentModel: string | null = null;
   private _desiredModel: string | null = null;
   private _availableModes: AgentModeInfo[] = [];
   private _desiredMode: string | null = null;
@@ -472,6 +475,18 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   /** Sticky: true if this session has ever run bypassed via host `settings.json`. */
   get everBypassedBySettings(): boolean {
     return this._everBypassedBySettings;
+  }
+  /** Available models advertised by `agy acp` `session/new` / `session/resume`. */
+  get availableModels(): readonly ModelInfo[] {
+    return this._availableModels;
+  }
+  /** Active ACP model id, or null before handshake. */
+  get currentModel(): string | null {
+    return this._currentModel ?? this._desiredModel;
+  }
+  /** Available ACP operating modes (`default`, `plan`, `accept-edits`, `auto`). */
+  get availableModes(): readonly AgentModeInfo[] {
+    return this._availableModes;
   }
   /** Active ACP operating mode (`default`, `plan`, `accept-edits`, `auto`), or null before handshake. */
   get currentMode(): string | null {
@@ -632,6 +647,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
 
     const models = isRecord(sessionRes) ? normalizeAgyAcpModels(sessionRes.models) : [];
     if (models.length > 0) {
+      this._availableModels = models;
       this.emitEvent({ kind: 'models_available', models });
     }
 
@@ -645,6 +661,9 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       isRecord(sessionRes) && isRecord(sessionRes.models) && typeof sessionRes.models.currentModelId === 'string'
         ? sessionRes.models.currentModelId
         : null;
+    if (currentModelId) {
+      this._currentModel = currentModelId;
+    }
     const currentModeId =
       isRecord(sessionRes) && isRecord(sessionRes.modes) && typeof sessionRes.modes.currentModeId === 'string'
         ? sessionRes.modes.currentModeId
@@ -656,6 +675,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           sessionId: this._agentSessionId,
           modelId: this._desiredModel,
         });
+        this._currentModel = this._desiredModel;
         this.emitEvent({ kind: 'model_changed', model: this._desiredModel });
       } catch (err) {
         this.emitEvent({
@@ -665,6 +685,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
         });
       }
     } else if (this._desiredModel) {
+      this._currentModel = this._desiredModel;
       this.emitEvent({ kind: 'model_changed', model: this._desiredModel });
     }
 
@@ -762,6 +783,9 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       isRecord(resumeRes) && isRecord(resumeRes.models) && typeof resumeRes.models.currentModelId === 'string'
         ? resumeRes.models.currentModelId
         : null;
+    if (currentModelId) {
+      this._currentModel = currentModelId;
+    }
     if (this._desiredModel && this._agentSessionId && this._desiredModel !== currentModelId) {
       try {
         await this.rpcWithTimeout(
@@ -769,6 +793,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           { sessionId: this._agentSessionId, modelId: this._desiredModel },
           handshakeTimeoutMs,
         );
+        this._currentModel = this._desiredModel;
       } catch (err) {
         this.emitEvent({
           kind: 'notice',
@@ -823,20 +848,21 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
    * Switch the active operating mode live via ACP `session/set_mode` — no
    * process recycle needed, so any background tasks remain untouched.
    */
-  async setMode(mode: string): Promise<void> {
-    if (!this.isAlive()) return;
+  async setModeWithResult(
+    mode: string,
+  ): Promise<{ ok: true; mode: string } | { ok: false; error: string }> {
+    if (!this.isAlive()) {
+      return { ok: false, error: 'Session is not running.' };
+    }
     const trimmed = mode.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      return { ok: false, error: 'Mode name is required.' };
+    }
     if (
       this._availableModes.length > 0 &&
       !this._availableModes.some((m) => m.id === trimmed)
     ) {
-      this.emitEvent({
-        kind: 'notice',
-        level: 'warn',
-        text: `Unknown agy mode: ${trimmed}`,
-      });
-      return;
+      return { ok: false, error: `Unknown agy mode: ${trimmed}` };
     }
     if (this.child && this._agentSessionId) {
       try {
@@ -845,40 +871,66 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           modeId: trimmed,
         });
       } catch (err) {
-        this.emitEvent({
-          kind: 'notice',
-          level: 'warn',
-          text: `Failed to switch mode to ${trimmed}: ${errText(err)}`,
-        });
-        return;
+        return { ok: false, error: `Failed to switch mode to ${trimmed}: ${errText(err)}` };
       }
     }
     this.applyModeState(trimmed, true);
+    return { ok: true, mode: trimmed };
+  }
+
+  async setMode(mode: string): Promise<void> {
+    if (!this.isAlive()) return;
+    if (!mode.trim()) return;
+    const result = await this.setModeWithResult(mode);
+    if (!result.ok) {
+      this.emitEvent({
+        kind: 'notice',
+        level: 'warn',
+        text: result.error,
+      });
+    }
   }
 
   /**
    * Switch the active model live via ACP `session/set_model` — no process
    * recycle needed, so any background tasks remain untouched.
    */
-  async setModel(model: string): Promise<void> {
-    if (!this.isAlive()) return;
-    this._desiredModel = model;
+  async setModelWithResult(
+    model: string,
+  ): Promise<{ ok: true; model: string } | { ok: false; error: string }> {
+    if (!this.isAlive()) {
+      return { ok: false, error: 'Session is not running.' };
+    }
+    const trimmed = model.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'Model id is required.' };
+    }
+    this._desiredModel = trimmed;
     if (this.child && this._agentSessionId) {
       try {
         await this.rpc('session/set_model', {
           sessionId: this._agentSessionId,
-          modelId: model,
+          modelId: trimmed,
         });
       } catch (err) {
-        this.emitEvent({
-          kind: 'notice',
-          level: 'warn',
-          text: `Failed to switch model to ${model}: ${errText(err)}`,
-        });
-        return;
+        return { ok: false, error: `Failed to switch model to ${trimmed}: ${errText(err)}` };
       }
     }
-    this.emitEvent({ kind: 'model_changed', model });
+    this._currentModel = trimmed;
+    this.emitEvent({ kind: 'model_changed', model: trimmed });
+    return { ok: true, model: trimmed };
+  }
+
+  async setModel(model: string): Promise<void> {
+    if (!this.isAlive()) return;
+    const result = await this.setModelWithResult(model);
+    if (!result.ok) {
+      this.emitEvent({
+        kind: 'notice',
+        level: 'warn',
+        text: result.error,
+      });
+    }
   }
 
   /**

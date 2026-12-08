@@ -1,4 +1,5 @@
 import {
+  AGY_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
   CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
@@ -45,11 +46,11 @@ export interface AgentLocalCommandContext {
   readonly artifactsSupported: boolean;
   readonly artifacts: readonly SessionArtifact[];
   readonly openArtifacts: (query: string) => void;
-  /** PA-233: open PocketAgent's mode picker for bare `/permissions` when modes are available. */
-  readonly openModePicker?: () => boolean;
-  /** PA-235: open PocketAgent's model picker (or switch directly on exact match) for `/models`. */
+  /** PA-233/PA-237: open PocketAgent's mode picker (or switch directly on exact match) for `/permissions` / `/mode`. */
+  readonly openModePicker?: (query?: string) => boolean;
+  /** PA-235/PA-236/PA-237: open PocketAgent's model picker (or switch directly on exact match) for `/models` / `/model`. */
   readonly openModelPicker?: (query: string) => boolean | void;
-  /** PA-233/PA-234/PA-235: open PocketAgent's conversation/session resume picker for `/resume` / `/sessions`. */
+  /** PA-233/PA-234/PA-235/PA-237: open PocketAgent's conversation/session resume picker for `/resume` / `/sessions`. */
   readonly openResumePicker?: (query: string) => boolean | void | Promise<boolean | void>;
   /** PA-235: open publication-disclosure confirmation dialog before dispatching `/share`. */
   readonly requestShareSession?: () => boolean | void;
@@ -709,6 +710,62 @@ export const PI_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefinition<A
   })),
 ];
 
+function agyDescriptorFor(name: string): LocalSlashCommandDescriptor {
+  const found = AGY_LOCAL_SLASH_COMMAND_DESCRIPTORS.find((d) => d.name === name);
+  if (!found) {
+    throw new Error(`Missing AGY_LOCAL_SLASH_COMMAND_DESCRIPTORS entry for "${name}"`);
+  }
+  return found;
+}
+
+/**
+ * PA-237: Google Antigravity (`agy`) browser-backed local slash commands.
+ *
+ * `/artifact` is already registered cross-agent via `ARTIFACT_BROWSER_LOCAL_COMMAND`
+ * and enabled for `agy`. These commands surface PocketAgent's existing UI
+ * controls alongside `agy acp`'s `available_commands_update` entries:
+ * - `/model` opens PocketAgent's model picker (or switches directly on exact match).
+ * - `/mode` opens PocketAgent's mode picker with PA-184 auto-approval disclosure
+ *   (or switches directly on exact match / falls back to server `/mode` output).
+ * - `/resume` opens PocketAgent's agy conversation/session resume picker.
+ */
+export const AGY_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefinition<AgentLocalCommandContext>[] = [
+  {
+    ...agyDescriptorFor('model'),
+    execution: 'browser',
+    allowWhenStopped: false,
+    run: (args, ctx) => {
+      if (ctx.openModelPicker) {
+        return ctx.openModelPicker(args);
+      }
+      return ctx.sendLocalCommand('model', args);
+    },
+  },
+  {
+    ...agyDescriptorFor('mode'),
+    execution: 'browser',
+    allowWhenStopped: false,
+    run: (args, ctx) => {
+      if (ctx.openModePicker?.(args)) {
+        return true;
+      }
+      return ctx.sendLocalCommand('mode', args);
+    },
+  },
+  {
+    ...agyDescriptorFor('resume'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.openResumePicker) {
+        ctx.notify?.('Conversation picker is not available in this view.');
+        return false;
+      }
+      return ctx.openResumePicker(args);
+    },
+  },
+];
+
 export function createDefaultLocalCommandRegistry(): LocalCommandRegistry<AgentLocalCommandContext> {
   return new LocalCommandRegistry<AgentLocalCommandContext>({
     commands: [
@@ -717,6 +774,7 @@ export function createDefaultLocalCommandRegistry(): LocalCommandRegistry<AgentL
       ...CODEX_BROWSER_LOCAL_COMMANDS,
       ...OPENCODE_BROWSER_LOCAL_COMMANDS,
       ...PI_BROWSER_LOCAL_COMMANDS,
+      ...AGY_BROWSER_LOCAL_COMMANDS,
     ],
   });
 }

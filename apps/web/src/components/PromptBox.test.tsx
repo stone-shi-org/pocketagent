@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { SlashCommandInfo } from '@pocketagent/protocol';
 import {
   DEFAULT_TERMINAL_ONLY_REASON,
@@ -1232,6 +1232,94 @@ describe('PromptBox slash command picker rendering (PA-230)', () => {
         />,
       );
       expect(customHtml).toContain('Cached from another workspace — may change once live');
+    } finally {
+      if (originalStorage !== undefined) {
+        globalThis.sessionStorage = originalStorage;
+      } else {
+        delete (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      }
+    }
+  });
+
+  it('lists agy ACP commands alongside PocketAgent-handled /model, /mode, /resume, /artifact and intercepts picked /model (PA-237)', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+    const { createDefaultLocalCommandRegistry } = await import('../agent/local-commands.js');
+
+    const storageMap = new Map<string, string>();
+    const fakeSessionStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+      clear: () => storageMap.clear(),
+      key: () => null,
+      length: 0,
+    };
+    const originalStorage = globalThis.sessionStorage;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      value: fakeSessionStorage,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const registry = createDefaultLocalCommandRegistry();
+      const openModelPicker = vi.fn(() => true);
+      const sendPrompt = vi.fn(() => true);
+      const sendLocalCommand = vi.fn(() => true);
+      const ctx = {
+        agentId: 'agy',
+        sessionAlive: true,
+        artifactsSupported: false,
+        artifacts: [],
+        openArtifacts: vi.fn(),
+        openModelPicker,
+        openModePicker: vi.fn(() => true),
+        openResumePicker: vi.fn(() => true),
+        sendLocalCommand,
+      };
+      const acpCommands: SlashCommandInfo[] = [
+        { name: 'goal', description: 'Run until complete', argumentHint: '', aliases: [], source: 'builtin' },
+        { name: 'compact', description: 'Compact conversation', argumentHint: '', aliases: [], source: 'builtin' },
+        { name: 'plan', description: 'Plan before acting', argumentHint: '', aliases: [], source: 'builtin' },
+      ];
+      const merged = registry.mergeCommands(acpCommands, 'agy', ctx);
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa237-agy', '/');
+
+      const html = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa237-agy"
+          onSend={sendPrompt}
+          disabled={false}
+          commands={merged}
+        />,
+      );
+
+      for (const cmd of ['/goal', '/compact', '/plan', '/model', '/mode', '/resume', '/artifact']) {
+        expect(html).toContain(cmd);
+      }
+      expect(html).toContain('cmd-source-pocketagent');
+      expect(html).toContain('>PocketAgent<');
+
+      // Picking `/model` from the picker produces `/model `, which intercepts
+      // into `openModelPicker` and never forwards text to `sendPrompt`.
+      const modelEntry = merged.find((c) => c.name === 'model');
+      expect(modelEntry).toBeDefined();
+      const pickedText = slashCommandPickText(modelEntry!);
+      expect(pickedText).toBe('/model ');
+      const intercepted = registry.tryIntercept(pickedText!, 'agy', ctx);
+      expect(intercepted).toEqual({
+        handled: true,
+        accepted: true,
+        command: 'model',
+        execution: 'browser',
+      });
+      expect(openModelPicker).toHaveBeenCalledWith('');
+      expect(sendPrompt).not.toHaveBeenCalled();
+      expect(sendLocalCommand).not.toHaveBeenCalled();
     } finally {
       if (originalStorage !== undefined) {
         globalThis.sessionStorage = originalStorage;

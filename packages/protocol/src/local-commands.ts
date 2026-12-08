@@ -454,6 +454,44 @@ export const PI_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescr
 ];
 
 /**
+ * PA-237: PocketAgent-handled local slash commands for Google Antigravity
+ * (`agy`).
+ *
+ * `agy acp` pushes its prompt-level commands and skills via
+ * `available_commands_update`, while PocketAgent already handles model
+ * switching (`/model`), operating mode switching (`/mode`, respecting PA-184
+ * auto-approval disclosure), conversation resume (`/resume`), and the artifact
+ * viewer (`/artifact`, registered cross-agent via
+ * `ARTIFACT_LOCAL_COMMAND_DESCRIPTOR`) outside that list.
+ */
+export const AGY_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescriptor[] = [
+  {
+    name: 'model',
+    description: 'Open the model picker or switch models',
+    argumentHint: '[model]',
+    agents: ['agy'],
+    execution: 'browser',
+    allowWhenStopped: false,
+  },
+  {
+    name: 'mode',
+    description: 'Open the agent mode picker or switch operating mode',
+    argumentHint: '[default|plan|accept-edits|auto]',
+    agents: ['agy'],
+    execution: 'browser',
+    allowWhenStopped: false,
+  },
+  {
+    name: 'resume',
+    description: 'Open session picker to resume a saved agy conversation',
+    argumentHint: '[filter]',
+    agents: ['agy'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+];
+
+/**
  * Cross-agent catalog of PocketAgent-handled local command descriptors known
  * to `@pocketagent/protocol`. Used by `isNoContextSlashCommand` so passive
  * note context is never appended to local commands even when `advertisedCommands`
@@ -468,6 +506,7 @@ export const KNOWN_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDe
   ...CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   ...OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   ...PI_LOCAL_SLASH_COMMAND_DESCRIPTORS,
+  ...AGY_LOCAL_SLASH_COMMAND_DESCRIPTORS,
 ];
 
 const KNOWN_LOCAL_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
@@ -818,6 +857,8 @@ export const TERMINAL_ONLY_COMMANDS_BY_AGENT: Readonly<
   Record<LocalCommandAgentFamily, readonly TerminalOnlySlashCommand[]>
 > = {
   claude: CLAUDE_TERMINAL_ONLY_COMMANDS,
+  // PA-237: intentionally empty — no agy TUI commands are verified unreachable
+  // over ACP without an authenticated session.
   agy: [],
   codex: CODEX_TERMINAL_ONLY_COMMANDS,
   opencode: OPENCODE_TERMINAL_ONLY_COMMANDS,

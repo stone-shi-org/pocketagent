@@ -443,7 +443,7 @@ Chosen per session; both live behind one session abstraction in `sessions/manage
 `normalize.ts` is a pure function and returns `[]` for unknown message types; that is where
 SDK upgrades should land first.
 
-**PocketAgent-handled ("local") slash commands on structured sessions (PA-232, PA-233, PA-234, PA-235, PA-236).** Headless/RPC
+**PocketAgent-handled ("local") slash commands on structured sessions (PA-232, PA-233, PA-234, PA-235, PA-236, PA-237).** Headless/RPC
 modes omit or refuse many interactive CLI slash commands, while PocketAgent can answer them
 directly (via browser UI such as `/artifact`, `/resume`, `/export`, `/add-dir`, or via a server-side
 SDK/RPC call returning `command_output`). Shared descriptors, merge/dedupe rules (agent's own entry
@@ -512,7 +512,16 @@ the browser, `get_last_assistant_text` RPC on server). `LocalCommandRegistry.try
 `PiSession.prompt()` also guard built-ins and `TERMINAL_ONLY_COMMANDS_BY_AGENT.pi` (`/settings`,
 `/hotkeys`, `/theme`, `/login`, `/logout`, `/scoped-models`, `/tree`, `/reload`, `/changelog`, `/quit`)
 defensively so none of them ever reach the model as plain text while `get_commands` entries (`/llama`,
-`/mcp`, skills) continue routing through `prompt`.
+`/mcp`, skills) continue routing through `prompt`. For Google Antigravity (`agy`, PA-237), `agy acp`
+already pushes its prompt-level commands and skills via `available_commands_update`, while
+`AGY_LOCAL_SLASH_COMMAND_DESCRIPTORS` + `AGY_BROWSER_LOCAL_COMMANDS` +
+`apps/server/src/sessions/agy-local-commands.ts` surface PocketAgent's existing UI controls alongside
+them with `source: 'pocketagent'` (ACP entries winning their slot on name collision): `/model`
+(model picker or ACP `session/set_model`), `/mode` (mode picker or ACP `session/set_mode`, preserving
+PA-184 auto-approval disclosure and sticky latch), `/resume` (agy session resume picker via
+`api.listSessions()`), plus the cross-agent `/artifact` viewer already on the registry;
+`TERMINAL_ONLY_COMMANDS_BY_AGENT.agy` remains empty because no agy TUI commands are verified
+unreachable over ACP without an authenticated session.
 
 **A transport is not a provider.** A *custom Claude provider*
 (`agents/claude-provider.ts`, PA-19; user-managed since PA-28) is the *same* `claude` binary on

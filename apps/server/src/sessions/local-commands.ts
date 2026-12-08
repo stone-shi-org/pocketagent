@@ -15,6 +15,7 @@ import type { EventBuffer } from '../terminal/event-buffer.js';
 import type { SessionManager, StructuredLikeSession } from './manager.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import type { UsageService } from '../usage/index.js';
+import { AGY_SERVER_LOCAL_COMMANDS } from './agy-local-commands.js';
 import { CLAUDE_SERVER_LOCAL_COMMANDS } from './claude-local-commands.js';
 import { CODEX_SERVER_LOCAL_COMMANDS } from './codex-local-commands.js';
 import { OPENCODE_SERVER_LOCAL_COMMANDS } from './opencode-local-commands.js';
@@ -234,6 +235,9 @@ export class ServerLocalCommandRegistry {
         this.register(cmd);
       }
       for (const cmd of PI_SERVER_LOCAL_COMMANDS) {
+        this.register(cmd);
+      }
+      for (const cmd of AGY_SERVER_LOCAL_COMMANDS) {
         this.register(cmd);
       }
     }

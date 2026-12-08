@@ -1203,11 +1203,25 @@ export function AgentPane({
       }),
     [transcript.commands, transcript.commandsLive, alive, bootResuming, switchingResumeAgent, cachedCommands],
   );
-  const openModePicker = useCallback((): boolean => {
-    if (!alive || transcript.modes.length === 0) return false;
-    setPickingMode(true);
-    return true;
-  }, [alive, transcript.modes.length]);
+  const openModePicker = useCallback(
+    (query = ''): boolean => {
+      if (!alive || transcript.modes.length === 0) return false;
+      const needle = query.trim().toLowerCase();
+      if (needle) {
+        const exact = transcript.modes.find(
+          (m) => m.id.toLowerCase() === needle || m.name.toLowerCase() === needle,
+        );
+        if (exact) {
+          setMode(exact.id);
+          return true;
+        }
+        return false;
+      }
+      setPickingMode(true);
+      return true;
+    },
+    [alive, setMode, transcript.modes],
+  );
 
   const openModelPicker = useCallback(
     (query: string): boolean => {
@@ -1412,8 +1426,9 @@ export function AgentPane({
       const needle = query.trim().toLowerCase();
       try {
         const agentFamily = canonicalSlashCommandAgent(targetCommandsAgent);
-        if (agentFamily === 'codex' || agentFamily === 'opencode') {
-          const agentLabel = agentFamily === 'codex' ? 'Codex' : 'opencode';
+        if (agentFamily === 'codex' || agentFamily === 'opencode' || agentFamily === 'agy') {
+          const agentLabel =
+            agentFamily === 'codex' ? 'Codex' : agentFamily === 'opencode' ? 'opencode' : 'agy';
           const res = await api.listSessions();
           const candidates = res.sessions.filter(
             (s) =>
