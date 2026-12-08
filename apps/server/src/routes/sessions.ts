@@ -44,7 +44,7 @@ import { refreshHardwareProbe } from '../capabilities/hardware.js';
 import { auditConfigChange, resolveWorkspaceCwdOrReply } from './shared.js';
 
 export const sessionRoutes: FastifyPluginAsync = async (app) => {
-  const { sessions, workspaces, agents, conversations, agyTranscripts, piTranscripts, adoption, projects, db, cron, webhooks, browsers, promptQueue, durableTurns } =
+  const { sessions, workspaces, agents, conversations, agyTranscripts, piTranscripts, adoption, projects, db, cron, webhooks, browsers, promptQueue, localCommands, durableTurns } =
     app.pocket;
   /** PA-199 (Round 9 R9-2): single-flight guard per kept prompt id so double-clicks cannot spawn two continuation sessions. */
   const continuingPrompts = new Set<string>();
@@ -179,6 +179,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         } catch {
           // A malformed cache row must never break the picker read.
         }
+        commands = localCommands.augmentCommands(commands, agentId);
       }
 
       return {

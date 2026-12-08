@@ -436,6 +436,11 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
     this.emitEvent({ kind: 'notice', level, text });
   }
 
+  /** PA-232: emit a server-side local slash command event into the live stream and replay buffer. */
+  emitLocalEvent(event: AgentEvent): void {
+    this.emitEvent(event);
+  }
+
   private emitEvent(event: AgentEvent): void {
     const entry = this.buffer.append(event);
     this.emit('event', entry.seq, entry.event);

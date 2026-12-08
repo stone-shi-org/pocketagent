@@ -81,8 +81,14 @@ import type { ProtocolRange } from './protocol-negotiation.js';
  * `availability` via Zod's default object parsing and let a user pick and send
  * a `'terminal-only'` command as if it worked; `PROTOCOL_MIN_SUPPORTED` moves
  * to 19 alongside `PROTOCOL_VERSION` so stale bundles reload first.
+ * v20 added the `local_command` client message (PA-232), for executing
+ * PocketAgent-handled ("local") slash commands on the server without going
+ * through `PromptQueueService` or sending a `user_prompt` to the model. A v19
+ * server rejects the new `local_command` discriminant with `bad_message`, and
+ * a v19 bundle lacks the client-side local-command intercept; `PROTOCOL_MIN_SUPPORTED`
+ * moves to 20 alongside `PROTOCOL_VERSION` so stale bundles reload first.
  */
-export const PROTOCOL_VERSION = 19;
+export const PROTOCOL_VERSION = 20;
 
 /**
  * Oldest version the server still accepts on `/api/ws` (PA-61).
@@ -104,7 +110,7 @@ export const PROTOCOL_VERSION = 19;
  * that: the range is reported on `/health`, negotiated per host, and a host
  * outside it is one unusable row rather than a dead app.
  */
-export const PROTOCOL_MIN_SUPPORTED = 19;
+export const PROTOCOL_MIN_SUPPORTED = 20;
 
 /**
  * What this server reports on `/health` and `HostInfo.protocol`.
@@ -381,6 +387,25 @@ export const VoiceModeMessage = z.object({
   enabled: z.boolean(),
 });
 
+/**
+ * Execute a PocketAgent-handled ("local") slash command on the server for a
+ * live structured session (PA-232).
+ *
+ * Distinct from `prompt`: bypasses `PromptQueueService` and never sends a
+ * `user_prompt` or starts a model turn — the server resolves it through its
+ * local command registry (SDK control call, RPC, or session introspection) and
+ * emits `command_output` (or `notice`) on the session's event stream.
+ */
+export const LocalCommandMessage = z.object({
+  type: z.literal('local_command'),
+  sessionId: SessionId,
+  /** Canonical command name (or alias), without a leading `/`. */
+  name: z.string().min(1).max(128),
+  /** Trimmed argument text after the command name, or empty string. */
+  args: z.string().max(LIMITS.maxInputChars).default(''),
+});
+export type LocalCommandMessage = z.infer<typeof LocalCommandMessage>;
+
 export const ClientMessage = z.discriminatedUnion('type', [
   AttachMessage,
   DetachMessage,
@@ -391,6 +416,7 @@ export const ClientMessage = z.discriminatedUnion('type', [
   SignalMessage,
   PingMessage,
   PromptMessage,
+  LocalCommandMessage,
   PermissionMessage,
   InterruptMessage,
   StopSpeechMessage,

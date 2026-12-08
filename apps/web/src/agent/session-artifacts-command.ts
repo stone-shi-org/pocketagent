@@ -1,30 +1,35 @@
-import type { SessionArtifact, SlashCommandInfo } from '@pocketagent/protocol';
+import {
+  ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
+  mergeLocalSlashCommands,
+  parseSlashCommandInvocation,
+  type SessionArtifact,
+  type SlashCommandInfo,
+} from '@pocketagent/protocol';
 
 /**
  * UI-local slash command mirroring `agy` CLI's `/artifact` viewer.
  *
- * Intercepted in `AgentPane` before anything is sent to the agent (and without
- * resuming a killed session), so typing `/artifact` or `/artifacts [name]`
- * opens the session's Artifacts drawer directly.
+ * Now registered on `defaultLocalCommandRegistry` (`apps/web/src/agent/local-commands.ts`)
+ * as part of PA-232; this module keeps the artifact-matching helper and thin
+ * compatibility wrappers around the shared protocol parser/merger.
  */
 export const SESSION_ARTIFACT_SLASH_COMMAND: SlashCommandInfo = {
-  name: 'artifact',
-  description: 'Open session artifacts (plans, rendered images, files)',
-  argumentHint: '[name]',
-  aliases: ['artifacts'],
+  name: ARTIFACT_LOCAL_COMMAND_DESCRIPTOR.name,
+  description: ARTIFACT_LOCAL_COMMAND_DESCRIPTOR.description,
+  argumentHint: ARTIFACT_LOCAL_COMMAND_DESCRIPTOR.argumentHint ?? '',
+  aliases: [...(ARTIFACT_LOCAL_COMMAND_DESCRIPTOR.aliases ?? [])],
   source: 'pocketagent',
 };
-
-const ARTIFACT_COMMAND_RE = /^\/artifacts?(?:\s+([\s\S]*))?$/i;
 
 /**
  * Parse a bare `/artifact` or `/artifacts [query]` prompt. Returns `null` for
  * any other text (including `/artifact-foo` or normal sentences).
  */
 export function parseArtifactSlashCommand(text: string): { query: string } | null {
-  const match = ARTIFACT_COMMAND_RE.exec(text.trim());
-  if (!match) return null;
-  return { query: (match[1] ?? '').trim() };
+  const parsed = parseSlashCommandInvocation(text);
+  if (!parsed) return null;
+  if (parsed.name !== 'artifact' && parsed.name !== 'artifacts') return null;
+  return { query: parsed.args };
 }
 
 /**
@@ -36,31 +41,7 @@ export function mergeSessionArtifactCommand(
   enabled: boolean,
 ): SlashCommandInfo[] {
   if (!enabled) return [...commands];
-  const existingIndex = commands.findIndex(
-    (c) =>
-      c.name.toLowerCase() === 'artifact' ||
-      c.name.toLowerCase() === 'artifacts' ||
-      c.aliases.some((a) => {
-        const lower = a.toLowerCase();
-        return lower === 'artifact' || lower === 'artifacts';
-      }),
-  );
-  if (existingIndex === -1) {
-    return [SESSION_ARTIFACT_SLASH_COMMAND, ...commands];
-  }
-  // Ensure our description + alias are present while keeping the agent's slot.
-  return commands.map((c, idx) =>
-    idx === existingIndex
-      ? {
-          ...c,
-          description: c.description || SESSION_ARTIFACT_SLASH_COMMAND.description,
-          aliases: c.aliases.includes('artifacts') || c.name.toLowerCase() === 'artifacts'
-            ? c.aliases
-            : [...c.aliases, 'artifacts'],
-          source: 'pocketagent',
-        }
-      : c,
-  );
+  return mergeLocalSlashCommands(commands, [ARTIFACT_LOCAL_COMMAND_DESCRIPTOR]);
 }
 
 function basename(name: string): string {

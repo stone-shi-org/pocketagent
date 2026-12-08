@@ -1,5 +1,6 @@
 export * from './limits.js';
 export * from './agent-events.js';
+export * from './local-commands.js';
 export * from './session.js';
 export * from './agent-install.js';
 export * from './custom-claude-providers.js';

@@ -919,6 +919,11 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     this.emitEvent({ kind: 'notice', level, text });
   }
 
+  /** PA-232: emit a server-side local slash command event into the live stream and replay buffer. */
+  emitLocalEvent(event: AgentEvent): void {
+    this.emitEvent(event);
+  }
+
   /**
    * Recompute `busy` from every active signal: a draining prompt queue, an
    * active prompt RPC, an in-flight background tool call, a parked permission

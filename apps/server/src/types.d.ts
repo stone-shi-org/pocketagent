@@ -4,6 +4,7 @@ import type { AuthService, AuthSession } from './auth/index.js';
 import type { DeviceApprovalStore, PasskeyService } from '@pocketagent/node-kit';
 import type { HubCredentialIdentity, HubCredentialStore } from './auth/hub-credentials.js';
 import type { SessionManager } from './sessions/manager.js';
+import type { ServerLocalCommandRegistry } from './sessions/local-commands.js';
 import type { WorkspaceRegistry } from './workspaces/index.js';
 import type { AgentRegistry } from './agents/registry.js';
 import type { AgentInstallService } from './agents/install.js';
@@ -83,6 +84,8 @@ export interface PocketContext {
   voiceTts: VoiceTtsService;
   /** PA-11: a human's follow-up prompts waiting on a busy working tree. */
   promptQueue: PromptQueueService;
+  /** PA-232: server-side registry of PocketAgent-handled local slash commands and terminal-only tables. */
+  localCommands: ServerLocalCommandRegistry;
   /** PA-136: uploaded files waiting for the prompt that names them. */
   attachmentStaging: AttachmentStaging;
   /** PA-137: the landed-attachment retention sweep. */

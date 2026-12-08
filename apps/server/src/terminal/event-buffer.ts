@@ -93,12 +93,25 @@ export class EventBuffer {
   private dropped = 0;
   /** Highest sequence number evicted for capacity (lossless compaction never advances this). */
   private evictedThroughSeq = 0;
+  /** Optional transform applied before buffering/returning an event (e.g. augmenting `commands_available`). */
+  private eventTransform: ((event: AgentEvent) => AgentEvent) | null = null;
 
   constructor(private readonly maxBytes: number) {
     if (maxBytes <= 0) throw new Error('maxBytes must be positive');
   }
 
-  append(event: AgentEvent): SequencedAgentEvent {
+  /**
+   * Install an optional pure transform run on every event as it enters the
+   * buffer (PA-232). Because every structured session emits the returned
+   * `entry.event`, a single hook here keeps live frames, `replayAfter()`, and
+   * write-through caches in lockstep.
+   */
+  setEventTransform(transform: ((event: AgentEvent) => AgentEvent) | null): void {
+    this.eventTransform = transform;
+  }
+
+  append(rawEvent: AgentEvent): SequencedAgentEvent {
+    const event = this.eventTransform ? this.eventTransform(rawEvent) : rawEvent;
     const seq = ++this.lastSeq;
     const entry: SequencedAgentEvent = { seq, event };
 

@@ -35,11 +35,11 @@ import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { Transcript } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
 import { SessionArtifactsPanel } from './SessionArtifactsPanel.js';
+import { matchSessionArtifact } from '../agent/session-artifacts-command.js';
 import {
-  matchSessionArtifact,
-  mergeSessionArtifactCommand,
-  parseArtifactSlashCommand,
-} from '../agent/session-artifacts-command.js';
+  defaultLocalCommandRegistry,
+  type AgentLocalCommandContext,
+} from '../agent/local-commands.js';
 import { ApprovalSheet } from './ApprovalSheet.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { PromptBox } from './PromptBox.js';
@@ -971,6 +971,30 @@ export function AgentPane({
     return connRef.current?.sendPrompt(text, image, attachments) ?? false;
   }, []);
 
+  const sendLocalCommand = useCallback((name: string, args: string): boolean => {
+    return connRef.current?.sendLocalCommand(name, args) ?? false;
+  }, []);
+
+  const openArtifacts = useCallback(
+    (query: string): void => {
+      setArtifactsOpen(true);
+      if (query) {
+        const immediate = matchSessionArtifact(artifacts, query);
+        if (immediate) {
+          setSelectedArtifactName(immediate.name);
+        } else {
+          void refreshArtifacts().then((fresh) => {
+            const matched = matchSessionArtifact(fresh, query);
+            setSelectedArtifactName(matched ? matched.name : null);
+          });
+        }
+      } else {
+        setSelectedArtifactName(null);
+      }
+    },
+    [artifacts, refreshArtifacts],
+  );
+
   /** PA-136: a file is uploaded the moment it is attached; the prompt sends its id. */
   const uploadFile = useCallback(
     (file: File, signal: AbortSignal) => api.uploadAttachment(file, signal),
@@ -1103,31 +1127,81 @@ export function AgentPane({
     ],
   );
 
+  // PA-231: fill the `/` picker from the server's read-only cache while a new
+  // session has not yet emitted `commands_available`, when viewing an exited
+  // session after reload/restart, or when switching "Continue as" to a
+  // different agent. Replaced immediately once the live session emits its own
+  // `commands_available`.
+  const switchingResumeAgent =
+    !alive && canResume && Boolean(resumeAgent && session?.agent && resumeAgent !== session.agent);
+  const targetCommandsAgent = !alive && canResume ? (resumeAgent ?? session?.agent ?? null) : (session?.agent ?? null);
+  const needCachedCommands = Boolean(
+    session && session.transport === 'structured' && (!transcript.commandsLive || switchingResumeAgent),
+  );
+  const cachedCommands = useCachedAgentCommands(
+    api,
+    targetCommandsAgent,
+    session?.cwd ?? null,
+    needCachedCommands,
+  );
+  const resolvedSlashCommands = useMemo(
+    () =>
+      resolveEffectiveSlashCommands({
+        liveCommands: transcript.commands,
+        commandsLive: transcript.commandsLive,
+        sessionAlive: alive || bootResuming,
+        switchingResumeAgent,
+        cached: cachedCommands,
+      }),
+    [transcript.commands, transcript.commandsLive, alive, bootResuming, switchingResumeAgent, cachedCommands],
+  );
+  const localCommandContextBase = useMemo<AgentLocalCommandContext>(
+    () => ({
+      agentId: targetCommandsAgent,
+      sessionAlive: alive,
+      bootResuming,
+      artifactsSupported,
+      artifacts,
+      openArtifacts,
+      sendLocalCommand,
+      notify: setNotice,
+    }),
+    [
+      targetCommandsAgent,
+      alive,
+      bootResuming,
+      artifactsSupported,
+      artifacts,
+      openArtifacts,
+      sendLocalCommand,
+    ],
+  );
+  // PA-232: merge PocketAgent-handled local commands (e.g. `/artifact`,
+  // labelled `source: 'pocketagent'`, agent's slot wins on dedupe) and
+  // per-agent `'terminal-only'` entries into the agent's command list.
+  const effectiveCommands = useMemo(
+    () =>
+      defaultLocalCommandRegistry.mergeCommands(
+        resolvedSlashCommands.commands,
+        targetCommandsAgent,
+        localCommandContextBase,
+      ),
+    [resolvedSlashCommands.commands, targetCommandsAgent, localCommandContextBase],
+  );
+
   const handleSend = useCallback(
     (text: string, image?: PromptImage, attachments?: string[]): boolean | Promise<boolean> => {
-      // Intercept `/artifact` and `/artifacts [name]` as a UI-local command
-      // mirroring `agy` CLI's artifact viewer — works even on finished sessions
-      // without waking the agent process.
-      const artifactCmd =
-        !image && (!attachments || attachments.length === 0)
-          ? parseArtifactSlashCommand(text)
-          : null;
-      if (artifactCmd && (artifactsSupported || artifacts.length > 0 || session?.agent === 'agy')) {
-        setArtifactsOpen(true);
-        if (artifactCmd.query) {
-          const immediate = matchSessionArtifact(artifacts, artifactCmd.query);
-          if (immediate) {
-            setSelectedArtifactName(immediate.name);
-          } else {
-            void refreshArtifacts().then((fresh) => {
-              const matched = matchSessionArtifact(fresh, artifactCmd.query);
-              setSelectedArtifactName(matched ? matched.name : null);
-            });
-          }
-        } else {
-          setSelectedArtifactName(null);
-        }
-        return true;
+      // PA-232: intercept PocketAgent-handled local slash commands BEFORE
+      // sending or queueing a prompt so they never reach the model or produce
+      // a `user_prompt` (browser actions like `/artifact` run locally;
+      // server-side actions go over WS `local_command`).
+      const intercepted = defaultLocalCommandRegistry.tryIntercept(text, targetCommandsAgent, {
+        ...localCommandContextBase,
+        hasAttachments: Boolean(image || (attachments && attachments.length > 0)),
+        effectiveCommands,
+      });
+      if (intercepted.handled) {
+        return intercepted.accepted;
       }
       return alive || bootResuming
         ? sendPrompt(text, image, attachments)
@@ -1138,10 +1212,9 @@ export function AgentPane({
       bootResuming,
       sendPrompt,
       resumeAndSend,
-      artifactsSupported,
-      artifacts,
-      session?.agent,
-      refreshArtifacts,
+      targetCommandsAgent,
+      localCommandContextBase,
+      effectiveCommands,
     ],
   );
 
@@ -1437,38 +1510,6 @@ export function AgentPane({
     [artifacts],
   );
   const showArtifactsUi = artifactsSupported || artifacts.length > 0;
-  // PA-231: fill the `/` picker from the server's read-only cache while a new
-  // session has not yet emitted `commands_available`, when viewing an exited
-  // session after reload/restart, or when switching "Continue as" to a
-  // different agent. Replaced immediately once the live session emits its own
-  // `commands_available`.
-  const switchingResumeAgent =
-    !alive && canResume && Boolean(resumeAgent && session?.agent && resumeAgent !== session.agent);
-  const targetCommandsAgent = !alive && canResume ? (resumeAgent ?? session?.agent ?? null) : (session?.agent ?? null);
-  const needCachedCommands = Boolean(
-    session && session.transport === 'structured' && (!transcript.commandsLive || switchingResumeAgent),
-  );
-  const cachedCommands = useCachedAgentCommands(
-    api,
-    targetCommandsAgent,
-    session?.cwd ?? null,
-    needCachedCommands,
-  );
-  const resolvedSlashCommands = useMemo(
-    () =>
-      resolveEffectiveSlashCommands({
-        liveCommands: transcript.commands,
-        commandsLive: transcript.commandsLive,
-        sessionAlive: alive || bootResuming,
-        switchingResumeAgent,
-        cached: cachedCommands,
-      }),
-    [transcript.commands, transcript.commandsLive, alive, bootResuming, switchingResumeAgent, cachedCommands],
-  );
-  const effectiveCommands = useMemo(
-    () => mergeSessionArtifactCommand(resolvedSlashCommands.commands, showArtifactsUi || session?.agent === 'agy'),
-    [resolvedSlashCommands.commands, showArtifactsUi, session?.agent],
-  );
 
   const disclosuresDrawerId = `agent-disclosures-${sessionId}`;
   const backgroundDrawerId = `agent-bg-tasks-${sessionId}`;

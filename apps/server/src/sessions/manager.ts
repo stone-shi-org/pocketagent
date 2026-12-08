@@ -57,6 +57,7 @@ import { buildChildEnv } from './env.js';
 import { deleteChatReadMark } from '../chats/read-marks.js';
 import { codexHistoryEvents, normalizeCodexModels, normalizeOpencodeModels, opencodeHistoryEvents } from './normalize.js';
 import { probeAgyModels, probeClaudeModels, probePiModels } from './agent-probe.js';
+import type { ServerLocalCommandRegistry } from './local-commands.js';
 
 /**
  * Any engine behind the `structured` transport. `StructuredSession` holds the
@@ -245,6 +246,8 @@ export interface ManagerOptions {
   logger?: { info: (o: object, m?: string) => void; warn: (o: object, m?: string) => void };
   /** Boot-time seed for the global skip-permissions switch; the database wins after that. */
   globalSkipPermissionsDefault?: boolean;
+  /** PA-232: server-side local slash commands and per-agent terminal-only table. */
+  localCommands?: ServerLocalCommandRegistry;
   /**
    * Looks up Claude Code's own generated title for one conversation. Optional
    * so tests can omit it — without it, a structured session simply keeps its
@@ -1159,6 +1162,16 @@ export class SessionManager {
     });
 
     if (session.transport === 'structured') {
+      if (this.opts.localCommands) {
+        const localCommands = this.opts.localCommands;
+        session.buffer.setEventTransform((event) => {
+          if (event.kind !== 'commands_available') return event;
+          return {
+            kind: 'commands_available',
+            commands: localCommands.augmentCommands(event.commands, session.spec.agent, session),
+          };
+        });
+      }
       if (session.spec.model) {
         this.currentModel.set(session.id, session.spec.model);
       }

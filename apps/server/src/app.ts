@@ -77,6 +77,7 @@ import type { AgentAdapter } from './agents/types.js';
 import { CustomClaudeProviderStore } from './agents/custom-providers-store.js';
 import { createBackend, DirectPtyBackend } from './backends/index.js';
 import { BROWSER_CDP_ENV, SessionManager } from './sessions/manager.js';
+import { createServerLocalCommandRegistry } from './sessions/local-commands.js';
 import { buildChildEnv } from './sessions/env.js';
 import { PushService } from './push/index.js';
 import { wireBrowserHelpPush, wirePlannerApprovalPush } from './push/planner-approvals.js';
@@ -701,12 +702,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
   const worktrees = new WorktreeService({ workspaces });
 
+  const localCommands = createServerLocalCommandRegistry();
+
   const sessions = new SessionManager({
     db,
     agents,
     workspaces,
     backend,
     directBackend: new DirectPtyBackend(),
+    localCommands,
     push,
     // Read live off the mutated `config` object so `PATCH /api/settings`
     // takes effect immediately (matching `SETTINGS_FIELDS`'s `live: true`
@@ -1219,6 +1223,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     return cdpUrl ? { [BROWSER_CDP_ENV]: cdpUrl } : {};
   });
 
+  localCommands.attachServices({ sessions, workspaces, usage });
+
   const context: PocketContext = {
     config,
     browsers,
@@ -1235,6 +1241,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     epicOrchestrations,
     voiceTts,
     promptQueue,
+    localCommands,
     attachmentStaging,
     attachmentRetention,
     workspaces,

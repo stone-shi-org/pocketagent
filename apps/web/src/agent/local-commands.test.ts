@@ -1,0 +1,207 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { SessionArtifact, SlashCommandInfo } from '@pocketagent/protocol';
+import {
+  LocalCommandRegistry,
+  createDefaultLocalCommandRegistry,
+  type AgentLocalCommandContext,
+} from './local-commands.js';
+
+function makeContext(overrides: Partial<AgentLocalCommandContext> = {}): AgentLocalCommandContext {
+  return {
+    agentId: 'agy',
+    sessionAlive: true,
+    bootResuming: false,
+    hasAttachments: false,
+    effectiveCommands: [],
+    artifactsSupported: false,
+    artifacts: [],
+    openArtifacts: vi.fn(),
+    sendLocalCommand: vi.fn(() => true),
+    notify: vi.fn(),
+    ...overrides,
+  };
+}
+
+describe('PA-232 browser LocalCommandRegistry', () => {
+  it('migrates /artifact onto the default registry with identical visibility and intercept behaviour', () => {
+    const registry = createDefaultLocalCommandRegistry();
+    const baseCommands: SlashCommandInfo[] = [
+      { name: 'plan', description: 'Enter plan mode', argumentHint: '', aliases: [], source: 'builtin' },
+    ];
+
+    // Disabled for non-agy sessions without artifacts
+    const claudeCtx = makeContext({ agentId: 'claude', artifactsSupported: false, artifacts: [] });
+    expect(registry.mergeCommands(baseCommands, 'claude', claudeCtx)).toEqual(baseCommands);
+    expect(registry.tryIntercept('/artifact', 'claude', claudeCtx)).toEqual({ handled: false });
+
+    // Enabled for agy sessions even before artifacts are discovered
+    const agyCtx = makeContext({ agentId: 'agy', artifactsSupported: false });
+    const merged = registry.mergeCommands(baseCommands, 'agy', agyCtx);
+    expect(merged.map((c) => c.name)).toEqual(['artifact', 'plan']);
+    expect(merged[0]).toMatchObject({
+      name: 'artifact',
+      aliases: ['artifacts'],
+      source: 'pocketagent',
+    });
+
+    // Intercepts `/artifact` and `/artifacts <query>` without sending a prompt
+    const openArtifacts = vi.fn();
+    const sendLocalCommand = vi.fn(() => true);
+    const runCtx = makeContext({ agentId: 'agy', openArtifacts, sendLocalCommand });
+
+    const r1 = registry.tryIntercept('/artifact', 'agy', runCtx);
+    expect(r1).toEqual({ handled: true, accepted: true, command: 'artifact', execution: 'browser' });
+    expect(openArtifacts).toHaveBeenCalledWith('');
+
+    const r2 = registry.tryIntercept('  /ARTIFACTS  implementation_plan.md ', 'agy', runCtx);
+    expect(r2).toEqual({ handled: true, accepted: true, command: 'artifact', execution: 'browser' });
+    expect(openArtifacts).toHaveBeenCalledWith('implementation_plan.md');
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+
+    // Non-matching commands fall through untouched
+    expect(registry.tryIntercept('/artifact-list', 'agy', runCtx)).toEqual({ handled: false });
+    expect(registry.tryIntercept('/plan', 'agy', runCtx)).toEqual({ handled: false });
+    expect(registry.tryIntercept('show me /artifact', 'agy', runCtx)).toEqual({ handled: false });
+
+    // Works on stopped/finished sessions without waking the agent
+    const stoppedOpen = vi.fn();
+    const stoppedCtx = makeContext({
+      agentId: 'agy',
+      sessionAlive: false,
+      openArtifacts: stoppedOpen,
+    });
+    expect(registry.tryIntercept('/artifact plan.md', 'agy', stoppedCtx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'artifact',
+      execution: 'browser',
+    });
+    expect(stoppedOpen).toHaveBeenCalledWith('plan.md');
+
+    // Enabled for non-agy sessions when artifacts exist
+    const sampleArtifacts: SessionArtifact[] = [
+      { name: 'report.md', size: 100, modifiedAt: 1, kind: 'markdown' },
+    ];
+    const withArtifactsCtx = makeContext({
+      agentId: 'claude',
+      artifactsSupported: false,
+      artifacts: sampleArtifacts,
+      openArtifacts: vi.fn(),
+    });
+    expect(registry.mergeCommands(baseCommands, 'claude', withArtifactsCtx)[0]?.name).toBe('artifact');
+    expect(registry.tryIntercept('/artifact report.md', 'claude', withArtifactsCtx).handled).toBe(true);
+
+    // Ignored when the outgoing prompt carries image/file attachments
+    const withAttachCtx = makeContext({ agentId: 'agy', hasAttachments: true });
+    expect(registry.tryIntercept('/artifact', 'agy', withAttachCtx)).toEqual({ handled: false });
+  });
+
+  it('merges with dedupe so the agent entry wins its slot and applies per-agent terminal-only entries', () => {
+    const registry = new LocalCommandRegistry<AgentLocalCommandContext>({
+      terminalOnlyByAgent: {
+        claude: [
+          { name: 'theme', description: 'Switch TUI theme', reason: 'Interactive TUI only' },
+          { name: 'model', description: 'Model TUI' },
+        ],
+      },
+    });
+    registry.register({
+      name: 'model',
+      aliases: ['models'],
+      description: 'Open PocketAgent model picker',
+      agents: ['claude'],
+      execution: 'browser',
+      run: () => true,
+    });
+
+    const agentCommands: SlashCommandInfo[] = [
+      { name: 'clear', description: 'Clear conversation', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'model', description: 'Choose model', argumentHint: '<name>', aliases: [], source: 'builtin' },
+    ];
+
+    const ctx = makeContext({ agentId: 'custom-claude:deepseek' });
+    const merged = registry.mergeCommands(agentCommands, 'custom-claude:deepseek', ctx);
+
+    // `model` stayed at index 1 (agent's slot), gained alias + PocketAgent source,
+    // and was NOT downgraded to terminal-only; `theme` was appended as terminal-only.
+    expect(merged.map((c) => c.name)).toEqual(['clear', 'model', 'theme']);
+    expect(merged[1]).toEqual({
+      name: 'model',
+      description: 'Choose model',
+      argumentHint: '<name>',
+      aliases: ['models'],
+      source: 'pocketagent',
+    });
+    expect(merged[2]).toEqual({
+      name: 'theme',
+      description: 'Switch TUI theme',
+      argumentHint: '',
+      aliases: [],
+      source: 'builtin',
+      availability: 'terminal-only',
+      availabilityReason: 'Interactive TUI only',
+    });
+  });
+
+  it('routes server-side local commands (registered or server-advertised) over WS local_command and never falls through on stopped sessions', () => {
+    const registry = new LocalCommandRegistry<AgentLocalCommandContext>();
+    registry.register({
+      name: 'agents',
+      description: 'List agents',
+      agents: ['claude'],
+      execution: 'server',
+    });
+
+    const sendLocalCommand = vi.fn(() => true);
+    const notify = vi.fn();
+
+    // 1. Explicitly registered `execution: 'server'` command
+    const liveCtx = makeContext({
+      agentId: 'custom-claude:omni',
+      sessionAlive: true,
+      sendLocalCommand,
+      notify,
+    });
+    const r1 = registry.tryIntercept('/agents --all', 'custom-claude:omni', liveCtx);
+    expect(r1).toEqual({ handled: true, accepted: true, command: 'agents', execution: 'server' });
+    expect(sendLocalCommand).toHaveBeenCalledWith('agents', '--all');
+
+    // 2. Server-advertised `source: 'pocketagent'` command (without duplicating
+    // its definition in `apps/web`) also routes over WS `local_command`
+    const serverAdvertised: SlashCommandInfo[] = [
+      {
+        name: 'status',
+        description: 'Session status',
+        argumentHint: '',
+        aliases: ['st'],
+        source: 'pocketagent',
+      },
+    ];
+    const advCtx = makeContext({
+      agentId: 'claude',
+      sessionAlive: true,
+      effectiveCommands: serverAdvertised,
+      sendLocalCommand,
+      notify,
+    });
+    const r2 = registry.tryIntercept('/st verbose', 'claude', advCtx);
+    expect(r2).toEqual({ handled: true, accepted: true, command: 'status', execution: 'server' });
+    expect(sendLocalCommand).toHaveBeenCalledWith('status', 'verbose');
+
+    // 3. On a stopped session, server-side local commands are still intercepted
+    // (accepted: false + notice) so they NEVER wake the session or send a user_prompt
+    sendLocalCommand.mockClear();
+    notify.mockClear();
+    const stoppedCtx = makeContext({
+      agentId: 'claude',
+      sessionAlive: false,
+      effectiveCommands: serverAdvertised,
+      sendLocalCommand,
+      notify,
+    });
+    const r3 = registry.tryIntercept('/status', 'claude', stoppedCtx);
+    expect(r3).toEqual({ handled: true, accepted: false, command: 'status', execution: 'server' });
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith('Start or resume the session before running /status.');
+  });
+});

@@ -1,0 +1,415 @@
+import type {
+  SlashCommandAvailability,
+  SlashCommandInfo,
+  SlashCommandSource,
+} from './agent-events.js';
+import { usesClaudeTranscripts } from './session.js';
+
+/**
+ * PA-232: Shared metadata, merge/dedupe rules, and per-agent terminal-only
+ * table for PocketAgent-handled ("local") slash commands across coding agents.
+ *
+ * Lives in `@pocketagent/protocol` so the server (`ServerLocalCommandRegistry`),
+ * the browser (`LocalCommandRegistry`), and `isNoContextSlashCommand` share one
+ * parser, one canonical agent-family rule (`custom-claude:*` -> `'claude'`),
+ * and one precedence hierarchy:
+ *
+ *   1. PocketAgent-handled local command (`source: 'pocketagent'`, available)
+ *   2. Agent-advertised command (keeps its original slot and metadata)
+ *   3. Per-agent terminal-only entry (`availability: 'terminal-only'`)
+ *
+ * Per-agent child tickets (PA-233..PA-237) extend the per-agent tables and
+ * register browser/server handlers without duplicating merge or intercept logic.
+ */
+
+export type LocalCommandAgentFamily = 'claude' | 'agy' | 'codex' | 'opencode' | 'pi';
+
+/**
+ * Target agent selector on a local command definition.
+ * - `'*'` matches every coding agent.
+ * - `'claude'` matches both stock `'claude'` and `'custom-claude:*'` providers.
+ * - Any other string matches its lowercased agent id.
+ */
+export type LocalCommandAgentTarget = LocalCommandAgentFamily | '*' | (string & {});
+
+/** Where a PocketAgent-handled local command executes. */
+export type LocalCommandExecution = 'browser' | 'server';
+
+/**
+ * Pure metadata describing one PocketAgent-handled slash command.
+ * Concrete handlers live in `apps/web` (browser actions) and `apps/server`
+ * (server-side WS actions returning `command_output`).
+ */
+export interface LocalSlashCommandDescriptor {
+  /** Canonical command name without a leading `/`. */
+  readonly name: string;
+  /** Alternate command names without a leading `/`. */
+  readonly aliases?: readonly string[];
+  /** Human-readable description shown in the `/` picker. */
+  readonly description: string;
+  /** Optional argument hint (e.g. `'[name]'`). Defaults to `''`. */
+  readonly argumentHint?: string;
+  /** Agents this local command applies to. */
+  readonly agents: readonly LocalCommandAgentTarget[];
+  /** Browser-only UI action or server-side WS action. */
+  readonly execution: LocalCommandExecution;
+  /**
+   * True when the command can run on a stopped/exited session without waking
+   * the agent process (e.g. `/artifact`). Defaults to `false`.
+   */
+  readonly allowWhenStopped?: boolean;
+}
+
+/**
+ * One command that a CLI only supports in its interactive terminal TUI and
+ * cannot run in structured/headless mode (PA-230, PA-232).
+ */
+export interface TerminalOnlySlashCommand {
+  /** Canonical command name without a leading `/`. */
+  readonly name: string;
+  /** Short description shown in the `/` picker row. */
+  readonly description: string;
+  /** Optional argument hint (defaults to `''`). */
+  readonly argumentHint?: string;
+  /** Optional aliases without a leading `/`. */
+  readonly aliases?: readonly string[];
+  /** Source badge shown on the greyed-out row (defaults to `'builtin'`). */
+  readonly source?: SlashCommandSource;
+  /** Optional explanation shown beside the greyed-out entry. */
+  readonly reason?: string;
+}
+
+/** Parsed leading `/command [args]` invocation. */
+export interface ParsedSlashCommand {
+  /** Lowercased command token as typed (name or alias), without leading `/`. */
+  readonly name: string;
+  /** Trimmed argument text after the command token, or `''`. */
+  readonly args: string;
+  /** Original trimmed invocation string. */
+  readonly raw: string;
+}
+
+const SLASH_COMMAND_INVOCATION_RE = /^\/([A-Za-z0-9_:-]+)(?:$|\s+([\s\S]*))$/;
+
+/**
+ * Parse a leading `/command [args]` prompt. Returns `null` for non-commands,
+ * mid-sentence slashes, or malformed tokens (e.g. a bare `/`).
+ */
+export function parseSlashCommandInvocation(text: string): ParsedSlashCommand | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('/')) return null;
+  const match = SLASH_COMMAND_INVOCATION_RE.exec(trimmed);
+  if (!match) return null;
+  return {
+    name: match[1]!.toLowerCase(),
+    args: (match[2] ?? '').trim(),
+    raw: trimmed,
+  };
+}
+
+/**
+ * Map a runtime agent id to its canonical slash-command family.
+ * Custom Claude provider variants (`custom-claude:*`) run the same `claude`
+ * binary and SDK, so they inherit `'claude'`'s local and terminal-only tables.
+ */
+export function canonicalSlashCommandAgent(agentId: string | null | undefined): string {
+  if (!agentId) return '';
+  if (usesClaudeTranscripts(agentId)) return 'claude';
+  return agentId.trim().toLowerCase();
+}
+
+/**
+ * True when a local command targeting `agents` applies to `agentId`.
+ */
+export function localCommandAppliesToAgent(
+  agents: readonly LocalCommandAgentTarget[],
+  agentId: string | null | undefined,
+): boolean {
+  if (agents.includes('*')) return true;
+  if (!agentId) return false;
+  const canonical = canonicalSlashCommandAgent(agentId);
+  const exact = agentId.trim().toLowerCase();
+  for (const target of agents) {
+    const normalized = target.trim().toLowerCase();
+    if (normalized === '*' || normalized === canonical || normalized === exact) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Built-in `/artifact` descriptor (migrated from `session-artifacts-command.ts`).
+ */
+export const ARTIFACT_LOCAL_COMMAND_DESCRIPTOR: LocalSlashCommandDescriptor = {
+  name: 'artifact',
+  aliases: ['artifacts'],
+  description: 'Open session artifacts (plans, rendered images, files)',
+  argumentHint: '[name]',
+  agents: ['*'],
+  execution: 'browser',
+  allowWhenStopped: true,
+};
+
+/**
+ * Cross-agent catalog of PocketAgent-handled local command descriptors known
+ * to `@pocketagent/protocol`. Used by `isNoContextSlashCommand` so passive
+ * note context is never appended to local commands even when `advertisedCommands`
+ * is omitted or arguments are supplied (e.g. `/artifact plan.md`).
+ *
+ * Per-agent tickets (PA-233..PA-237) can append their shared descriptors here
+ * as well as registering handlers in `apps/web` / `apps/server`.
+ */
+export const KNOWN_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescriptor[] = [
+  ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
+];
+
+const KNOWN_LOCAL_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
+  KNOWN_LOCAL_SLASH_COMMAND_DESCRIPTORS.flatMap((cmd) => [
+    cmd.name.toLowerCase(),
+    ...(cmd.aliases ?? []).map((a) => a.toLowerCase()),
+  ]),
+);
+
+/**
+ * True when `name` (case-insensitive, without leading `/`) is a known
+ * PocketAgent-handled local slash command or one of its aliases.
+ */
+export function isKnownLocalSlashCommandName(name: string): boolean {
+  return KNOWN_LOCAL_SLASH_COMMAND_NAMES.has(name.trim().toLowerCase());
+}
+
+/**
+ * Per-agent table of CLI slash commands that only work in the interactive
+ * terminal transport, feeding `SlashCommandInfo.availability = 'terminal-only'`
+ * (PA-230, PA-232).
+ *
+ * Populated per agent by PA-233 (Claude), PA-234 (Codex), PA-235 (opencode),
+ * PA-236 (pi), and PA-237 (agy).
+ */
+export const TERMINAL_ONLY_COMMANDS_BY_AGENT: Readonly<
+  Record<LocalCommandAgentFamily, readonly TerminalOnlySlashCommand[]>
+> = {
+  claude: [],
+  agy: [],
+  codex: [],
+  opencode: [],
+  pi: [],
+};
+
+/**
+ * Look up the per-agent terminal-only entries for `agentId` (mapping
+ * `custom-claude:*` variants onto `'claude'`).
+ */
+export function getTerminalOnlyCommandsForAgent(
+  agentId: string | null | undefined,
+  table: Readonly<Record<string, readonly TerminalOnlySlashCommand[]>> = TERMINAL_ONLY_COMMANDS_BY_AGENT,
+): readonly TerminalOnlySlashCommand[] {
+  const family = canonicalSlashCommandAgent(agentId);
+  if (!family) return [];
+  return table[family] ?? [];
+}
+
+/** Minimal descriptor shape accepted by `mergeLocalSlashCommands`. */
+export interface LocalSlashCommandMergeInput {
+  readonly name: string;
+  readonly aliases?: readonly string[];
+  readonly description: string;
+  readonly argumentHint?: string;
+}
+
+function commandNameSet(cmd: { readonly name: string; readonly aliases?: readonly string[] }): Set<string> {
+  const set = new Set<string>();
+  set.add(cmd.name.toLowerCase());
+  for (const alias of cmd.aliases ?? []) {
+    set.add(alias.toLowerCase());
+  }
+  return set;
+}
+
+function commandsCollide(
+  a: { readonly name: string; readonly aliases?: readonly string[] },
+  b: { readonly name: string; readonly aliases?: readonly string[] },
+): boolean {
+  const namesA = commandNameSet(a);
+  if (namesA.has(b.name.toLowerCase())) return true;
+  for (const alias of b.aliases ?? []) {
+    if (namesA.has(alias.toLowerCase())) return true;
+  }
+  return false;
+}
+
+function mergeAliases(
+  existingName: string,
+  existingAliases: readonly string[],
+  incoming: { readonly name: string; readonly aliases?: readonly string[] },
+): string[] {
+  const seen = new Set<string>([
+    existingName.toLowerCase(),
+    ...existingAliases.map((a) => a.toLowerCase()),
+  ]);
+  const merged = [...existingAliases];
+  for (const candidate of [incoming.name, ...(incoming.aliases ?? [])]) {
+    const lower = candidate.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      merged.push(candidate);
+    }
+  }
+  return merged;
+}
+
+function stripTerminalOnlyFields(cmd: SlashCommandInfo): SlashCommandInfo {
+  if (cmd.availability !== 'terminal-only' && cmd.availabilityReason === undefined) {
+    return cmd;
+  }
+  const rest: SlashCommandInfo = {
+    name: cmd.name,
+    description: cmd.description,
+    argumentHint: cmd.argumentHint,
+    aliases: cmd.aliases,
+    ...(cmd.source ? { source: cmd.source } : {}),
+  };
+  return rest;
+}
+
+/**
+ * Merge PocketAgent-handled local commands into an agent's slash-command list.
+ *
+ * Rules (generalized from `mergeSessionArtifactCommand`):
+ * - Deduplicates on canonical name and aliases (case-insensitive).
+ * - When the agent already advertises the command, **the agent's own entry
+ *   wins its slot** (index and `name` are preserved), missing description/hint/
+ *   aliases are filled in from the local definition, `source` is labelled
+ *   `'pocketagent'`, and any `'terminal-only'` marker is cleared because
+ *   PocketAgent handles it locally.
+ * - Local commands absent from the agent's list are prepended in registration
+ *   order with `source: 'pocketagent'`.
+ */
+export function mergeLocalSlashCommands(
+  agentCommands: readonly SlashCommandInfo[],
+  localCommands: readonly LocalSlashCommandMergeInput[],
+): SlashCommandInfo[] {
+  if (localCommands.length === 0) return [...agentCommands];
+
+  const updated = agentCommands.map((c) => ({ ...c, aliases: [...c.aliases] }));
+  const added: SlashCommandInfo[] = [];
+
+  for (const local of localCommands) {
+    const existingIdx = updated.findIndex((c) => commandsCollide(c, local));
+    if (existingIdx !== -1) {
+      const existing = stripTerminalOnlyFields(updated[existingIdx]!);
+      updated[existingIdx] = {
+        ...existing,
+        description: existing.description || local.description,
+        argumentHint: existing.argumentHint || local.argumentHint || '',
+        aliases: mergeAliases(existing.name, existing.aliases, local),
+        source: 'pocketagent',
+      };
+      continue;
+    }
+
+    const addedIdx = added.findIndex((c) => commandsCollide(c, local));
+    if (addedIdx !== -1) {
+      const existing = added[addedIdx]!;
+      added[addedIdx] = {
+        ...existing,
+        description: existing.description || local.description,
+        argumentHint: existing.argumentHint || local.argumentHint || '',
+        aliases: mergeAliases(existing.name, existing.aliases, local),
+        source: 'pocketagent',
+      };
+      continue;
+    }
+
+    added.push({
+      name: local.name,
+      description: local.description,
+      argumentHint: local.argumentHint ?? '',
+      aliases: [...(local.aliases ?? [])],
+      source: 'pocketagent',
+    });
+  }
+
+  return [...added, ...updated];
+}
+
+/**
+ * Apply a per-agent terminal-only table to a slash-command list, feeding
+ * `SlashCommandInfo.availability = 'terminal-only'` and optional
+ * `availabilityReason`.
+ *
+ * - Never downgrades a command already handled by PocketAgent
+ *   (`source === 'pocketagent'`): local handlers always win.
+ * - Marks matching non-local agent commands in place (preserving their slot).
+ * - Appends terminal-only commands not advertised by the agent.
+ */
+export function applyTerminalOnlyCommands(
+  commands: readonly SlashCommandInfo[],
+  terminalOnly: readonly TerminalOnlySlashCommand[],
+): SlashCommandInfo[] {
+  if (terminalOnly.length === 0) return [...commands];
+
+  const result = commands.map((c) => ({ ...c, aliases: [...c.aliases] }));
+
+  for (const entry of terminalOnly) {
+    const existingIdx = result.findIndex((c) => commandsCollide(c, entry));
+    if (existingIdx !== -1) {
+      const existing = result[existingIdx]!;
+      if (existing.source === 'pocketagent') {
+        continue;
+      }
+      const availability: SlashCommandAvailability = 'terminal-only';
+      const reason = entry.reason?.trim() || existing.availabilityReason?.trim();
+      result[existingIdx] = {
+        ...existing,
+        description: existing.description || entry.description,
+        argumentHint: existing.argumentHint || entry.argumentHint || '',
+        aliases: mergeAliases(existing.name, existing.aliases, entry),
+        availability,
+        ...(reason ? { availabilityReason: reason } : {}),
+      };
+      continue;
+    }
+
+    const reason = entry.reason?.trim();
+    result.push({
+      name: entry.name,
+      description: entry.description,
+      argumentHint: entry.argumentHint ?? '',
+      aliases: [...(entry.aliases ?? [])],
+      source: entry.source ?? 'builtin',
+      availability: 'terminal-only',
+      ...(reason ? { availabilityReason: reason } : {}),
+    });
+  }
+
+  return result;
+}
+
+export interface MergeSlashCommandsForAgentOptions {
+  readonly agentId: string | null | undefined;
+  readonly localCommands?: readonly LocalSlashCommandMergeInput[];
+  readonly terminalOnly?: readonly TerminalOnlySlashCommand[];
+  readonly terminalOnlyByAgent?: Readonly<Record<string, readonly TerminalOnlySlashCommand[]>>;
+}
+
+/**
+ * Compose local-command merge + per-agent terminal-only table in one
+ * idempotent pass: local commands merge first (clearing `'terminal-only'` and
+ * setting `source: 'pocketagent'`), then terminal-only entries annotate any
+ * remaining non-local commands.
+ */
+export function mergeSlashCommandsForAgent(
+  agentCommands: readonly SlashCommandInfo[],
+  opts: MergeSlashCommandsForAgentOptions,
+): SlashCommandInfo[] {
+  const withLocals = mergeLocalSlashCommands(agentCommands, opts.localCommands ?? []);
+  const terminalOnly =
+    opts.terminalOnly ??
+    getTerminalOnlyCommandsForAgent(
+      opts.agentId,
+      opts.terminalOnlyByAgent ?? TERMINAL_ONLY_COMMANDS_BY_AGENT,
+    );
+  return applyTerminalOnlyCommands(withLocals, terminalOnly);
+}

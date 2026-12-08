@@ -112,7 +112,7 @@ interface Attachment {
 }
 
 export const websocketRoutes: FastifyPluginAsync = async (app) => {
-  const { sessions, config, promptQueue, voiceTts, attachmentStaging, durableTurns } = app.pocket;
+  const { sessions, config, promptQueue, localCommands, voiceTts, attachmentStaging, durableTurns } = app.pocket;
 
   /**
    * Every live attachment, across every connection, indexed by session id —
@@ -815,6 +815,17 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
               sendError('bad_message', 'A prompt needs text, an image, a file, or a mix.', message.sessionId);
               break;
             }
+            if (!message.image && attachmentIds.length === 0) {
+              const matchedLocal = localCommands.matchPromptText(message.text, persisted.agent);
+              if (matchedLocal) {
+                sendError(
+                  'session_not_running',
+                  `This session is still resuming after a server restart; run /${matchedLocal.command.name} once it is live.`,
+                  message.sessionId,
+                );
+                break;
+              }
+            }
             let staged: StagedAttachment[] = [];
             try {
               staged = attachmentStaging.take(attachmentIds, attachmentPrincipal(request));
@@ -926,6 +937,29 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
           if (message.text.length === 0 && !message.image && attachmentIds.length === 0) {
             sendError('bad_message', 'A prompt needs text, an image, a file, or a mix.', message.sessionId);
             break;
+          }
+
+          // PA-232: intercept server-side local slash commands BEFORE
+          // `promptQueue.submit` (and before attachment/voice wrapping), so a
+          // local command sent over `prompt` never queues behind a busy tree,
+          // never reaches the model, and never produces a `user_prompt`.
+          if (!message.image && attachmentIds.length === 0) {
+            const matchedLocal = localCommands.matchPromptText(
+              message.text,
+              session.spec.agent,
+              session,
+            );
+            if (matchedLocal) {
+              void localCommands
+                .execute(session, matchedLocal.invokedAs, matchedLocal.args)
+                .catch((err: unknown) => {
+                  request.log.warn(
+                    { err, command: matchedLocal.command.name, sessionId: message.sessionId },
+                    'local command execution failed',
+                  );
+                });
+              break;
+            }
           }
 
           // PA-136: files first, because they are the half that can fail for a
@@ -1041,6 +1075,38 @@ export const websocketRoutes: FastifyPluginAsync = async (app) => {
           }).catch((err: unknown) => {
             request.log.warn({ err }, 'failed to deliver a prompt');
           });
+          break;
+        }
+
+        case 'local_command': {
+          const resuming = durableTurns.resumingSessionFor(message.sessionId);
+          if (resuming) {
+            sendError(
+              'session_not_running',
+              `This session is still resuming after a server restart; run /${message.name} once it is live.`,
+              message.sessionId,
+            );
+            break;
+          }
+          const session = requireStructured(message.sessionId);
+          if (!session) break;
+          const cmd = localCommands.find(message.name, session.spec.agent, session);
+          if (!cmd) {
+            sendError(
+              'bad_message',
+              `Unknown local command /${message.name} for this session.`,
+              message.sessionId,
+            );
+            break;
+          }
+          void localCommands
+            .execute(session, message.name, message.args)
+            .catch((err: unknown) => {
+              request.log.warn(
+                { err, command: message.name, sessionId: message.sessionId },
+                'local command execution failed',
+              );
+            });
           break;
         }
 

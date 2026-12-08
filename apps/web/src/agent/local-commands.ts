@@ -1,0 +1,337 @@
+import {
+  ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
+  TERMINAL_ONLY_COMMANDS_BY_AGENT,
+  canonicalSlashCommandAgent,
+  localCommandAppliesToAgent,
+  mergeSlashCommandsForAgent,
+  parseSlashCommandInvocation,
+  type LocalCommandAgentTarget,
+  type LocalCommandExecution,
+  type LocalSlashCommandDescriptor,
+  type SessionArtifact,
+  type SlashCommandInfo,
+  type TerminalOnlySlashCommand,
+} from '@pocketagent/protocol';
+
+/**
+ * Runtime context supplied by `AgentPane` (or tests) when evaluating which
+ * browser-side local slash commands are enabled and when intercepting a send.
+ *
+ * Designed to grow cleanly for per-agent children (PA-233..PA-237): add new
+ * optional UI callbacks (e.g. `openModelPicker`, `openModePicker`,
+ * `openResumePicker`, `copyLastReply`) here and register the commands below.
+ */
+export interface AgentLocalCommandContext {
+  /** Target agent id (e.g. `'claude'`, `'custom-claude:...'`, `'agy'`, `'codex'`, `'opencode'`, `'pi'`). */
+  readonly agentId: string | null | undefined;
+  /** True when the session is live (running/starting) and ready for live WS commands. */
+  readonly sessionAlive: boolean;
+  /** True while the session is still boot-resuming after a server restart. */
+  readonly bootResuming?: boolean;
+  /** True when the outgoing send carries an inline image or uploaded file attachments. */
+  readonly hasAttachments?: boolean;
+  /**
+   * Currently merged/advertised slash commands for this pane. Used so any
+   * server-advertised command labelled `source: 'pocketagent'` (not claimed by
+   * a browser-only handler) is automatically routed over WS `local_command`
+   * without duplicating server command definitions in `apps/web`.
+   */
+  readonly effectiveCommands?: readonly SlashCommandInfo[];
+  /** Artifacts panel state & opener for `/artifact`. */
+  readonly artifactsSupported: boolean;
+  readonly artifacts: readonly SessionArtifact[];
+  readonly openArtifacts: (query: string) => void;
+  /** Dispatch a server-side local command over WS (`type: 'local_command'`). */
+  readonly sendLocalCommand: (name: string, args: string) => boolean;
+  /** Surface a transient pane notice (e.g. when a live-only local command is run on a stopped session). */
+  readonly notify?: (message: string) => void;
+}
+
+/**
+ * One PocketAgent-handled local slash command registered in the browser.
+ * - `execution: 'browser'` runs `run(args, ctx)` directly in the browser (e.g.
+ *   opening a drawer, picker, or modal).
+ * - `execution: 'server'` dispatches over WS `local_command` via
+ *   `ctx.sendLocalCommand(name, args)` without sending a `prompt` or queueing.
+ */
+export interface BrowserLocalCommandDefinition<TContext = AgentLocalCommandContext>
+  extends LocalSlashCommandDescriptor {
+  readonly execution: LocalCommandExecution;
+  /** Optional runtime predicate gating picker visibility and intercept. */
+  readonly isEnabled?: (ctx: TContext) => boolean;
+  /** Required for `execution: 'browser'`. Return `false` to keep the draft in the composer. */
+  readonly run?: (args: string, ctx: TContext) => boolean | void | Promise<boolean | void>;
+}
+
+export type LocalCommandInterceptResult =
+  | { readonly handled: false }
+  | {
+      readonly handled: true;
+      readonly accepted: boolean | Promise<boolean>;
+      readonly command: string;
+      readonly execution: LocalCommandExecution;
+    };
+
+export interface MatchedBrowserLocalCommand<TContext = AgentLocalCommandContext> {
+  readonly kind: 'registered';
+  readonly command: BrowserLocalCommandDefinition<TContext>;
+  readonly invokedAs: string;
+  readonly args: string;
+}
+
+export interface MatchedServerAdvertisedLocalCommand {
+  readonly kind: 'server_advertised';
+  readonly command: SlashCommandInfo;
+  readonly invokedAs: string;
+  readonly args: string;
+}
+
+export type MatchedLocalCommand<TContext = AgentLocalCommandContext> =
+  | MatchedBrowserLocalCommand<TContext>
+  | MatchedServerAdvertisedLocalCommand;
+
+function matchesNameOrAlias(
+  cmd: { readonly name: string; readonly aliases?: readonly string[] },
+  tokenLower: string,
+): boolean {
+  if (cmd.name.toLowerCase() === tokenLower) return true;
+  return (cmd.aliases ?? []).some((a) => a.toLowerCase() === tokenLower);
+}
+
+export interface LocalCommandRegistryOptions<TContext> {
+  commands?: readonly BrowserLocalCommandDefinition<TContext>[];
+  terminalOnlyByAgent?: Readonly<Record<string, readonly TerminalOnlySlashCommand[]>>;
+}
+
+/**
+ * PA-232: Browser-side registry of PocketAgent-handled ("local") slash commands
+ * and per-agent `'terminal-only'` table.
+ *
+ * Responsibilities:
+ * - Merge enabled local commands into an agent's command list with dedupe
+ *   (agent entry wins its slot) and `source: 'pocketagent'`, plus apply
+ *   per-agent `'terminal-only'` entries (`availability: 'terminal-only'`).
+ * - Intercept local commands in `AgentPane.handleSend` BEFORE `sendPrompt` /
+ *   `resumeAndSend`, so they never queue, never reach the model, and never
+ *   produce a `user_prompt`.
+ */
+export class LocalCommandRegistry<TContext extends AgentLocalCommandContext = AgentLocalCommandContext> {
+  private readonly commands: BrowserLocalCommandDefinition<TContext>[] = [];
+  private readonly terminalOnlyByAgent = new Map<string, TerminalOnlySlashCommand[]>();
+
+  constructor(opts: LocalCommandRegistryOptions<TContext> = {}) {
+    const table = opts.terminalOnlyByAgent ?? TERMINAL_ONLY_COMMANDS_BY_AGENT;
+    for (const [agent, entries] of Object.entries(table)) {
+      if (entries.length > 0) {
+        this.terminalOnlyByAgent.set(canonicalSlashCommandAgent(agent), [...entries]);
+      }
+    }
+    for (const cmd of opts.commands ?? []) {
+      this.register(cmd);
+    }
+  }
+
+  /** Register a local command (replaces an identical name+agents entry if re-registered). */
+  register(command: BrowserLocalCommandDefinition<TContext>): void {
+    const normalizedName = command.name.trim().toLowerCase();
+    const existingIdx = this.commands.findIndex(
+      (c) =>
+        c.name.toLowerCase() === normalizedName &&
+        c.agents.length === command.agents.length &&
+        c.agents.every((a, idx) => a.toLowerCase() === command.agents[idx]?.toLowerCase()),
+    );
+    if (existingIdx !== -1) {
+      this.commands[existingIdx] = command;
+    } else {
+      this.commands.push(command);
+    }
+  }
+
+  /** Register per-agent `'terminal-only'` entries (deduped by name, case-insensitive). */
+  registerTerminalOnly(
+    agent: LocalCommandAgentTarget,
+    entries: readonly TerminalOnlySlashCommand[],
+  ): void {
+    const family = canonicalSlashCommandAgent(agent);
+    if (!family || entries.length === 0) return;
+    const list = this.terminalOnlyByAgent.get(family) ?? [];
+    for (const entry of entries) {
+      const idx = list.findIndex((c) => c.name.toLowerCase() === entry.name.toLowerCase());
+      if (idx !== -1) list[idx] = entry;
+      else list.push(entry);
+    }
+    this.terminalOnlyByAgent.set(family, list);
+  }
+
+  getTerminalOnly(agentId: string | null | undefined): readonly TerminalOnlySlashCommand[] {
+    const family = canonicalSlashCommandAgent(agentId);
+    if (!family) return [];
+    return this.terminalOnlyByAgent.get(family) ?? [];
+  }
+
+  /** Enabled local commands applicable to `agentId` under `ctx`. */
+  listForContext(
+    agentId: string | null | undefined,
+    ctx: TContext,
+  ): BrowserLocalCommandDefinition<TContext>[] {
+    return this.commands.filter((cmd) => {
+      if (!localCommandAppliesToAgent(cmd.agents, agentId)) return false;
+      if (cmd.isEnabled && !cmd.isEnabled(ctx)) return false;
+      return true;
+    });
+  }
+
+  /**
+   * Merge enabled local commands (`source: 'pocketagent'`) and per-agent
+   * `'terminal-only'` entries into `agentCommands`.
+   */
+  mergeCommands(
+    agentCommands: readonly SlashCommandInfo[],
+    agentId: string | null | undefined,
+    ctx: TContext,
+  ): SlashCommandInfo[] {
+    const locals = this.listForContext(agentId, ctx);
+    const terminalOnly = this.getTerminalOnly(agentId);
+    if (locals.length === 0 && terminalOnly.length === 0) {
+      return [...agentCommands];
+    }
+    return mergeSlashCommandsForAgent(agentCommands, {
+      agentId,
+      localCommands: locals,
+      terminalOnly,
+    });
+  }
+
+  /**
+   * Match raw composer text against enabled registered local commands first,
+   * then against any server-advertised `source === 'pocketagent'` command in
+   * `ctx.effectiveCommands`.
+   */
+  match(
+    text: string,
+    agentId: string | null | undefined,
+    ctx: TContext,
+  ): MatchedLocalCommand<TContext> | null {
+    if (ctx.hasAttachments) return null;
+    const parsed = parseSlashCommandInvocation(text);
+    if (!parsed) return null;
+
+    for (const cmd of this.listForContext(agentId, ctx)) {
+      if (matchesNameOrAlias(cmd, parsed.name)) {
+        return {
+          kind: 'registered',
+          command: cmd,
+          invokedAs: parsed.name,
+          args: parsed.args,
+        };
+      }
+    }
+
+    const advertised = ctx.effectiveCommands;
+    if (advertised && advertised.length > 0) {
+      const serverCmd = advertised.find(
+        (cmd) =>
+          cmd.source === 'pocketagent' &&
+          cmd.availability !== 'terminal-only' &&
+          matchesNameOrAlias(cmd, parsed.name),
+      );
+      if (serverCmd) {
+        return {
+          kind: 'server_advertised',
+          command: serverCmd,
+          invokedAs: parsed.name,
+          args: parsed.args,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Intercept a composer submission BEFORE sending or queueing a prompt.
+   * Returns `{ handled: false }` for ordinary prompts and non-local commands.
+   */
+  tryIntercept(
+    text: string,
+    agentId: string | null | undefined,
+    ctx: TContext,
+  ): LocalCommandInterceptResult {
+    const matched = this.match(text, agentId, ctx);
+    if (!matched) return { handled: false };
+
+    if (matched.kind === 'registered' && matched.command.execution === 'browser') {
+      const cmd = matched.command;
+      if (!ctx.sessionAlive && !cmd.allowWhenStopped) {
+        ctx.notify?.(
+          ctx.bootResuming
+            ? `Session is still resuming — run /${cmd.name} once it is live.`
+            : `Start or resume the session before running /${cmd.name}.`,
+        );
+        return { handled: true, accepted: false, command: cmd.name, execution: 'browser' };
+      }
+      if (!cmd.run) {
+        return { handled: true, accepted: false, command: cmd.name, execution: 'browser' };
+      }
+      const outcome = cmd.run(matched.args, ctx);
+      if (outcome && typeof (outcome as Promise<unknown>).then === 'function') {
+        return {
+          handled: true,
+          accepted: (outcome as Promise<boolean | void>).then((res) => res !== false),
+          command: cmd.name,
+          execution: 'browser',
+        };
+      }
+      return {
+        handled: true,
+        accepted: outcome !== false,
+        command: cmd.name,
+        execution: 'browser',
+      };
+    }
+
+    // Server-side local command (either explicitly registered with
+    // `execution: 'server'` or advertised by the server with
+    // `source: 'pocketagent'`). Always dispatch over WS `local_command` —
+    // never fall through to `sendPrompt` / `resumeAndSend`.
+    const canonicalName = matched.command.name;
+    if (ctx.bootResuming) {
+      ctx.notify?.(`Session is still resuming — run /${canonicalName} once it is live.`);
+      return { handled: true, accepted: false, command: canonicalName, execution: 'server' };
+    }
+    if (!ctx.sessionAlive) {
+      ctx.notify?.(`Start or resume the session before running /${canonicalName}.`);
+      return { handled: true, accepted: false, command: canonicalName, execution: 'server' };
+    }
+    const sent = ctx.sendLocalCommand(canonicalName, matched.args);
+    return { handled: true, accepted: sent, command: canonicalName, execution: 'server' };
+  }
+}
+
+/**
+ * `/artifact` (and alias `/artifacts`) migrated onto the shared local command
+ * registry (PA-232) with identical behaviour to the original one-off intercept:
+ * enabled when the session supports artifacts, already has artifacts, or is an
+ * `agy` session; works even on stopped/finished sessions without waking the
+ * agent process.
+ */
+export const ARTIFACT_BROWSER_LOCAL_COMMAND: BrowserLocalCommandDefinition<AgentLocalCommandContext> = {
+  ...ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
+  isEnabled: (ctx) =>
+    ctx.artifactsSupported ||
+    ctx.artifacts.length > 0 ||
+    canonicalSlashCommandAgent(ctx.agentId) === 'agy',
+  run: (args, ctx) => {
+    ctx.openArtifacts(args);
+    return true;
+  },
+};
+
+export function createDefaultLocalCommandRegistry(): LocalCommandRegistry<AgentLocalCommandContext> {
+  return new LocalCommandRegistry<AgentLocalCommandContext>({
+    commands: [ARTIFACT_BROWSER_LOCAL_COMMAND],
+  });
+}
+
+/** Shared default browser local-command registry used by `AgentPane`. */
+export const defaultLocalCommandRegistry = createDefaultLocalCommandRegistry();

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { AgentInfo, ConversationInfo, PromptImage } from '@pocketagent/protocol';
-import { clampTitle, usesClaudeTranscripts } from '@pocketagent/protocol';
+import { clampTitle, mergeSlashCommandsForAgent, usesClaudeTranscripts } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { applyEvents, emptyTranscript, type TranscriptItem } from '../agent/transcript.js';
 import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
@@ -224,16 +224,18 @@ export function ChatPreviewPane({
     targetCwd,
     !missing && (conversation !== null || Boolean(initialCwd)),
   );
-  const slashCommands = useMemo(
-    () =>
-      resolveEffectiveSlashCommands({
-        liveCommands: [],
-        commandsLive: false,
-        sessionAlive: false,
-        cached: cachedCommands,
-      }),
-    [cachedCommands],
-  );
+  const slashCommands = useMemo(() => {
+    const resolved = resolveEffectiveSlashCommands({
+      liveCommands: [],
+      commandsLive: false,
+      sessionAlive: false,
+      cached: cachedCommands,
+    });
+    return {
+      ...resolved,
+      commands: mergeSlashCommandsForAgent(resolved.commands, { agentId: agent }),
+    };
+  }, [cachedCommands, agent]);
 
   return (
     <div className={embedded ? 'terminal-page agent-page agent-pane--embedded' : 'terminal-page agent-page'}>

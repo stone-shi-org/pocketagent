@@ -9,6 +9,9 @@
  * what was sent and how to display it.
  */
 
+import type { SlashCommandAvailability, SlashCommandSource } from './agent-events.js';
+import { isKnownLocalSlashCommandName } from './local-commands.js';
+
 /** Cap injected selection text so selecting an entire huge note never blows the prompt limit. */
 export const MAX_NOTE_CONTEXT_SELECTION_CHARS = 8_000;
 
@@ -29,6 +32,8 @@ export interface AdvertisedSlashCommandLike {
   name: string;
   argumentHint?: string;
   aliases?: readonly string[];
+  source?: SlashCommandSource;
+  availability?: SlashCommandAvailability;
 }
 
 /**
@@ -138,14 +143,20 @@ export function isNoContextSlashCommand(
   if (!match) return false;
   const name = match[1]!.toLowerCase();
   const args = (match[2] ?? '').trim();
-  if (NO_CONTEXT_SLASH_COMMANDS.has(name)) return true;
-  if (advertisedCommands && advertisedCommands.length > 0 && args.length === 0) {
-    const matched = advertisedCommands.some(
+  if (NO_CONTEXT_SLASH_COMMANDS.has(name) || isKnownLocalSlashCommandName(name)) return true;
+  if (advertisedCommands && advertisedCommands.length > 0) {
+    const matched = advertisedCommands.find(
       (cmd) =>
         cmd.name.toLowerCase() === name ||
         (cmd.aliases !== undefined && cmd.aliases.some((alias) => alias.toLowerCase() === name)),
     );
-    if (matched) return true;
+    if (matched) {
+      // PocketAgent-handled local commands never go to the model, so passive
+      // note context must never be appended even when arguments are present
+      // (e.g. `/artifact plan.md`, `/add-dir /tmp`).
+      if (matched.source === 'pocketagent') return true;
+      if (args.length === 0) return true;
+    }
   }
   return false;
 }

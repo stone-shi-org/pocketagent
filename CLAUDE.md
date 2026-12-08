@@ -443,6 +443,21 @@ Chosen per session; both live behind one session abstraction in `sessions/manage
 `normalize.ts` is a pure function and returns `[]` for unknown message types; that is where
 SDK upgrades should land first.
 
+**PocketAgent-handled ("local") slash commands on structured sessions (PA-232).** Headless/RPC
+modes omit or refuse many interactive CLI slash commands, while PocketAgent can answer them
+directly (via browser UI such as `/artifact`, or via a server-side SDK/RPC call returning
+`command_output`). Shared descriptors, merge/dedupe rules (agent's own entry wins its slot,
+labelled `source: 'pocketagent'`), the per-agent `'terminal-only'` table (`availability` /
+`availabilityReason`), and `isNoContextSlashCommand` integration live in
+`packages/protocol/src/local-commands.ts` and `note-context.ts`; concrete registries live in
+`apps/web/src/agent/local-commands.ts` (`LocalCommandRegistry`, wired in `AgentPane`) and
+`apps/server/src/sessions/local-commands.ts` (`ServerLocalCommandRegistry`, wired into
+`EventBuffer.setEventTransform` via `SessionManager.wire`, `GET /api/agents/:id/commands`, and
+`ws/index.ts`). Server-side local commands travel on the dedicated `local_command` WS frame
+(`PROTOCOL_VERSION` 20) — and matching raw `prompt` frames are also intercepted in `ws/index.ts`
+before `promptQueue.submit` — so local commands never queue behind a busy working tree, never
+reach the model, and never produce a `user_prompt` event.
+
 **A transport is not a provider.** A *custom Claude provider*
 (`agents/claude-provider.ts`, PA-19; user-managed since PA-28) is the *same* `claude` binary on
 the *same* SDK path, with `ANTHROPIC_BASE_URL` and friends set by `buildCommand`'s `env` — the

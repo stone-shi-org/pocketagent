@@ -489,6 +489,18 @@ export class TerminalConnection {
   }
 
   /**
+   * Invoke a PocketAgent-handled ("local") slash command on the server (PA-232).
+   *
+   * Distinct from `sendPrompt`: bypasses the working-tree prompt queue and
+   * never produces a `user_prompt` or model turn — the server resolves it via
+   * its local command registry and emits `command_output` (or `notice`).
+   */
+  sendLocalCommand(name: string, args = ''): boolean {
+    if (!this.sessionId) return false;
+    return this.send({ type: 'local_command', sessionId: this.sessionId, name, args });
+  }
+
+  /**
    * Cancel a queued prompt, or send it anyway.
    *
    * `force` is the one override of the directory queue in the whole app, and it
