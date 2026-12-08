@@ -331,6 +331,8 @@ describeEachEra('MCP scopes', () => {
     expect(names).not.toContain('start_session');
     expect(names).not.toContain('create_pocket_chat');
     expect(names).not.toContain('add_workspace');
+    expect(names).not.toContain('create_webhook');
+    expect(names).not.toContain('update_webhook');
   });
 
   it('offers admin tools only to an admin token, and those go through the route (and its audit line)', async () => {
@@ -340,6 +342,76 @@ describeEachEra('MCP scopes', () => {
     expect(res.isError).toBe(true);
     const add = await call(client, 'list_workspaces');
     expect(add.isError).toBe(false);
+
+    // PA-227: create_webhook creates via POST /api/webhooks, returns the one-time secret (and token for bearer),
+    // and refuses skipPermissions or client-supplied secret inputs.
+    const created = await call(client, 'create_webhook', {
+      webhook: {
+        name: 'MCP Jira Hook',
+        slug: 'mcp-jira-hook',
+        cwd: t.projectDir,
+        agent: 'claude',
+        config: { type: 'jira', filter: { projectKeys: ['PA'] } },
+      },
+    });
+    expect(created.isError, created.text).toBe(false);
+    expect(created.data.webhook).toMatchObject({
+      name: 'MCP Jira Hook',
+      slug: 'mcp-jira-hook',
+      type: 'jira',
+      skipPermissionsEnabled: false,
+    });
+    expect(typeof created.data.secret).toBe('string');
+    expect((created.data.secret as string).length).toBeGreaterThanOrEqual(32);
+    expect(created.data.token).toBeUndefined();
+    const auditLogs = logLines
+      .map((line) => {
+        try {
+          return JSON.parse(line) as { level?: number; by?: string; msg?: string; slug?: string };
+        } catch {
+          return {};
+        }
+      })
+      .filter((entry) => entry.level === 40 && entry.by === 'mcp:admin-bot');
+    expect(auditLogs).toContainEqual(expect.objectContaining({ msg: 'webhook created', slug: 'mcp-jira-hook' }));
+
+    const bamboo = await call(client, 'create_webhook', {
+      webhook: {
+        name: 'MCP Bamboo Hook',
+        slug: 'mcp-bamboo-hook',
+        authMode: 'bearer',
+        cwd: t.projectDir,
+        agent: 'claude',
+        config: { type: 'bamboo', filter: {} },
+      },
+    });
+    expect(bamboo.isError, bamboo.text).toBe(false);
+    expect(typeof bamboo.data.secret).toBe('string');
+    expect(typeof bamboo.data.token).toBe('string');
+
+    const badSkip = await call(client, 'create_webhook', {
+      webhook: {
+        name: 'Bad Skip',
+        cwd: t.projectDir,
+        agent: 'claude',
+        skipPermissions: true,
+        config: { type: 'jira', filter: {} },
+      },
+    });
+    expect(badSkip.isError).toBe(true);
+    expect(badSkip.text).toContain('skipPermissions');
+
+    const badSecret = await call(client, 'create_webhook', {
+      webhook: {
+        name: 'Bad Secret',
+        cwd: t.projectDir,
+        agent: 'claude',
+        secret: 'whsec_client',
+        config: { type: 'jira', filter: {} },
+      },
+    });
+    expect(badSecret.isError).toBe(true);
+    expect(badSecret.text).toContain('secret');
   });
 });
 

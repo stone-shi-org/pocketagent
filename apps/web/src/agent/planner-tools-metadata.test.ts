@@ -12,6 +12,8 @@ describe('planner-tools-metadata', () => {
     expect(TOOL_METADATA.read_file?.shortDescription).toBe('Read file contents from a workspace');
     expect(TOOL_METADATA.bash?.shortDescription).toBe('Execute shell commands inside the workspace');
     expect(TOOL_METADATA.web_search?.shortDescription).toBe('Search the web using DuckDuckGo');
+    expect(TOOL_METADATA.create_webhook?.shortDescription).toBe('Create a new inbound webhook endpoint');
+    expect(TOOL_METADATA.create_webhook?.category).toBe('Settings & Administration');
   });
 
   it('falls back gracefully for unknown tools', () => {

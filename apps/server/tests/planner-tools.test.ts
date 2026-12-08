@@ -187,6 +187,7 @@ describe('PLANNER_TOOLS catalog', () => {
         'call_mcp_tool',
         'create_doc',
         'create_sheet',
+        'create_webhook',
         'delete_file',
         'delete_worktree',
         'doc_edit',
@@ -1958,6 +1959,167 @@ describe('read_settings / update_settings (PA-56)', () => {
     const tool = findPlannerTool('update_settings')!;
     const result = await tool.execute(depsFor(t), { settings: { notARealSetting: 1 } });
     expect(result).toMatch(/Nothing changed/);
+  });
+});
+
+describe('create_webhook (PA-227)', () => {
+  let t: TestApp;
+  afterEach(async () => {
+    if (t) await t.cleanup();
+  });
+
+  it('creates an HMAC webhook via route validation, returns the one-time secret, and leaves read_settings secret-free', async () => {
+    t = await createTestApp();
+    const tool = findPlannerTool('create_webhook')!;
+    const raw = await tool.execute(depsFor(t), {
+      webhook: {
+        name: 'Forgejo Issues',
+        cwd: t.projectDir,
+        agent: 'claude',
+        config: {
+          type: 'forgejo-issue',
+          filter: { repos: ['stoneshi/pocketagent'] },
+          repoMap: [{ repo: 'StoneShi/PocketAgent', cwd: t.projectDir }],
+        },
+      },
+    });
+    const created = JSON.parse(raw);
+    expect(created.webhook.name).toBe('Forgejo Issues');
+    expect(created.webhook.slug).toMatch(/^forgejo-issues-[a-f0-9]{4}$/);
+    expect(created.webhook.type).toBe('forgejo-issue');
+    expect(created.webhook.authMode).toBe('hmac');
+    expect(created.webhook.skipPermissionsEnabled).toBe(false);
+    expect(created.webhook.config.repoMap).toEqual([{ repo: 'stoneshi/pocketagent', cwd: t.projectDir }]);
+    expect(typeof created.secret).toBe('string');
+    expect(created.secret.length).toBeGreaterThanOrEqual(32);
+    expect(created.token).toBeUndefined();
+
+    // `read_settings` lists the new webhook without exposing its secret.
+    const read = findPlannerTool('read_settings')!;
+    const settingsRaw = await read.execute(depsFor(t), {});
+    expect(settingsRaw).not.toContain(created.secret);
+    const settings = JSON.parse(settingsRaw);
+    expect(settings.webhooks).toEqual([
+      expect.objectContaining({ id: created.webhook.id, slug: created.webhook.slug }),
+    ]);
+  });
+
+  it('creates a bearer-mode Bamboo webhook and returns both secret and one-time bearer token', async () => {
+    t = await createTestApp();
+    const tool = findPlannerTool('create_webhook')!;
+    const raw = await tool.execute(depsFor(t), {
+      webhook: {
+        name: 'Bamboo CI',
+        slug: 'bamboo-ci',
+        authMode: 'bearer',
+        cwd: t.projectDir,
+        agent: 'claude',
+        config: { type: 'bamboo', filter: {} },
+      },
+    });
+    const created = JSON.parse(raw);
+    expect(created.webhook.type).toBe('bamboo');
+    expect(created.webhook.authMode).toBe('bearer');
+    expect(typeof created.secret).toBe('string');
+    expect(typeof created.token).toBe('string');
+    expect(created.token.length).toBeGreaterThanOrEqual(32);
+  });
+
+  it('refuses skipPermissions and client-supplied secrets', async () => {
+    t = await createTestApp();
+    const tool = findPlannerTool('create_webhook')!;
+    const base = {
+      name: 'Guarded Hook',
+      cwd: t.projectDir,
+      agent: 'claude',
+      config: { type: 'jira', filter: {} },
+    };
+    const skipRes = await tool.execute(depsFor(t), { webhook: { ...base, skipPermissions: true } });
+    expect(skipRes).toMatch(/Refusing: skipPermissions cannot be set/);
+
+    const skipFalseRes = await tool.execute(depsFor(t), { webhook: { ...base, skipPermissions: false } });
+    expect(skipFalseRes).toMatch(/Refusing: skipPermissions cannot be set/);
+
+    const secretRes = await tool.execute(depsFor(t), { webhook: { ...base, secret: 'weak-secret' } });
+    expect(secretRes).toMatch(/Refusing: secret cannot be supplied/);
+
+    const tokenRes = await tool.execute(depsFor(t), { webhook: { ...base, token: 'weak-token' } });
+    expect(tokenRes).toMatch(/Refusing: token cannot be supplied/);
+
+    expect(t.context.webhooks.list()).toHaveLength(0);
+  });
+
+  it('runs the same validation and duplicate-slug checks as POST /api/webhooks', async () => {
+    t = await createTestApp();
+    const tool = findPlannerTool('create_webhook')!;
+
+    const badBamboo = await tool.execute(depsFor(t), {
+      webhook: {
+        name: 'Bad Bamboo',
+        cwd: t.projectDir,
+        agent: 'claude',
+        config: { type: 'bamboo', filter: {} },
+      },
+    });
+    expect(badBamboo).toMatch(/bearer-token auth/);
+
+    const badAgent = await tool.execute(depsFor(t), {
+      webhook: {
+        name: 'Bad Agent',
+        cwd: t.projectDir,
+        agent: 'does-not-exist',
+        config: { type: 'jira', filter: {} },
+      },
+    });
+    expect(badAgent).toMatch(/No such agent/);
+
+    const badCwd = await tool.execute(depsFor(t), {
+      webhook: {
+        name: 'Outside Folder',
+        cwd: '/',
+        agent: 'claude',
+        config: { type: 'jira', filter: {} },
+      },
+    });
+    expect(badCwd).toMatch(/^Refusing:/);
+
+    const first = JSON.parse(
+      await tool.execute(depsFor(t), {
+        webhook: {
+          name: 'Triage',
+          slug: 'dup-slug',
+          cwd: t.projectDir,
+          agent: 'claude',
+          config: { type: 'jira', filter: {} },
+        },
+      }),
+    );
+    expect(first.webhook.slug).toBe('dup-slug');
+
+    const dup = await tool.execute(depsFor(t), {
+      webhook: {
+        name: 'Triage 2',
+        slug: 'dup-slug',
+        cwd: t.projectDir,
+        agent: 'claude',
+        config: { type: 'jira', filter: {} },
+      },
+    });
+    expect(dup).toMatch(/already in use/);
+  });
+
+  it('refuses cleanly when webhooks are not wired', async () => {
+    t = await createTestApp();
+    const tool = findPlannerTool('create_webhook')!;
+    const result = await tool.execute(depsFor(t, undefined, { webhooks: null }), {
+      webhook: {
+        name: 'Offline',
+        cwd: t.projectDir,
+        agent: 'claude',
+        config: { type: 'jira', filter: {} },
+      },
+    });
+    expect(result).toMatch(/not available/);
   });
 });
 

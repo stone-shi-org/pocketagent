@@ -9,6 +9,7 @@ import {
   LIST_MCP_TOOLS_NAME,
   LIST_SKILLS_NAME,
   USE_SKILL_NAME,
+  CreateWebhookRequest,
   UpdateSettingsRequest,
   UpdateWebhookRequest,
   UpdateCronJobRequest,
@@ -65,7 +66,7 @@ import type { WebhookService } from '../webhooks/index.js';
 import { WebhookServiceError } from '../webhooks/index.js';
 import type { ReviewLoopService } from '../webhooks/review-loop.js';
 import type { EpicOrchestrationService } from '../webhooks/epic-orchestration.js';
-import { resolveWebhookUpdatePatch } from '../routes/webhooks.js';
+import { resolveWebhookCreateSpec, resolveWebhookUpdatePatch } from '../routes/webhooks.js';
 import type { CronService } from '../cron/index.js';
 import { CronServiceError } from '../cron/index.js';
 import { resolveCronJobUpdatePatch } from '../routes/cron.js';
@@ -5780,7 +5781,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       "Read this server's configuration: general settings (log level, session limits, binaries, ...), every " +
       'configured webhook, scheduled job, custom Claude provider and Telegram bot. Never includes a secret ' +
       '(a webhook HMAC secret, a provider API key, a Telegram bot token) — those are never readable through ' +
-      'any tool, only re-enterable from the Settings page. Call this before update_settings/update_webhook/' +
+      'any tool, only re-enterable from the Settings page. Call this before update_settings/create_webhook/update_webhook/' +
       'update_cron_job/update_custom_claude_provider/update_telegram_bot to see current values and valid ids.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     readOnly: true,
@@ -5887,6 +5888,93 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         `Updated: ${applied.join(', ')}.` +
         (restartNeeded.length > 0 ? ` Restart required to take effect: ${restartNeeded.join(', ')}.` : '')
       );
+    },
+  },
+  {
+    name: 'create_webhook',
+    description:
+      'Create a new inbound webhook (Jira, Bamboo, Forgejo Actions, or Forgejo Issues) — runs the exact same ' +
+      'validation the Settings page does. Call read_settings / list_workspaces first to see valid folders and agents. ' +
+      'skipPermissions is never accepted here (always defaults to false — a human must toggle it from the Settings ' +
+      'page). Client-supplied secrets are never accepted; the server generates the HMAC secret (and bearer token ' +
+      'when authMode is "bearer") and returns { webhook, secret, token? } once so you can configure the webhook on ' +
+      'Jira, Forgejo, or Bamboo.',
+    parameters: {
+      type: 'object',
+      properties: {
+        webhook: {
+          type: 'object',
+          description:
+            'New webhook configuration. Required: name, cwd, agent, config ({ type: "jira" | "bamboo" | ' +
+            '"forgejo-actions" | "forgejo-issue", filter: { ... }, ... }). Optional: slug, enabled, authMode ' +
+            '("hmac" default; Bamboo requires "bearer"), hostId, worktreeMode, model, effort, ' +
+            'autoSelectAgentModel, promptTemplate, conversationMode, overlapPolicy, directoryPolicy, autoRoute, ' +
+            'skipQueueLabelEnabled, agentIdentity, maxConcurrent, storePayloads.',
+          additionalProperties: true,
+        },
+      },
+      required: ['webhook'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      const webhooks = deps.webhooks;
+      if (!webhooks) return 'Webhook management is not available on this server right now.';
+      if (!args.webhook || typeof args.webhook !== 'object' || Array.isArray(args.webhook)) {
+        return 'Refusing: webhook must be an object with name, cwd, agent, and config.';
+      }
+      const rawWebhook = args.webhook as Record<string, unknown>;
+      // PA-227: an agent must never create a skip-permissions webhook on its own,
+      // and must never supply a weak client-chosen secret/token (the server mints
+      // the credential and returns it once).
+      for (const key of [
+        'skipPermissions',
+        'skipPermissionsEnabled',
+        'yoloEnabled',
+        'skipToolApprovals',
+        'skipToolApprovalsEnabled',
+      ]) {
+        if (key in rawWebhook) {
+          return (
+            `Refusing: ${key} cannot be set through create_webhook. ` +
+            'A human must flip that switch from the Settings page.'
+          );
+        }
+      }
+      for (const key of ['secret', 'token', 'bearerToken', 'apiKey', 'botToken', 'headerValue']) {
+        if (key in rawWebhook) {
+          return (
+            `Refusing: ${key} cannot be supplied to create_webhook; ` +
+            'the server generates the webhook credential automatically.'
+          );
+        }
+      }
+      const parsed = CreateWebhookRequest.safeParse(rawWebhook);
+      if (!parsed.success) return `Refusing: ${parsed.error.issues[0]?.message ?? 'invalid webhook configuration.'}`;
+      try {
+        const result = await resolveWebhookCreateSpec(
+          {
+            workspaces: deps.workspaces,
+            agents: deps.agents,
+            plannerWorkspaces: deps.plannerWorkspaces,
+            mcpRegistry: deps.mcpRegistry,
+            db: deps.db,
+            // PA-171: so a remote host target is judged by the same rule the route uses.
+            ...(webhooks.routing ? { webhookRouting: webhooks.routing } : {}),
+          },
+          parsed.data,
+        );
+        if (!result.ok) return `Refusing: ${result.error}`;
+        const created = webhooks.create(result.spec);
+        return JSON.stringify({
+          webhook: webhooks.toWebhook(created.row),
+          secret: created.secret,
+          ...(created.token !== undefined ? { token: created.token } : {}),
+        });
+      } catch (err) {
+        if (err instanceof WebhookServiceError) return err.message;
+        throw err;
+      }
     },
   },
   {

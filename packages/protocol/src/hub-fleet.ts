@@ -73,6 +73,7 @@ export const HUB_FLEET_TOOL_NAMES = [
   // PA-196 (Notes 9): read-only fleet-wide Notes search across hosts
   'fleet_search_notes',
   // PA-135 Tier 2: config changes (gated, audited, admin-scoped token)
+  'create_webhook',
   'update_webhook',
   'update_cron_job',
   'update_custom_claude_provider',
@@ -270,6 +271,7 @@ export const HUB_FLEET_TOOL_SCOPES: Readonly<Record<HubFleetToolName, HubMcpScop
   fleet_attention: 'read',
   fleet_usage: 'read',
   fleet_search_notes: 'read',
+  create_webhook: 'admin',
   update_webhook: 'admin',
   update_cron_job: 'admin',
   update_custom_claude_provider: 'admin',

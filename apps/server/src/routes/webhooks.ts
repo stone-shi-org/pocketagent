@@ -200,6 +200,105 @@ type AnyPromptTemplateMap =
   | ForgejoActionsPromptTemplateMapEntry[]
   | ForgejoIssuePromptTemplateMapEntry[];
 
+export type WebhookCreateSpecResult =
+  | { ok: true; spec: WebhookSpec }
+  | { ok: false; error: string; code?: string; workspaceCode?: string };
+
+/**
+ * PA-227: the validated-spec half of `POST /api/webhooks`, pulled out for the
+ * same reason `resolveWebhookUpdatePatch` was pulled out of `PATCH`: the
+ * Pocket Agent `create_webhook` tool runs through the exact same checks — slug
+ * derivation and format, workspace containment, Bamboo bearer-only auth, route
+ * and prompt-template map dedup, remote-target/agent/model rules, review-loop
+ * and epic-orchestration validation — rather than a second copy that drifts.
+ */
+export async function resolveWebhookCreateSpec(
+  deps: WebhookUpdateDeps,
+  body: CreateWebhookRequest,
+): Promise<WebhookCreateSpecResult> {
+  const slug = body.slug ?? deriveSlug(body.name);
+  const slugProblem = checkSlug(slug);
+  if (slugProblem !== null) return { ok: false, error: slugProblem };
+
+  const target = await resolveTarget(deps, body.cwd, body.hostId);
+  if (!target.ok) return target;
+  const cwd = target.cwd;
+
+  // Bamboo cannot compute a request signature — it only supports a static
+  // custom header — so `hmac` would 401 every real delivery forever with no
+  // way for the operator to diagnose why. Reject the configuration outright
+  // rather than accept one that can never work.
+  if (body.config.type === 'bamboo' && body.authMode === 'hmac') {
+    return {
+      ok: false,
+      error:
+        'A Bamboo webhook can only use bearer-token auth: Bamboo has no way to sign a request body, only to send a static header.',
+      code: 'bamboo_requires_bearer',
+    };
+  }
+
+  const dupProblem =
+    body.config.type === 'bamboo'
+      ? checkPlanMapDuplicates(body.config.planMap)
+      : body.config.type === 'forgejo-actions' || body.config.type === 'forgejo-issue'
+        ? checkRepoMapDuplicates(body.config.repoMap)
+        : checkProjectMapDuplicates(body.config.projectMap);
+  if (dupProblem !== null) return { ok: false, error: dupProblem };
+  const resolvedMap =
+    body.config.type === 'bamboo'
+      ? await resolveRouteMap(deps, 'planKey', body.config.planMap)
+      : body.config.type === 'forgejo-actions' || body.config.type === 'forgejo-issue'
+        ? await resolveRouteMap(deps, 'repo', body.config.repoMap)
+        : await resolveRouteMap(deps, 'projectKey', body.config.projectMap);
+  if (!resolvedMap.ok) return resolvedMap;
+  const routeMap = resolvedMap.map as AnyRouteMap;
+
+  const targetProblem = remoteTargetProblem(deps, {
+    agent: body.agent,
+    model: body.model ?? null,
+    worktreeMode: body.worktreeMode,
+    hostId: target.hostId,
+    map: routeMap,
+  });
+  if (targetProblem !== null) {
+    return { ok: false, error: targetProblem.error, ...(targetProblem.code ? { code: targetProblem.code } : {}) };
+  }
+
+  const templateMapDup =
+    body.config.type === 'bamboo'
+      ? checkBambooPromptTemplateMapDuplicates(body.config.promptTemplateMap)
+      : body.config.type === 'forgejo-actions'
+        ? checkForgejoActionsPromptTemplateMapDuplicates(body.config.promptTemplateMap)
+        : body.config.type === 'forgejo-issue'
+          ? checkForgejoIssuePromptTemplateMapDuplicates(body.config.promptTemplateMap)
+          : checkPromptTemplateMapDuplicates(body.config.promptTemplateMap);
+  if (templateMapDup !== null) return { ok: false, error: templateMapDup };
+
+  if (body.config.type === 'jira' && body.config.reviewLoop !== undefined) {
+    const rlProblem = checkReviewLoopConfig(
+      deps,
+      body.config.reviewLoop,
+      body.agent,
+      body.config.filter,
+    );
+    if (rlProblem !== null) return { ok: false, error: rlProblem };
+  }
+  if (body.config.type === 'jira' && body.config.epicOrchestration !== undefined) {
+    const epicProblem = checkEpicOrchestrationConfig(
+      deps,
+      body.config.epicOrchestration,
+      body.agent,
+      body.config.filter,
+    );
+    if (epicProblem !== null) return { ok: false, error: epicProblem };
+  }
+
+  return {
+    ok: true,
+    spec: specFrom(body, routeMap, body.config.promptTemplateMap, slug, cwd, target.hostId),
+  };
+}
+
 export type WebhookUpdatePatchResult =
   | {
       ok: true;
@@ -458,84 +557,16 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
-    const body = parsed.data;
-
-    const slug = body.slug ?? deriveSlug(body.name);
-    const slugProblem = checkSlug(slug);
-    if (slugProblem !== null) return badRequest(reply, slugProblem);
-
-    const target = await resolveTarget(deps, body.cwd, body.hostId);
-    if (!target.ok) return targetRefusal(reply, target);
-    const cwd = target.cwd;
-
-    // Bamboo cannot compute a request signature — it only supports a static
-    // custom header — so `hmac` would 401 every real delivery forever with no
-    // way for the operator to diagnose why. Reject the configuration outright
-    // rather than accept one that can never work.
-    if (body.config.type === 'bamboo' && body.authMode === 'hmac') {
-      return badRequest(
-        reply,
-        'A Bamboo webhook can only use bearer-token auth: Bamboo has no way to sign a request body, only to send a static header.',
-        'bamboo_requires_bearer',
-      );
-    }
-
-    const dupProblem =
-      body.config.type === 'bamboo'
-        ? checkPlanMapDuplicates(body.config.planMap)
-        : body.config.type === 'forgejo-actions' || body.config.type === 'forgejo-issue'
-          ? checkRepoMapDuplicates(body.config.repoMap)
-          : checkProjectMapDuplicates(body.config.projectMap);
-    if (dupProblem !== null) return badRequest(reply, dupProblem);
-    const resolvedMap =
-      body.config.type === 'bamboo'
-        ? await resolveRouteMap(deps, 'planKey', body.config.planMap)
-        : body.config.type === 'forgejo-actions' || body.config.type === 'forgejo-issue'
-          ? await resolveRouteMap(deps, 'repo', body.config.repoMap)
-          : await resolveRouteMap(deps, 'projectKey', body.config.projectMap);
-    if (!resolvedMap.ok) return targetRefusal(reply, resolvedMap);
-    const routeMap = resolvedMap.map as AnyRouteMap;
-
-    const targetProblem = remoteTargetProblem(deps, {
-      agent: body.agent,
-      model: body.model ?? null,
-      worktreeMode: body.worktreeMode,
-      hostId: target.hostId,
-      map: routeMap,
-    });
-    if (targetProblem !== null) return badRequest(reply, targetProblem.error, targetProblem.code);
-
-    const templateMapDup =
-      body.config.type === 'bamboo'
-        ? checkBambooPromptTemplateMapDuplicates(body.config.promptTemplateMap)
-        : body.config.type === 'forgejo-actions'
-          ? checkForgejoActionsPromptTemplateMapDuplicates(body.config.promptTemplateMap)
-          : body.config.type === 'forgejo-issue'
-            ? checkForgejoIssuePromptTemplateMapDuplicates(body.config.promptTemplateMap)
-            : checkPromptTemplateMapDuplicates(body.config.promptTemplateMap);
-    if (templateMapDup !== null) return badRequest(reply, templateMapDup);
-
-    if (body.config.type === 'jira' && body.config.reviewLoop !== undefined) {
-      const rlProblem = checkReviewLoopConfig(
-        deps,
-        body.config.reviewLoop,
-        body.agent,
-        body.config.filter,
-      );
-      if (rlProblem !== null) return badRequest(reply, rlProblem);
-    }
-    if (body.config.type === 'jira' && body.config.epicOrchestration !== undefined) {
-      const epicProblem = checkEpicOrchestrationConfig(
-        deps,
-        body.config.epicOrchestration,
-        body.agent,
-        body.config.filter,
-      );
-      if (epicProblem !== null) return badRequest(reply, epicProblem);
-    }
+    const resolved = await resolveWebhookCreateSpec(deps, parsed.data);
+    if (!resolved.ok) return targetRefusal(reply, resolved);
 
     try {
-      const created = webhooks.create(specFrom(body, routeMap, body.config.promptTemplateMap, slug, cwd, target.hostId));
+      const created = webhooks.create(resolved.spec);
+      auditConfigChange(request, 'webhook created', {
+        webhookId: created.row.id,
+        slug: created.row.slug,
+        type: created.row.type,
+      });
       return reply.code(201).send({
         webhook: webhooks.toWebhook(created.row),
         secret: created.secret,

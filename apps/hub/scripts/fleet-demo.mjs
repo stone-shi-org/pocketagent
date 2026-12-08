@@ -613,7 +613,7 @@ async function main() {
     return { isError: r.isError === true, text, data: r.isError ? null : JSON.parse(text) };
   };
   const toolNames = (await mcp.listTools()).tools.map((t) => t.name);
-  check(toolNames.includes('dispatch_pocket_task') && !toolNames.includes('update_webhook'), 'its catalog has dispatch and no admin tools');
+  check(toolNames.includes('dispatch_pocket_task') && !toolNames.includes('create_webhook') && !toolNames.includes('update_webhook'), 'its catalog has dispatch and no admin tools');
   const seen = await callHub('list_hosts');
   check(JSON.stringify(seen.data?.hosts?.map((h) => h.id)) === '["mac01"]', 'list_hosts shows only mac01', JSON.stringify(seen.data?.hosts?.map((h) => h.id)));
   const refusedCaps = await callHub('get_host_capabilities', { host: 'dev01' });

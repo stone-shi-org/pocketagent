@@ -258,6 +258,7 @@ describe('Phase 3: offering /mcp to the sessions on each backend', () => {
 
     const client = await connectHub(fleet.hub, tokens[0]!, 'legacy');
     const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).not.toContain('create_webhook');
     expect(tools.map((t) => t.name)).not.toContain('update_webhook');
     expect((await callHub(client, 'list_hosts')).isError).toBe(false);
     await client.close().catch(() => undefined);

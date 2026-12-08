@@ -219,6 +219,10 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
     shortDescription: 'Update Pocket Agent settings',
     category: 'Settings & Administration',
   },
+  create_webhook: {
+    shortDescription: 'Create a new inbound webhook endpoint',
+    category: 'Settings & Administration',
+  },
   update_webhook: {
     shortDescription: 'Configure webhook endpoints and subscriptions',
     category: 'Settings & Administration',

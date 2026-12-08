@@ -64,7 +64,7 @@ export const FLEET_AGENT_IDENTITY_PROMPT = [
   '   dispatch_pocket_task for one of that host\'s Pocket Agents. Say which host and why before you do.',
   '3. Then wait(host, ref). still_running means call wait again. awaiting_approval means a person must answer on',
   '   that host: give them the deep link and stop; you cannot answer it and must never claim it was approved.',
-  '4. Tier 2 config changes (update_webhook, update_cron_job, update_custom_claude_provider, update_planner_settings, provision_template)',
+  '4. Tier 2 config changes (create_webhook, update_webhook, update_cron_job, update_custom_claude_provider, update_planner_settings, provision_template)',
   '   require operator approval per host and never accept secrets or skip-permissions flags.',
   '5. Server restarts and agent CLI installs/updates are human-only actions on the Hub page (#/hub): you may recommend them',
   '   (for example when fleet_versions and fleet_drain_state show a host is behind and drained) and link to #/hub, but you have no tool to run them.',

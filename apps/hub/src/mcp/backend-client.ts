@@ -47,6 +47,7 @@ export const BACKEND_TOOL_ALLOWLIST = new Set([
   'create_pocket_chat',
   'send_pocket_message',
   'wait_for_pocket_turn',
+  'create_webhook',
   'update_webhook',
   'update_cron_job',
   'update_custom_claude_provider',

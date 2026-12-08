@@ -1322,13 +1322,39 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: 'create_webhook',
+    scope: 'admin',
+    title: 'Create an inbound webhook',
+    description:
+      'Create a new inbound webhook (POST /api/webhooks) for Jira, Bamboo, Forgejo Actions, or Forgejo Issues. ' +
+      'Required fields inside webhook: name, cwd, agent, config ({ type, filter, ... }). Optional: slug, enabled, ' +
+      'authMode ("hmac" default; Bamboo requires "bearer"), hostId, worktreeMode, model, effort, autoSelectAgentModel, ' +
+      'promptTemplate, conversationMode, overlapPolicy, directoryPolicy, autoRoute, skipQueueLabelEnabled, ' +
+      'agentIdentity, maxConcurrent, storePayloads. Never accepts skip-permissions flags or client-supplied secrets; ' +
+      'returns { webhook, secret, token? } once so the caller can configure the upstream provider.',
+    input: {
+      webhook: z
+        .record(z.string(), z.unknown())
+        .describe('New webhook specification (name, cwd, agent, config, and optional fields; no skip-permissions or secret inputs).'),
+    },
+    readOnly: false,
+    async handler(deps, ctx, args) {
+      const rawWebhook =
+        args.webhook && typeof args.webhook === 'object' && !Array.isArray(args.webhook)
+          ? (args.webhook as Record<string, unknown>)
+          : {};
+      rejectForbiddenConfigKeys(rawWebhook, 'create_webhook');
+      return deps.api.call(ctx.principal, 'POST', '/api/webhooks', rawWebhook);
+    },
+  },
+  {
     name: 'update_webhook',
     scope: 'admin',
     title: 'Update an inbound webhook',
     description:
       'Update an existing inbound webhook (PATCH /api/webhooks/:id) — e.g. enabled, name, slug, config, cwd, agent, ' +
       'model, effort, promptTemplate, conversationMode, overlapPolicy, directoryPolicy, or maxConcurrent. ' +
-      'Never accepts secrets or skip-permissions flags, and cannot create or delete a webhook.',
+      'Never accepts secrets or skip-permissions flags, and cannot delete a webhook.',
     input: {
       id: z.string().min(1).max(200).describe('The webhook id from list_webhooks.'),
       patch: z.record(z.string(), z.unknown()).describe('Partial webhook patch.'),

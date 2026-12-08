@@ -1374,6 +1374,57 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
 
   // ---- Tier 2: gated, audited config changes (PA-135) -----------------------
   {
+    name: 'create_webhook',
+    title: 'Create an inbound webhook on a host',
+    description:
+      'Create a new inbound webhook on a host (POST /api/webhooks) using the host’s admin-scoped token. ' +
+      'Requires coordinator approval per host. Refuses skip-permissions flags and client-supplied secrets; ' +
+      'returns the created webhook and its generated one-time signing credential so the caller can configure Jira, Forgejo, or Bamboo.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host: hostArg,
+        webhook: {
+          type: 'object',
+          description:
+            'Webhook specification: required name, cwd, agent, config ({ type: "jira" | "bamboo" | "forgejo-actions" | "forgejo-issue", filter, ... }); ' +
+            'optional slug, enabled, authMode ("hmac" default; Bamboo requires "bearer"), hostId, worktreeMode, model, effort, ' +
+            'autoSelectAgentModel, promptTemplate, conversationMode, overlapPolicy, directoryPolicy, autoRoute, ' +
+            'skipQueueLabelEnabled, agentIdentity, maxConcurrent, storePayloads.',
+          additionalProperties: true,
+        },
+      },
+      required: ['host', 'webhook'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    meta: SCOPED_BY_HOST,
+    targetOf: (args) => (typeof args.host === 'string' ? args.host : null),
+    async handler(deps, ctx, args) {
+      const rawWebhook =
+        args.webhook && typeof args.webhook === 'object' && !Array.isArray(args.webhook)
+          ? { ...(args.webhook as Record<string, unknown>) }
+          : {};
+      rejectForbiddenPatchKeys(rawWebhook, 'create_webhook');
+      if (Object.keys(rawWebhook).length === 0) {
+        throw new Error('Provide the webhook fields (name, cwd, agent, config, ...) in webhook.');
+      }
+      const target = await adminTargetFor(deps, args.host);
+      const created = await deps.client.call(
+        target,
+        'create_webhook',
+        { webhook: rawWebhook },
+        { depth: ctx.depth, signal: ctx.signal, timeoutMs: 20_000 },
+      );
+      return {
+        host: target.hostId,
+        webhook: created.webhook,
+        ...(typeof created.secret === 'string' ? { secret: created.secret } : {}),
+        ...(typeof created.token === 'string' ? { token: created.token } : {}),
+      };
+    },
+  },
+  {
     name: 'update_webhook',
     title: 'Update an inbound webhook on a host',
     description:

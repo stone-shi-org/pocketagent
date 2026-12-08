@@ -33,6 +33,7 @@ import {
  */
 
 const TIER_2_MUTATING_TOOLS = new Set([
+  'create_webhook',
   'update_webhook',
   'update_cron_job',
   'update_custom_claude_provider',
@@ -521,6 +522,28 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
     expect(providerRes.statusCode, providerRes.payload).toBe(201);
     const providerId = (providerRes.json() as { id: string }).id;
 
+    // 0. create_webhook (PA-227: creates on mac01 via admin token and returns generated one-time secret)
+    const hookCreate = await callHub(client, 'create_webhook', {
+      host: 'mac01',
+      webhook: {
+        name: 'Fleet Created Forgejo',
+        slug: 'fleet-created-forgejo',
+        cwd: mac().app.projectDir,
+        agent: 'claude',
+        config: { type: 'forgejo-issue', filter: {} },
+      },
+    });
+    expect(hookCreate.isError, hookCreate.text).toBe(false);
+    expect(hookCreate.data.host).toBe('mac01');
+    expect(hookCreate.data.webhook).toMatchObject({
+      name: 'Fleet Created Forgejo',
+      slug: 'fleet-created-forgejo',
+      type: 'forgejo-issue',
+      skipPermissionsEnabled: false,
+    });
+    expect(typeof hookCreate.data.secret).toBe('string');
+    expect((hookCreate.data.secret as string).length).toBeGreaterThanOrEqual(32);
+
     // 1. update_webhook (enable/disable shorthand + patch)
     const hookUpdate = await callHub(client, 'update_webhook', {
       host: 'mac01',
@@ -604,6 +627,7 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
       .filter((entry) => entry.level === 40 && entry.by === `mcp:${HUB_FLEET_BACKEND_ADMIN_TOKEN_LABEL}`)
       .map((entry) => entry.msg);
 
+    expect(warnAuditEvents).toContain('webhook created');
     expect(warnAuditEvents).toContain('webhook updated');
     expect(warnAuditEvents).toContain('cron job updated');
     expect(warnAuditEvents).toContain('custom claude provider updated');
@@ -642,6 +666,32 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
     });
     expect(badWebhook.isError).toBe(true);
     expect(badWebhook.text).toContain('secret');
+
+    const badCreateSkip = await callHub(client, 'create_webhook', {
+      host: 'mac01',
+      webhook: {
+        name: 'Bad Skip',
+        cwd: mac().app.projectDir,
+        agent: 'claude',
+        skipPermissions: true,
+        config: { type: 'jira', filter: {} },
+      },
+    });
+    expect(badCreateSkip.isError).toBe(true);
+    expect(badCreateSkip.text).toContain('skipPermissions');
+
+    const badCreateSecret = await callHub(client, 'create_webhook', {
+      host: 'mac01',
+      webhook: {
+        name: 'Bad Secret',
+        cwd: mac().app.projectDir,
+        agent: 'claude',
+        secret: 'whsec_123',
+        config: { type: 'jira', filter: {} },
+      },
+    });
+    expect(badCreateSecret.isError).toBe(true);
+    expect(badCreateSecret.text).toContain('secret');
 
     // A template with required secret holes is refused over MCP.
     const secretTpl = await hubRequest(fleet.hub, 'POST', '/api/hub/templates', {
