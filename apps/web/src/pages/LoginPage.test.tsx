@@ -110,4 +110,48 @@ describe('LoginPage passkey rendering (PA-225)', () => {
     expect(html).toContain('bound to the hostname');
     expect(html).not.toContain('Sign in with passkey');
   });
+
+  it('offers Sign in with another device and links to it from plain-HTTP passkey notices (PA-224)', () => {
+    const plainHttpHtml = renderToStaticMarkup(
+      <LoginPage
+        onAuthenticated={() => {}}
+        hasPasskeys={true}
+        passkeySupportOverride={{
+          supported: false,
+          reason: 'insecure_context',
+          hostname: '100.64.0.12',
+        }}
+      />,
+    );
+    expect(plainHttpHtml).toContain('Passkeys need HTTPS');
+    expect(plainHttpHtml).toContain('Sign in with another device');
+    expect(plainHttpHtml).toContain('inline-link-btn');
+
+    const codeViewHtml = renderToStaticMarkup(
+      <LoginPage
+        onAuthenticated={() => {}}
+        deviceStateOverride={{
+          userCode: 'K7M2-P9QW',
+          expiresAt: Date.now() + 240_000,
+          status: 'waiting',
+        }}
+      />,
+    );
+    expect(codeViewHtml).toContain('K7M2-P9QW');
+    expect(codeViewHtml).toContain('Waiting for approval');
+    expect(codeViewHtml).toContain('Approve a device');
+
+    const expiredHtml = renderToStaticMarkup(
+      <LoginPage
+        onAuthenticated={() => {}}
+        deviceStateOverride={{
+          userCode: 'K7M2-P9QW',
+          expiresAt: Date.now() - 1_000,
+          status: 'expired',
+        }}
+      />,
+    );
+    expect(expiredHtml).toContain('Code expired. No session was granted.');
+    expect(expiredHtml).toContain('Generate new code');
+  });
 });

@@ -131,6 +131,10 @@ export async function createTestApp(
     workspace?: { root: string; project: string };
     /** PA-225: override WebAuthn challenge TTL for fast expiry tests. */
     passkeyChallengeTtlMs?: number;
+    /** PA-224: override device approval TTL/cap/poll interval for fast tests. */
+    deviceAuthTtlMs?: number;
+    deviceAuthMaxPending?: number;
+    deviceAuthPollIntervalMs?: number;
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -186,6 +190,13 @@ export async function createTestApp(
     ...(extra.passkeyChallengeTtlMs === undefined
       ? {}
       : { passkeyChallengeTtlMs: extra.passkeyChallengeTtlMs }),
+    ...(extra.deviceAuthTtlMs === undefined ? {} : { deviceAuthTtlMs: extra.deviceAuthTtlMs }),
+    ...(extra.deviceAuthMaxPending === undefined
+      ? {}
+      : { deviceAuthMaxPending: extra.deviceAuthMaxPending }),
+    ...(extra.deviceAuthPollIntervalMs === undefined
+      ? {}
+      : { deviceAuthPollIntervalMs: extra.deviceAuthPollIntervalMs }),
     extraAgents: [makeTestAgent(config.shell)],
     // Empty rather than `process.env`: this checkout's own `.env` is already
     // loaded by the time a test runs, so a developer with a legacy

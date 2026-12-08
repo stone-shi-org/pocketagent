@@ -14,6 +14,8 @@ import { HubsSection } from '../components/HubsSection.js';
 import { McpClientsSection } from '../components/McpClientsSection.js';
 import { PageWatchSection } from '../components/PageWatchSection.js';
 import { PasskeysSection } from '../components/PasskeysSection.js';
+import { ApproveDevicePanel } from '../components/ApproveDevicePanel.js';
+import { AuthSessionsSection } from '../components/AuthSessionsSection.js';
 import { getTerminalFontOverride, setTerminalFontOverride } from '../agent/terminal-font-pref.js';
 import { parseLayoutMode } from '../agent/layout-mode-pref.js';
 import { useLayoutMode } from '../hooks/useMediaQuery.js';
@@ -98,6 +100,21 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
     return list;
   }, [audioDevices, micDeviceId]);
   const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const approveDeviceRef = useRef<HTMLDivElement>(null);
+  const [sessionsRefreshTrigger, setSessionsRefreshTrigger] = useState(0);
+
+  const jumpToDeviceApproval = useCallback(() => {
+    approveDeviceRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const input = approveDeviceRef.current?.querySelector('input');
+    if (input instanceof HTMLInputElement) input.focus();
+  }, []);
+
+  const handleDeviceApproved = useCallback(() => {
+    setSessionsRefreshTrigger((n) => n + 1);
+    // Refresh again shortly after so the newly approved browser's session
+    // appears once its next poll mints the cookie.
+    window.setTimeout(() => setSessionsRefreshTrigger((n) => n + 1), 2500);
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -328,7 +345,45 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
             : 'WebAuthn passkeys (Face ID / Touch ID) for signing into this server without typing the access token.'
         }
       >
-        <PasskeysSection onApiError={onApiError} scope={hubVersion !== null ? 'hub' : 'server'} />
+        <PasskeysSection
+          onApiError={onApiError}
+          scope={hubVersion !== null ? 'hub' : 'server'}
+          onJumpToDeviceApproval={jumpToDeviceApproval}
+        />
+      </SectionCard>
+
+      <div ref={approveDeviceRef} id="approve-device-section">
+        <SectionCard
+          title="Approve a device"
+          icon="laptop"
+          desc={
+            hubVersion !== null
+              ? 'Approve another browser signing into this Hub using a short code (works over plain HTTP).'
+              : 'Approve another browser signing into this server using a short code (works over plain HTTP).'
+          }
+        >
+          <ApproveDevicePanel
+            onApiError={onApiError}
+            scope={hubVersion !== null ? 'hub' : 'server'}
+            onApproved={handleDeviceApproved}
+          />
+        </SectionCard>
+      </div>
+
+      <SectionCard
+        title="Active login sessions"
+        icon="host"
+        desc={
+          hubVersion !== null
+            ? 'Browsers currently signed into this Hub origin. Sign out any device individually.'
+            : 'Browsers currently signed into this server. Sign out any device individually.'
+        }
+      >
+        <AuthSessionsSection
+          onApiError={onApiError}
+          scope={hubVersion !== null ? 'hub' : 'server'}
+          refreshTrigger={sessionsRefreshTrigger}
+        />
       </SectionCard>
 
       <SectionCard title="Approvals & Security" icon="shield">

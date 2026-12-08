@@ -67,6 +67,9 @@ export async function createTestHub(
     discoveryRefreshWaitMs?: number;
     notesSearchTimeoutMs?: number;
     passkeyChallengeTtlMs?: number;
+    deviceAuthTtlMs?: number;
+    deviceAuthMaxPending?: number;
+    deviceAuthPollIntervalMs?: number;
     loggerStream?: NodeJS.WritableStream;
   } = {},
 ): Promise<TestHub> {
@@ -86,6 +89,13 @@ export async function createTestHub(
     ...(options.passkeyChallengeTtlMs === undefined
       ? {}
       : { passkeyChallengeTtlMs: options.passkeyChallengeTtlMs }),
+    ...(options.deviceAuthTtlMs === undefined ? {} : { deviceAuthTtlMs: options.deviceAuthTtlMs }),
+    ...(options.deviceAuthMaxPending === undefined
+      ? {}
+      : { deviceAuthMaxPending: options.deviceAuthMaxPending }),
+    ...(options.deviceAuthPollIntervalMs === undefined
+      ? {}
+      : { deviceAuthPollIntervalMs: options.deviceAuthPollIntervalMs }),
     ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}),
     serveStatic: false,
     // Off by default: a suite that wants health behaviour starts it itself,

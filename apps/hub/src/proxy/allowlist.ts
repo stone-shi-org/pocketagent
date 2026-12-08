@@ -7,10 +7,12 @@ import { isHubHostId } from '@pocketagent/protocol';
  * entries: **nothing in a backend's unauthenticated surface is reachable
  * through the Hub.** The backend's `PUBLIC_API_PATHS` is `/health`,
  * `/api/auth/login`, `/api/auth/me`, `/api/auth/hub-bind`,
- * `/api/auth/passkeys/login/start`, and `/api/auth/passkeys/login/verify`, plus
- * the dynamic `/api/hooks/` prefix. Everything except `/health` is refused here
- * (and `/api/auth/passkeys/` blocks all backend passkey endpoints, since
- * passkeys are bound to the origin the browser signs into); `/health` is the
+ * `/api/auth/passkeys/login/start`, `/api/auth/passkeys/login/verify`,
+ * `/api/auth/device/start`, and `/api/auth/device/poll`, plus the dynamic
+ * `/api/hooks/` prefix. Everything except `/health` is refused here (and
+ * `/api/auth/passkeys/`, `/api/auth/device/`, and `/api/auth/sessions/` block
+ * all backend browser-auth endpoints, since passkeys, device approvals, and
+ * login sessions belong to the origin the browser signs into); `/health` is the
  * exception and is allowed through deliberately (see `resolveProxyTarget`),
  * because reading a version range is the one thing in that set with no
  * security content and the browser's own protocol negotiation needs it.
@@ -73,6 +75,20 @@ export const PROXY_DENY_PREFIXES: readonly { prefix: string; why: string }[] = [
     prefix: '/api/auth/passkeys/',
     why: 'passkeys belong to the Hub origin and are never proxied to a backend',
   },
+  {
+    // PA-224: device approval belongs to the origin the browser signs into
+    // (the Hub). Backend `/api/auth/device/start` and `/api/auth/device/poll`
+    // are part of the backend's unauthenticated `PUBLIC_API_PATHS` surface,
+    // and approval/lookup/deny are strictly local cookie-session operations.
+    prefix: '/api/auth/device/',
+    why: 'device approval belongs to the Hub origin and is never proxied to a backend',
+  },
+  {
+    // PA-224: browser login sessions belong to the Hub origin; backends behind
+    // a Hub receive `pah_` bearer credentials rather than browser cookies.
+    prefix: '/api/auth/sessions/',
+    why: 'browser login sessions belong to the Hub origin and are never proxied to a backend',
+  },
 ];
 
 export type ProxyTarget =
@@ -132,7 +148,11 @@ function isHubAuthPath(pathname: string): boolean {
     trimmed === '/api/auth/logout' ||
     trimmed === '/api/auth/me' ||
     trimmed === '/api/auth/passkeys' ||
-    trimmed.startsWith('/api/auth/passkeys/')
+    trimmed.startsWith('/api/auth/passkeys/') ||
+    trimmed === '/api/auth/device' ||
+    trimmed.startsWith('/api/auth/device/') ||
+    trimmed === '/api/auth/sessions' ||
+    trimmed.startsWith('/api/auth/sessions/')
   );
 }
 

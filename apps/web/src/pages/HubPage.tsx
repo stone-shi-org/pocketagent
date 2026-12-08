@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   negotiateProtocol,
   PROTOCOL_VERSION,
@@ -25,6 +25,8 @@ import { FleetMaintenanceSection } from '../components/FleetMaintenanceSection.j
 import { HubMcpClientsCard } from '../components/HubMcpClientsCard.js';
 import { HubWebhookRoutingCard } from '../components/HubWebhookRoutingCard.js';
 import { PasskeysSection } from '../components/PasskeysSection.js';
+import { ApproveDevicePanel } from '../components/ApproveDevicePanel.js';
+import { AuthSessionsSection } from '../components/AuthSessionsSection.js';
 import { fleetChatFor } from '../hosts/fleet.js';
 import { Icon } from '../components/Icon.js';
 import { formatRelative } from '../components/StatusBadge.js';
@@ -97,6 +99,20 @@ export function HubPage({
   const [removing, setRemoving] = useState<HostRecord | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const approveDeviceRef = useRef<HTMLElement>(null);
+  const [sessionsRefreshTrigger, setSessionsRefreshTrigger] = useState(0);
+
+  const jumpToDeviceApproval = useCallback(() => {
+    approveDeviceRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const input = approveDeviceRef.current?.querySelector('input');
+    if (input instanceof HTMLInputElement) input.focus();
+  }, []);
+
+  const handleDeviceApproved = useCallback(() => {
+    setSessionsRefreshTrigger((n) => n + 1);
+    window.setTimeout(() => setSessionsRefreshTrigger((n) => n + 1), 2500);
+  }, []);
 
   const hosts = directory.hosts;
   const hostKey = hosts.map((host) => `${host.endpoint.id}:${String(host.hubBound)}`).join('|');
@@ -322,7 +338,37 @@ export function HubPage({
       <section className="hub-section" aria-labelledby="hub-passkeys-heading">
         <h2 id="hub-passkeys-heading">Passkeys</h2>
         <div className="hub-passkeys-card">
-          <PasskeysSection onApiError={onApiError} scope="hub" />
+          <PasskeysSection
+            onApiError={onApiError}
+            scope="hub"
+            onJumpToDeviceApproval={jumpToDeviceApproval}
+          />
+        </div>
+      </section>
+
+      <section
+        ref={approveDeviceRef}
+        className="hub-section"
+        aria-labelledby="hub-approve-device-heading"
+      >
+        <h2 id="hub-approve-device-heading">Approve a device</h2>
+        <div className="hub-passkeys-card">
+          <ApproveDevicePanel
+            onApiError={onApiError}
+            scope="hub"
+            onApproved={handleDeviceApproved}
+          />
+        </div>
+      </section>
+
+      <section className="hub-section" aria-labelledby="hub-auth-sessions-heading">
+        <h2 id="hub-auth-sessions-heading">Active login sessions</h2>
+        <div className="hub-passkeys-card">
+          <AuthSessionsSection
+            onApiError={onApiError}
+            scope="hub"
+            refreshTrigger={sessionsRefreshTrigger}
+          />
         </div>
       </section>
 

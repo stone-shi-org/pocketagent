@@ -27,6 +27,7 @@ pnpm demo:notes-capture-ui  # PA-195: phone & desktop quick capture to daily not
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes + Hub search UI + killed-host degradation — real Chrome
 pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked Chrome extension; pairing, DOM + speech watch, filler drop, single-call streaming, capture teardown — real Chrome
 pnpm demo:passkeys-ui     # PA-225: WebAuthn passkeys via Chrome virtual authenticator on backend & Hub, phone & desktop viewports, plain-HTTP notice
+pnpm demo:device-auth-ui  # PA-224: device approval ("sign in with another device") & active session revocation over plain HTTP on backend & Hub, phone & desktop viewports
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -199,6 +200,7 @@ pnpm demo:notes-capture-ui  # PA-195: scratch server + bare git remote + Obsidia
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes (full + narrowed tokens), Hub Notes search UI, killed-host error — real Chrome
 pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked extension; pairing, DOM + speech, single-call streaming, capture teardown — real Chrome
 pnpm demo:passkeys-ui     # PA-225: scratch backend + Hub; WebAuthn passkeys via CDP virtual authenticator, phone & desktop, plain-HTTP notice, /h/** isolation — real Chrome
+pnpm demo:device-auth-ui  # PA-224: scratch backend (plain HTTP) + Hub; device approval via overflow menu & Settings, Deny, active login sessions & per-session sign-out — real Chrome
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -381,6 +383,17 @@ via both the explicit "Sign in with passkey" button and background conditional U
 plain-HTTP non-loopback access (`window.isSecureContext === false`) and raw `127.0.0.1` render calm
 explanations pointing to device approval rather than a broken button or error alert, and the Hub
 manages its own passkeys on `#/hub` while refusing every `/h/<id>/api/auth/passkeys*` path with 404.
+
+`pnpm demo:device-auth-ui` covers PA-224's acceptance criteria in real Chrome at desktop (`1440×900`)
+and phone (`iPhone 13`, `390×844`) viewports against a scratch backend served over plain HTTP (LAN
+IP when present) and a scratch Hub: the plain-HTTP passkey notice links directly to device approval;
+Phone clicks "Sign in with another device" to display an `XXXX-XXXX` code; Desktop opens the
+overflow menu's prominent "Approve a device…" entry, reviews Phone's User-Agent/IP/timestamp, and
+approves; Phone finishes signing in automatically on its next poll with zero master token typed;
+Settings → "Active login sessions" lists both devices and revoking Phone causes an immediate `401`
+on Phone's next request; Phone approves Desktop via Settings → "Approve a device" (and Deny stops an
+unwanted request immediately); and the Hub runs the same flow on `#/hub` while refusing every
+`/h/<id>/api/auth/{device,sessions}*` path with `404`.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -4459,6 +4472,36 @@ identity provider:
   on a LAN/Tailscale IP or raw IP address, both `LoginPage` and `PasskeysSection` render a calm
   explanation pointing to device approval instead of a broken button.
 
+### Device approval & active login sessions (PA-224)
+
+Device approval ("sign in with another device") lets an already logged-in browser authorize a new
+browser using a short single-use code (`XXXX-XXXX`), and works over plain HTTP (LAN / Tailscale)
+where WebAuthn passkeys cannot:
+
+- **Shared in-memory store (`packages/node-kit/src/device-auth.ts`):** `DeviceApprovalStore` is
+  shared by `apps/server` and `apps/hub`. Pending requests live only in memory (5-minute TTL,
+  non-evicting cap of 16 active entries, cleared on restart). `POST /api/auth/device/start` returns
+  an 8-character unambiguous `XXXX-XXXX` `userCode` plus a 256-bit `deviceSecret` (retained only as
+  its SHA-256 digest in memory). The code alone grants nothing — only the holder of `deviceSecret`
+  can redeem a session via `POST /api/auth/device/poll`.
+- **Two-step review & cookie-session-only approval:** On a logged-in device (overflow menu →
+  "Approve a device…", Settings → "Approve a device", or Hub → "Approve a device"), entering the
+  code calls `POST /api/auth/device/lookup` (code in JSON body, never in URL) to display the
+  requesting device's User-Agent, IP, and request time before confirming `POST /api/auth/device/approve`
+  (or `POST /api/auth/device/deny`). Approving immediately wipes the user code (single-use); the
+  next `poll` deletes the entry before calling `createSession` and setting the standard HttpOnly
+  cookie. `lookup`, `approve`, `deny`, `GET /api/auth/sessions`, and `DELETE /api/auth/sessions/:id`
+  all require a **real browser cookie session** and refuse every non-cookie principal class.
+- **Unauthenticated surface & Hub isolation:** `POST /api/auth/device/start` (`8/min`) and
+  `POST /api/auth/device/poll` (`60/min`) are added to `PUBLIC_API_PATHS` (exact-match `Set`) on
+  both the backend and the Hub, and run the same in-handler `isOriginAllowed` check as `login`. On
+  the Hub, `PROXY_DENY_PREFIXES` blocks `/api/auth/device/` and `/api/auth/sessions/` (and their
+  bare forms) so neither is ever proxied through `/h/<id>/`.
+- **Active login sessions (`GET /api/auth/sessions`, `DELETE /api/auth/sessions/:id`):** Lists
+  active (unexpired) browser sessions using non-reversible SHA-256 derived public IDs (`sessionPublicId`
+  / `sessionIdPrefix`) so raw session cookie values never leave the server. Signing a session out
+  deletes its row immediately so that device gets `401` on its very next request.
+
 ## Invariants
 
 These are load-bearing. Several were bugs first.
@@ -5922,6 +5965,26 @@ These are load-bearing. Several were bugs first.
   `apps/hub/tests/hub-passkeys.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
   `apps/web/src/pages/LoginPage.test.tsx`, `apps/web/src/components/PasskeysSection.test.tsx`, and
   `pnpm demo:passkeys-ui`.
+- **Device approval & active login session invariants (PA-224).** The master token remains the
+  emergency break-glass login and the **only** way to create the first session. Device lookup,
+  approval, denial, session listing, and per-session sign-out all require a **real browser cookie
+  session** and refuse every non-cookie principal class (Hub credentials `pah_`, MCP tokens
+  `pam_`/`phm_`/`pan_`, Page Watch tokens `pax_`, master token as Bearer, and in-process MCP
+  principals) with `401`/`403` (`cookie_session_required`). `PUBLIC_API_PATHS` widens by only the
+  exact paths `/api/auth/device/start` and `/api/auth/device/poll`, both rate-limited (`8/min` and
+  `60/min`) and Origin-checked in-handler identically to `login`; the Hub's `PROXY_DENY_PREFIXES`
+  blocks `/api/auth/device/` and `/api/auth/sessions/` so backend device auth and login sessions are
+  never reachable through `/h/<id>/`. The user code alone grants nothing (only the initiating
+  browser's 256-bit `deviceSecret` can redeem a session), requests are single-use, short-TTL,
+  in-memory only (gone on restart), bounded by a non-evicting pending cap (`too_many_pending` 429),
+  and **no timeout ever decays into approval**. Active session lists use non-reversible SHA-256
+  public IDs (`sessionPublicId` / `sessionIdPrefix`) and never expose raw cookie values; audit lines
+  carry `sessionIdPrefix`, `userAgent`, and `ip` (and failed approvals/lookups are logged at `warn`),
+  never codes, device secrets, or raw session cookies. Asserted in
+  `apps/server/tests/device-auth.test.ts`, `apps/hub/tests/hub-device-auth.test.ts`,
+  `apps/hub/tests/proxy-allowlist.test.ts`, `apps/web/src/components/DeviceAuth.test.tsx`,
+  `apps/web/src/pages/LoginPage.test.tsx`, `apps/web/src/hosts/hub-view.test.ts`, and
+  `pnpm demo:device-auth-ui`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
 

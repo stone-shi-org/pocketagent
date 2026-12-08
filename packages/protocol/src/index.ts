@@ -48,6 +48,7 @@ export * from './capabilities.js';
 export * from './chat-status.js';
 export * from './page-watch.js';
 export * from './passkeys.js';
+export * from './device-auth.js';
 export * from './audio/vad.js';
 export * from './audio/utterance-harness.js';
 export * from './audio/pcm.js';

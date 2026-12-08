@@ -1,4 +1,5 @@
-import { generateToken, safeTokenEqual } from '@pocketagent/node-kit';
+import { generateToken, safeTokenEqual, sessionIdPrefix, sessionPublicId } from '@pocketagent/node-kit';
+import type { AuthSessionSummary } from '@pocketagent/protocol';
 import type { HubDb, HubSessionRow } from './db.js';
 
 export interface HubSession {
@@ -65,5 +66,51 @@ export class HubAuthService {
 
   destroySession(id: string): void {
     this.db.prepare('DELETE FROM hub_sessions WHERE id = ?').run(id);
+  }
+
+  /**
+   * PA-224: list active (unexpired) Hub browser sessions using non-reversible
+   * SHA-256 public IDs so raw session cookie values never leave the Hub.
+   */
+  listSessions(currentSessionId: string, now = Date.now()): AuthSessionSummary[] {
+    this.db.prepare('DELETE FROM hub_sessions WHERE expires_at <= ?').run(now);
+    const rows = this.db
+      .prepare('SELECT * FROM hub_sessions WHERE expires_at > ? ORDER BY last_seen_at DESC, created_at DESC')
+      .all(now) as HubSessionRow[];
+    return rows.map((row) => ({
+      id: sessionPublicId(row.id),
+      idPrefix: sessionIdPrefix(row.id),
+      userAgent: row.user_agent,
+      createdAt: row.created_at,
+      lastSeenAt: row.last_seen_at,
+      expiresAt: row.expires_at,
+      current: safeTokenEqual(row.id, currentSessionId),
+    }));
+  }
+
+  /**
+   * PA-224: revoke one active Hub session by its non-reversible public ID.
+   */
+  revokeSessionByPublicId(
+    publicId: string,
+    currentSessionId: string,
+    now = Date.now(),
+  ): { idPrefix: string; revokedCurrent: boolean } | null {
+    this.db.prepare('DELETE FROM hub_sessions WHERE expires_at <= ?').run(now);
+    const rows = this.db
+      .prepare('SELECT id FROM hub_sessions WHERE expires_at > ?')
+      .all(now) as { id: string }[];
+    let matchedId: string | null = null;
+    for (const row of rows) {
+      if (safeTokenEqual(sessionPublicId(row.id), publicId)) {
+        matchedId = row.id;
+      }
+    }
+    if (matchedId === null) return null;
+    this.db.prepare('DELETE FROM hub_sessions WHERE id = ?').run(matchedId);
+    return {
+      idPrefix: sessionIdPrefix(matchedId),
+      revokedCurrent: safeTokenEqual(matchedId, currentSessionId),
+    };
   }
 }

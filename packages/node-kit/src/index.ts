@@ -75,6 +75,25 @@ export {
   type VerifyRegistrationResult,
   type WebAuthnOriginResult,
 } from './passkeys.js';
+// PA-224: Device approval ("sign in with another device") in-memory store and
+// non-reversible session public-id helpers shared by backend and Hub.
+export {
+  AUTH_SESSION_PREFIX_LENGTH,
+  AUTH_SESSION_PUBLIC_ID_LENGTH,
+  DEVICE_AUTH_MAX_PENDING,
+  DEVICE_AUTH_POLL_INTERVAL_MS,
+  DEVICE_AUTH_TTL_MS,
+  DeviceApprovalStore,
+  formatDeviceCode,
+  normalizeDeviceCode,
+  sessionIdPrefix,
+  sessionPublicId,
+  type DeviceApprovalApproved,
+  type DeviceApprovalPollResult,
+  type DeviceApprovalPreview,
+  type DeviceApprovalStartResult,
+  type DeviceApprovalStoreOptions,
+} from './device-auth.js';
 // PA-110: DNS-SD over multicast DNS. Here rather than in either app because
 // the advertiser (`apps/server`) and the browser (`apps/hub`) are one
 // contract — the service type, the TXT keys and the TTLs — and a second copy

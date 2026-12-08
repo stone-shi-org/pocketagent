@@ -1,7 +1,7 @@
 import type { Config } from './config/index.js';
 import type { BrowserService } from './browser/service.js';
 import type { AuthService } from './auth/index.js';
-import type { PasskeyService } from '@pocketagent/node-kit';
+import type { DeviceApprovalStore, PasskeyService } from '@pocketagent/node-kit';
 import type { HubCredentialIdentity, HubCredentialStore } from './auth/hub-credentials.js';
 import type { SessionManager } from './sessions/manager.js';
 import type { WorkspaceRegistry } from './workspaces/index.js';
@@ -61,6 +61,8 @@ export interface PocketContext {
   /** PA-225: WebAuthn passkeys for browser login (public keys in `auth_passkeys`,
       single-use challenges in memory). */
   passkeys: PasskeyService;
+  /** PA-224: In-memory short-lived device sign-in approval codes (gone on restart). */
+  deviceAuth: DeviceApprovalStore;
   /** PA-63: hub credentials — the second credential class, checked by the same
       `onRequest` gate that checks a session cookie. */
   hubCredentials: HubCredentialStore;

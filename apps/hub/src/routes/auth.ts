@@ -1,21 +1,33 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  DeviceAuthApproveRequest,
+  DeviceAuthDenyRequest,
+  DeviceAuthLookupRequest,
+  DeviceAuthPollRequest,
   LoginRequest,
   PasskeyLoginStartRequest,
   PasskeyLoginVerifyRequest,
   PasskeyRegisterStartRequest,
   PasskeyRegisterVerifyRequest,
   UpdatePasskeyRequest,
+  type AuthSessionListResponse,
   type DeletePasskeyResponse,
+  type DeviceAuthApproveResponse,
+  type DeviceAuthDenyResponse,
+  type DeviceAuthLookupResponse,
+  type DeviceAuthPollResponse,
+  type DeviceAuthStartResponse,
   type PasskeyListResponse,
   type PasskeyLoginStartResponse,
   type PasskeyRegisterStartResponse,
   type PasskeyRegisterVerifyResponse,
+  type RevokeAuthSessionResponse,
   type UpdatePasskeyResponse,
 } from '@pocketagent/protocol';
 import {
   isOriginAllowed,
   resolveWebAuthnOriginContext,
+  sessionIdPrefix,
   type AuthenticationResponseJSON,
   type AuthenticatorTransport,
   type RegistrationResponseJSON,
@@ -34,7 +46,7 @@ import { HUB_AUTH_COOKIE_NAME, type HubSession } from '../auth.js';
  * and behaves identically.
  */
 export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
-  const { auth, passkeys, config } = app.hub;
+  const { auth, passkeys, deviceAuth, config } = app.hub;
 
   const cookieOptions = {
     httpOnly: true,
@@ -44,16 +56,21 @@ export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
   };
 
   /**
-   * PA-225 epic invariant: passkey management requires a **real browser cookie
-   * session** on the Hub — never a `phm_` MCP token or any bearer credential.
+   * PA-225 / PA-224 epic invariant: passkey management, device approval, and
+   * browser session management require a **real browser cookie session** on the
+   * Hub — never a `phm_` MCP token or any bearer credential.
    */
-  function requireRealCookieSession(request: FastifyRequest, reply: FastifyReply): HubSession | null {
+  function requireRealCookieSession(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    message = 'Passkeys can only be managed from an authenticated browser session.',
+  ): HubSession | null {
     const session = auth.validateSession(request.cookies[HUB_AUTH_COOKIE_NAME]);
     if (!session || request.hubMcpPrincipal) {
       void reply.code(403).send({
         error: {
           code: 'cookie_session_required',
-          message: 'Passkeys can only be managed from an authenticated browser session.',
+          message,
         },
       });
       return null;
@@ -443,4 +460,267 @@ export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
       return reply.send({ ok: true, expiresAt: session.expiresAt });
     },
   );
+
+  // ---- Hub Device Approval ("Sign in with another device", PA-224) ----------
+
+  app.post(
+    '/api/auth/device/start',
+    { config: { rateLimit: { max: 8, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      if (!isOriginAllowed(request.headers.origin, config.allowedOrigins, request.headers.host)) {
+        return reply
+          .code(403)
+          .send({ error: { code: 'forbidden_origin', message: 'Origin not allowed.' } });
+      }
+
+      const started = deviceAuth.start({
+        ip: request.ip,
+        userAgent: request.headers['user-agent'] ?? null,
+      });
+      if (!started.ok) {
+        return reply.code(429).send({
+          error: {
+            code: 'too_many_pending',
+            message: 'Too many pending device sign-in requests. Try again in a few minutes.',
+          },
+        });
+      }
+
+      const body: DeviceAuthStartResponse = {
+        userCode: started.userCode,
+        deviceSecret: started.deviceSecret,
+        expiresAt: started.expiresAt,
+        pollIntervalMs: started.pollIntervalMs,
+      };
+      return reply.send(body);
+    },
+  );
+
+  app.post(
+    '/api/auth/device/poll',
+    { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      if (!isOriginAllowed(request.headers.origin, config.allowedOrigins, request.headers.host)) {
+        return reply
+          .code(403)
+          .send({ error: { code: 'forbidden_origin', message: 'Origin not allowed.' } });
+      }
+
+      const parsed = DeviceAuthPollRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply
+          .code(400)
+          .send({ error: { code: 'bad_request', message: 'A device secret is required.' } });
+      }
+
+      const polled = deviceAuth.poll(parsed.data.deviceSecret);
+      if (polled.status === 'pending') {
+        const body: DeviceAuthPollResponse = { status: 'pending', expiresAt: polled.expiresAt };
+        return reply.send(body);
+      }
+      if (polled.status === 'expired') {
+        const body: DeviceAuthPollResponse = { status: 'expired' };
+        return reply.send(body);
+      }
+      if (polled.status === 'denied') {
+        const body: DeviceAuthPollResponse = { status: 'denied' };
+        return reply.send(body);
+      }
+
+      const userAgent = polled.userAgent ?? request.headers['user-agent'] ?? null;
+      const session = auth.createSession(userAgent);
+      reply.setCookie(HUB_AUTH_COOKIE_NAME, session.id, {
+        ...cookieOptions,
+        maxAge: Math.floor(config.sessionTtlMs / 1000),
+      });
+      request.log.info(
+        {
+          sessionIdPrefix: sessionIdPrefix(session.id),
+          approverSessionIdPrefix: polled.approvedBySessionIdPrefix,
+          ip: request.ip,
+          userAgent,
+        },
+        'hub device login succeeded',
+      );
+      const body: DeviceAuthPollResponse = {
+        status: 'approved',
+        ok: true,
+        expiresAt: session.expiresAt,
+      };
+      return reply.send(body);
+    },
+  );
+
+  app.post(
+    '/api/auth/device/lookup',
+    { config: { rateLimit: { max: 8, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const session = requireRealCookieSession(
+        request,
+        reply,
+        'Device approval requires an authenticated browser session.',
+      );
+      if (!session) return reply;
+
+      const parsed = DeviceAuthLookupRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'A device code is required.',
+          },
+        });
+      }
+
+      const pending = deviceAuth.lookup(parsed.data.userCode);
+      if (!pending) {
+        request.log.warn(
+          { ip: request.ip, sessionIdPrefix: sessionIdPrefix(session.id) },
+          'failed hub device code lookup attempt',
+        );
+        return reply.code(404).send({
+          error: { code: 'invalid_code', message: 'Invalid or expired device code.' },
+        });
+      }
+
+      const body: DeviceAuthLookupResponse = { request: pending };
+      return reply.send(body);
+    },
+  );
+
+  app.post(
+    '/api/auth/device/approve',
+    { config: { rateLimit: { max: 8, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const session = requireRealCookieSession(
+        request,
+        reply,
+        'Device approval requires an authenticated browser session.',
+      );
+      if (!session) return reply;
+
+      const parsed = DeviceAuthApproveRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'A device code is required.',
+          },
+        });
+      }
+
+      const approverPrefix = sessionIdPrefix(session.id);
+      const approved = deviceAuth.approve(parsed.data.userCode, approverPrefix);
+      if (!approved) {
+        request.log.warn(
+          { ip: request.ip, sessionIdPrefix: approverPrefix },
+          'failed hub device approval attempt',
+        );
+        return reply.code(404).send({
+          error: { code: 'invalid_code', message: 'Invalid or expired device code.' },
+        });
+      }
+
+      request.log.info(
+        {
+          sessionIdPrefix: approverPrefix,
+          ip: approved.ip,
+          userAgent: approved.userAgent,
+          approverIp: request.ip,
+        },
+        'hub device login approved',
+      );
+      const body: DeviceAuthApproveResponse = {
+        ok: true,
+        userAgent: approved.userAgent,
+        ip: approved.ip,
+        createdAt: approved.createdAt,
+        expiresAt: approved.expiresAt,
+      };
+      return reply.send(body);
+    },
+  );
+
+  app.post(
+    '/api/auth/device/deny',
+    { config: { rateLimit: { max: 16, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const session = requireRealCookieSession(
+        request,
+        reply,
+        'Device approval requires an authenticated browser session.',
+      );
+      if (!session) return reply;
+
+      const parsed = DeviceAuthDenyRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'A device code is required.',
+          },
+        });
+      }
+
+      const denied = deviceAuth.deny(parsed.data.userCode);
+      if (!denied) {
+        return reply.code(404).send({
+          error: { code: 'invalid_code', message: 'Invalid or expired device code.' },
+        });
+      }
+
+      request.log.info(
+        {
+          sessionIdPrefix: sessionIdPrefix(session.id),
+          ip: denied.ip,
+          userAgent: denied.userAgent,
+          approverIp: request.ip,
+        },
+        'hub device login denied',
+      );
+      const body: DeviceAuthDenyResponse = { ok: true };
+      return reply.send(body);
+    },
+  );
+
+  // ---- Hub Active Login Sessions (PA-224) -----------------------------------
+
+  app.get('/api/auth/sessions', async (request, reply) => {
+    const session = requireRealCookieSession(
+      request,
+      reply,
+      'Active login sessions can only be viewed from an authenticated browser session.',
+    );
+    if (!session) return reply;
+
+    const body: AuthSessionListResponse = { sessions: auth.listSessions(session.id) };
+    return reply.send(body);
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/auth/sessions/:id', async (request, reply) => {
+    const session = requireRealCookieSession(
+      request,
+      reply,
+      'Active login sessions can only be signed out from an authenticated browser session.',
+    );
+    if (!session) return reply;
+
+    const revoked = auth.revokeSessionByPublicId(request.params.id, session.id);
+    if (!revoked) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
+    }
+    if (revoked.revokedCurrent) {
+      reply.clearCookie(HUB_AUTH_COOKIE_NAME, cookieOptions);
+    }
+    request.log.info(
+      {
+        sessionIdPrefix: sessionIdPrefix(session.id),
+        revokedSessionIdPrefix: revoked.idPrefix,
+        ip: request.ip,
+      },
+      'hub auth session revoked',
+    );
+    const body: RevokeAuthSessionResponse = { ok: true, revokedCurrent: revoked.revokedCurrent };
+    return reply.send(body);
+  });
 };

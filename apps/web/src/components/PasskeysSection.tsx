@@ -18,6 +18,8 @@ interface Props {
   onApiError: (error: unknown) => void;
   /** Whether this bundle is currently served by a Hub or directly by a backend. */
   scope?: 'server' | 'hub';
+  /** PA-224: jump directly to the "Approve a device" section from plain-HTTP notices. */
+  onJumpToDeviceApproval?: () => void;
   /** Test seam for SSR rendering without jsdom. */
   passkeySupportOverride?: PasskeySupport;
 }
@@ -37,6 +39,7 @@ interface Props {
 export function PasskeysSection({
   onApiError,
   scope = 'server',
+  onJumpToDeviceApproval,
   passkeySupportOverride,
 }: Props): JSX.Element {
   const [passkeys, setPasskeys] = useState<PasskeySummary[] | null>(null);
@@ -179,7 +182,19 @@ export function PasskeysSection({
           <strong>Passkeys need HTTPS.</strong> WebAuthn requires HTTPS (such as your reverse-proxy
           domain) or <code>localhost</code>, and is not available over plain HTTP on a LAN or
           Tailscale IP. To sign in a new browser over plain HTTP without typing your access token,
-          use device approval instead.
+          use{' '}
+          {onJumpToDeviceApproval ? (
+            <button
+              type="button"
+              className="inline-link-btn"
+              onClick={onJumpToDeviceApproval}
+            >
+              device approval (Approve a device)
+            </button>
+          ) : (
+            'device approval (Approve a device)'
+          )}{' '}
+          instead.
         </div>
       )}
 
@@ -187,7 +202,19 @@ export function PasskeysSection({
         <div className="passkey-note" role="note">
           <strong>Passkeys need a hostname.</strong> Browsers do not allow passkeys bound to an IP
           address (<code>{support.hostname}</code>). Open PocketAgent over HTTPS on a hostname (or{' '}
-          <code>localhost</code>) to add a passkey, or use device approval over plain HTTP.
+          <code>localhost</code>) to add a passkey, or use{' '}
+          {onJumpToDeviceApproval ? (
+            <button
+              type="button"
+              className="inline-link-btn"
+              onClick={onJumpToDeviceApproval}
+            >
+              device approval (Approve a device)
+            </button>
+          ) : (
+            'device approval (Approve a device)'
+          )}{' '}
+          over plain HTTP.
         </div>
       )}
 

@@ -54,6 +54,17 @@ import type {
   UpdatePasskeyRequest,
   UpdatePasskeyResponse,
   DeletePasskeyResponse,
+  DeviceAuthStartResponse,
+  DeviceAuthPollRequest,
+  DeviceAuthPollResponse,
+  DeviceAuthLookupRequest,
+  DeviceAuthLookupResponse,
+  DeviceAuthApproveRequest,
+  DeviceAuthApproveResponse,
+  DeviceAuthDenyRequest,
+  DeviceAuthDenyResponse,
+  AuthSessionListResponse,
+  RevokeAuthSessionResponse,
   ProjectInfo,
   PushStatusResponse,
   ContinueQueuedPromptRequest,
@@ -583,6 +594,47 @@ export function createApiClient(endpoint: HostEndpoint) {
       request<LoginResponse>('/api/auth/passkeys/login/verify', {
         method: 'POST',
         body: JSON.stringify(body),
+      }),
+
+    /**
+     * PA-224: Device approval ("sign in with another device") and active login
+     * sessions for the origin the browser signs into (standalone backend or Hub).
+     */
+    startDeviceLogin: () =>
+      request<DeviceAuthStartResponse>('/api/auth/device/start', {
+        method: 'POST',
+        body: '{}',
+      }),
+
+    pollDeviceLogin: (body: DeviceAuthPollRequest) =>
+      request<DeviceAuthPollResponse>('/api/auth/device/poll', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    lookupDeviceLogin: (body: DeviceAuthLookupRequest) =>
+      request<DeviceAuthLookupResponse>('/api/auth/device/lookup', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    approveDeviceLogin: (body: DeviceAuthApproveRequest) =>
+      request<DeviceAuthApproveResponse>('/api/auth/device/approve', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    denyDeviceLogin: (body: DeviceAuthDenyRequest) =>
+      request<DeviceAuthDenyResponse>('/api/auth/device/deny', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    listAuthSessions: () => request<AuthSessionListResponse>('/api/auth/sessions'),
+
+    revokeAuthSession: (id: string) =>
+      request<RevokeAuthSessionResponse>(`/api/auth/sessions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
       }),
 
     /**

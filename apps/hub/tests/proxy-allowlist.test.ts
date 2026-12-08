@@ -101,6 +101,13 @@ describe('resolveProxyTarget', () => {
     expect(resolveProxyTarget('/api/auth/passkeys/login/verify').kind).toBe('hub');
     expect(resolveProxyTarget('/api/auth/passkeys/register/start').kind).toBe('hub');
     expect(resolveProxyTarget('/api/auth/passkeys/pk-1').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/device/start').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/device/poll').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/device/lookup').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/device/approve').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/device/deny').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/sessions').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/sessions/sess-1').kind).toBe('hub');
     expect(resolveProxyTarget('/health').kind).toBe('hub');
   });
 
@@ -203,6 +210,18 @@ describe('resolveProxyTarget', () => {
       '/api/auth/passkeys/pk-1',
       '/api/auth/PASSKEYS/login/start',
       '/api/auth/%70asskeys/login/start',
+      '/api/auth/device',
+      '/api/auth/device/start',
+      '/api/auth/device/poll',
+      '/api/auth/device/lookup',
+      '/api/auth/device/approve',
+      '/api/auth/device/deny',
+      '/api/auth/DEVICE/start',
+      '/api/auth/%64evice/start',
+      '/api/auth/sessions',
+      '/api/auth/sessions/sess-1',
+      '/api/auth/SESSIONS',
+      '/api/auth/%73essions',
     ]) {
       expect(resolveProxyTarget(`/h/dev01${path}`).kind, path).toBe('reject');
     }

@@ -19,6 +19,7 @@ import {
 } from '@pocketagent/protocol';
 import type { Config } from './config/index.js';
 import { AuthService, bearerTokenFrom, isOriginAllowed } from './auth/index.js';
+import { DeviceApprovalStore } from '@pocketagent/node-kit';
 import { createServerPasskeyService } from './auth/passkeys.js';
 import { HubCredentialStore } from './auth/hub-credentials.js';
 import { McpTokenStore, type McpClientIdentity } from './auth/mcp-tokens.js';
@@ -168,16 +169,17 @@ export const REDACT_PATHS: readonly string[] = [
  * This list is the static half of the unauthenticated surface and its value is
  * that it is *exhaustive* — `grep PUBLIC_API_PATHS` plus `grep '/api/hooks/'`
  * (the dynamic half, below) must together enumerate everything reachable
- * without a credential this server issued. Four of the entries do their own
+ * without a credential this server issued. Six of the entries do their own
  * authentication inside the handler instead: `login` and `hub-bind` (PA-63)
- * take the master token in the body, while `passkeys/login/start` and
- * `passkeys/login/verify` (PA-225) perform WebAuthn challenge-response login;
- * all four rate-limit like `login` and run the same in-handler Origin check
- * the gate below would have applied.
+ * take the master token in the body, `passkeys/login/start` and
+ * `passkeys/login/verify` (PA-225) perform WebAuthn challenge-response login,
+ * and `device/start` and `device/poll` (PA-224) initiate and redeem device
+ * approval requests using a 256-bit device secret; all six rate-limit and run
+ * the same in-handler Origin check the gate below would have applied.
  *
  * It stays an **exact-string Set**. That is its safety property: turning it
- * into a prefix set is how `/api/auth/logout` or `/api/auth/passkeys/register/*`
- * accidentally becomes public.
+ * into a prefix set is how `/api/auth/logout`, `/api/auth/passkeys/register/*`,
+ * or `/api/auth/device/approve` accidentally becomes public.
  */
 const PUBLIC_API_PATHS = new Set([
   '/health',
@@ -186,6 +188,8 @@ const PUBLIC_API_PATHS = new Set([
   '/api/auth/hub-bind',
   '/api/auth/passkeys/login/start',
   '/api/auth/passkeys/login/verify',
+  '/api/auth/device/start',
+  '/api/auth/device/poll',
 ]);
 
 /**
@@ -349,6 +353,10 @@ export interface BuildAppOptions {
   telegramReconcileIntervalMs?: number;
   /** PA-225: override WebAuthn challenge TTL in tests to verify expiry without waiting. */
   passkeyChallengeTtlMs?: number;
+  /** PA-224: override device approval TTL/cap/poll cadence in tests. */
+  deviceAuthTtlMs?: number;
+  deviceAuthMaxPending?: number;
+  deviceAuthPollIntervalMs?: number;
 }
 
 export interface BuiltApp {
@@ -412,6 +420,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       ? undefined
       : { challengeTtlMs: options.passkeyChallengeTtlMs },
   );
+  // PA-224: In-memory short-lived device sign-in approval codes (gone on restart).
+  const deviceAuth = new DeviceApprovalStore({
+    ...(options.deviceAuthTtlMs === undefined ? {} : { ttlMs: options.deviceAuthTtlMs }),
+    ...(options.deviceAuthMaxPending === undefined ? {} : { maxPending: options.deviceAuthMaxPending }),
+    ...(options.deviceAuthPollIntervalMs === undefined
+      ? {}
+      : { pollIntervalMs: options.deviceAuthPollIntervalMs }),
+  });
   // PA-63: the second credential class. See `auth/hub-credentials.ts`.
   const hubCredentials = new HubCredentialStore(db);
   // PA-118: the third credential class. See `auth/mcp-tokens.ts`.
@@ -1110,6 +1126,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     browsers,
     auth,
     passkeys,
+    deviceAuth,
     hubCredentials,
     sessions,
     admin,

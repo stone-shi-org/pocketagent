@@ -68,6 +68,7 @@ describe('the Hub /mcp gate', () => {
       '/api/push/status',
       '/api/auth/me',
       '/api/auth/passkeys',
+      '/api/auth/sessions',
       '/h/dev01/api/projects',
       '/api/projects',
       // PA-178: a remote agent's token never reaches a host's live browser view.

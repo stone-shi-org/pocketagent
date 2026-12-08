@@ -6,7 +6,13 @@ import Fastify, { LogController, type FastifyInstance, type FastifyReply, type F
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
-import { bearerTokenFrom, isOriginAllowed, type MdnsTransport, type PasskeyService } from '@pocketagent/node-kit';
+import {
+  DeviceApprovalStore,
+  bearerTokenFrom,
+  isOriginAllowed,
+  type MdnsTransport,
+  type PasskeyService,
+} from '@pocketagent/node-kit';
 import { MCP_SERVER_PATH, SERVER_PROTOCOL_RANGE, type HealthResponse } from '@pocketagent/protocol';
 import { HubAuthService, HUB_AUTH_COOKIE_NAME } from './auth.js';
 import { createHubPasskeyService } from './passkeys.js';
@@ -62,13 +68,15 @@ export const REDACT_PATHS: readonly string[] = [
  * The Hub's unauthenticated surface, and it is deliberately smaller than the
  * backend's.
  *
- * Five entries: `/health`, `/api/auth/login`, `/api/auth/me`, plus PA-225's
- * `/api/auth/passkeys/login/start` and `/api/auth/passkeys/login/verify` (both
- * rate-limited and Origin-checked in-handler like `login`). There is no
- * `hub-bind` here, because binding is something the *operator* does from inside
- * an authenticated session. Like the backend's, this stays an exact-string
- * `Set` — turning it into a prefix set is how `/api/auth/logout` or
- * `/api/auth/passkeys/register/*` accidentally becomes public.
+ * Seven entries: `/health`, `/api/auth/login`, `/api/auth/me`, PA-225's
+ * `/api/auth/passkeys/login/start` and `/api/auth/passkeys/login/verify`, and
+ * PA-224's `/api/auth/device/start` and `/api/auth/device/poll` (all four
+ * login endpoints rate-limited and Origin-checked in-handler like `login`).
+ * There is no `hub-bind` here, because binding is something the *operator* does
+ * from inside an authenticated session. Like the backend's, this stays an
+ * exact-string `Set` — turning it into a prefix set is how `/api/auth/logout`,
+ * `/api/auth/passkeys/register/*`, or `/api/auth/device/approve` accidentally
+ * becomes public.
  *
  * Note what is absent and must stay absent: nothing under `/h/`. A proxied
  * request always requires a Hub session, including `/h/<id>/health`, so the
@@ -81,6 +89,8 @@ const PUBLIC_API_PATHS = new Set([
   '/api/auth/me',
   '/api/auth/passkeys/login/start',
   '/api/auth/passkeys/login/verify',
+  '/api/auth/device/start',
+  '/api/auth/device/poll',
 ]);
 
 export interface HubContext {
@@ -89,6 +99,8 @@ export interface HubContext {
   readonly auth: HubAuthService;
   /** PA-225: WebAuthn passkeys for the Hub's own login (`hub_passkeys`). */
   readonly passkeys: PasskeyService;
+  /** PA-224: In-memory short-lived device sign-in approval codes for the Hub's own login. */
+  readonly deviceAuth: DeviceApprovalStore;
   readonly registry: HostRegistry;
   readonly health: HealthPoller;
   readonly sockets: SocketRegistry;
@@ -147,6 +159,10 @@ export interface BuildHubOptions {
   readonly notesSearchTimeoutMs?: number;
   /** PA-225: override WebAuthn challenge TTL in tests. */
   readonly passkeyChallengeTtlMs?: number;
+  /** PA-224: override device approval TTL/cap/poll cadence in tests. */
+  readonly deviceAuthTtlMs?: number;
+  readonly deviceAuthMaxPending?: number;
+  readonly deviceAuthPollIntervalMs?: number;
   /** Injected in tests to capture audit log lines through the real redactor. */
   readonly loggerStream?: NodeJS.WritableStream;
 }
@@ -193,6 +209,13 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       ? undefined
       : { challengeTtlMs: options.passkeyChallengeTtlMs },
   );
+  const deviceAuth = new DeviceApprovalStore({
+    ...(options.deviceAuthTtlMs === undefined ? {} : { ttlMs: options.deviceAuthTtlMs }),
+    ...(options.deviceAuthMaxPending === undefined ? {} : { maxPending: options.deviceAuthMaxPending }),
+    ...(options.deviceAuthPollIntervalMs === undefined
+      ? {}
+      : { pollIntervalMs: options.deviceAuthPollIntervalMs }),
+  });
   const templates = new TemplateStore(db);
   const provisioner = new Provisioner({ registry, store: templates, fetchImpl, log: app.log });
   const push = new HubPushService(db, app.log);
@@ -260,6 +283,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     db,
     auth,
     passkeys,
+    deviceAuth,
     registry,
     health,
     sockets,

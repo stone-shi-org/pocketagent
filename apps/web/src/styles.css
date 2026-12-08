@@ -405,6 +405,164 @@ input[type='number']::-webkit-outer-spin-button {
   box-shadow: var(--shadow-sm);
 }
 
+/* ---------- Device Approval & Active Login Sessions (PA-224) ---------- */
+
+.device-auth-btn {
+  width: 100%;
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.inline-link-btn {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.inline-link-btn:hover {
+  opacity: 0.85;
+}
+.inline-link-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.device-code-box {
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 18px 14px;
+  text-align: center;
+}
+
+.device-code-label {
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+
+.device-code-display {
+  font-family: var(--mono);
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--text);
+  user-select: all;
+  line-height: 1.25;
+}
+
+.device-code-status {
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.device-login-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-approve-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.device-code-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.device-review-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+
+.device-review-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.device-review-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 14px;
+  margin: 0;
+  font-size: 12.5px;
+}
+.device-review-meta dt {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+  margin-bottom: 2px;
+}
+.device-review-meta dd {
+  margin: 0;
+  color: var(--text);
+  word-break: break-word;
+}
+.device-review-ua {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.device-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.device-review-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.auth-sessions-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.auth-session-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.auth-session-ua {
+  display: inline-block;
+  word-break: break-all;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
 .warn-note.danger-note {
   margin-top: 6px;
   color: var(--danger);

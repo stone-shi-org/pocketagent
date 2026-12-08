@@ -19,6 +19,21 @@ describe('PasskeysSection rendering (PA-225)', () => {
     expect(html).toContain('device approval');
     expect(html).not.toContain('Add passkey');
     expect(html).not.toContain('role="alert"');
+
+    const linkedHtml = renderToStaticMarkup(
+      <PasskeysSection
+        onApiError={() => {}}
+        scope="server"
+        onJumpToDeviceApproval={() => {}}
+        passkeySupportOverride={{
+          supported: false,
+          reason: 'insecure_context',
+          hostname: '192.168.1.50',
+        }}
+      />,
+    );
+    expect(linkedHtml).toContain('inline-link-btn');
+    expect(linkedHtml).toContain('Approve a device');
   });
 
   it('renders the Add passkey form and hostname-binding notice in a secure context', () => {
