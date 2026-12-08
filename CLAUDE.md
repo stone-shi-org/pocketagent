@@ -443,7 +443,7 @@ Chosen per session; both live behind one session abstraction in `sessions/manage
 `normalize.ts` is a pure function and returns `[]` for unknown message types; that is where
 SDK upgrades should land first.
 
-**PocketAgent-handled ("local") slash commands on structured sessions (PA-232, PA-233).** Headless/RPC
+**PocketAgent-handled ("local") slash commands on structured sessions (PA-232, PA-233, PA-234).** Headless/RPC
 modes omit or refuse many interactive CLI slash commands, while PocketAgent can answer them
 directly (via browser UI such as `/artifact`, `/resume`, `/export`, `/add-dir`, or via a server-side
 SDK/RPC call returning `command_output`). Shared descriptors, merge/dedupe rules (agent's own entry
@@ -467,7 +467,22 @@ reach the model, and never produce a `user_prompt` event. For Claude Code (and e
 transcript download), bare `/permissions` (mode picker), and `/add-dir` (workspace-root validation
 via `POST /api/sessions/:id/validate-dir` + confirmation to restart with spawn-time
 `Options.additionalDirectories`); interactive TUI-only commands (`/theme`, `/vim`, `/ide`,
-`/terminal-setup`, …) live in `TERMINAL_ONLY_COMMANDS_BY_AGENT.claude`.
+`/terminal-setup`, …) live in `TERMINAL_ONLY_COMMANDS_BY_AGENT.claude`. For Codex (PA-234, re-mapped
+against `codex app-server generate-json-schema --experimental` on `codex-cli` v0.174.0),
+`CodexSession` maps `/plan` onto `collaborationMode/list` + `thread/settings/update` / `turn/start`
+`collaborationMode` (also driving `modes_available` / `mode_changed` / `setMode` and degrading
+`/plan` to `'terminal-only'` if an older app-server omits `plan`), `/init` onto Codex's standard
+`AGENTS.md` prompt turn, `/experimental` (`experimentalFeature/list` & `enablement/set`), `/clean`
+and `/ps clean|terminate` (`thread/backgroundTerminals/clean|terminate`), `/mcp reload`
+(`config/mcpServer/reload`), `/memories` status (`memory/status`, `thread/memory/read`),
+`/permissions <profile>` (`thread/settings/update`), per-skill picker entries from `skills/list`
+(expanding to `$skill` mentions + `UserInput::Skill`), and per-file custom prompts from
+`<codexHome>/prompts/*.md` (`apps/server/src/sessions/codex-prompts.ts`, server-side single-pass
+`$1`..`$9`/`$ARGUMENTS`/`$NAME` expansion); `AgentPane` + `CODEX_BROWSER_LOCAL_COMMANDS` back
+`/new`, `/resume` (Codex session picker), `/fork` (`thread/fork` via `POST /api/sessions`),
+`/mention` (existing `@` file picker), and `/export`, while remaining composer-only commands
+(`/vim`, `/theme`, `/keymap`, `/statusline`, `/exit`, …) live in
+`TERMINAL_ONLY_COMMANDS_BY_AGENT.codex`.
 
 **A transport is not a provider.** A *custom Claude provider*
 (`agents/claude-provider.ts`, PA-19; user-managed since PA-28) is the *same* `claude` binary on

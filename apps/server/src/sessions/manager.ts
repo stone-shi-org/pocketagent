@@ -1634,6 +1634,7 @@ export class SessionManager {
           ...(input.resumeAgentSessionId
             ? { resumeAgentSessionId: input.resumeAgentSessionId }
             : {}),
+          ...(input.forkSession !== undefined ? { forkSession: input.forkSession } : {}),
           ...(model !== undefined ? { model } : {}),
           ...(effort !== undefined ? { effort } : {}),
           ...(input.mode !== undefined ? { mode: input.mode } : {}),
@@ -1956,6 +1957,7 @@ export class SessionManager {
         resumeAgentSessionId: row.agent_session_id,
         ...(model !== undefined ? { model } : {}),
         ...(effort !== undefined ? { effort } : {}),
+        ...(mode !== undefined ? { mode } : {}),
         ...(plannerChatId ? { plannerChatId } : {}),
         skipPermissions,
         reuseExistingRow: true,
@@ -2586,6 +2588,7 @@ export class SessionManager {
     executable: string;
     env: Record<string, string>;
     resumeAgentSessionId?: string;
+    forkSession?: boolean;
     model?: string;
     effort?: EffortLevel | null;
     mode?: string;
@@ -2607,9 +2610,11 @@ export class SessionManager {
         createdAt: args.createdAt,
         ...(args.model !== undefined ? { model: args.model } : {}),
         ...(args.effort !== undefined ? { effort: args.effort } : {}),
+        ...(args.mode !== undefined ? { mode: args.mode } : {}),
         ...(args.resumeAgentSessionId
           ? { resumeAgentSessionId: args.resumeAgentSessionId }
           : {}),
+        ...(args.forkSession !== undefined ? { forkSession: args.forkSession } : {}),
         plannerChatId: args.plannerChatId ?? null,
         skipPermissions: args.skipPermissions === true,
       },
@@ -3159,7 +3164,9 @@ export class SessionManager {
       session.backgroundCommands.length > 0
         ? { backgroundCommands: session.backgroundCommands }
         : {}),
-      ...((session instanceof AgySession || session instanceof StructuredSession) &&
+      ...((session instanceof AgySession ||
+        session instanceof StructuredSession ||
+        session instanceof CodexSession) &&
       session.currentMode !== null
         ? { agentMode: session.currentMode }
         : {}),
@@ -3296,7 +3303,9 @@ export class SessionManager {
           ? (session.spec.effort ?? null)
           : null;
     const mode =
-      session instanceof AgySession || session instanceof StructuredSession
+      session instanceof AgySession ||
+      session instanceof StructuredSession ||
+      session instanceof CodexSession
         ? (session.currentMode ?? session.spec.mode ?? null)
         : null;
     const explicitSkipPermissions =

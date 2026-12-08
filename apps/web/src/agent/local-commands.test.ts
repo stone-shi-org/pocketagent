@@ -316,4 +316,93 @@ describe('PA-232 browser LocalCommandRegistry', () => {
       }
     }
   });
+
+  it('registers PA-234 Codex browser session actions (/new, /resume, /fork, /mention, /export) and terminal-only entries', () => {
+    const registry = createDefaultLocalCommandRegistry();
+    const startNewSession = vi.fn(() => true);
+    const openResumePicker = vi.fn(() => true);
+    const forkCurrentSession = vi.fn(() => true);
+    const openMentionPicker = vi.fn(() => false);
+    const exportTranscript = vi.fn(() => true);
+    const sendLocalCommand = vi.fn(() => true);
+
+    const ctx = makeContext({
+      agentId: 'codex',
+      sessionAlive: true,
+      startNewSession,
+      openResumePicker,
+      forkCurrentSession,
+      openMentionPicker,
+      exportTranscript,
+      sendLocalCommand,
+    });
+
+    const stoppedCtx = { ...ctx, sessionAlive: false };
+
+    // /new, /resume, /fork, /export work even on stopped Codex sessions
+    expect(registry.tryIntercept('/new refactor', 'codex', stoppedCtx)).toMatchObject({
+      handled: true,
+      accepted: true,
+      command: 'new',
+      execution: 'browser',
+    });
+    expect(startNewSession).toHaveBeenCalledWith('refactor');
+
+    expect(registry.tryIntercept('/resume auth', 'codex', stoppedCtx)).toMatchObject({
+      handled: true,
+      accepted: true,
+      command: 'resume',
+      execution: 'browser',
+    });
+    expect(openResumePicker).toHaveBeenCalledWith('auth');
+
+    expect(registry.tryIntercept('/fork experiment', 'codex', stoppedCtx)).toMatchObject({
+      handled: true,
+      accepted: true,
+      command: 'fork',
+      execution: 'browser',
+    });
+    expect(forkCurrentSession).toHaveBeenCalledWith('experiment');
+
+    expect(registry.tryIntercept('/export codex-chat.md', 'codex', stoppedCtx)).toMatchObject({
+      handled: true,
+      accepted: true,
+      command: 'export',
+      execution: 'browser',
+    });
+    expect(exportTranscript).toHaveBeenCalledWith('codex-chat.md');
+
+    // /mention delegates to the @ file picker and returns accepted: false so PromptBox keeps `@query`
+    expect(registry.tryIntercept('/mention src/app', 'codex', ctx)).toEqual({
+      handled: true,
+      accepted: false,
+      command: 'mention',
+      execution: 'browser',
+    });
+    expect(openMentionPicker).toHaveBeenCalledWith('src/app');
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+
+    // Codex browser local commands must not leak to Claude or agy
+    expect(registry.tryIntercept('/new', 'claude', makeContext({ agentId: 'claude', startNewSession }))).toEqual({
+      handled: false,
+    });
+    expect(registry.tryIntercept('/fork', 'agy', makeContext({ agentId: 'agy', forkCurrentSession }))).toEqual({
+      handled: false,
+    });
+
+    // Merged list carries PocketAgent actions and terminal-only entries (/vim, /theme, /exit, ...)
+    const merged = registry.mergeCommands([], 'codex', ctx);
+    for (const localName of ['new', 'resume', 'fork', 'mention', 'export']) {
+      expect(merged.find((c) => c.name === localName)).toMatchObject({
+        name: localName,
+        source: 'pocketagent',
+      });
+    }
+    for (const termOnly of ['vim', 'theme', 'keymap', 'statusline', 'exit']) {
+      expect(merged.find((c) => c.name === termOnly)).toMatchObject({
+        name: termOnly,
+        availability: 'terminal-only',
+      });
+    }
+  });
 });

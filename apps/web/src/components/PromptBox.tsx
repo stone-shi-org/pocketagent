@@ -138,9 +138,20 @@ export function slashCommandUnavailableReason(command: SlashCommandInfo): string
 /**
  * Text inserted into the composer when a slash picker row is chosen, or `null`
  * when the row is `'terminal-only'` and picking it must be a no-op (PA-230).
+ *
+ * PA-234: `/mention` transitions straight into `@` file-mention autocomplete,
+ * and agents that invoke skills via `$skill` mentions (Codex) pass
+ * `skillPrefix: '$'` so picking a skill row inserts `$<name> `.
  */
-export function slashCommandPickText(command: SlashCommandInfo): string | null {
+export function slashCommandPickText(
+  command: SlashCommandInfo,
+  opts?: { readonly skillPrefix?: '/' | '$' },
+): string | null {
   if (isTerminalOnlySlashCommand(command)) return null;
+  if (command.name.toLowerCase() === 'mention') return '@';
+  if (command.source === 'skill' && opts?.skillPrefix === '$') {
+    return `$${command.name} `;
+  }
   return `/${command.name} `;
 }
 
@@ -284,6 +295,17 @@ interface Props {
   commandsStale?: boolean;
   /** Optional custom stale-cache notice text when `commandsStale` is true. */
   commandsStaleNotice?: string;
+  /**
+   * PA-234: prefix inserted when choosing a `source: 'skill'` row from the `/`
+   * picker (`'$'` for Codex `$skill` mentions, `'/'` by default).
+   */
+  skillMentionPrefix?: '/' | '$';
+  /**
+   * PA-234: monotonic replacement draft pushed by browser-side local commands
+   * such as `/mention [query]` -> `@[query]`. Consumed via a high-water mark
+   * so re-renders never re-overwrite user edits.
+   */
+  replaceDraft?: { text: string; seq: number } | null;
   /**
    * Models this agent can be switched to, for the model picker next to the
    * send button. Undefined/empty hides the picker entirely — same convention
@@ -540,6 +562,8 @@ export function PromptBox({
   commands = [],
   commandsStale = false,
   commandsStaleNotice,
+  skillMentionPrefix = '/',
+  replaceDraft = null,
   models = [],
   currentModel = null,
   onSetModel,
@@ -645,6 +669,8 @@ export function PromptBox({
 
   /** Highest `reviewText` seq already appended — see the effect below. */
   const consumedReviewSeqRef = useRef(0);
+  /** Highest `replaceDraft` seq already applied (PA-234 `/mention`). */
+  const consumedReplaceDraftSeqRef = useRef(0);
 
 
   /**
@@ -682,6 +708,20 @@ export function PromptBox({
     if (!incoming) return;
     setText((prev) => (prev.trim() ? `${prev.trim()} ${incoming}` : incoming));
   }, [reviewText]);
+
+  useEffect(() => {
+    if (!replaceDraft || replaceDraft.seq <= consumedReplaceDraftSeqRef.current) return;
+    consumedReplaceDraftSeqRef.current = replaceDraft.seq;
+    setText(replaceDraft.text);
+    setDismissed(false);
+    setTimeout(() => {
+      const el = ref.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }, 0);
+  }, [replaceDraft]);
 
   useEffect(() => {
     if (!isVoiceRecording) {
@@ -1067,7 +1107,7 @@ export function PromptBox({
   }
 
   function pick(command: SlashCommandInfo): void {
-    const inserted = slashCommandPickText(command);
+    const inserted = slashCommandPickText(command, { skillPrefix: skillMentionPrefix });
     if (inserted === null) return;
     if (command.name === 'add' && canAttach) {
       setText('');

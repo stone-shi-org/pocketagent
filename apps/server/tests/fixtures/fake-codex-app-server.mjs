@@ -135,7 +135,12 @@ rl.on('line', (line) => {
   if (msg.method && msg.id !== undefined) {
     const { id, method, params } = msg;
     if (method === 'initialize') {
-      return respond(id, { userAgent: 'fake-codex/0.0.1', codexHome: '/tmp', platformFamily: 'unix', platformOs: 'linux' });
+      return respond(id, {
+        userAgent: 'fake-codex/0.174.0',
+        codexHome: process.env.FAKE_CODEX_HOME || '/tmp/fake-codex-home-nonexistent',
+        platformFamily: 'unix',
+        platformOs: 'linux',
+      });
     }
     if (method === 'thread/start') {
       const threadId = `thread_test${threads.size + 1}`;
@@ -175,6 +180,39 @@ rl.on('line', (line) => {
         model: 'gpt-5.6-terra',
       });
     }
+    if (method === 'thread/fork') {
+      const forkedId = `thread_fork_${threads.size + 1}`;
+      threads.set(forkedId, { cwd: params.cwd ?? '' });
+      return respond(id, {
+        thread: {
+          id: forkedId,
+          sessionId: forkedId,
+          status: { type: 'idle' },
+          turns: [
+            {
+              id: 'turn_fork_hist_1',
+              status: 'completed',
+              items: [
+                { id: 'item_fork_1', type: 'userMessage', content: [{ type: 'text', text: 'original turn before fork' }] },
+                { id: 'item_fork_2', type: 'agentMessage', text: 'Original assistant reply.' },
+              ],
+            },
+          ],
+        },
+        model: 'gpt-5.6-terra',
+      });
+    }
+    if (method === 'collaborationMode/list') {
+      if (process.env.FAKE_CODEX_NO_PLAN_MODE === '1') {
+        return write({ jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } });
+      }
+      return respond(id, {
+        data: [
+          { name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'medium' },
+          { name: 'Default', mode: 'default', model: null, reasoning_effort: null },
+        ],
+      });
+    }
     if (method === 'thread/settings/update') {
       // A sentinel value, not a real model/effort, lets a test exercise
       // `CodexSession.setModel`/`setEffort`'s failure path without needing a
@@ -190,8 +228,13 @@ rl.on('line', (line) => {
     }
     if (method === 'turn/start') {
       respond(id, { turn: { id: 'turn_1', items: [], status: 'inProgress' } });
-      const text = params.input?.find((p) => p.type === 'text')?.text ?? '';
-      void runTurn(params.threadId, text);
+      const rawText = params.input?.find((p) => p.type === 'text')?.text ?? '';
+      const skillInputs = (params.input ?? [])
+        .filter((p) => p.type === 'skill')
+        .map((p) => `${p.name}@${p.path}`);
+      const modeTag = params.collaborationMode?.mode ? ` [mode:${params.collaborationMode.mode}]` : '';
+      const skillTag = skillInputs.length > 0 ? ` [skills:${skillInputs.join(',')}]` : '';
+      void runTurn(params.threadId, `${rawText}${modeTag}${skillTag}`);
       return;
     }
     if (method === 'turn/interrupt') {
@@ -248,7 +291,48 @@ rl.on('line', (line) => {
       });
     }
     if (method === 'skills/list') {
-      return respond(id, { data: [{ cwd: '', errors: [], skills: [{ name: 'commit-helper', description: 'Writes commit messages', enabled: true }] }] });
+      return respond(id, {
+        data: [
+          {
+            cwd: '',
+            errors: [],
+            skills: [
+              {
+                name: 'commit-helper',
+                description: 'Writes commit messages',
+                path: '/tmp/skills/commit-helper/SKILL.md',
+                enabled: true,
+              },
+              {
+                name: 'disabled-skill',
+                description: 'Should not appear in picker',
+                path: '/tmp/skills/disabled-skill/SKILL.md',
+                enabled: false,
+              },
+            ],
+          },
+        ],
+      });
+    }
+    if (method === 'experimentalFeature/list') {
+      return respond(id, {
+        data: [
+          {
+            name: 'multi_agent_v2',
+            displayName: 'Multi-Agent v2',
+            description: 'Parallel subagents',
+            stage: 'beta',
+            enabled: true,
+            defaultEnabled: false,
+          },
+        ],
+      });
+    }
+    if (method === 'memory/status') {
+      return respond(id, { v2Ready: true, v2ConsolidatedThreads: 4 });
+    }
+    if (method === 'thread/memory/read') {
+      return respond(id, { summary: 'Remembered repo architecture.' });
     }
     if (method === 'hooks/list') {
       return respond(id, { data: [{ cwd: '', errors: [], warnings: [], hooks: [{ key: 'pre-commit', eventName: 'beforeCommit', enabled: true }] }] });

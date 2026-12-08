@@ -252,6 +252,56 @@ export const CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandD
 ];
 
 /**
+ * PA-234: PocketAgent-handled local slash commands for OpenAI Codex (`codex`).
+ *
+ * Session-level actions (`/new`, `/resume`, `/fork`), `@` file mention
+ * insertion (`/mention`), and transcript export (`/export`) belong to
+ * PocketAgent's browser UI rather than a single `CodexSession` thread.
+ */
+export const CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescriptor[] = [
+  {
+    name: 'new',
+    description: 'Start a new Codex session in this workspace',
+    argumentHint: '[title]',
+    agents: ['codex'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'resume',
+    description: 'Open session picker to resume a saved Codex chat',
+    argumentHint: '[filter]',
+    agents: ['codex'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'fork',
+    description: 'Fork the current Codex thread into a new session',
+    argumentHint: '[title]',
+    agents: ['codex'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'mention',
+    description: 'Mention a file using the @ file picker',
+    argumentHint: '[query]',
+    agents: ['codex'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'export',
+    description: 'Download conversation transcript as Markdown',
+    argumentHint: '[filename]',
+    agents: ['codex'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+];
+
+/**
  * Cross-agent catalog of PocketAgent-handled local command descriptors known
  * to `@pocketagent/protocol`. Used by `isNoContextSlashCommand` so passive
  * note context is never appended to local commands even when `advertisedCommands`
@@ -263,6 +313,7 @@ export const CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandD
 export const KNOWN_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescriptor[] = [
   ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
   ...CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
+  ...CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
 ];
 
 const KNOWN_LOCAL_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
@@ -384,6 +435,130 @@ export const CLAUDE_TERMINAL_ONLY_COMMANDS: readonly TerminalOnlySlashCommand[] 
 ];
 
 /**
+ * PA-234: Codex CLI interactive TUI slash commands (verified against codex-cli
+ * v0.174.0) that configure the ink TUI or require interactive terminal flows
+ * and therefore cannot run in structured `codex app-server` sessions.
+ */
+export const CODEX_TERMINAL_ONLY_COMMANDS: readonly TerminalOnlySlashCommand[] = [
+  {
+    name: 'vim',
+    description: 'Toggle Vim editor keybindings',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'keymap',
+    description: 'Remap interactive TUI keyboard shortcuts',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'theme',
+    description: 'Choose a syntax highlighting theme',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'pets',
+    description: 'Choose or hide the terminal pet',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'raw',
+    description: 'Toggle raw scrollback mode for terminal selection',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'statusline',
+    description: 'Configure items shown in the terminal status line',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'title',
+    description: 'Configure items shown in the terminal title',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'ide',
+    description: 'Include selection and open files from your IDE',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'fast',
+    description: 'Toggle fast speed mode',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'copy',
+    description: 'Copy the last response to clipboard',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'clear',
+    description: 'Clear the terminal and start a new chat',
+    reason: 'Use /new in structured sessions',
+  },
+  {
+    name: 'exit',
+    aliases: ['quit'],
+    description: 'Exit Codex',
+    reason: 'Use PocketAgent Stop to end a structured session',
+  },
+  {
+    name: 'side',
+    description: 'Start a side conversation',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'agent',
+    description: 'Switch between subagents or open the agent command center',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'approve',
+    description: 'Approve a retry of a recent auto-review denial',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'import',
+    description: 'Import setup, project, and recent chats from Claude Code',
+    reason: 'Interactive terminal wizard only',
+  },
+  {
+    name: 'feedback',
+    description: 'Send logs to maintainers or save a diagnostic ZIP',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'voice',
+    description: 'Start or stop Codex CLI voice mode',
+    reason: "Use PocketAgent's mic button for voice input",
+  },
+  {
+    name: 'rc',
+    description: 'Manage remote control for the local Codex background server',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'app',
+    description: 'Continue this session in the Codex Desktop app',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'recap',
+    description: 'Summarize the current conversation in the TUI',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'debug-config',
+    description: 'Show config layers and requirement sources',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'rollout',
+    description: 'Print the rollout file path',
+    reason: 'Interactive terminal UI only',
+  },
+];
+
+/**
  * Per-agent table of CLI slash commands that only work in the interactive
  * terminal transport, feeding `SlashCommandInfo.availability = 'terminal-only'`
  * (PA-230, PA-232).
@@ -396,7 +571,7 @@ export const TERMINAL_ONLY_COMMANDS_BY_AGENT: Readonly<
 > = {
   claude: CLAUDE_TERMINAL_ONLY_COMMANDS,
   agy: [],
-  codex: [],
+  codex: CODEX_TERMINAL_ONLY_COMMANDS,
   opencode: [],
   pi: [],
 };

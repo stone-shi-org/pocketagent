@@ -1,6 +1,7 @@
 import {
   ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
   CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
+  CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   TERMINAL_ONLY_COMMANDS_BY_AGENT,
   canonicalSlashCommandAgent,
   localCommandAppliesToAgent,
@@ -44,9 +45,15 @@ export interface AgentLocalCommandContext {
   readonly openArtifacts: (query: string) => void;
   /** PA-233: open PocketAgent's mode picker for bare `/permissions` when modes are available. */
   readonly openModePicker?: () => boolean;
-  /** PA-233: open PocketAgent's conversation resume picker for `/resume`. */
+  /** PA-233/PA-234: open PocketAgent's conversation/session resume picker for `/resume`. */
   readonly openResumePicker?: (query: string) => boolean | void | Promise<boolean | void>;
-  /** PA-233: download the current conversation transcript as Markdown for `/export`. */
+  /** PA-234: start a brand-new session in the current workspace for `/new`. */
+  readonly startNewSession?: (titleArg: string) => boolean | void | Promise<boolean | void>;
+  /** PA-234: fork the current session/thread into a new session for `/fork`. */
+  readonly forkCurrentSession?: (titleArg: string) => boolean | void | Promise<boolean | void>;
+  /** PA-234: switch composer into PocketAgent's `@` file mention picker for `/mention`. */
+  readonly openMentionPicker?: (query: string) => boolean | void;
+  /** PA-233/PA-234: download the current conversation transcript as Markdown for `/export`. */
   readonly exportTranscript?: (filenameArg: string) => boolean;
   /** PA-233: validate a directory and offer "restart with this directory" for `/add-dir`. */
   readonly requestAddDir?: (dirArg: string) => boolean | Promise<boolean>;
@@ -424,9 +431,95 @@ export const CLAUDE_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefiniti
   })),
 ];
 
+function codexDescriptorFor(name: string): LocalSlashCommandDescriptor {
+  const found = CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS.find((d) => d.name === name);
+  if (!found) {
+    throw new Error(`Missing CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS entry for "${name}"`);
+  }
+  return found;
+}
+
+/**
+ * PA-234: Codex CLI browser-backed local slash commands.
+ *
+ * - `/new`, `/resume`, `/fork` invoke PocketAgent's session-lifecycle actions
+ *   (new session in cwd, Codex session picker, `thread/fork` session branch).
+ * - `/mention` hands off to the composer's existing `@` file mention picker
+ *   (returning `false` so `PromptBox` keeps the inserted `@<query>` draft).
+ * - `/export` downloads the current conversation transcript as Markdown.
+ */
+export const CODEX_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefinition<AgentLocalCommandContext>[] = [
+  {
+    ...codexDescriptorFor('new'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.startNewSession) {
+        ctx.notify?.('Starting a new session is not available in this view.');
+        return false;
+      }
+      return ctx.startNewSession(args);
+    },
+  },
+  {
+    ...codexDescriptorFor('resume'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.openResumePicker) {
+        ctx.notify?.('Session resume picker is not available in this view.');
+        return false;
+      }
+      return ctx.openResumePicker(args);
+    },
+  },
+  {
+    ...codexDescriptorFor('fork'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.forkCurrentSession) {
+        ctx.notify?.('Forking a session is not available in this view.');
+        return false;
+      }
+      return ctx.forkCurrentSession(args);
+    },
+  },
+  {
+    ...codexDescriptorFor('mention'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.openMentionPicker) {
+        ctx.notify?.('Type @ in the composer to mention a file.');
+        return false;
+      }
+      ctx.openMentionPicker(args);
+      // Keep the newly inserted `@<query>` draft instead of clearing the composer.
+      return false;
+    },
+  },
+  {
+    ...codexDescriptorFor('export'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.exportTranscript) {
+        ctx.notify?.('Transcript export is not available in this view.');
+        return false;
+      }
+      return ctx.exportTranscript(args);
+    },
+  },
+];
+
 export function createDefaultLocalCommandRegistry(): LocalCommandRegistry<AgentLocalCommandContext> {
   return new LocalCommandRegistry<AgentLocalCommandContext>({
-    commands: [ARTIFACT_BROWSER_LOCAL_COMMAND, ...CLAUDE_BROWSER_LOCAL_COMMANDS],
+    commands: [
+      ARTIFACT_BROWSER_LOCAL_COMMAND,
+      ...CLAUDE_BROWSER_LOCAL_COMMANDS,
+      ...CODEX_BROWSER_LOCAL_COMMANDS,
+    ],
   });
 }
 

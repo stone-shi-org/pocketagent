@@ -1,16 +1,25 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
 import type {
   AgentEvent,
+  AgentModeInfo,
   EffortLevel,
   PermissionDecision,
   PermissionRequestEvent,
   SessionStatus,
+  SlashCommandInfo,
 } from '@pocketagent/protocol';
 import { execSafeGit } from '../git/safe-git.js';
 import { EventBuffer } from '../terminal/event-buffer.js';
 import { codexHistoryEvents, normalizeCodexEvent, normalizeCodexModels, type CodexIncoming } from './normalize.js';
 import type { CodexServerManager } from './codex-server.js';
+import {
+  expandCodexCustomPrompt,
+  loadCodexCustomPrompts,
+  type CodexCustomPrompt,
+} from './codex-prompts.js';
 import type { StructuredSessionEvents } from './structured-session.js';
 
 export interface CodexSessionSpec {
@@ -22,8 +31,14 @@ export interface CodexSessionSpec {
   workspaceLabel: string;
   eventBufferBytes: number;
   createdAt: number;
-  /** codex's own thread id, to resume via `thread/resume` instead of `thread/start`. */
+  /** codex's own thread id, to resume via `thread/resume` (or fork via `thread/fork` when `forkSession` is true). */
   resumeAgentSessionId?: string;
+  /**
+   * PA-234: when true alongside `resumeAgentSessionId`, calls `thread/fork`
+   * instead of `thread/resume` so the new session branches onto a fresh
+   * codex thread id while preserving the prior conversation history.
+   */
+  forkSession?: boolean;
   /**
    * Model to switch to right after `thread/start`/`thread/resume`, before any
    * prompt is queued — either an explicit per-session choice or the per-agent
@@ -37,6 +52,16 @@ export interface CodexSessionSpec {
   model?: string;
   /** Same idea as `model`, for effort. `null` explicitly resets to the model's own default. */
   effort?: EffortLevel | null;
+  /**
+   * PA-234: initial collaboration mode (`'default'` or `'plan'`), applied via
+   * `setMode` once `collaborationMode/list` confirms the app-server exposes it.
+   */
+  mode?: string;
+  /**
+   * PA-234: override for `<codexHome>/prompts` (used in tests so unit tests
+   * never touch the operator's real `~/.codex/prompts`).
+   */
+  promptsDir?: string;
   /**
    * Explicit, off-by-default opt-in to auto-approving every command/file
    * change. Real per-session choice, same reasoning as `OpencodeSessionSpec`:
@@ -70,18 +95,23 @@ interface PendingApproval {
  *
  * Slash commands: unlike `StructuredSession`/`AgySession`/`PiSession`, there
  * is no `supportedCommands()`-style call to ask the app-server for a live
- * list — confirmed via `codex app-server generate-json-schema --out <dir>
- * --experimental` (real, installed v0.147.0) that the protocol has no
- * command-list method and no text-based `/name` convention on `turn/start`'s
- * input; every equivalent feature (`thread/compact/start`, `model/list`,
- * `skills/list`, ...) is its own distinct JSON-RPC method. That parsing
- * normally lives in the TUI, which this class bypasses entirely, so
- * `CODEX_SLASH_COMMANDS` below is a hand-authored table (read off a live
- * `codex` TUI's own `/` picker, not guessed) mapping the subset of those
- * commands that make sense for a headless remote client onto their RPC
- * calls. `prompt()` intercepts a match before it ever reaches `turn/start`;
- * see `dispatchSlashCommand` for the mapping and for which of the TUI's ~40
- * entries were deliberately left out.
+ * list — re-confirmed via `codex app-server generate-json-schema --out <dir>
+ * --experimental` (real, installed codex-cli v0.174.0; originally checked on
+ * v0.147.0) that the protocol still has no command-list method and no
+ * text-based `/name` convention on `turn/start`'s input; every equivalent
+ * feature (`thread/compact/start`, `model/list`, `skills/list`,
+ * `collaborationMode/list`, `experimentalFeature/list`, ...) is its own
+ * distinct JSON-RPC method. That parsing normally lives in the TUI, which
+ * this class bypasses entirely, so `CODEX_SLASH_COMMANDS` below is a
+ * hand-authored table (read off the live `codex` TUI's own `/` picker, not
+ * guessed) supplemented dynamically with discovered skills (`skills/list`,
+ * each expanding to a `$skill` mention) and custom prompts
+ * (`<codexHome>/prompts/*.md`, expanded server-side). PocketAgent session
+ * actions (`/new`, `/resume`, `/fork`, `/mention`, `/export`) and interactive
+ * TUI-only commands (`/vim`, `/theme`, ...) are merged via the shared
+ * local-command registry (`packages/protocol/src/local-commands.ts`), not
+ * owned by `CodexSession`. `prompt()` intercepts a match before it ever
+ * reaches `turn/start`; see `dispatchSlashCommand` for the v0.174.0 mapping.
  */
 export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   readonly transport = 'structured' as const;
@@ -114,6 +144,24 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   private _startError: string | null = null;
   /** Cached from the latest `thread/tokenUsage/updated` — `turn/completed` carries none of its own. */
   private _lastUsage: { input: number | null; output: number | null } | null = null;
+  /** Active model/effort tracked for `collaborationMode.settings` (which requires `model`). */
+  private _currentModel: string | null = null;
+  private _currentEffort: string | null = null;
+  /** Active collaboration mode (`'default'` or `'plan'`), null until known. */
+  private _currentMode: string | null = null;
+  /**
+   * Whether the connected `codex app-server` advertised a `plan` preset from
+   * `collaborationMode/list` (v0.174.0). `null` = probe not completed yet;
+   * `false` = degrade `/plan` to `'terminal-only'`.
+   */
+  private _supportsPlanMode: boolean | null = null;
+  private readonly _collaborationModes = new Map<string, CodexCollaborationModePreset>();
+  /** Enabled skills discovered via `skills/list`, keyed by lowercased name. */
+  private _skills: CodexSkillEntry[] = [];
+  private readonly _skillsByName = new Map<string, CodexSkillEntry>();
+  /** Custom prompts discovered under `<codexHome>/prompts/*.md`. */
+  private _customPrompts: CodexCustomPrompt[] = [];
+  private readonly _customPromptsByToken = new Map<string, CodexCustomPrompt>();
 
   constructor(
     spec: CodexSessionSpec,
@@ -189,6 +237,12 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   get globalBypassActive(): boolean {
     return this._globalBypass;
   }
+  get currentMode(): string | null {
+    return this._currentMode;
+  }
+  get supportsPlanMode(): boolean {
+    return this._supportsPlanMode === true;
+  }
   private _derivedTitle: string | null = null;
   /**
    * The conversation's own title from codex's on-disk `session_index.jsonl` or
@@ -217,20 +271,36 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     // the same field, so a resume that omits it still starts up fine with
     // `startModel` staying null, exactly like before this change.
     let startModel: string | null = null;
-    // Populated only by `thread/resume` (see `historyTurnsRaw`'s use below) —
-    // `Thread.turns`'s own doc string says it is "Only populated on
+    let startMode: 'plan' | 'default' | null = null;
+    // Populated by `thread/resume` and `thread/fork` (see `historyTurnsRaw`'s
+    // use below) — `Thread.turns`'s own doc string says it is "Only populated on
     // `thread/resume`, `thread/rollback`, `thread/fork`, and `thread/read`
-    // (when `includeTurns` is true) responses", so a genuine resume already
-    // carries this thread's full history in the very call that attaches to
-    // it — no second `thread/read` round trip needed.
+    // (when `includeTurns` is true) responses", so a genuine resume or fork
+    // already carries this thread's full history in the very call that attaches
+    // to it — no second `thread/read` round trip needed.
     let historyTurnsRaw: unknown = null;
     try {
-      if (this._threadId) {
-        const result = await this.server.sendRequest<{ model?: unknown; thread?: { turns?: unknown } }>(
-          'thread/resume',
-          { threadId: this._threadId },
-        );
+      if (this._threadId && this.spec.forkSession) {
+        const result = await this.server.sendRequest<{
+          thread: { id: string; turns?: unknown };
+          model?: unknown;
+          collaborationMode?: unknown;
+        }>('thread/fork', {
+          threadId: this._threadId,
+          cwd: this.spec.cwd,
+        });
+        this._threadId = result.thread.id;
         startModel = typeof result.model === 'string' ? result.model : null;
+        startMode = extractCollaborationModeKind(result.collaborationMode);
+        historyTurnsRaw = result.thread?.turns ?? null;
+      } else if (this._threadId) {
+        const result = await this.server.sendRequest<{
+          model?: unknown;
+          collaborationMode?: unknown;
+          thread?: { turns?: unknown };
+        }>('thread/resume', { threadId: this._threadId });
+        startModel = typeof result.model === 'string' ? result.model : null;
+        startMode = extractCollaborationModeKind(result.collaborationMode);
         historyTurnsRaw = result.thread?.turns ?? null;
       } else {
         const result = await this.server.sendRequest<{ thread: { id: string }; model?: unknown }>('thread/start', {
@@ -245,6 +315,10 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
       this.setStatus('error');
       throw err;
     }
+
+    this._currentModel = startModel ?? this.spec.model ?? null;
+    this._currentEffort = this.spec.effort ?? null;
+    this._currentMode = startMode ?? 'default';
 
     this.server.register(this._threadId, (message) => this.handleMessage(message));
 
@@ -261,21 +335,20 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
       permissionMode: this.spec.skipPermissions ? 'bypassPermissions' : 'default',
     });
 
-    // Static, not fetched: see the class doc comment above for why there is
-    // no RPC call to ask codex for this list the way the other structured
-    // sessions do.
-    this.emitEvent({
-      kind: 'commands_available',
-      commands: CODEX_SLASH_COMMANDS.map((c) => ({ ...c, aliases: [], source: 'builtin' as const })),
-    });
+    // Load custom prompts from `<codexHome>/prompts/*.md` (purely local disk
+    // scan) before the first `commands_available` so custom prompts are ready
+    // immediately without waiting on extra RPC round-trips.
+    await this.loadCustomPromptsSafe();
+    this.emitCommandsAvailable();
 
-    // Backfill this resumed thread's prior conversation into its own buffer —
-    // see normalize.ts's `codexHistoryEvents` doc comment. Emitted directly
-    // (not via a fire-and-forget fetch, unlike `fetchInitialModels` below)
-    // since `historyTurnsRaw` already came back with `thread/resume` above;
-    // this only converts and appends it, in order, before the session is
-    // usable — the WebSocket layer replays the buffer in append order, and a
-    // live turn's own events must never interleave with backfilled ones.
+    // Backfill this resumed/forked thread's prior conversation into its own
+    // buffer — see normalize.ts's `codexHistoryEvents` doc comment. Emitted
+    // directly (not via a fire-and-forget fetch, unlike `fetchInitialModels`
+    // below) since `historyTurnsRaw` already came back with `thread/resume` or
+    // `thread/fork` above; this only converts and appends it, in order, before
+    // the session is usable — the WebSocket layer replays the buffer in append
+    // order, and a live turn's own events must never interleave with
+    // backfilled ones.
     if (historyTurnsRaw) {
       try {
         for (const event of codexHistoryEvents(historyTurnsRaw)) this.emitEvent(event);
@@ -286,17 +359,160 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
 
     // Applied after `session_started` (which already carries whatever the
     // thread actually started with) rather than folded into `thread/start`'s
-    // request — that RPC has no model/effort field of its own (confirmed
-    // live, v0.147.0: only `cwd`), so an explicit choice can only take effect
-    // as an immediate post-start switch. Fire-and-forget, same as
-    // `fetchInitialModels` below and the same pattern `StructuredSession.start`
-    // uses for its own `spec.model`/`spec.effort` — the two RPCs (`model`,
-    // `effort`) touch independent fields on `thread/settings/update`, so
-    // there is no ordering hazard running them concurrently.
+    // request — fire-and-forget, same as `fetchInitialModels` below and the
+    // same pattern `StructuredSession.start` uses for its own
+    // `spec.model`/`spec.effort` — the RPCs touch independent fields on
+    // `thread/settings/update`, so there is no ordering hazard running them
+    // concurrently.
     if (this.spec.model) void this.setModel(this.spec.model);
     if (this.spec.effort !== undefined) void this.setEffort(this.spec.effort);
 
     void this.fetchInitialModels();
+    void this.fetchInitialCapabilities();
+  }
+
+  private resolvePromptsDir(): string {
+    if (this.spec.promptsDir) return this.spec.promptsDir;
+    const codexHome =
+      this.server.codexHome ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex');
+    return path.join(codexHome, 'prompts');
+  }
+
+  private async loadCustomPromptsSafe(): Promise<void> {
+    try {
+      const prompts = await loadCodexCustomPrompts(this.resolvePromptsDir());
+      this.setCustomPrompts(prompts);
+    } catch {
+      this.setCustomPrompts([]);
+    }
+  }
+
+  private setCustomPrompts(prompts: CodexCustomPrompt[]): void {
+    this._customPrompts = prompts;
+    this._customPromptsByToken.clear();
+    for (const prompt of prompts) {
+      this._customPromptsByToken.set(prompt.commandName.toLowerCase(), prompt);
+      const stemLower = prompt.stem.toLowerCase();
+      if (!CODEX_SLASH_COMMAND_NAMES.has(stemLower) && !this._skillsByName.has(stemLower)) {
+        this._customPromptsByToken.set(stemLower, prompt);
+      }
+    }
+  }
+
+  private setSkills(skills: CodexSkillEntry[]): void {
+    this._skills = skills;
+    this._skillsByName.clear();
+    for (const skill of skills) {
+      const lower = skill.name.toLowerCase();
+      if (CODEX_SLASH_COMMAND_NAMES.has(lower)) continue;
+      if (!this._skillsByName.has(lower)) {
+        this._skillsByName.set(lower, skill);
+      }
+    }
+    // Re-index custom prompt bare aliases so a newly discovered skill wins over a bare prompt alias
+    // while `/prompts:<stem>` always remains unambiguously bound to the custom prompt.
+    this.setCustomPrompts(this._customPrompts);
+  }
+
+  private buildCommandsList(): SlashCommandInfo[] {
+    const commands: SlashCommandInfo[] = CODEX_SLASH_COMMANDS.map((c) => {
+      if (c.name === 'plan' && this._supportsPlanMode === false) {
+        return {
+          ...c,
+          aliases: [],
+          source: 'builtin' as const,
+          availability: 'terminal-only' as const,
+          availabilityReason: 'Requires Codex app-server collaborationMode support',
+        };
+      }
+      return { ...c, aliases: [], source: 'builtin' as const };
+    });
+
+    for (const skill of this._skills) {
+      const lower = skill.name.toLowerCase();
+      if (CODEX_SLASH_COMMAND_NAMES.has(lower)) continue;
+      commands.push({
+        name: skill.name,
+        description: skill.description || `Use the $${skill.name} skill`,
+        argumentHint: '[instructions]',
+        aliases: [],
+        source: 'skill',
+      });
+    }
+
+    for (const prompt of this._customPrompts) {
+      const stemLower = prompt.stem.toLowerCase();
+      const canUseBareAlias =
+        !CODEX_SLASH_COMMAND_NAMES.has(stemLower) && !this._skillsByName.has(stemLower);
+      commands.push({
+        name: prompt.commandName,
+        description: prompt.description,
+        argumentHint: prompt.argumentHint,
+        aliases: canUseBareAlias ? [prompt.stem] : [],
+        source: 'custom',
+      });
+    }
+
+    return commands;
+  }
+
+  private emitCommandsAvailable(): void {
+    this.emitEvent({
+      kind: 'commands_available',
+      commands: this.buildCommandsList(),
+    });
+  }
+
+  /**
+   * Best-effort startup discovery of skills (`skills/list`) and collaboration
+   * modes (`collaborationMode/list`, confirmed live on codex-cli v0.174.0).
+   * Re-emits `commands_available` (REPLACE semantics) and, when `plan`
+   * collaboration mode is exposed, emits `modes_available` + `mode_changed`.
+   */
+  private async fetchInitialCapabilities(): Promise<void> {
+    const [skillsResult, modesResult] = await Promise.allSettled([
+      this.server.sendRequest<{ data?: unknown[] }>('skills/list', { cwds: [this.spec.cwd] }),
+      this.server.sendRequest<{ data?: unknown[] }>('collaborationMode/list', {}),
+    ]);
+    if (!this.isAlive()) return;
+
+    let commandsChanged = false;
+
+    if (skillsResult.status === 'fulfilled') {
+      const discovered = extractEnabledCodexSkills(skillsResult.value?.data);
+      if (discovered.length > 0 || this._skills.length > 0) {
+        this.setSkills(discovered);
+        commandsChanged = true;
+      }
+    }
+
+    if (modesResult.status === 'fulfilled') {
+      const presets = extractCollaborationModePresets(modesResult.value?.data);
+      this._collaborationModes.clear();
+      for (const preset of presets) {
+        this._collaborationModes.set(preset.mode, preset);
+      }
+      const hasPlan = this._collaborationModes.has('plan');
+      this._supportsPlanMode = hasPlan;
+      if (hasPlan) {
+        const modes = buildCodexAgentModes(presets);
+        this.emitEvent({ kind: 'modes_available', modes });
+        this.emitEvent({ kind: 'mode_changed', mode: this._currentMode ?? 'default' });
+        if (this.spec.mode && this.spec.mode.toLowerCase() !== (this._currentMode ?? 'default')) {
+          void this.setMode(this.spec.mode);
+        }
+      } else {
+        commandsChanged = true;
+      }
+    } else {
+      // App-server did not expose `collaborationMode/list` -> mark `/plan` terminal-only.
+      this._supportsPlanMode = false;
+      commandsChanged = true;
+    }
+
+    if (commandsChanged) {
+      this.emitCommandsAvailable();
+    }
   }
 
   /**
@@ -438,23 +654,77 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     this._lastActivityAt = Date.now();
     this.emitEvent({ kind: 'user_prompt', id: crypto.randomBytes(6).toString('hex'), text });
 
-    // Slash commands never reach `turn/start` — see the class doc comment.
-    // Anything typed that does not match `CODEX_SLASH_COMMANDS` (including
-    // codex's own composer-only commands like `/vim`) falls through to the
-    // plain-text turn below, exactly like before this table existed.
-    const slash = parseCodexSlashCommand(text);
-    if (slash) {
-      if (slash.name === 'review') {
-        this.startReview(slash.args);
-      } else {
-        void this.runSlashCommand(slash.name, slash.args);
+    // Slash commands never reach `turn/start` as raw `/name` text — see the
+    // class doc comment. Check built-in Codex commands first, then discovered
+    // skills (`/<skill>` -> `$<skill>` mention), then `<codexHome>/prompts/*.md`
+    // custom prompts (expanded server-side with Codex argument substitution).
+    // Unrecognized `/...` tokens still fall through to `turn/start`.
+    const invocation = parseCodexSlashInvocation(text);
+    if (invocation) {
+      if (CODEX_SLASH_COMMAND_NAMES.has(invocation.name)) {
+        if (invocation.name === 'review') {
+          this.startReview(invocation.args);
+        } else if (invocation.name === 'init') {
+          this.startTextTurn(buildCodexInitPrompt(invocation.args));
+        } else if (invocation.name === 'plan') {
+          const argLower = invocation.args.trim().toLowerCase();
+          if (
+            this._supportsPlanMode !== false &&
+            invocation.args.trim().length > 0 &&
+            argLower !== 'off' &&
+            argLower !== 'default' &&
+            argLower !== 'exit' &&
+            argLower !== 'status'
+          ) {
+            this.startPlanTurn(invocation.args.trim());
+          } else {
+            void this.runSlashCommand(invocation.name, invocation.args);
+          }
+        } else {
+          void this.runSlashCommand(invocation.name, invocation.args);
+        }
+        return true;
       }
-      return true;
+
+      const skill = this._skillsByName.get(invocation.name);
+      if (skill) {
+        const mentionText = invocation.args ? `$${skill.name} ${invocation.args}` : `$${skill.name}`;
+        this.startTextTurn(mentionText, [skill]);
+        return true;
+      }
+
+      const customPrompt = this._customPromptsByToken.get(invocation.name);
+      if (customPrompt) {
+        const expanded = expandCodexCustomPrompt(customPrompt, invocation.args);
+        if (!expanded.ok) {
+          this.emitEvent({ kind: 'notice', level: 'error', text: expanded.error });
+          this.emitSyntheticTurnComplete(true);
+          return true;
+        }
+        this.startTextTurn(expanded.text);
+        return true;
+      }
     }
 
+    this.startTextTurn(text);
+    return true;
+  }
+
+  private startTextTurn(
+    text: string,
+    explicitSkills: readonly CodexSkillEntry[] = [],
+    collaborationMode?: CodexCollaborationModePayload,
+  ): void {
+    if (!this._threadId) return;
     this.setBusy(true);
+    const input = buildTurnInputItems(text, this._skillsByName, explicitSkills);
+    const params: Record<string, unknown> = {
+      threadId: this._threadId,
+      input,
+      ...(collaborationMode ? { collaborationMode } : {}),
+    };
     void this.server
-      .sendRequest('turn/start', { threadId: this._threadId, input: [{ type: 'text', text }] })
+      .sendRequest('turn/start', params)
       .then((res) => {
         this._currentTurnId = turnIdFromStartResponse(res);
       })
@@ -466,7 +736,42 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
           text: `Failed to send the prompt: ${err instanceof Error ? err.message : String(err)}`,
         });
       });
-    return true;
+  }
+
+  private startPlanTurn(promptText: string): void {
+    const payload = this.buildCollaborationModePayload('plan');
+    if (this._currentMode !== 'plan') {
+      this._currentMode = 'plan';
+      this.emitEvent({ kind: 'mode_changed', mode: 'plan' });
+    }
+    this.startTextTurn(promptText, [], payload);
+  }
+
+  private buildCollaborationModePayload(mode: 'plan' | 'default'): CodexCollaborationModePayload {
+    const preset = this._collaborationModes.get(mode);
+    const model = preset?.model ?? this._currentModel ?? this.spec.model ?? 'default';
+    const reasoningEffort = this._currentEffort ?? preset?.reasoningEffort ?? null;
+    return {
+      mode,
+      settings: {
+        model,
+        reasoning_effort: reasoningEffort,
+        developer_instructions: null,
+      },
+    };
+  }
+
+  private emitSyntheticTurnComplete(isError: boolean): void {
+    this.emitEvent({
+      kind: 'turn_complete',
+      stopReason: null,
+      isError,
+      numTurns: null,
+      durationMs: null,
+      costUsd: null,
+      inputTokens: null,
+      outputTokens: null,
+    });
   }
 
   /**
@@ -537,41 +842,41 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     // else here ever completes a "turn". All-null fields render as an
     // invisible 12px spacer (`.turn-sep`), not a visible footer — see
     // `TurnFooter` in `Transcript.tsx`.
-    this.emitEvent({
-      kind: 'turn_complete',
-      stopReason: null,
-      isError,
-      numTurns: null,
-      durationMs: null,
-      costUsd: null,
-      inputTokens: null,
-      outputTokens: null,
-    });
+    this.emitSyntheticTurnComplete(isError);
     if (endsSession) this.terminate();
   }
 
   /**
    * The actual command table, hand-mapped from the real codex TUI's `/`
-   * picker onto the app-server JSON-RPC methods confirmed to exist via
-   * `codex app-server generate-json-schema --experimental` (v0.147.0). Only
-   * a subset of the ~40 entries the TUI shows are here; the rest are
-   * deliberately excluded:
+   * picker onto the app-server JSON-RPC methods re-verified via
+   * `codex app-server generate-json-schema --experimental` against installed
+   * codex-cli v0.174.0 (originally mapped on v0.147.0; widened in PA-234):
    *
-   *  - Composer/paint settings with no analog in this browser UI: `/vim`,
-   *    `/keymap`, `/theme`, `/pets`, `/raw`, `/statusline`, `/title`,
-   *    `/ide`, `/fast`. These configure the *ink* TUI's own rendering, which
-   *    PocketAgent never runs.
-   *  - `/exit` — this session's lifecycle belongs to `SessionManager`, not
-   *    something a chat message should trigger.
-   *  - `/new`, `/resume`, `/fork`, `/side`, `/agent`, `/approve` — each
-   *    implies creating or switching to a *different* thread/session, which
-   *    is a `SessionManager`-level operation (new DB row, new WS routing)
-   *    a single `CodexSession` has no authority to perform on its own.
-   *  - `/import`, `/plan`, `/init`, `/experimental`, `/copy`, `/mention`,
-   *    `/feedback` — real RPCs exist for some of these, but each either
-   *    mutates local project config, needs a second round-trip UI the
-   *    picker does not have yet (`/mention`'s fuzzy file search), or (`/copy`)
-   *    is purely a browser clipboard action with no server endpoint at all.
+   *  - New / widened in v0.174.0:
+   *    - `/plan` -> `collaborationMode/list` + `thread/settings/update`
+   *      (`collaborationMode`) and `turn/start` (`collaborationMode`); degrades
+   *      to `'terminal-only'` if an older app-server omits `plan`.
+   *    - `/init` -> sends Codex v0.174.0's built-in `AGENTS.md` prompt as an
+   *      ordinary turn.
+   *    - `/experimental` -> `experimentalFeature/list` and
+   *      `experimentalFeature/enablement/set`.
+   *    - `/clean` -> `thread/backgroundTerminals/clean` (also `/ps clean` and
+   *      `/ps terminate <processId>` via `thread/backgroundTerminals/terminate`).
+   *    - `/mcp reload` -> `config/mcpServer/reload`.
+   *    - `/permissions <profile>` -> `thread/settings/update` (`permissions`).
+   *    - `/memories [status]` -> `memory/status` + `thread/memory/read`.
+   *    - Per-skill entries from `skills/list` (expand to `$skill` mention +
+   *      `UserInput::Skill`) and per-file custom prompts from
+   *      `<codexHome>/prompts/*.md` (expanded server-side).
+   *  - Multi-session / browser actions (`/new`, `/resume`, `/fork`, `/mention`,
+   *    `/export`) live in `CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS` and are
+   *    handled by PocketAgent's browser UI (with `thread/fork` backing `/fork`).
+   *  - Interactive TUI-only commands (`/vim`, `/keymap`, `/theme`, `/pets`,
+   *    `/raw`, `/statusline`, `/title`, `/ide`, `/fast`, `/copy`, `/clear`,
+   *    `/exit`, `/side`, `/agent`, `/approve`, `/import`, `/feedback`,
+   *    `/voice`, `/rc`, `/app`, `/recap`, `/debug-config`, `/rollout`) are
+   *    listed as `'terminal-only'` in `TERMINAL_ONLY_COMMANDS_BY_AGENT.codex`
+   *    rather than hidden.
    *
    * `/diff` is the one exception that is not an RPC at all: there is no
    * `git/*` method in the schema, so the real TUI must be shelling out to
@@ -599,6 +904,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
           `status:     ${statusType ?? 'unknown'}`,
           `cliVersion: ${str(thread.cliVersion) ?? 'unknown'}`,
         ];
+        if (this._currentMode) lines.push(`mode:       ${this._currentMode}`);
         const git = isRecord(thread.gitInfo) ? thread.gitInfo : null;
         if (git && str(git.branch)) lines.push(`git branch: ${str(git.branch)}`);
         if (this._lastUsage) {
@@ -619,7 +925,14 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         return { display: 'output', text: lines.join('\n') };
       }
       case 'skills': {
-        const res = await this.server.sendRequest<{ data?: unknown[] }>('skills/list', { cwds: [] });
+        const forceReload = args.trim().toLowerCase() === 'reload';
+        const res = await this.server.sendRequest<{ data?: unknown[] }>('skills/list', {
+          cwds: [this.spec.cwd],
+          ...(forceReload ? { forceReload: true } : {}),
+        });
+        const discovered = extractEnabledCodexSkills(res.data);
+        this.setSkills(discovered);
+        this.emitCommandsAvailable();
         const lines = flattenListedEntries(res.data, 'skills', (s) => {
           const label = str(s.name) ?? '?';
           const state = s.enabled === false ? 'disabled' : 'enabled';
@@ -629,7 +942,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         return { display: 'output', text: lines.length ? lines.join('\n') : 'No skills found for this project.' };
       }
       case 'hooks': {
-        const res = await this.server.sendRequest<{ data?: unknown[] }>('hooks/list', { cwds: [] });
+        const res = await this.server.sendRequest<{ data?: unknown[] }>('hooks/list', { cwds: [this.spec.cwd] });
         const lines = flattenListedEntries(res.data, 'hooks', (h) => {
           const key = str(h.key) ?? '?';
           const event = str(h.eventName) ?? '?';
@@ -639,6 +952,10 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         return { display: 'output', text: lines.length ? lines.join('\n') : 'No hooks configured for this project.' };
       }
       case 'mcp': {
+        if (args.trim().toLowerCase() === 'reload') {
+          await this.server.sendRequest('config/mcpServer/reload', undefined);
+          return { display: 'notice', text: 'Reloaded MCP server configuration.' };
+        }
         const res = await this.server.sendRequest<{ data?: unknown[] }>('mcpServerStatus/list', { threadId });
         const servers = Array.isArray(res.data) ? res.data.filter(isRecord) : [];
         if (servers.length === 0) return { display: 'output', text: 'No MCP servers configured.' };
@@ -649,6 +966,12 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         return { display: 'output', text: lines.join('\n') };
       }
       case 'permissions': {
+        const trimmed = args.trim();
+        const lower = trimmed.toLowerCase();
+        if (trimmed && lower !== 'list' && lower !== 'status') {
+          await this.server.sendRequest('thread/settings/update', { threadId, permissions: trimmed });
+          return { display: 'notice', text: `Switched permission profile to "${trimmed}".` };
+        }
         const res = await this.server.sendRequest<{ data?: unknown[] }>('permissionProfile/list', {});
         const profiles = Array.isArray(res.data) ? res.data.filter(isRecord) : [];
         if (profiles.length === 0) return { display: 'output', text: 'No permission profiles reported.' };
@@ -659,12 +982,82 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         return { display: 'output', text: lines.join('\n') };
       }
       case 'ps': {
+        const trimmed = args.trim();
+        const lower = trimmed.toLowerCase();
+        if (lower === 'clean') {
+          await this.server.sendRequest('thread/backgroundTerminals/clean', { threadId });
+          return { display: 'notice', text: 'Stopped all background terminals.' };
+        }
+        if (lower.startsWith('terminate ') || lower.startsWith('kill ')) {
+          const processId = trimmed.slice(trimmed.indexOf(' ') + 1).trim();
+          if (!processId) return { display: 'notice', text: 'Usage: /ps terminate <processId>' };
+          await this.server.sendRequest('thread/backgroundTerminals/terminate', { threadId, processId });
+          return { display: 'notice', text: `Terminated background terminal "${processId}".` };
+        }
         const res = await this.server.sendRequest<{ data?: unknown[] }>('thread/backgroundTerminals/list', { threadId });
         const terms = Array.isArray(res.data) ? res.data.filter(isRecord) : [];
         if (terms.length === 0) return { display: 'output', text: 'No background terminals.' };
         const lines = terms.map((t) => {
           const pid = num(t.osPid);
-          return `${str(t.command) ?? '?'}${pid !== null ? ` (pid ${pid})` : ''} in ${str(t.cwd) ?? '?'}`;
+          const procId = str(t.processId);
+          return `${procId ? `[${procId}] ` : ''}${str(t.command) ?? '?'}${pid !== null ? ` (pid ${pid})` : ''} in ${str(t.cwd) ?? '?'}`;
+        });
+        return { display: 'output', text: lines.join('\n') };
+      }
+      case 'clean': {
+        await this.server.sendRequest('thread/backgroundTerminals/clean', { threadId });
+        return { display: 'notice', text: 'Stopped all background terminals.' };
+      }
+      case 'plan': {
+        if (this._supportsPlanMode === false) {
+          return {
+            display: 'notice',
+            text: 'Plan collaboration mode is not exposed by this Codex app-server build; use the terminal transport for /plan.',
+          };
+        }
+        const trimmed = args.trim().toLowerCase();
+        if (trimmed === 'status') {
+          return {
+            display: 'output',
+            text: `Current collaboration mode: ${this._currentMode ?? 'default'}`,
+          };
+        }
+        if (trimmed === 'off' || trimmed === 'default' || trimmed === 'exit') {
+          const res = await this.setMode('default');
+          if (!res.ok) throw new Error(res.error ?? 'Could not switch to default mode.');
+          return { display: 'notice', text: 'Switched back to Default collaboration mode.' };
+        }
+        const res = await this.setMode('plan');
+        if (!res.ok) throw new Error(res.error ?? 'Could not switch to plan mode.');
+        return {
+          display: 'notice',
+          text: 'Switched to Plan mode. Use /plan off (or the Mode picker) to return to Default mode.',
+        };
+      }
+      case 'experimental': {
+        const trimmed = args.trim();
+        const lower = trimmed.toLowerCase();
+        if (lower.startsWith('enable ') || lower.startsWith('disable ')) {
+          const enabled = lower.startsWith('enable ');
+          const featureName = trimmed.slice(trimmed.indexOf(' ') + 1).trim();
+          if (!featureName) return { display: 'notice', text: 'Usage: /experimental [list | enable <name> | disable <name>]' };
+          await this.server.sendRequest('experimentalFeature/enablement/set', {
+            enablement: { [featureName]: enabled },
+          });
+          return {
+            display: 'notice',
+            text: `${enabled ? 'Enabled' : 'Disabled'} experimental feature "${featureName}".`,
+          };
+        }
+        const res = await this.server.sendRequest<{ data?: unknown[] }>('experimentalFeature/list', {});
+        const features = Array.isArray(res.data) ? res.data.filter(isRecord) : [];
+        if (features.length === 0) return { display: 'output', text: 'No experimental features reported.' };
+        const lines = features.map((f) => {
+          const fname = str(f.name) ?? '?';
+          const stage = str(f.stage);
+          const state = f.enabled === true ? 'enabled' : 'disabled';
+          const desc = str(f.description) ?? str(f.displayName);
+          return `${fname} [${state}${stage ? `, ${stage}` : ''}]${desc ? ` — ${desc}` : ''}`;
         });
         return { display: 'output', text: lines.join('\n') };
       }
@@ -736,6 +1129,26 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
           await this.server.sendRequest('thread/memoryMode/set', { threadId, mode });
           return { display: 'notice', text: `Memory ${mode} for this thread.` };
         }
+        if (mode === '' || mode === 'status') {
+          const [statusRes, summaryRes] = await Promise.allSettled([
+            this.server.sendRequest<Record<string, unknown>>('memory/status', {}),
+            this.server.sendRequest<Record<string, unknown>>('thread/memory/read', { threadId }),
+          ]);
+          const lines: string[] = [];
+          if (statusRes.status === 'fulfilled' && isRecord(statusRes.value)) {
+            const ready = statusRes.value.v2Ready === true ? 'ready' : 'not ready';
+            const consolidated = num(statusRes.value.v2ConsolidatedThreads);
+            lines.push(`memory store: ${ready}${consolidated !== null ? ` (${consolidated} consolidated threads)` : ''}`);
+          }
+          if (summaryRes.status === 'fulfilled' && isRecord(summaryRes.value)) {
+            const summary = str(summaryRes.value.summary);
+            lines.push(summary ? `thread summary:\n${summary}` : 'thread summary: (none)');
+          }
+          if (lines.length > 0) {
+            lines.push('', 'Usage: /memories [status | enabled | disabled | reset]');
+            return { display: 'output', text: lines.join('\n') };
+          }
+        }
         return { display: 'notice', text: 'Usage: /memories enabled|disabled|reset' };
       }
       case 'archive': {
@@ -751,8 +1164,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         return { display: 'notice', text: 'Logged out of Codex. This affects every session sharing this server process.' };
       }
       default:
-        // Unreachable: `parseCodexSlashCommand` only returns names present in
-        // `CODEX_SLASH_COMMANDS`, all of which are handled above.
+        // Unreachable: `CODEX_SLASH_COMMAND_NAMES` only contains commands handled above.
         throw new Error(`Unhandled slash command: /${name}`);
     }
   }
@@ -802,6 +1214,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
       });
       return;
     }
+    this._currentModel = model;
     this.emitEvent({ kind: 'model_changed', model });
   }
 
@@ -818,7 +1231,44 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
       });
       return;
     }
+    this._currentEffort = effort;
     this.emitEvent({ kind: 'effort_changed', effort });
+  }
+
+  /**
+   * PA-234: Switch this thread's collaboration mode (`'default'` or `'plan'`)
+   * via `thread/settings/update` (`collaborationMode`, verified on codex-cli
+   * v0.174.0). Mirrors `StructuredSession.setMode` so the shared WebSocket
+   * `mode` control and `/plan` slash command use one path.
+   */
+  async setMode(mode: string): Promise<{ ok: boolean; mode?: 'plan' | 'default'; error?: string }> {
+    if (!this.isAlive() || !this._threadId) {
+      return { ok: false, error: 'Session is not running.' };
+    }
+    const normalized = mode.trim().toLowerCase();
+    if (normalized !== 'plan' && normalized !== 'default') {
+      const error = `Unknown Codex collaboration mode "${mode}". Supported modes: default, plan.`;
+      this.emitEvent({ kind: 'notice', level: 'warn', text: error });
+      return { ok: false, error };
+    }
+    if (this._supportsPlanMode === false) {
+      const error = 'Plan collaboration mode is not exposed by this Codex app-server build.';
+      this.emitEvent({ kind: 'notice', level: 'warn', text: error });
+      return { ok: false, error };
+    }
+    try {
+      await this.server.sendRequest('thread/settings/update', {
+        threadId: this._threadId,
+        collaborationMode: this.buildCollaborationModePayload(normalized),
+      });
+    } catch (err) {
+      const error = `Failed to switch mode: ${err instanceof Error ? err.message : String(err)}`;
+      this.emitEvent({ kind: 'notice', level: 'warn', text: error });
+      return { ok: false, error };
+    }
+    this._currentMode = normalized;
+    this.emitEvent({ kind: 'mode_changed', mode: normalized });
+    return { ok: true, mode: normalized };
   }
 
   /** See `StructuredSession.applyGlobalSkipPermissions` — same override, same reasoning. */
@@ -945,23 +1395,91 @@ function turnIdFromStartResponse(res: unknown): string | null {
   return typeof turn.id === 'string' ? turn.id : null;
 }
 
+interface CodexSkillEntry {
+  readonly name: string;
+  readonly description: string;
+  readonly path: string | null;
+}
+
+interface CodexCollaborationModePreset {
+  readonly name: string;
+  readonly mode: 'plan' | 'default';
+  readonly model: string | null;
+  readonly reasoningEffort: string | null;
+}
+
+interface CodexCollaborationModePayload {
+  readonly mode: 'plan' | 'default';
+  readonly settings: {
+    readonly model: string;
+    readonly reasoning_effort: string | null;
+    readonly developer_instructions: string | null;
+  };
+}
+
+/**
+ * Standard `/init` prompt shipped in Codex CLI v0.174.0. Sent as an ordinary
+ * user turn when the user invokes `/init` in a structured Codex session.
+ */
+export const CODEX_INIT_PROMPT = [
+  'Generate a file named AGENTS.md that serves as a contributor guide for this repository.',
+  'Before writing, check whether AGENTS.md already exists in the current working directory. If it does, do not overwrite or modify it.',
+  'Your goal is to produce a clear, concise, and well-structured document with descriptive headings and actionable explanations for each section.',
+  'Follow the outline below, but adapt as needed — add sections if relevant, and omit those that do not apply to this project.',
+  '',
+  'Document Requirements',
+  '- Title the document "Repository Guidelines".',
+  '- Use Markdown headings (#, ##, etc.) for structure.',
+  '- Keep the document concise. 200-400 words is optimal.',
+  '- Keep explanations short, direct, and specific to this repository.',
+  '- Provide examples where helpful (commands, directory paths, naming patterns).',
+  '- Maintain a professional, instructional tone.',
+  '',
+  'Recommended Sections',
+  'Project Structure & Module Organization',
+  '- Outline the project structure, including where the source code, tests, and assets are located.',
+  'Build, Test, and Development Commands',
+  '- List key commands for building, testing, and running locally (e.g., npm test, make build).',
+  '- Briefly explain what each command does.',
+  'Coding Style & Naming Conventions',
+  '- Specify indentation rules, language-specific style preferences, and naming patterns.',
+  '- Include any formatting or linting tools used.',
+  'Testing Guidelines',
+  '- Identify testing frameworks and coverage requirements.',
+  '- State test naming conventions and how to run tests.',
+  'Commit & Pull Request Guidelines',
+  "- Summarize commit message conventions found in the project's Git history.",
+  '- Outline pull request requirements (descriptions, linked issues, screenshots, etc.).',
+  '',
+  '(Optional) Add other sections if relevant, such as Security & Configuration Tips, Architecture Overview, or Agent-Specific Instructions.',
+].join('\n');
+
+function buildCodexInitPrompt(extraArgs: string): string {
+  const trimmed = extraArgs.trim();
+  return trimmed ? `${CODEX_INIT_PROMPT}\n\nAdditional instructions: ${trimmed}` : CODEX_INIT_PROMPT;
+}
+
 /** See `dispatchSlashCommand`'s doc comment for what is and is not in this table, and why. */
 const CODEX_SLASH_COMMANDS: ReadonlyArray<{ name: string; description: string; argumentHint: string }> = [
   { name: 'status', description: 'Show current session configuration and token usage', argumentHint: '' },
   { name: 'model', description: 'List available models and reasoning efforts', argumentHint: '' },
-  { name: 'skills', description: 'Use skills to improve how Codex performs specific tasks', argumentHint: '' },
+  { name: 'plan', description: 'Switch to Plan mode or run a prompt in Plan collaboration mode', argumentHint: '[off | default | <prompt>]' },
+  { name: 'init', description: 'Create an AGENTS.md file with instructions for Codex', argumentHint: '' },
+  { name: 'skills', description: 'Use skills to improve how Codex performs specific tasks', argumentHint: '[reload]' },
   { name: 'hooks', description: 'View configured lifecycle hooks', argumentHint: '' },
-  { name: 'mcp', description: 'List configured MCP servers and their tools', argumentHint: '' },
-  { name: 'permissions', description: 'List available permission profiles', argumentHint: '' },
-  { name: 'ps', description: 'List background terminals for this thread', argumentHint: '' },
+  { name: 'mcp', description: 'List configured MCP servers and their tools, or reload config', argumentHint: '[reload]' },
+  { name: 'permissions', description: 'List or select available permission profiles', argumentHint: '[profile-id]' },
+  { name: 'ps', description: 'List, clean, or terminate background terminals for this thread', argumentHint: '[clean | terminate <id>]' },
+  { name: 'clean', description: 'Stop all background terminals for this thread', argumentHint: '' },
   { name: 'usage', description: 'View account token usage', argumentHint: '' },
   { name: 'plugins', description: 'Browse plugins', argumentHint: '' },
+  { name: 'experimental', description: 'List or toggle experimental Codex features', argumentHint: '[enable <name> | disable <name>]' },
   { name: 'diff', description: 'Show git diff (including untracked files)', argumentHint: '' },
   { name: 'compact', description: 'Summarize conversation to prevent hitting the context limit', argumentHint: '' },
   { name: 'rename', description: 'Rename the current thread', argumentHint: '<name>' },
   { name: 'review', description: 'Review my current changes and find issues', argumentHint: '[base-branch]' },
   { name: 'goal', description: 'Set, clear, or view the goal for a long-running task', argumentHint: '[set <text> | clear]' },
-  { name: 'memories', description: 'Configure memory use and generation', argumentHint: 'enabled | disabled | reset' },
+  { name: 'memories', description: 'Inspect or configure memory use and generation', argumentHint: '[status | enabled | disabled | reset]' },
   { name: 'archive', description: 'Archive this thread and end this session', argumentHint: '' },
   { name: 'delete', description: 'Permanently delete this thread and end this session', argumentHint: '' },
   { name: 'logout', description: 'Log out of Codex (ends every session on this server)', argumentHint: '' },
@@ -969,13 +1487,129 @@ const CODEX_SLASH_COMMANDS: ReadonlyArray<{ name: string; description: string; a
 
 const CODEX_SLASH_COMMAND_NAMES = new Set(CODEX_SLASH_COMMANDS.map((c) => c.name));
 
-function parseCodexSlashCommand(text: string): { name: string; args: string } | null {
+const CODEX_SLASH_INVOCATION_RE = /^\/([A-Za-z0-9_.:-]+)(?:$|\s+([\s\S]*))$/;
+
+function parseCodexSlashInvocation(text: string): { name: string; args: string } | null {
   const trimmed = text.trim();
   if (!trimmed.startsWith('/')) return null;
-  const spaceIdx = trimmed.indexOf(' ');
-  const name = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase();
-  if (!CODEX_SLASH_COMMAND_NAMES.has(name)) return null;
-  return { name, args: spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim() };
+  const match = CODEX_SLASH_INVOCATION_RE.exec(trimmed);
+  if (!match) return null;
+  return {
+    name: match[1]!.toLowerCase(),
+    args: (match[2] ?? '').trim(),
+  };
+}
+
+function extractEnabledCodexSkills(data: unknown): CodexSkillEntry[] {
+  if (!Array.isArray(data)) return [];
+  const seen = new Set<string>();
+  const skills: CodexSkillEntry[] = [];
+  for (const entry of data) {
+    if (!isRecord(entry) || !Array.isArray(entry.skills)) continue;
+    for (const raw of entry.skills) {
+      if (!isRecord(raw) || raw.enabled === false) continue;
+      const name = str(raw.name);
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const iface = isRecord(raw.interface) ? raw.interface : null;
+      const description =
+        (iface && (str(iface.shortDescription) ?? str(iface.short_description))) ??
+        str(raw.shortDescription) ??
+        str(raw.description) ??
+        '';
+      skills.push({
+        name,
+        description,
+        path: str(raw.path) ?? null,
+      });
+    }
+  }
+  skills.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  return skills;
+}
+
+function extractCollaborationModeKind(raw: unknown): 'plan' | 'default' | null {
+  if (typeof raw === 'string') {
+    const lower = raw.toLowerCase();
+    return lower === 'plan' || lower === 'default' ? lower : null;
+  }
+  if (isRecord(raw) && typeof raw.mode === 'string') {
+    const lower = raw.mode.toLowerCase();
+    return lower === 'plan' || lower === 'default' ? lower : null;
+  }
+  return null;
+}
+
+function extractCollaborationModePresets(data: unknown): CodexCollaborationModePreset[] {
+  if (!Array.isArray(data)) return [];
+  const presets: CodexCollaborationModePreset[] = [];
+  for (const item of data) {
+    if (!isRecord(item)) continue;
+    const mode = extractCollaborationModeKind(item.mode);
+    if (!mode) continue;
+    presets.push({
+      name: str(item.name) ?? (mode === 'plan' ? 'Plan' : 'Default'),
+      mode,
+      model: str(item.model) ?? null,
+      reasoningEffort: str(item.reasoning_effort) ?? str(item.reasoningEffort) ?? null,
+    });
+  }
+  return presets;
+}
+
+function buildCodexAgentModes(presets: readonly CodexCollaborationModePreset[]): AgentModeInfo[] {
+  const byMode = new Map<string, CodexCollaborationModePreset>();
+  for (const preset of presets) {
+    byMode.set(preset.mode, preset);
+  }
+  const modes: AgentModeInfo[] = [
+    {
+      id: 'default',
+      name: byMode.get('default')?.name ?? 'Default',
+      description: 'Standard Codex coding collaboration mode',
+    },
+  ];
+  if (byMode.has('plan')) {
+    modes.push({
+      id: 'plan',
+      name: byMode.get('plan')?.name ?? 'Plan',
+      description: 'Plan-only collaboration mode (read-only planning)',
+    });
+  }
+  return modes;
+}
+
+const SKILL_MENTION_RE = /(?:^|[\s(])\$([A-Za-z0-9_.:-]+)/g;
+
+function buildTurnInputItems(
+  text: string,
+  skillsByName: ReadonlyMap<string, CodexSkillEntry>,
+  explicitSkills: readonly CodexSkillEntry[] = [],
+): Array<Record<string, unknown>> {
+  const input: Array<Record<string, unknown>> = [{ type: 'text', text }];
+  const attached = new Set<string>();
+
+  const attach = (skill: CodexSkillEntry): void => {
+    if (!skill.path) return;
+    const key = skill.name.toLowerCase();
+    if (attached.has(key)) return;
+    attached.add(key);
+    input.push({ type: 'skill', name: skill.name, path: skill.path });
+  };
+
+  for (const skill of explicitSkills) {
+    attach(skill);
+  }
+  for (const match of text.matchAll(SKILL_MENTION_RE)) {
+    const token = match[1]?.toLowerCase();
+    if (!token) continue;
+    const skill = skillsByName.get(token);
+    if (skill) attach(skill);
+  }
+
+  return input;
 }
 
 type SlashCommandOutcome =

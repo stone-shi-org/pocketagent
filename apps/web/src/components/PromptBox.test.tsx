@@ -159,6 +159,19 @@ describe('filterSlashCommands', () => {
     expect(isTerminalOnlySlashCommand(mixed[2]!)).toBe(false);
     expect(slashCommandPickText(mixed[0]!)).toBeNull();
     expect(slashCommandPickText(mixed[2]!)).toBe('/clear ');
+    // PA-234: `/mention` transitions straight into `@`, and Codex skills expand to `$<skill> `
+    expect(
+      slashCommandPickText({
+        name: 'mention',
+        description: 'Mention a file',
+        argumentHint: '',
+        aliases: [],
+        source: 'pocketagent',
+      }),
+    ).toBe('@');
+    expect(slashCommandPickText(mixed[3]!)).toBe('/deep-research ');
+    expect(slashCommandPickText(mixed[3]!, { skillPrefix: '$' })).toBe('$deep-research ');
+    expect(slashCommandPickText(mixed[2]!, { skillPrefix: '$' })).toBe('/clear ');
     expect(slashCommandUnavailableReason(mixed[0]!)).toBe(DEFAULT_TERMINAL_ONLY_REASON);
     expect(slashCommandUnavailableReason(mixed[1]!)).toBe(`${DEFAULT_TERMINAL_ONLY_REASON} — Interactive prompt`);
     expect(

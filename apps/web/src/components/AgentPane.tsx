@@ -13,6 +13,7 @@ import type {
 } from '@pocketagent/protocol';
 import {
   appendNoteContextToPrompt,
+  canonicalSlashCommandAgent,
   clampTitle,
   isAutoApprovingAgentMode,
   isTerminalStatus,
@@ -297,9 +298,28 @@ export function AgentPane({
   }
   const [pickingAgent, setPickingAgent] = useState(false);
   const [pickingMode, setPickingMode] = useState(false);
-  /** PA-233: `/resume` conversation picker state. */
+  /** PA-233/PA-234: `/resume` conversation/session picker state. */
   const [pickingResumeConversation, setPickingResumeConversation] = useState(false);
-  const [resumeConversations, setResumeConversations] = useState<ConversationInfo[]>([]);
+  const [resumeOptions, setResumeOptions] = useState<
+    Array<
+      | {
+          readonly kind: 'claude_conversation';
+          readonly id: string;
+          readonly label: string;
+          readonly detail: string;
+          readonly conversation: ConversationInfo;
+        }
+      | {
+          readonly kind: 'codex_session';
+          readonly id: string;
+          readonly label: string;
+          readonly detail: string;
+          readonly session: SessionInfo;
+        }
+    >
+  >([]);
+  /** PA-234: monotonic draft replacement pushed by `/mention [query]` -> `@[query]`. */
+  const [replaceDraft, setReplaceDraft] = useState<{ text: string; seq: number } | null>(null);
   /** PA-233: `/add-dir` spawn-time restart confirmation state. */
   const [pendingAddDir, setPendingAddDir] = useState<{
     path: string;
@@ -1204,11 +1224,201 @@ export function AgentPane({
     [api, onApiError, onResumed, session?.agent, session?.agentSessionId],
   );
 
+  const resumePickedCodexSession = useCallback(
+    async (picked: SessionInfo): Promise<void> => {
+      if (picked.id === sessionId || (picked.agentSessionId && picked.agentSessionId === session?.agentSessionId)) {
+        setNotice('Already viewing this session.');
+        return;
+      }
+      if (!isTerminalStatus(picked.status)) {
+        onResumed(picked.id);
+        return;
+      }
+      if (!picked.agentSessionId) {
+        setNotice('This Codex session has no resumable thread id.');
+        return;
+      }
+      setResuming(true);
+      try {
+        const created = await api.createSession({
+          agent: 'codex',
+          cwd: picked.cwd,
+          cols: 80,
+          rows: 24,
+          transport: 'structured',
+          resumeAgentSessionId: picked.agentSessionId,
+          forkSession: false,
+          title: clampTitle(picked.title),
+        });
+        onResumed(created.id);
+      } catch (err) {
+        onApiError(err);
+        setNotice(err instanceof ApiError ? err.message : 'Could not resume Codex session.');
+        setResuming(false);
+      }
+    },
+    [api, onApiError, onResumed, session?.agentSessionId, sessionId],
+  );
+
+  const startNewSession = useCallback(
+    async (titleArg: string): Promise<boolean> => {
+      if (!session) {
+        setNotice('Session metadata is still loading.');
+        return false;
+      }
+      setResuming(true);
+      try {
+        const created = await api.createSession({
+          agent: session.agent,
+          cwd: session.cwd,
+          cols: 80,
+          rows: 24,
+          transport: 'structured',
+          ...(titleArg.trim() ? { title: clampTitle(titleArg.trim()) } : {}),
+          ...(transcript.model ? { model: transcript.model } : {}),
+          ...(transcript.effort !== null ? { effort: transcript.effort } : {}),
+          ...(session.skipPermissionsEnabled ? { skipPermissions: true } : {}),
+        });
+        onResumed(created.id);
+        return true;
+      } catch (err) {
+        onApiError(err);
+        setNotice(err instanceof ApiError ? err.message : 'Could not start a new session.');
+        setResuming(false);
+        return false;
+      }
+    },
+    [api, onApiError, onResumed, session, transcript.effort, transcript.model],
+  );
+
+  const forkCurrentSession = useCallback(
+    async (titleArg: string): Promise<boolean> => {
+      if (!session) {
+        setNotice('Session metadata is still loading.');
+        return false;
+      }
+      const conversationId = transcript.agentSessionId ?? session.agentSessionId;
+      if (!conversationId) {
+        setNotice('This session does not have a resumable thread id to fork yet.');
+        return false;
+      }
+      setResuming(true);
+      try {
+        const created = await api.createSession({
+          agent: session.agent,
+          cwd: session.cwd,
+          cols: 80,
+          rows: 24,
+          transport: 'structured',
+          resumeAgentSessionId: conversationId,
+          forkSession: true,
+          title: clampTitle(titleArg.trim() || `${session.title} (fork)`),
+          ...(transcript.model ? { model: transcript.model } : {}),
+          ...(transcript.effort !== null ? { effort: transcript.effort } : {}),
+          ...(session.skipPermissionsEnabled ? { skipPermissions: true } : {}),
+        });
+        onResumed(created.id);
+        return true;
+      } catch (err) {
+        onApiError(err);
+        setNotice(err instanceof ApiError ? err.message : 'Could not fork this session.');
+        setResuming(false);
+        return false;
+      }
+    },
+    [api, onApiError, onResumed, session, transcript.agentSessionId, transcript.effort, transcript.model],
+  );
+
+  const openMentionPicker = useCallback((query: string): boolean => {
+    const trimmed = query.trim();
+    setReplaceDraft((prev) => ({
+      text: trimmed ? `@${trimmed}` : '@',
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+    return false;
+  }, []);
+
   const openResumePicker = useCallback(
     async (query: string): Promise<boolean> => {
+      const needle = query.trim().toLowerCase();
       try {
+        if (canonicalSlashCommandAgent(targetCommandsAgent) === 'codex') {
+          const res = await api.listSessions();
+          const candidates = res.sessions.filter(
+            (s) =>
+              s.agent === 'codex' &&
+              s.id !== sessionId &&
+              (!isTerminalStatus(s.status) || Boolean(s.agentSessionId)),
+          );
+          // Deduplicate by Codex thread id, preferring live sessions then newest activity.
+          const deduped = new Map<string, SessionInfo>();
+          for (const s of candidates) {
+            const key = s.agentSessionId || s.id;
+            const existing = deduped.get(key);
+            if (!existing) {
+              deduped.set(key, s);
+              continue;
+            }
+            const sLive = !isTerminalStatus(s.status);
+            const eLive = !isTerminalStatus(existing.status);
+            if (sLive !== eLive) {
+              if (sLive) deduped.set(key, s);
+              continue;
+            }
+            const sTs = s.lastActivityAt ?? s.createdAt;
+            const eTs = existing.lastActivityAt ?? existing.createdAt;
+            if (sTs > eTs) deduped.set(key, s);
+          }
+          const allCodex = [...deduped.values()];
+          const filtered = needle
+            ? allCodex.filter(
+                (s) =>
+                  s.title.toLowerCase().includes(needle) ||
+                  s.id.toLowerCase().includes(needle) ||
+                  (s.agentSessionId?.toLowerCase().includes(needle) ?? false) ||
+                  s.workspaceLabel.toLowerCase().includes(needle) ||
+                  s.cwd.toLowerCase().includes(needle),
+              )
+            : allCodex;
+          if (filtered.length === 0) {
+            setNotice(
+              needle
+                ? `No saved Codex sessions matching "${query.trim()}".`
+                : 'No other saved Codex sessions found.',
+            );
+            return true;
+          }
+          const exact = needle
+            ? filtered.find(
+                (s) =>
+                  s.id.toLowerCase() === needle ||
+                  (s.agentSessionId?.toLowerCase() === needle),
+              )
+            : undefined;
+          if (exact) {
+            await resumePickedCodexSession(exact);
+            return true;
+          }
+          const sorted = [...filtered].sort((a, b) => {
+            const aSame = session?.cwd && a.cwd === session.cwd ? 1 : 0;
+            const bSame = session?.cwd && b.cwd === session.cwd ? 1 : 0;
+            if (aSame !== bSame) return bSame - aSame;
+            return (b.lastActivityAt ?? b.createdAt) - (a.lastActivityAt ?? a.createdAt);
+          });
+          setResumeOptions(
+            sorted.map((s) => ({
+              kind: 'codex_session',
+              id: s.id,
+              label: s.title || s.id,
+              detail: `${s.workspaceLabel} · ${isTerminalStatus(s.status) ? 'saved' : s.status}`,
+              session: s,
+            })),
+          );
+          setPickingResumeConversation(true);
+          return true;
+        }
+
         const res = await api.listConversations();
-        const needle = query.trim().toLowerCase();
         const filtered = needle
           ? res.conversations.filter(
               (c) =>
@@ -1237,7 +1447,15 @@ export function AgentPane({
           if (aSame !== bSame) return bSame - aSame;
           return b.updatedAt - a.updatedAt;
         });
-        setResumeConversations(sorted);
+        setResumeOptions(
+          sorted.map((c) => ({
+            kind: 'claude_conversation',
+            id: c.id,
+            label: c.title || c.lastPrompt || c.id,
+            detail: `${c.workspaceLabel}${c.gitBranch ? ` · ${c.gitBranch}` : ''} · ${c.messageCount} msgs`,
+            conversation: c,
+          })),
+        );
         setPickingResumeConversation(true);
         return true;
       } catch (err) {
@@ -1246,7 +1464,15 @@ export function AgentPane({
         return false;
       }
     },
-    [api, onApiError, resumePickedConversation, session?.cwd],
+    [
+      api,
+      onApiError,
+      resumePickedCodexSession,
+      resumePickedConversation,
+      session?.cwd,
+      sessionId,
+      targetCommandsAgent,
+    ],
   );
 
   const exportTranscript = useCallback(
@@ -1363,6 +1589,9 @@ export function AgentPane({
       openArtifacts,
       openModePicker,
       openResumePicker,
+      startNewSession,
+      forkCurrentSession,
+      openMentionPicker,
       exportTranscript,
       requestAddDir,
       sendLocalCommand,
@@ -1377,6 +1606,9 @@ export function AgentPane({
       openArtifacts,
       openModePicker,
       openResumePicker,
+      startNewSession,
+      forkCurrentSession,
+      openMentionPicker,
       exportTranscript,
       requestAddDir,
       sendLocalCommand,
@@ -2040,19 +2272,24 @@ export function AgentPane({
         />
       )}
 
-      {pickingResumeConversation && resumeConversations.length > 0 && (
+      {pickingResumeConversation && resumeOptions.length > 0 && (
         <PickerSheet
           title="Resume conversation"
-          value={session?.agentSessionId ?? null}
-          options={resumeConversations.map((c) => ({
-            value: c.id,
-            label: c.title || c.lastPrompt || c.id,
-            detail: `${c.workspaceLabel}${c.gitBranch ? ` · ${c.gitBranch}` : ''} · ${c.messageCount} msgs`,
+          value={session?.agentSessionId ?? sessionId}
+          options={resumeOptions.map((opt) => ({
+            value: opt.id,
+            label: opt.label,
+            detail: opt.detail,
           }))}
           onPick={(id) => {
             setPickingResumeConversation(false);
-            const picked = resumeConversations.find((c) => c.id === id);
-            if (picked) void resumePickedConversation(picked);
+            const picked = resumeOptions.find((opt) => opt.id === id);
+            if (!picked) return;
+            if (picked.kind === 'codex_session') {
+              void resumePickedCodexSession(picked.session);
+            } else {
+              void resumePickedConversation(picked.conversation);
+            }
           }}
           onCancel={() => setPickingResumeConversation(false)}
         />
@@ -2087,6 +2324,8 @@ export function AgentPane({
         commands={effectiveCommands}
         commandsStale={resolvedSlashCommands.stale}
         commandsStaleNotice={resolvedSlashCommands.staleNotice}
+        skillMentionPrefix={canonicalSlashCommandAgent(targetCommandsAgent) === 'codex' ? '$' : '/'}
+        replaceDraft={replaceDraft}
         models={transcript.models}
         currentModel={transcript.model}
         onSetModel={setModel}

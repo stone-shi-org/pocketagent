@@ -4,9 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AgentEvent } from '@pocketagent/protocol';
+import {
+  CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
+  TERMINAL_ONLY_COMMANDS_BY_AGENT,
+  type AgentEvent,
+} from '@pocketagent/protocol';
 import { CodexServerManager } from '../src/sessions/codex-server.js';
-import { CodexSession, type CodexSessionSpec } from '../src/sessions/codex-session.js';
+import { CODEX_INIT_PROMPT, CodexSession, type CodexSessionSpec } from '../src/sessions/codex-session.js';
+import { createServerLocalCommandRegistry } from '../src/sessions/local-commands.js';
 import { waitFor } from './helpers.js';
 
 const FIXTURE = path.resolve(
@@ -14,8 +19,12 @@ const FIXTURE = path.resolve(
   'fixtures/fake-codex-app-server.mjs',
 );
 
-function makeServer(): CodexServerManager {
-  return new CodexServerManager({ executablePath: FIXTURE, env: process.env, cwd: process.cwd() });
+function makeServer(extraEnv: Record<string, string> = {}): CodexServerManager {
+  return new CodexServerManager({
+    executablePath: FIXTURE,
+    env: { ...process.env, ...extraEnv },
+    cwd: process.cwd(),
+  });
 }
 
 function makeSpec(overrides: Partial<CodexSessionSpec> = {}): CodexSessionSpec {
@@ -631,6 +640,233 @@ describe('CodexSession', () => {
         expect(session.isAlive()).toBe(true);
       } finally {
         fs.rmSync(repo, { recursive: true, force: true });
+      }
+    });
+
+    it('/init sends Codex standard AGENTS.md prompt as a real turn (PA-234)', async () => {
+      server = makeServer();
+      session = new CodexSession(makeSpec(), server);
+      await session.start();
+      const events = collect(session);
+
+      expect(session.prompt('/init')).toBe(true);
+      await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+
+      const reply = events.find((e) => e.kind === 'text');
+      expect(reply?.kind === 'text' ? reply.text : '').toContain('Generate a file named AGENTS.md');
+      expect(reply?.kind === 'text' ? reply.text : '').toBe(`echo: ${CODEX_INIT_PROMPT}`);
+    });
+
+    it('advertises Plan collaboration mode, switches via /plan and setMode, and runs /plan <prompt> in plan mode (PA-234)', async () => {
+      server = makeServer();
+      session = new CodexSession(makeSpec(), server);
+      const events = collect(session);
+      await session.start();
+
+      await waitFor(() => events.some((e) => e.kind === 'modes_available'));
+      const modesEvent = events.find((e) => e.kind === 'modes_available');
+      expect(modesEvent?.kind === 'modes_available' ? modesEvent.modes.map((m) => m.id) : []).toEqual([
+        'default',
+        'plan',
+      ]);
+      expect(session.supportsPlanMode).toBe(true);
+
+      events.length = 0;
+      session.prompt('/plan');
+      await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+      expect(session.currentMode).toBe('plan');
+      expect(events.some((e) => e.kind === 'mode_changed' && e.mode === 'plan')).toBe(true);
+
+      events.length = 0;
+      session.prompt('/plan off');
+      await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+      expect(session.currentMode).toBe('default');
+      expect(events.some((e) => e.kind === 'mode_changed' && e.mode === 'default')).toBe(true);
+
+      events.length = 0;
+      session.prompt('/plan design the migration');
+      await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+      expect(session.currentMode).toBe('plan');
+      const reply = events.find((e) => e.kind === 'text');
+      expect(reply?.kind === 'text' ? reply.text : '').toContain('design the migration [mode:plan]');
+    });
+
+    it('marks /plan as terminal-only when the app-server does not expose collaborationMode/list (PA-234)', async () => {
+      server = makeServer({ FAKE_CODEX_NO_PLAN_MODE: '1' });
+      session = new CodexSession(makeSpec(), server);
+      const events = collect(session);
+      await session.start();
+
+      await waitFor(() =>
+        events.some(
+          (e) =>
+            e.kind === 'commands_available' &&
+            e.commands.some((c) => c.name === 'plan' && c.availability === 'terminal-only'),
+        ),
+      );
+      expect(session.supportsPlanMode).toBe(false);
+      expect(events.some((e) => e.kind === 'modes_available')).toBe(false);
+    });
+
+    it('forks an existing thread via thread/fork when forkSession is true and backfills history (PA-234)', async () => {
+      server = makeServer();
+      session = new CodexSession(makeSpec({ resumeAgentSessionId: 'thread_parent', forkSession: true }), server);
+      const events = collect(session);
+      await session.start();
+
+      expect(session.agentSessionId).toMatch(/^thread_fork_/);
+      expect(session.agentSessionId).not.toBe('thread_parent');
+      expect(events.find((e) => e.kind === 'user_prompt')).toMatchObject({ text: 'original turn before fork' });
+      expect(events.find((e) => e.kind === 'text')).toMatchObject({ text: 'Original assistant reply.' });
+    });
+
+    it('exposes one picker entry per enabled skill and expands /<skill> to a $skill mention + UserInput::Skill (PA-234)', async () => {
+      server = makeServer();
+      session = new CodexSession(makeSpec(), server);
+      const events = collect(session);
+      await session.start();
+
+      await waitFor(() =>
+        events.some(
+          (e) =>
+            e.kind === 'commands_available' &&
+            e.commands.some((c) => c.name === 'commit-helper' && c.source === 'skill'),
+        ),
+      );
+      const latestCommands = [...events].reverse().find((e) => e.kind === 'commands_available');
+      const commands = latestCommands?.kind === 'commands_available' ? latestCommands.commands : [];
+      expect(commands.find((c) => c.name === 'commit-helper')).toMatchObject({
+        name: 'commit-helper',
+        source: 'skill',
+        description: 'Writes commit messages',
+      });
+      // Disabled skills must not appear as runnable picker entries.
+      expect(commands.some((c) => c.name === 'disabled-skill')).toBe(false);
+
+      events.length = 0;
+      session.prompt('/commit-helper write a release note');
+      await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+      const reply = events.find((e) => e.kind === 'text');
+      expect(reply?.kind === 'text' ? reply.text : '').toContain('$commit-helper write a release note');
+      expect(reply?.kind === 'text' ? reply.text : '').toContain(
+        '[skills:commit-helper@/tmp/skills/commit-helper/SKILL.md]',
+      );
+    });
+
+    it('loads custom prompts from promptsDir, advertises them as custom commands, and expands arguments server-side (PA-234)', async () => {
+      const promptsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-codex-session-prompts-'));
+      try {
+        fs.writeFileSync(
+          path.join(promptsDir, 'draft-pr.md'),
+          [
+            '---',
+            'description: "Draft a PR summary"',
+            'argument-hint: "<base> <topic>"',
+            '---',
+            'Draft PR against $1 covering $2 (all: $ARGUMENTS).',
+          ].join('\n'),
+        );
+        fs.writeFileSync(
+          path.join(promptsDir, 'named-check.md'),
+          'Check $TARGET on branch $BRANCH.',
+        );
+
+        server = makeServer();
+        session = new CodexSession(makeSpec({ promptsDir }), server);
+        const events = collect(session);
+        await session.start();
+
+        const commandsEvent = events.find((e) => e.kind === 'commands_available');
+        const commands = commandsEvent?.kind === 'commands_available' ? commandsEvent.commands : [];
+        expect(commands.find((c) => c.name === 'prompts:draft-pr')).toMatchObject({
+          name: 'prompts:draft-pr',
+          aliases: ['draft-pr'],
+          description: 'Draft a PR summary',
+          argumentHint: '<base> <topic>',
+          source: 'custom',
+        });
+
+        events.length = 0;
+        session.prompt('/prompts:draft-pr main "slash commands"');
+        await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+        const reply = events.find((e) => e.kind === 'text');
+        expect(reply?.kind === 'text' ? reply.text : '').toBe(
+          'echo: Draft PR against main covering slash commands (all: main "slash commands").',
+        );
+
+        // Named argument expansion via bare alias
+        events.length = 0;
+        session.prompt('/named-check TARGET=codex-session.ts BRANCH=epic/pa-229');
+        await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+        const namedReply = events.find((e) => e.kind === 'text');
+        expect(namedReply?.kind === 'text' ? namedReply.text : '').toBe(
+          'echo: Check codex-session.ts on branch epic/pa-229.',
+        );
+
+        // Missing named argument surfaces an error notice + synthetic turn_complete without calling turn/start
+        events.length = 0;
+        session.prompt('/prompts:named-check TARGET=codex-session.ts');
+        await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+        expect(events.find((e) => e.kind === 'notice')).toMatchObject({
+          level: 'error',
+          text: expect.stringContaining('$BRANCH'),
+        });
+        expect(events.some((e) => e.kind === 'text')).toBe(false);
+      } finally {
+        fs.rmSync(promptsDir, { recursive: true, force: true });
+      }
+    });
+
+    it('maps new 0.174.0 RPCs (/experimental, /clean, /ps clean, /mcp reload, /memories status, /permissions <id>) (PA-234)', async () => {
+      server = makeServer();
+      session = new CodexSession(makeSpec(), server);
+      await session.start();
+
+      const expEvents = collect(session);
+      session.prompt('/experimental');
+      await waitFor(() => expEvents.some((e) => e.kind === 'command_output'));
+      expect(expEvents.find((e) => e.kind === 'command_output')).toMatchObject({
+        text: expect.stringContaining('multi_agent_v2'),
+      });
+
+      const memEvents = collect(session);
+      session.prompt('/memories');
+      await waitFor(() => memEvents.some((e) => e.kind === 'command_output'));
+      const memOut = memEvents.find((e) => e.kind === 'command_output');
+      expect(memOut?.kind === 'command_output' ? memOut.text : '').toContain('Remembered repo architecture.');
+
+      for (const [cmd, expectedNotice] of [
+        ['/clean', 'Stopped all background terminals.'],
+        ['/ps clean', 'Stopped all background terminals.'],
+        ['/ps terminate p1', 'Terminated background terminal "p1".'],
+        ['/mcp reload', 'Reloaded MCP server configuration.'],
+        ['/permissions default', 'Switched permission profile to "default".'],
+        ['/experimental enable multi_agent_v2', 'Enabled experimental feature "multi_agent_v2".'],
+      ] as const) {
+        const evs = collect(session);
+        session.prompt(cmd);
+        await waitFor(() => evs.some((e) => e.kind === 'notice'));
+        expect(evs.find((e) => e.kind === 'notice')).toMatchObject({ text: expectedNotice });
+      }
+    });
+
+    it('augments Codex commands through ServerLocalCommandRegistry with PocketAgent actions and terminal-only entries (PA-234)', () => {
+      const registry = createServerLocalCommandRegistry();
+      const augmented = registry.augmentCommands(
+        [{ name: 'status', description: 'Status', argumentHint: '', aliases: [], source: 'builtin' }],
+        'codex',
+      );
+      for (const desc of CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS) {
+        expect(augmented.find((c) => c.name === desc.name)).toMatchObject({
+          name: desc.name,
+          source: 'pocketagent',
+        });
+      }
+      for (const termOnly of TERMINAL_ONLY_COMMANDS_BY_AGENT.codex) {
+        expect(augmented.find((c) => c.name === termOnly.name)).toMatchObject({
+          name: termOnly.name,
+          availability: 'terminal-only',
+        });
       }
     });
   });

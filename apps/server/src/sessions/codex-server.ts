@@ -23,6 +23,7 @@ export class CodexServerManager extends EventEmitter<{ crashed: [] }> {
   private child: ChildProcessWithoutNullStreams | null = null;
   private starting: Promise<void> | null = null;
   private ready = false;
+  private _codexHome: string | null = null;
   private nextRequestId = 1;
   private readonly pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private readonly handlers = new Map<string, (message: JsonRpcIncoming) => void>();
@@ -35,6 +36,14 @@ export class CodexServerManager extends EventEmitter<{ crashed: [] }> {
     },
   ) {
     super();
+  }
+
+  /**
+   * The `codexHome` path reported by `codex app-server`'s `initialize` result
+   * (e.g. `~/.codex` or `$CODEX_HOME`), or `null` before initialization.
+   */
+  get codexHome(): string | null {
+    return this._codexHome;
   }
 
   async ensureStarted(): Promise<void> {
@@ -88,6 +97,7 @@ export class CodexServerManager extends EventEmitter<{ crashed: [] }> {
         const wasReady = this.ready;
         this.child = null;
         this.ready = false;
+        this._codexHome = null;
         this.rejectAllPending(new Error('codex app-server exited.'));
         if (!settled) {
           settled = true;
@@ -118,10 +128,13 @@ export class CodexServerManager extends EventEmitter<{ crashed: [] }> {
         clientInfo: { name: 'pocketagent', title: 'PocketAgent', version: '1.0.0' },
         capabilities: { experimentalApi: true },
       }).then(
-        () => {
+        (res) => {
           if (settled) return;
           settled = true;
           clearTimeout(timeout);
+          if (isRecord(res) && typeof res.codexHome === 'string' && res.codexHome.trim().length > 0) {
+            this._codexHome = res.codexHome.trim();
+          }
           this.ready = true;
           resolve();
         },

@@ -16,6 +16,7 @@ import type { SessionManager, StructuredLikeSession } from './manager.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import type { UsageService } from '../usage/index.js';
 import { CLAUDE_SERVER_LOCAL_COMMANDS } from './claude-local-commands.js';
+import { CODEX_SERVER_LOCAL_COMMANDS } from './codex-local-commands.js';
 
 /**
  * Minimal structured-session surface needed to run a server-side local slash
@@ -156,6 +157,9 @@ export class ServerLocalCommandRegistry {
     }
     if (opts.includeDefaults !== false) {
       for (const cmd of CLAUDE_SERVER_LOCAL_COMMANDS) {
+        this.register(cmd);
+      }
+      for (const cmd of CODEX_SERVER_LOCAL_COMMANDS) {
         this.register(cmd);
       }
     }
