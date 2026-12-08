@@ -60,15 +60,24 @@ describe('PA-237 agy PocketAgent-handled local slash commands', () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
-    session?.terminate();
-    session = null;
+    if (session) {
+      const active = session;
+      session = null;
+      active.terminate();
+      // Wait for the fake-agy child to finish processing `session/close`
+      // (which appends to `AGY_FIXTURE_RPC_LOG`) and exit before deleting
+      // tempDirs, otherwise `fs.rmSync` can race that write and throw ENOTEMPTY.
+      await waitFor(() => (active as unknown as { child: unknown }).child === null, {
+        timeout: 5000,
+      }).catch(() => {});
+    }
     if (testApp) {
       await testApp.cleanup();
       testApp = null;
     }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
     }
   });
 

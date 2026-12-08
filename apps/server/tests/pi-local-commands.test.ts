@@ -58,12 +58,16 @@ describe('PA-236 pi RPC-backed local slash commands', () => {
   let session: PiSession | null = null;
   const tempDirs: string[] = [];
 
-  afterEach(() => {
-    session?.terminate();
-    session = null;
+  afterEach(async () => {
+    if (session) {
+      const active = session;
+      session = null;
+      active.terminate();
+      await waitFor(() => active.pid === null, { timeout: 5000 }).catch(() => {});
+    }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
     }
   });
 
