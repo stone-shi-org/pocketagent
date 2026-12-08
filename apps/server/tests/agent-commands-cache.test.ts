@@ -112,7 +112,10 @@ describe('PA-231: cached agent slash commands', () => {
       .find((e) => e.kind === 'commands_available');
     expect(liveEvent?.kind).toBe('commands_available');
     const liveCommands = liveEvent && liveEvent.kind === 'commands_available' ? liveEvent.commands : [];
-    expect(liveCommands.length).toBe(5);
+    expect(liveCommands.length).toBeGreaterThanOrEqual(5);
+    expect(liveCommands.map((c) => c.name)).toEqual(
+      expect.arrayContaining(['clear', 'compact', 'deploy-a', 'my-plugin:lint', 'add-dir']),
+    );
 
     // Finish the session so no live Claude session remains.
     const del = await t.app.inject({
@@ -161,6 +164,9 @@ describe('PA-231: cached agent slash commands', () => {
     writeAgentCommandsCache(t.db, 'claude', repoA, JSON.stringify(commandsA), 1000);
     writeAgentCommandsCache(t.db, 'claude', repoB, JSON.stringify(commandsB), 2000);
 
+    const expectedA = t.context.localCommands.augmentCommands(commandsA, 'claude');
+    const expectedB = t.context.localCommands.augmentCommands(commandsB, 'claude');
+
     // Exact match for repo A (not overwritten by repo B)
     const resA = await t.app.inject({
       method: 'GET',
@@ -173,7 +179,7 @@ describe('PA-231: cached agent slash commands', () => {
       cwd: repoA,
       exactCwd: true,
       updatedAt: 1000,
-      commands: commandsA,
+      commands: expectedA,
     });
 
     // Exact match for repo B
@@ -188,7 +194,7 @@ describe('PA-231: cached agent slash commands', () => {
       cwd: repoB,
       exactCwd: true,
       updatedAt: 2000,
-      commands: commandsB,
+      commands: expectedB,
     });
 
     // Unseen repo C falls back to the most recently updated entry (repo B), with exactCwd: false
@@ -203,7 +209,7 @@ describe('PA-231: cached agent slash commands', () => {
       cwd: repoB,
       exactCwd: false,
       updatedAt: 2000,
-      commands: commandsB,
+      commands: expectedB,
     });
 
     // Omitting cwd also returns the latest entry with exactCwd: false
@@ -218,7 +224,7 @@ describe('PA-231: cached agent slash commands', () => {
       cwd: repoB,
       exactCwd: false,
       updatedAt: 2000,
-      commands: commandsB,
+      commands: expectedB,
     });
 
     // A symlink inside the workspace resolves to the canonical cached cwd
@@ -234,7 +240,7 @@ describe('PA-231: cached agent slash commands', () => {
       agentId: 'claude',
       cwd: repoA,
       exactCwd: true,
-      commands: commandsA,
+      commands: expectedA,
     });
   });
 
@@ -267,7 +273,9 @@ describe('PA-231: cached agent slash commands', () => {
         headers: authHeaders(t.cookie),
       });
       expect(hit.statusCode).toBe(200);
-      expect((hit.json() as AgentCommandsResponse).commands).toEqual(sample);
+      expect((hit.json() as AgentCommandsResponse).commands).toEqual(
+        t.context.localCommands.augmentCommands(sample, agentId),
+      );
     }
 
     expect(queryCalls).toHaveLength(0);
@@ -354,7 +362,7 @@ describe('PA-231: cached agent slash commands', () => {
       cwd: t.projectDir,
       exactCwd: true,
       updatedAt: 1000,
-      commands: claudeCommands,
+      commands: t.context.localCommands.augmentCommands(claudeCommands, variantId),
     });
 
     // Once the variant has its own cached entry, it wins over stock claude
@@ -373,7 +381,7 @@ describe('PA-231: cached agent slash commands', () => {
       cwd: t.projectDir,
       exactCwd: true,
       updatedAt: 2000,
-      commands: variantCommands,
+      commands: t.context.localCommands.augmentCommands(variantCommands, variantId),
     });
   });
 });

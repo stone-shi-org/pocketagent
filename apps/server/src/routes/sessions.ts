@@ -995,6 +995,28 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
       if (cwd === null) return reply;
     }
 
+    let additionalDirectories: string[] | undefined;
+    if (body.additionalDirectories && body.additionalDirectories.length > 0) {
+      const resolvedDirs: string[] = [];
+      const seen = new Set<string>([cwd]);
+      for (const rawDir of body.additionalDirectories) {
+        const candidate = rawDir.startsWith('~')
+          ? path.join(os.homedir(), rawDir.slice(1))
+          : path.isAbsolute(rawDir)
+            ? rawDir
+            : path.resolve(cwd, rawDir);
+        const resolved = await resolveWorkspaceCwdOrReply(workspaces, candidate, reply);
+        if (resolved === null) return reply;
+        if (!seen.has(resolved)) {
+          seen.add(resolved);
+          resolvedDirs.push(resolved);
+        }
+      }
+      if (resolvedDirs.length > 0) {
+        additionalDirectories = resolvedDirs;
+      }
+    }
+
     try {
       const session = await sessions.create({
         agent: body.agent,
@@ -1011,6 +1033,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         ...(body.model !== undefined ? { model: body.model } : {}),
         ...(body.effort !== undefined ? { effort: body.effort } : {}),
         ...(body.mode !== undefined ? { mode: body.mode } : {}),
+        ...(additionalDirectories ? { additionalDirectories } : {}),
         ...(adopt ? { adopt } : {}),
         ...(body.attachFleetMcp === true ? { attachFleetMcp: true } : {}),
       });
@@ -1025,6 +1048,44 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
       throw err;
     }
   });
+
+  /**
+   * PA-233: validate a candidate directory for `/add-dir` against the session's
+   * `cwd` and configured workspace roots (`fs.realpath` + `path.relative`)
+   * before offering to restart the session with `additionalDirectories`.
+   */
+  app.post<{ Params: { id: string }; Body: { path?: unknown } }>(
+    '/api/sessions/:id/validate-dir',
+    async (request, reply) => {
+      const info = sessions.find(request.params.id);
+      if (!info) {
+        return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
+      }
+      const rawPath =
+        request.body && typeof request.body === 'object' && typeof (request.body as { path?: unknown }).path === 'string'
+          ? (request.body as { path: string }).path.trim()
+          : '';
+      if (!rawPath) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Directory path is required.' },
+        });
+      }
+      const candidate = rawPath.startsWith('~')
+        ? path.join(os.homedir(), rawPath.slice(1))
+        : path.isAbsolute(rawPath)
+          ? rawPath
+          : path.resolve(info.cwd, rawPath);
+      const resolved = await resolveWorkspaceCwdOrReply(workspaces, candidate, reply);
+      if (resolved === null) return reply;
+      const currentDirs = info.additionalDirectories ?? [];
+      const alreadyAttached = resolved === info.cwd || currentDirs.includes(resolved);
+      return reply.send({
+        path: resolved,
+        alreadyAttached,
+        currentDirs,
+      });
+    },
+  );
 
   app.delete<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
     try {

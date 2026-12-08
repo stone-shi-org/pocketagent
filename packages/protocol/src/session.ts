@@ -231,11 +231,18 @@ export const SessionInfo = z.object({
   unread: z.boolean().optional(),
   /**
    * PA-184: active operating mode for a live session whose backend advertises
-   * modes (e.g. `agy acp`'s `default`, `plan`, `accept-edits`, `auto`), or
-   * `null`/absent otherwise. Surfaced on `SessionInfo` so auto-approving modes
-   * stay disclosed persistently across visits and reloads.
+   * modes (e.g. `agy acp`'s `default`, `plan`, `accept-edits`, `auto`, or
+   * Claude's SDK `PermissionMode`), or `null`/absent otherwise. Surfaced on
+   * `SessionInfo` so auto-approving modes stay disclosed persistently across
+   * visits and reloads.
    */
   agentMode: z.string().nullable().optional(),
+  /**
+   * PA-233: additional working directories attached at spawn time for Claude
+   * structured sessions (`Options.additionalDirectories`), all validated
+   * against configured workspace roots. Optional so older frames still parse.
+   */
+  additionalDirectories: z.array(z.string()).optional(),
   /**
    * PA-182: human-readable label for the session's active model (e.g.
    * `Opus 4.6`, `Gemini 3 Pro (High)`), resolved from the live or cached

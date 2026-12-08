@@ -15,6 +15,7 @@ import type { EventBuffer } from '../terminal/event-buffer.js';
 import type { SessionManager, StructuredLikeSession } from './manager.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import type { UsageService } from '../usage/index.js';
+import { CLAUDE_SERVER_LOCAL_COMMANDS } from './claude-local-commands.js';
 
 /**
  * Minimal structured-session surface needed to run a server-side local slash
@@ -61,6 +62,8 @@ export interface ServerLocalCommandContext {
   readonly emitNotice: (level: 'info' | 'warn' | 'error', text: string) => void;
   /** Emit any normalized `AgentEvent` into the session stream and replay buffer. */
   readonly emitEvent: (event: AgentEvent) => void;
+  /** Latest merged slash-command list for this session (for `/help`). */
+  readonly listCommands: () => SlashCommandInfo[];
 }
 
 /**
@@ -113,6 +116,11 @@ export interface ServerLocalCommandRegistryOptions {
   /** Initial server-side local commands to register. */
   commands?: readonly ServerLocalCommandDefinition[];
   /**
+   * Whether to seed built-in per-agent server local commands (e.g. Claude's
+   * PA-233 SDK-backed commands). Defaults to `true`.
+   */
+  includeDefaults?: boolean;
+  /**
    * Initial per-agent terminal-only table. Defaults to
    * `TERMINAL_ONLY_COMMANDS_BY_AGENT` from `@pocketagent/protocol`.
    */
@@ -144,6 +152,11 @@ export class ServerLocalCommandRegistry {
     for (const [agent, entries] of Object.entries(table)) {
       if (entries.length > 0) {
         this.terminalOnlyByAgent.set(canonicalSlashCommandAgent(agent), [...entries]);
+      }
+    }
+    if (opts.includeDefaults !== false) {
+      for (const cmd of CLAUDE_SERVER_LOCAL_COMMANDS) {
+        this.register(cmd);
       }
     }
     for (const cmd of opts.commands ?? []) {
@@ -297,6 +310,14 @@ export class ServerLocalCommandRegistry {
       emitEvent({ kind: 'notice', level, text });
     };
 
+    const listCommands = (): SlashCommandInfo[] => {
+      const latest = session.buffer.findByKind('commands_available').at(-1);
+      if (latest) {
+        return this.augmentCommands(latest.commands, session.spec.agent, session);
+      }
+      return this.augmentCommands([], session.spec.agent, session);
+    };
+
     const ctx: ServerLocalCommandContext = {
       session,
       command: command.name,
@@ -306,6 +327,7 @@ export class ServerLocalCommandRegistry {
       emitCommandOutput,
       emitNotice,
       emitEvent,
+      listCommands,
     };
 
     try {

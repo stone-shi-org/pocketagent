@@ -110,6 +110,13 @@ export const CreateSessionRequest = z.object({
    * honoured for a request an MCP client made — that is the loop guard.
    */
   attachFleetMcp: z.boolean().optional(),
+  /**
+   * PA-233: additional working directories passed to the Claude Agent SDK at
+   * spawn time (`Options.additionalDirectories`). Every entry is canonicalized
+   * and validated against configured workspace roots server-side via
+   * `WorkspaceRegistry.resolveWorkspacePath`.
+   */
+  additionalDirectories: z.array(z.string().min(1).max(4096)).max(32).optional(),
 });
 export type CreateSessionRequest = z.infer<typeof CreateSessionRequest>;
 

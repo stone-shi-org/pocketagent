@@ -1,5 +1,6 @@
 import {
   ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
+  CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   TERMINAL_ONLY_COMMANDS_BY_AGENT,
   canonicalSlashCommandAgent,
   localCommandAppliesToAgent,
@@ -41,6 +42,14 @@ export interface AgentLocalCommandContext {
   readonly artifactsSupported: boolean;
   readonly artifacts: readonly SessionArtifact[];
   readonly openArtifacts: (query: string) => void;
+  /** PA-233: open PocketAgent's mode picker for bare `/permissions` when modes are available. */
+  readonly openModePicker?: () => boolean;
+  /** PA-233: open PocketAgent's conversation resume picker for `/resume`. */
+  readonly openResumePicker?: (query: string) => boolean | void | Promise<boolean | void>;
+  /** PA-233: download the current conversation transcript as Markdown for `/export`. */
+  readonly exportTranscript?: (filenameArg: string) => boolean;
+  /** PA-233: validate a directory and offer "restart with this directory" for `/add-dir`. */
+  readonly requestAddDir?: (dirArg: string) => boolean | Promise<boolean>;
   /** Dispatch a server-side local command over WS (`type: 'local_command'`). */
   readonly sendLocalCommand: (name: string, args: string) => boolean;
   /** Surface a transient pane notice (e.g. when a live-only local command is run on a stopped session). */
@@ -327,9 +336,97 @@ export const ARTIFACT_BROWSER_LOCAL_COMMAND: BrowserLocalCommandDefinition<Agent
   },
 };
 
+function claudeDescriptorFor(name: string): LocalSlashCommandDescriptor {
+  const found = CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS.find((d) => d.name === name);
+  if (!found) {
+    throw new Error(`Missing CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS entry for "${name}"`);
+  }
+  return found;
+}
+
+/**
+ * PA-233: Claude Code local slash commands registered in the browser (shared
+ * across stock `claude` and all `custom-claude:*` providers).
+ *
+ * - `/resume`, `/export`, `/add-dir` run PocketAgent browser UI flows directly
+ *   (conversation picker, Markdown transcript download, workspace-validated
+ *   restart confirmation).
+ * - `/permissions` opens PocketAgent's mode picker when invoked bare, and
+ *   dispatches `local_command` (`setPermissionMode`) when given an explicit mode.
+ * - Server-backed commands (`/status`, `/agents`, `/mcp`, `/tasks`/`/bashes`,
+ *   `/cost`, `/help`, `/reload-skills`, `/reload-plugins`) route directly over
+ *   WS `local_command` without ever touching `sendPrompt` or `resumeAndSend`.
+ */
+export const CLAUDE_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefinition<AgentLocalCommandContext>[] = [
+  {
+    ...claudeDescriptorFor('permissions'),
+    execution: 'browser',
+    allowWhenStopped: false,
+    run: (args, ctx) => {
+      if (!args.trim() && ctx.openModePicker?.()) {
+        return true;
+      }
+      return ctx.sendLocalCommand('permissions', args);
+    },
+  },
+  {
+    ...claudeDescriptorFor('resume'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.openResumePicker) {
+        ctx.notify?.('Conversation picker is not available in this view.');
+        return false;
+      }
+      return ctx.openResumePicker(args);
+    },
+  },
+  {
+    ...claudeDescriptorFor('export'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.exportTranscript) {
+        ctx.notify?.('Transcript export is not available in this view.');
+        return false;
+      }
+      return ctx.exportTranscript(args);
+    },
+  },
+  {
+    ...claudeDescriptorFor('add-dir'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      const trimmed = args.trim();
+      if (!trimmed) {
+        if (ctx.sessionAlive && !ctx.bootResuming) {
+          return ctx.sendLocalCommand('add-dir', '');
+        }
+        ctx.notify?.('Usage: /add-dir <directory> (within configured workspace roots).');
+        return false;
+      }
+      if (!ctx.requestAddDir) {
+        if (ctx.sessionAlive && !ctx.bootResuming) {
+          return ctx.sendLocalCommand('add-dir', trimmed);
+        }
+        ctx.notify?.('Restarting with an additional directory is not available in this view.');
+        return false;
+      }
+      return ctx.requestAddDir(trimmed);
+    },
+  },
+  ...CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS.filter(
+    (d) => d.execution === 'server' && d.name !== 'permissions',
+  ).map<BrowserLocalCommandDefinition<AgentLocalCommandContext>>((descriptor) => ({
+    ...descriptor,
+    execution: 'server',
+  })),
+];
+
 export function createDefaultLocalCommandRegistry(): LocalCommandRegistry<AgentLocalCommandContext> {
   return new LocalCommandRegistry<AgentLocalCommandContext>({
-    commands: [ARTIFACT_BROWSER_LOCAL_COMMAND],
+    commands: [ARTIFACT_BROWSER_LOCAL_COMMAND, ...CLAUDE_BROWSER_LOCAL_COMMANDS],
   });
 }
 

@@ -3,16 +3,23 @@ import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import {
   query,
+  type AccountInfo as SdkAccountInfo,
+  type AgentInfo as SdkAgentInfo,
   type EffortLevel as SdkEffortLevel,
+  type McpServerStatus as SdkMcpServerStatus,
   type Options,
   type PermissionMode,
   type PermissionResult,
   type Query,
+  type SDKControlGetContextUsageResponse,
+  type SDKControlReloadPluginsResponse,
+  type SDKControlReloadSkillsResponse,
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import {
   AskUserQuestionItem,
   type AgentEvent,
+  type AgentModeInfo,
   type AskUserQuestionAnswer,
   type EffortLevel,
   type ModelInfo,
@@ -22,6 +29,7 @@ import {
   type SessionStatus,
   FLEET_MCP_SERVER_NAME,
   NOTES_MCP_SERVER_NAME,
+  isAutoApprovingAgentMode,
 } from '@pocketagent/protocol';
 import { EventBuffer } from '../terminal/event-buffer.js';
 import {
@@ -33,6 +41,89 @@ import {
   summarizeToolUse,
   type BackgroundTaskState,
 } from './normalize.js';
+
+/**
+ * PA-233: Operating permission modes exposed to the PocketAgent mode picker
+ * (same `modes_available` / `mode_changed` / `SetModeMessage` control as
+ * `AgySession`) and backed by the Claude Agent SDK's `setPermissionMode`.
+ *
+ * `bypassPermissions` is appended only when `spec.skipPermissions` or the
+ * operator's global skip-permissions switch is active, because the SDK refuses
+ * `bypassPermissions` unless `allowDangerouslySkipPermissions: true` was set
+ * at spawn time.
+ */
+const CLAUDE_BASE_PERMISSION_MODES: readonly AgentModeInfo[] = [
+  {
+    id: 'default',
+    name: 'Default',
+    description: 'Ask before running tools or editing files',
+  },
+  {
+    id: 'plan',
+    name: 'Plan',
+    description: 'Read-only planning without modifying files',
+  },
+  {
+    id: 'acceptEdits',
+    name: 'Accept edits',
+    description: 'Auto-approve file edits in the workspace',
+  },
+  {
+    id: 'auto',
+    name: 'Auto',
+    description: 'Use classifier to auto-approve safe actions',
+  },
+  {
+    id: 'dontAsk',
+    name: "Don't ask",
+    description: 'Deny actions not pre-approved without prompting',
+  },
+];
+
+const CLAUDE_BYPASS_PERMISSION_MODE: AgentModeInfo = {
+  id: 'bypassPermissions',
+  name: 'Bypass permissions',
+  description: 'Bypass all tool approval checks',
+};
+
+const CLAUDE_PERMISSION_MODE_ALIASES: Readonly<Record<string, PermissionMode>> = {
+  default: 'default',
+  ask: 'default',
+  plan: 'plan',
+  acceptedits: 'acceptEdits',
+  'accept-edits': 'acceptEdits',
+  accept_edits: 'acceptEdits',
+  auto: 'auto',
+  dontask: 'dontAsk',
+  'dont-ask': 'dontAsk',
+  dont_ask: 'dontAsk',
+  bypasspermissions: 'bypassPermissions',
+  'bypass-permissions': 'bypassPermissions',
+  bypass_permissions: 'bypassPermissions',
+  bypass: 'bypassPermissions',
+};
+
+/** Normalize user-supplied or wire Claude permission mode names (case- and kebab-insensitive). */
+export function normalizeClaudePermissionMode(raw: string | null | undefined): PermissionMode | null {
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase();
+  if (!key) return null;
+  return CLAUDE_PERMISSION_MODE_ALIASES[key] ?? null;
+}
+
+export interface TrackedBackgroundTask {
+  readonly id: string;
+  readonly type: string;
+  readonly description: string;
+}
+
+export interface SessionUsageTotals {
+  readonly turns: number;
+  readonly costUsd: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly durationMs: number;
+}
 
 /** The exact tool name the SDK's built-in interactive question uses. */
 const ASK_USER_QUESTION_TOOL = 'AskUserQuestion';
@@ -109,6 +200,18 @@ export interface StructuredSessionSpec {
    * with untouched.
    */
   effort?: EffortLevel | null;
+  /**
+   * PA-233: initial Claude SDK `PermissionMode` (`default`, `plan`,
+   * `acceptEdits`, `auto`, `dontAsk`). `skipPermissions` takes precedence and
+   * starts in `bypassPermissions`.
+   */
+  mode?: string;
+  /**
+   * PA-233: additional working directories passed to the Claude Agent SDK at
+   * spawn time (`Options.additionalDirectories`). Every entry must already be
+   * canonicalized and validated against workspace roots by the caller.
+   */
+  additionalDirectories?: string[];
   /**
    * PA-75: the Pocket Agent chat that created this session via
    * `start_subagent_session`, or null for human/trigger sessions.
@@ -234,6 +337,21 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   private _busySince: number | null = null;
   /** True while the operator's global skip-permissions switch is applied here. */
   private _globalBypass = false;
+  /** PA-233: active SDK permission mode, mirrored to `mode_changed` and `SessionInfo.agentMode`. */
+  private _currentMode: PermissionMode | null = null;
+  /** PA-233: sticky record matching `AgySession.everAutoApprovedByMode` for SQLite disclosure. */
+  private _everAutoApprovedByMode = false;
+  /** PA-233: latest observed/requested model & effort for `/status` introspection. */
+  private _currentModel: string | null = null;
+  private _currentEffort: EffortLevel | null = null;
+  /** PA-233: cumulative turn totals observed on this live session for `/cost`. */
+  private _usageTotals = {
+    turns: 0,
+    costUsd: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    durationMs: 0,
+  };
   /**
    * Claude Code's own generated title for this conversation, once looked up.
    * Null until `SessionManager` finds one — `spec.title` stays the honest,
@@ -326,6 +444,50 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   get globalBypassActive(): boolean {
     return this._globalBypass;
   }
+  /** PA-233: active Claude SDK permission mode (`default`, `plan`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`). */
+  get currentMode(): PermissionMode | null {
+    return this._currentMode;
+  }
+  /** PA-233: true while the active permission mode auto-approves beyond `default`/`plan`/`dontAsk`. */
+  get autoApprovedByMode(): boolean {
+    return isAutoApprovingAgentMode(this._currentMode);
+  }
+  /** PA-233: sticky record — true once this session has ever entered an auto-approving permission mode. */
+  get everAutoApprovedByMode(): boolean {
+    return this._everAutoApprovedByMode;
+  }
+  /** PA-233: latest observed or explicitly set model id/alias for `/status`. */
+  get currentModel(): string | null {
+    return this._currentModel;
+  }
+  /** PA-233: latest explicitly set effort level (or null for default) for `/status`. */
+  get currentEffort(): EffortLevel | null {
+    return this._currentEffort;
+  }
+  /** PA-233: spawn-time `additionalDirectories` attached to this session. */
+  get additionalDirectories(): readonly string[] {
+    return this.spec.additionalDirectories ?? [];
+  }
+  /** PA-233: cumulative turn cost/token totals recorded on this live session for `/cost`. */
+  get usageTotals(): SessionUsageTotals {
+    return { ...this._usageTotals };
+  }
+  /** PA-233: modes advertised to the browser's mode picker (`modes_available`). */
+  availableModes(): AgentModeInfo[] {
+    if (this.spec.skipPermissions || this._globalBypass) {
+      return [...CLAUDE_BASE_PERMISSION_MODES, CLAUDE_BYPASS_PERMISSION_MODE];
+    }
+    return [...CLAUDE_BASE_PERMISSION_MODES];
+  }
+  /** PA-233: tracked live background tasks (even while a turn is active), for `/tasks` and `/bashes`. */
+  listBackgroundTasks(): TrackedBackgroundTask[] {
+    if (!this.isAlive()) return [];
+    return [...this.liveBackgroundTasks.entries()].map(([id, info]) => ({
+      id,
+      type: info.type,
+      description: info.description,
+    }));
+  }
   /** PA-169: whether the Hub's `/mcp` was attached at spawn. */
   get fleetMcpAttached(): boolean {
     return this.spec.fleetMcp !== undefined;
@@ -375,6 +537,13 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       };
     }
 
+    const requestedInitialMode = normalizeClaudePermissionMode(this.spec.mode);
+    const initialPermissionMode: PermissionMode = this.spec.skipPermissions
+      ? 'bypassPermissions'
+      : requestedInitialMode && requestedInitialMode !== 'bypassPermissions'
+        ? requestedInitialMode
+        : 'default';
+
     const options: Options = {
       cwd: this.spec.cwd,
       // `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS` makes the CLI emit
@@ -382,7 +551,7 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       // which is the only signal for a turn Claude starts by itself.
       env: { ...this.spec.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
       abortController: this.abort,
-      permissionMode: this.spec.skipPermissions ? 'bypassPermissions' : 'default',
+      permissionMode: initialPermissionMode,
       ...(this.spec.skipPermissions ? { allowDangerouslySkipPermissions: true } : {}),
       canUseTool: (toolName, input, opts) => this.requestPermission(toolName, input, opts),
       includePartialMessages: true,
@@ -392,6 +561,9 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         : {}),
       ...(this.spec.maxBudgetUsd !== undefined ? { maxBudgetUsd: this.spec.maxBudgetUsd } : {}),
       ...(this.spec.executablePath ? { pathToClaudeCodeExecutable: this.spec.executablePath } : {}),
+      ...(this.spec.additionalDirectories && this.spec.additionalDirectories.length > 0
+        ? { additionalDirectories: [...this.spec.additionalDirectories] }
+        : {}),
       ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
     };
 
@@ -406,7 +578,15 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
 
     this._startedAt = Date.now();
     this._lastActivityAt = this._startedAt;
+    this._currentModel = this.spec.model ?? null;
+    this._currentEffort = this.spec.effort ?? null;
+    this._currentMode = initialPermissionMode;
+    if (isAutoApprovingAgentMode(initialPermissionMode)) {
+      this._everAutoApprovedByMode = true;
+    }
     this.setStatus('running');
+    this.emitEvent({ kind: 'modes_available', modes: this.availableModes() });
+    this.emitEvent({ kind: 'mode_changed', mode: initialPermissionMode });
     void this.pump();
     void this.fetchInitialCommands();
     void this.fetchInitialModels();
@@ -509,6 +689,7 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       });
       return;
     }
+    this._currentModel = model;
     this.emitEvent({ kind: 'model_changed', model });
   }
 
@@ -557,7 +738,159 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       });
       return;
     }
+    this._currentEffort = effort;
     this.emitEvent({ kind: 'effort_changed', effort });
+  }
+
+  /**
+   * PA-233: switch the active Claude SDK permission mode live via
+   * `Query.setPermissionMode` (same `SetModeMessage` / `mode_changed` surface
+   * as `AgySession.setMode`). Returns `{ ok, mode, error }` so `/permissions`
+   * can render concise `command_output` while the header/composer mode picker
+   * stays driven by `mode_changed` and `status`.
+   */
+  async setMode(mode: string): Promise<{ ok: boolean; mode?: PermissionMode; error?: string }> {
+    if (!this.queryHandle || !this.isAlive()) {
+      return { ok: false, error: 'Session is not running.' };
+    }
+    const normalized = normalizeClaudePermissionMode(mode);
+    if (!normalized) {
+      const msg = `Unknown permission mode: ${mode}. Valid modes: ${this.availableModes()
+        .map((m) => m.id)
+        .join(', ')}.`;
+      this.emitEvent({ kind: 'notice', level: 'warn', text: msg });
+      return { ok: false, error: msg };
+    }
+    if (normalized === 'bypassPermissions' && !this.spec.skipPermissions && !this._globalBypass) {
+      const msg =
+        'Cannot switch to bypassPermissions: this session was not started with Skip Permissions enabled (and global Skip Permissions is off).';
+      this.emitEvent({ kind: 'notice', level: 'warn', text: msg });
+      return { ok: false, error: msg };
+    }
+    try {
+      await this.queryHandle.setPermissionMode(normalized);
+    } catch (err) {
+      const msg = `Failed to switch permission mode to ${normalized}: ${err instanceof Error ? err.message : String(err)}`;
+      this.emitEvent({ kind: 'notice', level: 'warn', text: msg });
+      return { ok: false, error: msg };
+    }
+    this.applyModeState(normalized, true);
+    return { ok: true, mode: normalized };
+  }
+
+  private applyModeState(mode: PermissionMode, notifyStatus: boolean): void {
+    if (isAutoApprovingAgentMode(mode)) {
+      this._everAutoApprovedByMode = true;
+    }
+    const changed = this._currentMode !== mode;
+    this._currentMode = mode;
+    if (changed) {
+      this.emitEvent({ kind: 'mode_changed', mode });
+    }
+    if (notifyStatus && this._status === 'running') {
+      this.emit('status', this._status);
+    }
+  }
+
+  // ---- PA-233 SDK control wrappers for Claude local slash commands ---------
+
+  async getAccountInfo(): Promise<SdkAccountInfo | null> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive() || typeof handle.accountInfo !== 'function') return null;
+    return handle.accountInfo();
+  }
+
+  async getContextUsage(): Promise<SDKControlGetContextUsageResponse | null> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive() || typeof handle.getContextUsage !== 'function') return null;
+    const usage = await handle.getContextUsage();
+    if (
+      usage &&
+      typeof usage.totalTokens === 'number' &&
+      Number.isFinite(usage.totalTokens) &&
+      typeof usage.maxTokens === 'number' &&
+      Number.isFinite(usage.maxTokens) &&
+      usage.maxTokens > 0
+    ) {
+      this.emitEvent({
+        kind: 'context_usage',
+        usedTokens: Math.max(0, Math.round(usage.totalTokens)),
+        contextWindow: Math.max(1, Math.round(usage.maxTokens)),
+      });
+    }
+    return usage;
+  }
+
+  async getSupportedAgents(): Promise<SdkAgentInfo[] | null> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive() || typeof handle.supportedAgents !== 'function') return null;
+    return handle.supportedAgents();
+  }
+
+  async getMcpServerStatus(): Promise<SdkMcpServerStatus[] | null> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive() || typeof handle.mcpServerStatus !== 'function') return null;
+    return handle.mcpServerStatus();
+  }
+
+  async reconnectMcpServer(serverName: string): Promise<void> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive()) throw new Error('Session is not running.');
+    if (typeof handle.reconnectMcpServer !== 'function') {
+      throw new Error('This Claude SDK build does not support reconnectMcpServer.');
+    }
+    await handle.reconnectMcpServer(serverName);
+  }
+
+  async toggleMcpServer(serverName: string, enabled: boolean): Promise<void> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive()) throw new Error('Session is not running.');
+    if (typeof handle.toggleMcpServer !== 'function') {
+      throw new Error('This Claude SDK build does not support toggleMcpServer.');
+    }
+    await handle.toggleMcpServer(serverName, enabled);
+  }
+
+  async stopBackgroundTask(taskId: string): Promise<void> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive()) throw new Error('Session is not running.');
+    if (typeof handle.stopTask !== 'function') {
+      throw new Error('This Claude SDK build does not support stopTask.');
+    }
+    await handle.stopTask(taskId);
+  }
+
+  async reloadPlugins(): Promise<SDKControlReloadPluginsResponse | null> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive() || typeof handle.reloadPlugins !== 'function') return null;
+    const res = await handle.reloadPlugins();
+    if (this.isAlive() && res && Array.isArray(res.commands)) {
+      this.emitEvent({
+        kind: 'commands_available',
+        commands: normalizeSlashCommands(res.commands, 'claude'),
+      });
+    }
+    return res;
+  }
+
+  async reloadSkills(): Promise<SDKControlReloadSkillsResponse | null> {
+    const handle = this.queryHandle;
+    if (!handle || !this.isAlive() || typeof handle.reloadSkills !== 'function') return null;
+    const res = await handle.reloadSkills();
+    if (this.isAlive() && typeof handle.supportedCommands === 'function') {
+      try {
+        const commands = await handle.supportedCommands();
+        if (this.isAlive()) {
+          this.emitEvent({
+            kind: 'commands_available',
+            commands: normalizeSlashCommands(commands, 'claude'),
+          });
+        }
+      } catch {
+        // Best-effort picker refresh; reloaded skill list is still returned.
+      }
+    }
+    return res;
   }
 
   /**
@@ -599,8 +932,17 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
           this.backgroundTasks,
         );
         for (const event of events) {
-          if (event.kind === 'session_started' && event.agentSessionId) {
-            this._agentSessionId = event.agentSessionId;
+          if (event.kind === 'session_started') {
+            if (event.agentSessionId) {
+              this._agentSessionId = event.agentSessionId;
+            }
+            if (event.model) {
+              this._currentModel = event.model;
+            }
+            const reportedMode = normalizeClaudePermissionMode(event.permissionMode);
+            if (reportedMode) {
+              this.applyModeState(reportedMode, false);
+            }
           }
           // `/clear` (and the other conversation_reset triggers) hand the SDK
           // a fresh conversation id mid-session, without a matching
@@ -611,6 +953,19 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
             this._agentSessionId = event.newConversationId;
           }
           if (event.kind === 'turn_complete') {
+            this._usageTotals.turns += event.numTurns ?? 1;
+            if (typeof event.costUsd === 'number' && Number.isFinite(event.costUsd)) {
+              this._usageTotals.costUsd += event.costUsd;
+            }
+            if (typeof event.inputTokens === 'number' && Number.isFinite(event.inputTokens)) {
+              this._usageTotals.inputTokens += event.inputTokens;
+            }
+            if (typeof event.outputTokens === 'number' && Number.isFinite(event.outputTokens)) {
+              this._usageTotals.outputTokens += event.outputTokens;
+            }
+            if (typeof event.durationMs === 'number' && Number.isFinite(event.durationMs)) {
+              this._usageTotals.durationMs += event.durationMs;
+            }
             this.turnActive = false;
             if (this.liveBackgroundTasks.size > 0) {
               // The turn ended, the session's work did not.
@@ -948,6 +1303,9 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       });
       return;
     }
+
+    this.emitEvent({ kind: 'modes_available', modes: this.availableModes() });
+    this.applyModeState(mode, true);
 
     if (enabled) {
       // A bare allow with no answer is exactly the bug this class of tool

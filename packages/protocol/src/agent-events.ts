@@ -460,13 +460,17 @@ export type AgentModeInfo = z.infer<typeof AgentModeInfo>;
  * (confirmed live against `agy acp` v1.5.14: `default` follows `settings.json`,
  * `plan` shifts agy into read-only planning; `accept-edits` overrides
  * `toolPermission: "strict"` to auto-approve in-workspace edits, and `auto`
- * auto-approves edits and workspace commands under unset/`request-review`).
+ * auto-approves edits and workspace commands under unset/`request-review`; and
+ * against Claude Agent SDK `PermissionMode`: `default` asks, `plan` is
+ * read-only, `dontAsk` denies anything not pre-approved without prompting,
+ * while `acceptEdits`, `auto`, and `bypassPermissions` escalate approval).
  *
- * Fails closed: any non-empty mode outside this set (`auto`, `accept-edits`, or
- * any unknown future mode) is treated as auto-approving so server enforcement,
- * SQLite persistence, and browser disclosure share one rule.
+ * Fails closed: any non-empty mode outside this set (`auto`, `accept-edits`,
+ * `acceptEdits`, `bypassPermissions`, or any unknown future mode) is treated as
+ * auto-approving so server enforcement, SQLite persistence, and browser
+ * disclosure share one rule.
  */
-export const SAFE_AGENT_MODES: ReadonlySet<string> = new Set(['default', 'plan']);
+export const SAFE_AGENT_MODES: ReadonlySet<string> = new Set(['default', 'plan', 'dontask']);
 
 export function isAutoApprovingAgentMode(mode: string | null | undefined): boolean {
   if (!mode) return false;

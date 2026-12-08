@@ -181,10 +181,17 @@ export interface CreateSessionInput {
   model?: string;
   effort?: EffortLevel | null;
   /**
-   * PA-184: initial operating mode for structured sessions whose backend
-   * advertises modes (`agy acp`: `default`, `plan`, `accept-edits`, `auto`).
+   * PA-184 / PA-233: initial operating mode for structured sessions whose
+   * backend advertises modes (`agy acp`: `default`, `plan`, `accept-edits`,
+   * `auto`; Claude SDK: `default`, `plan`, `acceptEdits`, `auto`, `dontAsk`).
    */
   mode?: string;
+  /**
+   * PA-233: additional working directories (already canonicalized and
+   * validated against workspace roots) for spawn-time `Options.additionalDirectories`
+   * on structured Claude sessions.
+   */
+  additionalDirectories?: string[];
   /**
    * PA-75: the Pocket Agent chat that created this session via
    * `start_subagent_session`, or null/undefined when started directly.
@@ -1629,6 +1636,10 @@ export class SessionManager {
             : {}),
           ...(model !== undefined ? { model } : {}),
           ...(effort !== undefined ? { effort } : {}),
+          ...(input.mode !== undefined ? { mode: input.mode } : {}),
+          ...(input.additionalDirectories && input.additionalDirectories.length > 0
+            ? { additionalDirectories: input.additionalDirectories }
+            : {}),
           ...(input.plannerChatId ? { plannerChatId: input.plannerChatId } : {}),
           skipPermissions,
         });
@@ -1649,6 +1660,10 @@ export class SessionManager {
             : {}),
           ...(model !== undefined ? { model } : {}),
           ...(effort !== undefined ? { effort } : {}),
+          ...(input.mode !== undefined ? { mode: input.mode } : {}),
+          ...(input.additionalDirectories && input.additionalDirectories.length > 0
+            ? { additionalDirectories: input.additionalDirectories }
+            : {}),
           ...(input.plannerChatId ? { plannerChatId: input.plannerChatId } : {}),
         });
       }
@@ -1675,6 +1690,10 @@ export class SessionManager {
           ...(input.forkSession !== undefined ? { forkSession: input.forkSession } : {}),
           ...(model !== undefined ? { model } : {}),
           ...(effort !== undefined ? { effort } : {}),
+          ...(input.mode !== undefined ? { mode: input.mode } : {}),
+          ...(input.additionalDirectories && input.additionalDirectories.length > 0
+            ? { additionalDirectories: input.additionalDirectories }
+            : {}),
           ...(input.plannerChatId ? { plannerChatId: input.plannerChatId } : {}),
           skipPermissions,
           ...(fleetMcp ? { fleetMcp } : {}),
@@ -1973,6 +1992,7 @@ export class SessionManager {
           forkSession: false,
           ...(model !== undefined ? { model } : {}),
           ...(effort !== undefined ? { effort } : {}),
+          ...(mode !== undefined ? { mode } : {}),
           ...(plannerChatId ? { plannerChatId } : {}),
           skipPermissions,
           ...(fleetMcp ? { fleetMcp } : {}),
@@ -2068,6 +2088,8 @@ export class SessionManager {
     skipPermissions?: boolean;
     model?: string;
     effort?: EffortLevel | null;
+    mode?: string;
+    additionalDirectories?: string[];
     plannerChatId?: string | null;
     fleetMcp?: { url: string; token: string };
     notesMcp?: { url: string; token: string };
@@ -2097,6 +2119,10 @@ export class SessionManager {
       skipPermissions: args.skipPermissions === true,
       ...(args.model !== undefined ? { model: args.model } : {}),
       ...(args.effort !== undefined ? { effort: args.effort } : {}),
+      ...(args.mode !== undefined ? { mode: args.mode } : {}),
+      ...(args.additionalDirectories && args.additionalDirectories.length > 0
+        ? { additionalDirectories: args.additionalDirectories }
+        : {}),
       plannerChatId: args.plannerChatId ?? null,
       ...(args.fleetMcp ? { fleetMcp: args.fleetMcp } : {}),
       ...(args.notesMcp ? { notesMcp: args.notesMcp } : {}),
@@ -2263,6 +2289,8 @@ export class SessionManager {
     resumeAgentSessionId?: string;
     model?: string;
     effort?: EffortLevel | null;
+    mode?: string;
+    additionalDirectories?: string[];
     plannerChatId?: string | null;
     reuseExistingRow?: boolean;
   }): Promise<PiSession> {
@@ -2282,6 +2310,10 @@ export class SessionManager {
         : {}),
       ...(args.model !== undefined ? { model: args.model } : {}),
       ...(args.effort !== undefined ? { effort: args.effort } : {}),
+      ...(args.mode !== undefined ? { mode: args.mode } : {}),
+      ...(args.additionalDirectories && args.additionalDirectories.length > 0
+        ? { additionalDirectories: args.additionalDirectories }
+        : {}),
       plannerChatId: args.plannerChatId ?? null,
       skipPermissions: true,
     });
@@ -2556,6 +2588,8 @@ export class SessionManager {
     resumeAgentSessionId?: string;
     model?: string;
     effort?: EffortLevel | null;
+    mode?: string;
+    additionalDirectories?: string[];
     plannerChatId?: string | null;
     skipPermissions?: boolean;
     reuseExistingRow?: boolean;
@@ -3106,7 +3140,8 @@ export class SessionManager {
       skipPermissionsEnabled:
         session.spec.skipPermissions === true ||
         (session.transport === 'structured' && session.globalBypassActive) ||
-        (session instanceof AgySession && (session.bypassedBySettings || session.autoApprovedByMode)),
+        (session instanceof AgySession && (session.bypassedBySettings || session.autoApprovedByMode)) ||
+        (session instanceof StructuredSession && session.autoApprovedByMode),
       // Read off the adapter rather than persisted with the session: it is a
       // property of *how this agent runs*, not of a choice made at creation,
       // so it must follow the adapter's current configuration. Nothing is
@@ -3124,8 +3159,12 @@ export class SessionManager {
       session.backgroundCommands.length > 0
         ? { backgroundCommands: session.backgroundCommands }
         : {}),
-      ...(session instanceof AgySession && session.currentMode !== null
+      ...((session instanceof AgySession || session instanceof StructuredSession) &&
+      session.currentMode !== null
         ? { agentMode: session.currentMode }
+        : {}),
+      ...(session instanceof StructuredSession && session.additionalDirectories.length > 0
+        ? { additionalDirectories: [...session.additionalDirectories] }
         : {}),
       pendingApprovalsCount:
         session.transport === 'structured' &&
@@ -3257,7 +3296,9 @@ export class SessionManager {
           ? (session.spec.effort ?? null)
           : null;
     const mode =
-      session instanceof AgySession ? (session.currentMode ?? session.spec.mode ?? null) : null;
+      session instanceof AgySession || session instanceof StructuredSession
+        ? (session.currentMode ?? session.spec.mode ?? null)
+        : null;
     const explicitSkipPermissions =
       this.explicitSkipPermissionsBySession.get(session.id) === true ? 1 : 0;
     const attachFleetMcp =
@@ -3301,7 +3342,8 @@ export class SessionManager {
         session.transport,
         session.agentSessionId,
         session.spec.skipPermissions === true ||
-        (session instanceof AgySession && (session.everBypassedBySettings || session.everAutoApprovedByMode))
+        (session instanceof AgySession && (session.everBypassedBySettings || session.everAutoApprovedByMode)) ||
+        (session instanceof StructuredSession && session.everAutoApprovedByMode)
           ? 1
           : 0,
         session.transport === 'terminal' ? session.spec.adoptTargetId ?? null : null,
@@ -3365,7 +3407,8 @@ export class SessionManager {
         // `skip_permissions` must stay 1 in SQLite so history never makes
         // earlier bypassed turns look supervised.
         session.spec.skipPermissions === true ||
-          (session instanceof AgySession && (session.everBypassedBySettings || session.everAutoApprovedByMode))
+          (session instanceof AgySession && (session.everBypassedBySettings || session.everAutoApprovedByMode)) ||
+          (session instanceof StructuredSession && session.everAutoApprovedByMode)
           ? 1
           : 0,
         restore.model,

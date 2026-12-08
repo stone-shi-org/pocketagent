@@ -152,6 +152,106 @@ export const ARTIFACT_LOCAL_COMMAND_DESCRIPTOR: LocalSlashCommandDescriptor = {
 };
 
 /**
+ * PA-233: PocketAgent-handled local slash commands for Claude Code and
+ * `custom-claude:*` provider variants (`agents: ['claude']` maps both via
+ * `canonicalSlashCommandAgent`).
+ *
+ * Shared here so `isNoContextSlashCommand`, `apps/server`, and `apps/web`
+ * stay in lockstep on canonical names, aliases, descriptions, and argument
+ * hints without duplicating metadata.
+ */
+export const CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescriptor[] = [
+  {
+    name: 'permissions',
+    description: 'View or switch tool permission mode',
+    argumentHint: '[default|plan|acceptEdits|auto|dontAsk]',
+    agents: ['claude'],
+    execution: 'server',
+  },
+  {
+    name: 'status',
+    description: 'Show session info, account details, and context usage',
+    argumentHint: '',
+    agents: ['claude'],
+    execution: 'server',
+  },
+  {
+    name: 'agents',
+    description: 'List available subagents',
+    argumentHint: '[filter]',
+    agents: ['claude'],
+    execution: 'server',
+  },
+  {
+    name: 'mcp',
+    description: 'Inspect, reconnect, or toggle MCP servers',
+    argumentHint: '[status|info|reconnect|enable|disable <name>]',
+    agents: ['claude'],
+    execution: 'server',
+  },
+  {
+    name: 'tasks',
+    aliases: ['bashes'],
+    description: 'List or stop running background tasks',
+    argumentHint: '[stop <id|all>]',
+    agents: ['claude'],
+    execution: 'server',
+  },
+  {
+    name: 'resume',
+    description: 'Open conversation picker to resume a saved chat',
+    argumentHint: '[filter]',
+    agents: ['claude'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'export',
+    description: 'Download conversation transcript as Markdown',
+    argumentHint: '[filename]',
+    agents: ['claude'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'cost',
+    description: 'Show session token/cost usage and rate limits',
+    argumentHint: '',
+    agents: ['claude'],
+    execution: 'server',
+  },
+  {
+    name: 'help',
+    description: 'List available slash commands for this session',
+    argumentHint: '[filter]',
+    agents: ['claude'],
+    execution: 'server',
+  },
+  {
+    name: 'add-dir',
+    description: 'Restart session with an additional working directory',
+    argumentHint: '<directory>',
+    agents: ['claude'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'reload-skills',
+    description: 'Reload skills from disk',
+    argumentHint: '',
+    agents: ['claude'],
+    execution: 'server',
+  },
+  {
+    name: 'reload-plugins',
+    description: 'Reload plugins, commands, agents, and MCP servers',
+    argumentHint: '',
+    agents: ['claude'],
+    execution: 'server',
+  },
+];
+
+/**
  * Cross-agent catalog of PocketAgent-handled local command descriptors known
  * to `@pocketagent/protocol`. Used by `isNoContextSlashCommand` so passive
  * note context is never appended to local commands even when `advertisedCommands`
@@ -162,6 +262,7 @@ export const ARTIFACT_LOCAL_COMMAND_DESCRIPTOR: LocalSlashCommandDescriptor = {
  */
 export const KNOWN_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescriptor[] = [
   ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
+  ...CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
 ];
 
 const KNOWN_LOCAL_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
@@ -180,6 +281,109 @@ export function isKnownLocalSlashCommandName(name: string): boolean {
 }
 
 /**
+ * PA-233: Claude Code interactive TUI slash commands that cannot run in
+ * structured/headless SDK mode (shared by `claude` and `custom-claude:*`).
+ */
+export const CLAUDE_TERMINAL_ONLY_COMMANDS: readonly TerminalOnlySlashCommand[] = [
+  {
+    name: 'theme',
+    description: 'Change Claude Code color theme',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'vim',
+    description: 'Toggle Vim editor keybindings',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'ide',
+    description: 'Manage IDE integrations and connections',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'terminal-setup',
+    description: 'Install terminal keybinding integration',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'keybindings',
+    description: 'Customize interactive CLI keybindings',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'statusline',
+    description: 'Configure the terminal status line',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'color',
+    description: 'Set terminal prompt bar color',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'login',
+    description: 'Sign in to your Anthropic account',
+    reason: 'Requires interactive terminal login',
+  },
+  {
+    name: 'logout',
+    description: 'Sign out of your Anthropic account',
+    reason: 'Requires interactive terminal',
+  },
+  {
+    name: 'upgrade',
+    description: 'Upgrade Claude subscription plan',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'privacy-settings',
+    description: 'View and update privacy settings',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'install-github-app',
+    description: 'Set up the Claude GitHub App',
+    reason: 'Interactive terminal wizard only',
+  },
+  {
+    name: 'install-slack-app',
+    description: 'Set up the Claude Slack App',
+    reason: 'Interactive terminal wizard only',
+  },
+  {
+    name: 'chrome',
+    description: 'Connect Claude in Chrome browser extension',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'desktop',
+    description: 'Continue session in Claude Desktop',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'mobile',
+    description: 'Show QR code for the Claude mobile app',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'remote-control',
+    description: 'Start interactive terminal remote-control bridge',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'stickers',
+    description: 'Order Claude Code stickers',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'exit',
+    aliases: ['quit'],
+    description: 'Exit the interactive CLI process',
+    reason: 'Use PocketAgent Stop to end a structured session',
+  },
+];
+
+/**
  * Per-agent table of CLI slash commands that only work in the interactive
  * terminal transport, feeding `SlashCommandInfo.availability = 'terminal-only'`
  * (PA-230, PA-232).
@@ -190,7 +394,7 @@ export function isKnownLocalSlashCommandName(name: string): boolean {
 export const TERMINAL_ONLY_COMMANDS_BY_AGENT: Readonly<
   Record<LocalCommandAgentFamily, readonly TerminalOnlySlashCommand[]>
 > = {
-  claude: [],
+  claude: CLAUDE_TERMINAL_ONLY_COMMANDS,
   agy: [],
   codex: [],
   opencode: [],

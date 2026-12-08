@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AskUserQuestionAnswer,
+  ConversationInfo,
   EffortLevel,
   PermissionDecision,
   PermissionRequestEvent,
@@ -40,6 +41,11 @@ import {
   defaultLocalCommandRegistry,
   type AgentLocalCommandContext,
 } from '../agent/local-commands.js';
+import {
+  buildExportFilename,
+  downloadMarkdownFile,
+  formatTranscriptMarkdown,
+} from '../agent/transcript-export.js';
 import { ApprovalSheet } from './ApprovalSheet.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { PromptBox } from './PromptBox.js';
@@ -291,6 +297,15 @@ export function AgentPane({
   }
   const [pickingAgent, setPickingAgent] = useState(false);
   const [pickingMode, setPickingMode] = useState(false);
+  /** PA-233: `/resume` conversation picker state. */
+  const [pickingResumeConversation, setPickingResumeConversation] = useState(false);
+  const [resumeConversations, setResumeConversations] = useState<ConversationInfo[]>([]);
+  /** PA-233: `/add-dir` spawn-time restart confirmation state. */
+  const [pendingAddDir, setPendingAddDir] = useState<{
+    path: string;
+    nextDirs: string[];
+  } | null>(null);
+  const [restartingAddDir, setRestartingAddDir] = useState(false);
   const [confirmingStop, setConfirmingStop] = useState(false);
   const [stopping, setStopping] = useState(false);
   /** Prior conversation, kept apart from the live transcript on purpose: a
@@ -1155,6 +1170,189 @@ export function AgentPane({
       }),
     [transcript.commands, transcript.commandsLive, alive, bootResuming, switchingResumeAgent, cachedCommands],
   );
+  const openModePicker = useCallback((): boolean => {
+    if (!alive || transcript.modes.length === 0) return false;
+    setPickingMode(true);
+    return true;
+  }, [alive, transcript.modes.length]);
+
+  const resumePickedConversation = useCallback(
+    async (picked: ConversationInfo): Promise<void> => {
+      if (picked.id === session?.agentSessionId) {
+        setNotice('Already viewing this conversation.');
+        return;
+      }
+      setResuming(true);
+      try {
+        const created = await api.createSession({
+          agent: session?.agent && usesClaudeTranscripts(session.agent) ? session.agent : 'claude',
+          cwd: picked.cwd,
+          cols: 80,
+          rows: 24,
+          transport: 'structured',
+          resumeAgentSessionId: picked.id,
+          forkSession: false,
+          title: clampTitle(picked.title),
+        });
+        onResumed(created.id);
+      } catch (err) {
+        onApiError(err);
+        setNotice(err instanceof ApiError ? err.message : 'Could not resume conversation.');
+        setResuming(false);
+      }
+    },
+    [api, onApiError, onResumed, session?.agent, session?.agentSessionId],
+  );
+
+  const openResumePicker = useCallback(
+    async (query: string): Promise<boolean> => {
+      try {
+        const res = await api.listConversations();
+        const needle = query.trim().toLowerCase();
+        const filtered = needle
+          ? res.conversations.filter(
+              (c) =>
+                c.title.toLowerCase().includes(needle) ||
+                (c.lastPrompt?.toLowerCase().includes(needle) ?? false) ||
+                c.id.toLowerCase().includes(needle) ||
+                c.workspaceLabel.toLowerCase().includes(needle),
+            )
+          : res.conversations;
+        if (filtered.length === 0) {
+          setNotice(
+            needle
+              ? `No saved Claude conversations matching "${query.trim()}".`
+              : 'No saved Claude conversations found inside your workspace roots.',
+          );
+          return true;
+        }
+        const exactById = needle ? filtered.find((c) => c.id.toLowerCase() === needle) : undefined;
+        if (exactById) {
+          await resumePickedConversation(exactById);
+          return true;
+        }
+        const sorted = [...filtered].sort((a, b) => {
+          const aSame = session?.cwd && a.cwd === session.cwd ? 1 : 0;
+          const bSame = session?.cwd && b.cwd === session.cwd ? 1 : 0;
+          if (aSame !== bSame) return bSame - aSame;
+          return b.updatedAt - a.updatedAt;
+        });
+        setResumeConversations(sorted);
+        setPickingResumeConversation(true);
+        return true;
+      } catch (err) {
+        onApiError(err);
+        setNotice(err instanceof ApiError ? err.message : 'Could not load saved conversations.');
+        return false;
+      }
+    },
+    [api, onApiError, resumePickedConversation, session?.cwd],
+  );
+
+  const exportTranscript = useCallback(
+    (filenameArg: string): boolean => {
+      const title = session?.title ?? sessionId;
+      const content = formatTranscriptMarkdown({
+        title,
+        agentDisplayName: session?.agentDisplayName ?? 'Claude Code',
+        workspaceLabel: session?.workspaceLabel ?? null,
+        sessionId,
+        agentSessionId: transcript.agentSessionId ?? session?.agentSessionId ?? null,
+        history,
+        items: transcript.items,
+      });
+      const filename = buildExportFilename(filenameArg, title);
+      downloadMarkdownFile(filename, content);
+      setNotice(`Exported transcript as ${filename}.`);
+      return true;
+    },
+    [
+      history,
+      session?.agentDisplayName,
+      session?.agentSessionId,
+      session?.title,
+      session?.workspaceLabel,
+      sessionId,
+      transcript.agentSessionId,
+      transcript.items,
+    ],
+  );
+
+  const requestAddDir = useCallback(
+    async (dirArg: string): Promise<boolean> => {
+      try {
+        const result = await api.validateSessionDir(sessionId, dirArg);
+        if (result.alreadyAttached) {
+          setNotice(`Directory is already accessible in this session: ${result.path}`);
+          return true;
+        }
+        setPendingAddDir({
+          path: result.path,
+          nextDirs: [...result.currentDirs, result.path],
+        });
+        return true;
+      } catch (err) {
+        onApiError(err);
+        setNotice(err instanceof ApiError ? err.message : 'Directory could not be validated.');
+        return false;
+      }
+    },
+    [api, onApiError, sessionId],
+  );
+
+  const confirmRestartWithDir = useCallback(async (): Promise<void> => {
+    if (!pendingAddDir || !session || restartingAddDir) return;
+    setRestartingAddDir(true);
+    try {
+      const wasAlive = !isTerminalStatus(status);
+      if (wasAlive) {
+        stoppedHereRef.current = true;
+        ttsQueueRef.current?.stop();
+        connRef.current?.sendStopSpeech();
+        await api.deleteSession(sessionId);
+      }
+      const conversationId = transcript.agentSessionId ?? session.agentSessionId ?? undefined;
+      const currentMode = transcript.mode ?? session.agentMode ?? undefined;
+      const created = await api.createSession({
+        agent: session.agent,
+        cwd: session.cwd,
+        cols: 80,
+        rows: 24,
+        transport: 'structured',
+        ...(conversationId ? { resumeAgentSessionId: conversationId, forkSession: false } : {}),
+        title: clampTitle(session.title),
+        ...(transcript.model ? { model: transcript.model } : {}),
+        ...(transcript.effort !== null ? { effort: transcript.effort } : {}),
+        ...(currentMode && currentMode !== 'bypassPermissions' ? { mode: currentMode } : {}),
+        ...(session.skipPermissionsEnabled && currentMode === 'bypassPermissions'
+          ? { skipPermissions: true }
+          : {}),
+        additionalDirectories: pendingAddDir.nextDirs,
+      });
+      setPendingAddDir(null);
+      onResumed(created.id);
+    } catch (err) {
+      stoppedHereRef.current = false;
+      onApiError(err);
+      setNotice(err instanceof ApiError ? err.message : 'Could not restart session with directory.');
+    } finally {
+      setRestartingAddDir(false);
+    }
+  }, [
+    api,
+    onApiError,
+    onResumed,
+    pendingAddDir,
+    restartingAddDir,
+    session,
+    sessionId,
+    status,
+    transcript.agentSessionId,
+    transcript.effort,
+    transcript.mode,
+    transcript.model,
+  ]);
+
   const localCommandContextBase = useMemo<AgentLocalCommandContext>(
     () => ({
       agentId: targetCommandsAgent,
@@ -1163,6 +1361,10 @@ export function AgentPane({
       artifactsSupported,
       artifacts,
       openArtifacts,
+      openModePicker,
+      openResumePicker,
+      exportTranscript,
+      requestAddDir,
       sendLocalCommand,
       notify: setNotice,
     }),
@@ -1173,6 +1375,10 @@ export function AgentPane({
       artifactsSupported,
       artifacts,
       openArtifacts,
+      openModePicker,
+      openResumePicker,
+      exportTranscript,
+      requestAddDir,
       sendLocalCommand,
     ],
   );
@@ -1411,12 +1617,15 @@ export function AgentPane({
     [transcript.contextUsage],
   );
 
+  const agentNameForTooltip = session?.agentDisplayName ?? 'The agent';
   const autoApproveTooltip = modeAutoApproves
     ? currentModeId === 'auto'
-      ? 'Mode: Auto — agy auto-approves file edits and safe commands without asking. Any session-wide skip-permissions or settings.json bypass also remains active.'
-      : currentModeId === 'accept-edits'
-        ? 'Mode: Accept edits — agy auto-approves file edits in the workspace without asking (even under strict settings). Any session-wide skip-permissions or settings.json bypass also remains active.'
-        : `Mode: ${currentModeLabel ?? currentModeId} — this mode may auto-approve tool calls without asking.`
+      ? `Mode: Auto — ${agentNameForTooltip} auto-approves file edits and safe commands without asking. Any session-wide skip-permissions or host settings bypass also remains active.`
+      : currentModeId === 'accept-edits' || currentModeId === 'acceptEdits'
+        ? `Mode: Accept edits — ${agentNameForTooltip} auto-approves file edits in the workspace without asking. Any session-wide skip-permissions or host settings bypass also remains active.`
+        : currentModeId === 'bypassPermissions'
+          ? `Mode: Bypass permissions — ${agentNameForTooltip} bypasses all tool approval checks without asking.`
+          : `Mode: ${currentModeLabel ?? currentModeId} — this mode may auto-approve tool calls without asking.`
     : 'Approvals are bypassed for this session — tool calls run unattended.';
 
   // Standing disclosures consolidated into one compact header pill + below-header
@@ -1605,6 +1814,15 @@ export function AgentPane({
               <span className="planner-artifacts-count">{primaryArtifactCount}</span>
             )}
           </button>
+        )}
+        {session?.additionalDirectories && session.additionalDirectories.length > 0 && (
+          <span
+            className="chip muted"
+            title={`Additional directories:\n${session.additionalDirectories.join('\n')}`}
+          >
+            +{session.additionalDirectories.length} dir
+            {session.additionalDirectories.length === 1 ? '' : 's'}
+          </span>
         )}
         {costLabel && <span className="chip muted">{costLabel}</span>}
       </div>
@@ -1822,6 +2040,24 @@ export function AgentPane({
         />
       )}
 
+      {pickingResumeConversation && resumeConversations.length > 0 && (
+        <PickerSheet
+          title="Resume conversation"
+          value={session?.agentSessionId ?? null}
+          options={resumeConversations.map((c) => ({
+            value: c.id,
+            label: c.title || c.lastPrompt || c.id,
+            detail: `${c.workspaceLabel}${c.gitBranch ? ` · ${c.gitBranch}` : ''} · ${c.messageCount} msgs`,
+          }))}
+          onPick={(id) => {
+            setPickingResumeConversation(false);
+            const picked = resumeConversations.find((c) => c.id === id);
+            if (picked) void resumePickedConversation(picked);
+          }}
+          onCancel={() => setPickingResumeConversation(false)}
+        />
+      )}
+
       <PromptBox
         sessionId={sessionId}
         historyKey={session?.cwd ? codePromptHistoryKey(session.cwd) : undefined}
@@ -1880,6 +2116,18 @@ export function AgentPane({
         />
       )}
       </div>
+
+      {pendingAddDir && (
+        <ConfirmDialog
+          title="Restart session with additional directory?"
+          body={`Claude Code only accepts additional directories at launch time. Restart this session with "${pendingAddDir.path}" attached? Your conversation will resume automatically.`}
+          confirmLabel={restartingAddDir ? 'Restarting…' : 'Restart with this directory'}
+          danger={false}
+          busy={restartingAddDir}
+          onConfirm={() => void confirmRestartWithDir()}
+          onCancel={() => setPendingAddDir(null)}
+        />
+      )}
 
       {confirmingStop && (
         <ConfirmDialog

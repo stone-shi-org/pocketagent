@@ -354,16 +354,23 @@ describe('PA-232 server local command registry and WS intercept', () => {
 
     // `diag` prepended as PocketAgent; `status` kept its agent slot after `clear`
     // and was promoted to PocketAgent (not terminal-only); `theme` appended as terminal-only.
-    expect(commands.map((c) => c.name)).toEqual(['diag', 'clear', 'status', 'theme']);
-    expect(commands[0]?.source).toBe('pocketagent');
-    expect(commands[2]).toMatchObject({
+    const diagIdx = commands.findIndex((c) => c.name === 'diag');
+    const clearIdx = commands.findIndex((c) => c.name === 'clear');
+    const statusIdx = commands.findIndex((c) => c.name === 'status');
+    const themeIdx = commands.findIndex((c) => c.name === 'theme');
+    expect(diagIdx).toBeGreaterThanOrEqual(0);
+    expect(diagIdx).toBeLessThan(clearIdx);
+    expect(clearIdx).toBeLessThan(statusIdx);
+    expect(statusIdx).toBeLessThan(themeIdx);
+    expect(commands[diagIdx]?.source).toBe('pocketagent');
+    expect(commands[statusIdx]).toMatchObject({
       name: 'status',
       description: 'Session status',
       aliases: ['st'],
       source: 'pocketagent',
     });
-    expect(commands[2]?.availability).toBeUndefined();
-    expect(commands[3]).toMatchObject({
+    expect(commands[statusIdx]?.availability).toBeUndefined();
+    expect(commands[themeIdx]).toMatchObject({
       name: 'theme',
       availability: 'terminal-only',
       availabilityReason: 'Terminal TUI only',

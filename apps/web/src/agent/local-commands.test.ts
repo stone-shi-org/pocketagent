@@ -29,9 +29,11 @@ describe('PA-232 browser LocalCommandRegistry', () => {
       { name: 'plan', description: 'Enter plan mode', argumentHint: '', aliases: [], source: 'builtin' },
     ];
 
-    // Disabled for non-agy sessions without artifacts
+    // `/artifact` is disabled for non-agy sessions without artifacts
     const claudeCtx = makeContext({ agentId: 'claude', artifactsSupported: false, artifacts: [] });
-    expect(registry.mergeCommands(baseCommands, 'claude', claudeCtx)).toEqual(baseCommands);
+    expect(
+      registry.mergeCommands(baseCommands, 'claude', claudeCtx).some((c) => c.name === 'artifact'),
+    ).toBe(false);
     expect(registry.tryIntercept('/artifact', 'claude', claudeCtx)).toEqual({ handled: false });
 
     // Enabled for agy sessions even before artifacts are discovered
@@ -203,5 +205,115 @@ describe('PA-232 browser LocalCommandRegistry', () => {
     expect(r3).toEqual({ handled: true, accepted: false, command: 'status', execution: 'server' });
     expect(sendLocalCommand).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith('Start or resume the session before running /status.');
+  });
+
+  it('registers PA-233 Claude browser and server commands identically for claude and custom-claude:*', () => {
+    const registry = createDefaultLocalCommandRegistry();
+    const openModePicker = vi.fn(() => true);
+    const openResumePicker = vi.fn(() => true);
+    const exportTranscript = vi.fn(() => true);
+    const requestAddDir = vi.fn(() => true);
+    const sendLocalCommand = vi.fn(() => true);
+    const notify = vi.fn();
+
+    for (const agentId of ['claude', 'custom-claude:deepseek-1']) {
+      openModePicker.mockClear();
+      openResumePicker.mockClear();
+      exportTranscript.mockClear();
+      requestAddDir.mockClear();
+      sendLocalCommand.mockClear();
+
+      const ctx = makeContext({
+        agentId,
+        sessionAlive: true,
+        openModePicker,
+        openResumePicker,
+        exportTranscript,
+        requestAddDir,
+        sendLocalCommand,
+        notify,
+      });
+
+      // Bare /permissions opens PocketAgent's mode picker; with args dispatches local_command
+      expect(registry.tryIntercept('/permissions', agentId, ctx)).toEqual({
+        handled: true,
+        accepted: true,
+        command: 'permissions',
+        execution: 'browser',
+      });
+      expect(openModePicker).toHaveBeenCalledTimes(1);
+      expect(sendLocalCommand).not.toHaveBeenCalled();
+
+      expect(registry.tryIntercept('/permissions plan', agentId, ctx)).toEqual({
+        handled: true,
+        accepted: true,
+        command: 'permissions',
+        execution: 'browser',
+      });
+      expect(sendLocalCommand).toHaveBeenCalledWith('permissions', 'plan');
+
+      // /resume and /export open PocketAgent UI even on stopped sessions
+      const stoppedCtx = { ...ctx, sessionAlive: false };
+      expect(registry.tryIntercept('/resume auth', agentId, stoppedCtx)).toMatchObject({
+        handled: true,
+        accepted: true,
+        command: 'resume',
+      });
+      expect(openResumePicker).toHaveBeenCalledWith('auth');
+
+      expect(registry.tryIntercept('/export report.md', agentId, stoppedCtx)).toMatchObject({
+        handled: true,
+        accepted: true,
+        command: 'export',
+      });
+      expect(exportTranscript).toHaveBeenCalledWith('report.md');
+
+      // /add-dir delegates to requestAddDir when given a directory, and to server when bare
+      expect(registry.tryIntercept('/add-dir ../other', agentId, ctx)).toMatchObject({
+        handled: true,
+        accepted: true,
+        command: 'add-dir',
+      });
+      expect(requestAddDir).toHaveBeenCalledWith('../other');
+
+      sendLocalCommand.mockClear();
+      expect(registry.tryIntercept('/add-dir', agentId, ctx)).toMatchObject({
+        handled: true,
+        accepted: true,
+        command: 'add-dir',
+      });
+      expect(sendLocalCommand).toHaveBeenCalledWith('add-dir', '');
+
+      // Server-backed commands route over WS local_command
+      for (const [input, expectedName, expectedArgs] of [
+        ['/status', 'status', ''],
+        ['/agents explore', 'agents', 'explore'],
+        ['/mcp reconnect jira', 'mcp', 'reconnect jira'],
+        ['/tasks', 'tasks', ''],
+        ['/bashes stop 1', 'tasks', 'stop 1'],
+        ['/cost', 'cost', ''],
+        ['/help mcp', 'help', 'mcp'],
+        ['/reload-skills', 'reload-skills', ''],
+        ['/reload-plugins', 'reload-plugins', ''],
+      ] as const) {
+        sendLocalCommand.mockClear();
+        expect(registry.tryIntercept(input, agentId, ctx)).toEqual({
+          handled: true,
+          accepted: true,
+          command: expectedName,
+          execution: 'server',
+        });
+        expect(sendLocalCommand).toHaveBeenCalledWith(expectedName, expectedArgs);
+      }
+
+      // Merged list includes terminal-only entries like /theme, /vim, /ide, /terminal-setup
+      const merged = registry.mergeCommands([], agentId, ctx);
+      for (const termOnly of ['theme', 'vim', 'ide', 'terminal-setup']) {
+        expect(merged.find((c) => c.name === termOnly)).toMatchObject({
+          name: termOnly,
+          availability: 'terminal-only',
+        });
+      }
+    }
   });
 });

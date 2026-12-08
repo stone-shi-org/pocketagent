@@ -44,7 +44,7 @@ function canSetEffort(
 }
 function canSetMode(
   session: StructuredLikeSession,
-): session is StructuredLikeSession & { setMode: (mode: string) => Promise<void> } {
+): session is StructuredLikeSession & { setMode: (mode: string) => Promise<unknown> } {
   return typeof (session as { setMode?: unknown }).setMode === 'function';
 }
 

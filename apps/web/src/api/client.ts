@@ -877,11 +877,25 @@ export function createApiClient(endpoint: HostEndpoint) {
       model?: string;
       /** `null` pins the model's own default; omit to fall back to the cache. */
       effort?: EffortLevel | null;
+      /** PA-184 / PA-233: initial operating/permission mode for supported agents. */
+      mode?: string;
+      /** PA-233: additional working directories for Claude structured sessions. */
+      additionalDirectories?: string[];
     }) =>
       request<SessionInfo>('/api/sessions', {
         method: 'POST',
         body: JSON.stringify(input),
       }),
+
+    /** PA-233: validate a directory for `/add-dir` against workspace roots before restarting. */
+    validateSessionDir: (sessionId: string, dirPath: string) =>
+      request<{ path: string; alreadyAttached: boolean; currentDirs: string[] }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/validate-dir`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ path: dirPath }),
+        },
+      ),
 
     deleteSession: (id: string) =>
       request<SessionInfo>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
