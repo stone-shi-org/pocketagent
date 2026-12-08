@@ -2,7 +2,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { z } from 'zod';
-import { SETTINGS_ENC_KEY_HELP, SETTINGS_ENC_KEY_VAR, SecretKeyError, parseSettingsEncKey } from '@pocketagent/node-kit';
+import {
+  DEFAULT_SESSION_MAX_LIFETIME_HOURS,
+  DEFAULT_SESSION_TTL_HOURS,
+  MAX_SESSION_MAX_LIFETIME_HOURS,
+  SETTINGS_ENC_KEY_HELP,
+  SETTINGS_ENC_KEY_VAR,
+  SecretKeyError,
+  parseSettingsEncKey,
+} from '@pocketagent/node-kit';
 
 /**
  * Four levels up from `dist/src/…`? No — from `dist/`. The Hub has *one*
@@ -26,6 +34,23 @@ const boolish =
     return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
   };
 
+const intish = (defaultValue: number, min: number, max: number) =>
+  z
+    .string()
+    .optional()
+    .transform((v, ctx) => {
+      if (v === undefined || v.trim() === '') return defaultValue;
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < min || n > max) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `expected an integer between ${min} and ${max}, got ${JSON.stringify(v)}`,
+        });
+        return z.NEVER;
+      }
+      return n;
+    });
+
 const RawEnv = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   LOG_LEVEL: z
@@ -35,7 +60,13 @@ const RawEnv = z.object({
   POCKETAGENT_HUB_PORT: z.coerce.number().int().min(1).max(65535).optional(),
   POCKETAGENT_HUB_AUTH_TOKEN: z.string().optional(),
   POCKETAGENT_HUB_DATA_DIR: z.string().optional(),
-  POCKETAGENT_HUB_SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(8760).default(720),
+  POCKETAGENT_HUB_SESSION_TTL_HOURS: intish(DEFAULT_SESSION_TTL_HOURS, 1, 8760),
+  /** PA-223: absolute lifetime cap from session creation in hours; 0 disables the cap. */
+  POCKETAGENT_HUB_SESSION_MAX_LIFETIME_HOURS: intish(
+    DEFAULT_SESSION_MAX_LIFETIME_HOURS,
+    0,
+    MAX_SESSION_MAX_LIFETIME_HOURS,
+  ),
   POCKETAGENT_SETTINGS_ENC_KEY: z.string().optional(),
   POCKETAGENT_ALLOWED_ORIGINS: z.string().optional(),
   POCKETAGENT_COOKIE_SECURE: z.string().optional(),
@@ -55,6 +86,8 @@ export interface HubConfig {
   /** The Hub's own operator credential. Never a backend's master token. */
   readonly authToken: string;
   readonly sessionTtlMs: number;
+  /** PA-223: absolute lifetime cap from session creation in ms (`0` = no cap). */
+  readonly sessionMaxLifetimeMs: number;
   readonly dataDir: string;
   readonly databasePath: string;
   /** Required here, unlike on the backend. See `resolveEncKey`. */
@@ -168,6 +201,7 @@ export function loadHubConfig(env: NodeJS.ProcessEnv = process.env): HubConfig {
     port: e.POCKETAGENT_HUB_PORT ?? 8788,
     authToken,
     sessionTtlMs: e.POCKETAGENT_HUB_SESSION_TTL_HOURS * 3600 * 1000,
+    sessionMaxLifetimeMs: e.POCKETAGENT_HUB_SESSION_MAX_LIFETIME_HOURS * 3600 * 1000,
     dataDir,
     databasePath: path.join(dataDir, 'pocketagent-hub.db'),
     settingsEncKey: resolveEncKey(e.POCKETAGENT_SETTINGS_ENC_KEY),

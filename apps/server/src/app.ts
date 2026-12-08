@@ -19,6 +19,13 @@ import {
 } from '@pocketagent/protocol';
 import type { Config } from './config/index.js';
 import { AuthService, bearerTokenFrom, isOriginAllowed } from './auth/index.js';
+import {
+  DeviceApprovalStore,
+  authCookieOptions,
+  cookieMaxAgeSeconds,
+  hasSetCookieForName,
+} from '@pocketagent/node-kit';
+import { createServerPasskeyService } from './auth/passkeys.js';
 import { HubCredentialStore } from './auth/hub-credentials.js';
 import { McpTokenStore, type McpClientIdentity } from './auth/mcp-tokens.js';
 import { PageWatchTokenStore } from './auth/page-watch-tokens.js';
@@ -167,19 +174,27 @@ export const REDACT_PATHS: readonly string[] = [
  * This list is the static half of the unauthenticated surface and its value is
  * that it is *exhaustive* — `grep PUBLIC_API_PATHS` plus `grep '/api/hooks/'`
  * (the dynamic half, below) must together enumerate everything reachable
- * without a credential this server issued. Two of the four entries do their own
+ * without a credential this server issued. Six of the entries do their own
  * authentication inside the handler instead: `login` and `hub-bind` (PA-63)
- * both take the master token in the body, both rate-limit it, and both run the
- * same in-handler Origin check the gate below would have applied.
+ * take the master token in the body, `passkeys/login/start` and
+ * `passkeys/login/verify` (PA-225) perform WebAuthn challenge-response login,
+ * and `device/start` and `device/poll` (PA-224) initiate and redeem device
+ * approval requests using a 256-bit device secret; all six rate-limit and run
+ * the same in-handler Origin check the gate below would have applied.
  *
  * It stays an **exact-string Set**. That is its safety property: turning it
- * into a prefix set is how `/api/auth/logout` accidentally becomes public.
+ * into a prefix set is how `/api/auth/logout`, `/api/auth/passkeys/register/*`,
+ * or `/api/auth/device/approve` accidentally becomes public.
  */
 const PUBLIC_API_PATHS = new Set([
   '/health',
   '/api/auth/login',
   '/api/auth/me',
   '/api/auth/hub-bind',
+  '/api/auth/passkeys/login/start',
+  '/api/auth/passkeys/login/verify',
+  '/api/auth/device/start',
+  '/api/auth/device/poll',
 ]);
 
 /**
@@ -341,6 +356,15 @@ export interface BuildAppOptions {
   /** Injected in tests to make the poller's reconcile tick fast enough to
       assert against without a real 10s wait. */
   telegramReconcileIntervalMs?: number;
+  /** PA-225: override WebAuthn challenge TTL in tests to verify expiry without waiting. */
+  passkeyChallengeTtlMs?: number;
+  /** PA-224: override device approval TTL/cap/poll cadence in tests. */
+  deviceAuthTtlMs?: number;
+  deviceAuthMaxPending?: number;
+  deviceAuthPollIntervalMs?: number;
+  /** PA-223: override AuthService clock / write-throttle interval in tests. */
+  authClock?: () => number;
+  sessionTouchIntervalMs?: number;
 }
 
 export interface BuiltApp {
@@ -362,12 +386,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // which is what lets a test restart the app against the same data.
   const ownsDb = options.db === undefined;
   const db = options.db ?? openDatabase(config.databasePath);
-  purgeExpiredAuthSessions(db);
 
   // From here on `.env` is no longer consulted for anything in `SETTINGS_FIELDS`
   // — first boot seeds these rows from `config`, every later boot (and every
   // `PATCH /api/settings`) reads/writes only the database.
   config = applyRuntimeSettings(db, config);
+  purgeExpiredAuthSessions(db, (options.authClock ?? Date.now)(), config.sessionMaxLifetimeMs);
 
   const app = Fastify({
     logger: {
@@ -396,7 +420,28 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logController: new LogController({ disableRequestLogging: true }),
   });
 
-  const auth = new AuthService(db, config.authToken, config.sessionTtlMs);
+  const auth = new AuthService(db, config.authToken, () => config.sessionTtlMs, {
+    maxLifetimeMs: () => config.sessionMaxLifetimeMs,
+    ...(options.authClock ? { now: options.authClock } : {}),
+    ...(options.sessionTouchIntervalMs === undefined
+      ? {}
+      : { touchIntervalMs: options.sessionTouchIntervalMs }),
+  });
+  // PA-225: WebAuthn passkeys (`auth_passkeys` + single-use in-memory challenges).
+  const passkeys = createServerPasskeyService(
+    db,
+    options.passkeyChallengeTtlMs === undefined
+      ? undefined
+      : { challengeTtlMs: options.passkeyChallengeTtlMs },
+  );
+  // PA-224: In-memory short-lived device sign-in approval codes (gone on restart).
+  const deviceAuth = new DeviceApprovalStore({
+    ...(options.deviceAuthTtlMs === undefined ? {} : { ttlMs: options.deviceAuthTtlMs }),
+    ...(options.deviceAuthMaxPending === undefined ? {} : { maxPending: options.deviceAuthMaxPending }),
+    ...(options.deviceAuthPollIntervalMs === undefined
+      ? {}
+      : { pollIntervalMs: options.deviceAuthPollIntervalMs }),
+  });
   // PA-63: the second credential class. See `auth/hub-credentials.ts`.
   const hubCredentials = new HubCredentialStore(db);
   // PA-118: the third credential class. See `auth/mcp-tokens.ts`.
@@ -1094,6 +1139,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     config,
     browsers,
     auth,
+    passkeys,
+    deviceAuth,
     hubCredentials,
     sessions,
     admin,
@@ -1287,6 +1334,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ) {
       reply.header('Content-Security-Policy', APP_CSP);
     }
+    // PA-223: re-issue the auth cookie whenever sliding expiry updated the DB
+    // row, so the browser's cookie deadline tracks the database. Skipped when
+    // the route already emitted a Set-Cookie for this cookie (login, logout,
+    // or self-revoke).
+    if (
+      request.authSession?.extended &&
+      !hasSetCookieForName(reply.getHeader('set-cookie'), AUTH_COOKIE_NAME)
+    ) {
+      reply.setCookie(AUTH_COOKIE_NAME, request.authSession.id, {
+        ...authCookieOptions(config.cookieSecure),
+        maxAge: cookieMaxAgeSeconds(request.authSession.expiresAt, auth.now()),
+      });
+    }
     return payload;
   });
 
@@ -1440,7 +1500,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         .send({ error: { code: 'unauthorized', message: 'An MCP client token is required (Authorization: Bearer pam_…).' } });
     }
 
-    if (auth.validateSession(request.cookies[AUTH_COOKIE_NAME])) return;
+    const skipSlide =
+      request.headers.upgrade?.toLowerCase() === 'websocket' || url === '/api/auth/logout';
+    const cookieSession = auth.validateSession(
+      request.cookies[AUTH_COOKIE_NAME],
+      undefined,
+      skipSlide ? { slide: false } : undefined,
+    );
+    if (cookieSession) {
+      request.authSession = cookieSession;
+      return;
+    }
 
     // PA-63: a Hub presents a long-lived bearer credential instead of a cookie,
     // and this is the *only* place that has to know it exists — which is the

@@ -75,6 +75,27 @@ export interface AuthSessionRow {
 }
 
 /**
+ * PA-225: WebAuthn passkeys registered for browser login.
+ *
+ * Stores public keys and metadata only (nothing secret, so no `secret-box` is
+ * needed). Every lookup reads fresh from SQLite with no in-memory cache so
+ * deleting a passkey takes effect on its very next login.
+ */
+export interface AuthPasskeyRow {
+  id: string;
+  credential_id: string;
+  rp_id: string;
+  public_key: Buffer;
+  counter: number;
+  transports_json: string;
+  device_type: string;
+  backed_up: number;
+  label: string;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+/**
  * The `hub_credentials` table (PA-63).
  *
  * Note what is absent: any form of the token that could be presented back to
@@ -988,6 +1009,31 @@ export const PAGE_WATCH_DDL = `
     added_at    INTEGER NOT NULL,
     PRIMARY KEY (watch_id, tab_id)
   );
+`;
+
+/**
+ * PA-225: WebAuthn passkeys for browser login (`auth_passkeys`).
+ *
+ * A named constant because it is run twice — as an appended migration and as
+ * the idempotent positional-migration repair in `openDatabase` — matching
+ * `MCP_SERVER_DDL` and `PAGE_WATCH_DDL`. Public keys only; nothing secret.
+ */
+export const AUTH_PASSKEYS_DDL = `
+  CREATE TABLE IF NOT EXISTS auth_passkeys (
+    id              TEXT PRIMARY KEY,
+    credential_id   TEXT NOT NULL UNIQUE,
+    rp_id           TEXT NOT NULL,
+    public_key      BLOB NOT NULL,
+    counter         INTEGER NOT NULL DEFAULT 0,
+    transports_json TEXT NOT NULL DEFAULT '[]',
+    device_type     TEXT NOT NULL DEFAULT 'singleDevice',
+    backed_up       INTEGER NOT NULL DEFAULT 0,
+    label           TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    last_used_at    INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_auth_passkeys_rp_id ON auth_passkeys (rp_id);
+  CREATE INDEX IF NOT EXISTS idx_auth_passkeys_created_at ON auth_passkeys (created_at);
 `;
 
 const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
@@ -2367,6 +2413,10 @@ export const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (kind, id)
   );
   `,
+  // PA-225: WebAuthn passkeys (public keys + counter + transports + label).
+  `
+  ${AUTH_PASSKEYS_DDL}
+  `,
 ];
 
 /**
@@ -3238,6 +3288,8 @@ export function openDatabase(databasePath: string): Db {
   if (seenQuestionCols.size > 0 && !seenQuestionCols.has('updated_at')) {
     db.exec('ALTER TABLE page_watch_seen_questions ADD COLUMN updated_at INTEGER');
   }
+  // PA-225, same positional-migration hazard: ensure `auth_passkeys` exists.
+  db.exec(AUTH_PASSKEYS_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;
@@ -3268,7 +3320,12 @@ export function markStaleSessionsInterrupted(
   return result.changes;
 }
 
-export function purgeExpiredAuthSessions(db: Db, now = Date.now()): number {
+export function purgeExpiredAuthSessions(db: Db, now = Date.now(), maxLifetimeMs = 0): number {
+  if (maxLifetimeMs > 0) {
+    return db
+      .prepare('DELETE FROM auth_sessions WHERE expires_at <= ? OR created_at <= ?')
+      .run(now, now - maxLifetimeMs).changes;
+  }
   return db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(now).changes;
 }
 

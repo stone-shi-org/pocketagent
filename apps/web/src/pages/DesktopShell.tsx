@@ -35,6 +35,7 @@ import {
 } from '../components/PortalContextMenu.js';
 import { HostSheet } from '../components/HostSheet.js';
 import { AddHostDialog } from '../components/AddHostDialog.js';
+import { ApproveDeviceDialog } from '../components/ApproveDeviceDialog.js';
 import { BindHostDialog } from '../components/BindHostDialog.js';
 import { EditHostDialog } from '../components/EditHostDialog.js';
 import {
@@ -336,6 +337,7 @@ export function DesktopShell({
   const [showShell, setShowShell] = useState<string | null>(null);
   const [showHostSheet, setShowHostSheet] = useState(false);
   const [showAddHost, setShowAddHost] = useState(false);
+  const [showApproveDevice, setShowApproveDevice] = useState(false);
   const [bindHostId, setBindHostId] = useState<string | null>(null);
   const [editHostId, setEditHostId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<string[]>(loadCollapsedHosts);
@@ -1394,6 +1396,10 @@ export function DesktopShell({
                 hubView
                   ? {
                       refresh: () => directory.refresh(),
+                      'approve-device': () => {
+                        setDrawerOpen(false);
+                        setShowApproveDevice(true);
+                      },
                       'hub-overview': openHub,
                       'hub-add-host': () => setShowAddHost(true),
                       'hub-templates': () => onNavigate({ name: 'hub-templates' }, { hostId: null }),
@@ -1405,6 +1411,10 @@ export function DesktopShell({
                       refresh: () => {
                         void fleet.refreshAll();
                         directory.refresh();
+                      },
+                      'approve-device': () => {
+                        setDrawerOpen(false);
+                        setShowApproveDevice(true);
                       },
                       shell: () => {
                         setDrawerOpen(false);
@@ -2025,6 +2035,14 @@ export function DesktopShell({
 
       {showAddHost && (
         <AddHostDialog directory={directory} onClose={() => setShowAddHost(false)} />
+      )}
+
+      {showApproveDevice && (
+        <ApproveDeviceDialog
+          onApiError={onApiError}
+          scope={directory.source === 'hub' ? 'hub' : 'server'}
+          onClose={() => setShowApproveDevice(false)}
+        />
       )}
 
       {bindHostId !== null && (

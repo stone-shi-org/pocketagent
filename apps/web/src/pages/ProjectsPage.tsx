@@ -22,6 +22,7 @@ import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { HostGroup } from '../components/HostGroup.js';
 import { HostSheet } from '../components/HostSheet.js';
 import { AddHostDialog } from '../components/AddHostDialog.js';
+import { ApproveDeviceDialog } from '../components/ApproveDeviceDialog.js';
 import { BindHostDialog } from '../components/BindHostDialog.js';
 import { EditHostDialog } from '../components/EditHostDialog.js';
 import { findHostByManageId } from '../hosts/host-status.js';
@@ -131,6 +132,7 @@ export function ProjectsPage({
   const [showShell, setShowShell] = useState<string | null>(null);
   const [showHostSheet, setShowHostSheet] = useState(false);
   const [showAddHost, setShowAddHost] = useState(false);
+  const [showApproveDevice, setShowApproveDevice] = useState(false);
   const [bindHostId, setBindHostId] = useState<string | null>(null);
   const [editHostId, setEditHostId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<string[]>(loadCollapsedHosts);
@@ -223,6 +225,7 @@ export function ProjectsPage({
                 void fleet.refreshAll();
                 directory.refresh();
               },
+              'approve-device': () => setShowApproveDevice(true),
               shell: () => setShowShell(here),
               hidden: () => setShowHidden(here),
               running: () => setShowRunning(here),
@@ -498,6 +501,14 @@ export function ProjectsPage({
             }}
           />
         </HostProvider>
+      )}
+
+      {showApproveDevice && (
+        <ApproveDeviceDialog
+          onApiError={onApiError}
+          scope={directory.source === 'hub' ? 'hub' : 'server'}
+          onClose={() => setShowApproveDevice(false)}
+        />
       )}
     </div>
   );

@@ -3,7 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { FastifyInstance } from 'fastify';
-import type { MdnsTransport } from '@pocketagent/node-kit';
+import { DEFAULT_SESSION_MAX_LIFETIME_HOURS, type MdnsTransport } from '@pocketagent/node-kit';
 import { buildHubApp, type HubContext } from '../src/app.js';
 import type { HubConfig } from '../src/config.js';
 import { openHubDatabase } from '../src/db.js';
@@ -25,6 +25,7 @@ export function makeHubConfig(overrides: Partial<HubConfig> = {}): HubConfig {
     port: 0,
     authToken: HUB_TOKEN,
     sessionTtlMs: 3600_000,
+    sessionMaxLifetimeMs: DEFAULT_SESSION_MAX_LIFETIME_HOURS * 3600 * 1000,
     dataDir: '/tmp/pa-hub-test',
     databasePath: ':memory:',
     settingsEncKey: testEncKey(),
@@ -66,6 +67,13 @@ export async function createTestHub(
     mdnsTransport?: () => Promise<MdnsTransport>;
     discoveryRefreshWaitMs?: number;
     notesSearchTimeoutMs?: number;
+    passkeyChallengeTtlMs?: number;
+    deviceAuthTtlMs?: number;
+    deviceAuthMaxPending?: number;
+    deviceAuthPollIntervalMs?: number;
+    authClock?: () => number;
+    sessionTouchIntervalMs?: number;
+    loggerStream?: NodeJS.WritableStream;
   } = {},
 ): Promise<TestHub> {
   const config = makeHubConfig(options.config ?? {});
@@ -81,6 +89,21 @@ export async function createTestHub(
     ...(options.notesSearchTimeoutMs === undefined
       ? {}
       : { notesSearchTimeoutMs: options.notesSearchTimeoutMs }),
+    ...(options.passkeyChallengeTtlMs === undefined
+      ? {}
+      : { passkeyChallengeTtlMs: options.passkeyChallengeTtlMs }),
+    ...(options.deviceAuthTtlMs === undefined ? {} : { deviceAuthTtlMs: options.deviceAuthTtlMs }),
+    ...(options.deviceAuthMaxPending === undefined
+      ? {}
+      : { deviceAuthMaxPending: options.deviceAuthMaxPending }),
+    ...(options.deviceAuthPollIntervalMs === undefined
+      ? {}
+      : { deviceAuthPollIntervalMs: options.deviceAuthPollIntervalMs }),
+    ...(options.authClock ? { authClock: options.authClock } : {}),
+    ...(options.sessionTouchIntervalMs === undefined
+      ? {}
+      : { sessionTouchIntervalMs: options.sessionTouchIntervalMs }),
+    ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}),
     serveStatic: false,
     // Off by default: a suite that wants health behaviour starts it itself,
     // and the rest should not have background probes racing their assertions.

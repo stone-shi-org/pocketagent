@@ -42,6 +42,18 @@ const ALLOWED = new Map<string, string>([
     'components/PushToggle.tsx',
     'PA-73: reads /api/push/status on the origin that served this bundle (Hub or standalone server). Push subscriptions and service workers belong to the origin, never to an individual host.',
   ],
+  [
+    'components/PasskeysSection.tsx',
+    'PA-225: manages /api/auth/passkeys on the origin that served this bundle (Hub or standalone server). WebAuthn passkeys are bound to the origin hostname (RP ID), never proxied to individual hosts behind a Hub.',
+  ],
+  [
+    'components/ApproveDevicePanel.tsx',
+    'PA-224: looks up, approves, or denies /api/auth/device/* requests on the origin that served this bundle (Hub or standalone server). Device sign-in approval belongs to the login origin and is never proxied to individual hosts behind a Hub.',
+  ],
+  [
+    'components/AuthSessionsSection.tsx',
+    'PA-224: lists and revokes /api/auth/sessions on the origin that served this bundle (Hub or standalone server). Browser login sessions belong to the login origin and are never proxied to individual hosts behind a Hub.',
+  ],
 ]);
 
 const ROOT = new URL('..', import.meta.url).pathname;

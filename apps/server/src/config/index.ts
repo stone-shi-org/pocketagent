@@ -4,6 +4,11 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import {
+  DEFAULT_SESSION_MAX_LIFETIME_HOURS,
+  DEFAULT_SESSION_TTL_HOURS,
+  MAX_SESSION_MAX_LIFETIME_HOURS,
+} from '@pocketagent/node-kit';
 import { parseSettingsEncKey } from '../crypto/secret-box.js';
 import { isValidChromeExtensionId } from '../security-headers.js';
 
@@ -60,7 +65,13 @@ const RawEnv = z.object({
   /** Seconds of no PTY output AND no attached client before auto-kill. 0 disables. */
   SESSION_IDLE_TIMEOUT: intish(0, 0, 30 * 24 * 3600),
 
-  POCKETAGENT_SESSION_TTL_HOURS: intish(720, 1, 8760),
+  POCKETAGENT_SESSION_TTL_HOURS: intish(DEFAULT_SESSION_TTL_HOURS, 1, 8760),
+  /** PA-223: absolute lifetime cap from session creation in hours; 0 disables the cap. */
+  POCKETAGENT_SESSION_MAX_LIFETIME_HOURS: intish(
+    DEFAULT_SESSION_MAX_LIFETIME_HOURS,
+    0,
+    MAX_SESSION_MAX_LIFETIME_HOURS,
+  ),
   POCKETAGENT_COOKIE_SECURE: z.string().optional(),
   POCKETAGENT_TRUST_PROXY: boolish(false),
 
@@ -219,6 +230,8 @@ export interface Config {
   outputBufferBytes: number;
   sessionIdleTimeoutSeconds: number;
   sessionTtlMs: number;
+  /** PA-223: absolute lifetime cap from session creation in ms (`0` = no cap). */
+  sessionMaxLifetimeMs: number;
   cookieSecure: boolean;
   trustProxy: boolean;
   /**
@@ -781,6 +794,7 @@ export function loadConfig(
     outputBufferBytes: e.OUTPUT_BUFFER_BYTES,
     sessionIdleTimeoutSeconds: e.SESSION_IDLE_TIMEOUT,
     sessionTtlMs: e.POCKETAGENT_SESSION_TTL_HOURS * 3600 * 1000,
+    sessionMaxLifetimeMs: e.POCKETAGENT_SESSION_MAX_LIFETIME_HOURS * 3600 * 1000,
     cookieSecure:
       e.POCKETAGENT_COOKIE_SECURE === undefined || e.POCKETAGENT_COOKIE_SECURE.trim() === ''
         ? isProduction

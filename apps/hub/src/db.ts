@@ -108,6 +108,27 @@ export interface HubSessionRow {
 }
 
 /**
+ * PA-225: WebAuthn passkeys registered for the Hub's own login (`hub_passkeys`).
+ *
+ * Separate table in the Hub's own database so backend passkeys are never shared
+ * with or usable through the Hub. Public keys and metadata only — nothing
+ * secret, so no `secret-box` is needed.
+ */
+export interface HubPasskeyRow {
+  id: string;
+  credential_id: string;
+  rp_id: string;
+  public_key: Buffer;
+  counter: number;
+  transports_json: string;
+  device_type: string;
+  backed_up: number;
+  label: string;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+/**
  * Append-only, applied positionally against a `schema_version` row — the same
  * mechanism `apps/server/src/db/index.ts` uses, deliberately re-implemented
  * rather than shared.
@@ -309,6 +330,26 @@ export const HUB_MIGRATIONS: readonly string[] = [
     updated_at         INTEGER NOT NULL
   );
   `,
+  // 7 — PA-225. WebAuthn passkeys for the Hub's own login. Public keys and
+  // metadata only (no secrets, so no secret-box). Behind a Hub the RP ID is the
+  // Hub's hostname, and backend passkeys are never usable or proxied here.
+  `
+  CREATE TABLE IF NOT EXISTS hub_passkeys (
+    id              TEXT PRIMARY KEY,
+    credential_id   TEXT NOT NULL UNIQUE,
+    rp_id           TEXT NOT NULL,
+    public_key      BLOB NOT NULL,
+    counter         INTEGER NOT NULL DEFAULT 0,
+    transports_json TEXT NOT NULL DEFAULT '[]',
+    device_type     TEXT NOT NULL DEFAULT 'singleDevice',
+    backed_up       INTEGER NOT NULL DEFAULT 0,
+    label           TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    last_used_at    INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_hub_passkeys_rp_id ON hub_passkeys (rp_id);
+  CREATE INDEX IF NOT EXISTS idx_hub_passkeys_created_at ON hub_passkeys (created_at);
+  `,
 ];
 
 export function openHubDatabase(databasePath: string): HubDb {
@@ -335,6 +376,13 @@ export function openHubDatabase(databasePath: string): HubDb {
   return db;
 }
 
-export function purgeExpiredHubSessions(db: HubDb, now = Date.now()): void {
+export function purgeExpiredHubSessions(db: HubDb, now = Date.now(), maxLifetimeMs = 0): void {
+  if (maxLifetimeMs > 0) {
+    db.prepare('DELETE FROM hub_sessions WHERE expires_at <= ? OR created_at <= ?').run(
+      now,
+      now - maxLifetimeMs,
+    );
+    return;
+  }
   db.prepare('DELETE FROM hub_sessions WHERE expires_at <= ?').run(now);
 }

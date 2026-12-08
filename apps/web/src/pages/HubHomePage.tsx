@@ -1,5 +1,6 @@
 import { Suspense, useCallback, useState } from 'react';
 import { AddHostDialog } from '../components/AddHostDialog.js';
+import { ApproveDeviceDialog } from '../components/ApproveDeviceDialog.js';
 import { HostSheet } from '../components/HostSheet.js';
 import { Icon } from '../components/Icon.js';
 import { PushToggle } from '../components/PushToggle.js';
@@ -45,6 +46,7 @@ export function HubHomePage({
   const [layoutMode, setLayoutMode] = useLayoutMode();
   const [showSheet, setShowSheet] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
+  const [showApproveDevice, setShowApproveDevice] = useState(false);
   const [bindId, setBindId] = useState<string | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
   const hosts = directory.hosts;
@@ -98,6 +100,7 @@ export function HubHomePage({
               },
               {
                 refresh: () => directory.refresh(),
+                'approve-device': () => setShowApproveDevice(true),
                 // No 'hub-overview': this page *is* the overview, and an item
                 // with no handler is not rendered.
                 'hub-add-host': () => setShowAdd(true),
@@ -143,6 +146,13 @@ export function HubHomePage({
         />
       )}
       {showAdd && <AddHostDialog directory={directory} onClose={() => setShowAdd(false)} />}
+      {showApproveDevice && (
+        <ApproveDeviceDialog
+          onApiError={onApiError}
+          scope="hub"
+          onClose={() => setShowApproveDevice(false)}
+        />
+      )}
       {bindId !== null && (
         <BindHostDialog
           directory={directory}

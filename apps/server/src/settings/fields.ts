@@ -94,6 +94,7 @@ export const SETTINGS_FIELDS: readonly SettingsField[] = [
   num('outputBufferBytes', 'output_buffer_bytes', true),
   num('sessionIdleTimeoutSeconds', 'session_idle_timeout_seconds', true),
   num('sessionTtlMs', 'session_ttl_ms', true),
+  num('sessionMaxLifetimeMs', 'session_max_lifetime_ms', true),
   bool('cookieSecure', 'cookie_secure', true),
   bool('trustProxy', 'trust_proxy', false),
   nullableStr('codeServerBaseUrl', 'code_server_url', true),

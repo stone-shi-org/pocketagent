@@ -158,7 +158,8 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_ALLOWED_ORIGINS` | same-origin | Comma-separated allowed HTTP origins for CORS/CSRF checks. |
 | `POCKETAGENT_TRUST_PROXY` | `false` | Enable to trust `X-Forwarded-For` from reverse proxies. |
 | `POCKETAGENT_COOKIE_SECURE` | auto (`true` in prod) | Flag for `Secure` cookie attribute. Set to `false` if serving over plain HTTP on private VPN. |
-| `POCKETAGENT_SESSION_TTL_HOURS` | `720` | Browser session lifetime in hours (default 30 days). |
+| `POCKETAGENT_SESSION_TTL_HOURS` | `720` | Browser session idle timeout in hours (default 30 days). Active sessions slide forward on use (PA-223). |
+| `POCKETAGENT_SESSION_MAX_LIFETIME_HOURS` | `8760` | Absolute browser session lifetime cap from login in hours (default 1 year; `0` disables the cap, PA-223). |
 | `MAX_SESSIONS` | `10` | Maximum concurrent active terminal sessions. |
 | `OUTPUT_BUFFER_BYTES` | `16777216` | Size of in-memory terminal replay buffer per session (default 16MB). |
 | `SESSION_IDLE_TIMEOUT` | `0` | Seconds of inactivity before auto-killing session (`0` disables). |
@@ -192,7 +193,8 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_HUB_HOST` | `127.0.0.1` | Bind address for Hub gateway. |
 | `POCKETAGENT_HUB_PORT` | `8788` | Port for Hub gateway. |
 | `POCKETAGENT_HUB_DATA_DIR` | `<checkout>/data/hub` | Directory for `pocketagent-hub.db` (host registry and template definitions). |
-| `POCKETAGENT_HUB_SESSION_TTL_HOURS`| `720` | Lifetime in hours for Hub session cookies. |
+| `POCKETAGENT_HUB_SESSION_TTL_HOURS`| `720` | Idle timeout in hours for Hub browser session cookies (default 30 days; sliding on use, PA-223). |
+| `POCKETAGENT_HUB_SESSION_MAX_LIFETIME_HOURS`| `8760` | Absolute lifetime cap in hours for Hub browser sessions from login (default 1 year; `0` disables the cap, PA-223). |
 | `POCKETAGENT_HUB_LATEST_RELEASE` | unset | Pinned latest release string for fleet version drift detection. |
 | `POCKETAGENT_HUB_PUSH_CONTACT` | `mailto:pocketagent@localhost` | VAPID contact claim for Hub-managed Web Push relay. |
 | `POCKETAGENT_ALLOWED_ORIGINS` | same-origin | Allowed origins for Hub access. |

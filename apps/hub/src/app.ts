@@ -6,9 +6,19 @@ import Fastify, { LogController, type FastifyInstance, type FastifyReply, type F
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
-import { bearerTokenFrom, isOriginAllowed, type MdnsTransport } from '@pocketagent/node-kit';
+import {
+  DeviceApprovalStore,
+  authCookieOptions,
+  bearerTokenFrom,
+  cookieMaxAgeSeconds,
+  hasSetCookieForName,
+  isOriginAllowed,
+  type MdnsTransport,
+  type PasskeyService,
+} from '@pocketagent/node-kit';
 import { MCP_SERVER_PATH, SERVER_PROTOCOL_RANGE, type HealthResponse } from '@pocketagent/protocol';
-import { HubAuthService, HUB_AUTH_COOKIE_NAME } from './auth.js';
+import { HubAuthService, HUB_AUTH_COOKIE_NAME, type HubSession } from './auth.js';
+import { createHubPasskeyService } from './passkeys.js';
 import type { HubConfig } from './config.js';
 import { openHubDatabase, purgeExpiredHubSessions, type HubDb } from './db.js';
 import { HealthPoller } from './registry/health.js';
@@ -61,23 +71,39 @@ export const REDACT_PATHS: readonly string[] = [
  * The Hub's unauthenticated surface, and it is deliberately smaller than the
  * backend's.
  *
- * Three entries, not four: there is no `hub-bind` here, because binding is
- * something the *operator* does from inside an authenticated session, not
- * something an unauthenticated caller presents a token for. Like the
- * backend's, this stays an exact-string `Set` — turning it into a prefix set
- * is how `/api/auth/logout` accidentally becomes public.
+ * Seven entries: `/health`, `/api/auth/login`, `/api/auth/me`, PA-225's
+ * `/api/auth/passkeys/login/start` and `/api/auth/passkeys/login/verify`, and
+ * PA-224's `/api/auth/device/start` and `/api/auth/device/poll` (all four
+ * login endpoints rate-limited and Origin-checked in-handler like `login`).
+ * There is no `hub-bind` here, because binding is something the *operator* does
+ * from inside an authenticated session. Like the backend's, this stays an
+ * exact-string `Set` — turning it into a prefix set is how `/api/auth/logout`,
+ * `/api/auth/passkeys/register/*`, or `/api/auth/device/approve` accidentally
+ * becomes public.
  *
  * Note what is absent and must stay absent: nothing under `/h/`. A proxied
  * request always requires a Hub session, including `/h/<id>/health`, so the
  * Hub never becomes an unauthenticated reachability scanner for whoever can
  * reach the port.
  */
-const PUBLIC_API_PATHS = new Set(['/health', '/api/auth/login', '/api/auth/me']);
+const PUBLIC_API_PATHS = new Set([
+  '/health',
+  '/api/auth/login',
+  '/api/auth/me',
+  '/api/auth/passkeys/login/start',
+  '/api/auth/passkeys/login/verify',
+  '/api/auth/device/start',
+  '/api/auth/device/poll',
+]);
 
 export interface HubContext {
   readonly config: HubConfig;
   readonly db: HubDb;
   readonly auth: HubAuthService;
+  /** PA-225: WebAuthn passkeys for the Hub's own login (`hub_passkeys`). */
+  readonly passkeys: PasskeyService;
+  /** PA-224: In-memory short-lived device sign-in approval codes for the Hub's own login. */
+  readonly deviceAuth: DeviceApprovalStore;
   readonly registry: HostRegistry;
   readonly health: HealthPoller;
   readonly sockets: SocketRegistry;
@@ -108,6 +134,15 @@ declare module 'fastify' {
   interface FastifyInstance {
     hub: HubContext;
   }
+
+  interface FastifyRequest {
+    /**
+     * PA-223: set by the Hub auth gate (and `GET /api/auth/me`) when a valid
+     * browser cookie session authenticated this request. Read by `onSend` and
+     * `proxyHttp` to re-issue `Set-Cookie` when sliding expiry updated the DB.
+     */
+    hubSession?: HubSession;
+  }
 }
 
 export interface BuildHubOptions {
@@ -134,6 +169,17 @@ export interface BuildHubOptions {
   readonly discoveryRefreshWaitMs?: number;
   /** PA-196: override for the per-host Notes search short timeout (default 5s). */
   readonly notesSearchTimeoutMs?: number;
+  /** PA-225: override WebAuthn challenge TTL in tests. */
+  readonly passkeyChallengeTtlMs?: number;
+  /** PA-224: override device approval TTL/cap/poll cadence in tests. */
+  readonly deviceAuthTtlMs?: number;
+  readonly deviceAuthMaxPending?: number;
+  readonly deviceAuthPollIntervalMs?: number;
+  /** PA-223: override HubAuthService clock / write-throttle interval in tests. */
+  readonly authClock?: () => number;
+  readonly sessionTouchIntervalMs?: number;
+  /** Injected in tests to capture audit log lines through the real redactor. */
+  readonly loggerStream?: NodeJS.WritableStream;
 }
 
 export interface BuiltHub {
@@ -145,15 +191,19 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const { config } = options;
   const ownsDb = options.db === undefined;
   const db = options.db ?? openHubDatabase(config.databasePath);
-  purgeExpiredHubSessions(db);
+  purgeExpiredHubSessions(db, (options.authClock ?? Date.now)(), config.sessionMaxLifetimeMs);
 
   const app = Fastify({
     logger: {
-      level: config.logLevel,
+      level: options.loggerStream ? 'info' : config.logLevel,
       redact: { paths: [...REDACT_PATHS], censor: '[redacted]' },
-      transport: config.isProduction
-        ? undefined
-        : { target: 'pino/file', options: { destination: 1 } },
+      ...(options.loggerStream
+        ? { stream: options.loggerStream }
+        : {
+            transport: config.isProduction
+              ? undefined
+              : { target: 'pino/file', options: { destination: 1 } },
+          }),
     },
     trustProxy: config.trustProxy,
     bodyLimit: 1024 * 1024,
@@ -167,7 +217,26 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const registry = new HostRegistry(db, config.settingsEncKey);
   const sockets = new SocketRegistry();
   const health = new HealthPoller({ registry, fetchImpl, log: app.log });
-  const auth = new HubAuthService(db, config.authToken, config.sessionTtlMs);
+  const auth = new HubAuthService(db, config.authToken, config.sessionTtlMs, {
+    maxLifetimeMs: config.sessionMaxLifetimeMs,
+    ...(options.authClock ? { now: options.authClock } : {}),
+    ...(options.sessionTouchIntervalMs === undefined
+      ? {}
+      : { touchIntervalMs: options.sessionTouchIntervalMs }),
+  });
+  const passkeys = createHubPasskeyService(
+    db,
+    options.passkeyChallengeTtlMs === undefined
+      ? undefined
+      : { challengeTtlMs: options.passkeyChallengeTtlMs },
+  );
+  const deviceAuth = new DeviceApprovalStore({
+    ...(options.deviceAuthTtlMs === undefined ? {} : { ttlMs: options.deviceAuthTtlMs }),
+    ...(options.deviceAuthMaxPending === undefined ? {} : { maxPending: options.deviceAuthMaxPending }),
+    ...(options.deviceAuthPollIntervalMs === undefined
+      ? {}
+      : { pollIntervalMs: options.deviceAuthPollIntervalMs }),
+  });
   const templates = new TemplateStore(db);
   const provisioner = new Provisioner({ registry, store: templates, fetchImpl, log: app.log });
   const push = new HubPushService(db, app.log);
@@ -234,6 +303,8 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     config,
     db,
     auth,
+    passkeys,
+    deviceAuth,
     registry,
     health,
     sockets,
@@ -260,7 +331,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   // ---- Security headers -----------------------------------------------------
   // Identical to the backend's, because the Hub serves the identical bundle:
   // the same xterm inline styles, the same `ws:`/`wss:` connect-src.
-  app.addHook('onSend', async (_request, reply, payload) => {
+  app.addHook('onSend', async (request, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'no-referrer');
@@ -278,6 +349,17 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
         "form-action 'none'",
       ].join('; '),
     );
+    // PA-223: re-issue the Hub auth cookie whenever sliding expiry updated the
+    // DB row, so the browser's cookie deadline moves with `hub_sessions`.
+    if (
+      request.hubSession?.extended &&
+      !hasSetCookieForName(reply.getHeader('set-cookie'), HUB_AUTH_COOKIE_NAME)
+    ) {
+      reply.setCookie(HUB_AUTH_COOKIE_NAME, request.hubSession.id, {
+        ...authCookieOptions(config.cookieSecure),
+        maxAge: cookieMaxAgeSeconds(request.hubSession.expiresAt, auth.now()),
+      });
+    }
     return payload;
   });
 
@@ -329,7 +411,16 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       }
     }
 
-    if (auth.validateSession(request.cookies[HUB_AUTH_COOKIE_NAME])) return;
+    const skipSlide = url === '/api/auth/logout';
+    const session = auth.validateSession(
+      request.cookies[HUB_AUTH_COOKIE_NAME],
+      undefined,
+      skipSlide ? { slide: false } : undefined,
+    );
+    if (session) {
+      request.hubSession = session;
+      return;
+    }
 
     return reply
       .code(401)
@@ -417,6 +508,12 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
           },
         });
       }
+      const setCookieHeader = request.hubSession?.extended
+        ? app.serializeCookie(HUB_AUTH_COOKIE_NAME, request.hubSession.id, {
+            ...authCookieOptions(config.cookieSecure),
+            maxAge: cookieMaxAgeSeconds(request.hubSession.expiresAt, auth.now()),
+          })
+        : undefined;
       await proxyHttp(request, reply, {
         baseUrl: resolved.row.base_url,
         credential: resolved.credential,
@@ -426,6 +523,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
         // there is the backend's own path unchanged — which is right: that is
         // exactly how the unmodified single-host bundle addresses it.
         basePath: target.hostId === null ? '' : `/h/${target.hostId}`,
+        ...(setCookieHeader === undefined ? {} : { setCookieHeader }),
       });
     };
 
@@ -454,7 +552,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     // upgrade carries a cookie like any other request, so there is no reason
     // for it to be checked differently — and every reason for it not to be.
     const cookies = app.parseCookie(request.headers.cookie ?? '');
-    if (!auth.validateSession(cookies[HUB_AUTH_COOKIE_NAME])) {
+    if (!auth.validateSession(cookies[HUB_AUTH_COOKIE_NAME], undefined, { slide: false })) {
       return refuseUpgrade(socket, 401, 'Unauthorized');
     }
     if (!isOriginAllowed(request.headers.origin, config.allowedOrigins, request.headers.host)) {

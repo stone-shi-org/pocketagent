@@ -74,18 +74,23 @@ export function writeSettingsField(db: Db, config: Config, field: SettingsField,
 export function dtoKeyFor(field: SettingsField): string {
   if (field.key === 'codeServerBaseUrl') return 'codeServerUrl';
   if (field.key === 'sessionTtlMs') return 'sessionTtlHours';
+  if (field.key === 'sessionMaxLifetimeMs') return 'sessionMaxLifetimeHours';
   return field.key;
 }
 
 export function toDtoValue(field: SettingsField, configValue: unknown): unknown {
-  if (field.key === 'sessionTtlMs') return Math.round((configValue as number) / 3_600_000);
+  if (field.key === 'sessionTtlMs' || field.key === 'sessionMaxLifetimeMs') {
+    return Math.round((configValue as number) / 3_600_000);
+  }
   if (field.key === 'hostTags') return Array.isArray(configValue) ? [...(configValue as string[])] : [];
   if (typeof configValue === 'number' || typeof configValue === 'boolean') return configValue;
   return field.serialize(configValue as never);
 }
 
 export function fromDtoValue(field: SettingsField, dtoValue: unknown): unknown {
-  if (field.key === 'sessionTtlMs') return Math.round((dtoValue as number) * 3_600_000);
+  if (field.key === 'sessionTtlMs' || field.key === 'sessionMaxLifetimeMs') {
+    return Math.round((dtoValue as number) * 3_600_000);
+  }
   if (field.key === 'hostTags') {
     return Array.isArray(dtoValue)
       ? field.parse(JSON.stringify(dtoValue))

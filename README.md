@@ -146,7 +146,8 @@ running keeps running.
 | `POCKETAGENT_WORKSPACE_ROOTS` | — | Optional. Seeds project folders on a fresh database only. |
 | `POCKETAGENT_DATA_DIR` | `<checkout>/data` | Where the database and the Pocket Agent scratch/skills directories live. Refused if it resolves inside a project folder. See [The data root](#the-data-root). |
 | `POCKETAGENT_AGENT_INSTALL_PREFIX` | `~/.npm-global` | Where an npm-method install would land. No current agent uses it: **Set up agents** uses each vendor's official installer and location. It is searched *last*, and copies left there by older versions are listed in Settings. See [Installing agents](#installing-agents). |
-| `POCKETAGENT_SESSION_TTL_HOURS` | `720` | How long a browser stays signed in. |
+| `POCKETAGENT_SESSION_TTL_HOURS` | `720` | Idle timeout (hours) for browser login sessions; active sessions slide forward on use (PA-223). |
+| `POCKETAGENT_SESSION_MAX_LIFETIME_HOURS` | `8760` | Absolute cap (hours) from login even while active (`0` = no cap, PA-223). |
 | `POCKETAGENT_COOKIE_SECURE` | auto | `Secure` cookie flag; defaults to on when `NODE_ENV=production`. |
 | `POCKETAGENT_ALLOWED_ORIGINS` | same-origin | Comma-separated Origin allowlist. |
 | `POCKETAGENT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` (only behind your own proxy). |
@@ -571,7 +572,8 @@ and a Hub with nothing registered has nothing to show.
 | `POCKETAGENT_HUB_HOST` | `127.0.0.1` | Bind address. Non-loopback logs a warning — this process reaches every bound backend. |
 | `POCKETAGENT_HUB_PORT` | `8788` | |
 | `POCKETAGENT_HUB_DATA_DIR` | `<checkout>/data/hub` | The registry database. Its own variable, not `POCKETAGENT_DATA_DIR`. |
-| `POCKETAGENT_HUB_SESSION_TTL_HOURS` | `720` | How long a Hub login lasts. |
+| `POCKETAGENT_HUB_SESSION_TTL_HOURS` | `720` | Idle timeout (hours) for Hub login sessions; active sessions slide forward on use (PA-223). |
+| `POCKETAGENT_HUB_SESSION_MAX_LIFETIME_HOURS` | `8760` | Absolute cap (hours) from Hub login even while active (`0` = no cap, PA-223). |
 | `POCKETAGENT_HUB_LATEST_RELEASE` | unset | Newest release to compare hosts against, for the drift badge. Unset infers it from the hosts in the list. |
 | `POCKETAGENT_HUB_PUSH_CONTACT` | `mailto:pocketagent@localhost` | VAPID contact claim for Hub-managed Web Push relay (PA-73). |
 | `POCKETAGENT_HUB_MDNS` | `true` | Listen for backends advertising over mDNS and list them on the Hub page (PA-110). See [Finding backends on your network](#finding-backends-on-your-network). |

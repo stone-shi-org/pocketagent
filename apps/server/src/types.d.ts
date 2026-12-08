@@ -1,6 +1,7 @@
 import type { Config } from './config/index.js';
 import type { BrowserService } from './browser/service.js';
-import type { AuthService } from './auth/index.js';
+import type { AuthService, AuthSession } from './auth/index.js';
+import type { DeviceApprovalStore, PasskeyService } from '@pocketagent/node-kit';
 import type { HubCredentialIdentity, HubCredentialStore } from './auth/hub-credentials.js';
 import type { SessionManager } from './sessions/manager.js';
 import type { WorkspaceRegistry } from './workspaces/index.js';
@@ -57,6 +58,11 @@ import type { NotesCalendarService } from './notes/calendar.js';
 export interface PocketContext {
   config: Config;
   auth: AuthService;
+  /** PA-225: WebAuthn passkeys for browser login (public keys in `auth_passkeys`,
+      single-use challenges in memory). */
+  passkeys: PasskeyService;
+  /** PA-224: In-memory short-lived device sign-in approval codes (gone on restart). */
+  deviceAuth: DeviceApprovalStore;
   /** PA-63: hub credentials — the second credential class, checked by the same
       `onRequest` gate that checks a session cookie. */
   hubCredentials: HubCredentialStore;
@@ -191,6 +197,14 @@ declare module 'fastify' {
      * by exactly one decision: an MCP principal may not manage MCP tokens.
      */
     mcpPrincipal?: McpClientIdentity;
+    /**
+     * PA-223: set by `app.ts`'s auth gate (and by `GET /api/auth/me`) when a
+     * valid browser cookie session authenticated this request. Read by the
+     * `onSend` hook and `openSseStream` to re-issue `Set-Cookie` whenever
+     * sliding expiry moved `expires_at`, and by cookie-only routes to avoid a
+     * second SQLite lookup.
+     */
+    authSession?: AuthSession;
     /**
      * PA-215: set by `app.ts`'s single auth gate when a `pax_` Chrome extension
      * token authenticated a `/api/page-watch/*` request from the pinned

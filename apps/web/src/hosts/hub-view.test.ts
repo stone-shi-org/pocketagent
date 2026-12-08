@@ -99,4 +99,13 @@ describe('overflow menu (PA-110)', () => {
     });
     expect(forcedDesktop.at(-2)).toEqual({ id: 'layout', label: 'Layout: Desktop (→ Auto)' });
   });
+
+  it('places Approve a device prominently in both Hub and host overflow menus (PA-224)', () => {
+    for (const view of ['hub', 'host'] as const) {
+      for (const layout of ['phone', 'desktop'] as const) {
+        const items = overflowMenuItems({ view, source: view === 'hub' ? 'hub' : 'local', layout });
+        expect(items[1]).toEqual({ id: 'approve-device', label: 'Approve a device…' });
+      }
+    }
+  });
 });

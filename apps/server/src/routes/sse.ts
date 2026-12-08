@@ -1,4 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { AUTH_COOKIE_NAME } from '@pocketagent/protocol';
+import { authCookieOptions, cookieMaxAgeSeconds } from '@pocketagent/node-kit';
 
 /**
  * The one place this server writes `text/event-stream`.
@@ -69,8 +71,7 @@ export function openSseStream(
   reply: FastifyReply,
   options: SseStreamOptions = {},
 ): SseStream {
-  reply.hijack();
-  reply.raw.writeHead(200, {
+  const headers: Record<string, string> = {
     'content-type': 'text/event-stream',
     'cache-control': 'no-store',
     connection: 'keep-alive',
@@ -79,7 +80,22 @@ export function openSseStream(
     // spinner" this feature exists to avoid. Meaningless to a direct client
     // and harmless when no proxy is present.
     'x-accel-buffering': 'no',
-  });
+  };
+  // PA-223: `reply.hijack()` bypasses Fastify's `onSend` hook, so emit any
+  // sliding-session refresh cookie here before committing headers.
+  if (request.authSession?.extended && request.server.pocket) {
+    const { auth, config } = request.server.pocket;
+    headers['set-cookie'] = request.server.serializeCookie(
+      AUTH_COOKIE_NAME,
+      request.authSession.id,
+      {
+        ...authCookieOptions(config.cookieSecure),
+        maxAge: cookieMaxAgeSeconds(request.authSession.expiresAt, auth.now()),
+      },
+    );
+  }
+  reply.hijack();
+  reply.raw.writeHead(200, headers);
   reply.raw.flushHeaders?.();
 
   let closed = false;

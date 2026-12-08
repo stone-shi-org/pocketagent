@@ -42,6 +42,29 @@ import type {
   FleetMcpAttachState,
   WebhookRoutingState,
   MeResponse,
+  LoginResponse,
+  PasskeyListResponse,
+  PasskeyLoginStartRequest,
+  PasskeyLoginStartResponse,
+  PasskeyLoginVerifyRequest,
+  PasskeyRegisterStartRequest,
+  PasskeyRegisterStartResponse,
+  PasskeyRegisterVerifyRequest,
+  PasskeyRegisterVerifyResponse,
+  UpdatePasskeyRequest,
+  UpdatePasskeyResponse,
+  DeletePasskeyResponse,
+  DeviceAuthStartResponse,
+  DeviceAuthPollRequest,
+  DeviceAuthPollResponse,
+  DeviceAuthLookupRequest,
+  DeviceAuthLookupResponse,
+  DeviceAuthApproveRequest,
+  DeviceAuthApproveResponse,
+  DeviceAuthDenyRequest,
+  DeviceAuthDenyResponse,
+  AuthSessionListResponse,
+  RevokeAuthSessionResponse,
   ProjectInfo,
   PushStatusResponse,
   ContinueQueuedPromptRequest,
@@ -530,6 +553,89 @@ export function createApiClient(endpoint: HostEndpoint) {
     logout: () => request<{ ok: true }>('/api/auth/logout', { method: 'POST' }),
 
     me: () => request<MeResponse>('/api/auth/me'),
+
+    /**
+     * PA-225: WebAuthn passkeys for the origin the browser signs into (standalone
+     * backend or Hub). Passkey management requires a real browser cookie session;
+     * login start/verify are unauthenticated and rate-limited like `login`.
+     */
+    listPasskeys: () => request<PasskeyListResponse>('/api/auth/passkeys'),
+
+    startPasskeyRegistration: (body: PasskeyRegisterStartRequest) =>
+      request<PasskeyRegisterStartResponse>('/api/auth/passkeys/register/start', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    verifyPasskeyRegistration: (body: PasskeyRegisterVerifyRequest) =>
+      request<PasskeyRegisterVerifyResponse>('/api/auth/passkeys/register/verify', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    renamePasskey: (id: string, body: UpdatePasskeyRequest) =>
+      request<UpdatePasskeyResponse>(`/api/auth/passkeys/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+
+    deletePasskey: (id: string) =>
+      request<DeletePasskeyResponse>(`/api/auth/passkeys/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+
+    startPasskeyLogin: (body: PasskeyLoginStartRequest = {}) =>
+      request<PasskeyLoginStartResponse>('/api/auth/passkeys/login/start', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    verifyPasskeyLogin: (body: PasskeyLoginVerifyRequest) =>
+      request<LoginResponse>('/api/auth/passkeys/login/verify', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /**
+     * PA-224: Device approval ("sign in with another device") and active login
+     * sessions for the origin the browser signs into (standalone backend or Hub).
+     */
+    startDeviceLogin: () =>
+      request<DeviceAuthStartResponse>('/api/auth/device/start', {
+        method: 'POST',
+        body: '{}',
+      }),
+
+    pollDeviceLogin: (body: DeviceAuthPollRequest) =>
+      request<DeviceAuthPollResponse>('/api/auth/device/poll', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    lookupDeviceLogin: (body: DeviceAuthLookupRequest) =>
+      request<DeviceAuthLookupResponse>('/api/auth/device/lookup', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    approveDeviceLogin: (body: DeviceAuthApproveRequest) =>
+      request<DeviceAuthApproveResponse>('/api/auth/device/approve', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    denyDeviceLogin: (body: DeviceAuthDenyRequest) =>
+      request<DeviceAuthDenyResponse>('/api/auth/device/deny', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    listAuthSessions: () => request<AuthSessionListResponse>('/api/auth/sessions'),
+
+    revokeAuthSession: (id: string) =>
+      request<RevokeAuthSessionResponse>(`/api/auth/sessions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
 
     /**
      * PA-63: bound hubs, and revoking one.
