@@ -47,28 +47,10 @@ const STICKY_WINDOW = 3;
 const STICKY_GAP = 8;
 
 /** Extra offset added to every pinned header's own `top`, on top of the
-    JS-computed stacking offset — gives the topmost pinned prompt some
-    breathing room instead of sitting flush against the glass panel's own
-    top edge. Uniform across all stacked headers (not just the first), so
-    the *relative* spacing between them — governed entirely by STICKY_GAP —
-    is unaffected by a constant added equally to all of them. The glass
-    panel itself is positioned at the raw, un-inset offset (see
-    `.prompt-glass-anchor` in styles.css), so this gap reads as "glass show-
-    ing behind the header," not as empty space above the stack. */
+    JS-computed stacking offset — gives the topmost floating glass pill some
+    breathing room below the top bar. Uniform across all stacked headers so
+    the relative spacing between them stays governed purely by STICKY_GAP. */
 const TOP_INSET = 10;
-
-/** Extra height each glass segment reaches beyond its own header's measured
-    height — bridges the STICKY_GAP into the next stacked header's segment
-    (or, for the last one, softens the edge into ordinary reply content).
-    Must stay >= STICKY_GAP (8) or a sliver of scrolling content shows
-    through between stacked headers; kept well above that, at roughly
-    TOP_INSET's own scale, so the glass panel reads as having its own
-    breathing room below it rather than stopping the instant its own
-    header's box ends — the header's `margin-bottom` gives *the header*
-    room before the reply text, but the glass is a visually separate,
-    wider panel now (see Transcript.tsx's TurnPanel and `.prompt-glass` in
-    styles.css) and needs that same breathing room on its own account. */
-const GLASS_BRIDGE = 16;
 
 export function Transcript({
   state,
@@ -208,6 +190,7 @@ export function Transcript({
       role="log"
       aria-label="Conversation transcript"
     >
+      <div className="transcript-top-fade" aria-hidden="true" />
       {past.length === 0 && state.items.length === 0 && (
         <div className="empty">
           <p className="empty-prompt-hint">Send a prompt to start the conversation.</p>
@@ -238,7 +221,6 @@ export function Transcript({
             turn={turn}
             sticky={sticky}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
-            height={sticky ? heights[turnIdx] : undefined}
             setHeaderRef={setHeaderRef(turnIdx)}
             onHeightChange={recompute}
             onSelectPrompt={onSelectPrompt}
@@ -271,7 +253,6 @@ export function Transcript({
             turn={turn}
             sticky={sticky}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
-            height={sticky ? heights[turnIdx] : undefined}
             setHeaderRef={setHeaderRef(turnIdx)}
             onHeightChange={recompute}
             onSelectPrompt={onSelectPrompt}
@@ -421,7 +402,6 @@ function TurnPanel({
   turn,
   sticky,
   top,
-  height,
   setHeaderRef,
   onHeightChange,
   onSelectPrompt,
@@ -440,7 +420,6 @@ function TurnPanel({
   turn: TurnNode;
   sticky: boolean;
   top: number | undefined;
-  height: number | undefined;
   setHeaderRef: ((el: HTMLDivElement | null) => void) | undefined;
   onHeightChange?: () => void;
   onSelectPrompt?: (prompt: string) => void;
@@ -514,11 +493,6 @@ function TurnPanel({
 
   return (
     <>
-      {turn.prompt && sticky && (
-        <div className="prompt-glass-anchor" style={{ top }} aria-hidden="true">
-          <div className="prompt-glass" style={{ height: (height ?? 0) + GLASS_BRIDGE }} />
-        </div>
-      )}
       {turn.prompt && (
         <header
           ref={setHeaderRef}
