@@ -443,7 +443,7 @@ Chosen per session; both live behind one session abstraction in `sessions/manage
 `normalize.ts` is a pure function and returns `[]` for unknown message types; that is where
 SDK upgrades should land first.
 
-**PocketAgent-handled ("local") slash commands on structured sessions (PA-232, PA-233, PA-234).** Headless/RPC
+**PocketAgent-handled ("local") slash commands on structured sessions (PA-232, PA-233, PA-234, PA-235).** Headless/RPC
 modes omit or refuse many interactive CLI slash commands, while PocketAgent can answer them
 directly (via browser UI such as `/artifact`, `/resume`, `/export`, `/add-dir`, or via a server-side
 SDK/RPC call returning `command_output`). Shared descriptors, merge/dedupe rules (agent's own entry
@@ -482,7 +482,21 @@ and `/ps clean|terminate` (`thread/backgroundTerminals/clean|terminate`), `/mcp 
 `/new`, `/resume` (Codex session picker), `/fork` (`thread/fork` via `POST /api/sessions`),
 `/mention` (existing `@` file picker), and `/export`, while remaining composer-only commands
 (`/vim`, `/theme`, `/keymap`, `/statusline`, `/exit`, …) live in
-`TERMINAL_ONLY_COMMANDS_BY_AGENT.codex`.
+`TERMINAL_ONLY_COMMANDS_BY_AGENT.codex`. For OpenCode (PA-235, verified live against `opencode`
+v2.4.4 and v2.0.29 OpenAPI specs plus mocked v1 fixtures), `apps/server/src/sessions/opencode-local-commands.ts`
+and `OpencodeSession` surface built-ins omitted from `GET /command` (`GET /api/command` on v2) and
+back them with OpenCode's version-appropriate HTTP routes — `/init` (`POST /session/:id/init` on v1;
+`POST /api/session/:id/command` `{ name: 'init' }` on v2, which has no `/api/session/:id/init`),
+`/compact` / `/summarize` (`POST /session/:id/summarize` on v1; `POST /api/session/:id/compact` on v2),
+`/undo` (`POST /session/:id/revert` on v1; `POST /api/session/:id/revert/stage` on v2),
+`/redo` (`POST /session/:id/unrevert` on v1; stepping forward or `DELETE /api/session/:id/revert` on v2),
+`/share` (`POST /session/:id/share` on v1 with publication disclosure, and a clear unsupported notice
+on v2 where no share route exists), and `/help` (merged list) — while `AgentPane` +
+`OPENCODE_BROWSER_LOCAL_COMMANDS` back `/models` (model picker), `/sessions` (opencode session resume
+picker), and `/share`'s publication-disclosure confirmation dialog. Custom commands from `GET /command`
+keep routing through `POST /session/:id/command` (`POST /api/session/:id/command` on v2), `OpencodeSession.prompt()`
+also guards built-ins defensively so `/undo` never reaches the model as chat text, and TUI-only commands
+(`/themes`, `/editor`, `/connect`, `/details`, `/exit`) live in `TERMINAL_ONLY_COMMANDS_BY_AGENT.opencode`.
 
 **A transport is not a provider.** A *custom Claude provider*
 (`agents/claude-provider.ts`, PA-19; user-managed since PA-28) is the *same* `claude` binary on

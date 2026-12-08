@@ -297,13 +297,17 @@ describe('PA-231: cached agent slash commands', () => {
       headers: authHeaders(t.cookie),
     });
     expect(resEmpty.statusCode).toBe(200);
+    const expectedEmptyAugmented = t.context.localCommands.augmentCommands([], 'opencode');
     expect(resEmpty.json()).toMatchObject({
       agentId: 'opencode',
       cwd: t.projectDir,
       exactCwd: true,
       updatedAt: 200,
-      commands: [],
+      commands: expectedEmptyAugmented,
     });
+    expect(
+      (resEmpty.json() as AgentCommandsResponse).commands.some((c) => c.name === 'old'),
+    ).toBe(false);
 
     // Malformed JSON never breaks the read route with 500
     writeAgentCommandsCache(t.db, 'opencode', t.projectDir, '{not valid json', 300);
@@ -313,7 +317,7 @@ describe('PA-231: cached agent slash commands', () => {
       headers: authHeaders(t.cookie),
     });
     expect(resCorrupt.statusCode).toBe(200);
-    expect((resCorrupt.json() as AgentCommandsResponse).commands).toEqual([]);
+    expect((resCorrupt.json() as AgentCommandsResponse).commands).toEqual(expectedEmptyAugmented);
   });
 
   it('rejects unauthenticated requests with 401 and unknown agents with 404', async () => {

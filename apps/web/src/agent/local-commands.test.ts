@@ -405,4 +405,121 @@ describe('PA-232 browser LocalCommandRegistry', () => {
       });
     }
   });
+
+  it('registers PA-235 OpenCode built-in local commands (/init, /compact, /undo, /redo, /share, /models, /sessions, /help) and terminal-only entries', () => {
+    const registry = createDefaultLocalCommandRegistry();
+    const openModelPicker = vi.fn(() => true);
+    const openResumePicker = vi.fn(() => true);
+    const requestShareSession = vi.fn(() => true);
+    const sendLocalCommand = vi.fn(() => true);
+    const notify = vi.fn();
+
+    const ctx = makeContext({
+      agentId: 'opencode',
+      sessionAlive: true,
+      openModelPicker,
+      openResumePicker,
+      requestShareSession,
+      sendLocalCommand,
+      notify,
+    });
+
+    // Browser UI commands: /models, /sessions (and aliases), /share disclosure dialog
+    expect(registry.tryIntercept('/models deepseek', 'opencode', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'models',
+      execution: 'browser',
+    });
+    expect(openModelPicker).toHaveBeenCalledWith('deepseek');
+
+    expect(registry.tryIntercept('/model', 'opencode', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'models',
+      execution: 'browser',
+    });
+    expect(openModelPicker).toHaveBeenCalledWith('');
+
+    expect(registry.tryIntercept('/sessions refactor', 'opencode', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'sessions',
+      execution: 'browser',
+    });
+    expect(openResumePicker).toHaveBeenCalledWith('refactor');
+
+    expect(registry.tryIntercept('/share', 'opencode', ctx)).toEqual({
+      handled: true,
+      accepted: true,
+      command: 'share',
+      execution: 'browser',
+    });
+    expect(requestShareSession).toHaveBeenCalledTimes(1);
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+
+    // Server-backed commands route directly over WS local_command
+    for (const [input, expectedName, expectedArgs] of [
+      ['/init focus on tests', 'init', 'focus on tests'],
+      ['/compact', 'compact', ''],
+      ['/summarize', 'compact', ''],
+      ['/undo', 'undo', ''],
+      ['/redo', 'redo', ''],
+      ['/help undo', 'help', 'undo'],
+    ] as const) {
+      sendLocalCommand.mockClear();
+      expect(registry.tryIntercept(input, 'opencode', ctx)).toEqual({
+        handled: true,
+        accepted: true,
+        command: expectedName,
+        execution: 'server',
+      });
+      expect(sendLocalCommand).toHaveBeenCalledWith(expectedName, expectedArgs);
+    }
+
+    // On a stopped session, /undo is still intercepted (never wakes session or sends text to model)
+    sendLocalCommand.mockClear();
+    notify.mockClear();
+    expect(registry.tryIntercept('/undo', 'opencode', { ...ctx, sessionAlive: false })).toEqual({
+      handled: true,
+      accepted: false,
+      command: 'undo',
+      execution: 'server',
+    });
+    expect(sendLocalCommand).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith('Start or resume the session before running /undo.');
+
+    // Custom opencode command (/review) is NOT intercepted and passes through to the agent
+    expect(registry.tryIntercept('/review main', 'opencode', ctx)).toEqual({ handled: false });
+
+    // OpenCode commands do not leak to Claude or Codex
+    expect(registry.tryIntercept('/undo', 'claude', makeContext({ agentId: 'claude' }))).toEqual({
+      handled: false,
+    });
+
+    // Merged list carries built-ins, deduplicates /init, keeps /review, and appends terminal-only entries
+    const merged = registry.mergeCommands(
+      [
+        { name: 'init', description: 'guided AGENTS.md setup', argumentHint: '', aliases: [], source: 'custom' },
+        { name: 'review', description: 'review changes', argumentHint: '', aliases: [], source: 'custom' },
+      ],
+      'opencode',
+      ctx,
+    );
+    expect(merged.filter((c) => c.name === 'init')).toHaveLength(1);
+    expect(merged.find((c) => c.name === 'init')?.source).toBe('pocketagent');
+    expect(merged.find((c) => c.name === 'review')?.source).toBe('custom');
+    for (const builtin of ['compact', 'undo', 'redo', 'share', 'models', 'sessions', 'help']) {
+      expect(merged.find((c) => c.name === builtin)).toMatchObject({
+        name: builtin,
+        source: 'pocketagent',
+      });
+    }
+    for (const termOnly of ['themes', 'editor', 'connect', 'details', 'exit']) {
+      expect(merged.find((c) => c.name === termOnly)).toMatchObject({
+        name: termOnly,
+        availability: 'terminal-only',
+      });
+    }
+  });
 });

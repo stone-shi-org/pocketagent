@@ -5,7 +5,6 @@ import {
   isAutoApprovingAgentMode,
   isCustomClaudeProviderId,
   type AgentUsageInfo,
-  type SlashCommandInfo,
 } from '@pocketagent/protocol';
 import type {
   McpServerStatus as SdkMcpServerStatus,
@@ -13,11 +12,12 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import { WorkspaceError } from '../workspaces/index.js';
 import { StructuredSession } from './structured-session.js';
-import type {
-  LocalCommandSessionTarget,
-  ServerLocalCommandContext,
-  ServerLocalCommandDefinition,
-  ServerLocalCommandResult,
+import {
+  formatSlashCommandHelp,
+  type LocalCommandSessionTarget,
+  type ServerLocalCommandContext,
+  type ServerLocalCommandDefinition,
+  type ServerLocalCommandResult,
 } from './local-commands.js';
 import type { StructuredLikeSession } from './manager.js';
 
@@ -142,60 +142,6 @@ function formatClaudeRateLimitWindows(usageList: readonly AgentUsageInfo[]): str
     return [`- ${label}: ${Math.round(claude.percentUsed)}% used${reset}`];
   }
   return [];
-}
-
-function formatHelpLines(commands: readonly SlashCommandInfo[], filterRaw: string): string {
-  const filter = filterRaw.trim().toLowerCase();
-  const matches = filter
-    ? commands.filter((c) => {
-        if (c.name.toLowerCase().includes(filter)) return true;
-        if (c.description.toLowerCase().includes(filter)) return true;
-        return c.aliases.some((a) => a.toLowerCase().includes(filter));
-      })
-    : [...commands];
-
-  if (matches.length === 0) {
-    return filter
-      ? `No slash commands matching "${filterRaw.trim()}".`
-      : 'No slash commands available for this session.';
-  }
-
-  const pocketagent = matches.filter(
-    (c) => c.source === 'pocketagent' && c.availability !== 'terminal-only',
-  );
-  const agent = matches.filter(
-    (c) => c.source !== 'pocketagent' && c.availability !== 'terminal-only',
-  );
-  const terminalOnly = matches.filter((c) => c.availability === 'terminal-only');
-
-  const formatRow = (c: SlashCommandInfo): string => {
-    const hint = c.argumentHint ? ` ${c.argumentHint}` : '';
-    const aliases = c.aliases.length > 0 ? ` (aliases: ${c.aliases.map((a) => `/${a}`).join(', ')})` : '';
-    const desc = c.description || '—';
-    const reason = c.availability === 'terminal-only' && c.availabilityReason ? ` [${c.availabilityReason}]` : '';
-    return `- \`/${c.name}${hint}\`${aliases} — ${desc}${reason}`;
-  };
-
-  const sections: string[] = [
-    filter
-      ? `### Slash Commands matching "${filterRaw.trim()}" (${matches.length})`
-      : `### Slash Commands (${matches.length})`,
-  ];
-
-  if (pocketagent.length > 0) {
-    sections.push('', '**PocketAgent-handled**', ...pocketagent.map(formatRow));
-  }
-  if (agent.length > 0) {
-    sections.push('', '**Agent commands & skills**', ...agent.map(formatRow));
-  }
-  if (terminalOnly.length > 0) {
-    sections.push(
-      '',
-      '**Terminal-only** (available in terminal transport only)',
-      ...terminalOnly.map(formatRow),
-    );
-  }
-  return sections.join('\n');
 }
 
 async function handlePermissions(ctx: ServerLocalCommandContext): Promise<ServerLocalCommandResult> {
@@ -633,7 +579,7 @@ function handleHelp(ctx: ServerLocalCommandContext): ServerLocalCommandResult {
   const commands = ctx.listCommands();
   return {
     kind: 'command_output',
-    text: formatHelpLines(commands, ctx.args),
+    text: formatSlashCommandHelp(commands, ctx.args),
   };
 }
 

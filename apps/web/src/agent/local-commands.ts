@@ -2,6 +2,7 @@ import {
   ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
   CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
+  OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   TERMINAL_ONLY_COMMANDS_BY_AGENT,
   canonicalSlashCommandAgent,
   localCommandAppliesToAgent,
@@ -45,8 +46,12 @@ export interface AgentLocalCommandContext {
   readonly openArtifacts: (query: string) => void;
   /** PA-233: open PocketAgent's mode picker for bare `/permissions` when modes are available. */
   readonly openModePicker?: () => boolean;
-  /** PA-233/PA-234: open PocketAgent's conversation/session resume picker for `/resume`. */
+  /** PA-235: open PocketAgent's model picker (or switch directly on exact match) for `/models`. */
+  readonly openModelPicker?: (query: string) => boolean | void;
+  /** PA-233/PA-234/PA-235: open PocketAgent's conversation/session resume picker for `/resume` / `/sessions`. */
   readonly openResumePicker?: (query: string) => boolean | void | Promise<boolean | void>;
+  /** PA-235: open publication-disclosure confirmation dialog before dispatching `/share`. */
+  readonly requestShareSession?: () => boolean | void;
   /** PA-234: start a brand-new session in the current workspace for `/new`. */
   readonly startNewSession?: (titleArg: string) => boolean | void | Promise<boolean | void>;
   /** PA-234: fork the current session/thread into a new session for `/fork`. */
@@ -513,12 +518,76 @@ export const CODEX_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefinitio
   },
 ];
 
+function opencodeDescriptorFor(name: string): LocalSlashCommandDescriptor {
+  const found = OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS.find((d) => d.name === name);
+  if (!found) {
+    throw new Error(`Missing OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS entry for "${name}"`);
+  }
+  return found;
+}
+
+/**
+ * PA-235: OpenCode browser- and server-backed built-in slash commands.
+ *
+ * - `/models` (`/model`) opens PocketAgent's model picker (or switches directly
+ *   when given an exact model id/name).
+ * - `/sessions` (`/resume`, `/continue`) opens PocketAgent's session resume
+ *   picker for saved/live opencode sessions.
+ * - `/share` opens a confirmation dialog disclosing that sharing publishes the
+ *   session transcript publicly before invoking the server route.
+ * - `/init`, `/compact` (`/summarize`), `/undo`, `/redo`, and `/help` route
+ *   directly over WS `local_command` so they never reach the model as chat text.
+ */
+export const OPENCODE_BROWSER_LOCAL_COMMANDS: readonly BrowserLocalCommandDefinition<AgentLocalCommandContext>[] = [
+  {
+    ...opencodeDescriptorFor('share'),
+    execution: 'browser',
+    allowWhenStopped: false,
+    run: (args, ctx) => {
+      if (ctx.requestShareSession) {
+        return ctx.requestShareSession();
+      }
+      return ctx.sendLocalCommand('share', args);
+    },
+  },
+  {
+    ...opencodeDescriptorFor('models'),
+    execution: 'browser',
+    allowWhenStopped: false,
+    run: (args, ctx) => {
+      if (ctx.openModelPicker) {
+        return ctx.openModelPicker(args);
+      }
+      return ctx.sendLocalCommand('models', args);
+    },
+  },
+  {
+    ...opencodeDescriptorFor('sessions'),
+    execution: 'browser',
+    allowWhenStopped: true,
+    run: (args, ctx) => {
+      if (!ctx.openResumePicker) {
+        ctx.notify?.('Session resume picker is not available in this view.');
+        return false;
+      }
+      return ctx.openResumePicker(args);
+    },
+  },
+  ...OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS.filter((d) => d.execution === 'server').map<
+    BrowserLocalCommandDefinition<AgentLocalCommandContext>
+  >((descriptor) => ({
+    ...descriptor,
+    execution: 'server',
+  })),
+];
+
 export function createDefaultLocalCommandRegistry(): LocalCommandRegistry<AgentLocalCommandContext> {
   return new LocalCommandRegistry<AgentLocalCommandContext>({
     commands: [
       ARTIFACT_BROWSER_LOCAL_COMMAND,
       ...CLAUDE_BROWSER_LOCAL_COMMANDS,
       ...CODEX_BROWSER_LOCAL_COMMANDS,
+      ...OPENCODE_BROWSER_LOCAL_COMMANDS,
     ],
   });
 }

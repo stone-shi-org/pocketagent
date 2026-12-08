@@ -302,6 +302,82 @@ export const CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDe
 ];
 
 /**
+ * PA-235: PocketAgent-handled built-in slash commands for OpenCode (`opencode`).
+ *
+ * `GET /command` (v1) returns custom commands only, and `GET /api/command`
+ * (v2, verified live on v2.4.4) returns prompt commands (`init`, `review`,
+ * `goal`, plus custom commands) but omits session-control built-ins. Backing
+ * them through OpenCode's server routes (`/init`, `/compact`, `/undo`, `/redo`,
+ * `/share`), PocketAgent's UI pickers (`/models`, `/sessions`), and the merged
+ * `/help` list keeps built-ins discoverable and prevents them from ever
+ * reaching the model as plain chat text.
+ */
+export const OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDescriptor[] = [
+  {
+    name: 'init',
+    description: 'Create or update AGENTS.md for this repository',
+    argumentHint: '[instructions]',
+    agents: ['opencode'],
+    execution: 'server',
+  },
+  {
+    name: 'compact',
+    aliases: ['summarize'],
+    description: 'Compact and summarize the current session history',
+    argumentHint: '',
+    agents: ['opencode'],
+    execution: 'server',
+  },
+  {
+    name: 'undo',
+    description: 'Revert the last message and its file changes',
+    argumentHint: '',
+    agents: ['opencode'],
+    execution: 'server',
+  },
+  {
+    name: 'redo',
+    description: 'Restore the last undone message and its file changes',
+    argumentHint: '',
+    agents: ['opencode'],
+    execution: 'server',
+  },
+  {
+    name: 'share',
+    description: 'Publish this session and create a public share link',
+    argumentHint: '',
+    agents: ['opencode'],
+    execution: 'browser',
+    allowWhenStopped: false,
+  },
+  {
+    name: 'models',
+    aliases: ['model'],
+    description: 'Open the model picker or switch models',
+    argumentHint: '[model]',
+    agents: ['opencode'],
+    execution: 'browser',
+    allowWhenStopped: false,
+  },
+  {
+    name: 'sessions',
+    aliases: ['resume', 'continue'],
+    description: 'Open session picker to resume a saved opencode chat',
+    argumentHint: '[filter]',
+    agents: ['opencode'],
+    execution: 'browser',
+    allowWhenStopped: true,
+  },
+  {
+    name: 'help',
+    description: 'List available slash commands for this session',
+    argumentHint: '[filter]',
+    agents: ['opencode'],
+    execution: 'server',
+  },
+];
+
+/**
  * Cross-agent catalog of PocketAgent-handled local command descriptors known
  * to `@pocketagent/protocol`. Used by `isNoContextSlashCommand` so passive
  * note context is never appended to local commands even when `advertisedCommands`
@@ -314,6 +390,7 @@ export const KNOWN_LOCAL_SLASH_COMMAND_DESCRIPTORS: readonly LocalSlashCommandDe
   ARTIFACT_LOCAL_COMMAND_DESCRIPTOR,
   ...CLAUDE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
   ...CODEX_LOCAL_SLASH_COMMAND_DESCRIPTORS,
+  ...OPENCODE_LOCAL_SLASH_COMMAND_DESCRIPTORS,
 ];
 
 const KNOWN_LOCAL_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
@@ -559,6 +636,40 @@ export const CODEX_TERMINAL_ONLY_COMMANDS: readonly TerminalOnlySlashCommand[] =
 ];
 
 /**
+ * PA-235: OpenCode interactive TUI slash commands that only work in the
+ * terminal UI and cannot run over `opencode serve`'s headless HTTP API.
+ */
+export const OPENCODE_TERMINAL_ONLY_COMMANDS: readonly TerminalOnlySlashCommand[] = [
+  {
+    name: 'themes',
+    aliases: ['theme'],
+    description: 'Change OpenCode color theme',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'editor',
+    description: 'Open external $EDITOR to compose a message',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'connect',
+    description: 'Connect a provider via interactive auth flow',
+    reason: 'Requires interactive terminal',
+  },
+  {
+    name: 'details',
+    description: 'Toggle tool execution details in the TUI',
+    reason: 'Interactive terminal UI only',
+  },
+  {
+    name: 'exit',
+    aliases: ['quit', 'q'],
+    description: 'Exit OpenCode',
+    reason: 'Use PocketAgent Stop to end a structured session',
+  },
+];
+
+/**
  * Per-agent table of CLI slash commands that only work in the interactive
  * terminal transport, feeding `SlashCommandInfo.availability = 'terminal-only'`
  * (PA-230, PA-232).
@@ -572,7 +683,7 @@ export const TERMINAL_ONLY_COMMANDS_BY_AGENT: Readonly<
   claude: CLAUDE_TERMINAL_ONLY_COMMANDS,
   agy: [],
   codex: CODEX_TERMINAL_ONLY_COMMANDS,
-  opencode: [],
+  opencode: OPENCODE_TERMINAL_ONLY_COMMANDS,
   pi: [],
 };
 

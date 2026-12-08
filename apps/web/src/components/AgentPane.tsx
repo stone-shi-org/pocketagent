@@ -298,7 +298,12 @@ export function AgentPane({
   }
   const [pickingAgent, setPickingAgent] = useState(false);
   const [pickingMode, setPickingMode] = useState(false);
-  /** PA-233/PA-234: `/resume` conversation/session picker state. */
+  /** PA-235: `/models` model picker sheet state. */
+  const [pickingModel, setPickingModel] = useState(false);
+  const [modelPickerOptions, setModelPickerOptions] = useState<SelectorOption[]>([]);
+  /** PA-235: `/share` publication-disclosure confirmation state. */
+  const [confirmingShare, setConfirmingShare] = useState(false);
+  /** PA-233/PA-234/PA-235: `/resume` & `/sessions` conversation/session picker state. */
   const [pickingResumeConversation, setPickingResumeConversation] = useState(false);
   const [resumeOptions, setResumeOptions] = useState<
     Array<
@@ -310,7 +315,7 @@ export function AgentPane({
           readonly conversation: ConversationInfo;
         }
       | {
-          readonly kind: 'codex_session';
+          readonly kind: 'agent_session';
           readonly id: string;
           readonly label: string;
           readonly detail: string;
@@ -1196,6 +1201,58 @@ export function AgentPane({
     return true;
   }, [alive, transcript.modes.length]);
 
+  const openModelPicker = useCallback(
+    (query: string): boolean => {
+      if (!alive) {
+        setNotice('Start or resume the session before switching models.');
+        return false;
+      }
+      if (transcript.models.length === 0) {
+        setNotice('No models are available for this session yet.');
+        return false;
+      }
+      const trimmed = query.trim();
+      const needle = trimmed.toLowerCase();
+      if (needle) {
+        const exact = transcript.models.find(
+          (m) => m.value.toLowerCase() === needle || m.displayName.toLowerCase() === needle,
+        );
+        if (exact) {
+          setModel(exact.value);
+          return true;
+        }
+      }
+      const filtered = needle
+        ? transcript.models.filter(
+            (m) =>
+              m.value.toLowerCase().includes(needle) ||
+              m.displayName.toLowerCase().includes(needle) ||
+              m.description.toLowerCase().includes(needle) ||
+              (m.group?.toLowerCase().includes(needle) ?? false),
+          )
+        : transcript.models;
+      if (filtered.length === 0) {
+        setNotice(`No models matching "${trimmed}".`);
+        return true;
+      }
+      setModelPickerOptions(
+        filtered.map((m) => ({
+          value: m.value,
+          label: m.displayName,
+          detail: m.group ? `${m.group} · ${m.value}` : m.description || m.value,
+        })),
+      );
+      setPickingModel(true);
+      return true;
+    },
+    [alive, setModel, transcript.models],
+  );
+
+  const requestShareSession = useCallback((): boolean => {
+    setConfirmingShare(true);
+    return true;
+  }, []);
+
   const resumePickedConversation = useCallback(
     async (picked: ConversationInfo): Promise<void> => {
       if (picked.id === session?.agentSessionId) {
@@ -1224,7 +1281,7 @@ export function AgentPane({
     [api, onApiError, onResumed, session?.agent, session?.agentSessionId],
   );
 
-  const resumePickedCodexSession = useCallback(
+  const resumePickedAgentSession = useCallback(
     async (picked: SessionInfo): Promise<void> => {
       if (picked.id === sessionId || (picked.agentSessionId && picked.agentSessionId === session?.agentSessionId)) {
         setNotice('Already viewing this session.');
@@ -1235,13 +1292,13 @@ export function AgentPane({
         return;
       }
       if (!picked.agentSessionId) {
-        setNotice('This Codex session has no resumable thread id.');
+        setNotice(`This ${picked.agentDisplayName || picked.agent} session has no resumable conversation id.`);
         return;
       }
       setResuming(true);
       try {
         const created = await api.createSession({
-          agent: 'codex',
+          agent: picked.agent,
           cwd: picked.cwd,
           cols: 80,
           rows: 24,
@@ -1253,7 +1310,11 @@ export function AgentPane({
         onResumed(created.id);
       } catch (err) {
         onApiError(err);
-        setNotice(err instanceof ApiError ? err.message : 'Could not resume Codex session.');
+        setNotice(
+          err instanceof ApiError
+            ? err.message
+            : `Could not resume ${picked.agentDisplayName || picked.agent} session.`,
+        );
         setResuming(false);
       }
     },
@@ -1342,15 +1403,17 @@ export function AgentPane({
     async (query: string): Promise<boolean> => {
       const needle = query.trim().toLowerCase();
       try {
-        if (canonicalSlashCommandAgent(targetCommandsAgent) === 'codex') {
+        const agentFamily = canonicalSlashCommandAgent(targetCommandsAgent);
+        if (agentFamily === 'codex' || agentFamily === 'opencode') {
+          const agentLabel = agentFamily === 'codex' ? 'Codex' : 'opencode';
           const res = await api.listSessions();
           const candidates = res.sessions.filter(
             (s) =>
-              s.agent === 'codex' &&
+              s.agent === agentFamily &&
               s.id !== sessionId &&
               (!isTerminalStatus(s.status) || Boolean(s.agentSessionId)),
           );
-          // Deduplicate by Codex thread id, preferring live sessions then newest activity.
+          // Deduplicate by agent conversation id, preferring live sessions then newest activity.
           const deduped = new Map<string, SessionInfo>();
           for (const s of candidates) {
             const key = s.agentSessionId || s.id;
@@ -1369,9 +1432,9 @@ export function AgentPane({
             const eTs = existing.lastActivityAt ?? existing.createdAt;
             if (sTs > eTs) deduped.set(key, s);
           }
-          const allCodex = [...deduped.values()];
+          const allSessions = [...deduped.values()];
           const filtered = needle
-            ? allCodex.filter(
+            ? allSessions.filter(
                 (s) =>
                   s.title.toLowerCase().includes(needle) ||
                   s.id.toLowerCase().includes(needle) ||
@@ -1379,12 +1442,12 @@ export function AgentPane({
                   s.workspaceLabel.toLowerCase().includes(needle) ||
                   s.cwd.toLowerCase().includes(needle),
               )
-            : allCodex;
+            : allSessions;
           if (filtered.length === 0) {
             setNotice(
               needle
-                ? `No saved Codex sessions matching "${query.trim()}".`
-                : 'No other saved Codex sessions found.',
+                ? `No saved ${agentLabel} sessions matching "${query.trim()}".`
+                : `No other saved ${agentLabel} sessions found.`,
             );
             return true;
           }
@@ -1396,7 +1459,7 @@ export function AgentPane({
               )
             : undefined;
           if (exact) {
-            await resumePickedCodexSession(exact);
+            await resumePickedAgentSession(exact);
             return true;
           }
           const sorted = [...filtered].sort((a, b) => {
@@ -1407,7 +1470,7 @@ export function AgentPane({
           });
           setResumeOptions(
             sorted.map((s) => ({
-              kind: 'codex_session',
+              kind: 'agent_session',
               id: s.id,
               label: s.title || s.id,
               detail: `${s.workspaceLabel} · ${isTerminalStatus(s.status) ? 'saved' : s.status}`,
@@ -1467,7 +1530,7 @@ export function AgentPane({
     [
       api,
       onApiError,
-      resumePickedCodexSession,
+      resumePickedAgentSession,
       resumePickedConversation,
       session?.cwd,
       sessionId,
@@ -1588,7 +1651,9 @@ export function AgentPane({
       artifacts,
       openArtifacts,
       openModePicker,
+      openModelPicker,
       openResumePicker,
+      requestShareSession,
       startNewSession,
       forkCurrentSession,
       openMentionPicker,
@@ -1605,7 +1670,9 @@ export function AgentPane({
       artifacts,
       openArtifacts,
       openModePicker,
+      openModelPicker,
       openResumePicker,
+      requestShareSession,
       startNewSession,
       forkCurrentSession,
       openMentionPicker,
@@ -2272,6 +2339,19 @@ export function AgentPane({
         />
       )}
 
+      {pickingModel && modelPickerOptions.length > 0 && (
+        <PickerSheet
+          title="Choose model"
+          value={transcript.model ?? null}
+          options={modelPickerOptions}
+          onPick={(value) => {
+            setModel(value);
+            setPickingModel(false);
+          }}
+          onCancel={() => setPickingModel(false)}
+        />
+      )}
+
       {pickingResumeConversation && resumeOptions.length > 0 && (
         <PickerSheet
           title="Resume conversation"
@@ -2285,8 +2365,8 @@ export function AgentPane({
             setPickingResumeConversation(false);
             const picked = resumeOptions.find((opt) => opt.id === id);
             if (!picked) return;
-            if (picked.kind === 'codex_session') {
-              void resumePickedCodexSession(picked.session);
+            if (picked.kind === 'agent_session') {
+              void resumePickedAgentSession(picked.session);
             } else {
               void resumePickedConversation(picked.conversation);
             }
@@ -2365,6 +2445,20 @@ export function AgentPane({
           busy={restartingAddDir}
           onConfirm={() => void confirmRestartWithDir()}
           onCancel={() => setPendingAddDir(null)}
+        />
+      )}
+
+      {confirmingShare && (
+        <ConfirmDialog
+          title="Publish and share this session?"
+          body="Sharing publishes this OpenCode session transcript to OpenCode’s share service and creates a link that anyone with the URL can view. Continue?"
+          confirmLabel="Publish & share"
+          danger={false}
+          onConfirm={() => {
+            setConfirmingShare(false);
+            sendLocalCommand('share', '');
+          }}
+          onCancel={() => setConfirmingShare(false)}
         />
       )}
 
