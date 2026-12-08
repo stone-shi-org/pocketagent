@@ -25,7 +25,12 @@ import { ToolCard } from './ToolCard.js';
 import { CopyButton } from './CopyButton.js';
 import { FollowUpChips } from './FollowUpChips.js';
 import { Icon } from './Icon.js';
-import { ArtifactHrefContext, SentFileChips, SentNoteContextChips } from './FileChips.js';
+import {
+  ArtifactHrefContext,
+  SentFileChips,
+  SentNoteContextChips,
+  SessionImageHrefContext,
+} from './FileChips.js';
 
 /**
  * Only the most recent turns' prompts stay pinned at the top as their output
@@ -852,7 +857,11 @@ function AssistantText({
 
 export function Markdown({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
   const resolveArtifact = useContext(ArtifactHrefContext);
-  const html = useMemo(() => renderMarkdown(text, resolveArtifact), [text, resolveArtifact]);
+  const resolveSessionImage = useContext(SessionImageHrefContext);
+  const html = useMemo(
+    () => renderMarkdown(text, resolveArtifact, null, resolveSessionImage),
+    [text, resolveArtifact, resolveSessionImage],
+  );
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {

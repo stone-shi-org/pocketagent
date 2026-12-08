@@ -6,6 +6,7 @@ import { applyEvents, emptyTranscript, type TranscriptItem } from '../agent/tran
 import type { ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { Transcript } from './Transcript.js';
+import { SessionImageHrefContext } from './FileChips.js';
 import { PromptBox } from './PromptBox.js';
 import { codePromptHistoryKey } from '../agent/prompt-history.js';
 import { PickerSheet, type SelectorOption } from './SelectorRow.js';
@@ -79,6 +80,11 @@ export function ChatPreviewPane({
   const [agent, setAgent] = useState('claude');
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [pickingAgent, setPickingAgent] = useState(false);
+
+  const conversationImageHref = useCallback(
+    (filePath: string) => api.conversationFileUrl(conversationId, filePath),
+    [api, conversationId],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -232,14 +238,16 @@ export function ChatPreviewPane({
         </div>
       )}
 
-      <Transcript
-        state={liveState}
-        history={history}
-        vaultRootPath={vaultRootPath}
-        sessionCwd={conversation?.cwd ?? initialCwd}
-        onOpenChangedFileNote={onOpenChangedFileNote}
-        onOpenChangedFileDiff={onOpenChangedFileDiff}
-      />
+      <SessionImageHrefContext.Provider value={conversationImageHref}>
+        <Transcript
+          state={liveState}
+          history={history}
+          vaultRootPath={vaultRootPath}
+          sessionCwd={conversation?.cwd ?? initialCwd}
+          onOpenChangedFileNote={onOpenChangedFileNote}
+          onOpenChangedFileDiff={onOpenChangedFileDiff}
+        />
+      </SessionImageHrefContext.Provider>
 
       {/* The variant's standing disclosure, shown *before* the first prompt
           rather than only once a session exists — this is the moment the

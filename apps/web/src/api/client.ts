@@ -69,6 +69,7 @@ import type {
   PushStatusResponse,
   ContinueQueuedPromptRequest,
   ContinueQueuedPromptResponse,
+  SessionArtifactsResponse,
   SessionInfo,
   SettingsResponse,
   ShellSessionSummary,
@@ -904,6 +905,44 @@ export function createApiClient(endpoint: HostEndpoint) {
         `/api/sessions/${encodeURIComponent(id)}/history`,
       ),
 
+    /** Host-scoped URL for an image file referenced inside a coding session transcript. */
+    sessionFileUrl: (id: string, filePath: string, download = false) =>
+      hostUrl(
+        endpoint,
+        `/api/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}${download ? '&download=1' : ''}`,
+      ),
+
+    /** List agent-owned artifacts for a coding session (e.g. `agy` brain directory). */
+    listSessionArtifacts: (id: string) =>
+      request<SessionArtifactsResponse>(`/api/sessions/${encodeURIComponent(id)}/artifacts`),
+
+    /** Host-scoped URL for an artifact file inside a coding session's artifact directory. */
+    sessionArtifactFileUrl: (id: string, name: string, download = false) =>
+      hostUrl(
+        endpoint,
+        `/api/sessions/${encodeURIComponent(id)}/artifacts/file?name=${encodeURIComponent(name)}${download ? '&download=1' : ''}`,
+      ),
+
+    /** Fetch an artifact file's text body for inline Markdown/code preview. */
+    readSessionArtifactText: async (id: string, name: string, signal?: AbortSignal): Promise<string> => {
+      const url = hostUrl(
+        endpoint,
+        `/api/sessions/${encodeURIComponent(id)}/artifacts/file?name=${encodeURIComponent(name)}`,
+      );
+      const res = await fetch(url, { credentials: 'include', signal });
+      if (!res.ok) {
+        let message = `Request failed (${res.status})`;
+        try {
+          const errBody = (await res.json()) as { error?: { message?: string } };
+          if (errBody?.error?.message) message = errBody.error.message;
+        } catch {
+          // Non-JSON error body; keep status message.
+        }
+        throw new ApiError(message, res.status, 'artifact_read_failed');
+      }
+      return res.text();
+    },
+
     /** `create: true` makes a not-yet-existing folder no longer an error — see `WorkspaceRequest`. */
     addWorkspace: (path: string, opts?: { create?: boolean }) =>
       request<{ ok: true; path: string; label: string }>('/api/workspaces/add', {
@@ -1132,6 +1171,13 @@ export function createApiClient(endpoint: HostEndpoint) {
     conversationHistory: (id: string) =>
       request<{ conversation: ConversationInfo; events: AgentEvent[] }>(
         `/api/conversations/${encodeURIComponent(id)}/history`,
+      ),
+
+    /** Host-scoped URL for an image file referenced inside a saved conversation preview. */
+    conversationFileUrl: (id: string, filePath: string, download = false) =>
+      hostUrl(
+        endpoint,
+        `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}${download ? '&download=1' : ''}`,
       ),
 
     listAdoptable: (all = false) =>

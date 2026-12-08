@@ -12,12 +12,19 @@ import {
   type ContinueQueuedPromptResponse,
   type ModelInfo,
 } from '@pocketagent/protocol';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { browseDirectory, discoverFolders } from '../discover/index.js';
 import { SessionError, type StructuredLikeSession } from '../sessions/manager.js';
 import { CronServiceError } from '../cron/index.js';
 import { readSessionHistory } from '../sessions/history.js';
+import {
+  listSessionArtifacts,
+  resolveSessionArtifactFile,
+} from '../sessions/session-artifacts.js';
+import { resolveSessionImagePath } from '../sessions/session-files.js';
+import { ARTIFACT_CSP } from '../security-headers.js';
 import { WorkspaceError } from '../workspaces/index.js';
 import { readAgentDefaults, readQueuedPrompt, readSessionRow } from '../db/index.js';
 import { clearChatPin, projectHasPinnedItems } from '../chats/pins.js';
@@ -535,6 +542,64 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
    * deferred to `POST /api/sessions` with `resumeAgentSessionId`, fired only
    * when a prompt is actually sent from this view.
    */
+  /**
+   * Stream a validated image referenced from a coding session or saved
+   * conversation transcript. Uses `ARTIFACT_CSP` so opening an SVG directly in
+   * a new tab runs sandboxed on an opaque origin with no access to the app's
+   * cookies or API.
+   */
+  async function serveSessionImage(
+    reply: FastifyReply,
+    opts: {
+      requestedPath: string | undefined;
+      download: string | undefined;
+      cwd: string;
+      agyArtifactDir?: string | null;
+    },
+  ) {
+    if (!opts.requestedPath) {
+      return reply
+        .code(400)
+        .send({ error: { code: 'bad_request', message: 'Missing required path query parameter.' } });
+    }
+    const resolved = await resolveSessionImagePath({
+      requestedPath: opts.requestedPath,
+      cwd: opts.cwd,
+      agyArtifactDir: opts.agyArtifactDir,
+    });
+    if (!resolved.ok) {
+      return reply
+        .code(resolved.status)
+        .send({ error: { code: resolved.code, message: resolved.message } });
+    }
+    const isDownload = opts.download === '1' || opts.download === 'true';
+    const dispositionType = isDownload ? 'attachment' : 'inline';
+    const filename = path.basename(resolved.filePath);
+
+    reply.header('Content-Type', resolved.mimeType);
+    reply.header('Content-Length', resolved.size);
+    reply.header('Content-Disposition', `${dispositionType}; filename="${encodeURIComponent(filename)}"`);
+    reply.header('Content-Security-Policy', ARTIFACT_CSP);
+    return reply.send(fs.createReadStream(resolved.filePath));
+  }
+
+  app.get<{ Params: { id: string }; Querystring: { path?: string; download?: string } }>(
+    '/api/conversations/:id/file',
+    async (request, reply) => {
+      const info = await conversations.find(request.params.id);
+      if (!info) {
+        return reply
+          .code(404)
+          .send({ error: { code: 'not_found', message: 'No such conversation.' } });
+      }
+      return serveSessionImage(reply, {
+        requestedPath: request.query.path,
+        download: request.query.download,
+        cwd: info.cwd,
+      });
+    },
+  );
+
   app.get<{ Params: { id: string } }>('/api/conversations/:id/history', async (request, reply) => {
     const info = await conversations.find(request.params.id);
     if (!info) {
@@ -648,6 +713,89 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     // opens without its backstory.
     return reply.send({ conversationId, events });
   });
+
+  /** Resolve the agent-owned artifact directory for a coding session, if supported. */
+  function sessionArtifactDirFor(sessionId: string): { found: boolean; dir: string | null } {
+    const info = sessions.find(sessionId);
+    if (!info) return { found: false, dir: null };
+    if (info.agent !== 'agy') return { found: true, dir: null };
+    const conversationId = info.agentSessionId ?? sessions.resumedConversationId(info.id);
+    if (!conversationId) return { found: true, dir: null };
+    return { found: true, dir: agyTranscripts.artifactDirFor(conversationId) };
+  }
+
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/artifacts', async (request, reply) => {
+    const { found, dir } = sessionArtifactDirFor(request.params.id);
+    if (!found) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
+    }
+    if (!dir) {
+      return reply.send({ supported: false, artifacts: [] });
+    }
+    const artifacts = await listSessionArtifacts(dir);
+    return reply.send({ supported: true, artifacts });
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { name?: string; download?: string } }>(
+    '/api/sessions/:id/artifacts/file',
+    async (request, reply) => {
+      const { found, dir } = sessionArtifactDirFor(request.params.id);
+      if (!found) {
+        return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
+      }
+      if (!dir) {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'Artifacts are not available for this session.' },
+        });
+      }
+      if (!request.query.name) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Missing required name query parameter.' },
+        });
+      }
+      const resolved = await resolveSessionArtifactFile(dir, request.query.name);
+      if (!resolved.ok) {
+        return reply
+          .code(resolved.status)
+          .send({ error: { code: resolved.code, message: resolved.message } });
+      }
+      const isDownload =
+        request.query.download === '1' ||
+        request.query.download === 'true' ||
+        resolved.mimeType === 'application/octet-stream';
+      const dispositionType = isDownload ? 'attachment' : 'inline';
+      const filename = path.basename(resolved.filePath);
+
+      reply.header('Content-Type', resolved.mimeType);
+      reply.header('Content-Length', resolved.size);
+      reply.header('Content-Disposition', `${dispositionType}; filename="${encodeURIComponent(filename)}"`);
+      reply.header('Content-Security-Policy', ARTIFACT_CSP);
+      return reply.send(fs.createReadStream(resolved.filePath));
+    },
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { path?: string; download?: string } }>(
+    '/api/sessions/:id/file',
+    async (request, reply) => {
+      const info = sessions.find(request.params.id);
+      if (!info) {
+        return reply
+          .code(404)
+          .send({ error: { code: 'not_found', message: 'No such session.' } });
+      }
+      const conversationId = info.agentSessionId ?? sessions.resumedConversationId(info.id);
+      const agyArtifactDir =
+        info.agent === 'agy' && conversationId
+          ? agyTranscripts.artifactDirFor(conversationId)
+          : null;
+      return serveSessionImage(reply, {
+        requestedPath: request.query.path,
+        download: request.query.download,
+        cwd: info.cwd,
+        agyArtifactDir,
+      });
+    },
+  );
 
   app.get<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
     const info = sessions.find(request.params.id);

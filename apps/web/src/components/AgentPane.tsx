@@ -6,6 +6,7 @@ import type {
   PermissionRequestEvent,
   PromptImage,
   AgentInfo,
+  SessionArtifact,
   SessionInfo,
   SessionStatus,
 } from '@pocketagent/protocol';
@@ -31,6 +32,13 @@ import {
 import { buildEffectiveNotePromptContext, type ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { Transcript } from './Transcript.js';
+import { SessionImageHrefContext } from './FileChips.js';
+import { SessionArtifactsPanel } from './SessionArtifactsPanel.js';
+import {
+  matchSessionArtifact,
+  mergeSessionArtifactCommand,
+  parseArtifactSlashCommand,
+} from '../agent/session-artifacts-command.js';
 import { ApprovalSheet } from './ApprovalSheet.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { PromptBox } from './PromptBox.js';
@@ -205,6 +213,12 @@ export function AgentPane({
   const [showFiles, setShowFiles] = useState(false);
   const [showDisclosures, setShowDisclosures] = useState(false);
   const [showBackgroundTasks, setShowBackgroundTasks] = useState(false);
+  const [artifactsSupported, setArtifactsSupported] = useState(false);
+  const [artifacts, setArtifacts] = useState<SessionArtifact[]>([]);
+  const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const [artifactsLoading, setArtifactsLoading] = useState(false);
+  const [artifactsError, setArtifactsError] = useState<string | null>(null);
+  const [selectedArtifactName, setSelectedArtifactName] = useState<string | null>(null);
   const [resuming, setResuming] = useState(false);
   /**
    * Agent to resume this conversation *as*, when the user picked one that is
@@ -888,6 +902,70 @@ export function AgentPane({
     };
   }, [sessionId]);
 
+  const sessionImageHref = useCallback(
+    (filePath: string) => api.sessionFileUrl(sessionId, filePath),
+    [api, sessionId],
+  );
+
+  const sessionArtifactUrl = useCallback(
+    (name: string, download = false) => api.sessionArtifactFileUrl(sessionId, name, download),
+    [api, sessionId],
+  );
+
+  const readSessionArtifactText = useCallback(
+    (name: string, signal?: AbortSignal) => api.readSessionArtifactText(sessionId, name, signal),
+    [api, sessionId],
+  );
+
+  const refreshArtifacts = useCallback(async (): Promise<SessionArtifact[]> => {
+    setArtifactsLoading(true);
+    setArtifactsError(null);
+    try {
+      const res = await api.listSessionArtifacts(sessionId);
+      setArtifactsSupported(res.supported);
+      setArtifacts(res.artifacts);
+      return res.artifacts;
+    } catch (err) {
+      setArtifactsError(err instanceof Error ? err.message : 'Could not load artifacts.');
+      return [];
+    } finally {
+      setArtifactsLoading(false);
+    }
+  }, [api, sessionId]);
+
+  // Reset and load session artifacts on session switch, conversation id discovery,
+  // or after each finished turn so newly rendered plans/images show up immediately.
+  useEffect(() => {
+    setArtifactsOpen(false);
+    setSelectedArtifactName(null);
+    setArtifacts([]);
+    setArtifactsSupported(false);
+    setArtifactsError(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listSessionArtifacts(sessionId)
+      .then((res) => {
+        if (cancelled) return;
+        setArtifactsSupported(res.supported);
+        setArtifacts(res.artifacts);
+      })
+      .catch(() => {
+        // Non-fatal: older servers without /artifacts simply hide the panel button.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, sessionId, session?.agentSessionId, turnsFinished]);
+
+  useEffect(() => {
+    if (artifactsOpen) {
+      void refreshArtifacts();
+    }
+  }, [artifactsOpen, refreshArtifacts]);
+
   const sendPrompt = useCallback((text: string, image?: PromptImage, attachments?: string[]): boolean => {
     return connRef.current?.sendPrompt(text, image, attachments) ?? false;
   }, []);
@@ -1025,11 +1103,45 @@ export function AgentPane({
   );
 
   const handleSend = useCallback(
-    (text: string, image?: PromptImage, attachments?: string[]): boolean | Promise<boolean> =>
-      alive || bootResuming
+    (text: string, image?: PromptImage, attachments?: string[]): boolean | Promise<boolean> => {
+      // Intercept `/artifact` and `/artifacts [name]` as a UI-local command
+      // mirroring `agy` CLI's artifact viewer — works even on finished sessions
+      // without waking the agent process.
+      const artifactCmd =
+        !image && (!attachments || attachments.length === 0)
+          ? parseArtifactSlashCommand(text)
+          : null;
+      if (artifactCmd && (artifactsSupported || artifacts.length > 0 || session?.agent === 'agy')) {
+        setArtifactsOpen(true);
+        if (artifactCmd.query) {
+          const immediate = matchSessionArtifact(artifacts, artifactCmd.query);
+          if (immediate) {
+            setSelectedArtifactName(immediate.name);
+          } else {
+            void refreshArtifacts().then((fresh) => {
+              const matched = matchSessionArtifact(fresh, artifactCmd.query);
+              setSelectedArtifactName(matched ? matched.name : null);
+            });
+          }
+        } else {
+          setSelectedArtifactName(null);
+        }
+        return true;
+      }
+      return alive || bootResuming
         ? sendPrompt(text, image, attachments)
-        : resumeAndSend(text, image, attachments),
-    [alive, bootResuming, sendPrompt, resumeAndSend],
+        : resumeAndSend(text, image, attachments);
+    },
+    [
+      alive,
+      bootResuming,
+      sendPrompt,
+      resumeAndSend,
+      artifactsSupported,
+      artifacts,
+      session?.agent,
+      refreshArtifacts,
+    ],
   );
 
   /**
@@ -1319,6 +1431,16 @@ export function AgentPane({
     if (backgroundTasks.length === 0) setShowBackgroundTasks(false);
   }, [backgroundTasks.length]);
 
+  const primaryArtifactCount = useMemo(
+    () => artifacts.filter((a) => !a.scratch).length,
+    [artifacts],
+  );
+  const showArtifactsUi = artifactsSupported || artifacts.length > 0;
+  const effectiveCommands = useMemo(
+    () => mergeSessionArtifactCommand(transcript.commands, showArtifactsUi || session?.agent === 'agy'),
+    [transcript.commands, showArtifactsUi, session?.agent],
+  );
+
   const disclosuresDrawerId = `agent-disclosures-${sessionId}`;
   const backgroundDrawerId = `agent-bg-tasks-${sessionId}`;
 
@@ -1398,6 +1520,22 @@ export function AgentPane({
             {transcript.files.length} file{transcript.files.length === 1 ? '' : 's'} touched
           </button>
         )}
+        {showArtifactsUi && (
+          <button
+            type="button"
+            className={`chip session-artifacts-chip${artifactsOpen ? ' active' : ''}`}
+            onClick={() => setArtifactsOpen((v) => !v)}
+            aria-expanded={artifactsOpen}
+            aria-label={artifactsOpen ? 'Close session artifacts panel' : 'Open session artifacts panel'}
+            title="View session artifacts (/artifact)"
+          >
+            <Icon name="file" size={13} />
+            <span>Artifacts</span>
+            {primaryArtifactCount > 0 && (
+              <span className="planner-artifacts-count">{primaryArtifactCount}</span>
+            )}
+          </button>
+        )}
         {costLabel && <span className="chip muted">{costLabel}</span>}
       </div>
 
@@ -1410,6 +1548,8 @@ export function AgentPane({
         onInterrupt={() => connRef.current?.sendInterrupt()}
       />
 
+      <div className="planner-chat-body">
+      <div className="planner-chat-main">
       {transcript.rateLimit && (
         <RateLimitOverlay limit={transcript.rateLimit} sessionId={sessionId} onApiError={onApiError} />
       )}
@@ -1528,26 +1668,28 @@ export function AgentPane({
         </div>
       ))}
 
-      <Transcript
-        state={transcript}
-        history={history}
-        starterPrompts={starterPrompts}
-        vaultRootPath={vaultRootPath}
-        sessionCwd={session?.cwd ?? undefined}
-        onOpenChangedFileNote={onOpenChangedFileNote}
-        onOpenChangedFileDiff={onOpenChangedFileDiff}
-        onSelectPrompt={(text) => {
-          const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), transcript.commands);
-          const contextApplied = outgoing !== text;
-          if (alive || bootResuming) {
-            if (sendPrompt(outgoing) && contextApplied) onPromptSent?.();
-          } else {
-            void resumeAndSend(outgoing).then((ok) => {
-              if (ok && contextApplied) onPromptSent?.();
-            });
-          }
-        }}
-      />
+      <SessionImageHrefContext.Provider value={sessionImageHref}>
+        <Transcript
+          state={transcript}
+          history={history}
+          starterPrompts={starterPrompts}
+          vaultRootPath={vaultRootPath}
+          sessionCwd={session?.cwd ?? undefined}
+          onOpenChangedFileNote={onOpenChangedFileNote}
+          onOpenChangedFileDiff={onOpenChangedFileDiff}
+          onSelectPrompt={(text) => {
+            const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), transcript.commands);
+            const contextApplied = outgoing !== text;
+            if (alive || bootResuming) {
+              if (sendPrompt(outgoing) && contextApplied) onPromptSent?.();
+            } else {
+              void resumeAndSend(outgoing).then((ok) => {
+                if (ok && contextApplied) onPromptSent?.();
+              });
+            }
+          }}
+        />
+      </SessionImageHrefContext.Provider>
 
       {pending && (
         <ApprovalSheet
@@ -1636,7 +1778,7 @@ export function AgentPane({
         reviewText={reviewText}
         isSpeaking={isSpeaking}
         onStopSpeaking={handleStopSpeaking}
-        commands={transcript.commands}
+        commands={effectiveCommands}
         models={transcript.models}
         currentModel={transcript.model}
         onSetModel={setModel}
@@ -1650,6 +1792,22 @@ export function AgentPane({
         busy={transcript.busy}
         onInterrupt={() => connRef.current?.sendInterrupt()}
       />
+      </div>
+      {artifactsOpen && (
+        <SessionArtifactsPanel
+          artifacts={artifacts}
+          loading={artifactsLoading}
+          error={artifactsError}
+          selectedName={selectedArtifactName}
+          onSelect={setSelectedArtifactName}
+          onRefresh={() => void refreshArtifacts()}
+          onClose={() => setArtifactsOpen(false)}
+          artifactUrlFor={sessionArtifactUrl}
+          readArtifactText={readSessionArtifactText}
+          sessionImageHref={sessionImageHref}
+        />
+      )}
+      </div>
 
       {confirmingStop && (
         <ConfirmDialog

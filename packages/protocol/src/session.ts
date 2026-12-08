@@ -1006,3 +1006,32 @@ export const AdoptableTarget = z.object({
   attachedClients: z.number().int().nonnegative(),
 });
 export type AdoptableTarget = z.infer<typeof AdoptableTarget>;
+
+export const SessionArtifactKind = z.enum(['markdown', 'image', 'text', 'other']);
+export type SessionArtifactKind = z.infer<typeof SessionArtifactKind>;
+
+/**
+ * One artifact file produced inside a coding agent's dedicated artifact
+ * directory (e.g. `agy`'s `~/.gemini/antigravity-cli/brain/<conversationId>/`).
+ */
+export const SessionArtifact = z.object({
+  /** Relative POSIX path inside the session's artifact directory. */
+  name: z.string(),
+  size: z.number().int().nonnegative(),
+  modifiedAt: z.number().int(),
+  kind: SessionArtifactKind,
+  /** Optional summary from a companion `<name>.metadata.json` file. */
+  summary: z.string().nullable().optional(),
+  /** Optional `userFacing` flag from `<name>.metadata.json`. */
+  userFacing: z.boolean().optional(),
+  /** True for files living under `scratch/`. */
+  scratch: z.boolean().optional(),
+});
+export type SessionArtifact = z.infer<typeof SessionArtifact>;
+
+export const SessionArtifactsResponse = z.object({
+  /** True when this session's agent exposes a dedicated artifact directory. */
+  supported: z.boolean(),
+  artifacts: z.array(SessionArtifact),
+});
+export type SessionArtifactsResponse = z.infer<typeof SessionArtifactsResponse>;

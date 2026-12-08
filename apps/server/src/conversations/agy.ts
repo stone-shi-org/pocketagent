@@ -56,6 +56,17 @@ export class AgyTranscriptStore {
   }
 
   /**
+   * Directory where agy stores artifacts (rendered images, plans, scratch) for
+   * a conversation, or `null` when the id is malformed. Validated against the
+   * same strict charset as `agyOwesReaction` so no id can walk out of
+   * `brainDir`.
+   */
+  artifactDirFor(conversationId: string): string | null {
+    if (!/^[A-Za-z0-9-]{8,80}$/.test(conversationId)) return null;
+    return path.join(this.brainDir, conversationId);
+  }
+
+  /**
    * Look up agy's own AI-generated title for a conversation (PA-163).
    *
    * Primary source is `annotations/<conversation-id>.pbtxt` (a single-line

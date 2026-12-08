@@ -9472,6 +9472,136 @@ button.chat-rate-limit-badge {
   }
 }
 
+/* Coding-session artifacts panel (extends .planner-artifacts-panel with inline preview) */
+.session-artifacts-panel--preview {
+  width: min(520px, 50vw);
+}
+
+.session-artifacts-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.session-artifact-preview-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-artifacts-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.session-artifacts-list {
+  flex: none;
+  overflow: visible;
+}
+
+.session-artifact-summary {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  line-height: 1.35;
+  margin-top: 2px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.session-artifacts-scratch {
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+  padding-top: 4px;
+}
+
+.session-artifacts-scratch-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 12px;
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.session-artifacts-scratch-toggle:hover {
+  color: var(--text);
+}
+
+.session-artifact-preview {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 20px;
+}
+
+.session-artifact-preview-summary {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.session-artifact-preview-img-link {
+  display: block;
+}
+
+.session-artifact-preview-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.session-artifact-preview-md .answer {
+  margin: 0;
+}
+
+.session-artifact-preview-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.agent-strip .session-artifacts-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.agent-strip .session-artifacts-chip.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+@media (max-width: 768px) {
+  .session-artifacts-panel--preview {
+    width: 100%;
+    max-width: 440px;
+  }
+}
+
 /* PA-75: Parent chat banner and subagents list in planner chat page */
 .planner-parent-chat-banner {
   display: flex;

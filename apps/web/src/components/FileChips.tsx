@@ -24,6 +24,14 @@ export const AttachmentHrefContext = createContext<((path: string) => string | n
  */
 export const ArtifactHrefContext = createContext<((name: string) => string | null) | null>(null);
 
+/**
+ * Turns a local image path in a coding session or saved conversation reply into
+ * the host-scoped `/api/sessions/:id/file` or `/api/conversations/:id/file` URL
+ * (`agent/session-image-refs.ts`). Must be a stable function: the markdown
+ * renderer caches one `marked` instance per resolver.
+ */
+export const SessionImageHrefContext = createContext<((filePath: string) => string | null) | null>(null);
+
 /** The files a sent user turn attached, under its header. */
 export function SentFileChips({ files }: { files: readonly PromptFileChip[] }): JSX.Element {
   const hrefFor = useContext(AttachmentHrefContext);

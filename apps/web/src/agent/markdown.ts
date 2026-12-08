@@ -2,6 +2,11 @@ import { Marked, type Tokens } from 'marked';
 import DOMPurify from 'dompurify';
 import { renderArtifactImage, renderArtifactLink, type ArtifactResolver } from './artifact-refs.js';
 import {
+  renderSessionImage,
+  renderSessionImageLink,
+  type SessionImageResolver,
+} from './session-image-refs.js';
+import {
   createMathExtensions,
   createMathSlotCollector,
   hydrateMathSlots,
@@ -12,38 +17,85 @@ import { createNoteMarked, type NoteRenderContext } from '../notes/note-markdown
 export type { NoteRenderContext } from '../notes/note-markdown.js';
 
 /**
- * One configured `marked` per resolver, because `artifact:` references need
- * the page's resolver at render time and `marked`'s global options are shared
- * by every caller. The `null` instance still recognises a reference — so a
- * transcript with no artifact route (a coding session, an approval sheet)
- * shows the file name as text rather than a link that goes nowhere.
+ * One configured `marked` per `(resolveArtifact, resolveSessionImage)` pair,
+ * because artifact and local-image references need the page's host-scoped
+ * resolver at render time and `marked`'s global options are shared by every
+ * caller. The `(null, null)` instance still recognises references — so a
+ * transcript with no file route (an approval sheet, etc.) shows the file name
+ * as text rather than a broken `<img>` or a dead link.
  */
-const instances = new WeakMap<ArtifactResolver, Marked>();
+const artifactOnlyInstances = new WeakMap<ArtifactResolver, Marked>();
+const sessionImageOnlyInstances = new WeakMap<SessionImageResolver, Marked>();
+const combinedInstances = new WeakMap<ArtifactResolver, WeakMap<SessionImageResolver, Marked>>();
 let plainInstance: Marked | null = null;
 
-function markedFor(resolve: ArtifactResolver | null): Marked {
-  if (resolve) {
-    const cached = instances.get(resolve);
-    if (cached) return cached;
-  } else if (plainInstance) {
-    return plainInstance;
-  }
+function buildMarked(
+  resolveArtifact: ArtifactResolver | null,
+  resolveSessionImage: SessionImageResolver | null,
+): Marked {
   const instance = new Marked({ gfm: true, breaks: true });
   instance.use({
     extensions: createMathExtensions(),
     renderer: {
       image(token: Tokens.Image) {
-        return renderArtifactImage(token.href, token.text, resolve) ?? false;
+        // Explicit `artifact:` refs always belong to the artifact renderer;
+        // relative `artifacts/...` paths belong to it when an artifact resolver
+        // is active (Pocket Agent chats) or no session image resolver exists.
+        const preferArtifact =
+          resolveArtifact !== null ||
+          resolveSessionImage === null ||
+          token.href.trim().toLowerCase().startsWith('artifact:');
+        if (preferArtifact) {
+          const artifactHtml = renderArtifactImage(token.href, token.text, resolveArtifact);
+          if (artifactHtml !== null) return artifactHtml;
+        }
+        return renderSessionImage(token.href, token.text, resolveSessionImage) ?? false;
       },
       link(token: Tokens.Link) {
         const inner = this.parser.parseInline(token.tokens);
-        return renderArtifactLink(token.href, inner, resolve) ?? false;
+        const artifactHtml = renderArtifactLink(token.href, inner, resolveArtifact);
+        if (artifactHtml !== null) return artifactHtml;
+        return renderSessionImageLink(token.href, inner, resolveSessionImage) ?? false;
       },
     },
   });
-  if (resolve) instances.set(resolve, instance);
-  else plainInstance = instance;
   return instance;
+}
+
+function markedFor(
+  resolveArtifact: ArtifactResolver | null,
+  resolveSessionImage: SessionImageResolver | null,
+): Marked {
+  if (resolveArtifact && resolveSessionImage) {
+    let inner = combinedInstances.get(resolveArtifact);
+    let cached = inner?.get(resolveSessionImage);
+    if (cached) return cached;
+    cached = buildMarked(resolveArtifact, resolveSessionImage);
+    if (!inner) {
+      inner = new WeakMap();
+      combinedInstances.set(resolveArtifact, inner);
+    }
+    inner.set(resolveSessionImage, cached);
+    return cached;
+  }
+  if (resolveArtifact) {
+    const cached = artifactOnlyInstances.get(resolveArtifact);
+    if (cached) return cached;
+    const created = buildMarked(resolveArtifact, null);
+    artifactOnlyInstances.set(resolveArtifact, created);
+    return created;
+  }
+  if (resolveSessionImage) {
+    const cached = sessionImageOnlyInstances.get(resolveSessionImage);
+    if (cached) return cached;
+    const created = buildMarked(null, resolveSessionImage);
+    sessionImageOnlyInstances.set(resolveSessionImage, created);
+    return created;
+  }
+  if (!plainInstance) {
+    plainInstance = buildMarked(null, null);
+  }
+  return plainInstance;
 }
 
 /** Markdown to HTML, unsanitized. Exported for tests; render with `renderMarkdown`. */
@@ -51,11 +103,12 @@ export function markdownToHtml(
   source: string,
   resolveArtifact: ArtifactResolver | null = null,
   noteContext: NoteRenderContext | null = null,
+  resolveSessionImage: SessionImageResolver | null = null,
 ): string {
   if (noteContext) {
     return createNoteMarked(noteContext, resolveArtifact).parse(source, { async: false });
   }
-  return markedFor(resolveArtifact).parse(source, { async: false });
+  return markedFor(resolveArtifact, resolveSessionImage).parse(source, { async: false });
 }
 
 /**
@@ -71,10 +124,11 @@ export function renderMarkdown(
   source: string,
   resolveArtifact: ArtifactResolver | null = null,
   noteContext: NoteRenderContext | null = null,
+  resolveSessionImage: SessionImageResolver | null = null,
 ): string {
   const mathCollector = createMathSlotCollector();
   const html = withMathSlotCollector(mathCollector, () =>
-    markdownToHtml(source, resolveArtifact, noteContext),
+    markdownToHtml(source, resolveArtifact, noteContext, resolveSessionImage),
   );
   const sanitized = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
