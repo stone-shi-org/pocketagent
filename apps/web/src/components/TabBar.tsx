@@ -9,6 +9,8 @@ export interface Tab {
   /** The same status dot the sidebar row draws (PA-165) — see
       `chatDotState` — or null for none. */
   status: ChatDotState | null;
+  /** Optional custom accessible label/tooltip for the status dot (e.g. waiting on subagent/timer). */
+  statusLabel?: string | undefined;
   /** VS Code's name for the strip's one reusable, unpinned tab — a single
       click on a project-tree row lands here instead of opening a new tab.
       Shown in italics, same affordance VS Code uses. */
@@ -215,7 +217,7 @@ export function TabBar({
                     }}
                   >
                     {tab.pinned && <Icon name="pin" size={12} className="tab-pin-icon" />}
-                    <ChatStatusDot state={tab.status} />
+                    <ChatStatusDot state={tab.status} label={tab.statusLabel} />
                     {tab.icon}
                     <span className="tab-list-item-title">
                       {tab.hostLabel ? `${tab.hostLabel} · ${tab.title}` : tab.title}
@@ -256,7 +258,7 @@ export function TabBar({
             {tab.pinned && (
               <Icon name="pin" size={12} className="tab-pin-icon" aria-label="Pinned tab" />
             )}
-            <ChatStatusDot state={tab.status} />
+            <ChatStatusDot state={tab.status} label={tab.statusLabel} />
             {tab.icon}
             {tab.hostLabel && <span className="tab-host">{tab.hostLabel}</span>}
             <span className="tab-title">{tab.title}</span>

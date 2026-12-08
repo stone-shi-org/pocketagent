@@ -610,9 +610,8 @@ export function buildFleetKanban(input: BuildFleetKanbanInput): FleetKanbanBoard
     const liveApproval = plannerAwaitingApprovalOverrides?.get(chat.id);
     const effectiveDot =
       plannerChatDotState({
-        busy: chat.busy,
+        ...chat,
         awaitingApproval: chat.awaitingApproval || liveApproval === true,
-        unread: chat.unread,
       }) ?? 'unread';
 
     let column: FleetKanbanColumnKey;

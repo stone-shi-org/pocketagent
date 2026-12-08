@@ -3,7 +3,11 @@ import type { AddressInfo } from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readAllPlannerMailboxForChat } from '../src/db/index.js';
+import {
+  deleteSubagentWatch,
+  readAllPlannerMailboxForChat,
+  upsertSubagentWatch,
+} from '../src/db/index.js';
 import { PlannerLlmClient, PlannerLlmError } from '../src/planner/llm-client.js';
 import { buildWakePrompt, TOOL_LIMIT_SUMMARY_PROMPT } from '../src/planner/chats.js';
 import { authHeaders, createTestApp, type TestApp } from './helpers.js';
@@ -1875,6 +1879,64 @@ describe('planner chat routes over HTTP', () => {
     const after = (await get(t, `/api/planner/chats/${chat.id}`)).json();
     expect(after.pendingWakeTimer).toBeNull();
     expect((t.context.plannerChats as any).scheduledWakeTimersByChat.get(chat.id)).toBeUndefined();
+  });
+
+  it('treats chats waiting on active subagent watches or a wake timer as active (not unread or clearable as finished)', async () => {
+    const fetchImpl = vi.fn().mockImplementation(async () => fakeCompletionResponse('Started subagent.'));
+    t = await createTestApp({}, undefined, undefined, undefined, fetchImpl as unknown as typeof fetch);
+    await patch(t, '/api/planner/settings', { baseUrl: 'https://api.example.com' });
+
+    const ws = (await post(t, '/api/planner/workspaces', { name: 'WaitingTest' })).json();
+    const subagentChat = (await post(t, '/api/planner/chats', { workspaceId: ws.id, modelId: 'gpt-4o' })).json();
+    const timerChat = (await post(t, '/api/planner/chats', { workspaceId: ws.id, modelId: 'gpt-4o' })).json();
+    const finishedChat = (await post(t, '/api/planner/chats', { workspaceId: ws.id, modelId: 'gpt-4o' })).json();
+
+    // Complete a turn on each so lastActivityAt moves past the creation read mark.
+    await sendMessage(t, subagentChat.id, 'launch worker');
+    await sendMessage(t, timerChat.id, 'check later');
+
+    // Before adding watches/timers, finished turns are marked unread.
+    expect((await get(t, `/api/planner/chats/${subagentChat.id}`)).json().unread).toBe(true);
+    expect((await get(t, `/api/planner/chats/${timerChat.id}`)).json().unread).toBe(true);
+
+    // Waiting on an active subagent suppresses unread and reports pendingSubagentsCount.
+    upsertSubagentWatch(t.db, {
+      kind: 'coding_agent',
+      subagent_id: 'sess-waiting-1',
+      parent_chat_id: subagentChat.id,
+    });
+    const waitingSubDto = (await get(t, `/api/planner/chats/${subagentChat.id}`)).json();
+    expect(waitingSubDto.pendingSubagentsCount).toBe(1);
+    expect(waitingSubDto.unread).toBe(false);
+
+    // Waiting on a wake timer also suppresses unread.
+    (t.context.plannerChats as any).scheduleCheckBackInForChat(timerChat.id, 30);
+    const waitingTimerDto = (await get(t, `/api/planner/chats/${timerChat.id}`)).json();
+    expect(waitingTimerDto.pendingWakeTimer).toMatchObject({ delaySeconds: 30 });
+    expect(waitingTimerDto.unread).toBe(false);
+
+    // Bulk clear finished chats skips waiting chats and only removes finished ones.
+    const bulkRes = await del(t, `/api/planner/workspaces/${ws.id}/chats`);
+    expect(bulkRes.statusCode).toBe(200);
+    expect(bulkRes.json()).toEqual({ removed: 1 });
+    const remainingIds = (await get(t, `/api/planner/chats?workspaceId=${ws.id}`))
+      .json()
+      .chats.map((c: { id: string }) => c.id);
+    expect(remainingIds).toContain(subagentChat.id);
+    expect(remainingIds).toContain(timerChat.id);
+    expect(remainingIds).not.toContain(finishedChat.id);
+
+    // Once the watch and timer clear, unread accurately reflects the finished turn again.
+    deleteSubagentWatch(t.db, 'coding_agent', 'sess-waiting-1');
+    expect((await get(t, `/api/planner/chats/${subagentChat.id}`)).json()).toMatchObject({
+      pendingSubagentsCount: 0,
+      unread: true,
+    });
+    await post(t, `/api/planner/chats/${timerChat.id}/interrupt`, {});
+    expect((await get(t, `/api/planner/chats/${timerChat.id}`)).json()).toMatchObject({
+      pendingWakeTimer: null,
+      unread: true,
+    });
   });
 
   it('PA-100: a turn that ends in an error does not wake from timers it scheduled', async () => {

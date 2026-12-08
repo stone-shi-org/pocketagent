@@ -4,6 +4,7 @@ import type { BrowserService } from '../browser/service.js';
 import {
   appendSpokenSummaryInstruction,
   DASHBOARD_AGENT_FORMAT_GUIDE,
+  isPlannerChatActive,
   isViewerNavigableUrl,
   type BrowserHelpPending,
   stripSpokenSummary,
@@ -35,10 +36,12 @@ import type { ActiveTurnOrigin, Db } from '../db/index.js';
 import {
   claimPlannerMailboxRows,
   completePlannerTurnAndCommitMailbox,
+  countSubagentWatchesForParent,
   deleteActiveTurn,
   deletePlannerMailboxForChat,
   deletePlannerMailboxTimerMessages,
   deletePlannerTimer,
+  deleteSubagentWatch,
   deleteSubagentWatchesForParent,
   insertPlannerMailboxMessage,
   isHumanTurnOrigin,
@@ -1738,17 +1741,20 @@ export class PlannerChatService {
   private decorate(chat: PlannerChat): PlannerChat {
     const docWs = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
     const timerRow = readPlannerTimer(this.opts.db, chat.id);
+    const pendingSubagentsCount = countSubagentWatchesForParent(this.opts.db, chat.id);
+    const waiting = timerRow !== null || pendingSubagentsCount > 0;
     return {
       ...chat,
       ...(docWs ? { docWorkspaceAutoApproveEdits: docWs.autoApproveEdits } : {}),
       busy: this.isBusy(chat.id),
-      ...this.attentionFor(chat),
+      ...this.attentionFor(chat, waiting),
       queuedPrompts: this.queuedPrompts(chat.id),
       // PA-118: provenance badge for a chat an MCP client created.
       mcpClient: readMcpOwnedWork(this.opts.db, 'planner_chat', chat.id)?.client_label ?? null,
       pendingWakeTimer: timerRow
         ? { dueAt: timerRow.due_at, delaySeconds: timerRow.delay_seconds }
         : null,
+      pendingSubagentsCount,
       ...(isItemPinned(this.opts.db, 'planner', chat.id) ? { pinned: true } : {}),
     };
   }
@@ -1828,7 +1834,10 @@ export class PlannerChatService {
    * last two stamp a read mark in the same breath: the person who made or
    * cleared the chat is looking at it.
    */
-  private attentionFor(chat: PlannerChat): { awaitingApproval: boolean; unread: boolean } {
+  private attentionFor(
+    chat: PlannerChat,
+    waiting = false,
+  ): { awaitingApproval: boolean; unread: boolean } {
     let awaitingApproval = false;
     for (const pending of this.pendingTurns.values()) {
       if (pending.chatId === chat.id) {
@@ -1839,6 +1848,7 @@ export class PlannerChatService {
     const unread =
       !awaitingApproval &&
       !this.activeTurns.has(chat.id) &&
+      !waiting &&
       isUnread(chat.lastActivityAt, readChatReadAt(this.opts.db, 'planner', chat.id));
     return { awaitingApproval, unread };
   }
@@ -2638,6 +2648,7 @@ export class PlannerChatService {
     for (const chat of this.list(workspaceId)) {
       if (inDocWorkspace(chat)) continue;
       if (pinnedChats.has(chat.id)) continue;
+      if (isPlannerChatActive(chat)) continue;
       if (this.remove(chat.id)) removed += 1;
     }
     return removed;
@@ -6003,6 +6014,10 @@ export class PlannerChatService {
     try {
       await turn.next();
     } catch (err) {
+      // Clean up the watch if the child turn never started so the parent does
+      // not stay marked active waiting on a subagent that failed to launch.
+      this.supervisor.untrackSubagent('pocket_agent', child.id);
+      deleteSubagentWatch(this.opts.db, 'pocket_agent', child.id);
       throw err instanceof PlannerChatError ? new Error(err.message) : err;
     }
     void (async () => {

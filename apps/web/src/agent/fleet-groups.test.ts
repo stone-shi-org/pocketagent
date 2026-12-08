@@ -519,6 +519,56 @@ describe('PA-182: buildFleetKanban', () => {
     expect(filtered.columns[2]!.items).toEqual([]);
     expect(filtered.projectOptions.map((o) => o.label)).toEqual(['alpha', 'beta', 'Pocket Agents']);
   });
+
+  it('keeps Pocket Agents waiting on subagents or a wake timer in In Progress (never Idle / Ready)', () => {
+    const waitingSubagent = plannerChat({
+      id: 'p-sub',
+      busy: false,
+      unread: false,
+      pendingSubagentsCount: 2,
+      lastActivityAt: 900,
+    });
+    const waitingTimer = plannerChat({
+      id: 'p-timer',
+      busy: false,
+      unread: true,
+      pendingWakeTimer: { dueAt: Date.now() + 30_000, delaySeconds: 60 },
+      lastActivityAt: 800,
+    });
+    const waitingCron = plannerChat({
+      id: 'p-cron-sub',
+      cronJobId: 'job-1',
+      busy: false,
+      unread: false,
+      pendingSubagentsCount: 1,
+      lastActivityAt: 700,
+    });
+    const finished = plannerChat({
+      id: 'p-done',
+      busy: false,
+      unread: true,
+      lastActivityAt: 600,
+    });
+
+    const board = buildFleetKanban({
+      sessions: [],
+      plannerChats: [waitingSubagent, waitingTimer, waitingCron, finished],
+      projects: [],
+    });
+
+    const [pending, inProgress, idle] = board.columns;
+    expect(pending!.items).toEqual([]);
+    expect(inProgress!.items.map((i) => i.id)).toEqual([
+      'planner:p-sub',
+      'planner:p-timer',
+      'planner:p-cron-sub',
+    ]);
+    expect(inProgress!.items.every((i) => i.kind === 'planner' && i.dotState === 'running')).toBe(
+      true,
+    );
+    expect(idle!.items.map((i) => i.id)).toEqual(['planner:p-done']);
+    expect(board.summary).toBe('3 running · 1 unread');
+  });
 });
 
 describe('PA-182: formatting, custom-claude icon, and storage prefs', () => {

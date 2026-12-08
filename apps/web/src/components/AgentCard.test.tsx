@@ -213,7 +213,7 @@ describe('PlannerAgentCard (PA-182)', () => {
     expect(html).toContain('<span>Sonnet 4.6</span>');
   });
 
-  it('renders compact wake timer chip when chat has pendingWakeTimer', () => {
+  it('renders compact wake timer chip and active running dot when chat has pendingWakeTimer', () => {
     const html = renderWithHost(
       <PlannerAgentCard
         chat={makeChat({
@@ -226,6 +226,30 @@ describe('PlannerAgentCard (PA-182)', () => {
 
     expect(html).toContain('Wake timer');
     expect(html).toContain('Scheduled 60s wake timer');
+    expect(html).toContain('live-dot--running');
+    expect(html).toContain('Active — waiting on wake timer');
+    expect(html).not.toContain('live-dot--unread');
+    expect(html).not.toContain('agent-card--unread');
+  });
+
+  it('renders active running dot and subagent badge when chat is waiting on active subagents', () => {
+    const html = renderWithHost(
+      <PlannerAgentCard
+        chat={makeChat({
+          busy: false,
+          unread: false,
+          pendingSubagentsCount: 2,
+        })}
+        onOpen={() => {}}
+        onApiError={() => {}}
+      />,
+    );
+
+    expect(html).toContain('live-dot--running');
+    expect(html).toContain('Active — waiting on 2 subagents');
+    expect(html).toContain('2 subagents');
+    expect(html).not.toContain('live-dot--unread');
+    expect(html).not.toContain('agent-card--unread');
   });
 });
 

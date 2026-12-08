@@ -5563,6 +5563,13 @@ export function readSubagentWatchesForParent(
     .all(parentChatId) as PlannerSubagentWatchRow[];
 }
 
+export function countSubagentWatchesForParent(db: Db, parentChatId: string): number {
+  const row = db
+    .prepare('SELECT COUNT(*) AS count FROM planner_subagent_watches WHERE parent_chat_id = ?')
+    .get(parentChatId) as { count: number } | undefined;
+  return row?.count ?? 0;
+}
+
 export function deleteSubagentWatch(
   db: Db,
   kind: 'coding_agent' | 'pocket_agent',

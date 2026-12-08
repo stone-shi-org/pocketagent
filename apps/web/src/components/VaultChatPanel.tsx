@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   chatDotState,
+  plannerChatDotLabel,
   plannerChatDotState,
   type AgentInfo,
   type ChatDotState,
@@ -670,9 +671,9 @@ export function VaultChatPanel({
   );
 
   const handlePocketStatusChange = useCallback(
-    (info: { awaitingApproval: boolean; busy: boolean }) => {
+    (info: { awaitingApproval: boolean; busy: boolean; waiting?: boolean }) => {
       if (info.awaitingApproval) setLivePaneDot('approval');
-      else if (info.busy) setLivePaneDot('running');
+      else if (info.busy || info.waiting) setLivePaneDot('running');
       else setLivePaneDot(null);
     },
     [],
@@ -919,7 +920,10 @@ export function VaultChatPanel({
                       </span>
                       {row.dot && (
                         <span className="vault-chat-row-dot">
-                          <ChatStatusDot state={row.dot} />
+                          <ChatStatusDot
+                            state={row.dot}
+                            label={row.kind === 'pocket' ? plannerChatDotLabel(row.chat) : undefined}
+                          />
                         </span>
                       )}
                     </button>

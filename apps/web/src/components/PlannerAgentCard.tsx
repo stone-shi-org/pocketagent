@@ -1,5 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
-import { plannerChatDotState, type PlannerChat, type PlannerModel } from '@pocketagent/protocol';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  isPlannerChatWaiting,
+  plannerChatDotLabel,
+  plannerChatDotState,
+  type PlannerChat,
+  type PlannerModel,
+} from '@pocketagent/protocol';
 import {
   applyFleetEvent,
   applyFleetEvents,
@@ -58,6 +64,9 @@ export function PlannerAgentCard({
   const [interrupting, setInterrupting] = useState(false);
 
   const isLive = Boolean(chat.busy || chat.awaitingApproval);
+  const waitingSubagents = chat.pendingSubagentsCount ?? 0;
+  const hasWakeTimer = Boolean(chat.pendingWakeTimer);
+  const isWaiting = isPlannerChatWaiting(chat);
 
   useEffect(() => {
     if (!active) return;
@@ -81,24 +90,38 @@ export function PlannerAgentCard({
   }, [active, api, chat.id]);
 
   useEffect(() => {
-    if (!active || !isLive) return;
+    if (!active || (!isLive && !isWaiting)) return;
     const unsubscribe = api.subscribePlannerChatEvents(chat.id, (event) => {
       setPreview((prev) => applyFleetEvent(prev, event));
       setFlashSeq((n) => n + 1);
     });
     return unsubscribe;
-  }, [active, api, chat.id, isLive]);
+  }, [active, api, chat.id, isLive, isWaiting]);
 
   useEffect(() => {
     onAwaitingApprovalChange?.(chat.id, preview.awaitingApproval);
   }, [chat.id, onAwaitingApprovalChange, preview.awaitingApproval]);
 
-  const dotState =
-    plannerChatDotState({
-      busy: chat.busy,
-      awaitingApproval: chat.awaitingApproval || preview.awaitingApproval,
-      unread: chat.unread,
-    }) ?? 'unread';
+  const effectiveChat = {
+    ...chat,
+    awaitingApproval: chat.awaitingApproval || preview.awaitingApproval,
+  };
+  const dotState = plannerChatDotState(effectiveChat) ?? 'unread';
+  const dotLabel = plannerChatDotLabel(effectiveChat);
+
+  const displayLines = useMemo(() => {
+    if (!isWaiting || isLive) return preview.lines;
+    const waitingLine =
+      waitingSubagents > 0 && hasWakeTimer
+        ? `Waiting on ${waitingSubagents === 1 ? 'subagent' : `${waitingSubagents} subagents`} and wake timer…`
+        : waitingSubagents > 0
+          ? `Waiting on ${waitingSubagents === 1 ? 'subagent' : `${waitingSubagents} subagents`}…`
+          : 'Waiting on wake timer…';
+    if (preview.lines.at(-1) === 'Idle — waiting for a prompt') {
+      return [...preview.lines.slice(0, -1), waitingLine];
+    }
+    return preview.lines;
+  }, [preview.lines, isWaiting, isLive, waitingSubagents, hasWakeTimer]);
 
   const title = chat.title?.trim() || 'Untitled chat';
   const timingLabel = formatShortRelative(chat.lastActivityAt);
@@ -157,16 +180,16 @@ export function PlannerAgentCard({
             </span>
           </span>
           <span className="agent-card-status">
-            <ChatStatusDot state={dotState} />
+            <ChatStatusDot state={dotState} label={dotLabel} />
           </span>
         </div>
 
         <div className="agent-output">
-          {preview.lines.map((line, i) => (
+          {displayLines.map((line, i) => (
             <div
-              key={i === preview.lines.length - 1 ? `last-${flashSeq}` : i}
+              key={i === displayLines.length - 1 ? `last-${flashSeq}` : i}
               className={
-                i === preview.lines.length - 1
+                i === displayLines.length - 1
                   ? 'agent-output-line agent-output-line--new'
                   : 'agent-output-line'
               }
@@ -207,6 +230,17 @@ export function PlannerAgentCard({
               >
                 <Icon name="clock" size={11} />
                 <span>Wake timer</span>
+              </span>
+            )}
+            {waitingSubagents > 0 && (
+              <span
+                className="agent-chip"
+                title={`Waiting on ${waitingSubagents} active subagent${waitingSubagents === 1 ? '' : 's'}`}
+              >
+                <Icon name="agents" size={11} />
+                <span>
+                  {waitingSubagents === 1 ? '1 subagent' : `${waitingSubagents} subagents`}
+                </span>
               </span>
             )}
             {chat.skipToolApprovalsEnabled && (

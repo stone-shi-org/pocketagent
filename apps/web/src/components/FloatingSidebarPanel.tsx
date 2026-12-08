@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   chatDotState,
+  plannerChatDotLabel,
   plannerChatDotState,
   type ChatDotState,
   type NoteVaultInfo,
@@ -61,6 +62,7 @@ interface RunningEntry {
   title: string;
   subtitle: string;
   dot: ChatDotState | null;
+  dotLabel?: string | undefined;
   active: boolean;
 }
 
@@ -357,6 +359,7 @@ export function FloatingSidebarPanel({
           title: chat.title?.trim() || chat.workspaceName || 'Pocket Agent',
           subtitle: multiVisible ? `${chat.workspaceName} · ${host.label}` : chat.workspaceName,
           dot,
+          dotLabel: plannerChatDotLabel(chat),
           active: isCurrent,
         });
       }
@@ -591,7 +594,7 @@ export function FloatingSidebarPanel({
                     title={`${item.title} — ${item.subtitle}`}
                   >
                     <span className="floating-sidebar-dot">
-                      <ChatStatusDot state={item.dot} />
+                      <ChatStatusDot state={item.dot} label={item.dotLabel} />
                     </span>
                     <span className="floating-sidebar-row-text">
                       <span className="floating-sidebar-row-title">{item.title}</span>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { BrowserTreeEntry, DocWorkspace, PlannerChat, PlannerWorkspace } from '@pocketagent/protocol';
-import { plannerChatDotState } from '@pocketagent/protocol';
+import { isPlannerChatActive, plannerChatDotLabel, plannerChatDotState } from '@pocketagent/protocol';
 import { ChatStatusDot } from './ChatStatusDot.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
@@ -316,9 +316,13 @@ export function PocketAgentsSection({
   const deleteAllChats = (workspaceId: string): void => {
     setContextMenu(null);
     setBusy((prev) => new Set(prev).add(workspaceId));
-    // PA-58 / PA-166: close any open tabs belonging to cleared chats (skip pinned)
+    // PA-58 / PA-166: close any open tabs belonging to cleared chats (skip pinned and active/waiting)
     const wsChats = chats.filter(
-      (c) => c.workspaceId === workspaceId && !belongsToDocWorkspace(c, chatById) && !c.pinned,
+      (c) =>
+        c.workspaceId === workspaceId &&
+        !belongsToDocWorkspace(c, chatById) &&
+        !c.pinned &&
+        !isPlannerChatActive(c),
     );
     for (const chat of wsChats) {
       onCloseChat?.(chat.id);
@@ -392,7 +396,9 @@ export function PocketAgentsSection({
         const allWsChats = chats.filter(
           (c) => c.workspaceId === ws.id && !belongsToDocWorkspace(c, chatById),
         );
-        const clearableWsChatCount = allWsChats.filter((c) => !c.pinned).length;
+        const clearableWsChatCount = allWsChats.filter(
+          (c) => !c.pinned && !isPlannerChatActive(c),
+        ).length;
         const wsChats = pinnedOnly ? allWsChats.filter((c) => Boolean(c.pinned)) : allWsChats;
         const mainChats = wsChats.filter((c) => !c.parentChatId);
         const cronChats = mainChats.filter((c) => Boolean(c.cronJobId));
@@ -420,7 +426,7 @@ export function PocketAgentsSection({
                   title={chat.title ?? 'Untitled chat'}
                 >
                   <span className="chat-title">
-                    <ChatStatusDot state={plannerChatDotState(chat)} />
+                    <ChatStatusDot state={plannerChatDotState(chat)} label={plannerChatDotLabel(chat)} />
                     {chat.mcpClient && (
                       <span title={`Created by MCP client ${chat.mcpClient}`}>
                         <Icon
@@ -477,7 +483,7 @@ export function PocketAgentsSection({
                     title={sub.title ?? 'Untitled chat'}
                   >
                     <span className="chat-title">
-                      <ChatStatusDot state={plannerChatDotState(sub)} />
+                      <ChatStatusDot state={plannerChatDotState(sub)} label={plannerChatDotLabel(sub)} />
                       <span className="chat-planner-badge" title="Subagent chat">
                         <Icon name="agent-generic" size={13} />
                       </span>
@@ -660,7 +666,7 @@ export function PocketAgentsSection({
                     title={chat.title ?? 'Untitled chat'}
                   >
                     <span className="chat-title">
-                      <ChatStatusDot state={plannerChatDotState(chat)} />
+                      <ChatStatusDot state={plannerChatDotState(chat)} label={plannerChatDotLabel(chat)} />
                       <span className="chat-planner-badge" title="Subagent chat">
                         <Icon name="agent-generic" size={13} />
                       </span>
@@ -853,7 +859,7 @@ export function PocketAgentsSection({
                           title={`${chat.title ?? 'Untitled chat'} (${chat.workspaceName})`}
                         >
                           <span className="chat-title">
-                            <ChatStatusDot state={plannerChatDotState(chat)} />
+                            <ChatStatusDot state={plannerChatDotState(chat)} label={plannerChatDotLabel(chat)} />
                             {chat.title ?? 'Untitled chat'}
                             <span className="chat-doc-ws-badge" title={`Agent: ${chat.workspaceName}`}>
                               {chat.workspaceName}
@@ -903,7 +909,7 @@ export function PocketAgentsSection({
                             title={sub.title ?? 'Untitled chat'}
                           >
                             <span className="chat-title">
-                              <ChatStatusDot state={plannerChatDotState(sub)} />
+                              <ChatStatusDot state={plannerChatDotState(sub)} label={plannerChatDotLabel(sub)} />
                               <span className="chat-planner-badge" title="Subagent chat">
                                 <Icon name="agent-generic" size={13} />
                               </span>

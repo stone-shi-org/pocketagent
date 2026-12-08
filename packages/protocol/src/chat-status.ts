@@ -40,16 +40,74 @@ export function chatDotState(chat: {
   return 'idle';
 }
 
+/**
+ * Whether a Pocket Agent chat is waiting on post-turn background work
+ * (active subagent calls or a pending `check_back_in` wake timer) and will
+ * resume automatically rather than being finished.
+ */
+export function isPlannerChatWaiting(chat: {
+  pendingWakeTimer?: unknown;
+  pendingSubagentsCount?: number | undefined;
+}): boolean {
+  return Boolean(chat.pendingWakeTimer) || (chat.pendingSubagentsCount ?? 0) > 0;
+}
+
+/**
+ * Whether a Pocket Agent chat is currently active — running a turn, parked on
+ * an approval, or waiting on active subagent calls or a wake timer.
+ */
+export function isPlannerChatActive(chat: {
+  busy?: boolean | undefined;
+  awaitingApproval?: boolean | undefined;
+  pendingWakeTimer?: unknown;
+  pendingSubagentsCount?: number | undefined;
+}): boolean {
+  return Boolean(chat.busy || chat.awaitingApproval || isPlannerChatWaiting(chat));
+}
+
 /** A Pocket Agent chat (`PlannerChat`'s relevant fields). */
 export function plannerChatDotState(chat: {
   busy?: boolean | undefined;
   awaitingApproval?: boolean | undefined;
   unread?: boolean | undefined;
+  pendingWakeTimer?: unknown;
+  pendingSubagentsCount?: number | undefined;
 }): ChatDotState | null {
   if (chat.awaitingApproval) return 'approval';
-  if (chat.busy) return 'running';
+  if (chat.busy || isPlannerChatWaiting(chat)) return 'running';
   if (chat.unread) return 'unread';
   return null;
+}
+
+/**
+ * Tooltip / accessible label for a Pocket Agent chat's status dot, explaining
+ * when an active dot represents waiting on subagent(s) or a wake timer.
+ */
+export function plannerChatDotLabel(chat: {
+  busy?: boolean | undefined;
+  awaitingApproval?: boolean | undefined;
+  unread?: boolean | undefined;
+  pendingWakeTimer?: unknown;
+  pendingSubagentsCount?: number | undefined;
+}): string | undefined {
+  const dot = plannerChatDotState(chat);
+  if (dot === null) return undefined;
+  if (dot === 'running' && !chat.busy) {
+    const subagents = chat.pendingSubagentsCount ?? 0;
+    const hasTimer = Boolean(chat.pendingWakeTimer);
+    if (subagents > 0 && hasTimer) {
+      return subagents === 1
+        ? 'Active — waiting on subagent and wake timer'
+        : `Active — waiting on ${subagents} subagents and wake timer`;
+    }
+    if (subagents > 0) {
+      return subagents === 1
+        ? 'Active — waiting on subagent'
+        : `Active — waiting on ${subagents} subagents`;
+    }
+    if (hasTimer) return 'Active — waiting on wake timer';
+  }
+  return CHAT_DOT_LABELS[dot];
 }
 
 /** The words a dot stands for — its `aria-label` and tooltip, so colour is

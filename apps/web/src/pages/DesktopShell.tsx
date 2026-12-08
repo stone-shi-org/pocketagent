@@ -2,6 +2,7 @@ import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../h
 import {
   CALENDAR_VIRTUAL_PATH,
   chatDotState,
+  plannerChatDotLabel,
   plannerChatDotState,
   type ChatDotState,
   type ChatSummary,
@@ -782,7 +783,10 @@ export function DesktopShell({
   // by *tab id*, which is host-qualified, so two hosts' identically-titled
   // chats (or identical session ids) cannot overwrite each other's entry.
   const { chatById, pinnedByTabId, pinMetaByTabId } = useMemo(() => {
-    const map = new Map<string, { title: string; status: ChatDotState | null }>();
+    const map = new Map<
+      string,
+      { title: string; status: ChatDotState | null; statusLabel?: string | undefined }
+    >();
     const pinnedMap = new Map<string, boolean>();
     const metaMap = new Map<string, { sessionId: string | null; conversationId: string | null }>();
     for (const host of hosts) {
@@ -828,6 +832,7 @@ export function DesktopShell({
         map.set(pid, {
           title: chat.title ?? 'Untitled chat',
           status: plannerChatDotState(chat),
+          statusLabel: plannerChatDotLabel(chat),
         });
         pinnedMap.set(pid, Boolean(chat.pinned));
       }
@@ -948,7 +953,9 @@ export function DesktopShell({
   // updating it must never itself trigger a render, only make the next one
   // (already scheduled by the `state.projects` change that fed `chatById`)
   // more informed.
-  const knownTitles = useRef(new Map<string, { title: string; status: ChatDotState | null }>());
+  const knownTitles = useRef(
+    new Map<string, { title: string; status: ChatDotState | null; statusLabel?: string | undefined }>(),
+  );
   // PA-178: a browser tab is titled with what it belongs to (a project folder
   // or a Pocket Agent), which only its own page learns from the server.
   const [browserLabels, setBrowserLabels] = useState<ReadonlyMap<string, string>>(() => new Map());
@@ -1066,6 +1073,7 @@ export function DesktopShell({
         // A cached entry's dot is however old the cache is, so only a chat in
         // the current poll draws one.
         status: chatById.has(tab.id) ? found.status : null,
+        statusLabel: chatById.has(tab.id) ? found.statusLabel : undefined,
         preview: tab.preview ?? false,
         pinned,
         hostLabel: hostLabelFor(tab.hostId),

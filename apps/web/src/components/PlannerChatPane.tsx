@@ -23,6 +23,8 @@ import {
   appendNoteContextToPrompt,
   DEFAULT_PLANNER_STARTER_PROMPTS,
   effectivePlannerStarterPrompts,
+  isPlannerChatActive,
+  isPlannerChatWaiting,
   plannerModelSupportsImages,
   type PlannerStarterPrompt,
 } from '@pocketagent/protocol';
@@ -141,7 +143,12 @@ export interface PlannerChatPaneProps {
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
   onUndoTurnCompleted?: () => void;
   onTurnComplete?: () => void;
-  onStatusChange?: (info: { busy: boolean; awaitingApproval: boolean; title: string | null }) => void;
+  onStatusChange?: (info: {
+    busy: boolean;
+    waiting?: boolean;
+    awaitingApproval: boolean;
+    title: string | null;
+  }) => void;
 }
 
 /**
@@ -1407,14 +1414,16 @@ export function PlannerChatPane({
       ? `${selectedModel.label} cannot read images — it will see a note instead. Pick a vision model to have it look.`
       : null;
   const isChatBusy = sending || (chat?.busy ?? false) || (transcript?.busy ?? false);
+  const isChatWaiting = Boolean(chat && isPlannerChatWaiting(chat));
 
   useEffect(() => {
     onStatusChange?.({
       busy: isChatBusy,
+      waiting: isChatWaiting,
       awaitingApproval: (transcript?.pending.length ?? 0) > 0,
       title: chat?.title ?? null,
     });
-  }, [onStatusChange, isChatBusy, transcript?.pending.length, chat?.title]);
+  }, [onStatusChange, isChatBusy, isChatWaiting, transcript?.pending.length, chat?.title]);
 
   const effectiveAutoApproveWorkspace = resolveEffectiveAutoApproveWorkspace(
     attachedDocWorkspace,
@@ -2041,7 +2050,9 @@ export function PlannerChatPane({
       });
     }
 
-    const sortedPlanner = [...plannerSubagents].sort((a, b) => (a.busy ? 0 : 1) - (b.busy ? 0 : 1));
+    const sortedPlanner = [...plannerSubagents].sort(
+      (a, b) => (isPlannerChatActive(a) ? 0 : 1) - (isPlannerChatActive(b) ? 0 : 1),
+    );
     for (const subChat of sortedPlanner) {
       items.push({
         kind: 'subagent_chat',
@@ -2049,7 +2060,7 @@ export function PlannerChatPane({
         title: subChat.title ?? 'Untitled chat',
         subtitle: `Pocket Agent · ${subChat.workspaceName}`,
         href: `#/planner/${encodeURIComponent(subChat.id)}`,
-        running: subChat.busy === true,
+        running: isPlannerChatActive(subChat),
         onOpen: () => {
           if (onOpenPlannerChat) onOpenPlannerChat(subChat.id);
           else window.location.hash = `#/planner/${encodeURIComponent(subChat.id)}`;

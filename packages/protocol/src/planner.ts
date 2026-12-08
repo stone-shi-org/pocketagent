@@ -1098,6 +1098,8 @@ export const PlannerChat = z.object({
   docWorkspaceAutoApproveEdits: z.boolean().optional(),
   /** Pending `check_back_in` self-wake timer waiting to wake this chat, if any. */
   pendingWakeTimer: PlannerWakeTimer.nullable().optional(),
+  /** Number of active subagent calls (coding sessions or Pocket Agent chats) this chat is currently waiting on. */
+  pendingSubagentsCount: z.number().int().nonnegative().optional(),
   /** True when the user pinned this Pocket Agent chat in the tree or desktop tab strip. */
   pinned: z.boolean().optional(),
 });
