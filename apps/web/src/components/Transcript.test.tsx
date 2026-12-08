@@ -253,7 +253,7 @@ describe('Transcript component', () => {
     ).toBe(true);
   });
 
-  it('renders pinned prompt headers directly as glass pills with a top fade instead of separate glass anchors', async () => {
+  it('renders a single unified glass back panel hidden until pills dock instead of per-turn glass anchors', async () => {
     const { applyEvents } = await import('../agent/transcript.js');
     const state = applyEvents(emptyTranscript(), [
       { kind: 'user_prompt', id: 'u1', text: 'First prompt' },
@@ -261,8 +261,10 @@ describe('Transcript component', () => {
     ]);
 
     const html = renderToStaticMarkup(<Transcript state={state} />);
-    expect(html).toContain('class="transcript-top-fade"');
+    expect(html).toContain('class="transcript-glass-panel"');
+    expect(html).not.toContain('transcript-glass-panel visible');
     expect(html).toContain('class="turn-header pinned"');
+    expect(html).not.toContain('turn-header pinned docked');
     expect(html).not.toContain('prompt-glass-anchor');
     expect(html).not.toContain('class="prompt-glass"');
   });

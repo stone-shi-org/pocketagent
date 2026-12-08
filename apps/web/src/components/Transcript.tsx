@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   cleanCompactionErrorMessage,
   extractSpokenSummary,
@@ -47,10 +47,14 @@ const STICKY_WINDOW = 3;
 const STICKY_GAP = 8;
 
 /** Extra offset added to every pinned header's own `top`, on top of the
-    JS-computed stacking offset — gives the topmost floating glass pill some
-    breathing room below the top bar. Uniform across all stacked headers so
+    JS-computed stacking offset — gives the topmost docked pill breathing room
+    inside `.transcript-glass-panel`. Uniform across all stacked headers so
     the relative spacing between them stays governed purely by STICKY_GAP. */
 const TOP_INSET = 10;
+
+/** Bottom breathing room below the lowest docked pill inside
+    `.transcript-glass-panel`, matching `TOP_INSET` for balanced framing. */
+const PANEL_BOTTOM_PAD = 10;
 
 export function Transcript({
   state,
@@ -102,7 +106,11 @@ export function Transcript({
 
   // Follow the tail, but stop fighting the user the moment they scroll up.
   useEffect(() => {
-    if (pinned) endRef.current?.scrollIntoView({ block: 'end' });
+    if (pinned) {
+      endRef.current?.scrollIntoView({ block: 'end' });
+      const el = scrollRef.current;
+      if (el) setScrollTop(el.scrollTop);
+    }
   }, [state.items.length, history?.length, pinned]);
 
   const onScroll = (): void => {
@@ -182,6 +190,55 @@ export function Transcript({
     return map;
   }, [promptTurnIndices, stickyTurnIndices, heights]);
 
+  // Measure which sticky turns are actually docked at the top of the scrollport
+  // (as opposed to still floating down in normal flow) so `.transcript-glass-panel`
+  // wraps only docked pills (up to STICKY_WINDOW) and disappears when none are docked.
+  const [dockState, setDockState] = useState<{ docked: ReadonlySet<number>; panelHeight: number }>({
+    docked: new Set(),
+    panelHeight: 0,
+  });
+
+  useLayoutEffect(() => {
+    const container = scrollRef.current;
+    const nextDocked = new Set<number>();
+    let maxBottom = 0;
+
+    if (container && container.scrollTop > 1 && stickyTurnIndices.size > 0) {
+      const containerRect = container.getBoundingClientRect();
+      for (const turnIdx of promptTurnIndices) {
+        if (!stickyTurnIndices.has(turnIdx)) continue;
+        const el = turnAnchorsRef.current[turnIdx];
+        if (!el) continue;
+        const stickyTop = (activeStickyTops.get(turnIdx) ?? 0) + TOP_INSET;
+        const rect = el.getBoundingClientRect();
+        const relTop = rect.top - containerRect.top;
+        if (relTop <= stickyTop + 2) {
+          nextDocked.add(turnIdx);
+          const measuredHeight = heights[turnIdx] || rect.height;
+          const bottom = stickyTop + measuredHeight;
+          if (bottom > maxBottom) maxBottom = bottom;
+        }
+      }
+    }
+
+    const nextHeight = maxBottom > 0 ? Math.round(maxBottom + PANEL_BOTTOM_PAD) : 0;
+    setDockState((prev) => {
+      if (
+        prev.panelHeight === nextHeight &&
+        prev.docked.size === nextDocked.size &&
+        Array.from(prev.docked).every((idx) => nextDocked.has(idx))
+      ) {
+        return prev;
+      }
+      return { docked: nextDocked, panelHeight: nextHeight };
+    });
+  }, [promptTurnIndices, stickyTurnIndices, activeStickyTops, heights, turnAnchorsRef, scrollTop]);
+
+  const panelStyle = useMemo<CSSProperties>(
+    () => ({ '--prompt-dock-height': `${dockState.panelHeight}px` }) as CSSProperties,
+    [dockState.panelHeight],
+  );
+
   return (
     <div
       className="transcript"
@@ -190,7 +247,11 @@ export function Transcript({
       role="log"
       aria-label="Conversation transcript"
     >
-      <div className="transcript-top-fade" aria-hidden="true" />
+      <div
+        className={`transcript-glass-panel${dockState.panelHeight > 0 ? ' visible' : ''}`}
+        style={panelStyle}
+        aria-hidden="true"
+      />
       {past.length === 0 && state.items.length === 0 && (
         <div className="empty">
           <p className="empty-prompt-hint">Send a prompt to start the conversation.</p>
@@ -220,6 +281,7 @@ export function Transcript({
             key={`h_${turn.key}`}
             turn={turn}
             sticky={sticky}
+            docked={dockState.docked.has(turnIdx)}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
             setHeaderRef={setHeaderRef(turnIdx)}
             onHeightChange={recompute}
@@ -252,6 +314,7 @@ export function Transcript({
             key={turn.key}
             turn={turn}
             sticky={sticky}
+            docked={dockState.docked.has(turnIdx)}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
             setHeaderRef={setHeaderRef(turnIdx)}
             onHeightChange={recompute}
@@ -401,6 +464,7 @@ function isTextNodeClipped(el: HTMLElement): boolean {
 function TurnPanel({
   turn,
   sticky,
+  docked,
   top,
   setHeaderRef,
   onHeightChange,
@@ -419,6 +483,7 @@ function TurnPanel({
 }: {
   turn: TurnNode;
   sticky: boolean;
+  docked: boolean;
   top: number | undefined;
   setHeaderRef: ((el: HTMLDivElement | null) => void) | undefined;
   onHeightChange?: () => void;
@@ -496,7 +561,7 @@ function TurnPanel({
       {turn.prompt && (
         <header
           ref={setHeaderRef}
-          className={`turn-header${sticky ? ' pinned' : ''}${expanded ? ' expanded' : ''}`}
+          className={`turn-header${sticky ? ' pinned' : ''}${sticky && docked ? ' docked' : ''}${expanded ? ' expanded' : ''}`}
           style={sticky ? { top: (top ?? 0) + TOP_INSET } : undefined}
         >
           <div

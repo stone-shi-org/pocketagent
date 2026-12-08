@@ -87,15 +87,20 @@
   --segment-badge-projects-bg: #daf3e4;
   --segment-badge-projects-fg: #157a3c;
 
-  /* Frosted-glass surface for pinned prompt pills in `.transcript`. ~72% cool
-     frosted fill + 20px blur lets scrolling colors and blocks visibly refract
-     as soft bokeh while keeping prompt text crisp and legible over dark code. */
-  --prompt-glass-bg: color-mix(in srgb, color-mix(in srgb, var(--accent) 9%, var(--bg)) 72%, transparent);
-  --prompt-glass-border: color-mix(in srgb, var(--accent) 22%, rgb(255 255 255 / 78%));
-  --prompt-glass-shadow:
-    0 4px 16px rgb(15 23 42 / 8%),
-    0 1px 2px rgb(15 23 42 / 5%),
-    inset 0 1px 0 rgb(255 255 255 / 90%);
+  /* Frosted-glass back panel and translucent docked pills in `.transcript`.
+     The single unified `.transcript-glass-panel` owns `backdrop-filter` (~62%
+     frost + 20px blur so scrolled content clearly refracts through the bar),
+     while docked `.turn-header` pills use a translucent blue tint on top so
+     the blurred backdrop shows through both panel and pills without nested
+     `backdrop-filter` conflicts on WebKit/iOS. */
+  --prompt-panel-bg: color-mix(in srgb, var(--bg) 62%, transparent);
+  --prompt-panel-border: color-mix(in srgb, var(--border-strong) 55%, rgb(255 255 255 / 50%));
+  --prompt-panel-shadow:
+    0 4px 16px rgb(15 23 42 / 6%),
+    0 1px 2px rgb(15 23 42 / 4%);
+  --prompt-pill-docked-bg: color-mix(in srgb, var(--accent) 11%, rgb(255 255 255 / 38%));
+  --prompt-pill-docked-border: color-mix(in srgb, var(--accent) 26%, rgb(255 255 255 / 55%));
+  --prompt-pill-docked-highlight: inset 0 1px 0 rgb(255 255 255 / 72%);
 
   /* The one dark surface: a terminal. ANSI palettes are drawn for dark
      backgrounds, and bright yellow on white is unreadable. */
@@ -3089,27 +3094,41 @@ input[type='number']::-webkit-outer-spin-button {
   position: relative;
 }
 
-/* Soft top-edge fade so scrolled content dissolves cleanly in the 10px inset
-   above the topmost floating glass pill without interfering with the pill's
-   own backdrop-filter. */
-.transcript-top-fade {
+/* Unified edge-to-edge frosted-glass back panel behind only the currently
+   docked top pills (up to STICKY_WINDOW = 3). Never appears behind floating
+   pills still scrolling up in flow. Uses real height paired with an equal
+   negative `margin-bottom` (net 0 flow height) instead of a `height: 0`
+   sticky wrapper so Safari/iOS WebKit reliably samples live scrolled content
+   behind `backdrop-filter`. `z-index: 8` places it above all `.turn-body`
+   content (including positioned code blocks and tool cards) and directly
+   beneath docked `.turn-header.pinned` pills (`z-index: 10`). */
+.transcript-glass-panel {
   position: sticky;
   top: 0;
-  height: 0;
-  z-index: 9;
+  left: 0;
+  right: 0;
+  z-index: 8;
+  height: var(--prompt-dock-height, 0px);
+  margin-bottom: calc(-1 * var(--prompt-dock-height, 0px));
   pointer-events: none;
+  background: var(--prompt-panel-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(185%);
+  backdrop-filter: blur(20px) saturate(185%);
+  border-bottom: 1px solid transparent;
+  box-shadow: none;
+  opacity: 0;
 }
 
-.transcript-top-fade::before {
-  content: '';
-  display: block;
-  height: 18px;
-  background: linear-gradient(
-    to bottom,
-    var(--bg) 0%,
-    color-mix(in srgb, var(--bg) 82%, transparent) 45%,
-    transparent 100%
-  );
+.transcript-glass-panel.visible {
+  opacity: 1;
+  border-bottom-color: var(--prompt-panel-border);
+  box-shadow: var(--prompt-panel-shadow);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .transcript-glass-panel {
+    background: color-mix(in srgb, var(--bg) 94%, transparent);
+  }
 }
 
 /* ---- Turns (a user prompt + the agent output that followed it) ---- */
@@ -3156,35 +3175,35 @@ input[type='number']::-webkit-outer-spin-button {
 }
 
 /*
- * Pinned prompt header (one of the last STICKY_WINDOW turns): frosted glass
- * lives directly on the sticky pill rather than on a separate `height: 0`
- * sibling backdrop, which broke WebKit/iOS backdrop sampling, overlapped
- * adjacent stacked layers, and left the pill itself 100% opaque.
+ * Pinned prompt header (one of the last STICKY_WINDOW turns): keeps the exact
+ * same pill geometry as an unpinned `.turn-header` while floating in flow,
+ * then switches to a translucent glass tint once `.docked` inside
+ * `.transcript-glass-panel` so the unified back panel's frosted blur shines
+ * cleanly through both the panel and the pill with zero nested backdrop-filter.
  *
  * `margin-top` goes to zero because Transcript.tsx bakes `TOP_INSET` and
  * `STICKY_GAP` into each header's inline `top`; `margin-bottom` gives real
  * breathing room before the reply text without affecting stacking math.
  *
  * `z-index: 10` (scoped inside `.transcript`'s own `z-index: 0` stacking
- * context) ensures every pinned pill paints above all `.turn-body` content,
- * including positioned code blocks and tool cards, and above
- * `.transcript-top-fade` (`z-index: 9`).
+ * context) ensures every pinned pill paints above all `.turn-body` content
+ * and above `.transcript-glass-panel` (`z-index: 8`).
  */
 .turn-header.pinned {
   position: sticky;
   margin-top: 0;
   margin-bottom: 16px;
   z-index: 10;
-  border-radius: 12px;
-  background: var(--prompt-glass-bg);
-  border-color: var(--prompt-glass-border);
-  box-shadow: var(--prompt-glass-shadow);
-  -webkit-backdrop-filter: blur(20px) saturate(185%);
-  backdrop-filter: blur(20px) saturate(185%);
+}
+
+.turn-header.pinned.docked {
+  background: var(--prompt-pill-docked-bg);
+  border-color: var(--prompt-pill-docked-border);
+  box-shadow: var(--prompt-pill-docked-highlight);
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .turn-header.pinned {
+  .turn-header.pinned.docked {
     background: color-mix(in srgb, var(--accent) 8%, var(--bg));
   }
 }
@@ -6197,7 +6216,7 @@ button.chat-rate-limit-badge {
 }
 
 /* On desktop, keep transcript's replies and prompt headers aligned with the 20px workspace grid
-   while `.transcript-top-fade` stays 100% edge-to-edge. */
+   while `.transcript-glass-panel` stays 100% edge-to-edge. */
 .workspace .turn-header {
   margin-left: 20px;
   margin-right: 20px;
