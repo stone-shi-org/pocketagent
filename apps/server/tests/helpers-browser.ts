@@ -31,6 +31,8 @@ export interface FakeChromium {
   crash(): void;
   /** What `Runtime.evaluate` (the focused-field probe) answers. */
   setEditable(editable: boolean): void;
+  /** What `Runtime.evaluate` (the PA-222 selection probe) answers. */
+  setSelection(text: string, truncated?: boolean): void;
   close(): Promise<void>;
   /** A data dir outside the test's workspace root. */
   dataDir: string;
@@ -56,6 +58,8 @@ export async function startFakeChromium(): Promise<FakeChromium> {
   let nextSession = 1;
   let nextTarget = 2;
   let editable = false;
+  let selection = '';
+  let selectionTruncated = false;
 
   const sendEvent = (method: string, params: Record<string, unknown>, sessionId?: string): void => {
     socket?.send(JSON.stringify({ method, params, ...(sessionId ? { sessionId } : {}) }));
@@ -140,7 +144,11 @@ export async function startFakeChromium(): Promise<FakeChromium> {
           break;
         }
         case 'Runtime.evaluate':
-          result = { result: { type: 'boolean', value: editable } };
+          if (String(params.expression ?? '').includes('getSelection')) {
+            result = { result: { type: 'object', value: { text: selection, truncated: selectionTruncated } } };
+          } else {
+            result = { result: { type: 'boolean', value: editable } };
+          }
           break;
         case 'Page.getNavigationHistory':
           result = { currentIndex: 0, entries: [{ id: 1, url: 'about:blank' }] };
@@ -193,6 +201,10 @@ export async function startFakeChromium(): Promise<FakeChromium> {
     crash: exit,
     setEditable: (value: boolean) => {
       editable = value;
+    },
+    setSelection: (text: string, truncated = false) => {
+      selection = text;
+      selectionTruncated = truncated;
     },
     async close() {
       exit();

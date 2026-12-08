@@ -14,10 +14,13 @@ import {
 } from '@pocketagent/protocol';
 import { hostUrl } from '../api/host.js';
 import { useDocumentVisible } from '../agent/chat-read.js';
+import { copyText } from '../agent/clipboard.js';
 import {
   LONG_PRESS_MS,
   TAP_SLOP_PX,
+  clipboardShortcutFor,
   framePointToPage,
+  isApplePlatform,
   keyFramesFor,
   modifiersOf,
   resolveOmnibox,
@@ -56,6 +59,11 @@ interface DialogState {
   message: string;
   defaultPrompt: string | null;
 }
+
+type ClipboardFeedback =
+  | { kind: 'copied'; truncated: boolean }
+  | { kind: 'empty' }
+  | { kind: 'ready'; text: string; truncated: boolean };
 
 /** Matches the server's render scale (`BROWSER_RENDER_SCALE`): frames are never sharper than 2×. */
 const MAX_DEVICE_SCALE = 2;
@@ -112,6 +120,7 @@ export function BrowserPage({
   const [help, setHelp] = useState<BrowserHelpPending[]>([]);
   const [agentActive, setAgentActive] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [clipboardFeedback, setClipboardFeedback] = useState<ClipboardFeedback | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [captured, setCaptured] = useState(false);
@@ -120,6 +129,7 @@ export function BrowserPage({
   const [busy, setBusy] = useState(false);
   // A phone: taps, a soft keyboard, a visual viewport. Decided once — it is a device, not a layout.
   const [coarse] = useState(() => window.matchMedia('(pointer: coarse)').matches);
+  const [applePlatform] = useState(() => isApplePlatform());
   /** The page's focused element takes typing (the server's `editable` frame). */
   const [remoteEditable, setRemoteEditable] = useState(false);
   const [suggestions, setSuggestions] = useState<BrowserSuggestion[]>([]);
@@ -127,6 +137,10 @@ export function BrowserPage({
   const vvBox = useVisualViewportBox(coarse);
   const keyboardOpenRef = useRef(false);
   keyboardOpenRef.current = keyboardOpen;
+  const capturedRef = useRef(false);
+  capturedRef.current = captured;
+  /** True while `copyText`'s legacy off-screen textarea briefly steals focus from the surface. */
+  const copyingRef = useRef(false);
   const coarseRef = useRef(coarse);
   /** The keyboard was raised because a field took focus, so it may be dropped when focus leaves one. */
   const keyboardAutoRef = useRef(false);
@@ -144,6 +158,42 @@ export function BrowserPage({
   const send = useCallback((message: BrowserClientMessage): void => {
     const ws = socketRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+  }, []);
+
+  /**
+   * PA-222: write selection text returned by the server to the client clipboard.
+   * Preserves desktop keyboard capture across `legacyCopy`'s off-screen textarea
+   * focus hop, and offers a one-tap fresh-gesture fallback if the browser
+   * rejected the copy after the async WebSocket round trip (Safari over plain HTTP).
+   */
+  const writeToClientClipboard = useCallback(async (text: string, truncated: boolean, fromFallback: boolean): Promise<void> => {
+    if (!text) {
+      setClipboardFeedback({ kind: 'empty' });
+      return;
+    }
+    const wasCaptured = capturedRef.current;
+    copyingRef.current = true;
+    let ok = false;
+    try {
+      ok = await copyText(text);
+    } finally {
+      if (wasCaptured) {
+        if (!document.activeElement || document.activeElement === document.body) {
+          surfaceRef.current?.focus({ preventScroll: true });
+        } else if (document.activeElement !== surfaceRef.current) {
+          setCaptured(false);
+        }
+      }
+      copyingRef.current = false;
+    }
+    if (ok) {
+      setClipboardFeedback({ kind: 'copied', truncated });
+    } else if (fromFallback) {
+      setClipboardFeedback(null);
+      setNotice('Could not write to clipboard in this browser.');
+    } else {
+      setClipboardFeedback({ kind: 'ready', text, truncated });
+    }
   }, []);
 
   const sendViewport = useCallback((): void => {
@@ -236,6 +286,9 @@ export function BrowserPage({
               keyboardRef.current?.blur();
             }
             return;
+          case 'clipboard':
+            void writeToClientClipboard(m.text, Boolean(m.truncated), false);
+            return;
           case 'error':
             setNotice(m.message);
             return;
@@ -247,6 +300,7 @@ export function BrowserPage({
       ws.onclose = (e) => {
         if (socketRef.current === ws) socketRef.current = null;
         if (disposed) return;
+        setClipboardFeedback(null);
         if (e.code === BROWSER_CLOSE_FORBIDDEN || e.code === BROWSER_CLOSE_NOT_FOUND || e.code === BROWSER_CLOSE_PROTOCOL) {
           setConnection('closed');
           setFatal(e.reason || 'This browser cannot be opened.');
@@ -264,7 +318,7 @@ export function BrowserPage({
       socketRef.current?.close();
       socketRef.current = null;
     };
-  }, [browserId, endpoint, send, sendViewport]);
+  }, [browserId, endpoint, send, sendViewport, writeToClientClipboard]);
 
   // Frames only while this page is on screen.
   useEffect(() => {
@@ -313,6 +367,14 @@ export function BrowserPage({
     const t = window.setTimeout(() => setAgentActive(false), 6000);
     return () => window.clearTimeout(t);
   }, [agentActive]);
+
+  useEffect(() => {
+    if (!clipboardFeedback) return;
+    // Pending clipboard text expires too so copied secrets do not linger in state.
+    const ms = clipboardFeedback.kind === 'copied' ? 2200 : clipboardFeedback.kind === 'empty' ? 2500 : 60_000;
+    const t = window.setTimeout(() => setClipboardFeedback(null), ms);
+    return () => window.clearTimeout(t);
+  }, [clipboardFeedback]);
 
   useEffect(() => {
     if (!editingUrl) setUrlDraft(url);
@@ -444,7 +506,21 @@ export function BrowserPage({
       return;
     }
     const mods = modifiersOf(e);
+    const clip = clipboardShortcutFor(e, applePlatform);
     const frames = keyFramesFor(e.key, e.code, mods);
+    if (clip) {
+      e.preventDefault();
+      if (!e.repeat) {
+        // Read the selection first (especially before a cut deletes it), then
+        // forward the original key event so page-level copy/cut handlers still run.
+        send({ type: 'copy' });
+        if (frames) {
+          send(frames.down);
+          send(frames.up);
+        }
+      }
+      return;
+    }
     if (frames) {
       e.preventDefault();
       send(frames.down);
@@ -473,7 +549,19 @@ export function BrowserPage({
     e.currentTarget.value = '';
   };
   const onKeyboardKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
+    const clip = clipboardShortcutFor(e, applePlatform);
     const frames = keyFramesFor(e.key, e.code, modifiersOf(e));
+    if (clip) {
+      e.preventDefault();
+      if (!e.repeat) {
+        send({ type: 'copy' });
+        if (frames) {
+          send(frames.down);
+          send(frames.up);
+        }
+      }
+      return;
+    }
     if (!frames) return;
     e.preventDefault();
     send(frames.down);
@@ -740,6 +828,16 @@ export function BrowserPage({
         </form>
         <button
           type="button"
+          className={clipboardFeedback?.kind === 'copied' ? 'round-btn active' : 'round-btn'}
+          aria-label="Copy selection"
+          title="Copy selected text from the page"
+          disabled={connection !== 'open' || !hasFrame}
+          onClick={() => send({ type: 'copy' })}
+        >
+          <Icon name={clipboardFeedback?.kind === 'copied' ? 'check' : 'copy'} size={18} />
+        </button>
+        <button
+          type="button"
           className={keyboardOpen ? 'round-btn active' : 'round-btn'}
           aria-label="Keyboard"
           aria-pressed={keyboardOpen}
@@ -810,7 +908,9 @@ export function BrowserPage({
         tabIndex={coarse ? undefined : 0}
         onKeyDown={onSurfaceKeyDown}
         onPaste={onPaste}
-        onBlur={() => setCaptured(false)}
+        onBlur={() => {
+          if (!copyingRef.current) setCaptured(false);
+        }}
       >
         {fatal ? (
           <div className="browser-empty">{fatal}</div>
@@ -835,6 +935,47 @@ export function BrowserPage({
           <button type="button" className="browser-type-btn" onClick={openKeyboard}>
             <Icon name="key" size={16} /> Type
           </button>
+        )}
+        {clipboardFeedback && (
+          <div
+            className={`browser-clipboard-toast ${clipboardFeedback.kind}${
+              coarse && remoteEditable && !keyboardOpen && !editingUrl && hasFrame ? ' above-type' : ''
+            }`}
+            role="status"
+            aria-live="polite"
+          >
+            {clipboardFeedback.kind === 'ready' ? (
+              <>
+                <button
+                  type="button"
+                  className="browser-clipboard-action"
+                  onClick={() => void writeToClientClipboard(clipboardFeedback.text, clipboardFeedback.truncated, true)}
+                >
+                  <Icon name="copy" size={14} />
+                  <span>
+                    {clipboardFeedback.truncated
+                      ? 'Copied text ready (100 KB) — tap to copy'
+                      : 'Copied text ready — tap to copy'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="browser-clipboard-dismiss"
+                  aria-label="Dismiss"
+                  onClick={() => setClipboardFeedback(null)}
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              </>
+            ) : clipboardFeedback.kind === 'copied' ? (
+              <>
+                <Icon name="check" size={14} />
+                <span>{clipboardFeedback.truncated ? 'Copied to clipboard (100 KB limit)' : 'Copied to clipboard'}</span>
+              </>
+            ) : (
+              <span>Nothing selected to copy</span>
+            )}
+          </div>
         )}
         <textarea
           ref={keyboardRef}

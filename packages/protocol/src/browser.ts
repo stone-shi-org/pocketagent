@@ -14,6 +14,8 @@ import { z } from 'zod';
 
 /** Bumped when a frame below changes shape. The client sends it as `?v=`. */
 export const BROWSER_PROTOCOL_VERSION = 1;
+/** Maximum UTF-8 byte length of selection text returned in a `clipboard` frame (PA-222). */
+export const BROWSER_CLIPBOARD_MAX_BYTES = 100 * 1024;
 
 /**
  * A browser's id *is* its scope: one shared browser (and one persistent
@@ -172,6 +174,8 @@ export const BrowserClientMessage = z.discriminatedUnion('type', [
     modifiers: Modifiers,
   }),
   z.object({ type: z.literal('insertText'), text: z.string().min(1).max(10_000) }),
+  /** Ask the server to read the page's current text selection and send it back in a `clipboard` frame. */
+  z.object({ type: z.literal('copy') }),
   z.object({
     type: z.literal('navigate'),
     url: z.string().max(8192).refine(isViewerNavigableUrl, 'Only http(s) addresses can be opened from the viewer.'),
@@ -227,6 +231,16 @@ export const BrowserServerMessage = z.discriminatedUnion('type', [
    * viewer ignores the frame, so it needed no version bump.
    */
   z.object({ type: z.literal('editable'), editable: z.boolean() }),
+  /**
+   * Selection text read from the page in response to `{ type: 'copy' }` (PA-222).
+   * Terminal-I/O-equivalent: never logged or persisted. Empty text means nothing
+   * was selected. Older viewers ignore unknown server frames, so no version bump.
+   */
+  z.object({
+    type: z.literal('clipboard'),
+    text: z.string().max(BROWSER_CLIPBOARD_MAX_BYTES),
+    truncated: z.boolean().optional(),
+  }),
   z.object({ type: z.literal('error'), message: z.string() }),
   z.object({ type: z.literal('closed'), reason: z.string() }),
 ]);

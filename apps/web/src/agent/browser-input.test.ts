@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clipboardShortcutFor,
   framePointToPage,
+  isApplePlatform,
   keyFramesFor,
   modifiersOf,
   normalizeTypedUrl,
@@ -50,6 +52,49 @@ describe('live browser view input (PA-178)', () => {
     const selectAll = keyFramesFor('a', 'KeyA', 2)!;
     expect(selectAll.down).toMatchObject({ key: 'a', code: 'KeyA', keyCode: 65, modifiers: 2 });
     expect(selectAll.down).not.toHaveProperty('text');
+  });
+
+  it('detects OS-appropriate copy and cut shortcuts without stealing SIGINT or DevTools chords (PA-222)', () => {
+    expect(isApplePlatform({ platform: 'MacIntel' })).toBe(true);
+    expect(isApplePlatform({ platform: 'iPhone' })).toBe(true);
+    expect(isApplePlatform({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' })).toBe(true);
+    expect(isApplePlatform({ platform: 'Linux x86_64' })).toBe(false);
+    expect(isApplePlatform({ platform: 'Win32' })).toBe(false);
+    expect(isApplePlatform(undefined)).toBe(false);
+
+    const k = (over: Partial<{ key: string; code: string; altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }>) => ({
+      key: 'c',
+      code: 'KeyC',
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      ...over,
+    });
+
+    // macOS: ⌘C / ⌘X only — Ctrl+C stays untouched for web terminals.
+    expect(clipboardShortcutFor(k({ metaKey: true }), true)).toBe('copy');
+    expect(clipboardShortcutFor(k({ key: 'C', metaKey: true }), true)).toBe('copy');
+    expect(clipboardShortcutFor(k({ key: 'x', code: 'KeyX', metaKey: true }), true)).toBe('cut');
+    expect(clipboardShortcutFor(k({ ctrlKey: true }), true)).toBeNull();
+    expect(clipboardShortcutFor(k({ key: 'x', code: 'KeyX', ctrlKey: true }), true)).toBeNull();
+    expect(clipboardShortcutFor(k({ metaKey: true, shiftKey: true }), true)).toBeNull();
+    expect(clipboardShortcutFor(k({ metaKey: true, altKey: true }), true)).toBeNull();
+    expect(clipboardShortcutFor(k({ metaKey: true, ctrlKey: true }), true)).toBeNull();
+
+    // Windows / Linux: Ctrl+C / Ctrl+X / Ctrl+Insert.
+    expect(clipboardShortcutFor(k({ ctrlKey: true }), false)).toBe('copy');
+    expect(clipboardShortcutFor(k({ key: 'x', code: 'KeyX', ctrlKey: true }), false)).toBe('cut');
+    expect(clipboardShortcutFor(k({ key: 'Insert', code: 'Insert', ctrlKey: true }), false)).toBe('copy');
+    expect(clipboardShortcutFor(k({ metaKey: true }), false)).toBeNull();
+    expect(clipboardShortcutFor(k({ ctrlKey: true, shiftKey: true }), false)).toBeNull();
+    expect(clipboardShortcutFor(k({ ctrlKey: true, altKey: true }), false)).toBeNull();
+
+    // Dvorak layout (key='c' on physical KeyI; key='j' on physical KeyC) vs non-Latin layout.
+    expect(clipboardShortcutFor(k({ key: 'c', code: 'KeyI', metaKey: true }), true)).toBe('copy');
+    expect(clipboardShortcutFor(k({ key: 'j', code: 'KeyC', metaKey: true }), true)).toBeNull();
+    expect(clipboardShortcutFor(k({ key: 'с', code: 'KeyC', metaKey: true }), true)).toBe('copy');
+    expect(clipboardShortcutFor(k({ key: 'ч', code: 'KeyX', ctrlKey: true }), false)).toBe('cut');
   });
 
   it('scrolls the way the finger moved, scaled to the page', () => {

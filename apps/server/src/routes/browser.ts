@@ -30,9 +30,9 @@ import { PlannerChatError } from '../planner/chats.js';
  * by the internal-API nonce). No MCP tool reaches any of this, and the
  * catalogs are grepped to keep it so.
  *
- * Frames and input are terminal I/O: nothing here logs a frame, a key, typed
- * text or a URL. Open and close are logged with the browser id and the kind
- * of principal only.
+ * Frames, input and copied selections are terminal I/O: nothing here logs a
+ * frame, a key, typed text, copied text or a URL. Open, close and copy events
+ * are logged with the browser id, principal kind and (for copy) byte count only.
  */
 
 function principalKind(request: FastifyRequest): 'session' | 'hub' {
@@ -271,6 +271,8 @@ export const browserRoutes: FastifyPluginAsync = async (app) => {
         send,
         bufferedAmount: () => ws.bufferedAmount,
         onClosed: (reason) => ws.close(1000, reason.slice(0, 100)),
+        onCopy: (bytes) =>
+          request.log.info({ browserId: id, principal: principalKind(request), bytes }, 'browser viewer copied selection'),
       });
       let set = viewersByBrowser.get(id);
       if (!set) viewersByBrowser.set(id, (set = new Set()));

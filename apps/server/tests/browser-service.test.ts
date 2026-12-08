@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { BROWSER_ID_PATTERN, isViewerNavigableUrl } from '@pocketagent/protocol';
 import { buildChromiumArgs, findChromiumExecutable, userAgentFor } from '../src/browser/chromium.js';
 import { BrowserService, projectBrowserId } from '../src/browser/service.js';
+import { selectionProbe } from '../src/browser/viewer-session.js';
 import { PlannerWorkspaceRegistry, type PlannerWorkspaceStore, type PlannerWorkspaceRow } from '../src/planner/workspaces.js';
 import { WorkspaceRegistry } from '../src/workspaces/index.js';
 import { startFakeChromium, type FakeChromium } from './helpers-browser.js';
@@ -337,6 +338,177 @@ describe.skipIf(realChromium === null)('BrowserService against a real Chromium (
     } finally {
       await service.shutdown();
       site.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('reads page, input, textarea, shadow DOM and same-origin iframe selections without Runtime.enable (PA-222)', async () => {
+    const crossSite = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<p id="xo">cross-origin</p>');
+    });
+    await new Promise<void>((r) => crossSite.listen(0, '127.0.0.1', () => r()));
+    const crossOriginUrl = `http://127.0.0.1:${(crossSite.address() as AddressInfo).port}/`;
+
+    const site = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><body>
+        <p id="para">Hello selectable world</p>
+        <input id="inp" value="otp-847291-code" />
+        <input id="email" type="email" value="ada@example.com" />
+        <input id="pw" type="password" value="never-copy-me" />
+        <textarea id="ta">alpha\nbeta\ngamma</textarea>
+        <div id="ce" contenteditable="true">rich editable</div>
+        <div id="host"></div>
+        <iframe id="same" srcdoc="<p id='fp'>inside iframe text</p><input id='fi' value='iframe-val'>"></iframe>
+        <iframe id="xorigin" src="${crossOriginUrl}"></iframe>
+        <script>
+          const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+          sr.innerHTML = '<p id="sp">inside shadow text</p><input id="si" value="shadow-val" />';
+        </script>
+      </body>`);
+    });
+    await new Promise<void>((r) => site.listen(0, '127.0.0.1', () => r()));
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa222-real-'));
+    const rows: PlannerWorkspaceRow[] = [{ id: 'real', name: 'Real', path: '/tmp', isDefault: false, createdAt: 0 } as PlannerWorkspaceRow];
+    const service = new BrowserService({
+      dataDir,
+      workspaces: new WorkspaceRegistry([]),
+      plannerWorkspaces: new PlannerWorkspaceRegistry(memoryPlannerStore(rows)),
+    });
+    try {
+      const inst = await service.ensure('pocket-real');
+      // Served on `localhost` so `127.0.0.1` in `xorigin` is genuinely cross-origin.
+      const url = `http://localhost:${(site.address() as AddressInfo).port}/`;
+      const { targetId } = await inst.cdp.send<{ targetId: string }>('Target.createTarget', { url });
+      await new Promise((r) => setTimeout(r, 1200));
+      const { sessionId } = await inst.cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+      const evaluate = async <T = unknown>(expression: string): Promise<T> =>
+        (await inst.cdp.send<{ result: { value?: T } }>('Runtime.evaluate', { expression, returnByValue: true, silent: true }, sessionId))
+          .result.value as T;
+      const probe = (max?: number) => evaluate<{ text: string; truncated: boolean }>(selectionProbe(max));
+
+      // Empty selection
+      expect(await probe()).toEqual({ text: '', truncated: false });
+
+      // Regular page text
+      await evaluate(`(() => {
+        const r = document.createRange();
+        r.selectNodeContents(document.getElementById('para'));
+        const s = window.getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+      })()`);
+      expect(await probe()).toEqual({ text: 'Hello selectable world', truncated: false });
+
+      // Input selectionStart/End
+      await evaluate(`(() => {
+        window.getSelection().removeAllRanges();
+        const el = document.getElementById('inp');
+        el.focus();
+        el.setSelectionRange(4, 10);
+      })()`);
+      expect(await probe()).toEqual({ text: '847291', truncated: false });
+
+      // Email input (selectionStart is null; falls back to getSelection)
+      await evaluate(`(() => {
+        const el = document.getElementById('email');
+        el.focus();
+        el.select();
+      })()`);
+      expect(await probe()).toEqual({ text: 'ada@example.com', truncated: false });
+
+      // Password input must never be copied
+      await evaluate(`(() => {
+        const el = document.getElementById('pw');
+        el.focus();
+        el.setSelectionRange(0, 13);
+      })()`);
+      expect(await probe()).toEqual({ text: '', truncated: false });
+
+      // Textarea
+      await evaluate(`(() => {
+        const el = document.getElementById('ta');
+        el.focus();
+        el.setSelectionRange(6, 10);
+      })()`);
+      expect(await probe()).toEqual({ text: 'beta', truncated: false });
+
+      // Contenteditable
+      await evaluate(`(() => {
+        const el = document.getElementById('ce');
+        el.focus();
+        const r = document.createRange();
+        r.setStart(el.firstChild, 5);
+        r.setEnd(el.firstChild, 13);
+        const s = window.getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+      })()`);
+      expect(await probe()).toEqual({ text: 'editable', truncated: false });
+
+      // Open shadow DOM input
+      await evaluate(`(() => {
+        const si = document.getElementById('host').shadowRoot.getElementById('si');
+        si.focus();
+        si.setSelectionRange(0, 6);
+      })()`);
+      expect(await probe()).toEqual({ text: 'shadow', truncated: false });
+
+      // Open shadow DOM paragraph via real mouse drag
+      const spBox = await evaluate<{ x: number; y: number }>(`(() => {
+        window.getSelection().removeAllRanges();
+        document.activeElement?.blur?.();
+        const r = document.getElementById('host').shadowRoot.getElementById('sp').getBoundingClientRect();
+        return { x: r.x + 2, y: r.y + r.height / 2 };
+      })()`);
+      await inst.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: spBox.x, y: spBox.y, button: 'left', clickCount: 1 }, sessionId);
+      await inst.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: spBox.x + 140, y: spBox.y, button: 'left' }, sessionId);
+      await inst.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: spBox.x + 140, y: spBox.y, button: 'left', clickCount: 1 }, sessionId);
+      expect((await probe()).text).toContain('inside shadow');
+
+      // Focused same-origin iframe input
+      await evaluate(`(() => {
+        const fi = document.getElementById('same').contentDocument.getElementById('fi');
+        fi.focus();
+        fi.setSelectionRange(0, 6);
+      })()`);
+      expect(await probe()).toEqual({ text: 'iframe', truncated: false });
+
+      // Focused same-origin iframe text selection
+      await evaluate(`(() => {
+        const fr = document.getElementById('same');
+        fr.focus();
+        const doc = fr.contentDocument;
+        const r = doc.createRange();
+        r.selectNodeContents(doc.getElementById('fp'));
+        const s = doc.defaultView.getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+      })()`);
+      expect(await probe()).toEqual({ text: 'inside iframe text', truncated: false });
+
+      // Focused cross-origin iframe does not throw
+      await evaluate(`(() => {
+        window.getSelection().removeAllRanges();
+        document.getElementById('xorigin').focus();
+      })()`);
+      expect(await probe()).toEqual({ text: '', truncated: false });
+
+      // In-page truncation respects surrogate pairs
+      await evaluate(`(() => {
+        const el = document.getElementById('inp');
+        el.value = 'a😀b';
+        el.focus();
+        el.setSelectionRange(0, el.value.length);
+      })()`);
+      // maxChars=2 would cut '😀' in half; probe backs off to 1 char ('a')
+      expect(await probe(2)).toEqual({ text: 'a', truncated: true });
+    } finally {
+      await service.shutdown();
+      site.close();
+      crossSite.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   }, 60_000);

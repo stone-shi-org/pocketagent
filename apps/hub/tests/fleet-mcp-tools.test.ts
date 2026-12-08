@@ -135,9 +135,9 @@ for (const era of ['legacy', 'modern'] as Era[]) {
       // A remote agent must not be able to watch or drive a logged-in browser:
       // the viewer is a person's, on that host, behind a cookie or a hub credential.
       const { tools } = await client.listTools();
-      expect(tools.map((t) => t.name).filter((n) => /browser|screencast|frame|cdp/i.test(n))).toEqual([]);
+      expect(tools.map((t) => t.name).filter((n) => /browser|screencast|frame|cdp|clipboard/i.test(n))).toEqual([]);
       const schemas = JSON.stringify(tools.map((t) => t.inputSchema));
-      for (const forbidden of ['browserId', 'helpId', 'cdp', 'screencast', 'insertText']) {
+      for (const forbidden of ['browserId', 'helpId', 'cdp', 'screencast', 'insertText', 'clipboard']) {
         expect(schemas, forbidden).not.toContain(forbidden);
       }
     });

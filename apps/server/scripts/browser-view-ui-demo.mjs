@@ -51,6 +51,8 @@ const MASTER = crypto.randomBytes(32).toString('base64url');
 const PORT = 19_000 + Math.floor(Math.random() * 1000);
 const BASE = `http://127.0.0.1:${PORT}`;
 const PASSWORD = 'hunter2-PA178-demo';
+const COPY_CODE = 'OTP-847291-PA222';
+const COPY_FIELD = 'TOKEN-secret-field-PA222';
 
 const dataDir = path.join(scratch, 'data');
 const workspace = path.join(scratch, 'workspace');
@@ -96,6 +98,16 @@ const site = http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     return res.end(
       '<meta name=viewport content="width=device-width"><button id=ask style="font-size:32px;margin:40px" onclick="document.title=confirm(\'Proceed?\')?\'yes\':\'no\'">Ask</button>',
+    );
+  }
+  if (req.url === '/copy') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(
+      `<meta name=viewport content="width=device-width"><title>Copy test</title><body style="margin:20px;font-size:22px">` +
+        `<p id=code>${COPY_CODE}</p>` +
+        `<input id=field value="${COPY_FIELD}" style="font-size:20px;width:90%;padding:8px">` +
+        `<div id=copycount>0</div>` +
+        `<script>document.addEventListener('copy', () => { const d = document.getElementById('copycount'); d.textContent = String(Number(d.textContent) + 1); });</script></body>`,
     );
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -297,6 +309,28 @@ async function tapRemote(page, remotePage, selector, { touch }) {
   if (touch) await page.touchscreen.tap(x, y);
   else await page.mouse.click(x, y);
   await sleep(400);
+}
+
+/** Read the client browser's real clipboard via a paste into a throwaway field. */
+async function readClientClipboard(page) {
+  await page.evaluate(() => {
+    let el = document.getElementById('__pa222_paste');
+    if (!el) {
+      el = document.createElement('input');
+      el.id = '__pa222_paste';
+      el.style.cssText = 'position:fixed;top:0;left:0;width:40px;height:20px;opacity:0.01;z-index:9999';
+      document.body.appendChild(el);
+    }
+    el.value = '';
+    el.focus();
+  });
+  await page.keyboard.press('Control+v');
+  return page.evaluate(() => {
+    const el = document.getElementById('__pa222_paste');
+    const v = el?.value ?? '';
+    el?.remove();
+    return v;
+  });
 }
 
 if (!fs.existsSync(path.join(REPO_ROOT, 'apps/server/dist/server.js'))) {
@@ -588,6 +622,120 @@ for (const [label, contextOptions] of [
     document.dispatchEvent(new Event('visibilitychange'));
   });
 
+  heading(`${label}: copy text from the shared browser to the client clipboard (PA-222)`);
+  await page.locator('.browser-url input').fill(`${SITE}/copy`);
+  await page.locator('.browser-url input').press('Enter');
+  let copyPage;
+  for (let i = 0; i < 30 && !copyPage; i++) {
+    copyPage = remote.contexts().flatMap((c) => c.pages()).find((p) => p.url() === `${SITE}/copy`);
+    if (!copyPage) await sleep(200);
+  }
+  await sleep(600);
+  const copyBtn = page.locator('.browser-toolbar button[aria-label="Copy selection"]');
+  check(await copyBtn.isVisible(), 'the toolbar shows a visible Copy selection button');
+
+  // Empty selection → notice, no clipboard change.
+  await copyPage.evaluate(() => window.getSelection()?.removeAllRanges());
+  if (touch) {
+    await copyBtn.click();
+  } else {
+    const frameBox = await page.locator('.browser-frame').boundingBox();
+    await page.mouse.click(frameBox.x + frameBox.width - 10, frameBox.y + frameBox.height - 10);
+    await page.keyboard.press('Control+c');
+  }
+  await page.locator('.browser-clipboard-toast.empty').waitFor({ timeout: 5000 });
+  ok('empty selection shows a short visible notice', await page.locator('.browser-clipboard-toast.empty').innerText());
+
+  // Page text selection round trip.
+  if (touch) {
+    await copyPage.evaluate(() => {
+      const r = document.createRange();
+      r.selectNodeContents(document.getElementById('code'));
+      const s = window.getSelection();
+      s.removeAllRanges();
+      s.addRange(r);
+    });
+    await copyBtn.click();
+  } else {
+    // Select `#code` via a real mouse drag on the frame, capturing keyboard at the same time.
+    const codeBox = await copyPage.evaluate(() => {
+      const r = document.getElementById('code').getBoundingClientRect();
+      return { left: r.left, right: r.right, y: r.top + r.height / 2, w: innerWidth, h: innerHeight };
+    });
+    const frameBox = await page.locator('.browser-frame').boundingBox();
+    const x0 = frameBox.x + ((codeBox.left - 4) / codeBox.w) * frameBox.width;
+    const x1 = frameBox.x + ((codeBox.right + 4) / codeBox.w) * frameBox.width;
+    const y = frameBox.y + (codeBox.y / codeBox.h) * frameBox.height;
+    await page.mouse.move(x0, y);
+    await page.mouse.down();
+    await page.mouse.move(x1, y, { steps: 10 });
+    await page.mouse.up();
+    await sleep(300);
+    await page.keyboard.press('Control+c');
+  }
+  await page.locator('.browser-clipboard-toast.copied').waitFor({ timeout: 5000 });
+  if (!touch) {
+    check(await page.locator('.browser-captured').isVisible(), 'copying via shortcut keeps desktop keyboard capture active');
+    const copyCount = await copyPage.evaluate(() => Number(document.getElementById('copycount')?.textContent ?? '0'));
+    check(copyCount >= 1, 'the original shortcut is also forwarded so page copy handlers still run', `copycount=${copyCount}`);
+  }
+  const pastedPageText = await readClientClipboard(page);
+  check(pastedPageText.trim() === COPY_CODE, 'selected page text reaches the client clipboard', pastedPageText);
+  await page.screenshot({ path: path.join(SHOTS, `pa222-${tag}-copy-page.png`) });
+  // Wait for the confirmation pill to auto-dismiss so the next waitFor observes the second copy round trip.
+  await page.locator('.browser-clipboard-toast.copied').waitFor({ state: 'detached', timeout: 5000 });
+
+  // Input field selection over simulated plain HTTP (no navigator.clipboard) + gesture-lost fallback.
+  await page.evaluate(() => {
+    window.__pa222OrigClipboard = Object.getOwnPropertyDescriptor(Navigator.prototype, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+  });
+  if (touch) {
+    await copyPage.evaluate(() => {
+      window.getSelection()?.removeAllRanges();
+      const el = document.getElementById('field');
+      el.focus();
+      el.setSelectionRange(6, 18); // "secret-field"
+    });
+    await copyBtn.click();
+  } else {
+    const frameBox = await page.locator('.browser-frame').boundingBox();
+    await page.mouse.click(frameBox.x + frameBox.width - 10, frameBox.y + frameBox.height - 10);
+    // Let the click land in remote Chromium before setting the input selection.
+    await sleep(300);
+    await copyPage.evaluate(() => {
+      window.getSelection()?.removeAllRanges();
+      const el = document.getElementById('field');
+      el.focus();
+      el.setSelectionRange(6, 18);
+    });
+    await page.keyboard.press('Control+c');
+  }
+  await page.locator('.browser-clipboard-toast.copied').waitFor({ timeout: 5000 });
+  const pastedInputText = await readClientClipboard(page);
+  check(pastedInputText === 'secret-field', 'input selection copies over plain HTTP without navigator.clipboard', pastedInputText);
+
+  // Gesture-lost fallback (as on Safari over plain HTTP): execCommand returns false → tap-to-copy toast appears and works.
+  await page.evaluate(() => {
+    window.__pa222OrigExec = document.execCommand.bind(document);
+    document.execCommand = () => false;
+  });
+  await copyBtn.click();
+  await page.locator('.browser-clipboard-toast.ready').waitFor({ timeout: 5000 });
+  ok('gesture-lost fallback toast appears when direct copy fails', await page.locator('.browser-clipboard-action').innerText());
+  await page.screenshot({ path: path.join(SHOTS, `pa222-${tag}-copy-fallback.png`) });
+  await page.evaluate(() => {
+    document.execCommand = window.__pa222OrigExec;
+  });
+  await page.locator('.browser-clipboard-action').click();
+  await page.locator('.browser-clipboard-toast.copied').waitFor({ timeout: 5000 });
+  const pastedFallback = await readClientClipboard(page);
+  check(pastedFallback === 'secret-field', 'tapping the fallback toast copies in a fresh gesture', pastedFallback);
+  await page.evaluate(() => {
+    if (window.__pa222OrigClipboard) Object.defineProperty(Navigator.prototype, 'clipboard', window.__pa222OrigClipboard);
+    delete navigator.clipboard;
+  });
+
   if (!touch) {
     heading(`${label}: the viewer is its own tab`);
     const browserTab = page.locator(`.tab-bar .tab[data-tab-id="b:local:${browserId}"]`);
@@ -636,7 +784,10 @@ for (const [layout, contextOptions] of [
   await page.locator('.browser-frame:visible').waitFor({ state: 'visible', timeout: 20_000 });
   ok(`${layout}: the tree row opens the live view`, await page.evaluate(() => location.hash));
   await page.goto(`${BASE}/#/`, { waitUntil: 'networkidle' });
-  await page.locator('section.project .project-head button[aria-label^="Options for"]:visible').first().click();
+  const projectMenuBtn = page.locator('section.project .project-head button[aria-label^="Options for"]:visible').first();
+  await projectMenuBtn.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await sleep(150);
+  await projectMenuBtn.click();
   const projectItem = page.locator('[role=menuitem]:visible', { hasText: 'Open browser' });
   check((await projectItem.count()) === 1, `${layout}: a project's menu offers Open browser`);
   await projectItem.click();
@@ -644,7 +795,10 @@ for (const [layout, contextOptions] of [
   check((await page.evaluate(() => location.hash)).includes('/browser/project-'), `${layout}: and opens that project's browser`, await page.evaluate(() => location.hash));
   await page.goto(`${BASE}/#/`, { waitUntil: 'networkidle' });
   const agentMenu = page.locator('button[aria-label^="Options for"]:visible').first();
+  await agentMenu.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await sleep(150);
   await agentMenu.click();
+  await sleep(100);
   const agentItem = page.locator('[role=menuitem]:visible', { hasText: 'Open browser' });
   check((await agentItem.count()) === 1, `${layout}: a Pocket Agent's menu offers Open browser`);
   await agentItem.click();
@@ -683,8 +837,10 @@ check(await waitForHealth(), 'the scratch server came back on the same data root
   await context.close();
 }
 
-heading('nothing a person typed reached the log');
+heading('nothing a person typed or copied reached the log');
 check(!allLogs.includes(PASSWORD), 'the password is in no log line');
+check(!allLogs.includes(COPY_CODE) && !allLogs.includes(COPY_FIELD) && !allLogs.includes('secret-field'), 'copied selection text is in no log line');
+check(/browser viewer copied selection/.test(allLogs), 'copy events are audited with id and byte count only');
 check(!allLogs.includes('/9j/'), 'no screencast frame is in the log');
 check(/browser viewer opened/.test(allLogs) && !allLogs.includes(`${SITE}/dialog`), 'a viewer is logged by id only, never the pages it showed');
 

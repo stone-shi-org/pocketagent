@@ -49,6 +49,43 @@ export function modifiersOf(e: { altKey: boolean; ctrlKey: boolean; metaKey: boo
   return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 }
 
+/** True on macOS / iOS / iPadOS, where ⌘ (Meta) rather than Ctrl is the clipboard modifier. */
+export function isApplePlatform(
+  nav: { platform?: string; userAgent?: string } | undefined = typeof navigator !== 'undefined' ? navigator : undefined,
+): boolean {
+  if (!nav) return false;
+  return /Mac|iPhone|iPad|iPod/i.test(nav.platform || nav.userAgent || '');
+}
+
+export type ClipboardShortcut = 'copy' | 'cut';
+
+/**
+ * PA-222: whether a captured keydown event is the client OS's copy or cut
+ * shortcut. On macOS, only ⌘C / ⌘X match — Ctrl+C is left alone so a web
+ * terminal in the shared browser still receives SIGINT without a spurious
+ * "Nothing selected" notice. On Windows/Linux, Ctrl+C / Ctrl+X and Ctrl+Insert
+ * match. Alt or Shift combinations (e.g. Ctrl+Shift+C) never match.
+ */
+export function clipboardShortcutFor(
+  e: { key: string; code?: string; altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean },
+  apple: boolean,
+): ClipboardShortcut | null {
+  if (e.altKey || e.shiftKey) return null;
+  const primary = apple ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (!primary) return null;
+  const lower = e.key.toLowerCase();
+  if (lower === 'c') return 'copy';
+  if (lower === 'x') return 'cut';
+  if (!apple && e.key === 'Insert') return 'copy';
+  // Non-Latin keyboard layouts emit a non-ASCII `key` for physical C/X; fall
+  // back to `code` only then so Dvorak/Colemak layouts are not misread.
+  if (!/^[a-z]$/i.test(e.key)) {
+    if (e.code === 'KeyC') return 'copy';
+    if (e.code === 'KeyX') return 'cut';
+  }
+  return null;
+}
+
 /** Keys that type nothing and so must be sent as key events, with their Windows key codes. */
 const SPECIAL_KEYS: Record<string, { code: string; keyCode: number; text?: string }> = {
   Enter: { code: 'Enter', keyCode: 13, text: '\r' },

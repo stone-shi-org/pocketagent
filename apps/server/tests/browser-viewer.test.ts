@@ -5,7 +5,14 @@ import Database from 'better-sqlite3';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { BROWSER_PROTOCOL_VERSION, type BrowserServerMessage } from '@pocketagent/protocol';
+import {
+  BROWSER_CLIPBOARD_MAX_BYTES,
+  BROWSER_PROTOCOL_VERSION,
+  BrowserClientMessage,
+  BrowserServerMessage,
+  type BrowserServerMessage as BrowserServerMessageType,
+} from '@pocketagent/protocol';
+import { capClipboardText } from '../src/browser/viewer-session.js';
 import { MCP_TOOLS } from '../src/mcp-server/tools.js';
 import { authHeaders, createTestApp, waitFor, type TestApp } from './helpers.js';
 import { startFakeChromium, type FakeChromium } from './helpers-browser.js';
@@ -18,6 +25,7 @@ import { startFakeChromium, type FakeChromium } from './helpers-browser.js';
  */
 
 const TYPED_SECRET = 'hunter2-correct-horse-PA178';
+const COPIED_SECRET = 'otp-secret-948271-PA222';
 
 describe('live browser view (PA-178)', () => {
   let t: TestApp;
@@ -64,15 +72,15 @@ describe('live browser view (PA-178)', () => {
 
   interface Viewer {
     ws: WebSocket;
-    messages: BrowserServerMessage[];
+    messages: BrowserServerMessageType[];
     send: (m: unknown) => void;
     frames: () => number;
   }
 
   function open(headers: Record<string, string> = { cookie: t.cookie }): Promise<Viewer> {
     const ws = new WebSocket(`${baseUrl}/api/browser/${browserId}/ws?v=${BROWSER_PROTOCOL_VERSION}`, { headers });
-    const messages: BrowserServerMessage[] = [];
-    ws.on('message', (raw) => messages.push(JSON.parse(raw.toString()) as BrowserServerMessage));
+    const messages: BrowserServerMessageType[] = [];
+    ws.on('message', (raw) => messages.push(JSON.parse(raw.toString()) as BrowserServerMessageType));
     return new Promise((resolve, reject) => {
       ws.once('open', () =>
         resolve({
@@ -123,11 +131,94 @@ describe('live browser view (PA-178)', () => {
     expect(fake.launches).toHaveLength(0);
   });
 
-  it('offers no MCP tool that streams frames, sends input or answers a handoff', () => {
+  it('offers no MCP tool that streams frames, sends input, reads clipboard or answers a handoff', () => {
     for (const tool of MCP_TOOLS) {
-      expect(tool.name, tool.name).not.toMatch(/browser|screencast|frame|input/i);
-      for (const key of Object.keys(tool.input ?? {})) expect(key, `${tool.name}.${key}`).not.toMatch(/browser|cdp|helpId/i);
+      expect(tool.name, tool.name).not.toMatch(/browser|screencast|frame|input|clipboard/i);
+      for (const key of Object.keys(tool.input ?? {})) expect(key, `${tool.name}.${key}`).not.toMatch(/browser|cdp|helpId|clipboard/i);
     }
+  });
+
+  it('validates copy and clipboard frame schemas without bumping the protocol version (PA-222)', () => {
+    expect(BROWSER_PROTOCOL_VERSION).toBe(1);
+    expect(BrowserClientMessage.safeParse({ type: 'copy' }).success).toBe(true);
+    expect(BrowserServerMessage.safeParse({ type: 'clipboard', text: '' }).success).toBe(true);
+    expect(BrowserServerMessage.safeParse({ type: 'clipboard', text: 'hello' }).success).toBe(true);
+    expect(BrowserServerMessage.safeParse({ type: 'clipboard', text: 'hello', truncated: true }).success).toBe(true);
+    expect(BrowserServerMessage.safeParse({ type: 'clipboard', text: 'x'.repeat(BROWSER_CLIPBOARD_MAX_BYTES) }).success).toBe(true);
+    expect(BrowserServerMessage.safeParse({ type: 'clipboard', text: 'x'.repeat(BROWSER_CLIPBOARD_MAX_BYTES + 1) }).success).toBe(false);
+  });
+
+  it('caps clipboard text by UTF-8 bytes without splitting surrogate pairs (PA-222)', () => {
+    expect(capClipboardText('abc', 10)).toEqual({ text: 'abc', truncated: false });
+    expect(capClipboardText('abcdef', 4)).toEqual({ text: 'abcd', truncated: true });
+    // Each emoji is 2 UTF-16 code units and 4 UTF-8 bytes.
+    const emojis = '😀😀😀';
+    const capped = capClipboardText(emojis, 10);
+    expect(capped).toEqual({ text: '😀😀', truncated: true });
+    expect(Buffer.byteLength(capped.text, 'utf8')).toBe(8);
+    expect(capClipboardText('😀', 3)).toEqual({ text: '', truncated: true });
+  });
+
+  it('reads selection on { type: "copy" }, caps size, forwards Meta+C/X editing commands, and never logs selection text (PA-222)', async () => {
+    const v = await open();
+    await waitFor(() => v.messages.some((m) => m.type === 'tabs'));
+
+    // Non-empty selection
+    fake.setSelection(COPIED_SECRET);
+    v.send({ type: 'copy' });
+    v.send({ type: 'key', event: 'keyDown', key: 'c', code: 'KeyC', keyCode: 67, modifiers: 4 });
+    v.send({ type: 'key', event: 'keyUp', key: 'c', code: 'KeyC', keyCode: 67, modifiers: 4 });
+    await waitFor(() => v.messages.some((m) => m.type === 'clipboard'));
+    await waitFor(() => fake.commands.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'c'));
+
+    const firstClip = v.messages.find((m) => m.type === 'clipboard');
+    expect(firstClip).toEqual({ type: 'clipboard', text: COPIED_SECRET });
+    // Never enables Runtime domain; Meta+C includes Blink's copy editing command.
+    expect(fake.commands.some((c) => c.method === 'Runtime.enable')).toBe(false);
+    const evalIdx = fake.commands.findIndex((c) => c.method === 'Runtime.evaluate' && String(c.params.expression).includes('getSelection'));
+    const keyIdx = fake.commands.findIndex((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'c');
+    expect(evalIdx).toBeGreaterThanOrEqual(0);
+    expect(keyIdx).toBeGreaterThan(evalIdx);
+    expect(fake.commands[keyIdx]!.params).toMatchObject({ type: 'rawKeyDown', key: 'c', modifiers: 4, commands: ['copy'] });
+
+    // Meta+X cut: copy runs strictly before the cut key event with commands: ['cut']
+    v.send({ type: 'copy' });
+    v.send({ type: 'key', event: 'keyDown', key: 'x', code: 'KeyX', keyCode: 88, modifiers: 4 });
+    v.send({ type: 'key', event: 'keyUp', key: 'x', code: 'KeyX', keyCode: 88, modifiers: 4 });
+    await waitFor(() => fake.commands.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'x'));
+    const cutKey = fake.commands.find((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'x')!;
+    expect(cutKey.params).toMatchObject({ type: 'rawKeyDown', key: 'x', modifiers: 4, commands: ['cut'] });
+
+    // Empty selection
+    fake.setSelection('');
+    v.send({ type: 'copy' });
+    await waitFor(() => v.messages.filter((m) => m.type === 'clipboard').length === 3);
+    expect(v.messages.filter((m) => m.type === 'clipboard')[2]).toEqual({ type: 'clipboard', text: '' });
+
+    // Oversized selection (> 100 KB) is capped and flagged truncated
+    fake.setSelection('a'.repeat(BROWSER_CLIPBOARD_MAX_BYTES + 500), false);
+    v.send({ type: 'copy' });
+    await waitFor(() => v.messages.filter((m) => m.type === 'clipboard').length === 4);
+    const largeClip = v.messages.filter((m) => m.type === 'clipboard')[3] as { type: 'clipboard'; text: string; truncated?: boolean };
+    expect(largeClip.text.length).toBe(BROWSER_CLIPBOARD_MAX_BYTES);
+    expect(largeClip.truncated).toBe(true);
+
+    // Open JS dialog: copy returns empty immediately without stalling dialog-dismiss
+    fake.setSelection(COPIED_SECRET);
+    fake.openDialog('confirm', 'Continue?');
+    await waitFor(() => v.messages.some((m) => m.type === 'dialog'));
+    v.send({ type: 'copy' });
+    v.send({ type: 'dialog-dismiss' });
+    await waitFor(() => v.messages.filter((m) => m.type === 'clipboard').length === 5);
+    await waitFor(() => fake.commands.some((c) => c.method === 'Page.handleJavaScriptDialog'));
+    expect(v.messages.filter((m) => m.type === 'clipboard')[4]).toEqual({ type: 'clipboard', text: '' });
+
+    v.ws.close();
+    await new Promise((r) => setTimeout(r, 100));
+    // Audit log records browserId and byte count only, never the copied secret.
+    expect(logs).toContain('browser viewer copied selection');
+    expect(logs).toContain(`"bytes":${Buffer.byteLength(COPIED_SECRET, 'utf8')}`);
+    expect(logs).not.toContain(COPIED_SECRET);
   });
 
   it('starts the browser on open and streams frames only while the page is visible', async () => {
