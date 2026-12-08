@@ -523,7 +523,7 @@ export function PocketAgentsSection({
         };
 
         const codeServerHref =
-          codeServerBaseUrl && ws.path ? codeServerLink(codeServerBaseUrl, ws.path) : null;
+          codeServerBaseUrl && ws.path ? codeServerLink(codeServerBaseUrl, ws.path, endpoint) : null;
         const browserRow = browsers?.find((b) => b.id === pocketBrowserIdFor(ws.id));
 
         return (
@@ -728,7 +728,9 @@ export function PocketAgentsSection({
             (c) => c.docWorkspaceId === docWs.id && !c.parentChatId,
           );
           const codeServerHref =
-            codeServerBaseUrl && docWs.path ? codeServerLink(codeServerBaseUrl, docWs.path) : null;
+            codeServerBaseUrl && docWs.path
+              ? codeServerLink(codeServerBaseUrl, docWs.path, endpoint)
+              : null;
 
           return (
             <div key={docWs.id} className="doc-workspace-block">

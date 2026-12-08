@@ -92,6 +92,7 @@ export default tseslint.config(
       'apps/server/scripts/page-watch-demo.mjs',
       'apps/server/scripts/passkeys-ui-demo.mjs',
       'apps/server/scripts/device-auth-ui-demo.mjs',
+      'apps/server/scripts/code-server-ui-demo.mjs',
       'apps/extension/scripts/spike-bench.mjs',
     ],
     languageOptions: { globals: { ...globals.node, ...globals.browser } },

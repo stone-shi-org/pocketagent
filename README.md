@@ -170,7 +170,8 @@ running keeps running.
 | `POCKETAGENT_SETTINGS_ENC_KEY` | — | Base64 of 32 random bytes, encrypting each custom Claude provider's API key (and the Gemini Live key, Telegram bot tokens) at rest. Unset disables that feature (it is not a boot error); set-but-invalid is. See [Continuing a chat on another provider](#continuing-a-chat-on-another-provider). |
 | `POCKETAGENT_PUSH_CONTACT` | `mailto:pocketagent@localhost` | VAPID contact email/URI for Web Push notifications. |
 | `POCKETAGENT_MDNS_ADVERTISE` | `false` | Announce this backend on the LAN over mDNS so a Hub can offer it as a one-click add. Ignored while `HOST` is loopback. See [Finding backends on your network](#finding-backends-on-your-network). |
-| `POCKETAGENT_CODE_SERVER_URL` | unset | Base URL for code-server deep links. |
+| `POCKETAGENT_CODE_SERVER_SOCKET` | unset | Local Unix socket path (preferred) or loopback `http://` URL proxied at `/code/` behind PocketAgent's browser cookie gate (PA-228). Non-loopback targets are refused at boot. |
+| `POCKETAGENT_CODE_SERVER_URL` | unset | Legacy external base URL for code-server deep links (ignored while `POCKETAGENT_CODE_SERVER_SOCKET` is set). |
 | `POCKETAGENT_DEEPSEEK_*`, `POCKETAGENT_OMNIROUTE_*` | — | **Deprecated.** Read once on the first boot after upgrading, to import the old built-in variants as custom Claude providers, then never again. See [Continuing a chat on another provider](#continuing-a-chat-on-another-provider). |
 | `POCKETAGENT_WEB_DIST` | `<checkout>/apps/web/dist` | Directory the frontend is served from. The container image sets it explicitly; a normal install never needs it. If it does not exist the API still runs and page requests get a plain 404. |
 | `POCKETAGENT_BUILD_VERSION` | `package.json`, then `0.0.0-dev` | Semver reported on `/health` and in the host list. Build identity, normally stamped by the image build rather than set by hand; a malformed value is ignored with a boot warning. |

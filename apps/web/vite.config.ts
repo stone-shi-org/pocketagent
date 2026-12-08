@@ -127,6 +127,10 @@ export default defineConfig({
       // this entry costs a single-host developer nothing. `ws: true` because
       // a host-prefixed terminal is the whole point of the prefix.
       '/h': { target: API_TARGET, changeOrigin: false, ws: true },
+      // PA-228: proxy `/code` and `/code/*` (and WebSockets under it) to the
+      // backend's auth-gated code-server proxy, without capturing `/codex` or
+      // `/codefoo`.
+      '^/code(?:/|$)': { target: API_TARGET, changeOrigin: false, ws: true },
     },
   },
   build: {

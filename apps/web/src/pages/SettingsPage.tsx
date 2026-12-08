@@ -793,7 +793,11 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           <SectionCard title="Integrations" icon="attach">
             <TextRow
               label="code-server URL"
-              help="Base URL of a code-server instance reachable from the browser. Blank hides the 'Open in code-server' action."
+              help={
+                fixed.codeServerProxyEnabled
+                  ? 'Built-in SSO proxy is active at /code/ via POCKETAGENT_CODE_SERVER_SOCKET. This external URL is ignored while the proxy is enabled.'
+                  : "Base URL of an external code-server instance reachable from the browser. Blank hides the 'Open in code-server' action unless POCKETAGENT_CODE_SERVER_SOCKET is set."
+              }
               placeholder="https://host/code/"
               value={settings.codeServerUrl}
               busy={busy('codeServerUrl')}

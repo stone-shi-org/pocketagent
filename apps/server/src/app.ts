@@ -1,6 +1,13 @@
 import fs from 'node:fs';
+import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
-import Fastify, { LogController, type FastifyInstance, type FastifyReply } from 'fastify';
+import type { Duplex } from 'node:stream';
+import Fastify, {
+  LogController,
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from 'fastify';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import { AgentInstallService, type InstallRunner, type ScriptFetcher } from './agents/install.js';
@@ -24,7 +31,20 @@ import {
   authCookieOptions,
   cookieMaxAgeSeconds,
   hasSetCookieForName,
+  sessionIdPrefix,
 } from '@pocketagent/node-kit';
+import {
+  CODE_SERVER_MOUNT_PATH,
+  CODE_SERVER_MOUNT_PREFIX,
+  CodeServerSocketRegistry,
+  isCodeServerPath,
+  proxyCodeServerHttp,
+  refuseCodeServerUpgrade,
+  resolveClientIp,
+  resolveClientProto,
+  spliceCodeServerWebSocket,
+  stripCodeServerPrefix,
+} from './code-server/index.js';
 import { createServerPasskeyService } from './auth/passkeys.js';
 import { HubCredentialStore } from './auth/hub-credentials.js';
 import { McpTokenStore, type McpClientIdentity } from './auth/mcp-tokens.js';
@@ -234,6 +254,30 @@ function isWebhookDelivery(url: string, method: string): boolean {
   return slug.length > 0 && !slug.includes('/');
 }
 
+/**
+ * PA-228: distinguish a top-level browser navigation to `/code/*` (which
+ * redirects to `/` so the operator sees PocketAgent's login screen) from
+ * subresource, XHR/fetch, or bearer-API requests (which must get `401`).
+ *
+ * Uses `Sec-Fetch-Mode` / `Sec-Fetch-Dest` when present (all modern browsers
+ * on HTTPS and loopback), and falls back to `Accept: text/html` when Fetch
+ * Metadata headers are omitted (e.g. plain HTTP over a LAN IP). Any request
+ * presenting an `Authorization` header is never treated as a top-level browser
+ * navigation so bearer clients always receive `401`.
+ */
+function isTopLevelNavigation(request: FastifyRequest): boolean {
+  if (request.method !== 'GET') return false;
+  if (request.headers.upgrade?.toLowerCase() === 'websocket') return false;
+  if (request.headers.authorization !== undefined) return false;
+  const fetchMode = request.headers['sec-fetch-mode'];
+  if (typeof fetchMode === 'string') {
+    const fetchDest = request.headers['sec-fetch-dest'];
+    return fetchMode === 'navigate' && (fetchDest === undefined || fetchDest === 'document');
+  }
+  const accept = request.headers.accept ?? '';
+  return accept.includes('text/html');
+}
+
 export interface BuildAppOptions {
   config: Config;
   /** PA-178: injected in tests — a fake Chromium launcher, or no executable at all. */
@@ -365,6 +409,13 @@ export interface BuildAppOptions {
   /** PA-223: override AuthService clock / write-throttle interval in tests. */
   authClock?: () => number;
   sessionTouchIntervalMs?: number;
+  /**
+   * PA-228: periodic interval (ms) for sweeping expired browser sessions so
+   * live `/code/*` WebSockets close on idle TTL or absolute lifetime cap even
+   * without HTTP activity. Defaults to 30_000 ms; `0` disables in unit tests
+   * that don't need background ticks.
+   */
+  sessionExpirySweepIntervalMs?: number;
 }
 
 export interface BuiltApp {
@@ -427,6 +478,35 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       ? {}
       : { touchIntervalMs: options.sessionTouchIntervalMs }),
   });
+  // PA-228: Live spliced `/code/*` WebSockets tracked by browser session id.
+  // Revoking a session (Settings → Active login sessions), logging out, or
+  // passing idle TTL / absolute lifetime cap tears down that session's open
+  // code-server sockets.
+  const codeServerSockets = new CodeServerSocketRegistry();
+  auth.onSessionRevoked((sessionId) => {
+    codeServerSockets.closeSession(sessionId);
+  });
+  auth.onAllSessionsRevoked(() => {
+    codeServerSockets.closeAll();
+  });
+  const sessionExpirySweepMs = options.sessionExpirySweepIntervalMs ?? 30_000;
+  let sessionExpirySweepTimer: NodeJS.Timeout | null = null;
+  const stopSessionExpirySweep = (): void => {
+    if (sessionExpirySweepTimer !== null) {
+      clearInterval(sessionExpirySweepTimer);
+      sessionExpirySweepTimer = null;
+    }
+  };
+  if (sessionExpirySweepMs > 0) {
+    sessionExpirySweepTimer = setInterval(() => {
+      if (!db.open) {
+        stopSessionExpirySweep();
+        return;
+      }
+      auth.purgeExpired();
+    }, sessionExpirySweepMs);
+    sessionExpirySweepTimer.unref();
+  }
   // PA-225: WebAuthn passkeys (`auth_passkeys` + single-use in-memory challenges).
   const passkeys = createServerPasskeyService(
     db,
@@ -606,7 +686,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     conversations,
     db,
     version: VERSION,
-    getCodeServerBaseUrl: () => config.codeServerBaseUrl,
+    // PA-228: when the built-in `/code/` SSO proxy is configured via
+    // `POCKETAGENT_CODE_SERVER_SOCKET`, always advertise `/code/` so the UI
+    // opens the auth-gated proxy rather than any stale external URL.
+    getCodeServerBaseUrl: () =>
+      config.codeServerTarget !== null ? CODE_SERVER_MOUNT_PREFIX : config.codeServerBaseUrl,
     getQueuedWork: () => queuedWork(),
     // `sessions` is constructed below and needs nothing from this service, so
     // a closure is the only order that works; it is only ever called
@@ -1196,6 +1280,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     webhookRouting,
     pageWatchTokens,
     pageWatch,
+    codeServerSockets,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
   };
@@ -1354,24 +1439,41 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.addHook('onRequest', async (request, reply) => {
     const url = request.url.split('?')[0] ?? '';
 
+    // PA-118: the MCP endpoint is the one authenticated path outside `/api/`,
+    // named by **exact match** rather than a prefix — `/mcp/x` and `/mcpx` are
+    // still the SPA shell.
+    const isMcpEndpoint = url === MCP_SERVER_PATH || url === MCP_SERVER_API_ALIAS;
+    // PA-228: `/code` and `/code/*` proxy local code-server behind PocketAgent's
+    // browser cookie gate. Named explicitly on boundary match (`/code` or
+    // `/code/*`, plus single-decoded equivalents) so `/codex` and `/codefoo`
+    // stay on the public SPA shell while nothing under `/code/` can ever slip
+    // past the early return below.
+    const isCodeEndpoint = isCodeServerPath(url);
+
     // PA-118: an MCP tool calling a route in-process. Only `app.inject()` can
     // produce one — see `InternalApiClient.principalFor` for the two
     // independent reasons a network request carrying the header gets nothing.
+    // PA-228: refuse in-process MCP principals on `/code/*` — no MCP client or
+    // tool may ever obtain an IDE session.
     const internal = internalApi.principalFor(request);
     if (internal !== null) {
       request.mcpPrincipal = internal;
+      if (isCodeEndpoint) {
+        return reply.code(403).send({
+          error: {
+            code: 'cookie_session_required',
+            message: 'code-server requires an authenticated browser cookie session.',
+          },
+        });
+      }
       return;
     }
 
-    // PA-118: the MCP endpoint is the one authenticated path outside `/api/`,
-    // named by **exact match** rather than a prefix — `/mcp/x` and `/mcpx` are
-    // still the SPA shell. Without this line `/mcp` would skip the gate
-    // entirely, because the early return below is what keeps the SPA public.
-    const isMcpEndpoint = url === MCP_SERVER_PATH || url === MCP_SERVER_API_ALIAS;
-
     // Static assets and the SPA shell are public; they contain no secrets and
     // the login screen has to be reachable.
-    if (!url.startsWith('/api/') && url !== '/health' && !isMcpEndpoint) return;
+    // LOAD-BEARING: every authenticated path outside `/api/` (`/mcp`, `/code/`)
+    // MUST be listed here, or it skips the gate entirely and becomes public.
+    if (!url.startsWith('/api/') && url !== '/health' && !isMcpEndpoint && !isCodeEndpoint) return;
 
     if (PUBLIC_API_PATHS.has(url)) return;
 
@@ -1512,6 +1614,18 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       return;
     }
 
+    // PA-228: `/code/` accepts real browser cookie sessions ONLY — never fall
+    // through to Hub credentials (`pah_`), MCP tokens (`pam_`/`phm_`/`pan_`),
+    // Page Watch tokens (`pax_`), or the master token as a bearer.
+    if (isCodeEndpoint) {
+      if (isTopLevelNavigation(request)) {
+        return reply.header('cache-control', 'no-store').redirect('/', 302);
+      }
+      return reply
+        .code(401)
+        .send({ error: { code: 'unauthorized', message: 'Authentication required.' } });
+    }
+
     // PA-63: a Hub presents a long-lived bearer credential instead of a cookie,
     // and this is the *only* place that has to know it exists — which is the
     // whole design: every route, including the WebSocket upgrade at `/api/ws`,
@@ -1597,6 +1711,170 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(pageWatchRoutes);
   await app.register(websocketRoutes);
 
+  // ---- code-server reverse proxy (PA-228) -----------------------------------
+  // Mounted in its own encapsulated plugin scope so removing content-type
+  // parsers (streaming raw request bodies byte-for-byte to code-server) leaves
+  // every sibling `/api/*` route parsing JSON identically to before.
+  await app.register(async (scope) => {
+    scope.removeAllContentTypeParsers();
+    scope.addContentTypeParser('*', (_request, payload, done) => {
+      done(null, payload);
+    });
+
+    const handleCodeProxy = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+      // Defense-in-depth re-assertion of the `onRequest` cookie-only gate:
+      // never dial code-server unless a real browser cookie session is attached
+      // and no bearer/in-process principal is present.
+      if (
+        !request.authSession ||
+        request.hubPrincipal ||
+        request.mcpPrincipal ||
+        request.pageWatchPrincipal
+      ) {
+        return void reply
+          .code(401)
+          .send({ error: { code: 'unauthorized', message: 'Authentication required.' } });
+      }
+
+      const target = config.codeServerTarget;
+      if (target === null) {
+        return void reply.code(503).send({
+          error: {
+            code: 'code_server_not_configured',
+            message: 'code-server proxy is not configured on this host (set POCKETAGENT_CODE_SERVER_SOCKET).',
+          },
+        });
+      }
+
+      const upstreamPath = stripCodeServerPrefix(request.url);
+      if (upstreamPath === null) {
+        return void reply.code(400).send({
+          error: { code: 'bad_request', message: 'Invalid code-server path.' },
+        });
+      }
+
+      const setCookieHeader = request.authSession.extended
+        ? app.serializeCookie(AUTH_COOKIE_NAME, request.authSession.id, {
+            ...authCookieOptions(config.cookieSecure),
+            maxAge: cookieMaxAgeSeconds(request.authSession.expiresAt, auth.now()),
+          })
+        : undefined;
+
+      await proxyCodeServerHttp(request, reply, {
+        target,
+        upstreamPath,
+        ...(setCookieHeader === undefined ? {} : { setCookieHeader }),
+      });
+    };
+
+    scope.all(CODE_SERVER_MOUNT_PATH, async (request, reply) => {
+      if (
+        !request.authSession ||
+        request.hubPrincipal ||
+        request.mcpPrincipal ||
+        request.pageWatchPrincipal
+      ) {
+        return reply
+          .code(401)
+          .send({ error: { code: 'unauthorized', message: 'Authentication required.' } });
+      }
+      if (config.codeServerTarget === null) {
+        return reply.code(503).send({
+          error: {
+            code: 'code_server_not_configured',
+            message: 'code-server proxy is not configured on this host (set POCKETAGENT_CODE_SERVER_SOCKET).',
+          },
+        });
+      }
+      if (request.method === 'GET' || request.method === 'HEAD') {
+        const queryAt = request.url.indexOf('?');
+        const query = queryAt === -1 ? '' : request.url.slice(queryAt);
+        // code-server serves relative assets (`./static/...`), so normalize
+        // bare `/code` to `/code/` while preserving query params (`?folder=...`).
+        return reply
+          .header('cache-control', 'no-store')
+          .redirect(`${CODE_SERVER_MOUNT_PREFIX}${query}`, 302);
+      }
+      await handleCodeProxy(request, reply);
+      return reply;
+    });
+
+    scope.all(`${CODE_SERVER_MOUNT_PREFIX}*`, handleCodeProxy);
+  });
+
+  // ---- Raw WebSocket upgrade dispatcher for `/code/*` (PA-228) --------------
+  // Intercept `app.server`'s `upgrade` event so `/code/*` upgrades splice at
+  // the raw socket level without ever entering `@fastify/websocket` or `ws`
+  // (preserving "editor/terminal traffic is never parsed, buffered, or logged"
+  // by construction), while every other upgrade (`/api/ws`) delegates untouched
+  // to `@fastify/websocket`'s registered listener.
+  const fastifyWsUpgradeListeners = app.server.rawListeners('upgrade').slice();
+  app.server.removeAllListeners('upgrade');
+  const onServerUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    const rawUrl = request.url ?? '/';
+    if (isCodeServerPath(rawUrl)) {
+      // Node's `http.Server` removes its default socket `'error'` listener when
+      // emitting `'upgrade'`. Attach a defensive handler immediately so a
+      // client TCP reset (`ECONNRESET`/`EPIPE`) during refusal or handshake
+      // validation can never become an uncaught exception.
+      const onPreSpliceError = (): void => {
+        socket.destroy();
+      };
+      socket.on('error', onPreSpliceError);
+
+      const presentedBearer = bearerTokenFrom(request.headers.authorization);
+      if (presentedBearer?.startsWith(PAGE_WATCH_TOKEN_SCHEME_PREFIX)) {
+        refuseCodeServerUpgrade(socket, 401, 'Unauthorized');
+        return;
+      }
+      const cookies = app.parseCookie(request.headers.cookie ?? '');
+      // PA-223: WebSocket upgrades cannot emit `Set-Cookie`, so validate with
+      // sliding disabled to keep the DB deadline and browser cookie in sync.
+      const session = auth.validateSession(cookies[AUTH_COOKIE_NAME], undefined, { slide: false });
+      if (!session) {
+        refuseCodeServerUpgrade(socket, 401, 'Unauthorized');
+        return;
+      }
+      // CORS does not cover WebSockets: enforce the same Origin check as HTTP
+      // mutations before dialing code-server.
+      if (!isOriginAllowed(request.headers.origin, config.allowedOrigins, request.headers.host)) {
+        refuseCodeServerUpgrade(socket, 403, 'Forbidden');
+        return;
+      }
+      const target = config.codeServerTarget;
+      if (target === null) {
+        refuseCodeServerUpgrade(socket, 503, 'Service Unavailable');
+        return;
+      }
+      const upstreamPath = stripCodeServerPrefix(rawUrl);
+      if (upstreamPath === null) {
+        refuseCodeServerUpgrade(socket, 400, 'Bad Request');
+        return;
+      }
+      spliceCodeServerWebSocket(request, socket, head, {
+        target,
+        upstreamPath,
+        sessionId: session.id,
+        sessionIdPrefix: sessionIdPrefix(session.id),
+        clientIp: resolveClientIp(request, config.trustProxy),
+        clientProto: resolveClientProto(request, config.trustProxy),
+        sockets: codeServerSockets,
+        log: app.log,
+      });
+      socket.off('error', onPreSpliceError);
+      return;
+    }
+    for (const listener of fastifyWsUpgradeListeners) {
+      (listener as (req: IncomingMessage, sock: Duplex, headBuf: Buffer) => void).call(
+        app.server,
+        request,
+        socket,
+        head,
+      );
+    }
+  };
+  app.server.on('upgrade', onServerUpgrade);
+
   // ---- Static frontend ------------------------------------------------------
   const shouldServeStatic = options.serveStatic ?? fs.existsSync(config.webDistPath);
   if (shouldServeStatic && fs.existsSync(config.webDistPath)) {
@@ -1623,16 +1901,16 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     app.get('/embed/', async (_request, reply) => sendEmbedIndex(reply));
 
     // Deep links such as /#/s/abc are client-routed; anything that is not an
-    // API path falls back to the shell.
+    // API or `/code` path falls back to the shell.
     app.setNotFoundHandler(async (request, reply) => {
-      if (request.url.startsWith('/api/')) {
+      if (request.url.startsWith('/api/') || isCodeServerPath(request.url)) {
         return reply.code(404).send({ error: { code: 'not_found', message: 'Not found.' } });
       }
       return sendIndex(reply);
     });
   } else {
     app.setNotFoundHandler(async (request, reply) => {
-      if (request.url.startsWith('/api/')) {
+      if (request.url.startsWith('/api/') || isCodeServerPath(request.url)) {
         return reply.code(404).send({ error: { code: 'not_found', message: 'Not found.' } });
       }
       return reply
@@ -1655,6 +1933,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // in `onClose` (its original spot) meant it never got a turn to run, since
   // `onClose` hooks only fire *after* `server.close()` has already resolved.
   app.addHook('preClose', async () => {
+    // PA-228: stop the periodic expiry sweep, detach the raw upgrade
+    // dispatcher, and close every live spliced code-server WebSocket so
+    // `http.Server.close()` resolves immediately.
+    stopSessionExpirySweep();
+    app.server.removeListener('upgrade', onServerUpgrade);
+    codeServerSockets.closeAll();
     // PA-118: an open MCP notification stream is a non-idle connection, so it
     // is closed here for the same reason the SSE and WebSocket kinds are.
     notesMcpAttach.clearAll();
@@ -1663,6 +1947,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   app.addHook('onClose', async () => {
+    stopSessionExpirySweep();
     // PA-199: stop non-turn background services first while live coding
     // sessions and Pocket Agent turns are still allowed to finish naturally
     // and settle normally. Only turns still active at the synchronous cut-off

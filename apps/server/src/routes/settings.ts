@@ -45,6 +45,7 @@ function buildSettingsResponse(context: PocketContext): SettingsResponse {
       databasePath: config.databasePath,
       nodeEnv: config.nodeEnv,
       isNetworkExposed: config.isNetworkExposed,
+      codeServerProxyEnabled: config.codeServerTarget !== null,
     },
     settings: snapshot.settings as SettingsResponse['settings'],
     restartRequiredKeys: snapshot.restartRequiredKeys,

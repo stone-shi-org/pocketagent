@@ -23,6 +23,7 @@ import { DeleteWorktreeFlow } from './DeleteWorktreeFlow.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { isMissingAdoptTargetError } from './RecreateShellDialog.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { hostUrl, type HostEndpoint } from '../api/host.js';
 import { BrowserTreeRow, useOpenBrowser } from './BrowserButton.js';
 import {
   PortalContextMenu,
@@ -145,11 +146,20 @@ function rateLimitLabel(chat: ChatSummary): string | null {
 /**
  * A deep link into code-server for a project's folder, or null if no
  * code-server base URL is configured for this host (`HostInfo.codeServerBaseUrl`)
- * — see `POCKETAGENT_CODE_SERVER_URL` in `.env.example`. code-server opens the
- * folder named in `?folder=`, appended to whatever path it is served under.
+ * — see `POCKETAGENT_CODE_SERVER_SOCKET` / `POCKETAGENT_CODE_SERVER_URL` in
+ * `.env.example`. code-server opens the folder named in `?folder=`, appended to
+ * whatever path it is served under.
+ *
+ * PA-228: when `base` is an app-relative path (such as `/code/` from the
+ * built-in SSO proxy), resolve it through `hostUrl(endpoint, base)` so any
+ * host-prefixed `HostEndpoint` carries its prefix while standalone / default
+ * hosts keep `/code/?folder=...` and external absolute URLs (`https://...`)
+ * stay unchanged.
  */
-export function codeServerLink(base: string, cwd: string): string {
-  const root = base.endsWith('/') ? base : `${base}/`;
+export function codeServerLink(base: string, cwd: string, endpoint?: HostEndpoint): string {
+  const resolved =
+    base.startsWith('/') && !base.startsWith('//') && endpoint ? hostUrl(endpoint, base) : base;
+  const root = resolved.endsWith('/') ? resolved : `${resolved}/`;
   return `${root}?folder=${encodeURIComponent(cwd)}`;
 }
 
@@ -1011,6 +1021,7 @@ function ProjectSection({
   onApiError,
 }: ProjectSectionProps): JSX.Element {
   const api = useHostApi();
+  const endpoint = useHostEndpoint();
   const openBrowser = useOpenBrowser();
   const [limitMenuFor, setLimitMenuFor] = useState<string | null>(null);
   const [continuationFor, setContinuationFor] = useState<string | null>(null);
@@ -1063,7 +1074,7 @@ function ProjectSection({
   const codeServerBase = state.host?.codeServerBaseUrl;
   const codeServerHref =
     codeServerBase && !isVirtualWebhooks && !project.isDeleted
-      ? codeServerLink(codeServerBase, project.cwd)
+      ? codeServerLink(codeServerBase, project.cwd, endpoint)
       : null;
 
   useEffect(() => {

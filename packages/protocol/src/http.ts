@@ -442,6 +442,8 @@ export const FixedServerInfo = z.object({
   databasePath: z.string(),
   nodeEnv: z.enum(['development', 'production', 'test']),
   isNetworkExposed: z.boolean(),
+  /** PA-228: true when `POCKETAGENT_CODE_SERVER_SOCKET` enables the auth-gated `/code/` proxy. */
+  codeServerProxyEnabled: z.boolean().optional(),
 });
 export type FixedServerInfo = z.infer<typeof FixedServerInfo>;
 

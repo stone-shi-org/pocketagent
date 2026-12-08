@@ -561,7 +561,9 @@ export function NotesSection({
           const isActive = activeVaultId === vault.id;
           const vaultCollapsed = collapsedVaults.has(vault.id);
           const codeServerHref =
-            codeServerBaseUrl && vault.path ? codeServerLink(codeServerBaseUrl, vault.path) : null;
+            codeServerBaseUrl && vault.path
+              ? codeServerLink(codeServerBaseUrl, vault.path, endpoint)
+              : null;
 
           return (
             <div key={vault.id} className="project-block notes-vault-row">
