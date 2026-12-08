@@ -35,12 +35,37 @@ function setNoDelay(socket: Duplex): void {
 }
 
 /**
+ * Extract a stable error code (e.g. `ENOENT`, `ECONNREFUSED`, `ECONNRESET`)
+ * rather than `err.message`, which on Unix domain sockets embeds the local
+ * socket filesystem path.
+ */
+function errorCodeOf(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+  if (typeof code === 'string' && code.length > 0) return code;
+  if (err instanceof Error && err.name) return err.name;
+  return 'UNKNOWN';
+}
+
+/**
  * Refuse an upgrade before anything upstream is dialed.
  *
- * Waits on the write callback before destroying so the status line flushes
- * instead of presenting as a bare connection reset under load.
+ * Node's `http.Server` removes its default socket `'error'` listener when the
+ * `'upgrade'` event fires, so an unauthenticated peer that resets the TCP
+ * connection (`RST`) while the refusal status line is written would emit an
+ * unhandled `ECONNRESET`/`EPIPE` and crash the process unless an `'error'`
+ * listener is attached first. Waits on the write callback before destroying so
+ * the status line flushes cleanly for well-behaved clients.
  */
 export function refuseCodeServerUpgrade(socket: Duplex, status: number, reason: string): void {
+  if (socket.listenerCount('error') === 0) {
+    socket.on('error', () => {
+      socket.destroy();
+    });
+  }
+  if (socket.destroyed || !socket.writable) {
+    socket.destroy();
+    return;
+  }
   socket.write(
     `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
     () => socket.destroy(),
@@ -186,7 +211,7 @@ export function spliceCodeServerWebSocket(
 
     const onError = (err: Error): void => {
       options.log.warn(
-        { sessionIdPrefix: options.sessionIdPrefix, err: err.message },
+        { sessionIdPrefix: options.sessionIdPrefix, errCode: errorCodeOf(err) },
         'proxied code-server websocket error',
       );
       clientSocket.destroy();
@@ -226,7 +251,7 @@ export function spliceCodeServerWebSocket(
   upstream.on('error', (error: Error) => {
     detachCurrent();
     options.log.warn(
-      { sessionIdPrefix: options.sessionIdPrefix, err: error.message },
+      { sessionIdPrefix: options.sessionIdPrefix, errCode: errorCodeOf(error) },
       'code-server websocket dial failed',
     );
     if (!clientSocket.destroyed) {
@@ -237,6 +262,7 @@ export function spliceCodeServerWebSocket(
   clientSocket.on('error', () => {
     detachCurrent();
     upstream.destroy();
+    clientSocket.destroy();
   });
   upstream.end();
 }

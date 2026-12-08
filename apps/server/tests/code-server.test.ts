@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { Writable } from 'node:stream';
+import { Duplex, Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AUTH_COOKIE_NAME, MCP_SCOPES, PROTOCOL_VERSION } from '@pocketagent/protocol';
@@ -12,6 +12,7 @@ import { sessionPublicId } from '@pocketagent/node-kit';
 import { buildApp } from '../src/app.js';
 import {
   isCodeServerPath,
+  refuseCodeServerUpgrade,
   rewriteCodeServerLocation,
   stripCodeServerPrefix,
 } from '../src/code-server/index.js';
@@ -814,9 +815,25 @@ describe('code-server unconfigured and unreachable handling (PA-228)', () => {
     await expect(onceWs(ws, 'open')).rejects.toThrow(/503/);
   });
 
-  it('returns hardened 502 when configured unix socket is unreachable', async () => {
+  it('returns hardened 502 when configured unix socket is unreachable and logs only stable errCode', async () => {
     const missingSocket = path.join(os.tmpdir(), `pa-missing-${crypto.randomUUID()}.sock`);
-    t = await createTestApp({ POCKETAGENT_CODE_SERVER_SOCKET: missingSocket });
+    const logLines: string[] = [];
+    const loggerStream = new Writable({
+      write(chunk, _enc, cb) {
+        logLines.push(String(chunk));
+        cb();
+      },
+    });
+    t = await createTestApp(
+      { LOG_LEVEL: 'warn', POCKETAGENT_CODE_SERVER_SOCKET: missingSocket },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      loggerStream,
+    );
     await t.app.listen({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
     const { cookie } = await loginCookie(baseUrl);
@@ -834,5 +851,185 @@ describe('code-server unconfigured and unreachable handling (PA-228)', () => {
       headers: { cookie, origin: baseUrl },
     });
     await expect(onceWs(ws, 'open')).rejects.toThrow(/502/);
+
+    const logs = logLines.join('');
+    expect(logs).toContain('"errCode":"ENOENT"');
+    expect(logs).not.toContain(missingSocket);
+  });
+});
+
+describe('code-server upgrade reset safety and expiry teardown (PA-228 rework)', () => {
+  let fake: FakeCodeServer | null = null;
+  let t: TestApp | null = null;
+
+  afterEach(async () => {
+    if (t) {
+      await t.cleanup();
+      t = null;
+    }
+    if (fake) {
+      await fake.close();
+      fake = null;
+    }
+  });
+
+  it('survives a socket ECONNRESET/EPIPE during refused /code WebSocket upgrades without crashing', async () => {
+    // 1. Direct unit check: `refuseCodeServerUpgrade` attaches an error handler
+    //    before writing, so a reset/broken pipe emitted during the write is
+    //    caught and destroys the socket rather than becoming an uncaught error.
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error): void => {
+      uncaught.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+
+    try {
+      const brokenSocket = new Duplex({
+        read() {},
+        write(_chunk, _enc, cb) {
+          const err = Object.assign(new Error('write ECONNRESET'), { code: 'ECONNRESET' });
+          cb(err);
+        },
+      });
+      refuseCodeServerUpgrade(brokenSocket, 401, 'Unauthorized');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(brokenSocket.destroyed).toBe(true);
+      expect(uncaught).toHaveLength(0);
+
+      // 2. Integration check against a real listening server: an unauthenticated
+      //    client opens raw TCP sockets, sends `GET /code/ws` with `Upgrade: websocket`,
+      //    and immediately resets the TCP connection (RST) while the 401 is written.
+      fake = await startFakeCodeServer('unix');
+      t = await createTestApp({ POCKETAGENT_CODE_SERVER_SOCKET: fake.targetEnv });
+      await t.app.listen({ port: 0, host: '127.0.0.1' });
+      const port = (t.app.server.address() as AddressInfo).port;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      const resetUpgrade = (reqPath: string, extraHeaders = ''): Promise<void> =>
+        new Promise((resolve) => {
+          const client = net.connect(port, '127.0.0.1', () => {
+            client.write(
+              `GET ${reqPath} HTTP/1.1\r\n` +
+                `Host: 127.0.0.1:${port}\r\n` +
+                `Upgrade: websocket\r\n` +
+                `Connection: Upgrade\r\n` +
+                `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
+                `Sec-WebSocket-Version: 13\r\n` +
+                extraHeaders +
+                `\r\n`,
+              () => {
+                // Force an immediate TCP RST so the server's 401/403/400 write
+                // hits ECONNRESET/EPIPE on the upgraded socket.
+                client.resetAndDestroy();
+                resolve();
+              },
+            );
+          });
+          client.on('error', () => resolve());
+        });
+
+      const { cookie } = await loginCookie(baseUrl);
+      await Promise.all([
+        ...Array.from({ length: 12 }, () => resetUpgrade('/code/ws')),
+        resetUpgrade('/code/ws', `Cookie: ${cookie}\r\nOrigin: https://evil.example\r\n`),
+        resetUpgrade('/code/../api/ws', `Cookie: ${cookie}\r\nOrigin: ${baseUrl}\r\n`),
+      ]);
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(uncaught).toHaveLength(0);
+      expect(fake.wsConnections).toHaveLength(0);
+
+      // Server is completely healthy and still serves `/health` and authenticated `/code/`.
+      const health = await fetch(`${baseUrl}/health`);
+      expect(health.status).toBe(200);
+      const authed = await fetch(`${baseUrl}/code/`, { headers: { cookie } });
+      expect(authed.status).toBe(200);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
+
+  it('closes live /code/ws sockets automatically on idle TTL expiry and absolute lifetime cap without HTTP traffic', async () => {
+    let now = 1_700_000_000_000;
+    fake = await startFakeCodeServer('unix');
+    t = await createTestApp(
+      {
+        POCKETAGENT_CODE_SERVER_SOCKET: fake.targetEnv,
+        POCKETAGENT_SESSION_TTL_HOURS: '1',
+        POCKETAGENT_SESSION_MAX_LIFETIME_HOURS: '2',
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        authClock: () => now,
+        sessionTouchIntervalMs: 60_000,
+        sessionExpirySweepIntervalMs: 25,
+      },
+    );
+    await t.app.listen({ port: 0, host: '127.0.0.1' });
+    const baseUrl = `http://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
+
+    // Session A logs in at t = 0 (idle deadline t = 1h, absolute cap t = 2h).
+    const sessA = await loginCookie(baseUrl);
+    const wsA = new WebSocket(`${baseUrl.replace('http://', 'ws://')}/code/ws`, {
+      headers: { cookie: sessA.cookie, origin: baseUrl },
+    });
+    await onceWs(wsA, 'open');
+
+    // Session B logs in at t = 30m (idle deadline t = 1h30m, absolute cap t = 2h30m).
+    now += 30 * 60_000;
+    const sessB = await loginCookie(baseUrl);
+    const wsB = new WebSocket(`${baseUrl.replace('http://', 'ws://')}/code/ws`, {
+      headers: { cookie: sessB.cookie, origin: baseUrl },
+    });
+    await onceWs(wsB, 'open');
+
+    // 1. Idle TTL expiry with zero HTTP traffic: advance clock to t = 61m.
+    //    Session A is past its 1h idle TTL and MUST close automatically; Session B stays alive.
+    const closedA = new Promise<void>((resolve) => wsA.once('close', () => resolve()));
+    now += 31 * 60_000; // t = 61m
+    await closedA;
+    await waitFor(() => t!.context.codeServerSockets.countFor(sessA.sessionId) === 0);
+
+    // Session B is still open and exchanging frames.
+    wsB.send('b-alive-after-a-idle-expiry');
+    expect((await onceWs<Buffer>(wsB, 'message')).toString()).toBe('b-alive-after-a-idle-expiry');
+
+    // 2. Slide Session B's idle TTL via HTTP requests at t = 86m (slides to 146m)
+    //    and again at t = 140m (uncapped idle would be 200m, capped by absolute
+    //    2h lifetime at 30m + 120m = 150m).
+    now += 25 * 60_000; // t = 86m (before B's 90m idle deadline)
+    const slide1 = await fetch(`${baseUrl}/code/ping`, { headers: { cookie: sessB.cookie } });
+    expect(slide1.status).toBe(200);
+
+    now += 54 * 60_000; // t = 140m (past B's original 90m deadline, before 146m)
+    const slide2 = await fetch(`${baseUrl}/code/ping`, { headers: { cookie: sessB.cookie } });
+    expect(slide2.status).toBe(200);
+
+    // At t = 149m (only 9m idle, 1m before B's 150m absolute cap), wsB stays open.
+    now += 9 * 60_000; // t = 149m
+    await new Promise((r) => setTimeout(r, 60));
+    wsB.send('b-alive-before-cap');
+    expect((await onceWs<Buffer>(wsB, 'message')).toString()).toBe('b-alive-before-cap');
+
+    // 3. Absolute lifetime cap with zero HTTP traffic: advance to t = 151m
+    //    (only 11m since last HTTP activity — well inside 1h idle TTL — yet past
+    //    the 2h absolute cap). wsB MUST close automatically.
+    const closedB = new Promise<void>((resolve) => wsB.once('close', () => resolve()));
+    now += 2 * 60_000; // t = 151m > 30m + 2h
+    await closedB;
+    await waitFor(() => t!.context.codeServerSockets.countFor(sessB.sessionId) === 0);
+
+    // Confirm Session B is purged and rejected on subsequent HTTP requests.
+    const afterCap = await fetch(`${baseUrl}/code/`, { headers: { cookie: sessB.cookie } });
+    expect(afterCap.status).toBe(401);
   });
 });

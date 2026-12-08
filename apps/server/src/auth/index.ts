@@ -182,7 +182,13 @@ export class AuthService {
     for (const listener of this.allRevokedListeners) listener();
   }
 
-  private purgeExpired(now: number): void {
+  /**
+   * Delete expired sessions (past either idle `expires_at` or the absolute
+   * `maxLifetimeMs` cap) and notify `onSessionRevoked` listeners so long-lived
+   * connections tied to expired sessions (such as `/code/*` WebSockets) close
+   * even while no HTTP request is arriving.
+   */
+  purgeExpired(now = this.clock()): number {
     const maxLifetimeMs = this.getMaxLifetimeMs();
     const expired = (
       maxLifetimeMs > 0
@@ -191,7 +197,7 @@ export class AuthService {
             .all(now, now - maxLifetimeMs)
         : this.db.prepare('SELECT id FROM auth_sessions WHERE expires_at <= ?').all(now)
     ) as { id: string }[];
-    if (expired.length === 0) return;
+    if (expired.length === 0) return 0;
     if (maxLifetimeMs > 0) {
       this.db
         .prepare('DELETE FROM auth_sessions WHERE expires_at <= ? OR created_at <= ?')
@@ -202,6 +208,7 @@ export class AuthService {
     for (const row of expired) {
       for (const listener of this.revokedListeners) listener(row.id);
     }
+    return expired.length;
   }
 
   /**

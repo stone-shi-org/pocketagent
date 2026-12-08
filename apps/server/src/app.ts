@@ -409,6 +409,13 @@ export interface BuildAppOptions {
   /** PA-223: override AuthService clock / write-throttle interval in tests. */
   authClock?: () => number;
   sessionTouchIntervalMs?: number;
+  /**
+   * PA-228: periodic interval (ms) for sweeping expired browser sessions so
+   * live `/code/*` WebSockets close on idle TTL or absolute lifetime cap even
+   * without HTTP activity. Defaults to 30_000 ms; `0` disables in unit tests
+   * that don't need background ticks.
+   */
+  sessionExpirySweepIntervalMs?: number;
 }
 
 export interface BuiltApp {
@@ -472,8 +479,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       : { touchIntervalMs: options.sessionTouchIntervalMs }),
   });
   // PA-228: Live spliced `/code/*` WebSockets tracked by browser session id.
-  // Revoking a session (Settings → Active login sessions) or logging out
-  // tears down that session's open code-server sockets immediately.
+  // Revoking a session (Settings → Active login sessions), logging out, or
+  // passing idle TTL / absolute lifetime cap tears down that session's open
+  // code-server sockets.
   const codeServerSockets = new CodeServerSocketRegistry();
   auth.onSessionRevoked((sessionId) => {
     codeServerSockets.closeSession(sessionId);
@@ -481,6 +489,24 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   auth.onAllSessionsRevoked(() => {
     codeServerSockets.closeAll();
   });
+  const sessionExpirySweepMs = options.sessionExpirySweepIntervalMs ?? 30_000;
+  let sessionExpirySweepTimer: NodeJS.Timeout | null = null;
+  const stopSessionExpirySweep = (): void => {
+    if (sessionExpirySweepTimer !== null) {
+      clearInterval(sessionExpirySweepTimer);
+      sessionExpirySweepTimer = null;
+    }
+  };
+  if (sessionExpirySweepMs > 0) {
+    sessionExpirySweepTimer = setInterval(() => {
+      if (!db.open) {
+        stopSessionExpirySweep();
+        return;
+      }
+      auth.purgeExpired();
+    }, sessionExpirySweepMs);
+    sessionExpirySweepTimer.unref();
+  }
   // PA-225: WebAuthn passkeys (`auth_passkeys` + single-use in-memory challenges).
   const passkeys = createServerPasskeyService(
     db,
@@ -1787,6 +1813,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const onServerUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
     const rawUrl = request.url ?? '/';
     if (isCodeServerPath(rawUrl)) {
+      // Node's `http.Server` removes its default socket `'error'` listener when
+      // emitting `'upgrade'`. Attach a defensive handler immediately so a
+      // client TCP reset (`ECONNRESET`/`EPIPE`) during refusal or handshake
+      // validation can never become an uncaught exception.
+      const onPreSpliceError = (): void => {
+        socket.destroy();
+      };
+      socket.on('error', onPreSpliceError);
+
       const presentedBearer = bearerTokenFrom(request.headers.authorization);
       if (presentedBearer?.startsWith(PAGE_WATCH_TOKEN_SCHEME_PREFIX)) {
         refuseCodeServerUpgrade(socket, 401, 'Unauthorized');
@@ -1826,6 +1861,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         sockets: codeServerSockets,
         log: app.log,
       });
+      socket.off('error', onPreSpliceError);
       return;
     }
     for (const listener of fastifyWsUpgradeListeners) {
@@ -1897,8 +1933,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // in `onClose` (its original spot) meant it never got a turn to run, since
   // `onClose` hooks only fire *after* `server.close()` has already resolved.
   app.addHook('preClose', async () => {
-    // PA-228: detach the raw upgrade dispatcher and close every live spliced
-    // code-server WebSocket so `http.Server.close()` resolves immediately.
+    // PA-228: stop the periodic expiry sweep, detach the raw upgrade
+    // dispatcher, and close every live spliced code-server WebSocket so
+    // `http.Server.close()` resolves immediately.
+    stopSessionExpirySweep();
     app.server.removeListener('upgrade', onServerUpgrade);
     codeServerSockets.closeAll();
     // PA-118: an open MCP notification stream is a non-idle connection, so it
@@ -1909,6 +1947,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   app.addHook('onClose', async () => {
+    stopSessionExpirySweep();
     // PA-199: stop non-turn background services first while live coding
     // sessions and Pocket Agent turns are still allowed to finish naturally
     // and settle normally. Only turns still active at the synchronous cut-off

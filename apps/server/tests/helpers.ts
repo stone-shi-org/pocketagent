@@ -138,6 +138,8 @@ export async function createTestApp(
     /** PA-223: override AuthService clock / write-throttle interval for deterministic sliding-expiry tests. */
     authClock?: () => number;
     sessionTouchIntervalMs?: number;
+    /** PA-228: override periodic session-expiry sweep interval in tests. */
+    sessionExpirySweepIntervalMs?: number;
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -204,6 +206,9 @@ export async function createTestApp(
     ...(extra.sessionTouchIntervalMs === undefined
       ? {}
       : { sessionTouchIntervalMs: extra.sessionTouchIntervalMs }),
+    ...(extra.sessionExpirySweepIntervalMs === undefined
+      ? {}
+      : { sessionExpirySweepIntervalMs: extra.sessionExpirySweepIntervalMs }),
     extraAgents: [makeTestAgent(config.shell)],
     // Empty rather than `process.env`: this checkout's own `.env` is already
     // loaded by the time a test runs, so a developer with a legacy

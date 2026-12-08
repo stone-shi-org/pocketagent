@@ -16,6 +16,13 @@ const ERROR_HEADERS = {
   'referrer-policy': 'no-referrer',
 } as const;
 
+function errorCodeOf(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+  if (typeof code === 'string' && code.length > 0) return code;
+  if (err instanceof Error && err.name) return err.name;
+  return 'UNKNOWN';
+}
+
 export interface ProxyCodeServerHttpOptions {
   readonly target: CodeServerTarget;
   /** Stripped upstream path + query (e.g. `/?folder=%2Frepo` or `/static/app.js`). */
@@ -106,9 +113,9 @@ export async function proxyCodeServerHttp(
     });
 
     upstream.on('error', (error: Error) => {
-      // Log only the low-level transport error message — never the URL query,
-      // headers, cookies, or body.
-      request.log.warn({ err: error.message }, 'code-server proxy request failed');
+      // Log only a stable transport error code — never the socket path, URL
+      // query, headers, cookies, or body.
+      request.log.warn({ errCode: errorCodeOf(error) }, 'code-server proxy request failed');
       if (!raw.headersSent) {
         raw.writeHead(502, errorHeaders);
         raw.end(

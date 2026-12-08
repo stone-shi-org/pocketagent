@@ -6064,17 +6064,21 @@ These are load-bearing. Several were bugs first.
     WebSocket upgrades are intercepted on `app.server`'s raw `upgrade` event before
     `@fastify/websocket` so no WebSocket library or frame parser ever touches editor/terminal
     frames (`apps/server/src/code-server/ws.ts`, mirroring `apps/hub/src/proxy/ws.ts`); nothing is
-    logged or buffered. `isOriginAllowed` is enforced on every non-GET/HEAD request and every
-    WebSocket upgrade. PocketAgent's `cookie` and `authorization` headers are stripped before
-    forwarding, and any upstream `Set-Cookie` is dropped on both HTTP responses and WebSocket
-    `101` responses. Every proxied HTTP request uses explicit `bodyFramingFor` (shared in
-    `packages/node-kit/src/proxy-framing.ts`) inside a raw-stream plugin scope to prevent request
-    smuggling on pooled sockets. Proxied HTTP responses re-issue sliding-session `Set-Cookie`
-    headers (PA-223), while WebSocket upgrades validate with `{ slide: false }`. Live spliced
-    sockets are tracked per browser session in `CodeServerSocketRegistry`, wired to
-    `AuthService.onSessionRevoked` / `onAllSessionsRevoked`, so logging out or revoking a session
-    from Settings → Active login sessions immediately tears down that session's open code-server
-    WebSockets without disturbing sibling sessions.
+    logged or buffered (transport errors log only a stable `errCode`, never raw messages containing
+    socket paths), and an `'error'` listener is attached before any refusal write because Node
+    removes its default socket error handler when emitting `'upgrade'`. `isOriginAllowed` is
+    enforced on every non-GET/HEAD request and every WebSocket upgrade. PocketAgent's `cookie` and
+    `authorization` headers are stripped before forwarding, and any upstream `Set-Cookie` is
+    dropped on both HTTP responses and WebSocket `101` responses. Every proxied HTTP request uses
+    explicit `bodyFramingFor` (shared in `packages/node-kit/src/proxy-framing.ts`) inside a
+    raw-stream plugin scope to prevent request smuggling on pooled sockets. Proxied HTTP responses
+    re-issue sliding-session `Set-Cookie` headers (PA-223), while WebSocket upgrades validate with
+    `{ slide: false }`. Live spliced sockets are tracked per browser session in
+    `CodeServerSocketRegistry`, wired to `AuthService.onSessionRevoked` / `onAllSessionsRevoked`,
+    with a periodic unref'd `auth.purgeExpired()` sweep (30 s, cleared in `preClose`), so logging
+    out, revoking a session from Settings → Active login sessions, or passing either the idle TTL
+    or absolute lifetime cap tears down that session's open code-server WebSockets without
+    disturbing sibling sessions.
   - *Hub out of scope (v1):* The Hub's `resolveProxyTarget` proxies only `/api/*` and `/health`,
     so `/h/<id>/code/*` returns `404` without dialing any backend. Asserted in
     `apps/server/tests/code-server.test.ts`, `apps/server/tests/config.test.ts`,
