@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
 import { PROXY_DENY_PREFIXES, resolveProxyTarget } from '../src/proxy/allowlist.js';
 import { createTestHub, registerHost, startStubBackend, type StubBackend, type TestHub } from './helpers.js';
 
@@ -130,6 +131,26 @@ describe('resolveProxyTarget', () => {
     // bundle from inside the Hub's origin.
     expect(resolveProxyTarget('/h/dev01/assets/x.js').kind).toBe('reject');
     expect(resolveProxyTarget('/h/dev01/').kind).toBe('reject');
+  });
+
+  it('never proxies code-server paths under /h/<id>/code/ (PA-228 out of scope v1)', () => {
+    // Only `/api/*` and `/health` are proxied per host; `/code/` stays out of
+    // the Hub by construction. Bare `/code/` resolves to the Hub's own static
+    // bundle rather than forwarding to the default backend.
+    for (const url of [
+      '/h/dev01/code',
+      '/h/dev01/code/',
+      '/h/dev01/code/?folder=%2Fdata%2Frepo',
+      '/h/dev01/code/static/app.js',
+      '/h/dev01/code/ws',
+      '/h/dev01/CODE/',
+      '/h/dev01/%63ode/',
+      '/h/dev01/code/../api/sessions',
+    ]) {
+      expect(resolveProxyTarget(url).kind, url).toBe('reject');
+    }
+    expect(resolveProxyTarget('/code/').kind).toBe('static');
+    expect(resolveProxyTarget('/code/?folder=%2Frepo').kind).toBe('static');
   });
 
   it('refuses a percent-encoded host id rather than desynchronising the paths', () => {
@@ -284,6 +305,26 @@ describe('the proxy refuses without dialing the backend', () => {
     });
     expect(response.status).toBe(404);
     expect(backend.requests).toHaveLength(0);
+  });
+
+  it('404s /h/<id>/code/ HTTP and WebSocket upgrades without dialing the backend (PA-228)', async () => {
+    for (const path of ['/h/dev01/code', '/h/dev01/code/', '/h/dev01/code/?folder=%2Ftmp%2Frepo', '/h/dev01/code/static/app.js']) {
+      const response = await fetch(`${hub.baseUrl}${path}`, {
+        headers: { cookie: hub.cookie },
+      });
+      expect(response.status, path).toBe(404);
+    }
+    const ws = new WebSocket(`${hub.baseUrl.replace('http://', 'ws://')}/h/dev01/code/ws`, {
+      headers: { cookie: hub.cookie },
+    });
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      }),
+    ).rejects.toThrow(/404/);
+    expect(backend.requests).toHaveLength(0);
+    expect(backend.wsConnections).toHaveLength(0);
   });
 
   it('answers a refused path and an unknown host identically', async () => {

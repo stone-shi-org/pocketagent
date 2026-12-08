@@ -70,6 +70,8 @@ export class AuthService {
   private readonly getMaxLifetimeMs: () => number;
   private readonly touchIntervalMs: number;
   private readonly clock: () => number;
+  private readonly revokedListeners = new Set<(sessionId: string) => void>();
+  private readonly allRevokedListeners = new Set<() => void>();
 
   constructor(
     private readonly db: Db,
@@ -150,22 +152,55 @@ export class AuthService {
     };
   }
 
+  /**
+   * PA-228: subscribe to single-session revocation/logout/expiry so long-lived
+   * connections tied to a browser cookie session (such as spliced `/code/*`
+   * WebSockets) tear down immediately when the session ends.
+   */
+  onSessionRevoked(listener: (sessionId: string) => void): () => void {
+    this.revokedListeners.add(listener);
+    return () => {
+      this.revokedListeners.delete(listener);
+    };
+  }
+
+  /** PA-228: subscribe to bulk session invalidation (`destroyAllSessions`). */
+  onAllSessionsRevoked(listener: () => void): () => void {
+    this.allRevokedListeners.add(listener);
+    return () => {
+      this.allRevokedListeners.delete(listener);
+    };
+  }
+
   destroySession(id: string): void {
     this.db.prepare('DELETE FROM auth_sessions WHERE id = ?').run(id);
+    for (const listener of this.revokedListeners) listener(id);
   }
 
   destroyAllSessions(): void {
     this.db.prepare('DELETE FROM auth_sessions').run();
+    for (const listener of this.allRevokedListeners) listener();
   }
 
   private purgeExpired(now: number): void {
     const maxLifetimeMs = this.getMaxLifetimeMs();
+    const expired = (
+      maxLifetimeMs > 0
+        ? this.db
+            .prepare('SELECT id FROM auth_sessions WHERE expires_at <= ? OR created_at <= ?')
+            .all(now, now - maxLifetimeMs)
+        : this.db.prepare('SELECT id FROM auth_sessions WHERE expires_at <= ?').all(now)
+    ) as { id: string }[];
+    if (expired.length === 0) return;
     if (maxLifetimeMs > 0) {
       this.db
         .prepare('DELETE FROM auth_sessions WHERE expires_at <= ? OR created_at <= ?')
         .run(now, now - maxLifetimeMs);
     } else {
       this.db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(now);
+    }
+    for (const row of expired) {
+      for (const listener of this.revokedListeners) listener(row.id);
     }
   }
 
@@ -210,7 +245,7 @@ export class AuthService {
       }
     }
     if (matchedId === null) return null;
-    this.db.prepare('DELETE FROM auth_sessions WHERE id = ?').run(matchedId);
+    this.destroySession(matchedId);
     return {
       idPrefix: sessionIdPrefix(matchedId),
       revokedCurrent: safeTokenEqual(matchedId, currentSessionId),

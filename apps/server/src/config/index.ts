@@ -11,6 +11,7 @@ import {
 } from '@pocketagent/node-kit';
 import { parseSettingsEncKey } from '../crypto/secret-box.js';
 import { isValidChromeExtensionId } from '../security-headers.js';
+import { parseCodeServerTarget, type CodeServerTarget } from '../code-server/target.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Repo root, whether running from `src/` (tsx/strip-types) or `dist/`. */
@@ -80,8 +81,24 @@ const RawEnv = z.object({
    * `https://host/code/`. Optional: unset hides the "Open in code-server"
    * action entirely rather than defaulting to some guessed local URL, since a
    * wrong guess would silently link to nothing.
+   *
+   * When `POCKETAGENT_CODE_SERVER_SOCKET` (PA-228) is configured, PocketAgent
+   * reverse-proxies code-server directly at `/code/` and `HostInfo.codeServerBaseUrl`
+   * reports `/code/` regardless of this external URL override.
    */
   POCKETAGENT_CODE_SERVER_URL: z.string().optional(),
+
+  /**
+   * PA-228: Local code-server target proxied behind PocketAgent's browser
+   * cookie auth gate at `/code/` (HTTP + WebSocket). Accepts an absolute Unix
+   * socket path (preferred, e.g. `/run/user/1000/code-server.sock` or
+   * `unix:///...`) or a loopback HTTP URL (`http://127.0.0.1:8080`,
+   * `http://localhost:8080`, `http://[::1]:8080`). Non-loopback URLs and
+   * relative paths fail boot. Boot-time only (never in `SETTINGS_FIELDS`) so
+   * neither a Hub nor an MCP client can retarget `/code/` to another local
+   * socket or service.
+   */
+  POCKETAGENT_CODE_SERVER_SOCKET: z.string().optional(),
 
   /**
    * Base URL of the self-hosted `live-stt` service (PA-20), e.g.
@@ -299,6 +316,13 @@ export interface Config {
    * global response field — see `ProjectService.host()`.
    */
   codeServerBaseUrl: string | null;
+  /**
+   * PA-228: Operator-configured local code-server target proxied at `/code/`
+   * behind PocketAgent's browser cookie gate, or `null` when proxying is
+   * disabled. Strictly boot-time (`POCKETAGENT_CODE_SERVER_SOCKET`), never in
+   * `SETTINGS_FIELDS`.
+   */
+  codeServerTarget: CodeServerTarget | null;
   /**
    * Base URL of `live-stt`'s HTTP admin surface, or null when unset — in
    * which case PA-20's voice-input feature is disabled and the browser
@@ -778,6 +802,13 @@ export function loadConfig(
     extensionId = extensionIdRaw;
   }
 
+  let codeServerTarget: CodeServerTarget | null = null;
+  try {
+    codeServerTarget = parseCodeServerTarget(e.POCKETAGENT_CODE_SERVER_SOCKET);
+  } catch (err) {
+    throw new ConfigError(err instanceof Error ? err.message : String(err));
+  }
+
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -820,6 +851,7 @@ export function loadConfig(
     isNetworkExposed,
     mdnsAdvertise: e.POCKETAGENT_MDNS_ADVERTISE,
     codeServerBaseUrl: e.POCKETAGENT_CODE_SERVER_URL?.trim() || null,
+    codeServerTarget,
     liveSttUrl,
     liveSttModel: e.POCKETAGENT_LIVE_STT_MODEL?.trim() || null,
     liveSttTtsModel: e.POCKETAGENT_LIVE_STT_TTS_MODEL?.trim() || null,

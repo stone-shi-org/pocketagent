@@ -54,6 +54,7 @@ import type { NotesVaultConfigService } from './notes/vault-config.js';
 import type { NotesIconService } from './notes/icons.js';
 import type { NotesTaskIndexService } from './notes/task-index.js';
 import type { NotesCalendarService } from './notes/calendar.js';
+import type { CodeServerSocketRegistry } from './code-server/index.js';
 
 export interface PocketContext {
   config: Config;
@@ -169,6 +170,8 @@ export interface PocketContext {
   pageWatchTokens: PageWatchTokenStore;
   /** PA-215: Page Watch sessions and question-extraction pipeline. */
   pageWatch: PageWatchService;
+  /** PA-228: Live spliced `/code/*` WebSockets indexed by browser session id. */
+  codeServerSockets: CodeServerSocketRegistry;
 }
 
 declare module 'fastify' {

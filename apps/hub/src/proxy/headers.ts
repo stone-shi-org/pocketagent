@@ -1,19 +1,13 @@
 import type { IncomingHttpHeaders } from 'node:http';
+import {
+  HOP_BY_HOP_HEADERS,
+  bodyFramingFor,
+  type BodyFraming,
+} from '@pocketagent/node-kit';
 
-/**
- * Headers that describe *this* connection rather than the message, and so must
- * never be relayed onto the next one (RFC 9110 §7.6.1).
- */
-const HOP_BY_HOP = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]);
+export { bodyFramingFor, type BodyFraming };
+
+const HOP_BY_HOP = HOP_BY_HOP_HEADERS;
 
 /**
  * Headers the Hub strips on the way *up*, beyond the hop-by-hop set.
@@ -44,58 +38,6 @@ const STRIP_DOWNSTREAM = new Set([
   // own session cookie.
   'set-cookie',
 ]);
-
-/**
- * How the outbound request's body will be delimited.
- *
- * This exists because getting it wrong is a request-smuggling hole, and the
- * obvious implementation has one. Stripping the client's `content-length` and
- * `transfer-encoding` (both are per-hop, so stripping is right) and then
- * piping the body leaves the framing to Node — and Node's `ClientRequest`
- * sets chunked encoding by default only for methods it expects to have a
- * body. For `GET`, `HEAD`, `DELETE`, `OPTIONS` and `TRACE` it does not, so the
- * request goes out with **no framing at all**: the body bytes are simply
- * appended after the blank line, on a `Connection: keep-alive` socket from
- * Node's pooled global agent. The backend then reads them as the start of the
- * *next* request on that connection.
- *
- * That is a complete bypass of everything in `allowlist.ts`: a body of
- * `POST /api/hooks/evil HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n`
- * is executed by the backend having passed through no deny list, carrying no
- * credential, and therefore landing on exactly the unauthenticated surface
- * this Hub exists to keep unreachable. `proxy-headers.test.ts` reproduces it.
- *
- * So the framing is decided here and stated explicitly on every request,
- * rather than inferred. `request.raw` is already de-chunked by Node's server,
- * so a `content-length` the client sent describes exactly the bytes about to
- * be piped and can be forwarded verbatim; a chunked request has no known
- * length and is re-chunked; and a request with neither header has no body at
- * all, so nothing is piped.
- */
-export type BodyFraming =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'length'; readonly value: string }
-  | { readonly kind: 'chunked' };
-
-export function bodyFramingFor(incoming: IncomingHttpHeaders): BodyFraming {
-  const transferEncoding = incoming['transfer-encoding'];
-  const encoding = Array.isArray(transferEncoding)
-    ? transferEncoding.join(',')
-    : (transferEncoding ?? '');
-  // Chunked wins: per RFC 9112 a message with both is to be treated as
-  // chunked, and Node's own server rejects the combination before we see it.
-  if (/(^|,)\s*chunked\s*($|,)/i.test(encoding)) return { kind: 'chunked' };
-
-  const contentLength = incoming['content-length'];
-  const length = Array.isArray(contentLength) ? contentLength[0] : contentLength;
-  // Anything but a plain non-negative integer is refused rather than
-  // forwarded or guessed at — Node's server has already validated it, so a
-  // surprise here means an assumption broke.
-  if (length !== undefined && /^\d+$/.test(length.trim())) {
-    return { kind: 'length', value: length.trim() };
-  }
-  return { kind: 'none' };
-}
 
 export interface UpstreamHeaderOptions {
   /** Authority to present to the backend, e.g. `dev01.tail:8787`. */

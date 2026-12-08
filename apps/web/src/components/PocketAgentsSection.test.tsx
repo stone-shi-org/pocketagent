@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { PlannerChat, PlannerWorkspace } from '@pocketagent/protocol';
 import { PocketAgentsSection } from './PocketAgentsSection.js';
+import { codeServerLink } from './ProjectList.js';
+import { DEFAULT_HOST, hostEndpoint } from '../api/host.js';
+import { HostProvider } from '../hosts/HostContext.js';
 
 function fakeStorage(): Storage {
   const store = new Map<string, string>();
@@ -208,6 +211,35 @@ describe('PocketAgentsSection (PA-106)', () => {
     );
     expect(htmlWithCodeServer).toContain('aria-label="Open Agent Alpha in code-server"');
     expect(htmlWithCodeServer).toContain('href="https://code.example.com/?folder=%2Fpath%2Falpha"');
+
+    // PA-228: built-in SSO proxy `/code/` links work on the default host and
+    // carry the HostEndpoint prefix when rendered for a host-prefixed endpoint.
+    expect(codeServerLink('/code/', '/data/repos/app', DEFAULT_HOST)).toBe(
+      '/code/?folder=%2Fdata%2Frepos%2Fapp',
+    );
+    expect(codeServerLink('/code', '/data/repos/app', DEFAULT_HOST)).toBe(
+      '/code/?folder=%2Fdata%2Frepos%2Fapp',
+    );
+    expect(
+      codeServerLink('/code/', '/data/repos/app', hostEndpoint('dev01', '/h/dev01')),
+    ).toBe('/h/dev01/code/?folder=%2Fdata%2Frepos%2Fapp');
+    expect(
+      codeServerLink('https://code.example.com', '/data/repos/app', hostEndpoint('dev01', '/h/dev01')),
+    ).toBe('https://code.example.com/?folder=%2Fdata%2Frepos%2Fapp');
+
+    const htmlProxied = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('dev01', '/h/dev01')}>
+        <PocketAgentsSection
+          workspaces={workspaces}
+          chats={[]}
+          refresh={async () => {}}
+          onOpenChat={() => {}}
+          onApiError={() => {}}
+          codeServerBaseUrl="/code/"
+        />
+      </HostProvider>,
+    );
+    expect(htmlProxied).toContain('href="/h/dev01/code/?folder=%2Fpath%2Falpha"');
   });
 
   it('renders document workspaces group with attached chats nested underneath and does not duplicate them under Pocket Agents (PA-142, PA-166)', () => {

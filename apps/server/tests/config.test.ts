@@ -387,4 +387,129 @@ describe('config', () => {
       }
     });
   });
+
+  describe('POCKETAGENT_CODE_SERVER_SOCKET (PA-228)', () => {
+    it('leaves codeServerTarget null when unset or blank', () => {
+      expect(loadConfig(env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN })).codeServerTarget).toBeNull();
+      expect(
+        loadConfig(
+          env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN, POCKETAGENT_CODE_SERVER_SOCKET: '   ' }),
+        ).codeServerTarget,
+      ).toBeNull();
+    });
+
+    it('accepts absolute unix socket paths, ~/ paths, and unix:/// URLs', () => {
+      expect(
+        loadConfig(
+          env({
+            POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+            POCKETAGENT_CODE_SERVER_SOCKET: '/run/user/1000/code-server.sock',
+          }),
+        ).codeServerTarget,
+      ).toEqual({ kind: 'unix', socketPath: '/run/user/1000/code-server.sock' });
+
+      expect(
+        loadConfig(
+          env({
+            POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+            POCKETAGENT_CODE_SERVER_SOCKET: 'unix:///var/run/code-server.sock',
+          }),
+        ).codeServerTarget,
+      ).toEqual({ kind: 'unix', socketPath: '/var/run/code-server.sock' });
+
+      expect(
+        loadConfig(
+          env({
+            POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+            POCKETAGENT_CODE_SERVER_SOCKET: '~/.local/run/code-server.sock',
+          }),
+        ).codeServerTarget,
+      ).toEqual({
+        kind: 'unix',
+        socketPath: path.posix.normalize(path.join(os.homedir(), '.local/run/code-server.sock')),
+      });
+    });
+
+    it('accepts loopback HTTP URLs (127.0.0.1, localhost, [::1])', () => {
+      expect(
+        loadConfig(
+          env({
+            POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+            POCKETAGENT_CODE_SERVER_SOCKET: 'http://127.0.0.1:8080',
+          }),
+        ).codeServerTarget,
+      ).toEqual({
+        kind: 'http',
+        origin: 'http://127.0.0.1:8080',
+        host: '127.0.0.1:8080',
+        hostname: '127.0.0.1',
+        port: 8080,
+      });
+
+      expect(
+        loadConfig(
+          env({
+            POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+            POCKETAGENT_CODE_SERVER_SOCKET: 'http://localhost:8443/',
+          }),
+        ).codeServerTarget,
+      ).toEqual({
+        kind: 'http',
+        origin: 'http://localhost:8443',
+        host: 'localhost:8443',
+        hostname: 'localhost',
+        port: 8443,
+      });
+
+      expect(
+        loadConfig(
+          env({
+            POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+            POCKETAGENT_CODE_SERVER_SOCKET: 'http://[::1]:8080',
+          }),
+        ).codeServerTarget,
+      ).toEqual({
+        kind: 'http',
+        origin: 'http://[::1]:8080',
+        host: '[::1]:8080',
+        hostname: '::1',
+        port: 8080,
+      });
+    });
+
+    it('refuses non-loopback hosts, non-http schemes, credentials, subpaths, and relative paths', () => {
+      for (const bad of [
+        'http://0.0.0.0:8080',
+        'http://[::]:8080',
+        'http://192.168.1.50:8080',
+        'http://10.0.0.5:8080',
+        'http://127.0.0.2:8080',
+        'http://example.com:8080',
+        'http://localhost.evil.com:8080',
+        'https://127.0.0.1:8080',
+        'ws://127.0.0.1:8080',
+        'file:///tmp/code-server.sock',
+        'http://user:pass@127.0.0.1:8080',
+        'http://127.0.0.1:8080/code',
+        'http://127.0.0.1:8080/?folder=/tmp',
+        'http://127.0.0.1:8080/#frag',
+        'code-server.sock',
+        './code-server.sock',
+        'unix://relative.sock',
+        'unix:///tmp/code.sock?x=1',
+        '/tmp/../etc/code.sock',
+        '/',
+        '/tmp/',
+        '/tmp/bad\nsock',
+      ]) {
+        expect(
+          () =>
+            loadConfig(
+              env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN, POCKETAGENT_CODE_SERVER_SOCKET: bad }),
+            ),
+          `expected ${bad} to be rejected`,
+        ).toThrow(/POCKETAGENT_CODE_SERVER_SOCKET/);
+      }
+    });
+  });
 });

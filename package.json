@@ -53,7 +53,8 @@
     "demo:notes-hub": "pnpm -F @pocketagent/hub exec node scripts/notes-hub-demo.mjs",
     "demo:page-watch": "pnpm -F @pocketagent/server exec node scripts/page-watch-demo.mjs",
     "demo:passkeys-ui": "pnpm -F @pocketagent/server exec node scripts/passkeys-ui-demo.mjs",
-    "demo:device-auth-ui": "pnpm -F @pocketagent/server exec node scripts/device-auth-ui-demo.mjs"
+    "demo:device-auth-ui": "pnpm -F @pocketagent/server exec node scripts/device-auth-ui-demo.mjs",
+    "demo:code-server-ui": "pnpm -F @pocketagent/server exec node scripts/code-server-ui-demo.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
