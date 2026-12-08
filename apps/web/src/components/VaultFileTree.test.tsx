@@ -1,15 +1,30 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
   DocFileEntry,
   DocWorkspaceTruncationReason,
   ObsidianVaultConfig,
 } from '@pocketagent/protocol';
+import { saveVaultCollapsedDirs } from '../notes/vault-tree-pref.js';
 import {
   computeContextMenuPosition,
   resolveVaultDropTarget,
   VaultFileTree,
 } from './VaultFileTree.js';
+
+function fakeStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => void store.set(key, value),
+    removeItem: (key) => void store.delete(key),
+    clear: () => store.clear(),
+    key: (index) => [...store.keys()][index] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+}
 
 const DEFAULT_OBSIDIAN_CONFIG: ObsidianVaultConfig = {
   newFileLocation: 'root',
@@ -292,5 +307,87 @@ describe('VaultFileTree drag-and-drop moves', () => {
     expect(html).toContain('data-tree-path="Topics"');
     expect(html).toContain('data-tree-path="Topics/Architecture.md"');
     expect(html).toContain('--vault-tree-depth:1');
+  });
+});
+
+describe('VaultFileTree persisted folder expand/collapse state', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const makeEntry = (
+    overrides: Pick<DocFileEntry, 'path' | 'name' | 'isDir' | 'size' | 'mtimeMs'>,
+  ): DocFileEntry => ({
+    ...overrides,
+    kind: overrides.isDir ? 'other' : 'text',
+    extractStatus: 'none',
+    extractError: null,
+    extractedChars: null,
+    pages: null,
+    totalPages: null,
+    truncated: false,
+  });
+
+  const sampleEntries: DocFileEntry[] = [
+    makeEntry({ path: 'Topics', name: 'Topics', isDir: true, size: 0, mtimeMs: 1 }),
+    makeEntry({ path: 'Topics/Architecture.md', name: 'Architecture.md', isDir: false, size: 10, mtimeMs: 2 }),
+    makeEntry({ path: 'Projects', name: 'Projects', isDir: true, size: 0, mtimeMs: 3 }),
+    makeEntry({ path: 'Projects/Plan.md', name: 'Plan.md', isDir: false, size: 12, mtimeMs: 4 }),
+  ];
+
+  function renderVault(hostId?: string, vaultId?: string): string {
+    return renderToStaticMarkup(
+      <VaultFileTree
+        hostId={hostId}
+        vaultId={vaultId}
+        entries={sampleEntries}
+        obsidianConfig={DEFAULT_OBSIDIAN_CONFIG}
+        selectedPath={null}
+        trashEntries={[]}
+        trashOpen={false}
+        onToggleTrash={vi.fn()}
+        onSelectFile={vi.fn()}
+        onCreateNote={vi.fn(async () => undefined)}
+        onCreateFolder={vi.fn(async () => undefined)}
+        onPreviewRename={vi.fn(async () => ({
+          fromPath: 'a.md',
+          toPath: 'b.md',
+          isDir: false,
+          linkStyle: 'wikilink' as const,
+          movedFileCount: 1,
+          affectedNoteCount: 0,
+          affectedNotes: [],
+          totalLinkUpdates: 0,
+        }))}
+        onRenameEntry={vi.fn(async () => undefined)}
+        onDeleteEntry={vi.fn(async () => undefined)}
+        onRestoreTrash={vi.fn(async () => undefined)}
+        onUploadAttachment={vi.fn(async () => undefined)}
+      />,
+    );
+  }
+
+  it('restores collapsed folders for the matching (hostId, vaultId) and keeps other folders expanded', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+    saveVaultCollapsedDirs('host-a', 'vault-1', ['Topics']);
+
+    const html = renderVault('host-a', 'vault-1');
+    expect(html).toContain('data-tree-path="Topics"');
+    expect(html).not.toContain('data-tree-path="Topics/Architecture.md"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('project-caret closed');
+
+    // Sibling folder not in collapsed set stays expanded
+    expect(html).toContain('data-tree-path="Projects"');
+    expect(html).toContain('data-tree-path="Projects/Plan.md"');
+
+    // Different vault or host does not inherit host-a/vault-1 collapsed state
+    const otherVaultHtml = renderVault('host-a', 'vault-2');
+    expect(otherVaultHtml).toContain('data-tree-path="Topics/Architecture.md"');
+    expect(otherVaultHtml).not.toContain('project-caret closed');
+
+    const otherHostHtml = renderVault('host-b', 'vault-1');
+    expect(otherHostHtml).toContain('data-tree-path="Topics/Architecture.md"');
+    expect(otherHostHtml).not.toContain('project-caret closed');
   });
 });

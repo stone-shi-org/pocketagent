@@ -734,6 +734,8 @@ export function VaultSidebarExplorer({
         ) : (
           <VaultFileTree
             ref={treeRef}
+            hostId={hostId}
+            vaultId={vaultId}
             embedded
             showFilter={filterOpen}
             onCloseFilter={() => setFilterOpen(false)}

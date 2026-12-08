@@ -3697,6 +3697,8 @@ export function NotesVaultPage({
                   />
                 ) : (
                   <VaultFileTree
+                    hostId={endpoint.id}
+                    vaultId={vaultId}
                     entries={entries}
                     obsidianConfig={vault.obsidianConfig}
                     selectedPath={notePath ?? null}

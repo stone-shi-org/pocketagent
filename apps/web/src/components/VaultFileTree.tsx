@@ -23,6 +23,12 @@ import {
   type VaultIconsResponse,
 } from '@pocketagent/protocol';
 import {
+  loadVaultCollapsedDirs,
+  remapCollapsedDirsOnRename,
+  removeCollapsedDirsUnder,
+  saveVaultCollapsedDirs,
+} from '../notes/vault-tree-pref.js';
+import {
   baseNameOf,
   isImagePath,
   isMarkdownPath,
@@ -69,6 +75,14 @@ export function resolveVaultDropTarget(
   const toPath = targetDir ? `${targetDir}/${name}` : name;
   if (toPath === sourcePath) return null;
   return { targetDir, toPath };
+}
+
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
 }
 
 interface TreeNode {
@@ -149,6 +163,10 @@ interface OpenMenuState {
 }
 
 interface Props {
+  /** Host id for persisting per-vault folder expand/collapse state. */
+  hostId?: string;
+  /** Vault id for persisting per-vault folder expand/collapse state. */
+  vaultId?: string;
   entries: readonly DocFileEntry[];
   obsidianConfig: ObsidianVaultConfig;
   selectedPath: string | null;
@@ -195,6 +213,8 @@ interface Props {
 
 export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function VaultFileTree(
   {
+    hostId,
+    vaultId,
     entries,
     obsidianConfig,
     selectedPath,
@@ -228,8 +248,15 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   },
   ref,
 ): JSX.Element {
+  const persistTargetRef = useRef({ hostId: hostId ?? '', vaultId: vaultId ?? '' });
+  persistTargetRef.current = { hostId: hostId ?? '', vaultId: vaultId ?? '' };
+  const persistKey = vaultId ? `${hostId ?? ''}\0${vaultId}` : null;
+  const loadedKeyRef = useRef<string | null>(persistKey);
+
   const [filter, setFilter] = useState('');
-  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() =>
+    vaultId ? loadVaultCollapsedDirs(hostId ?? '', vaultId) : new Set(),
+  );
   const [openMenu, setOpenMenu] = useState<OpenMenuState | null>(null);
   const [modal, setModal] = useState<ModalAction | null>(null);
   const [inputVal, setInputVal] = useState('');
@@ -264,6 +291,43 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   useEffect(() => clearExpandTimer, []);
 
   useEffect(() => {
+    if (loadedKeyRef.current === persistKey) return;
+    loadedKeyRef.current = persistKey;
+    clearExpandTimer();
+    setCollapsedDirs(vaultId ? loadVaultCollapsedDirs(hostId ?? '', vaultId) : new Set());
+  }, [persistKey, hostId, vaultId]);
+
+  const updateCollapsedDirs = (updater: (prev: Set<string>) => Set<string>): void => {
+    setCollapsedDirs((prev) => {
+      const next = updater(prev);
+      if (next !== prev) {
+        const target = persistTargetRef.current;
+        if (target.vaultId) {
+          saveVaultCollapsedDirs(target.hostId, target.vaultId, next);
+        }
+      }
+      return next;
+    });
+  };
+
+  const expandDir = (dirPath: string): void => {
+    if (!dirPath) return;
+    updateCollapsedDirs((prev) => {
+      if (!prev.has(dirPath)) return prev;
+      const next = new Set(prev);
+      next.delete(dirPath);
+      return next;
+    });
+  };
+
+  const remapCollapsedOnRename = (fromPath: string, toPath: string): void => {
+    updateCollapsedDirs((prev) => {
+      const next = remapCollapsedDirsOnRename(prev, fromPath, toPath);
+      return setsEqual(prev, next) ? prev : next;
+    });
+  };
+
+  useEffect(() => {
     if (embedded && !showFilter && filter) {
       setFilter('');
     }
@@ -290,7 +354,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   }, [entries, needle, activeTag, tagMatchingPaths]);
 
   const toggleDir = (dirPath: string): void => {
-    setCollapsedDirs((prev) => {
+    updateCollapsedDirs((prev) => {
       const next = new Set(prev);
       if (next.has(dirPath)) next.delete(dirPath);
       else next.add(dirPath);
@@ -374,6 +438,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         return;
       }
       await onRenameEntry(preview.fromPath, preview.toPath, true);
+      remapCollapsedOnRename(preview.fromPath, preview.toPath);
     } catch (err) {
       setDndError(err instanceof Error ? err.message : 'Could not move item.');
     } finally {
@@ -410,12 +475,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       dir: dirPath,
       timer: setTimeout(() => {
         expandTimerRef.current = null;
-        setCollapsedDirs((prev) => {
-          if (!prev.has(dirPath)) return prev;
-          const next = new Set(prev);
-          next.delete(dirPath);
-          return next;
-        });
+        expandDir(dirPath);
       }, DRAG_EXPAND_DELAY_MS),
     };
   };
@@ -468,12 +528,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     clearDragState();
     if (!resolved) return;
     if (resolved.targetDir) {
-      setCollapsedDirs((prev) => {
-        if (!prev.has(resolved.targetDir)) return prev;
-        const next = new Set(prev);
-        next.delete(resolved.targetDir);
-        return next;
-      });
+      expandDir(resolved.targetDir);
     }
     void executeDirectMove(source.path, resolved.toPath);
   };
@@ -525,6 +580,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           ? `${modal.folder}/${/\.(md|markdown)$/i.test(raw) ? raw : `${raw}.md`}`
           : resolveNewNotePath(raw, obsidianConfig, selectedPath);
         await onCreateNote(relPath);
+        if (modal.folder) expandDir(modal.folder);
         setModal(null);
       } else if (modal.kind === 'new-board') {
         const raw = inputVal.trim();
@@ -540,6 +596,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         } else {
           await onCreateNote(relPath);
         }
+        if (modal.folder) expandDir(modal.folder);
         setModal(null);
       } else if (modal.kind === 'new-drawing') {
         const raw = inputVal.trim();
@@ -553,6 +610,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         } else {
           await onCreateNote(relPath);
         }
+        if (modal.folder) expandDir(modal.folder);
         setModal(null);
       } else if (modal.kind === 'new-canvas') {
         const raw = inputVal.trim();
@@ -566,6 +624,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         } else {
           await onCreateNote(relPath);
         }
+        if (modal.folder) expandDir(modal.folder);
         setModal(null);
       } else if (modal.kind === 'new-dashboard') {
         const raw = inputVal.trim();
@@ -575,6 +634,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         } else {
           await onCreateNote(relPath);
         }
+        if (moveDestDir) expandDir(moveDestDir);
         setModal(null);
       } else if (modal.kind === 'new-folder') {
         const raw = inputVal.trim().replace(/^\/+|\/+$/g, '');
@@ -584,11 +644,13 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         }
         const relPath = modal.folder ? `${modal.folder}/${raw}` : raw;
         await onCreateFolder(relPath);
+        if (modal.folder) expandDir(modal.folder);
         setModal(null);
       } else if (modal.kind === 'rename' || modal.kind === 'move') {
         // Step 2: user confirmed after seeing affected-note count.
         if (renamePreview) {
           await onRenameEntry(renamePreview.fromPath, renamePreview.toPath, updateLinksChecked);
+          remapCollapsedOnRename(renamePreview.fromPath, renamePreview.toPath);
           setRenamePreview(null);
           setModal(null);
           return;
@@ -621,6 +683,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           return;
         }
         await onRenameEntry(preview.fromPath, preview.toPath, true);
+        remapCollapsedOnRename(preview.fromPath, preview.toPath);
         setModal(null);
       }
     } catch (err) {
@@ -1362,7 +1425,19 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                 onConfirm={() => {
                   const target = confirmDelete;
                   setConfirmDelete(null);
-                  void onDeleteEntry(target.path);
+                  void (async () => {
+                    try {
+                      await onDeleteEntry(target.path);
+                      if (target.isDir) {
+                        updateCollapsedDirs((prev) => {
+                          const next = removeCollapsedDirsUnder(prev, target.path);
+                          return next.size === prev.size ? prev : next;
+                        });
+                      }
+                    } catch {
+                      /* caller handles errors */
+                    }
+                  })();
                 }}
               />,
               portalTarget,
