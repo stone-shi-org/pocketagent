@@ -268,7 +268,11 @@ export function ProjectsPage({
           const state = fleet.stateFor(hostId);
           const planner = fleet.plannerFor(hostId);
           return (
-            <HostProvider key={hostId} endpoint={host.endpoint}>
+            <HostProvider
+              key={hostId}
+              endpoint={host.endpoint}
+              {...(host.hubHostId ? { hubHostId: host.hubHostId } : {})}
+            >
               <HostGroup
                 host={host}
                 show={!singleHost}

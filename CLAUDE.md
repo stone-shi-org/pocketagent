@@ -28,7 +28,7 @@ pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search
 pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked Chrome extension; pairing, DOM + speech watch, filler drop, single-call streaming, capture teardown — real Chrome
 pnpm demo:passkeys-ui     # PA-225: WebAuthn passkeys via Chrome virtual authenticator on backend & Hub, phone & desktop viewports, plain-HTTP notice
 pnpm demo:device-auth-ui  # PA-224: device approval ("sign in with another device") & active session revocation over plain HTTP on backend & Hub, phone & desktop viewports
-pnpm demo:code-server-ui  # PA-228: /code/ SSO reverse proxy against a Unix-socket fake code-server over plain HTTP LAN and HTTPS reverse proxy, desktop & phone, revocation teardown
+pnpm demo:code-server-ui  # PA-228/PA-238: /code/ & Hub /h/<id>/code/ SSO reverse proxy against Unix-socket fake code-server over plain HTTP LAN and HTTPS reverse proxy, desktop & phone, revocation/removal teardown
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -202,7 +202,7 @@ pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search
 pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked extension; pairing, DOM + speech, single-call streaming, capture teardown — real Chrome
 pnpm demo:passkeys-ui     # PA-225: scratch backend + Hub; WebAuthn passkeys via CDP virtual authenticator, phone & desktop, plain-HTTP notice, /h/** isolation — real Chrome
 pnpm demo:device-auth-ui  # PA-224: scratch backend (plain HTTP) + Hub; device approval via overflow menu & Settings, Deny, active login sessions & per-session sign-out — real Chrome
-pnpm demo:code-server-ui  # PA-228: Unix-socket fake code-server + plain-HTTP & HTTPS-proxied backends; signed-out redirect/no-dial, desktop & phone SSO + WS echo, logout/revoke WS teardown — real Chrome
+pnpm demo:code-server-ui  # PA-228/PA-238: Unix-socket fake code-server + plain-HTTP & HTTPS backends and Hubs; signed-out redirect/no-dial, desktop & phone SSO + WS echo (standalone, Hub default & named hosts), logout/revoke/host-removal WS teardown — real Chrome
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -397,18 +397,22 @@ on Phone's next request; Phone approves Desktop via Settings → "Approve a devi
 unwanted request immediately); and the Hub runs the same flow on `#/hub` while refusing every
 `/h/<id>/api/auth/{device,sessions}*` path with `404`.
 
-`pnpm demo:code-server-ui` covers PA-228's acceptance criteria in real Chrome at desktop (`1440×900`)
-and phone (`iPhone 13`, `390×844`) viewports against a fake code-server listening strictly on a
-private mode-0700 Unix domain socket (never network-reachable), tested over both plain HTTP on a
+`pnpm demo:code-server-ui` covers PA-228 and PA-238's acceptance criteria in real Chrome at desktop (`1440×900`)
+and phone (`iPhone 13`, `390×844`) viewports against fake code-server instances listening strictly on
+private mode-0700 Unix domain sockets (never network-reachable), tested over both plain HTTP on a
 LAN IP and a local HTTPS reverse proxy (simulating Traefik with `POCKETAGENT_COOKIE_SECURE=true`
-and `POCKETAGENT_TRUST_PROXY=true`): signed-out navigations to `/code/?folder=...` redirect to `/`
-and signed-out `/code/ws` upgrades fail with **0** requests/connections reaching code-server while
-`/codex` stays on the public SPA shell; signed-in desktop and phone users click "Open in
-code-server" (`/code/?folder=...`) to reach code-server and exchange live WebSocket frames with no
-password prompt, no PocketAgent cookie forwarded, and code-server's rogue `Set-Cookie` stripped;
-revoking the Phone session from Desktop's Settings → Active login sessions immediately closes
-Phone's live `/code/ws` socket (and reloading redirects to login without dialing code-server); and
-logging out Desktop immediately closes Desktop's live `/code/ws` socket.
+and `POCKETAGENT_TRUST_PROXY=true`) on **both** standalone backends and a real Hub fronting a default
+host (`alpha`) and a named host (`beta`): signed-out navigations to `/code/?folder=...` and
+`/h/<id>/code/?folder=...` redirect to `/` and signed-out WebSocket upgrades fail with **0**
+requests/connections reaching code-server while `/codex` and `/codefoo` stay on the public SPA
+shell; signed-in desktop and phone users click "Open in code-server" (`/code/?folder=...` standalone;
+`/h/<hostId>/code/?folder=...` on the Hub for both default and named hosts) to reach code-server and
+exchange live WebSocket frames with no password prompt, no PocketAgent/Hub cookie or `pah_`
+credential forwarded, and code-server's rogue `Set-Cookie` stripped; revoking the Phone session from
+Desktop's Settings / Hub Active login sessions immediately closes Phone's live code-server
+WebSocket (and reloading redirects to login without dialing code-server); removing a host from the
+Hub immediately closes its live code-server WebSocket without disturbing sibling hosts; and logging
+out Desktop immediately closes Desktop's remaining live code-server WebSockets.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -6117,11 +6121,12 @@ These are load-bearing. Several were bugs first.
   and Page Watch tokens (`pax_`) remain non-expiring and unaffected. Asserted in
   `apps/server/tests/auth.test.ts`, `apps/server/tests/config.test.ts`,
   `apps/server/tests/settings-fields.test.ts`, and `apps/hub/tests/hub-auth.test.ts`.
-- **code-server SSO reverse proxy & `/code/` auth gate (PA-228).**
+- **code-server SSO reverse proxy & `/code/` / `/h/<id>/code/` auth gate (PA-228, PA-238).**
   - *Lifecycle decision (Option 2 — operator-supervised local target):* PocketAgent does **not**
-    spawn or supervise `code-server`; the operator supervises it externally (e.g. systemd) and
-    points `POCKETAGENT_CODE_SERVER_SOCKET` at an absolute Unix socket path (preferred) or a
-    plain `http://` loopback origin (`127.0.0.1`, `localhost`, `[::1]`). Rationale: smaller,
+    spawn or supervise `code-server`; the operator supervises it externally (e.g. systemd or a
+    Docker sidecar sharing a private Unix-socket volume) and points
+    `POCKETAGENT_CODE_SERVER_SOCKET` at an absolute Unix socket path (preferred) or a plain
+    `http://` loopback origin (`127.0.0.1`, `localhost`, `[::1]`). Rationale: smaller,
     lower-privilege surface with zero client/server argv or child-lifecycle coupling, and
     restarting PocketAgent (`POST /api/admin/restart`) drops only the proxy sockets without
     killing running editor extensions, language servers, or integrated terminals inside
@@ -6132,41 +6137,61 @@ These are load-bearing. Several were bugs first.
     Operators must disable code-server's own password (`--auth none --abs-proxy-base-path /code`)
     **only** once code-server listens exclusively on that private Unix socket or loopback address
     and is reachable solely through PocketAgent.
-  - *Load-bearing `/code/` gate:* `apps/server/src/app.ts`'s single `onRequest` hook explicitly
-    names `isCodeServerPath(url)` (`/code`, `/code/*`, and single-decoded `/%63ode*`) before the
-    public-SPA early return — matching `/mcp`'s explicit treatment, so `/code/*` is always closed
-    while `/codex` and `/codefoo` stay on the public SPA shell. Unauthenticated top-level browser
-    navigations redirect `302` to `/` (`Cache-Control: no-store`); all other unauthenticated
-    requests and WebSocket upgrades return `401`; and code-server is **never dialed** until
-    authenticated.
-  - *Browser cookie session only:* Every bearer credential class — Hub credentials (`pah_`), MCP
-    tokens (`pam_`/`phm_`/`pan_`), Page Watch extension tokens (`pax_`, refused even alongside a
-    cookie), the master token as Bearer — and in-process MCP principals (`InternalApiClient`,
-    `403 cookie_session_required`) are refused everywhere under `/code/` (HTTP and WebSocket).
-  - *Dumb-pipe WS splice, header hygiene, framing, sliding expiry, & live revocation:* `/code/*`
-    WebSocket upgrades are intercepted on `app.server`'s raw `upgrade` event before
-    `@fastify/websocket` so no WebSocket library or frame parser ever touches editor/terminal
-    frames (`apps/server/src/code-server/ws.ts`, mirroring `apps/hub/src/proxy/ws.ts`); nothing is
-    logged or buffered (transport errors log only a stable `errCode`, never raw messages containing
-    socket paths), and an `'error'` listener is attached before any refusal write because Node
-    removes its default socket error handler when emitting `'upgrade'`. `isOriginAllowed` is
-    enforced on every non-GET/HEAD request and every WebSocket upgrade. PocketAgent's `cookie` and
-    `authorization` headers are stripped before forwarding, and any upstream `Set-Cookie` is
-    dropped on both HTTP responses and WebSocket `101` responses. Every proxied HTTP request uses
-    explicit `bodyFramingFor` (shared in `packages/node-kit/src/proxy-framing.ts`) inside a
-    raw-stream plugin scope to prevent request smuggling on pooled sockets. Proxied HTTP responses
-    re-issue sliding-session `Set-Cookie` headers (PA-223), while WebSocket upgrades validate with
-    `{ slide: false }`. Live spliced sockets are tracked per browser session in
-    `CodeServerSocketRegistry`, wired to `AuthService.onSessionRevoked` / `onAllSessionsRevoked`,
-    with a periodic unref'd `auth.purgeExpired()` sweep (30 s, cleared in `preClose`), so logging
-    out, revoking a session from Settings → Active login sessions, or passing either the idle TTL
-    or absolute lifetime cap tears down that session's open code-server WebSockets without
-    disturbing sibling sessions.
-  - *Hub out of scope (v1):* The Hub's `resolveProxyTarget` proxies only `/api/*` and `/health`,
-    so `/h/<id>/code/*` returns `404` without dialing any backend. Asserted in
+  - *Load-bearing `/code/` gate (backend):* `apps/server/src/app.ts`'s single `onRequest` hook
+    explicitly names `isCodeServerPath(url)` (`/code`, `/code/*`, and single-decoded `/%63ode*`)
+    before the public-SPA early return — matching `/mcp`'s explicit treatment, so `/code/*` is
+    always closed while `/codex` and `/codefoo` stay on the public SPA shell. Unauthenticated
+    top-level browser navigations redirect `302` to `/` (`Cache-Control: no-store`); all other
+    unauthenticated requests and WebSocket upgrades return `401`; and code-server is **never
+    dialed** until authenticated.
+  - *Accepted credential classes & Hub security posture (PA-238):* On a backend, `/code/*` (HTTP
+    and WebSocket) accepts ONLY a local browser cookie session (`pocketagent_sid`) **or** a valid,
+    unrevoked bound Hub credential (`pah_`). Every other bearer credential class — MCP tokens
+    (`pam_`/`phm_`/`pan_`), Page Watch extension tokens (`pax_`, refused even alongside a cookie),
+    the master token as Bearer — and in-process MCP principals (`InternalApiClient`,
+    `403 cookie_session_required`) remain refused everywhere under `/code/`. Security posture
+    rationale: a bound Hub already holds full remote-control `pah_` access to its bound backends
+    (consistent with the PA-66 front-server reversal model), and Hub-proxied `/code/` extends that
+    to the backend's opt-in local code-server **only** when the operator configured
+    `POCKETAGENT_CODE_SERVER_SOCKET` at boot. Revoking the Hub's `pah_` credential on the backend
+    (`DELETE /api/auth/hubs/:id`) immediately tears down any live Hub-proxied `/code/*` WebSockets
+    via `HubCredentialStore.onCredentialRevoked` without disturbing local browser sessions.
+  - *Hub SSO proxy gate (`/h/<id>/code/*`, PA-238):* On the Hub (`apps/hub`), `resolveProxyTarget`
+    routes `/h/<id>/code` and `/h/<id>/code/*` (explicit `/h/<id>/` prefix required; bare `/code/`,
+    `/codex`, and `/codefoo` remain on the Hub SPA shell, while `/h/<id>/codex`, `/h/<id>/codefoo`,
+    `/h/<id>/CODE/`, and `/h/<id>/%63ode/` return `404` without dialing any backend) to the bound
+    backend's `/code/*` — gated strictly by a real Hub browser cookie session (`pocketagent_hub_sid`).
+    Every non-cookie credential, including `phm_` Hub MCP tokens (refused even alongside a cookie),
+    is rejected with `401`; unauthenticated top-level browser navigations redirect `302` to `/`
+    (`Cache-Control: no-store`); all other unauthenticated HTTP requests and WebSocket upgrades
+    return `401`; and **no backend is dialed** until authenticated. The frontend's `codeServerLink`
+    reads `useHubHostId()` from `HostProvider` so that behind a Hub, `/code/` always resolves to
+    `/h/<hostId>/code/?folder=...` — including for the Hub's default host — while standalone
+    backends keep `/code/?folder=...` and legacy external URLs (`https://...`) stay untouched.
+  - *Dumb-pipe WS splice, header hygiene, framing, sliding expiry, & live revocation:* Both backend
+    (`/code/*`, `apps/server/src/code-server/ws.ts`) and Hub (`/h/<id>/code/*`,
+    `apps/hub/src/proxy/ws.ts`) intercept WebSocket upgrades on `app.server`'s raw `upgrade` event
+    so no WebSocket library or frame parser ever touches editor/terminal frames; nothing is logged
+    or buffered (transport errors log only a stable `errCode`, never `err.message`, socket paths,
+    or traffic), and an `'error'` listener is attached before any refusal write and kept attached
+    with zero gap until the splice installs its own. `isOriginAllowed` is enforced on every
+    non-GET/HEAD request and every WebSocket upgrade. Hub cookies never leave the Hub, `pah_`
+    credentials never reach code-server, upstream `Set-Cookie` headers are dropped on both HTTP
+    responses and WebSocket `101` responses, and `Location` redirects are rewritten to stay inside
+    `/h/<id>/code/` (Hub) / `/code/` (backend). Every proxied HTTP request uses explicit
+    `bodyFramingFor` (shared in `packages/node-kit/src/proxy-framing.ts`) inside a raw-stream
+    plugin scope. Proxied HTTP responses re-issue sliding-session `Set-Cookie` headers (PA-223),
+    while WebSocket upgrades validate with `{ slide: false }`. Live spliced sockets are tracked per
+    browser session (and per host on the Hub), wired to `onSessionRevoked` /
+    `onAllSessionsRevoked` and a periodic unref'd `auth.purgeExpired()` sweep (30 s, wrapped in
+    `try/catch`, cleared in `preClose`/`onClose`), so logout, per-session revocation, idle TTL /
+    absolute lifetime expiry, or host disable/removal immediately tears down open code-server
+    WebSockets without disturbing sibling sessions or hosts. Asserted in
     `apps/server/tests/code-server.test.ts`, `apps/server/tests/config.test.ts`,
-    `apps/hub/tests/proxy-allowlist.test.ts`, `apps/web/src/components/PocketAgentsSection.test.tsx`,
-    and `pnpm demo:code-server-ui`.
+    `apps/hub/tests/proxy-allowlist.test.ts`, `apps/hub/tests/code-server-proxy.test.ts`,
+    `apps/web/src/components/PocketAgentsSection.test.tsx`,
+    `apps/web/src/components/ProjectList.test.tsx`,
+    `apps/web/src/components/NotesSection.test.tsx`, and `pnpm demo:code-server-ui`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
 
@@ -6276,14 +6301,16 @@ reasonable container layout. Only the roots *seeded* from the environment are ch
 folder added later from the UI can still come to contain the data root, and nothing re-checks.
 
 `POCKETAGENT_CODE_SERVER_SOCKET` enables PocketAgent's built-in SSO reverse proxy for code-server
-at `/code/` (PA-228). Accepts an absolute Unix domain socket path (preferred, e.g.
-`/run/user/1000/code-server.sock` or `unix:///...`) or a plain `http://` loopback origin
-(`http://127.0.0.1:8080`, `http://localhost:8080`, `http://[::1]:8080`); non-loopback targets and
-relative paths fail boot with exit 78. Deliberately boot-time only (not in `SETTINGS_FIELDS`), so
-neither a Hub nor an MCP client can repoint `/code/` at another local socket or service. When set,
-`HostInfo.codeServerBaseUrl` advertises `/code/` (taking precedence over any legacy external
-`POCKETAGENT_CODE_SERVER_URL`). Run code-server with `--auth none --abs-proxy-base-path /code`
-only once it is reachable solely through PocketAgent.
+at `/code/` (PA-228) and via a bound Hub at `/h/<hostId>/code/` (PA-238). Accepts an absolute Unix
+domain socket path (preferred, e.g. `/run/user/1000/code-server.sock` or `unix:///...`) or a plain
+`http://` loopback origin (`http://127.0.0.1:8080`, `http://localhost:8080`, `http://[::1]:8080`);
+non-loopback targets and relative paths fail boot with exit 78. Deliberately boot-time only (not in
+`SETTINGS_FIELDS`), so neither a Hub nor an MCP client can repoint `/code/` at another local socket
+or service. When set, `HostInfo.codeServerBaseUrl` advertises `/code/` (taking precedence over any
+legacy external `POCKETAGENT_CODE_SERVER_URL`), which standalone UIs open at `/code/?folder=...` and
+Hub UIs open at `/h/<hostId>/code/?folder=...` for both default and named hosts. Run code-server with
+`--auth none --abs-proxy-base-path /code` (or `--abs-proxy-base-path /h/<hostId>/code` for Hub-only
+`/absproxy/<port>` previews) only once it is reachable solely through PocketAgent.
 
 **`POCKETAGENT_HUB_*` is read by `apps/hub` and by nothing else** (PA-66). A backend ignores
 every one of them, which is what keeps "a backend needs no Hub-specific configuration" true.

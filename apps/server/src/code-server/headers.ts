@@ -1,10 +1,17 @@
-import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
-import { HOP_BY_HOP_HEADERS, type BodyFraming } from '@pocketagent/node-kit';
+import type { IncomingHttpHeaders } from 'node:http';
+import {
+  HOP_BY_HOP_HEADERS,
+  resolveClientIp,
+  resolveClientProto,
+  type BodyFraming,
+} from '@pocketagent/node-kit';
 import {
   CODE_SERVER_MOUNT_PATH,
   CODE_SERVER_MOUNT_PREFIX,
   type CodeServerTarget,
 } from './target.js';
+
+export { resolveClientIp, resolveClientProto };
 
 /**
  * Headers stripped before forwarding to code-server (beyond `HOP_BY_HOP_HEADERS`).
@@ -82,6 +89,8 @@ export function codeServerUpstreamHeaders(
   return out;
 }
 
+const HUB_CODE_LOCATION_RE = /^\/h\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\/code(?:\/|\?|$)/;
+
 /**
  * Filter code-server's response headers before returning them to the browser.
  *
@@ -90,7 +99,7 @@ export function codeServerUpstreamHeaders(
  */
 export function codeServerDownstreamHeaders(
   incoming: IncomingHttpHeaders,
-  options: { readonly target: CodeServerTarget },
+  options: { readonly target: CodeServerTarget; readonly viaHub?: boolean },
 ): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
   for (const [name, value] of Object.entries(incoming)) {
@@ -99,7 +108,9 @@ export function codeServerDownstreamHeaders(
     if (HOP_BY_HOP_HEADERS.has(lower) || STRIP_DOWNSTREAM.has(lower)) continue;
     if (lower === 'location') {
       const raw = Array.isArray(value) ? (value[0] ?? '') : value;
-      out[name] = rewriteCodeServerLocation(raw, options.target);
+      out[name] = rewriteCodeServerLocation(raw, options.target, {
+        viaHub: options.viaHub === true,
+      });
       continue;
     }
     out[name] = value;
@@ -111,19 +122,31 @@ export function codeServerDownstreamHeaders(
  * Keep redirects emitted by code-server inside `/code/` without disturbing
  * relative paths (`./...`), already-prefixed paths (`/code/...`), or genuine
  * off-site redirects (`https://...`).
+ *
+ * PA-238: when proxied via a bound Hub (`viaHub: true`), also preserve paths
+ * already carrying a Hub `/h/<hostId>/code...` prefix (for operators running
+ * code-server with `--abs-proxy-base-path /h/<hostId>/code`) so the Hub can
+ * validate and forward them without double-prefixing `/code/h/...`.
  */
-export function rewriteCodeServerLocation(location: string, target: CodeServerTarget): string {
+export function rewriteCodeServerLocation(
+  location: string,
+  target: CodeServerTarget,
+  options: { readonly viaHub?: boolean } = {},
+): string {
   // Protocol-relative (`//example.com/...`) is off-site; leave untouched.
   if (location.startsWith('//')) return location;
 
   // Root-relative path (`/foo` or `/?folder=...`): prefix with `/code` unless
-  // code-server already emitted a `/code` or `/code/...` path.
+  // code-server already emitted `/code...` (or `/h/<hostId>/code...` via Hub).
   if (location.startsWith('/')) {
     if (
       location === CODE_SERVER_MOUNT_PATH ||
       location.startsWith(CODE_SERVER_MOUNT_PREFIX) ||
       location.startsWith(`${CODE_SERVER_MOUNT_PATH}?`)
     ) {
+      return location;
+    }
+    if (options.viaHub && HUB_CODE_LOCATION_RE.test(location)) {
       return location;
     }
     return `${CODE_SERVER_MOUNT_PATH}${location}`;
@@ -137,7 +160,8 @@ export function rewriteCodeServerLocation(location: string, target: CodeServerTa
       if (parsed.origin !== target.origin) return location;
       const pathname =
         parsed.pathname === CODE_SERVER_MOUNT_PATH ||
-        parsed.pathname.startsWith(CODE_SERVER_MOUNT_PREFIX)
+        parsed.pathname.startsWith(CODE_SERVER_MOUNT_PREFIX) ||
+        (options.viaHub && HUB_CODE_LOCATION_RE.test(parsed.pathname))
           ? parsed.pathname
           : `${CODE_SERVER_MOUNT_PATH}${parsed.pathname}`;
       return `${pathname}${parsed.search}${parsed.hash}`;
@@ -147,37 +171,4 @@ export function rewriteCodeServerLocation(location: string, target: CodeServerTa
   }
 
   return location;
-}
-
-function firstForwardedValue(header: string | string[] | undefined): string | undefined {
-  const raw = Array.isArray(header) ? header[0] : header;
-  if (!raw) return undefined;
-  const first = raw.split(',')[0]?.trim();
-  return first ? first : undefined;
-}
-
-/**
- * Determine client protocol (`'http'` or `'https'`) for raw Node `upgrade`
- * requests (where Fastify's `request.protocol` is unavailable), honoring
- * `config.trustProxy` identically to Fastify.
- */
-export function resolveClientProto(request: IncomingMessage, trustProxy: boolean): string {
-  if (trustProxy) {
-    const forwarded = firstForwardedValue(request.headers['x-forwarded-proto'])?.toLowerCase();
-    if (forwarded === 'https' || forwarded === 'http') return forwarded;
-  }
-  const encrypted = (request.socket as { encrypted?: boolean } | undefined)?.encrypted === true;
-  return encrypted ? 'https' : 'http';
-}
-
-/**
- * Determine client IP for raw Node `upgrade` requests, honoring
- * `config.trustProxy` identically to Fastify.
- */
-export function resolveClientIp(request: IncomingMessage, trustProxy: boolean): string | undefined {
-  if (trustProxy) {
-    const forwarded = firstForwardedValue(request.headers['x-forwarded-for']);
-    if (forwarded) return forwarded;
-  }
-  return request.socket?.remoteAddress;
 }

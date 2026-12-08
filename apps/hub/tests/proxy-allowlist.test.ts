@@ -133,24 +133,40 @@ describe('resolveProxyTarget', () => {
     expect(resolveProxyTarget('/h/dev01/').kind).toBe('reject');
   });
 
-  it('never proxies code-server paths under /h/<id>/code/ (PA-228 out of scope v1)', () => {
-    // Only `/api/*` and `/health` are proxied per host; `/code/` stays out of
-    // the Hub by construction. Bare `/code/` resolves to the Hub's own static
-    // bundle rather than forwarding to the default backend.
+  it('routes /h/<id>/code and /h/<id>/code/* as code-proxy while keeping bare /code/* and siblings off the proxy (PA-238)', () => {
+    for (const [url, upstreamPath] of [
+      ['/h/dev01/code', '/code'],
+      ['/h/dev01/code/', '/code/'],
+      ['/h/dev01/code/?folder=%2Fdata%2Frepo', '/code/?folder=%2Fdata%2Frepo'],
+      ['/h/dev01/code/static/app.js', '/code/static/app.js'],
+      ['/h/dev01/code/ws', '/code/ws'],
+      ['/h/dev01/code/ws?reconnectionToken=abc', '/code/ws?reconnectionToken=abc'],
+    ] as const) {
+      expect(resolveProxyTarget(url), url).toEqual({
+        kind: 'code-proxy',
+        hostId: 'dev01',
+        upstreamPath,
+      });
+    }
+    // Case variants, percent-encoded prefix, traversal, and sibling names under
+    // `/h/<id>/` are rejected without dialing any backend.
     for (const url of [
-      '/h/dev01/code',
-      '/h/dev01/code/',
-      '/h/dev01/code/?folder=%2Fdata%2Frepo',
-      '/h/dev01/code/static/app.js',
-      '/h/dev01/code/ws',
       '/h/dev01/CODE/',
       '/h/dev01/%63ode/',
       '/h/dev01/code/../api/sessions',
+      '/h/dev01/codex',
+      '/h/dev01/codefoo',
+      '/h/dev01/code-server',
     ]) {
       expect(resolveProxyTarget(url).kind, url).toBe('reject');
     }
+    // Bare `/code/`, `/codex`, and `/codefoo` stay on the Hub's static SPA shell
+    // (never proxied to the default host — Hub links always use `/h/<hostId>/code/`).
+    expect(resolveProxyTarget('/code').kind).toBe('static');
     expect(resolveProxyTarget('/code/').kind).toBe('static');
     expect(resolveProxyTarget('/code/?folder=%2Frepo').kind).toBe('static');
+    expect(resolveProxyTarget('/codex').kind).toBe('static');
+    expect(resolveProxyTarget('/codefoo').kind).toBe('static');
   });
 
   it('refuses a percent-encoded host id rather than desynchronising the paths', () => {
@@ -307,14 +323,14 @@ describe('the proxy refuses without dialing the backend', () => {
     expect(backend.requests).toHaveLength(0);
   });
 
-  it('404s /h/<id>/code/ HTTP and WebSocket upgrades without dialing the backend (PA-228)', async () => {
-    for (const path of ['/h/dev01/code', '/h/dev01/code/', '/h/dev01/code/?folder=%2Ftmp%2Frepo', '/h/dev01/code/static/app.js']) {
+  it('404s sibling/encoded code paths under /h/<id>/ without dialing the backend (PA-238)', async () => {
+    for (const path of ['/h/dev01/codex', '/h/dev01/codefoo', '/h/dev01/CODE/', '/h/dev01/%63ode/']) {
       const response = await fetch(`${hub.baseUrl}${path}`, {
         headers: { cookie: hub.cookie },
       });
       expect(response.status, path).toBe(404);
     }
-    const ws = new WebSocket(`${hub.baseUrl.replace('http://', 'ws://')}/h/dev01/code/ws`, {
+    const ws = new WebSocket(`${hub.baseUrl.replace('http://', 'ws://')}/h/dev01/codex`, {
       headers: { cookie: hub.cookie },
     });
     await expect(

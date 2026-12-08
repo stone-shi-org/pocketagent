@@ -461,6 +461,53 @@ describe('ProjectList tree status (PA-117)', () => {
 
     expect(html).toContain('resume failed — open to continue or cancel');
   });
+
+  it('resolves /code/ links to /h/<hubHostId>/code/ on Hub default and named hosts while preserving standalone /code/ (PA-238)', () => {
+    const state = {
+      host: {
+        id: 'h-1',
+        name: 'Alpha',
+        codeServerBaseUrl: '/code/',
+      },
+      projects: [
+        {
+          name: 'demo-repo',
+          cwd: '/data/repos/demo-repo',
+          isDeleted: false,
+          chats: [],
+          subagents: [],
+          worktrees: [],
+          cronJobs: [],
+          webhooks: [],
+          queued: [],
+        },
+      ],
+    } as unknown as ProjectsState;
+
+    const render = (endpoint: ReturnType<typeof hostEndpoint>, hubHostId?: string) =>
+      renderToStaticMarkup(
+        <HostProvider endpoint={endpoint} {...(hubHostId ? { hubHostId } : {})}>
+          <ProjectList
+            state={state}
+            search=""
+            emptyHint="Nothing here"
+            onAddProject={() => {}}
+            onCompose={() => {}}
+            onApiError={() => {}}
+          />
+        </HostProvider>,
+      );
+
+    expect(render(hostEndpoint('local', ''))).toContain(
+      'href="/code/?folder=%2Fdata%2Frepos%2Fdemo-repo"',
+    );
+    expect(render(hostEndpoint('local', ''), 'alpha')).toContain(
+      'href="/h/alpha/code/?folder=%2Fdata%2Frepos%2Fdemo-repo"',
+    );
+    expect(render(hostEndpoint('beta', '/h/beta'), 'beta')).toContain(
+      'href="/h/beta/code/?folder=%2Fdata%2Frepos%2Fdemo-repo"',
+    );
+  });
 });
 
 describe('limitProjects', () => {

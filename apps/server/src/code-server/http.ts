@@ -1,6 +1,11 @@
 import http from 'node:http';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { bodyFramingFor } from '@pocketagent/node-kit';
+import {
+  bodyFramingFor,
+  errorCodeOf,
+  resolveClientIp,
+  resolveClientProto,
+} from '@pocketagent/node-kit';
 import { codeServerDownstreamHeaders, codeServerUpstreamHeaders } from './headers.js';
 import type { CodeServerTarget } from './target.js';
 
@@ -16,17 +21,18 @@ const ERROR_HEADERS = {
   'referrer-policy': 'no-referrer',
 } as const;
 
-function errorCodeOf(err: unknown): string {
-  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
-  if (typeof code === 'string' && code.length > 0) return code;
-  if (err instanceof Error && err.name) return err.name;
-  return 'UNKNOWN';
-}
-
 export interface ProxyCodeServerHttpOptions {
   readonly target: CodeServerTarget;
   /** Stripped upstream path + query (e.g. `/?folder=%2Frepo` or `/static/app.js`). */
   readonly upstreamPath: string;
+  /**
+   * PA-238: true when this request arrived from a bound Hub (`pah_`). Allows
+   * trusting the authenticated Hub's `X-Forwarded-Proto`/`X-Forwarded-For` and
+   * preserving `/h/<hostId>/code...` redirects for Hub-proxied code-server.
+   */
+  readonly viaHub?: boolean;
+  /** Whether `config.trustProxy` is enabled on this server. */
+  readonly trustProxy?: boolean;
   /**
    * PA-223: serialized PocketAgent `Set-Cookie` header when sliding expiry
    * extended the browser session on this request. Because `reply.hijack()`
@@ -57,10 +63,14 @@ export async function proxyCodeServerHttp(
 ): Promise<void> {
   const framing = bodyFramingFor(request.headers);
   const host = request.headers.host ?? (options.target.kind === 'http' ? options.target.host : 'localhost');
+  const viaHub = options.viaHub === true;
+  const trustProxy = options.trustProxy === true || viaHub;
+  const clientIp = viaHub ? resolveClientIp(request.raw, trustProxy) : request.ip;
+  const clientProto = viaHub ? resolveClientProto(request.raw, trustProxy) : request.protocol;
   const headers = codeServerUpstreamHeaders(request.headers, {
     host,
-    clientIp: request.ip,
-    clientProto: request.protocol,
+    clientIp,
+    clientProto,
     framing,
   });
 
@@ -99,6 +109,7 @@ export async function proxyCodeServerHttp(
     const upstream = http.request(requestOpts, (response) => {
       const outHeaders = codeServerDownstreamHeaders(response.headers, {
         target: options.target,
+        viaHub,
       });
       if (options.setCookieHeader !== undefined) {
         outHeaders['set-cookie'] = options.setCookieHeader;

@@ -11,12 +11,22 @@ import {
   authCookieOptions,
   bearerTokenFrom,
   cookieMaxAgeSeconds,
+  errorCodeOf,
   hasSetCookieForName,
   isOriginAllowed,
+  isTopLevelNavigation,
+  resolveClientIp,
+  resolveClientProto,
+  sessionIdPrefix,
   type MdnsTransport,
   type PasskeyService,
 } from '@pocketagent/node-kit';
-import { MCP_SERVER_PATH, SERVER_PROTOCOL_RANGE, type HealthResponse } from '@pocketagent/protocol';
+import {
+  HUB_MCP_TOKEN_SCHEME_PREFIX,
+  MCP_SERVER_PATH,
+  SERVER_PROTOCOL_RANGE,
+  type HealthResponse,
+} from '@pocketagent/protocol';
 import { HubAuthService, HUB_AUTH_COOKIE_NAME, type HubSession } from './auth.js';
 import { createHubPasskeyService } from './passkeys.js';
 import type { HubConfig } from './config.js';
@@ -178,6 +188,13 @@ export interface BuildHubOptions {
   /** PA-223: override HubAuthService clock / write-throttle interval in tests. */
   readonly authClock?: () => number;
   readonly sessionTouchIntervalMs?: number;
+  /**
+   * PA-238: periodic interval (ms) for sweeping expired Hub browser sessions
+   * so live `/h/<id>/code/*` WebSockets close on idle TTL or absolute lifetime
+   * cap even without HTTP activity. Defaults to 30_000 ms; `0` disables in
+   * unit tests that don't need background ticks.
+   */
+  readonly sessionExpirySweepIntervalMs?: number;
   /** Injected in tests to capture audit log lines through the real redactor. */
   readonly loggerStream?: NodeJS.WritableStream;
 }
@@ -224,6 +241,38 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       ? {}
       : { touchIntervalMs: options.sessionTouchIntervalMs }),
   });
+  // PA-238: Live spliced `/h/<id>/code/*` WebSockets tracked per Hub browser
+  // session (as well as per host). Logout, per-session revocation, or passing
+  // idle TTL / absolute lifetime cap tears down that session's open code-server
+  // sockets immediately without disturbing sibling sessions.
+  auth.onSessionRevoked((sessionId) => {
+    sockets.closeSession(sessionId);
+  });
+  auth.onAllSessionsRevoked(() => {
+    sockets.closeAllSessions();
+  });
+  const sessionExpirySweepMs = options.sessionExpirySweepIntervalMs ?? 30_000;
+  let sessionExpirySweepTimer: NodeJS.Timeout | null = null;
+  const stopSessionExpirySweep = (): void => {
+    if (sessionExpirySweepTimer !== null) {
+      clearInterval(sessionExpirySweepTimer);
+      sessionExpirySweepTimer = null;
+    }
+  };
+  if (sessionExpirySweepMs > 0) {
+    sessionExpirySweepTimer = setInterval(() => {
+      try {
+        if (!db.open) {
+          stopSessionExpirySweep();
+          return;
+        }
+        auth.purgeExpired();
+      } catch (err) {
+        app.log.warn({ errCode: errorCodeOf(err) }, 'hub session expiry sweep failed');
+      }
+    }, sessionExpirySweepMs);
+    sessionExpirySweepTimer.unref();
+  }
   const passkeys = createHubPasskeyService(
     db,
     options.passkeyChallengeTtlMs === undefined
@@ -399,6 +448,20 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     if (!url.startsWith('/api/') && !url.startsWith('/h/') && url !== '/health') return;
     if (PUBLIC_API_PATHS.has(url)) return;
 
+    const isCodeProxy =
+      url.startsWith('/h/') && resolveProxyTarget(request.url).kind === 'code-proxy';
+
+    // PA-238: refuse Hub MCP tokens (`phm_`) everywhere under `/h/<id>/code/*`,
+    // even if a browser session cookie is also attached.
+    if (isCodeProxy) {
+      const presentedBearer = bearerTokenFrom(request.headers.authorization);
+      if (presentedBearer?.startsWith(HUB_MCP_TOKEN_SCHEME_PREFIX)) {
+        return reply
+          .code(401)
+          .send({ error: { code: 'unauthorized', message: 'Authentication required.' } });
+      }
+    }
+
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       // The CSRF boundary lives here now. A proxied request reaches its
       // backend with `Origin` stripped (see `proxy/headers.ts`), so this is
@@ -420,6 +483,13 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     if (session) {
       request.hubSession = session;
       return;
+    }
+
+    // PA-238: unauthenticated top-level browser navigations to `/h/<id>/code/*`
+    // redirect to `/` so the operator sees the Hub login screen; all other
+    // unauthenticated requests return `401` and no backend is dialed.
+    if (isCodeProxy && isTopLevelNavigation(request)) {
+      return reply.header('cache-control', 'no-store').redirect('/', 302);
     }
 
     return reply
@@ -481,7 +551,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
 
     const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       const target = resolveProxyTarget(request.url);
-      if (target.kind !== 'proxy') {
+      if (target.kind !== 'proxy' && target.kind !== 'code-proxy') {
         // Everything that is not a live proxy route answers one 404. A
         // rejected path, an unknown host and a disabled host are deliberately
         // indistinguishable — the same posture the backend takes for an
@@ -490,6 +560,13 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
         return void reply
           .code(404)
           .send({ error: { code: 'not_found', message: 'Not found.' } });
+      }
+      // Defense-in-depth for `/h/<id>/code/*`: must hold a real Hub browser
+      // cookie session and never an MCP principal.
+      if (target.kind === 'code-proxy' && (!request.hubSession || request.hubMcpPrincipal)) {
+        return void reply
+          .code(401)
+          .send({ error: { code: 'unauthorized', message: 'Authentication required.' } });
       }
       const resolved = registry.resolve(target.hostId);
       if (resolved === null) {
@@ -523,6 +600,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
         // there is the backend's own path unchanged — which is right: that is
         // exactly how the unmodified single-host bundle addresses it.
         basePath: target.hostId === null ? '' : `/h/${target.hostId}`,
+        ...(target.kind === 'code-proxy' ? { codeServer: true } : {}),
         ...(setCookieHeader === undefined ? {} : { setCookieHeader }),
       });
     };
@@ -543,16 +621,32 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
    * splice must happen below Fastify: there is no `@fastify/websocket` here
    * and deliberately no WebSocket library at all. See `proxy/ws.ts`.
    */
-  app.server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+  const onHubUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    // Node's `http.Server` removes its default socket `'error'` listener when
+    // emitting `'upgrade'`. Attach a defensive handler before ANY validation or
+    // refusal write so a client TCP reset (`ECONNRESET`/`EPIPE`) can never
+    // become an uncaught exception.
+    const onPreSpliceError = (): void => {
+      socket.destroy();
+    };
+    socket.on('error', onPreSpliceError);
+
     const target = resolveProxyTarget(request.url ?? '/');
-    if (target.kind !== 'proxy') {
+    if (target.kind !== 'proxy' && target.kind !== 'code-proxy') {
       return refuseUpgrade(socket, 404, 'Not Found');
+    }
+    if (target.kind === 'code-proxy') {
+      const presentedBearer = bearerTokenFrom(request.headers.authorization);
+      if (presentedBearer?.startsWith(HUB_MCP_TOKEN_SCHEME_PREFIX)) {
+        return refuseUpgrade(socket, 401, 'Unauthorized');
+      }
     }
     // The same gate the HTTP path runs, called rather than re-derived. An
     // upgrade carries a cookie like any other request, so there is no reason
     // for it to be checked differently — and every reason for it not to be.
     const cookies = app.parseCookie(request.headers.cookie ?? '');
-    if (!auth.validateSession(cookies[HUB_AUTH_COOKIE_NAME], undefined, { slide: false })) {
+    const session = auth.validateSession(cookies[HUB_AUTH_COOKIE_NAME], undefined, { slide: false });
+    if (!session) {
       return refuseUpgrade(socket, 401, 'Unauthorized');
     }
     if (!isOriginAllowed(request.headers.origin, config.allowedOrigins, request.headers.host)) {
@@ -567,12 +661,19 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       credential: resolved.credential,
       upstreamPath: target.upstreamPath,
       hostId: resolved.row.id,
-      clientIp: request.socket.remoteAddress,
-      clientProto: 'http',
+      ...(target.kind === 'code-proxy'
+        ? { sessionId: session.id, sessionIdPrefix: sessionIdPrefix(session.id) }
+        : {}),
+      clientIp: resolveClientIp(request, config.trustProxy),
+      clientProto: resolveClientProto(request, config.trustProxy),
       sockets,
       log: app.log,
     });
-  });
+    // `spliceWebSocket` attaches its own `clientSocket` `'error'` listener
+    // synchronously at entry, so detaching `onPreSpliceError` leaves zero gap.
+    socket.off('error', onPreSpliceError);
+  };
+  app.server.on('upgrade', onHubUpgrade);
 
   // ---- Static frontend ------------------------------------------------------
   // The same bundle the backend serves, served the same way — including the
@@ -626,11 +727,14 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   // `preClose` hooks fix, and more exposed here, since a live proxied
   // connection is the Hub's normal steady state rather than an edge case.
   app.addHook('preClose', async () => {
+    stopSessionExpirySweep();
+    app.server.removeListener('upgrade', onHubUpgrade);
     sockets.closeAll();
     await mcpServer.closeAll();
   });
 
   app.addHook('onClose', async () => {
+    stopSessionExpirySweep();
     health.stop();
     pushRelay.stop();
     await discovery.stop();

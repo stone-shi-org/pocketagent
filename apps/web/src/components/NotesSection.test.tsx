@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { NoteVaultInfo } from '@pocketagent/protocol';
-import { hostEndpoint } from '../api/host.js';
+import { DEFAULT_HOST, hostEndpoint } from '../api/host.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { NotesSection } from './NotesSection.js';
+import { codeServerLink } from './ProjectList.js';
 
 function makeVault(overrides?: Partial<NoteVaultInfo>): NoteVaultInfo {
   return {
@@ -61,5 +63,23 @@ describe('NotesSection (PA-219)', () => {
     expect(html).toContain('aria-label="More actions in Personal Notes"');
     expect(html).toContain('class="vault-sidebar-seg-label">Files</span>');
     expect(html).toContain('class="vault-sidebar-seg-label">Tags</span>');
+  });
+
+  it('resolves /code/ links to /h/<hubHostId>/code/ on Hub default and named hosts while preserving standalone /code/ (PA-238)', () => {
+    const vault = makeVault();
+    expect(codeServerLink('/code/', vault.path, DEFAULT_HOST)).toBe(
+      '/code/?folder=%2Fdata%2Fvaults%2Fpersonal',
+    );
+    expect(codeServerLink('/code/', vault.path, DEFAULT_HOST, 'alpha')).toBe(
+      '/h/alpha/code/?folder=%2Fdata%2Fvaults%2Fpersonal',
+    );
+    expect(codeServerLink('/code/', vault.path, hostEndpoint('beta', '/h/beta'), 'beta')).toBe(
+      '/h/beta/code/?folder=%2Fdata%2Fvaults%2Fpersonal',
+    );
+    // Verify NotesSection threads `useHubHostId()` into `codeServerLink` (the link
+    // lives inside the vault overflow menu, which mounts on click in the browser).
+    const source = readFileSync(new URL('./NotesSection.tsx', import.meta.url), 'utf8');
+    expect(source).toContain('useHubHostId()');
+    expect(source).toContain('codeServerLink(codeServerBaseUrl, vault.path, endpoint, hubHostId)');
   });
 });

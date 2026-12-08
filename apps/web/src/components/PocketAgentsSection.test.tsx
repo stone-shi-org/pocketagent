@@ -212,23 +212,37 @@ describe('PocketAgentsSection (PA-106)', () => {
     expect(htmlWithCodeServer).toContain('aria-label="Open Agent Alpha in code-server"');
     expect(htmlWithCodeServer).toContain('href="https://code.example.com/?folder=%2Fpath%2Falpha"');
 
-    // PA-228: built-in SSO proxy `/code/` links work on the default host and
-    // carry the HostEndpoint prefix when rendered for a host-prefixed endpoint.
+    // PA-228 / PA-238: built-in SSO proxy `/code/` links work standalone, carry
+    // the HostEndpoint prefix for named hosts, and resolve to `/h/<hubHostId>/code/`
+    // for the Hub's default host too (whose `endpoint.basePath` is `''`).
     expect(codeServerLink('/code/', '/data/repos/app', DEFAULT_HOST)).toBe(
       '/code/?folder=%2Fdata%2Frepos%2Fapp',
     );
     expect(codeServerLink('/code', '/data/repos/app', DEFAULT_HOST)).toBe(
       '/code/?folder=%2Fdata%2Frepos%2Fapp',
     );
+    expect(codeServerLink('/code/', '/data/repos/app', DEFAULT_HOST, 'alpha')).toBe(
+      '/h/alpha/code/?folder=%2Fdata%2Frepos%2Fapp',
+    );
+    expect(codeServerLink('/code', '/data/repos/app', DEFAULT_HOST, 'alpha')).toBe(
+      '/h/alpha/code/?folder=%2Fdata%2Frepos%2Fapp',
+    );
+    expect(
+      codeServerLink('/code/', '/data/repos/app', hostEndpoint('dev01', '/h/dev01'), 'dev01'),
+    ).toBe('/h/dev01/code/?folder=%2Fdata%2Frepos%2Fapp');
     expect(
       codeServerLink('/code/', '/data/repos/app', hostEndpoint('dev01', '/h/dev01')),
     ).toBe('/h/dev01/code/?folder=%2Fdata%2Frepos%2Fapp');
     expect(
-      codeServerLink('https://code.example.com', '/data/repos/app', hostEndpoint('dev01', '/h/dev01')),
+      codeServerLink('https://code.example.com', '/data/repos/app', DEFAULT_HOST, 'alpha'),
+    ).toBe('https://code.example.com/?folder=%2Fdata%2Frepos%2Fapp');
+    expect(
+      codeServerLink('https://code.example.com', '/data/repos/app', hostEndpoint('dev01', '/h/dev01'), 'dev01'),
     ).toBe('https://code.example.com/?folder=%2Fdata%2Frepos%2Fapp');
 
+    // Named host behind Hub
     const htmlProxied = renderToStaticMarkup(
-      <HostProvider endpoint={hostEndpoint('dev01', '/h/dev01')}>
+      <HostProvider endpoint={hostEndpoint('dev01', '/h/dev01')} hubHostId="dev01">
         <PocketAgentsSection
           workspaces={workspaces}
           chats={[]}
@@ -240,6 +254,21 @@ describe('PocketAgentsSection (PA-106)', () => {
       </HostProvider>,
     );
     expect(htmlProxied).toContain('href="/h/dev01/code/?folder=%2Fpath%2Falpha"');
+
+    // Default host behind Hub (`endpoint = DEFAULT_HOST`, `hubHostId = 'alpha'`)
+    const htmlHubDefault = renderToStaticMarkup(
+      <HostProvider endpoint={DEFAULT_HOST} hubHostId="alpha">
+        <PocketAgentsSection
+          workspaces={workspaces}
+          chats={[]}
+          refresh={async () => {}}
+          onOpenChat={() => {}}
+          onApiError={() => {}}
+          codeServerBaseUrl="/code/"
+        />
+      </HostProvider>,
+    );
+    expect(htmlHubDefault).toContain('href="/h/alpha/code/?folder=%2Fpath%2Falpha"');
   });
 
   it('renders document workspaces group with attached chats nested underneath and does not duplicate them under Pocket Agents (PA-142, PA-166)', () => {

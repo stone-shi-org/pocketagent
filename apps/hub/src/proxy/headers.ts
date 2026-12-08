@@ -104,7 +104,7 @@ export function upstreamHeaders(
  */
 export function downstreamHeaders(
   incoming: IncomingHttpHeaders,
-  options: { readonly baseUrl: string; readonly basePath: string },
+  options: { readonly baseUrl: string; readonly basePath: string; readonly codeServer?: boolean },
 ): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
   for (const [name, value] of Object.entries(incoming)) {
@@ -112,7 +112,10 @@ export function downstreamHeaders(
     const lower = name.toLowerCase();
     if (HOP_BY_HOP.has(lower) || STRIP_DOWNSTREAM.has(lower)) continue;
     if (lower === 'location') {
-      out[name] = rewriteLocation(Array.isArray(value) ? (value[0] ?? '') : value, options);
+      const raw = Array.isArray(value) ? (value[0] ?? '') : value;
+      out[name] = options.codeServer
+        ? rewriteCodeServerProxyLocation(raw, options)
+        : rewriteLocation(raw, options);
       continue;
     }
     out[name] = value;
@@ -135,4 +138,68 @@ function rewriteLocation(
   } catch {
     return location;
   }
+}
+
+/**
+ * PA-238: keep redirects emitted by a backend's `/code/*` proxy (or by
+ * code-server behind it) inside `/h/<hostId>/code/` without disturbing relative
+ * paths (`./...`), already-prefixed `/h/<hostId>/code...` paths, protocol-
+ * relative URLs (`//...`), or genuine off-site redirects (`https://...`).
+ */
+export function rewriteCodeServerProxyLocation(
+  location: string,
+  options: { readonly baseUrl: string; readonly basePath: string },
+): string {
+  // Protocol-relative (`//example.com/...`) is off-site; leave untouched.
+  if (location.startsWith('//')) return location;
+
+  const codeMount = `${options.basePath}/code`;
+
+  if (location.startsWith('/')) {
+    if (
+      location === codeMount ||
+      location.startsWith(`${codeMount}/`) ||
+      location.startsWith(`${codeMount}?`)
+    ) {
+      return location;
+    }
+    if (
+      location === '/code' ||
+      location.startsWith('/code/') ||
+      location.startsWith('/code?')
+    ) {
+      return `${options.basePath}${location}`;
+    }
+    return `${codeMount}${location}`;
+  }
+
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(location)) {
+    try {
+      const target = new URL(location);
+      const backend = new URL(options.baseUrl);
+      // Match by host for http(s) rather than strict origin: when the Hub sits
+      // behind HTTPS and reaches the backend over HTTP, code-server may observe
+      // `X-Forwarded-Proto: https` and emit `https://<backend-host>/...`.
+      if (
+        (target.protocol !== 'http:' && target.protocol !== 'https:') ||
+        target.host !== backend.host
+      ) {
+        return location;
+      }
+      if (
+        target.pathname === codeMount ||
+        target.pathname.startsWith(`${codeMount}/`)
+      ) {
+        return `${target.pathname}${target.search}${target.hash}`;
+      }
+      if (target.pathname === '/code' || target.pathname.startsWith('/code/')) {
+        return `${options.basePath}${target.pathname}${target.search}${target.hash}`;
+      }
+      return `${codeMount}${target.pathname}${target.search}${target.hash}`;
+    } catch {
+      return location;
+    }
+  }
+
+  return location;
 }

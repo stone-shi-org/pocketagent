@@ -329,15 +329,19 @@ describe('code-server auth gate, SPA boundary, and bearer refusal (PA-228)', () 
       await expect(onceWs(sock, 'open')).rejects.toThrow(/401/);
     }
 
-    // 5. Mint every bearer credential class and assert EVERY ONE is refused on HTTP & WS under /code/.
-    const hubMinted = context.hubCredentials.mint('Test Hub');
+    // 5. Mint every non-Hub bearer credential class (plus a revoked & forged `pah_`)
+    //    and assert EVERY ONE is refused on HTTP & WS under /code/.
+    //    (A valid bound `pah_` Hub credential IS accepted since PA-238 — tested below.)
+    const revokedHubMinted = context.hubCredentials.mint('Revoked Hub');
+    context.hubCredentials.revoke(revokedHubMinted.id);
     const pamMinted = context.mcpTokens.mint('Test MCP', ['read', 'sessions', 'planner']);
     const notesMinted = context.notesMcpAttach.issue('sess-notes', 'Vault');
     const paxMinted = context.pageWatchTokens.mint('Test Ext');
     const phmToken = 'phm_fake-hub-mcp-token-for-code-server-test';
 
     const bearerCases = [
-      { name: 'hub credential (pah_)', token: hubMinted.token },
+      { name: 'revoked hub credential (pah_)', token: revokedHubMinted.token },
+      { name: 'forged hub credential (pah_)', token: 'pah_not-a-valid-hub-credential' },
       { name: 'MCP client token (pam_)', token: pamMinted.token },
       { name: 'Hub MCP token (phm_)', token: phmToken },
       { name: 'Notes MCP token (pan_)', token: notesMinted.token },
@@ -1031,5 +1035,142 @@ describe('code-server upgrade reset safety and expiry teardown (PA-228 rework)',
     // Confirm Session B is purged and rejected on subsequent HTTP requests.
     const afterCap = await fetch(`${baseUrl}/code/`, { headers: { cookie: sessB.cookie } });
     expect(afterCap.status).toBe(401);
+  });
+});
+
+describe('Hub-proxied /code/ access via bound pah_ credential (PA-238)', () => {
+  let fake: FakeCodeServer | null = null;
+  let t: TestApp | null = null;
+
+  afterEach(async () => {
+    if (t) await t.cleanup();
+    t = null;
+    if (fake) await fake.close();
+    fake = null;
+  });
+
+  it('accepts a valid bound pah_ credential on HTTP & WS, strips pah_ upstream, enforces Origin, propagates forwarding headers, preserves Hub Location redirects, and tears down WS on revoke', async () => {
+    fake = await startFakeCodeServer('unix');
+    t = await createTestApp({
+      POCKETAGENT_CODE_SERVER_SOCKET: fake.targetEnv,
+      POCKETAGENT_TRUST_PROXY: 'false',
+    });
+    await t.app.listen({ port: 0, host: '127.0.0.1' });
+    const baseUrl = `http://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
+
+    const hubCred = t.context.hubCredentials.mint('Bound Hub');
+    const localSession = await loginCookie(baseUrl);
+
+    // 1. Bare `/code?folder=...` normalizes to `/code/?folder=...`.
+    const bareRes = await fetch(`${baseUrl}/code?folder=%2Frepo`, {
+      headers: { authorization: `Bearer ${hubCred.token}` },
+      redirect: 'manual',
+    });
+    expect(bareRes.status).toBe(302);
+    expect(bareRes.headers.get('location')).toBe('/code/?folder=%2Frepo');
+    expect(bareRes.headers.get('set-cookie')).toBeNull();
+
+    // 2. Proxied GET with trusted Hub X-Forwarded-Proto/For (even when backend
+    //    has trustProxy=false), ensuring `pah_` NEVER reaches code-server.
+    const getRes = await fetch(`${baseUrl}/code/?folder=%2Frepo`, {
+      headers: {
+        authorization: `Bearer ${hubCred.token}`,
+        'x-forwarded-proto': 'https',
+        'x-forwarded-for': '203.0.113.42',
+      },
+    });
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get('set-cookie')).toBeNull();
+    const firstReq = fake.requests[0]!;
+    expect(firstReq.url).toBe('/?folder=%2Frepo');
+    expect(firstReq.headers.authorization).toBeUndefined();
+    expect(firstReq.headers.cookie).toBeUndefined();
+    expect(firstReq.headers['x-forwarded-proto']).toBe('https');
+    expect(firstReq.headers['x-forwarded-for']).toBe('203.0.113.42');
+
+    // 3. Location redirect from code-server configured with `--abs-proxy-base-path /h/<id>/code`
+    //    is preserved without double-prefixing `/code/h/...` when arriving via Hub.
+    fake.respondWith((_req, res) => {
+      res.writeHead(302, { location: '/h/dev01/code/absproxy/3000/' });
+      res.end();
+    });
+    const hubLocRes = await fetch(`${baseUrl}/code/redir`, {
+      headers: { authorization: `Bearer ${hubCred.token}` },
+      redirect: 'manual',
+    });
+    expect(hubLocRes.status).toBe(302);
+    expect(hubLocRes.headers.get('location')).toBe('/h/dev01/code/absproxy/3000/');
+
+    // 4. Origin check still blocks cross-site browser requests even with pah_.
+    const badPost = await fetch(`${baseUrl}/code/api/test`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${hubCred.token}`,
+        origin: 'https://evil.example',
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    });
+    expect(badPost.status).toBe(403);
+
+    const badWs = new WebSocket(`${baseUrl.replace('http://', 'ws://')}/code/ws`, {
+      headers: {
+        authorization: `Bearer ${hubCred.token}`,
+        origin: 'https://evil.example',
+      },
+    });
+    await expect(onceWs(badWs, 'open')).rejects.toThrow(/403/);
+
+    // 5. Open a Hub-authenticated `/code/ws` (no Origin, as Hub sends) alongside
+    //    a local browser cookie `/code/ws`.
+    const hubWs = new WebSocket(`${baseUrl.replace('http://', 'ws://')}/code/ws?t=1`, {
+      headers: {
+        authorization: `Bearer ${hubCred.token}`,
+        'x-forwarded-proto': 'https',
+        'x-forwarded-for': '203.0.113.42',
+      },
+    });
+    await onceWs(hubWs, 'open');
+    hubWs.send('via-hub');
+    expect((await onceWs<Buffer>(hubWs, 'message')).toString()).toBe('via-hub');
+    const hubWsReq = fake.wsConnections[0]!;
+    expect(hubWsReq.headers.authorization).toBeUndefined();
+    expect(hubWsReq.headers.cookie).toBeUndefined();
+    expect(hubWsReq.headers['x-forwarded-proto']).toBe('https');
+
+    const localWs = new WebSocket(`${baseUrl.replace('http://', 'ws://')}/code/ws?t=2`, {
+      headers: { cookie: localSession.cookie, origin: baseUrl },
+    });
+    await onceWs(localWs, 'open');
+
+    // 6. Revoking the Hub credential via `DELETE /api/auth/hubs/:id` immediately
+    //    tears down the Hub-proxied code-server WS without disturbing localWs.
+    const hubWsClosed = new Promise<void>((resolve) => hubWs.once('close', () => resolve()));
+    const revokeRes = await fetch(`${baseUrl}/api/auth/hubs/${hubCred.id}`, {
+      method: 'DELETE',
+      headers: { cookie: localSession.cookie, origin: baseUrl },
+    });
+    expect(revokeRes.status).toBe(200);
+    await hubWsClosed;
+    await waitFor(() => t!.context.codeServerSockets.countFor(`hub:${hubCred.id}`) === 0);
+
+    // Local browser cookie session's WS is completely undisturbed.
+    localWs.send('local-still-open');
+    expect((await onceWs<Buffer>(localWs, 'message')).toString()).toBe('local-still-open');
+    localWs.close();
+
+    // Subsequent HTTP & WS calls with the revoked pah_ return 401 without dialing code-server.
+    const reqCountBefore = fake.requests.length;
+    const wsCountBefore = fake.wsConnections.length;
+    const afterRevokeHttp = await fetch(`${baseUrl}/code/`, {
+      headers: { authorization: `Bearer ${hubCred.token}` },
+    });
+    expect(afterRevokeHttp.status).toBe(401);
+    const afterRevokeWs = new WebSocket(`${baseUrl.replace('http://', 'ws://')}/code/ws`, {
+      headers: { authorization: `Bearer ${hubCred.token}` },
+    });
+    await expect(onceWs(afterRevokeWs, 'open')).rejects.toThrow(/401/);
+    expect(fake.requests.length).toBe(reqCountBefore);
+    expect(fake.wsConnections.length).toBe(wsCountBefore);
   });
 });

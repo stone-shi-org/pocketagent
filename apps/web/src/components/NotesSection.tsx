@@ -12,7 +12,7 @@ import {
   type PlannerWorkspace,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
-import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import type { HostRecord } from '../hosts/host-status.js';
 import {
   loadCollapsedVaults,
@@ -103,6 +103,7 @@ export function NotesSection({
 }: Props): JSX.Element | null {
   const api = useHostApi();
   const endpoint = useHostEndpoint();
+  const hubHostId = useHubHostId();
   const hostId = endpoint.id;
 
   const [collapsed, setCollapsed] = useState(() => loadNotesCollapsed(hostId));
@@ -564,7 +565,7 @@ export function NotesSection({
           const vaultCollapsed = collapsedVaults.has(vault.id);
           const codeServerHref =
             codeServerBaseUrl && vault.path
-              ? codeServerLink(codeServerBaseUrl, vault.path, endpoint)
+              ? codeServerLink(codeServerBaseUrl, vault.path, endpoint, hubHostId)
               : null;
 
           return (

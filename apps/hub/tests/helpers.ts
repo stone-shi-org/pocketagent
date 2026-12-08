@@ -73,6 +73,7 @@ export async function createTestHub(
     deviceAuthPollIntervalMs?: number;
     authClock?: () => number;
     sessionTouchIntervalMs?: number;
+    sessionExpirySweepIntervalMs?: number;
     loggerStream?: NodeJS.WritableStream;
   } = {},
 ): Promise<TestHub> {
@@ -103,6 +104,9 @@ export async function createTestHub(
     ...(options.sessionTouchIntervalMs === undefined
       ? {}
       : { sessionTouchIntervalMs: options.sessionTouchIntervalMs }),
+    ...(options.sessionExpirySweepIntervalMs === undefined
+      ? {}
+      : { sessionExpirySweepIntervalMs: options.sessionExpirySweepIntervalMs }),
     ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}),
     serveStatic: false,
     // Off by default: a suite that wants health behaviour starts it itself,

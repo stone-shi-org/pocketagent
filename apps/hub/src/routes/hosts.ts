@@ -96,7 +96,13 @@ export const hubHostRoutes: FastifyPluginAsync = async (app) => {
     // removing one does: the registry row is re-read per HTTP request, but a
     // spliced socket outlives the request that created it.
     // PA-134: a new address may be a different server; re-probe its MCP era.
-    if (parsed.data.baseUrl !== undefined) app.hub.backendMcp.forget(request.params.id);
+    if (parsed.data.baseUrl !== undefined) {
+      app.hub.backendMcp.forget(request.params.id);
+      const closed = sockets.closeHost(request.params.id);
+      if (closed > 0) {
+        request.log.info({ hostId: request.params.id, closed }, 'closed sockets for retargeted host');
+      }
+    }
     if (parsed.data.enabled === false) {
       const closed = sockets.closeHost(request.params.id);
       if (closed > 0) {
