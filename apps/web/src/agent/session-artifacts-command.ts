@@ -12,6 +12,7 @@ export const SESSION_ARTIFACT_SLASH_COMMAND: SlashCommandInfo = {
   description: 'Open session artifacts (plans, rendered images, files)',
   argumentHint: '[name]',
   aliases: ['artifacts'],
+  source: 'pocketagent',
 };
 
 const ARTIFACT_COMMAND_RE = /^\/artifacts?(?:\s+([\s\S]*))?$/i;
@@ -56,6 +57,7 @@ export function mergeSessionArtifactCommand(
           aliases: c.aliases.includes('artifacts') || c.name.toLowerCase() === 'artifacts'
             ? c.aliases
             : [...c.aliases, 'artifacts'],
+          source: 'pocketagent',
         }
       : c,
   );

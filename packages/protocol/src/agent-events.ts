@@ -273,6 +273,27 @@ export const UserPromptEvent = z.object({
 });
 
 /**
+ * Origin of a slash command, used by the `/` picker to group built-ins first
+ * and show a source label per row (PA-230).
+ */
+export const SlashCommandSource = z.enum([
+  'builtin',
+  'pocketagent',
+  'custom',
+  'skill',
+  'plugin',
+  'mcp',
+]);
+export type SlashCommandSource = z.infer<typeof SlashCommandSource>;
+
+/**
+ * Whether a slash command can run in the current structured session or only in
+ * the terminal transport (PA-230). Omitted means `'available'`.
+ */
+export const SlashCommandAvailability = z.enum(['available', 'terminal-only']);
+export type SlashCommandAvailability = z.infer<typeof SlashCommandAvailability>;
+
+/**
  * One slash command an agent currently supports, as the Claude Agent SDK's own
  * `SlashCommand` type shapes it (built-ins, `.claude/commands/`, skills,
  * plugin commands) — mirrored rather than invented so a picker can show
@@ -285,6 +306,12 @@ export const SlashCommandInfo = z.object({
   argumentHint: z.string(),
   /** Other names that resolve to this same command (e.g. `/cost` for `/usage`). */
   aliases: z.array(z.string()),
+  /** Where the command comes from, filled by each normalizer (PA-230). */
+  source: SlashCommandSource.optional(),
+  /** Whether the command can run here or only in the terminal transport (PA-230). */
+  availability: SlashCommandAvailability.optional(),
+  /** Optional explanation shown beside greyed-out `'terminal-only'` entries (PA-230). */
+  availabilityReason: z.string().optional(),
 });
 export type SlashCommandInfo = z.infer<typeof SlashCommandInfo>;
 

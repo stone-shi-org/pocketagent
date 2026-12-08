@@ -358,7 +358,7 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   private async fetchInitialCommands(): Promise<void> {
     const res = await this.sendCommand('get_commands');
     if (!res.success || !isRecord(res.data)) return;
-    this.emitEvent({ kind: 'commands_available', commands: normalizeSlashCommands(res.data.commands) });
+    this.emitEvent({ kind: 'commands_available', commands: normalizeSlashCommands(res.data.commands, 'pi') });
   }
 
   /** Fetch the model catalog for the picker, via pi's own `get_available_models` RPC (docs/rpc.md). Best-effort, same discipline as `fetchInitialCommands`. */

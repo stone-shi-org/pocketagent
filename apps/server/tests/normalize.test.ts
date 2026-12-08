@@ -75,8 +75,8 @@ describe('normalizeSdkMessage: system', () => {
       {
         kind: 'commands_available',
         commands: [
-          { name: 'usage', description: 'Show usage', argumentHint: '', aliases: ['cost', 'stats'] },
-          { name: 'compact', description: 'Compact context', argumentHint: '<focus>', aliases: [] },
+          { name: 'usage', description: 'Show usage', argumentHint: '', aliases: ['cost', 'stats'], source: 'builtin' },
+          { name: 'compact', description: 'Compact context', argumentHint: '<focus>', aliases: [], source: 'builtin' },
         ],
       },
     ]);
@@ -89,7 +89,7 @@ describe('normalizeSdkMessage: system', () => {
       commands: [{ description: 'no name field' }, 'not an object', { name: 'ok' }],
     });
     expect(events).toEqual([
-      { kind: 'commands_available', commands: [{ name: 'ok', description: '', argumentHint: '', aliases: [] }] },
+      { kind: 'commands_available', commands: [{ name: 'ok', description: '', argumentHint: '', aliases: [], source: 'skill' }] },
     ]);
   });
 
@@ -150,6 +150,85 @@ describe('normalizeSlashCommands', () => {
   it('returns [] for a non-array input', () => {
     expect(normalizeSlashCommands(undefined)).toEqual([]);
     expect(normalizeSlashCommands('nope')).toEqual([]);
+  });
+
+  it('classifies Claude commands by built-in name, plugin: prefix, and (MCP) marker (PA-230)', () => {
+    const result = normalizeSlashCommands(
+      [
+        { name: 'deep-research', description: 'Run a research report' },
+        { name: 'claude-api', description: 'Build apps with the Claude API' },
+        { name: 'ui-ux-pro-max:design', description: 'Design review' },
+        { name: 'jira:search (MCP)', description: 'Search Jira issues' },
+        { name: 'mcp__linear__list', description: 'List Linear issues' },
+        { name: 'clear', description: 'Clear conversation' },
+        { name: 'compact', description: 'Compact conversation', argumentHint: '<focus>' },
+        { name: 'model', description: 'Switch model' },
+      ],
+      'claude',
+    );
+    expect(result.map((c) => [c.name, c.source])).toEqual([
+      ['deep-research', 'skill'],
+      ['claude-api', 'skill'],
+      ['ui-ux-pro-max:design', 'plugin'],
+      ['jira:search (MCP)', 'mcp'],
+      ['mcp__linear__list', 'mcp'],
+      ['clear', 'builtin'],
+      ['compact', 'builtin'],
+      ['model', 'builtin'],
+    ]);
+  });
+
+  it('maps pi command sources by origin (extension -> plugin, skill -> skill, prompt -> custom)', () => {
+    const result = normalizeSlashCommands(
+      [
+        { name: 'session-name', description: 'Set session name', source: 'extension' },
+        { name: 'skill:brave-search', description: 'Web search', source: 'skill' },
+        { name: 'review-pr', description: 'Review PR', source: 'prompt' },
+        { name: 'custom-cmd', description: 'Fallback custom' },
+      ],
+      'pi',
+    );
+    expect(result.map((c) => [c.name, c.source])).toEqual([
+      ['session-name', 'plugin'],
+      ['skill:brave-search', 'skill'],
+      ['review-pr', 'custom'],
+      ['custom-cmd', 'custom'],
+    ]);
+  });
+
+  it('preserves valid availability and availabilityReason fields while ignoring invalid values', () => {
+    const result = normalizeSlashCommands([
+      {
+        name: 'permissions',
+        description: 'Manage permissions',
+        source: 'builtin',
+        availability: 'terminal-only',
+        availabilityReason: 'Needs interactive TUI',
+      },
+      {
+        name: 'clear',
+        description: 'Clear chat',
+        availability: 'bogus',
+        availabilityReason: '   ',
+      },
+    ]);
+    expect(result).toEqual([
+      {
+        name: 'permissions',
+        description: 'Manage permissions',
+        argumentHint: '',
+        aliases: [],
+        source: 'builtin',
+        availability: 'terminal-only',
+        availabilityReason: 'Needs interactive TUI',
+      },
+      {
+        name: 'clear',
+        description: 'Clear chat',
+        argumentHint: '',
+        aliases: [],
+      },
+    ]);
   });
 });
 
@@ -794,8 +873,8 @@ describe('normalizeAgyAcpUpdate', () => {
       {
         kind: 'commands_available',
         commands: [
-          { name: 'goal', description: 'Run until finished', argumentHint: '', aliases: [] },
-          { name: 'plan', description: 'Plan first', argumentHint: '', aliases: [] },
+          { name: 'goal', description: 'Run until finished', argumentHint: '', aliases: [], source: 'builtin' },
+          { name: 'plan', description: 'Plan first', argumentHint: '', aliases: [], source: 'builtin' },
         ],
       },
     ]);
@@ -1367,19 +1446,23 @@ describe('normalizeOpencodeCommands', () => {
       { name: 'review', description: 'review changes', source: 'command', template: 'also long...', hints: ['$ARGUMENTS'] },
     ]);
     expect(commands).toEqual([
-      { name: 'init', description: 'guided AGENTS.md setup', argumentHint: '', aliases: [] },
-      { name: 'review', description: 'review changes', argumentHint: '', aliases: [] },
+      { name: 'init', description: 'guided AGENTS.md setup', argumentHint: '', aliases: [], source: 'custom' },
+      { name: 'review', description: 'review changes', argumentHint: '', aliases: [], source: 'custom' },
     ]);
   });
 
-  it('unwraps v2 { data: [...] } envelope', () => {
+  it('unwraps v2 { data: [...] } envelope and preserves explicit mcp/skill sources', () => {
     const commands = normalizeOpencodeCommands({
       data: [
         { name: 'init', description: 'guided AGENTS.md setup' },
+        { name: 'docs', description: 'Fetch docs', source: 'mcp' },
+        { name: 'lint-fix', description: 'Run lint skill', source: 'skill' },
       ],
     });
     expect(commands).toEqual([
-      { name: 'init', description: 'guided AGENTS.md setup', argumentHint: '', aliases: [] },
+      { name: 'init', description: 'guided AGENTS.md setup', argumentHint: '', aliases: [], source: 'custom' },
+      { name: 'docs', description: 'Fetch docs', argumentHint: '', aliases: [], source: 'mcp' },
+      { name: 'lint-fix', description: 'Run lint skill', argumentHint: '', aliases: [], source: 'skill' },
     ]);
   });
 

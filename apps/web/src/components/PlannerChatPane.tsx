@@ -85,12 +85,14 @@ const PLANNER_SLASH_COMMANDS: SlashCommandInfo[] = [
     description: 'Clear the conversation history',
     argumentHint: '',
     aliases: ['reset'],
+    source: 'pocketagent',
   },
   {
     name: 'context',
     description: 'Preview context window and memory candidates',
     argumentHint: '',
     aliases: [],
+    source: 'pocketagent',
   },
   {
     // PA-121: summarize the history now rather than when the context fills.
@@ -98,18 +100,21 @@ const PLANNER_SLASH_COMMANDS: SlashCommandInfo[] = [
     description: 'Summarize the conversation so far to free up context',
     argumentHint: '[what to focus on]',
     aliases: [],
+    source: 'pocketagent',
   },
   {
     name: 'mcp',
     description: 'List available MCP servers and tools',
     argumentHint: '',
     aliases: [],
+    source: 'pocketagent',
   },
   {
     name: 'add',
     description: 'Add photo or file from this device',
     argumentHint: '<file/photo>',
     aliases: ['attach', 'photo', 'file'],
+    source: 'pocketagent',
   },
 ];
 

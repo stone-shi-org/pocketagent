@@ -4,7 +4,9 @@ import {
   type AgentEvent,
   type AgentModeInfo,
   type ModelInfo,
+  type SlashCommandAvailability,
   type SlashCommandInfo,
+  type SlashCommandSource,
 } from '@pocketagent/protocol';
 
 
@@ -174,7 +176,7 @@ function normalizeSystem(message: Record<string, unknown>): AgentEvent[] {
   // `StructuredSession`'s initial `supportedCommands()` call uses the same
   // shape via `normalizeSlashCommands` below, so both paths land on one event.
   if (subtype === 'commands_changed') {
-    return [{ kind: 'commands_available', commands: normalizeSlashCommands(message.commands) }];
+    return [{ kind: 'commands_available', commands: normalizeSlashCommands(message.commands, 'claude') }];
   }
 
   // Output from a command that resolved locally, without a model turn (e.g.
@@ -191,25 +193,195 @@ function normalizeSystem(message: Record<string, unknown>): AgentEvent[] {
   return [];
 }
 
+export type SlashCommandOrigin = 'claude' | 'agy' | 'pi';
+
+/**
+ * Known Claude Code built-in slash commands.
+ *
+ * The Claude Agent SDK's `SlashCommand` payload carries only `{ name,
+ * description, argumentHint, aliases? }` — no `source` field — and returns
+ * skills ahead of built-ins. Classifying built-ins explicitly here lets the
+ * picker surface `/clear`, `/compact`, `/model`, etc. ahead of skills and
+ * plugin commands (PA-230).
+ */
+const CLAUDE_BUILTIN_COMMANDS = new Set([
+  'access',
+  'add-dir',
+  'advisor',
+  'agents',
+  'artifacts',
+  'bashes',
+  'btw',
+  'bug',
+  'chrome',
+  'clear',
+  'color',
+  'compact',
+  'config',
+  'context',
+  'copy',
+  'cost',
+  'desktop',
+  'diff',
+  'doctor',
+  'effort',
+  'exit',
+  'export',
+  'extra-usage',
+  'fast',
+  'feedback',
+  'files',
+  'fork',
+  'heapdump',
+  'help',
+  'hooks',
+  'ide',
+  'init',
+  'insights',
+  'install-github-app',
+  'install-slack-app',
+  'keybindings',
+  'login',
+  'logout',
+  'loop',
+  'mcp',
+  'memory',
+  'mobile',
+  'model',
+  'output-style',
+  'passes',
+  'permissions',
+  'plan',
+  'plugin',
+  'plugins',
+  'pr-comments',
+  'privacy-settings',
+  'quit',
+  'rate-limit-options',
+  'release-notes',
+  'reload-plugins',
+  'remote-control',
+  'rename',
+  'reset',
+  'resume',
+  'review',
+  'rewind',
+  'sandbox',
+  'schedule',
+  'security-review',
+  'session',
+  'skills',
+  'stats',
+  'status',
+  'statusline',
+  'stickers',
+  'summary',
+  'tasks',
+  'terminal-setup',
+  'theme',
+  'thinking',
+  'todos',
+  'ultraplan',
+  'upgrade',
+  'usage',
+  'vim',
+  'voice',
+  'web',
+  'worktree',
+]);
+
+function normalizeRawCommandSource(value: unknown): SlashCommandSource | undefined {
+  const raw = str(value)?.trim().toLowerCase();
+  if (!raw) return undefined;
+  switch (raw) {
+    case 'builtin':
+    case 'built-in':
+      return 'builtin';
+    case 'pocketagent':
+      return 'pocketagent';
+    case 'custom':
+    case 'command':
+    case 'prompt':
+    case 'template':
+    case 'project':
+    case 'user':
+      return 'custom';
+    case 'skill':
+      return 'skill';
+    case 'plugin':
+    case 'extension':
+      return 'plugin';
+    case 'mcp':
+      return 'mcp';
+    default:
+      return undefined;
+  }
+}
+
+function classifyClaudeSlashCommandSource(name: string, description: string): SlashCommandSource {
+  // Check MCP before plugin: MCP prompt names can also carry a `server:` colon
+  // alongside the trailing ` (MCP)` marker.
+  if (/\(MCP\)\s*$/i.test(name) || name.includes(' (MCP)') || name.startsWith('mcp__') || /\(MCP\)\s*$/i.test(description)) {
+    return 'mcp';
+  }
+  if (name.includes(':')) {
+    return 'plugin';
+  }
+  if (CLAUDE_BUILTIN_COMMANDS.has(name.toLowerCase())) {
+    return 'builtin';
+  }
+  return 'skill';
+}
+
+function inferSlashCommandSource(
+  rawSource: unknown,
+  name: string,
+  description: string,
+  origin?: SlashCommandOrigin,
+): SlashCommandSource | undefined {
+  const explicit = normalizeRawCommandSource(rawSource);
+  if (explicit) return explicit;
+  if (origin === 'claude') return classifyClaudeSlashCommandSource(name, description);
+  if (origin === 'pi') return name.startsWith('skill:') ? 'skill' : 'custom';
+  if (origin === 'agy') return 'builtin';
+  return undefined;
+}
+
+function normalizeCommandAvailability(value: unknown): SlashCommandAvailability | undefined {
+  return value === 'available' || value === 'terminal-only' ? value : undefined;
+}
+
 /**
  * Defensive re-validation of the SDK's own `SlashCommand[]` shape — same
  * discipline as every other field in this file: trust it once it has actually
  * been checked, and drop anything that does not look right rather than throw.
- * Used both for `system`/`commands_changed` messages and for the plain
- * `SlashCommand[]` `StructuredSession` gets back from `supportedCommands()`.
+ * Used for `system`/`commands_changed` messages, `StructuredSession`'s initial
+ * `supportedCommands()`, `AgySession`'s `available_commands_update`, and
+ * `PiSession`'s `get_commands`.
  */
-export function normalizeSlashCommands(value: unknown): SlashCommandInfo[] {
+export function normalizeSlashCommands(
+  value: unknown,
+  origin?: SlashCommandOrigin,
+): SlashCommandInfo[] {
   if (!Array.isArray(value)) return [];
   const commands: SlashCommandInfo[] = [];
   for (const raw of value) {
     if (!isRecord(raw)) continue;
     const name = str(raw.name);
     if (!name) continue;
+    const description = str(raw.description) ?? '';
+    const acpHint = isRecord(raw.input) ? str(raw.input.hint) : undefined;
+    const source = inferSlashCommandSource(raw.source, name, description, origin);
+    const availability = normalizeCommandAvailability(raw.availability);
+    const availabilityReason = str(raw.availabilityReason)?.trim();
     commands.push({
       name,
-      description: str(raw.description) ?? '',
-      argumentHint: str(raw.argumentHint) ?? '',
+      description,
+      argumentHint: str(raw.argumentHint) ?? acpHint ?? '',
       aliases: Array.isArray(raw.aliases) ? raw.aliases.filter(isString) : [],
+      ...(source ? { source } : {}),
+      ...(availability ? { availability } : {}),
+      ...(availabilityReason ? { availabilityReason } : {}),
     });
   }
   return commands;
@@ -473,7 +645,7 @@ export function normalizeAgyAcpUpdate(
     case 'tool_call_update':
       return normalizeAgyAcpToolCallUpdate(update);
     case 'available_commands_update': {
-      const commands = normalizeSlashCommands(update.availableCommands);
+      const commands = normalizeSlashCommands(update.availableCommands, 'agy');
       return [{ kind: 'commands_available', commands }];
     }
     case 'current_mode_update': {
@@ -1207,7 +1379,18 @@ export function normalizeOpencodeCommands(value: unknown): SlashCommandInfo[] {
     if (!isRecord(raw)) continue;
     const name = str(raw.name);
     if (!name) continue;
-    commands.push({ name, description: str(raw.description) ?? '', argumentHint: '', aliases: [] });
+    const source = normalizeRawCommandSource(raw.source) ?? 'custom';
+    const availability = normalizeCommandAvailability(raw.availability);
+    const availabilityReason = str(raw.availabilityReason)?.trim();
+    commands.push({
+      name,
+      description: str(raw.description) ?? '',
+      argumentHint: '',
+      aliases: [],
+      source,
+      ...(availability ? { availability } : {}),
+      ...(availabilityReason ? { availabilityReason } : {}),
+    });
   }
   return commands;
 }

@@ -75,8 +75,14 @@ import type { ProtocolRange } from './protocol-negotiation.js';
  * during turns (including inside `AttachedMessage.agentReplay`), so an older
  * bundle's `ServerMessage.safeParse()` would reject the whole `attached` frame
  * and hang on connecting; `PROTOCOL_MIN_SUPPORTED` therefore moves to 18 too.
+ * v19 added optional `source`, `availability`, and `availabilityReason` fields
+ * on `SlashCommandInfo` (PA-230), for slash-picker source badges, sorting, and
+ * greyed-out `'terminal-only'` entries. An older v18 bundle would strip
+ * `availability` via Zod's default object parsing and let a user pick and send
+ * a `'terminal-only'` command as if it worked; `PROTOCOL_MIN_SUPPORTED` moves
+ * to 19 alongside `PROTOCOL_VERSION` so stale bundles reload first.
  */
-export const PROTOCOL_VERSION = 18;
+export const PROTOCOL_VERSION = 19;
 
 /**
  * Oldest version the server still accepts on `/api/ws` (PA-61).
@@ -98,7 +104,7 @@ export const PROTOCOL_VERSION = 18;
  * that: the range is reported on `/health`, negotiated per host, and a host
  * outside it is one unusable row rather than a dead app.
  */
-export const PROTOCOL_MIN_SUPPORTED = 18;
+export const PROTOCOL_MIN_SUPPORTED = 19;
 
 /**
  * What this server reports on `/health` and `HostInfo.protocol`.

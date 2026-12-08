@@ -18,6 +18,7 @@ import {
   type ModelInfo,
   type PromptImage,
   type SlashCommandInfo,
+  type SlashCommandSource,
   type UploadAttachmentResponse,
 } from '@pocketagent/protocol';
 import { readImageFile } from '../agent/image-attachment.js';
@@ -78,8 +79,63 @@ export function effortLabel(level: EffortLevel): string {
 
 const DRAFT_KEY_PREFIX = 'pocketagent:draft:';
 const MAX_HEIGHT = 160;
-/** Enough to scan on a phone screen without the picker itself needing to scroll far. */
-const MAX_PICKER_RESULTS = 8;
+/** Cap `@mention` file suggestions so a large vault stays compact. */
+const MAX_MENTION_RESULTS = 8;
+
+/**
+ * Default explanation rendered beneath greyed-out `'terminal-only'` slash
+ * commands when the backend did not supply a custom reason (PA-230).
+ */
+export const DEFAULT_TERMINAL_ONLY_REASON = 'Only in the terminal transport';
+
+const SLASH_COMMAND_SOURCE_ORDER: Record<SlashCommandSource, number> = {
+  builtin: 0,
+  pocketagent: 1,
+  custom: 2,
+  skill: 3,
+  plugin: 4,
+  mcp: 5,
+};
+const UNKNOWN_SOURCE_ORDER = 6;
+
+export function slashCommandSourceLabel(source: SlashCommandSource | undefined): string | null {
+  switch (source) {
+    case 'builtin':
+      return 'built-in';
+    case 'pocketagent':
+      return 'PocketAgent';
+    case 'custom':
+      return 'custom';
+    case 'skill':
+      return 'skill';
+    case 'plugin':
+      return 'plugin';
+    case 'mcp':
+      return 'MCP';
+    default:
+      return null;
+  }
+}
+
+export function isTerminalOnlySlashCommand(command: SlashCommandInfo): boolean {
+  return command.availability === 'terminal-only';
+}
+
+export function slashCommandUnavailableReason(command: SlashCommandInfo): string {
+  const reason = command.availabilityReason?.trim();
+  if (!reason) return DEFAULT_TERMINAL_ONLY_REASON;
+  if (/terminal transport/i.test(reason)) return reason;
+  return `${DEFAULT_TERMINAL_ONLY_REASON} — ${reason}`;
+}
+
+/**
+ * Text inserted into the composer when a slash picker row is chosen, or `null`
+ * when the row is `'terminal-only'` and picking it must be a no-op (PA-230).
+ */
+export function slashCommandPickText(command: SlashCommandInfo): string | null {
+  if (isTerminalOnlySlashCommand(command)) return null;
+  return `/${command.name} `;
+}
 
 interface Props {
   sessionId: string;
@@ -318,22 +374,55 @@ export function slashFragment(text: string): string | null {
   return SLASH_TRIGGER.exec(text)?.[1] ?? null;
 }
 
+function slashMatchRank(command: SlashCommandInfo, needle: string): 0 | 1 | null {
+  if (!needle) return 0;
+  const nameLower = command.name.toLowerCase();
+  if (nameLower.startsWith(needle) || command.aliases.some((a) => a.toLowerCase().startsWith(needle))) {
+    return 0;
+  }
+  if (nameLower.includes(needle) || command.aliases.some((a) => a.toLowerCase().includes(needle))) {
+    return 1;
+  }
+  return null;
+}
+
 /**
- * Commands whose name or an alias starts with `fragment`, capped for a phone
- * screen. Exported pure so the matching rule is tested without rendering the
- * component — same pattern as `ctrlSequence` in MobileKeyBar.tsx.
+ * Filter and sort slash commands for the `/` picker (PA-230):
+ * - Matching: prefix on name/alias first, then substring.
+ * - Availability: runnable commands ahead of `'terminal-only'` entries so the
+ *   default Enter target is runnable whenever one exists.
+ * - Group order: built-in -> PocketAgent -> custom -> skill -> plugin -> MCP,
+ *   alphabetical within each group.
+ * - No hard cap by default (the picker scrolls); callers may still pass `max`.
+ *
+ * Exported pure so the matching and ordering rules are tested without
+ * rendering the component — same pattern as `ctrlSequence` in MobileKeyBar.tsx.
  */
 export function filterSlashCommands(
-  commands: SlashCommandInfo[],
+  commands: readonly SlashCommandInfo[],
   fragment: string,
-  max = MAX_PICKER_RESULTS,
+  max?: number,
 ): SlashCommandInfo[] {
   const needle = fragment.toLowerCase();
-  return commands
-    .filter(
-      (c) => c.name.toLowerCase().startsWith(needle) || c.aliases.some((a) => a.toLowerCase().startsWith(needle)),
-    )
-    .slice(0, max);
+  const matched: Array<{ command: SlashCommandInfo; matchRank: 0 | 1 }> = [];
+  for (const command of commands) {
+    const matchRank = slashMatchRank(command, needle);
+    if (matchRank !== null) matched.push({ command, matchRank });
+  }
+  matched.sort((a, b) => {
+    if (a.matchRank !== b.matchRank) return a.matchRank - b.matchRank;
+    const availA = isTerminalOnlySlashCommand(a.command) ? 1 : 0;
+    const availB = isTerminalOnlySlashCommand(b.command) ? 1 : 0;
+    if (availA !== availB) return availA - availB;
+    const groupA = a.command.source ? SLASH_COMMAND_SOURCE_ORDER[a.command.source] : UNKNOWN_SOURCE_ORDER;
+    const groupB = b.command.source ? SLASH_COMMAND_SOURCE_ORDER[b.command.source] : UNKNOWN_SOURCE_ORDER;
+    if (groupA !== groupB) return groupA - groupB;
+    const lowerCmp = a.command.name.toLowerCase().localeCompare(b.command.name.toLowerCase());
+    if (lowerCmp !== 0) return lowerCmp;
+    return a.command.name.localeCompare(b.command.name);
+  });
+  const sorted = matched.map((entry) => entry.command);
+  return max === undefined ? sorted : sorted.slice(0, max);
 }
 
 const MENTION_TRIGGER = /(?:^|\s)@"?([^\s@"]*)$/;
@@ -388,7 +477,7 @@ export function composeOutgoingPrompt(
 export function filterWorkspaceFiles(
   files: readonly string[],
   fragment: string,
-  max = MAX_PICKER_RESULTS,
+  max = MAX_MENTION_RESULTS,
 ): string[] {
   const needle = fragment.toLowerCase();
   if (!needle) return files.slice(0, max);
@@ -657,8 +746,9 @@ export function PromptBox({
   // fully into `.slash-picker`'s own scroll area — never yanks the whole
   // page, and does nothing at all once the row is already visible.
   useEffect(() => {
-    itemRefs.current[selected]?.scrollIntoView({ block: 'nearest' });
-  }, [selected]);
+    itemRefs.current.length = activePickerLen;
+    itemRefs.current[selected]?.scrollIntoView?.({ block: 'nearest' });
+  }, [selected, activePickerLen, pickerOpen, mentionOpen]);
 
   // Dismiss the model picker on Escape or a click/tap outside it. It used to
   // rely on the chip's own blur for this (a stale comment on the `onMouseDown`
@@ -959,13 +1049,15 @@ export function PromptBox({
   }
 
   function pick(command: SlashCommandInfo): void {
+    const inserted = slashCommandPickText(command);
+    if (inserted === null) return;
     if (command.name === 'add' && canAttach) {
       setText('');
       setDismissed(true);
       fileInputRef.current?.click();
       return;
     }
-    setText(`/${command.name} `);
+    setText(inserted);
     setDismissed(false);
     ref.current?.focus();
   }
@@ -1030,7 +1122,7 @@ export function PromptBox({
       if (event.key === 'Enter' || event.key === 'Tab') {
         event.preventDefault();
         const chosen = filtered[selected] ?? filtered[0];
-        if (chosen) pick(chosen);
+        if (chosen && !isTerminalOnlySlashCommand(chosen)) pick(chosen);
         return;
       }
       if (event.key === 'Escape') {
@@ -1260,30 +1352,49 @@ export function PromptBox({
       )}
       {pickerOpen && (
         <div className="slash-picker" role="listbox" aria-label="Slash commands">
-          {filtered.map((command, index) => (
-            <button
-              key={command.name}
-              ref={(el) => {
-                itemRefs.current[index] = el;
-              }}
-              type="button"
-              role="option"
-              aria-selected={index === selected}
-              className={index === selected ? 'active' : ''}
-              onMouseDown={(e) => {
-                // mousedown (not click) so this fires before the textarea's own
-                // blur, otherwise the picker vanishes before the tap registers.
-                e.preventDefault();
-                pick(command);
-              }}
-            >
-              <span className="cmd-name">
-                /{command.name}
-                {command.argumentHint && <span className="cmd-hint">{command.argumentHint}</span>}
-              </span>
-              {command.description && <span className="cmd-desc">{command.description}</span>}
-            </button>
-          ))}
+          {filtered.map((command, index) => {
+            const isTerminalOnly = isTerminalOnlySlashCommand(command);
+            const sourceLabel = slashCommandSourceLabel(command.source);
+            const rowClasses = [
+              index === selected ? 'active' : '',
+              isTerminalOnly ? 'terminal-only' : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+            return (
+              <button
+                key={`${command.name}:${command.source ?? ''}`}
+                ref={(el) => {
+                  itemRefs.current[index] = el;
+                }}
+                type="button"
+                role="option"
+                aria-selected={index === selected && !isTerminalOnly}
+                aria-disabled={isTerminalOnly || undefined}
+                className={rowClasses}
+                onMouseDown={(e) => {
+                  // mousedown (not click) so this fires before the textarea's own
+                  // blur, otherwise the picker vanishes before the tap registers.
+                  e.preventDefault();
+                  if (!isTerminalOnly) pick(command);
+                }}
+              >
+                <span className="cmd-header">
+                  <span className="cmd-name">
+                    /{command.name}
+                    {command.argumentHint && <span className="cmd-hint">{command.argumentHint}</span>}
+                  </span>
+                  {sourceLabel && (
+                    <span className={`cmd-source cmd-source-${command.source}`}>{sourceLabel}</span>
+                  )}
+                </span>
+                {command.description && <span className="cmd-desc">{command.description}</span>}
+                {isTerminalOnly && (
+                  <span className="cmd-unavailable">{slashCommandUnavailableReason(command)}</span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
       {mentionOpen && (

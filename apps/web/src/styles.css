@@ -1373,13 +1373,17 @@ input[type='number']::-webkit-outer-spin-button {
   bottom: calc(100% + 8px);
   left: 0;
   right: 0;
-  max-height: 220px;
+  max-height: min(320px, 45dvh);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--bg-elev-2);
   box-shadow: var(--shadow-md);
   padding: 6px;
+  z-index: 20;
 }
 
 .slash-picker button {
@@ -1393,10 +1397,28 @@ input[type='number']::-webkit-outer-spin-button {
   border-radius: 8px;
   background: none;
   text-align: left;
+  cursor: pointer;
 }
 
 .slash-picker button.active {
   background: var(--bg-elev);
+}
+
+.slash-picker button.terminal-only {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.slash-picker button.terminal-only .cmd-name {
+  color: var(--text-dim);
+}
+
+.slash-picker .cmd-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
 }
 
 .slash-picker .cmd-name {
@@ -1404,6 +1426,8 @@ input[type='number']::-webkit-outer-spin-button {
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .slash-picker .cmd-hint {
@@ -1412,8 +1436,38 @@ input[type='number']::-webkit-outer-spin-button {
   margin-left: 6px;
 }
 
+.slash-picker .cmd-source {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.slash-picker .cmd-source-builtin {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.slash-picker .cmd-source-pocketagent {
+  color: var(--accent);
+  border-color: rgb(10 102 255 / 22%);
+  background: rgb(10 102 255 / 7%);
+}
+
 .slash-picker .cmd-desc {
   font-size: 12px;
+  color: var(--text-dim);
+}
+
+.slash-picker .cmd-unavailable {
+  font-size: 11px;
+  font-style: italic;
   color: var(--text-dim);
 }
 

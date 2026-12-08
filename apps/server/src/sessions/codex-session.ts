@@ -266,7 +266,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     // sessions do.
     this.emitEvent({
       kind: 'commands_available',
-      commands: CODEX_SLASH_COMMANDS.map((c) => ({ ...c, aliases: [] })),
+      commands: CODEX_SLASH_COMMANDS.map((c) => ({ ...c, aliases: [], source: 'builtin' as const })),
     });
 
     // Backfill this resumed thread's prior conversation into its own buffer —

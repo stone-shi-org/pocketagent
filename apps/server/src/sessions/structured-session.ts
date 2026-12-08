@@ -432,7 +432,7 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     try {
       const commands = await handle.supportedCommands();
       if (!this.isAlive()) return;
-      this.emitEvent({ kind: 'commands_available', commands: normalizeSlashCommands(commands) });
+      this.emitEvent({ kind: 'commands_available', commands: normalizeSlashCommands(commands, 'claude') });
     } catch (err) {
       // Older CLI builds or an already-torn-down query may not support this;
       // silently do without the picker rather than emit a notice for

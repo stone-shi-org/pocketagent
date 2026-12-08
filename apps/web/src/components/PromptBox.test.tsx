@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { SlashCommandInfo } from '@pocketagent/protocol';
-import { filterSlashCommands, formatElapsed, slashFragment } from './PromptBox.js';
+import {
+  DEFAULT_TERMINAL_ONLY_REASON,
+  filterSlashCommands,
+  formatElapsed,
+  isTerminalOnlySlashCommand,
+  slashCommandPickText,
+  slashCommandSourceLabel,
+  slashCommandUnavailableReason,
+  slashFragment,
+} from './PromptBox.js';
 
 describe('slashFragment', () => {
   it('matches a bare slash at the start of the box', () => {
@@ -42,12 +51,129 @@ describe('filterSlashCommands', () => {
     expect(filterSlashCommands(commands, 'cost')).toEqual([commands[0]]);
   });
 
-  it('returns every command for an empty fragment (bare "/")', () => {
-    expect(filterSlashCommands(commands, '')).toEqual(commands);
+  it('returns every command sorted alphabetically for an empty fragment (bare "/")', () => {
+    expect(filterSlashCommands(commands, '')).toEqual([commands[2], commands[1], commands[0]]);
   });
 
   it('returns nothing when no name or alias matches', () => {
     expect(filterSlashCommands(commands, 'zzz')).toEqual([]);
+  });
+
+  it('does not cap results at 8 by default so the picker can scroll through all commands (PA-230)', () => {
+    const many: SlashCommandInfo[] = Array.from({ length: 15 }, (_, i) => ({
+      name: `cmd-${String(i).padStart(2, '0')}`,
+      description: `Command ${i}`,
+      argumentHint: '',
+      aliases: [],
+      source: 'builtin',
+    }));
+    expect(filterSlashCommands(many, '')).toHaveLength(15);
+    expect(filterSlashCommands(many, '', 5)).toHaveLength(5);
+  });
+
+  it('sorts built-ins first, then PocketAgent, custom, skills, plugins, and MCP alphabetically within each group (PA-230)', () => {
+    const claudeCommands: SlashCommandInfo[] = [
+      { name: 'deep-research', description: 'Deep research', argumentHint: '', aliases: [], source: 'skill' },
+      { name: 'ui-ux-pro-max:design', description: 'Design helper', argumentHint: '', aliases: [], source: 'plugin' },
+      { name: 'jira:get (MCP)', description: 'Get Jira issue', argumentHint: '', aliases: [], source: 'mcp' },
+      { name: 'claude-api', description: 'Claude API skill', argumentHint: '', aliases: [], source: 'skill' },
+      { name: 'project-deploy', description: 'Deploy script', argumentHint: '', aliases: [], source: 'custom' },
+      { name: 'artifact', description: 'Open session artifacts', argumentHint: '[name]', aliases: ['artifacts'], source: 'pocketagent' },
+      { name: 'model', description: 'Switch model', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'compact', description: 'Compact context', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'clear', description: 'Clear conversation', argumentHint: '', aliases: [], source: 'builtin' },
+    ];
+
+    expect(filterSlashCommands(claudeCommands, '').map((c) => c.name)).toEqual([
+      'clear',
+      'compact',
+      'model',
+      'artifact',
+      'project-deploy',
+      'claude-api',
+      'deep-research',
+      'ui-ux-pro-max:design',
+      'jira:get (MCP)',
+    ]);
+
+    // Acceptance: Claude `/cl` shows built-in `/clear` before skill `/claude-api`
+    expect(filterSlashCommands(claudeCommands, 'cl').map((c) => c.name)).toEqual([
+      'clear',
+      'claude-api',
+    ]);
+  });
+
+  it('matches prefix on name/alias before substring matches (PA-230)', () => {
+    const mixed: SlashCommandInfo[] = [
+      { name: 'my-clear-tool', description: 'Substring match', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'claude-api', description: 'Prefix skill', argumentHint: '', aliases: [], source: 'skill' },
+      { name: 'clear', description: 'Prefix built-in', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'usage', description: 'Has alias cost', argumentHint: '', aliases: ['cost'], source: 'builtin' },
+      { name: 'post-cost', description: 'Substring on cost', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'ui-ux-pro-max:clear-cache', description: 'Substring plugin', argumentHint: '', aliases: [], source: 'plugin' },
+    ];
+
+    expect(filterSlashCommands(mixed, 'cl').map((c) => c.name)).toEqual([
+      'clear',
+      'claude-api',
+      'my-clear-tool',
+      'ui-ux-pro-max:clear-cache',
+    ]);
+    expect(filterSlashCommands(mixed, 'cost').map((c) => c.name)).toEqual([
+      'usage',
+      'post-cost',
+    ]);
+  });
+
+  it('sorts available commands ahead of terminal-only entries while still matching terminal-only queries (PA-230)', () => {
+    const mixed: SlashCommandInfo[] = [
+      {
+        name: 'add-dir',
+        description: 'Add working directory',
+        argumentHint: '<path>',
+        aliases: [],
+        source: 'builtin',
+        availability: 'terminal-only',
+      },
+      {
+        name: 'permissions',
+        description: 'Manage tool permissions',
+        argumentHint: '',
+        aliases: [],
+        source: 'builtin',
+        availability: 'terminal-only',
+        availabilityReason: 'Interactive prompt',
+      },
+      { name: 'clear', description: 'Clear conversation', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'deep-research', description: 'Research skill', argumentHint: '', aliases: [], source: 'skill' },
+    ];
+
+    expect(filterSlashCommands(mixed, '').map((c) => c.name)).toEqual([
+      'clear',
+      'deep-research',
+      'add-dir',
+      'permissions',
+    ]);
+    expect(filterSlashCommands(mixed, 'add').map((c) => c.name)).toEqual(['add-dir']);
+    expect(isTerminalOnlySlashCommand(mixed[0]!)).toBe(true);
+    expect(isTerminalOnlySlashCommand(mixed[2]!)).toBe(false);
+    expect(slashCommandPickText(mixed[0]!)).toBeNull();
+    expect(slashCommandPickText(mixed[2]!)).toBe('/clear ');
+    expect(slashCommandUnavailableReason(mixed[0]!)).toBe(DEFAULT_TERMINAL_ONLY_REASON);
+    expect(slashCommandUnavailableReason(mixed[1]!)).toBe(`${DEFAULT_TERMINAL_ONLY_REASON} — Interactive prompt`);
+    expect(
+      slashCommandUnavailableReason({
+        ...mixed[0]!,
+        availabilityReason: 'Only in the terminal transport (interactive dialog)',
+      }),
+    ).toBe('Only in the terminal transport (interactive dialog)');
+    expect(slashCommandSourceLabel('builtin')).toBe('built-in');
+    expect(slashCommandSourceLabel('pocketagent')).toBe('PocketAgent');
+    expect(slashCommandSourceLabel('custom')).toBe('custom');
+    expect(slashCommandSourceLabel('skill')).toBe('skill');
+    expect(slashCommandSourceLabel('plugin')).toBe('plugin');
+    expect(slashCommandSourceLabel('mcp')).toBe('MCP');
+    expect(slashCommandSourceLabel(undefined)).toBeNull();
   });
 
   it('matches pocket agent commands by name and alias', () => {
@@ -884,6 +1010,138 @@ describe('PromptBox push-to-talk recording and transcribing preservation (PA-138
       expect(applyMentionPick('See @"Q4', 'Meeting Notes/Q4 Plan.md')).toBe(
         'See @"Meeting Notes/Q4 Plan.md" ',
       );
+    } finally {
+      if (originalStorage !== undefined) {
+        globalThis.sessionStorage = originalStorage;
+      } else {
+        delete (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      }
+    }
+  });
+});
+
+describe('PromptBox slash command picker rendering (PA-230)', () => {
+  it('renders >8 commands sorted with built-ins first, source labels per row, and greyed-out terminal-only rows', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+
+    const storage = new Map<string, string>();
+    const fakeSessionStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    };
+    const originalStorage = globalThis.sessionStorage;
+    (globalThis as unknown as { sessionStorage: typeof fakeSessionStorage }).sessionStorage = fakeSessionStorage;
+
+    const commands: SlashCommandInfo[] = [
+      { name: 'deep-research', description: 'Deep research report', argumentHint: '', aliases: [], source: 'skill' },
+      { name: 'claude-api', description: 'Claude API skill', argumentHint: '', aliases: [], source: 'skill' },
+      { name: 'ui-ux-pro-max:design', description: 'UI/UX helper', argumentHint: '', aliases: [], source: 'plugin' },
+      { name: 'jira:search (MCP)', description: 'Search Jira', argumentHint: '<jql>', aliases: [], source: 'mcp' },
+      { name: 'project-lint', description: 'Run project lint', argumentHint: '', aliases: [], source: 'custom' },
+      { name: 'artifact', description: 'Open session artifacts', argumentHint: '[name]', aliases: ['artifacts'], source: 'pocketagent' },
+      { name: 'clear', description: 'Clear conversation', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'compact', description: 'Compact context', argumentHint: '<focus>', aliases: [], source: 'builtin' },
+      { name: 'model', description: 'Switch model', argumentHint: '', aliases: [], source: 'builtin' },
+      { name: 'usage', description: 'Show usage', argumentHint: '', aliases: ['cost'], source: 'builtin' },
+      {
+        name: 'add-dir',
+        description: 'Add working directory',
+        argumentHint: '<path>',
+        aliases: [],
+        source: 'builtin',
+        availability: 'terminal-only',
+      },
+      {
+        name: 'permissions',
+        description: 'Manage permissions',
+        argumentHint: '',
+        aliases: [],
+        source: 'builtin',
+        availability: 'terminal-only',
+        availabilityReason: 'Interactive dialog',
+      },
+    ];
+
+    try {
+      // 1. Bare `/` renders all 12 rows (no cap of 8), built-ins before skills, with source labels and greyed-out terminal-only rows
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa230-bare', '/');
+      const bareHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa230-bare"
+          onSend={() => true}
+          disabled={false}
+          commands={commands}
+        />,
+      );
+
+      const optionMatches = bareHtml.match(/role="option"/g) ?? [];
+      expect(optionMatches).toHaveLength(12);
+
+      // Source labels per row
+      expect(bareHtml).toContain('class="cmd-source cmd-source-builtin">built-in</span>');
+      expect(bareHtml).toContain('class="cmd-source cmd-source-pocketagent">PocketAgent</span>');
+      expect(bareHtml).toContain('class="cmd-source cmd-source-custom">custom</span>');
+      expect(bareHtml).toContain('class="cmd-source cmd-source-skill">skill</span>');
+      expect(bareHtml).toContain('class="cmd-source cmd-source-plugin">plugin</span>');
+      expect(bareHtml).toContain('class="cmd-source cmd-source-mcp">MCP</span>');
+
+      // Built-ins precede PocketAgent, custom, skills, plugins, MCP, and terminal-only entries in the rendered DOM
+      const clearIdx = bareHtml.indexOf('/clear');
+      const artifactIdx = bareHtml.indexOf('/artifact');
+      const customIdx = bareHtml.indexOf('/project-lint');
+      const skillIdx = bareHtml.indexOf('/deep-research');
+      const pluginIdx = bareHtml.indexOf('/ui-ux-pro-max:design');
+      const mcpIdx = bareHtml.indexOf('/jira:search (MCP)');
+      const termOnlyIdx = bareHtml.indexOf('/add-dir');
+      expect(clearIdx).toBeGreaterThan(-1);
+      expect(clearIdx).toBeLessThan(artifactIdx);
+      expect(artifactIdx).toBeLessThan(customIdx);
+      expect(customIdx).toBeLessThan(skillIdx);
+      expect(skillIdx).toBeLessThan(pluginIdx);
+      expect(pluginIdx).toBeLessThan(mcpIdx);
+      expect(mcpIdx).toBeLessThan(termOnlyIdx);
+
+      // Terminal-only rows are marked disabled, greyed out via class, and show their reason
+      expect(bareHtml).toContain('class="terminal-only"');
+      expect(bareHtml).toContain('aria-disabled="true"');
+      expect(bareHtml).toContain('<span class="cmd-unavailable">Only in the terminal transport</span>');
+      expect(bareHtml).toContain(
+        '<span class="cmd-unavailable">Only in the terminal transport — Interactive dialog</span>',
+      );
+
+      // 2. `/cl` renders `/clear` before `/claude-api`
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa230-cl', '/cl');
+      const clHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa230-cl"
+          onSend={() => true}
+          disabled={false}
+          commands={commands}
+        />,
+      );
+      expect(clHtml.indexOf('/clear')).toBeGreaterThan(-1);
+      expect(clHtml.indexOf('/claude-api')).toBeGreaterThan(-1);
+      expect(clHtml.indexOf('/clear')).toBeLessThan(clHtml.indexOf('/claude-api'));
+
+      // 3. Matching only a terminal-only command renders it disabled and not aria-selected
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa230-adddir', '/add-dir');
+      const termHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa230-adddir"
+          onSend={() => true}
+          disabled={false}
+          commands={commands}
+        />,
+      );
+      expect(termHtml).toContain('aria-disabled="true"');
+      expect(termHtml).toContain('aria-selected="false"');
+      expect(termHtml).toContain('Only in the terminal transport');
     } finally {
       if (originalStorage !== undefined) {
         globalThis.sessionStorage = originalStorage;
