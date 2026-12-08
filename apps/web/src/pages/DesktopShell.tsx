@@ -1535,7 +1535,11 @@ export function DesktopShell({
             // would claim the other machine's chat is the one on screen.
             const activeHere = hostId === here;
             return (
-              <HostProvider key={hostId} endpoint={host.endpoint}>
+              <HostProvider
+                key={hostId}
+                endpoint={host.endpoint}
+                {...(host.hubHostId ? { hubHostId: host.hubHostId } : {})}
+              >
                 <HostGroup
                   host={host}
                   show={!singleHost}

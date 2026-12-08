@@ -13,7 +13,7 @@ import {
   positionFromTriggerElement,
   type ContextMenuPosition,
 } from './PortalContextMenu.js';
-import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import {
   loadPocketAgentsCollapsed,
   loadPocketAgentsTreeState,
@@ -105,6 +105,7 @@ export function PocketAgentsSection({
   const api = useHostApi();
   const openBrowser = useOpenBrowser();
   const endpoint = useHostEndpoint();
+  const hubHostId = useHubHostId();
   const hostId = endpoint.id;
   const [sectionCollapsed, setSectionCollapsed] = useState(() => loadPocketAgentsCollapsed(hostId));
   const [collapsed, setCollapsed] = useState<Set<string>>(() => loadPocketAgentsTreeState(hostId).collapsed);
@@ -525,7 +526,9 @@ export function PocketAgentsSection({
         };
 
         const codeServerHref =
-          codeServerBaseUrl && ws.path ? codeServerLink(codeServerBaseUrl, ws.path, endpoint) : null;
+          codeServerBaseUrl && ws.path
+            ? codeServerLink(codeServerBaseUrl, ws.path, endpoint, hubHostId)
+            : null;
         const browserRow = browsers?.find((b) => b.id === pocketBrowserIdFor(ws.id));
 
         return (
@@ -731,7 +734,7 @@ export function PocketAgentsSection({
           );
           const codeServerHref =
             codeServerBaseUrl && docWs.path
-              ? codeServerLink(codeServerBaseUrl, docWs.path, endpoint)
+              ? codeServerLink(codeServerBaseUrl, docWs.path, endpoint, hubHostId)
               : null;
 
           return (

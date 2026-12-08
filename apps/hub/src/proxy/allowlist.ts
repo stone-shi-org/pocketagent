@@ -95,6 +95,7 @@ export type ProxyTarget =
   | { kind: 'hub' }
   | { kind: 'static' }
   | { kind: 'proxy'; hostId: string | null; upstreamPath: string }
+  | { kind: 'code-proxy'; hostId: string; upstreamPath: string }
   | { kind: 'reject'; reason: string };
 
 /**
@@ -241,15 +242,29 @@ function hostPathTarget(
   rawRemainder: string,
   query: string,
 ): ProxyTarget {
-  // The two path shapes a browser ever asks a *host* for: `hostUrl()` is only
-  // ever called with `/api/...` or `/health`. Everything else under `/h/<id>/`
-  // is refused rather than forwarded — a backend's SPA fallback answers 200
-  // with its own copy of the shell for any non-API path, so forwarding would
-  // serve a second, differently-based bundle from inside the Hub's origin.
+  // PA-238: `/h/<id>/code` and `/h/<id>/code/*` proxy through to the bound
+  // backend's `/code/*` SSO reverse proxy (gated strictly on Hub browser cookie
+  // sessions). Require an explicit `/h/<id>/` prefix (bare `/code/` stays on
+  // the Hub SPA shell to avoid ambiguity) and exact boundary matching on BOTH
+  // decoded and raw forms so `/h/<id>/codex`, `/h/<id>/codefoo`, `/h/<id>/CODE/`,
+  // and `/h/<id>/%63ode/` are rejected without dialing any backend.
+  const isCode =
+    hostId !== null &&
+    (decodedRemainder === '/code' || decodedRemainder.startsWith('/code/')) &&
+    (rawRemainder === '/code' || rawRemainder.startsWith('/code/'));
+  if (isCode) {
+    return { kind: 'code-proxy', hostId, upstreamPath: `${rawRemainder}${query}` };
+  }
+
+  // The other two path shapes a browser asks a *host* for: `hostUrl()` calls
+  // `/api/...` or `/health`. Everything else under `/h/<id>/` is refused rather
+  // than forwarded — a backend's SPA fallback answers 200 with its own copy of
+  // the shell for any non-API path, so forwarding would serve a second,
+  // differently-based bundle from inside the Hub's origin.
   const isHealth = decodedRemainder === '/health';
   const isApi = decodedRemainder.startsWith('/api/');
   if (!isHealth && !isApi) {
-    return { kind: 'reject', reason: 'only /api/* and /health are proxied' };
+    return { kind: 'reject', reason: 'only /api/*, /health, and /code/* are proxied' };
   }
 
   // Case-insensitive because the deny list is a security boundary and the

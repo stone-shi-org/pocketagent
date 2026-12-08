@@ -70,9 +70,19 @@ const servers = [];
 const token = () => crypto.randomBytes(32).toString('base64url');
 const HTTP_BACKEND_TOKEN = token();
 const HTTPS_BACKEND_TOKEN = token();
-const HTTP_BACKEND_PORT = 19100 + Math.floor(Math.random() * 500);
-const HTTPS_BACKEND_PORT = HTTP_BACKEND_PORT + 500;
-const TLS_PROXY_PORT = HTTP_BACKEND_PORT + 1000;
+const HUB_HTTP_TOKEN = token();
+const HUB_HTTPS_TOKEN = token();
+const HUB_ENC_KEY = crypto.randomBytes(32).toString('base64');
+const ALPHA_BACKEND_TOKEN = token();
+const BETA_BACKEND_TOKEN = token();
+const HTTP_BACKEND_PORT = 19100 + Math.floor(Math.random() * 400);
+const HTTPS_BACKEND_PORT = HTTP_BACKEND_PORT + 400;
+const TLS_PROXY_PORT = HTTP_BACKEND_PORT + 800;
+const ALPHA_BACKEND_PORT = HTTP_BACKEND_PORT + 1200;
+const BETA_BACKEND_PORT = HTTP_BACKEND_PORT + 1600;
+const HUB_HTTP_PORT = HTTP_BACKEND_PORT + 2000;
+const HUB_HTTPS_PORT = HTTP_BACKEND_PORT + 2400;
+const HUB_TLS_PROXY_PORT = HTTP_BACKEND_PORT + 2800;
 
 function cleanup() {
   for (const child of children) {
@@ -122,8 +132,8 @@ async function waitFor(predicate, timeoutMs = 15_000) {
  * deliberately sends a rogue `Set-Cookie` header so we can verify PocketAgent
  * strips it.
  */
-async function startFakeCodeServerOnUnixSocket() {
-  const sockDir = path.join(scratch, 'cs-run');
+async function startFakeCodeServerOnUnixSocket(label = 'default') {
+  const sockDir = path.join(scratch, `cs-run-${label}`);
   fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
   const socketPath = path.join(sockDir, 'code-server.sock');
 
@@ -135,7 +145,7 @@ async function startFakeCodeServerOnUnixSocket() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>code-server (Fake IDE)</title>
+  <title>code-server (${label})</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #1e1e1e; color: #d4d4d4; margin: 0; padding: 24px; }
     .card { max-width: 720px; margin: 0 auto; background: #252526; border: 1px solid #3c3c3c; border-radius: 8px; padding: 20px; }
@@ -149,7 +159,8 @@ async function startFakeCodeServerOnUnixSocket() {
 </head>
 <body>
   <div class="card">
-    <h1>code-server · No Password Prompt (SSO)</h1>
+    <h1>code-server (${label}) · No Password Prompt (SSO)</h1>
+    <div class="row">Host: <code id="cs-label">${label}</code></div>
     <div class="row">Folder: <code id="folder">(none)</code></div>
     <div class="row">WebSocket: <span id="ws-status" class="badge">connecting</span></div>
     <div class="row">Echo: <code id="ws-echo">waiting…</code></div>
@@ -220,9 +231,9 @@ async function startFakeCodeServerOnUnixSocket() {
  * (`https://127.0.0.1:<TLS_PROXY_PORT>` -> `http://127.0.0.1:<HTTPS_BACKEND_PORT>`),
  * setting `X-Forwarded-Proto: https` on both HTTP and WebSocket upgrades.
  */
-async function startLocalTlsProxy(upstreamPort) {
-  const keyPath = path.join(scratch, 'tls-key.pem');
-  const certPath = path.join(scratch, 'tls-cert.pem');
+async function startLocalTlsProxy(upstreamPort, listenPort = TLS_PROXY_PORT) {
+  const keyPath = path.join(scratch, `tls-key-${listenPort}.pem`);
+  const certPath = path.join(scratch, `tls-cert-${listenPort}.pem`);
   execFileSync(
     'openssl',
     [
@@ -294,15 +305,24 @@ async function startLocalTlsProxy(upstreamPort) {
     clientSocket.on('error', () => upstreamSocket.destroy());
   });
 
-  await new Promise((resolve) => server.listen(TLS_PROXY_PORT, '127.0.0.1', resolve));
+  await new Promise((resolve) => server.listen(listenPort, '127.0.0.1', resolve));
   servers.push(server);
-  return `https://127.0.0.1:${TLS_PROXY_PORT}`;
+  return `https://127.0.0.1:${listenPort}`;
 }
 
-function startBackend({ name, host, port, authToken, socketPath, cookieSecure, trustProxy }) {
+function startBackend({
+  name,
+  host,
+  port,
+  authToken,
+  socketPath,
+  cookieSecure,
+  trustProxy,
+  projectName = 'demo-project',
+}) {
   const dataDir = path.join(scratch, `${name}-data`);
   const wsDir = path.join(scratch, `${name}-workspace`);
-  const projectDir = path.join(wsDir, 'demo-project');
+  const projectDir = path.join(wsDir, projectName);
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(projectDir, { recursive: true });
 
@@ -327,6 +347,58 @@ function startBackend({ name, host, port, authToken, socketPath, cookieSecure, t
   child.stderr.on('data', (chunk) => process.stderr.write(`[${name}] ${chunk}`));
   children.push(child);
   return { child, projectDir };
+}
+
+function startHub({ name, host, port, authToken, cookieSecure, trustProxy }) {
+  const dataDir = path.join(scratch, `${name}-data`);
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const child = spawn(process.execPath, ['apps/hub/dist/server.js'], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      NODE_ENV: 'development',
+      LOG_LEVEL: 'warn',
+      POCKETAGENT_HUB_HOST: host,
+      POCKETAGENT_HUB_PORT: String(port),
+      POCKETAGENT_HUB_AUTH_TOKEN: authToken,
+      POCKETAGENT_SETTINGS_ENC_KEY: HUB_ENC_KEY,
+      POCKETAGENT_HUB_DATA_DIR: dataDir,
+      POCKETAGENT_COOKIE_SECURE: cookieSecure ? 'true' : 'false',
+      POCKETAGENT_TRUST_PROXY: trustProxy ? 'true' : 'false',
+      POCKETAGENT_HUB_MDNS: 'false',
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  child.stderr.on('data', (chunk) => process.stderr.write(`[${name}] ${chunk}`));
+  children.push(child);
+  return { child };
+}
+
+async function registerAndBindHost(hubBase, hubToken, host) {
+  const login = await fetch(`${hubBase}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: hubToken }),
+  });
+  const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+  const addRes = await fetch(`${hubBase}/api/hub/hosts`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ id: host.id, label: host.label, baseUrl: host.baseUrl }),
+  });
+  if (!addRes.ok) {
+    throw new Error(`Failed to add host ${host.id}: ${addRes.status} ${await addRes.text()}`);
+  }
+  const bindRes = await fetch(`${hubBase}/api/hub/hosts/${host.id}/bind`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ token: host.token, label: 'Demo Hub' }),
+  });
+  if (!bindRes.ok) {
+    throw new Error(`Failed to bind host ${host.id}: ${bindRes.status} ${await bindRes.text()}`);
+  }
+  await fetch(`${hubBase}/api/auth/logout`, { method: 'POST', headers: { cookie } });
 }
 
 async function signInWithToken(page, secretToken) {
@@ -586,6 +658,326 @@ async function main() {
 
       await httpsCtx.close();
     }
+
+    // ---- 4. PA-238: Hub SSO proxy (default + named hosts, HTTP + HTTPS, live teardown) ----
+    heading('PA-238: Start two Unix-socket backends (alpha default, beta named) + plain-HTTP & HTTPS Hubs');
+    const alphaFake = await startFakeCodeServerOnUnixSocket('alpha');
+    const betaFake = await startFakeCodeServerOnUnixSocket('beta');
+    const alphaBackend = startBackend({
+      name: 'hub-alpha',
+      host: '127.0.0.1',
+      port: ALPHA_BACKEND_PORT,
+      authToken: ALPHA_BACKEND_TOKEN,
+      socketPath: alphaFake.socketPath,
+      cookieSecure: false,
+      trustProxy: false,
+      projectName: 'alpha-repo',
+    });
+    const betaBackend = startBackend({
+      name: 'hub-beta',
+      host: '127.0.0.1',
+      port: BETA_BACKEND_PORT,
+      authToken: BETA_BACKEND_TOKEN,
+      socketPath: betaFake.socketPath,
+      cookieSecure: false,
+      trustProxy: false,
+      projectName: 'beta-repo',
+    });
+
+    const hubHttpBase = `http://${lanIp ?? '127.0.0.1'}:${HUB_HTTP_PORT}`;
+    startHub({
+      name: 'hub-http',
+      host: '0.0.0.0',
+      port: HUB_HTTP_PORT,
+      authToken: HUB_HTTP_TOKEN,
+      cookieSecure: false,
+      trustProxy: false,
+    });
+    startHub({
+      name: 'hub-https',
+      host: '127.0.0.1',
+      port: HUB_HTTPS_PORT,
+      authToken: HUB_HTTPS_TOKEN,
+      cookieSecure: true,
+      trustProxy: true,
+    });
+    const hubHttpsBase = await startLocalTlsProxy(HUB_HTTPS_PORT, HUB_TLS_PROXY_PORT);
+
+    const [alphaReady, betaReady, hubHttpReady, hubHttpsReady] = await Promise.all([
+      waitFor(async () => (await fetch(`http://127.0.0.1:${ALPHA_BACKEND_PORT}/health`)).ok),
+      waitFor(async () => (await fetch(`http://127.0.0.1:${BETA_BACKEND_PORT}/health`)).ok),
+      waitFor(async () => (await fetch(`${hubHttpBase}/health`)).ok),
+      waitFor(async () => (await fetch(`http://127.0.0.1:${HUB_HTTPS_PORT}/health`)).ok),
+    ]);
+    check(alphaReady && betaReady && hubHttpReady && hubHttpsReady, 'Hub backends & both Hubs booted');
+    if (!alphaReady || !betaReady || !hubHttpReady || !hubHttpsReady) process.exit(1);
+
+    // Register & bind alpha (first -> default host!) and beta (named host) on both Hubs.
+    for (const [hBase, hToken] of [
+      [`http://127.0.0.1:${HUB_HTTP_PORT}`, HUB_HTTP_TOKEN],
+      [`http://127.0.0.1:${HUB_HTTPS_PORT}`, HUB_HTTPS_TOKEN],
+    ]) {
+      await registerAndBindHost(hBase, hToken, {
+        id: 'alpha',
+        label: 'Alpha Default',
+        baseUrl: `http://127.0.0.1:${ALPHA_BACKEND_PORT}`,
+        token: ALPHA_BACKEND_TOKEN,
+      });
+      await registerAndBindHost(hBase, hToken, {
+        id: 'beta',
+        label: 'Beta Named',
+        baseUrl: `http://127.0.0.1:${BETA_BACKEND_PORT}`,
+        token: BETA_BACKEND_TOKEN,
+      });
+    }
+    ok('Bound alpha (default) and beta (named) to both plain-HTTP and HTTPS Hubs');
+
+    // 4a. Signed-out Hub checks: redirect + WS reject + 0 dials + /codex & /codefoo stay SPA
+    heading('PA-238: Hub signed-out /h/<id>/code/ redirects & rejects WS with 0 dials; /codex & /codefoo stay SPA');
+    {
+      const anonCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await anonCtx.newPage();
+
+      await page.goto(
+        `${hubHttpBase}/h/alpha/code/?folder=${encodeURIComponent(alphaBackend.projectDir)}`,
+      );
+      await page.locator('#token').waitFor({ state: 'visible', timeout: 10_000 });
+      check(
+        new URL(page.url()).pathname === '/',
+        'Signed-out Hub navigation to /h/alpha/code/ redirected to Hub login screen',
+        page.url(),
+      );
+
+      const wsResult = await page.evaluate(async () => {
+        return await new Promise((resolve) => {
+          const ws = new WebSocket(`ws://${window.location.host}/h/alpha/code/ws`);
+          ws.addEventListener('open', () => resolve('opened'));
+          ws.addEventListener('error', () => resolve('error'));
+          ws.addEventListener('close', (ev) => resolve(`closed:${ev.code}`));
+        });
+      });
+      check(wsResult !== 'opened', 'Signed-out Hub /h/alpha/code/ws WebSocket rejected', wsResult);
+
+      for (const spaPath of ['/codex', '/codefoo']) {
+        await page.goto(`${hubHttpBase}${spaPath}`);
+        await page.locator('#token').waitFor({ state: 'visible', timeout: 10_000 });
+        check(new URL(page.url()).pathname === spaPath, `Hub ${spaPath} stays on public SPA shell`);
+      }
+
+      check(
+        alphaFake.httpRequests.length === 0 &&
+          alphaFake.wsConnections.length === 0 &&
+          betaFake.httpRequests.length === 0 &&
+          betaFake.wsConnections.length === 0,
+        'Neither backend code-server was dialed while signed out of Hub',
+      );
+      await anonCtx.close();
+    }
+
+    // 4b. Signed-in Hub Desktop + Phone over plain HTTP (default + named host + live WS teardown)
+    heading(`PA-238: Hub plain HTTP (${hubHttpBase}): Desktop & Phone open default (alpha) & named (beta) code-servers, then revoke/remove/logout closes WS`);
+    {
+      const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const desktopPage = await desktopCtx.newPage();
+      await desktopPage.goto(hubHttpBase);
+      await signInWithToken(desktopPage, HUB_HTTP_TOKEN);
+      ok('Desktop signed in to Hub over plain HTTP');
+
+      // Wait for both hosts' projects to appear in the all-hosts sidebar
+      await desktopPage.locator('.project-head', { hasText: 'alpha-repo' }).first().hover();
+      const alphaBtn = desktopPage.getByRole('link', { name: 'Open alpha-repo in code-server' });
+      await alphaBtn.waitFor({ state: 'visible', timeout: 10_000 });
+      const alphaHref = await alphaBtn.getAttribute('href');
+      check(
+        alphaHref === `/h/alpha/code/?folder=${encodeURIComponent(alphaBackend.projectDir)}`,
+        'Hub default host (alpha) links to /h/alpha/code/?folder=... (never bare /code/)',
+        alphaHref ?? '',
+      );
+
+      const [alphaPage] = await Promise.all([desktopCtx.waitForEvent('page'), alphaBtn.click()]);
+      await alphaPage.waitForLoadState('domcontentloaded');
+      await alphaPage.locator('#ws-echo').getByText('echo:hello-from-browser').waitFor({
+        timeout: 10_000,
+      });
+      check(
+        (await alphaPage.locator('#cs-label').innerText()) === 'alpha' &&
+          (await alphaPage.locator('#folder').innerText()) === alphaBackend.projectDir &&
+          (await alphaPage.locator('#doc-cookie').innerText()) === '(empty)',
+        'Desktop opened default host (alpha) code-server via Hub with SSO, live WS echo, and stripped Set-Cookie',
+      );
+      await alphaPage.screenshot({ path: path.join(shots, '06-hub-desktop-default-alpha.png') });
+
+      await desktopPage.bringToFront();
+      await desktopPage.locator('.project-head', { hasText: 'beta-repo' }).first().hover();
+      const betaBtn = desktopPage.getByRole('link', { name: 'Open beta-repo in code-server' });
+      await betaBtn.waitFor({ state: 'visible', timeout: 10_000 });
+      const betaHref = await betaBtn.getAttribute('href');
+      check(
+        betaHref === `/h/beta/code/?folder=${encodeURIComponent(betaBackend.projectDir)}`,
+        'Hub named host (beta) links to /h/beta/code/?folder=...',
+        betaHref ?? '',
+      );
+
+      const [betaPage] = await Promise.all([desktopCtx.waitForEvent('page'), betaBtn.click()]);
+      await betaPage.waitForLoadState('domcontentloaded');
+      await betaPage.locator('#ws-echo').getByText('echo:hello-from-browser').waitFor({
+        timeout: 10_000,
+      });
+      check(
+        (await betaPage.locator('#cs-label').innerText()) === 'beta' &&
+          (await betaPage.locator('#folder').innerText()) === betaBackend.projectDir,
+        'Desktop opened named host (beta) code-server via Hub with SSO and live WS echo',
+      );
+      await betaPage.screenshot({ path: path.join(shots, '07-hub-desktop-named-beta.png') });
+
+      // Assert zero Hub cookies and zero pah_ tokens reached either code-server
+      const allCsReqs = [...alphaFake.httpRequests, ...betaFake.httpRequests];
+      const allCsWs = [...alphaFake.wsConnections, ...betaFake.wsConnections];
+      check(
+        allCsReqs.every((r) => r.headers.cookie === undefined && r.headers.authorization === undefined) &&
+          allCsWs.every((w) => w.headers.cookie === undefined && w.headers.authorization === undefined),
+        'Neither Hub cookies nor pah_ credentials ever reached code-server (HTTP or WS)',
+      );
+
+      // Phone viewport over plain HTTP: open default host alpha & named host beta
+      const phoneCtx = await browser.newContext({ ...devices['iPhone 13'] });
+      const phonePage = await phoneCtx.newPage();
+      await phonePage.goto(hubHttpBase);
+      await signInWithToken(phonePage, HUB_HTTP_TOKEN);
+      ok('Phone signed in to Hub over plain HTTP');
+
+      const phoneAlphaBtn = phonePage.getByRole('link', { name: 'Open alpha-repo in code-server' });
+      await phoneAlphaBtn.waitFor({ state: 'visible', timeout: 10_000 });
+      const [phoneAlphaPage] = await Promise.all([
+        phoneCtx.waitForEvent('page'),
+        phoneAlphaBtn.click(),
+      ]);
+      await phoneAlphaPage.waitForLoadState('domcontentloaded');
+      await phoneAlphaPage.locator('#ws-echo').getByText('echo:hello-from-browser').waitFor({
+        timeout: 10_000,
+      });
+      check(
+        (await phoneAlphaPage.locator('#cs-label').innerText()) === 'alpha' &&
+          (await phoneAlphaPage.locator('#folder').innerText()) === alphaBackend.projectDir,
+        'Phone opened Hub default host (alpha) code-server with SSO and live WS echo',
+      );
+      await phoneAlphaPage.screenshot({ path: path.join(shots, '08-hub-phone-default-alpha.png') });
+
+      await phonePage.bringToFront();
+      const phoneBetaBtn = phonePage.getByRole('link', { name: 'Open beta-repo in code-server' });
+      await phoneBetaBtn.waitFor({ state: 'visible', timeout: 10_000 });
+      const [phoneBetaPage] = await Promise.all([
+        phoneCtx.waitForEvent('page'),
+        phoneBetaBtn.click(),
+      ]);
+      await phoneBetaPage.waitForLoadState('domcontentloaded');
+      await phoneBetaPage.locator('#ws-echo').getByText('echo:hello-from-browser').waitFor({
+        timeout: 10_000,
+      });
+      check(
+        (await phoneBetaPage.locator('#cs-label').innerText()) === 'beta' &&
+          (await phoneBetaPage.locator('#folder').innerText()) === betaBackend.projectDir,
+        'Phone opened Hub named host (beta) code-server with SSO and live WS echo',
+      );
+
+      // Cross-device revocation on Hub: Desktop revokes Phone's Hub session on #/hub
+      await desktopPage.bringToFront();
+      await desktopPage.goto(`${hubHttpBase}/#/hub`);
+      const hubSessionsSection = desktopPage.locator('section.hub-section', {
+        has: desktopPage.getByRole('heading', { name: 'Active login sessions' }),
+      });
+      await hubSessionsSection.getByText('This device').waitFor({ state: 'visible', timeout: 10_000 });
+      const phoneRow = hubSessionsSection.locator('.planner-model-row', { hasText: 'iPhone' }).first();
+      await phoneRow.getByRole('button', { name: 'Sign out' }).click();
+      const confirmDialog = desktopPage.getByRole('alertdialog');
+      await confirmDialog.getByRole('button', { name: 'Sign out' }).click();
+      await hubSessionsSection.getByText(/Signed out /).waitFor({ state: 'visible', timeout: 10_000 });
+
+      await phoneAlphaPage.locator('#ws-status').getByText(/^closed:/).waitFor({ timeout: 5_000 });
+      await phoneBetaPage.locator('#ws-status').getByText(/^closed:/).waitFor({ timeout: 5_000 });
+      check(
+        (await phoneAlphaPage.locator('#ws-status').innerText()).startsWith('closed:') &&
+          (await phoneBetaPage.locator('#ws-status').innerText()).startsWith('closed:'),
+        'Revoking Phone Hub session immediately closed both Phone code-server WebSockets',
+      );
+      check(
+        (await alphaPage.locator('#ws-status').innerText()) === 'connected' &&
+          (await betaPage.locator('#ws-status').innerText()) === 'connected',
+        'Desktop code-server WebSockets stayed connected while Phone session was revoked',
+      );
+
+      const alphaReqsBeforeReload = alphaFake.httpRequests.length;
+      await phoneAlphaPage.reload();
+      await phoneAlphaPage.locator('#token').waitFor({ state: 'visible', timeout: 10_000 });
+      check(
+        new URL(phoneAlphaPage.url()).pathname === '/' &&
+          alphaFake.httpRequests.length === alphaReqsBeforeReload,
+        'Reloading revoked Phone Hub /h/alpha/code/ tab redirected to login with 0 backend dials',
+      );
+
+      // Host removal teardown: removing beta closes Desktop's beta WS without disturbing alpha WS
+      await desktopPage.evaluate(async () => {
+        await fetch('/api/hub/hosts/beta', { method: 'DELETE' });
+      });
+      await betaPage.locator('#ws-status').getByText(/^closed:/).waitFor({ timeout: 5_000 });
+      check(
+        (await betaPage.locator('#ws-status').innerText()).startsWith('closed:') &&
+          (await alphaPage.locator('#ws-status').innerText()) === 'connected',
+        'Removing host beta closed beta code-server WS immediately while alpha WS stayed connected',
+      );
+
+      // Hub logout teardown: logging out Desktop closes Desktop's remaining alpha WS immediately
+      await desktopPage.evaluate(async () => {
+        await fetch('/api/auth/logout', { method: 'POST' });
+      });
+      await alphaPage.locator('#ws-status').getByText(/^closed:/).waitFor({ timeout: 5_000 });
+      check(
+        (await alphaPage.locator('#ws-status').innerText()).startsWith('closed:'),
+        'Logging out of Hub closed Desktop alpha code-server WS immediately',
+      );
+
+      await phoneCtx.close();
+      await desktopCtx.close();
+    }
+
+    // 4c. Hub over HTTPS reverse proxy (Traefik simulation)
+    heading(`PA-238: Hub HTTPS reverse proxy (${hubHttpsBase}): Secure cookie + wss:// for default (alpha) & named (beta)`);
+    {
+      const httpsCtx = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        ignoreHTTPSErrors: true,
+      });
+      const page = await httpsCtx.newPage();
+      await page.goto(hubHttpsBase);
+      await signInWithToken(page, HUB_HTTPS_TOKEN);
+      ok('Signed in to Hub over HTTPS (Secure cookie)');
+
+      for (const [label, repoName, projDir, fakeCs] of [
+        ['alpha', 'alpha-repo', alphaBackend.projectDir, alphaFake],
+        ['beta', 'beta-repo', betaBackend.projectDir, betaFake],
+      ]) {
+        const reqIdx = fakeCs.httpRequests.length;
+        const wsIdx = fakeCs.wsConnections.length;
+        await page.bringToFront();
+        await page.locator('.project-head', { hasText: repoName }).first().hover();
+        const btn = page.getByRole('link', { name: `Open ${repoName} in code-server` });
+        await btn.waitFor({ state: 'visible', timeout: 10_000 });
+        const [csPage] = await Promise.all([httpsCtx.waitForEvent('page'), btn.click()]);
+        await csPage.waitForLoadState('domcontentloaded');
+        await csPage.locator('#ws-echo').getByText('echo:hello-from-browser').waitFor({
+          timeout: 10_000,
+        });
+        check(
+          (await csPage.locator('#folder').innerText()) === projDir &&
+            fakeCs.httpRequests[reqIdx]?.headers['x-forwarded-proto'] === 'https' &&
+            fakeCs.wsConnections[wsIdx]?.headers['x-forwarded-proto'] === 'https',
+          `Hub HTTPS opened ${label} code-server over WSS and propagated X-Forwarded-Proto: https`,
+        );
+        await csPage.close();
+      }
+
+      await httpsCtx.close();
+    }
   } finally {
     await browser.close();
   }
@@ -595,7 +987,7 @@ async function main() {
     console.error(`Demo finished with ${failures} failure(s).`);
     process.exit(1);
   }
-  console.log('All PA-228 code-server SSO demo checks passed.');
+  console.log('All PA-228 & PA-238 code-server SSO demo checks passed.');
   // Exit explicitly so local demo HTTP/TLS servers and spawned child handles
   // trigger the `exit` cleanup hook instead of keeping the event loop open.
   process.exit(0);

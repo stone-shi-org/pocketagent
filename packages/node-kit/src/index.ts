@@ -41,12 +41,16 @@ export {
 } from './secret-box.js';
 export { bearerTokenFrom, generateToken, safeTokenEqual } from './tokens.js';
 export { isOriginAllowed } from './origin.js';
-// PA-66 / PA-228: Explicit HTTP proxy body framing and hop-by-hop header set
-// shared between the Hub proxy (`apps/hub`) and the code-server proxy
-// (`apps/server`) so neither can smuggle an unframed body on a pooled socket.
+// PA-66 / PA-228 / PA-238: Explicit HTTP proxy body framing, hop-by-hop header
+// set, forwarding/navigation helpers, and safe error-code extraction shared
+// between the Hub proxy (`apps/hub`) and the code-server proxy (`apps/server`).
 export {
   HOP_BY_HOP_HEADERS,
   bodyFramingFor,
+  errorCodeOf,
+  isTopLevelNavigation,
+  resolveClientIp,
+  resolveClientProto,
   type BodyFraming,
 } from './proxy-framing.js';
 // PA-223: Sliding session expiry math and cookie attribute helpers shared by

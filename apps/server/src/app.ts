@@ -30,7 +30,9 @@ import {
   DeviceApprovalStore,
   authCookieOptions,
   cookieMaxAgeSeconds,
+  errorCodeOf,
   hasSetCookieForName,
+  isTopLevelNavigation,
   sessionIdPrefix,
 } from '@pocketagent/node-kit';
 import {
@@ -255,30 +257,6 @@ function isWebhookDelivery(url: string, method: string): boolean {
   return slug.length > 0 && !slug.includes('/');
 }
 
-/**
- * PA-228: distinguish a top-level browser navigation to `/code/*` (which
- * redirects to `/` so the operator sees PocketAgent's login screen) from
- * subresource, XHR/fetch, or bearer-API requests (which must get `401`).
- *
- * Uses `Sec-Fetch-Mode` / `Sec-Fetch-Dest` when present (all modern browsers
- * on HTTPS and loopback), and falls back to `Accept: text/html` when Fetch
- * Metadata headers are omitted (e.g. plain HTTP over a LAN IP). Any request
- * presenting an `Authorization` header is never treated as a top-level browser
- * navigation so bearer clients always receive `401`.
- */
-function isTopLevelNavigation(request: FastifyRequest): boolean {
-  if (request.method !== 'GET') return false;
-  if (request.headers.upgrade?.toLowerCase() === 'websocket') return false;
-  if (request.headers.authorization !== undefined) return false;
-  const fetchMode = request.headers['sec-fetch-mode'];
-  if (typeof fetchMode === 'string') {
-    const fetchDest = request.headers['sec-fetch-dest'];
-    return fetchMode === 'navigate' && (fetchDest === undefined || fetchDest === 'document');
-  }
-  const accept = request.headers.accept ?? '';
-  return accept.includes('text/html');
-}
-
 export interface BuildAppOptions {
   config: Config;
   /** PA-178: injected in tests — a fake Chromium launcher, or no executable at all. */
@@ -500,11 +478,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   };
   if (sessionExpirySweepMs > 0) {
     sessionExpirySweepTimer = setInterval(() => {
-      if (!db.open) {
-        stopSessionExpirySweep();
-        return;
+      try {
+        if (!db.open) {
+          stopSessionExpirySweep();
+          return;
+        }
+        auth.purgeExpired();
+      } catch (err) {
+        app.log.warn({ errCode: errorCodeOf(err) }, 'session expiry sweep failed');
       }
-      auth.purgeExpired();
     }, sessionExpirySweepMs);
     sessionExpirySweepTimer.unref();
   }
@@ -525,6 +507,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
   // PA-63: the second credential class. See `auth/hub-credentials.ts`.
   const hubCredentials = new HubCredentialStore(db);
+  // PA-238: revoking a bound Hub credential (`DELETE /api/auth/hubs/:id`) also
+  // immediately closes any live Hub-proxied `/code/*` WebSockets using it.
+  hubCredentials.onCredentialRevoked((credentialId) => {
+    codeServerSockets.closeSession(`hub:${credentialId}`);
+  });
   // PA-118: the third credential class. See `auth/mcp-tokens.ts`.
   const mcpTokens = new McpTokenStore(db);
   // PA-215: the fourth credential class (`pax_`). See `auth/page-watch-tokens.ts`.
@@ -1621,23 +1608,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       return;
     }
 
-    // PA-228: `/code/` accepts real browser cookie sessions ONLY — never fall
-    // through to Hub credentials (`pah_`), MCP tokens (`pam_`/`phm_`/`pan_`),
-    // Page Watch tokens (`pax_`), or the master token as a bearer.
-    if (isCodeEndpoint) {
-      if (isTopLevelNavigation(request)) {
-        return reply.header('cache-control', 'no-store').redirect('/', 302);
-      }
-      return reply
-        .code(401)
-        .send({ error: { code: 'unauthorized', message: 'Authentication required.' } });
-    }
-
-    // PA-63: a Hub presents a long-lived bearer credential instead of a cookie,
-    // and this is the *only* place that has to know it exists — which is the
-    // whole design: every route, including the WebSocket upgrade at `/api/ws`,
-    // is authenticated by this one hook, so a hub credential reaches all of
-    // them without a single route learning a second auth path.
+    // PA-63 / PA-238: a bound Hub presents a scoped `pah_` bearer credential
+    // instead of a browser cookie, and this is the *only* place that has to
+    // know it exists — covering `/api/*`, `/api/ws`, and (since PA-238) `/code/*`
+    // when the operator opted in via boot-time `POCKETAGENT_CODE_SERVER_SOCKET`.
+    // Every other bearer class (`pam_`/`phm_`/`pan_` MCP tokens, `pax_` Page
+    // Watch tokens, master token as Bearer) and `InternalApiClient` remain
+    // refused everywhere under `/code/*`.
     //
     // It sits below the Origin check on purpose. A Hub is not a browser and
     // sends no Origin, which `isOriginAllowed` already permits, so the CSRF
@@ -1661,6 +1638,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     if (hub !== null) {
       request.hubPrincipal = hub;
       return;
+    }
+
+    // PA-228: unauthenticated top-level browser navigations to `/code/*`
+    // redirect to `/` so the operator sees PocketAgent's login screen; all
+    // other unauthenticated requests (subresources, fetch, rejected bearers)
+    // receive `401`, and code-server is never dialed.
+    if (isCodeEndpoint && isTopLevelNavigation(request)) {
+      return reply.header('cache-control', 'no-store').redirect('/', 302);
     }
 
     return reply
@@ -1729,12 +1714,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     });
 
     const handleCodeProxy = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-      // Defense-in-depth re-assertion of the `onRequest` cookie-only gate:
-      // never dial code-server unless a real browser cookie session is attached
-      // and no bearer/in-process principal is present.
+      // Defense-in-depth re-assertion of the `onRequest` gate (PA-228 + PA-238):
+      // never dial code-server unless a real browser cookie session OR a bound
+      // Hub credential (`pah_`) is attached, and no MCP or Page Watch principal
+      // is present.
       if (
-        !request.authSession ||
-        request.hubPrincipal ||
+        (!request.authSession && !request.hubPrincipal) ||
         request.mcpPrincipal ||
         request.pageWatchPrincipal
       ) {
@@ -1760,7 +1745,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         });
       }
 
-      const setCookieHeader = request.authSession.extended
+      const setCookieHeader = request.authSession?.extended
         ? app.serializeCookie(AUTH_COOKIE_NAME, request.authSession.id, {
             ...authCookieOptions(config.cookieSecure),
             maxAge: cookieMaxAgeSeconds(request.authSession.expiresAt, auth.now()),
@@ -1770,14 +1755,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       await proxyCodeServerHttp(request, reply, {
         target,
         upstreamPath,
+        viaHub: request.hubPrincipal !== undefined,
+        trustProxy: config.trustProxy,
         ...(setCookieHeader === undefined ? {} : { setCookieHeader }),
       });
     };
 
     scope.all(CODE_SERVER_MOUNT_PATH, async (request, reply) => {
       if (
-        !request.authSession ||
-        request.hubPrincipal ||
+        (!request.authSession && !request.hubPrincipal) ||
         request.mcpPrincipal ||
         request.pageWatchPrincipal
       ) {
@@ -1838,12 +1824,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       // PA-223: WebSocket upgrades cannot emit `Set-Cookie`, so validate with
       // sliding disabled to keep the DB deadline and browser cookie in sync.
       const session = auth.validateSession(cookies[AUTH_COOKIE_NAME], undefined, { slide: false });
-      if (!session) {
+      // PA-238: also accept a valid bound Hub credential (`pah_`) while still
+      // refusing `pam_`/`phm_`/`pan_`/`pax_`/master bearer tokens.
+      const hub =
+        session === null
+          ? hubCredentials.validate(presentedBearer, resolveClientIp(request, config.trustProxy))
+          : null;
+      if (!session && !hub) {
         refuseCodeServerUpgrade(socket, 401, 'Unauthorized');
         return;
       }
       // CORS does not cover WebSockets: enforce the same Origin check as HTTP
-      // mutations before dialing code-server.
+      // mutations before dialing code-server. (Hub strips `Origin`, so bound
+      // Hub upgrades pass while cross-site browsers are refused.)
       if (!isOriginAllowed(request.headers.origin, config.allowedOrigins, request.headers.host)) {
         refuseCodeServerUpgrade(socket, 403, 'Forbidden');
         return;
@@ -1858,13 +1851,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         refuseCodeServerUpgrade(socket, 400, 'Bad Request');
         return;
       }
+      const trustProxy = config.trustProxy || hub !== null;
       spliceCodeServerWebSocket(request, socket, head, {
         target,
         upstreamPath,
-        sessionId: session.id,
-        sessionIdPrefix: sessionIdPrefix(session.id),
-        clientIp: resolveClientIp(request, config.trustProxy),
-        clientProto: resolveClientProto(request, config.trustProxy),
+        sessionId: session ? session.id : `hub:${hub!.id}`,
+        sessionIdPrefix: session ? sessionIdPrefix(session.id) : `hub:${hub!.id.slice(0, 8)}`,
+        clientIp: resolveClientIp(request, trustProxy),
+        clientProto: resolveClientProto(request, trustProxy),
         sockets: codeServerSockets,
         log: app.log,
       });

@@ -178,7 +178,7 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_AGENT_INSTALL_PREFIX` | `~/.npm-global` | npm-fallback install prefix. Since PA-104, agents are installed by their official installers into their official locations; this prefix is searched last, and leftover copies here are reported in Settings. |
 | `POCKETAGENT_SETTINGS_ENC_KEY` | unset | Base64-encoded 32-byte key to encrypt custom provider API keys at rest. |
 | `POCKETAGENT_PUSH_CONTACT` | `mailto:pocketagent@localhost` | VAPID contact email/URI for Web Push notifications. |
-| `POCKETAGENT_CODE_SERVER_SOCKET` | unset | Local Unix socket path (preferred) or loopback `http://` URL proxied at `/code/` behind PocketAgent's browser cookie gate (PA-228; boot-time only, non-loopback refused). |
+| `POCKETAGENT_CODE_SERVER_SOCKET` | unset | Local Unix socket path (preferred) or loopback `http://` URL proxied at `/code/` behind PocketAgent's auth gate (PA-228 standalone cookie session; PA-238 bound Hub `pah_` via `/h/<id>/code/`; boot-time only, non-loopback refused). |
 | `POCKETAGENT_CODE_SERVER_URL` | unset | Legacy external base URL for code-server deep links (ignored while `POCKETAGENT_CODE_SERVER_SOCKET` is set). |
 | `POCKETAGENT_WEB_DIST` | `<checkout>/apps/web/dist` | Directory where compiled frontend bundle is located. |
 | `POCKETAGENT_BUILD_VERSION` | `package.json` | Semver reported on `/health` and `HostInfo.version`. |

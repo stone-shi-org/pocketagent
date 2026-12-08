@@ -22,7 +22,7 @@ import { formatRelative } from './StatusBadge.js';
 import { DeleteWorktreeFlow } from './DeleteWorktreeFlow.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { isMissingAdoptTargetError } from './RecreateShellDialog.js';
-import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { hostUrl, type HostEndpoint } from '../api/host.js';
 import { BrowserTreeRow, useOpenBrowser } from './BrowserButton.js';
 import {
@@ -150,15 +150,33 @@ function rateLimitLabel(chat: ChatSummary): string | null {
  * `.env.example`. code-server opens the folder named in `?folder=`, appended to
  * whatever path it is served under.
  *
- * PA-228: when `base` is an app-relative path (such as `/code/` from the
- * built-in SSO proxy), resolve it through `hostUrl(endpoint, base)` so any
- * host-prefixed `HostEndpoint` carries its prefix while standalone / default
- * hosts keep `/code/?folder=...` and external absolute URLs (`https://...`)
- * stay unchanged.
+ * PA-228 / PA-238: when `base` is an app-relative path (such as `/code/` from
+ * the built-in SSO proxy):
+ *   - Behind a Hub (`hubHostId` present), ALWAYS resolve to `/h/<hubHostId><base>`
+ *     — including for the Hub's default host whose `endpoint.basePath` is `''` —
+ *     because bare `/code/` stays on the Hub's SPA shell and only `/h/<id>/code/*`
+ *     is proxied to the bound backend.
+ *   - Otherwise (standalone or local-mode reverse proxy), resolve through
+ *     `hostUrl(endpoint, base)` so standalone keeps `/code/?folder=...` and
+ *     prefixed endpoints keep their prefix.
+ *   - External absolute URLs (`https://...`) stay untouched.
  */
-export function codeServerLink(base: string, cwd: string, endpoint?: HostEndpoint): string {
-  const resolved =
-    base.startsWith('/') && !base.startsWith('//') && endpoint ? hostUrl(endpoint, base) : base;
+export function codeServerLink(
+  base: string,
+  cwd: string,
+  endpoint?: HostEndpoint,
+  hubHostId?: string,
+): string {
+  let resolved = base;
+  if (base.startsWith('/') && !base.startsWith('//')) {
+    if (endpoint && endpoint.basePath !== '') {
+      resolved = hostUrl(endpoint, base);
+    } else if (hubHostId) {
+      resolved = `/h/${hubHostId}${base}`;
+    } else if (endpoint) {
+      resolved = hostUrl(endpoint, base);
+    }
+  }
   const root = resolved.endsWith('/') ? resolved : `${resolved}/`;
   return `${root}?folder=${encodeURIComponent(cwd)}`;
 }
@@ -1024,6 +1042,7 @@ function ProjectSection({
 }: ProjectSectionProps): JSX.Element {
   const api = useHostApi();
   const endpoint = useHostEndpoint();
+  const hubHostId = useHubHostId();
   const openBrowser = useOpenBrowser();
   const [limitMenuFor, setLimitMenuFor] = useState<string | null>(null);
   const [continuationFor, setContinuationFor] = useState<string | null>(null);
@@ -1076,7 +1095,7 @@ function ProjectSection({
   const codeServerBase = state.host?.codeServerBaseUrl;
   const codeServerHref =
     codeServerBase && !isVirtualWebhooks && !project.isDeleted
-      ? codeServerLink(codeServerBase, project.cwd, endpoint)
+      ? codeServerLink(codeServerBase, project.cwd, endpoint, hubHostId)
       : null;
 
   useEffect(() => {

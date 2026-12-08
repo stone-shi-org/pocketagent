@@ -37,7 +37,21 @@ export interface HubCredentialIdentity {
  * and the master token is never accepted here as a bearer credential.
  */
 export class HubCredentialStore {
+  private readonly revokedListeners = new Set<(id: string) => void>();
+
   constructor(private readonly db: Db) {}
+
+  /**
+   * PA-238: subscribe to single-credential revocation so long-lived
+   * connections authenticated by a Hub credential (such as `/code/*`
+   * WebSockets proxied by a bound Hub) tear down immediately on revoke.
+   */
+  onCredentialRevoked(listener: (id: string) => void): () => void {
+    this.revokedListeners.add(listener);
+    return () => {
+      this.revokedListeners.delete(listener);
+    };
+  }
 
   /**
    * Mint a credential for a Hub that has just proved it holds the master token.
@@ -116,7 +130,11 @@ export class HubCredentialStore {
 
   /** True when a row was actually removed, so the route can 404 honestly. */
   revoke(id: string): boolean {
-    return this.db.prepare('DELETE FROM hub_credentials WHERE id = ?').run(id).changes > 0;
+    const removed = this.db.prepare('DELETE FROM hub_credentials WHERE id = ?').run(id).changes > 0;
+    if (removed) {
+      for (const listener of this.revokedListeners) listener(id);
+    }
+    return removed;
   }
 }
 

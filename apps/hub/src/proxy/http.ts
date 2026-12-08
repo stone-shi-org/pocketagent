@@ -2,6 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { URL } from 'node:url';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { errorCodeOf } from '@pocketagent/node-kit';
 import { bodyFramingFor, downstreamHeaders, upstreamHeaders } from './headers.js';
 
 /**
@@ -16,6 +17,7 @@ import { bodyFramingFor, downstreamHeaders, upstreamHeaders } from './headers.js
  */
 const ERROR_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'referrer-policy': 'no-referrer',
@@ -28,6 +30,8 @@ export interface ProxyHttpOptions {
   readonly hostId: string;
   /** `/h/<id>`, or `''` for the default host at the bare root. */
   readonly basePath: string;
+  /** PA-238: true when proxying `/h/<id>/code*` (keeps `Location` redirects under `/h/<id>/code/`). */
+  readonly codeServer?: boolean;
   /**
    * PA-223: serialized Hub session `Set-Cookie` header when sliding expiry
    * extended the operator's session on this request. `reply.hijack()` bypasses
@@ -90,6 +94,13 @@ export async function proxyHttp(
       : { ...ERROR_HEADERS, 'set-cookie': options.setCookieHeader };
 
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
     const upstream = transport.request(
       {
         protocol: target.protocol,
@@ -123,28 +134,31 @@ export async function proxyHttp(
               },
             }),
           );
-          resolve();
+          done();
           return;
         }
         const outHeaders = downstreamHeaders(response.headers, {
           baseUrl: options.baseUrl,
           basePath: options.basePath,
+          ...(options.codeServer ? { codeServer: true } : {}),
         });
         if (options.setCookieHeader !== undefined) {
           outHeaders['set-cookie'] = options.setCookieHeader;
         }
         raw.writeHead(response.statusCode ?? 502, outHeaders);
         response.pipe(raw);
-        response.on('end', resolve);
+        response.on('end', done);
         response.on('error', () => {
           raw.destroy();
-          resolve();
+          done();
         });
       },
     );
 
     upstream.on('error', (error: Error) => {
-      request.log.warn({ hostId: options.hostId, err: error.message }, 'proxy request failed');
+      // Log only a stable transport error code — never `error.message`, URLs,
+      // headers, cookies, or body.
+      request.log.warn({ hostId: options.hostId, errCode: errorCodeOf(error) }, 'proxy request failed');
       if (!raw.headersSent) {
         raw.writeHead(502, errorHeaders);
         raw.end(
@@ -158,12 +172,16 @@ export async function proxyHttp(
       } else {
         raw.destroy();
       }
-      resolve();
+      done();
     });
 
     // If the browser goes away mid-request, stop asking the backend to finish.
+    // Guard on `!raw.writableEnded` so normal completion preserves pooled sockets.
     raw.on('close', () => {
-      upstream.destroy();
+      if (!raw.writableEnded) {
+        upstream.destroy();
+        done();
+      }
     });
 
     if (framing.kind === 'none') {

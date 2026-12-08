@@ -1,6 +1,7 @@
 import http from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { errorCodeOf } from '@pocketagent/node-kit';
 import { codeServerUpstreamHeaders } from './headers.js';
 import type { CodeServerSocketRegistry } from './sockets.js';
 import type { CodeServerTarget } from './target.js';
@@ -32,18 +33,6 @@ export interface CodeServerWsSpliceOptions {
 function setNoDelay(socket: Duplex): void {
   const candidate = socket as Duplex & { setNoDelay?: (value: boolean) => void };
   candidate.setNoDelay?.(true);
-}
-
-/**
- * Extract a stable error code (e.g. `ENOENT`, `ECONNREFUSED`, `ECONNRESET`)
- * rather than `err.message`, which on Unix domain sockets embeds the local
- * socket filesystem path.
- */
-function errorCodeOf(err: unknown): string {
-  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
-  if (typeof code === 'string' && code.length > 0) return code;
-  if (err instanceof Error && err.name) return err.name;
-  return 'UNKNOWN';
 }
 
 /**

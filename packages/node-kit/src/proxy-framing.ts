@@ -1,4 +1,4 @@
-import type { IncomingHttpHeaders } from 'node:http';
+import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 
 /**
  * Headers that describe *this* connection rather than the message, and so must
@@ -62,4 +62,77 @@ export function bodyFramingFor(incoming: IncomingHttpHeaders): BodyFraming {
     return { kind: 'length', value: length.trim() };
   }
   return { kind: 'none' };
+}
+
+function firstForwardedValue(header: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (!raw) return undefined;
+  const first = raw.split(',')[0]?.trim();
+  return first ? first : undefined;
+}
+
+/**
+ * Determine client protocol (`'http'` or `'https'`) for raw Node requests /
+ * upgrades (where Fastify's `request.protocol` is unavailable or `trustProxy`
+ * is decided per-request, e.g. for an authenticated Hub hop).
+ */
+export function resolveClientProto(request: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const forwarded = firstForwardedValue(request.headers['x-forwarded-proto'])?.toLowerCase();
+    if (forwarded === 'https' || forwarded === 'http') return forwarded;
+  }
+  const encrypted = (request.socket as { encrypted?: boolean } | undefined)?.encrypted === true;
+  return encrypted ? 'https' : 'http';
+}
+
+/**
+ * Determine client IP for raw Node requests / upgrades, honoring `trustProxy`
+ * identically to Fastify.
+ */
+export function resolveClientIp(request: IncomingMessage, trustProxy: boolean): string | undefined {
+  if (trustProxy) {
+    const forwarded = firstForwardedValue(request.headers['x-forwarded-for']);
+    if (forwarded) return forwarded;
+  }
+  return request.socket?.remoteAddress;
+}
+
+/**
+ * PA-228 / PA-238: distinguish a top-level browser navigation (which redirects
+ * `302` to `/` so the operator sees PocketAgent's login screen) from
+ * subresource, XHR/fetch, WebSocket, or bearer-API requests (which must get
+ * `401`).
+ *
+ * Uses `Sec-Fetch-Mode` / `Sec-Fetch-Dest` when present (modern browsers on
+ * HTTPS and loopback), and falls back to `Accept: text/html` when Fetch
+ * Metadata headers are omitted (e.g. plain HTTP over a LAN IP). Any request
+ * presenting an `Authorization` header is never treated as a top-level browser
+ * navigation so bearer clients always receive `401`.
+ */
+export function isTopLevelNavigation(request: {
+  readonly method?: string;
+  readonly headers: IncomingHttpHeaders;
+}): boolean {
+  if (request.method !== 'GET') return false;
+  if (request.headers.upgrade?.toLowerCase() === 'websocket') return false;
+  if (request.headers.authorization !== undefined) return false;
+  const fetchMode = request.headers['sec-fetch-mode'];
+  if (typeof fetchMode === 'string') {
+    const fetchDest = request.headers['sec-fetch-dest'];
+    return fetchMode === 'navigate' && (fetchDest === undefined || fetchDest === 'document');
+  }
+  const accept = request.headers.accept ?? '';
+  return accept.includes('text/html');
+}
+
+/**
+ * Extract a stable error code (e.g. `ENOENT`, `ECONNREFUSED`, `ECONNRESET`)
+ * rather than `err.message`, which on Unix domain sockets embeds the local
+ * socket filesystem path and on HTTP errors can carry upstream URLs.
+ */
+export function errorCodeOf(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+  if (typeof code === 'string' && code.length > 0) return code;
+  if (err instanceof Error && err.name) return err.name;
+  return 'UNKNOWN';
 }
