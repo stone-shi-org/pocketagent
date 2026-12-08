@@ -248,11 +248,21 @@ describeTmux('TmuxBackend', () => {
     expect(clientPid).toBeGreaterThan(0);
     process.kill(clientPid, 'SIGKILL');
 
-    // tryReattach waits 250ms before respawning.
-    await sleep(1000);
+    // Wait for `tryReattach()` (250ms backoff) to attach a replacement client
+    // instead of guessing with a fixed sleep under CI load.
+    await waitFor(
+      async () => {
+        const pids = await clientPidsFor('pocketagent-reattach-size');
+        return pids.some((pid) => pid !== clientPid);
+      },
+      { timeout: 10_000 },
+    );
 
     handle.write('echo SIZE=$(tput cols)x$(tput lines)\n');
-    await waitFor(() => output().includes('SIZE='), { timeout: 10_000 });
+    // Match the evaluated `SIZE=<cols>x<lines>` output rather than `SIZE=`,
+    // because the PTY echoes `echo SIZE=$(tput cols)x$(tput lines)` before
+    // bash finishes running `tput`.
+    await waitFor(() => /SIZE=\d+x\d+/.test(output()), { timeout: 10_000 });
     expect(output()).toContain('SIZE=120x40');
   });
 
@@ -260,7 +270,7 @@ describeTmux('TmuxBackend', () => {
     const { handle, output } = await startShell('env');
     await sleep(600);
     handle.write('echo LEAKS=$(env | grep -c POCKETAGENT)\n');
-    await waitFor(() => output().includes('LEAKS='));
+    await waitFor(() => /LEAKS=\d+/.test(output()), { timeout: 10_000 });
     expect(output()).toContain('LEAKS=0');
   });
 
