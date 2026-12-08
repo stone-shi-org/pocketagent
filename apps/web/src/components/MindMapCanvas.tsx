@@ -99,15 +99,16 @@ function estimateNodeSize(node: MindMapNode): NodeSize {
     .replace(/[*_~`]/g, '');
   const lines = plain.split('\n');
   const maxChars = lines.reduce((m, l) => Math.max(m, l.length), 6);
-  const charPx = node.depth === 0 ? 8.6 : node.depth === 1 ? 8.0 : 7.4;
+  const charPx = 7.5;
   const maxW = node.depth === 0 ? 320 : 280;
-  const estW = Math.min(maxW, Math.max(76, Math.round(maxChars * charPx + 30)));
+  const padX = node.depth === 0 ? 28 : 24;
+  const estW = Math.min(maxW, Math.max(64, Math.round(maxChars * charPx + padX)));
   const wrappedLines = lines.reduce((sum, l) => {
-    const perLine = Math.max(12, Math.floor((estW - 24) / charPx));
+    const perLine = Math.max(12, Math.floor((estW - padX) / charPx));
     return sum + Math.max(1, Math.ceil(Math.max(1, l.length) / perLine));
   }, 0);
-  const lineH = node.depth === 0 ? 22 : 20;
-  const padY = node.depth === 0 ? 18 : 14;
+  const lineH = 19;
+  const padY = node.depth === 0 ? 16 : 14;
   return { w: estW, h: Math.max(32, wrappedLines * lineH + padY) };
 }
 
@@ -366,7 +367,7 @@ export function MindMapCanvas({
       const h = Math.ceil(el.offsetHeight);
       if (w <= 0 || h <= 0) continue;
       const prev = next.get(id);
-      if (!prev || Math.abs(prev.w - w) > 2 || Math.abs(prev.h - h) > 2) {
+      if (!prev || Math.abs(prev.w - w) > 1 || Math.abs(prev.h - h) > 1) {
         next.set(id, { w, h });
         changed = true;
       }
@@ -385,7 +386,7 @@ export function MindMapCanvas({
     const pad = compact ? 28 : 48;
     const availW = Math.max(80, vw - pad * 2);
     const availH = Math.max(80, vh - pad * 2);
-    const scale = clampScale(Math.min(availW / layout.bounds.width, availH / layout.bounds.height, 1.15));
+    const scale = clampScale(Math.min(availW / layout.bounds.width, availH / layout.bounds.height, 1));
     const tx = (vw - layout.bounds.width * scale) / 2 - layout.bounds.minX * scale;
     const ty = (vh - layout.bounds.height * scale) / 2 - layout.bounds.minY * scale;
     setTransform({ tx, ty, scale });

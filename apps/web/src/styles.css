@@ -22139,36 +22139,39 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 
 .mm-node {
   position: absolute;
+  /* Stage has zero intrinsic width (absolute transform origin); max-content prevents
+   * nodes from collapsing to min-width and breaking words mid-character. */
+  width: max-content;
   min-width: 64px;
-  max-width: 300px;
+  max-width: 280px;
   padding: 6px 12px;
   border-radius: 8px;
   border: 1.5px solid var(--border-strong);
   background: var(--bg);
   color: var(--text);
+  font-weight: 400;
   box-shadow: var(--shadow-sm);
   cursor: pointer;
   transition: box-shadow 120ms ease, border-color 120ms ease, opacity 120ms ease;
   box-sizing: border-box;
 }
 
+.mm-node.editing {
+  width: 220px;
+  min-width: 160px;
+}
+
 .mm-node-root {
-  max-width: 340px;
-  padding: 9px 16px;
-  border-radius: 11px;
+  max-width: 320px;
+  padding: 7px 14px;
+  border-radius: 10px;
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 9%, var(--bg));
-  font-weight: 600;
-  font-size: 14.5px;
+  font-weight: 500;
 }
 
 .mm-node-virtual {
   border-style: dashed;
-}
-
-.mm-node-h2,
-.mm-node-h3 {
-  font-weight: 600;
 }
 
 .mm-node.mm-branch-0 { border-left: 3.5px solid var(--mm-c0); }
@@ -22219,17 +22222,27 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 
 .mm-node-content {
   font-size: 13px;
+  font-weight: inherit;
   line-height: 1.4;
-  word-break: break-word;
+  overflow-wrap: break-word;
   user-select: text;
 }
 
-.mm-node-root .mm-node-content {
-  font-size: 14.5px;
+.mm-node-content h1,
+.mm-node-content h2,
+.mm-node-content h3,
+.mm-node-content h4,
+.mm-node-content h5,
+.mm-node-content h6 {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
 }
 
 .mm-node-content p {
   margin: 0;
+  line-height: inherit;
 }
 
 .mm-node-content p + p {
