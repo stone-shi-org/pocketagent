@@ -129,6 +129,8 @@ export async function createTestApp(
     durableTurnSpacingMs?: number;
     /** PA-199: reuse an existing workspace/data dir across simulated restarts. */
     workspace?: { root: string; project: string };
+    /** PA-225: override WebAuthn challenge TTL for fast expiry tests. */
+    passkeyChallengeTtlMs?: number;
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -181,6 +183,9 @@ export async function createTestApp(
     // Fast enough for a test to assert against without a real 10s wait,
     // slow enough not to spin the CPU during tests that never touch Telegram.
     telegramReconcileIntervalMs: 200,
+    ...(extra.passkeyChallengeTtlMs === undefined
+      ? {}
+      : { passkeyChallengeTtlMs: extra.passkeyChallengeTtlMs }),
     extraAgents: [makeTestAgent(config.shell)],
     // Empty rather than `process.env`: this checkout's own `.env` is already
     // loaded by the time a test runs, so a developer with a legacy

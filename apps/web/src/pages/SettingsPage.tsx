@@ -13,6 +13,7 @@ import { HostAdminSection } from '../components/HostAdminSection.js';
 import { HubsSection } from '../components/HubsSection.js';
 import { McpClientsSection } from '../components/McpClientsSection.js';
 import { PageWatchSection } from '../components/PageWatchSection.js';
+import { PasskeysSection } from '../components/PasskeysSection.js';
 import { getTerminalFontOverride, setTerminalFontOverride } from '../agent/terminal-font-pref.js';
 import { parseLayoutMode } from '../agent/layout-mode-pref.js';
 import { useLayoutMode } from '../hooks/useMediaQuery.js';
@@ -316,6 +317,18 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
         <p className="transport-hint">
           Set via <code>.env</code> and fixed for this process. Edit <code>.env</code> and restart to change these. Everything below is stored in the database.
         </p>
+      </SectionCard>
+
+      <SectionCard
+        title="Passkeys"
+        icon="key"
+        desc={
+          hubVersion !== null
+            ? 'WebAuthn passkeys (Face ID / Touch ID) for signing into this Hub origin.'
+            : 'WebAuthn passkeys (Face ID / Touch ID) for signing into this server without typing the access token.'
+        }
+      >
+        <PasskeysSection onApiError={onApiError} scope={hubVersion !== null ? 'hub' : 'server'} />
       </SectionCard>
 
       <SectionCard title="Approvals & Security" icon="shield">

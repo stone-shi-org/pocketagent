@@ -41,6 +41,40 @@ export {
 } from './secret-box.js';
 export { bearerTokenFrom, generateToken, safeTokenEqual } from './tokens.js';
 export { isOriginAllowed } from './origin.js';
+// PA-225: WebAuthn passkey verification, single-use challenges and RP-ID/Origin
+// checks. Shared here so backend and Hub enforce identical verification rules
+// without duplicating cryptographic or counter-regression logic.
+export {
+  PASSKEY_CHALLENGE_TTL_MS,
+  PASSKEY_CREDENTIAL_PREFIX_LEN,
+  PASSKEY_MAX_PENDING_CHALLENGES,
+  PasskeyChallengeStore,
+  PasskeyService,
+  extractWebAuthnHostname,
+  isIpHostname,
+  isSignCounterRegression,
+  isWebAuthnEligibleUrl,
+  passkeyCredentialPrefix,
+  resolveWebAuthnOriginContext,
+  toPasskeySummary,
+  type AuthenticationResponseJSON,
+  type AuthenticatorTransport,
+  type ConsumeChallengeResult,
+  type CredentialDeviceType,
+  type PasskeyChallengeKind,
+  type PasskeyFailureReason,
+  type PasskeyRepository,
+  type PasskeyServiceOptions,
+  type PasskeySummaryRecord,
+  type PublicKeyCredentialCreationOptionsJSON,
+  type PublicKeyCredentialRequestOptionsJSON,
+  type RegistrationResponseJSON,
+  type StartAuthenticationResult,
+  type StoredPasskey,
+  type VerifyAuthenticationResult,
+  type VerifyRegistrationResult,
+  type WebAuthnOriginResult,
+} from './passkeys.js';
 // PA-110: DNS-SD over multicast DNS. Here rather than in either app because
 // the advertiser (`apps/server`) and the browser (`apps/hub`) are one
 // contract — the service type, the TXT keys and the TTLs — and a second copy

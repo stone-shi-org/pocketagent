@@ -96,6 +96,11 @@ describe('resolveProxyTarget', () => {
     expect(resolveProxyTarget('/api/auth/login').kind).toBe('hub');
     expect(resolveProxyTarget('/api/auth/logout').kind).toBe('hub');
     expect(resolveProxyTarget('/api/auth/me').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/passkeys').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/passkeys/login/start').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/passkeys/login/verify').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/passkeys/register/start').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/auth/passkeys/pk-1').kind).toBe('hub');
     expect(resolveProxyTarget('/health').kind).toBe('hub');
   });
 
@@ -183,8 +188,22 @@ describe('resolveProxyTarget', () => {
 
   it("refuses the rest of the backend's unauthenticated surface", () => {
     // The stated invariant is broader than hooks: nothing in a backend's
-    // `PUBLIC_API_PATHS` is reachable through `/h/`.
-    for (const path of ['/api/auth/login', '/api/auth/logout', '/api/auth/hub-bind', '/api/auth/me']) {
+    // `PUBLIC_API_PATHS` is reachable through `/h/`, and no backend passkey
+    // route is ever proxied through `/h/`.
+    for (const path of [
+      '/api/auth/login',
+      '/api/auth/logout',
+      '/api/auth/hub-bind',
+      '/api/auth/me',
+      '/api/auth/passkeys',
+      '/api/auth/passkeys/login/start',
+      '/api/auth/passkeys/login/verify',
+      '/api/auth/passkeys/register/start',
+      '/api/auth/passkeys/register/verify',
+      '/api/auth/passkeys/pk-1',
+      '/api/auth/PASSKEYS/login/start',
+      '/api/auth/%70asskeys/login/start',
+    ]) {
       expect(resolveProxyTarget(`/h/dev01${path}`).kind, path).toBe('reject');
     }
   });

@@ -42,6 +42,10 @@ const ALLOWED = new Map<string, string>([
     'components/PushToggle.tsx',
     'PA-73: reads /api/push/status on the origin that served this bundle (Hub or standalone server). Push subscriptions and service workers belong to the origin, never to an individual host.',
   ],
+  [
+    'components/PasskeysSection.tsx',
+    'PA-225: manages /api/auth/passkeys on the origin that served this bundle (Hub or standalone server). WebAuthn passkeys are bound to the origin hostname (RP ID), never proxied to individual hosts behind a Hub.',
+  ],
 ]);
 
 const ROOT = new URL('..', import.meta.url).pathname;

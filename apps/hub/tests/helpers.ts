@@ -66,6 +66,8 @@ export async function createTestHub(
     mdnsTransport?: () => Promise<MdnsTransport>;
     discoveryRefreshWaitMs?: number;
     notesSearchTimeoutMs?: number;
+    passkeyChallengeTtlMs?: number;
+    loggerStream?: NodeJS.WritableStream;
   } = {},
 ): Promise<TestHub> {
   const config = makeHubConfig(options.config ?? {});
@@ -81,6 +83,10 @@ export async function createTestHub(
     ...(options.notesSearchTimeoutMs === undefined
       ? {}
       : { notesSearchTimeoutMs: options.notesSearchTimeoutMs }),
+    ...(options.passkeyChallengeTtlMs === undefined
+      ? {}
+      : { passkeyChallengeTtlMs: options.passkeyChallengeTtlMs }),
+    ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}),
     serveStatic: false,
     // Off by default: a suite that wants health behaviour starts it itself,
     // and the rest should not have background probes racing their assertions.

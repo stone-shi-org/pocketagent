@@ -6,9 +6,10 @@ import Fastify, { LogController, type FastifyInstance, type FastifyReply, type F
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
-import { bearerTokenFrom, isOriginAllowed, type MdnsTransport } from '@pocketagent/node-kit';
+import { bearerTokenFrom, isOriginAllowed, type MdnsTransport, type PasskeyService } from '@pocketagent/node-kit';
 import { MCP_SERVER_PATH, SERVER_PROTOCOL_RANGE, type HealthResponse } from '@pocketagent/protocol';
 import { HubAuthService, HUB_AUTH_COOKIE_NAME } from './auth.js';
+import { createHubPasskeyService } from './passkeys.js';
 import type { HubConfig } from './config.js';
 import { openHubDatabase, purgeExpiredHubSessions, type HubDb } from './db.js';
 import { HealthPoller } from './registry/health.js';
@@ -61,23 +62,33 @@ export const REDACT_PATHS: readonly string[] = [
  * The Hub's unauthenticated surface, and it is deliberately smaller than the
  * backend's.
  *
- * Three entries, not four: there is no `hub-bind` here, because binding is
- * something the *operator* does from inside an authenticated session, not
- * something an unauthenticated caller presents a token for. Like the
- * backend's, this stays an exact-string `Set` — turning it into a prefix set
- * is how `/api/auth/logout` accidentally becomes public.
+ * Five entries: `/health`, `/api/auth/login`, `/api/auth/me`, plus PA-225's
+ * `/api/auth/passkeys/login/start` and `/api/auth/passkeys/login/verify` (both
+ * rate-limited and Origin-checked in-handler like `login`). There is no
+ * `hub-bind` here, because binding is something the *operator* does from inside
+ * an authenticated session. Like the backend's, this stays an exact-string
+ * `Set` — turning it into a prefix set is how `/api/auth/logout` or
+ * `/api/auth/passkeys/register/*` accidentally becomes public.
  *
  * Note what is absent and must stay absent: nothing under `/h/`. A proxied
  * request always requires a Hub session, including `/h/<id>/health`, so the
  * Hub never becomes an unauthenticated reachability scanner for whoever can
  * reach the port.
  */
-const PUBLIC_API_PATHS = new Set(['/health', '/api/auth/login', '/api/auth/me']);
+const PUBLIC_API_PATHS = new Set([
+  '/health',
+  '/api/auth/login',
+  '/api/auth/me',
+  '/api/auth/passkeys/login/start',
+  '/api/auth/passkeys/login/verify',
+]);
 
 export interface HubContext {
   readonly config: HubConfig;
   readonly db: HubDb;
   readonly auth: HubAuthService;
+  /** PA-225: WebAuthn passkeys for the Hub's own login (`hub_passkeys`). */
+  readonly passkeys: PasskeyService;
   readonly registry: HostRegistry;
   readonly health: HealthPoller;
   readonly sockets: SocketRegistry;
@@ -134,6 +145,10 @@ export interface BuildHubOptions {
   readonly discoveryRefreshWaitMs?: number;
   /** PA-196: override for the per-host Notes search short timeout (default 5s). */
   readonly notesSearchTimeoutMs?: number;
+  /** PA-225: override WebAuthn challenge TTL in tests. */
+  readonly passkeyChallengeTtlMs?: number;
+  /** Injected in tests to capture audit log lines through the real redactor. */
+  readonly loggerStream?: NodeJS.WritableStream;
 }
 
 export interface BuiltHub {
@@ -149,11 +164,15 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
 
   const app = Fastify({
     logger: {
-      level: config.logLevel,
+      level: options.loggerStream ? 'info' : config.logLevel,
       redact: { paths: [...REDACT_PATHS], censor: '[redacted]' },
-      transport: config.isProduction
-        ? undefined
-        : { target: 'pino/file', options: { destination: 1 } },
+      ...(options.loggerStream
+        ? { stream: options.loggerStream }
+        : {
+            transport: config.isProduction
+              ? undefined
+              : { target: 'pino/file', options: { destination: 1 } },
+          }),
     },
     trustProxy: config.trustProxy,
     bodyLimit: 1024 * 1024,
@@ -168,6 +187,12 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const sockets = new SocketRegistry();
   const health = new HealthPoller({ registry, fetchImpl, log: app.log });
   const auth = new HubAuthService(db, config.authToken, config.sessionTtlMs);
+  const passkeys = createHubPasskeyService(
+    db,
+    options.passkeyChallengeTtlMs === undefined
+      ? undefined
+      : { challengeTtlMs: options.passkeyChallengeTtlMs },
+  );
   const templates = new TemplateStore(db);
   const provisioner = new Provisioner({ registry, store: templates, fetchImpl, log: app.log });
   const push = new HubPushService(db, app.log);
@@ -234,6 +259,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     config,
     db,
     auth,
+    passkeys,
     registry,
     health,
     sockets,

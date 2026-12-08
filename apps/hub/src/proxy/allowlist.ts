@@ -3,11 +3,14 @@ import { isHubHostId } from '@pocketagent/protocol';
 /**
  * Which backend path prefixes the Hub refuses to proxy, ever.
  *
- * Read the list as one rule with one exception, rather than as five
- * unrelated entries: **nothing in a backend's unauthenticated surface is
- * reachable through the Hub.** The backend's `PUBLIC_API_PATHS` is exactly
- * `/health`, `/api/auth/login`, `/api/auth/me`, `/api/auth/hub-bind`, plus the
- * dynamic `/api/hooks/` prefix. Four of those five are here; `/health` is the
+ * Read the list as one rule with one exception, rather than as unrelated
+ * entries: **nothing in a backend's unauthenticated surface is reachable
+ * through the Hub.** The backend's `PUBLIC_API_PATHS` is `/health`,
+ * `/api/auth/login`, `/api/auth/me`, `/api/auth/hub-bind`,
+ * `/api/auth/passkeys/login/start`, and `/api/auth/passkeys/login/verify`, plus
+ * the dynamic `/api/hooks/` prefix. Everything except `/health` is refused here
+ * (and `/api/auth/passkeys/` blocks all backend passkey endpoints, since
+ * passkeys are bound to the origin the browser signs into); `/health` is the
  * exception and is allowed through deliberately (see `resolveProxyTarget`),
  * because reading a version range is the one thing in that set with no
  * security content and the browser's own protocol negotiation needs it.
@@ -61,6 +64,14 @@ export const PROXY_DENY_PREFIXES: readonly { prefix: string; why: string }[] = [
     // PA-73: push subscriptions belong to the Hub origin, not individual backends.
     prefix: '/api/push/',
     why: 'push notifications are managed by the Hub origin and fanned out from bound hosts',
+  },
+  {
+    // PA-225: passkeys belong to the origin the browser signs into (the Hub).
+    // Backend passkeys are bound to each backend's own hostname and are never
+    // usable, registered, or proxied through `/h/<id>/`, and login start/verify
+    // are part of the backend's unauthenticated `PUBLIC_API_PATHS` surface.
+    prefix: '/api/auth/passkeys/',
+    why: 'passkeys belong to the Hub origin and are never proxied to a backend',
   },
 ];
 
@@ -116,7 +127,13 @@ function decodeOnce(pathname: string): string | null {
 
 function isHubAuthPath(pathname: string): boolean {
   const trimmed = pathname.endsWith('/') && pathname.length > 1 ? pathname.slice(0, -1) : pathname;
-  return trimmed === '/api/auth/login' || trimmed === '/api/auth/logout' || trimmed === '/api/auth/me';
+  return (
+    trimmed === '/api/auth/login' ||
+    trimmed === '/api/auth/logout' ||
+    trimmed === '/api/auth/me' ||
+    trimmed === '/api/auth/passkeys' ||
+    trimmed.startsWith('/api/auth/passkeys/')
+  );
 }
 
 /**

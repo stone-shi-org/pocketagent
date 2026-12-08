@@ -19,6 +19,7 @@ import {
 } from '@pocketagent/protocol';
 import type { Config } from './config/index.js';
 import { AuthService, bearerTokenFrom, isOriginAllowed } from './auth/index.js';
+import { createServerPasskeyService } from './auth/passkeys.js';
 import { HubCredentialStore } from './auth/hub-credentials.js';
 import { McpTokenStore, type McpClientIdentity } from './auth/mcp-tokens.js';
 import { PageWatchTokenStore } from './auth/page-watch-tokens.js';
@@ -167,19 +168,24 @@ export const REDACT_PATHS: readonly string[] = [
  * This list is the static half of the unauthenticated surface and its value is
  * that it is *exhaustive* — `grep PUBLIC_API_PATHS` plus `grep '/api/hooks/'`
  * (the dynamic half, below) must together enumerate everything reachable
- * without a credential this server issued. Two of the four entries do their own
+ * without a credential this server issued. Four of the entries do their own
  * authentication inside the handler instead: `login` and `hub-bind` (PA-63)
- * both take the master token in the body, both rate-limit it, and both run the
- * same in-handler Origin check the gate below would have applied.
+ * take the master token in the body, while `passkeys/login/start` and
+ * `passkeys/login/verify` (PA-225) perform WebAuthn challenge-response login;
+ * all four rate-limit like `login` and run the same in-handler Origin check
+ * the gate below would have applied.
  *
  * It stays an **exact-string Set**. That is its safety property: turning it
- * into a prefix set is how `/api/auth/logout` accidentally becomes public.
+ * into a prefix set is how `/api/auth/logout` or `/api/auth/passkeys/register/*`
+ * accidentally becomes public.
  */
 const PUBLIC_API_PATHS = new Set([
   '/health',
   '/api/auth/login',
   '/api/auth/me',
   '/api/auth/hub-bind',
+  '/api/auth/passkeys/login/start',
+  '/api/auth/passkeys/login/verify',
 ]);
 
 /**
@@ -341,6 +347,8 @@ export interface BuildAppOptions {
   /** Injected in tests to make the poller's reconcile tick fast enough to
       assert against without a real 10s wait. */
   telegramReconcileIntervalMs?: number;
+  /** PA-225: override WebAuthn challenge TTL in tests to verify expiry without waiting. */
+  passkeyChallengeTtlMs?: number;
 }
 
 export interface BuiltApp {
@@ -397,6 +405,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   const auth = new AuthService(db, config.authToken, config.sessionTtlMs);
+  // PA-225: WebAuthn passkeys (`auth_passkeys` + single-use in-memory challenges).
+  const passkeys = createServerPasskeyService(
+    db,
+    options.passkeyChallengeTtlMs === undefined
+      ? undefined
+      : { challengeTtlMs: options.passkeyChallengeTtlMs },
+  );
   // PA-63: the second credential class. See `auth/hub-credentials.ts`.
   const hubCredentials = new HubCredentialStore(db);
   // PA-118: the third credential class. See `auth/mcp-tokens.ts`.
@@ -1094,6 +1109,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     config,
     browsers,
     auth,
+    passkeys,
     hubCredentials,
     sessions,
     admin,

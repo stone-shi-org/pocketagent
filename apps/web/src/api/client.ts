@@ -42,6 +42,18 @@ import type {
   FleetMcpAttachState,
   WebhookRoutingState,
   MeResponse,
+  LoginResponse,
+  PasskeyListResponse,
+  PasskeyLoginStartRequest,
+  PasskeyLoginStartResponse,
+  PasskeyLoginVerifyRequest,
+  PasskeyRegisterStartRequest,
+  PasskeyRegisterStartResponse,
+  PasskeyRegisterVerifyRequest,
+  PasskeyRegisterVerifyResponse,
+  UpdatePasskeyRequest,
+  UpdatePasskeyResponse,
+  DeletePasskeyResponse,
   ProjectInfo,
   PushStatusResponse,
   ContinueQueuedPromptRequest,
@@ -530,6 +542,48 @@ export function createApiClient(endpoint: HostEndpoint) {
     logout: () => request<{ ok: true }>('/api/auth/logout', { method: 'POST' }),
 
     me: () => request<MeResponse>('/api/auth/me'),
+
+    /**
+     * PA-225: WebAuthn passkeys for the origin the browser signs into (standalone
+     * backend or Hub). Passkey management requires a real browser cookie session;
+     * login start/verify are unauthenticated and rate-limited like `login`.
+     */
+    listPasskeys: () => request<PasskeyListResponse>('/api/auth/passkeys'),
+
+    startPasskeyRegistration: (body: PasskeyRegisterStartRequest) =>
+      request<PasskeyRegisterStartResponse>('/api/auth/passkeys/register/start', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    verifyPasskeyRegistration: (body: PasskeyRegisterVerifyRequest) =>
+      request<PasskeyRegisterVerifyResponse>('/api/auth/passkeys/register/verify', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    renamePasskey: (id: string, body: UpdatePasskeyRequest) =>
+      request<UpdatePasskeyResponse>(`/api/auth/passkeys/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+
+    deletePasskey: (id: string) =>
+      request<DeletePasskeyResponse>(`/api/auth/passkeys/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+
+    startPasskeyLogin: (body: PasskeyLoginStartRequest = {}) =>
+      request<PasskeyLoginStartResponse>('/api/auth/passkeys/login/start', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    verifyPasskeyLogin: (body: PasskeyLoginVerifyRequest) =>
+      request<LoginResponse>('/api/auth/passkeys/login/verify', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
 
     /**
      * PA-63: bound hubs, and revoking one.

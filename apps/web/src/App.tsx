@@ -48,13 +48,18 @@ type AuthState = 'checking' | 'anonymous' | 'authenticated';
 
 export function App(): JSX.Element {
   const [auth, setAuth] = useState<AuthState>('checking');
+  const [hasPasskeys, setHasPasskeys] = useState(false);
+  const [hasPasskeysOtherHost, setHasPasskeysOtherHost] = useState(false);
 
-  useEffect(() => {
+  const checkAuth = useCallback(() => {
     let cancelled = false;
     api
       .me()
       .then((me) => {
-        if (!cancelled) setAuth(me.authenticated ? 'authenticated' : 'anonymous');
+        if (cancelled) return;
+        setHasPasskeys(me.hasPasskeys === true);
+        setHasPasskeysOtherHost(me.hasPasskeysOtherHost === true);
+        setAuth(me.authenticated ? 'authenticated' : 'anonymous');
       })
       .catch(() => {
         if (!cancelled) setAuth('anonymous');
@@ -63,6 +68,13 @@ export function App(): JSX.Element {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => checkAuth(), [checkAuth]);
+
+  const handleAnonymous = useCallback(() => {
+    setAuth('checking');
+    checkAuth();
+  }, [checkAuth]);
 
   useEffect(() => {
     syncEmbedModeClass();
@@ -77,14 +89,20 @@ export function App(): JSX.Element {
   }
 
   if (auth === 'anonymous') {
-    return <LoginPage onAuthenticated={() => setAuth('authenticated')} />;
+    return (
+      <LoginPage
+        hasPasskeys={hasPasskeys}
+        hasPasskeysOtherHost={hasPasskeysOtherHost}
+        onAuthenticated={() => setAuth('authenticated')}
+      />
+    );
   }
 
   // The host directory only exists for a signed-in operator (its very first
   // request is authenticated), and `useHostDirectory` owns timers — so it lives
   // below the auth gate in its own component rather than being started and torn
   // down around the login screen.
-  return <AuthenticatedApp onAnonymous={() => setAuth('anonymous')} />;
+  return <AuthenticatedApp onAnonymous={handleAnonymous} />;
 }
 
 function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Element {

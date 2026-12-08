@@ -1,6 +1,7 @@
 import type { Config } from './config/index.js';
 import type { BrowserService } from './browser/service.js';
 import type { AuthService } from './auth/index.js';
+import type { PasskeyService } from '@pocketagent/node-kit';
 import type { HubCredentialIdentity, HubCredentialStore } from './auth/hub-credentials.js';
 import type { SessionManager } from './sessions/manager.js';
 import type { WorkspaceRegistry } from './workspaces/index.js';
@@ -57,6 +58,9 @@ import type { NotesCalendarService } from './notes/calendar.js';
 export interface PocketContext {
   config: Config;
   auth: AuthService;
+  /** PA-225: WebAuthn passkeys for browser login (public keys in `auth_passkeys`,
+      single-use challenges in memory). */
+  passkeys: PasskeyService;
   /** PA-63: hub credentials — the second credential class, checked by the same
       `onRequest` gate that checks a session cookie. */
   hubCredentials: HubCredentialStore;

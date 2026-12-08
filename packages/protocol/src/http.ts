@@ -32,6 +32,10 @@ export type LoginResponse = z.infer<typeof LoginResponse>;
 export const MeResponse = z.object({
   authenticated: z.boolean(),
   expiresAt: z.number().int().nullable(),
+  /** PA-225: true when at least one passkey is registered for the request's hostname. */
+  hasPasskeys: z.boolean().optional(),
+  /** PA-225: true when passkeys exist, but none for the request's hostname. */
+  hasPasskeysOtherHost: z.boolean().optional(),
 });
 export type MeResponse = z.infer<typeof MeResponse>;
 

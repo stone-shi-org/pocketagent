@@ -26,6 +26,7 @@ pnpm demo:notes-ui        # PA-194: Obsidian-style CodeMirror 6 live preview, wi
 pnpm demo:notes-capture-ui  # PA-195: phone & desktop quick capture to daily note or inbox, staged photo, push-to-talk, git sync — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes + Hub search UI + killed-host degradation — real Chrome
 pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked Chrome extension; pairing, DOM + speech watch, filler drop, single-call streaming, capture teardown — real Chrome
+pnpm demo:passkeys-ui     # PA-225: WebAuthn passkeys via Chrome virtual authenticator on backend & Hub, phone & desktop viewports, plain-HTTP notice
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -197,6 +198,7 @@ pnpm demo:notes-ui        # PA-194: scratch server + fixture vault; CodeMirror 6
 pnpm demo:notes-capture-ui  # PA-195: scratch server + bare git remote + Obsidian clone + stub live-stt; phone & desktop quick capture — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes (full + narrowed tokens), Hub Notes search UI, killed-host error — real Chrome
 pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked extension; pairing, DOM + speech, single-call streaming, capture teardown — real Chrome
+pnpm demo:passkeys-ui     # PA-225: scratch backend + Hub; WebAuthn passkeys via CDP virtual authenticator, phone & desktop, plain-HTTP notice, /h/** isolation — real Chrome
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -370,6 +372,15 @@ to `POST /api/page-watch/:id/audio` → speaker-tagged `tab-audio`/`other` `page
 speech streaming within PA-214's 2.0 s p50 target with stubbed STT, optional mic toggle with
 visible capture indicator & live sources), zero audio/page/speech text in server logs, and capture
 teardown on Stop Watch, Tab Close, and immediate `pax_` revocation.
+
+`pnpm demo:passkeys-ui` covers PA-225's acceptance criteria in real Chrome using CDP
+`WebAuthn.addVirtualAuthenticator` against a scratch backend and a scratch Hub at both desktop
+(`1440×900`) and phone (`iPhone 13`, `390×844`) viewports: fresh install requires the master token
+for the first session, Settings → Passkeys registers, renames, and deletes a passkey, Login signs in
+via both the explicit "Sign in with passkey" button and background conditional UI (`autocomplete="current-password webauthn"`),
+plain-HTTP non-loopback access (`window.isSecureContext === false`) and raw `127.0.0.1` render calm
+explanations pointing to device approval rather than a broken button or error alert, and the Hub
+manages its own passkeys on `#/hub` while refusing every `/h/<id>/api/auth/passkeys*` path with 404.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -4420,6 +4431,34 @@ browser/phone viewing the same chat.
   in `page_watch_seen_questions` (zero page text in SQLite), and dismissed questions (exact digest
   and near-duplicate token overlap) are never re-extracted or dispatched to the LLM.
 
+### Passkeys (WebAuthn login, PA-225)
+
+WebAuthn passkeys sit beside the master token as a browser login method, without introducing a third-party
+identity provider:
+
+- **Library choice (`@simplewebauthn/server` + `@simplewebauthn/browser`):** Pure JavaScript/TypeScript
+  with zero native addons (uses Node 22's built-in WebCrypto), keeping Docker builds and source checkouts
+  free of additional native compilation. Shared server-side verification, challenge management, and
+  origin/RP-ID enforcement live in `packages/node-kit/src/passkeys.ts` (`PasskeyService`,
+  `PasskeyChallengeStore`, `resolveWebAuthnOriginContext`, `isSignCounterRegression`) so `apps/server`
+  and `apps/hub` execute identical verification rules without drifting.
+- **Storage (`auth_passkeys` on backend, `hub_passkeys` on Hub):** Stores public keys (COSE bytes),
+  credential IDs, bound `rp_id`, monotonic sign counters, transports, labels, and timestamps. Public
+  material only — nothing secret, so no `secret-box` is needed. Every lookup reads fresh from SQLite
+  with no in-memory cache so deleting a passkey takes effect on its very next login.
+- **Unauthenticated surface & Hub isolation:** `POST /api/auth/passkeys/login/start` and
+  `POST /api/auth/passkeys/login/verify` are added to `PUBLIC_API_PATHS` (exact-match `Set`) on both
+  the backend and the Hub, rate-limited like `login` (`8/min`), and Origin-checked in-handler via
+  `resolveWebAuthnOriginContext` (requiring HTTPS on a domain name, or `localhost` / `*.localhost`;
+  rejecting plain HTTP and IPv4/IPv6 literals). On the Hub, `PROXY_DENY_PREFIXES` blocks
+  `/api/auth/passkeys/` (and bare `/api/auth/passkeys`) so nothing passkey-related is ever proxied
+  through `/h/<id>/`.
+- **Browser UX:** `LoginPage` offers "Sign in with passkey" plus conditional UI autofill
+  (`autoComplete="current-password webauthn"`, empty `allowCredentials` per WebAuthn Level 3) when
+  in a WebAuthn-eligible secure context and passkeys exist for the current hostname. Over plain HTTP
+  on a LAN/Tailscale IP or raw IP address, both `LoginPage` and `PasskeysSection` render a calm
+  explanation pointing to device approval instead of a broken button.
+
 ## Invariants
 
 These are load-bearing. Several were bugs first.
@@ -5864,6 +5903,25 @@ These are load-bearing. Several were bugs first.
   `apps/server/tests/page-watch-speech.test.ts`, `apps/server/tests/page-watch-phase3.test.ts`,
   `apps/extension/src/dom-diff.test.ts`, `apps/extension/src/audio-pipeline.test.ts`, and
   `apps/extension/src/watch-lifecycle.test.ts`.
+- **Passkey (WebAuthn) login invariants (PA-225).** The master token (`POCKETAGENT_AUTH_TOKEN` /
+  `POCKETAGENT_HUB_AUTH_TOKEN`) remains the emergency break-glass login and the **only** way to
+  create the first session on a fresh install. Registering, listing, renaming, or deleting a passkey
+  requires a **real browser cookie session** and refuses every non-cookie principal (Hub credentials
+  `pah_`, MCP tokens `pam_`/`phm_`/`pan_`, Page Watch tokens `pax_`, master token as Bearer, and
+  in-process MCP principals) with 401/403 (`cookie_session_required`). Challenges are single-use
+  (deleted on first `consume()` even on failure), short-TTL, bounded, in-memory only, and bound to
+  `{ kind, origin, rpId, sessionId (for registration) }`. Verification enforces `userVerification: 'required'`
+  (`flags.uv` checked), exact `Origin`, exact hostname `rpId` (and matching stored `rp_id`), and
+  sign-counter regression refusal (`storedCounter > 0 && newCounter <= storedCounter` refused with
+  401 and logged at `warn`). `PUBLIC_API_PATHS` adds only exact `/api/auth/passkeys/login/start` and
+  `/api/auth/passkeys/login/verify` (rate-limited like `login` and Origin-checked in-handler); the
+  Hub's `PROXY_DENY_PREFIXES` blocks `/api/auth/passkeys/` so backend passkeys are never usable or
+  proxied through `/h/<id>/`. Audit log lines carry only the passkey `label` and `credentialIdPrefix`
+  — never challenges, challenge IDs, assertions, raw signatures, or raw library error messages (which
+  interpolate challenges). Asserted in `apps/server/tests/passkeys.test.ts`,
+  `apps/hub/tests/hub-passkeys.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
+  `apps/web/src/pages/LoginPage.test.tsx`, `apps/web/src/components/PasskeysSection.test.tsx`, and
+  `pnpm demo:passkeys-ui`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
 

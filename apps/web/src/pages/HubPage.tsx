@@ -24,6 +24,7 @@ import { FleetAgentCard } from '../components/FleetAgentCard.js';
 import { FleetMaintenanceSection } from '../components/FleetMaintenanceSection.js';
 import { HubMcpClientsCard } from '../components/HubMcpClientsCard.js';
 import { HubWebhookRoutingCard } from '../components/HubWebhookRoutingCard.js';
+import { PasskeysSection } from '../components/PasskeysSection.js';
 import { fleetChatFor } from '../hosts/fleet.js';
 import { Icon } from '../components/Icon.js';
 import { formatRelative } from '../components/StatusBadge.js';
@@ -317,6 +318,13 @@ export function HubPage({
           </div>
         </section>
       )}
+
+      <section className="hub-section" aria-labelledby="hub-passkeys-heading">
+        <h2 id="hub-passkeys-heading">Passkeys</h2>
+        <div className="hub-passkeys-card">
+          <PasskeysSection onApiError={onApiError} scope="hub" />
+        </div>
+      </section>
 
       <section className="hub-section" aria-labelledby="hub-push-heading">
         <h2 id="hub-push-heading">Notifications</h2>
