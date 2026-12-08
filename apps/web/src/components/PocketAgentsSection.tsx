@@ -371,7 +371,7 @@ export function PocketAgentsSection({
   };
 
   return (
-    <div className="agents-section sidebar-segment">
+    <div className="agents-section pocket-agents-section sidebar-segment">
       <div className="shell-head segment-head">
         <h2 className="section-heading">
           <button
@@ -380,7 +380,9 @@ export function PocketAgentsSection({
             onClick={toggleSectionCollapsed}
             aria-expanded={!isSectionCollapsed}
           >
-            <Icon name="agents" size={14} className="segment-icon" />
+            <span className="segment-icon-badge" aria-hidden="true">
+              <Icon name="agents" size={14} className="segment-icon" />
+            </span>
             <span className="segment-label">Pocket Agents</span>
             <Icon name="chevron-down" className={`project-caret${isSectionCollapsed ? ' closed' : ''}`} />
             {isSectionCollapsed && segmentCount > 0 && (

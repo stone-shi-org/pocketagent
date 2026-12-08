@@ -875,7 +875,9 @@ export function ProjectList({
               onClick={toggleSectionCollapsed}
               aria-expanded={!isSectionCollapsed}
             >
-              <Icon name="folder" size={14} className="segment-icon" />
+              <span className="segment-icon-badge" aria-hidden="true">
+                <Icon name="folder" size={14} className="segment-icon" />
+              </span>
               <span className="segment-label">Projects</span>
               <Icon
                 name="chevron-down"

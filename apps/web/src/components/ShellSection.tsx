@@ -164,7 +164,9 @@ export function ShellSection({
             }}
             aria-expanded={!isCollapsed}
           >
-            <Icon name="terminal" size={14} className="segment-icon" />
+            <span className="segment-icon-badge" aria-hidden="true">
+              <Icon name="terminal" size={14} className="segment-icon" />
+            </span>
             <span className="segment-label">Shell</span>
             <Icon name="chevron-down" className={`project-caret${isCollapsed ? ' closed' : ''}`} />
             {isCollapsed && <span className="project-count">{visible.length}</span>}

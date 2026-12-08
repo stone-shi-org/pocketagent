@@ -425,7 +425,9 @@ export function NotesSection({
             onClick={toggleCollapsed}
             aria-expanded={!isCollapsed}
           >
-            <Icon name="book" size={14} className="segment-icon" />
+            <span className="segment-icon-badge" aria-hidden="true">
+              <Icon name="book" size={14} className="segment-icon" />
+            </span>
             <span className="segment-label">Notes</span>
             <Icon name="chevron-down" className={`project-caret${isCollapsed ? ' closed' : ''}`} />
             {isCollapsed && vaults.length > 0 && <span className="project-count">{visible.length}</span>}
