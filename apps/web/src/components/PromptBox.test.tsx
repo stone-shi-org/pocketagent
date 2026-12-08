@@ -1150,4 +1150,81 @@ describe('PromptBox slash command picker rendering (PA-230)', () => {
       }
     }
   });
+
+  it('renders a non-selectable stale notice when displaying cached slash commands (PA-231)', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { DEFAULT_STALE_COMMANDS_NOTICE, PromptBox } = await import('./PromptBox.js');
+    const storageMap = new Map<string, string>();
+    const fakeSessionStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+      clear: () => storageMap.clear(),
+      key: () => null,
+      length: 0,
+    };
+    const originalStorage = globalThis.sessionStorage;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      value: fakeSessionStorage,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const commands: SlashCommandInfo[] = [
+        { name: 'clear', description: 'Clear history', argumentHint: '', aliases: [], source: 'builtin' },
+        { name: 'deploy', description: 'Project deploy', argumentHint: '', aliases: [], source: 'custom' },
+      ];
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa231-stale', '/');
+
+      // Live commands: no stale banner, no data-stale attribute
+      const liveHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa231-stale"
+          onSend={() => true}
+          disabled={false}
+          commands={commands}
+        />,
+      );
+      expect(liveHtml).not.toContain('slash-picker-stale');
+      expect(liveHtml).not.toContain('data-stale="true"');
+
+      // Cached commands: renders default stale notice without adding an extra option
+      const staleHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa231-stale"
+          onSend={() => true}
+          disabled={false}
+          commands={commands}
+          commandsStale
+        />,
+      );
+      expect(staleHtml).toContain('data-stale="true"');
+      expect(staleHtml).toContain('class="slash-picker-stale"');
+      expect(staleHtml).toContain(DEFAULT_STALE_COMMANDS_NOTICE);
+      expect((staleHtml.match(/role="option"/g) ?? [])).toHaveLength(2);
+
+      // Custom stale notice (e.g. another-workspace fallback)
+      const customHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa231-stale"
+          onSend={() => true}
+          disabled={false}
+          commands={commands}
+          commandsStale
+          commandsStaleNotice="Cached from another workspace — may change once live"
+        />,
+      );
+      expect(customHtml).toContain('Cached from another workspace — may change once live');
+    } finally {
+      if (originalStorage !== undefined) {
+        globalThis.sessionStorage = originalStorage;
+      } else {
+        delete (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      }
+    }
+  });
 });

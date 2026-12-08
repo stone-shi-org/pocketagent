@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { EffortLevel, ModelInfo, RateLimitEvent, SessionTransport } from './agent-events.js';
+import {
+  EffortLevel,
+  ModelInfo,
+  RateLimitEvent,
+  SessionTransport,
+  SlashCommandInfo,
+} from './agent-events.js';
 import { AgentBinaryCopy, AgentSetupState } from './agent-install.js';
 import { CronJobSummary } from './cron.js';
 import { WebhookSummary } from './webhooks.js';
@@ -505,6 +511,32 @@ export const AgentInfo = z.object({
   otherCopies: z.array(AgentBinaryCopy),
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
+
+/**
+ * PA-231: read-only cached slash-command list for an agent (and optionally a
+ * specific working directory), served by `GET /api/agents/:id/commands?cwd=`.
+ *
+ * Populated write-through whenever a live structured session emits
+ * `commands_available` so finished chats (`ChatPreviewPane`) and newly opened
+ * composers get a `/` picker before a live session reports its own list —
+ * without ever spawning the CLI on a GET.
+ */
+export const AgentCommandsResponse = z.object({
+  agentId: z.string(),
+  /** Working directory whose observation produced `commands`, or null when uncached. */
+  cwd: z.string().nullable(),
+  /**
+   * True when `cwd` matched the requested directory exactly; false when no
+   * `cwd` was supplied or the response fell back to the agent's most recently
+   * observed list from another directory.
+   */
+  exactCwd: z.boolean(),
+  /** Epoch ms when the cached list was last observed from a live session, or null. */
+  updatedAt: z.number().nullable(),
+  /** Last-known slash commands — possibly stale until replaced by a live session. */
+  commands: z.array(SlashCommandInfo),
+});
+export type AgentCommandsResponse = z.infer<typeof AgentCommandsResponse>;
 
 /**
  * Working-tree/ahead-behind state for a project or worktree directory.

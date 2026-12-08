@@ -30,6 +30,7 @@ import {
   updateActiveTurnBackgroundCommands,
   updateActiveTurnParkedKind,
   upsertActiveTurn,
+  writeAgentCommandsCache,
   writeAgentDefaults,
   writeSetting,
   type ActiveTurnOrigin,
@@ -1227,6 +1228,14 @@ export class SessionManager {
           writeAgentDefaults(this.opts.db, session.spec.agent, {
             modelsJson: JSON.stringify(event.models),
           });
+        }
+        if (event.kind === 'commands_available') {
+          writeAgentCommandsCache(
+            this.opts.db,
+            session.spec.agent,
+            session.spec.cwd,
+            JSON.stringify(event.commands),
+          );
         }
       });
     } else {

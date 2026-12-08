@@ -88,6 +88,13 @@ const MAX_MENTION_RESULTS = 8;
  */
 export const DEFAULT_TERMINAL_ONLY_REASON = 'Only in the terminal transport';
 
+/**
+ * Default notice shown at the top of the `/` picker when displaying a
+ * server-cached command list before a live session's own `commands_available`
+ * arrives (PA-231).
+ */
+export const DEFAULT_STALE_COMMANDS_NOTICE = 'Cached from last session — may change once live';
+
 const SLASH_COMMAND_SOURCE_ORDER: Record<SlashCommandSource, number> = {
   builtin: 0,
   pocketagent: 1,
@@ -268,6 +275,15 @@ interface Props {
    * entirely rather than pass an empty array on purpose.
    */
   commands?: SlashCommandInfo[];
+  /**
+   * PA-231: true when `commands` came from the server's last-known cache
+   * (finished chat or starting session) rather than a live session's own
+   * `commands_available` event. Renders a subtle non-selectable notice at the
+   * top of the `/` picker until the live list replaces it.
+   */
+  commandsStale?: boolean;
+  /** Optional custom stale-cache notice text when `commandsStale` is true. */
+  commandsStaleNotice?: string;
   /**
    * Models this agent can be switched to, for the model picker next to the
    * send button. Undefined/empty hides the picker entirely — same convention
@@ -522,6 +538,8 @@ export function PromptBox({
   isSpeaking = false,
   onStopSpeaking,
   commands = [],
+  commandsStale = false,
+  commandsStaleNotice,
   models = [],
   currentModel = null,
   onSetModel,
@@ -1351,7 +1369,17 @@ export function PromptBox({
         </div>
       )}
       {pickerOpen && (
-        <div className="slash-picker" role="listbox" aria-label="Slash commands">
+        <div
+          className={commandsStale ? 'slash-picker slash-picker--stale' : 'slash-picker'}
+          role="listbox"
+          aria-label="Slash commands"
+          data-stale={commandsStale ? 'true' : undefined}
+        >
+          {commandsStale && (
+            <div className="slash-picker-stale" role="presentation">
+              {commandsStaleNotice ?? DEFAULT_STALE_COMMANDS_NOTICE}
+            </div>
+          )}
           {filtered.map((command, index) => {
             const isTerminalOnly = isTerminalOnlySlashCommand(command);
             const sourceLabel = slashCommandSourceLabel(command.source);

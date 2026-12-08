@@ -5,6 +5,7 @@ import type {
   BrowserSuggestResponse,
   BrowserTreeEntry,
   AdoptableTarget,
+  AgentCommandsResponse,
   AgentEvent,
   AgentUsageInfo,
   BrowseEntry,
@@ -997,6 +998,19 @@ export function createApiClient(endpoint: HostEndpoint) {
       }),
 
     listAgents: () => request<{ agents: AgentInfo[] }>('/api/agents'),
+
+    /**
+     * PA-231: read-only cached slash-command list for an agent (optionally
+     * scoped to `cwd`). Never spawns a CLI on the server; used by
+     * `ChatPreviewPane` and composers before a live session emits
+     * `commands_available`.
+     */
+    getAgentCommands: (agentId: string, cwd?: string) => {
+      const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+      return request<AgentCommandsResponse>(
+        `/api/agents/${encodeURIComponent(agentId)}/commands${qs}`,
+      );
+    },
 
     /**
      * PA-50: Settings' "Coding Agents" section's "Refresh" button — re-runs

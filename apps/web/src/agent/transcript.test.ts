@@ -309,16 +309,34 @@ describe('transcript: turns', () => {
 });
 
 describe('transcript: slash commands', () => {
-  it('starts with no commands', () => {
-    expect(emptyTranscript().commands).toEqual([]);
+  it('starts with no commands and commandsLive false', () => {
+    const state = emptyTranscript();
+    expect(state.commands).toEqual([]);
+    expect(state.commandsLive).toBe(false);
   });
 
-  it('sets the command list from commands_available', () => {
+  it('sets the command list and flips commandsLive from commands_available', () => {
     const state = applyEvent(emptyTranscript(), {
       kind: 'commands_available',
       commands: [{ name: 'usage', description: 'Show usage', argumentHint: '', aliases: [] }],
     });
     expect(state.commands).toEqual([{ name: 'usage', description: 'Show usage', argumentHint: '', aliases: [] }]);
+    expect(state.commandsLive).toBe(true);
+  });
+
+  it('marks commandsLive even when commands_available reports an empty list and preserves it across conversation_reset', () => {
+    const afterEmpty = applyEvent(emptyTranscript(), {
+      kind: 'commands_available',
+      commands: [],
+    });
+    expect(afterEmpty.commands).toEqual([]);
+    expect(afterEmpty.commandsLive).toBe(true);
+
+    const afterReset = applyEvent(afterEmpty, {
+      kind: 'conversation_reset',
+      newConversationId: 'conv-reset-1',
+    });
+    expect(afterReset.commandsLive).toBe(true);
   });
 
   it('replaces rather than merges on a later commands_available', () => {

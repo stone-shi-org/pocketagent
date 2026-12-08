@@ -8,7 +8,10 @@ import {
   isAutoApprovingAgentMode,
   ProjectRequest,
   RemoveChatRequest,
+  SlashCommandInfo,
+  usesClaudeTranscripts,
   WorkspaceRequest,
+  type AgentCommandsResponse,
   type ContinueQueuedPromptResponse,
   type ModelInfo,
 } from '@pocketagent/protocol';
@@ -26,7 +29,12 @@ import {
 import { resolveSessionImagePath } from '../sessions/session-files.js';
 import { ARTIFACT_CSP } from '../security-headers.js';
 import { WorkspaceError } from '../workspaces/index.js';
-import { readAgentDefaults, readQueuedPrompt, readSessionRow } from '../db/index.js';
+import {
+  readAgentCommandsCache,
+  readAgentDefaults,
+  readQueuedPrompt,
+  readSessionRow,
+} from '../db/index.js';
 import { clearChatPin, projectHasPinnedItems } from '../chats/pins.js';
 import { readChatReadMarks, sessionAttention } from '../chats/read-marks.js';
 import { deriveSetupState, refreshAgentAuthStates } from '../agents/auth-probe.js';
@@ -109,6 +117,79 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
   }
 
   app.get('/api/agents', async () => listAgentsWithCache());
+
+  /**
+   * PA-231: read-only cached slash-command list for an agent (scoped to `cwd`
+   * when provided, with fallback to the agent's most recently observed list).
+   *
+   * Strictly cache-only — NEVER spawns the agent CLI (same rule as the auth
+   * probe on `GET /api/agents`). Populated write-through from live sessions'
+   * `commands_available` events in `SessionManager.wire`.
+   */
+  app.get<{ Params: { id: string }; Querystring: { cwd?: string } }>(
+    '/api/agents/:id/commands',
+    async (request, reply): Promise<AgentCommandsResponse> => {
+      const agentId = request.params.id;
+      if (!agents.get(agentId)) {
+        return reply.code(404).send({
+          error: 'unknown_agent',
+          message: `Unknown agent: ${agentId}`,
+        }) as unknown as AgentCommandsResponse;
+      }
+
+      const rawCwd = typeof request.query.cwd === 'string' ? request.query.cwd.trim() : '';
+      const alternateCwds: string[] = [];
+      if (rawCwd) {
+        try {
+          const resolved = await workspaces.resolveWorkspacePath(rawCwd);
+          alternateCwds.push(resolved);
+        } catch {
+          // Non-fatal: e.g. a deleted worktree from an older finished chat
+          // still matches its recorded string key without failing the read.
+        }
+      }
+
+      const isClaudeVariant = usesClaudeTranscripts(agentId) && agentId !== 'claude';
+      const match =
+        (rawCwd
+          ? readAgentCommandsCache(db, agentId, rawCwd, {
+              alternateCwds,
+              fallbackToLatest: false,
+            }) ??
+            (isClaudeVariant
+              ? readAgentCommandsCache(db, 'claude', rawCwd, {
+                  alternateCwds,
+                  fallbackToLatest: false,
+                })
+              : null)
+          : null) ??
+        readAgentCommandsCache(db, agentId, null) ??
+        (isClaudeVariant ? readAgentCommandsCache(db, 'claude', null) : null);
+
+      let commands: SlashCommandInfo[] = [];
+      if (match) {
+        try {
+          const parsed: unknown = JSON.parse(match.row.commands_json);
+          if (Array.isArray(parsed)) {
+            commands = parsed.flatMap((entry) => {
+              const checked = SlashCommandInfo.safeParse(entry);
+              return checked.success ? [checked.data] : [];
+            });
+          }
+        } catch {
+          // A malformed cache row must never break the picker read.
+        }
+      }
+
+      return {
+        agentId,
+        cwd: match?.row.cwd ?? null,
+        exactCwd: match?.exactCwd ?? false,
+        updatedAt: match?.row.updated_at ?? null,
+        commands,
+      };
+    },
+  );
 
   /**
    * PA-50: Settings' "Coding Agents" section's "Refresh" button. Re-runs

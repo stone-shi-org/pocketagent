@@ -29,6 +29,7 @@ import {
   type TranscriptItem,
   type TranscriptState,
 } from '../agent/transcript.js';
+import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
 import { buildEffectiveNotePromptContext, type ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { Transcript } from './Transcript.js';
@@ -1436,9 +1437,37 @@ export function AgentPane({
     [artifacts],
   );
   const showArtifactsUi = artifactsSupported || artifacts.length > 0;
+  // PA-231: fill the `/` picker from the server's read-only cache while a new
+  // session has not yet emitted `commands_available`, when viewing an exited
+  // session after reload/restart, or when switching "Continue as" to a
+  // different agent. Replaced immediately once the live session emits its own
+  // `commands_available`.
+  const switchingResumeAgent =
+    !alive && canResume && Boolean(resumeAgent && session?.agent && resumeAgent !== session.agent);
+  const targetCommandsAgent = !alive && canResume ? (resumeAgent ?? session?.agent ?? null) : (session?.agent ?? null);
+  const needCachedCommands = Boolean(
+    session && session.transport === 'structured' && (!transcript.commandsLive || switchingResumeAgent),
+  );
+  const cachedCommands = useCachedAgentCommands(
+    api,
+    targetCommandsAgent,
+    session?.cwd ?? null,
+    needCachedCommands,
+  );
+  const resolvedSlashCommands = useMemo(
+    () =>
+      resolveEffectiveSlashCommands({
+        liveCommands: transcript.commands,
+        commandsLive: transcript.commandsLive,
+        sessionAlive: alive || bootResuming,
+        switchingResumeAgent,
+        cached: cachedCommands,
+      }),
+    [transcript.commands, transcript.commandsLive, alive, bootResuming, switchingResumeAgent, cachedCommands],
+  );
   const effectiveCommands = useMemo(
-    () => mergeSessionArtifactCommand(transcript.commands, showArtifactsUi || session?.agent === 'agy'),
-    [transcript.commands, showArtifactsUi, session?.agent],
+    () => mergeSessionArtifactCommand(resolvedSlashCommands.commands, showArtifactsUi || session?.agent === 'agy'),
+    [resolvedSlashCommands.commands, showArtifactsUi, session?.agent],
   );
 
   const disclosuresDrawerId = `agent-disclosures-${sessionId}`;
@@ -1678,7 +1707,7 @@ export function AgentPane({
           onOpenChangedFileNote={onOpenChangedFileNote}
           onOpenChangedFileDiff={onOpenChangedFileDiff}
           onSelectPrompt={(text) => {
-            const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), transcript.commands);
+            const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), effectiveCommands);
             const contextApplied = outgoing !== text;
             if (alive || bootResuming) {
               if (sendPrompt(outgoing) && contextApplied) onPromptSent?.();
@@ -1779,6 +1808,8 @@ export function AgentPane({
         isSpeaking={isSpeaking}
         onStopSpeaking={handleStopSpeaking}
         commands={effectiveCommands}
+        commandsStale={resolvedSlashCommands.stale}
+        commandsStaleNotice={resolvedSlashCommands.staleNotice}
         models={transcript.models}
         currentModel={transcript.model}
         onSetModel={setModel}

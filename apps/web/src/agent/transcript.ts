@@ -242,6 +242,13 @@ export interface TranscriptState {
   /** Slash commands this agent currently supports, for the `/` picker. Empty
       for an agent that never reports any — the composer just has no picker. */
   commands: SlashCommandInfo[];
+  /**
+   * PA-231: true once this session has emitted at least one `commands_available`
+   * event (even an empty list). Distinguishes "live session has not reported its
+   * commands yet — safe to show cached commands marked stale" from "live session
+   * explicitly reported its current list".
+   */
+  commandsLive: boolean;
   /** Models this agent can be switched to, for the model picker. Empty for an
       agent that never reports any — the composer just has no picker. */
   models: ModelInfo[];
@@ -284,6 +291,7 @@ export function emptyTranscript(): TranscriptState {
     mode: null,
     contextUsage: null,
     commands: [],
+    commandsLive: false,
     models: [],
     rateLimit: null,
     browserHelp: [],
@@ -576,7 +584,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
     // this is the full current list, not a delta, whether it arrived from
     // that push or from the initial `supportedCommands()` fetch.
     case 'commands_available':
-      return { ...state, commands: event.commands };
+      return { ...state, commands: event.commands, commandsLive: true };
 
     case 'command_output':
       return {
@@ -627,6 +635,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         agentSessionId: event.newConversationId,
         cwd: state.cwd,
         commands: state.commands,
+        commandsLive: state.commandsLive,
         models: state.models,
         effort: state.effort,
         modes: state.modes,

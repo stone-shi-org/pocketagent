@@ -1036,6 +1036,28 @@ export const AUTH_PASSKEYS_DDL = `
   CREATE INDEX IF NOT EXISTS idx_auth_passkeys_created_at ON auth_passkeys (created_at);
 `;
 
+/**
+ * PA-231: per-(agent, cwd) cache of the last `commands_available` snapshot
+ * emitted by a live structured session.
+ *
+ * Keyed by `(agent_id, cwd)` rather than a single column on `agent_defaults`
+ * because project-scoped commands (e.g. Claude `.claude/commands/`, opencode
+ * custom commands) differ by working directory: running a session in repo B
+ * must not overwrite repo A's cached list. Read-only on `GET /api/agents/:id/commands`
+ * so finished chats and new composers get a `/` picker without spawning the CLI.
+ */
+export const AGENT_COMMANDS_CACHE_DDL = `
+  CREATE TABLE IF NOT EXISTS agent_commands_cache (
+    agent_id      TEXT NOT NULL,
+    cwd           TEXT NOT NULL,
+    commands_json TEXT NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, cwd)
+  );
+  CREATE INDEX IF NOT EXISTS idx_agent_commands_cache_agent_updated
+    ON agent_commands_cache (agent_id, updated_at DESC);
+`;
+
 const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
   { column: 'model', ddl: 'ALTER TABLE sessions ADD COLUMN model TEXT' },
   { column: 'effort', ddl: 'ALTER TABLE sessions ADD COLUMN effort TEXT' },
@@ -2417,6 +2439,10 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${AUTH_PASSKEYS_DDL}
   `,
+  // PA-231: per-(agent, cwd) cache of last-known slash-command lists.
+  `
+  ${AGENT_COMMANDS_CACHE_DDL}
+  `,
 ];
 
 /**
@@ -3290,6 +3316,8 @@ export function openDatabase(databasePath: string): Db {
   }
   // PA-225, same positional-migration hazard: ensure `auth_passkeys` exists.
   db.exec(AUTH_PASSKEYS_DDL);
+  // PA-231, same positional-migration hazard: ensure `agent_commands_cache` exists.
+  db.exec(AGENT_COMMANDS_CACHE_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;
@@ -3589,6 +3617,86 @@ export function recordAgentVersion(
     info.latestVersion,
     info.hasUpdate === null ? null : info.hasUpdate ? 1 : 0,
   );
+}
+
+/** PA-231: one cached `(agent_id, cwd)` slash-command snapshot. */
+export interface AgentCommandsCacheRow {
+  agent_id: string;
+  cwd: string;
+  commands_json: string;
+  updated_at: number;
+}
+
+function normalizeCacheCwd(cwd: string): string {
+  const trimmed = cwd.trim();
+  return trimmed ? path.resolve(trimmed) : '';
+}
+
+/**
+ * PA-231: write-through cache of the latest `commands_available` snapshot for
+ * `(agentId, cwd)`. REPLACE semantics matching `commands_available` (an empty
+ * array overwrites a previously non-empty list for the same `(agentId, cwd)`).
+ */
+export function writeAgentCommandsCache(
+  db: Db,
+  agentId: string,
+  cwd: string,
+  commandsJson: string,
+  now = Date.now(),
+): void {
+  const normalizedCwd = normalizeCacheCwd(cwd);
+  db.prepare(
+    `INSERT INTO agent_commands_cache (agent_id, cwd, commands_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(agent_id, cwd) DO UPDATE SET
+         commands_json = excluded.commands_json,
+         updated_at = excluded.updated_at`,
+  ).run(agentId, normalizedCwd, commandsJson, now);
+}
+
+/**
+ * PA-231: read the cached slash-command snapshot for `agentId`, preferring an
+ * exact match on `cwd` (including any resolved alias passed in `alternateCwds`)
+ * and optionally falling back to the agent's most recently updated entry from
+ * another working directory.
+ */
+export function readAgentCommandsCache(
+  db: Db,
+  agentId: string,
+  cwd?: string | null,
+  options?: { alternateCwds?: readonly string[]; fallbackToLatest?: boolean },
+): { row: AgentCommandsCacheRow; exactCwd: boolean } | null {
+  const candidates: string[] = [];
+  const pushCandidate = (raw: string | null | undefined) => {
+    if (!raw) return;
+    const normalized = normalizeCacheCwd(raw);
+    if (normalized && !candidates.includes(normalized)) {
+      candidates.push(normalized);
+    }
+  };
+  pushCandidate(cwd);
+  for (const alt of options?.alternateCwds ?? []) pushCandidate(alt);
+
+  const exactStmt = db.prepare(
+    'SELECT agent_id, cwd, commands_json, updated_at FROM agent_commands_cache WHERE agent_id = ? AND cwd = ?',
+  );
+  for (const candidate of candidates) {
+    const exact = exactStmt.get(agentId, candidate) as AgentCommandsCacheRow | undefined;
+    if (exact) return { row: exact, exactCwd: true };
+  }
+
+  if (options?.fallbackToLatest === false) return null;
+
+  const latest = db
+    .prepare(
+      `SELECT agent_id, cwd, commands_json, updated_at
+         FROM agent_commands_cache
+        WHERE agent_id = ?
+        ORDER BY updated_at DESC
+        LIMIT 1`,
+    )
+    .get(agentId) as AgentCommandsCacheRow | undefined;
+  return latest ? { row: latest, exactCwd: false } : null;
 }
 
 export interface CronJobRow {

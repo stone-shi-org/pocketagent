@@ -3,6 +3,7 @@ import type { AgentInfo, ConversationInfo, PromptImage } from '@pocketagent/prot
 import { clampTitle, usesClaudeTranscripts } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { applyEvents, emptyTranscript, type TranscriptItem } from '../agent/transcript.js';
+import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
 import type { ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { Transcript } from './Transcript.js';
@@ -213,6 +214,27 @@ export function ChatPreviewPane({
   const agentLabel = agents.find((a) => a.id === agent)?.displayName ?? 'Claude Code';
   const chosen = agents.find((a) => a.id === agent) ?? null;
 
+  // PA-231: show the server's last-known slash-command list for this agent and
+  // working directory while the chat is still finished, marked stale until a
+  // resumed live session reports its own `commands_available`.
+  const targetCwd = conversation?.cwd ?? initialCwd ?? null;
+  const cachedCommands = useCachedAgentCommands(
+    api,
+    agent,
+    targetCwd,
+    !missing && (conversation !== null || Boolean(initialCwd)),
+  );
+  const slashCommands = useMemo(
+    () =>
+      resolveEffectiveSlashCommands({
+        liveCommands: [],
+        commandsLive: false,
+        sessionAlive: false,
+        cached: cachedCommands,
+      }),
+    [cachedCommands],
+  );
+
   return (
     <div className={embedded ? 'terminal-page agent-page agent-pane--embedded' : 'terminal-page agent-page'}>
       <header className={embedded ? 'topbar agent-pane-topbar--embedded' : 'topbar'}>
@@ -299,6 +321,9 @@ export function ChatPreviewPane({
           historyKey={conversation ? codePromptHistoryKey(conversation.cwd) : undefined}
           onSend={start}
           disabled={!conversation || starting}
+          commands={slashCommands.commands}
+          commandsStale={slashCommands.stale}
+          commandsStaleNotice={slashCommands.staleNotice}
           // Every conversation here came from `ConversationStore`, which only
           // discovers Claude Code transcripts — see the `agent: 'claude'`
           // comment in `start` above.
