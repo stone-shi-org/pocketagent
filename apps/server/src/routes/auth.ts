@@ -29,6 +29,8 @@ import {
   type UpdatePasskeyResponse,
 } from '@pocketagent/protocol';
 import {
+  authCookieOptions,
+  cookieMaxAgeSeconds,
   resolveWebAuthnOriginContext,
   sessionIdPrefix,
   type AuthenticationResponseJSON,
@@ -40,12 +42,12 @@ import { isOriginAllowed, type AuthSession } from '../auth/index.js';
 export const authRoutes: FastifyPluginAsync = async (app) => {
   const { auth, passkeys, deviceAuth, hubCredentials, config } = app.pocket;
 
-  const cookieOptions = {
-    httpOnly: true,
-    sameSite: 'strict' as const,
-    secure: config.cookieSecure,
-    path: '/',
-  };
+  function issueSessionCookie(reply: FastifyReply, session: AuthSession, now: number): void {
+    reply.setCookie(AUTH_COOKIE_NAME, session.id, {
+      ...authCookieOptions(config.cookieSecure),
+      maxAge: cookieMaxAgeSeconds(session.expiresAt, now),
+    });
+  }
 
   /**
    * PA-225 / PA-224 epic invariant: passkey management, device approval, and
@@ -58,7 +60,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     reply: FastifyReply,
     message = 'Passkeys can only be managed from an authenticated browser session.',
   ): AuthSession | null {
-    const session = auth.validateSession(request.cookies[AUTH_COOKIE_NAME]);
+    const session = request.authSession ?? auth.validateSession(request.cookies[AUTH_COOKIE_NAME]);
     if (!session || request.hubPrincipal || request.mcpPrincipal || request.pageWatchPrincipal) {
       void reply.code(403).send({
         error: {
@@ -100,11 +102,9 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           .send({ error: { code: 'invalid_token', message: 'Invalid access token.' } });
       }
 
-      const session = auth.createSession(request.headers['user-agent'] ?? null);
-      reply.setCookie(AUTH_COOKIE_NAME, session.id, {
-        ...cookieOptions,
-        maxAge: Math.floor(config.sessionTtlMs / 1000),
-      });
+      const now = auth.now();
+      const session = auth.createSession(request.headers['user-agent'] ?? null, now);
+      issueSessionCookie(reply, session, now);
       request.log.info({ ip: request.ip }, 'login succeeded');
       return reply.send({ ok: true, expiresAt: session.expiresAt });
     },
@@ -113,7 +113,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
   app.post('/api/auth/logout', async (request, reply) => {
     const sid = request.cookies[AUTH_COOKIE_NAME];
     if (sid) auth.destroySession(sid);
-    reply.clearCookie(AUTH_COOKIE_NAME, cookieOptions);
+    request.authSession = undefined;
+    reply.clearCookie(AUTH_COOKIE_NAME, authCookieOptions(config.cookieSecure));
     return reply.send({ ok: true });
   });
 
@@ -201,6 +202,9 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
 
   app.get('/api/auth/me', async (request, reply) => {
     const session = auth.validateSession(request.cookies[AUTH_COOKIE_NAME]);
+    if (session) {
+      request.authSession = session;
+    }
     const availability = passkeys.availabilityForHost(request.headers.host);
     return reply.send({
       authenticated: session !== null,
@@ -531,11 +535,9 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           .send({ error: { code: 'invalid_passkey', message: result.message } });
       }
 
-      const session = auth.createSession(request.headers['user-agent'] ?? null);
-      reply.setCookie(AUTH_COOKIE_NAME, session.id, {
-        ...cookieOptions,
-        maxAge: Math.floor(config.sessionTtlMs / 1000),
-      });
+      const now = auth.now();
+      const session = auth.createSession(request.headers['user-agent'] ?? null, now);
+      issueSessionCookie(reply, session, now);
       request.log.info(
         {
           ip: request.ip,
@@ -625,11 +627,9 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const userAgent = polled.userAgent ?? request.headers['user-agent'] ?? null;
-      const session = auth.createSession(userAgent);
-      reply.setCookie(AUTH_COOKIE_NAME, session.id, {
-        ...cookieOptions,
-        maxAge: Math.floor(config.sessionTtlMs / 1000),
-      });
+      const now = auth.now();
+      const session = auth.createSession(userAgent, now);
+      issueSessionCookie(reply, session, now);
       request.log.info(
         {
           sessionIdPrefix: sessionIdPrefix(session.id),
@@ -808,7 +808,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
     }
     if (revoked.revokedCurrent) {
-      reply.clearCookie(AUTH_COOKIE_NAME, cookieOptions);
+      request.authSession = undefined;
+      reply.clearCookie(AUTH_COOKIE_NAME, authCookieOptions(config.cookieSecure));
     }
     request.log.info(
       {

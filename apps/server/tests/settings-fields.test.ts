@@ -297,4 +297,40 @@ describe('generalized settings fields over HTTP', () => {
     });
     expect(dataDirRes.statusCode).toBe(400);
   });
+
+  it('sessionMaxLifetimeHours seeds from env, updates live without restart, and validates range (PA-223)', async () => {
+    t = await createTestApp({ POCKETAGENT_SESSION_MAX_LIFETIME_HOURS: '2000' });
+    const initial = await t.app.inject({ method: 'GET', url: '/api/settings', headers: headers(t) });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().settings.sessionMaxLifetimeHours).toBe(2000);
+    expect(initial.json().restartRequiredKeys).not.toContain('sessionMaxLifetimeHours');
+
+    // 0 disables the cap live.
+    const uncapped = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { sessionMaxLifetimeHours: 0 },
+    });
+    expect(uncapped.statusCode).toBe(200);
+    expect(uncapped.json().settings.sessionMaxLifetimeHours).toBe(0);
+    expect(t.context.config.sessionMaxLifetimeMs).toBe(0);
+
+    // Negative or above 10 years is rejected.
+    const neg = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { sessionMaxLifetimeHours: -1 },
+    });
+    expect(neg.statusCode).toBe(400);
+
+    const tooBig = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      headers: headers(t),
+      payload: { sessionMaxLifetimeHours: 99_999 },
+    });
+    expect(tooBig.statusCode).toBe(400);
+  });
 });

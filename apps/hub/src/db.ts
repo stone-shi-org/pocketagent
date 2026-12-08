@@ -376,6 +376,13 @@ export function openHubDatabase(databasePath: string): HubDb {
   return db;
 }
 
-export function purgeExpiredHubSessions(db: HubDb, now = Date.now()): void {
+export function purgeExpiredHubSessions(db: HubDb, now = Date.now(), maxLifetimeMs = 0): void {
+  if (maxLifetimeMs > 0) {
+    db.prepare('DELETE FROM hub_sessions WHERE expires_at <= ? OR created_at <= ?').run(
+      now,
+      now - maxLifetimeMs,
+    );
+    return;
+  }
   db.prepare('DELETE FROM hub_sessions WHERE expires_at <= ?').run(now);
 }

@@ -510,13 +510,24 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           onChange={(v) => saveDebounced('sessionIdleTimeoutSeconds', v)}
         />
         <NumberRow
-          label="Login session lifetime"
+          label="Login session idle timeout"
+          help="Hours of inactivity before a browser session expires. Active sessions extend automatically."
           unit="hours"
           value={settings.sessionTtlHours}
           min={1}
           max={8760}
           busy={busy('sessionTtlHours')}
           onChange={(v) => saveDebounced('sessionTtlHours', v)}
+        />
+        <NumberRow
+          label="Login session max lifetime"
+          help="Absolute cap from login, even while active. 0 disables the cap."
+          unit="hours"
+          value={settings.sessionMaxLifetimeHours}
+          min={0}
+          max={87_600}
+          busy={busy('sessionMaxLifetimeHours')}
+          onChange={(v) => saveDebounced('sessionMaxLifetimeHours', v)}
         />
         <NumberRow
           label="Delete attached files after"

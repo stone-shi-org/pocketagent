@@ -4502,6 +4502,30 @@ where WebAuthn passkeys cannot:
   / `sessionIdPrefix`) so raw session cookie values never leave the server. Signing a session out
   deletes its row immediately so that device gets `401` on its very next request.
 
+### Sliding login sessions (PA-223)
+
+Browser login sessions (minted via master token, passkey, or device approval) use **sliding** expiry
+on both the standalone backend and the Hub, sharing the calculation and cookie helpers in
+`packages/node-kit/src/session-expiry.ts`:
+
+- **Idle timeout + absolute cap:** `POCKETAGENT_SESSION_TTL_HOURS` (and
+  `POCKETAGENT_HUB_SESSION_TTL_HOURS`, default `720` = 30 days) is the **idle** timeout;
+  `POCKETAGENT_SESSION_MAX_LIFETIME_HOURS` (and `POCKETAGENT_HUB_SESSION_MAX_LIFETIME_HOURS`,
+  default `8760` = 1 year; `0` = no cap) caps total lifetime from `created_at` even while active.
+  Both idle timeout and max lifetime are enforced on read, on session listing (`GET /api/auth/sessions`),
+  and on boot purge — lowering the cap takes effect immediately without waiting for a DB write.
+- **Throttled DB writes + lockstep cookie refresh:** `validateSession` updates `last_seen_at` and
+  `expires_at` in one SQLite statement at most once per minute (`DEFAULT_SESSION_TOUCH_INTERVAL_MS`).
+  Whenever `expires_at` moves, the HTTP response re-issues `Set-Cookie` (`HttpOnly`, `SameSite=Strict`,
+  `Secure` per `cookieSecure`, fresh `Max-Age` bounded by the cap) via the `onSend` hook — and
+  explicitly on hijacked responses (`openSseStream` on the backend and `proxyHttp` on the Hub, after
+  `downstreamHeaders` has stripped any backend `Set-Cookie`). WebSocket upgrades validate with
+  `{ slide: false }` so the DB deadline never drifts ahead of a browser cookie when no `Set-Cookie`
+  header can be emitted, and logout / self-revocation clear the cookie without emitting a refresh.
+- **Scope:** Applies only to browser login sessions (`auth_sessions` / `hub_sessions`). Non-expiring
+  machine credentials (`pah_` hub credentials, `pam_`/`pan_`/`phm_` MCP tokens, `pax_` Page Watch
+  tokens) are untouched.
+
 ## Invariants
 
 These are load-bearing. Several were bugs first.
@@ -5985,6 +6009,16 @@ These are load-bearing. Several were bugs first.
   `apps/hub/tests/proxy-allowlist.test.ts`, `apps/web/src/components/DeviceAuth.test.tsx`,
   `apps/web/src/pages/LoginPage.test.tsx`, `apps/web/src/hosts/hub-view.test.ts`, and
   `pnpm demo:device-auth-ui`.
+- **Sliding login session invariants (PA-223).** Browser sessions minted by master token, passkey,
+  or device approval extend `expires_at` to `min(now + ttlMs, created_at + maxLifetimeMs)` (or
+  `now + ttlMs` when `maxLifetimeMs === 0`), throttled to at most one DB write per minute. Every
+  HTTP response that moves `expires_at` — including `GET /api/auth/me`, backend SSE streams, and
+  Hub-proxied `/h/*` / `/api/*` requests — re-issues `Set-Cookie` with `HttpOnly`, `SameSite=Strict`,
+  `Secure` per `cookieSecure`, and fresh `Max-Age`; `POST /api/auth/logout` and self-revocation
+  never emit a conflicting refresh cookie; and Hub credentials (`pah_`), MCP tokens (`pam_`/`pan_`/`phm_`),
+  and Page Watch tokens (`pax_`) remain non-expiring and unaffected. Asserted in
+  `apps/server/tests/auth.test.ts`, `apps/server/tests/config.test.ts`,
+  `apps/server/tests/settings-fields.test.ts`, and `apps/hub/tests/hub-auth.test.ts`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
 

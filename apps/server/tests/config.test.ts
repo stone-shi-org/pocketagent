@@ -353,4 +353,38 @@ describe('config', () => {
       expect(loadConfig(base, 'linux').shell).toBe('/bin/bash');
     });
   });
+
+  describe('POCKETAGENT_SESSION_MAX_LIFETIME_HOURS (PA-223)', () => {
+    it('defaults to 8760h (1 year) and ignores blank values', () => {
+      const def = loadConfig(env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN }));
+      expect(def.sessionMaxLifetimeMs).toBe(8760 * 3600 * 1000);
+
+      const blank = loadConfig(
+        env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN, POCKETAGENT_SESSION_MAX_LIFETIME_HOURS: '   ' }),
+      );
+      expect(blank.sessionMaxLifetimeMs).toBe(8760 * 3600 * 1000);
+    });
+
+    it('accepts 0 to disable the absolute cap and custom hour values', () => {
+      const uncapped = loadConfig(
+        env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN, POCKETAGENT_SESSION_MAX_LIFETIME_HOURS: '0' }),
+      );
+      expect(uncapped.sessionMaxLifetimeMs).toBe(0);
+
+      const custom = loadConfig(
+        env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN, POCKETAGENT_SESSION_MAX_LIFETIME_HOURS: '48' }),
+      );
+      expect(custom.sessionMaxLifetimeMs).toBe(48 * 3600 * 1000);
+    });
+
+    it('rejects negative, non-integer, and out-of-range values', () => {
+      for (const bad of ['-1', '1.5', '999999', 'forever']) {
+        expect(() =>
+          loadConfig(
+            env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN, POCKETAGENT_SESSION_MAX_LIFETIME_HOURS: bad }),
+          ),
+        ).toThrow(/POCKETAGENT_SESSION_MAX_LIFETIME_HOURS/);
+      }
+    });
+  });
 });

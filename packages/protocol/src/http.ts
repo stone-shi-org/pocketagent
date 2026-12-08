@@ -490,7 +490,10 @@ export const RuntimeSettings = z.object({
     .int()
     .min(0)
     .max(30 * 24 * 3600),
+  /** PA-223: idle timeout (hours) for browser login sessions; active sessions slide forward on use. */
   sessionTtlHours: z.number().int().min(1).max(8760),
+  /** PA-223: absolute lifetime cap (hours) from login even while active; 0 disables the cap. */
+  sessionMaxLifetimeHours: z.number().int().min(0).max(87_600),
   cookieSecure: z.boolean(),
   trustProxy: z.boolean(),
   /** `''` hides the "Open in code-server" action. */

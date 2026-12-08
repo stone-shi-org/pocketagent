@@ -25,6 +25,8 @@ import {
   type UpdatePasskeyResponse,
 } from '@pocketagent/protocol';
 import {
+  authCookieOptions,
+  cookieMaxAgeSeconds,
   isOriginAllowed,
   resolveWebAuthnOriginContext,
   sessionIdPrefix,
@@ -48,12 +50,14 @@ import { HUB_AUTH_COOKIE_NAME, type HubSession } from '../auth.js';
 export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
   const { auth, passkeys, deviceAuth, config } = app.hub;
 
-  const cookieOptions = {
-    httpOnly: true,
-    sameSite: 'strict' as const,
-    secure: config.cookieSecure,
-    path: '/',
-  };
+  const cookieOptions = authCookieOptions(config.cookieSecure);
+
+  function issueSessionCookie(reply: FastifyReply, session: HubSession, now: number): void {
+    reply.setCookie(HUB_AUTH_COOKIE_NAME, session.id, {
+      ...cookieOptions,
+      maxAge: cookieMaxAgeSeconds(session.expiresAt, now),
+    });
+  }
 
   /**
    * PA-225 / PA-224 epic invariant: passkey management, device approval, and
@@ -65,7 +69,7 @@ export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
     reply: FastifyReply,
     message = 'Passkeys can only be managed from an authenticated browser session.',
   ): HubSession | null {
-    const session = auth.validateSession(request.cookies[HUB_AUTH_COOKIE_NAME]);
+    const session = request.hubSession ?? auth.validateSession(request.cookies[HUB_AUTH_COOKIE_NAME]);
     if (!session || request.hubMcpPrincipal) {
       void reply.code(403).send({
         error: {
@@ -101,11 +105,9 @@ export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
           .code(401)
           .send({ error: { code: 'invalid_token', message: 'Invalid access token.' } });
       }
-      const session = auth.createSession(request.headers['user-agent'] ?? null);
-      reply.setCookie(HUB_AUTH_COOKIE_NAME, session.id, {
-        ...cookieOptions,
-        maxAge: Math.floor(config.sessionTtlMs / 1000),
-      });
+      const now = auth.now();
+      const session = auth.createSession(request.headers['user-agent'] ?? null, now);
+      issueSessionCookie(reply, session, now);
       request.log.info({ ip: request.ip }, 'hub login succeeded');
       return reply.send({ ok: true, expiresAt: session.expiresAt });
     },
@@ -114,12 +116,16 @@ export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
   app.post('/api/auth/logout', async (request, reply) => {
     const sid = request.cookies[HUB_AUTH_COOKIE_NAME];
     if (sid) auth.destroySession(sid);
+    request.hubSession = undefined;
     reply.clearCookie(HUB_AUTH_COOKIE_NAME, cookieOptions);
     return reply.send({ ok: true });
   });
 
   app.get('/api/auth/me', async (request, reply) => {
     const session = auth.validateSession(request.cookies[HUB_AUTH_COOKIE_NAME]);
+    if (session) {
+      request.hubSession = session;
+    }
     const availability = passkeys.availabilityForHost(request.headers.host);
     return reply.send({
       authenticated: session !== null,
@@ -442,11 +448,9 @@ export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
           .send({ error: { code: 'invalid_passkey', message: result.message } });
       }
 
-      const session = auth.createSession(request.headers['user-agent'] ?? null);
-      reply.setCookie(HUB_AUTH_COOKIE_NAME, session.id, {
-        ...cookieOptions,
-        maxAge: Math.floor(config.sessionTtlMs / 1000),
-      });
+      const now = auth.now();
+      const session = auth.createSession(request.headers['user-agent'] ?? null, now);
+      issueSessionCookie(reply, session, now);
       request.log.info(
         {
           ip: request.ip,
@@ -528,11 +532,9 @@ export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const userAgent = polled.userAgent ?? request.headers['user-agent'] ?? null;
-      const session = auth.createSession(userAgent);
-      reply.setCookie(HUB_AUTH_COOKIE_NAME, session.id, {
-        ...cookieOptions,
-        maxAge: Math.floor(config.sessionTtlMs / 1000),
-      });
+      const now = auth.now();
+      const session = auth.createSession(userAgent, now);
+      issueSessionCookie(reply, session, now);
       request.log.info(
         {
           sessionIdPrefix: sessionIdPrefix(session.id),
@@ -710,6 +712,7 @@ export const hubAuthRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
     }
     if (revoked.revokedCurrent) {
+      request.hubSession = undefined;
       reply.clearCookie(HUB_AUTH_COOKIE_NAME, cookieOptions);
     }
     request.log.info(

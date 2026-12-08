@@ -1,6 +1,6 @@
 import type { Config } from './config/index.js';
 import type { BrowserService } from './browser/service.js';
-import type { AuthService } from './auth/index.js';
+import type { AuthService, AuthSession } from './auth/index.js';
 import type { DeviceApprovalStore, PasskeyService } from '@pocketagent/node-kit';
 import type { HubCredentialIdentity, HubCredentialStore } from './auth/hub-credentials.js';
 import type { SessionManager } from './sessions/manager.js';
@@ -197,6 +197,14 @@ declare module 'fastify' {
      * by exactly one decision: an MCP principal may not manage MCP tokens.
      */
     mcpPrincipal?: McpClientIdentity;
+    /**
+     * PA-223: set by `app.ts`'s auth gate (and by `GET /api/auth/me`) when a
+     * valid browser cookie session authenticated this request. Read by the
+     * `onSend` hook and `openSseStream` to re-issue `Set-Cookie` whenever
+     * sliding expiry moved `expires_at`, and by cookie-only routes to avoid a
+     * second SQLite lookup.
+     */
+    authSession?: AuthSession;
     /**
      * PA-215: set by `app.ts`'s single auth gate when a `pax_` Chrome extension
      * token authenticated a `/api/page-watch/*` request from the pinned

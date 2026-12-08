@@ -19,7 +19,12 @@ import {
 } from '@pocketagent/protocol';
 import type { Config } from './config/index.js';
 import { AuthService, bearerTokenFrom, isOriginAllowed } from './auth/index.js';
-import { DeviceApprovalStore } from '@pocketagent/node-kit';
+import {
+  DeviceApprovalStore,
+  authCookieOptions,
+  cookieMaxAgeSeconds,
+  hasSetCookieForName,
+} from '@pocketagent/node-kit';
 import { createServerPasskeyService } from './auth/passkeys.js';
 import { HubCredentialStore } from './auth/hub-credentials.js';
 import { McpTokenStore, type McpClientIdentity } from './auth/mcp-tokens.js';
@@ -357,6 +362,9 @@ export interface BuildAppOptions {
   deviceAuthTtlMs?: number;
   deviceAuthMaxPending?: number;
   deviceAuthPollIntervalMs?: number;
+  /** PA-223: override AuthService clock / write-throttle interval in tests. */
+  authClock?: () => number;
+  sessionTouchIntervalMs?: number;
 }
 
 export interface BuiltApp {
@@ -378,12 +386,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // which is what lets a test restart the app against the same data.
   const ownsDb = options.db === undefined;
   const db = options.db ?? openDatabase(config.databasePath);
-  purgeExpiredAuthSessions(db);
 
   // From here on `.env` is no longer consulted for anything in `SETTINGS_FIELDS`
   // — first boot seeds these rows from `config`, every later boot (and every
   // `PATCH /api/settings`) reads/writes only the database.
   config = applyRuntimeSettings(db, config);
+  purgeExpiredAuthSessions(db, (options.authClock ?? Date.now)(), config.sessionMaxLifetimeMs);
 
   const app = Fastify({
     logger: {
@@ -412,7 +420,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logController: new LogController({ disableRequestLogging: true }),
   });
 
-  const auth = new AuthService(db, config.authToken, config.sessionTtlMs);
+  const auth = new AuthService(db, config.authToken, () => config.sessionTtlMs, {
+    maxLifetimeMs: () => config.sessionMaxLifetimeMs,
+    ...(options.authClock ? { now: options.authClock } : {}),
+    ...(options.sessionTouchIntervalMs === undefined
+      ? {}
+      : { touchIntervalMs: options.sessionTouchIntervalMs }),
+  });
   // PA-225: WebAuthn passkeys (`auth_passkeys` + single-use in-memory challenges).
   const passkeys = createServerPasskeyService(
     db,
@@ -1320,6 +1334,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ) {
       reply.header('Content-Security-Policy', APP_CSP);
     }
+    // PA-223: re-issue the auth cookie whenever sliding expiry updated the DB
+    // row, so the browser's cookie deadline tracks the database. Skipped when
+    // the route already emitted a Set-Cookie for this cookie (login, logout,
+    // or self-revoke).
+    if (
+      request.authSession?.extended &&
+      !hasSetCookieForName(reply.getHeader('set-cookie'), AUTH_COOKIE_NAME)
+    ) {
+      reply.setCookie(AUTH_COOKIE_NAME, request.authSession.id, {
+        ...authCookieOptions(config.cookieSecure),
+        maxAge: cookieMaxAgeSeconds(request.authSession.expiresAt, auth.now()),
+      });
+    }
     return payload;
   });
 
@@ -1473,7 +1500,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         .send({ error: { code: 'unauthorized', message: 'An MCP client token is required (Authorization: Bearer pam_…).' } });
     }
 
-    if (auth.validateSession(request.cookies[AUTH_COOKIE_NAME])) return;
+    const skipSlide =
+      request.headers.upgrade?.toLowerCase() === 'websocket' || url === '/api/auth/logout';
+    const cookieSession = auth.validateSession(
+      request.cookies[AUTH_COOKIE_NAME],
+      undefined,
+      skipSlide ? { slide: false } : undefined,
+    );
+    if (cookieSession) {
+      request.authSession = cookieSession;
+      return;
+    }
 
     // PA-63: a Hub presents a long-lived bearer credential instead of a cookie,
     // and this is the *only* place that has to know it exists — which is the

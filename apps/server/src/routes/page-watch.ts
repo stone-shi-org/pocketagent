@@ -80,7 +80,8 @@ export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
   app.post('/api/auth/page-watch/pair-code', async (request, reply) => {
     // PA-215 invariant: `pax_` tokens may be minted ONLY by a real cookie session
     // (never by a Hub credential, an MCP token, or an existing `pax_` token).
-    const cookieSession = auth.validateSession(request.cookies[AUTH_COOKIE_NAME]);
+    const cookieSession =
+      request.authSession ?? auth.validateSession(request.cookies[AUTH_COOKIE_NAME]);
     if (!cookieSession || request.hubPrincipal || request.mcpPrincipal) {
       return reply.code(403).send({
         error: {

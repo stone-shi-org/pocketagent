@@ -8,13 +8,16 @@ import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import {
   DeviceApprovalStore,
+  authCookieOptions,
   bearerTokenFrom,
+  cookieMaxAgeSeconds,
+  hasSetCookieForName,
   isOriginAllowed,
   type MdnsTransport,
   type PasskeyService,
 } from '@pocketagent/node-kit';
 import { MCP_SERVER_PATH, SERVER_PROTOCOL_RANGE, type HealthResponse } from '@pocketagent/protocol';
-import { HubAuthService, HUB_AUTH_COOKIE_NAME } from './auth.js';
+import { HubAuthService, HUB_AUTH_COOKIE_NAME, type HubSession } from './auth.js';
 import { createHubPasskeyService } from './passkeys.js';
 import type { HubConfig } from './config.js';
 import { openHubDatabase, purgeExpiredHubSessions, type HubDb } from './db.js';
@@ -131,6 +134,15 @@ declare module 'fastify' {
   interface FastifyInstance {
     hub: HubContext;
   }
+
+  interface FastifyRequest {
+    /**
+     * PA-223: set by the Hub auth gate (and `GET /api/auth/me`) when a valid
+     * browser cookie session authenticated this request. Read by `onSend` and
+     * `proxyHttp` to re-issue `Set-Cookie` when sliding expiry updated the DB.
+     */
+    hubSession?: HubSession;
+  }
 }
 
 export interface BuildHubOptions {
@@ -163,6 +175,9 @@ export interface BuildHubOptions {
   readonly deviceAuthTtlMs?: number;
   readonly deviceAuthMaxPending?: number;
   readonly deviceAuthPollIntervalMs?: number;
+  /** PA-223: override HubAuthService clock / write-throttle interval in tests. */
+  readonly authClock?: () => number;
+  readonly sessionTouchIntervalMs?: number;
   /** Injected in tests to capture audit log lines through the real redactor. */
   readonly loggerStream?: NodeJS.WritableStream;
 }
@@ -176,7 +191,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const { config } = options;
   const ownsDb = options.db === undefined;
   const db = options.db ?? openHubDatabase(config.databasePath);
-  purgeExpiredHubSessions(db);
+  purgeExpiredHubSessions(db, (options.authClock ?? Date.now)(), config.sessionMaxLifetimeMs);
 
   const app = Fastify({
     logger: {
@@ -202,7 +217,13 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const registry = new HostRegistry(db, config.settingsEncKey);
   const sockets = new SocketRegistry();
   const health = new HealthPoller({ registry, fetchImpl, log: app.log });
-  const auth = new HubAuthService(db, config.authToken, config.sessionTtlMs);
+  const auth = new HubAuthService(db, config.authToken, config.sessionTtlMs, {
+    maxLifetimeMs: config.sessionMaxLifetimeMs,
+    ...(options.authClock ? { now: options.authClock } : {}),
+    ...(options.sessionTouchIntervalMs === undefined
+      ? {}
+      : { touchIntervalMs: options.sessionTouchIntervalMs }),
+  });
   const passkeys = createHubPasskeyService(
     db,
     options.passkeyChallengeTtlMs === undefined
@@ -310,7 +331,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   // ---- Security headers -----------------------------------------------------
   // Identical to the backend's, because the Hub serves the identical bundle:
   // the same xterm inline styles, the same `ws:`/`wss:` connect-src.
-  app.addHook('onSend', async (_request, reply, payload) => {
+  app.addHook('onSend', async (request, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'no-referrer');
@@ -328,6 +349,17 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
         "form-action 'none'",
       ].join('; '),
     );
+    // PA-223: re-issue the Hub auth cookie whenever sliding expiry updated the
+    // DB row, so the browser's cookie deadline moves with `hub_sessions`.
+    if (
+      request.hubSession?.extended &&
+      !hasSetCookieForName(reply.getHeader('set-cookie'), HUB_AUTH_COOKIE_NAME)
+    ) {
+      reply.setCookie(HUB_AUTH_COOKIE_NAME, request.hubSession.id, {
+        ...authCookieOptions(config.cookieSecure),
+        maxAge: cookieMaxAgeSeconds(request.hubSession.expiresAt, auth.now()),
+      });
+    }
     return payload;
   });
 
@@ -379,7 +411,16 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       }
     }
 
-    if (auth.validateSession(request.cookies[HUB_AUTH_COOKIE_NAME])) return;
+    const skipSlide = url === '/api/auth/logout';
+    const session = auth.validateSession(
+      request.cookies[HUB_AUTH_COOKIE_NAME],
+      undefined,
+      skipSlide ? { slide: false } : undefined,
+    );
+    if (session) {
+      request.hubSession = session;
+      return;
+    }
 
     return reply
       .code(401)
@@ -467,6 +508,12 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
           },
         });
       }
+      const setCookieHeader = request.hubSession?.extended
+        ? app.serializeCookie(HUB_AUTH_COOKIE_NAME, request.hubSession.id, {
+            ...authCookieOptions(config.cookieSecure),
+            maxAge: cookieMaxAgeSeconds(request.hubSession.expiresAt, auth.now()),
+          })
+        : undefined;
       await proxyHttp(request, reply, {
         baseUrl: resolved.row.base_url,
         credential: resolved.credential,
@@ -476,6 +523,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
         // there is the backend's own path unchanged — which is right: that is
         // exactly how the unmodified single-host bundle addresses it.
         basePath: target.hostId === null ? '' : `/h/${target.hostId}`,
+        ...(setCookieHeader === undefined ? {} : { setCookieHeader }),
       });
     };
 
@@ -504,7 +552,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     // upgrade carries a cookie like any other request, so there is no reason
     // for it to be checked differently — and every reason for it not to be.
     const cookies = app.parseCookie(request.headers.cookie ?? '');
-    if (!auth.validateSession(cookies[HUB_AUTH_COOKIE_NAME])) {
+    if (!auth.validateSession(cookies[HUB_AUTH_COOKIE_NAME], undefined, { slide: false })) {
       return refuseUpgrade(socket, 401, 'Unauthorized');
     }
     if (!isOriginAllowed(request.headers.origin, config.allowedOrigins, request.headers.host)) {

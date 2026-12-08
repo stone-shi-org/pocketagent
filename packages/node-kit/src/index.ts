@@ -41,6 +41,24 @@ export {
 } from './secret-box.js';
 export { bearerTokenFrom, generateToken, safeTokenEqual } from './tokens.js';
 export { isOriginAllowed } from './origin.js';
+// PA-223: Sliding session expiry math and cookie attribute helpers shared by
+// backend (`apps/server`) and Hub (`apps/hub`).
+export {
+  DEFAULT_SESSION_MAX_LIFETIME_HOURS,
+  DEFAULT_SESSION_TOUCH_INTERVAL_MS,
+  DEFAULT_SESSION_TTL_HOURS,
+  MAX_SESSION_MAX_LIFETIME_HOURS,
+  authCookieOptions,
+  computeEffectiveSessionExpiry,
+  computeInitialSessionExpiry,
+  cookieMaxAgeSeconds,
+  evaluateSessionValidation,
+  hasSetCookieForName,
+  type AuthCookieAttributes,
+  type SessionExpiryPolicy,
+  type SessionExpiryRow,
+  type SessionValidationEvaluation,
+} from './session-expiry.js';
 // PA-225: WebAuthn passkey verification, single-use challenges and RP-ID/Origin
 // checks. Shared here so backend and Hub enforce identical verification rules
 // without duplicating cryptographic or counter-regression logic.

@@ -28,6 +28,14 @@ export interface ProxyHttpOptions {
   readonly hostId: string;
   /** `/h/<id>`, or `''` for the default host at the bare root. */
   readonly basePath: string;
+  /**
+   * PA-223: serialized Hub session `Set-Cookie` header when sliding expiry
+   * extended the operator's session on this request. `reply.hijack()` bypasses
+   * Fastify's `onSend` hook, and `downstreamHeaders` strips any backend
+   * `set-cookie`, so emitting this here keeps the browser cookie in sync on
+   * proxied traffic too.
+   */
+  readonly setCookieHeader?: string;
 }
 
 /**
@@ -76,6 +84,10 @@ export async function proxyHttp(
 
   reply.hijack();
   const raw = reply.raw;
+  const errorHeaders: Record<string, string> =
+    options.setCookieHeader === undefined
+      ? { ...ERROR_HEADERS }
+      : { ...ERROR_HEADERS, 'set-cookie': options.setCookieHeader };
 
   await new Promise<void>((resolve) => {
     const upstream = transport.request(
@@ -102,7 +114,7 @@ export async function proxyHttp(
             { hostId: options.hostId, status: response.statusCode },
             'backend rejected the hub credential',
           );
-          raw.writeHead(502, ERROR_HEADERS);
+          raw.writeHead(502, errorHeaders);
           raw.end(
             JSON.stringify({
               error: {
@@ -114,13 +126,14 @@ export async function proxyHttp(
           resolve();
           return;
         }
-        raw.writeHead(
-          response.statusCode ?? 502,
-          downstreamHeaders(response.headers, {
-            baseUrl: options.baseUrl,
-            basePath: options.basePath,
-          }),
-        );
+        const outHeaders = downstreamHeaders(response.headers, {
+          baseUrl: options.baseUrl,
+          basePath: options.basePath,
+        });
+        if (options.setCookieHeader !== undefined) {
+          outHeaders['set-cookie'] = options.setCookieHeader;
+        }
+        raw.writeHead(response.statusCode ?? 502, outHeaders);
         response.pipe(raw);
         response.on('end', resolve);
         response.on('error', () => {
@@ -133,7 +146,7 @@ export async function proxyHttp(
     upstream.on('error', (error: Error) => {
       request.log.warn({ hostId: options.hostId, err: error.message }, 'proxy request failed');
       if (!raw.headersSent) {
-        raw.writeHead(502, ERROR_HEADERS);
+        raw.writeHead(502, errorHeaders);
         raw.end(
           JSON.stringify({
             error: {

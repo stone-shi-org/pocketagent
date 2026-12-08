@@ -3320,7 +3320,12 @@ export function markStaleSessionsInterrupted(
   return result.changes;
 }
 
-export function purgeExpiredAuthSessions(db: Db, now = Date.now()): number {
+export function purgeExpiredAuthSessions(db: Db, now = Date.now(), maxLifetimeMs = 0): number {
+  if (maxLifetimeMs > 0) {
+    return db
+      .prepare('DELETE FROM auth_sessions WHERE expires_at <= ? OR created_at <= ?')
+      .run(now, now - maxLifetimeMs).changes;
+  }
   return db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(now).changes;
 }
 
