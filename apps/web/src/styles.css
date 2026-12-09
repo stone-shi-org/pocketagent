@@ -2506,13 +2506,76 @@ input[type='number']::-webkit-outer-spin-button {
    participate directly in .promptbar's flex container, flanking the central textarea. */
 .promptbar-input-row {
   display: flex;
+  align-items: center;
+  gap: 6px;
   flex: 1;
   min-width: 0;
   order: 2;
 }
 
-.promptbar-input-row textarea {
+.promptbar-input-wrap {
+  position: relative;
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.promptbar-input-wrap > textarea,
+.promptbar-input-wrap > .prompt-ghost {
+  grid-area: 1 / 1;
   width: 100%;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.4;
+  padding: 8px 0;
+  margin: 0;
+  min-height: 24px;
+  max-height: 160px;
+}
+
+.prompt-ghost {
+  color: var(--text-dim);
+  opacity: 0.72;
+  pointer-events: none;
+  user-select: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: hidden;
+  z-index: 0;
+}
+
+.promptbar-input-wrap > textarea {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
+
+.prompt-suggestion-accept {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.prompt-suggestion-accept:hover {
+  color: var(--text);
+}
+
+.prompt-suggestion-accept:active {
+  background: var(--border);
+  color: var(--text);
 }
 
 .promptbar-tools-row {
@@ -2558,9 +2621,12 @@ input[type='number']::-webkit-outer-spin-button {
     width: 100%;
     order: 1;
     display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
-  .promptbar-input-row textarea {
+  .promptbar-input-row textarea,
+  .promptbar-input-wrap > .prompt-ghost {
     width: 100%;
     flex: 1;
     min-height: 38px;
@@ -19310,7 +19376,8 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   display: flex;
 }
 
-.vault-chat-panel .promptbar-input-row textarea {
+.vault-chat-panel .promptbar-input-row textarea,
+.vault-chat-panel .promptbar-input-wrap > .prompt-ghost {
   width: 100%;
   flex: 1;
   min-height: 40px;
@@ -19370,7 +19437,8 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 @media (max-width: 600px) {
-  .vault-chat-panel .promptbar-input-row textarea {
+  .vault-chat-panel .promptbar-input-row textarea,
+  .vault-chat-panel .promptbar-input-wrap > .prompt-ghost {
     font-size: 16px; /* Prevent iOS Safari auto-zoom on focus inside mobile vault chat sheet */
   }
 }
@@ -24759,13 +24827,15 @@ html.embed-mode .promptbar.transcribing {
 }
 
 html.embed-mode .promptbar textarea,
-html.embed-mode .promptbar-input-row textarea {
+html.embed-mode .promptbar-input-row textarea,
+html.embed-mode .promptbar-input-wrap > .prompt-ghost {
   font-size: 13.5px;
   line-height: 1.4;
 }
 
 @media (max-width: 600px) {
-  html.embed-mode .promptbar-input-row textarea {
+  html.embed-mode .promptbar-input-row textarea,
+  html.embed-mode .promptbar-input-wrap > .prompt-ghost {
     min-height: 32px;
     font-size: 13.5px;
   }

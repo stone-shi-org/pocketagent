@@ -162,6 +162,8 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   /** Custom prompts discovered under `<codexHome>/prompts/*.md`. */
   private _customPrompts: CodexCustomPrompt[] = [];
   private readonly _customPromptsByToken = new Map<string, CodexCustomPrompt>();
+  /** Turn id awaiting a `thread/prediction/updated` notification, cleared when a new turn begins. */
+  private _pendingPredictionTurnId: string | null = null;
 
   constructor(
     spec: CodexSessionSpec,
@@ -549,6 +551,23 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
       return;
     }
 
+    if (message.method === 'thread/prediction/updated') {
+      if (this._busy) return;
+      const sourceTurnId = str(message.params.sourceTurnId);
+      if (
+        this._pendingPredictionTurnId !== null &&
+        sourceTurnId &&
+        sourceTurnId !== this._pendingPredictionTurnId
+      ) {
+        return;
+      }
+      this._pendingPredictionTurnId = null;
+      for (const event of normalizeCodexEventSafe(message)) {
+        this.emitEvent(event);
+      }
+      return;
+    }
+
     for (const event of normalizeCodexEventSafe(message)) {
       if (event.kind === 'permission_request') {
         if (message.id === undefined) continue; // Cannot happen in practice; normalizeCodexEvent already checks this.
@@ -556,6 +575,9 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         continue;
       }
       if (event.kind === 'turn_complete') {
+        const completedTurn = isRecord(message.params.turn) ? message.params.turn : null;
+        const sourceTurnId = (completedTurn && str(completedTurn.id)) ?? this._currentTurnId;
+        const turnStatus = completedTurn ? str(completedTurn.status) : undefined;
         this.setBusy(false);
         // The turn is over, so there is no live turn left for `interrupt()` to
         // target — drop the id we captured at start. A turn parked on an
@@ -564,6 +586,19 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         this._currentTurnId = null;
         this.emitEvent(this._lastUsage ? { ...event, ...usageFields(this._lastUsage) } : event);
         this._lastUsage = null;
+        if (
+          !event.isError &&
+          turnStatus !== 'failed' &&
+          turnStatus !== 'interrupted' &&
+          this._threadId &&
+          sourceTurnId &&
+          this.isAlive()
+        ) {
+          this._pendingPredictionTurnId = sourceTurnId;
+          void this.requestPrediction(this._threadId, sourceTurnId);
+        } else {
+          this._pendingPredictionTurnId = null;
+        }
         continue;
       }
       if (event.kind === 'rate_limit') {
@@ -572,6 +607,21 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         continue;
       }
       this.emitEvent(event);
+    }
+  }
+
+  /**
+   * Best-effort follow-up prompt prediction after a completed Codex turn.
+   * Unsupported RPC errors (older `codex app-server` builds) or disabled
+   * configs must degrade silently without surfacing a turn error or notice.
+   */
+  private async requestPrediction(threadId: string, sourceTurnId: string): Promise<void> {
+    try {
+      await this.server.sendRequest('thread/prediction/request', { threadId, sourceTurnId });
+    } catch {
+      if (this._pendingPredictionTurnId === sourceTurnId) {
+        this._pendingPredictionTurnId = null;
+      }
     }
   }
 
@@ -652,6 +702,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   prompt(text: string): boolean {
     if (!this.isAlive() || !this._threadId) return false;
     this._lastActivityAt = Date.now();
+    this._pendingPredictionTurnId = null;
     this.emitEvent({ kind: 'user_prompt', id: crypto.randomBytes(6).toString('hex'), text });
 
     // Slash commands never reach `turn/start` as raw `/name` text — see the
@@ -1316,6 +1367,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   terminate(_graceMs?: number): void {
     if (!this.isAlive()) return;
     this.pending.clear();
+    this._pendingPredictionTurnId = null;
     this.emit('permission', []);
     this._endedAt = Date.now();
     this.setStatus('killed');
@@ -1326,6 +1378,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     // interrupt that races the thread going away.
     const inFlightTurnId = this._currentTurnId;
     this._currentTurnId = null;
+    this._pendingPredictionTurnId = null;
 
     if (this._threadId) {
       this.server.unregister(this._threadId);
@@ -1352,6 +1405,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   markServerCrashed(): void {
     if (!this.isAlive()) return;
     this.pending.clear();
+    this._pendingPredictionTurnId = null;
     this.emit('permission', []);
     this.setBusy(false);
     this._startError = 'The codex app-server process exited unexpectedly.';

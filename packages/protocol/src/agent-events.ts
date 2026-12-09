@@ -530,6 +530,17 @@ export const ConversationResetEvent = z.object({
 });
 export type ConversationResetEvent = z.infer<typeof ConversationResetEvent>;
 
+/**
+ * PA-239: A single predicted follow-up prompt emitted after turn completion
+ * (Claude Code `prompt_suggestion`, Codex `thread/prediction/updated`),
+ * shown as muted ghost text inside `PromptBox` rather than auto-sent chips.
+ */
+export const PromptSuggestionEvent = z.object({
+  kind: z.literal('prompt_suggestion'),
+  suggestion: z.string(),
+});
+export type PromptSuggestionEvent = z.infer<typeof PromptSuggestionEvent>;
+
 export type SessionStartedEvent = z.infer<typeof SessionStartedEvent>;
 export type TextEvent = z.infer<typeof TextEvent>;
 export type TextDeltaEvent = z.infer<typeof TextDeltaEvent>;
@@ -693,6 +704,7 @@ export const AgentEvent = z.discriminatedUnion('kind', [
   ModeChangedEvent,
   ContextUsageEvent,
   ConversationResetEvent,
+  PromptSuggestionEvent,
   TtsAudioEvent,
   ContextCompactionEvent,
   PromptQueueEvent,

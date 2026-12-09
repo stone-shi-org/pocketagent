@@ -996,4 +996,44 @@ describe('PA-191 note & selection prompt context parsing', () => {
       title: 'Coding Whiteboard',
     });
   });
+
+  it('tracks promptSuggestion and clears it on user_prompt, new turn output, and conversation_reset (PA-239)', () => {
+    let state = emptyTranscript();
+    expect(state.promptSuggestion).toBeNull();
+
+    state = applyEvent(state, { kind: 'prompt_suggestion', suggestion: '  Run pnpm test  ' });
+    expect(state.promptSuggestion).toBe('Run pnpm test');
+
+    // Empty/whitespace suggestion is ignored
+    state = applyEvent(state, { kind: 'prompt_suggestion', suggestion: '   ' });
+    expect(state.promptSuggestion).toBe('Run pnpm test');
+
+    // user_prompt clears the suggestion
+    state = applyEvent(state, { kind: 'user_prompt', id: 'u1', text: 'Run pnpm test' });
+    expect(state.promptSuggestion).toBeNull();
+
+    // New suggestion after turn_complete
+    state = applyEvent(state, {
+      kind: 'turn_complete',
+      stopReason: null,
+      isError: false,
+      numTurns: 1,
+      durationMs: 10,
+      costUsd: 0,
+      inputTokens: 1,
+      outputTokens: 1,
+    });
+    state = applyEvent(state, { kind: 'prompt_suggestion', suggestion: 'Commit the changes' });
+    expect(state.promptSuggestion).toBe('Commit the changes');
+
+    // Assistant turn output (e.g. background-task wake) clears suggestion
+    state = applyEvent(state, { kind: 'text_delta', id: 'sd_0', text: 'Background task finished' });
+    expect(state.promptSuggestion).toBeNull();
+
+    // conversation_reset clears suggestion
+    state = applyEvent(state, { kind: 'prompt_suggestion', suggestion: 'Start next task' });
+    expect(state.promptSuggestion).toBe('Start next task');
+    state = applyEvent(state, { kind: 'conversation_reset', newConversationId: 'conv-next' });
+    expect(state.promptSuggestion).toBeNull();
+  });
 });

@@ -555,6 +555,10 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       ...(this.spec.skipPermissions ? { allowDangerouslySkipPermissions: true } : {}),
       canUseTool: (toolName, input, opts) => this.requestPermission(toolName, input, opts),
       includePartialMessages: true,
+      // Emit a single `prompt_suggestion` message after `result`; the SDK itself
+      // suppresses it on turn 1, errors, plan mode, `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`,
+      // and `promptSuggestionEnabled: false` in settings.json.
+      promptSuggestions: true,
       ...(this.spec.resumeAgentSessionId ? { resume: this.spec.resumeAgentSessionId } : {}),
       ...(this.spec.resumeAgentSessionId && this.spec.forkSession === true
         ? { forkSession: true }

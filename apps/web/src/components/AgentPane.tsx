@@ -2510,6 +2510,7 @@ export function AgentPane({
         thinking={supportsEffort ? thinkingEnabled : undefined}
         onToggleThinking={supportsEffort ? toggleThinking : undefined}
         busy={transcript.busy}
+        promptSuggestion={transcript.promptSuggestion}
         onInterrupt={() => connRef.current?.sendInterrupt()}
       />
       </div>

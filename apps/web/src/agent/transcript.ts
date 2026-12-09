@@ -274,6 +274,12 @@ export interface TranscriptState {
    * restart loses a parked turn, and a turn that ended waits for nobody).
    */
   browserHelp: BrowserHelpRequestEvent[];
+  /**
+   * PA-239: single predicted follow-up prompt emitted after turn completion
+   * (`prompt_suggestion`), shown as ghost text in `PromptBox` until typed
+   * over, submitted, or superseded by a new turn or conversation reset.
+   */
+  promptSuggestion: string | null;
 }
 
 export function emptyTranscript(): TranscriptState {
@@ -295,6 +301,7 @@ export function emptyTranscript(): TranscriptState {
     models: [],
     rateLimit: null,
     browserHelp: [],
+    promptSuggestion: null,
   };
 }
 
@@ -337,6 +344,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         ...state,
         busy: true,
         rateLimit: null,
+        promptSuggestion: null,
         items: [
           ...state.items,
           {
@@ -376,7 +384,11 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         text: cleanCompactionErrorMessage(event.text),
         streaming: false,
       };
-      return { ...state, items: [...dropStreaming(state.items), item] };
+      return {
+        ...state,
+        ...(state.promptSuggestion !== null ? { promptSuggestion: null } : {}),
+        items: [...dropStreaming(state.items), item],
+      };
     }
 
     case 'text_delta': {
@@ -386,10 +398,15 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         const prev = state.items[index] as TextItem;
         const items = [...state.items];
         items[index] = { ...prev, text: prev.text + event.text };
-        return { ...state, items };
+        return {
+          ...state,
+          ...(state.promptSuggestion !== null ? { promptSuggestion: null } : {}),
+          items,
+        };
       }
       return {
         ...state,
+        ...(state.promptSuggestion !== null ? { promptSuggestion: null } : {}),
         items: [
           ...state.items,
           { type: 'text', key, role: 'assistant', text: event.text, streaming: true },
@@ -404,7 +421,11 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         text: event.text,
         streaming: false,
       };
-      return { ...state, items: [...dropStreamingThinking(state.items), item] };
+      return {
+        ...state,
+        ...(state.promptSuggestion !== null ? { promptSuggestion: null } : {}),
+        items: [...dropStreamingThinking(state.items), item],
+      };
     }
 
     case 'thinking_delta': {
@@ -414,10 +435,15 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         const prev = state.items[index] as ThinkingItem;
         const items = [...state.items];
         items[index] = { ...prev, text: prev.text + event.text };
-        return { ...state, items };
+        return {
+          ...state,
+          ...(state.promptSuggestion !== null ? { promptSuggestion: null } : {}),
+          items,
+        };
       }
       return {
         ...state,
+        ...(state.promptSuggestion !== null ? { promptSuggestion: null } : {}),
         items: [
           ...state.items,
           { type: 'thinking', key, text: event.text, streaming: true },
@@ -431,6 +457,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         : state.files;
       return {
         ...state,
+        ...(state.promptSuggestion !== null ? { promptSuggestion: null } : {}),
         files,
         items: [
           ...state.items,
@@ -621,6 +648,12 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         ...state,
         contextUsage: { usedTokens: event.usedTokens, contextWindow: event.contextWindow },
       };
+
+    case 'prompt_suggestion': {
+      const suggestion = event.suggestion.trim();
+      if (!suggestion) return state;
+      return { ...state, promptSuggestion: suggestion };
+    }
 
     // `/clear` and the SDK's other conversation-reset triggers: the whole
     // point is that history is gone, so this rebuilds from empty rather than

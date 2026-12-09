@@ -87,8 +87,13 @@ import type { ProtocolRange } from './protocol-negotiation.js';
  * server rejects the new `local_command` discriminant with `bad_message`, and
  * a v19 bundle lacks the client-side local-command intercept; `PROTOCOL_MIN_SUPPORTED`
  * moves to 20 alongside `PROTOCOL_VERSION` so stale bundles reload first.
+ * v21 added the `prompt_suggestion` agent event (PA-239) for predicted
+ * follow-up prompt ghost text after turn completion. An older v20 bundle's
+ * `ServerMessage.safeParse()` would reject `agent_event` or `AttachedMessage.agentReplay`
+ * frames containing `prompt_suggestion`, so `PROTOCOL_MIN_SUPPORTED` moves to 21
+ * alongside `PROTOCOL_VERSION`.
  */
-export const PROTOCOL_VERSION = 20;
+export const PROTOCOL_VERSION = 21;
 
 /**
  * Oldest version the server still accepts on `/api/ws` (PA-61).
@@ -110,7 +115,7 @@ export const PROTOCOL_VERSION = 20;
  * that: the range is reported on `/health`, negotiated per host, and a host
  * outside it is one unusable row rather than a dead app.
  */
-export const PROTOCOL_MIN_SUPPORTED = 20;
+export const PROTOCOL_MIN_SUPPORTED = 21;
 
 /**
  * What this server reports on `/health` and `HostInfo.protocol`.

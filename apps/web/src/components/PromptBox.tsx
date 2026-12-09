@@ -356,6 +356,11 @@ interface Props {
    * plain send button.
    */
   busy?: boolean;
+  /**
+   * PA-239: single predicted follow-up prompt shown as muted ghost text when
+   * the composer is empty (`Tab`/`ArrowRight` on desktop, tap-to-fill on touch).
+   */
+  promptSuggestion?: string | null;
   /** Stops the in-flight turn. Only meaningful (and only rendered) while `busy`. */
   onInterrupt?: () => void;
   /**
@@ -579,6 +584,66 @@ export function shouldSubmitOnEnter(
   return true;
 }
 
+export function resolveActivePromptSuggestion(ctx: {
+  promptSuggestion: string | null | undefined;
+  text: string;
+  suggestionDismissed: boolean;
+  disabled: boolean;
+  busy: boolean;
+  isVoiceRecording: boolean;
+  isTranscribing: boolean;
+}): string | null {
+  if (
+    ctx.disabled ||
+    ctx.busy ||
+    ctx.isVoiceRecording ||
+    ctx.isTranscribing ||
+    ctx.text !== '' ||
+    ctx.suggestionDismissed
+  ) {
+    return null;
+  }
+  const trimmed = ctx.promptSuggestion?.trim() ?? '';
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * PA-239: Whether a keydown in the prompt textarea should accept the current
+ * ghost-text follow-up suggestion (`Tab` or `ArrowRight` at start when empty).
+ */
+export function shouldAcceptPromptSuggestion(
+  event: {
+    key: string;
+    shiftKey?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    altKey?: boolean;
+  },
+  ctx: {
+    text: string;
+    activeSuggestion: string | null;
+    pickerOpen: boolean;
+    mentionOpen: boolean;
+    selectionStart?: number | null;
+    selectionEnd?: number | null;
+  },
+): boolean {
+  if (!ctx.activeSuggestion || ctx.text !== '' || ctx.pickerOpen || ctx.mentionOpen) {
+    return false;
+  }
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) {
+    return false;
+  }
+  if (event.key === 'Tab') return true;
+  if (event.key === 'ArrowRight') {
+    return (
+      ctx.selectionStart == null ||
+      (ctx.selectionStart === 0 && (ctx.selectionEnd ?? 0) === 0)
+    );
+  }
+  return false;
+}
+
 /**
  * A plain textarea that composes a prompt and sends it followed by Enter.
  *
@@ -621,6 +686,7 @@ export function PromptBox({
   thinking = true,
   onToggleThinking,
   busy = false,
+  promptSuggestion = null,
   queueWhileBusy = false,
   onInterrupt,
   historyKey,
@@ -814,6 +880,12 @@ export function PromptBox({
   // Escape hides the picker without touching the text underneath it; typing
   // again (any change at all) un-dismisses it, same as a normal autocomplete.
   const [dismissed, setDismissed] = useState(false);
+  // PA-239: Once the user types, accepts, dismisses, or submits, keep the
+  // current suggestion cleared even if the draft is later deleted back to ''.
+  const [suggestionDismissed, setSuggestionDismissed] = useState(false);
+  useEffect(() => {
+    setSuggestionDismissed(false);
+  }, [sessionId, promptSuggestion]);
   // The model picker is an independent toggle (a click, not a text trigger),
   // so it gets its own open flag rather than piggybacking on `dismissed`.
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -846,6 +918,16 @@ export function PromptBox({
     el.style.height = `${Math.min(contentHeight, MAX_HEIGHT)}px`;
     el.style.overflowY = contentHeight > MAX_HEIGHT ? 'auto' : 'hidden';
   }, [text]);
+
+  const activeSuggestion = resolveActivePromptSuggestion({
+    promptSuggestion,
+    text,
+    suggestionDismissed,
+    disabled,
+    busy,
+    isVoiceRecording,
+    isTranscribing,
+  });
 
   const fragment = slashFragment(text);
   const filtered = useMemo(
@@ -962,6 +1044,7 @@ export function PromptBox({
       /* private browsing */
     }
     setText('');
+    setSuggestionDismissed(true);
     clearAttachments();
     // Only consume one-shot note selection when note context was actually
     // attached to the outgoing prompt (e.g. sending `/compact` preserves the
@@ -1222,6 +1305,24 @@ export function PromptBox({
     setModePickerOpen(false);
   }
 
+  function acceptSuggestion(): void {
+    if (!activeSuggestion) return;
+    setText(activeSuggestion);
+    setSuggestionDismissed(true);
+    setDismissed(true);
+    setModelPickerOpen(false);
+    setModePickerOpen(false);
+    setHistoryPickerOpen(false);
+    historyIndexRef.current = -1;
+    setTimeout(() => {
+      if (ref.current) {
+        ref.current.focus();
+        const len = ref.current.value.length;
+        ref.current.setSelectionRange(len, len);
+      }
+    }, 0);
+  }
+
   function toggleHistoryPicker(): void {
     setModelPickerOpen(false);
     setModePickerOpen(false);
@@ -1344,6 +1445,25 @@ export function PromptBox({
         return;
       }
     } else {
+      if (
+        shouldAcceptPromptSuggestion(event, {
+          text,
+          activeSuggestion,
+          pickerOpen,
+          mentionOpen,
+          selectionStart: ref.current?.selectionStart,
+          selectionEnd: ref.current?.selectionEnd,
+        })
+      ) {
+        event.preventDefault();
+        acceptSuggestion();
+        return;
+      }
+      if (event.key === 'Escape' && activeSuggestion && historyIndexRef.current < 0) {
+        event.preventDefault();
+        setSuggestionDismissed(true);
+        return;
+      }
       // Prompt history recall when slash picker is closed
       if (event.key === 'ArrowUp') {
         const isAtStart =
@@ -1705,24 +1825,48 @@ export function PromptBox({
       )}
       {!isVoiceRecording && !isTranscribing && (
         <div className="promptbar-input-row">
-          <textarea
-            ref={ref}
-            value={text}
-            onChange={(e) => {
-              setText(e.target.value);
-              setDismissed(false);
-              setModelPickerOpen(false);
-              setModePickerOpen(false);
-              setHistoryPickerOpen(false);
-              historyIndexRef.current = -1;
-            }}
-            onKeyDown={onKeyDown}
-            onPaste={canAttach ? onPaste : undefined}
-            placeholder="Type a prompt…"
-            rows={1}
-            aria-label="Prompt"
-            enterKeyHint={coarsePointer ? 'enter' : 'send'}
-          />
+          <div className="promptbar-input-wrap">
+            {activeSuggestion && (
+              <div className="prompt-ghost" aria-hidden="true" data-testid="prompt-ghost">
+                {activeSuggestion}
+              </div>
+            )}
+            <textarea
+              ref={ref}
+              value={text}
+              onChange={(e) => {
+                setText(e.target.value);
+                setDismissed(false);
+                setSuggestionDismissed(true);
+                setModelPickerOpen(false);
+                setModePickerOpen(false);
+                setHistoryPickerOpen(false);
+                historyIndexRef.current = -1;
+              }}
+              onKeyDown={onKeyDown}
+              onPaste={canAttach ? onPaste : undefined}
+              placeholder={activeSuggestion ? '' : 'Type a prompt…'}
+              rows={1}
+              aria-label="Prompt"
+              enterKeyHint={coarsePointer ? 'enter' : 'send'}
+            />
+          </div>
+          {activeSuggestion && coarsePointer && (
+            <button
+              type="button"
+              className="prompt-suggestion-accept"
+              onMouseDown={(e) => {
+                // Keep textarea focus / virtual keyboard alive when tapping.
+                e.preventDefault();
+              }}
+              onClick={acceptSuggestion}
+              aria-label={`Use suggested prompt: ${activeSuggestion}`}
+              title="Fill suggested prompt"
+            >
+              <Icon name="arrow-right" size={13} />
+              <span>Use</span>
+            </button>
+          )}
         </div>
       )}
       <div className="promptbar-tools-row">

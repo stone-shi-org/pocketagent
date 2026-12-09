@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { AgentEvent, ServerMessage } from '@pocketagent/protocol';
 import {
   codexHistoryEvents,
   createBackgroundTaskState,
@@ -2269,5 +2270,94 @@ describe('piHistoryEvents', () => {
     expect(piHistoryEvents(null)).toEqual([]);
     expect(piHistoryEvents('nope')).toEqual([]);
     expect(piHistoryEvents([null, 'nope', { role: 'user', content: '' }])).toEqual([]);
+  });
+});
+
+describe('PA-239 prompt_suggestion protocol and normalization', () => {
+  it('validates prompt_suggestion in AgentEvent and ServerMessage schemas', () => {
+    const ev = { kind: 'prompt_suggestion', suggestion: 'Run the unit tests' };
+    expect(AgentEvent.parse(ev)).toEqual(ev);
+    expect(
+      ServerMessage.parse({
+        type: 'agent_event',
+        sessionId: 'sess-1',
+        seq: 42,
+        event: ev,
+      }),
+    ).toEqual({
+      type: 'agent_event',
+      sessionId: 'sess-1',
+      seq: 42,
+      event: ev,
+    });
+    expect(AgentEvent.safeParse({ kind: 'prompt_suggestion' }).success).toBe(false);
+  });
+
+  it('maps Claude SDK prompt_suggestion messages and drops empty/whitespace suggestions', () => {
+    expect(
+      normalizeSdkMessage({
+        type: 'prompt_suggestion',
+        suggestion: '  Run pnpm test to verify the fix  ',
+        uuid: 'uuid-1',
+        session_id: 'sess-1',
+      }),
+    ).toEqual([{ kind: 'prompt_suggestion', suggestion: 'Run pnpm test to verify the fix' }]);
+
+    expect(
+      normalizeSdkMessage({
+        type: 'prompt_suggestion',
+        suggestion: '   ',
+        uuid: 'uuid-2',
+        session_id: 'sess-1',
+      }),
+    ).toEqual([]);
+
+    expect(normalizeSdkMessage({ type: 'prompt_suggestion' })).toEqual([]);
+  });
+
+  it('maps Codex thread/prediction/updated completed text and ignores failed/null/blank results', () => {
+    expect(
+      normalizeCodexEvent({
+        method: 'thread/prediction/updated',
+        params: {
+          threadId: 'thread-1',
+          sourceTurnId: 'turn-1',
+          result: { type: 'completed', text: 'Check git diff before committing' },
+        },
+      }),
+    ).toEqual([{ kind: 'prompt_suggestion', suggestion: 'Check git diff before committing' }]);
+
+    expect(
+      normalizeCodexEvent({
+        method: 'thread/prediction/updated',
+        params: {
+          threadId: 'thread-1',
+          sourceTurnId: 'turn-1',
+          result: { type: 'completed', text: null },
+        },
+      }),
+    ).toEqual([]);
+
+    expect(
+      normalizeCodexEvent({
+        method: 'thread/prediction/updated',
+        params: {
+          threadId: 'thread-1',
+          sourceTurnId: 'turn-1',
+          result: { type: 'completed', text: '   ' },
+        },
+      }),
+    ).toEqual([]);
+
+    expect(
+      normalizeCodexEvent({
+        method: 'thread/prediction/updated',
+        params: {
+          threadId: 'thread-1',
+          sourceTurnId: 'turn-1',
+          result: { type: 'failed' },
+        },
+      }),
+    ).toEqual([]);
   });
 });

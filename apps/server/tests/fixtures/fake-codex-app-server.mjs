@@ -362,6 +362,42 @@ rl.on('line', (line) => {
       })();
       return;
     }
+    if (method === 'thread/prediction/request') {
+      const mode = process.env.FAKE_CODEX_PREDICTION;
+      if (mode === 'unsupported') {
+        return write({ jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } });
+      }
+      respond(id, {});
+      if (mode === 'failed') {
+        void (async () => {
+          await sleep(10);
+          notify('thread/prediction/updated', {
+            threadId: params.threadId,
+            sourceTurnId: params.sourceTurnId,
+            result: { type: 'failed' },
+          });
+        })();
+      } else if (mode === 'null') {
+        void (async () => {
+          await sleep(10);
+          notify('thread/prediction/updated', {
+            threadId: params.threadId,
+            sourceTurnId: params.sourceTurnId,
+            result: { type: 'completed', text: null },
+          });
+        })();
+      } else if (mode && mode.length > 0) {
+        void (async () => {
+          await sleep(10);
+          notify('thread/prediction/updated', {
+            threadId: params.threadId,
+            sourceTurnId: params.sourceTurnId,
+            result: { type: 'completed', text: mode },
+          });
+        })();
+      }
+      return;
+    }
 
     return respond(id, {});
   }

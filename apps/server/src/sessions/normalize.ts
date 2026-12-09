@@ -41,6 +41,8 @@ export function normalizeSdkMessage(message: unknown): AgentEvent[] {
       return normalizeClaudeRateLimit(message);
     case 'conversation_reset':
       return [{ kind: 'conversation_reset', newConversationId: str(message.new_conversation_id) ?? '' }];
+    case 'prompt_suggestion':
+      return normalizePromptSuggestion(message);
     default:
       return [];
   }
@@ -482,6 +484,12 @@ function normalizeUser(message: Record<string, unknown>): AgentEvent[] {
   }
 
   return events;
+}
+
+function normalizePromptSuggestion(message: Record<string, unknown>): AgentEvent[] {
+  const suggestion = str(message.suggestion)?.trim();
+  if (!suggestion) return [];
+  return [{ kind: 'prompt_suggestion', suggestion: clamp(suggestion, MAX_TEXT_CHARS) }];
 }
 
 function normalizeResult(message: Record<string, unknown>): AgentEvent {
@@ -1719,6 +1727,8 @@ export function normalizeCodexEvent(message: CodexIncoming): AgentEvent[] {
     case 'item/fileChange/requestApproval':
       if (id === undefined) return [];
       return [normalizeCodexPermission(method, params, id)];
+    case 'thread/prediction/updated':
+      return normalizeCodexPredictionUpdated(params);
     case 'error':
       return normalizeCodexError(params.error ?? params.message, extractCodexErrorMessage(params));
     default:
@@ -1727,6 +1737,14 @@ export function normalizeCodexEvent(message: CodexIncoming): AgentEvent[] {
       // ...) has nothing to render in this union yet.
       return [];
   }
+}
+
+function normalizeCodexPredictionUpdated(params: Record<string, unknown>): AgentEvent[] {
+  const result = isRecord(params.result) ? params.result : null;
+  if (!result || str(result.type) !== 'completed') return [];
+  const text = str(result.text)?.trim();
+  if (!text) return [];
+  return [{ kind: 'prompt_suggestion', suggestion: clamp(text, MAX_TEXT_CHARS) }];
 }
 
 function normalizeCodexError(error: unknown, text: string): AgentEvent[] {

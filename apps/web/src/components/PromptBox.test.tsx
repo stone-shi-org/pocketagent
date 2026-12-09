@@ -6,6 +6,8 @@ import {
   filterSlashCommands,
   formatElapsed,
   isTerminalOnlySlashCommand,
+  resolveActivePromptSuggestion,
+  shouldAcceptPromptSuggestion,
   shouldSubmitOnEnter,
   slashCommandPickText,
   slashCommandSourceLabel,
@@ -1442,6 +1444,186 @@ describe('PromptBox mobile multi-line Enter handling', () => {
       );
       expect(coarseHtml).toContain('enterKeyHint="enter"');
     } finally {
+      if (originalWindow !== undefined) {
+        Object.defineProperty(globalThis, 'window', {
+          value: originalWindow,
+          configurable: true,
+          writable: true,
+        });
+      } else {
+        delete (globalThis as unknown as { window?: unknown }).window;
+      }
+    }
+  });
+});
+
+describe('PromptBox follow-up prompt suggestion ghost text (PA-239)', () => {
+  it('resolves active suggestion only when empty, idle, enabled, and not dismissed', () => {
+    expect(
+      resolveActivePromptSuggestion({
+        promptSuggestion: '  Run the test suite  ',
+        text: '',
+        suggestionDismissed: false,
+        disabled: false,
+        busy: false,
+        isVoiceRecording: false,
+        isTranscribing: false,
+      }),
+    ).toBe('Run the test suite');
+
+    for (const override of [
+      { promptSuggestion: null },
+      { promptSuggestion: '   ' },
+      { text: 'h' },
+      { suggestionDismissed: true },
+      { disabled: true },
+      { busy: true },
+      { isVoiceRecording: true },
+      { isTranscribing: true },
+    ]) {
+      expect(
+        resolveActivePromptSuggestion({
+          promptSuggestion: 'Run the test suite',
+          text: '',
+          suggestionDismissed: false,
+          disabled: false,
+          busy: false,
+          isVoiceRecording: false,
+          isTranscribing: false,
+          ...override,
+        }),
+      ).toBeNull();
+    }
+  });
+
+  it('accepts suggestion on Tab or ArrowRight at start when empty and ignores modified/busy/picker states', () => {
+    const baseCtx = {
+      text: '',
+      activeSuggestion: 'Run tests',
+      pickerOpen: false,
+      mentionOpen: false,
+      selectionStart: 0,
+      selectionEnd: 0,
+    };
+
+    expect(shouldAcceptPromptSuggestion({ key: 'Tab' }, baseCtx)).toBe(true);
+    expect(shouldAcceptPromptSuggestion({ key: 'ArrowRight' }, baseCtx)).toBe(true);
+    expect(shouldAcceptPromptSuggestion({ key: 'Tab', shiftKey: true }, baseCtx)).toBe(false);
+    expect(shouldAcceptPromptSuggestion({ key: 'ArrowRight', metaKey: true }, baseCtx)).toBe(false);
+    expect(shouldAcceptPromptSuggestion({ key: 'Enter' }, baseCtx)).toBe(false);
+    expect(shouldAcceptPromptSuggestion({ key: 'Tab' }, { ...baseCtx, text: 'a' })).toBe(false);
+    expect(shouldAcceptPromptSuggestion({ key: 'Tab' }, { ...baseCtx, activeSuggestion: null })).toBe(false);
+    expect(shouldAcceptPromptSuggestion({ key: 'Tab' }, { ...baseCtx, pickerOpen: true })).toBe(false);
+    expect(shouldAcceptPromptSuggestion({ key: 'Tab' }, { ...baseCtx, mentionOpen: true })).toBe(false);
+    expect(
+      shouldAcceptPromptSuggestion({ key: 'ArrowRight' }, { ...baseCtx, selectionStart: 1, selectionEnd: 1 }),
+    ).toBe(false);
+  });
+
+  it('renders ghost text on desktop without accept button, and shows tap-to-fill accept button on coarse pointers', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+
+    const storageMap = new Map<string, string>();
+    const fakeSessionStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+      clear: () => storageMap.clear(),
+      key: () => null,
+      length: 0,
+    };
+    const originalStorage = globalThis.sessionStorage;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      value: fakeSessionStorage,
+      configurable: true,
+      writable: true,
+    });
+    const originalWindow = (globalThis as unknown as { window?: unknown }).window;
+
+    try {
+      // Desktop: ghost text rendered, placeholder hidden, no coarse accept button
+      const desktopHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa239-desktop"
+          onSend={() => true}
+          disabled={false}
+          promptSuggestion="Run the unit tests"
+        />,
+      );
+      expect(desktopHtml).toContain('data-testid="prompt-ghost"');
+      expect(desktopHtml).toContain('Run the unit tests');
+      expect(desktopHtml).not.toContain('placeholder="Type a prompt…"');
+      expect(desktopHtml).not.toContain('prompt-suggestion-accept');
+
+      // Non-empty draft hides ghost text and keeps draft
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa239-draft', 'My custom prompt');
+      const draftHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa239-draft"
+          onSend={() => true}
+          disabled={false}
+          promptSuggestion="Run the unit tests"
+        />,
+      );
+      expect(draftHtml).not.toContain('data-testid="prompt-ghost"');
+
+      // Busy or disabled hides ghost text
+      const busyHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa239-busy"
+          onSend={() => true}
+          disabled={false}
+          busy={true}
+          promptSuggestion="Run the unit tests"
+        />,
+      );
+      expect(busyHtml).not.toContain('data-testid="prompt-ghost"');
+
+      const disabledHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa239-disabled"
+          onSend={() => true}
+          disabled={true}
+          promptSuggestion="Run the unit tests"
+        />,
+      );
+      expect(disabledHtml).not.toContain('data-testid="prompt-ghost"');
+
+      // Coarse pointer (iPhone/mobile): ghost text + compact tap-to-fill accept button
+      Object.defineProperty(globalThis, 'window', {
+        value: {
+          matchMedia: (query: string) => ({
+            matches: query === '(pointer: coarse)',
+            media: query,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+          }),
+        },
+        configurable: true,
+        writable: true,
+      });
+      const mobileHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa239-mobile"
+          onSend={() => true}
+          disabled={false}
+          promptSuggestion="Run the unit tests"
+        />,
+      );
+      expect(mobileHtml).toContain('data-testid="prompt-ghost"');
+      expect(mobileHtml).toContain('class="prompt-suggestion-accept"');
+      expect(mobileHtml).toContain('aria-label="Use suggested prompt: Run the unit tests"');
+    } finally {
+      if (originalStorage !== undefined) {
+        globalThis.sessionStorage = originalStorage;
+      } else {
+        delete (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      }
       if (originalWindow !== undefined) {
         Object.defineProperty(globalThis, 'window', {
           value: originalWindow,

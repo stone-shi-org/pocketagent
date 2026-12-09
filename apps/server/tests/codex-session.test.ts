@@ -870,4 +870,78 @@ describe('CodexSession', () => {
       }
     });
   });
+
+  describe('prompt prediction (PA-239)', () => {
+    it('requests thread/prediction/request on turn completion and emits prompt_suggestion without keeping busy', async () => {
+      server = makeServer({ FAKE_CODEX_PREDICTION: 'Run the Codex test suite' });
+      session = new CodexSession(makeSpec(), server);
+      await session.start();
+      const events = collect(session);
+      const busyTransitions: boolean[] = [];
+      session.on('busy', (b) => busyTransitions.push(b));
+
+      session.prompt('hello');
+      await waitFor(() => events.some((e) => e.kind === 'prompt_suggestion'));
+
+      const turnCompleteIdx = events.findIndex((e) => e.kind === 'turn_complete');
+      const suggestionIdx = events.findIndex((e) => e.kind === 'prompt_suggestion');
+      expect(turnCompleteIdx).toBeGreaterThanOrEqual(0);
+      expect(suggestionIdx).toBeGreaterThan(turnCompleteIdx);
+      expect(events[suggestionIdx]).toEqual({
+        kind: 'prompt_suggestion',
+        suggestion: 'Run the Codex test suite',
+      });
+      expect(busyTransitions).toEqual([true, false]);
+      expect(session.busy).toBe(false);
+    });
+
+    it('degrades silently when thread/prediction/request is unsupported, failed, or returns null text', async () => {
+      for (const mode of ['unsupported', 'failed', 'null']) {
+        server = makeServer({ FAKE_CODEX_PREDICTION: mode });
+        session = new CodexSession(makeSpec(), server);
+        await session.start();
+        const events = collect(session);
+
+        session.prompt('hello');
+        await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+        await new Promise((r) => setTimeout(r, 40));
+
+        expect(events.some((e) => e.kind === 'prompt_suggestion')).toBe(false);
+        expect(events.some((e) => e.kind === 'notice' && e.level === 'error')).toBe(false);
+        expect(session.busy).toBe(false);
+
+        session.terminate();
+        server.dispose();
+        session = null;
+        server = null;
+      }
+    });
+
+    it('ignores stale thread/prediction/updated from an earlier turn once a new turn has started', async () => {
+      server = makeServer();
+      session = new CodexSession(makeSpec(), server);
+      await session.start();
+      const events = collect(session);
+
+      // Complete turn 1 (which had turn id 'turn_1' in fixture)
+      session.prompt('first');
+      await waitFor(() => events.some((e) => e.kind === 'turn_complete'));
+
+      // Start turn 2 so session is busy again
+      session.prompt('SLOW');
+      expect(session.busy).toBe(true);
+
+      // Inject a late thread/prediction/updated while turn 2 is in flight
+      // @ts-expect-error -- testing private handleMessage for stale-turn race protection
+      session.handleMessage({
+        method: 'thread/prediction/updated',
+        params: {
+          threadId: session.agentSessionId,
+          sourceTurnId: 'turn_1',
+          result: { type: 'completed', text: 'stale suggestion from turn 1' },
+        },
+      });
+      expect(events.some((e) => e.kind === 'prompt_suggestion')).toBe(false);
+    });
+  });
 });
