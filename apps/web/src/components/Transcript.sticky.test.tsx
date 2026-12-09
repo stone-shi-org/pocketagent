@@ -17,6 +17,11 @@ interface CallbackEntry {
   fn: unknown;
 }
 
+interface MemoEntry {
+  deps: readonly unknown[] | undefined;
+  value: unknown;
+}
+
 const { hookState } = vi.hoisted(() => ({
   hookState: {
     states: [] as unknown[],
@@ -24,7 +29,9 @@ const { hookState } = vi.hoisted(() => ({
     layoutEffects: [] as EffectEntry[],
     effects: [] as EffectEntry[],
     callbacks: [] as CallbackEntry[],
-    cursor: { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0 },
+    memos: [] as MemoEntry[],
+    cursor: { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0, memo: 0 },
+    onSetState: null as ((idx: number, changed: boolean) => void) | null,
   },
 }));
 
@@ -36,7 +43,9 @@ function resetHooks(): void {
   hookState.layoutEffects = [];
   hookState.effects = [];
   hookState.callbacks = [];
-  hookState.cursor = { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0 };
+  hookState.memos = [];
+  hookState.cursor = { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0, memo: 0 };
+  hookState.onSetState = null;
 }
 
 function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
@@ -71,13 +80,23 @@ vi.mock('react', async () => {
         hookState.states.push(typeof initial === 'function' ? (initial as () => T)() : initial);
       }
       const setState = (next: T | ((prev: T) => T)) => {
-        hookState.states[idx] =
-          typeof next === 'function'
-            ? (next as (prev: T) => T)(hookState.states[idx] as T)
-            : next;
+        const prev = hookState.states[idx] as T;
+        const resolved = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
+        const changed = !Object.is(prev, resolved);
+        hookState.states[idx] = resolved;
+        hookState.onSetState?.(idx, changed);
       };
       return [hookState.states[idx], setState] as const;
     },
+    useMemo: <T,>(factory: () => T, deps?: readonly unknown[]) => {
+      const idx = hookState.cursor.memo++;
+      const prev = hookState.memos[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        hookState.memos[idx] = { deps, value: factory() };
+      }
+      return hookState.memos[idx]!.value as T;
+    },
+    useContext: <T,>(ctx: ReactModule.Context<T>) => (ctx as unknown as { _currentValue: T })._currentValue,
     useRef: <T,>(initial: T) => {
       const idx = hookState.cursor.ref++;
       if (idx >= hookState.refs.length) {
@@ -116,7 +135,8 @@ vi.mock('react', async () => {
   };
 });
 
-import { computeActiveStickyTops, useStackedOffsets } from './Transcript.js';
+import { Transcript, computeActiveStickyTops, useStackedOffsets } from './Transcript.js';
+import { emptyTranscript } from '../agent/transcript.js';
 
 function fakeElement(width: number, height: number): HTMLElement {
   return {
@@ -170,7 +190,7 @@ describe('useStackedOffsets sticky pill stacking', () => {
   });
 
   function renderHook(keys: readonly string[], containerRef?: { current: HTMLElement | null }) {
-    hookState.cursor = { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0 };
+    hookState.cursor = { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0, memo: 0 };
     return useStackedOffsets(keys, containerRef);
   }
 
@@ -297,5 +317,76 @@ describe('useStackedOffsets sticky pill stacking', () => {
     resizeObservers[0]!.cb([], {} as ResizeObserver);
     const rHiddenAgain = renderHook(keys, containerRef);
     expect(rHiddenAgain.heights).toEqual([40, 40, 40]);
+  });
+
+  it('converges without hitting React 18 nested layout-effect update limit when history is omitted', () => {
+    const state = {
+      ...emptyTranscript(),
+      items: [
+        { type: 'text' as const, key: 'u1', role: 'user' as const, text: 'First prompt', streaming: false },
+        { type: 'text' as const, key: 'a1', role: 'assistant' as const, text: 'First answer', streaming: false },
+      ],
+    };
+
+    const containerEl = {
+      scrollTop: 0,
+      scrollHeight: 600,
+      clientHeight: 400,
+      getBoundingClientRect: () => ({
+        width: 400,
+        height: 400,
+        top: 0,
+        bottom: 400,
+        left: 0,
+        right: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }),
+    } as unknown as HTMLDivElement;
+
+    // Model React 18's `dispatchSetState` eager-bailout rule: after any
+    // synchronous commit (`alternateLanesDirty = true`), a subsequent `setState`
+    // call during `useLayoutEffect` skips the eager bailout even when the
+    // updater returns `prev`, scheduling another nested commit until React
+    // throws error #185 at NESTED_UPDATE_LIMIT = 50.
+    let alternateLanesDirty = false;
+    let scheduled = false;
+    let setStateCalls = 0;
+
+    hookState.onSetState = (_idx, changed) => {
+      setStateCalls++;
+      if (changed || alternateLanesDirty) {
+        scheduled = true;
+      }
+    };
+
+    let commits = 0;
+    const renderTranscript = (): void => {
+      hookState.cursor = { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0, memo: 0 };
+      const tree = Transcript({ state });
+      // Attach container ref on mount (the root `<div className="transcript" ref={scrollRef}>`).
+      const rootRef = (tree as unknown as { ref?: { current: HTMLDivElement | null } }).ref;
+      if (rootRef && rootRef.current === null) {
+        rootRef.current = containerEl;
+      }
+    };
+
+    renderTranscript();
+    do {
+      commits++;
+      if (commits > 50) {
+        throw new Error('Minified React error #185: Maximum update depth exceeded');
+      }
+      scheduled = false;
+      flushList(hookState.layoutEffects);
+      if (scheduled) {
+        alternateLanesDirty = true;
+        renderTranscript();
+      }
+    } while (scheduled);
+
+    expect(commits).toBeLessThanOrEqual(2);
+    expect(setStateCalls).toBeLessThanOrEqual(2);
   });
 });

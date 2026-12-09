@@ -1081,6 +1081,24 @@ export const PROMPT_HISTORY_DDL = `
     ON prompt_history (scope, last_used_at DESC, id DESC);
 `;
 
+export const PINNED_ITEMS_DDL = `
+CREATE TABLE IF NOT EXISTS pinned_items (
+  kind       TEXT NOT NULL,
+  id         TEXT NOT NULL,
+  pinned_at  INTEGER NOT NULL,
+  PRIMARY KEY (kind, id)
+);
+`;
+
+export const STARRED_NOTES_DDL = `
+CREATE TABLE IF NOT EXISTS starred_notes (
+  vault_id   TEXT NOT NULL,
+  rel_path   TEXT NOT NULL,
+  starred_at INTEGER NOT NULL,
+  PRIMARY KEY (vault_id, rel_path)
+);
+`;
+
 const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
   { column: 'model', ddl: 'ALTER TABLE sessions ADD COLUMN model TEXT' },
   { column: 'effort', ddl: 'ALTER TABLE sessions ADD COLUMN effort TEXT' },
@@ -2451,21 +2469,11 @@ export const MIGRATIONS: readonly string[] = [
   `,
   // Pinned left-tree items & tabs (sessions, conversations, planner chats, note vaults, notes).
   `
-  CREATE TABLE IF NOT EXISTS pinned_items (
-    kind       TEXT NOT NULL,
-    id         TEXT NOT NULL,
-    pinned_at  INTEGER NOT NULL,
-    PRIMARY KEY (kind, id)
-  );
+  ${PINNED_ITEMS_DDL}
   `,
   // Starred notes per vault (rendered in a virtual Starred directory without removing from actual tree).
   `
-  CREATE TABLE IF NOT EXISTS starred_notes (
-    vault_id   TEXT NOT NULL,
-    rel_path   TEXT NOT NULL,
-    starred_at INTEGER NOT NULL,
-    PRIMARY KEY (vault_id, rel_path)
-  );
+  ${STARRED_NOTES_DDL}
   `,
   // PA-225: WebAuthn passkeys (public keys + counter + transports + label).
   `
@@ -3350,6 +3358,12 @@ export function openDatabase(databasePath: string): Db {
   if (seenQuestionCols.size > 0 && !seenQuestionCols.has('updated_at')) {
     db.exec('ALTER TABLE page_watch_seen_questions ADD COLUMN updated_at INTEGER');
   }
+  // Same positional-migration hazard: `starred_notes` was inserted mid-array
+  // (between `pinned_items` and `auth_passkeys`), so databases whose
+  // `schema_version` had already passed that index skipped creating it and
+  // failed `GET /api/notes/vaults/:id/tree` with "no such table: starred_notes".
+  db.exec(PINNED_ITEMS_DDL);
+  db.exec(STARRED_NOTES_DDL);
   // PA-225, same positional-migration hazard: ensure `auth_passkeys` exists.
   db.exec(AUTH_PASSKEYS_DDL);
   // PA-231, same positional-migration hazard: ensure `agent_commands_cache` exists.

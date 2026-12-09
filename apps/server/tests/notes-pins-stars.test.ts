@@ -1,11 +1,15 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import type {
   NoteRenameResponse,
   NoteVaultListResponse,
   NoteVaultTreeResponse,
 } from '@pocketagent/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readPinnedNotesInVault, readStarredNotesInVault, setNoteStarred } from '../src/chats/pins.js';
+import { MIGRATIONS, openDatabase } from '../src/db/index.js';
 import { createTestApp, type TestApp } from './helpers.js';
 
 describe('Notes pin and star support', () => {
@@ -253,5 +257,40 @@ describe('Notes pin and star support', () => {
     expect(restoredEntry?.pinned).toBe(true);
     expect(restoredEntry?.starred).toBe(true);
     expect(treeAfterUndo.vault.pinnedNoteCount).toBe(1);
+  });
+
+  it('repairs missing starred_notes and pinned_items tables on databases whose schema_version already passed the mid-array migration', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-starred-repair-'));
+    const dbPath = path.join(tmpDir, 'pocketagent.db');
+    try {
+      // Seed a database that looks like an existing server upgraded from before
+      // the mid-array `starred_notes` migration was inserted: schema_version is
+      // already at MIGRATIONS.length, yet `starred_notes` / `pinned_items` are absent.
+      const seed = openDatabase(dbPath);
+      seed.exec('DROP TABLE starred_notes; DROP TABLE pinned_items;');
+      seed.prepare('UPDATE schema_version SET version = ?').run(MIGRATIONS.length);
+      seed.close();
+
+      // Sanity check that the raw SQLite file really lacks both tables.
+      const check = new Database(dbPath);
+      const before = check
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('starred_notes', 'pinned_items')")
+        .all();
+      check.close();
+      expect(before).toEqual([]);
+
+      // Reopening through `openDatabase` must recreate both tables idempotently.
+      const repaired = openDatabase(dbPath);
+      try {
+        expect([...readStarredNotesInVault(repaired, 'v1')]).toEqual([]);
+        expect([...readPinnedNotesInVault(repaired, 'v1')]).toEqual([]);
+        setNoteStarred(repaired, 'v1', 'Root.md', true);
+        expect([...readStarredNotesInVault(repaired, 'v1')]).toEqual(['Root.md']);
+      } finally {
+        repaired.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

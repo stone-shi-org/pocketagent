@@ -1,16 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PinnedItemKind, ProjectInfo, SessionInfo } from '@pocketagent/protocol';
-import type { Db } from '../db/index.js';
+import { PINNED_ITEMS_DDL, STARRED_NOTES_DDL, type Db } from '../db/index.js';
 
-export const PINNED_ITEMS_DDL = `
-CREATE TABLE IF NOT EXISTS pinned_items (
-  kind       TEXT NOT NULL,
-  id         TEXT NOT NULL,
-  pinned_at  INTEGER NOT NULL,
-  PRIMARY KEY (kind, id)
-);
-`;
+export { PINNED_ITEMS_DDL, STARRED_NOTES_DDL };
 
 export function setPinnedItem(
   db: Db,
@@ -181,15 +174,6 @@ export function projectHasPinnedItems(project: ProjectInfo): boolean {
   if ((project.subagents ?? []).some((c) => Boolean(c.pinned))) return true;
   return project.worktrees.some((wt) => projectHasPinnedItems(wt));
 }
-
-export const STARRED_NOTES_DDL = `
-CREATE TABLE IF NOT EXISTS starred_notes (
-  vault_id   TEXT NOT NULL,
-  rel_path   TEXT NOT NULL,
-  starred_at INTEGER NOT NULL,
-  PRIMARY KEY (vault_id, rel_path)
-);
-`;
 
 export function normalizeNoteMarkPath(relPath: string): string {
   return relPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');

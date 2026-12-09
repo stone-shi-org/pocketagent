@@ -56,6 +56,10 @@ const TOP_INSET = 10;
     `.transcript-glass-panel`, matching `TOP_INSET` for balanced framing. */
 const PANEL_BOTTOM_PAD = 10;
 
+/** Stable empty fallback so omitting `history` (e.g. Pocket Agent chats)
+    never allocates a fresh `[]` per render and retriggers layout effects. */
+const EMPTY_HISTORY: TranscriptItem[] = [];
+
 export function Transcript({
   state,
   history,
@@ -108,7 +112,7 @@ export function Transcript({
   const scrollRafRef = useRef<number | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
 
-  const past = history ?? [];
+  const past = history ?? EMPTY_HISTORY;
   const historyTurns = useMemo(() => groupIntoTurns(past), [past]);
   const liveTurns = useMemo(() => groupIntoTurns(state.items), [state.items]);
 
@@ -154,6 +158,8 @@ export function Transcript({
     docked: new Set(),
     panelHeight: 0,
   });
+  const scrollOverlayRef = useRef(scrollOverlay);
+  scrollOverlayRef.current = scrollOverlay;
 
   const latestLayoutRef = useRef({
     allKeys,
@@ -203,6 +209,22 @@ export function Transcript({
     }
 
     const nextHeight = maxBottom > 0 ? Math.round(maxBottom + PANEL_BOTTOM_PAD) : 0;
+    // Skip `setScrollOverlay` entirely when nothing changed: in React 18,
+    // calling a state setter inside `useLayoutEffect` while `alternate.lanes`
+    // is still non-zero from the previous synchronous commit skips the eager
+    // bailout even if the updater returns `prev`, which would schedule another
+    // nested commit and risk hitting error #185.
+    const current = scrollOverlayRef.current;
+    if (
+      current.panelHeight === nextHeight &&
+      current.sticky !== null &&
+      setsEqual(current.sticky, nextSticky) &&
+      setsEqual(current.docked, nextDocked)
+    ) {
+      return;
+    }
+    const nextOverlay = { sticky: nextSticky, docked: nextDocked, panelHeight: nextHeight };
+    scrollOverlayRef.current = nextOverlay;
     setScrollOverlay((prev) => {
       if (
         prev.panelHeight === nextHeight &&
@@ -212,7 +234,7 @@ export function Transcript({
       ) {
         return prev;
       }
-      return { sticky: nextSticky, docked: nextDocked, panelHeight: nextHeight };
+      return nextOverlay;
     });
   }, [headerElementsRef]);
 
@@ -227,6 +249,9 @@ export function Transcript({
     [promptTurnIndices, stickyTurnIndices, resolvedHeights],
   );
 
+  const allKeysSignature = allKeys.join('|');
+  const promptTurnsSignature = promptTurnIndices.join(',');
+  const heightsSignature = resolvedHeights.join(',');
   const stickySignature = useMemo(() => Array.from(stickyTurnIndices).join(','), [stickyTurnIndices]);
 
   // Re-sync after commits that change turns, header heights, or the sticky set
@@ -234,7 +259,7 @@ export function Transcript({
   // settles synchronously before paint with zero flicker).
   useLayoutEffect(() => {
     syncScrollOverlay();
-  }, [allKeys, promptTurnIndices, resolvedHeights, stickySignature, syncScrollOverlay]);
+  }, [allKeysSignature, promptTurnsSignature, heightsSignature, stickySignature, syncScrollOverlay]);
 
   // Follow the tail when new items/history arrive, without hijacking manual
   // scrolls near the bottom (never depend on `pinned`, and set `scrollTop`
@@ -526,6 +551,8 @@ export function useStackedOffsets(
   keysRef.current = keys;
 
   const [heights, setHeights] = useState<number[]>([]);
+  const heightsRef = useRef<number[]>(heights);
+  heightsRef.current = heights;
 
   // Stable across renders (reads keysRef and elementsRef fresh each call) so
   // passing it as a prop never trips a consumer's own effect dependency array —
@@ -543,6 +570,8 @@ export function useStackedOffsets(
     const nextHeights = keysRef.current.map(
       (key) => elementsRef.current.get(key)?.getBoundingClientRect().height ?? 0,
     );
+    if (arraysEqual(heightsRef.current, nextHeights)) return;
+    heightsRef.current = nextHeights;
     setHeights((prev) => (arraysEqual(prev, nextHeights) ? prev : nextHeights));
   }, [containerRef]);
 
