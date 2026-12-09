@@ -26,6 +26,7 @@ import {
   type VaultTagItem,
   type VaultTagsResponse,
 } from '@pocketagent/protocol';
+import { renamePinnedNotes, renameStarredNotes } from '../chats/pins.js';
 import {
   DocVersionConflictError,
   DocWorkspaceNotFoundError,
@@ -1961,6 +1962,8 @@ export class NotesLinkIndexService {
                   { changeId, skipSyncLock: true },
                 );
               }
+              renamePinnedNotes(this.db, vaultId, plan.fromPath, plan.toPath);
+              renameStarredNotes(this.db, vaultId, plan.fromPath, plan.toPath);
             } catch (err) {
               if (renameCompleted) {
                 // Roll back ONLY files whose current sha still equals what this rename
@@ -1979,6 +1982,12 @@ export class NotesLinkIndexService {
                   });
                   rolledBackPaths = rollbackRes.restoredPaths;
                   skippedRollbackConflicts = rollbackRes.skippedConflicts;
+                  for (const v of rollbackRes.versions) {
+                    if (v.fromRelPath && v.fromRelPath !== v.relPath) {
+                      renamePinnedNotes(this.db, vaultId, v.fromRelPath, v.relPath);
+                      renameStarredNotes(this.db, vaultId, v.fromRelPath, v.relPath);
+                    }
+                  }
                 } catch (rollbackErr) {
                   if (rollbackErr instanceof DocWorkspacePartialUndoError) {
                     rolledBackPaths = rollbackErr.restoredPaths;
@@ -2117,6 +2126,12 @@ export class NotesLinkIndexService {
           confirmConflicts: opts?.confirmConflicts,
           actor: 'user',
         });
+        for (const v of res.versions) {
+          if (v.fromRelPath && v.fromRelPath !== v.relPath) {
+            renamePinnedNotes(this.db, vaultId, v.fromRelPath, v.relPath);
+            renameStarredNotes(this.db, vaultId, v.fromRelPath, v.relPath);
+          }
+        }
       } finally {
         // Refresh the derived link index even when `undoWorkspaceChange` throws
         // `DocWorkspacePartialUndoError` mid-way so earlier restored files stay in sync.

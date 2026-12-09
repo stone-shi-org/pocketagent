@@ -2,7 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { isItemPinned } from '../chats/pins.js';
+import {
+  deleteAllPinnedNotesInVault,
+  deleteAllStarredNotesInVault,
+  deletePinnedItem,
+  isItemPinned,
+  readPinnedNotesInVault,
+  readStarredNotesInVault,
+} from '../chats/pins.js';
 import {
   appendTimestampedCapture,
   buildInboxCaptureContent,
@@ -477,6 +484,16 @@ export class NotesVaultService {
       obsidianConfig,
       excalidrawConfig,
       ...(this.db && isItemPinned(this.db, 'vault', ws.id) ? { pinned: true } : {}),
+      ...(() => {
+        if (!this.db) return {};
+        const pinnedNotes = readPinnedNotesInVault(this.db, ws.id);
+        if (pinnedNotes.size === 0) return {};
+        let existingCount = 0;
+        for (const rel of pinnedNotes) {
+          if (fs.existsSync(path.join(ws.path, rel))) existingCount++;
+        }
+        return existingCount > 0 ? { pinnedNoteCount: existingCount } : {};
+      })(),
     };
   }
 
@@ -761,6 +778,11 @@ export class NotesVaultService {
     const ws = this.requireVaultDocWorkspace(id);
     this.docWorkspaces.delete(id);
     this.workspaces.remove(ws.path);
+    if (this.db) {
+      deletePinnedItem(this.db, 'vault', id);
+      deleteAllPinnedNotesInVault(this.db, id);
+      deleteAllStarredNotesInVault(this.db, id);
+    }
     return { path: ws.path, name: ws.name };
   }
 
@@ -768,9 +790,25 @@ export class NotesVaultService {
     const ws = this.requireVaultDocWorkspace(id);
     const files = this.docWorkspaces.listFiles(ws.id);
     const vault = await this.toVaultInfo(files.workspace);
+    const pinnedNotes = this.db ? readPinnedNotesInVault(this.db, ws.id) : null;
+    const starredNotes = this.db ? readStarredNotesInVault(this.db, ws.id) : null;
+    const entries =
+      (pinnedNotes && pinnedNotes.size > 0) || (starredNotes && starredNotes.size > 0)
+        ? files.entries.map((entry) => {
+            if (entry.isDir) return entry;
+            const isPinned = pinnedNotes?.has(entry.path) ?? false;
+            const isStarred = starredNotes?.has(entry.path) ?? false;
+            if (!isPinned && !isStarred) return entry;
+            return {
+              ...entry,
+              ...(isPinned ? { pinned: true } : {}),
+              ...(isStarred ? { starred: true } : {}),
+            };
+          })
+        : files.entries;
     return {
       vault,
-      entries: files.entries,
+      entries,
       hasBrief: files.hasBrief,
       progress: files.progress,
       ...(files.truncated

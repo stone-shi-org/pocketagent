@@ -2426,13 +2426,22 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${PAGE_WATCH_DDL}
   `,
-  // Pinned left-tree items & tabs (sessions, conversations, planner chats, note vaults).
+  // Pinned left-tree items & tabs (sessions, conversations, planner chats, note vaults, notes).
   `
   CREATE TABLE IF NOT EXISTS pinned_items (
     kind       TEXT NOT NULL,
     id         TEXT NOT NULL,
     pinned_at  INTEGER NOT NULL,
     PRIMARY KEY (kind, id)
+  );
+  `,
+  // Starred notes per vault (rendered in a virtual Starred directory without removing from actual tree).
+  `
+  CREATE TABLE IF NOT EXISTS starred_notes (
+    vault_id   TEXT NOT NULL,
+    rel_path   TEXT NOT NULL,
+    starred_at INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, rel_path)
   );
   `,
   // PA-225: WebAuthn passkeys (public keys + counter + transports + label).

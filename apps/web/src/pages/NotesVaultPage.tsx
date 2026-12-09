@@ -2378,9 +2378,16 @@ export function NotesVaultPage({
     const isDir =
       entries.some((e) => e.path === targetPath && e.isDir) ||
       entries.some((e) => e.path.startsWith(`${targetPath}/`));
-    await api.deleteDocWorkspaceFile(vaultId, targetPath);
+    try {
+      await api.deleteDocWorkspaceFile(vaultId, targetPath);
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not delete item.');
+      throw err;
+    }
     updateNavHistory((prev) => removeHistoryPaths(prev, targetPath, isDir));
     await loadTree();
+    emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
     if (notePath === targetPath || (notePath && notePath.startsWith(`${targetPath}/`))) {
       activePathRef.current = null;
       conflictRef.current = false;
@@ -2388,6 +2395,40 @@ export function NotesVaultPage({
       draftRef.current = '';
       setConflict(null);
       onSelectNote(undefined);
+    }
+  };
+
+  const handleToggleNotePin = async (relPath: string, nextPinned: boolean): Promise<void> => {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.path === relPath ? { ...entry, ...(nextPinned ? { pinned: true } : { pinned: undefined }) } : entry,
+      ),
+    );
+    try {
+      await api.setNotePin(vaultId, { path: relPath, pinned: nextPinned });
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId, pinChanged: true });
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not update note pin.');
+      await loadTree();
+    }
+  };
+
+  const handleToggleNoteStar = async (relPath: string, nextStarred: boolean): Promise<void> => {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.path === relPath
+          ? { ...entry, ...(nextStarred ? { starred: true } : { starred: undefined }) }
+          : entry,
+      ),
+    );
+    try {
+      await api.setNoteStar(vaultId, { path: relPath, starred: nextStarred });
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not update note star.');
+      await loadTree();
     }
   };
 
@@ -3726,6 +3767,8 @@ export function NotesVaultPage({
                     onUploadAttachment={handleUploadAttachment}
                     iconsData={iconsData}
                     onChangeIcon={handleOpenIconPickerForEntry}
+                    onTogglePin={handleToggleNotePin}
+                    onToggleStar={handleToggleNoteStar}
                   />
                 )}
               </>
@@ -3813,6 +3856,39 @@ export function NotesVaultPage({
                     {notePath}
                   </span>
                 )}
+
+                {!matchedVirtualView &&
+                  (() => {
+                    const activeEntry = entries.find((e) => !e.isDir && e.path === notePath) ?? null;
+                    const isStarred = Boolean(activeEntry?.starred);
+                    const isPinned = Boolean(activeEntry?.pinned);
+                    return (
+                      <div className="notes-nav-actions" role="group" aria-label="Note actions">
+                        <button
+                          type="button"
+                          className={`notes-nav-btn notes-nav-btn--star${isStarred ? ' starred' : ''}`}
+                          onClick={() => void handleToggleNoteStar(notePath, !isStarred)}
+                          aria-label={isStarred ? 'Unstar note' : 'Star note'}
+                          aria-pressed={isStarred}
+                          title={isStarred ? 'Starred — click to unstar' : 'Star note'}
+                          data-note-action="star"
+                        >
+                          <Icon name="star" size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`notes-nav-btn notes-nav-btn--pin${isPinned ? ' pinned' : ''}`}
+                          onClick={() => void handleToggleNotePin(notePath, !isPinned)}
+                          aria-label={isPinned ? 'Unpin note' : 'Pin note'}
+                          aria-pressed={isPinned}
+                          title={isPinned ? 'Pinned — click to unpin' : 'Pin note'}
+                          data-note-action="pin"
+                        >
+                          <Icon name="pin" size={14} />
+                        </button>
+                      </div>
+                    );
+                  })()}
               </div>
             )}
             <VaultConfigStatusBanner vaultConfig={vaultConfig} />

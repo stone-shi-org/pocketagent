@@ -1,6 +1,7 @@
+import fs from 'node:fs';
 import type { FastifyPluginAsync } from 'fastify';
 import { MarkChatReadRequest, SetChatPinRequest, type SetChatPinResponse } from '@pocketagent/protocol';
-import { clearChatPin, setPinnedItem } from '../chats/pins.js';
+import { clearChatPin, parseNotePinId, setNotePinned, setPinnedItem } from '../chats/pins.js';
 import { markChatRead } from '../chats/read-marks.js';
 
 /**
@@ -85,6 +86,37 @@ export const chatReadRoutes: FastifyPluginAsync = async (app) => {
         return reply.code(404).send({ error: { code: 'not_found', message: 'No such vault.' } });
       }
       setPinnedItem(db, 'vault', id, pinned);
+    } else if (kind === 'note') {
+      const parsedId = parseNotePinId(id);
+      if (!parsedId) {
+        return reply.code(400).send({ error: { code: 'bad_request', message: 'Invalid note pin id.' } });
+      }
+      const ws = docWorkspaces.get(parsedId.vaultId);
+      if (pinned) {
+        if (!ws || ws.kind !== 'notes') {
+          return reply.code(404).send({ error: { code: 'not_found', message: 'No such vault.' } });
+        }
+        try {
+          const resolved = docWorkspaces.resolveExistingPath(parsedId.vaultId, parsedId.relPath);
+          if (!resolved.relPath || fs.lstatSync(resolved.absPath).isDirectory()) {
+            return reply.code(400).send({
+              error: { code: 'bad_request', message: 'Only notes/files can be pinned, not folders.' },
+            });
+          }
+          setNotePinned(db, parsedId.vaultId, resolved.relPath, true);
+        } catch {
+          return reply.code(404).send({ error: { code: 'not_found', message: 'No such note.' } });
+        }
+      } else {
+        setNotePinned(db, parsedId.vaultId, parsedId.relPath, false);
+      }
+      if (ws?.kind === 'notes') {
+        docWorkspaces.publishWorkspaceEvent(parsedId.vaultId, {
+          type: 'tree_changed',
+          vaultId: parsedId.vaultId,
+          changedAt: Date.now(),
+        });
+      }
     }
 
     const response: SetChatPinResponse = { ok: true, pinned };

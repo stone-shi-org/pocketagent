@@ -244,6 +244,10 @@ import type {
   VaultKanbanBoardsResponse,
   NoteDocumentResponse,
   CreateNoteRequest,
+  SetNotePinRequest,
+  SetNotePinResponse,
+  SetNoteStarRequest,
+  SetNoteStarResponse,
   SaveNoteRequest,
   RescanVaultResponse,
   SaveNoteResponse,
@@ -2219,6 +2223,18 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     getVaultTree: (id: string) =>
       request<NoteVaultTreeResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/tree`),
+
+    setNotePin: (id: string, body: SetNotePinRequest) =>
+      request<SetNotePinResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/pin`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    setNoteStar: (id: string, body: SetNoteStarRequest) =>
+      request<SetNoteStarResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/star`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
 
     /** PA-191 (Notes 4): structured coding-agent sessions + Pocket Agent chats for this vault. */
     listVaultChats: (id: string) =>

@@ -82,4 +82,26 @@ describe('NotesSection (PA-219)', () => {
     expect(source).toContain('useHubHostId()');
     expect(source).toContain('codeServerLink(codeServerBaseUrl, vault.path, endpoint, hubHostId)');
   });
+
+  it('keeps vaults with pinned notes visible under pinnedOnly even when the vault itself is unpinned', () => {
+    const html = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('local', '')}>
+        <NotesSection
+          vaults={[
+            makeVault({ id: 'vault-with-pinned-note', name: 'Has Pinned Note', pinnedNoteCount: 2 }),
+            makeVault({ id: 'vault-unpinned', name: 'Unpinned Vault' }),
+          ]}
+          pinnedOnly
+          onOpenVault={() => {}}
+          onComposeInVault={() => {}}
+          onOpenPlannerChat={() => {}}
+          onRefresh={async () => {}}
+          onApiError={() => {}}
+        />
+      </HostProvider>,
+    );
+
+    expect(html).toContain('Has Pinned Note');
+    expect(html).not.toContain('Unpinned Vault');
+  });
 });

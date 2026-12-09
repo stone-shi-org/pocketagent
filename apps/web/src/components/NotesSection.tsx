@@ -192,7 +192,7 @@ export function NotesSection({
 
   const visible = vaults.filter(
     (v) =>
-      (!pinnedOnly || Boolean(v.pinned)) &&
+      (!pinnedOnly || Boolean(v.pinned) || (v.pinnedNoteCount ?? 0) > 0) &&
       (!searching ||
         v.name.toLowerCase().includes(needle) ||
         v.workspaceLabel.toLowerCase().includes(needle)),
@@ -562,7 +562,8 @@ export function NotesSection({
       {!isCollapsed &&
         visible.map((vault) => {
           const isActive = activeVaultId === vault.id;
-          const vaultCollapsed = collapsedVaults.has(vault.id);
+          const hasPinnedNotes = (vault.pinnedNoteCount ?? 0) > 0;
+          const vaultCollapsed = !(pinnedOnly && hasPinnedNotes) && collapsedVaults.has(vault.id);
           const codeServerHref =
             codeServerBaseUrl && vault.path
               ? codeServerLink(codeServerBaseUrl, vault.path, endpoint, hubHostId)
@@ -810,8 +811,14 @@ export function NotesSection({
                     <MenuItem
                       label="Remove vault…"
                       danger
-                      disabled={Boolean(vault.pinned)}
-                      title={vault.pinned ? 'Unpin this vault before removing it' : undefined}
+                      disabled={Boolean(vault.pinned) || hasPinnedNotes}
+                      title={
+                        vault.pinned
+                          ? 'Unpin this vault before removing it'
+                          : hasPinnedNotes
+                            ? 'Unpin notes in this vault before removing it'
+                            : undefined
+                      }
                       onClick={() => {
                         setOpenMenu(null);
                         setConfirmRemove(vault);
@@ -824,7 +831,9 @@ export function NotesSection({
                 <VaultSidebarExplorer
                   vault={vault}
                   selectedPath={isActive ? activeNotePath : null}
+                  pinnedOnly={pinnedOnly}
                   onSelectNote={(notePath) => onOpenVault(vault.id, notePath)}
+                  onNotePinChanged={onRefresh}
                   onApiError={onApiError}
                 />
               )}

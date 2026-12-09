@@ -263,6 +263,8 @@ export const NoteVaultInfo = z.object({
   excalidrawConfig: ObsidianExcalidrawConfig.optional(),
   /** True when the user pinned this Notes vault in the tree or desktop tab strip. */
   pinned: z.boolean().optional(),
+  /** Count of pinned notes inside this vault (omitted when zero). */
+  pinnedNoteCount: z.number().int().nonnegative().optional(),
 });
 export type NoteVaultInfo = z.infer<typeof NoteVaultInfo>;
 
@@ -380,6 +382,32 @@ export const CreateNoteRequest = z.object({
   content: z.string().default(''),
 });
 export type CreateNoteRequest = z.infer<typeof CreateNoteRequest>;
+
+export const SetNotePinRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  pinned: z.boolean(),
+});
+export type SetNotePinRequest = z.infer<typeof SetNotePinRequest>;
+
+export const SetNotePinResponse = z.object({
+  ok: z.literal(true),
+  path: z.string(),
+  pinned: z.boolean(),
+});
+export type SetNotePinResponse = z.infer<typeof SetNotePinResponse>;
+
+export const SetNoteStarRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  starred: z.boolean(),
+});
+export type SetNoteStarRequest = z.infer<typeof SetNoteStarRequest>;
+
+export const SetNoteStarResponse = z.object({
+  ok: z.literal(true),
+  path: z.string(),
+  starred: z.boolean(),
+});
+export type SetNoteStarResponse = z.infer<typeof SetNoteStarResponse>;
 
 export const SaveNoteRequest = z.object({
   path: z.string().trim().min(1).max(1024),

@@ -1810,6 +1810,10 @@ export const DocFileEntry = z.object({
   truncated: z.boolean(),
   sha256: z.string().nullable().optional(),
   versionCount: z.number().int().nonnegative().optional(),
+  /** True when the user pinned this note in the vault file tree. */
+  pinned: z.boolean().optional(),
+  /** True when the user starred this note (listed in the virtual Starred folder). */
+  starred: z.boolean().optional(),
 });
 export type DocFileEntry = z.infer<typeof DocFileEntry>;
 

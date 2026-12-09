@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import {
@@ -18,6 +19,8 @@ import {
   ResolveVaultSyncConflictsRequest,
   SaveNoteRequest,
   SetNoteFileIconRequest,
+  SetNotePinRequest,
+  SetNoteStarRequest,
   ToggleNoteTaskRequest,
   UndoVaultChangeRequest,
   UpdateDayPlannerBlockRequest,
@@ -27,6 +30,8 @@ import {
   VaultIconSvgBatchRequest,
   type NoteVaultListResponse,
   type RescanVaultResponse,
+  type SetNotePinResponse,
+  type SetNoteStarResponse,
   type TriggerVaultSyncResponse,
 } from '@pocketagent/protocol';
 import { AttachmentError, tooLargeMessage } from '../attachments/index.js';
@@ -40,7 +45,13 @@ import { NoteRenamePartialRollbackError } from '../notes/link-index.js';
 import { NotesIconError } from '../notes/icons.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { NotesSyncError } from '../notes/sync.js';
-import { isItemPinned } from '../chats/pins.js';
+import {
+  hasPinnedNotesInVault,
+  isItemPinned,
+  normalizeNoteMarkPath,
+  setNotePinned,
+  setNoteStarred,
+} from '../chats/pins.js';
 import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
 import { attachmentPrincipal, sendAttachmentError } from './attachments.js';
@@ -263,6 +274,12 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         error: { code: 'vault_pinned', message: 'Unpin this vault before removing it.' },
       });
     }
+    const existingWs = app.pocket.docWorkspaces.get(id);
+    if (existingWs?.kind === 'notes' && hasPinnedNotesInVault(app.pocket.db, id, existingWs.path)) {
+      return reply.code(409).send({
+        error: { code: 'vault_has_pinned', message: 'Unpin notes in this vault before removing it.' },
+      });
+    }
     try {
       const removed = app.pocket.notesVaults.removeVault(id);
       auditConfigChange(request, 'notes vault removed', {
@@ -274,6 +291,90 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     } catch (err) {
       return mapNotesError(reply, err);
     }
+  });
+
+  app.post('/api/notes/vaults/:id/pin', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = SetNotePinRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    const ws = app.pocket.docWorkspaces.get(id);
+    if (!ws || ws.kind !== 'notes') {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'Vault not found.' } });
+    }
+    let relPath = normalizeNoteMarkPath(parsed.data.path);
+    if (!relPath) {
+      return reply.code(400).send({ error: { code: 'bad_request', message: 'Note path is required.' } });
+    }
+    if (parsed.data.pinned) {
+      try {
+        const resolved = app.pocket.docWorkspaces.resolveExistingPath(id, relPath);
+        if (!resolved.relPath) {
+          return reply.code(400).send({ error: { code: 'bad_request', message: 'Note path is required.' } });
+        }
+        if (fs.lstatSync(resolved.absPath).isDirectory()) {
+          return reply.code(400).send({
+            error: { code: 'bad_request', message: 'Only notes/files can be pinned, not folders.' },
+          });
+        }
+        relPath = resolved.relPath;
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    }
+    setNotePinned(app.pocket.db, id, relPath, parsed.data.pinned);
+    app.pocket.docWorkspaces.publishWorkspaceEvent(id, {
+      type: 'tree_changed',
+      vaultId: id,
+      changedAt: Date.now(),
+    });
+    const response: SetNotePinResponse = { ok: true, path: relPath, pinned: parsed.data.pinned };
+    return noStore(reply).send(response);
+  });
+
+  app.post('/api/notes/vaults/:id/star', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = SetNoteStarRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    const ws = app.pocket.docWorkspaces.get(id);
+    if (!ws || ws.kind !== 'notes') {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'Vault not found.' } });
+    }
+    let relPath = normalizeNoteMarkPath(parsed.data.path);
+    if (!relPath) {
+      return reply.code(400).send({ error: { code: 'bad_request', message: 'Note path is required.' } });
+    }
+    if (parsed.data.starred) {
+      try {
+        const resolved = app.pocket.docWorkspaces.resolveExistingPath(id, relPath);
+        if (!resolved.relPath) {
+          return reply.code(400).send({ error: { code: 'bad_request', message: 'Note path is required.' } });
+        }
+        if (fs.lstatSync(resolved.absPath).isDirectory()) {
+          return reply.code(400).send({
+            error: { code: 'bad_request', message: 'Only notes/files can be starred, not folders.' },
+          });
+        }
+        relPath = resolved.relPath;
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    }
+    setNoteStarred(app.pocket.db, id, relPath, parsed.data.starred);
+    app.pocket.docWorkspaces.publishWorkspaceEvent(id, {
+      type: 'tree_changed',
+      vaultId: id,
+      changedAt: Date.now(),
+    });
+    const response: SetNoteStarResponse = { ok: true, path: relPath, starred: parsed.data.starred };
+    return noStore(reply).send(response);
   });
 
   app.get('/api/notes/vaults/:id/tree', async (request, reply) => {

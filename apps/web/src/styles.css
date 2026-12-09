@@ -14066,6 +14066,27 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   padding-left: 8px;
 }
 
+.notes-nav-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+
+.notes-nav-btn--pin.pinned {
+  color: var(--accent);
+}
+
+.notes-nav-btn--star.starred {
+  color: var(--idle);
+}
+
+.notes-nav-btn--star.starred svg {
+  fill: currentColor;
+}
+
 @media (max-width: 960px) {
   .notes-nav-path {
     display: none;
@@ -14326,6 +14347,97 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .vault-tree-more:hover {
   opacity: 1;
   background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.vault-tree-mark-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.vault-tree-mark-btn--pin:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--accent);
+}
+
+.vault-tree-mark-btn--pin.pinned {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.vault-tree-mark-btn--star:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--idle);
+}
+
+.vault-tree-mark-btn--star.starred {
+  color: var(--idle);
+  opacity: 1;
+}
+
+.vault-tree-mark-btn--star.starred svg {
+  fill: currentColor;
+}
+
+@media (hover: hover) {
+  .vault-tree-mark-btn:not(.pinned):not(.starred) {
+    width: 0;
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity 120ms ease, width 120ms ease;
+  }
+
+  .vault-tree-row:hover .vault-tree-mark-btn:not(.pinned):not(.starred),
+  .vault-tree-mark-btn:not(.pinned):not(.starred):focus-visible {
+    width: 22px;
+    opacity: 0.72;
+  }
+
+  .vault-tree-row:hover .vault-tree-mark-btn:not(.pinned):not(.starred):hover {
+    opacity: 1;
+  }
+}
+
+.vault-tree-virtual-branch {
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.vault-tree-virtual-star-icon {
+  color: var(--idle);
+  fill: currentColor;
+}
+
+.vault-tree-row--virtual-dir .vault-tree-label {
+  font-weight: 550;
+}
+
+.vault-virtual-dir-count {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.vault-tree-starred-dir-hint {
+  flex: 0 1 auto;
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-dim);
+  opacity: 0.85;
 }
 
 .vault-trash-head {

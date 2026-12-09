@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { PinnedItemKind, ProjectInfo, SessionInfo } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 
@@ -178,4 +180,218 @@ export function projectHasPinnedItems(project: ProjectInfo): boolean {
   if (project.chats.some((c) => Boolean(c.pinned))) return true;
   if ((project.subagents ?? []).some((c) => Boolean(c.pinned))) return true;
   return project.worktrees.some((wt) => projectHasPinnedItems(wt));
+}
+
+export const STARRED_NOTES_DDL = `
+CREATE TABLE IF NOT EXISTS starred_notes (
+  vault_id   TEXT NOT NULL,
+  rel_path   TEXT NOT NULL,
+  starred_at INTEGER NOT NULL,
+  PRIMARY KEY (vault_id, rel_path)
+);
+`;
+
+export function normalizeNoteMarkPath(relPath: string): string {
+  return relPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+/** Composite `pinned_items.id` for `kind = 'note'`: `<vaultId>:<relPath>`. */
+export function makeNotePinId(vaultId: string, relPath: string): string {
+  return `${vaultId}:${normalizeNoteMarkPath(relPath)}`;
+}
+
+export function parseNotePinId(id: string): { vaultId: string; relPath: string } | null {
+  const sep = id.indexOf(':');
+  if (sep <= 0 || sep === id.length - 1) return null;
+  const vaultId = id.slice(0, sep);
+  const relPath = normalizeNoteMarkPath(id.slice(sep + 1));
+  if (!vaultId || !relPath) return null;
+  return { vaultId, relPath };
+}
+
+export function setNotePinned(
+  db: Db,
+  vaultId: string,
+  relPath: string,
+  pinned: boolean,
+  at = Date.now(),
+): void {
+  const norm = normalizeNoteMarkPath(relPath);
+  if (!vaultId || !norm) return;
+  setPinnedItem(db, 'note', makeNotePinId(vaultId, norm), pinned, at);
+}
+
+export function readPinnedNotesInVault(db: Db, vaultId: string): Set<string> {
+  const prefix = `${vaultId}:`;
+  const rows = db
+    .prepare("SELECT id FROM pinned_items WHERE kind = 'note' AND substr(id, 1, ?) = ?")
+    .all(prefix.length, prefix) as { id: string }[];
+  const out = new Set<string>();
+  for (const row of rows) {
+    const relPath = row.id.slice(prefix.length);
+    if (relPath) out.add(relPath);
+  }
+  return out;
+}
+
+export function hasPinnedNotesInVault(db: Db, vaultId: string, vaultRoot?: string): boolean {
+  if (!vaultRoot) {
+    const prefix = `${vaultId}:`;
+    const row = db
+      .prepare("SELECT 1 AS found FROM pinned_items WHERE kind = 'note' AND substr(id, 1, ?) = ? LIMIT 1")
+      .get(prefix.length, prefix) as { found: number } | undefined;
+    return row !== undefined;
+  }
+  const pinned = readPinnedNotesInVault(db, vaultId);
+  for (const rel of pinned) {
+    if (fs.existsSync(path.join(vaultRoot, rel))) return true;
+  }
+  return false;
+}
+
+export function hasPinnedNoteUnderPath(
+  db: Db,
+  vaultId: string,
+  relPath: string,
+  vaultRoot?: string,
+): boolean {
+  const norm = normalizeNoteMarkPath(relPath);
+  if (!norm) return hasPinnedNotesInVault(db, vaultId, vaultRoot);
+  if (!vaultRoot) {
+    const exactId = makeNotePinId(vaultId, norm);
+    const childPrefix = `${exactId}/`;
+    const row = db
+      .prepare(
+        "SELECT 1 AS found FROM pinned_items WHERE kind = 'note' AND (id = ? OR substr(id, 1, ?) = ?) LIMIT 1",
+      )
+      .get(exactId, childPrefix.length, childPrefix) as { found: number } | undefined;
+    return row !== undefined;
+  }
+  const childPrefix = `${norm}/`;
+  const pinned = readPinnedNotesInVault(db, vaultId);
+  for (const rel of pinned) {
+    if ((rel === norm || rel.startsWith(childPrefix)) && fs.existsSync(path.join(vaultRoot, rel))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function renamePinnedNotes(db: Db, vaultId: string, fromPath: string, toPath: string): void {
+  const normFrom = normalizeNoteMarkPath(fromPath);
+  const normTo = normalizeNoteMarkPath(toPath);
+  if (!vaultId || !normFrom || !normTo || normFrom === normTo) return;
+  const oldPrefix = makeNotePinId(vaultId, normFrom);
+  const oldChildPrefix = `${oldPrefix}/`;
+  const rows = db
+    .prepare(
+      "SELECT id, pinned_at FROM pinned_items WHERE kind = 'note' AND (id = ? OR substr(id, 1, ?) = ?)",
+    )
+    .all(oldPrefix, oldChildPrefix.length, oldChildPrefix) as Array<{ id: string; pinned_at: number }>;
+  if (rows.length === 0) return;
+
+  const del = db.prepare("DELETE FROM pinned_items WHERE kind = 'note' AND id = ?");
+  const upsert = db.prepare(
+    `INSERT INTO pinned_items (kind, id, pinned_at) VALUES ('note', ?, ?)
+       ON CONFLICT(kind, id) DO UPDATE SET pinned_at = excluded.pinned_at`,
+  );
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      const nextRel =
+        row.id === oldPrefix ? normTo : `${normTo}/${row.id.slice(oldChildPrefix.length)}`;
+      del.run(row.id);
+      upsert.run(makeNotePinId(vaultId, nextRel), row.pinned_at);
+    }
+  });
+  tx();
+}
+
+export function deletePinnedNotesUnderPath(db: Db, vaultId: string, relPath: string): void {
+  const norm = normalizeNoteMarkPath(relPath);
+  if (!vaultId || !norm) return;
+  const exactId = makeNotePinId(vaultId, norm);
+  const childPrefix = `${exactId}/`;
+  db.prepare(
+    "DELETE FROM pinned_items WHERE kind = 'note' AND (id = ? OR substr(id, 1, ?) = ?)",
+  ).run(exactId, childPrefix.length, childPrefix);
+}
+
+export function deleteAllPinnedNotesInVault(db: Db, vaultId: string): void {
+  if (!vaultId) return;
+  const prefix = `${vaultId}:`;
+  db.prepare("DELETE FROM pinned_items WHERE kind = 'note' AND substr(id, 1, ?) = ?").run(
+    prefix.length,
+    prefix,
+  );
+}
+
+export function setNoteStarred(
+  db: Db,
+  vaultId: string,
+  relPath: string,
+  starred: boolean,
+  at = Date.now(),
+): void {
+  const norm = normalizeNoteMarkPath(relPath);
+  if (!vaultId || !norm) return;
+  if (starred) {
+    db.prepare(
+      `INSERT INTO starred_notes (vault_id, rel_path, starred_at) VALUES (?, ?, ?)
+         ON CONFLICT(vault_id, rel_path) DO UPDATE SET starred_at = excluded.starred_at`,
+    ).run(vaultId, norm, at);
+  } else {
+    db.prepare('DELETE FROM starred_notes WHERE vault_id = ? AND rel_path = ?').run(vaultId, norm);
+  }
+}
+
+export function readStarredNotesInVault(db: Db, vaultId: string): Set<string> {
+  const rows = db
+    .prepare('SELECT rel_path FROM starred_notes WHERE vault_id = ?')
+    .all(vaultId) as { rel_path: string }[];
+  return new Set(rows.map((r) => r.rel_path));
+}
+
+export function renameStarredNotes(db: Db, vaultId: string, fromPath: string, toPath: string): void {
+  const normFrom = normalizeNoteMarkPath(fromPath);
+  const normTo = normalizeNoteMarkPath(toPath);
+  if (!vaultId || !normFrom || !normTo || normFrom === normTo) return;
+  const childPrefix = `${normFrom}/`;
+  const rows = db
+    .prepare(
+      'SELECT rel_path, starred_at FROM starred_notes WHERE vault_id = ? AND (rel_path = ? OR substr(rel_path, 1, ?) = ?)',
+    )
+    .all(vaultId, normFrom, childPrefix.length, childPrefix) as Array<{
+    rel_path: string;
+    starred_at: number;
+  }>;
+  if (rows.length === 0) return;
+
+  const del = db.prepare('DELETE FROM starred_notes WHERE vault_id = ? AND rel_path = ?');
+  const upsert = db.prepare(
+    `INSERT INTO starred_notes (vault_id, rel_path, starred_at) VALUES (?, ?, ?)
+       ON CONFLICT(vault_id, rel_path) DO UPDATE SET starred_at = excluded.starred_at`,
+  );
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      const nextRel =
+        row.rel_path === normFrom ? normTo : `${normTo}/${row.rel_path.slice(childPrefix.length)}`;
+      del.run(vaultId, row.rel_path);
+      upsert.run(vaultId, nextRel, row.starred_at);
+    }
+  });
+  tx();
+}
+
+export function deleteStarredNotesUnderPath(db: Db, vaultId: string, relPath: string): void {
+  const norm = normalizeNoteMarkPath(relPath);
+  if (!vaultId || !norm) return;
+  const childPrefix = `${norm}/`;
+  db.prepare(
+    'DELETE FROM starred_notes WHERE vault_id = ? AND (rel_path = ? OR substr(rel_path, 1, ?) = ?)',
+  ).run(vaultId, norm, childPrefix.length, childPrefix);
+}
+
+export function deleteAllStarredNotesInVault(db: Db, vaultId: string): void {
+  if (!vaultId) return;
+  db.prepare('DELETE FROM starred_notes WHERE vault_id = ?').run(vaultId);
 }

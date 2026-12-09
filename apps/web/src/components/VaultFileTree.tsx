@@ -52,6 +52,7 @@ export { computeContextMenuPosition, type ContextMenuPosition };
 
 const VAULT_DND_MIME = 'application/x-pocketagent-vault-entry';
 const DRAG_EXPAND_DELAY_MS = 550;
+export const VIRTUAL_STARRED_DIR_KEY = '__virtual:starred__';
 
 /**
  * Computes the destination folder and target relative path when dropping a
@@ -137,6 +138,26 @@ function buildTree(entries: readonly DocFileEntry[]): TreeNode[] {
   return roots;
 }
 
+function filterTreeToPinned(nodes: readonly TreeNode[]): TreeNode[] {
+  const out: TreeNode[] = [];
+  for (const node of nodes) {
+    if (!node.isDir) {
+      if (node.entry.pinned) out.push(node);
+      continue;
+    }
+    const children = filterTreeToPinned(node.children);
+    if (children.length > 0) {
+      out.push({ ...node, children });
+    }
+  }
+  return out;
+}
+
+function hasPinnedDescendant(node: TreeNode): boolean {
+  if (!node.isDir) return Boolean(node.entry.pinned);
+  return node.children.some((child) => hasPinnedDescendant(child));
+}
+
 type ModalAction =
   | { kind: 'new-note'; folder: string }
   | { kind: 'new-board'; folder: string }
@@ -209,6 +230,12 @@ interface Props {
   iconsData?: VaultIconsResponse | null;
   /** PA-205: Opens the icon picker for a folder or file from the tree context menu. */
   onChangeIcon?: (entry: DocFileEntry) => void;
+  /** When true, filter the file tree to pinned notes (if this vault has any). */
+  pinnedOnly?: boolean;
+  /** Toggle pin state for a note/file. */
+  onTogglePin?: (path: string, pinned: boolean) => Promise<void> | void;
+  /** Toggle star state for a note/file. */
+  onToggleStar?: (path: string, starred: boolean) => Promise<void> | void;
 }
 
 export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function VaultFileTree(
@@ -245,6 +272,9 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     onUploadAttachment,
     iconsData = null,
     onChangeIcon,
+    pinnedOnly = false,
+    onTogglePin,
+    onToggleStar,
   },
   ref,
 ): JSX.Element {
@@ -337,6 +367,36 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   }, [embedded, showFilter, filter]);
 
   const tree = useMemo(() => buildTree(entries), [entries]);
+  const hasAnyPinned = useMemo(
+    () => entries.some((e) => !e.isDir && Boolean(e.pinned)),
+    [entries],
+  );
+  const effectiveTree = useMemo(
+    () => (pinnedOnly && hasAnyPinned ? filterTreeToPinned(tree) : tree),
+    [tree, pinnedOnly, hasAnyPinned],
+  );
+  const starredEntries = useMemo(() => {
+    return entries
+      .filter((e) => !e.isDir && Boolean(e.starred))
+      .sort((a, b) => {
+        const aLabel = isMarkdownPath(a.path) ? stripMarkdownExtension(a.name) : a.name;
+        const bLabel = isMarkdownPath(b.path) ? stripMarkdownExtension(b.name) : b.name;
+        const cmp = aLabel.localeCompare(bLabel);
+        return cmp !== 0 ? cmp : a.path.localeCompare(b.path);
+      });
+  }, [entries]);
+  const duplicateStarredLabels = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of starredEntries) {
+      const label = (isMarkdownPath(entry.path) ? stripMarkdownExtension(entry.name) : entry.name).toLowerCase();
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [label, count] of counts) {
+      if (count > 1) dups.add(label);
+    }
+    return dups;
+  }, [starredEntries]);
   const allFolders = useMemo(
     () => entries.filter((e) => e.isDir).map((e) => e.path).sort((a, b) => a.localeCompare(b)),
     [entries],
@@ -701,8 +761,51 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     await onUploadAttachment(file, targetDir);
   };
 
+  const renderFileMarkButtons = (entry: DocFileEntry, displayLabel: string): JSX.Element | null => {
+    if (entry.isDir) return null;
+    const showStar = Boolean(onToggleStar) || Boolean(entry.starred);
+    const showPin = Boolean(onTogglePin) || Boolean(entry.pinned);
+    if (!showStar && !showPin) return null;
+    return (
+      <>
+        {showStar && (
+          <button
+            type="button"
+            className={`vault-tree-mark-btn vault-tree-mark-btn--star${entry.starred ? ' starred' : ''}`}
+            disabled={!onToggleStar}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onToggleStar) void onToggleStar(entry.path, !entry.starred);
+            }}
+            aria-label={entry.starred ? `Unstar ${displayLabel}` : `Star ${displayLabel}`}
+            aria-pressed={Boolean(entry.starred)}
+            title={entry.starred ? 'Starred — click to unstar' : 'Star note'}
+          >
+            <Icon name="star" size={12} />
+          </button>
+        )}
+        {showPin && (
+          <button
+            type="button"
+            className={`vault-tree-mark-btn vault-tree-mark-btn--pin${entry.pinned ? ' pinned' : ''}`}
+            disabled={!onTogglePin}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onTogglePin) void onTogglePin(entry.path, !entry.pinned);
+            }}
+            aria-label={entry.pinned ? `Unpin ${displayLabel}` : `Pin ${displayLabel}`}
+            aria-pressed={Boolean(entry.pinned)}
+            title={entry.pinned ? 'Pinned — click to unpin' : 'Pin note'}
+          >
+            <Icon name="pin" size={12} />
+          </button>
+        )}
+      </>
+    );
+  };
+
   const renderNode = (node: TreeNode, depth: number): JSX.Element => {
-    const isCollapsed = collapsedDirs.has(node.path);
+    const isCollapsed = !(pinnedOnly && hasAnyPinned) && collapsedDirs.has(node.path);
     const isSelected = selectedPath === node.path;
     const isMd = !node.isDir && isMarkdownPath(node.path);
     const isImg = !node.isDir && isImagePath(node.path);
@@ -774,6 +877,8 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             )}
           </div>
 
+          {renderFileMarkButtons(node.entry, label)}
+
           <button
             type="button"
             className={`vault-tree-more${openMenu?.node.path === node.path ? ' open' : ''}`}
@@ -794,6 +899,127 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     );
   };
 
+  const renderVirtualStarredDir = (): JSX.Element | null => {
+    if (filteredEntries || (pinnedOnly && hasAnyPinned) || starredEntries.length === 0) return null;
+    const isCollapsed = collapsedDirs.has(VIRTUAL_STARRED_DIR_KEY);
+    const rootDepthStyle = { '--vault-tree-depth': 0 } as CSSProperties;
+    const childDepthStyle = { '--vault-tree-depth': 1 } as CSSProperties;
+
+    return (
+      <div className="vault-tree-branch vault-tree-virtual-branch" data-virtual-dir="starred">
+        <div
+          className="vault-tree-row vault-tree-row--virtual-dir"
+          style={rootDepthStyle}
+          data-tree-kind="virtual-dir"
+        >
+          <div
+            role="treeitem"
+            tabIndex={0}
+            aria-selected={false}
+            aria-expanded={!isCollapsed}
+            className="vault-tree-item-btn"
+            onClick={() => toggleDir(VIRTUAL_STARRED_DIR_KEY)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleDir(VIRTUAL_STARRED_DIR_KEY);
+              }
+            }}
+            title="Starred notes (virtual folder)"
+          >
+            <span className="vault-tree-caret-slot" aria-hidden="true">
+              <Icon
+                name="chevron-down"
+                size={13}
+                className={`project-caret${isCollapsed ? ' closed' : ''}`}
+              />
+            </span>
+            <Icon name="star" size={15} className="vault-tree-icon vault-tree-virtual-star-icon" />
+            <span className="vault-tree-label">Starred</span>
+            <span className="vault-virtual-dir-count">{starredEntries.length}</span>
+          </div>
+        </div>
+
+        {!isCollapsed && (
+          <div className="vault-tree-children" role="group" style={rootDepthStyle}>
+            {starredEntries.map((entry) => {
+              const isSelected = selectedPath === entry.path;
+              const isMd = isMarkdownPath(entry.path);
+              const isImg = isImagePath(entry.path);
+              const label = isMd ? stripMarkdownExtension(entry.name) : entry.name;
+              const parentDir = parentDirOf(entry.path);
+              const showParentHint = parentDir && duplicateStarredLabels.has(label.toLowerCase());
+              const syntheticNode: TreeNode = {
+                path: entry.path,
+                name: entry.name,
+                isDir: false,
+                entry,
+                children: [],
+              };
+              return (
+                <div
+                  key={`starred:${entry.path}`}
+                  className={`vault-tree-row${isSelected ? ' active' : ''}`}
+                  style={childDepthStyle}
+                  data-starred-virtual-path={entry.path}
+                  data-tree-kind="file"
+                  onContextMenu={(e) => openNodeContextMenu(syntheticNode, e)}
+                >
+                  <div
+                    role="treeitem"
+                    tabIndex={0}
+                    aria-selected={isSelected}
+                    className="vault-tree-item-btn"
+                    onClick={() => onSelectFile(entry.path)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectFile(entry.path);
+                      }
+                    }}
+                    title={entry.path}
+                  >
+                    <span className="vault-tree-caret-slot" aria-hidden="true" />
+                    <VaultIcon
+                      icon={iconsData?.icons[entry.path]}
+                      svgs={iconsData?.svgs}
+                      fallback={isMd ? 'file' : isImg ? 'attach' : 'file'}
+                      size={15}
+                      className="vault-tree-icon"
+                    />
+                    <span className="vault-tree-label">{label}</span>
+                    {showParentHint && (
+                      <span className="vault-tree-starred-dir-hint" title={parentDir}>
+                        {parentDir}
+                      </span>
+                    )}
+                    {!isMd && (
+                      <span className="vault-tree-ext-badge">
+                        {entry.name.split('.').pop()?.toLowerCase()}
+                      </span>
+                    )}
+                  </div>
+
+                  {renderFileMarkButtons(entry, label)}
+
+                  <button
+                    type="button"
+                    className={`vault-tree-more${openMenu?.node.path === entry.path ? ' open' : ''}`}
+                    onClick={(e) => openNodeMenu(syntheticNode, e.currentTarget)}
+                    aria-label={`Actions for ${entry.name}`}
+                    aria-expanded={openMenu?.node.path === entry.path}
+                  >
+                    <Icon name="ellipsis" size={14} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const portalTarget = typeof document !== 'undefined' ? document.body : null;
 
   const menuPortal = openMenu ? (
@@ -802,6 +1028,31 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       onClose={() => setOpenMenu(null)}
       ariaLabel={`Actions for ${openMenu.node.name}`}
     >
+      {!openMenu.node.isDir && (onTogglePin || onToggleStar) && (
+        <>
+          {onTogglePin && (
+            <MenuItem
+              label={openMenu.node.entry.pinned ? 'Unpin note' : 'Pin note'}
+              onClick={() => {
+                const target = openMenu.node.entry;
+                setOpenMenu(null);
+                void onTogglePin(target.path, !target.pinned);
+              }}
+            />
+          )}
+          {onToggleStar && (
+            <MenuItem
+              label={openMenu.node.entry.starred ? 'Unstar note' : 'Star note'}
+              onClick={() => {
+                const target = openMenu.node.entry;
+                setOpenMenu(null);
+                void onToggleStar(target.path, !target.starred);
+              }}
+            />
+          )}
+          <MenuSeparator />
+        </>
+      )}
       {openMenu.node.isDir ? (
         <>
           <MenuItem
@@ -892,15 +1143,22 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         />
       )}
       <MenuSeparator />
-      <MenuItem
-        label="Delete"
-        danger
-        onClick={() => {
-          const target = openMenu.node.entry;
-          setOpenMenu(null);
-          setConfirmDelete(target);
-        }}
-      />
+      {(() => {
+        const folderHasPinned = openMenu.node.isDir && hasPinnedDescendant(openMenu.node);
+        return (
+          <MenuItem
+            label="Delete"
+            danger
+            disabled={folderHasPinned}
+            title={folderHasPinned ? 'Unpin notes in this folder before deleting it' : undefined}
+            onClick={() => {
+              const target = openMenu.node.entry;
+              setOpenMenu(null);
+              setConfirmDelete(target);
+            }}
+          />
+        );
+      })()}
     </PortalContextMenu>
   ) : null;
 
@@ -1142,6 +1400,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                       />
                       <span className="vault-tree-label">{entry.path}</span>
                     </button>
+                    {renderFileMarkButtons(entry, isMd ? stripMarkdownExtension(entry.name) : entry.name)}
                     <button
                       type="button"
                       className={`vault-tree-more${openMenu?.node.path === entry.path ? ' open' : ''}`}
@@ -1155,10 +1414,13 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                 );
               })
             )
-          ) : tree.length === 0 ? (
+          ) : effectiveTree.length === 0 ? (
             <div className="project-empty">This vault has no notes yet.</div>
           ) : (
-            tree.map((node) => renderNode(node, 0))
+            <>
+              {renderVirtualStarredDir()}
+              {effectiveTree.map((node) => renderNode(node, 0))}
+            </>
           )}
         </div>
       )}
@@ -1417,8 +1679,16 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         (portalTarget
           ? createPortal(
               <ConfirmDialog
-                title={`Delete "${confirmDelete.name}"?`}
-                body="This moves the file(s) to the vault Trash (version store tombstone), where they can be restored."
+                title={
+                  !confirmDelete.isDir && confirmDelete.pinned
+                    ? 'Delete pinned note?'
+                    : `Delete "${confirmDelete.name}"?`
+                }
+                body={
+                  !confirmDelete.isDir && confirmDelete.pinned
+                    ? `"${confirmDelete.name}" is pinned. Delete it anyway? This moves the file to the vault Trash (version store tombstone), where it can be restored.`
+                    : 'This moves the file(s) to the vault Trash (version store tombstone), where they can be restored.'
+                }
                 confirmLabel="Delete"
                 danger
                 onCancel={() => setConfirmDelete(null)}

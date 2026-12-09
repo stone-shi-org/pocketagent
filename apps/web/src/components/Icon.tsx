@@ -83,7 +83,8 @@ export type IconName =
   | 'float-window'
   | 'calendar'
   | 'dashboard'
-  | 'pin';
+  | 'pin'
+  | 'star';
 
 interface Props {
   name: IconName;
@@ -719,5 +720,9 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M12 17v5" />
       <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
     </>
+  ),
+  // 5-point star icon for starred notes and the virtual Starred folder.
+  star: (
+    <path d="M12 3.2 14.65 8.56l5.92.86-4.29 4.18 1.01 5.9L12 16.71 6.71 19.5l1.01-5.9L3.43 9.42l5.92-.86Z" />
   ),
 };

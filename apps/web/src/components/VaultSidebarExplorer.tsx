@@ -59,7 +59,9 @@ interface ExplorerAction {
 interface Props {
   vault: NoteVaultInfo;
   selectedPath: string | null;
+  pinnedOnly?: boolean;
   onSelectNote: (notePath: string | undefined) => void;
+  onNotePinChanged?: () => Promise<void> | void;
   onApiError: (error: unknown) => void;
 }
 
@@ -74,7 +76,9 @@ interface Props {
 export function VaultSidebarExplorer({
   vault,
   selectedPath,
+  pinnedOnly = false,
   onSelectNote,
+  onNotePinChanged,
   onApiError,
 }: Props): JSX.Element {
   const api = useHostApi();
@@ -113,6 +117,8 @@ export function VaultSidebarExplorer({
 
   const activeTagRef = useRef<string | null>(null);
   activeTagRef.current = activeTag;
+  const onNotePinChangedRef = useRef(onNotePinChanged);
+  onNotePinChangedRef.current = onNotePinChanged;
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const treeRef = useRef<VaultFileTreeHandle | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -221,6 +227,9 @@ export function VaultSidebarExplorer({
     const unsubTree = subscribeVaultTreeChanged((notice) => {
       if (notice.hostId === hostId && notice.vaultId === vaultId) {
         scheduleRefresh();
+        if (notice.pinChanged) {
+          void onNotePinChangedRef.current?.();
+        }
       }
     });
     const unsubTag = subscribeVaultTagFilter((req) => {
@@ -420,11 +429,53 @@ export function VaultSidebarExplorer({
   };
 
   const handleDeleteEntry = async (targetPath: string): Promise<void> => {
-    await api.deleteDocWorkspaceFile(vaultId, targetPath);
-    await loadTree();
-    emitVaultTreeChanged({ hostId, vaultId });
-    if (selectedPath === targetPath || (selectedPath && selectedPath.startsWith(`${targetPath}/`))) {
-      onSelectNote(undefined);
+    try {
+      await api.deleteDocWorkspaceFile(vaultId, targetPath);
+      await loadTree();
+      emitVaultTreeChanged({ hostId, vaultId });
+      await onNotePinChanged?.();
+      if (selectedPath === targetPath || (selectedPath && selectedPath.startsWith(`${targetPath}/`))) {
+        onSelectNote(undefined);
+      }
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not delete item.');
+      throw err;
+    }
+  };
+
+  const handleToggleNotePin = async (relPath: string, nextPinned: boolean): Promise<void> => {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.path === relPath ? { ...entry, ...(nextPinned ? { pinned: true } : { pinned: undefined }) } : entry,
+      ),
+    );
+    try {
+      await api.setNotePin(vaultId, { path: relPath, pinned: nextPinned });
+      emitVaultTreeChanged({ hostId, vaultId });
+      await onNotePinChanged?.();
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not update note pin.');
+      await loadTree();
+    }
+  };
+
+  const handleToggleNoteStar = async (relPath: string, nextStarred: boolean): Promise<void> => {
+    setEntries((prev) =>
+      prev.map((entry) =>
+        entry.path === relPath
+          ? { ...entry, ...(nextStarred ? { starred: true } : { starred: undefined }) }
+          : entry,
+      ),
+    );
+    try {
+      await api.setNoteStar(vaultId, { path: relPath, starred: nextStarred });
+      emitVaultTreeChanged({ hostId, vaultId });
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not update note star.');
+      await loadTree();
     }
   };
 
@@ -766,6 +817,9 @@ export function VaultSidebarExplorer({
             onUploadAttachment={handleUploadAttachment}
             iconsData={iconsData}
             onChangeIcon={handleOpenIconPicker}
+            pinnedOnly={pinnedOnly}
+            onTogglePin={handleToggleNotePin}
+            onToggleStar={handleToggleNoteStar}
           />
         )}
       </div>

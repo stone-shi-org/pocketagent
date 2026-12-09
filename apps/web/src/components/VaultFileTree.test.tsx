@@ -10,6 +10,7 @@ import {
   computeContextMenuPosition,
   resolveVaultDropTarget,
   VaultFileTree,
+  VIRTUAL_STARRED_DIR_KEY,
 } from './VaultFileTree.js';
 
 function fakeStorage(): Storage {
@@ -389,5 +390,142 @@ describe('VaultFileTree persisted folder expand/collapse state', () => {
     const otherHostHtml = renderVault('host-b', 'vault-1');
     expect(otherHostHtml).toContain('data-tree-path="Topics/Architecture.md"');
     expect(otherHostHtml).not.toContain('project-caret closed');
+  });
+});
+
+describe('VaultFileTree note pins and virtual Starred directory', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const makeEntry = (
+    overrides: Pick<DocFileEntry, 'path' | 'name' | 'isDir' | 'size' | 'mtimeMs'> &
+      Partial<Pick<DocFileEntry, 'pinned' | 'starred'>>,
+  ): DocFileEntry => ({
+    ...overrides,
+    kind: overrides.isDir ? 'other' : 'text',
+    extractStatus: 'none',
+    extractError: null,
+    extractedChars: null,
+    pages: null,
+    totalPages: null,
+    truncated: false,
+  });
+
+  const renderWithEntries = (
+    entries: DocFileEntry[],
+    opts?: { pinnedOnly?: boolean; hostId?: string; vaultId?: string },
+  ): string =>
+    renderToStaticMarkup(
+      <VaultFileTree
+        hostId={opts?.hostId}
+        vaultId={opts?.vaultId}
+        entries={entries}
+        obsidianConfig={DEFAULT_OBSIDIAN_CONFIG}
+        selectedPath={null}
+        trashEntries={[]}
+        trashOpen={false}
+        pinnedOnly={opts?.pinnedOnly}
+        onToggleTrash={vi.fn()}
+        onSelectFile={vi.fn()}
+        onCreateNote={vi.fn(async () => undefined)}
+        onCreateFolder={vi.fn(async () => undefined)}
+        onPreviewRename={vi.fn(async () => ({
+          fromPath: 'a.md',
+          toPath: 'b.md',
+          isDir: false,
+          linkStyle: 'wikilink' as const,
+          movedFileCount: 1,
+          affectedNoteCount: 0,
+          affectedNotes: [],
+          totalLinkUpdates: 0,
+        }))}
+        onRenameEntry={vi.fn(async () => undefined)}
+        onDeleteEntry={vi.fn(async () => undefined)}
+        onRestoreTrash={vi.fn(async () => undefined)}
+        onUploadAttachment={vi.fn(async () => undefined)}
+        onTogglePin={vi.fn(async () => undefined)}
+        onToggleStar={vi.fn(async () => undefined)}
+      />,
+    );
+
+  it('lists starred notes in a virtual Starred directory without removing them from the actual tree', () => {
+    const entries: DocFileEntry[] = [
+      makeEntry({ path: 'Work', name: 'Work', isDir: true, size: 0, mtimeMs: 1 }),
+      makeEntry({ path: 'Work/README.md', name: 'README.md', isDir: false, size: 10, mtimeMs: 2, starred: true }),
+      makeEntry({ path: 'Personal', name: 'Personal', isDir: true, size: 0, mtimeMs: 3 }),
+      makeEntry({
+        path: 'Personal/README.md',
+        name: 'README.md',
+        isDir: false,
+        size: 12,
+        mtimeMs: 4,
+        starred: true,
+        pinned: true,
+      }),
+      makeEntry({ path: 'Scratch.md', name: 'Scratch.md', isDir: false, size: 5, mtimeMs: 5 }),
+    ];
+
+    const html = renderWithEntries(entries);
+    expect(html).toContain('data-virtual-dir="starred"');
+    expect(html).toContain('>Starred</span>');
+    expect(html).toContain('class="vault-virtual-dir-count">2</span>');
+    expect(html).toContain('data-starred-virtual-path="Work/README.md"');
+    expect(html).toContain('data-starred-virtual-path="Personal/README.md"');
+    // Disambiguates duplicate names inside Starred with parent folder hints
+    expect(html).toContain('class="vault-tree-starred-dir-hint" title="Work">Work</span>');
+    expect(html).toContain('class="vault-tree-starred-dir-hint" title="Personal">Personal</span>');
+    // Actual tree still contains both starred notes
+    expect(html).toContain('data-tree-path="Work/README.md"');
+    expect(html).toContain('data-tree-path="Personal/README.md"');
+    expect(html).toContain('data-tree-path="Scratch.md"');
+    // Pin and star button states are rendered
+    expect(html).toContain('vault-tree-mark-btn--star starred');
+    expect(html).toContain('vault-tree-mark-btn--pin pinned');
+  });
+
+  it('omits the virtual Starred directory when no notes are starred and persists its collapsed state', () => {
+    const unstarred: DocFileEntry[] = [
+      makeEntry({ path: 'Only.md', name: 'Only.md', isDir: false, size: 5, mtimeMs: 1 }),
+    ];
+    expect(renderWithEntries(unstarred)).not.toContain('data-virtual-dir="starred"');
+
+    vi.stubGlobal('localStorage', fakeStorage());
+    saveVaultCollapsedDirs('host-a', 'vault-1', [VIRTUAL_STARRED_DIR_KEY]);
+    const starred: DocFileEntry[] = [
+      makeEntry({ path: 'Only.md', name: 'Only.md', isDir: false, size: 5, mtimeMs: 1, starred: true }),
+    ];
+    const collapsedHtml = renderWithEntries(starred, { hostId: 'host-a', vaultId: 'vault-1' });
+    expect(collapsedHtml).toContain('data-virtual-dir="starred"');
+    expect(collapsedHtml).not.toContain('data-starred-virtual-path="Only.md"');
+    expect(collapsedHtml).toContain('data-tree-path="Only.md"');
+  });
+
+  it('filters to pinned notes and expands collapsed parent folders when pinnedOnly is active', () => {
+    vi.stubGlobal('localStorage', fakeStorage());
+    saveVaultCollapsedDirs('host-a', 'vault-1', ['Topics']);
+
+    const entries: DocFileEntry[] = [
+      makeEntry({ path: 'Topics', name: 'Topics', isDir: true, size: 0, mtimeMs: 1 }),
+      makeEntry({
+        path: 'Topics/Pinned.md',
+        name: 'Pinned.md',
+        isDir: false,
+        size: 10,
+        mtimeMs: 2,
+        pinned: true,
+        starred: true,
+      }),
+      makeEntry({ path: 'Topics/Other.md', name: 'Other.md', isDir: false, size: 10, mtimeMs: 3 }),
+      makeEntry({ path: 'UnpinnedDir', name: 'UnpinnedDir', isDir: true, size: 0, mtimeMs: 4 }),
+      makeEntry({ path: 'UnpinnedDir/Note.md', name: 'Note.md', isDir: false, size: 10, mtimeMs: 5 }),
+    ];
+
+    const html = renderWithEntries(entries, { pinnedOnly: true, hostId: 'host-a', vaultId: 'vault-1' });
+    expect(html).toContain('data-tree-path="Topics"');
+    expect(html).toContain('data-tree-path="Topics/Pinned.md"');
+    expect(html).not.toContain('data-tree-path="Topics/Other.md"');
+    expect(html).not.toContain('data-tree-path="UnpinnedDir"');
+    expect(html).not.toContain('data-virtual-dir="starred"');
   });
 });

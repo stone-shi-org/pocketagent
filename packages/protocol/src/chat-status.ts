@@ -139,12 +139,12 @@ export type MarkChatReadRequest = z.infer<typeof MarkChatReadRequest>;
  * Persisted server-side so bulk clear-finished, worktree/project deletion
  * guards, and cross-device/phone views stay consistent.
  */
-export const PinnedItemKind = z.enum(['session', 'conversation', 'planner', 'vault']);
+export const PinnedItemKind = z.enum(['session', 'conversation', 'planner', 'vault', 'note']);
 export type PinnedItemKind = z.infer<typeof PinnedItemKind>;
 
 export const SetChatPinRequest = z.object({
   kind: PinnedItemKind,
-  id: z.string().min(1).max(200),
+  id: z.string().min(1).max(1200),
   pinned: z.boolean(),
   /** Optional companion ids for coding chats that carry both sessionId and conversationId. */
   sessionId: z.string().min(1).max(200).nullable().optional(),

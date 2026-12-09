@@ -16,6 +16,7 @@ export interface VaultTagFilterRequest {
 export interface VaultTreeChangedNotice {
   hostId: string;
   vaultId: string;
+  pinChanged?: boolean;
 }
 
 type TagListener = (req: VaultTagFilterRequest) => void;

@@ -16,7 +16,19 @@ import {
   type DocWorkspaceListResponse,
   type DocWorkspaceSearchResponse,
 } from '@pocketagent/protocol';
-import { readPinnedItems } from '../chats/pins.js';
+import {
+  deleteAllPinnedNotesInVault,
+  deleteAllStarredNotesInVault,
+  deletePinnedItem,
+  deletePinnedNotesUnderPath,
+  deleteStarredNotesUnderPath,
+  hasPinnedNotesInVault,
+  hasPinnedNoteUnderPath,
+  isItemPinned,
+  readPinnedItems,
+  renamePinnedNotes,
+  renameStarredNotes,
+} from '../chats/pins.js';
 import {
   DocVersionConflictError,
   DocWorkspaceNotFoundError,
@@ -168,7 +180,24 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
         },
       });
     }
+    if (existing.kind === 'notes') {
+      if (isItemPinned(app.pocket.db, 'vault', id)) {
+        return reply.code(409).send({
+          error: { code: 'vault_pinned', message: 'Unpin this vault before removing it.' },
+        });
+      }
+      if (hasPinnedNotesInVault(app.pocket.db, id, existing.path)) {
+        return reply.code(409).send({
+          error: { code: 'vault_has_pinned', message: 'Unpin notes in this vault before removing it.' },
+        });
+      }
+    }
     app.pocket.docWorkspaces.delete(id);
+    if (existing.kind === 'notes') {
+      deletePinnedItem(app.pocket.db, 'vault', id);
+      deleteAllPinnedNotesInVault(app.pocket.db, id);
+      deleteAllStarredNotesInVault(app.pocket.db, id);
+    }
     auditConfigChange(request, 'document workspace removed', {
       workspace: id,
       name: existing.name,
@@ -257,6 +286,8 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
               await app.pocket.notesVaultConfig
                 .applyPathRename(id, renamed.fromPath, renamed.toPath, { skipSyncLock: true })
                 .catch(() => undefined);
+              renamePinnedNotes(app.pocket.db, id, renamed.fromPath, renamed.toPath);
+              renameStarredNotes(app.pocket.db, id, renamed.fromPath, renamed.toPath);
             }
             return renamed;
           },
@@ -278,19 +309,39 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     try {
       const result = await runWithVaultLockIfNotes(id, () =>
         app.pocket.docWorkspaces.withWorkspaceEntryLocks(id, [query.path!], async () => {
+          const ws = app.pocket.docWorkspaces.get(id);
+          if (ws?.kind === 'notes') {
+            const resolved = app.pocket.docWorkspaces.resolveExistingPath(id, query.path!);
+            if (
+              resolved.relPath &&
+              fs.lstatSync(resolved.absPath).isDirectory() &&
+              hasPinnedNoteUnderPath(app.pocket.db, id, resolved.relPath, ws.path)
+            ) {
+              return { blocked: 'folder_has_pinned' as const };
+            }
+          }
           const deleted = app.pocket.docWorkspaces.deleteFile(id, query.path!, {
             actor: 'user',
             baseVersion: query.baseVersion,
           });
-          const ws = app.pocket.docWorkspaces.get(id);
           if (ws?.kind === 'notes') {
             await app.pocket.notesVaultConfig
               .removePathEntries(id, deleted.path, { skipSyncLock: true })
               .catch(() => undefined);
+            deletePinnedNotesUnderPath(app.pocket.db, id, deleted.path);
+            deleteStarredNotesUnderPath(app.pocket.db, id, deleted.path);
           }
-          return deleted;
+          return { blocked: null, path: deleted.path };
         }),
       );
+      if (result.blocked === 'folder_has_pinned') {
+        return reply.code(409).send({
+          error: {
+            code: 'folder_has_pinned',
+            message: 'Unpin notes in this folder before deleting it.',
+          },
+        });
+      }
       return noStore(reply).send({ ok: true, path: result.path });
     } catch (err) {
       return mapDocWorkspaceError(reply, err);
