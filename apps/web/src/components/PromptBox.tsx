@@ -61,6 +61,15 @@ import {
   type InlineCompletion,
   type VocabularySources,
 } from '../agent/inline-completion.js';
+import {
+  getCachedAutocompleteModelId,
+  loadAutocompleteModelId,
+  MODEL_COMPLETION_DEBOUNCE_MS,
+  ModelCompletionController,
+  resolveStillContinuingModelSuffix,
+  subscribeAutocompleteModelChanged,
+  type PendingModelCompletion,
+} from '../agent/prompt-autocomplete.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useMediaQuery } from '../hooks/useMediaQuery.js';
 
@@ -415,6 +424,19 @@ interface Props {
    */
   vocabularySources?: Omit<VocabularySources, 'commands'>;
   /**
+   * PA-244: truncated last assistant reply in this conversation, sent as
+   * context to `POST /api/complete` when an autocomplete model is configured.
+   */
+  lastAssistantReply?: string | null;
+  /**
+   * PA-244: optional override for whether an autocomplete model is configured
+   * on this host (mainly for deterministic unit tests). When omitted, reads
+   * and subscribes to the host's cached `plannerSettings.autocompleteModelId`.
+   */
+  autocompleteModelEnabled?: boolean;
+  /** PA-244: optional override for the typing-pause debounce (defaults to 300ms). */
+  autocompleteDebounceMs?: number;
+  /**
    * PA-191 (Notes 4): visible IDE-style current-note and selection context chips.
    * Appended to the outgoing prompt text on send — never hidden, and never
    * enables sending an empty prompt on its own.
@@ -724,6 +746,9 @@ export function PromptBox({
   historyKey,
   workspaceFiles = [],
   vocabularySources,
+  lastAssistantReply = null,
+  autocompleteModelEnabled,
+  autocompleteDebounceMs = MODEL_COMPLETION_DEBOUNCE_MS,
   noteContext = null,
   onDismissNoteChip,
   onDismissSelectionChip,
@@ -808,6 +833,53 @@ export function PromptBox({
   // Esc dismisses the current inline completion until the text changes.
   const [completionDismissedForText, setCompletionDismissedForText] = useState<string | null>(null);
   const suppressDismissResetRef = useRef(false);
+
+  // PA-244: model-backed continuation state (strictly at most one request in flight).
+  const [cachedAutocompleteEnabled, setCachedAutocompleteEnabled] = useState<boolean>(() =>
+    autocompleteModelEnabled !== undefined
+      ? autocompleteModelEnabled
+      : Boolean(getCachedAutocompleteModelId(hostId)),
+  );
+  const effectiveAutocompleteEnabled =
+    autocompleteModelEnabled !== undefined ? autocompleteModelEnabled : cachedAutocompleteEnabled;
+  const [modelCompletion, setModelCompletion] = useState<PendingModelCompletion | null>(null);
+  const modelControllerRef = useRef<ModelCompletionController | null>(null);
+  if (modelControllerRef.current === null) {
+    modelControllerRef.current = new ModelCompletionController();
+  }
+  modelControllerRef.current.setLatestText(text);
+  const historyItemsRef = useRef(historyItems);
+  historyItemsRef.current = historyItems;
+
+  useEffect(() => {
+    if (autocompleteModelEnabled !== undefined) return;
+    const cached = getCachedAutocompleteModelId(hostId);
+    setCachedAutocompleteEnabled(Boolean(cached));
+    const unsubscribe = subscribeAutocompleteModelChanged((changedHostId, modelId) => {
+      if (changedHostId === hostId) {
+        setCachedAutocompleteEnabled(Boolean(modelId));
+      }
+    });
+    let cancelled = false;
+    void loadAutocompleteModelId(hostApi, hostId).then((modelId) => {
+      if (!cancelled) {
+        setCachedAutocompleteEnabled(Boolean(modelId));
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [autocompleteModelEnabled, hostApi, hostId]);
+
+  useEffect(() => {
+    const controller = modelControllerRef.current;
+    controller?.resetSession();
+    setModelCompletion(null);
+    return () => {
+      controller?.cancel({ includeWarmup: true });
+    };
+  }, [sessionId]);
 
   useEffect(() => {
     const cached = historyKey ? getCachedPromptHistoryItems(hostId, historyKey) : [];
@@ -1031,7 +1103,7 @@ export function PromptBox({
     !isTranscribing &&
     historyEntries.length > 0;
 
-  const inlineCompletion = resolveInlineCompletion(
+  const localInlineCompletion = resolveInlineCompletion(
     text,
     caret ? { selectionStart: caret.start, selectionEnd: caret.end } : null,
     historyItems,
@@ -1052,6 +1124,126 @@ export function PromptBox({
       now: frecencyNowMs,
     },
   );
+
+  const inlineCompletion =
+    localInlineCompletion ??
+    resolveInlineCompletion(
+      text,
+      caret ? { selectionStart: caret.start, selectionEnd: caret.end } : null,
+      historyItems,
+      promptSuggestion,
+      {
+        busy,
+        disabled,
+        isComposing,
+        pickerOpen,
+        mentionOpen,
+        historyPickerOpen: historyPickerVisible,
+        isVoiceRecording,
+        isTranscribing,
+        dismissed: completionDismissedForText === text,
+        suggestionDismissed,
+        ngramTable,
+        vocabulary: completionVocabulary,
+        modelCompletion,
+        now: frecencyNowMs,
+      },
+    );
+
+  const caretStart = caret?.start ?? null;
+  const caretEnd = caret?.end ?? null;
+
+  // PA-244: debounced async model continuation when phases 1-2 have nothing to show.
+  useEffect(() => {
+    const controller = modelControllerRef.current!;
+    controller.cancel({ includeWarmup: !effectiveAutocompleteEnabled || disabled });
+
+    if (!effectiveAutocompleteEnabled) {
+      setModelCompletion((prev) => (prev !== null ? null : prev));
+      return;
+    }
+
+    // If a phase 1-2 ghost is already showing, never call the model or replace it.
+    if (localInlineCompletion !== null) {
+      return;
+    }
+
+    // Drop any previous model completion that no longer continues `text`.
+    const stillValid = resolveStillContinuingModelSuffix(text, modelCompletion);
+    if (modelCompletion !== null && stillValid === null) {
+      setModelCompletion(null);
+    }
+
+    if (
+      disabled ||
+      isComposing ||
+      pickerOpen ||
+      mentionOpen ||
+      historyPickerVisible ||
+      isVoiceRecording ||
+      isTranscribing ||
+      completionDismissedForText === text
+    ) {
+      return;
+    }
+
+    // Caret must be collapsed at the very end of `text`.
+    if (caretStart !== null && caretEnd !== null && (caretStart !== text.length || caretEnd !== text.length)) {
+      return;
+    }
+
+    // Require at least 2 non-whitespace chars and do not trigger on trailing newline.
+    if (text.trim().length < 2 || /[\r\n]$/.test(text)) {
+      return;
+    }
+
+    // Already displaying a valid model continuation that still matches `text`.
+    if (stillValid !== null) {
+      return;
+    }
+
+    const scope = historyKey ? serverScopeFromHistoryKey(historyKey) : null;
+    const recentPrompts =
+      scope === null
+        ? historyItemsRef.current
+            .slice(0, 5)
+            .reverse()
+            .map((item) => item.text)
+        : undefined;
+
+    controller.scheduleCompletion({
+      text,
+      debounceMs: autocompleteDebounceMs,
+      scope,
+      recentPrompts,
+      lastAssistantReply,
+      completePrompt: hostApi.completePrompt,
+      onResult: (candidate) => setModelCompletion(candidate),
+    });
+
+    return () => {
+      controller.cancel();
+    };
+  }, [
+    text,
+    caretStart,
+    caretEnd,
+    localInlineCompletion,
+    modelCompletion,
+    effectiveAutocompleteEnabled,
+    disabled,
+    isComposing,
+    pickerOpen,
+    mentionOpen,
+    historyPickerVisible,
+    isVoiceRecording,
+    isTranscribing,
+    completionDismissedForText,
+    historyKey,
+    lastAssistantReply,
+    hostApi,
+    autocompleteDebounceMs,
+  ]);
 
   // Grow with content up to MAX_HEIGHT and keep the ghost mirror layer's
   // height, inner width (accounting for scrollbar), and scrollTop in lockstep.
@@ -1180,6 +1372,8 @@ export function PromptBox({
     setCaret({ start: 0, end: 0 });
     setCompletionDismissedForText(null);
     setSuggestionDismissed(true);
+    modelControllerRef.current?.cancel({ includeWarmup: true });
+    setModelCompletion(null);
     clearAttachments();
     // Only consume one-shot note selection when note context was actually
     // attached to the outgoing prompt (e.g. sending `/compact` preserves the
@@ -2056,7 +2250,22 @@ export function PromptBox({
             <textarea
               ref={ref}
               value={text}
+              onFocus={() => {
+                // PA-244: warm up the autocomplete model & KV cache on focus,
+                // strictly gated on `autocompleteModelId` being configured and
+                // at most one request in flight per prompt box.
+                const scope = historyKey ? serverScopeFromHistoryKey(historyKey) : null;
+                modelControllerRef.current?.triggerWarmup({
+                  enabled: effectiveAutocompleteEnabled,
+                  disabled,
+                  scope,
+                  lastAssistantReply,
+                  completePrompt: hostApi.completePrompt,
+                });
+              }}
               onChange={(e) => {
+                // Immediately abort any in-flight model completion on the next keystroke.
+                modelControllerRef.current?.cancel();
                 const nextVal = e.target.value;
                 setText(nextVal);
                 setCaret({

@@ -21,6 +21,7 @@ import {
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
   UpdateGeminiLiveSettingsRequest,
   defaultEndpointsForProviderKind,
+  isSubscriptionProviderKind,
   LIST_MCP_TOOLS_NAME,
   PlannerMemoryTier,
   ExportPlannerSkillRequest,
@@ -199,6 +200,7 @@ import {
   writePlannerWebSearchEnabled,
   writePlannerYoloEnabled,
   writePlannerTitleModelId,
+  writePlannerAutocompleteModelId,
   writePlannerStarterPrompts,
   readPlannerModelById,
 } from '../planner/store.js';
@@ -1272,6 +1274,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     if (!model) return notFound(reply, 'Model not found.');
     try {
       const result = await app.pocket.plannerChats.testModel(model);
+      if (result.ok) {
+        app.pocket.promptAutocomplete.recordTestLatency(model.id, result.latencyMs);
+      }
       const response: TestPlannerModelResponse = result;
       return noStore(reply).send(response);
     } catch (err) {
@@ -1325,6 +1330,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       attachmentInlineTextMaxBytes,
       attachmentInlineExtractMaxTokens,
       titleModelId,
+      autocompleteModelId,
       starterPrompts,
     } = parsed.data;
     // PA-165: a title model must be a catalogued model, or a typo would
@@ -1332,6 +1338,27 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     const titleModelRef = titleModelId === undefined ? undefined : titleModelId?.trim() || null;
     if (titleModelRef && !readPlannerModelById(db, titleModelRef)) {
       return badRequest(reply, 'Title model not found. Pick one from Providers and Models.');
+    }
+    // PA-244: autocomplete model must be a catalogued model on a non-subscription
+    // provider (subscription OAuth providers have 1-2s latency, burn usage windows,
+    // and carry ToS risk).
+    const autocompleteModelRef =
+      autocompleteModelId === undefined ? undefined : autocompleteModelId?.trim() || null;
+    if (autocompleteModelRef) {
+      const acModel = readPlannerModelById(db, autocompleteModelRef);
+      if (!acModel) {
+        return badRequest(reply, 'Autocomplete model not found. Pick one from Providers and Models.');
+      }
+      const acProvider = readPlannerProvider(db, acModel.providerId);
+      if (!acProvider) {
+        return badRequest(reply, 'Autocomplete model provider not found.');
+      }
+      if (isSubscriptionProviderKind(acProvider.kind)) {
+        return badRequest(
+          reply,
+          'Subscription providers cannot be used for autocomplete. Pick an API-key or local OpenAI-compatible model.',
+        );
+      }
     }
     try {
       if (apiKey !== undefined) {
@@ -1393,6 +1420,10 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       ...(attachmentInlineExtractMaxTokens !== undefined ? { extractMaxTokens: attachmentInlineExtractMaxTokens } : {}),
     });
     if (titleModelRef !== undefined) writePlannerTitleModelId(db, titleModelRef);
+    if (autocompleteModelRef !== undefined) {
+      writePlannerAutocompleteModelId(db, autocompleteModelRef);
+      app.pocket.promptAutocomplete.onAutocompleteModelChanged(autocompleteModelRef);
+    }
     if (starterPrompts !== undefined) writePlannerStarterPrompts(db, starterPrompts);
     // Field names only: API keys may be among them.
     auditConfigChange(request, 'planner settings updated', {

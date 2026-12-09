@@ -1060,7 +1060,19 @@ export function recordPlannerProviderTestResult(
 }
 
 export function deletePlannerProvider(db: Db, id: string): boolean {
-  return db.prepare('DELETE FROM planner_providers WHERE id = ?').run(id).changes > 0;
+  const currentAutocompleteId = readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null;
+  let clearAutocomplete = false;
+  if (currentAutocompleteId) {
+    const model = readPlannerModelById(db, currentAutocompleteId);
+    if (!model || model.providerId === id) {
+      clearAutocomplete = true;
+    }
+  }
+  const removed = db.prepare('DELETE FROM planner_providers WHERE id = ?').run(id).changes > 0;
+  if (removed && clearAutocomplete) {
+    writePlannerAutocompleteModelId(db, null);
+  }
+  return removed;
 }
 
 /**
@@ -1504,7 +1516,11 @@ export function updatePlannerModel(
 }
 
 export function deletePlannerModel(db: Db, id: string): boolean {
-  return db.prepare('DELETE FROM planner_models WHERE id = ?').run(id).changes > 0;
+  const removed = db.prepare('DELETE FROM planner_models WHERE id = ?').run(id).changes > 0;
+  if (removed && readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) === id) {
+    writePlannerAutocompleteModelId(db, null);
+  }
+  return removed;
 }
 
 /**
@@ -1512,10 +1528,26 @@ export function deletePlannerModel(db: Db, id: string): boolean {
  * Optionally scoped to a single provider (PA-148).
  */
 export function deleteAllPlannerModels(db: Db, providerId?: string): number {
-  if (providerId !== undefined) {
-    return db.prepare('DELETE FROM planner_models WHERE provider_id = ?').run(providerId).changes;
+  const currentAutocompleteId = readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null;
+  let clearAutocomplete = false;
+  if (currentAutocompleteId) {
+    if (providerId === undefined) {
+      clearAutocomplete = true;
+    } else {
+      const model = readPlannerModelById(db, currentAutocompleteId);
+      if (!model || model.providerId === providerId) {
+        clearAutocomplete = true;
+      }
+    }
   }
-  return db.prepare('DELETE FROM planner_models').run().changes;
+  const changes =
+    providerId !== undefined
+      ? db.prepare('DELETE FROM planner_models WHERE provider_id = ?').run(providerId).changes
+      : db.prepare('DELETE FROM planner_models').run().changes;
+  if (changes > 0 && clearAutocomplete) {
+    writePlannerAutocompleteModelId(db, null);
+  }
+  return changes;
 }
 
 /** Appends new models after whatever is already configured. */
@@ -1659,6 +1691,14 @@ export const PLANNER_ME_INSTRUCTION_KEY = 'planner_me_instruction';
     chat's own model". */
 export const PLANNER_TITLE_MODEL_ID_KEY = 'planner_title_model_id';
 
+/** PA-244: see `PlannerSettingsDto.autocompleteModelId`. Empty/absent disables
+    model-backed inline completion (phases 1-2 still run locally). */
+export const PLANNER_AUTOCOMPLETE_MODEL_ID_KEY = 'planner_autocomplete_model_id';
+
+/** PA-244: last measured round-trip latency (ms) for `autocompleteModelId`
+    from the model row's Test button or the prompt-box focus warm-up call. */
+export const PLANNER_AUTOCOMPLETE_MODEL_LATENCY_MS_KEY = 'planner_autocomplete_model_latency_ms';
+
 /** The global starter chips, as `PlannerStarterPrompt[]` JSON. Absent (or
     unparsable) reads as `DEFAULT_PLANNER_STARTER_PROMPTS`. */
 export const PLANNER_STARTER_PROMPTS_KEY = 'planner_starter_prompts';
@@ -1768,6 +1808,8 @@ export interface PlannerSettingsSnapshot {
   attachmentInlineTextMaxBytes: number;
   attachmentInlineExtractMaxTokens: number;
   titleModelId: string | null;
+  autocompleteModelId: string | null;
+  autocompleteModelLatencyMs: number | null;
   starterPrompts: PlannerStarterPrompt[];
 }
 
@@ -1830,6 +1872,8 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
       MAX_INLINE_EXTRACT_MAX_TOKENS,
     ),
     titleModelId: readSetting(db, PLANNER_TITLE_MODEL_ID_KEY) || null,
+    autocompleteModelId: readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null,
+    autocompleteModelLatencyMs: readPlannerAutocompleteModelLatencyMs(db),
     starterPrompts:
       parseStarterPrompts(readSetting(db, PLANNER_STARTER_PROMPTS_KEY)) ?? [...DEFAULT_PLANNER_STARTER_PROMPTS],
   };
@@ -1913,6 +1957,34 @@ export function writePlannerMeInstruction(db: Db, text: string | null): void {
 /** PA-165: see `PLANNER_TITLE_MODEL_ID_KEY`. */
 export function writePlannerTitleModelId(db: Db, modelId: string | null): void {
   writeSetting(db, PLANNER_TITLE_MODEL_ID_KEY, modelId ?? '');
+}
+
+/** PA-244: see `PLANNER_AUTOCOMPLETE_MODEL_ID_KEY`. Changing or clearing the
+    configured model clears any latency measurement belonging to the old one. */
+export function writePlannerAutocompleteModelId(db: Db, modelId: string | null): void {
+  const prev = readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null;
+  const next = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
+  writeSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY, next ?? '');
+  if (prev !== next) {
+    writeSetting(db, PLANNER_AUTOCOMPLETE_MODEL_LATENCY_MS_KEY, '');
+  }
+}
+
+/** PA-244: persists the last measured latency (ms) for the active autocomplete model. */
+export function writePlannerAutocompleteModelLatencyMs(db: Db, latencyMs: number | null): void {
+  if (latencyMs === null || !Number.isFinite(latencyMs) || latencyMs < 0) {
+    writeSetting(db, PLANNER_AUTOCOMPLETE_MODEL_LATENCY_MS_KEY, '');
+    return;
+  }
+  writeSetting(db, PLANNER_AUTOCOMPLETE_MODEL_LATENCY_MS_KEY, String(Math.round(latencyMs)));
+}
+
+export function readPlannerAutocompleteModelLatencyMs(db: Db): number | null {
+  const raw = readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_LATENCY_MS_KEY);
+  if (raw === null || raw === '') return null;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) return null;
+  return parsed;
 }
 
 /** PA-45: see `PLANNER_TOOLS_INSTRUCTION_KEY`'s own doc comment. */

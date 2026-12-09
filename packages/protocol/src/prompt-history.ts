@@ -91,3 +91,36 @@ export const PromptVocabularyResponse = z.object({
   branches: z.array(z.string()),
 });
 export type PromptVocabularyResponse = z.infer<typeof PromptVocabularyResponse>;
+
+/**
+ * PA-244: Request body for `POST /api/complete` — model-backed inline prompt
+ * continuation (3-8 words) when local phases 1-2 have nothing to show, or a
+ * lightweight `warmup: true` call on prompt-box focus.
+ *
+ * Never logged server-side (drafts, context, and completions are never written
+ * to logs).
+ */
+export const PromptCompletionRequest = z.object({
+  text: z.string().max(LIMITS.maxInputChars).default(''),
+  scope: z.string().min(1).optional(),
+  sessionId: z.string().min(1).optional(),
+  chatId: z.string().min(1).optional(),
+  projectPath: z.string().min(1).optional(),
+  lastAssistantReply: z.string().max(4000).optional(),
+  recentPrompts: z.array(z.string().max(1000)).max(10).optional(),
+  warmup: z.boolean().optional(),
+});
+export type PromptCompletionRequest = z.infer<typeof PromptCompletionRequest>;
+
+export const PromptCompletionWireMode = z.enum(['completions', 'chat-completions']);
+export type PromptCompletionWireMode = z.infer<typeof PromptCompletionWireMode>;
+
+export const PromptCompletionResponse = z.object({
+  /** Continuation suffix to append after `text`, or empty string when none applies. */
+  completion: z.string(),
+  /** Measured upstream latency in milliseconds, or null when skipped/failed. */
+  latencyMs: z.number().int().nonnegative().nullable(),
+  /** Upstream wire endpoint that answered, or null when skipped/failed. */
+  wireMode: PromptCompletionWireMode.nullable().optional(),
+});
+export type PromptCompletionResponse = z.infer<typeof PromptCompletionResponse>;

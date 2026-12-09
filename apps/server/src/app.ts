@@ -121,6 +121,7 @@ import { ensureHardwareProbed } from './capabilities/hardware.js';
 import { chatReadRoutes } from './routes/chat-read.js';
 import { promptHistoryRoutes } from './routes/prompt-history.js';
 import { PromptHistoryStore } from './prompt-history/store.js';
+import { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 import { AdminService } from './admin/index.js';
 import { GeminiLiveService } from './planner/gemini-live.js';
 import { TelegramBotStore } from './telegram/bots-store.js';
@@ -473,6 +474,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // code-server sockets.
   const codeServerSockets = new CodeServerSocketRegistry();
   const promptHistory = new PromptHistoryStore(db);
+  const promptAutocomplete = new PromptAutocompleteService({
+    db,
+    encKey: config.settingsEncKey,
+    ...(options.plannerLlmFetch ? { fetchImpl: options.plannerLlmFetch } : {}),
+    logger: app.log,
+  });
   auth.onSessionRevoked((sessionId) => {
     codeServerSockets.closeSession(sessionId);
   });
@@ -1289,6 +1296,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     pageWatch,
     codeServerSockets,
     promptHistory,
+    promptAutocomplete,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
   };

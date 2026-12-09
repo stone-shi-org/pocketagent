@@ -53,6 +53,10 @@ import {
   type VocabularySources,
 } from '../agent/inline-completion.js';
 import {
+  extractLastAssistantReply,
+  setCachedAutocompleteModelId,
+} from '../agent/prompt-autocomplete.js';
+import {
   DEFAULT_PINNED_NOTES_HEIGHT,
   derivePinnedNoteTitle,
   loadPinnedChatNote,
@@ -62,7 +66,7 @@ import {
 } from '../agent/pinned-notes-pref.js';
 import { toPlannerModelInfos } from '../agent/planner-models.js';
 import { applyEvent, applyEvents, emptyTranscript, markTurnUndone, type TranscriptState } from '../agent/transcript.js';
-import { useHostApi } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { BrowserButton, useBrowserScope, useOpenBrowser } from './BrowserButton.js';
 import { useMarkChatRead } from '../agent/chat-read.js';
 import { LiveListenController } from '../audio/live-listen.js';
@@ -388,6 +392,7 @@ export function PlannerChatPane({
   onStatusChange,
 }: PlannerChatPaneProps): JSX.Element {
   const api = useHostApi();
+  const endpoint = useHostEndpoint();
   // PA-165: a turn that finishes while this chat is on screen has been read.
   const [turnsFinished, setTurnsFinished] = useState(0);
   useMarkChatRead('planner', chatId, { active, turnSignal: turnsFinished });
@@ -500,12 +505,15 @@ export function PlannerChatPane({
         setAgentDefaultModelId(agent?.defaultModelId ?? null);
         setGeminiAvailable(gemini.available);
         setStarterPrompts(effectivePlannerStarterPrompts(agent?.starterPrompts, plannerSettings?.starterPrompts));
+        if (plannerSettings) {
+          setCachedAutocompleteModelId(endpoint.id, plannerSettings.autocompleteModelId ?? null);
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [api, chatWorkspaceId]);
+  }, [api, chatWorkspaceId, endpoint.id]);
   const geminiSelected = liveProvider === 'gemini-live';
   const [geminiInfoOpen, setGeminiInfoOpen] = useState(false);
   const geminiInfoRef = useRef<HTMLSpanElement | null>(null);
@@ -1010,6 +1018,11 @@ export function PlannerChatPane({
       jiraKeys: [...titleJira, ...extracted.jiraKeys],
     };
   }, [transcript?.items, transcript?.files, chat?.title]);
+
+  const lastAssistantReply = useMemo(
+    () => extractLastAssistantReply(transcript?.items ?? []),
+    [transcript?.items],
+  );
 
   const refreshArtifacts = useCallback(async () => {
     setArtifactsLoading(true);
@@ -2688,6 +2701,7 @@ export function PlannerChatPane({
         onUploadFile={uploadFile}
         workspaceFiles={workspaceFilePaths}
         vocabularySources={vocabularySources}
+        lastAssistantReply={lastAssistantReply}
         noteContext={noteContext}
         onDismissNoteChip={onDismissNoteChip}
         onDismissSelectionChip={onDismissSelectionChip}

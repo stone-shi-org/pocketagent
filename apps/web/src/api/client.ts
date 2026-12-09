@@ -73,6 +73,8 @@ import type {
   RecordPromptHistoryRequest,
   RecordPromptHistoryResponse,
   DeletePromptHistoryResponse,
+  PromptCompletionRequest,
+  PromptCompletionResponse,
   PushStatusResponse,
   ContinueQueuedPromptRequest,
   ContinueQueuedPromptResponse,
@@ -2641,6 +2643,14 @@ export function createApiClient(endpoint: HostEndpoint) {
         method: 'DELETE',
       });
     },
+
+    /** PA-244: Model-backed inline prompt continuation (cancellable via AbortSignal). */
+    completePrompt: (body: PromptCompletionRequest, signal?: AbortSignal) =>
+      request<PromptCompletionResponse>('/api/complete', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      }),
   };
 }
 

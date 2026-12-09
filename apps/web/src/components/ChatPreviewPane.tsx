@@ -19,6 +19,7 @@ import {
   getCachedProjectVocabulary,
   loadProjectVocabulary,
 } from '../agent/prompt-vocabulary-cache.js';
+import { extractLastAssistantReply } from '../agent/prompt-autocomplete.js';
 import { PickerSheet, type SelectorOption } from './SelectorRow.js';
 import { Icon } from './Icon.js';
 import { setPendingPrompt } from '../agent/pending-prompt.js';
@@ -260,6 +261,7 @@ export function ChatPreviewPane({
       jiraKeys: [...titleJira, ...extracted.jiraKeys],
     };
   }, [history, targetCwd, conversation?.title, conversation?.gitBranch, projectVocab]);
+  const lastAssistantReply = useMemo(() => extractLastAssistantReply(history), [history]);
   const cachedCommands = useCachedAgentCommands(
     api,
     agent,
@@ -377,6 +379,7 @@ export function ChatPreviewPane({
           onUploadFile={uploadFile}
           workspaceFiles={workspaceFiles}
           vocabularySources={vocabularySources}
+          lastAssistantReply={lastAssistantReply}
           noteContext={noteContext}
           onDismissNoteChip={onDismissNoteChip}
           onDismissSelectionChip={onDismissSelectionChip}

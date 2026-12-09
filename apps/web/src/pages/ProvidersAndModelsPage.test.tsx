@@ -3,11 +3,14 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { PlannerModel, PlannerProvider } from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
 import {
+  AutocompleteModelSection,
+  autocompleteModelDisclosure,
   computeModelSuggestions,
   ModelLabelEditor,
   PlannerModelRow,
   PlannerProviderSection,
   ProvidersAndModelsPage,
+  resolveAutocompleteModelLatencyMs,
 } from './ProvidersAndModelsPage.js';
 
 const sampleProvider: PlannerProvider = {
@@ -52,6 +55,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
 
     expect(html).toContain('<h2>Providers and Models</h2>');
     expect(html).toContain('<h3>Pocket Agent Providers</h3>');
+    expect(html).toContain('<h3>Autocomplete model</h3>');
     expect(html).toContain('<h3>Embeddings</h3>');
     expect(html).toContain('<h3>TTS / STT</h3>');
     expect(html).toContain('<h3>Gemini Live</h3>');
@@ -226,6 +230,103 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
       />,
     );
     expect(modelRowDragOverHtml).toContain('planner-model-item drag-over');
+  });
+
+  it('PA-244: renders AutocompleteModelSection excluding subscription providers, with base URL privacy disclosure and latency', () => {
+    const subProviders: PlannerProvider[] = [
+      {
+        ...sampleProvider,
+        id: 'prov-claude-sub',
+        label: 'Claude Sub',
+        kind: 'claude-oauth',
+        baseUrl: 'https://api.anthropic.com',
+      },
+      {
+        ...sampleProvider,
+        id: 'prov-codex-sub',
+        label: 'Codex Sub',
+        kind: 'codex-oauth',
+        baseUrl: 'https://chatgpt.com/backend-api',
+      },
+      {
+        ...sampleProvider,
+        id: 'prov-agy-sub',
+        label: 'Antigravity Sub',
+        kind: 'antigravity-oauth',
+        baseUrl: 'https://cloudcode-pa.googleapis.com',
+      },
+    ];
+    const omniProvider: PlannerProvider = {
+      ...sampleProvider,
+      id: 'prov-omni',
+      label: 'OmniRoute',
+      kind: 'openai-compatible',
+      baseUrl: 'http://omniroute.local/v1',
+    };
+    const omniModel: PlannerModel = {
+      ...sampleModel,
+      id: 'mod-qwen',
+      providerId: 'prov-omni',
+      modelId: 'llamacpp/qwen2.5-0.5b',
+      label: 'Qwen 2.5 0.5B',
+    };
+    const subModels: PlannerModel[] = subProviders.map((p, idx) => ({
+      ...sampleModel,
+      id: `mod-sub-${idx}`,
+      providerId: p.id,
+      modelId: `sub-model-${idx}`,
+      label: `Sub Model ${idx}`,
+    }));
+
+    const allProviders = [omniProvider, ...subProviders];
+    const allModels = [omniModel, ...subModels];
+
+    // Disabled state: no disclosure, no latency row, subscription providers excluded from picker
+    const disabledHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId={null}
+        latencyMs={null}
+        models={allModels}
+        providers={allProviders}
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(disabledHtml).toContain('Qwen 2.5 0.5B');
+    expect(disabledHtml).toContain('OmniRoute — http://omniroute.local/v1');
+    expect(disabledHtml).not.toContain('Sub Model 0');
+    expect(disabledHtml).not.toContain('Sub Model 1');
+    expect(disabledHtml).not.toContain('Sub Model 2');
+    expect(disabledHtml).not.toContain('autocomplete-model-disclosure');
+    expect(disabledHtml).not.toContain('autocomplete-model-latency');
+
+    // Configured state: disclosure shows base URL + drafts/context wording, plus measured latency
+    const configuredHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId="mod-qwen"
+        latencyMs={118}
+        models={allModels}
+        providers={allProviders}
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(configuredHtml).toContain('autocomplete-model-disclosure');
+    expect(configuredHtml).toContain('http://omniroute.local/v1');
+    expect(configuredHtml).toMatch(/Drafts and recent prompt context are sent to OmniRoute/i);
+    expect(configuredHtml).toContain('Last measured latency: 118 ms');
+
+    // Pure helper checks
+    expect(autocompleteModelDisclosure('mod-qwen', allModels, allProviders)).toContain(
+      'http://omniroute.local/v1',
+    );
+    expect(
+      resolveAutocompleteModelLatencyMs('mod-qwen', 180, {
+        'mod-qwen': { ok: true, message: 'ok', latencyMs: 95 },
+      }),
+    ).toBe(95);
+    expect(resolveAutocompleteModelLatencyMs('mod-qwen', 180, {})).toBe(180);
+    expect(resolveAutocompleteModelLatencyMs(null, 180, {})).toBeNull();
   });
 });
 

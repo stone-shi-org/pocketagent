@@ -7,6 +7,7 @@ import {
   OPENCODE_GO_PROVIDER_DEFAULTS,
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
   defaultEndpointsForProviderKind,
+  isSubscriptionProviderKind,
   parseTemplatePayload,
   type ClaudeOAuthAuthorizeResponse,
   type ClaudeProviderTemplatePayload,
@@ -29,7 +30,8 @@ import { ApiError, type ApiClient } from '../api/client.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { GeminiLiveSettingsSection } from '../components/GeminiLiveSettingsSection.js';
 import { Icon } from '../components/Icon.js';
-import { useHostApi } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { setCachedAutocompleteModelId } from '../agent/prompt-autocomplete.js';
 import { TtsPlaybackQueue } from '../audio/playback.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
 import {
@@ -72,6 +74,8 @@ interface Props {
  */
 export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Element {
   const api = useHostApi();
+  const hostEndpoint = useHostEndpoint();
+  const hostId = hostEndpoint.id;
   const [providers, setProviders] = useState<PlannerProvider[] | null>(null);
   const [hasLocalAgyAuth, setHasLocalAgyAuth] = useState(false);
   const [models, setModels] = useState<PlannerModel[] | null>(null);
@@ -130,6 +134,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
       setHasLocalAgyAuth(Boolean(pr.hasLocalAgyAuth));
       setModels(mo.models);
       setPlannerSettings(se);
+      setCachedAutocompleteModelId(hostId, se.autocompleteModelId ?? null);
       setEmbeddingBaseUrlInput(se.embeddingBaseUrl ?? '');
       setEmbeddingModelIdInput(se.embeddingModelId ?? '');
       setRevealedEmbeddingApiKey(null);
@@ -140,7 +145,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not load Providers and Models settings.');
     }
-  }, [api, onApiError]);
+  }, [api, hostId, onApiError]);
 
   useEffect(() => {
     void load();
@@ -397,6 +402,17 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
     void withBusy(() => api.updatePlannerSettings({ titleModelId: value || null }));
   };
 
+  /** PA-244: see `PlannerSettingsDto.autocompleteModelId`. Saved on change;
+      subscription OAuth providers are excluded in the picker and refused by
+      the server. */
+  const saveAutocompleteModel = (value: string): void => {
+    const next = value || null;
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings({ autocompleteModelId: next });
+      setCachedAutocompleteModelId(hostId, updated.autocompleteModelId ?? null);
+    });
+  };
+
   const testEmbeddings = (): void => {
     setTestingEmbeddings(true);
     setEmbeddingTestResult(null);
@@ -444,6 +460,13 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
     try {
       const result = await api.testPlannerModel(id);
       setTestResults((prev) => ({ ...prev, [id]: result }));
+      if (result.ok) {
+        setPlannerSettings((prev) =>
+          prev && prev.autocompleteModelId === id
+            ? { ...prev, autocompleteModelLatencyMs: result.latencyMs }
+            : prev,
+        );
+      }
     } catch (err) {
       onApiError(err);
       setTestResults((prev) => ({
@@ -1219,6 +1242,19 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
               </p>
             )}
           </div>
+
+          <AutocompleteModelSection
+            autocompleteModelId={plannerSettings?.autocompleteModelId ?? null}
+            latencyMs={resolveAutocompleteModelLatencyMs(
+              plannerSettings?.autocompleteModelId ?? null,
+              plannerSettings?.autocompleteModelLatencyMs ?? null,
+              testResults,
+            )}
+            models={models}
+            providers={providers}
+            disabled={busy || !plannerSettings}
+            onChange={saveAutocompleteModel}
+          />
 
           <div className="planner-section">
             <h3>Embeddings</h3>
@@ -3521,4 +3557,121 @@ function titleModelDisclosure(
   if (!model) return 'This model is no longer in the catalog, so each chat titles itself with its own model.';
   const provider = providers?.find((p) => p.id === model.providerId);
   return `Each new chat's first message is sent to ${provider?.label ?? 'this provider'} to be titled, whichever provider the chat itself uses.`;
+}
+
+/**
+ * PA-244: picks the freshest measured latency for the autocomplete model card —
+ * an in-page Test result takes precedence over the persisted value from the
+ * server (`Test` button or prompt-box focus warm-up).
+ */
+export function resolveAutocompleteModelLatencyMs(
+  autocompleteModelId: string | null,
+  persistedLatencyMs: number | null | undefined,
+  testResults: Record<string, 'testing' | TestPlannerModelResponse>,
+): number | null {
+  if (!autocompleteModelId) return null;
+  const recent = testResults[autocompleteModelId];
+  if (recent && recent !== 'testing' && recent.ok) {
+    return recent.latencyMs;
+  }
+  return typeof persistedLatencyMs === 'number' && Number.isFinite(persistedLatencyMs)
+    ? persistedLatencyMs
+    : null;
+}
+
+/**
+ * PA-244: privacy disclosure for the configured autocomplete model — names the
+ * provider and its base URL and states explicitly that prompt drafts and recent
+ * context are sent there.
+ */
+export function autocompleteModelDisclosure(
+  autocompleteModelId: string | null,
+  models: PlannerModel[] | null,
+  providers: PlannerProvider[] | null,
+): string | null {
+  if (!autocompleteModelId) return null;
+  const model = models?.find((m) => m.id === autocompleteModelId);
+  if (!model) {
+    return 'This model is no longer in the catalog, so prompt autocomplete uses local history and prediction only.';
+  }
+  const provider = providers?.find((p) => p.id === model.providerId);
+  if (!provider) {
+    return 'Drafts and recent prompt context are sent to this provider for inline completion.';
+  }
+  const urlSuffix = provider.baseUrl ? ` (${provider.baseUrl})` : '';
+  return `Drafts and recent prompt context are sent to ${provider.label}${urlSuffix} for inline completion.`;
+}
+
+/**
+ * PA-244: "Autocomplete model" settings card, modelled on PA-165's "Chat titles"
+ * card right above it. Exported for direct unit testing of picker filtering,
+ * privacy/base-URL disclosure, and latency rendering.
+ */
+export function AutocompleteModelSection({
+  autocompleteModelId,
+  latencyMs,
+  models,
+  providers,
+  disabled,
+  onChange,
+}: {
+  autocompleteModelId: string | null;
+  latencyMs: number | null;
+  models: PlannerModel[] | null;
+  providers: PlannerProvider[] | null;
+  disabled: boolean;
+  onChange: (value: string) => void;
+}): JSX.Element {
+  const eligibleProviders = (providers ?? []).filter((p) => !isSubscriptionProviderKind(p.kind));
+  const disclosure = autocompleteModelDisclosure(autocompleteModelId, models, providers);
+
+  return (
+    <div className="planner-section">
+      <h3>Autocomplete model</h3>
+      <p className="planner-row-meta" style={{ marginBottom: 10 }}>
+        When local prompt history and word prediction have nothing to show, this model suggests a
+        short inline continuation (3–8 words) after a brief typing pause. Subscription OAuth
+        providers are excluded.
+      </p>
+      <div className="planner-field">
+        <label htmlFor="planner-autocomplete-model">Autocomplete model</label>
+        <select
+          id="planner-autocomplete-model"
+          value={autocompleteModelId ?? ''}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          <option value="">Disabled (local history &amp; prediction only)</option>
+          {eligibleProviders.map((provider) => {
+            const providerModels = (models ?? []).filter((m) => m.providerId === provider.id);
+            if (providerModels.length === 0) return null;
+            return (
+              <optgroup
+                key={provider.id}
+                label={provider.baseUrl ? `${provider.label} — ${provider.baseUrl}` : provider.label}
+              >
+                {providerModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </optgroup>
+            );
+          })}
+        </select>
+      </div>
+      {disclosure && (
+        <p className="planner-row-meta" data-testid="autocomplete-model-disclosure" style={{ marginTop: 8 }}>
+          {disclosure}
+        </p>
+      )}
+      {autocompleteModelId && (
+        <p className="planner-row-meta" data-testid="autocomplete-model-latency" style={{ marginTop: 6 }}>
+          {latencyMs !== null
+            ? `Last measured latency: ${latencyMs} ms`
+            : 'Last measured latency: not yet measured (click Test on this model or focus a prompt box).'}
+        </p>
+      )}
+    </div>
+  );
 }

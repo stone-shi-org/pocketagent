@@ -1,7 +1,9 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  PromptCompletionRequest,
   RecordPromptHistoryRequest,
   type DeletePromptHistoryResponse,
+  type PromptCompletionResponse,
   type PromptHistoryListResponse,
   type PromptHistoryScopesResponse,
   type PromptVocabularyResponse,
@@ -29,7 +31,11 @@ interface PromptHistoryQuery {
  * are already rejected with 401 by `app.ts`'s `onRequest` hook; this guard
  * also refuses in-process MCP principals (`InternalApiClient`).
  */
-function refuseDisallowedPrincipal(request: FastifyRequest, reply: FastifyReply): boolean {
+function refuseDisallowedPrincipal(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  subject = 'Prompt history',
+): boolean {
   if (
     request.mcpPrincipal !== undefined ||
     request.pageWatchPrincipal !== undefined ||
@@ -38,7 +44,7 @@ function refuseDisallowedPrincipal(request: FastifyRequest, reply: FastifyReply)
     void reply.code(403).send({
       error: {
         code: 'forbidden',
-        message: 'Prompt history is only reachable with a browser session or bound Hub credential.',
+        message: `${subject} is only reachable with a browser session or bound Hub credential.`,
       },
     });
     return true;
@@ -255,5 +261,101 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
     auditConfigChange(request, 'prompt history cleared', { scope, deleted });
     const response: DeletePromptHistoryResponse = { deleted };
     return response;
+  });
+
+  /**
+   * PA-244: Model-backed inline prompt continuation (`POST /api/complete`).
+   *
+   * Auth & privacy invariants:
+   * - Cookie session or bound Hub credential (`pah_`) ONLY. External `pam_` /
+   *   `pan_` / `pax_` tokens get 401 from `app.ts`; in-process MCP principals
+   *   get 403 here; not reachable from `/mcp` or `isAllowedProvisionRoute`.
+   * - Server resolves `autocompleteModelId` and calls the upstream provider;
+   *   the browser never sees provider API keys or upstream URLs.
+   * - Client disconnects abort the upstream HTTP request immediately.
+   * - Drafts, context, and completions are never logged.
+   */
+  app.post('/api/complete', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Prompt completion')) return reply;
+
+    const parsed = PromptCompletionRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      // Never echo request body or draft text in validation errors.
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid completion request.',
+        },
+      });
+    }
+
+    const body = parsed.data;
+    const isWarmup = body.warmup === true;
+    if (!isWarmup && body.text.trim().length === 0) {
+      const empty: PromptCompletionResponse = { completion: '', latencyMs: null, wireMode: null };
+      return reply.header('cache-control', 'no-store').send(empty);
+    }
+
+    // Resolve scope history server-side when a target is provided; silently
+    // fall back to client-supplied recentPrompts if no valid scope exists.
+    let recentPrompts: string[] = [];
+    if (
+      body.scope !== undefined ||
+      body.sessionId !== undefined ||
+      body.chatId !== undefined ||
+      body.projectPath !== undefined
+    ) {
+      try {
+        const scope = await resolvePromptHistoryScope(
+          {
+            workspaces: app.pocket.workspaces,
+            sessions: app.pocket.sessions,
+            plannerChats: app.pocket.plannerChats,
+          },
+          {
+            ...(body.scope !== undefined ? { scope: body.scope } : {}),
+            ...(body.sessionId !== undefined ? { sessionId: body.sessionId } : {}),
+            ...(body.chatId !== undefined ? { chatId: body.chatId } : {}),
+            ...(body.projectPath !== undefined ? { projectPath: body.projectPath } : {}),
+          },
+        );
+        // `list(scope)` returns newest-first; take 5 most recent, oldest-first for natural chronology.
+        recentPrompts = app.pocket.promptHistory
+          .list(scope)
+          .slice(0, 5)
+          .reverse()
+          .map((e) => e.text);
+      } catch {
+        // Degrade silently — invalid/unmapped scope just skips server history context.
+      }
+    }
+    if (recentPrompts.length === 0 && body.recentPrompts && body.recentPrompts.length > 0) {
+      recentPrompts = body.recentPrompts.slice(-5);
+    }
+
+    // Propagate browser AbortController disconnect to the upstream LLM fetch.
+    const abortController = new AbortController();
+    const onAborted = (): void => abortController.abort();
+    const onClose = (): void => {
+      if (!reply.raw.writableEnded) {
+        abortController.abort();
+      }
+    };
+    request.raw.on('aborted', onAborted);
+    reply.raw.on('close', onClose);
+
+    try {
+      const result = await app.pocket.promptAutocomplete.complete({
+        text: body.text,
+        recentPrompts,
+        lastAssistantReply: body.lastAssistantReply ?? null,
+        warmup: isWarmup,
+        signal: abortController.signal,
+      });
+      return reply.header('cache-control', 'no-store').send(result);
+    } finally {
+      request.raw.off('aborted', onAborted);
+      reply.raw.off('close', onClose);
+    }
   });
 };

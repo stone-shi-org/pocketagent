@@ -57,6 +57,7 @@ import type { NotesTaskIndexService } from './notes/task-index.js';
 import type { NotesCalendarService } from './notes/calendar.js';
 import type { CodeServerSocketRegistry } from './code-server/index.js';
 import type { PromptHistoryStore } from './prompt-history/store.js';
+import type { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 
 export interface PocketContext {
   config: Config;
@@ -178,6 +179,8 @@ export interface PocketContext {
   codeServerSockets: CodeServerSocketRegistry;
   /** PA-242: Server-side human prompt history for recall and inline autocomplete. */
   promptHistory: PromptHistoryStore;
+  /** PA-244: Model-backed inline prompt continuation (`POST /api/complete`). */
+  promptAutocomplete: PromptAutocompleteService;
 }
 
 declare module 'fastify' {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* global document */
 /**
- * PA-242 + PA-243 acceptance criteria in real Chrome at both desktop (`1440×900`)
+ * PA-242 + PA-243 + PA-244 acceptance criteria in real Chrome at both desktop (`1440×900`)
  * and phone (`iPhone 13`, `390×844`) viewports against a scratch backend + fake LLM.
  *
  * Verifies:
@@ -74,10 +74,36 @@ const MASTER = crypto.randomBytes(32).toString('base64url');
 const PORT = 18800 + Math.floor(Math.random() * 800);
 const BASE = `http://127.0.0.1:${PORT}`;
 
-// Fake OpenAI-compatible LLM so Pocket Agent turns complete fast with zero external calls.
+// Fake OpenAI-compatible LLM so Pocket Agent turns & PA-244 completions run fast with zero external calls.
+let llmWarmupCount = 0;
+let llmCompletionCount = 0;
 const llm = http.createServer((req, res) => {
-  req.resume();
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let body = {};
+    try {
+      body = raw ? JSON.parse(raw) : {};
+    } catch {
+      body = {};
+    }
+    if (req.url && req.url.endsWith('/completions') && !req.url.endsWith('/chat/completions')) {
+      if (body.max_tokens === 1) {
+        llmWarmupCount += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ text: 'ok' }] }));
+        return;
+      }
+      llmCompletionCount += 1;
+      const prompt = String(body.prompt ?? '');
+      const text = prompt.includes('Summarize the ')
+        ? 'deployment metrics and alerts'
+        : 'database pool status now';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ text }] }));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(
       `data: ${JSON.stringify({ choices: [{ delta: { content: 'Acknowledged.' } }] })}\n\ndata: [DONE]\n\n`,
@@ -186,8 +212,8 @@ async function signIn(page) {
 async function apiJson(context, method, url, body) {
   const res = await context.request.fetch(`${BASE}${url}`, {
     method,
-    headers: { origin: BASE, 'content-type': 'application/json' },
-    ...(body ? { data: body } : {}),
+    headers: { origin: BASE, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    ...(body !== undefined ? { data: body } : {}),
   });
   return { status: res.status(), json: await res.json().catch(() => null) };
 }
@@ -627,6 +653,93 @@ async function main() {
     benchMs < 16.67,
     '500-entry n-gram table build in Chrome stays well under one 16.67ms frame',
     `median=${benchMs}ms`,
+  );
+
+  // ---- PA-244: Autocomplete model setting, disclosure, warm-up & model continuation ----
+  heading('PA-244: Autocomplete model picker, disclosure, warm-up & model continuation');
+  check(
+    llmWarmupCount === 0 && llmCompletionCount === 0,
+    'Zero /v1/completions requests while autocompleteModelId is unset',
+    `warmups=${llmWarmupCount}, completions=${llmCompletionCount}`,
+  );
+  const createdAcModel = await apiJson(desktopCtx, 'POST', '/api/planner/models', {
+    modelId: 'llamacpp/qwen2.5-0.5b',
+    label: 'Qwen 2.5 0.5B',
+  });
+  check(createdAcModel.status === 201, 'Created mock autocomplete model row', createdAcModel.json?.id);
+  const acModelId = createdAcModel.json.id;
+
+  await desktopPage.goto(`${BASE}/#/providers`, { waitUntil: 'networkidle' });
+  const acSelect = desktopPage.locator('#planner-autocomplete-model');
+  await acSelect.waitFor({ state: 'visible', timeout: 15_000 });
+  await acSelect.selectOption(acModelId);
+
+  const disclosureEl = desktopPage.locator('[data-testid="autocomplete-model-disclosure"]');
+  await disclosureEl.waitFor({ state: 'visible', timeout: 10_000 });
+  const disclosureText = (await disclosureEl.textContent()) ?? '';
+  check(
+    disclosureText.includes(LLM_URL) && /drafts and recent prompt context/i.test(disclosureText),
+    'Autocomplete model card renders provider base URL and drafts/context disclosure',
+    disclosureText,
+  );
+  await desktopPage.screenshot({ path: path.join(shots, '06b-providers-autocomplete-model.png') });
+
+  // Return to the Pocket Agent chat: focus triggers warm-up, typing pause fetches model continuation
+  await desktopPage.goto(`${BASE}/#/planner/${chatId}`, { waitUntil: 'networkidle' });
+  const pa244Textarea = desktopPage.locator('.promptbar:visible textarea');
+  await pa244Textarea.waitFor({ state: 'visible', timeout: 15_000 });
+  await pa244Textarea.fill('');
+  await pa244Textarea.focus();
+  await sleep(300);
+  check(
+    llmWarmupCount >= 1,
+    'Focusing prompt box fired warm-up request to /v1/completions',
+    `warmups=${llmWarmupCount}`,
+  );
+
+  const afterWarmupSettings = await apiJson(desktopCtx, 'GET', '/api/planner/settings');
+  check(
+    typeof afterWarmupSettings.json?.autocompleteModelLatencyMs === 'number',
+    'Warm-up call recorded autocompleteModelLatencyMs in settings',
+    `latencyMs=${afterWarmupSettings.json?.autocompleteModelLatencyMs}`,
+  );
+
+  // Type a prompt with no local phase 1-2 match and wait >300ms pause
+  await pa244Textarea.type('Summarize the depl', { delay: 15 });
+  const pa244Ghost = desktopPage.locator('.promptbar:visible [data-testid="prompt-ghost"]');
+  await pa244Ghost.waitFor({ state: 'visible', timeout: 5_000 });
+  const modelSource = await pa244Ghost.getAttribute('data-source');
+  const modelRem = await pa244Ghost.locator('.prompt-ghost-remainder').textContent();
+  check(
+    modelSource === 'model' && modelRem === 'oyment metrics and alerts',
+    'Model continuation filled empty ghost after 300ms pause (partial word matched)',
+    `source=${modelSource}, rem=${JSON.stringify(modelRem)}`,
+  );
+  await desktopPage.screenshot({ path: path.join(shots, '06c-desktop-model-ghost.png') });
+  await pa244Textarea.press('Tab');
+  check(
+    (await pa244Textarea.inputValue()) === 'Summarize the deployment metrics and alerts',
+    'Tab accepted model continuation into composer',
+  );
+
+  // Local phase 1-2 ghost is never replaced by model continuation
+  const completionsBeforeLocal = llmCompletionCount;
+  await pa244Textarea.fill('');
+  await pa244Textarea.type('Dep', { delay: 15 });
+  await sleep(500);
+  check(
+    (await pa244Ghost.getAttribute('data-source')) === 'history' &&
+      llmCompletionCount === completionsBeforeLocal,
+    'Model never replaces an existing phase 1-2 history ghost',
+    `source=${await pa244Ghost.getAttribute('data-source')}`,
+  );
+
+  // Deleting the model clears autocompleteModelId cleanly
+  await apiJson(desktopCtx, 'DELETE', `/api/planner/models/${encodeURIComponent(acModelId)}`);
+  const clearedAc = await apiJson(desktopCtx, 'GET', '/api/planner/settings');
+  check(
+    clearedAc.json?.autocompleteModelId === null,
+    'Deleting autocomplete model row cleared autocompleteModelId setting',
   );
 
   // ---- Settings: Clear prompt history ----

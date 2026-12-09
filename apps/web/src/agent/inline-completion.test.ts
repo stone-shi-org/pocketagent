@@ -457,4 +457,95 @@ describe('PA-243 combined priority order in resolveInlineCompletion', () => {
       }),
     ).toBeNull();
   });
+
+  it('PA-244: model continuation only fills an empty ghost, never replaces phase 1-2 ghosts, and discards stale answers', () => {
+    const modelCompletion = {
+      baseText: 'inspect the ',
+      remainder: 'container memory limits',
+    };
+
+    // Empty phase 1-2 -> shows model continuation (including trailing-space text)
+    expect(
+      resolveInlineCompletion('inspect the ', 12, history, null, {
+        ngramTable,
+        vocabulary,
+        modelCompletion,
+        now,
+      }),
+    ).toMatchObject({
+      source: 'model',
+      remainder: 'container memory limits',
+      fullText: 'inspect the container memory limits',
+    });
+
+    // Continues smoothly while user types into the predicted suffix
+    expect(
+      resolveInlineCompletion('inspect the cont', 16, history, null, {
+        ngramTable,
+        vocabulary,
+        modelCompletion,
+        now,
+      }),
+    ).toMatchObject({
+      source: 'model',
+      remainder: 'ainer memory limits',
+    });
+
+    // Diverged text discards the model continuation
+    expect(
+      resolveInlineCompletion('inspect the disk', 16, history, null, {
+        ngramTable,
+        vocabulary,
+        modelCompletion,
+        now,
+      }),
+    ).toBeNull();
+
+    // Never replaces an existing history, n-gram, vocabulary, or PA-239 suggestion ghost
+    expect(
+      resolveInlineCompletion('fix the Prom', 12, history, null, {
+        ngramTable,
+        vocabulary,
+        modelCompletion: { baseText: 'fix the Prom', remainder: 'ise chain' },
+        now,
+      }),
+    ).toMatchObject({ source: 'vocabulary', remainder: 'ptBox.tsx' });
+
+    expect(
+      resolveInlineCompletion('now please verify the ', 22, history, null, {
+        ngramTable,
+        vocabulary,
+        modelCompletion: { baseText: 'now please verify the ', remainder: 'other thing' },
+        now,
+      }),
+    ).toMatchObject({ source: 'ngram', remainder: 'deployment logs now' });
+
+    expect(
+      resolveInlineCompletion('check', 5, history, 'check the tests now', {
+        ngramTable,
+        vocabulary,
+        modelCompletion: { baseText: 'check', remainder: ' something else' },
+        now,
+      }),
+    ).toMatchObject({ source: 'suggestion', remainder: ' the tests now' });
+
+    // Respects all epic suppression gates
+    for (const flags of [
+      { isComposing: true },
+      { pickerOpen: true },
+      { mentionOpen: true },
+      { historyPickerOpen: true },
+      { isVoiceRecording: true },
+      { disabled: true },
+      { dismissed: true },
+    ]) {
+      expect(
+        resolveInlineCompletion('inspect the ', 12, history, null, {
+          ...flags,
+          modelCompletion,
+          now,
+        }),
+      ).toBeNull();
+    }
+  });
 });

@@ -271,6 +271,22 @@ export function isApiKeyProviderKind(
 }
 
 /**
+ * PA-244: subscription OAuth providers (`claude-oauth`, `codex-oauth`,
+ * `antigravity-oauth`, and legacy `gemini-oauth`) are refused for prompt
+ * autocomplete (1-2 s latency, burns subscription usage windows, ToS risk).
+ */
+export function isSubscriptionProviderKind(
+  kind: PlannerProviderKind | string | null | undefined,
+): boolean {
+  return (
+    kind === 'claude-oauth' ||
+    kind === 'codex-oauth' ||
+    kind === 'antigravity-oauth' ||
+    kind === 'gemini-oauth'
+  );
+}
+
+/**
  * PA-154: default enabled wire-protocol endpoints for each provider kind.
  * - `deepseek`, `opencode-zen`, `opencode-go`: support both OpenAI Chat Completions
  *   and Anthropic Messages API out of the box.
@@ -884,6 +900,20 @@ export const PlannerSettingsDto = z.object({
    */
   titleModelId: z.string().nullable().optional(),
   /**
+   * PA-244: the model (`PlannerModel.id`) used for model-backed inline prompt
+   * continuation (`POST /api/complete`) when phases 1-2 (history, frecency,
+   * n-gram, vocabulary) have nothing to show. Must belong to a non-subscription
+   * provider. Null disables the model step (phases 1-2 still work). Optional so
+   * an older backend's response still parses.
+   */
+  autocompleteModelId: z.string().nullable().optional(),
+  /**
+   * PA-244: last measured round-trip latency (ms) for `autocompleteModelId`,
+   * recorded from the model row's Test button or the prompt-box focus warm-up
+   * request. Cleared when `autocompleteModelId` changes or is unset.
+   */
+  autocompleteModelLatencyMs: z.number().int().nonnegative().nullable().optional(),
+  /**
    * The starter chips every agent's empty chat shows, unless that agent has
    * its own list (`PlannerWorkspace.starterPrompts`). Reads as
    * `DEFAULT_PLANNER_STARTER_PROMPTS` until saved. Optional so an older
@@ -946,6 +976,10 @@ export const UpdatePlannerSettingsRequest = z.object({
   /** PA-165: see `PlannerSettingsDto.titleModelId`. `null` (or `''`) means
       "same as the chat". */
   titleModelId: z.string().max(200).nullable().optional(),
+  /** PA-244: see `PlannerSettingsDto.autocompleteModelId`. `null` (or `''`)
+      disables model-backed inline completion. Subscription providers are
+      refused with 400. */
+  autocompleteModelId: z.string().max(200).nullable().optional(),
   /** See `PlannerSettingsDto.starterPrompts`. `null` resets to
       `DEFAULT_PLANNER_STARTER_PROMPTS`; `[]` shows no chips. */
   starterPrompts: PlannerStarterPromptList.nullable().optional(),

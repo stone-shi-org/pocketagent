@@ -25,6 +25,10 @@
 import { findBestFrecencyMatch, type HistoryCandidate } from './frecency.js';
 import { predictNextWords, trailingLineWords, type NgramTable } from './ngram.js';
 import {
+  resolveStillContinuingModelSuffix,
+  type PendingModelCompletion,
+} from './prompt-autocomplete.js';
+import {
   extractTrailingToken,
   matchVocabularyToken,
   type CompletionVocabulary,
@@ -32,7 +36,7 @@ import {
 
 export const MIN_HISTORY_COMPLETION_CHARS = 3;
 
-export type InlineCompletionSource = 'suggestion' | 'history' | 'ngram' | 'vocabulary';
+export type InlineCompletionSource = 'suggestion' | 'history' | 'ngram' | 'vocabulary' | 'model';
 
 export interface InlineCompletion {
   /** Full resulting text if the whole completion is accepted. */
@@ -70,6 +74,9 @@ export interface InlineCompletionOptions {
   ngramTable?: NgramTable | null;
   /** PA-243: Prebuilt session/project vocabulary for mid-word token completion. */
   vocabulary?: CompletionVocabulary | null;
+  /** PA-244: Async model continuation from `POST /api/complete`. Only fills an
+      empty ghost (never replaces Priorities 1-3). */
+  modelCompletion?: PendingModelCompletion | null;
   /** Optional clock override (epoch ms) for deterministic frecency scoring. */
   now?: number;
 }
@@ -187,44 +194,50 @@ export function resolveInlineCompletion(
         return buildCompletionFromRemainder(text, predicted.join(' '), 'ngram');
       }
     }
-    return null;
-  }
-
-  // Cursor is mid-word (at the end of a non-whitespace token).
-  const currentToken = extractTrailingToken(text);
-  if (currentToken && vocabulary) {
-    const vocabHit = matchVocabularyToken(currentToken, vocabulary);
-    if (vocabHit !== null) {
-      return buildCompletionFromRemainder(
-        text,
-        vocabHit.value.slice(currentToken.length),
-        'vocabulary',
-      );
+  } else {
+    // Cursor is mid-word (at the end of a non-whitespace token).
+    const currentToken = extractTrailingToken(text);
+    if (currentToken && vocabulary) {
+      const vocabHit = matchVocabularyToken(currentToken, vocabulary);
+      if (vocabHit !== null) {
+        return buildCompletionFromRemainder(
+          text,
+          vocabHit.value.slice(currentToken.length),
+          'vocabulary',
+        );
+      }
     }
-  }
 
-  if (ngramTable) {
-    const words = trailingLineWords(text);
-    // Keep an active n-gram continuation alive while the user types into its first word.
-    if (words.length >= 3) {
-      const partial = words[words.length - 1]!;
-      const preceding = words.slice(0, -1);
-      const midWordPredicted = predictNextWords(ngramTable, preceding, { prefixFilter: partial });
-      if (midWordPredicted !== null) {
-        const phrase = midWordPredicted.join(' ');
-        if (phrase.length > partial.length) {
-          return buildCompletionFromRemainder(text, phrase.slice(partial.length), 'ngram');
+    if (ngramTable) {
+      const words = trailingLineWords(text);
+      // Keep an active n-gram continuation alive while the user types into its first word.
+      if (words.length >= 3) {
+        const partial = words[words.length - 1]!;
+        const preceding = words.slice(0, -1);
+        const midWordPredicted = predictNextWords(ngramTable, preceding, { prefixFilter: partial });
+        if (midWordPredicted !== null) {
+          const phrase = midWordPredicted.join(' ');
+          if (phrase.length > partial.length) {
+            return buildCompletionFromRemainder(text, phrase.slice(partial.length), 'ngram');
+          }
+        }
+      }
+
+      // Complete word at end of 2+ word context -> offer next 1-3 words with a leading space.
+      if (words.length >= 2) {
+        const nextWords = predictNextWords(ngramTable, words);
+        if (nextWords !== null) {
+          return buildCompletionFromRemainder(text, ` ${nextWords.join(' ')}`, 'ngram');
         }
       }
     }
+  }
 
-    // Complete word at end of 2+ word context -> offer next 1-3 words with a leading space.
-    if (words.length >= 2) {
-      const nextWords = predictNextWords(ngramTable, words);
-      if (nextWords !== null) {
-        return buildCompletionFromRemainder(text, ` ${nextWords.join(' ')}`, 'ngram');
-      }
-    }
+  // Priority 4 (PA-244): Async model continuation — strictly fills an empty ghost
+  // when phases 1-2 have nothing to show, and only if it still continues `text`.
+  const modelSuffix = resolveStillContinuingModelSuffix(text, options.modelCompletion);
+  if (modelSuffix !== null) {
+    return buildCompletionFromRemainder(text, modelSuffix, 'model');
   }
 
   return null;

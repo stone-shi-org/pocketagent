@@ -61,6 +61,7 @@ import {
   getCachedProjectVocabulary,
   loadProjectVocabulary,
 } from '../agent/prompt-vocabulary-cache.js';
+import { extractLastAssistantReply } from '../agent/prompt-autocomplete.js';
 import { PickerSheet, type SelectorOption } from './SelectorRow.js';
 import { ConnectionBadge, StatusBadge } from './StatusBadge.js';
 import {
@@ -386,6 +387,10 @@ export function AgentPane({
       jiraKeys: [...titleJira, ...extracted.jiraKeys],
     };
   }, [history, transcript.items, transcript.files, session?.cwd, session?.title, projectVocab]);
+  const lastAssistantReply = useMemo(() => {
+    const allItems = history.length > 0 ? [...history, ...transcript.items] : transcript.items;
+    return extractLastAssistantReply(allItems);
+  }, [history, transcript.items]);
   /**
    * Prompts of ours parked on a busy working tree (PA-11), oldest first.
    *
@@ -2520,6 +2525,7 @@ export function AgentPane({
         onUploadFile={session?.transport === 'structured' ? uploadFile : undefined}
         workspaceFiles={workspaceFiles}
         vocabularySources={vocabularySources}
+        lastAssistantReply={lastAssistantReply}
         noteContext={noteContext}
         onDismissNoteChip={onDismissNoteChip}
         onDismissSelectionChip={onDismissSelectionChip}
