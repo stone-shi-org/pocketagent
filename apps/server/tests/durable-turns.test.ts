@@ -1380,7 +1380,12 @@ describe('PA-199: Durable turns & restart recovery', () => {
       telegramFetch: fakeTelegramFetch,
     });
 
-    await waitFor(() => telegramCalls.length >= 1);
+    // `TelegramBridge` sends `/sendMessage` as soon as `finishTurn` emits the
+    // `text` event, before `turn_complete` is persisted and `active_turns` is
+    // cleared by `completePlannerTurnAndCommitMailbox`.
+    await waitFor(
+      () => telegramCalls.length >= 1 && readActiveTurn(t2.db, 'planner_chat', chat.id) === null,
+    );
     expect(String(telegramCalls[0]!.body.chat_id)).toBe('4242');
     expect(String(telegramCalls[0]!.body.text)).toContain('All systems green on Telegram!');
     expect(readActiveTurn(t2.db, 'planner_chat', chat.id)).toBeNull();
