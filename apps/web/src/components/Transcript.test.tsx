@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { emptyTranscript, type TurnNode } from '../agent/transcript.js';
-import { Transcript, promptHasHiddenContent, transcriptToMarkdown } from './Transcript.js';
+import {
+  Transcript,
+  computeActiveStickyTops,
+  computeStickyTurnIndices,
+  promptHasHiddenContent,
+  transcriptToMarkdown,
+} from './Transcript.js';
 import { FollowUpChips } from './FollowUpChips.js';
 import { promptHeadlineParts } from '../agent/prompt-headline.js';
 
@@ -351,5 +357,61 @@ describe('Transcript component', () => {
     buttons[1]!.props.onClick();
     expect(onPick).toHaveBeenNthCalledWith(1, 'Compare tradeoffs');
     expect(onPick).toHaveBeenNthCalledWith(2, 'Write tests');
+  });
+
+  it('stacks up to three sticky prompt pills with cumulative offsets instead of overlapping at top 0', () => {
+    const promptTurnIndices = [0, 1, 2, 3];
+    const heights = [40, 40, 44, 38];
+    const relTops = new Map<number, number>([
+      [0, -900],
+      [1, 10],
+      [2, 58],
+      [3, 110],
+    ]);
+
+    const sticky = computeStickyTurnIndices(promptTurnIndices, relTops, heights);
+    expect([...sticky]).toEqual([1, 2, 3]);
+
+    const tops = computeActiveStickyTops(promptTurnIndices, sticky, heights);
+    expect(tops.get(1)).toBe(0);
+    expect(tops.get(2)).toBe(48); // 40 + 8
+    expect(tops.get(3)).toBe(100); // 48 + 44 + 8
+  });
+
+  it('uses the active sliding window height on long transcripts so lower turns do not evict docked pills', () => {
+    const promptTurnIndices = Array.from({ length: 12 }, (_, i) => i);
+    const heights = Array.from({ length: 12 }, () => 40);
+    // Turns 0..5 scrolled above, turns 6..8 docked at top, turn 9 still 350px down the viewport.
+    const relTops = new Map<number, number>([
+      [0, -3000],
+      [1, -2500],
+      [2, -2000],
+      [3, -1500],
+      [4, -1000],
+      [5, -500],
+      [6, 10],
+      [7, 58],
+      [8, 106],
+      [9, 350],
+      [10, 600],
+      [11, 900],
+    ]);
+
+    const sticky = computeStickyTurnIndices(promptTurnIndices, relTops, heights);
+    expect([...sticky]).toEqual([6, 7, 8]);
+  });
+
+  it('returns no sticky turns when headers sit below the top threshold (e.g. iOS top bounce)', () => {
+    const promptTurnIndices = [0, 1, 2, 3];
+    const heights = [40, 40, 40, 40];
+    const relTops = new Map<number, number>([
+      [0, 24],
+      [1, 320],
+      [2, 620],
+      [3, 920],
+    ]);
+
+    const sticky = computeStickyTurnIndices(promptTurnIndices, relTops, heights);
+    expect([...sticky]).toEqual([]);
   });
 });

@@ -1,0 +1,301 @@
+import type * as ReactModule from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// Deterministic React hook harness (apps/web has no jsdom dependency) that
+// faithfully models React 18's commitMutationEffects (detach changed ref
+// callbacks before layout) and commitLayoutEffects (attach refs & run layout
+// effects in order), reproducing the exact race where unstable ref callbacks
+// wiped sibling header heights to 0 and collapsed stacked sticky pills into 1.
+interface EffectEntry {
+  deps: readonly unknown[] | undefined;
+  pending: (() => void | (() => void)) | null;
+  cleanup: (() => void) | null;
+}
+
+interface CallbackEntry {
+  deps: readonly unknown[] | undefined;
+  fn: unknown;
+}
+
+const { hookState } = vi.hoisted(() => ({
+  hookState: {
+    states: [] as unknown[],
+    refs: [] as Array<{ current: unknown }>,
+    layoutEffects: [] as EffectEntry[],
+    effects: [] as EffectEntry[],
+    callbacks: [] as CallbackEntry[],
+    cursor: { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0 },
+  },
+}));
+
+function resetHooks(): void {
+  for (const eff of hookState.layoutEffects) eff.cleanup?.();
+  for (const eff of hookState.effects) eff.cleanup?.();
+  hookState.states = [];
+  hookState.refs = [];
+  hookState.layoutEffects = [];
+  hookState.effects = [];
+  hookState.callbacks = [];
+  hookState.cursor = { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0 };
+}
+
+function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
+  if (prev === undefined || next === undefined) return true;
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function flushList(list: EffectEntry[]): void {
+  for (const eff of list) {
+    if (eff.pending) {
+      const fn = eff.pending;
+      eff.pending = null;
+      eff.cleanup?.();
+      eff.cleanup = null;
+      const ret = fn();
+      if (typeof ret === 'function') eff.cleanup = ret;
+    }
+  }
+}
+
+vi.mock('react', async () => {
+  const actual = await vi.importActual<typeof ReactModule>('react');
+  return {
+    ...actual,
+    useState: <T,>(initial: T | (() => T)) => {
+      const idx = hookState.cursor.state++;
+      if (idx >= hookState.states.length) {
+        hookState.states.push(typeof initial === 'function' ? (initial as () => T)() : initial);
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        hookState.states[idx] =
+          typeof next === 'function'
+            ? (next as (prev: T) => T)(hookState.states[idx] as T)
+            : next;
+      };
+      return [hookState.states[idx], setState] as const;
+    },
+    useRef: <T,>(initial: T) => {
+      const idx = hookState.cursor.ref++;
+      if (idx >= hookState.refs.length) {
+        hookState.refs.push({ current: initial });
+      }
+      return hookState.refs[idx] as { current: T };
+    },
+    useCallback: <T,>(fn: T, deps?: readonly unknown[]) => {
+      const idx = hookState.cursor.callback++;
+      const prev = hookState.callbacks[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        hookState.callbacks[idx] = { deps, fn };
+      }
+      return hookState.callbacks[idx]!.fn as T;
+    },
+    useLayoutEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
+      const idx = hookState.cursor.layoutEffect++;
+      const prev = hookState.layoutEffects[idx];
+      if (!prev) {
+        hookState.layoutEffects.push({ deps, pending: fn, cleanup: null });
+      } else if (depsChanged(prev.deps, deps)) {
+        prev.deps = deps;
+        prev.pending = fn;
+      }
+    },
+    useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
+      const idx = hookState.cursor.effect++;
+      const prev = hookState.effects[idx];
+      if (!prev) {
+        hookState.effects.push({ deps, pending: fn, cleanup: null });
+      } else if (depsChanged(prev.deps, deps)) {
+        prev.deps = deps;
+        prev.pending = fn;
+      }
+    },
+  };
+});
+
+import { computeActiveStickyTops, useStackedOffsets } from './Transcript.js';
+
+function fakeElement(width: number, height: number): HTMLElement {
+  return {
+    getBoundingClientRect: () => ({
+      width,
+      height,
+      top: 0,
+      bottom: height,
+      left: 0,
+      right: width,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }),
+  } as unknown as HTMLElement;
+}
+
+describe('useStackedOffsets sticky pill stacking', () => {
+  const originalWindow = globalThis.window;
+  const originalResizeObserver = globalThis.ResizeObserver;
+  let resizeObservers: Array<{ cb: ResizeObserverCallback; targets: Element[]; disconnected: boolean }> = [];
+
+  beforeEach(() => {
+    resetHooks();
+    resizeObservers = [];
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+      private entry: { cb: ResizeObserverCallback; targets: Element[]; disconnected: boolean };
+      constructor(cb: ResizeObserverCallback) {
+        this.entry = { cb, targets: [], disconnected: false };
+        resizeObservers.push(this.entry);
+      }
+      observe(target: Element): void {
+        this.entry.targets.push(target);
+      }
+      unobserve(): void {}
+      disconnect(): void {
+        this.entry.disconnected = true;
+      }
+    };
+  });
+
+  afterEach(() => {
+    resetHooks();
+    (globalThis as unknown as { window: typeof originalWindow }).window = originalWindow;
+    (globalThis as unknown as { ResizeObserver: typeof originalResizeObserver }).ResizeObserver =
+      originalResizeObserver;
+  });
+
+  function renderHook(keys: readonly string[], containerRef?: { current: HTMLElement | null }) {
+    hookState.cursor = { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0 };
+    return useStackedOffsets(keys, containerRef);
+  }
+
+  it('keeps per-turn ref callbacks stable across renders so a mid-commit child recompute never zeroes sibling heights', () => {
+    const keys = ['u1', 'u2', 'u3', 'u4'];
+    const els = new Map<string, HTMLElement>([
+      ['u1', fakeElement(360, 40)],
+      ['u2', fakeElement(360, 42)],
+      ['u3', fakeElement(360, 38)],
+      ['u4', fakeElement(360, 40)],
+    ]);
+    const containerRef = { current: fakeElement(390, 800) };
+
+    // Initial mount: attach all header refs and run layout effects.
+    const r1 = renderHook(keys, containerRef);
+    const prevCallbacks = new Map<string, (el: HTMLElement | null) => void>();
+    for (const key of keys) {
+      const cb = r1.getHeaderRef(key);
+      prevCallbacks.set(key, cb);
+      cb(els.get(key)!);
+    }
+    flushList(hookState.layoutEffects);
+    flushList(hookState.effects);
+
+    const r2 = renderHook(keys, containerRef);
+    expect(r2.heights).toEqual([40, 42, 38, 40]);
+
+    // Simulate React 18 commit when Transcript re-renders alongside TurnPanel 0's
+    // `isOverflowing` flipping `canExpand` (same keys):
+    // 1. Mutation phase detaches any ref callback whose function identity changed.
+    const nextCallbacks = new Map<string, (el: HTMLElement | null) => void>();
+    for (const key of keys) {
+      const nextCb = r2.getHeaderRef(key);
+      const prevCb = prevCallbacks.get(key)!;
+      expect(nextCb).toBe(prevCb);
+      nextCallbacks.set(key, nextCb);
+      if (nextCb !== prevCb) prevCb(null);
+    }
+    // 2. Layout phase visits child 0 first: attaches child 0 (if changed) and runs
+    //    child 0's `onHeightChange` -> `recompute()` BEFORE visiting children 1..3.
+    if (nextCallbacks.get('u1') !== prevCallbacks.get('u1')) {
+      nextCallbacks.get('u1')!(els.get('u1')!);
+    }
+    r2.recompute();
+    // 3. Layout phase visits remaining children and parent (keySignature unchanged,
+    //    so parent's layout effect does NOT run).
+    for (const key of ['u2', 'u3', 'u4']) {
+      if (nextCallbacks.get(key) !== prevCallbacks.get(key)) {
+        nextCallbacks.get(key)!(els.get(key)!);
+      }
+    }
+    flushList(hookState.layoutEffects);
+
+    // Every turn must retain its real height so the 3 sticky pills stack cleanly.
+    const r3 = renderHook(keys, containerRef);
+    expect(r3.heights).toEqual([40, 42, 38, 40]);
+
+    const tops = computeActiveStickyTops([0, 1, 2, 3], new Set([1, 2, 3]), r3.heights);
+    expect(tops.get(1)).toBe(0);
+    expect(tops.get(2)).toBe(50); // 42 + 8
+    expect(tops.get(3)).toBe(96); // 50 + 38 + 8
+  });
+
+  it('preserves live turn refs when history turns prepend in front of them', () => {
+    const containerRef = { current: fakeElement(390, 800) };
+    const liveEl = fakeElement(360, 40);
+
+    const r1 = renderHook(['u_live'], containerRef);
+    const liveCb1 = r1.getHeaderRef('u_live');
+    liveCb1(liveEl);
+    flushList(hookState.layoutEffects);
+
+    // History arrives with two older turns before `u_live`.
+    const keys2 = ['h_u1', 'h_u2', 'u_live'];
+    const r2 = renderHook(keys2, containerRef);
+    expect(r2.getHeaderRef('u_live')).toBe(liveCb1);
+    r2.getHeaderRef('h_u1')(fakeElement(360, 36));
+    r2.getHeaderRef('h_u2')(fakeElement(360, 44));
+    flushList(hookState.layoutEffects);
+
+    const r3 = renderHook(keys2, containerRef);
+    expect(r3.heights).toEqual([36, 44, 40]);
+  });
+
+  it('re-measures via ResizeObserver when a hidden container becomes visible without wiping heights while hidden', () => {
+    let visible = false;
+    const containerRef = {
+      current: {
+        getBoundingClientRect: () => ({
+          width: visible ? 390 : 0,
+          height: visible ? 800 : 0,
+        }),
+      } as unknown as HTMLElement,
+    };
+    const makeHeader = (h: number) =>
+      ({
+        getBoundingClientRect: () => ({
+          width: visible ? 360 : 0,
+          height: visible ? h : 0,
+        }),
+      }) as unknown as HTMLElement;
+
+    const keys = ['u1', 'u2', 'u3'];
+    const r1 = renderHook(keys, containerRef);
+    r1.getHeaderRef('u1')(makeHeader(40));
+    r1.getHeaderRef('u2')(makeHeader(40));
+    r1.getHeaderRef('u3')(makeHeader(40));
+    flushList(hookState.layoutEffects);
+    flushList(hookState.effects);
+
+    // Mounted while hidden (`display: none`): ResizeObserver is attached.
+    expect(resizeObservers).toHaveLength(1);
+    const rHidden = renderHook(keys, containerRef);
+    expect(rHidden.heights).toEqual([]);
+
+    // Tab becomes visible -> ResizeObserver fires -> real heights measured.
+    visible = true;
+    resizeObservers[0]!.cb([], {} as ResizeObserver);
+    const rVisible = renderHook(keys, containerRef);
+    expect(rVisible.heights).toEqual([40, 40, 40]);
+
+    // Switching away to another tab (`display: none`) must not wipe heights back to 0.
+    visible = false;
+    resizeObservers[0]!.cb([], {} as ResizeObserver);
+    const rHiddenAgain = renderHook(keys, containerRef);
+    expect(rHiddenAgain.heights).toEqual([40, 40, 40]);
+  });
+});

@@ -102,28 +102,11 @@ export function Transcript({
   busy?: boolean;
 }): JSX.Element {
   const effectiveBusy = Boolean(busy || state.busy);
-  const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
-  const [scrollTop, setScrollTop] = useState(0);
+  const pinnedRef = useRef(true);
+  const scrollRafRef = useRef<number | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
-
-  // Follow the tail, but stop fighting the user the moment they scroll up.
-  useEffect(() => {
-    if (pinned) {
-      endRef.current?.scrollIntoView({ block: 'end' });
-      const el = scrollRef.current;
-      if (el) setScrollTop(el.scrollTop);
-    }
-  }, [state.items.length, history?.length, pinned]);
-
-  const onScroll = (): void => {
-    const el = scrollRef.current;
-    if (!el) return;
-    setScrollTop(el.scrollTop);
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    setPinned(atBottom);
-  };
 
   const past = history ?? [];
   const historyTurns = useMemo(() => groupIntoTurns(past), [past]);
@@ -145,80 +128,74 @@ export function Transcript({
   }, [allTurns]);
 
   const allKeys = useMemo(() => allTurns.map((t) => t.key), [allTurns]);
-  const { tops, heights, setHeaderRef, turnAnchorsRef, recompute } = useStackedOffsets(allKeys);
+  const { heights, getHeaderRef, headerElementsRef, recompute } = useStackedOffsets(allKeys, scrollRef);
 
-  // Determine which turns are currently sticky/pinned based on scroll position:
-  // Find turns where the header has reached or scrolled past its stacked top offset.
-  // The most recent `STICKY_WINDOW` turns among those that have reached the top are pinned.
-  const stickyTurnIndices = useMemo(() => {
-    const container = scrollRef.current;
-    if (!container || promptTurnIndices.length === 0) {
-      // Default: last STICKY_WINDOW prompt turns if not yet scrolled or before measurement
-      return new Set(promptTurnIndices.slice(-STICKY_WINDOW));
-    }
-    const containerRect = container.getBoundingClientRect();
-    const passed: number[] = [];
-    promptTurnIndices.forEach((turnIdx) => {
-      const anchorEl = turnAnchorsRef.current[turnIdx];
-      if (anchorEl) {
-        const anchorRect = anchorEl.getBoundingClientRect();
-        // The anchor's position relative to the scroll container's top
-        const relTop = anchorRect.top - containerRect.top;
-        // If anchor has scrolled past or reached its stacking top offset
-        if (relTop <= (tops[turnIdx] ?? 0) + TOP_INSET + 2) {
-          passed.push(turnIdx);
-        }
-      }
+  // Fall back to live header geometry on any transient render where state
+  // hasn't caught up yet so sticky pills can never collapse onto `top: 0`.
+  const resolvedHeights = useMemo(() => {
+    return allKeys.map((key, i) => {
+      const measured = heights[i] ?? 0;
+      if (measured > 0) return measured;
+      return headerElementsRef.current.get(key)?.getBoundingClientRect().height ?? 0;
     });
-    // Keep at most the newest STICKY_WINDOW passed turns pinned
-    const active = passed.slice(-STICKY_WINDOW);
-    // If no turns have passed yet (e.g. at the very top of a short transcript),
-    // default to the last STICKY_WINDOW so headers behave correctly
-    if (active.length === 0) {
-      return new Set(promptTurnIndices.slice(-STICKY_WINDOW));
-    }
-    return new Set(active);
-  }, [promptTurnIndices, allTurns, tops, turnAnchorsRef, scrollTop]);
+  }, [allKeys, heights, headerElementsRef]);
 
-  // Compute stacking offsets for the currently active sticky turns
-  const activeStickyTops = useMemo(() => {
-    const map = new Map<number, number>();
-    let sum = 0;
-    promptTurnIndices.forEach((turnIdx) => {
-      if (stickyTurnIndices.has(turnIdx)) {
-        map.set(turnIdx, sum);
-        const h = heights[turnIdx] ?? 0;
-        if (h > 0) sum += h + STICKY_GAP;
-      }
-    });
-    return map;
-  }, [promptTurnIndices, stickyTurnIndices, heights]);
-
-  // Measure which sticky turns are actually docked at the top of the scrollport
-  // (as opposed to still floating down in normal flow) so `.transcript-glass-panel`
-  // wraps only docked pills (up to STICKY_WINDOW) and disappears when none are docked.
-  const [dockState, setDockState] = useState<{ docked: ReadonlySet<number>; panelHeight: number }>({
+  // Unified sticky + docked overlay state updated via rAF on scroll instead of
+  // storing raw `scrollTop` in React state (which previously forced a full
+  // Transcript re-render on every scroll pixel and caused iOS momentum-scroll
+  // desyncs/jumps). `sticky === null` before initial measurement falls back to
+  // the last STICKY_WINDOW turns for SSR / first paint.
+  const [scrollOverlay, setScrollOverlay] = useState<{
+    sticky: ReadonlySet<number> | null;
+    docked: ReadonlySet<number>;
+    panelHeight: number;
+  }>({
+    sticky: null,
     docked: new Set(),
     panelHeight: 0,
   });
 
-  useLayoutEffect(() => {
+  const latestLayoutRef = useRef({
+    allKeys,
+    promptTurnIndices,
+    resolvedHeights,
+  });
+  latestLayoutRef.current = { allKeys, promptTurnIndices, resolvedHeights };
+
+  const syncScrollOverlay = useCallback((): void => {
     const container = scrollRef.current;
+    if (!container) return;
+    const { allKeys: keys, promptTurnIndices: promptIndices, resolvedHeights: curHeights } =
+      latestLayoutRef.current;
+    const containerRect = container.getBoundingClientRect();
+    const relTops = new Map<number, number>();
+    const liveHeights = curHeights.slice();
+
+    for (const turnIdx of promptIndices) {
+      const turnKey = keys[turnIdx];
+      const el = turnKey ? headerElementsRef.current.get(turnKey) : undefined;
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      relTops.set(turnIdx, rect.top - containerRect.top);
+      if ((liveHeights[turnIdx] ?? 0) <= 0 && rect.height > 0) {
+        liveHeights[turnIdx] = rect.height;
+      }
+    }
+
+    const nextSticky = computeStickyTurnIndices(promptIndices, relTops, liveHeights);
+    const nextTops = computeActiveStickyTops(promptIndices, nextSticky, liveHeights);
     const nextDocked = new Set<number>();
     let maxBottom = 0;
 
-    if (container && container.scrollTop > 1 && stickyTurnIndices.size > 0) {
-      const containerRect = container.getBoundingClientRect();
-      for (const turnIdx of promptTurnIndices) {
-        if (!stickyTurnIndices.has(turnIdx)) continue;
-        const el = turnAnchorsRef.current[turnIdx];
-        if (!el) continue;
-        const stickyTop = (activeStickyTops.get(turnIdx) ?? 0) + TOP_INSET;
-        const rect = el.getBoundingClientRect();
-        const relTop = rect.top - containerRect.top;
+    if (container.scrollTop > 1 && nextSticky.size > 0) {
+      for (const turnIdx of promptIndices) {
+        if (!nextSticky.has(turnIdx)) continue;
+        const relTop = relTops.get(turnIdx);
+        if (relTop === undefined) continue;
+        const stickyTop = (nextTops.get(turnIdx) ?? 0) + TOP_INSET;
         if (relTop <= stickyTop + 2) {
           nextDocked.add(turnIdx);
-          const measuredHeight = heights[turnIdx] || rect.height;
+          const measuredHeight = liveHeights[turnIdx] ?? 0;
           const bottom = stickyTop + measuredHeight;
           if (bottom > maxBottom) maxBottom = bottom;
         }
@@ -226,21 +203,79 @@ export function Transcript({
     }
 
     const nextHeight = maxBottom > 0 ? Math.round(maxBottom + PANEL_BOTTOM_PAD) : 0;
-    setDockState((prev) => {
+    setScrollOverlay((prev) => {
       if (
         prev.panelHeight === nextHeight &&
-        prev.docked.size === nextDocked.size &&
-        Array.from(prev.docked).every((idx) => nextDocked.has(idx))
+        prev.sticky !== null &&
+        setsEqual(prev.sticky, nextSticky) &&
+        setsEqual(prev.docked, nextDocked)
       ) {
         return prev;
       }
-      return { docked: nextDocked, panelHeight: nextHeight };
+      return { sticky: nextSticky, docked: nextDocked, panelHeight: nextHeight };
     });
-  }, [promptTurnIndices, stickyTurnIndices, activeStickyTops, heights, turnAnchorsRef, scrollTop]);
+  }, [headerElementsRef]);
+
+  const stickyTurnIndices = useMemo(
+    () => scrollOverlay.sticky ?? new Set(promptTurnIndices.slice(-STICKY_WINDOW)),
+    [scrollOverlay.sticky, promptTurnIndices],
+  );
+
+  // Compute stacking offsets for the currently active sticky turns
+  const activeStickyTops = useMemo(
+    () => computeActiveStickyTops(promptTurnIndices, stickyTurnIndices, resolvedHeights),
+    [promptTurnIndices, stickyTurnIndices, resolvedHeights],
+  );
+
+  const stickySignature = useMemo(() => Array.from(stickyTurnIndices).join(','), [stickyTurnIndices]);
+
+  // Re-sync after commits that change turns, header heights, or the sticky set
+  // (e.g. once newly pinned pills receive their updated `top`, dock state
+  // settles synchronously before paint with zero flicker).
+  useLayoutEffect(() => {
+    syncScrollOverlay();
+  }, [allKeys, promptTurnIndices, resolvedHeights, stickySignature, syncScrollOverlay]);
+
+  // Follow the tail when new items/history arrive, without hijacking manual
+  // scrolls near the bottom (never depend on `pinned`, and set `scrollTop`
+  // directly instead of `scrollIntoView` which also scrolls outer iOS viewports).
+  useEffect(() => {
+    if (!pinnedRef.current) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    syncScrollOverlay();
+  }, [state.items.length, history?.length, syncScrollOverlay]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  const onScroll = (): void => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    pinnedRef.current = atBottom;
+    setPinned((prev) => (prev === atBottom ? prev : atBottom));
+    if (typeof requestAnimationFrame === 'function') {
+      if (scrollRafRef.current === null) {
+        scrollRafRef.current = requestAnimationFrame(() => {
+          scrollRafRef.current = null;
+          syncScrollOverlay();
+        });
+      }
+    } else {
+      syncScrollOverlay();
+    }
+  };
 
   const panelStyle = useMemo<CSSProperties>(
-    () => ({ '--prompt-dock-height': `${dockState.panelHeight}px` }) as CSSProperties,
-    [dockState.panelHeight],
+    () => ({ '--prompt-dock-height': `${scrollOverlay.panelHeight}px` }) as CSSProperties,
+    [scrollOverlay.panelHeight],
   );
 
   return (
@@ -252,7 +287,7 @@ export function Transcript({
       aria-label="Conversation transcript"
     >
       <div
-        className={`transcript-glass-panel${dockState.panelHeight > 0 ? ' visible' : ''}`}
+        className={`transcript-glass-panel${scrollOverlay.panelHeight > 0 ? ' visible' : ''}`}
         style={panelStyle}
         aria-hidden="true"
       />
@@ -279,15 +314,16 @@ export function Transcript({
 
       {historyTurns.map((turn, i) => {
         const turnIdx = i;
+        const turnKey = `h_${turn.key}`;
         const sticky = stickyTurnIndices.has(turnIdx);
         return (
           <TurnPanel
-            key={`h_${turn.key}`}
+            key={turnKey}
             turn={turn}
             sticky={sticky}
-            docked={dockState.docked.has(turnIdx)}
+            docked={scrollOverlay.docked.has(turnIdx)}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
-            setHeaderRef={setHeaderRef(turnIdx)}
+            setHeaderRef={getHeaderRef(turnKey)}
             onHeightChange={recompute}
             onSelectPrompt={onSelectPrompt}
             onUndoTurn={onUndoTurn}
@@ -313,15 +349,16 @@ export function Transcript({
 
       {liveTurns.map((turn, i) => {
         const turnIdx = historyTurns.length + i;
+        const turnKey = turn.key;
         const sticky = stickyTurnIndices.has(turnIdx);
         return (
           <TurnPanel
-            key={turn.key}
+            key={turnKey}
             turn={turn}
             sticky={sticky}
-            docked={dockState.docked.has(turnIdx)}
+            docked={scrollOverlay.docked.has(turnIdx)}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
-            setHeaderRef={setHeaderRef(turnIdx)}
+            setHeaderRef={getHeaderRef(turnKey)}
             onHeightChange={recompute}
             onSelectPrompt={onSelectPrompt}
             onUndoTurn={onUndoTurn}
@@ -340,7 +377,6 @@ export function Transcript({
         );
       })}
       {state.busy && <Working />}
-      <div ref={endRef} />
       <div className="transcript-floating-actions">
         {allTurns.length > 0 && (
           <button
@@ -367,8 +403,10 @@ export function Transcript({
             type="button"
             className="jump-latest"
             onClick={() => {
+              pinnedRef.current = true;
               setPinned(true);
-              endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+              const el = scrollRef.current;
+              if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
             }}
           >
             ↓ Latest
@@ -379,57 +417,174 @@ export function Transcript({
   );
 }
 
+function setsEqual(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
+}
+
+function arraysEqual(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Choose up to `stickyWindow` most-recent prompt turns whose headers have
+ * reached or scrolled past the top stacking zone.
+ *
+ * Uses the cumulative height of only the active sliding window (`stickyWindow`
+ * pills), never the cumulative height of all historical turns — on long
+ * conversations the latter grows past the viewport height and falsely treats
+ * turns near the bottom as "passed", evicting the turns actually docked at top.
+ */
+export function computeStickyTurnIndices(
+  promptTurnIndices: readonly number[],
+  relTops: ReadonlyMap<number, number>,
+  heights: readonly number[],
+  stickyWindow = STICKY_WINDOW,
+  stickyGap = STICKY_GAP,
+  topInset = TOP_INSET,
+): Set<number> {
+  if (promptTurnIndices.length === 0) return new Set();
+  if (relTops.size === 0) {
+    return new Set(promptTurnIndices.slice(-stickyWindow));
+  }
+
+  const passed: number[] = [];
+  for (const turnIdx of promptTurnIndices) {
+    const relTop = relTops.get(turnIdx);
+    if (relTop === undefined) continue;
+    const windowAbove = passed.slice(-stickyWindow);
+    let stackOffset = 0;
+    for (const prevIdx of windowAbove) {
+      const h = heights[prevIdx] ?? 0;
+      if (h > 0) stackOffset += h + stickyGap;
+    }
+    if (relTop <= stackOffset + topInset + 2) {
+      passed.push(turnIdx);
+    }
+  }
+
+  // Only return the passed turns (up to stickyWindow). Returning the trailing
+  // turns when `passed` is empty (e.g. at scrollTop <= 0 or during iOS top
+  // rubber-band bounce) would needlessly flip the bottom turns to `.pinned`.
+  return new Set(passed.slice(-stickyWindow));
+}
+
 /**
  * Cumulative `top` offset for each currently-pinned header, so header N
  * stacks directly below header N-1 rather than both sticking to `top: 0`
- * and overlapping. Plain `getBoundingClientRect` measurement of the actual
- * rendered header, not a guessed constant — a prompt's height depends on how
- * many lines it wraps to or whether it is expanded.
+ * and overlapping.
  */
-function useStackedOffsets(keys: string[]): {
-  tops: number[];
+export function computeActiveStickyTops(
+  promptTurnIndices: readonly number[],
+  stickyTurnIndices: ReadonlySet<number>,
+  heights: readonly number[],
+  stickyGap = STICKY_GAP,
+): Map<number, number> {
+  const map = new Map<number, number>();
+  let sum = 0;
+  for (const turnIdx of promptTurnIndices) {
+    if (stickyTurnIndices.has(turnIdx)) {
+      map.set(turnIdx, sum);
+      const h = heights[turnIdx] ?? 0;
+      if (h > 0) sum += h + stickyGap;
+    }
+  }
+  return map;
+}
+
+/**
+ * Measure each turn header's rendered height keyed by stable turn key so
+ * pinned headers stack cleanly without overlapping.
+ *
+ * Per-key ref callbacks are cached so React never detaches and nulls out
+ * sibling header refs during unrelated re-renders — previously an inline
+ * `(el) => { refs.current[i] = el }` per render caused React's mutation phase
+ * to wipe every header ref to `null`, so an earlier TurnPanel's `useLayoutEffect`
+ * (`onHeightChange` after `isOverflowing` flipped) called `recompute()` before
+ * later siblings re-attached, locking their heights to 0 and collapsing all
+ * three sticky pills onto the same `top`.
+ */
+export function useStackedOffsets(
+  keys: readonly string[],
+  containerRef?: React.RefObject<HTMLElement | null>,
+): {
   heights: number[];
-  setHeaderRef: (position: number) => (el: HTMLDivElement | null) => void;
-  turnAnchorsRef: React.MutableRefObject<(HTMLDivElement | null)[]>;
+  getHeaderRef: (turnKey: string) => (el: HTMLElement | null) => void;
+  headerElementsRef: React.MutableRefObject<Map<string, HTMLElement>>;
   recompute: () => void;
 } {
-  const refs = useRef<(HTMLDivElement | null)[]>([]);
-  const [tops, setTops] = useState<number[]>([]);
+  const elementsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const callbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+  const keysRef = useRef<readonly string[]>(keys);
+  keysRef.current = keys;
+
   const [heights, setHeights] = useState<number[]>([]);
 
-  // Stable across renders (reads refs.current fresh each call) so passing
-  // it as a prop never trips a consumer's own effect dependency array —
+  // Stable across renders (reads keysRef and elementsRef fresh each call) so
+  // passing it as a prop never trips a consumer's own effect dependency array —
   // a fresh closure here every render turned TurnPanel's onHeightChange
   // effect into an infinite recompute -> setState -> re-render loop.
   const recompute = useCallback((): void => {
-    const nextTops: number[] = [];
-    const nextHeights: number[] = [];
-    let sum = 0;
-    for (const el of refs.current) {
-      nextTops.push(sum);
-      const height = el?.getBoundingClientRect().height ?? 0;
-      nextHeights.push(height);
-      if (height > 0) sum += height + STICKY_GAP;
+    const container = containerRef?.current;
+    if (container) {
+      const rect = container.getBoundingClientRect();
+      // Skip measuring while hidden (e.g. `display: none` in an inactive
+      // DesktopShell tab) so existing measurements are not wiped to 0;
+      // ResizeObserver re-measures as soon as the container becomes visible.
+      if (rect.width === 0 && rect.height === 0) return;
     }
-    setTops(nextTops);
-    setHeights(nextHeights);
-  }, []);
+    const nextHeights = keysRef.current.map(
+      (key) => elementsRef.current.get(key)?.getBoundingClientRect().height ?? 0,
+    );
+    setHeights((prev) => (arraysEqual(prev, nextHeights) ? prev : nextHeights));
+  }, [containerRef]);
 
   const keySignature = keys.join('|');
   useLayoutEffect(() => {
+    const liveKeys = new Set(keysRef.current);
+    for (const key of callbacksRef.current.keys()) {
+      if (!liveKeys.has(key)) callbacksRef.current.delete(key);
+    }
     recompute();
-  }, [keySignature]);
+  }, [keySignature, recompute]);
 
   useEffect(() => {
     window.addEventListener('resize', recompute);
-    return () => window.removeEventListener('resize', recompute);
+    let observer: ResizeObserver | null = null;
+    const container = containerRef?.current;
+    if (container && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => recompute());
+      observer.observe(container);
+    }
+    return () => {
+      window.removeEventListener('resize', recompute);
+      observer?.disconnect();
+    };
+  }, [containerRef, recompute]);
+
+  const getHeaderRef = useCallback((turnKey: string) => {
+    let cb = callbacksRef.current.get(turnKey);
+    if (!cb) {
+      cb = (el: HTMLElement | null) => {
+        if (el) {
+          elementsRef.current.set(turnKey, el);
+        } else {
+          elementsRef.current.delete(turnKey);
+        }
+      };
+      callbacksRef.current.set(turnKey, cb);
+    }
+    return cb;
   }, []);
 
-  const setHeaderRef = (position: number) => (el: HTMLDivElement | null) => {
-    refs.current[position] = el;
-  };
-
-  return { tops, heights, setHeaderRef, turnAnchorsRef: refs, recompute };
+  return { heights, getHeaderRef, headerElementsRef: elementsRef, recompute };
 }
 
 export function promptHasHiddenContent(
@@ -492,7 +647,7 @@ function TurnPanel({
   sticky: boolean;
   docked: boolean;
   top: number | undefined;
-  setHeaderRef: ((el: HTMLDivElement | null) => void) | undefined;
+  setHeaderRef: ((el: HTMLElement | null) => void) | undefined;
   onHeightChange?: () => void;
   onSelectPrompt?: (prompt: string) => void;
   onUndoTurn?: (turnId: string) => void;
@@ -560,7 +715,12 @@ function TurnPanel({
     return () => observer.disconnect();
   }, [measureOverflow, hasPrompt, expanded, hasHiddenContent]);
 
+  const mountedRef = useRef(false);
   useLayoutEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
     onHeightChange?.();
   }, [expanded, canExpand, onHeightChange]);
 

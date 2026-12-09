@@ -2711,7 +2711,7 @@ input[type='number']::-webkit-outer-spin-button {
   .promptbar-tools-left {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     flex: 0 1 auto;
     min-width: 0;
     order: 1;
@@ -2720,34 +2720,57 @@ input[type='number']::-webkit-outer-spin-button {
   .promptbar-tools-right {
     display: flex;
     align-items: center;
-    gap: 6px;
-    flex: 0 0 auto;
+    gap: 4px;
+    flex: 0 1 auto;
+    min-width: 0;
     margin-left: auto;
     order: 2;
   }
 
   .promptbar .model-chip {
-    max-width: 85px;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 104px;
     padding: 4px 6px;
     font-size: 11.5px;
     margin-bottom: 0;
     align-self: center;
   }
 
+  /* AgentPane already shows `Mode: <label> ▾` in the top `.agent-strip`;
+     hiding the duplicate bottom chip on mobile keeps voice and history
+     buttons unobstructed. */
   .promptbar .mode-chip {
-    max-width: 82px;
-    padding: 4px 6px;
-    font-size: 11.5px;
+    display: none;
+  }
+
+  /* Icon-only thinking toggle on narrow viewports so the right cluster
+     stays compact without squeezing the left input controls. */
+  .promptbar .thinking-chip {
+    width: 30px;
+    height: 30px;
+    max-width: none;
+    justify-content: center;
+    padding: 0;
+    border-radius: 50%;
     margin-bottom: 0;
     align-self: center;
   }
 
-  .promptbar .thinking-chip {
-    max-width: 80px;
-    padding: 4px 6px;
-    font-size: 11.5px;
-    margin-bottom: 0;
-    align-self: center;
+  .promptbar .thinking-chip span {
+    display: none;
+  }
+
+  .promptbar .thinking-chip.on {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+
+  /* On mobile touchscreens, mic selection stays reachable via long-press on
+     the mic/live-listen buttons; dropping the tiny chevron frees space and
+     avoids accidental mis-taps next to live-listen. */
+  .promptbar .mic-select-btn {
+    display: none;
   }
 
   .promptbar .attach-btn {
@@ -2763,6 +2786,12 @@ input[type='number']::-webkit-outer-spin-button {
   .promptbar .history-btn,
   .promptbar .live-listen-indicator {
     align-self: center;
+  }
+
+  .promptbar .live-listen-indicator {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
   }
 
   .history-picker-search {
@@ -3345,6 +3374,9 @@ input[type='number']::-webkit-outer-spin-button {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* Prevent browser scroll-anchoring from jumping `scrollTop` on iOS/mobile
+     when sticky headers toggle or `.transcript-glass-panel` resizes at top. */
+  overflow-anchor: none;
   /* Explicit stacking context so pinned prompt pills (z-index: 10) always
      paint above every reply element inside `.transcript` (including positioned
      code blocks and tool cards) without colliding with page-level modals or
@@ -3415,7 +3447,7 @@ input[type='number']::-webkit-outer-spin-button {
   border-radius: 10px;
   background: color-mix(in srgb, var(--accent) 6%, var(--bg));
   padding: 8px 10px;
-  margin: 10px calc(12px + var(--safe-right)) 0 calc(12px + var(--safe-left));
+  margin: 10px calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left));
 }
 
 /* The small indent for "all agent reply" content — everything a turn
@@ -3441,9 +3473,9 @@ input[type='number']::-webkit-outer-spin-button {
  * `.transcript-glass-panel` so the unified back panel's frosted blur shines
  * cleanly through both the panel and the pill with zero nested backdrop-filter.
  *
- * `margin-top` goes to zero because Transcript.tsx bakes `TOP_INSET` and
- * `STICKY_GAP` into each header's inline `top`; `margin-bottom` gives real
- * breathing room before the reply text without affecting stacking math.
+ * Vertical margins stay identical to unpinned `.turn-header` so toggling
+ * `.pinned` during scroll causes zero layout shift; `margin-top` does not
+ * affect a `position: sticky` element's stuck `top` offset.
  *
  * `z-index: 10` (scoped inside `.transcript`'s own `z-index: 0` stacking
  * context) ensures every pinned pill paints above all `.turn-body` content
@@ -3451,8 +3483,6 @@ input[type='number']::-webkit-outer-spin-button {
  */
 .turn-header.pinned {
   position: sticky;
-  margin-top: 0;
-  margin-bottom: 16px;
   z-index: 10;
 }
 
@@ -19589,23 +19619,53 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .vault-chat-panel .promptbar-tools-left {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex: 0 1 auto;
-  min-width: 0;
+  gap: 4px;
+  flex: 0 0 auto;
   order: 1;
 }
 
 .vault-chat-panel .promptbar-tools-right {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
   margin-left: auto;
   order: 2;
 }
 
+.vault-chat-panel .promptbar .model-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 104px;
+}
+
+/* Vault chat embeds AgentPane (which already shows Mode in `.agent-strip`),
+   so hide the duplicate bottom chip and compact Thinking to an icon to avoid
+   overlapping the voice/history cluster in narrow docked side panels. */
+.vault-chat-panel .promptbar .mode-chip {
+  display: none;
+}
+
+.vault-chat-panel .promptbar .thinking-chip {
+  width: 30px;
+  height: 30px;
+  max-width: none;
+  justify-content: center;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.vault-chat-panel .promptbar .thinking-chip span {
+  display: none;
+}
+
+.vault-chat-panel .promptbar .thinking-chip.on {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
 .vault-chat-panel .promptbar .model-chip,
-.vault-chat-panel .promptbar .mode-chip,
 .vault-chat-panel .promptbar .thinking-chip,
 .vault-chat-panel .promptbar .attach-btn,
 .vault-chat-panel .promptbar .mic-control-group,
