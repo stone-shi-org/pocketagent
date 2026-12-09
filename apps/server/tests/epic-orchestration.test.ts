@@ -2174,6 +2174,11 @@ describe('PA-200 epic orchestration end-to-end', () => {
     let workerBypassObserved = false;
     let reviewerBypassObserved = true;
     const workerSessions = new Map<string, string>();
+    let releaseRework: (() => void) | null = null;
+    let reworkStartedResolve: (() => void) | null = null;
+    const reworkStarted = new Promise<void>((r) => {
+      reworkStartedResolve = r;
+    });
     let releaseReviewer: (() => void) | null = null;
     let reviewerStartedResolve: (() => void) | null = null;
     const reviewerStarted = new Promise<void>((r) => {
@@ -2208,11 +2213,28 @@ describe('PA-200 epic orchestration end-to-end', () => {
             commitFile(cwd, 'p812.ts', 'export const b = 2;\n', '[PA-812] impl'),
         };
       }
+      if (prompt.includes('Rework PA-811')) {
+        // Hold the rework turn active until after the second `send_instruction`
+        // in the same tool batch has been evaluated; with `mode: 'complete'`,
+        // the mock turn can finish while `PlannerChatService` persists the first
+        // tool result, transitioning `epic.state` back to `'running'` before
+        // call #2 runs.
+        releaseRework = () =>
+          record.release({
+            isError: false,
+            text: 'Rework done.',
+          });
+        reworkStartedResolve?.();
+        return {
+          mode: 'hang',
+          text: 'Reworking PA-811...',
+          onPrompt: (cwd) =>
+            commitFile(cwd, 'p811-fix.ts', 'export const a2 = 2;\n', '[PA-811] rework'),
+        };
+      }
       return {
         mode: 'complete',
         text: 'Rework done.',
-        onPrompt: (cwd) =>
-          commitFile(cwd, 'p811-fix.ts', 'export const a2 = 2;\n', '[PA-811] rework'),
       };
     };
 
@@ -2276,6 +2298,8 @@ describe('PA-200 epic orchestration end-to-end', () => {
           case 7: {
             const toolMsgs = req.messages.filter((m) => m.role === 'tool').slice(-2);
             secondBatchSendReply = String(toolMsgs[1]?.content ?? '');
+            await reworkStarted;
+            releaseRework?.();
             return textReply('Waiting on PA-811 rework.');
           }
           case 8:
