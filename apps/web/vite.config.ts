@@ -24,11 +24,15 @@ function excalidrawAssetsPlugin(): Plugin {
 
   let rootDir = process.cwd();
   let outDir = 'dist';
+  let isBuild = false;
   return {
     name: 'pocketagent-excalidraw-assets',
     configResolved(cfg) {
       rootDir = cfg.root;
       outDir = cfg.build.outDir;
+      // Vitest runs plugins in serve/test mode with a placeholder outDir
+      // (`dummy-non-existing-folder`); only copy bundle assets during real builds.
+      isBuild = cfg.command === 'build' && cfg.mode !== 'test' && !process.env.VITEST;
     },
     configureServer(server) {
       if (!fontsSrcDir) return;
@@ -57,7 +61,7 @@ function excalidrawAssetsPlugin(): Plugin {
       });
     },
     closeBundle() {
-      if (!fontsSrcDir) return;
+      if (!isBuild || !fontsSrcDir) return;
       const destDir = path.resolve(rootDir, outDir, 'excalidraw-assets', 'fonts');
       fs.mkdirSync(destDir, { recursive: true });
       fs.cpSync(fontsSrcDir, destDir, { recursive: true, force: true });
