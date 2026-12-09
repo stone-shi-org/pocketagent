@@ -4,6 +4,7 @@ import type { PlannerModel, PlannerProvider } from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
 import {
   AutocompleteModelSection,
+  autocompleteModeSummary,
   autocompleteModelDisclosure,
   computeModelSuggestions,
   ModelLabelEditor,
@@ -327,6 +328,127 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     ).toBe(95);
     expect(resolveAutocompleteModelLatencyMs('mod-qwen', 180, {})).toBe(180);
     expect(resolveAutocompleteModelLatencyMs(null, 180, {})).toBeNull();
+  });
+
+  it('PA-245: renders Request type selector, effective-mode reason, non-reasoning tip, and OmniRoute route guidance', () => {
+    const omniProvider: PlannerProvider = {
+      ...sampleProvider,
+      id: 'prov-omni',
+      label: 'OmniRoute',
+      kind: 'openai-compatible',
+      baseUrl: 'https://omniroute.local/v1',
+    };
+    const omniModel: PlannerModel = {
+      ...sampleModel,
+      id: 'mod-ds',
+      providerId: 'prov-omni',
+      modelId: 'ds/deepseek-flash-none',
+      label: 'DeepSeek Flash (none)',
+    };
+
+    // Disabled state: Request type selector is rendered next to the picker and disabled; no status line
+    const disabledHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId={null}
+        requestType="auto"
+        effectiveMode={null}
+        detectionReason={null}
+        latencyMs={null}
+        models={[omniModel]}
+        providers={[omniProvider]}
+        disabled={false}
+        onChange={vi.fn()}
+        onChangeRequestType={vi.fn()}
+      />,
+    );
+    expect(disabledHtml).toContain('id="planner-autocomplete-request-type"');
+    expect(disabledHtml).toContain('>Auto<');
+    expect(disabledHtml).toContain('>Plain completion<');
+    expect(disabledHtml).toContain('>Chat<');
+    expect(disabledHtml).toContain('ds/deepseek-flash-none');
+    expect(disabledHtml).toContain('agy/');
+    expect(disabledHtml).toContain('antigravity/');
+    expect(disabledHtml).toContain('cc/');
+    expect(disabledHtml).toContain('claude/');
+    expect(disabledHtml).toContain('gweb/');
+    expect(disabledHtml).not.toContain('autocomplete-mode-status');
+
+    // Configured with Auto -> Chat (rewritten_to_chat)
+    const omniAutoHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId="mod-ds"
+        requestType="auto"
+        effectiveMode="chat"
+        detectionReason="rewritten_to_chat"
+        latencyMs={245}
+        models={[omniModel]}
+        providers={[omniProvider]}
+        disabled={false}
+        onChange={vi.fn()}
+        onChangeRequestType={vi.fn()}
+      />,
+    );
+    expect(omniAutoHtml).toContain('autocomplete-mode-status');
+    expect(omniAutoHtml).toContain('Using: Chat. This endpoint converts plain completions to chat.');
+
+    // Pure helper checks for every detection reason and manual mode
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: 'mod-ds',
+        requestType: 'auto',
+        effectiveMode: 'chat',
+        detectionReason: 'unsupported_endpoint',
+      }),
+    ).toBe('Using: Chat. This endpoint does not support plain completions.');
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: 'mod-ds',
+        requestType: 'auto',
+        effectiveMode: 'chat',
+        detectionReason: 'assistant_reply',
+      }),
+    ).toBe('Using: Chat. This endpoint converts plain completions to chat.');
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: 'mod-ds',
+        requestType: 'auto',
+        effectiveMode: 'completions',
+        detectionReason: 'probe_plain',
+      }),
+    ).toBe('Using: Plain completion. This endpoint supports direct text completions.');
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: 'mod-ds',
+        requestType: 'completions',
+        effectiveMode: 'completions',
+        detectionReason: 'manual',
+      }),
+    ).toBe('Using: Plain completion. Selected manually (no fallback to chat).');
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: 'mod-ds',
+        requestType: 'chat',
+        effectiveMode: 'chat',
+        detectionReason: 'manual',
+      }),
+    ).toBe('Using: Chat. Selected manually.');
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: 'mod-ds',
+        requestType: 'auto',
+        effectiveMode: null,
+        detectionReason: null,
+        probing: true,
+      }),
+    ).toBe('Detecting request type…');
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: null,
+        requestType: 'auto',
+        effectiveMode: null,
+        detectionReason: null,
+      }),
+    ).toBeNull();
   });
 });
 
