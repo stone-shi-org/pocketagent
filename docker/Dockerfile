@@ -48,8 +48,8 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 ENV PNPM_HOME=/pnpm
 ENV CI=true
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         build-essential \
         ca-certificates \
         python3 \
@@ -132,24 +132,31 @@ COPY --from=deps /usr/local /usr/local
 #                    dropped). Debian/Ubuntu ship fd as `fdfind`; the tools
 #                    resolve either name, and the `fd` link is for humans and
 #                    agents typing it in a shell.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        autojump \
-        ca-certificates \
-        curl \
-        fd-find \
-        git \
-        gosu \
-        less \
-        locales \
-        openssh-client \
-        procps \
-        ripgrep \
-        sudo \
-        tini \
-        tmux \
-        wget \
-        zsh \
+# Configure APT retries for transient network errors, and install the
+# consistent-mirror wrapper so `apt-get update` and `apt-get install` cannot
+# disagree across asynchronously synced Ubuntu round-robin mirrors (PA-PD-222).
+COPY --chown=root:root docker/apt-consistent.sh /usr/local/libexec/pa-apt-consistent
+RUN printf 'Acquire::Retries "3";\n' > /etc/apt/apt.conf.d/80-retries \
+    && chmod 0755 /usr/local/libexec/pa-apt-consistent \
+    && /usr/local/libexec/pa-apt-consistent sh -c ' \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            autojump \
+            ca-certificates \
+            curl \
+            fd-find \
+            git \
+            gosu \
+            less \
+            locales \
+            openssh-client \
+            procps \
+            ripgrep \
+            sudo \
+            tini \
+            tmux \
+            wget \
+            zsh' \
     && locale-gen en_US.UTF-8 \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf "$(command -v fdfind)" /usr/local/bin/fd \
@@ -323,18 +330,19 @@ FROM runtime AS claude
 #   dnsutils                   `dig`, `nslookup`
 #   netcat-openbsd             `nc` port checks
 #   vim                        editing files from `docker exec`
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
-        dnsutils \
-        iproute2 \
-        iputils-ping \
-        net-tools \
-        netcat-openbsd \
-        python3 \
-        sqlite3 \
-        traceroute \
-        vim \
+RUN /usr/local/libexec/pa-apt-consistent sh -c ' \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            build-essential \
+            dnsutils \
+            iproute2 \
+            iputils-ping \
+            net-tools \
+            netcat-openbsd \
+            python3 \
+            sqlite3 \
+            traceroute \
+            vim' \
     && rm -rf /var/lib/apt/lists/*
 
 # Docker *client* only (`docker build`, `docker buildx`). It has no daemon: it
@@ -486,7 +494,7 @@ RUN test -n "${PLAYWRIGHT_CLI_VERSION}" \
         "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
     && PWCORE=/usr/local/lib/node_modules/@playwright/cli/node_modules/playwright-core \
     && test -f "$PWCORE/cli.js" \
-    && HOME=/root node "$PWCORE/cli.js" install --with-deps --no-shell chromium \
+    && /usr/local/libexec/pa-apt-consistent env HOME=/root node "$PWCORE/cli.js" install --with-deps --no-shell chromium \
     && rm -rf /var/lib/apt/lists/* /root/.npm /root/.cache \
     && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" \
     && test -x /usr/local/bin/playwright-cli \
@@ -512,11 +520,12 @@ RUN test -n "${PLAYWRIGHT_CLI_VERSION}" \
 # `read_file` refuses a PDF as binary, so without it an agent had no way to a
 # PDF's text at all (prod chat b5defce8). The base prompt names it only when
 # it resolves on PATH.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        libreoffice-calc \
-        poppler-utils \
-        python3-openpyxl \
+RUN /usr/local/libexec/pa-apt-consistent sh -c ' \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            libreoffice-calc \
+            poppler-utils \
+            python3-openpyxl' \
     && rm -rf /var/lib/apt/lists/* \
     && lo_probe="$(mktemp -d)" && chmod 0777 "$lo_probe" \
     && gosu pocketagent env HOME="$lo_probe" soffice "-env:UserInstallation=file://$lo_probe/profile" --headless --version | grep -qi "libreoffice" \
@@ -551,8 +560,8 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 ENV PNPM_HOME=/pnpm
 ENV CI=true
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         build-essential \
         ca-certificates \
         python3 \
@@ -592,8 +601,8 @@ RUN mkdir -p packages/node-kit/node_modules
 # browser talks to, so it serves the same bundle the backend would have.
 FROM ${NODE_IMAGE} AS hub-runtime
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         ca-certificates \
         tini \
     && rm -rf /var/lib/apt/lists/*
