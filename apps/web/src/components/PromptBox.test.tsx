@@ -5,6 +5,7 @@ import {
   filterSlashCommands,
   formatElapsed,
   isTerminalOnlySlashCommand,
+  shouldSubmitOnEnter,
   slashCommandPickText,
   slashCommandSourceLabel,
   slashCommandUnavailableReason,
@@ -1325,6 +1326,65 @@ describe('PromptBox slash command picker rendering (PA-230)', () => {
         globalThis.sessionStorage = originalStorage;
       } else {
         delete (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      }
+    }
+  });
+});
+
+describe('PromptBox mobile multi-line Enter handling', () => {
+  it('submits on plain Enter for fine pointers and keeps Shift+Enter as newline', () => {
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: false }, false)).toBe(true);
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: true }, false)).toBe(false);
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: false, metaKey: true }, false)).toBe(true);
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: false, ctrlKey: true }, false)).toBe(true);
+    expect(shouldSubmitOnEnter({ key: 'a', shiftKey: false }, false)).toBe(false);
+  });
+
+  it('keeps plain Enter as a newline on coarse pointers and allows Cmd/Ctrl+Enter to send', () => {
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: false }, true)).toBe(false);
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: true }, true)).toBe(false);
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: false, metaKey: true }, true)).toBe(true);
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: false, ctrlKey: true }, true)).toBe(true);
+    expect(shouldSubmitOnEnter({ key: 'Enter', shiftKey: true, metaKey: true }, true)).toBe(false);
+    expect(shouldSubmitOnEnter({ key: 'a', shiftKey: false }, true)).toBe(false);
+  });
+
+  it('sets enterKeyHint="enter" on coarse pointers and "send" on fine pointers', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+
+    const fineHtml = renderToStaticMarkup(
+      <PromptBox sessionId="sess-fine-enter" onSend={() => true} disabled={false} />,
+    );
+    expect(fineHtml).toContain('enterKeyHint="send"');
+
+    const originalWindow = (globalThis as unknown as { window?: unknown }).window;
+    Object.defineProperty(globalThis, 'window', {
+      value: {
+        matchMedia: (query: string) => ({
+          matches: query === '(pointer: coarse)',
+          media: query,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }),
+      },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const coarseHtml = renderToStaticMarkup(
+        <PromptBox sessionId="sess-coarse-enter" onSend={() => true} disabled={false} />,
+      );
+      expect(coarseHtml).toContain('enterKeyHint="enter"');
+    } finally {
+      if (originalWindow !== undefined) {
+        Object.defineProperty(globalThis, 'window', {
+          value: originalWindow,
+          configurable: true,
+          writable: true,
+        });
+      } else {
+        delete (globalThis as unknown as { window?: unknown }).window;
       }
     }
   });

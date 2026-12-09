@@ -42,6 +42,7 @@ import { MicButton, type MicButtonHandle } from './MicButton.js';
 import { useAudioInputDevices } from '../audio/devices.js';
 import { MicPicker } from './MicPicker.js';
 import { appendPromptHistory, getPromptHistory } from '../agent/prompt-history.js';
+import { useMediaQuery } from '../hooks/useMediaQuery.js';
 
 
 const WAVE_BAR_PROFILES = [
@@ -534,6 +535,26 @@ export function filterWorkspaceFiles(
 }
 
 /**
+ * Whether an `Enter` keydown in the prompt textarea should submit instead of
+ * inserting a newline.
+ *
+ * Desktop/fine-pointer browsers follow the usual chat convention (`Enter`
+ * sends, `Shift+Enter` inserts a newline). Touch devices (`pointer: coarse`,
+ * e.g. iPhone/iPad software keyboards) have no modifier `Shift+Enter`, so plain
+ * `Enter` inserts a newline and the user taps Send (or uses `Cmd/Ctrl+Enter`
+ * when a hardware keyboard is attached).
+ */
+export function shouldSubmitOnEnter(
+  event: { key: string; shiftKey: boolean; metaKey?: boolean; ctrlKey?: boolean },
+  coarsePointer: boolean,
+): boolean {
+  if (event.key !== 'Enter') return false;
+  if (event.shiftKey) return false;
+  if (coarsePointer) return Boolean(event.metaKey || event.ctrlKey);
+  return true;
+}
+
+/**
  * A plain textarea that composes a prompt and sends it followed by Enter.
  *
  * Composing a paragraph directly in xterm on a phone is miserable: no
@@ -735,6 +756,7 @@ export function PromptBox({
   }, [isVoiceRecording]);
 
   const [selected, setSelected] = useState(0);
+  const coarsePointer = useMediaQuery('(pointer: coarse)');
   // One entry per currently-rendered picker row, so the active one can be
   // scrolled into view on arrow-key navigation — `.slash-picker` scrolls
   // (`max-height` + `overflow-y: auto`) but the browser has no reason to
@@ -1278,9 +1300,11 @@ export function PromptBox({
     // it needs to work regardless of focus, not just while the textarea has
     // it, so it isn't duplicated here.
 
-    // Enter sends; Shift+Enter is a newline — matches ComposerPage's convention
-    // for the first-prompt composer, and the usual chat-app default.
-    if (event.key === 'Enter' && !event.shiftKey) {
+    // Desktop (`pointer: fine`): Enter sends; Shift+Enter is a newline — matches
+    // the usual chat-app default. Touch (`pointer: coarse`): Enter inserts a
+    // newline since soft keyboards have no modifier Shift+Enter; Send button or
+    // Cmd/Ctrl+Enter sends.
+    if (shouldSubmitOnEnter(event, coarsePointer)) {
       event.preventDefault();
       send();
     }
@@ -1545,7 +1569,7 @@ export function PromptBox({
             placeholder="Type a prompt…"
             rows={1}
             aria-label="Prompt"
-            enterKeyHint="enter"
+            enterKeyHint={coarsePointer ? 'enter' : 'send'}
           />
         </div>
       )}
