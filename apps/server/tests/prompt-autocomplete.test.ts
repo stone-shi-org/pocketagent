@@ -899,6 +899,56 @@ describe('autocomplete request type setting & auto detection (PA-245)', () => {
     expect(calls.map((c) => c.url)).toEqual(['http://llamacpp.fake/v1/completions']);
   });
 
+  it('names a 200 reply that is not OpenAI-shaped (llama.cpp native route when the base URL lacks /v1) unrecognized_response, not unsupported_endpoint', async () => {
+    const urls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      urls.push(url);
+      // llama.cpp answers /completions (no /v1) with its own native shape: no `choices`.
+      if (url === 'http://llamacpp.fake/completions') {
+        return new Response(
+          JSON.stringify({ index: 0, content: '100% of the code in', stop: true, tokens_evaluated: 3 }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url === 'http://llamacpp.fake/chat/completions') {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'push the changes to main' } }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const t = await boot({ plannerLlmFetch: mockFetch });
+    const noV1 = await addProviderAndModel(t, {
+      label: 'llama.cpp (no /v1)',
+      baseUrl: 'http://llamacpp.fake',
+      modelId: 'qwen2.5-0.5b',
+    });
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteModelId: noV1.modelRowId },
+    });
+    const warm = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { warmup: true },
+    });
+    expect(warm.statusCode).toBe(200);
+    expect(warm.json().wireMode).toBe('chat-completions');
+    expect(urls[0]).toBe('http://llamacpp.fake/completions');
+
+    const settings = (
+      await t.app.inject({ method: 'GET', url: '/api/planner/settings', headers: { cookie: t.cookie } })
+    ).json();
+    expect(settings.autocompleteEffectiveMode).toBe('chat');
+    expect(settings.autocompleteDetectionReason).toBe('unrecognized_response');
+  });
+
   it('detects assistant-style replies when usage is omitted, and flips cached plain mode to chat during normal typing', async () => {
     let phase: 'probe-no-usage-assistant' | 'probe-clean-then-typing-assistant' =
       'probe-no-usage-assistant';

@@ -405,6 +405,14 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
         autocompleteModelId: 'mod-ds',
         requestType: 'auto',
         effectiveMode: 'chat',
+        detectionReason: 'unrecognized_response',
+      }),
+    ).toContain('base URL probably needs a /v1 suffix');
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: 'mod-ds',
+        requestType: 'auto',
+        effectiveMode: 'chat',
         detectionReason: 'assistant_reply',
       }),
     ).toBe('Using: Chat. This endpoint converts plain completions to chat.');

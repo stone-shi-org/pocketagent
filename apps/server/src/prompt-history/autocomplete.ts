@@ -323,6 +323,19 @@ function isCachePromptRejection(status: number, bodyText: string): boolean {
   return /cache_prompt|additional properties|extra inputs|unrecognized|unknown field/i.test(bodyText);
 }
 
+/**
+ * PA-245: Why a plain-completion attempt fell back to chat. A 200 whose body
+ * is not OpenAI-shaped (`missing_choices` / `invalid_json`) is not "the endpoint
+ * lacks completions": it is usually a base URL missing `/v1`, where llama.cpp
+ * answers its own native `/completions` route with `{ content }`. Naming it
+ * separately keeps the Settings card from sending the operator the wrong way.
+ */
+function completionsFallbackReason(res: { errorCode?: string }): 'unsupported_endpoint' | 'unrecognized_response' {
+  return res.errorCode === 'missing_choices' || res.errorCode === 'invalid_json'
+    ? 'unrecognized_response'
+    : 'unsupported_endpoint';
+}
+
 function isCompletionsUnsupportedStatus(status: number): boolean {
   return status === 404 || status === 405 || status === 501 || status === 400 || status === 422;
 }
@@ -816,11 +829,12 @@ export class PromptAutocompleteService {
           }
           // Rule 1: 404/405/501/400/422 (or non-completions response) -> chat.
           if (res.fallback) {
-            this.setAutoProbe(opts.cacheKey, 'chat-completions', 'unsupported_endpoint');
+            const fallbackReason = completionsFallbackReason(res);
+            this.setAutoProbe(opts.cacheKey, 'chat-completions', fallbackReason);
             return {
               ok: true,
               mode: 'chat-completions',
-              reason: 'unsupported_endpoint',
+              reason: fallbackReason,
               latencyMs: 0,
             };
           }
@@ -1079,7 +1093,7 @@ export class PromptAutocompleteService {
           } else if (input.signal?.aborted) {
             return empty;
           } else if (res.fallback) {
-            this.setAutoProbe(cacheKey, 'chat-completions', 'unsupported_endpoint');
+            this.setAutoProbe(cacheKey, 'chat-completions', completionsFallbackReason(res));
             wireMode = 'chat-completions';
             const chatRes = await this.callChatWithParamFallback({
               cacheKey,

@@ -3700,6 +3700,9 @@ export function autocompleteModeSummary(opts: {
     if (opts.detectionReason === 'unsupported_endpoint') {
       return 'Using: Chat. This endpoint does not support plain completions.';
     }
+    if (opts.detectionReason === 'unrecognized_response') {
+      return 'Using: Chat. This endpoint answered a plain completion in a format PocketAgent does not recognise. If this is llama.cpp, the provider base URL probably needs a /v1 suffix.';
+    }
     if (opts.detectionReason === 'rewritten_to_chat' || opts.detectionReason === 'assistant_reply') {
       return 'Using: Chat. This endpoint converts plain completions to chat.';
     }

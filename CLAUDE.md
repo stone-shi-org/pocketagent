@@ -6489,7 +6489,7 @@ completion stay in sync across devices:
   - **`auto` (default):** Probes once with a short fixed plain-completion prompt (`"commit and "`,
     `max_tokens: 8`) on model selection and warm-up, caching the result per `(provider, base URL,
     model)` and invalidating when any of them changes. Switches to `/v1/chat/completions` when (1)
-    `/v1/completions` fails with `404`/`405`/`501`/`400`/`422` (`unsupported_endpoint`), (2)
+    `/v1/completions` fails with `404`/`405`/`501`/`400`/`422` (`unsupported_endpoint`), or answers 200 with a body that is not OpenAI-shaped, no `choices` (`unrecognized_response`, which the Settings card words as "base URL probably needs a `/v1` suffix": llama.cpp answers its own native `/completions` with `{ content }` when the base URL lacks `/v1`), (2)
     `usage.prompt_tokens` exceeds `3× expected + 8` (`rewritten_to_chat`, catching gateways like
     OmniRoute that return HTTP 200 after wrapping the prompt in a chat template), or (3) the reply
     opens like an assistant (`"I'm sorry"`, `"Sure"`, `"Here's"`, `"I can"`…, `assistant_reply`)

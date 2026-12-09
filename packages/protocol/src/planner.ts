@@ -308,6 +308,8 @@ export const AutocompleteDetectionReason = z.enum([
   'manual',
   'probe_plain',
   'unsupported_endpoint',
+  /** 200 reply to `/completions` that is not OpenAI-shaped (no `choices`), e.g. llama.cpp's native route when the base URL lacks `/v1`. */
+  'unrecognized_response',
   'rewritten_to_chat',
   'assistant_reply',
 ]);
