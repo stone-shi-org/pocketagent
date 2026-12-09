@@ -534,6 +534,31 @@ export function filterWorkspaceFiles(
   return [...starts, ...contains].slice(0, max);
 }
 
+export interface PromptHistoryOption {
+  text: string;
+  index: number;
+}
+
+/**
+ * Returns saved prompts newest-first, optionally filtered by a case-insensitive
+ * substring query, while preserving each entry's index in the underlying
+ * oldest-first `history` array so arrow-key recall stays aligned.
+ */
+export function filterPromptHistory(
+  history: readonly string[],
+  query: string,
+): PromptHistoryOption[] {
+  const needle = query.trim().toLowerCase();
+  const result: PromptHistoryOption[] = [];
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const entry = history[i];
+    if (entry !== undefined && (!needle || entry.toLowerCase().includes(needle))) {
+      result.push({ text: entry, index: i });
+    }
+  }
+  return result;
+}
+
 /**
  * Whether an `Enter` keydown in the prompt textarea should submit instead of
  * inserting a newline.
@@ -622,15 +647,36 @@ export function PromptBox({
   const sentHistoryRef = useRef<string[]>(
     historyKey ? getPromptHistory(historyKey) : [],
   );
+  const [historyEntries, setHistoryEntries] = useState<string[]>(
+    () => (historyKey ? getPromptHistory(historyKey) : []),
+  );
   const historyIndexRef = useRef<number>(-1);
   const draftBeforeHistoryRef = useRef<string>('');
+  const [historyPickerOpen, setHistoryPickerOpen] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState('');
+  const historyPickerRef = useRef<HTMLDivElement>(null);
+  const historyBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (historyKey) {
-      sentHistoryRef.current = getPromptHistory(historyKey);
-    }
+    const loaded = historyKey ? getPromptHistory(historyKey) : [];
+    sentHistoryRef.current = loaded;
+    setHistoryEntries(loaded);
     historyIndexRef.current = -1;
     draftBeforeHistoryRef.current = '';
+    setHistoryPickerOpen(false);
+    setHistoryQuery('');
+  }, [historyKey]);
+
+  useEffect(() => {
+    if (!historyKey || typeof window === 'undefined') return;
+    function onStorage(event: StorageEvent): void {
+      if (event.key !== historyKey) return;
+      const refreshed = getPromptHistory(historyKey);
+      sentHistoryRef.current = refreshed;
+      setHistoryEntries(refreshed);
+    }
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, [historyKey]);
   // Not persisted to sessionStorage like `text` — an attached image surviving
   // a reload but pointing at nothing the user can see again would be worse
@@ -839,11 +885,12 @@ export function PromptBox({
   // (the chip button, a picker row, or nothing) — the textarea's own
   // `onKeyDown` only ever saw Escape while the textarea itself was focused.
   useEffect(() => {
-    if (!modelPickerOpen && !modePickerOpen) return;
+    if (!modelPickerOpen && !modePickerOpen && !historyPickerOpen) return;
     function onKeyDown(event: globalThis.KeyboardEvent): void {
       if (event.key === 'Escape') {
         setModelPickerOpen(false);
         setModePickerOpen(false);
+        setHistoryPickerOpen(false);
       }
     }
     function onPointerDown(event: PointerEvent): void {
@@ -862,6 +909,13 @@ export function PromptBox({
       ) {
         setModePickerOpen(false);
       }
+      if (
+        historyPickerOpen &&
+        !historyPickerRef.current?.contains(target) &&
+        !historyBtnRef.current?.contains(target)
+      ) {
+        setHistoryPickerOpen(false);
+      }
     }
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('pointerdown', onPointerDown);
@@ -869,7 +923,13 @@ export function PromptBox({
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [modelPickerOpen, modePickerOpen]);
+  }, [modelPickerOpen, modePickerOpen, historyPickerOpen]);
+
+  useEffect(() => {
+    if (disabled || isVoiceRecording || isTranscribing) {
+      setHistoryPickerOpen(false);
+    }
+  }, [disabled, isVoiceRecording, isTranscribing]);
 
   /** What `onSend` is handed for the files: ready ids, or nothing. */
   function sendableIds(): string[] | undefined {
@@ -886,17 +946,16 @@ export function PromptBox({
   function recordSentAndClear(sentText: string, contextApplied: boolean): void {
     if (sentText.trim()) {
       const trimmed = sentText.trim();
-      if (historyKey) {
-        sentHistoryRef.current = appendPromptHistory(historyKey, trimmed);
-      } else {
-        sentHistoryRef.current = [
-          ...sentHistoryRef.current.filter((h) => h !== trimmed),
-          trimmed,
-        ];
-      }
+      const nextHistory = historyKey
+        ? appendPromptHistory(historyKey, trimmed)
+        : [...sentHistoryRef.current.filter((h) => h !== trimmed), trimmed];
+      sentHistoryRef.current = nextHistory;
+      setHistoryEntries(nextHistory);
       historyIndexRef.current = -1;
       draftBeforeHistoryRef.current = '';
     }
+    setHistoryPickerOpen(false);
+    setHistoryQuery('');
     try {
       sessionStorage.removeItem(key);
     } catch {
@@ -1163,6 +1222,46 @@ export function PromptBox({
     setModePickerOpen(false);
   }
 
+  function toggleHistoryPicker(): void {
+    setModelPickerOpen(false);
+    setModePickerOpen(false);
+    setMicPickerOpen(false);
+    setHistoryPickerOpen((wasOpen) => {
+      const next = !wasOpen;
+      if (next) {
+        setDismissed(true);
+        // Refresh on open so prompts sent in another tab or session sharing
+        // this scope are immediately visible without waiting for a remount.
+        if (historyKey) {
+          const refreshed = getPromptHistory(historyKey);
+          sentHistoryRef.current = refreshed;
+          setHistoryEntries(refreshed);
+        }
+        setHistoryQuery('');
+      }
+      return next;
+    });
+  }
+
+  function pickHistoryEntry(option: PromptHistoryOption): void {
+    if (historyIndexRef.current === -1) {
+      draftBeforeHistoryRef.current = text;
+    }
+    historyIndexRef.current = option.index;
+    setText(option.text);
+    // Keep slash/mention autocomplete closed when recalling an entry like `/compact`.
+    setDismissed(true);
+    setHistoryPickerOpen(false);
+    setHistoryQuery('');
+    setTimeout(() => {
+      if (ref.current) {
+        ref.current.focus();
+        const len = ref.current.value.length;
+        ref.current.setSelectionRange(len, len);
+      }
+    }, 0);
+  }
+
   // The model this session is actually on — or, once the list has caught up
   // with `session_started`/`models_available` but no explicit selection has
   // been confirmed yet (agy never reports one in `init` — see
@@ -1180,6 +1279,18 @@ export function PromptBox({
   // at once would overlap it, so a `/` in progress wins.
   const modelPickerVisible = modelPickerOpen && !pickerOpen && !mentionOpen && models.length > 0;
   const modePickerVisible = modePickerOpen && !pickerOpen && !mentionOpen && modes.length > 0;
+  const filteredHistory = useMemo(
+    () => (historyPickerOpen ? filterPromptHistory(historyEntries, historyQuery) : []),
+    [historyPickerOpen, historyEntries, historyQuery],
+  );
+  const historyPickerVisible =
+    historyPickerOpen &&
+    !pickerOpen &&
+    !mentionOpen &&
+    !disabled &&
+    !isVoiceRecording &&
+    !isTranscribing &&
+    historyEntries.length > 0;
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
     // Guard against IME composition: Enter/Tab during IME conversion must not
@@ -1326,6 +1437,46 @@ export function PromptBox({
           }}
           onClose={() => setMicPickerOpen(false)}
         />
+      )}
+      {historyPickerVisible && (
+        <div className="history-picker" role="listbox" aria-label="Recent prompts" ref={historyPickerRef}>
+          <div className="history-picker-header">
+            <span className="history-picker-title">Recent prompts</span>
+            {historyEntries.length > 5 && (
+              <input
+                type="search"
+                className="history-picker-search"
+                value={historyQuery}
+                onChange={(e) => setHistoryQuery(e.target.value)}
+                placeholder="Filter…"
+                aria-label="Filter recent prompts"
+              />
+            )}
+          </div>
+          {filteredHistory.length === 0 ? (
+            <div className="history-picker-empty">No matching prompts</div>
+          ) : (
+            filteredHistory.map((entry) => {
+              const isCurrent = historyIndexRef.current === entry.index && text === entry.text;
+              return (
+                <button
+                  key={`${entry.index}:${entry.text}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isCurrent}
+                  className={isCurrent ? 'active' : ''}
+                  onMouseDown={(e) => {
+                    // Prevent textarea blur on tap; onClick disambiguates touch scroll vs tap.
+                    e.preventDefault();
+                  }}
+                  onClick={() => pickHistoryEntry(entry)}
+                >
+                  <span className="history-picker-text">{entry.text}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
       )}
       {modePickerVisible && (
         <div className="model-picker mode-picker" role="listbox" aria-label="Agent modes" ref={modePickerRef}>
@@ -1562,6 +1713,7 @@ export function PromptBox({
               setDismissed(false);
               setModelPickerOpen(false);
               setModePickerOpen(false);
+              setHistoryPickerOpen(false);
               historyIndexRef.current = -1;
             }}
             onKeyDown={onKeyDown}
@@ -1691,6 +1843,25 @@ export function PromptBox({
               <Icon name="live-listen" size={19} />
             </button>
           )}
+          {!isVoiceRecording && !isTranscribing && historyEntries.length > 0 && (
+            <button
+              ref={historyBtnRef}
+              type="button"
+              className={`history-btn${historyPickerOpen ? ' active' : ''}`}
+              onMouseDown={(e) => {
+                // Keep textarea focus / virtual keyboard alive when tapping the history button.
+                e.preventDefault();
+              }}
+              onClick={toggleHistoryPicker}
+              disabled={disabled}
+              aria-haspopup="listbox"
+              aria-expanded={historyPickerVisible}
+              aria-label="Recent prompts"
+              title="Recent prompts (or press Up arrow at start of input)"
+            >
+              <Icon name="clock" size={17} />
+            </button>
+          )}
         </div>
         {isVoiceRecording ? (
           <div className="promptbar-recording" role="status" aria-label="Recording audio">
@@ -1734,6 +1905,7 @@ export function PromptBox({
                 className={`mode-chip${currentModeAutoApproves ? ' mode-chip--warn' : currentModeId === 'plan' ? ' mode-chip--plan' : ''}`}
                 onClick={() => {
                   setModelPickerOpen(false);
+                  setHistoryPickerOpen(false);
                   setModePickerOpen((v) => !v);
                 }}
                 disabled={disabled}
@@ -1752,6 +1924,7 @@ export function PromptBox({
                 className="model-chip"
                 onClick={() => {
                   setModePickerOpen(false);
+                  setHistoryPickerOpen(false);
                   setModelPickerOpen((v) => !v);
                 }}
                 disabled={disabled}

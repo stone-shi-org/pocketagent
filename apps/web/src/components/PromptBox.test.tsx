@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { SlashCommandInfo } from '@pocketagent/protocol';
 import {
   DEFAULT_TERMINAL_ONLY_REASON,
+  filterPromptHistory,
   filterSlashCommands,
   formatElapsed,
   isTerminalOnlySlashCommand,
@@ -583,6 +584,70 @@ describe('PromptBox PA-119 up/down arrow keys command history', () => {
     text = draftBeforeHistory;
     expect(text).toBe('my unsubmitted draft');
     expect(historyIndex).toBe(-1);
+  });
+
+  it('filters prompt history newest-first while preserving original indices', () => {
+    const history = ['first prompt', 'Fix Docker build', 'second prompt', 'fix auth bug'];
+
+    expect(filterPromptHistory(history, '')).toEqual([
+      { text: 'fix auth bug', index: 3 },
+      { text: 'second prompt', index: 2 },
+      { text: 'Fix Docker build', index: 1 },
+      { text: 'first prompt', index: 0 },
+    ]);
+
+    expect(filterPromptHistory(history, '  FIX ')).toEqual([
+      { text: 'fix auth bug', index: 3 },
+      { text: 'Fix Docker build', index: 1 },
+    ]);
+
+    expect(filterPromptHistory(history, 'nonexistent')).toEqual([]);
+  });
+
+  it('renders the recent-prompts button after mic controls only when history is non-empty', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+    const { appendPromptHistory, clearPromptHistory } = await import('../agent/prompt-history.js');
+
+    const emptyKey = 'pocketagent:prompt-history:test-empty-btn';
+    const filledKey = 'pocketagent:prompt-history:test-filled-btn';
+    clearPromptHistory(emptyKey);
+    clearPromptHistory(filledKey);
+    appendPromptHistory(filledKey, 'previous command');
+
+    try {
+      const htmlEmpty = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-history-empty"
+          historyKey={emptyKey}
+          onSend={() => true}
+          disabled={false}
+          supportsVoiceInput={true}
+          onTranscribeVoice={async () => 'ok'}
+        />,
+      );
+      expect(htmlEmpty).not.toContain('class="history-btn');
+
+      const htmlFilled = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-history-filled"
+          historyKey={filledKey}
+          onSend={() => true}
+          disabled={false}
+          supportsVoiceInput={true}
+          onTranscribeVoice={async () => 'ok'}
+        />,
+      );
+      expect(htmlFilled).toContain('class="history-btn"');
+      expect(htmlFilled).toContain('aria-label="Recent prompts"');
+      // Must sit after mic-control-group so MicButton never shifts during recording.
+      expect(htmlFilled.indexOf('class="history-btn"')).toBeGreaterThan(
+        htmlFilled.indexOf('class="mic-control-group"'),
+      );
+    } finally {
+      clearPromptHistory(emptyKey);
+      clearPromptHistory(filledKey);
+    }
   });
 });
 

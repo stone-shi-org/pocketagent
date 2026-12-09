@@ -1586,6 +1586,107 @@ input[type='number']::-webkit-outer-spin-button {
   margin-top: 4px;
 }
 
+/* Prompt history popover for touch devices (and quick visual recall on desktop).
+   Shares the floating-above-the-pill geometry of `.slash-picker`. */
+.history-picker {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  max-height: min(320px, 45dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elev-2);
+  box-shadow: var(--shadow-md);
+  padding: 6px;
+  z-index: 20;
+}
+
+.history-picker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.history-picker-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.history-picker-search {
+  flex: 1;
+  min-width: 0;
+  max-width: 220px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+.history-picker-search::placeholder {
+  color: var(--text-dim);
+}
+
+.history-picker-search:focus {
+  outline: none;
+  border-color: var(--border-strong);
+}
+
+.history-picker button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-picker button:hover {
+  background: var(--bg-elev);
+}
+
+.history-picker button.active {
+  background: var(--bg-elev);
+}
+
+.history-picker-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.history-picker-empty {
+  padding: 12px 10px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  text-align: center;
+}
+
 /* The composer's model trigger: current model as text plus a chevron — the
    same "this is selectable" affordance `chevron-down` is used for elsewhere. */
 .model-chip {
@@ -2035,6 +2136,32 @@ input[type='number']::-webkit-outer-spin-button {
 .live-listen-btn.active {
   background: var(--danger);
   color: #fff;
+}
+
+/* Recent-prompts history toggle — same 32px round icon button as `.attach-btn` /
+   `.live-listen-btn` so touch targets and alignment stay uniform. */
+.history-btn {
+  flex: none;
+  align-self: flex-end;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  color: var(--text-dim);
+}
+
+.history-btn:hover:not(:disabled),
+.history-btn.active {
+  background: var(--bg-elev);
+  color: var(--text);
+}
+
+.history-btn:disabled {
+  opacity: 0.5;
 }
 
 /* The persistent "mic is live" indicator — deliberately *not* inside the
@@ -2505,8 +2632,13 @@ input[type='number']::-webkit-outer-spin-button {
   }
 
   .promptbar .live-listen-btn,
+  .promptbar .history-btn,
   .promptbar .live-listen-indicator {
     align-self: center;
+  }
+
+  .history-picker-search {
+    font-size: 16px; /* Prevent iOS Safari auto-zoom on filter input focus */
   }
 
   .promptbar button.primary {
@@ -19222,6 +19354,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .vault-chat-panel .promptbar .attach-btn,
 .vault-chat-panel .promptbar .mic-control-group,
 .vault-chat-panel .promptbar .live-listen-btn,
+.vault-chat-panel .promptbar .history-btn,
 .vault-chat-panel .promptbar .live-listen-indicator,
 .vault-chat-panel .promptbar button.primary {
   align-self: center;
