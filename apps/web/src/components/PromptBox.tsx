@@ -51,10 +51,15 @@ import {
   type PromptHistoryItem,
 } from '../agent/prompt-history.js';
 import {
+  buildCompletionVocabulary,
+  buildNgramTable,
+  extractBranchNames,
+  extractJiraKeys,
   extractNextWord,
   resolveInlineCompletion,
   resolveInlineCompletionKeyAction,
   type InlineCompletion,
+  type VocabularySources,
 } from '../agent/inline-completion.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useMediaQuery } from '../hooks/useMediaQuery.js';
@@ -405,6 +410,11 @@ interface Props {
    */
   workspaceFiles?: readonly string[];
   /**
+   * PA-243: preloaded session/project vocabulary (project files, transcript
+   * files & symbols, branches, Jira keys) for zero-network mid-word completion.
+   */
+  vocabularySources?: Omit<VocabularySources, 'commands'>;
+  /**
    * PA-191 (Notes 4): visible IDE-style current-note and selection context chips.
    * Appended to the outgoing prompt text on send — never hidden, and never
    * enables sending an empty prompt on its own.
@@ -713,6 +723,7 @@ export function PromptBox({
   onInterrupt,
   historyKey,
   workspaceFiles = [],
+  vocabularySources,
   noteContext = null,
   onDismissNoteChip,
   onDismissSelectionChip,
@@ -741,10 +752,44 @@ export function PromptBox({
   const [historyItems, setHistoryItems] = useState<PromptHistoryItem[]>(() =>
     historyKey ? getCachedPromptHistoryItems(hostId, historyKey) : [],
   );
-  const historyTextsNewestFirst = useMemo(
-    () => historyItems.map((item) => item.text),
-    [historyItems],
-  );
+  // PA-243: n-gram table built from scope history on load and rebuilt cheaply on each send.
+  const ngramTable = useMemo(() => buildNgramTable(historyItems), [historyItems]);
+  // Stable frecency reference timestamp per history update (zero clock work per keystroke).
+  const frecencyNowMs = useMemo(() => {
+    void historyItems;
+    return Date.now();
+  }, [historyItems]);
+  // PA-243: mid-word completion vocabulary indexed once when session/project/history sources change.
+  const completionVocabulary = useMemo(() => {
+    const historyJiraKeys: string[] = [];
+    const historyBranches: string[] = [];
+    for (const item of historyItems) {
+      for (const key of extractJiraKeys(item.text)) historyJiraKeys.push(key);
+      for (const branch of extractBranchNames(item.text)) historyBranches.push(branch);
+    }
+    const mergedProjectFiles =
+      vocabularySources?.projectFiles && vocabularySources.projectFiles.length > 0
+        ? workspaceFiles.length > 0
+          ? [...workspaceFiles, ...vocabularySources.projectFiles]
+          : vocabularySources.projectFiles
+        : workspaceFiles;
+    const mergedJiraKeys =
+      vocabularySources?.jiraKeys && vocabularySources.jiraKeys.length > 0
+        ? [...vocabularySources.jiraKeys, ...historyJiraKeys]
+        : historyJiraKeys;
+    const mergedBranches =
+      vocabularySources?.branches && vocabularySources.branches.length > 0
+        ? [...vocabularySources.branches, ...historyBranches]
+        : historyBranches;
+    return buildCompletionVocabulary({
+      projectFiles: mergedProjectFiles,
+      sessionFiles: vocabularySources?.sessionFiles,
+      symbols: vocabularySources?.symbols,
+      branches: mergedBranches,
+      jiraKeys: mergedJiraKeys,
+      commands,
+    });
+  }, [workspaceFiles, vocabularySources, commands, historyItems]);
   const historyEntries = useMemo(
     () => [...historyItems].reverse().map((item) => item.text),
     [historyItems],
@@ -989,7 +1034,7 @@ export function PromptBox({
   const inlineCompletion = resolveInlineCompletion(
     text,
     caret ? { selectionStart: caret.start, selectionEnd: caret.end } : null,
-    historyTextsNewestFirst,
+    historyItems,
     promptSuggestion,
     {
       busy,
@@ -1002,6 +1047,9 @@ export function PromptBox({
       isTranscribing,
       dismissed: completionDismissedForText === text,
       suggestionDismissed,
+      ngramTable,
+      vocabulary: completionVocabulary,
+      now: frecencyNowMs,
     },
   );
 

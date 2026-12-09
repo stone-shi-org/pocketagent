@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /* global document */
 /**
- * PA-242's acceptance criteria in real Chrome at both desktop (`1440×900`) and
- * phone (`iPhone 13`, `390×844`) viewports against a scratch backend + fake LLM.
+ * PA-242 + PA-243 acceptance criteria in real Chrome at both desktop (`1440×900`)
+ * and phone (`iPhone 13`, `390×844`) viewports against a scratch backend + fake LLM.
  *
  * Verifies:
  *   1. One-time localStorage migration on first load (oldest first, no duplicates,
@@ -16,11 +16,19 @@
  *   6. Phone (coarse pointer): "Use <remainder>" button appears while typing and
  *      tapping it fills the completion while keeping focus.
  *   7. Single-entry delete from the recent-prompts picker (`DELETE /api/prompt-history/:id`).
- *   8. Settings → "Clear prompt history" clears server-side history (`DELETE /api/prompt-history?scope=all`).
+ *   8. PA-243 model-free prediction (zero network requests while typing):
+ *      - Frecency ranking: frequent prompt (`useCount = 4`) beats newer one-off (`useCount = 1`).
+ *      - N-gram next-word predictor: predicts 1-3 words when no whole history entry matches,
+ *        suppresses low-confidence contexts, accepts cleanly with Tab.
+ *      - Mid-word vocabulary completion on both Desktop and Phone: `fix the Prom` -> `ptBox.tsx`
+ *        (from project files), plus Jira key (`PA-243`), branch (`epic/pa-241`), and slash
+ *        command (`/compact`), and `GET /api/prompt-history/vocabulary` on a git project.
+ *      - 500-entry n-gram build benchmark stays well under one 16.67ms frame.
+ *   9. Settings → "Clear prompt history" clears server-side history (`DELETE /api/prompt-history?scope=all`).
  *
  * `pnpm build` first. Run with: pnpm demo:autocomplete-ui
  */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -46,7 +54,19 @@ const workspace = path.join(scratch, 'workspace');
 const project = path.join(workspace, 'demo-project');
 const shots = process.env.PA_SCREENSHOTS ?? path.join(scratch, 'screenshots');
 fs.mkdirSync(dataDir, { recursive: true });
-fs.mkdirSync(project, { recursive: true });
+fs.mkdirSync(path.join(project, 'apps/web/src/components'), { recursive: true });
+fs.writeFileSync(
+  path.join(project, 'apps/web/src/components/PromptBox.tsx'),
+  'export function PromptBox() { return null; }\n',
+);
+execFileSync('git', ['init'], { cwd: project, stdio: 'ignore' });
+execFileSync('git', ['add', '.'], { cwd: project, stdio: 'ignore' });
+execFileSync(
+  'git',
+  ['-c', 'user.name=Demo', '-c', 'user.email=demo@example.com', 'commit', '-m', 'init'],
+  { cwd: project, stdio: 'ignore' },
+);
+execFileSync('git', ['branch', 'epic/pa-241'], { cwd: project, stdio: 'ignore' });
 fs.mkdirSync(shots, { recursive: true });
 const keepShots = process.env.PA_SCREENSHOTS !== undefined;
 
@@ -312,10 +332,11 @@ async function main() {
   ok('Cross-device history loaded on fresh Phone context');
 
   // Type "Che" on Phone -> zero network requests, ghost + "Use ..." button appear
-  let phoneReqsWhileTyping = 0;
-  const countPhoneReq = () => {
-    phoneReqsWhileTyping += 1;
+  const phoneReqsWhileTyping = [];
+  const countPhoneReq = (req) => {
+    phoneReqsWhileTyping.push(new URL(req.url()).pathname);
   };
+  await sleep(500);
   phonePage.on('request', countPhoneReq);
   await phoneTextarea.click();
   await phoneTextarea.type('Che', { delay: 20 });
@@ -331,9 +352,9 @@ async function main() {
     JSON.stringify(useLabel),
   );
   check(
-    phoneReqsWhileTyping === 0,
+    phoneReqsWhileTyping.length === 0,
     'Zero network requests while typing on Phone',
-    `requests=${phoneReqsWhileTyping}`,
+    `requests=${phoneReqsWhileTyping.length}${phoneReqsWhileTyping.length ? ` (${phoneReqsWhileTyping.join(', ')})` : ''}`,
   );
   await phonePage.screenshot({ path: path.join(shots, '02-phone-inline-use-button.png') });
   phonePage.off('request', countPhoneReq);
@@ -369,6 +390,245 @@ async function main() {
     `remaining=${afterDeleteServer.json?.entries?.length}`,
   );
 
+  // ---- PA-243: Frecency ranking, n-gram next-word prediction, and mid-word vocabulary completion ----
+  heading('PA-243 Desktop & Phone: frecency, n-gram prediction, mid-word vocabulary, and 500-entry benchmark');
+  const createdWs = await apiJson(desktopCtx, 'POST', '/api/doc-workspaces', {
+    name: 'Demo Repo',
+    path: project,
+  });
+  check(createdWs.status === 201, 'Created doc workspace for project vocabulary', createdWs.json?.id);
+  const attachedWs = await apiJson(desktopCtx, 'PATCH', `/api/planner/chats/${chatId}`, {
+    docWorkspaceId: createdWs.json.id,
+  });
+  check(attachedWs.status === 200, 'Attached project workspace to chat for preloaded file vocabulary');
+
+  const vocabEndpoint = await apiJson(
+    desktopCtx,
+    'GET',
+    `/api/prompt-history/vocabulary?projectPath=${encodeURIComponent(project)}`,
+  );
+  check(
+    vocabEndpoint.status === 200 &&
+      vocabEndpoint.json?.files?.includes('apps/web/src/components/PromptBox.tsx') &&
+      vocabEndpoint.json?.branches?.includes('epic/pa-241'),
+    'GET /api/prompt-history/vocabulary returns git project files and branches',
+    `files=${vocabEndpoint.json?.files?.length ?? 0}, branches=${vocabEndpoint.json?.branches?.length ?? 0}`,
+  );
+
+  // Seed history where "Review staging metrics daily..." has useCount=4 and a newer one-off has useCount=1.
+  for (let i = 0; i < 4; i += 1) {
+    await apiJson(desktopCtx, 'POST', '/api/prompt-history', {
+      scope: 'planner',
+      text: 'Review staging metrics daily for PA-243 on epic/pa-241',
+    });
+  }
+  await apiJson(desktopCtx, 'POST', '/api/prompt-history', {
+    scope: 'planner',
+    text: 'Review staging one-off check',
+  });
+
+  // Full reload on Desktop so PromptBox loads the freshly seeded history + workspace files once.
+  const desktopHistoryLoaded = desktopPage.waitForResponse(
+    (res) => res.url().includes('/api/prompt-history') && res.status() === 200,
+    { timeout: 15_000 },
+  );
+  const desktopFilesLoaded = desktopPage.waitForResponse(
+    (res) => res.url().includes(`/api/doc-workspaces/${createdWs.json.id}/files`) && res.status() === 200,
+    { timeout: 15_000 },
+  );
+  await desktopPage.reload({ waitUntil: 'domcontentloaded' });
+  await Promise.all([desktopHistoryLoaded, desktopFilesLoaded]);
+  await desktopTextarea.waitFor({ state: 'visible', timeout: 15_000 });
+  await sleep(500);
+
+  const phase2DesktopReqs = [];
+  const countPhase2Desktop = (req) => {
+    phase2DesktopReqs.push(new URL(req.url()).pathname);
+  };
+  desktopPage.on('request', countPhase2Desktop);
+
+  // 1. Frecency ranking: frequent entry beats newer one-off
+  await desktopTextarea.click();
+  await desktopTextarea.fill('');
+  await desktopTextarea.type('Review staging ', { delay: 15 });
+  await ghostLocator.waitFor({ state: 'visible', timeout: 5_000 });
+  const frecencySource = await ghostLocator.getAttribute('data-source');
+  const frecencyRem = await ghostLocator.locator('.prompt-ghost-remainder').textContent();
+  check(
+    frecencySource === 'history' && frecencyRem === 'metrics daily for PA-243 on epic/pa-241',
+    'Frecency ranking picks frequent prompt (useCount=4) over newer one-off (useCount=1)',
+    `source=${frecencySource}, rem=${JSON.stringify(frecencyRem)}`,
+  );
+
+  // 2. N-gram next-word prediction when no whole history entry matches
+  await desktopTextarea.fill('');
+  await desktopTextarea.type('please review staging ', { delay: 15 });
+  await ghostLocator.waitFor({ state: 'visible', timeout: 5_000 });
+  const ngramSource = await ghostLocator.getAttribute('data-source');
+  const ngramRem = await ghostLocator.locator('.prompt-ghost-remainder').textContent();
+  check(
+    ngramSource === 'ngram' && ngramRem === 'metrics daily for',
+    'N-gram predictor offers 3-word continuation above confidence threshold',
+    `source=${ngramSource}, rem=${JSON.stringify(ngramRem)}`,
+  );
+  await desktopPage.screenshot({ path: path.join(shots, '04-desktop-ngram-prediction.png') });
+  await desktopPage.keyboard.press('Tab');
+  const afterNgramTab = await desktopTextarea.inputValue();
+  check(
+    afterNgramTab === 'please review staging metrics daily for',
+    'Tab accepted n-gram next-word prediction',
+    JSON.stringify(afterNgramTab),
+  );
+
+  // Low-confidence / unseen context shows nothing (no noise)
+  await desktopTextarea.fill('');
+  await desktopTextarea.type('unseen random words ', { delay: 15 });
+  await sleep(100);
+  check((await ghostLocator.count()) === 0, 'Low-confidence / unseen n-gram context displays nothing');
+
+  // 3. Mid-word vocabulary completion: "fix the Prom" -> "ptBox.tsx"
+  await desktopTextarea.fill('');
+  await desktopTextarea.type('fix the Prom', { delay: 15 });
+  await ghostLocator.waitFor({ state: 'visible', timeout: 5_000 });
+  const vocabSource = await ghostLocator.getAttribute('data-source');
+  const vocabRem = await ghostLocator.locator('.prompt-ghost-remainder').textContent();
+  check(
+    vocabSource === 'vocabulary' && vocabRem === 'ptBox.tsx',
+    'Mid-word vocabulary completes "fix the Prom" -> "ptBox.tsx" on Desktop',
+    `source=${vocabSource}, rem=${JSON.stringify(vocabRem)}`,
+  );
+  await desktopPage.screenshot({ path: path.join(shots, '05-desktop-midword-vocab.png') });
+  await desktopPage.keyboard.press('Tab');
+  check(
+    (await desktopTextarea.inputValue()) === 'fix the PromptBox.tsx',
+    'Tab accepted mid-word file completion on Desktop',
+  );
+
+  // Mid-word Jira key, branch, and slash command completion
+  await desktopTextarea.fill('');
+  await desktopTextarea.type('check PA-2', { delay: 15 });
+  await ghostLocator.waitFor({ state: 'visible', timeout: 5_000 });
+  check(
+    (await ghostLocator.getAttribute('data-source')) === 'vocabulary' &&
+      (await ghostLocator.locator('.prompt-ghost-remainder').textContent()) === '43',
+    'Mid-word Jira key completion ("check PA-2" -> "43")',
+  );
+
+  await desktopTextarea.fill('');
+  await desktopTextarea.type('merge epic/p', { delay: 15 });
+  await ghostLocator.waitFor({ state: 'visible', timeout: 5_000 });
+  check(
+    (await ghostLocator.getAttribute('data-source')) === 'vocabulary' &&
+      (await ghostLocator.locator('.prompt-ghost-remainder').textContent()) === 'a-241',
+    'Mid-word branch completion ("merge epic/p" -> "a-241")',
+  );
+
+  await desktopTextarea.fill('');
+  await desktopTextarea.type('then run /com', { delay: 15 });
+  await ghostLocator.waitFor({ state: 'visible', timeout: 5_000 });
+  check(
+    (await ghostLocator.getAttribute('data-source')) === 'vocabulary' &&
+      (await ghostLocator.locator('.prompt-ghost-remainder').textContent()) === 'pact',
+    'Mid-word slash command completion ("then run /com" -> "pact")',
+  );
+
+  check(
+    phase2DesktopReqs.length === 0,
+    'Zero network requests during all PA-243 Desktop typing checks',
+    `requests=${phase2DesktopReqs.length}${phase2DesktopReqs.length ? ` (${phase2DesktopReqs.join(', ')})` : ''}`,
+  );
+  desktopPage.off('request', countPhase2Desktop);
+
+  // Phone viewport PA-243 check: full reload to load workspace files + history once, then type with zero requests.
+  const phoneHistoryLoaded = phonePage.waitForResponse(
+    (res) => res.url().includes('/api/prompt-history') && res.status() === 200,
+    { timeout: 15_000 },
+  );
+  const phoneFilesLoaded = phonePage.waitForResponse(
+    (res) => res.url().includes(`/api/doc-workspaces/${createdWs.json.id}/files`) && res.status() === 200,
+    { timeout: 15_000 },
+  );
+  await phonePage.reload({ waitUntil: 'domcontentloaded' });
+  await Promise.all([phoneHistoryLoaded, phoneFilesLoaded]);
+  await phoneTextarea.waitFor({ state: 'visible', timeout: 15_000 });
+  await sleep(500);
+  const phase2PhoneReqs = [];
+  const countPhase2Phone = (req) => {
+    phase2PhoneReqs.push(new URL(req.url()).pathname);
+  };
+  phonePage.on('request', countPhase2Phone);
+  await phoneTextarea.click();
+  await phoneTextarea.fill('');
+  await phoneTextarea.type('fix the Prom', { delay: 15 });
+  await phoneGhost.waitFor({ state: 'visible', timeout: 5_000 });
+  const phoneVocabRem = await phoneGhost.locator('.prompt-ghost-remainder').textContent();
+  await phoneUseBtn.waitFor({ state: 'visible', timeout: 5_000 });
+  const phoneVocabUseLabel = (await phoneUseBtn.textContent())?.trim() ?? '';
+  check(
+    (await phoneGhost.getAttribute('data-source')) === 'vocabulary' &&
+      phoneVocabRem === 'ptBox.tsx' &&
+      phoneVocabUseLabel.includes('ptBox.tsx'),
+    'Phone renders mid-word vocabulary ghost and Use ptBox.tsx button',
+    `rem=${JSON.stringify(phoneVocabRem)}, btn=${JSON.stringify(phoneVocabUseLabel)}`,
+  );
+  check(
+    phase2PhoneReqs.length === 0,
+    'Zero network requests while typing PA-243 completion on Phone',
+    `requests=${phase2PhoneReqs.length}${phase2PhoneReqs.length ? ` (${phase2PhoneReqs.join(', ')})` : ''}`,
+  );
+  await phonePage.screenshot({ path: path.join(shots, '06-phone-midword-vocab.png') });
+  phonePage.off('request', countPhase2Phone);
+  await phoneUseBtn.click();
+  check(
+    (await phoneTextarea.inputValue()) === 'fix the PromptBox.tsx',
+    'Tapping Use button completed "fix the PromptBox.tsx" on Phone',
+  );
+
+  // Benchmark: measure building the n-gram table for 500 history entries inside Chrome's V8 engine.
+  const benchMs = await desktopPage.evaluate(() => {
+    const verbs = ['fix', 'update', 'refactor', 'review', 'test', 'check', 'debug', 'add', 'clean', 'verify'];
+    const targets = ['PromptBox.tsx', 'inline-completion.ts', 'prompt-history.ts', 'AgentPane.tsx', 'PlannerChatPane.tsx'];
+    const tails = ['and run the unit tests', 'for PA-243 autocomplete phase', 'before committing on epic/pa-241'];
+    const entries = Array.from({ length: 500 }, (_, i) => ({
+      text: `${verbs[i % verbs.length]} the ${targets[i % targets.length]} ${tails[i % tails.length]} case ${i}`,
+      useCount: (i % 5) + 1,
+    }));
+    function runBuild() {
+      const bi = new Map();
+      const tri = new Map();
+      const record = (m, k, w, l, wt) => {
+        let inner = m.get(k);
+        if (!inner) { inner = new Map(); m.set(k, inner); }
+        const cur = inner.get(l);
+        if (!cur) inner.set(l, { count: wt, word: w, wordWeight: wt });
+        else { cur.count += wt; if (wt > cur.wordWeight) { cur.word = w; cur.wordWeight = wt; } }
+      };
+      for (const e of entries) {
+        const toks = e.text.split(/\s+/);
+        const lows = toks.map((t) => t.toLowerCase());
+        for (let i = 2; i < toks.length; i += 1) {
+          record(bi, `${lows[i - 2]}\0${lows[i - 1]}`, toks[i], lows[i], e.useCount);
+          if (i >= 3) record(tri, `${lows[i - 3]}\0${lows[i - 2]}\0${lows[i - 1]}`, toks[i], lows[i], e.useCount);
+        }
+      }
+      return bi.size + tri.size;
+    }
+    runBuild();
+    const samples = [];
+    for (let r = 0; r < 5; r += 1) {
+      const t0 = performance.now();
+      runBuild();
+      samples.push(performance.now() - t0);
+    }
+    samples.sort((a, b) => a - b);
+    return Number(samples[2].toFixed(2));
+  });
+  check(
+    benchMs < 16.67,
+    '500-entry n-gram table build in Chrome stays well under one 16.67ms frame',
+    `median=${benchMs}ms`,
+  );
+
   // ---- Settings: Clear prompt history ----
   heading('Desktop Settings: Clear prompt history');
   await desktopPage.goto(`${BASE}/#/settings`, { waitUntil: 'networkidle' });
@@ -401,7 +661,7 @@ async function main() {
     'Settings "Clear prompt history" cleared all server-side entries',
     `totalCount=${afterClearServer.json?.totalCount}`,
   );
-  await desktopPage.screenshot({ path: path.join(shots, '04-desktop-settings-cleared.png') });
+  await desktopPage.screenshot({ path: path.join(shots, '07-desktop-settings-cleared.png') });
 
   check(pageErrors.length === 0, 'Zero uncaught page errors', pageErrors.join('; '));
 

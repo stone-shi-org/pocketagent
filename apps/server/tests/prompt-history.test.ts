@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -549,5 +550,86 @@ describe('prompt-history server routes and store (PA-242)', () => {
     // Audit line for clear should carry scope and deleted count
     expect(allLogs).toContain('prompt history cleared');
     expect(allLogs).toContain('"scope":"planner"');
+  });
+
+  it('returns project files and git branches from GET /api/prompt-history/vocabulary with containment and auth checks (PA-243)', async () => {
+    const t = await boot();
+
+    // Seed a real git repo with files and a branch inside the workspace root
+    const gitRepo = path.join(t.workspaceRoot, 'vocab-git-repo');
+    fs.mkdirSync(path.join(gitRepo, 'apps/web/src/components'), { recursive: true });
+    fs.writeFileSync(
+      path.join(gitRepo, 'apps/web/src/components/PromptBox.tsx'),
+      'export function PromptBox() {}',
+    );
+    execFileSync('git', ['init'], { cwd: gitRepo });
+    execFileSync('git', ['add', '.'], { cwd: gitRepo });
+    execFileSync(
+      'git',
+      ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'add PromptBox'],
+      { cwd: gitRepo },
+    );
+    execFileSync('git', ['branch', 'epic/pa-241'], { cwd: gitRepo });
+
+    const vocabRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/prompt-history/vocabulary?projectPath=${encodeURIComponent(gitRepo)}`,
+      headers: { cookie: t.cookie },
+    });
+    expect(vocabRes.statusCode).toBe(200);
+    const body = vocabRes.json() as { files: string[]; branches: string[] };
+    expect(body.files).toContain('apps/web/src/components/PromptBox.tsx');
+    expect(body.branches).toContain('epic/pa-241');
+
+    // Non-git workspace falls back to bounded directory walk
+    const plainDir = path.join(t.workspaceRoot, 'plain-dir');
+    fs.mkdirSync(path.join(plainDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(plainDir, 'src/notes.md'), '# Notes\n');
+    const plainRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/prompt-history/vocabulary?projectPath=${encodeURIComponent(plainDir)}`,
+      headers: { cookie: t.cookie },
+    });
+    expect(plainRes.statusCode).toBe(200);
+    const plainBody = plainRes.json() as { files: string[]; branches: string[] };
+    expect(plainBody.files).toContain('src/notes.md');
+    expect(plainBody.branches).toEqual([]);
+
+    // Outside workspace root is refused with 403
+    const outsideDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-vocab-outside-')));
+    try {
+      const outsideRes = await t.app.inject({
+        method: 'GET',
+        url: `/api/prompt-history/vocabulary?projectPath=${encodeURIComponent(outsideDir)}`,
+        headers: { cookie: t.cookie },
+      });
+      expect(outsideRes.statusCode).toBe(403);
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+
+    // Missing params returns 400
+    const badRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/prompt-history/vocabulary',
+      headers: { cookie: t.cookie },
+    });
+    expect(badRes.statusCode).toBe(400);
+
+    // MCP tokens are refused (401/403)
+    const mcpCreated = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/mcp/tokens',
+        headers: { cookie: t.cookie },
+        payload: { label: 'vocab-test', scopes: ['read'] },
+      })
+    ).json();
+    const mcpVocab = await t.app.inject({
+      method: 'GET',
+      url: `/api/prompt-history/vocabulary?projectPath=${encodeURIComponent(t.projectDir)}`,
+      headers: { authorization: `Bearer ${mcpCreated.token}` },
+    });
+    expect(mcpVocab.statusCode).toBe(401);
   });
 });

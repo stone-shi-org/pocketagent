@@ -1891,4 +1891,126 @@ describe('PromptBox inline ghost-text autocomplete (PA-242)', () => {
       }
     }
   });
+
+  it('renders mid-word vocabulary completion (PromptBox.tsx) and n-gram next-word prediction in PromptBox (PA-243)', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+    const { clearPromptHistory, resetPromptHistoryCache, syncPromptHistoryScope } = await import(
+      '../agent/prompt-history.js'
+    );
+
+    const storageMap = new Map<string, string>();
+    const fakeSessionStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+      clear: () => storageMap.clear(),
+      key: () => null,
+      length: 0,
+    };
+    const originalStorage = globalThis.sessionStorage;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      value: fakeSessionStorage,
+      configurable: true,
+      writable: true,
+    });
+
+    const scopeKey = 'pocketagent:prompt-history:planner';
+    resetPromptHistoryCache();
+    clearPromptHistory(scopeKey);
+    const now = Date.now();
+    await syncPromptHistoryScope(
+      {
+        getPromptHistory: async () => ({
+          scope: 'planner',
+          entries: [
+            {
+              id: 1,
+              text: 'check the server once',
+              createdAt: now - 1_000,
+              lastUsedAt: now - 1_000,
+              useCount: 1,
+            },
+            {
+              id: 2,
+              text: 'check the server health daily',
+              createdAt: now - 86_400_000,
+              lastUsedAt: now - 86_400_000,
+              useCount: 6,
+            },
+            {
+              id: 3,
+              text: 'please deploy to staging now',
+              createdAt: now - 2_000,
+              lastUsedAt: now - 2_000,
+              useCount: 3,
+            },
+          ],
+        }),
+        recordPromptHistory: async () => ({ scope: 'planner', entry: null, recorded: 0 }),
+      },
+      'local',
+      scopeKey,
+    );
+
+    try {
+      // 1. Frecency history ranking: daily useCount=6 beats newer useCount=1
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa243-frecency', 'check the server');
+      const frecencyHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa243-frecency"
+          historyKey={scopeKey}
+          onSend={() => true}
+          disabled={false}
+        />,
+      );
+      expect(frecencyHtml).toContain('data-source="history"');
+      expect(frecencyHtml).toContain('<span class="prompt-ghost-remainder"> health daily</span>');
+
+      // 2. N-gram next-word prediction when no whole history entry matches
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa243-ngram', 'now please deploy ');
+      const ngramHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa243-ngram"
+          historyKey={scopeKey}
+          onSend={() => true}
+          disabled={false}
+        />,
+      );
+      expect(ngramHtml).toContain('data-source="ngram"');
+      expect(ngramHtml).toContain('<span class="prompt-ghost-remainder">to staging now</span>');
+
+      // 3. Mid-word vocabulary completion ("fix the Prom" -> "ptBox.tsx")
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa243-vocab', 'fix the Prom');
+      const vocabHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa243-vocab"
+          historyKey={scopeKey}
+          workspaceFiles={['apps/web/src/components/PromptBox.tsx']}
+          vocabularySources={{
+            symbols: ['resolveInlineCompletion'],
+            branches: ['epic/pa-241'],
+            jiraKeys: ['PA-243'],
+          }}
+          onSend={() => true}
+          disabled={false}
+        />,
+      );
+      expect(vocabHtml).toContain('data-source="vocabulary"');
+      expect(vocabHtml).toContain('<span class="prompt-ghost-typed">fix the Prom</span>');
+      expect(vocabHtml).toContain('<span class="prompt-ghost-remainder">ptBox.tsx</span>');
+    } finally {
+      resetPromptHistoryCache();
+      clearPromptHistory(scopeKey);
+      if (originalStorage !== undefined) {
+        globalThis.sessionStorage = originalStorage;
+      } else {
+        delete (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      }
+    }
+  });
 });

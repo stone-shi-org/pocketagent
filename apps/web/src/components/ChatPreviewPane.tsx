@@ -10,6 +10,15 @@ import { Transcript } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
 import { PromptBox } from './PromptBox.js';
 import { codePromptHistoryKey } from '../agent/prompt-history.js';
+import {
+  extractJiraKeys,
+  extractTranscriptVocabulary,
+  type VocabularySources,
+} from '../agent/inline-completion.js';
+import {
+  getCachedProjectVocabulary,
+  loadProjectVocabulary,
+} from '../agent/prompt-vocabulary-cache.js';
 import { PickerSheet, type SelectorOption } from './SelectorRow.js';
 import { Icon } from './Icon.js';
 import { setPendingPrompt } from '../agent/pending-prompt.js';
@@ -218,6 +227,39 @@ export function ChatPreviewPane({
   // working directory while the chat is still finished, marked stale until a
   // resumed live session reports its own `commands_available`.
   const targetCwd = conversation?.cwd ?? initialCwd ?? null;
+  const [projectVocab, setProjectVocab] = useState<{ files: string[]; branches: string[] }>(() =>
+    targetCwd ? getCachedProjectVocabulary(endpoint.id, targetCwd) : { files: [], branches: [] },
+  );
+
+  useEffect(() => {
+    if (!targetCwd) {
+      setProjectVocab({ files: [], branches: [] });
+      return;
+    }
+    setProjectVocab(getCachedProjectVocabulary(endpoint.id, targetCwd));
+    let cancelled = false;
+    void loadProjectVocabulary(api, endpoint.id, targetCwd, { projectPath: targetCwd }).then(
+      (loaded) => {
+        if (!cancelled) setProjectVocab(loaded);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [api, endpoint.id, targetCwd]);
+
+  const vocabularySources = useMemo<Omit<VocabularySources, 'commands'>>(() => {
+    const extracted = extractTranscriptVocabulary(history, [], targetCwd);
+    const titleJira = conversation?.title ? extractJiraKeys(conversation.title) : [];
+    const convBranch = conversation?.gitBranch ? [conversation.gitBranch] : [];
+    return {
+      projectFiles: projectVocab.files,
+      sessionFiles: extracted.files,
+      symbols: extracted.symbols,
+      branches: [...convBranch, ...projectVocab.branches, ...extracted.branches],
+      jiraKeys: [...titleJira, ...extracted.jiraKeys],
+    };
+  }, [history, targetCwd, conversation?.title, conversation?.gitBranch, projectVocab]);
   const cachedCommands = useCachedAgentCommands(
     api,
     agent,
@@ -334,6 +376,7 @@ export function ChatPreviewPane({
           // handed-off prompt is sent.
           onUploadFile={uploadFile}
           workspaceFiles={workspaceFiles}
+          vocabularySources={vocabularySources}
           noteContext={noteContext}
           onDismissNoteChip={onDismissNoteChip}
           onDismissSelectionChip={onDismissSelectionChip}

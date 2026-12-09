@@ -1,21 +1,38 @@
 /**
- * PA-242: Pure inline ghost-text autocomplete helpers for `PromptBox`.
+ * PA-242 + PA-243: Pure inline ghost-text autocomplete helpers for `PromptBox`.
  *
  * Runs entirely in the browser with zero network calls while typing.
  *
- * Priority & matching rules:
+ * Priority & matching rules (one ghost at a time):
  * 1. PA-239 follow-up suggestion (when idle and not explicitly dismissed):
  *    shown when the box is empty OR while the typed text is still a
  *    case-insensitive prefix of the suggestion (longer than the typed text).
- * 2. Newest prompt-history entry that starts with the typed text
- *    (case-insensitive) and is strictly longer than it, once at least
- *    `MIN_HISTORY_COMPLETION_CHARS` (3) characters have been typed.
+ * 2. Whole prompt-history entry ranked by frecency (`useCount` + `lastUsedAt`,
+ *    ties broken by most recent) matching the typed text case-insensitively
+ *    once at least `MIN_HISTORY_COMPLETION_CHARS` (3) characters are typed.
+ * 3. Model-free local prediction when no whole history entry matches:
+ *    - Mid-word: current-token completion from session/project vocabulary
+ *      (project files, session transcript files & symbols, branches, Jira keys,
+ *      slash commands), or mid-word continuation of a confident n-gram phrase.
+ *    - After words / trailing space: 1-3 word next-word prediction from the
+ *      scope's history n-gram table (2-3 words of context, gated by count and
+ *      share confidence thresholds).
  *
  * Multi-line completions display only the rest of the current line plus `…`
  * in the ghost layer; accepting the full completion inserts the entire entry.
  */
 
+import { findBestFrecencyMatch, type HistoryCandidate } from './frecency.js';
+import { predictNextWords, trailingLineWords, type NgramTable } from './ngram.js';
+import {
+  extractTrailingToken,
+  matchVocabularyToken,
+  type CompletionVocabulary,
+} from './vocabulary.js';
+
 export const MIN_HISTORY_COMPLETION_CHARS = 3;
+
+export type InlineCompletionSource = 'suggestion' | 'history' | 'ngram' | 'vocabulary';
 
 export interface InlineCompletion {
   /** Full resulting text if the whole completion is accepted. */
@@ -24,8 +41,8 @@ export interface InlineCompletion {
   remainder: string;
   /** Suffix rendered in the ghost mirror (truncated at newline + `…` for multi-line). */
   displayRemainder: string;
-  /** Origin of the completion: PA-239 follow-up suggestion or prompt history. */
-  source: 'suggestion' | 'history';
+  /** Origin of the completion. */
+  source: InlineCompletionSource;
   /** True when `remainder` spans additional lines beyond the current line. */
   multiline: boolean;
 }
@@ -36,7 +53,7 @@ export interface InlineCompletionCaret {
 }
 
 export interface InlineCompletionOptions {
-  /** True when the agent is currently generating a turn (suppresses PA-239 follow-up suggestion, not history). */
+  /** True when the agent is currently generating a turn (suppresses PA-239 follow-up suggestion, not history/local). */
   busy?: boolean;
   disabled?: boolean;
   isComposing?: boolean;
@@ -49,14 +66,19 @@ export interface InlineCompletionOptions {
   dismissed?: boolean;
   /** True when PA-239 follow-up suggestion was explicitly dismissed/consumed for this turn. */
   suggestionDismissed?: boolean;
+  /** PA-243: Prebuilt n-gram next-word table for the current scope's history. */
+  ngramTable?: NgramTable | null;
+  /** PA-243: Prebuilt session/project vocabulary for mid-word token completion. */
+  vocabulary?: CompletionVocabulary | null;
+  /** Optional clock override (epoch ms) for deterministic frecency scoring. */
+  now?: number;
 }
 
-function buildCompletion(
+function buildCompletionFromRemainder(
   text: string,
-  candidate: string,
-  source: 'suggestion' | 'history',
+  remainder: string,
+  source: InlineCompletionSource,
 ): InlineCompletion {
-  const remainder = candidate.slice(text.length);
   const newlineIndex = remainder.search(/\r?\n/);
   const multiline = newlineIndex !== -1;
   const displayRemainder = multiline ? `${remainder.slice(0, newlineIndex)}…` : remainder;
@@ -69,16 +91,26 @@ function buildCompletion(
   };
 }
 
+function buildCompletion(
+  text: string,
+  candidate: string,
+  source: InlineCompletionSource,
+): InlineCompletion {
+  return buildCompletionFromRemainder(text, candidate.slice(text.length), source);
+}
+
 /**
  * Resolves the active inline ghost completion for the current prompt box state,
  * or `null` when no ghost should be displayed.
  *
- * `history` is expected **newest-first** (matching `GET /api/prompt-history`).
+ * `history` is expected **newest-first** (matching `GET /api/prompt-history`),
+ * carrying `useCount` and `lastUsedAt` for frecency ranking (or plain strings
+ * for legacy/test callers).
  */
 export function resolveInlineCompletion(
   text: string,
   caret: InlineCompletionCaret | number | null | undefined,
-  history: readonly string[],
+  history: readonly HistoryCandidate[],
   agentSuggestion: string | null | undefined,
   options: InlineCompletionOptions = {},
 ): InlineCompletion | null {
@@ -124,14 +156,74 @@ export function resolveInlineCompletion(
     }
   }
 
-  // Priority 2: Newest history entry starting with typed text (case-insensitive, min 3 chars).
-  if (text.length < MIN_HISTORY_COMPLETION_CHARS || text.trim().length === 0) {
+  // Priority 2: Whole history entry ranked by frecency (case-insensitive, min 3 chars).
+  if (text.length >= MIN_HISTORY_COMPLETION_CHARS && text.trim().length > 0) {
+    const bestHistory = findBestFrecencyMatch(history, text, options.now);
+    if (bestHistory !== null) {
+      return buildCompletion(text, bestHistory, 'history');
+    }
+  }
+
+  // Priority 3: Next-word n-gram prediction / mid-word vocabulary completion.
+  if (text.trim().length === 0) {
     return null;
   }
 
-  for (const entry of history) {
-    if (entry.length > text.length && entry.toLowerCase().startsWith(lowerTyped)) {
-      return buildCompletion(text, entry, 'history');
+  const ngramTable = options.ngramTable ?? null;
+  const vocabulary = options.vocabulary ?? null;
+  const lastCode = text.charCodeAt(text.length - 1);
+  const endsWithHorizontalSpace = lastCode === 32 || lastCode === 9;
+  const endsWithNewline = lastCode === 10 || lastCode === 13;
+
+  if (endsWithNewline) {
+    return null;
+  }
+
+  if (endsWithHorizontalSpace) {
+    if (ngramTable) {
+      const words = trailingLineWords(text);
+      const predicted = predictNextWords(ngramTable, words);
+      if (predicted !== null) {
+        return buildCompletionFromRemainder(text, predicted.join(' '), 'ngram');
+      }
+    }
+    return null;
+  }
+
+  // Cursor is mid-word (at the end of a non-whitespace token).
+  const currentToken = extractTrailingToken(text);
+  if (currentToken && vocabulary) {
+    const vocabHit = matchVocabularyToken(currentToken, vocabulary);
+    if (vocabHit !== null) {
+      return buildCompletionFromRemainder(
+        text,
+        vocabHit.value.slice(currentToken.length),
+        'vocabulary',
+      );
+    }
+  }
+
+  if (ngramTable) {
+    const words = trailingLineWords(text);
+    // Keep an active n-gram continuation alive while the user types into its first word.
+    if (words.length >= 3) {
+      const partial = words[words.length - 1]!;
+      const preceding = words.slice(0, -1);
+      const midWordPredicted = predictNextWords(ngramTable, preceding, { prefixFilter: partial });
+      if (midWordPredicted !== null) {
+        const phrase = midWordPredicted.join(' ');
+        if (phrase.length > partial.length) {
+          return buildCompletionFromRemainder(text, phrase.slice(partial.length), 'ngram');
+        }
+      }
+    }
+
+    // Complete word at end of 2+ word context -> offer next 1-3 words with a leading space.
+    if (words.length >= 2) {
+      const nextWords = predictNextWords(ngramTable, words);
+      if (nextWords !== null) {
+        return buildCompletionFromRemainder(text, ` ${nextWords.join(' ')}`, 'ngram');
+      }
     }
   }
 
@@ -206,3 +298,42 @@ export function resolveInlineCompletionKeyAction(
 
   return null;
 }
+
+export {
+  FRECENCY_HALF_LIFE_MS,
+  findBestFrecencyMatch,
+  rankHistoryByFrecency,
+  scoreFrecency,
+  type FrecencyHistoryEntry,
+  type HistoryCandidate,
+} from './frecency.js';
+export {
+  NGRAM_MAX_PREDICT_WORDS,
+  NGRAM_MIN_COUNT,
+  NGRAM_MIN_SHARE,
+  buildNgramTable,
+  predictNextWords,
+  tokenizePromptLines,
+  trailingLineWords,
+  type BuildNgramOptions,
+  type NgramBestContinuation,
+  type NgramHistoryInput,
+  type NgramTable,
+  type PredictNextWordsOptions,
+} from './ngram.js';
+export {
+  MIN_VOCAB_PREFIX_CHARS,
+  buildCompletionVocabulary,
+  extractBranchNames,
+  extractJiraKeys,
+  extractJiraKeysFromBranch,
+  extractSymbolsFromText,
+  extractTrailingToken,
+  extractTranscriptVocabulary,
+  matchVocabularyToken,
+  type CompletionVocabulary,
+  type ExtractedTranscriptVocabulary,
+  type VocabularyEntry,
+  type VocabularyKind,
+  type VocabularySources,
+} from './vocabulary.js';

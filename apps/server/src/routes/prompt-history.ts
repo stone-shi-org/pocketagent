@@ -4,6 +4,7 @@ import {
   type DeletePromptHistoryResponse,
   type PromptHistoryListResponse,
   type PromptHistoryScopesResponse,
+  type PromptVocabularyResponse,
   type RecordPromptHistoryResponse,
 } from '@pocketagent/protocol';
 import {
@@ -11,6 +12,8 @@ import {
   resolvePromptHistoryScope,
   type PromptHistoryScopeTarget,
 } from '../prompt-history/store.js';
+import { collectProjectVocabulary } from '../prompt-history/vocabulary.js';
+import { WorkspaceError } from '../workspaces/index.js';
 import { auditConfigChange } from './shared.js';
 
 interface PromptHistoryQuery {
@@ -77,6 +80,46 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
     const summary: PromptHistoryScopesResponse = app.pocket.promptHistory.listScopes();
     return summary;
   });
+
+  app.get<{ Querystring: { sessionId?: string; projectPath?: string } }>(
+    '/api/prompt-history/vocabulary',
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply)) return reply;
+      const { sessionId, projectPath } = request.query;
+      let rawDir: string | null = null;
+      if (sessionId !== undefined) {
+        const session = app.pocket.sessions.find(sessionId);
+        if (!session) {
+          return reply.code(404).send({
+            error: { code: 'not_found', message: 'No such session.' },
+          });
+        }
+        rawDir = session.cwd;
+      } else if (projectPath !== undefined && projectPath.trim().length > 0) {
+        rawDir = projectPath;
+      } else {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Either sessionId or projectPath is required.' },
+        });
+      }
+
+      let resolvedDir: string;
+      try {
+        resolvedDir = await app.pocket.workspaces.resolveWorkspacePath(rawDir);
+      } catch (err) {
+        if (err instanceof WorkspaceError) {
+          const status = err.code === 'forbidden' ? 403 : err.code === 'not_found' ? 404 : 400;
+          return reply.code(status).send({
+            error: { code: err.code, message: err.message },
+          });
+        }
+        throw err;
+      }
+
+      const vocab: PromptVocabularyResponse = await collectProjectVocabulary(resolvedDir);
+      return vocab;
+    },
+  );
 
   app.get<{ Querystring: PromptHistoryQuery }>('/api/prompt-history', async (request, reply) => {
     if (refuseDisallowedPrincipal(request, reply)) return reply;

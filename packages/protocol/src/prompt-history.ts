@@ -80,3 +80,14 @@ export const DeletePromptHistoryResponse = z.object({
   deleted: z.number().int().nonnegative(),
 });
 export type DeletePromptHistoryResponse = z.infer<typeof DeletePromptHistoryResponse>;
+
+/**
+ * PA-243: Project-level vocabulary loaded once with a session or project for
+ * zero-network mid-word completion (project relative file paths and local git
+ * branch names).
+ */
+export const PromptVocabularyResponse = z.object({
+  files: z.array(z.string()),
+  branches: z.array(z.string()),
+});
+export type PromptVocabularyResponse = z.infer<typeof PromptVocabularyResponse>;

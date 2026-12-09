@@ -48,6 +48,11 @@ import { WorkspacePanel } from './WorkspacePanel.js';
 import { PlannerDirectoryPicker } from './PlannerDirectoryPicker.js';
 import { plannerPromptHistoryKey } from '../agent/prompt-history.js';
 import {
+  extractJiraKeys,
+  extractTranscriptVocabulary,
+  type VocabularySources,
+} from '../agent/inline-completion.js';
+import {
   DEFAULT_PINNED_NOTES_HEIGHT,
   derivePinnedNoteTitle,
   loadPinnedChatNote,
@@ -990,6 +995,21 @@ export function PlannerChatPane({
     if (vaultFiles && vaultFiles.length > 0) return vaultFiles;
     return docWorkspaceEntries.filter((e) => !e.isDir).map((e) => e.path);
   }, [vaultFiles, docWorkspaceEntries]);
+
+  const vocabularySources = useMemo<Omit<VocabularySources, 'commands'>>(() => {
+    const extracted = extractTranscriptVocabulary(
+      transcript?.items ?? [],
+      transcript?.files ?? [],
+      null,
+    );
+    const titleJira = chat?.title ? extractJiraKeys(chat.title) : [];
+    return {
+      sessionFiles: extracted.files,
+      symbols: extracted.symbols,
+      branches: extracted.branches,
+      jiraKeys: [...titleJira, ...extracted.jiraKeys],
+    };
+  }, [transcript?.items, transcript?.files, chat?.title]);
 
   const refreshArtifacts = useCallback(async () => {
     setArtifactsLoading(true);
@@ -2667,6 +2687,7 @@ export function PlannerChatPane({
         attachmentNote={imageNote}
         onUploadFile={uploadFile}
         workspaceFiles={workspaceFilePaths}
+        vocabularySources={vocabularySources}
         noteContext={noteContext}
         onDismissNoteChip={onDismissNoteChip}
         onDismissSelectionChip={onDismissSelectionChip}

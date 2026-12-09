@@ -69,6 +69,7 @@ import type {
   ProjectInfo,
   PromptHistoryListResponse,
   PromptHistoryScopesResponse,
+  PromptVocabularyResponse,
   RecordPromptHistoryRequest,
   RecordPromptHistoryResponse,
   DeletePromptHistoryResponse,
@@ -2602,6 +2603,14 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     /** PA-242: Fetches prompt history counts per scope (never includes prompt text). */
     getPromptHistoryScopes: () => request<PromptHistoryScopesResponse>('/api/prompt-history/scopes'),
+
+    /** PA-243: Fetches project files & git branches once on session/project load for local word completion. */
+    getPromptVocabulary: (params: { sessionId?: string; projectPath?: string }) => {
+      const qs = new URLSearchParams();
+      if (params.sessionId !== undefined) qs.set('sessionId', params.sessionId);
+      if (params.projectPath !== undefined) qs.set('projectPath', params.projectPath);
+      return request<PromptVocabularyResponse>(`/api/prompt-history/vocabulary?${qs.toString()}`);
+    },
 
     /** PA-242: Records one human-submitted prompt or a one-time localStorage migration batch. */
     recordPromptHistory: (body: RecordPromptHistoryRequest) =>

@@ -52,6 +52,15 @@ import { ApprovalSheet } from './ApprovalSheet.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { PromptBox } from './PromptBox.js';
 import { codePromptHistoryKey } from '../agent/prompt-history.js';
+import {
+  extractJiraKeys,
+  extractTranscriptVocabulary,
+  type VocabularySources,
+} from '../agent/inline-completion.js';
+import {
+  getCachedProjectVocabulary,
+  loadProjectVocabulary,
+} from '../agent/prompt-vocabulary-cache.js';
 import { PickerSheet, type SelectorOption } from './SelectorRow.js';
 import { ConnectionBadge, StatusBadge } from './StatusBadge.js';
 import {
@@ -343,6 +352,40 @@ export function AgentPane({
   /** Prior conversation, kept apart from the live transcript on purpose: a
       replay frame replaces the live one wholesale and would otherwise wipe it. */
   const [history, setHistory] = useState<TranscriptItem[]>([]);
+  const [projectVocab, setProjectVocab] = useState<{ files: string[]; branches: string[] }>(() => ({
+    files: [],
+    branches: [],
+  }));
+
+  useEffect(() => {
+    const cwd = session?.cwd;
+    if (!cwd) {
+      setProjectVocab({ files: [], branches: [] });
+      return;
+    }
+    const cached = getCachedProjectVocabulary(endpoint.id, cwd);
+    setProjectVocab(cached);
+    let cancelled = false;
+    void loadProjectVocabulary(api, endpoint.id, cwd, { sessionId }).then((loaded) => {
+      if (!cancelled) setProjectVocab(loaded);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, endpoint.id, session?.cwd, sessionId]);
+
+  const vocabularySources = useMemo<Omit<VocabularySources, 'commands'>>(() => {
+    const allItems = history.length > 0 ? [...history, ...transcript.items] : transcript.items;
+    const extracted = extractTranscriptVocabulary(allItems, transcript.files, session?.cwd);
+    const titleJira = session?.title ? extractJiraKeys(session.title) : [];
+    return {
+      projectFiles: projectVocab.files,
+      sessionFiles: extracted.files,
+      symbols: extracted.symbols,
+      branches: [...projectVocab.branches, ...extracted.branches],
+      jiraKeys: [...titleJira, ...extracted.jiraKeys],
+    };
+  }, [history, transcript.items, transcript.files, session?.cwd, session?.title, projectVocab]);
   /**
    * Prompts of ours parked on a busy working tree (PA-11), oldest first.
    *
@@ -2476,6 +2519,7 @@ export function AgentPane({
         supportsImageAttachment={session?.transport === 'structured'}
         onUploadFile={session?.transport === 'structured' ? uploadFile : undefined}
         workspaceFiles={workspaceFiles}
+        vocabularySources={vocabularySources}
         noteContext={noteContext}
         onDismissNoteChip={onDismissNoteChip}
         onDismissSelectionChip={onDismissSelectionChip}
