@@ -138,7 +138,7 @@ import {
 } from './planner/store.js';
 import { PlannerChatService } from './planner/chats.js';
 import { DocWorkspaceService, type DocWorkspaceServiceOptions } from './doc-workspaces/index.js';
-import { NotesVaultService } from './notes/vaults.js';
+import { NotesVaultService, type NotesVaultServiceOptions } from './notes/vaults.js';
 import { NotesSyncService } from './notes/sync.js';
 import { NotesWorktreeService } from './notes/worktrees.js';
 import { NotesLinkIndexService } from './notes/link-index.js';
@@ -296,6 +296,8 @@ export interface BuildAppOptions {
   notesSyncSweepTickMs?: number;
   /** PA-190: extra env overrides for Notes git subprocesses (test seam). */
   notesSyncGitEnv?: Record<string, string>;
+  /** PA-195: override bounded pre-pull / post-capture sync wait timeouts (test seam). */
+  notesVaultOptions?: Pick<NotesVaultServiceOptions, 'captureSyncWaitMs' | 'capturePrePullWaitMs'>;
   /** PA-137: tests drive the retention sweep by hand. */
   disableAttachmentRetention?: boolean;
   /** PA-137: tests shorten the Telegram album window. */
@@ -808,6 +810,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     dataDir: config.dataDir,
     defaultVaultsDir: () => config.notesVaultsDir,
     logger: app.log,
+    ...(options.notesVaultOptions ?? {}),
   });
 
   // PA-193 (Notes 6): Per-vault content-addressed link & tag index, subscribed

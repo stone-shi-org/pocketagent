@@ -30,6 +30,36 @@ const PNG_BYTES = Buffer.from(
 
 const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n', 'utf8');
 
+/**
+ * Generous pre-pull / post-capture sync wait budget for synced-remote tests.
+ * Production bounds HTTP capture sync waits to 2s so mobile clients do not stall
+ * on slow networks, returning a transient `'syncing'` snapshot when sync runs
+ * longer. Under parallel CI load, a full conflict/auto-merge pass spawns ~20+
+ * sequential git subprocesses and can exceed 2s; raising the upper bound here
+ * avoids racing the production timeout without adding delay when git is fast.
+ */
+function createSyncedTestApp(): Promise<TestApp> {
+  return createTestApp(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      notesVaultOptions: {
+        captureSyncWaitMs: 15_000,
+        capturePrePullWaitMs: 15_000,
+      },
+    },
+  );
+}
+
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, {
     cwd,
@@ -465,7 +495,7 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     git(obsidianDesktop, ['commit', '-m', 'Initial Obsidian vault']);
     git(obsidianDesktop, ['push', '-u', 'origin', 'main']);
 
-    const testApp = await createTestApp();
+    const testApp = await createSyncedTestApp();
     cleanups.push(() => testApp.cleanup());
 
     // Clone the vault into PocketAgent.
@@ -671,7 +701,7 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     git(seed, ['commit', '-m', 'init']);
     git(seed, ['push', '-u', 'origin', 'main']);
 
-    const testApp = await createTestApp();
+    const testApp = await createSyncedTestApp();
     cleanups.push(() => testApp.cleanup());
 
     const cloneRes = await testApp.app.inject({
@@ -797,7 +827,7 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     git(obsidianDesktop, ['commit', '-m', 'Initial vault']);
     git(obsidianDesktop, ['push', '-u', 'origin', 'main']);
 
-    const testApp = await createTestApp();
+    const testApp = await createSyncedTestApp();
     cleanups.push(() => testApp.cleanup());
 
     const cloneRes = await testApp.app.inject({
@@ -1465,11 +1495,11 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     expect(dailyText).not.toContain('INFLIGHT-B');
   });
 
-  it('auto-merge negative boundaries: refuses differing add/add template prefix, invalid UTF-8 remote bytes, multi-file conflicts, and non-daily inbox conflicts', async () => {
+  describe('auto-merge negative boundaries', () => {
     const fixed = new Date('2026-11-30T17:15:00.000Z');
 
-    // 1) Differing local template prefix on add/add (e.g. `{{time}}` differs between desktop 09:00 and phone 17:15).
-    {
+    it('refuses differing add/add template prefix', async () => {
+      // Differing local template prefix on add/add (e.g. `{{time}}` differs between desktop 09:00 and phone 17:15).
       const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
         templateContent: '---\ncreated: {{time:HH:mm}}\n---\n# {{title}}\n',
       });
@@ -1491,10 +1521,10 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
       );
       expect(captured.syncStatus?.state).toBe('conflict');
       expect(captured.syncStatus?.conflict?.files.map((f) => f.path)).toEqual(['Daily/2026-11-30.md']);
-    }
+    });
 
-    // 2) Invalid UTF-8 bytes in remote daily note (no NUL byte, e.g. Latin-1 / 0xFF 0xFE) -> must refuse auto-merge!
-    {
+    it('refuses invalid UTF-8 remote bytes', async () => {
+      // Invalid UTF-8 bytes in remote daily note (no NUL byte, e.g. Latin-1 / 0xFF 0xFE) -> must refuse auto-merge!
       const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
         seedFiles: {
           'Daily/2026-11-30.md': '# 2026-11-30\n\nClean base\n',
@@ -1521,10 +1551,10 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
       );
       expect(captured.syncStatus?.state).toBe('conflict');
       expect(captured.syncStatus?.conflict?.files.map((f) => f.path)).toEqual(['Daily/2026-11-30.md']);
-    }
+    });
 
-    // 3) Second conflicted file alongside the daily note -> refuses auto-merge and pauses with both files listed!
-    {
+    it('refuses multi-file conflicts alongside daily note', async () => {
+      // Second conflicted file alongside the daily note -> refuses auto-merge and pauses with both files listed!
       const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
         seedFiles: {
           'Daily/2026-11-30.md': '# 2026-11-30\n\nBase daily\n',
@@ -1551,10 +1581,10 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
         'Daily/2026-11-30.md',
         'Other.md',
       ]);
-    }
+    });
 
-    // 4) Non-daily / inbox path conflict -> never auto-merged!
-    {
+    it('refuses non-daily inbox conflicts', async () => {
+      // Non-daily / inbox path conflict -> never auto-merged!
       const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault();
       const desktopInboxAbs = path.join(obsidianDesktop, 'inbox', 'Shared Idea.md');
       fs.mkdirSync(path.dirname(desktopInboxAbs), { recursive: true });
@@ -1571,7 +1601,7 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
       expect(captured.path).toBe('inbox/Shared Idea.md');
       expect(captured.syncStatus?.state).toBe('conflict');
       expect(captured.syncStatus?.conflict?.files.map((f) => f.path)).toEqual(['inbox/Shared Idea.md']);
-    }
+    });
   });
 
   it('refuses hidden dot-folders explicitly instead of silently redirecting (.daily and .inbox)', async () => {
@@ -1779,11 +1809,11 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
     expect(fs.readdirSync(assetsDir).length).toBe(1);
   });
 
-  it('add/add auto-merge compares raw template bytes verbatim (CRLF vs LF and trailing blank lines pause instead of dropping whitespace)', async () => {
+  describe('add/add auto-merge compares raw template bytes verbatim', () => {
     const fixed = new Date('2026-11-30T19:00:00.000Z');
 
-    // 1) Local CRLF template vs remote LF file -> must pause in conflict (never silently drop CRLF).
-    {
+    it('pauses in conflict on CRLF local template vs LF remote file', async () => {
+      // Local CRLF template vs remote LF file -> must pause in conflict (never silently drop CRLF).
       const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
         templateContent: '# {{title}}\r\n\r\n## Log\r\n',
       });
@@ -1800,10 +1830,10 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
         { now: fixed, prePullWaitMs: 0 },
       );
       expect(captured.syncStatus?.state).toBe('conflict');
-    }
+    });
 
-    // 2) Local template with extra trailing blank lines vs remote without them -> must pause in conflict.
-    {
+    it('pauses in conflict on extra trailing blank lines in local template', async () => {
+      // Local template with extra trailing blank lines vs remote without them -> must pause in conflict.
       const { obsidianDesktop, testApp, vault } = await setupSyncedDesktopAndVault({
         templateContent: '# {{title}}\n\n\n',
       });
@@ -1820,7 +1850,7 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
         { now: fixed, prePullWaitMs: 0 },
       );
       expect(captured.syncStatus?.state).toBe('conflict');
-    }
+    });
   });
 
   it('prunes expired note_captures rows during sync sweep and on database boot (not only on insert)', async () => {

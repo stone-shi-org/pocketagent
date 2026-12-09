@@ -125,6 +125,8 @@ export async function createTestApp(
     enableNotesSync?: boolean;
     notesSyncSweepTickMs?: number;
     notesSyncGitEnv?: Record<string, string>;
+    /** PA-195: override bounded pre-pull / post-capture sync wait timeouts in tests. */
+    notesVaultOptions?: BuildAppOptions['notesVaultOptions'];
     /** PA-199: override boot re-activation spacing (defaults to 0 in tests). */
     durableTurnSpacingMs?: number;
     /** PA-199: reuse an existing workspace/data dir across simulated restarts. */
@@ -183,6 +185,7 @@ export async function createTestApp(
     enableNotesSync: extra.enableNotesSync ?? false,
     ...(extra.notesSyncSweepTickMs !== undefined ? { notesSyncSweepTickMs: extra.notesSyncSweepTickMs } : {}),
     ...(extra.notesSyncGitEnv ? { notesSyncGitEnv: extra.notesSyncGitEnv } : {}),
+    ...(extra.notesVaultOptions ? { notesVaultOptions: extra.notesVaultOptions } : {}),
     durableTurnSpacingMs: extra.durableTurnSpacingMs ?? 0,
     ...(telegramFetch ? { telegramFetch } : {}),
     ...(agentInstallRunner ? { agentInstallRunner } : {}),
