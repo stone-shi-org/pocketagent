@@ -74,9 +74,11 @@ const MASTER = crypto.randomBytes(32).toString('base64url');
 const PORT = 18800 + Math.floor(Math.random() * 800);
 const BASE = `http://127.0.0.1:${PORT}`;
 
-// Fake OpenAI-compatible LLM so Pocket Agent turns & PA-244 completions run fast with zero external calls.
+// Fake OpenAI-compatible LLM so Pocket Agent turns & PA-244/PA-245 completions run fast with zero external calls.
 let llmWarmupCount = 0;
 let llmCompletionCount = 0;
+let omniCompletionsProbeCount = 0;
+let omniChatCompletionCount = 0;
 const llm = http.createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
@@ -87,6 +89,32 @@ const llm = http.createServer((req, res) => {
       body = raw ? JSON.parse(raw) : {};
     } catch {
       body = {};
+    }
+    // PA-245 OmniRoute-like path: returns HTTP 200 on /omni/v1/completions with high prompt_tokens
+    // and an assistant reply, while /omni/v1/chat/completions gives a clean continuation.
+    if (req.url && req.url.startsWith('/omni/v1/')) {
+      if (req.url.endsWith('/chat/completions')) {
+        omniChatCompletionCount += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: 'release checklist and smoke tests' } }],
+          }),
+        );
+        return;
+      }
+      if (req.url.endsWith('/completions')) {
+        omniCompletionsProbeCount += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            object: 'text_completion',
+            usage: { prompt_tokens: 31, completion_tokens: 6, total_tokens: 37 },
+            choices: [{ text: "I'm sorry, but I need more" }],
+          }),
+        );
+        return;
+      }
     }
     if (req.url && req.url.endsWith('/completions') && !req.url.endsWith('/chat/completions')) {
       if (body.max_tokens === 1) {
@@ -99,9 +127,14 @@ const llm = http.createServer((req, res) => {
       const prompt = String(body.prompt ?? '');
       const text = prompt.includes('Summarize the ')
         ? 'deployment metrics and alerts'
-        : 'database pool status now';
+        : 'push the changes now';
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ text }] }));
+      res.end(
+        JSON.stringify({
+          usage: { prompt_tokens: 2, completion_tokens: 4, total_tokens: 6 },
+          choices: [{ text }],
+        }),
+      );
       return;
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -112,6 +145,7 @@ const llm = http.createServer((req, res) => {
 });
 await new Promise((resolve) => llm.listen(0, '127.0.0.1', resolve));
 const LLM_URL = `http://127.0.0.1:${llm.address().port}/v1`;
+const OMNI_URL = `http://127.0.0.1:${llm.address().port}/omni/v1`;
 
 // Killed by its own pid, never by pattern.
 const server = spawn(process.execPath, ['apps/server/dist/server.js'], {
@@ -682,6 +716,20 @@ async function main() {
     'Autocomplete model card renders provider base URL and drafts/context disclosure',
     disclosureText,
   );
+  const modeStatusEl = desktopPage.locator('[data-testid="autocomplete-mode-status"]');
+  await desktopPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="autocomplete-mode-status"]')
+        ?.textContent?.includes('Using: Plain completion') ?? false,
+    null,
+    { timeout: 10_000 },
+  );
+  check(
+    ((await modeStatusEl.textContent()) ?? '').includes('Using: Plain completion'),
+    'PA-245: Auto probe on llama.cpp-like selection displays Using: Plain completion',
+    (await modeStatusEl.textContent()) ?? '',
+  );
   await desktopPage.screenshot({ path: path.join(shots, '06b-providers-autocomplete-model.png') });
 
   // Return to the Pocket Agent chat: focus triggers warm-up, typing pause fetches model continuation
@@ -734,12 +782,75 @@ async function main() {
     `source=${await pa244Ghost.getAttribute('data-source')}`,
   );
 
-  // Deleting the model clears autocompleteModelId cleanly
+  // PA-245: OmniRoute-like gateway detection & Request type selector in Settings
+  heading('PA-245: Request type selector & OmniRoute-like gateway auto-detection');
+  const omniProv = await apiJson(desktopCtx, 'POST', '/api/planner/providers', {
+    label: 'Fake OmniRoute',
+    kind: 'openai-compatible',
+    baseUrl: OMNI_URL,
+  });
+  check(omniProv.status === 201, 'Created fake OmniRoute provider', omniProv.json?.id);
+  const omniMod = await apiJson(desktopCtx, 'POST', '/api/planner/models', {
+    providerId: omniProv.json.id,
+    modelId: 'ds/deepseek-flash-none',
+    label: 'DeepSeek Flash (none)',
+  });
+  check(omniMod.status === 201, 'Created fake OmniRoute model', omniMod.json?.id);
+
+  await desktopPage.goto(`${BASE}/#/providers`, { waitUntil: 'networkidle' });
+  const reqTypeSelect = desktopPage.locator('#planner-autocomplete-request-type');
+  await reqTypeSelect.waitFor({ state: 'visible', timeout: 15_000 });
+  // Set explicit Plain on llama.cpp model first, then switch to OmniRoute model -> resets to Auto & probes
+  await reqTypeSelect.selectOption('completions');
+  await desktopPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="autocomplete-mode-status"]')
+        ?.textContent?.includes('Selected manually') ?? false,
+    null,
+    { timeout: 10_000 },
+  );
+  await desktopPage.locator('#planner-autocomplete-model').selectOption(omniMod.json.id);
+  await desktopPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="autocomplete-mode-status"]')
+        ?.textContent?.includes('Using: Chat. This endpoint converts plain completions to chat.') ??
+      false,
+    null,
+    { timeout: 10_000 },
+  );
+  check(
+    (await reqTypeSelect.inputValue()) === 'auto' && omniCompletionsProbeCount === 1,
+    'Switching model reset Request type to Auto and probed OmniRoute-like endpoint once -> Chat',
+    `probes=${omniCompletionsProbeCount}, chatCalls=${omniChatCompletionCount}`,
+  );
+  await desktopPage.screenshot({ path: path.join(shots, '06d-providers-omniroute-auto-chat.png') });
+
+  // Explicit Chat choice requires zero extra /completions probing
+  const probesBeforeExplicit = omniCompletionsProbeCount;
+  await reqTypeSelect.selectOption('chat');
+  await desktopPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="autocomplete-mode-status"]')
+        ?.textContent?.includes('Using: Chat. Selected manually.') ?? false,
+    null,
+    { timeout: 10_000 },
+  );
+  check(
+    omniCompletionsProbeCount === probesBeforeExplicit,
+    'Explicit Chat selection triggers zero /v1/completions probes',
+    `probes=${omniCompletionsProbeCount}`,
+  );
+
+  // Restore llama.cpp model and verify deleting the model clears autocompleteModelId cleanly
+  await apiJson(desktopCtx, 'PATCH', '/api/planner/settings', { autocompleteModelId: acModelId });
   await apiJson(desktopCtx, 'DELETE', `/api/planner/models/${encodeURIComponent(acModelId)}`);
   const clearedAc = await apiJson(desktopCtx, 'GET', '/api/planner/settings');
   check(
-    clearedAc.json?.autocompleteModelId === null,
-    'Deleting autocomplete model row cleared autocompleteModelId setting',
+    clearedAc.json?.autocompleteModelId === null && clearedAc.json?.autocompleteRequestType === 'auto',
+    'Deleting autocomplete model row cleared autocompleteModelId and reset autocompleteRequestType',
   );
 
   // ---- Settings: Clear prompt history ----

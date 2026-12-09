@@ -9,6 +9,9 @@ import {
   defaultEndpointsForProviderKind,
   isSubscriptionProviderKind,
   parseTemplatePayload,
+  type AutocompleteDetectionReason,
+  type AutocompleteEffectiveMode,
+  type AutocompleteRequestType,
   type ClaudeOAuthAuthorizeResponse,
   type ClaudeProviderTemplatePayload,
   type ClaudeProviderUsageResponse,
@@ -102,6 +105,9 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
   const [confirmingDeleteAllForProvider, setConfirmingDeleteAllForProvider] = useState<PlannerProvider | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestPlannerModelResponse | 'testing'>>({});
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
+  const [probingAutocomplete, setProbingAutocomplete] = useState(false);
+  const autocompleteProbeAbortRef = useRef<AbortController | null>(null);
+  const autocompleteProbeSeqRef = useRef(0);
   const [draggingProviderId, setDraggingProviderId] = useState<string | null>(null);
   const [dragOverProviderId, setDragOverProviderId] = useState<string | null>(null);
 
@@ -183,6 +189,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
     const timers = debounceTimers.current;
     return () => {
       for (const t of Object.values(timers)) clearTimeout(t);
+      autocompleteProbeAbortRef.current?.abort();
     };
   }, []);
 
@@ -402,14 +409,71 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
     void withBusy(() => api.updatePlannerSettings({ titleModelId: value || null }));
   };
 
-  /** PA-244: see `PlannerSettingsDto.autocompleteModelId`. Saved on change;
-      subscription OAuth providers are excluded in the picker and refused by
-      the server. */
+  const runAutocompleteProbe = useCallback(async () => {
+    autocompleteProbeAbortRef.current?.abort();
+    const ac = new AbortController();
+    autocompleteProbeAbortRef.current = ac;
+    const seq = ++autocompleteProbeSeqRef.current;
+    setProbingAutocomplete(true);
+    try {
+      await api.completePrompt({ text: '', warmup: true }, ac.signal);
+      if (ac.signal.aborted || seq !== autocompleteProbeSeqRef.current) return;
+      const refreshed = await api.getPlannerSettings();
+      if (ac.signal.aborted || seq !== autocompleteProbeSeqRef.current) return;
+      setPlannerSettings(refreshed);
+    } catch {
+      // Probe failures degrade silently on the server.
+    } finally {
+      if (seq === autocompleteProbeSeqRef.current) {
+        setProbingAutocomplete(false);
+      }
+      if (autocompleteProbeAbortRef.current === ac) {
+        autocompleteProbeAbortRef.current = null;
+      }
+    }
+  }, [api]);
+
+  /** PA-244 / PA-245: see `PlannerSettingsDto.autocompleteModelId`. Saved on
+      change; resets `autocompleteRequestType` to `'auto'` on the server and
+      probes the endpoint once so the card shows the detected wire mode. */
   const saveAutocompleteModel = (value: string): void => {
     const next = value || null;
+    autocompleteProbeAbortRef.current?.abort();
+    autocompleteProbeSeqRef.current += 1;
+    setProbingAutocomplete(false);
+    let shouldProbe = false;
     void withBusy(async () => {
       const updated = await api.updatePlannerSettings({ autocompleteModelId: next });
       setCachedAutocompleteModelId(hostId, updated.autocompleteModelId ?? null);
+      shouldProbe = Boolean(
+        updated.autocompleteModelId &&
+          (updated.autocompleteRequestType ?? 'auto') === 'auto' &&
+          !updated.autocompleteEffectiveMode,
+      );
+    }).then(() => {
+      if (shouldProbe) {
+        void runAutocompleteProbe();
+      }
+    });
+  };
+
+  /** PA-245: see `PlannerSettingsDto.autocompleteRequestType`. Explicit Plain
+      and Chat choices are honoured with no probing; switching back to Auto
+      probes once only if no cached detection exists yet. */
+  const saveAutocompleteRequestType = (value: AutocompleteRequestType): void => {
+    autocompleteProbeAbortRef.current?.abort();
+    autocompleteProbeSeqRef.current += 1;
+    setProbingAutocomplete(false);
+    let shouldProbe = false;
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings({ autocompleteRequestType: value });
+      shouldProbe = Boolean(
+        updated.autocompleteModelId && value === 'auto' && !updated.autocompleteEffectiveMode,
+      );
+    }).then(() => {
+      if (shouldProbe) {
+        void runAutocompleteProbe();
+      }
     });
   };
 
@@ -1245,6 +1309,10 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
 
           <AutocompleteModelSection
             autocompleteModelId={plannerSettings?.autocompleteModelId ?? null}
+            requestType={plannerSettings?.autocompleteRequestType ?? 'auto'}
+            effectiveMode={plannerSettings?.autocompleteEffectiveMode ?? null}
+            detectionReason={plannerSettings?.autocompleteDetectionReason ?? null}
+            probing={probingAutocomplete}
             latencyMs={resolveAutocompleteModelLatencyMs(
               plannerSettings?.autocompleteModelId ?? null,
               plannerSettings?.autocompleteModelLatencyMs ?? null,
@@ -1254,6 +1322,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
             providers={providers}
             disabled={busy || !plannerSettings}
             onChange={saveAutocompleteModel}
+            onChangeRequestType={saveAutocompleteRequestType}
           />
 
           <div className="planner-section">
@@ -3603,65 +3672,144 @@ export function autocompleteModelDisclosure(
 }
 
 /**
- * PA-244: "Autocomplete model" settings card, modelled on PA-165's "Chat titles"
- * card right above it. Exported for direct unit testing of picker filtering,
- * privacy/base-URL disclosure, and latency rendering.
+ * PA-245: Human-readable status line showing the active autocomplete wire mode
+ * and why it was chosen (e.g. "Using: Chat. This endpoint converts plain
+ * completions to chat.").
+ */
+export function autocompleteModeSummary(opts: {
+  autocompleteModelId: string | null;
+  requestType: AutocompleteRequestType;
+  effectiveMode: AutocompleteEffectiveMode | null;
+  detectionReason: AutocompleteDetectionReason | null;
+  probing?: boolean;
+}): string | null {
+  if (!opts.autocompleteModelId) return null;
+  if (opts.probing && opts.requestType === 'auto') {
+    return 'Detecting request type…';
+  }
+  if (opts.requestType === 'completions') {
+    return 'Using: Plain completion. Selected manually (no fallback to chat).';
+  }
+  if (opts.requestType === 'chat') {
+    return 'Using: Chat. Selected manually.';
+  }
+  if (opts.effectiveMode === 'completions') {
+    return 'Using: Plain completion. This endpoint supports direct text completions.';
+  }
+  if (opts.effectiveMode === 'chat') {
+    if (opts.detectionReason === 'unsupported_endpoint') {
+      return 'Using: Chat. This endpoint does not support plain completions.';
+    }
+    if (opts.detectionReason === 'rewritten_to_chat' || opts.detectionReason === 'assistant_reply') {
+      return 'Using: Chat. This endpoint converts plain completions to chat.';
+    }
+    return 'Using: Chat.';
+  }
+  return 'Using: Auto (not yet detected — probes on selection or prompt focus).';
+}
+
+/**
+ * PA-244 / PA-245: "Autocomplete model" settings card, modelled on PA-165's
+ * "Chat titles" card right above it. Exported for direct unit testing of picker
+ * filtering, request type selector, effective-mode status, privacy/base-URL
+ * disclosure, and latency rendering.
  */
 export function AutocompleteModelSection({
   autocompleteModelId,
+  requestType = 'auto',
+  effectiveMode = null,
+  detectionReason = null,
+  probing = false,
   latencyMs,
   models,
   providers,
   disabled,
   onChange,
+  onChangeRequestType,
 }: {
   autocompleteModelId: string | null;
+  requestType?: AutocompleteRequestType;
+  effectiveMode?: AutocompleteEffectiveMode | null;
+  detectionReason?: AutocompleteDetectionReason | null;
+  probing?: boolean;
   latencyMs: number | null;
   models: PlannerModel[] | null;
   providers: PlannerProvider[] | null;
   disabled: boolean;
   onChange: (value: string) => void;
+  onChangeRequestType?: (value: AutocompleteRequestType) => void;
 }): JSX.Element {
   const eligibleProviders = (providers ?? []).filter((p) => !isSubscriptionProviderKind(p.kind));
   const disclosure = autocompleteModelDisclosure(autocompleteModelId, models, providers);
+  const modeSummary = autocompleteModeSummary({
+    autocompleteModelId,
+    requestType,
+    effectiveMode,
+    detectionReason,
+    probing,
+  });
 
   return (
     <div className="planner-section">
       <h3>Autocomplete model</h3>
       <p className="planner-row-meta" style={{ marginBottom: 10 }}>
         When local prompt history and word prediction have nothing to show, this model suggests a
-        short inline continuation (3–8 words) after a brief typing pause. Subscription OAuth
-        providers are excluded.
+        short inline continuation (3–8 words) after a brief typing pause. Non-reasoning models are
+        recommended (e.g. OmniRoute&apos;s <code>ds/deepseek-flash-none</code>), as reasoning
+        models can spend the short token budget before answering. Subscription OAuth providers are
+        excluded; through OmniRoute, avoid its <code>agy/</code>, <code>antigravity/</code>,{' '}
+        <code>cc/</code>, <code>claude/</code>, and <code>gweb/</code> routes for the same
+        terms-of-service reason.
       </p>
-      <div className="planner-field">
-        <label htmlFor="planner-autocomplete-model">Autocomplete model</label>
-        <select
-          id="planner-autocomplete-model"
-          value={autocompleteModelId ?? ''}
-          disabled={disabled}
-          onChange={(e) => onChange(e.target.value)}
-        >
-          <option value="">Disabled (local history &amp; prediction only)</option>
-          {eligibleProviders.map((provider) => {
-            const providerModels = (models ?? []).filter((m) => m.providerId === provider.id);
-            if (providerModels.length === 0) return null;
-            return (
-              <optgroup
-                key={provider.id}
-                label={provider.baseUrl ? `${provider.label} — ${provider.baseUrl}` : provider.label}
-              >
-                {providerModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-              </optgroup>
-            );
-          })}
-        </select>
+      <div className="planner-field-row">
+        <div className="planner-field">
+          <label htmlFor="planner-autocomplete-model">Autocomplete model</label>
+          <select
+            id="planner-autocomplete-model"
+            value={autocompleteModelId ?? ''}
+            disabled={disabled}
+            onChange={(e) => onChange(e.target.value)}
+          >
+            <option value="">Disabled (local history &amp; prediction only)</option>
+            {eligibleProviders.map((provider) => {
+              const providerModels = (models ?? []).filter((m) => m.providerId === provider.id);
+              if (providerModels.length === 0) return null;
+              return (
+                <optgroup
+                  key={provider.id}
+                  label={provider.baseUrl ? `${provider.label} — ${provider.baseUrl}` : provider.label}
+                >
+                  {providerModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+              );
+            })}
+          </select>
+        </div>
+        <div className="planner-field">
+          <label htmlFor="planner-autocomplete-request-type">Request type</label>
+          <select
+            id="planner-autocomplete-request-type"
+            value={requestType}
+            disabled={disabled || !autocompleteModelId}
+            onChange={(e) => onChangeRequestType?.(e.target.value as AutocompleteRequestType)}
+          >
+            <option value="auto">Auto</option>
+            <option value="completions">Plain completion</option>
+            <option value="chat">Chat</option>
+          </select>
+        </div>
       </div>
+      {modeSummary && (
+        <p className="planner-row-meta" data-testid="autocomplete-mode-status" style={{ marginTop: 8 }}>
+          {modeSummary}
+        </p>
+      )}
       {disclosure && (
-        <p className="planner-row-meta" data-testid="autocomplete-model-disclosure" style={{ marginTop: 8 }}>
+        <p className="planner-row-meta" data-testid="autocomplete-model-disclosure" style={{ marginTop: 6 }}>
           {disclosure}
         </p>
       )}

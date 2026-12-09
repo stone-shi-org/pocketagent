@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import type {
+  AutocompleteRequestType,
   PlannerChat,
   PlannerLiveProvider,
   PlannerMemory,
@@ -1699,6 +1700,11 @@ export const PLANNER_AUTOCOMPLETE_MODEL_ID_KEY = 'planner_autocomplete_model_id'
     from the model row's Test button or the prompt-box focus warm-up call. */
 export const PLANNER_AUTOCOMPLETE_MODEL_LATENCY_MS_KEY = 'planner_autocomplete_model_latency_ms';
 
+/** PA-245: see `PlannerSettingsDto.autocompleteRequestType`. Stored beside
+    `autocompleteModelId`; resets to `'auto'` whenever `autocompleteModelId`
+    changes. */
+export const PLANNER_AUTOCOMPLETE_REQUEST_TYPE_KEY = 'planner_autocomplete_request_type';
+
 /** The global starter chips, as `PlannerStarterPrompt[]` JSON. Absent (or
     unparsable) reads as `DEFAULT_PLANNER_STARTER_PROMPTS`. */
 export const PLANNER_STARTER_PROMPTS_KEY = 'planner_starter_prompts';
@@ -1810,6 +1816,7 @@ export interface PlannerSettingsSnapshot {
   titleModelId: string | null;
   autocompleteModelId: string | null;
   autocompleteModelLatencyMs: number | null;
+  autocompleteRequestType: AutocompleteRequestType;
   starterPrompts: PlannerStarterPrompt[];
 }
 
@@ -1874,6 +1881,7 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
     titleModelId: readSetting(db, PLANNER_TITLE_MODEL_ID_KEY) || null,
     autocompleteModelId: readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null,
     autocompleteModelLatencyMs: readPlannerAutocompleteModelLatencyMs(db),
+    autocompleteRequestType: readPlannerAutocompleteRequestType(db),
     starterPrompts:
       parseStarterPrompts(readSetting(db, PLANNER_STARTER_PROMPTS_KEY)) ?? [...DEFAULT_PLANNER_STARTER_PROMPTS],
   };
@@ -1959,15 +1967,32 @@ export function writePlannerTitleModelId(db: Db, modelId: string | null): void {
   writeSetting(db, PLANNER_TITLE_MODEL_ID_KEY, modelId ?? '');
 }
 
-/** PA-244: see `PLANNER_AUTOCOMPLETE_MODEL_ID_KEY`. Changing or clearing the
-    configured model clears any latency measurement belonging to the old one. */
+/** PA-244 / PA-245: see `PLANNER_AUTOCOMPLETE_MODEL_ID_KEY`. Changing or
+    clearing the configured model clears any latency measurement belonging to
+    the old one and resets `autocompleteRequestType` back to `'auto'`. */
 export function writePlannerAutocompleteModelId(db: Db, modelId: string | null): void {
   const prev = readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null;
   const next = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
   writeSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY, next ?? '');
   if (prev !== next) {
     writeSetting(db, PLANNER_AUTOCOMPLETE_MODEL_LATENCY_MS_KEY, '');
+    writeSetting(db, PLANNER_AUTOCOMPLETE_REQUEST_TYPE_KEY, 'auto');
   }
+}
+
+/** PA-245: reads `autocompleteRequestType` (defaults to `'auto'` when absent or unrecognized). */
+export function readPlannerAutocompleteRequestType(db: Db): AutocompleteRequestType {
+  const raw = readSetting(db, PLANNER_AUTOCOMPLETE_REQUEST_TYPE_KEY);
+  if (raw === 'completions' || raw === 'chat') return raw;
+  return 'auto';
+}
+
+/** PA-245: persists `autocompleteRequestType` (`'auto' | 'completions' | 'chat'`). */
+export function writePlannerAutocompleteRequestType(
+  db: Db,
+  requestType: AutocompleteRequestType,
+): void {
+  writeSetting(db, PLANNER_AUTOCOMPLETE_REQUEST_TYPE_KEY, requestType);
 }
 
 /** PA-244: persists the last measured latency (ms) for the active autocomplete model. */

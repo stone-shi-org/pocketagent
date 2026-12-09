@@ -139,6 +139,7 @@ import {
   DEFAULT_ANTIGRAVITY_OAUTH_BASE_URL,
   DEFAULT_CLAUDE_OAUTH_BASE_URL,
   DEFAULT_CODEX_OAUTH_BASE_URL,
+  DEFAULT_PLANNER_PROVIDER_ID,
   PlannerProviderStoreError,
   decryptAntigravityOAuthCredentials,
   decryptCodexOAuthCredentials,
@@ -201,6 +202,8 @@ import {
   writePlannerYoloEnabled,
   writePlannerTitleModelId,
   writePlannerAutocompleteModelId,
+  writePlannerAutocompleteModelLatencyMs,
+  writePlannerAutocompleteRequestType,
   writePlannerStarterPrompts,
   readPlannerModelById,
 } from '../planner/store.js';
@@ -859,6 +862,21 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         });
       }
       app.pocket.customClaudeProviders?.syncFromPlannerProviders();
+      if (
+        parsed.data.baseUrl !== undefined ||
+        parsed.data.endpoints !== undefined ||
+        parsed.data.clearApiKey === true ||
+        hasNewSecret
+      ) {
+        app.pocket.promptAutocomplete.invalidateProvider(id);
+        if (parsed.data.baseUrl !== undefined && parsed.data.baseUrl.trim() !== existing.baseUrl) {
+          const activeAcId = readPlannerSettings(db).autocompleteModelId;
+          const activeAcModel = activeAcId ? readPlannerModelById(db, activeAcId) : null;
+          if (activeAcModel && activeAcModel.providerId === id) {
+            writePlannerAutocompleteModelLatencyMs(db, null);
+          }
+        }
+      }
       auditConfigChange(request, 'planner provider updated', {
         provider: id,
         fields: Object.keys(parsed.data),
@@ -1119,6 +1137,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     const { id } = request.params as { id: string };
     const removed = deletePlannerProvider(app.pocket.db, id);
     if (!removed) return notFound(reply, 'Provider not found.');
+    app.pocket.promptAutocomplete.invalidateProvider(id);
     auditConfigChange(request, 'planner provider deleted', { provider: id });
     return reply.code(204).send();
   });
@@ -1214,10 +1233,13 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
    */
   app.delete('/api/planner/models', async (request, reply) => {
     const { providerId } = (request.query ?? {}) as { providerId?: string };
-    const removed = deleteAllPlannerModels(
-      app.pocket.db,
-      providerId && providerId.length > 0 ? providerId : undefined,
-    );
+    const scopedProvider = providerId && providerId.length > 0 ? providerId : undefined;
+    const removed = deleteAllPlannerModels(app.pocket.db, scopedProvider);
+    if (scopedProvider) {
+      app.pocket.promptAutocomplete.invalidateProvider(scopedProvider);
+    } else {
+      app.pocket.promptAutocomplete.invalidateAll();
+    }
     app.pocket.customClaudeProviders?.syncFromPlannerProviders();
     app.log.info({ removed, providerId: providerId ?? null }, 'planner model catalog emptied');
     return reply.code(204).send();
@@ -1225,8 +1247,12 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
 
   app.delete('/api/planner/models/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
+    const existingModel = readPlannerModelById(app.pocket.db, id);
     const removed = deletePlannerModel(app.pocket.db, id);
     if (!removed) return notFound(reply, 'Model not found.');
+    if (existingModel) {
+      app.pocket.promptAutocomplete.invalidateProvider(existingModel.providerId);
+    }
     app.pocket.customClaudeProviders?.syncFromPlannerProviders();
     return reply.code(204).send();
   });
@@ -1284,9 +1310,18 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
+  const buildPlannerSettingsDto = (): PlannerSettingsDto => {
+    const snapshot = readPlannerSettings(app.pocket.db);
+    const acStatus = app.pocket.promptAutocomplete.getEffectiveStatus();
+    return {
+      ...snapshot,
+      autocompleteEffectiveMode: acStatus.effectiveMode,
+      autocompleteDetectionReason: acStatus.detectionReason,
+    };
+  };
+
   app.get('/api/planner/settings', async () => {
-    const dto: PlannerSettingsDto = readPlannerSettings(app.pocket.db);
-    return dto;
+    return buildPlannerSettingsDto();
   });
 
   /**
@@ -1331,8 +1366,23 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       attachmentInlineExtractMaxTokens,
       titleModelId,
       autocompleteModelId,
+      autocompleteRequestType,
       starterPrompts,
     } = parsed.data;
+    // PA-244 / PA-245: prompt autocomplete settings direct human draft keystrokes
+    // to an upstream provider and are strictly human-configured (never MCP).
+    if (
+      (autocompleteModelId !== undefined || autocompleteRequestType !== undefined) &&
+      request.mcpPrincipal !== undefined
+    ) {
+      return reply.code(403).send({
+        error: {
+          code: 'forbidden',
+          message: 'An MCP client cannot change prompt autocomplete settings on this host.',
+        },
+      });
+    }
+    const prevAutocompleteModelId = readPlannerSettings(db).autocompleteModelId;
     // PA-165: a title model must be a catalogued model, or a typo would
     // silently fall back to the chat's own model on every new chat.
     const titleModelRef = titleModelId === undefined ? undefined : titleModelId?.trim() || null;
@@ -1364,7 +1414,10 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       if (apiKey !== undefined) {
         writePlannerApiKey(db, apiKey.length > 0 ? apiKey : null, config.settingsEncKey);
       }
-      if (baseUrl !== undefined) writePlannerBaseUrl(db, baseUrl);
+      if (baseUrl !== undefined) {
+        writePlannerBaseUrl(db, baseUrl);
+        app.pocket.promptAutocomplete.invalidateProvider(DEFAULT_PLANNER_PROVIDER_ID);
+      }
     } catch (err) {
       return mapChatError(reply, err);
     }
@@ -1422,15 +1475,20 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     if (titleModelRef !== undefined) writePlannerTitleModelId(db, titleModelRef);
     if (autocompleteModelRef !== undefined) {
       writePlannerAutocompleteModelId(db, autocompleteModelRef);
-      app.pocket.promptAutocomplete.onAutocompleteModelChanged(autocompleteModelRef);
+      if (autocompleteModelRef !== prevAutocompleteModelId) {
+        app.pocket.promptAutocomplete.onAutocompleteModelChanged(autocompleteModelRef);
+      }
+    }
+    if (autocompleteRequestType !== undefined) {
+      writePlannerAutocompleteRequestType(db, autocompleteRequestType);
+      app.pocket.promptAutocomplete.onAutocompleteRequestTypeChanged(autocompleteRequestType);
     }
     if (starterPrompts !== undefined) writePlannerStarterPrompts(db, starterPrompts);
     // Field names only: API keys may be among them.
     auditConfigChange(request, 'planner settings updated', {
       fields: Object.keys(parsed.data),
     });
-    const dto: PlannerSettingsDto = readPlannerSettings(db);
-    return reply.send(dto);
+    return reply.send(buildPlannerSettingsDto());
   });
 
   /** The embedding provider's own key reveal — same rate-limit/logging

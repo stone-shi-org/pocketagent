@@ -1490,6 +1490,13 @@ const FORBIDDEN_SECRET_KEYS = new Set([
   'headerValue',
 ]);
 
+/** PA-244 / PA-245: prompt autocomplete settings direct human draft keystrokes
+    to an upstream endpoint, so MCP principals cannot change them. */
+const FORBIDDEN_AUTOCOMPLETE_KEYS = new Set([
+  'autocompleteModelId',
+  'autocompleteRequestType',
+]);
+
 export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, toolName: string): void {
   for (const key of Object.keys(rawPatch)) {
     if (FORBIDDEN_APPROVAL_KEYS.has(key)) {
@@ -1500,6 +1507,11 @@ export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, too
     if (FORBIDDEN_SECRET_KEYS.has(key)) {
       throw new Error(
         `Refusing: ${key} is a secret field and cannot be set, changed or read through ${toolName}. Re-enter it from the Settings page.`,
+      );
+    }
+    if (FORBIDDEN_AUTOCOMPLETE_KEYS.has(key)) {
+      throw new Error(
+        `Refusing: ${key} cannot be changed through ${toolName}. Configure prompt autocomplete from the Settings page.`,
       );
     }
   }

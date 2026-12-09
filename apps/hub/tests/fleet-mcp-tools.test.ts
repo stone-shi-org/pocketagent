@@ -659,6 +659,13 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
     expect(badPlanner.isError).toBe(true);
     expect(badPlanner.text).toContain('yoloEnabled');
 
+    const badAutocomplete = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { autocompleteRequestType: 'chat' },
+    });
+    expect(badAutocomplete.isError).toBe(true);
+    expect(badAutocomplete.text).toContain('autocompleteRequestType');
+
     const badWebhook = await callHub(client, 'update_webhook', {
       host: 'mac01',
       id: 'any-id',

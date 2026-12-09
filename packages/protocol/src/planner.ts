@@ -287,6 +287,33 @@ export function isSubscriptionProviderKind(
 }
 
 /**
+ * PA-245: How prompt autocomplete chooses between `/v1/completions` (plain text
+ * continuation) and `/v1/chat/completions` (system-prompted continuation):
+ * - `'auto'` (default): probe once with a short fixed plain-completion request
+ *   and pick plain or chat automatically (detecting both 404/405/400/422 and
+ *   gateways like OmniRoute that return HTTP 200 after wrapping the prompt in
+ *   a chat template).
+ * - `'completions'`: always `/v1/completions`, no fallback or probing.
+ * - `'chat'`: always `/v1/chat/completions`, no probing.
+ */
+export const AutocompleteRequestType = z.enum(['auto', 'completions', 'chat']);
+export type AutocompleteRequestType = z.infer<typeof AutocompleteRequestType>;
+
+/** PA-245: Effective wire mode currently active for `autocompleteModelId`. */
+export const AutocompleteEffectiveMode = z.enum(['completions', 'chat']);
+export type AutocompleteEffectiveMode = z.infer<typeof AutocompleteEffectiveMode>;
+
+/** PA-245: Why `autocompleteEffectiveMode` was chosen (shown on the Settings card). */
+export const AutocompleteDetectionReason = z.enum([
+  'manual',
+  'probe_plain',
+  'unsupported_endpoint',
+  'rewritten_to_chat',
+  'assistant_reply',
+]);
+export type AutocompleteDetectionReason = z.infer<typeof AutocompleteDetectionReason>;
+
+/**
  * PA-154: default enabled wire-protocol endpoints for each provider kind.
  * - `deepseek`, `opencode-zen`, `opencode-go`: support both OpenAI Chat Completions
  *   and Anthropic Messages API out of the box.
@@ -914,6 +941,23 @@ export const PlannerSettingsDto = z.object({
    */
   autocompleteModelLatencyMs: z.number().int().nonnegative().nullable().optional(),
   /**
+   * PA-245: Request type for `autocompleteModelId` (`'auto' | 'completions' | 'chat'`).
+   * Stored beside `autocompleteModelId`, resets to `'auto'` whenever
+   * `autocompleteModelId` changes, and is not part of Hub templates.
+   */
+  autocompleteRequestType: AutocompleteRequestType.optional(),
+  /**
+   * PA-245: Effective wire mode currently active for `autocompleteModelId`,
+   * or `null` when autocomplete is disabled or `'auto'` has not yet probed the
+   * current `(provider, baseUrl, model)`.
+   */
+  autocompleteEffectiveMode: AutocompleteEffectiveMode.nullable().optional(),
+  /**
+   * PA-245: Why `autocompleteEffectiveMode` was selected, shown on the
+   * Autocomplete model settings card.
+   */
+  autocompleteDetectionReason: AutocompleteDetectionReason.nullable().optional(),
+  /**
    * The starter chips every agent's empty chat shows, unless that agent has
    * its own list (`PlannerWorkspace.starterPrompts`). Reads as
    * `DEFAULT_PLANNER_STARTER_PROMPTS` until saved. Optional so an older
@@ -980,6 +1024,9 @@ export const UpdatePlannerSettingsRequest = z.object({
       disables model-backed inline completion. Subscription providers are
       refused with 400. */
   autocompleteModelId: z.string().max(200).nullable().optional(),
+  /** PA-245: see `PlannerSettingsDto.autocompleteRequestType`. Resets to
+      `'auto'` whenever `autocompleteModelId` changes. */
+  autocompleteRequestType: AutocompleteRequestType.optional(),
   /** See `PlannerSettingsDto.starterPrompts`. `null` resets to
       `DEFAULT_PLANNER_STARTER_PROMPTS`; `[]` shows no chips. */
   starterPrompts: PlannerStarterPromptList.nullable().optional(),
