@@ -7,6 +7,9 @@ import {
   formatElapsed,
   isTerminalOnlySlashCommand,
   resolveActivePromptSuggestion,
+  resolveInlineCompletion,
+  resolveInlineCompletionKeyAction,
+  extractNextWord,
   shouldAcceptPromptSuggestion,
   shouldSubmitOnEnter,
   slashCommandPickText,
@@ -1619,6 +1622,259 @@ describe('PromptBox follow-up prompt suggestion ghost text (PA-239)', () => {
       expect(mobileHtml).toContain('class="prompt-suggestion-accept"');
       expect(mobileHtml).toContain('aria-label="Use suggested prompt: Run the unit tests"');
     } finally {
+      if (originalStorage !== undefined) {
+        globalThis.sessionStorage = originalStorage;
+      } else {
+        delete (globalThis as unknown as { sessionStorage?: unknown }).sessionStorage;
+      }
+      if (originalWindow !== undefined) {
+        Object.defineProperty(globalThis, 'window', {
+          value: originalWindow,
+          configurable: true,
+          writable: true,
+        });
+      } else {
+        delete (globalThis as unknown as { window?: unknown }).window;
+      }
+    }
+  });
+});
+
+describe('PromptBox inline ghost-text autocomplete (PA-242)', () => {
+  it('matches newest case-insensitive history entry after >= 3 typed chars and shows only remainder', () => {
+    const historyNewestFirst = [
+      'Run the server tests with verbose output',
+      'Run the unit tests',
+      'Check git status',
+    ];
+
+    // Fewer than 3 chars -> no history completion
+    expect(resolveInlineCompletion('Ru', 2, historyNewestFirst, null)).toBeNull();
+    expect(resolveInlineCompletion('   ', 3, historyNewestFirst, null)).toBeNull();
+
+    // 3+ chars -> newest matching entry wins, case-insensitive
+    const match = resolveInlineCompletion('run', 3, historyNewestFirst, null);
+    expect(match).toEqual({
+      fullText: 'run the server tests with verbose output',
+      remainder: ' the server tests with verbose output',
+      displayRemainder: ' the server tests with verbose output',
+      source: 'history',
+      multiline: false,
+    });
+
+    // Exact match (not strictly longer) -> skips to next or returns null
+    expect(resolveInlineCompletion('Check git status', 16, historyNewestFirst, null)).toBeNull();
+  });
+
+  it('shows rest of current line plus ellipsis for multi-line entries while keeping full remainder for accept', () => {
+    const historyNewestFirst = ['Deploy to staging\nThen run smoke tests\nAnd check logs'];
+    const match = resolveInlineCompletion('Deploy', 6, historyNewestFirst, null);
+    expect(match).toEqual({
+      fullText: 'Deploy to staging\nThen run smoke tests\nAnd check logs',
+      remainder: ' to staging\nThen run smoke tests\nAnd check logs',
+      displayRemainder: ' to staging…',
+      source: 'history',
+      multiline: true,
+    });
+  });
+
+  it('keeps PA-239 follow-up suggestion across prefix keystrokes with priority over history, and falls back once diverged', () => {
+    const historyNewestFirst = ['Run all integration tests'];
+    const suggestion = 'Run unit tests';
+
+    // Empty box -> PA-239 suggestion
+    expect(resolveInlineCompletion('', 0, historyNewestFirst, suggestion)).toMatchObject({
+      remainder: 'Run unit tests',
+      source: 'suggestion',
+    });
+
+    // 1-2 typed chars matching suggestion prefix -> suggestion stays alive
+    expect(resolveInlineCompletion('ru', 2, historyNewestFirst, suggestion)).toMatchObject({
+      remainder: 'n unit tests',
+      source: 'suggestion',
+    });
+
+    // 3+ chars matching both suggestion and history -> suggestion takes priority
+    expect(resolveInlineCompletion('Run ', 4, historyNewestFirst, suggestion)).toMatchObject({
+      remainder: 'unit tests',
+      source: 'suggestion',
+    });
+
+    // Diverged from suggestion -> seamlessly falls back to history
+    expect(resolveInlineCompletion('Run all', 7, historyNewestFirst, suggestion)).toMatchObject({
+      remainder: ' integration tests',
+      source: 'history',
+    });
+
+    // While busy: PA-239 suggestion suppressed, history still works for queued prompts
+    expect(
+      resolveInlineCompletion('Run all', 7, historyNewestFirst, suggestion, { busy: true }),
+    ).toMatchObject({
+      remainder: ' integration tests',
+      source: 'history',
+    });
+  });
+
+  it('suppresses ghost text when caret is not at end, text is selected, composing, picker open, voice active, disabled, or dismissed', () => {
+    const history = ['Check deployment logs'];
+    expect(
+      resolveInlineCompletion('Check', { selectionStart: 3, selectionEnd: 3 }, history, null),
+    ).toBeNull();
+    expect(
+      resolveInlineCompletion('Check', { selectionStart: 0, selectionEnd: 5 }, history, null),
+    ).toBeNull();
+
+    for (const flag of [
+      { isComposing: true },
+      { pickerOpen: true },
+      { mentionOpen: true },
+      { historyPickerOpen: true },
+      { isVoiceRecording: true },
+      { isTranscribing: true },
+      { disabled: true },
+      { dismissed: true },
+    ]) {
+      expect(resolveInlineCompletion('Check', 5, history, 'Check deployment logs', flag)).toBeNull();
+    }
+  });
+
+  it('extracts next word fish-shell style for Ctrl/Alt+Right', () => {
+    expect(extractNextWord(' the unit tests')).toBe(' the');
+    expect(extractNextWord('unit tests')).toBe('unit');
+    expect(extractNextWord('--verbose --watch')).toBe('--verbose');
+    expect(extractNextWord('apps/web/src')).toBe('apps');
+    expect(extractNextWord('/web/src')).toBe('/web');
+    expect(extractNextWord('\nsecond line')).toBe('\nsecond');
+    expect(extractNextWord('   ...')).toBe('   ...');
+    expect(extractNextWord('')).toBe('');
+  });
+
+  it('maps desktop keyboard shortcuts for Tab, Ctrl/Alt+Right, and Escape', () => {
+    const completion = resolveInlineCompletion('Run', 3, ['Run unit tests'], null);
+    const ctx = {
+      text: 'Run',
+      completion,
+      pickerOpen: false,
+      mentionOpen: false,
+      historyPickerOpen: false,
+      inHistoryRecall: false,
+    };
+
+    expect(resolveInlineCompletionKeyAction({ key: 'Tab' }, ctx)).toBe('accept_all');
+    expect(resolveInlineCompletionKeyAction({ key: 'Tab', shiftKey: true }, ctx)).toBeNull();
+    expect(resolveInlineCompletionKeyAction({ key: 'ArrowRight', ctrlKey: true }, ctx)).toBe('accept_word');
+    expect(resolveInlineCompletionKeyAction({ key: 'ArrowRight', altKey: true }, ctx)).toBe('accept_word');
+    // Plain ArrowRight mid-typing does not steal cursor movement
+    expect(resolveInlineCompletionKeyAction({ key: 'ArrowRight' }, ctx)).toBeNull();
+    expect(resolveInlineCompletionKeyAction({ key: 'Escape' }, ctx)).toBe('dismiss');
+    // No ghost visible -> Tab is not intercepted (focus moves normally)
+    expect(resolveInlineCompletionKeyAction({ key: 'Tab' }, { ...ctx, completion: null })).toBeNull();
+    // Picker open -> completion keys ignored
+    expect(resolveInlineCompletionKeyAction({ key: 'Tab' }, { ...ctx, pickerOpen: true })).toBeNull();
+    expect(resolveInlineCompletionKeyAction({ key: 'Tab' }, { ...ctx, historyPickerOpen: true })).toBeNull();
+  });
+
+  it('renders mirror ghost layer with transparent typed prefix + muted remainder, ellipsis for multi-line, and Use button labelled with remainder on coarse pointer', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+    const { appendPromptHistory, clearPromptHistory } = await import('../agent/prompt-history.js');
+
+    const storageMap = new Map<string, string>();
+    const fakeSessionStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+      clear: () => storageMap.clear(),
+      key: () => null,
+      length: 0,
+    };
+    const originalStorage = globalThis.sessionStorage;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      value: fakeSessionStorage,
+      configurable: true,
+      writable: true,
+    });
+    const originalWindow = (globalThis as unknown as { window?: unknown }).window;
+
+    const scopeKey = 'pocketagent:prompt-history:test-inline-render';
+    clearPromptHistory(scopeKey);
+    appendPromptHistory(scopeKey, 'Deploy staging\nCheck health');
+    appendPromptHistory(scopeKey, 'Run full test suite');
+
+    try {
+      // Desktop: typed prefix transparent + remainder muted, no Use button
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa242-desktop', 'Run f');
+      const desktopHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa242-desktop"
+          historyKey={scopeKey}
+          onSend={() => true}
+          disabled={false}
+        />,
+      );
+      expect(desktopHtml).toContain('data-testid="prompt-ghost"');
+      expect(desktopHtml).toContain('data-source="history"');
+      expect(desktopHtml).toContain('<span class="prompt-ghost-typed">Run f</span>');
+      expect(desktopHtml).toContain('<span class="prompt-ghost-remainder">ull test suite</span>');
+      expect(desktopHtml).not.toContain('prompt-suggestion-accept');
+
+      // Multi-line history entry: displays rest of current line + ellipsis
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa242-multi', 'Deploy');
+      const multiHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa242-multi"
+          historyKey={scopeKey}
+          onSend={() => true}
+          disabled={false}
+        />,
+      );
+      expect(multiHtml).toContain('<span class="prompt-ghost-typed">Deploy</span>');
+      expect(multiHtml).toContain('<span class="prompt-ghost-remainder"> staging…</span>');
+
+      // PA-239 follow-up suggestion stays visible while typing a prefix
+      fakeSessionStorage.setItem('pocketagent:draft:sess-pa242-sugg', 'Run');
+      const suggHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa242-sugg"
+          historyKey={scopeKey}
+          onSend={() => true}
+          disabled={false}
+          promptSuggestion="Run lint and typecheck"
+        />,
+      );
+      expect(suggHtml).toContain('data-source="suggestion"');
+      expect(suggHtml).toContain('<span class="prompt-ghost-remainder"> lint and typecheck</span>');
+
+      // Coarse pointer (phone): Use button labelled with remainder
+      Object.defineProperty(globalThis, 'window', {
+        value: {
+          matchMedia: (query: string) => ({
+            matches: query === '(pointer: coarse)',
+            media: query,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+          }),
+        },
+        configurable: true,
+        writable: true,
+      });
+      const phoneHtml = renderToStaticMarkup(
+        <PromptBox
+          sessionId="sess-pa242-desktop"
+          historyKey={scopeKey}
+          onSend={() => true}
+          disabled={false}
+        />,
+      );
+      expect(phoneHtml).toContain('class="prompt-suggestion-accept"');
+      expect(phoneHtml).toContain('aria-label="Use completion: ull test suite"');
+      expect(phoneHtml).toContain('Use ull test suite');
+    } finally {
+      clearPromptHistory(scopeKey);
       if (originalStorage !== undefined) {
         globalThis.sessionStorage = originalStorage;
       } else {

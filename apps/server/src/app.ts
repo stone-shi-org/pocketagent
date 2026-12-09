@@ -119,6 +119,8 @@ import { telegramRoutes } from './routes/telegram.js';
 import { capabilitiesRoutes } from './routes/capabilities.js';
 import { ensureHardwareProbed } from './capabilities/hardware.js';
 import { chatReadRoutes } from './routes/chat-read.js';
+import { promptHistoryRoutes } from './routes/prompt-history.js';
+import { PromptHistoryStore } from './prompt-history/store.js';
 import { AdminService } from './admin/index.js';
 import { GeminiLiveService } from './planner/gemini-live.js';
 import { TelegramBotStore } from './telegram/bots-store.js';
@@ -470,6 +472,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // passing idle TTL / absolute lifetime cap tears down that session's open
   // code-server sockets.
   const codeServerSockets = new CodeServerSocketRegistry();
+  const promptHistory = new PromptHistoryStore(db);
   auth.onSessionRevoked((sessionId) => {
     codeServerSockets.closeSession(sessionId);
   });
@@ -1285,6 +1288,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     pageWatchTokens,
     pageWatch,
     codeServerSockets,
+    promptHistory,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
   };
@@ -1692,6 +1696,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(webhookRoutingRoutes);
   await app.register(sessionRoutes);
   await app.register(chatReadRoutes);
+  await app.register(promptHistoryRoutes);
   await app.register(attachmentRoutes);
   await app.register(agentInstallRoutes);
   await app.register(adminRoutes);

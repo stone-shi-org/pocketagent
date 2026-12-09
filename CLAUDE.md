@@ -29,6 +29,7 @@ pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live
 pnpm demo:passkeys-ui     # PA-225: WebAuthn passkeys via Chrome virtual authenticator on backend & Hub, phone & desktop viewports, plain-HTTP notice
 pnpm demo:device-auth-ui  # PA-224: device approval ("sign in with another device") & active session revocation over plain HTTP on backend & Hub, phone & desktop viewports
 pnpm demo:code-server-ui  # PA-228/PA-238: /code/ & Hub /h/<id>/code/ SSO reverse proxy against Unix-socket fake code-server over plain HTTP LAN and HTTPS reverse proxy, desktop & phone, revocation/removal teardown
+pnpm demo:autocomplete-ui  # PA-242: server-side prompt history migration, cross-device sync, inline ghost-text completion (zero network requests while typing), Ctrl+Right/Tab/Ctrl+Z/Esc, phone Use button, picker delete, Settings clear — real Chrome
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -203,6 +204,7 @@ pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live
 pnpm demo:passkeys-ui     # PA-225: scratch backend + Hub; WebAuthn passkeys via CDP virtual authenticator, phone & desktop, plain-HTTP notice, /h/** isolation — real Chrome
 pnpm demo:device-auth-ui  # PA-224: scratch backend (plain HTTP) + Hub; device approval via overflow menu & Settings, Deny, active login sessions & per-session sign-out — real Chrome
 pnpm demo:code-server-ui  # PA-228/PA-238: Unix-socket fake code-server + plain-HTTP & HTTPS backends and Hubs; signed-out redirect/no-dial, desktop & phone SSO + WS echo (standalone, Hub default & named hosts), logout/revoke/host-removal WS teardown — real Chrome
+pnpm demo:autocomplete-ui  # PA-242: scratch backend + fake LLM; legacy localStorage one-time migration, zero-network inline ghost-text mirror, Ctrl+Right/Tab/Ctrl+Z/Esc, cross-device Desktop → Phone sync, phone Use button, picker delete, Settings clear — real Chrome
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -413,6 +415,17 @@ Desktop's Settings / Hub Active login sessions immediately closes Phone's live c
 WebSocket (and reloading redirects to login without dialing code-server); removing a host from the
 Hub immediately closes its live code-server WebSocket without disturbing sibling hosts; and logging
 out Desktop immediately closes Desktop's remaining live code-server WebSockets.
+
+`pnpm demo:autocomplete-ui` covers PA-242's acceptance criteria in real Chrome at desktop (`1440×900`)
+and phone (`iPhone 13`, `390×844`) viewports against a scratch backend and fake OpenAI-compatible LLM:
+pre-existing PA-119 `localStorage` prompt history uploads once oldest-first without duplicates and
+marks the scope migrated; typing in `PromptBox` renders the inline ghost-text mirror with **zero**
+network requests during typing (showing rest-of-line + `…` for multi-line prompts); `Ctrl+Right`
+accepts the next word (fish-shell style), `Tab` accepts the full multi-line prompt, `Ctrl+Z` undoes
+an accept, and `Esc` dismisses until text changes; a prompt submitted on Desktop syncs to a fresh
+Phone context for inline completion (with the coarse-pointer "Use" button labelled with the
+remainder), Up-arrow recall, and the recent-prompts picker; deleting an entry from the picker removes
+it on the server; and Settings → "Clear prompt history" clears all server-side history.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -6382,6 +6395,50 @@ is the only evidence, and the UI shows its absence as `never fired` rather than 
 recommended posture is Jira on the same tailnet; a reverse proxy forwarding only `/api/hooks/*`
 is the acceptable second, and **not enforceable by the app** — the server cannot tell a proxied
 request from a direct one.
+
+### Prompt History & Inline Ghost-Text Autocomplete (PA-242)
+
+Human-submitted prompts typed in `PromptBox` (coding sessions and Pocket Agent chats) are persisted
+on the server in SQLite (`prompt_history` table in `apps/server/src/db/index.ts`, managed by
+`apps/server/src/prompt-history/store.ts` and `apps/server/src/routes/prompt-history.ts`), replacing
+PA-119's `localStorage` store so Up-arrow recall, the recent-prompts picker, and inline ghost-text
+completion stay in sync across devices:
+
+- **Privacy & persistence:** Prompt text is now persisted in SQLite (`prompt_history`: `scope`,
+  `text`, `created_at`, `last_used_at`, `use_count`, unique on `(scope, text)` with a 500-entry
+  per-scope recency cap). Prompt text, drafts, and completions are **never logged** — server audit
+  and debug lines carry scope and counts only. Operators can inspect scope counts and clear one
+  scope or all saved history from **Settings → Prompt History** (`Clear prompt history` →
+  `DELETE /api/prompt-history?scope=all` or `?scope=...`), and individual entries can be deleted
+  directly from `PromptBox`'s recent-prompts picker (`DELETE /api/prompt-history/:id`).
+- **Human-only writes & auth boundary:** Only prompts a human submits through `PromptBox` enter
+  `prompt_history` (fire-and-forget `POST /api/prompt-history`, so a failure never blocks sending).
+  Cron jobs, webhooks, MCP tools, Telegram, Page Watch, queued re-sends, and subagent instructions
+  never write to it. The routes accept browser cookie sessions and bound Hub credentials (`pah_`
+  via `/h/<id>/api/prompt-history*`, so history stays on the machine where the project lives), and
+  explicitly refuse MCP tokens (`pam_`), in-process `mcpPrincipal` calls, Page Watch (`pax_`)
+  tokens, and `isAllowedProvisionRoute`; there is no `/mcp` tool for prompt history.
+- **Server-side scope validation:** Scopes are always derived and validated server-side from
+  `scope` (`planner` or `code:<projectPath>`), `sessionId`, `chatId`, or `projectPath` — never a
+  free-form key. Coding project paths are canonicalized against `WorkspaceRegistry` and linked
+  worktrees roll up to the main checkout (`treeRootOf` + `findWorktreeRoot` + `findMainRepoCwd`),
+  while paths outside configured roots or symlink escapes are refused.
+- **One-time migration & offline fallback:** On first load per `(host, scope)`,
+  `apps/web/src/agent/prompt-history.ts` uploads any legacy PA-119 `localStorage` entries once
+  (oldest first, `ON CONFLICT DO NOTHING` so cross-device rows are never duplicated or clobbered),
+  marks the scope migrated, and stops reading/writing `localStorage`. When the server is
+  unreachable, the browser operates from an in-memory cache without marking the scope migrated.
+- **Inline ghost-text completion (`apps/web/src/agent/inline-completion.ts`):** Runs purely in the
+  browser with zero network calls while typing. PA-239 follow-up suggestions stay active while the
+  typed text remains a case-insensitive prefix and take priority over history; once typed text
+  diverges (and has ≥ 3 non-blank characters), the newest matching history entry supplies the
+  remainder (multi-line entries display rest-of-current-line + `…` while accepting inserts the full
+  entry). Suppressed whenever the caret is not at the end, text is selected, `isComposing` (IME),
+  a `/`, `@`, or history picker is open, voice recording/transcribing is active, or the box is
+  disabled. Desktop accepts via `Tab` (only intercepted while a ghost is visible), `Ctrl/Alt+Right`
+  (next word, fish-shell style), and `Esc` (dismiss until text changes), inserting via
+  `document.execCommand('insertText')` so `Ctrl+Z` undoes an accept. Coarse-pointer devices reuse
+  PA-239's "Use" button labelled with the remainder.
 
 ## Confluence documentation
 

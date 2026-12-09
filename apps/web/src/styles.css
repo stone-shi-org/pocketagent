@@ -1647,11 +1647,23 @@ input[type='number']::-webkit-outer-spin-button {
   border-color: var(--border-strong);
 }
 
-.history-picker button {
+.history-picker-row {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  border-radius: 8px;
+}
+
+.history-picker-row:hover {
+  background: var(--bg-elev);
+}
+
+.history-picker .history-picker-item {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   padding: 8px 10px;
   border: none;
   border-radius: 8px;
@@ -1660,12 +1672,41 @@ input[type='number']::-webkit-outer-spin-button {
   cursor: pointer;
 }
 
-.history-picker button:hover {
+.history-picker .history-picker-item.active {
   background: var(--bg-elev);
 }
 
-.history-picker button.active {
+.history-picker-delete {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  min-height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-dim);
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+.history-picker-row:hover .history-picker-delete,
+.history-picker-delete:focus-visible {
+  opacity: 1;
+}
+
+.history-picker-delete:hover {
+  color: var(--danger);
   background: var(--bg-elev);
+}
+
+@media (pointer: coarse) {
+  .history-picker-delete {
+    width: 34px;
+    opacity: 0.75;
+  }
 }
 
 .history-picker-text {
@@ -2523,25 +2564,37 @@ input[type='number']::-webkit-outer-spin-button {
 .promptbar-input-wrap > textarea,
 .promptbar-input-wrap > .prompt-ghost {
   grid-area: 1 / 1;
+  box-sizing: border-box;
   width: 100%;
   font: inherit;
   font-size: 16px;
   line-height: 1.4;
+  letter-spacing: inherit;
   padding: 8px 0;
   margin: 0;
+  border: 0;
   min-height: 24px;
   max-height: 160px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 .prompt-ghost {
   color: var(--text-dim);
-  opacity: 0.72;
   pointer-events: none;
   user-select: none;
-  white-space: pre-wrap;
-  word-break: break-word;
   overflow: hidden;
   z-index: 0;
+}
+
+.prompt-ghost-typed {
+  color: transparent;
+}
+
+.prompt-ghost-remainder {
+  color: var(--text-dim);
+  opacity: 0.72;
 }
 
 .promptbar-input-wrap > textarea {
@@ -2556,6 +2609,7 @@ input[type='number']::-webkit-outer-spin-button {
   align-items: center;
   gap: 4px;
   height: 28px;
+  max-width: 168px;
   padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
@@ -2567,6 +2621,14 @@ input[type='number']::-webkit-outer-spin-button {
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
+  overflow: hidden;
+}
+
+.prompt-suggestion-accept-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .prompt-suggestion-accept:hover {

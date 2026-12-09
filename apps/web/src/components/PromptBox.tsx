@@ -41,8 +41,30 @@ import { Icon } from './Icon.js';
 import { MicButton, type MicButtonHandle } from './MicButton.js';
 import { useAudioInputDevices } from '../audio/devices.js';
 import { MicPicker } from './MicPicker.js';
-import { appendPromptHistory, getPromptHistory } from '../agent/prompt-history.js';
+import {
+  getCachedPromptHistoryItems,
+  recordPromptHistoryEntry,
+  removePromptHistoryEntry,
+  serverScopeFromHistoryKey,
+  subscribePromptHistoryCleared,
+  syncPromptHistoryScope,
+  type PromptHistoryItem,
+} from '../agent/prompt-history.js';
+import {
+  extractNextWord,
+  resolveInlineCompletion,
+  resolveInlineCompletionKeyAction,
+  type InlineCompletion,
+} from '../agent/inline-completion.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useMediaQuery } from '../hooks/useMediaQuery.js';
+
+export {
+  extractNextWord,
+  resolveInlineCompletion,
+  resolveInlineCompletionKeyAction,
+  type InlineCompletion,
+};
 
 
 const WAVE_BAR_PROFILES = [
@@ -700,6 +722,10 @@ export function PromptBox({
   initialVoiceLevel = 0,
   initialTranscribing = false,
 }: Props): JSX.Element {
+  const hostApi = useHostApi();
+  const hostEndpoint = useHostEndpoint();
+  const hostId = hostEndpoint.id;
+
   const key = DRAFT_KEY_PREFIX + sessionId;
   const [text, setText] = useState(() => {
     try {
@@ -709,13 +735,22 @@ export function PromptBox({
     }
   });
   const ref = useRef<HTMLTextAreaElement>(null);
+  const ghostRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const sentHistoryRef = useRef<string[]>(
-    historyKey ? getPromptHistory(historyKey) : [],
+  // PA-242: history items stored newest-first (matching server response).
+  const [historyItems, setHistoryItems] = useState<PromptHistoryItem[]>(() =>
+    historyKey ? getCachedPromptHistoryItems(hostId, historyKey) : [],
   );
-  const [historyEntries, setHistoryEntries] = useState<string[]>(
-    () => (historyKey ? getPromptHistory(historyKey) : []),
+  const historyTextsNewestFirst = useMemo(
+    () => historyItems.map((item) => item.text),
+    [historyItems],
   );
+  const historyEntries = useMemo(
+    () => [...historyItems].reverse().map((item) => item.text),
+    [historyItems],
+  );
+  const sentHistoryRef = useRef<string[]>(historyEntries);
+  sentHistoryRef.current = historyEntries;
   const historyIndexRef = useRef<number>(-1);
   const draftBeforeHistoryRef = useRef<string>('');
   const [historyPickerOpen, setHistoryPickerOpen] = useState(false);
@@ -723,27 +758,44 @@ export function PromptBox({
   const historyPickerRef = useRef<HTMLDivElement>(null);
   const historyBtnRef = useRef<HTMLButtonElement>(null);
 
+  const [isComposing, setIsComposing] = useState(false);
+  const [caret, setCaret] = useState<{ start: number; end: number } | null>(null);
+  // Esc dismisses the current inline completion until the text changes.
+  const [completionDismissedForText, setCompletionDismissedForText] = useState<string | null>(null);
+  const suppressDismissResetRef = useRef(false);
+
   useEffect(() => {
-    const loaded = historyKey ? getPromptHistory(historyKey) : [];
-    sentHistoryRef.current = loaded;
-    setHistoryEntries(loaded);
+    const cached = historyKey ? getCachedPromptHistoryItems(hostId, historyKey) : [];
+    setHistoryItems(cached);
     historyIndexRef.current = -1;
     draftBeforeHistoryRef.current = '';
     setHistoryPickerOpen(false);
     setHistoryQuery('');
-  }, [historyKey]);
+    if (!historyKey) return;
+    let cancelled = false;
+    void syncPromptHistoryScope(hostApi, hostId, historyKey).then((loaded) => {
+      if (!cancelled) {
+        setHistoryItems(loaded);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostApi, hostId, historyKey]);
 
   useEffect(() => {
-    if (!historyKey || typeof window === 'undefined') return;
-    function onStorage(event: StorageEvent): void {
-      if (event.key !== historyKey) return;
-      const refreshed = getPromptHistory(historyKey);
-      sentHistoryRef.current = refreshed;
-      setHistoryEntries(refreshed);
-    }
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, [historyKey]);
+    if (!historyKey) return;
+    const expectedScope = serverScopeFromHistoryKey(historyKey);
+    return subscribePromptHistoryCleared((clearedHostId, clearedScope) => {
+      if (clearedHostId !== hostId) return;
+      if (clearedScope === 'all' || (expectedScope !== null && clearedScope === expectedScope)) {
+        setHistoryItems([]);
+        historyIndexRef.current = -1;
+        setHistoryPickerOpen(false);
+        setHistoryQuery('');
+      }
+    });
+  }, [hostId, historyKey]);
   // Not persisted to sessionStorage like `text` — an attached image surviving
   // a reload but pointing at nothing the user can see again would be worse
   // than just losing the draft, since there would be no way to tell it was
@@ -880,11 +932,13 @@ export function PromptBox({
   // Escape hides the picker without touching the text underneath it; typing
   // again (any change at all) un-dismisses it, same as a normal autocomplete.
   const [dismissed, setDismissed] = useState(false);
-  // PA-239: Once the user types, accepts, dismisses, or submits, keep the
-  // current suggestion cleared even if the draft is later deleted back to ''.
+  // PA-239 / PA-242: Follow-up suggestion stays active across keystrokes while
+  // the typed text remains a prefix of it; cleared only on explicit Esc, full
+  // accept, or prompt submission.
   const [suggestionDismissed, setSuggestionDismissed] = useState(false);
   useEffect(() => {
     setSuggestionDismissed(false);
+    setCompletionDismissedForText(null);
   }, [sessionId, promptSuggestion]);
   // The model picker is an independent toggle (a click, not a text trigger),
   // so it gets its own open flag rather than piggybacking on `dismissed`.
@@ -908,27 +962,6 @@ export function PromptBox({
     }
   }, [key, text]);
 
-  // Grow with content up to MAX_HEIGHT. overflow-y stays hidden until content
-  // actually exceeds it, so a single line never shows a scrollbar.
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const contentHeight = el.scrollHeight;
-    el.style.height = `${Math.min(contentHeight, MAX_HEIGHT)}px`;
-    el.style.overflowY = contentHeight > MAX_HEIGHT ? 'auto' : 'hidden';
-  }, [text]);
-
-  const activeSuggestion = resolveActivePromptSuggestion({
-    promptSuggestion,
-    text,
-    suggestionDismissed,
-    disabled,
-    busy,
-    isVoiceRecording,
-    isTranscribing,
-  });
-
   const fragment = slashFragment(text);
   const filtered = useMemo(
     () => (fragment === null || commands.length === 0 ? [] : filterSlashCommands(commands, fragment)),
@@ -943,6 +976,52 @@ export function PromptBox({
   );
   const mentionOpen = !dismissed && !pickerOpen && filteredMentions.length > 0;
   const activePickerLen = pickerOpen ? filtered.length : mentionOpen ? filteredMentions.length : 0;
+
+  const historyPickerVisible =
+    historyPickerOpen &&
+    !pickerOpen &&
+    !mentionOpen &&
+    !disabled &&
+    !isVoiceRecording &&
+    !isTranscribing &&
+    historyEntries.length > 0;
+
+  const inlineCompletion = resolveInlineCompletion(
+    text,
+    caret ? { selectionStart: caret.start, selectionEnd: caret.end } : null,
+    historyTextsNewestFirst,
+    promptSuggestion,
+    {
+      busy,
+      disabled,
+      isComposing,
+      pickerOpen,
+      mentionOpen,
+      historyPickerOpen: historyPickerVisible,
+      isVoiceRecording,
+      isTranscribing,
+      dismissed: completionDismissedForText === text,
+      suggestionDismissed,
+    },
+  );
+
+  // Grow with content up to MAX_HEIGHT and keep the ghost mirror layer's
+  // height, inner width (accounting for scrollbar), and scrollTop in lockstep.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const contentHeight = el.scrollHeight;
+    const nextHeight = `${Math.min(contentHeight, MAX_HEIGHT)}px`;
+    el.style.height = nextHeight;
+    el.style.overflowY = contentHeight > MAX_HEIGHT ? 'auto' : 'hidden';
+    const ghost = ghostRef.current;
+    if (ghost) {
+      ghost.style.height = nextHeight;
+      ghost.style.paddingRight = `${Math.max(0, el.offsetWidth - el.clientWidth)}px`;
+      ghost.scrollTop = el.scrollTop;
+    }
+  }, [text, inlineCompletion]);
 
   // Re-clamp rather than reset to 0 on every keystroke — arrow-key selection
   // survives the list narrowing as long as the index is still in range.
@@ -1028,11 +1107,17 @@ export function PromptBox({
   function recordSentAndClear(sentText: string, contextApplied: boolean): void {
     if (sentText.trim()) {
       const trimmed = sentText.trim();
-      const nextHistory = historyKey
-        ? appendPromptHistory(historyKey, trimmed)
-        : [...sentHistoryRef.current.filter((h) => h !== trimmed), trimmed];
-      sentHistoryRef.current = nextHistory;
-      setHistoryEntries(nextHistory);
+      if (historyKey) {
+        const nextItems = recordPromptHistoryEntry(hostApi, hostId, historyKey, trimmed, {
+          onSynced: (updated) => setHistoryItems(updated),
+        });
+        setHistoryItems(nextItems);
+      } else {
+        setHistoryItems((prev) => [
+          { id: null, text: trimmed, lastUsedAt: Date.now(), useCount: 1 },
+          ...prev.filter((item) => item.text !== trimmed),
+        ]);
+      }
       historyIndexRef.current = -1;
       draftBeforeHistoryRef.current = '';
     }
@@ -1044,6 +1129,8 @@ export function PromptBox({
       /* private browsing */
     }
     setText('');
+    setCaret({ start: 0, end: 0 });
+    setCompletionDismissedForText(null);
     setSuggestionDismissed(true);
     clearAttachments();
     // Only consume one-shot note selection when note context was actually
@@ -1305,15 +1392,54 @@ export function PromptBox({
     setModePickerOpen(false);
   }
 
-  function acceptSuggestion(): void {
-    if (!activeSuggestion) return;
-    setText(activeSuggestion);
-    setSuggestionDismissed(true);
-    setDismissed(true);
+  /**
+   * Inserts a completion suffix (`remainder` or next word) using
+   * `execCommand('insertText')` so the browser's native Ctrl+Z undo stack
+   * reverses an accept in one step, falling back to controlled state update
+   * when `execCommand` is unavailable.
+   */
+  function insertCompletionChunk(chunk: string, isFullAccept: boolean): void {
+    if (!inlineCompletion || !chunk) return;
+    if (isFullAccept) {
+      if (inlineCompletion.source === 'suggestion') {
+        setSuggestionDismissed(true);
+      }
+      setDismissed(true);
+    }
+    setCompletionDismissedForText(null);
     setModelPickerOpen(false);
     setModePickerOpen(false);
     setHistoryPickerOpen(false);
     historyIndexRef.current = -1;
+
+    const el = ref.current;
+    if (el) {
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+      let inserted = false;
+      try {
+        if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+          suppressDismissResetRef.current = isFullAccept;
+          inserted = document.execCommand('insertText', false, chunk);
+          if (!inserted) suppressDismissResetRef.current = false;
+        }
+      } catch {
+        suppressDismissResetRef.current = false;
+        inserted = false;
+      }
+      if (inserted) {
+        // React's onChange fires synchronously during execCommand('insertText');
+        // sync caret explicitly in case the browser deferred selection update.
+        const nextLen = el.value.length;
+        setCaret({ start: nextLen, end: nextLen });
+        return;
+      }
+    }
+
+    const nextValue = text + chunk;
+    setText(nextValue);
+    setCaret({ start: nextValue.length, end: nextValue.length });
     setTimeout(() => {
       if (ref.current) {
         ref.current.focus();
@@ -1331,17 +1457,32 @@ export function PromptBox({
       const next = !wasOpen;
       if (next) {
         setDismissed(true);
-        // Refresh on open so prompts sent in another tab or session sharing
-        // this scope are immediately visible without waiting for a remount.
+        // Refresh from server on open so prompts sent on another device or tab
+        // sharing this scope appear immediately without waiting for a remount.
         if (historyKey) {
-          const refreshed = getPromptHistory(historyKey);
-          sentHistoryRef.current = refreshed;
-          setHistoryEntries(refreshed);
+          void syncPromptHistoryScope(hostApi, hostId, historyKey).then((loaded) => {
+            setHistoryItems(loaded);
+          });
         }
         setHistoryQuery('');
       }
       return next;
     });
+  }
+
+  function deleteHistoryEntry(option: PromptHistoryOption): void {
+    const newestIdx = historyItems.length - 1 - option.index;
+    const target = historyItems[newestIdx];
+    if (!target) return;
+    const next = historyKey
+      ? removePromptHistoryEntry(hostApi, hostId, historyKey, target)
+      : historyItems.filter((_, idx) => idx !== newestIdx);
+    setHistoryItems(next);
+    historyIndexRef.current = -1;
+    if (next.length === 0) {
+      setHistoryPickerOpen(false);
+      setHistoryQuery('');
+    }
   }
 
   function pickHistoryEntry(option: PromptHistoryOption): void {
@@ -1350,6 +1491,8 @@ export function PromptBox({
     }
     historyIndexRef.current = option.index;
     setText(option.text);
+    setCaret({ start: option.text.length, end: option.text.length });
+    setCompletionDismissedForText(null);
     // Keep slash/mention autocomplete closed when recalling an entry like `/compact`.
     setDismissed(true);
     setHistoryPickerOpen(false);
@@ -1384,14 +1527,6 @@ export function PromptBox({
     () => (historyPickerOpen ? filterPromptHistory(historyEntries, historyQuery) : []),
     [historyPickerOpen, historyEntries, historyQuery],
   );
-  const historyPickerVisible =
-    historyPickerOpen &&
-    !pickerOpen &&
-    !mentionOpen &&
-    !disabled &&
-    !isVoiceRecording &&
-    !isTranscribing &&
-    historyEntries.length > 0;
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
     // Guard against IME composition: Enter/Tab during IME conversion must not
@@ -1445,23 +1580,33 @@ export function PromptBox({
         return;
       }
     } else {
-      if (
-        shouldAcceptPromptSuggestion(event, {
-          text,
-          activeSuggestion,
-          pickerOpen,
-          mentionOpen,
-          selectionStart: ref.current?.selectionStart,
-          selectionEnd: ref.current?.selectionEnd,
-        })
-      ) {
+      const completionAction = resolveInlineCompletionKeyAction(event, {
+        text,
+        completion: inlineCompletion,
+        pickerOpen,
+        mentionOpen,
+        historyPickerOpen: historyPickerVisible,
+        inHistoryRecall: historyIndexRef.current >= 0,
+      });
+      if (completionAction === 'accept_all' && inlineCompletion) {
         event.preventDefault();
-        acceptSuggestion();
+        insertCompletionChunk(inlineCompletion.remainder, true);
         return;
       }
-      if (event.key === 'Escape' && activeSuggestion && historyIndexRef.current < 0) {
+      if (completionAction === 'accept_word' && inlineCompletion) {
         event.preventDefault();
-        setSuggestionDismissed(true);
+        const word = extractNextWord(inlineCompletion.remainder);
+        if (word) {
+          insertCompletionChunk(word, word === inlineCompletion.remainder);
+        }
+        return;
+      }
+      if (completionAction === 'dismiss' && inlineCompletion) {
+        event.preventDefault();
+        setCompletionDismissedForText(text);
+        if (inlineCompletion.source === 'suggestion') {
+          setSuggestionDismissed(true);
+        }
         return;
       }
       // Prompt history recall when slash picker is closed
@@ -1481,6 +1626,7 @@ export function PromptBox({
           const recalled = sentHistoryRef.current[historyIndexRef.current];
           if (recalled !== undefined) {
             setText(recalled);
+            setCaret({ start: recalled.length, end: recalled.length });
             setTimeout(() => {
               if (ref.current) {
                 const len = ref.current.value.length;
@@ -1499,6 +1645,7 @@ export function PromptBox({
             const recalled = sentHistoryRef.current[historyIndexRef.current];
             if (recalled !== undefined) {
               setText(recalled);
+              setCaret({ start: recalled.length, end: recalled.length });
               setTimeout(() => {
                 if (ref.current) {
                   const len = ref.current.value.length;
@@ -1509,6 +1656,10 @@ export function PromptBox({
           } else {
             historyIndexRef.current = -1;
             setText(draftBeforeHistoryRef.current);
+            setCaret({
+              start: draftBeforeHistoryRef.current.length,
+              end: draftBeforeHistoryRef.current.length,
+            });
             setTimeout(() => {
               if (ref.current) {
                 const len = ref.current.value.length;
@@ -1579,20 +1730,36 @@ export function PromptBox({
             filteredHistory.map((entry) => {
               const isCurrent = historyIndexRef.current === entry.index && text === entry.text;
               return (
-                <button
-                  key={`${entry.index}:${entry.text}`}
-                  type="button"
-                  role="option"
-                  aria-selected={isCurrent}
-                  className={isCurrent ? 'active' : ''}
-                  onMouseDown={(e) => {
-                    // Prevent textarea blur on tap; onClick disambiguates touch scroll vs tap.
-                    e.preventDefault();
-                  }}
-                  onClick={() => pickHistoryEntry(entry)}
-                >
-                  <span className="history-picker-text">{entry.text}</span>
-                </button>
+                <div key={`${entry.index}:${entry.text}`} className="history-picker-row">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isCurrent}
+                    className={`history-picker-item${isCurrent ? ' active' : ''}`}
+                    onMouseDown={(e) => {
+                      // Prevent textarea blur on tap; onClick disambiguates touch scroll vs tap.
+                      e.preventDefault();
+                    }}
+                    onClick={() => pickHistoryEntry(entry)}
+                  >
+                    <span className="history-picker-text">{entry.text}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="history-picker-delete"
+                    aria-label="Remove prompt from history"
+                    title="Remove from history"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      deleteHistoryEntry(entry);
+                    }}
+                  >
+                    <Icon name="close" size={13} />
+                  </button>
+                </div>
               );
             })
           )}
@@ -1826,32 +1993,79 @@ export function PromptBox({
       {!isVoiceRecording && !isTranscribing && (
         <div className="promptbar-input-row">
           <div className="promptbar-input-wrap">
-            {activeSuggestion && (
-              <div className="prompt-ghost" aria-hidden="true" data-testid="prompt-ghost">
-                {activeSuggestion}
+            {inlineCompletion && (
+              <div
+                ref={ghostRef}
+                className="prompt-ghost"
+                aria-hidden="true"
+                data-testid="prompt-ghost"
+                data-source={inlineCompletion.source}
+              >
+                {text.length > 0 && <span className="prompt-ghost-typed">{text}</span>}
+                <span className="prompt-ghost-remainder">{inlineCompletion.displayRemainder}</span>
               </div>
             )}
             <textarea
               ref={ref}
               value={text}
               onChange={(e) => {
-                setText(e.target.value);
-                setDismissed(false);
-                setSuggestionDismissed(true);
+                const nextVal = e.target.value;
+                setText(nextVal);
+                setCaret({
+                  start: e.target.selectionStart ?? nextVal.length,
+                  end: e.target.selectionEnd ?? nextVal.length,
+                });
+                if (suppressDismissResetRef.current) {
+                  suppressDismissResetRef.current = false;
+                } else {
+                  setDismissed(false);
+                }
+                setCompletionDismissedForText(null);
                 setModelPickerOpen(false);
                 setModePickerOpen(false);
                 setHistoryPickerOpen(false);
                 historyIndexRef.current = -1;
               }}
+              onSelect={(e) => {
+                setCaret({
+                  start: e.currentTarget.selectionStart ?? 0,
+                  end: e.currentTarget.selectionEnd ?? 0,
+                });
+              }}
+              onKeyUp={(e) => {
+                setCaret({
+                  start: e.currentTarget.selectionStart ?? 0,
+                  end: e.currentTarget.selectionEnd ?? 0,
+                });
+              }}
+              onMouseUp={(e) => {
+                setCaret({
+                  start: e.currentTarget.selectionStart ?? 0,
+                  end: e.currentTarget.selectionEnd ?? 0,
+                });
+              }}
+              onScroll={(e) => {
+                if (ghostRef.current) {
+                  ghostRef.current.scrollTop = e.currentTarget.scrollTop;
+                }
+              }}
+              onCompositionStart={() => setIsComposing(true)}
+              onCompositionEnd={(e) => {
+                setIsComposing(false);
+                setCaret({
+                  start: e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+                  end: e.currentTarget.selectionEnd ?? e.currentTarget.value.length,
+                });
+              }}
               onKeyDown={onKeyDown}
               onPaste={canAttach ? onPaste : undefined}
-              placeholder={activeSuggestion ? '' : 'Type a prompt…'}
+              placeholder={inlineCompletion && text.length === 0 ? '' : 'Type a prompt…'}
               rows={1}
               aria-label="Prompt"
               enterKeyHint={coarsePointer ? 'enter' : 'send'}
             />
           </div>
-          {activeSuggestion && coarsePointer && (
+          {inlineCompletion && coarsePointer && (
             <button
               type="button"
               className="prompt-suggestion-accept"
@@ -1859,12 +2073,20 @@ export function PromptBox({
                 // Keep textarea focus / virtual keyboard alive when tapping.
                 e.preventDefault();
               }}
-              onClick={acceptSuggestion}
-              aria-label={`Use suggested prompt: ${activeSuggestion}`}
-              title="Fill suggested prompt"
+              onClick={() => insertCompletionChunk(inlineCompletion.remainder, true)}
+              aria-label={
+                text.length === 0 && inlineCompletion.source === 'suggestion'
+                  ? `Use suggested prompt: ${inlineCompletion.fullText}`
+                  : `Use completion: ${inlineCompletion.displayRemainder}`
+              }
+              title={`Fill: ${inlineCompletion.displayRemainder}`}
             >
               <Icon name="arrow-right" size={13} />
-              <span>Use</span>
+              <span className="prompt-suggestion-accept-label">
+                {text.length > 0
+                  ? `Use ${inlineCompletion.displayRemainder.trimStart()}`
+                  : 'Use'}
+              </span>
             </button>
           )}
         </div>

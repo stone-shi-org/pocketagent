@@ -1058,6 +1058,29 @@ export const AGENT_COMMANDS_CACHE_DDL = `
     ON agent_commands_cache (agent_id, updated_at DESC);
 `;
 
+/**
+ * PA-242: Server-side human-submitted prompt history for cross-device recall
+ * and inline ghost-text autocomplete. Scoped to `'planner'` or
+ * `'code:<projectRoot>'` (worktrees rolled up to the main checkout).
+ *
+ * Unique on `(scope, text)` so re-sending a prompt bumps `last_used_at` and
+ * `use_count` rather than duplicating it. Only human-entered prompts submitted
+ * through `PromptBox` enter this table.
+ */
+export const PROMPT_HISTORY_DDL = `
+  CREATE TABLE IF NOT EXISTS prompt_history (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope        TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL,
+    use_count    INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(scope, text)
+  );
+  CREATE INDEX IF NOT EXISTS idx_prompt_history_scope_recency
+    ON prompt_history (scope, last_used_at DESC, id DESC);
+`;
+
 const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
   { column: 'model', ddl: 'ALTER TABLE sessions ADD COLUMN model TEXT' },
   { column: 'effort', ddl: 'ALTER TABLE sessions ADD COLUMN effort TEXT' },
@@ -2452,6 +2475,10 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${AGENT_COMMANDS_CACHE_DDL}
   `,
+  // PA-242: server-side human-submitted prompt history for recall and inline autocomplete.
+  `
+  ${PROMPT_HISTORY_DDL}
+  `,
 ];
 
 /**
@@ -3327,6 +3354,8 @@ export function openDatabase(databasePath: string): Db {
   db.exec(AUTH_PASSKEYS_DDL);
   // PA-231, same positional-migration hazard: ensure `agent_commands_cache` exists.
   db.exec(AGENT_COMMANDS_CACHE_DDL);
+  // PA-242, same positional-migration hazard: ensure `prompt_history` exists.
+  db.exec(PROMPT_HISTORY_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;

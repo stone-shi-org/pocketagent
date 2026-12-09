@@ -56,6 +56,7 @@ import type { NotesIconService } from './notes/icons.js';
 import type { NotesTaskIndexService } from './notes/task-index.js';
 import type { NotesCalendarService } from './notes/calendar.js';
 import type { CodeServerSocketRegistry } from './code-server/index.js';
+import type { PromptHistoryStore } from './prompt-history/store.js';
 
 export interface PocketContext {
   config: Config;
@@ -175,6 +176,8 @@ export interface PocketContext {
   pageWatch: PageWatchService;
   /** PA-228: Live spliced `/code/*` WebSockets indexed by browser session id. */
   codeServerSockets: CodeServerSocketRegistry;
+  /** PA-242: Server-side human prompt history for recall and inline autocomplete. */
+  promptHistory: PromptHistoryStore;
 }
 
 declare module 'fastify' {

@@ -16,6 +16,7 @@ import { PageWatchSection } from '../components/PageWatchSection.js';
 import { PasskeysSection } from '../components/PasskeysSection.js';
 import { ApproveDevicePanel } from '../components/ApproveDevicePanel.js';
 import { AuthSessionsSection } from '../components/AuthSessionsSection.js';
+import { PromptHistorySection } from '../components/PromptHistorySection.js';
 import { getTerminalFontOverride, setTerminalFontOverride } from '../agent/terminal-font-pref.js';
 import { parseLayoutMode } from '../agent/layout-mode-pref.js';
 import { useLayoutMode } from '../hooks/useMediaQuery.js';
@@ -662,6 +663,14 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
               onChange={(nextTags) => saveDebounced('hostTags', nextTags)}
             />
             <HostAdminSection onApiError={onApiError} />
+          </SectionCard>
+
+          <SectionCard
+            title="Prompt History"
+            icon="clock"
+            desc="Human-submitted prompts persisted in SQLite on this host for cross-device Up-arrow recall, recent prompts, and inline ghost-text autocomplete. Prompt text is never logged."
+          >
+            <PromptHistorySection onApiError={onApiError} />
           </SectionCard>
 
           <SectionCard title="Logging & Diagnostics" icon="compose">

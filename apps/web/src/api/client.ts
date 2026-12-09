@@ -67,6 +67,11 @@ import type {
   AuthSessionListResponse,
   RevokeAuthSessionResponse,
   ProjectInfo,
+  PromptHistoryListResponse,
+  PromptHistoryScopesResponse,
+  RecordPromptHistoryRequest,
+  RecordPromptHistoryResponse,
+  DeletePromptHistoryResponse,
   PushStatusResponse,
   ContinueQueuedPromptRequest,
   ContinueQueuedPromptResponse,
@@ -2579,6 +2584,54 @@ export function createApiClient(endpoint: HostEndpoint) {
           body: JSON.stringify(body),
         },
       ),
+
+    /** PA-242: Fetches human prompt history for a validated scope (newest first). */
+    getPromptHistory: (params: {
+      scope?: string;
+      sessionId?: string;
+      chatId?: string;
+      projectPath?: string;
+    }) => {
+      const qs = new URLSearchParams();
+      if (params.scope !== undefined) qs.set('scope', params.scope);
+      if (params.sessionId !== undefined) qs.set('sessionId', params.sessionId);
+      if (params.chatId !== undefined) qs.set('chatId', params.chatId);
+      if (params.projectPath !== undefined) qs.set('projectPath', params.projectPath);
+      return request<PromptHistoryListResponse>(`/api/prompt-history?${qs.toString()}`);
+    },
+
+    /** PA-242: Fetches prompt history counts per scope (never includes prompt text). */
+    getPromptHistoryScopes: () => request<PromptHistoryScopesResponse>('/api/prompt-history/scopes'),
+
+    /** PA-242: Records one human-submitted prompt or a one-time localStorage migration batch. */
+    recordPromptHistory: (body: RecordPromptHistoryRequest) =>
+      request<RecordPromptHistoryResponse>('/api/prompt-history', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-242: Deletes a single prompt history entry by id. */
+    deletePromptHistoryEntry: (id: number) =>
+      request<DeletePromptHistoryResponse>(`/api/prompt-history/${encodeURIComponent(String(id))}`, {
+        method: 'DELETE',
+      }),
+
+    /** PA-242: Clears prompt history for one validated scope or `'all'`. */
+    clearPromptHistory: (params: {
+      scope?: string;
+      sessionId?: string;
+      chatId?: string;
+      projectPath?: string;
+    }) => {
+      const qs = new URLSearchParams();
+      if (params.scope !== undefined) qs.set('scope', params.scope);
+      if (params.sessionId !== undefined) qs.set('sessionId', params.sessionId);
+      if (params.chatId !== undefined) qs.set('chatId', params.chatId);
+      if (params.projectPath !== undefined) qs.set('projectPath', params.projectPath);
+      return request<DeletePromptHistoryResponse>(`/api/prompt-history?${qs.toString()}`, {
+        method: 'DELETE',
+      });
+    },
   };
 }
 
