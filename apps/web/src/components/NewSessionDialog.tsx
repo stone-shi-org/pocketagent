@@ -8,6 +8,7 @@ import type {
   WorkspaceEntry,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
+import { partitionComposerAgents, pickInitialComposerAgent } from '../agent/composer-agents.js';
 import { flattenProjects } from '../agent/search.js';
 import { formatRelative } from './StatusBadge.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -70,7 +71,7 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
         setAdoptable(ad.targets);
         setAdoptEnabled(ad.enabled);
         setProjects(p.projects);
-        const initial = a.agents.find((x) => x.available) ?? a.agents[0];
+        const initial = pickInitialComposerAgent(a.agents);
         setAgent(initial?.id ?? '');
         setTransport(initial?.defaultTransport ?? 'terminal');
         setCwd(w.workspaces[0]?.path ?? '');
@@ -89,6 +90,7 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
   }, [onApiError]);
 
   const selected = agents.find((a) => a.id === agent) ?? null;
+  const partitionedAgents = useMemo(() => partitionComposerAgents(agents), [agents]);
   const selectedWorkspace = workspaces.find((w) => w.path === cwd) ?? null;
   // A workspace root can itself be a linked worktree of another added root,
   // in which case `ProjectService.list` folds it under that root's card
@@ -246,12 +248,33 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
                       setSkipPermissions(false);
                     }}
                   >
-                    {agents.map((a) => (
-                      <option key={a.id} value={a.id} disabled={!a.available}>
-                        {a.displayName}
-                        {a.available ? '' : ' (not installed)'}
-                      </option>
-                    ))}
+                    <optgroup label="Coding agents">
+                      {partitionedAgents.primary.map((a) => (
+                        <option key={a.id} value={a.id} disabled={!a.available}>
+                          {a.displayName}
+                          {a.available ? '' : ' (not installed)'}
+                        </option>
+                      ))}
+                    </optgroup>
+                    {partitionedAgents.customClaudeProviders.length > 0 && (
+                      <optgroup label="Custom Claude providers">
+                        {partitionedAgents.customClaudeProviders.map((a) => (
+                          <option key={a.id} value={a.id} disabled={!a.available}>
+                            {a.displayName}
+                            {a.available ? '' : ' (not installed)'}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {partitionedAgents.secondary.length > 0 && (
+                      <optgroup label="More">
+                        {partitionedAgents.secondary.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.displayName}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
                 </div>
 

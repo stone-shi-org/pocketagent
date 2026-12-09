@@ -5,6 +5,7 @@ import type {
   EffortLevel,
   HostInfo,
   ProjectInfo,
+  SessionTransport,
   WorkspaceEntry,
 } from '@pocketagent/protocol';
 import { PROTOCOL_VERSION, negotiateProtocol, usesClaudeTranscripts } from '@pocketagent/protocol';
@@ -14,7 +15,13 @@ import { AddProject } from '../components/AddProject.js';
 import { WorktreeDialog, type WorktreeChoice } from '../components/WorktreeDialog.js';
 import { Icon } from '../components/Icon.js';
 import { effortLabel } from '../components/PromptBox.js';
-import { type Flavour, makeFlavour, parseFlavour } from '../agent/flavour.js';
+import { agentAccentClass, agentIconName } from '../agent/agent-icon.js';
+import {
+  composerCardLabel,
+  isClaudeFamilyAgent,
+  partitionComposerAgents,
+  pickInitialComposerAgent,
+} from '../agent/composer-agents.js';
 import { setupStateOf } from '../agent/agent-setup.js';
 import { AgentSetupDialog } from '../components/AgentSetupDialog.js';
 import { flattenProjects } from '../agent/search.js';
@@ -74,7 +81,10 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
   }, [api]);
 
   const [cwd, setCwd] = useState(initialCwd ?? '');
-  const [flavour, setFlavour] = useState<Flavour | ''>('');
+  const [selectedAgentId, setSelectedAgentId] = useState('');
+  const [transport, setTransport] = useState<SessionTransport>('structured');
+  const [moreAgentsOpen, setMoreAgentsOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   /** Non-null while the PA-68 agent setup dialog is open, naming the agent that opened it. */
   const [setupAgentId, setSetupAgentId] = useState<string | null>(null);
   const [resumeId, setResumeId] = useState<string>(NEW_CHAT);
@@ -109,8 +119,15 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
         setProjects(p.projects);
 
         setCwd((prev) => prev || w.workspaces[0]?.path || '');
-        const preferred = a.agents.find((x) => x.available) ?? a.agents[0];
-        if (preferred) setFlavour(makeFlavour(preferred.id, preferred.defaultTransport));
+        const preferred = pickInitialComposerAgent(a.agents);
+        if (preferred) {
+          setSelectedAgentId(preferred.id);
+          setTransport(preferred.defaultTransport);
+          const { secondary } = partitionComposerAgents(a.agents);
+          if (secondary.some((s) => s.id === preferred.id)) {
+            setMoreAgentsOpen(true);
+          }
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -121,7 +138,7 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     return () => {
       cancelled = true;
     };
-  }, [onApiError]);
+  }, [api, onApiError]);
 
   // A conversation belongs to one directory, so changing directory invalidates
   // the chosen one rather than silently resuming something from elsewhere.
@@ -135,6 +152,8 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     setBranchMode('new');
     setBranchName('');
   }, [cwd]);
+
+  const partitionedAgents = useMemo(() => partitionComposerAgents(agents), [agents]);
 
   // PA-61: a third state, because starting a session on a host this bundle
   // cannot hold a socket to would fail at the first frame rather than at
@@ -169,39 +188,31 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     { value: ADD_WORKSPACE, label: 'Add workspace…', detail: 'browse or create a folder' },
   ];
 
-  /**
-   * PA-68: a missing agent stays selectable and opens the setup dialog instead
-   * of creating a session.
-   *
-   * It used to be `disabled`, which was honest but a dead end — the operator
-   * could see that `claude` was not installed and had nowhere to go from
-   * there. The ticket's rule is "if a session requests a missing agent, prompt
-   * — do not install", so this only *offers*: nothing is fetched until a
-   * button inside the dialog is pressed, and a mistyped or idly-tapped row
-   * still cannot install a package.
-   *
-   * An agent that is installed but not signed in is left fully selectable. It
-   * may well work (the CLI can be authenticated by an environment variable
-   * this server cannot see), and refusing to start it on the strength of a
-   * probe would be worse than letting it fail with its own error.
-   */
-  const flavourOptions: SelectorOption[] = useMemo(
-    () =>
-      agents.flatMap((agent) =>
-        agent.transports.map((transport) => ({
-          value: makeFlavour(agent.id, transport),
-          label: `${agent.displayName} · ${transport === 'structured' ? 'native' : 'terminal'}`,
-          detail: !agent.available
-            ? 'not installed — tap to set up'
-            : setupStateOf(agent) === 'signed-out'
-              ? 'installed, not signed in'
-              : transport === 'structured'
-                ? 'chat, tool cards, tap to approve'
-                : 'exact CLI, keystrokes',
-        })),
-      ),
-    [agents],
+  const claudeAgent = useMemo(
+    () => partitionedAgents.primary.find((a) => a.id === 'claude') ?? null,
+    [partitionedAgents.primary],
   );
+
+  const claudeProviderOptions: SelectorOption[] = useMemo(() => {
+    if (partitionedAgents.customClaudeProviders.length === 0) return [];
+    return [
+      {
+        value: 'claude',
+        label: 'Anthropic (default)',
+        detail:
+          claudeAgent && !claudeAgent.available
+            ? 'not installed — tap to set up'
+            : claudeAgent && setupStateOf(claudeAgent) === 'signed-out'
+              ? 'installed, not signed in'
+              : undefined,
+      },
+      ...partitionedAgents.customClaudeProviders.map((provider) => ({
+        value: provider.id,
+        label: provider.displayName,
+        detail: !provider.available ? 'not installed or missing key' : undefined,
+      })),
+    ];
+  }, [claudeAgent, partitionedAgents.customClaudeProviders]);
 
   /**
    * The fourth row: start something new, or pick up something already here.
@@ -269,15 +280,9 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
 
   const picked = here.find((h) => h.chat.id === resumeId);
 
-  const { agentId, transport } = parseFlavour(flavour);
   // A picked chat always resumes as whatever agent it already is — the
-  // "Agent" row above is only consulted for a brand new chat. Falling back to
-  // the row's own selection here used to mean picking a finished, say, `agy`
-  // chat and sending would resume it as Claude (or whatever the row happened
-  // to show), because `submit` below sent `agentId` unconditionally with
-  // `picked.chat.conversationId` as `resumeAgentSessionId` — an agent
-  // resuming a different agent's conversation id, which cannot work.
-  const effectiveAgentId = picked ? picked.chat.agent : agentId;
+  // "Agent" picker above is only consulted for a brand new chat.
+  const effectiveAgentId = picked ? picked.chat.agent : selectedAgentId;
   const startingWorktree = !picked && isGitRepo && worktreeMode === 'new';
   const canSend =
     !busy &&
@@ -285,47 +290,71 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     !!effectiveAgentId &&
     !(startingWorktree && branchMode === 'new' && !branchName.trim());
 
+  const selectedAgent = !picked ? (agents.find((a) => a.id === selectedAgentId) ?? null) : null;
+  const canToggleTerminal =
+    !picked &&
+    selectedAgent !== null &&
+    selectedAgent.transports.includes('structured') &&
+    selectedAgent.transports.includes('terminal');
+
   // Whether the chat about to be opened runs the structured transport — one
-  // of three different things depending on what's picked in the "Chat" row
-  // above:
+  // of three different things depending on what's picked in the "Chat" row:
   //  - joining an already-live chat: whatever transport it is already running as
   //  - resuming a finished one: always forced to `structured` (see below)
-  //  - starting fresh: whatever the "Agent" row's flavour says
-  // Only used to gate the model/effort pickers below, which only apply to a
-  // brand-new structured chat.
+  //  - starting fresh: `transport` (always `structured` for coding agents unless
+  //    the user opted into Terminal mode under Advanced; `terminal` for Shell)
   const willBeStructured = picked?.chat.live
     ? picked.chat.transport === 'structured'
     : picked?.chat.conversationId
       ? true
       : transport === 'structured';
+
   // PA-169: Fleet MCP rides the Claude Agent SDK's `mcpServers`, so it is
   // offered only for a session about to be *created* on that path.
   const showFleetMcp =
-    fleetMcpAvailable && willBeStructured && !picked?.chat.live && !!effectiveAgentId && usesClaudeTranscripts(effectiveAgentId);
+    fleetMcpAvailable &&
+    willBeStructured &&
+    !picked?.chat.live &&
+    !!effectiveAgentId &&
+    usesClaudeTranscripts(effectiveAgentId);
 
-  // Model/effort only matter for a brand-new chat — a picked chat (live or
-  // resumed) always keeps whatever it was already using, same reasoning as
-  // `effectiveAgentId` above.
-  //
-  // Every structured backend reports `AgentInfo.cachedModels` (all five
-  // normalize `models_available`/`model_changed`/`effort_changed` into the
-  // same events `SessionManager.wire` caches from), and as of PA-50
-  // `SessionManager.create` threads a cached/explicit model into every one of
-  // them (effort too, for the three — `claude`/`codex`/`pi` — with a real
-  // per-turn effort switch; see `showEffortPicker` below). So the model
-  // picker's gate is just "does this agent have a catalog to show" —
-  // `cachedModels.length` alone, same as `showModelPicker` already checks.
-  const selectedAgent = !picked ? (agents.find((a) => a.id === agentId) ?? null) : null;
-  // `model` holds a picker `value` (e.g. `'sonnet'`), but `AgentInfo.defaultModel`
-  // is the *resolved* wire id Claude's `session_started` actually reports (e.g.
-  // `'claude-sonnet-5'`) — same mismatch `resolveCurrentModel`'s doc comment
-  // describes for the live composer, so this reuses it rather than a plain
-  // `.find(m => m.value === model)` that would never match the cached default.
+  const showClaudeProviderRow =
+    !picked &&
+    isClaudeFamilyAgent(selectedAgentId) &&
+    claudeProviderOptions.length > 0;
+
+  const showAdvancedSection = canToggleTerminal || showFleetMcp;
+  const activeAdvancedLabels = [
+    canToggleTerminal && transport === 'terminal' ? 'Terminal mode' : null,
+    showFleetMcp && attachFleetMcp ? 'Fleet MCP' : null,
+  ].filter((x): x is string => x !== null);
+
+  const selectedSecondaryAgent =
+    !picked
+      ? (partitionedAgents.secondary.find((a) => a.id === selectedAgentId) ?? null)
+      : null;
+
+  const selectAgent = useCallback((next: AgentInfo, preserveTransport = false): void => {
+    setSelectedAgentId(next.id);
+    setTransport((prev) =>
+      preserveTransport && next.transports.includes(prev) ? prev : next.defaultTransport,
+    );
+    // PA-68: selecting an agent this host does not have opens the setup
+    // dialog rather than creating a session that would fail with
+    // `agent_unavailable`. Still just a prompt: nothing installs until a
+    // button inside that dialog is pressed.
+    if (!next.available) {
+      setSetupAgentId(next.id);
+    }
+  }, []);
+
+  // Model/effort only matter for a brand-new structured chat — a picked chat
+  // (live or resumed) always keeps whatever it was already using.
   const selectedModelInfo = selectedAgent ? resolveCurrentModel(selectedAgent.cachedModels, model) : null;
   const showModelPicker = !picked && willBeStructured && !!selectedAgent?.cachedModels.length;
   const showEffortPicker = showModelPicker && selectedModelInfo?.supportsEffort === true;
 
-  // Re-seed from this agent's cached defaults whenever the "Agent" row
+  // Re-seed from this agent's cached defaults whenever the chosen agent
   // changes — including on initial load, once `agents` itself has arrived.
   useEffect(() => {
     if (!selectedAgent) {
@@ -381,7 +410,7 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
         rows: 24,
         // Resuming is only meaningful over the structured transport, which is
         // what owns the conversation.
-        transport: resumeFrom ? 'structured' : (transport as 'terminal' | 'structured'),
+        transport: resumeFrom ? 'structured' : transport,
         ...(resumeFrom ? { resumeAgentSessionId: resumeFrom, forkSession: false } : {}),
         // Only a brand-new chat has a model/effort choice to make (see
         // `showModelPicker`) — a resumed or already-live chat keeps whatever
@@ -397,6 +426,7 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
       setBusy(false);
     }
   }, [
+    api,
     canSend,
     effectiveAgentId,
     cwd,
@@ -408,6 +438,8 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     model,
     effort,
     showEffortPicker,
+    showFleetMcp,
+    attachFleetMcp,
     onCreated,
     onApiError,
   ]);
@@ -461,29 +493,132 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
                 onChange={(v) => (v === ADD_WORKSPACE ? setShowAddWorkspace(true) : setCwd(v))}
               />
             )}
+            <SelectorRow
+              icon="branch"
+              label="Chat"
+              ariaLabel="New chat or a conversation to resume"
+              value={resumeId}
+              options={resumeOptions}
+              onChange={setResumeId}
+            />
+
             {/* A picked chat always resumes as whatever agent it already is
-                (see `effectiveAgentId`) — this row only matters for a brand
+                (see `effectiveAgentId`) — this picker only matters for a brand
                 new chat, so it is hidden rather than left showing a choice
                 that submitting would silently ignore. */}
             {!picked && (
+              <div className="composer-agent-section" data-selector="Agent">
+                <div className="composer-agent-grid" role="radiogroup" aria-label="Coding agent">
+                  {partitionedAgents.primary.map((a) => {
+                    const isSelected =
+                      a.id === 'claude'
+                        ? isClaudeFamilyAgent(selectedAgentId)
+                        : selectedAgentId === a.id;
+                    const setupState = setupStateOf(a);
+                    const statusHint = !a.available
+                      ? 'Set up'
+                      : setupState === 'signed-out'
+                        ? 'Sign in'
+                        : null;
+                    return (
+                      <button
+                        key={a.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        aria-label={statusHint ? `${a.displayName} (${statusHint})` : a.displayName}
+                        title={a.displayName}
+                        className={`composer-agent-card${isSelected ? ' selected' : ''}${!a.available ? ' unavailable' : ''}`}
+                        onClick={() => selectAgent(a)}
+                      >
+                        <span
+                          className={`agent-mascot composer-agent-mascot ${agentAccentClass(a.id)}`}
+                          aria-hidden="true"
+                        >
+                          <Icon name={agentIconName(a.id)} size={18} />
+                        </span>
+                        <span className="composer-agent-meta">
+                          <span className="composer-agent-name">{composerCardLabel(a)}</span>
+                          {statusHint && (
+                            <span
+                              className={`composer-agent-status${setupState === 'signed-out' ? ' warn' : ''}`}
+                            >
+                              {statusHint}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {partitionedAgents.secondary.length > 0 && (
+                  <div className="composer-secondary-block">
+                    <button
+                      type="button"
+                      className="composer-disclosure-btn"
+                      aria-expanded={moreAgentsOpen}
+                      onClick={() => setMoreAgentsOpen((open) => !open)}
+                    >
+                      <Icon
+                        name="chevron-right"
+                        size={14}
+                        className={`composer-disclosure-chevron${moreAgentsOpen ? ' open' : ''}`}
+                      />
+                      <span>More</span>
+                      {!moreAgentsOpen && (
+                        <span className="composer-disclosure-summary">
+                          {selectedSecondaryAgent
+                            ? selectedSecondaryAgent.displayName
+                            : partitionedAgents.secondary.map((a) => a.displayName).join(', ')}
+                        </span>
+                      )}
+                    </button>
+
+                    {moreAgentsOpen && (
+                      <div className="composer-secondary-pills" role="radiogroup" aria-label="More agents">
+                        {partitionedAgents.secondary.map((a) => {
+                          const isSelected = selectedAgentId === a.id;
+                          return (
+                            <button
+                              key={a.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={isSelected}
+                              className={`composer-secondary-pill${isSelected ? ' selected' : ''}`}
+                              onClick={() => selectAgent(a)}
+                            >
+                              <span
+                                className={`agent-mascot composer-secondary-mascot ${agentAccentClass(a.id)}`}
+                                aria-hidden="true"
+                              >
+                                <Icon name={agentIconName(a.id)} size={14} />
+                              </span>
+                              <span>{a.displayName}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {showClaudeProviderRow && (
               <SelectorRow
                 icon="laptop"
-                label="Agent"
-                ariaLabel="Agent and interface"
-                value={flavour}
-                options={flavourOptions}
+                label="Provider"
+                ariaLabel="Claude provider"
+                value={selectedAgentId}
+                options={claudeProviderOptions}
                 onChange={(v) => {
-                  const next = v as Flavour;
-                  setFlavour(next);
-                  // Selecting an agent this host does not have opens the setup
-                  // dialog rather than creating a session that would fail with
-                  // `agent_unavailable`. Still just a prompt: nothing installs
-                  // until a button in that dialog is pressed.
-                  const chosen = agents.find((a) => a.id === parseFlavour(next).agentId);
-                  if (chosen !== undefined && !chosen.available) setSetupAgentId(chosen.id);
+                  const chosen = agents.find((a) => a.id === v);
+                  if (chosen) selectAgent(chosen, true);
                 }}
               />
             )}
+
             {/* Hidden until this agent has actually run once — there is no
                 way to enumerate its models without a live session (the SDK
                 cannot report a catalog from an idle process), so an agent
@@ -528,14 +663,6 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
                 onChange={(v) => setEffort(v === '' ? null : v)}
               />
             )}
-            <SelectorRow
-              icon="branch"
-              label="Chat"
-              ariaLabel="New chat or a conversation to resume"
-              value={resumeId}
-              options={resumeOptions}
-              onChange={setResumeId}
-            />
             {!picked && isGitRepo && (
               <button
                 type="button"
@@ -549,6 +676,59 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
                 <span className="selector-value">{worktreeSummary}</span>
                 <Icon name="stepper" className="stepper" />
               </button>
+            )}
+
+            {showAdvancedSection && (
+              <div className="composer-advanced-block">
+                <button
+                  type="button"
+                  className="composer-disclosure-btn"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((open) => !open)}
+                >
+                  <Icon
+                    name="chevron-right"
+                    size={14}
+                    className={`composer-disclosure-chevron${advancedOpen ? ' open' : ''}`}
+                  />
+                  <span>Advanced</span>
+                  {!advancedOpen && activeAdvancedLabels.length > 0 && (
+                    <span className="composer-disclosure-badge">
+                      {activeAdvancedLabels.join(' · ')}
+                    </span>
+                  )}
+                </button>
+
+                {advancedOpen && (
+                  <div className="composer-advanced-panel">
+                    {canToggleTerminal && (
+                      <label className="planner-checkbox-row composer-advanced-row">
+                        <input
+                          type="checkbox"
+                          checked={transport === 'terminal'}
+                          onChange={(e) => setTransport(e.target.checked ? 'terminal' : 'structured')}
+                        />
+                        <span>
+                          Terminal mode — run the exact CLI with keystrokes instead of native chat
+                        </span>
+                      </label>
+                    )}
+                    {showFleetMcp && (
+                      <label className="planner-checkbox-row composer-advanced-row">
+                        <input
+                          type="checkbox"
+                          checked={attachFleetMcp}
+                          onChange={(e) => setAttachFleetMcp(e.target.checked)}
+                        />
+                        <span>
+                          Attach Fleet MCP — this chat’s agent can list the Hub’s hosts and start
+                          work on them. Approvals there still wait for a person.
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -582,14 +762,6 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
         />
       )}
 
-      {showFleetMcp && (
-        <label className="planner-checkbox-row composer-note">
-          <input type="checkbox" checked={attachFleetMcp} onChange={(e) => setAttachFleetMcp(e.target.checked)} /> Attach
-          Fleet MCP: this chat’s agent can list the Hub’s hosts and start work on them. Approvals there still wait for
-          a person.
-        </label>
-      )}
-
       {error && (
         <div className="error-box" role="alert">
           {error}
@@ -609,7 +781,7 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
           focusAgentId={setupAgentId}
           onApiError={onApiError}
           // Re-read the agent list so a just-installed agent stops reading
-          // "not installed" in the row that opened this.
+          // "not installed" in the picker that opened this.
           onChanged={() => {
             void api.listAgents().then((a) => setAgents(a.agents)).catch(onApiError);
           }}

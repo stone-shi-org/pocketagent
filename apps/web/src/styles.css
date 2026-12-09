@@ -5315,6 +5315,214 @@ button.chat-rate-limit-badge {
   opacity: 0.8;
 }
 
+/* Inline 3-agent picker, secondary disclosure, and Advanced options on ComposerPage. */
+.composer-agent-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 0 6px;
+}
+
+.composer-agent-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.composer-agent-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px 11px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  text-align: left;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.composer-agent-card:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-elev-2);
+}
+
+.composer-agent-card.selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev-2));
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.composer-agent-card.unavailable {
+  opacity: 0.72;
+}
+
+.composer-agent-card.unavailable:hover,
+.composer-agent-card.unavailable.selected {
+  opacity: 1;
+}
+
+.composer-agent-mascot {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+}
+
+.composer-agent-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.composer-agent-name {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-agent-status {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-dim);
+}
+
+.composer-agent-status.warn {
+  color: var(--warn);
+}
+
+.composer-secondary-block,
+.composer-advanced-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.composer-advanced-block {
+  padding-top: 6px;
+}
+
+.composer-disclosure-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 4px 2px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.composer-disclosure-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: transparent;
+}
+
+.composer-disclosure-chevron {
+  flex: none;
+  transition: transform 140ms ease;
+}
+
+.composer-disclosure-chevron.open {
+  transform: rotate(90deg);
+}
+
+.composer-disclosure-summary {
+  font-weight: 400;
+  opacity: 0.78;
+}
+
+.composer-disclosure-badge {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.composer-secondary-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 0 4px;
+}
+
+.composer-secondary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px 6px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.composer-secondary-pill:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-elev-2);
+}
+
+.composer-secondary-pill.selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev-2));
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.composer-secondary-mascot {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+}
+
+.composer-advanced-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.composer-advanced-row {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+@media (max-width: 440px) {
+  .composer-agent-card {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 6px;
+    padding: 10px 6px;
+  }
+
+  .composer-agent-meta {
+    align-items: center;
+    width: 100%;
+  }
+
+  .composer-agent-name {
+    font-size: 13px;
+    max-width: 100%;
+  }
+}
+
 .composer-note {
   margin: 0 calc(24px + var(--safe-left)) 10px;
   font-size: 12.5px;
@@ -20193,6 +20401,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 
 .notes-icon-picker-dialog {
   width: min(560px, 100%);
+  max-width: 560px;
   max-height: min(640px, calc(100dvh - 32px));
   display: flex;
   flex-direction: column;
@@ -20208,6 +20417,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   gap: 10px;
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .notes-icon-picker-title-row {
@@ -20256,6 +20466,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   display: flex;
   align-items: center;
   padding: 10px 14px 8px;
+  flex-shrink: 0;
 }
 
 .notes-icon-picker-search-icon {
@@ -20278,9 +20489,10 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .notes-icon-picker-tabs {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  flex-shrink: 0;
   gap: 4px;
   padding: 0 14px 8px;
-  overflow-x: auto;
   border-bottom: 1px solid var(--border);
 }
 
@@ -20312,6 +20524,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+  flex-shrink: 0;
   gap: 6px;
   padding: 8px 14px 0;
 }
@@ -20336,6 +20549,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+  flex-shrink: 0;
   gap: 8px;
   padding: 8px 14px;
   border-bottom: 1px solid var(--border);
@@ -20383,7 +20597,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   cursor: pointer;
 }
 
-.notes-icon-color-hex {
+input.notes-icon-color-hex {
   width: 82px;
   padding: 3px 6px;
   font-size: 12px;
@@ -20401,6 +20615,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
   color: var(--danger, #e5484d);
   font-size: 12px;
+  flex-shrink: 0;
 }
 
 .notes-icon-picker-body {
@@ -20545,6 +20760,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .notes-icon-picker-footer {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 8px;
   padding: 10px 14px;
   border-top: 1px solid var(--border);
@@ -20558,6 +20774,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 
   .notes-icon-picker-dialog {
     width: 100%;
+    max-width: none;
     max-height: 85dvh;
     border-radius: 16px 16px 0 0;
     padding-bottom: var(--safe-bottom);
