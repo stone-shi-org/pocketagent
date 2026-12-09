@@ -255,6 +255,79 @@ describe('forgejo-actions webhook end-to-end', () => {
     });
     expect(dismissRes.statusCode, dismissRes.body).toBe(200);
   });
+
+  it('accepts and dispatches real Forgejo 15.0.12 deliveries with run.repository and repoMap routing', async () => {
+    const repoDir = `${ctx.workspaceRoot}/iqb-real`;
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const created = await post('/api/webhooks', {
+      name: 'Fix failed Forgejo build (iqb)',
+      slug: 'forgejo-build-iqb-real',
+      cwd: repoDir,
+      agent: 'claude',
+      authMode: 'hmac',
+      overlapPolicy: 'allow',
+      directoryPolicy: 'allow',
+      config: {
+        type: 'forgejo-actions',
+        filter: {
+          repositories: ['stoneshi/interview-question-bank'],
+          buildStates: ['Failed', 'Recovered'],
+        },
+        repoMap: [{ repo: 'stoneshi/interview-question-bank', cwd: repoDir }],
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const { secret, webhook } = created.json();
+
+    const body = JSON.stringify({
+      action: 'failure',
+      prior_status: 'running',
+      run: {
+        id: 375,
+        index_in_repo: 375,
+        workflow_id: 'build-image.yml',
+        title: 'Add context-aware Fast AI Translate action',
+        prettyref: 'main',
+        commit_sha: '2dee0f80988d0594770c61f418a97aa5d95f7799',
+        trigger_event: 'push',
+        status: 'failure',
+        html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank/actions/runs/375',
+        repository: {
+          name: 'interview-question-bank',
+          full_name: 'stoneshi/interview-question-bank',
+          owner: { login: 'stoneshi', username: 'stoneshi' },
+          html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank',
+          clone_url: 'https://git.shifamily.com/stoneshi/interview-question-bank.git',
+          ssh_url: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+        },
+        trigger_user: { login: 'stoneshi', username: 'stoneshi', full_name: '' },
+        event_payload: JSON.stringify({
+          ref: 'refs/heads/main',
+          head_commit: { message: 'Add context-aware Fast AI Translate action\n' },
+        }),
+      },
+    });
+
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/hooks/forgejo-build-iqb-real',
+      headers: {
+        'content-type': 'application/json',
+        'x-forgejo-signature': signHmacHex(secret, body),
+        'x-forgejo-event': 'action_run',
+        'x-forgejo-delivery': '33333333-3333-3333-3333-333333333333',
+      },
+      payload: body,
+    });
+    expect(res.statusCode, res.body).toBe(202);
+    expect(res.json().status).toBe('running');
+
+    const rows = readWebhookDeliveries(ctx.db, { webhookId: webhook.id, limit: 5 });
+    expect(rows[0]?.project_key).toBe('stoneshi/interview-question-bank');
+    expect(rows[0]?.rendered_prompt).toContain('Repository: stoneshi/interview-question-bank');
+    expect(rows[0]?.rendered_prompt).toContain('Add context-aware Fast AI Translate action');
+  });
 });
 
 describe('forgejo-issue webhook end-to-end', () => {

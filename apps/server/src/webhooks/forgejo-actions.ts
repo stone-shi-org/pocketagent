@@ -2,7 +2,10 @@ import type {
   ForgejoActionsBuildState,
   ForgejoActionsWebhookFilter,
 } from '@pocketagent/protocol';
-import { FORGEJO_REPO_RE } from '@pocketagent/protocol';
+import {
+  FORGEJO_REPO_RE,
+  extractForgejoActionsSources,
+} from '@pocketagent/protocol';
 import { resolveMappedPromptTemplate } from './template-routing.js';
 import type { FilterVerdict, ProjectRouteVerdict } from './jira.js';
 
@@ -53,9 +56,17 @@ export function parseForgejoActionsEvent(
   payload: unknown,
   hints?: ForgejoHeaderHints,
 ): ForgejoActionsParseResult {
-  const root = asRecord(payload);
-  const repo = asRecord(root['repository']);
-  const repoOwner = asRecord(repo['owner']);
+  const {
+    root,
+    runObj,
+    runSrc,
+    eventPayload,
+    repo,
+    repoOwner,
+    sender,
+    triggerUser,
+    eventSender,
+  } = extractForgejoActionsSources(payload);
 
   const rawRepoFullName =
     str(repo['full_name']).trim() ||
@@ -76,9 +87,6 @@ export function parseForgejoActionsEvent(
       reason: `"${clip(rawRepoFullName)}" is not a valid Forgejo repository name (expected owner/repo).`,
     };
   }
-
-  const runObj = asRecord(root['run'] ?? root['workflow_run'] ?? root['action_run']);
-  const runSrc = Object.keys(runObj).length > 0 ? runObj : root;
 
   const hasRunShape =
     Object.keys(runObj).length > 0 ||
@@ -127,10 +135,12 @@ export function parseForgejoActionsEvent(
     parseIntOrNull(str(runSrc['id'])) ??
     null;
 
-  const ref = str(runSrc['prettyref']) || str(runSrc['ref']) || null;
+  const ref =
+    str(runSrc['ref']) || str(eventPayload['ref']) || str(runSrc['prettyref']) || null;
   const branch =
     str(runSrc['head_branch']) ||
     (ref !== null ? stripRefPrefix(ref) : null) ||
+    (str(runSrc['prettyref']) ? stripRefPrefix(str(runSrc['prettyref'])) : null) ||
     null;
   const sha = str(runSrc['commit_sha']) || str(runSrc['head_sha']) || null;
   const title = str(runSrc['title']) || str(runSrc['display_title']) || null;
@@ -145,10 +155,6 @@ export function parseForgejoActionsEvent(
   );
   const repositoryUrl = repositoryUrls[0] ?? null;
 
-  const sender = asRecord(root['sender']);
-  const triggerUser = asRecord(
-    runSrc['trigger_user'] ?? runSrc['trigger_actor'] ?? runSrc['triggering_actor'] ?? runSrc['actor'],
-  );
   const actorCandidates = [
     str(sender['login']),
     str(sender['username']),
@@ -158,6 +164,10 @@ export function parseForgejoActionsEvent(
     str(triggerUser['username']),
     str(triggerUser['full_name']),
     str(triggerUser['email']),
+    str(eventSender['login']),
+    str(eventSender['username']),
+    str(eventSender['full_name']),
+    str(eventSender['email']),
   ].filter((s) => s.trim() !== '');
   const actorNames = Array.from(new Set(actorCandidates));
   const actor =
@@ -167,6 +177,9 @@ export function parseForgejoActionsEvent(
     str(triggerUser['full_name']) ||
     str(triggerUser['login']) ||
     str(triggerUser['username']) ||
+    str(eventSender['full_name']) ||
+    str(eventSender['login']) ||
+    str(eventSender['username']) ||
     null;
 
   const subjectKey = workflow ? `${rawRepoFullName}:${workflow}` : rawRepoFullName;

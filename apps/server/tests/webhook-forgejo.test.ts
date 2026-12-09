@@ -180,6 +180,92 @@ describe('Forgejo Actions parser & filter', () => {
     expect(rendered.text).toContain('build-image.yml');
     expect(rendered.missing).toEqual([]);
   });
+
+  it('parses real Forgejo 15.0.12 payloads where repository is nested under run and event_payload is JSON-encoded', () => {
+    const realPayload = {
+      action: 'failure',
+      prior_status: 'running',
+      run: {
+        id: 375,
+        index_in_repo: 375,
+        workflow_id: 'build-image.yml',
+        title: 'Add context-aware Fast AI Translate action',
+        prettyref: 'main',
+        commit_sha: '2dee0f80988d0594770c61f418a97aa5d95f7799',
+        trigger_event: 'push',
+        status: 'failure',
+        started: '2026-12-08T19:51:06-08:00',
+        stopped: '2026-12-08T19:51:57-08:00',
+        html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank/actions/runs/375',
+        repository: {
+          id: 3,
+          name: 'interview-question-bank',
+          full_name: 'stoneshi/interview-question-bank',
+          owner: { login: 'stoneshi', username: 'stoneshi', full_name: '' },
+          html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank',
+          clone_url: 'https://git.shifamily.com/stoneshi/interview-question-bank.git',
+          ssh_url: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+        },
+        trigger_user: {
+          login: 'stoneshi',
+          username: 'stoneshi',
+          full_name: '',
+          email: 'stonexp@gmail.com',
+        },
+        event_payload: JSON.stringify({
+          ref: 'refs/heads/main',
+          head_commit: {
+            id: '2dee0f80988d0594770c61f418a97aa5d95f7799',
+            message: 'Add context-aware Fast AI Translate action\n',
+          },
+          sender: { login: 'stoneshi', username: 'stoneshi', full_name: '' },
+        }),
+      },
+    };
+
+    const parsed = parseForgejoActionsEvent(realPayload, {
+      headerEvent: 'action_run',
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.facts.event).toBe('action_run_failure');
+    expect(parsed.facts.buildState).toBe('Failed');
+    expect(parsed.facts.repoFullName).toBe('stoneshi/interview-question-bank');
+    expect(parsed.facts.subjectKey).toBe('stoneshi/interview-question-bank:build-image.yml');
+    expect(parsed.facts.workflow).toBe('build-image.yml');
+    expect(parsed.facts.branch).toBe('main');
+    expect(parsed.facts.ref).toBe('refs/heads/main');
+    expect(parsed.facts.runNumber).toBe(375);
+    expect(parsed.facts.actor).toBe('stoneshi');
+    expect(parsed.facts.repositoryUrls).toEqual([
+      'https://git.shifamily.com/stoneshi/interview-question-bank.git',
+      'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+      'https://git.shifamily.com/stoneshi/interview-question-bank',
+    ]);
+
+    const vars = forgejoActionsTemplateVariables(realPayload, {
+      webhookName: 'Fix failed Forgejo build (iqb)',
+      deliveryId: 'del-375',
+      headerEvent: parsed.facts.event,
+      resolvedState: parsed.facts.buildState,
+    });
+    expect(vars['repo.fullName']).toBe('stoneshi/interview-question-bank');
+    expect(vars['repo.name']).toBe('interview-question-bank');
+    expect(vars['repo.owner']).toBe('stoneshi');
+    expect(vars['repo.url']).toBe('https://git.shifamily.com/stoneshi/interview-question-bank');
+    expect(vars['run.branch']).toBe('main');
+    expect(vars['run.ref']).toBe('refs/heads/main');
+    expect(vars['commit.message']).toBe('Add context-aware Fast AI Translate action\n');
+    expect(vars['actor.login']).toBe('stoneshi');
+    expect(vars['actor.name']).toBe('stoneshi');
+
+    const rendered = renderForgejoActionsTemplate(DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE, vars, {
+      nonce: 'deadbeef12345678',
+    });
+    expect(rendered.text).toContain('Repository: stoneshi/interview-question-bank');
+    expect(rendered.text).toContain('Add context-aware Fast AI Translate action');
+    expect(rendered.missing).toEqual([]);
+  });
 });
 
 describe('Forgejo Issue parser & filter', () => {

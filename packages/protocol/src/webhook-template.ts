@@ -1761,6 +1761,63 @@ function normalizeForgejoActionsStateFromPayload(
   return 'Unknown';
 }
 
+export interface ForgejoActionsPayloadSources {
+  root: Record<string, unknown>;
+  runObj: Record<string, unknown>;
+  runSrc: Record<string, unknown>;
+  eventPayload: Record<string, unknown>;
+  repo: Record<string, unknown>;
+  repoOwner: Record<string, unknown>;
+  sender: Record<string, unknown>;
+  triggerUser: Record<string, unknown>;
+  eventSender: Record<string, unknown>;
+  headCommit: Record<string, unknown>;
+}
+
+/**
+ * Extract normalized sub-records from a Forgejo Actions webhook payload.
+ *
+ * Forgejo 15.0.12 sends `repository` nested under `run.repository` (and the
+ * underlying git push/PR payload JSON-encoded in `run.event_payload`), whereas
+ * Forgejo v17+ / Gitea `workflow_run` payloads place `repository` at the root.
+ */
+export function extractForgejoActionsSources(payload: unknown): ForgejoActionsPayloadSources {
+  const root = asRecord(payload);
+  const runObj = asRecord(root['run'] ?? root['workflow_run'] ?? root['action_run']);
+  const runSrc = Object.keys(runObj).length > 0 ? runObj : root;
+  const eventPayload = parseJsonRecord(runSrc['event_payload']);
+  const repo = firstNonEmptyRecord(
+    root['repository'],
+    runSrc['repository'],
+    eventPayload['repository'],
+  );
+  const repoOwner = asRecord(repo['owner']);
+  const sender = asRecord(root['sender']);
+  const triggerUser = asRecord(
+    runSrc['trigger_user'] ?? runSrc['trigger_actor'] ?? runSrc['triggering_actor'] ?? runSrc['actor'],
+  );
+  const eventSender = firstNonEmptyRecord(eventPayload['sender'], eventPayload['pusher']);
+  const eventCommits = Array.isArray(eventPayload['commits']) ? eventPayload['commits'] : [];
+  const headCommit = firstNonEmptyRecord(
+    runSrc['head_commit'],
+    root['head_commit'],
+    eventPayload['head_commit'],
+    eventCommits[0],
+  );
+  return {
+    root,
+    runObj,
+    runSrc,
+    eventPayload,
+    repo,
+    repoOwner,
+    sender,
+    triggerUser,
+    eventSender,
+    headCommit,
+  };
+}
+
 /**
  * Build the substitution map from a Forgejo Actions build payload.
  * Defensively accepts Forgejo 15.0.12 (`run` / `action_run` / flat `ActionRun`)
@@ -1775,22 +1832,23 @@ export function forgejoActionsTemplateVariables(
     resolvedState?: string | null;
   },
 ): Record<string, string> {
-  const root = asRecord(payload);
-  const run = asRecord(root['run'] ?? root['workflow_run'] ?? root['action_run']);
-  const runSrc = Object.keys(run).length > 0 ? run : root;
-  const repo = asRecord(root['repository']);
-  const repoOwner = asRecord(repo['owner']);
-  const sender = asRecord(root['sender']);
-  const triggerUser = asRecord(
-    runSrc['trigger_user'] ?? runSrc['trigger_actor'] ?? runSrc['triggering_actor'] ?? runSrc['actor'],
-  );
-  const actorObj = Object.keys(sender).length > 0 ? sender : triggerUser;
-  const headCommit = asRecord(runSrc['head_commit'] ?? root['head_commit']);
+  const {
+    root,
+    runSrc,
+    eventPayload,
+    repo,
+    repoOwner,
+    sender,
+    triggerUser,
+    eventSender,
+    headCommit,
+  } = extractForgejoActionsSources(payload);
+  const actorObj = firstNonEmptyRecord(sender, triggerUser, eventSender);
 
   const repoFullName =
     str(repo['full_name']) ||
-    (str(repoOwner['login'] ?? repo['owner_name']) && str(repo['name'])
-      ? `${str(repoOwner['login'] ?? repo['owner_name'])}/${str(repo['name'])}`
+    (str(repoOwner['login'] ?? repoOwner['username'] ?? repo['owner_name']) && str(repo['name'])
+      ? `${str(repoOwner['login'] ?? repoOwner['username'] ?? repo['owner_name'])}/${str(repo['name'])}`
       : '');
   const repoName = str(repo['name']) || (repoFullName.includes('/') ? repoFullName.split('/')[1] ?? '' : '');
   const repoOwnerLogin =
@@ -1804,7 +1862,11 @@ export function forgejoActionsTemplateVariables(
     extra.resolvedState?.trim() ||
     normalizeForgejoActionsStateFromPayload(rawEvent, rawAction, rawStatus);
 
-  const rawRef = str(runSrc['prettyref']) || str(runSrc['head_branch']) || str(runSrc['ref']);
+  const rawRef =
+    str(runSrc['ref']) ||
+    str(eventPayload['ref']) ||
+    str(runSrc['prettyref']) ||
+    str(runSrc['head_branch']);
   const branch = str(runSrc['head_branch']) || forgejoBranchFromRef(rawRef);
   const sha = str(runSrc['commit_sha']) || str(runSrc['head_sha']);
   const workflow =
@@ -2204,6 +2266,27 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+function firstNonEmptyRecord(...values: unknown[]): Record<string, unknown> {
+  for (const value of values) {
+    const rec = asRecord(value);
+    if (Object.keys(rec).length > 0) return rec;
+  }
+  return {};
+}
+
+function parseJsonRecord(value: unknown): Record<string, unknown> {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return {};
+    try {
+      return asRecord(JSON.parse(trimmed));
+    } catch {
+      return {};
+    }
+  }
+  return asRecord(value);
 }
 
 /**
