@@ -458,5 +458,142 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
       }),
     ).toBeNull();
   });
+
+  it('PA-246: renders 7-day autocomplete metrics table, Download/Clear buttons, and autocompleteLogText switch with disclosure', () => {
+    const statsHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId="mod-ds"
+        requestType="auto"
+        effectiveMode="chat"
+        detectionReason="rewritten_to_chat"
+        latencyMs={140}
+        logText={false}
+        stats={{
+          days: 7,
+          sinceDay: '2026-12-03',
+          untilDay: '2026-12-09',
+          eventCount: 15,
+          totals: {
+            shown: 14,
+            acceptedFull: 6,
+            acceptedPartial: 2,
+            acceptedChars: 180,
+            dismissed: 2,
+            typedThrough: 3,
+            typedThroughChars: 42,
+            diverged: 1,
+          },
+          rows: [
+            {
+              source: 'history',
+              modelId: null,
+              modelLabel: null,
+              providerLabel: null,
+              wireMode: null,
+              contextLevel: 'basic',
+              shown: 10,
+              acceptedFull: 5,
+              acceptedPartial: 1,
+              acceptedChars: 140,
+              dismissed: 1,
+              typedThrough: 2,
+              typedThroughChars: 30,
+              diverged: 1,
+              acceptedRate: 0.6,
+              typedThroughRate: 0.2,
+              dismissedRate: 0.1,
+              requests: {
+                total: 0,
+                answered: 0,
+                empty: 0,
+                filtered: 0,
+                error: 0,
+                timeout: 0,
+                skipped: 0,
+                emptyRate: null,
+                errorRate: null,
+                emptyOrErrorRate: null,
+              },
+              latencyP50Ms: null,
+              latencyP95Ms: null,
+            },
+            {
+              source: 'model',
+              modelId: 'mod-ds',
+              modelLabel: 'DeepSeek Flash (none)',
+              providerLabel: 'OmniRoute',
+              wireMode: 'chat-completions',
+              contextLevel: 'basic',
+              shown: 4,
+              acceptedFull: 1,
+              acceptedPartial: 1,
+              acceptedChars: 40,
+              dismissed: 1,
+              typedThrough: 1,
+              typedThroughChars: 12,
+              diverged: 0,
+              acceptedRate: 0.5,
+              typedThroughRate: 0.25,
+              dismissedRate: 0.25,
+              requests: {
+                total: 10,
+                answered: 7,
+                empty: 1,
+                filtered: 1,
+                error: 1,
+                timeout: 0,
+                skipped: 0,
+                emptyRate: 0.2,
+                errorRate: 0.1,
+                emptyOrErrorRate: 0.3,
+              },
+              latencyP50Ms: 125,
+              latencyP95Ms: 410,
+            },
+          ],
+        }}
+        models={[
+          {
+            ...sampleModel,
+            id: 'mod-ds',
+            providerId: 'prov-omni',
+            modelId: 'ds/deepseek-flash-none',
+            label: 'DeepSeek Flash (none)',
+          },
+        ]}
+        providers={[
+          {
+            ...sampleProvider,
+            id: 'prov-omni',
+            label: 'OmniRoute',
+            kind: 'openai-compatible',
+            baseUrl: 'https://omniroute.local/v1',
+          },
+        ]}
+        disabled={false}
+        onChange={vi.fn()}
+        onChangeRequestType={vi.fn()}
+        onToggleLogText={vi.fn()}
+        onDownloadEvents={vi.fn()}
+        onClearMetrics={vi.fn()}
+      />,
+    );
+
+    expect(statsHtml).toContain('autocomplete-metrics-table');
+    expect(statsHtml).toContain('Metrics (last 7 days)');
+    expect(statsHtml).toContain('History');
+    expect(statsHtml).toContain('60%');
+    expect(statsHtml).toContain('20%');
+    expect(statsHtml).toContain('10%');
+    expect(statsHtml).toContain('DeepSeek Flash (none)');
+    expect(statsHtml).toContain('OmniRoute · Chat · basic');
+    expect(statsHtml).toContain('20% / 10%');
+    expect(statsHtml).toContain('125 / 410 ms');
+    expect(statsHtml).toContain('Download event log');
+    expect(statsHtml).toContain('Clear metrics');
+    expect(statsHtml).toContain('autocomplete-log-text-toggle');
+    expect(statsHtml).toContain('autocomplete-log-text-disclosure');
+    expect(statsHtml).toContain('never in server logs');
+  });
 });
 

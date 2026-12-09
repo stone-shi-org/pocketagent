@@ -350,6 +350,8 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
         recentPrompts,
         lastAssistantReply: body.lastAssistantReply ?? null,
         warmup: isWarmup,
+        ...(body.device !== undefined ? { device: body.device } : {}),
+        ...(body.contextLevel !== undefined ? { contextLevel: body.contextLevel } : {}),
         signal: abortController.signal,
       });
       return reply.header('cache-control', 'no-store').send(result);

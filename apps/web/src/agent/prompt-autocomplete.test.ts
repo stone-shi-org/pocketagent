@@ -218,10 +218,23 @@ describe('prompt-autocomplete client helpers & controller (PA-244)', () => {
 
     // User kept typing into the predicted prefix ("he") before resolution -> still continues!
     controller.setLatestText('check the server he');
-    resolvers[1]!({ completion: 'health metrics now', latencyMs: 85, wireMode: 'completions' });
+    resolvers[1]!({
+      completion: 'health metrics now',
+      latencyMs: 85,
+      wireMode: 'completions',
+      requestId: 'req-42',
+      modelId: 'model-row-1',
+    });
     await Promise.resolve();
     expect(received).toEqual([
-      { baseText: 'check the server ', remainder: 'health metrics now' },
+      {
+        baseText: 'check the server ',
+        remainder: 'health metrics now',
+        requestId: 'req-42',
+        modelId: 'model-row-1',
+        wireMode: 'completions',
+        latencyMs: 85,
+      },
     ]);
     expect(controller.inFlightCount).toBe(0);
   });

@@ -204,6 +204,7 @@ import {
   writePlannerAutocompleteModelId,
   writePlannerAutocompleteModelLatencyMs,
   writePlannerAutocompleteRequestType,
+  writePlannerAutocompleteLogText,
   writePlannerStarterPrompts,
   readPlannerModelById,
 } from '../planner/store.js';
@@ -1367,12 +1368,15 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       titleModelId,
       autocompleteModelId,
       autocompleteRequestType,
+      autocompleteLogText,
       starterPrompts,
     } = parsed.data;
-    // PA-244 / PA-245: prompt autocomplete settings direct human draft keystrokes
-    // to an upstream provider and are strictly human-configured (never MCP).
+    // PA-244 / PA-245 / PA-246: prompt autocomplete settings direct human draft
+    // keystrokes and opt-in text logging and are strictly human-configured (never MCP).
     if (
-      (autocompleteModelId !== undefined || autocompleteRequestType !== undefined) &&
+      (autocompleteModelId !== undefined ||
+        autocompleteRequestType !== undefined ||
+        autocompleteLogText !== undefined) &&
       request.mcpPrincipal !== undefined
     ) {
       return reply.code(403).send({
@@ -1482,6 +1486,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     if (autocompleteRequestType !== undefined) {
       writePlannerAutocompleteRequestType(db, autocompleteRequestType);
       app.pocket.promptAutocomplete.onAutocompleteRequestTypeChanged(autocompleteRequestType);
+    }
+    if (autocompleteLogText !== undefined) {
+      writePlannerAutocompleteLogText(db, autocompleteLogText);
     }
     if (starterPrompts !== undefined) writePlannerStarterPrompts(db, starterPrompts);
     // Field names only: API keys may be among them.

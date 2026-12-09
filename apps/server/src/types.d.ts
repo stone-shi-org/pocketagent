@@ -58,6 +58,7 @@ import type { NotesCalendarService } from './notes/calendar.js';
 import type { CodeServerSocketRegistry } from './code-server/index.js';
 import type { PromptHistoryStore } from './prompt-history/store.js';
 import type { PromptAutocompleteService } from './prompt-history/autocomplete.js';
+import type { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 
 export interface PocketContext {
   config: Config;
@@ -181,6 +182,8 @@ export interface PocketContext {
   promptHistory: PromptHistoryStore;
   /** PA-244: Model-backed inline prompt continuation (`POST /api/complete`). */
   promptAutocomplete: PromptAutocompleteService;
+  /** PA-246: Autocomplete daily metrics counters and bounded event log ring buffer. */
+  autocompleteMetrics: AutocompleteMetricsStore;
 }
 
 declare module 'fastify' {

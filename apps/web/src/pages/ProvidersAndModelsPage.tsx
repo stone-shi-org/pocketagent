@@ -12,6 +12,8 @@ import {
   type AutocompleteDetectionReason,
   type AutocompleteEffectiveMode,
   type AutocompleteRequestType,
+  type AutocompleteStatsResponse,
+  type AutocompleteStatsRow,
   type ClaudeOAuthAuthorizeResponse,
   type ClaudeProviderTemplatePayload,
   type ClaudeProviderUsageResponse,
@@ -34,7 +36,11 @@ import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { GeminiLiveSettingsSection } from '../components/GeminiLiveSettingsSection.js';
 import { Icon } from '../components/Icon.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
-import { setCachedAutocompleteModelId } from '../agent/prompt-autocomplete.js';
+import {
+  setCachedAutocompleteLogText,
+  setCachedAutocompleteModelId,
+} from '../agent/prompt-autocomplete.js';
+import { flushAutocompleteMetrics } from '../agent/autocomplete-metrics.js';
 import { TtsPlaybackQueue } from '../audio/playback.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
 import {
@@ -110,6 +116,11 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
   const autocompleteProbeSeqRef = useRef(0);
   const [draggingProviderId, setDraggingProviderId] = useState<string | null>(null);
   const [dragOverProviderId, setDragOverProviderId] = useState<string | null>(null);
+  // PA-246: Autocomplete 7-day metrics & event log actions
+  const [autocompleteStats, setAutocompleteStats] = useState<AutocompleteStatsResponse | null>(null);
+  const [downloadingAutocompleteEvents, setDownloadingAutocompleteEvents] = useState(false);
+  const [confirmingClearAutocompleteMetrics, setConfirmingClearAutocompleteMetrics] = useState(false);
+  const [clearingAutocompleteMetrics, setClearingAutocompleteMetrics] = useState(false);
 
   // Embeddings state (PA-29, PA-132)
   const [embeddingBaseUrlInput, setEmbeddingBaseUrlInput] = useState('');
@@ -130,17 +141,22 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
 
   const load = useCallback(async () => {
     try {
-      const [pr, mo, se, rt] = await Promise.all([
+      // Flush any buffered client autocomplete metrics before reading the 7-day table.
+      await flushAutocompleteMetrics(hostId).catch(() => false);
+      const [pr, mo, se, rt, acStats] = await Promise.all([
         api.listPlannerProviders(),
         api.listPlannerModels(),
         api.getPlannerSettings(),
         api.getSettings(),
+        api.getAutocompleteStats(7).catch(() => null),
       ]);
       setProviders(pr.providers);
       setHasLocalAgyAuth(Boolean(pr.hasLocalAgyAuth));
       setModels(mo.models);
       setPlannerSettings(se);
       setCachedAutocompleteModelId(hostId, se.autocompleteModelId ?? null);
+      setCachedAutocompleteLogText(hostId, Boolean(se.autocompleteLogText));
+      setAutocompleteStats(acStats);
       setEmbeddingBaseUrlInput(se.embeddingBaseUrl ?? '');
       setEmbeddingModelIdInput(se.embeddingModelId ?? '');
       setRevealedEmbeddingApiKey(null);
@@ -475,6 +491,59 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
         void runAutocompleteProbe();
       }
     });
+  };
+
+  /** PA-246: opt-in debug text logging in SQLite `autocomplete_events`. */
+  const saveAutocompleteLogText = (enabled: boolean): void => {
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings({ autocompleteLogText: enabled });
+      setCachedAutocompleteLogText(hostId, Boolean(updated.autocompleteLogText));
+    });
+  };
+
+  /** PA-246: download the bounded autocomplete event log as JSONL. */
+  const downloadAutocompleteEvents = (): void => {
+    setDownloadingAutocompleteEvents(true);
+    setError(null);
+    void (async () => {
+      try {
+        await flushAutocompleteMetrics(hostId).catch(() => false);
+        const ndjson = await api.downloadAutocompleteEvents();
+        const blob = new Blob([ndjson], { type: 'application/x-ndjson;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'autocomplete-events.jsonl';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        onApiError(err);
+        setError(err instanceof ApiError ? err.message : 'Could not download autocomplete event log.');
+      } finally {
+        setDownloadingAutocompleteEvents(false);
+      }
+    })();
+  };
+
+  /** PA-246: clear both daily counters and bounded event log (including any stored text). */
+  const confirmClearAutocompleteMetrics = (): void => {
+    setConfirmingClearAutocompleteMetrics(false);
+    setClearingAutocompleteMetrics(true);
+    setError(null);
+    void (async () => {
+      try {
+        await Promise.all([api.clearAutocompleteMetrics(), api.clearAutocompleteEvents()]);
+        const refreshed = await api.getAutocompleteStats(7).catch(() => null);
+        setAutocompleteStats(refreshed);
+      } catch (err) {
+        onApiError(err);
+        setError(err instanceof ApiError ? err.message : 'Could not clear autocomplete metrics.');
+      } finally {
+        setClearingAutocompleteMetrics(false);
+      }
+    })();
   };
 
   const testEmbeddings = (): void => {
@@ -1318,11 +1387,18 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
               plannerSettings?.autocompleteModelLatencyMs ?? null,
               testResults,
             )}
+            logText={Boolean(plannerSettings?.autocompleteLogText)}
+            stats={autocompleteStats}
+            downloadingEvents={downloadingAutocompleteEvents}
+            clearingMetrics={clearingAutocompleteMetrics}
             models={models}
             providers={providers}
             disabled={busy || !plannerSettings}
             onChange={saveAutocompleteModel}
             onChangeRequestType={saveAutocompleteRequestType}
+            onToggleLogText={saveAutocompleteLogText}
+            onDownloadEvents={downloadAutocompleteEvents}
+            onClearMetrics={() => setConfirmingClearAutocompleteMetrics(true)}
           />
 
           <div className="planner-section">
@@ -1557,6 +1633,17 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
           busy={busy}
           onConfirm={confirmDeleteAllModels}
           onCancel={() => setConfirmingDeleteAllForProvider(null)}
+        />
+      )}
+
+      {confirmingClearAutocompleteMetrics && (
+        <ConfirmDialog
+          title="Clear autocomplete metrics?"
+          body="Deletes all daily autocomplete counters and the local event log (including any recorded prompt or suggestion text) on this host."
+          confirmLabel={clearingAutocompleteMetrics ? 'Clearing…' : 'Clear'}
+          busy={clearingAutocompleteMetrics}
+          onConfirm={confirmClearAutocompleteMetrics}
+          onCancel={() => setConfirmingClearAutocompleteMetrics(false)}
         />
       )}
     </div>
@@ -3711,11 +3798,59 @@ export function autocompleteModeSummary(opts: {
   return 'Using: Auto (not yet detected — probes on selection or prompt focus).';
 }
 
+/** PA-246: Human-readable primary/secondary labels for one stats table row. */
+export function autocompleteSourceLabel(row: AutocompleteStatsRow): {
+  primary: string;
+  secondary: string | null;
+} {
+  switch (row.source) {
+    case 'suggestion':
+      return { primary: 'Agent suggestion', secondary: null };
+    case 'history':
+      return { primary: 'History', secondary: null };
+    case 'ngram':
+      return { primary: 'N-gram', secondary: null };
+    case 'vocabulary':
+      return { primary: 'Vocabulary', secondary: null };
+    case 'model': {
+      const primary =
+        row.modelLabel ??
+        (row.modelId ? `Deleted model (${row.modelId.slice(0, 8)})` : 'Model (unconfigured)');
+      const wireLabel =
+        row.wireMode === 'completions'
+          ? 'Plain'
+          : row.wireMode === 'chat-completions'
+            ? 'Chat'
+            : null;
+      const parts = [row.providerLabel, wireLabel, row.contextLevel].filter(
+        (v): v is string => Boolean(v),
+      );
+      return { primary, secondary: parts.length > 0 ? parts.join(' · ') : null };
+    }
+  }
+}
+
+export function formatMetricPercent(rate: number | null): string {
+  if (rate === null || !Number.isFinite(rate)) return '—';
+  return `${Math.round(rate * 100)}%`;
+}
+
+export function formatRequestEmptyErrorRate(req: AutocompleteStatsRow['requests']): string {
+  if (req.total === 0 || (req.emptyRate === null && req.errorRate === null)) return '—';
+  return `${formatMetricPercent(req.emptyRate)} / ${formatMetricPercent(req.errorRate)}`;
+}
+
+export function formatLatencyP50P95(p50: number | null, p95: number | null): string {
+  if (p50 === null || p95 === null) return '—';
+  return `${p50} / ${p95} ms`;
+}
+
 /**
- * PA-244 / PA-245: "Autocomplete model" settings card, modelled on PA-165's
- * "Chat titles" card right above it. Exported for direct unit testing of picker
- * filtering, request type selector, effective-mode status, privacy/base-URL
- * disclosure, and latency rendering.
+ * PA-244 / PA-245 / PA-246: "Autocomplete model" settings card, modelled on
+ * PA-165's "Chat titles" card right above it. Exported for direct unit testing
+ * of picker filtering, request type selector, effective-mode status, privacy/
+ * base-URL disclosure, latency rendering, 7-day metrics table, event log
+ * download/clear controls, and the opt-in `autocompleteLogText` switch.
  */
 export function AutocompleteModelSection({
   autocompleteModelId,
@@ -3724,11 +3859,18 @@ export function AutocompleteModelSection({
   detectionReason = null,
   probing = false,
   latencyMs,
+  logText = false,
+  stats = null,
+  downloadingEvents = false,
+  clearingMetrics = false,
   models,
   providers,
   disabled,
   onChange,
   onChangeRequestType,
+  onToggleLogText,
+  onDownloadEvents,
+  onClearMetrics,
 }: {
   autocompleteModelId: string | null;
   requestType?: AutocompleteRequestType;
@@ -3736,11 +3878,18 @@ export function AutocompleteModelSection({
   detectionReason?: AutocompleteDetectionReason | null;
   probing?: boolean;
   latencyMs: number | null;
+  logText?: boolean;
+  stats?: AutocompleteStatsResponse | null;
+  downloadingEvents?: boolean;
+  clearingMetrics?: boolean;
   models: PlannerModel[] | null;
   providers: PlannerProvider[] | null;
   disabled: boolean;
   onChange: (value: string) => void;
   onChangeRequestType?: (value: AutocompleteRequestType) => void;
+  onToggleLogText?: (enabled: boolean) => void;
+  onDownloadEvents?: () => void;
+  onClearMetrics?: () => void;
 }): JSX.Element {
   const eligibleProviders = (providers ?? []).filter((p) => !isSubscriptionProviderKind(p.kind));
   const disclosure = autocompleteModelDisclosure(autocompleteModelId, models, providers);
@@ -3751,6 +3900,8 @@ export function AutocompleteModelSection({
     detectionReason,
     probing,
   });
+  const hasStatsRows = (stats?.rows.length ?? 0) > 0;
+  const hasEvents = (stats?.eventCount ?? 0) > 0;
 
   return (
     <div className="planner-section">
@@ -3823,6 +3974,134 @@ export function AutocompleteModelSection({
             : 'Last measured latency: not yet measured (click Test on this model or focus a prompt box).'}
         </p>
       )}
+
+      <div className="autocomplete-metrics-block" data-testid="autocomplete-metrics-section">
+        <div className="planner-section-header autocomplete-metrics-header">
+          <h4>Metrics (last {stats?.days ?? 7} days)</h4>
+          <div className="planner-section-actions">
+            <button
+              type="button"
+              className="secondary small"
+              data-testid="autocomplete-download-events"
+              disabled={disabled || downloadingEvents || (stats !== null && !hasEvents)}
+              title={hasEvents ? `Download ${stats?.eventCount ?? 0} logged events as JSONL` : 'No events recorded yet'}
+              onClick={() => onDownloadEvents?.()}
+            >
+              <Icon name="download" size={14} />
+              <span>{downloadingEvents ? 'Downloading…' : 'Download event log'}</span>
+            </button>
+            <button
+              type="button"
+              className="danger small"
+              data-testid="autocomplete-clear-metrics"
+              disabled={disabled || clearingMetrics || (stats !== null && !hasStatsRows && !hasEvents)}
+              onClick={() => onClearMetrics?.()}
+            >
+              {clearingMetrics ? 'Clearing…' : 'Clear metrics'}
+            </button>
+          </div>
+        </div>
+
+        {stats === null ? (
+          <p className="planner-row-meta">Loading autocomplete metrics…</p>
+        ) : !hasStatsRows ? (
+          <p className="planner-row-meta" data-testid="autocomplete-metrics-empty">
+            No autocomplete activity recorded in the last {stats.days} days.
+          </p>
+        ) : (
+          <div className="autocomplete-metrics-table-wrap">
+            <table className="autocomplete-metrics-table" data-testid="autocomplete-metrics-table">
+              <thead>
+                <tr>
+                  <th>Source / Model</th>
+                  <th className="num">Shown</th>
+                  <th className="num">Accepted</th>
+                  <th className="num">Typed-through</th>
+                  <th className="num">Dismissed</th>
+                  <th className="num">Empty / Error</th>
+                  <th className="num">Latency p50 / p95</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stats.rows.map((row) => {
+                  const label = autocompleteSourceLabel(row);
+                  const rowKey = `${row.source}|${row.modelId ?? ''}|${row.wireMode ?? ''}|${row.contextLevel}`;
+                  const reqBreakdown =
+                    row.requests.total > 0
+                      ? `Requests: ${row.requests.total} (answered ${row.requests.answered}, empty ${row.requests.empty}, filtered ${row.requests.filtered}, error ${row.requests.error}, timeout ${row.requests.timeout}, skipped ${row.requests.skipped})`
+                      : undefined;
+                  return (
+                    <tr
+                      key={rowKey}
+                      data-source={row.source}
+                      data-model-id={row.modelId ?? ''}
+                      data-context-level={row.contextLevel}
+                    >
+                      <td>
+                        <div className="autocomplete-metrics-source-name">{label.primary}</div>
+                        {label.secondary && (
+                          <div className="autocomplete-metrics-source-meta">{label.secondary}</div>
+                        )}
+                      </td>
+                      <td className="num">{row.shown.toLocaleString()}</td>
+                      <td
+                        className="num"
+                        title={`Full: ${row.acceptedFull}, Partial: ${row.acceptedPartial}, Chars: ${row.acceptedChars}`}
+                      >
+                        {formatMetricPercent(row.acceptedRate)}
+                      </td>
+                      <td
+                        className="num"
+                        title={`Typed-through: ${row.typedThrough} (${row.typedThroughChars} chars)`}
+                      >
+                        {formatMetricPercent(row.typedThroughRate)}
+                      </td>
+                      <td className="num" title={`Dismissed: ${row.dismissed}, Diverged: ${row.diverged}`}>
+                        {formatMetricPercent(row.dismissedRate)}
+                      </td>
+                      <td className="num" title={reqBreakdown}>
+                        {formatRequestEmptyErrorRate(row.requests)}
+                      </td>
+                      <td className="num">
+                        {formatLatencyP50P95(row.latencyP50Ms, row.latencyP95Ms)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <div className="autocomplete-log-text-row">
+          <div className="settings-row-main">
+            <div className="settings-row-info">
+              <label className="settings-row-label" htmlFor="planner-autocomplete-log-text">
+                Include prompt &amp; suggestion text in event log
+              </label>
+              <p className="planner-row-meta" data-testid="autocomplete-log-text-disclosure">
+                Off by default: only counters, lengths, and timings are stored. Enabling this stores
+                typed drafts and suggested completions in the local SQLite event log (never in server
+                logs) for debugging. Turning it off stops recording text for new events without
+                deleting old rows — use Clear metrics to remove them.
+              </p>
+            </div>
+            <div className="settings-row-control">
+              <label className="switch">
+                <input
+                  id="planner-autocomplete-log-text"
+                  data-testid="autocomplete-log-text-toggle"
+                  type="checkbox"
+                  checked={logText}
+                  disabled={disabled}
+                  onChange={(e) => onToggleLogText?.(e.target.checked)}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

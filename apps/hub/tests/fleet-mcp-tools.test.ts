@@ -666,6 +666,13 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
     expect(badAutocomplete.isError).toBe(true);
     expect(badAutocomplete.text).toContain('autocompleteRequestType');
 
+    const badAutocompleteLogText = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { autocompleteLogText: true },
+    });
+    expect(badAutocompleteLogText.isError).toBe(true);
+    expect(badAutocompleteLogText.text).toContain('autocompleteLogText');
+
     const badWebhook = await callHub(client, 'update_webhook', {
       host: 'mac01',
       id: 'any-id',

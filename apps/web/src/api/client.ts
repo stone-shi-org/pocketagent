@@ -75,6 +75,10 @@ import type {
   DeletePromptHistoryResponse,
   PromptCompletionRequest,
   PromptCompletionResponse,
+  AutocompleteMetricsBatchRequest,
+  AutocompleteMetricsBatchResponse,
+  AutocompleteStatsResponse,
+  ClearAutocompleteMetricsResponse,
   PushStatusResponse,
   ContinueQueuedPromptRequest,
   ContinueQueuedPromptResponse,
@@ -2650,6 +2654,62 @@ export function createApiClient(endpoint: HostEndpoint) {
         method: 'POST',
         body: JSON.stringify(body),
         ...(signal ? { signal } : {}),
+      }),
+
+    /** PA-246: Fire-and-forget async autocomplete metrics batch upload. */
+    postAutocompleteMetrics: (
+      body: AutocompleteMetricsBatchRequest,
+      opts?: { keepalive?: boolean },
+    ) =>
+      request<AutocompleteMetricsBatchResponse>('/api/autocomplete/metrics', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        ...(opts?.keepalive ? { keepalive: true } : {}),
+      }),
+
+    /** PA-246: Daily aggregated autocomplete stats for Settings -> Providers and Models. */
+    getAutocompleteStats: (days = 7) =>
+      request<AutocompleteStatsResponse>(
+        `/api/autocomplete/stats?days=${encodeURIComponent(String(days))}`,
+      ),
+
+    /** PA-246: Download bounded autocomplete event log as JSONL. */
+    downloadAutocompleteEvents: async (opts?: { since?: number; limit?: number }): Promise<string> => {
+      const qs = new URLSearchParams();
+      if (opts?.since !== undefined) qs.set('since', String(opts.since));
+      if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const response = await fetch(hostUrl(endpoint, `/api/autocomplete/events${suffix}`), {
+        credentials: 'same-origin',
+      });
+      if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        let message = `Request failed (${response.status}).`;
+        let code = 'request_failed';
+        try {
+          const parsed = text
+            ? (JSON.parse(text) as { error?: { code?: string; message?: string } })
+            : {};
+          if (parsed.error?.message) message = parsed.error.message;
+          if (parsed.error?.code) code = parsed.error.code;
+        } catch {
+          /* non-JSON error body */
+        }
+        throw new ApiError(message, response.status, code);
+      }
+      return response.text();
+    },
+
+    /** PA-246: Clear daily autocomplete metrics counters. */
+    clearAutocompleteMetrics: () =>
+      request<ClearAutocompleteMetricsResponse>('/api/autocomplete/metrics', {
+        method: 'DELETE',
+      }),
+
+    /** PA-246: Clear bounded autocomplete event log. */
+    clearAutocompleteEvents: () =>
+      request<ClearAutocompleteMetricsResponse>('/api/autocomplete/events', {
+        method: 'DELETE',
       }),
   };
 }

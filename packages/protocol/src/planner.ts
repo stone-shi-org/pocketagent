@@ -960,6 +960,14 @@ export const PlannerSettingsDto = z.object({
    */
   autocompleteDetectionReason: AutocompleteDetectionReason.nullable().optional(),
   /**
+   * PA-246: Opt-in flag (off by default) to include `typed_text` and
+   * `suggestion_text` columns in the local SQLite `autocomplete_events` log for
+   * debugging. Disclosed on the Autocomplete model card, refused from MCP
+   * principals, never written to server logs, and turning it off keeps older
+   * rows until explicitly cleared.
+   */
+  autocompleteLogText: z.boolean().optional(),
+  /**
    * The starter chips every agent's empty chat shows, unless that agent has
    * its own list (`PlannerWorkspace.starterPrompts`). Reads as
    * `DEFAULT_PLANNER_STARTER_PROMPTS` until saved. Optional so an older
@@ -1029,6 +1037,9 @@ export const UpdatePlannerSettingsRequest = z.object({
   /** PA-245: see `PlannerSettingsDto.autocompleteRequestType`. Resets to
       `'auto'` whenever `autocompleteModelId` changes. */
   autocompleteRequestType: AutocompleteRequestType.optional(),
+  /** PA-246: see `PlannerSettingsDto.autocompleteLogText`. Opt-in text logging
+      in `autocomplete_events` SQLite ring buffer (refused from MCP). */
+  autocompleteLogText: z.boolean().optional(),
   /** See `PlannerSettingsDto.starterPrompts`. `null` resets to
       `DEFAULT_PLANNER_STARTER_PROMPTS`; `[]` shows no chips. */
   starterPrompts: PlannerStarterPromptList.nullable().optional(),

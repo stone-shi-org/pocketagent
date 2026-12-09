@@ -1490,11 +1490,12 @@ const FORBIDDEN_SECRET_KEYS = new Set([
   'headerValue',
 ]);
 
-/** PA-244 / PA-245: prompt autocomplete settings direct human draft keystrokes
-    to an upstream endpoint, so MCP principals cannot change them. */
+/** PA-244 / PA-245 / PA-246: prompt autocomplete settings direct human draft
+    keystrokes and opt-in text logging, so MCP principals cannot change them. */
 const FORBIDDEN_AUTOCOMPLETE_KEYS = new Set([
   'autocompleteModelId',
   'autocompleteRequestType',
+  'autocompleteLogText',
 ]);
 
 export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, toolName: string): void {

@@ -347,7 +347,8 @@ describe('autocomplete model setting & POST /api/complete (PA-244)', () => {
       payload: { text: 'hello world' },
     });
     expect(viaHub.statusCode).toBe(200);
-    expect(viaHub.json()).toEqual({ completion: '', latencyMs: null, wireMode: null });
+    expect(viaHub.json()).toMatchObject({ completion: '', latencyMs: null, wireMode: null });
+    expect(typeof viaHub.json().requestId).toBe('string');
 
     // Cookie session -> 200
     const viaCookie = await t.app.inject({
@@ -451,7 +452,8 @@ describe('autocomplete model setting & POST /api/complete (PA-244)', () => {
       payload: { text: 'Now check the datab' },
     });
     expect(unsetRes.statusCode).toBe(200);
-    expect(unsetRes.json()).toEqual({ completion: '', latencyMs: null, wireMode: null });
+    expect(unsetRes.json()).toMatchObject({ completion: '', latencyMs: null, wireMode: null });
+    expect(typeof unsetRes.json().requestId).toBe('string');
     expect(calls).toHaveLength(0);
 
     // Configure autocomplete model
@@ -623,7 +625,8 @@ describe('autocomplete model setting & POST /api/complete (PA-244)', () => {
         payload: { text: SECRET_DRAFT, lastAssistantReply: SECRET_REPLY },
       });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ completion: '', latencyMs: null, wireMode: null });
+      expect(res.json()).toMatchObject({ completion: '', latencyMs: null, wireMode: null });
+      expect(typeof res.json().requestId).toBe('string');
     }
 
     const allLogs = logChunks.join('');
@@ -1120,7 +1123,8 @@ describe('autocomplete request type setting & auto detection (PA-245)', () => {
       payload: { text: 'run ' },
     });
     expect(plainRes.statusCode).toBe(200);
-    expect(plainRes.json()).toEqual({ completion: '', latencyMs: null, wireMode: null });
+    expect(plainRes.json()).toMatchObject({ completion: '', latencyMs: null, wireMode: null });
+    expect(typeof plainRes.json().requestId).toBe('string');
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe('http://strict.fake/v1/completions');
     expect(String(calls[0]?.body.prompt)).toContain('Next user prompt:\nrun ');

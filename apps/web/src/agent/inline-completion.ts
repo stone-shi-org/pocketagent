@@ -22,6 +22,7 @@
  * in the ghost layer; accepting the full completion inserts the entire entry.
  */
 
+import type { PromptCompletionWireMode } from '@pocketagent/protocol';
 import { findBestFrecencyMatch, type HistoryCandidate } from './frecency.js';
 import { predictNextWords, trailingLineWords, type NgramTable } from './ngram.js';
 import {
@@ -49,6 +50,11 @@ export interface InlineCompletion {
   source: InlineCompletionSource;
   /** True when `remainder` spans additional lines beyond the current line. */
   multiline: boolean;
+  /** PA-246: Optional correlation metadata propagated from `source === 'model'`. */
+  requestId?: string | null;
+  modelId?: string | null;
+  wireMode?: PromptCompletionWireMode | null;
+  latencyMs?: number | null;
 }
 
 export interface InlineCompletionCaret {
@@ -237,7 +243,15 @@ export function resolveInlineCompletion(
   // when phases 1-2 have nothing to show, and only if it still continues `text`.
   const modelSuffix = resolveStillContinuingModelSuffix(text, options.modelCompletion);
   if (modelSuffix !== null) {
-    return buildCompletionFromRemainder(text, modelSuffix, 'model');
+    const base = buildCompletionFromRemainder(text, modelSuffix, 'model');
+    const meta = options.modelCompletion;
+    return {
+      ...base,
+      ...(meta?.requestId !== undefined ? { requestId: meta.requestId } : {}),
+      ...(meta?.modelId !== undefined ? { modelId: meta.modelId } : {}),
+      ...(meta?.wireMode !== undefined ? { wireMode: meta.wireMode } : {}),
+      ...(meta?.latencyMs !== undefined ? { latencyMs: meta.latencyMs } : {}),
+    };
   }
 
   return null;

@@ -1081,6 +1081,88 @@ export const PROMPT_HISTORY_DDL = `
     ON prompt_history (scope, last_used_at DESC, id DESC);
 `;
 
+/**
+ * PA-246: Daily aggregate autocomplete metrics per
+ * (day, source, model_id, wire_mode, device, context_level).
+ *
+ * `model_id` and `wire_mode` store `''` when absent (null) so SQLite's
+ * composite PRIMARY KEY handles `ON CONFLICT DO UPDATE` atomically without
+ * NULL-inequality duplicates; the store converts `''` <-> `null` at its edge.
+ * Retention: 90 days, pruned at boot and by the periodic sweep.
+ */
+export const AUTOCOMPLETE_METRICS_DDL = `
+  CREATE TABLE IF NOT EXISTS autocomplete_metrics (
+    day                 TEXT NOT NULL,
+    source              TEXT NOT NULL,
+    model_id            TEXT NOT NULL DEFAULT '',
+    wire_mode           TEXT NOT NULL DEFAULT '',
+    device              TEXT NOT NULL,
+    context_level       TEXT NOT NULL DEFAULT 'basic',
+    shown               INTEGER NOT NULL DEFAULT 0,
+    accepted_full       INTEGER NOT NULL DEFAULT 0,
+    accepted_partial    INTEGER NOT NULL DEFAULT 0,
+    accepted_chars      INTEGER NOT NULL DEFAULT 0,
+    dismissed           INTEGER NOT NULL DEFAULT 0,
+    typed_through       INTEGER NOT NULL DEFAULT 0,
+    typed_through_chars INTEGER NOT NULL DEFAULT 0,
+    diverged            INTEGER NOT NULL DEFAULT 0,
+    req_answered        INTEGER NOT NULL DEFAULT 0,
+    req_empty           INTEGER NOT NULL DEFAULT 0,
+    req_filtered        INTEGER NOT NULL DEFAULT 0,
+    req_error           INTEGER NOT NULL DEFAULT 0,
+    req_timeout         INTEGER NOT NULL DEFAULT 0,
+    req_skipped         INTEGER NOT NULL DEFAULT 0,
+    lat_le_50           INTEGER NOT NULL DEFAULT 0,
+    lat_le_100          INTEGER NOT NULL DEFAULT 0,
+    lat_le_150          INTEGER NOT NULL DEFAULT 0,
+    lat_le_250          INTEGER NOT NULL DEFAULT 0,
+    lat_le_400          INTEGER NOT NULL DEFAULT 0,
+    lat_le_600          INTEGER NOT NULL DEFAULT 0,
+    lat_le_1000         INTEGER NOT NULL DEFAULT 0,
+    lat_le_2000         INTEGER NOT NULL DEFAULT 0,
+    lat_le_5000         INTEGER NOT NULL DEFAULT 0,
+    lat_gt_5000         INTEGER NOT NULL DEFAULT 0,
+    lat_sum_ms          INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, source, model_id, wire_mode, device, context_level)
+  );
+  CREATE INDEX IF NOT EXISTS idx_autocomplete_metrics_day
+    ON autocomplete_metrics (day);
+`;
+
+/**
+ * PA-246: Bounded event log ring buffer (20,000 rows and 14 days, whichever is
+ * smaller) for analysing autocomplete quality and latency.
+ *
+ * `typed_text` and `suggestion_text` are strictly NULL unless the operator
+ * explicitly opted in via `autocompleteLogText`; text is never written to
+ * server logs.
+ */
+export const AUTOCOMPLETE_EVENTS_DDL = `
+  CREATE TABLE IF NOT EXISTS autocomplete_events (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts                  INTEGER NOT NULL,
+    request_id          TEXT,
+    source              TEXT NOT NULL,
+    model_id            TEXT,
+    wire_mode           TEXT,
+    device              TEXT NOT NULL,
+    context_level       TEXT NOT NULL DEFAULT 'basic',
+    outcome             TEXT NOT NULL,
+    suggestion_chars    INTEGER NOT NULL DEFAULT 0,
+    suggestion_words    INTEGER NOT NULL DEFAULT 0,
+    typed_prefix_chars  INTEGER NOT NULL DEFAULT 0,
+    visible_ms          INTEGER,
+    accept_after_ms     INTEGER,
+    accepted_chars      INTEGER NOT NULL DEFAULT 0,
+    typed_through_chars INTEGER NOT NULL DEFAULT 0,
+    latency_ms          INTEGER,
+    typed_text          TEXT,
+    suggestion_text     TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_autocomplete_events_ts
+    ON autocomplete_events (ts DESC, id DESC);
+`;
+
 export const PINNED_ITEMS_DDL = `
 CREATE TABLE IF NOT EXISTS pinned_items (
   kind       TEXT NOT NULL,
@@ -2487,6 +2569,11 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${PROMPT_HISTORY_DDL}
   `,
+  // PA-246: autocomplete daily metrics counters and bounded event log ring buffer.
+  `
+  ${AUTOCOMPLETE_METRICS_DDL}
+  ${AUTOCOMPLETE_EVENTS_DDL}
+  `,
 ];
 
 /**
@@ -3370,6 +3457,9 @@ export function openDatabase(databasePath: string): Db {
   db.exec(AGENT_COMMANDS_CACHE_DDL);
   // PA-242, same positional-migration hazard: ensure `prompt_history` exists.
   db.exec(PROMPT_HISTORY_DDL);
+  // PA-246, same positional-migration hazard: ensure autocomplete metrics tables exist.
+  db.exec(AUTOCOMPLETE_METRICS_DDL);
+  db.exec(AUTOCOMPLETE_EVENTS_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;

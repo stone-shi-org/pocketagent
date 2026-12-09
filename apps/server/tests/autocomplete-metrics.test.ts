@@ -1,0 +1,1187 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  AUTOCOMPLETE_EVENTS_MAX_ROWS,
+  AUTOCOMPLETE_METRICS_MAX_BATCH_BYTES,
+  AUTOCOMPLETE_METRICS_MAX_BATCH_EVENTS,
+  type AutocompleteEventLogEntry,
+  type AutocompleteMetricEventInput,
+  type AutocompleteStatsResponse,
+} from '@pocketagent/protocol';
+import { buildApp } from '../src/app.js';
+import { openDatabase } from '../src/db/index.js';
+import { isAllowedProvisionRoute, rejectForbiddenConfigKeys } from '../src/mcp-server/tools.js';
+import {
+  AutocompleteMetricsStore,
+  computeHistogramPercentile,
+  latencyBucketIndex,
+  utcDayString,
+} from '../src/prompt-history/metrics-store.js';
+import { PromptAutocompleteService } from '../src/prompt-history/autocomplete.js';
+import { createTestApp, makeConfig, makeWorkspace, TEST_TOKEN, type TestApp } from './helpers.js';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+describe('autocomplete metrics pure helpers (PA-246)', () => {
+  it('maps latencies to histogram buckets and estimates p50/p95 accurately', () => {
+    expect(latencyBucketIndex(0)).toBe(0);
+    expect(latencyBucketIndex(50)).toBe(0);
+    expect(latencyBucketIndex(51)).toBe(1);
+    expect(latencyBucketIndex(150)).toBe(2);
+    expect(latencyBucketIndex(5000)).toBe(8);
+    expect(latencyBucketIndex(8000)).toBe(9);
+
+    expect(computeHistogramPercentile([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0.5, 0)).toBeNull();
+
+    // 5 requests in (50, 100], 4 in (150, 250], 1 in (600, 1000]
+    const counts = [0, 5, 0, 4, 0, 0, 1, 0, 0, 0];
+    expect(computeHistogramPercentile(counts, 0.5, 1900)).toBe(100);
+    expect(computeHistogramPercentile(counts, 0.95, 1900)).toBe(800);
+  });
+});
+
+describe('autocomplete metrics routes, store, retention, privacy, auth & server request stats (PA-246)', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+  });
+
+  async function boot(
+    opts: {
+      plannerLlmFetch?: typeof fetch;
+      loggerStream?: NodeJS.WritableStream;
+      envOverrides?: Record<string, string>;
+    } = {},
+  ): Promise<TestApp> {
+    const t = await createTestApp(
+      {
+        POCKETAGENT_SETTINGS_ENC_KEY: crypto.randomBytes(32).toString('base64'),
+        ...(opts.envOverrides ?? {}),
+      },
+      undefined,
+      undefined,
+      undefined,
+      opts.plannerLlmFetch,
+      undefined,
+      undefined,
+      opts.loggerStream,
+    );
+    cleanups.push(t.cleanup);
+    return t;
+  }
+
+  async function createProviderAndModel(
+    t: TestApp,
+    opts: { label?: string; baseUrl?: string; modelId?: string } = {},
+  ): Promise<{ providerId: string; modelRowId: string }> {
+    const provRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/providers',
+      headers: { cookie: t.cookie },
+      payload: {
+        label: opts.label ?? 'Local Llama',
+        kind: 'openai-compatible',
+        baseUrl: opts.baseUrl ?? 'http://llama.fake/v1',
+      },
+    });
+    expect(provRes.statusCode).toBe(201);
+    const providerId = provRes.json().id as string;
+
+    const modRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/models',
+      headers: { cookie: t.cookie },
+      payload: {
+        providerId,
+        modelId: opts.modelId ?? 'qwen2.5-0.5b',
+        label: 'Qwen 2.5 0.5B',
+      },
+    });
+    expect(modRes.statusCode).toBe(201);
+    return { providerId, modelRowId: modRes.json().id as string };
+  }
+
+  it('upserts daily counters across sources, models, wire modes, devices, and context_level without NULL-key duplicates', async () => {
+    const t = await boot();
+    const { modelRowId } = await createProviderAndModel(t);
+    const now = Date.now();
+
+    const batch1: AutocompleteMetricEventInput[] = [
+      // Two history events on desktop -> should upsert into ONE daily row (model_id='', wire_mode='')
+      {
+        ts: now - 2000,
+        source: 'history',
+        device: 'desktop',
+        contextLevel: 'basic',
+        outcome: 'accepted_full',
+        suggestionChars: 24,
+        suggestionWords: 4,
+        typedPrefixChars: 3,
+        visibleMs: 420,
+        acceptAfterMs: 420,
+        acceptedChars: 24,
+        typedThroughChars: 0,
+      },
+      {
+        ts: now - 1500,
+        source: 'history',
+        device: 'desktop',
+        contextLevel: 'basic',
+        outcome: 'accepted_partial',
+        suggestionChars: 30,
+        suggestionWords: 5,
+        typedPrefixChars: 4,
+        visibleMs: 350,
+        acceptAfterMs: 350,
+        acceptedChars: 8,
+        typedThroughChars: 0,
+      },
+      {
+        ts: now - 1200,
+        source: 'history',
+        device: 'phone',
+        contextLevel: 'basic',
+        outcome: 'typed_through',
+        suggestionChars: 12,
+        suggestionWords: 2,
+        typedPrefixChars: 3,
+        visibleMs: 600,
+        acceptAfterMs: null,
+        acceptedChars: 0,
+        typedThroughChars: 12,
+      },
+      // N-gram dismissed + diverged
+      {
+        ts: now - 1000,
+        source: 'ngram',
+        device: 'desktop',
+        contextLevel: 'basic',
+        outcome: 'dismissed',
+        suggestionChars: 15,
+        suggestionWords: 3,
+        typedPrefixChars: 10,
+        visibleMs: 500,
+        acceptAfterMs: null,
+        acceptedChars: 0,
+        typedThroughChars: 0,
+      },
+      {
+        ts: now - 900,
+        source: 'ngram',
+        device: 'desktop',
+        contextLevel: 'basic',
+        outcome: 'diverged',
+        suggestionChars: 14,
+        suggestionWords: 3,
+        typedPrefixChars: 10,
+        visibleMs: 450,
+        acceptAfterMs: null,
+        acceptedChars: 0,
+        typedThroughChars: 0,
+      },
+      // Model event with shown snapshot followed by alreadyCountedShown accept (no double-count!)
+      {
+        ts: now - 800,
+        requestId: 'req-abc',
+        source: 'model',
+        modelId: modelRowId,
+        wireMode: 'completions',
+        device: 'desktop',
+        contextLevel: 'basic',
+        outcome: 'shown',
+        suggestionChars: 18,
+        suggestionWords: 3,
+        typedPrefixChars: 12,
+        visibleMs: 350,
+        acceptAfterMs: null,
+        acceptedChars: 0,
+        typedThroughChars: 0,
+        latencyMs: 95,
+      },
+      {
+        ts: now - 500,
+        requestId: 'req-abc',
+        source: 'model',
+        modelId: modelRowId,
+        wireMode: 'completions',
+        device: 'desktop',
+        contextLevel: 'basic',
+        outcome: 'accepted_full',
+        suggestionChars: 18,
+        suggestionWords: 3,
+        typedPrefixChars: 12,
+        visibleMs: 650,
+        acceptAfterMs: 650,
+        acceptedChars: 18,
+        typedThroughChars: 0,
+        latencyMs: 95,
+        alreadyCountedShown: true,
+      },
+    ];
+
+    const post1 = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: { events: batch1 },
+    });
+    expect(post1.statusCode).toBe(200);
+    expect(post1.json()).toEqual({ recorded: 7 });
+
+    // Confirm SQLite upserted the two desktop history events into a single row (no NULL PK dupes)
+    const rawDesktopHistory = t.context.db
+      .prepare(
+        `SELECT * FROM autocomplete_metrics
+          WHERE source = 'history' AND device = 'desktop' AND context_level = 'basic'`,
+      )
+      .all() as Array<{
+      shown: number;
+      accepted_full: number;
+      accepted_partial: number;
+      accepted_chars: number;
+      model_id: string;
+      wire_mode: string;
+    }>;
+    expect(rawDesktopHistory).toHaveLength(1);
+    expect(rawDesktopHistory[0]).toMatchObject({
+      shown: 2,
+      accepted_full: 1,
+      accepted_partial: 1,
+      accepted_chars: 32,
+      model_id: '',
+      wire_mode: '',
+    });
+
+    // Check aggregated stats API
+    const statsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/stats?days=7',
+      headers: { cookie: t.cookie },
+    });
+    expect(statsRes.statusCode).toBe(200);
+    const stats = statsRes.json() as AutocompleteStatsResponse;
+    expect(stats.days).toBe(7);
+    expect(stats.eventCount).toBe(7);
+
+    const historyRow = stats.rows.find((r) => r.source === 'history');
+    expect(historyRow).toMatchObject({
+      source: 'history',
+      modelId: null,
+      wireMode: null,
+      contextLevel: 'basic',
+      shown: 3,
+      acceptedFull: 1,
+      acceptedPartial: 1,
+      acceptedChars: 32,
+      typedThrough: 1,
+      typedThroughChars: 12,
+    });
+    expect(historyRow?.acceptedRate).toBeCloseTo(2 / 3, 5);
+    expect(historyRow?.typedThroughRate).toBeCloseTo(1 / 3, 5);
+
+    const ngramRow = stats.rows.find((r) => r.source === 'ngram');
+    expect(ngramRow).toMatchObject({
+      shown: 2,
+      dismissed: 1,
+      diverged: 1,
+      dismissedRate: 0.5,
+    });
+
+    const modelRow = stats.rows.find((r) => r.source === 'model');
+    expect(modelRow).toMatchObject({
+      modelId: modelRowId,
+      modelLabel: 'Qwen 2.5 0.5B',
+      providerLabel: 'Local Llama',
+      wireMode: 'completions',
+      contextLevel: 'basic',
+      shown: 1, // NOT 2 — alreadyCountedShown prevented double-counting
+      acceptedFull: 1,
+      acceptedChars: 18,
+      acceptedRate: 1,
+    });
+  });
+
+  it('enforces batch schema validation, 200-event cap, and 64 KB body limit', async () => {
+    const t = await boot();
+    const now = Date.now();
+
+    // Invalid source -> 400
+    const badSource = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: {
+        events: [
+          {
+            ts: now,
+            source: 'magic-oracle',
+            device: 'desktop',
+            outcome: 'shown',
+          },
+        ],
+      },
+    });
+    expect(badSource.statusCode).toBe(400);
+
+    // 201 events -> 400 (exceeds 200 cap)
+    const tooManyEvents = Array.from({ length: AUTOCOMPLETE_METRICS_MAX_BATCH_EVENTS + 1 }, (_, i) => ({
+      ts: now - i,
+      source: 'history',
+      device: 'desktop',
+      contextLevel: 'basic',
+      outcome: 'shown',
+    }));
+    const overEventCap = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: { events: tooManyEvents },
+    });
+    expect(overEventCap.statusCode).toBe(400);
+
+    // Exactly 200 events under 64 KB -> 200
+    const atCap = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: { events: tooManyEvents.slice(0, AUTOCOMPLETE_METRICS_MAX_BATCH_EVENTS) },
+    });
+    expect(atCap.statusCode).toBe(200);
+    expect(atCap.json()).toEqual({ recorded: AUTOCOMPLETE_METRICS_MAX_BATCH_EVENTS });
+
+    // > 64 KB raw JSON payload -> 413 Payload Too Large
+    const hugeEvents = Array.from({ length: 25 }, (_, i) => ({
+      ts: now - i,
+      source: 'history',
+      device: 'desktop',
+      contextLevel: 'basic',
+      outcome: 'shown',
+      typedText: 'x'.repeat(3000),
+      suggestionText: 'y'.repeat(3000),
+    }));
+    const rawSize = Buffer.byteLength(JSON.stringify({ events: hugeEvents }), 'utf8');
+    expect(rawSize).toBeGreaterThan(AUTOCOMPLETE_METRICS_MAX_BATCH_BYTES);
+    const overByteCap = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: { events: hugeEvents },
+    });
+    expect(overByteCap.statusCode).toBe(413);
+
+    // Invalid query params on stats / events -> 400
+    expect(
+      (await t.app.inject({ method: 'GET', url: '/api/autocomplete/stats?days=999', headers: { cookie: t.cookie } }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (await t.app.inject({ method: 'GET', url: '/api/autocomplete/events?since=not-a-date', headers: { cookie: t.cookie } }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await t.app.inject({
+          method: 'GET',
+          url: `/api/autocomplete/events?limit=${AUTOCOMPLETE_EVENTS_MAX_ROWS + 1}`,
+          headers: { cookie: t.cookie },
+        })
+      ).statusCode,
+    ).toBe(400);
+  });
+
+  it('prunes expired metrics (90 days) and events (14 days and ring-buffer row cap) including at boot', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-ac-retention-'));
+    const ws = makeWorkspace();
+    const dbPath = path.join(dir, 'test.db');
+    try {
+      const db = openDatabase(dbPath);
+      const now = Date.UTC(2026, 11, 9, 12, 0, 0); // 2026-12-09T12:00:00Z
+      const store = new AutocompleteMetricsStore(db, {
+        retentionDays: 90,
+        eventRetentionDays: 14,
+        maxEventRows: 5,
+      });
+
+      // Seed metrics: 100d old (should prune), 90d old (91st calendar day -> should prune), 89d old (keep), today (keep)
+      store.recordClientBatch(
+        [
+          {
+            ts: now - 100 * DAY_MS,
+            source: 'history',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'shown',
+            suggestionChars: 5,
+            suggestionWords: 1,
+            typedPrefixChars: 3,
+            acceptedChars: 0,
+            typedThroughChars: 0,
+          },
+          {
+            ts: now - 90 * DAY_MS,
+            source: 'history',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'shown',
+            suggestionChars: 5,
+            suggestionWords: 1,
+            typedPrefixChars: 3,
+            acceptedChars: 0,
+            typedThroughChars: 0,
+          },
+          {
+            ts: now - 89 * DAY_MS,
+            source: 'history',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'shown',
+            suggestionChars: 5,
+            suggestionWords: 1,
+            typedPrefixChars: 3,
+            acceptedChars: 0,
+            typedThroughChars: 0,
+          },
+          {
+            ts: now,
+            source: 'history',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'shown',
+            suggestionChars: 5,
+            suggestionWords: 1,
+            typedPrefixChars: 3,
+            acceptedChars: 0,
+            typedThroughChars: 0,
+          },
+        ],
+        { now },
+      );
+
+      // Ring buffer cap (5 rows): insert 8 recent events -> keeps strictly 5 newest
+      // (including the `ts: now` row inserted above, the 5 newest are now, now-1000..now-4000)
+      const recentEvents: AutocompleteMetricEventInput[] = Array.from({ length: 8 }, (_, i) => ({
+        ts: now - (8 - i) * 1000,
+        source: 'ngram',
+        device: 'desktop',
+        contextLevel: 'basic',
+        outcome: 'accepted_full',
+        suggestionChars: 10,
+        suggestionWords: 2,
+        typedPrefixChars: 5,
+        acceptedChars: 10,
+        typedThroughChars: 0,
+      }));
+      store.recordClientBatch(recentEvents, { now });
+      const afterCap = store.listEvents();
+      expect(afterCap).toHaveLength(5);
+      expect(afterCap[0]!.ts).toBe(now);
+      expect(afterCap[4]!.ts).toBe(now - 4000);
+
+      // Insert an event older than 14 days directly and verify prune removes it + old metrics
+      db.prepare(
+        `INSERT INTO autocomplete_events (
+           ts, source, device, context_level, outcome,
+           suggestion_chars, suggestion_words, typed_prefix_chars, accepted_chars, typed_through_chars
+         ) VALUES (?, 'vocabulary', 'desktop', 'basic', 'shown', 4, 1, 3, 0, 0)`,
+      ).run(now - 15 * DAY_MS);
+
+      const pruned = store.prune(now);
+      expect(pruned.prunedMetrics).toBe(2); // 100d & 90d old rows deleted
+      expect(pruned.prunedEventsByAge).toBe(1); // 15d old event deleted
+
+      const remainingDays = (
+        db.prepare('SELECT DISTINCT day FROM autocomplete_metrics ORDER BY day ASC').all() as Array<{
+          day: string;
+        }>
+      ).map((r) => r.day);
+      expect(remainingDays).toEqual([utcDayString(now - 89 * DAY_MS), utcDayString(now)]);
+
+      // Seed another stale metric + event and verify boot-time pruning in buildApp cleans both
+      const veryOldDay = utcDayString(now - 120 * DAY_MS);
+      db.prepare(
+        `INSERT INTO autocomplete_metrics (day, source, model_id, wire_mode, device, context_level, shown)
+         VALUES (?, 'suggestion', '', '', 'desktop', 'basic', 3)`,
+      ).run(veryOldDay);
+      db.prepare(
+        `INSERT INTO autocomplete_events (
+           ts, source, device, context_level, outcome,
+           suggestion_chars, suggestion_words, typed_prefix_chars, accepted_chars, typed_through_chars
+         ) VALUES (?, 'suggestion', 'desktop', 'basic', 'shown', 4, 1, 0, 0, 0)`,
+      ).run(now - 20 * DAY_MS);
+
+      const built = await buildApp({
+        config: makeConfig({ workspaceRoots: [ws.root], databasePath: dbPath }),
+        db,
+        plannerWorkspacesRoot: path.join(dir, 'planner-ws'),
+        plannerSkillsRoot: path.join(dir, 'planner-skills'),
+        attachmentStagingDir: path.join(dir, 'attachments'),
+        docWorkspacesRoot: path.join(dir, 'doc-ws'),
+        enableDocWorkspaceWatchers: false,
+        enableNotesSync: false,
+        disableAttachmentRetention: true,
+        plannerAiTitles: false,
+        plannerFollowUpSuggestions: false,
+        legacyProviderEnv: {},
+        serveStatic: false,
+        authClock: () => now,
+        sessionExpirySweepIntervalMs: 0,
+      });
+      await built.app.close();
+
+      const staleMetricCount = (
+        db.prepare('SELECT COUNT(*) AS c FROM autocomplete_metrics WHERE day = ?').get(veryOldDay) as {
+          c: number;
+        }
+      ).c;
+      const staleEventCount = (
+        db
+          .prepare('SELECT COUNT(*) AS c FROM autocomplete_events WHERE ts < ?')
+          .get(now - 14 * DAY_MS) as { c: number }
+      ).c;
+      expect(staleMetricCount).toBe(0);
+      expect(staleEventCount).toBe(0);
+      db.close();
+    } finally {
+      ws.cleanup();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops typed_text and suggestion_text when autocompleteLogText is off, stores only in SQLite when on, keeps old rows when turned off, and clears on DELETE', async () => {
+    const logChunks: string[] = [];
+    const loggerStream = new PassThrough();
+    loggerStream.on('data', (chunk) => logChunks.push(String(chunk)));
+
+    const t = await boot({ loggerStream });
+    const now = Date.now();
+    const SECRET_OFF_DRAFT = 'CONFIDENTIAL_OFF_DRAFT_9911';
+    const SECRET_OFF_SUGG = 'CONFIDENTIAL_OFF_SUGGESTION_9922';
+    const SECRET_ON_DRAFT = 'OPT_IN_DRAFT_TEXT_7733';
+    const SECRET_ON_SUGG = 'OPT_IN_SUGGESTION_TEXT_7744';
+
+    // Default: autocompleteLogText is false
+    const initSettings = await t.app.inject({
+      method: 'GET',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+    });
+    expect(initSettings.json().autocompleteLogText).toBe(false);
+
+    // Client sends text while toggle is OFF -> server MUST store NULL
+    const offPost = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: {
+        events: [
+          {
+            ts: now - 2000,
+            source: 'history',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'accepted_full',
+            suggestionChars: SECRET_OFF_SUGG.length,
+            suggestionWords: 1,
+            typedPrefixChars: SECRET_OFF_DRAFT.length,
+            acceptedChars: SECRET_OFF_SUGG.length,
+            typedText: SECRET_OFF_DRAFT,
+            suggestionText: SECRET_OFF_SUGG,
+          },
+        ],
+      },
+    });
+    expect(offPost.statusCode).toBe(200);
+
+    const dbRowOff = t.context.db
+      .prepare('SELECT typed_text, suggestion_text FROM autocomplete_events ORDER BY id DESC LIMIT 1')
+      .get() as { typed_text: string | null; suggestion_text: string | null };
+    expect(dbRowOff).toEqual({ typed_text: null, suggestion_text: null });
+
+    // Enable opt-in autocompleteLogText
+    const enableRes = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteLogText: true },
+    });
+    expect(enableRes.statusCode).toBe(200);
+    expect(enableRes.json().autocompleteLogText).toBe(true);
+
+    // Send event while toggle is ON -> stored in SQLite and returned in JSONL
+    const onPost = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: {
+        events: [
+          {
+            ts: now - 1000,
+            source: 'ngram',
+            device: 'phone',
+            contextLevel: 'basic',
+            outcome: 'accepted_partial',
+            suggestionChars: SECRET_ON_SUGG.length,
+            suggestionWords: 1,
+            typedPrefixChars: SECRET_ON_DRAFT.length,
+            acceptedChars: 6,
+            typedText: SECRET_ON_DRAFT,
+            suggestionText: SECRET_ON_SUGG,
+          },
+        ],
+      },
+    });
+    expect(onPost.statusCode).toBe(200);
+
+    // Turn toggle OFF again -> MUST NOT delete old rows, and new events drop text again
+    const disableRes = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteLogText: false },
+    });
+    expect(disableRes.statusCode).toBe(200);
+    expect(disableRes.json().autocompleteLogText).toBe(false);
+
+    const eventsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/events',
+      headers: { cookie: t.cookie },
+    });
+    expect(eventsRes.statusCode).toBe(200);
+    expect(eventsRes.headers['content-type']).toContain('application/x-ndjson');
+    const lines = eventsRes.body
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as AutocompleteEventLogEntry);
+    expect(lines).toHaveLength(2);
+    // Newest first: the ON event still has its text; the earlier OFF event has nulls
+    expect(lines[0]!.typedText).toBe(SECRET_ON_DRAFT);
+    expect(lines[0]!.suggestionText).toBe(SECRET_ON_SUGG);
+    expect(lines[1]!.typedText).toBeNull();
+    expect(lines[1]!.suggestionText).toBeNull();
+
+    // Test `since` and `limit` filtering
+    const sinceRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/autocomplete/events?since=${now - 1500}&limit=1`,
+      headers: { cookie: t.cookie },
+    });
+    expect(sinceRes.statusCode).toBe(200);
+    const sinceLines = sinceRes.body
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as AutocompleteEventLogEntry);
+    expect(sinceLines).toHaveLength(1);
+    expect(sinceLines[0]!.source).toBe('ngram');
+
+    // Clear events & metrics -> empties both tables
+    const delEvents = await t.app.inject({
+      method: 'DELETE',
+      url: '/api/autocomplete/events',
+      headers: { cookie: t.cookie },
+    });
+    expect(delEvents.statusCode).toBe(200);
+    expect(delEvents.json()).toEqual({ deleted: 2 });
+
+    const delMetrics = await t.app.inject({
+      method: 'DELETE',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+    });
+    expect(delMetrics.statusCode).toBe(200);
+    expect(delMetrics.json().deleted).toBeGreaterThanOrEqual(2);
+
+    const afterClearEvents = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/events',
+      headers: { cookie: t.cookie },
+    });
+    expect(afterClearEvents.statusCode).toBe(200);
+    expect(afterClearEvents.body).toBe('');
+
+    const afterClearStats = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/stats?days=7',
+      headers: { cookie: t.cookie },
+    });
+    expect(afterClearStats.statusCode).toBe(200);
+    expect(afterClearStats.json().rows).toEqual([]);
+    expect(afterClearStats.json().eventCount).toBe(0);
+
+    // Privacy invariant: ZERO draft or suggestion text reached server logs!
+    const allLogs = logChunks.join('');
+    expect(allLogs).not.toContain(SECRET_OFF_DRAFT);
+    expect(allLogs).not.toContain(SECRET_OFF_SUGG);
+    expect(allLogs).not.toContain(SECRET_ON_DRAFT);
+    expect(allLogs).not.toContain(SECRET_ON_SUGG);
+  });
+
+  it('enforces auth boundary: allows cookie & bound Hub pah_, refuses unauth, master bearer, pam_, phm_, pax_, in-process MCP, provision routes, and MCP autocompleteLogText mutations', async () => {
+    const t = await boot({ envOverrides: { POCKETAGENT_EXTENSION_ID: 'abcdefghijklmnopabcdefghijklmnop' } });
+    const now = Date.now();
+    const samplePayload = {
+      events: [
+        {
+          ts: now,
+          source: 'history',
+          device: 'desktop',
+          contextLevel: 'basic',
+          outcome: 'shown',
+        },
+      ],
+    };
+
+    const mcpCreated = t.context.mcpTokens.mint('metrics-mcp', ['read', 'sessions', 'planner', 'admin']);
+    const pair = t.context.pageWatchTokens.createPairingCode('ext');
+    const paxToken = t.context.pageWatchTokens.exchangePairingCode(pair.code, '127.0.0.1')!.minted.token;
+    expect(paxToken).toMatch(/^pax_/);
+    const fakePhmToken = `phm_${crypto.randomBytes(24).toString('base64url')}`;
+
+    const routes: Array<{ method: 'GET' | 'POST' | 'DELETE'; url: string; payload?: unknown }> = [
+      { method: 'POST', url: '/api/autocomplete/metrics', payload: samplePayload },
+      { method: 'GET', url: '/api/autocomplete/stats?days=7' },
+      { method: 'GET', url: '/api/autocomplete/events' },
+      { method: 'DELETE', url: '/api/autocomplete/events' },
+      { method: 'DELETE', url: '/api/autocomplete/metrics' },
+    ];
+
+    for (const r of routes) {
+      // Unauthenticated -> 401
+      expect((await t.app.inject({ method: r.method, url: r.url, ...(r.payload ? { payload: r.payload } : {}) })).statusCode).toBe(401);
+      // Master bearer -> 401
+      expect(
+        (
+          await t.app.inject({
+            method: r.method,
+            url: r.url,
+            headers: { authorization: `Bearer ${TEST_TOKEN}` },
+            ...(r.payload ? { payload: r.payload } : {}),
+          })
+        ).statusCode,
+      ).toBe(401);
+      // pam_ MCP token -> 401
+      expect(
+        (
+          await t.app.inject({
+            method: r.method,
+            url: r.url,
+            headers: { authorization: `Bearer ${mcpCreated.token}` },
+            ...(r.payload ? { payload: r.payload } : {}),
+          })
+        ).statusCode,
+      ).toBe(401);
+      // phm_ Hub MCP token -> 401
+      expect(
+        (
+          await t.app.inject({
+            method: r.method,
+            url: r.url,
+            headers: { authorization: `Bearer ${fakePhmToken}` },
+            ...(r.payload ? { payload: r.payload } : {}),
+          })
+        ).statusCode,
+      ).toBe(401);
+      // pax_ Page Watch token -> 401
+      expect(
+        (
+          await t.app.inject({
+            method: r.method,
+            url: r.url,
+            headers: { authorization: `Bearer ${paxToken}` },
+            ...(r.payload ? { payload: r.payload } : {}),
+          })
+        ).statusCode,
+      ).toBe(401);
+
+      // Never in isAllowedProvisionRoute
+      expect(isAllowedProvisionRoute(r.method, r.url.split('?')[0]!)).toBe(false);
+    }
+
+    // Bound Hub credential (pah_) -> ALLOWED on all 5 routes
+    const hubBind = await t.app.inject({
+      method: 'POST',
+      url: '/api/auth/hub-bind',
+      payload: { token: TEST_TOKEN, label: 'metrics-hub' },
+    });
+    expect(hubBind.statusCode).toBe(200);
+    const hubToken = hubBind.json().token as string;
+    expect(hubToken).toMatch(/^pah_/);
+
+    expect(
+      (
+        await t.app.inject({
+          method: 'POST',
+          url: '/api/autocomplete/metrics',
+          headers: { authorization: `Bearer ${hubToken}` },
+          payload: samplePayload,
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await t.app.inject({
+          method: 'GET',
+          url: '/api/autocomplete/stats?days=7',
+          headers: { authorization: `Bearer ${hubToken}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await t.app.inject({
+          method: 'GET',
+          url: '/api/autocomplete/events',
+          headers: { authorization: `Bearer ${hubToken}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await t.app.inject({
+          method: 'DELETE',
+          url: '/api/autocomplete/events',
+          headers: { authorization: `Bearer ${hubToken}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await t.app.inject({
+          method: 'DELETE',
+          url: '/api/autocomplete/metrics',
+          headers: { authorization: `Bearer ${hubToken}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // MCP refusal for autocompleteLogText & no /mcp tool for autocomplete metrics
+    expect(() => rejectForbiddenConfigKeys({ autocompleteLogText: true }, 'update_planner_settings')).toThrow(
+      /autocompleteLogText/,
+    );
+
+    const initMcp = await t.app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: `Bearer ${mcpCreated.token}`,
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+      },
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'test', version: '1.0' },
+        },
+      },
+    });
+    expect(initMcp.statusCode).toBe(200);
+    const mcpSessionId = initMcp.headers['mcp-session-id'] as string;
+
+    // No autocomplete metrics/events tool in /mcp catalog
+    const toolsRes = await t.app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: `Bearer ${mcpCreated.token}`,
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'mcp-session-id': mcpSessionId,
+      },
+      payload: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    });
+    expect(toolsRes.statusCode).toBe(200);
+    expect(toolsRes.body).not.toContain('autocomplete_metrics');
+    expect(toolsRes.body).not.toContain('autocomplete_events');
+
+    // MCP update_planner_settings refuses autocompleteLogText
+    const mcpPatch = await t.app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: `Bearer ${mcpCreated.token}`,
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'mcp-session-id': mcpSessionId,
+      },
+      payload: {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'update_planner_settings', arguments: { patch: { autocompleteLogText: true } } },
+      },
+    });
+    expect(mcpPatch.statusCode).toBe(200);
+    expect(mcpPatch.body).toContain('autocompleteLogText');
+
+    // In-process MCP principal gets 403 directly on all autocomplete metrics routes & PATCH autocompleteLogText
+    const mcpWs = makeWorkspace();
+    cleanups.push(async () => mcpWs.cleanup());
+    const { app: mcpTestApp } = await buildApp({
+      config: makeConfig({ workspaceRoots: [mcpWs.root], databasePath: ':memory:' }),
+      plannerWorkspacesRoot: path.join(mcpWs.root, '.pw'),
+      plannerSkillsRoot: path.join(mcpWs.root, '.ps'),
+      attachmentStagingDir: path.join(mcpWs.root, '.att'),
+      docWorkspacesRoot: path.join(mcpWs.root, '.dw'),
+      enableDocWorkspaceWatchers: false,
+      enableNotesSync: false,
+      disableAttachmentRetention: true,
+      plannerAiTitles: false,
+      plannerFollowUpSuggestions: false,
+      legacyProviderEnv: {},
+      serveStatic: false,
+      sessionExpirySweepIntervalMs: 0,
+    });
+    cleanups.push(async () => {
+      await mcpTestApp.close();
+    });
+    mcpTestApp.addHook('preHandler', async (req) => {
+      if (!req.url.startsWith('/api/auth/login')) {
+        req.mcpPrincipal = { id: 'mcp-1', label: 'inproc', scopes: ['read', 'admin'] };
+      }
+    });
+    const loginRes = await mcpTestApp.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { token: TEST_TOKEN },
+    });
+    const cookie = (loginRes.headers['set-cookie'] as string).split(';')[0]!;
+
+    for (const r of routes) {
+      const res = await mcpTestApp.inject({
+        method: r.method,
+        url: r.url,
+        headers: { cookie },
+        ...(r.payload ? { payload: r.payload } : {}),
+      });
+      expect(res.statusCode).toBe(403);
+    }
+
+    const patchLogText = await mcpTestApp.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie },
+      payload: { autocompleteLogText: true },
+    });
+    expect(patchLogText.statusCode).toBe(403);
+  });
+
+  it('records server-side POST /api/complete outcomes (skipped, answered, empty, filtered, error, timeout) and latency histogram with requestId correlation', async () => {
+    let mode: 'answered' | 'empty' | 'filtered' | 'error' | 'timeout' = 'answered';
+    const mockFetch: typeof fetch = async (_input, init) => {
+      if (mode === 'error') {
+        return new Response('upstream failure', { status: 500 });
+      }
+      if (mode === 'timeout') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('Timed out');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      const text =
+        mode === 'answered'
+          ? 'database connection pool'
+          : mode === 'filtered'
+            ? 'completely unrelated words'
+            : '   \n  ';
+      return new Response(
+        JSON.stringify({
+          usage: { prompt_tokens: 2, completion_tokens: 4, total_tokens: 6 },
+          choices: [{ text }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const t = await boot({ plannerLlmFetch: mockFetch });
+
+    // 1. Skipped (no model configured)
+    const skippedRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'check the datab', device: 'desktop' },
+    });
+    expect(skippedRes.statusCode).toBe(200);
+    expect(skippedRes.json().completion).toBe('');
+    expect(typeof skippedRes.json().requestId).toBe('string');
+
+    // Configure model with explicit plain completions so no probe complicates request counts
+    const { modelRowId } = await createProviderAndModel(t);
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteModelId: modelRowId, autocompleteRequestType: 'completions' },
+    });
+
+    // Warmup call must NOT pollute request outcome counts
+    const warmRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: '', warmup: true },
+    });
+    expect(warmRes.statusCode).toBe(200);
+
+    // 2. Answered
+    mode = 'answered';
+    const answeredRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'check the datab', device: 'desktop', contextLevel: 'basic' },
+    });
+    expect(answeredRes.statusCode).toBe(200);
+    expect(answeredRes.json().completion).toBe('ase connection pool');
+    const answeredRequestId = answeredRes.json().requestId as string;
+    expect(typeof answeredRequestId).toBe('string');
+    expect(answeredRes.json().modelId).toBe(modelRowId);
+
+    // 3. Filtered (non-empty answer discarded by partial-word rule)
+    mode = 'filtered';
+    const filteredRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'check the datab', device: 'desktop' },
+    });
+    expect(filteredRes.statusCode).toBe(200);
+    expect(filteredRes.json().completion).toBe('');
+    expect(typeof filteredRes.json().requestId).toBe('string');
+
+    // 4. Empty (model returned whitespace)
+    mode = 'empty';
+    const emptyRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'check the ', device: 'desktop' },
+    });
+    expect(emptyRes.statusCode).toBe(200);
+    expect(emptyRes.json().completion).toBe('');
+
+    // 5. Error (HTTP 500)
+    mode = 'error';
+    const errRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'check the ', device: 'desktop' },
+    });
+    expect(errRes.statusCode).toBe(200);
+    expect(errRes.json().completion).toBe('');
+
+    // 6. Timeout (using short completionTimeoutMs on service directly)
+    mode = 'timeout';
+    const fastTimeoutSvc = new PromptAutocompleteService({
+      db: t.context.db,
+      encKey: t.context.config.settingsEncKey,
+      fetchImpl: mockFetch,
+      logger: t.app.log,
+      metrics: t.context.autocompleteMetrics,
+      completionTimeoutMs: 40,
+    });
+    const timedOutRes = await fastTimeoutSvc.complete({
+      text: 'check the ',
+      recentPrompts: [],
+      device: 'desktop',
+      contextLevel: 'basic',
+    });
+    expect(timedOutRes.completion).toBe('');
+    expect(typeof timedOutRes.requestId).toBe('string');
+
+    // Client correlates an accepted event with `answeredRequestId`
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: {
+        events: [
+          {
+            ts: Date.now(),
+            requestId: answeredRequestId,
+            source: 'model',
+            modelId: modelRowId,
+            wireMode: 'completions',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'accepted_full',
+            suggestionChars: 'ase connection pool'.length,
+            suggestionWords: 3,
+            typedPrefixChars: 'check the datab'.length,
+            visibleMs: 400,
+            acceptAfterMs: 400,
+            acceptedChars: 'ase connection pool'.length,
+            latencyMs: answeredRes.json().latencyMs,
+          },
+        ],
+      },
+    });
+
+    const statsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/stats?days=7',
+      headers: { cookie: t.cookie },
+    });
+    expect(statsRes.statusCode).toBe(200);
+    const stats = statsRes.json() as AutocompleteStatsResponse;
+
+    const modelRow = stats.rows.find((r) => r.source === 'model' && r.modelId === modelRowId);
+    expect(modelRow).toBeDefined();
+    expect(modelRow!.requests).toMatchObject({
+      total: 5,
+      answered: 1,
+      empty: 1,
+      filtered: 1,
+      error: 1,
+      timeout: 1,
+      skipped: 0,
+    });
+    expect(modelRow!.requests.emptyRate).toBeCloseTo(2 / 5, 5);
+    expect(modelRow!.requests.errorRate).toBeCloseTo(2 / 5, 5);
+    expect(modelRow!.requests.emptyOrErrorRate).toBeCloseTo(4 / 5, 5);
+    expect(typeof modelRow!.latencyP50Ms).toBe('number');
+    expect(typeof modelRow!.latencyP95Ms).toBe('number');
+    expect(modelRow!.shown).toBe(1);
+    expect(modelRow!.acceptedFull).toBe(1);
+
+    const skippedRow = stats.rows.find((r) => r.source === 'model' && r.modelId === null);
+    expect(skippedRow?.requests.skipped).toBe(1);
+
+    // Event log contains correlated answered event + filtered/empty/error/timeout/skipped server events
+    const eventsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/events',
+      headers: { cookie: t.cookie },
+    });
+    const events = eventsRes.body
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as AutocompleteEventLogEntry);
+    expect(events.some((e) => e.requestId === answeredRequestId && e.outcome === 'accepted_full')).toBe(
+      true,
+    );
+    expect(events.some((e) => e.outcome === 'filtered')).toBe(true);
+    expect(events.some((e) => e.outcome === 'empty')).toBe(true);
+    expect(events.some((e) => e.outcome === 'error')).toBe(true);
+    expect(events.some((e) => e.outcome === 'timeout')).toBe(true);
+    expect(events.some((e) => e.outcome === 'skipped')).toBe(true);
+    // Toggle is off -> all text fields strictly null
+    expect(events.every((e) => e.typedText === null && e.suggestionText === null)).toBe(true);
+  });
+});

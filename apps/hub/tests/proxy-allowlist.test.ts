@@ -391,4 +391,18 @@ describe('the proxy refuses without dialing the backend', () => {
       });
     }
   });
+
+  it('proxies PA-246 autocomplete metrics routes as ordinary /h/<hostId>/api/* paths', () => {
+    for (const upstream of [
+      '/api/autocomplete/metrics',
+      '/api/autocomplete/stats?days=7',
+      '/api/autocomplete/events?limit=100',
+    ]) {
+      expect(resolveProxyTarget(`/h/dev01${upstream}`)).toEqual({
+        kind: 'proxy',
+        hostId: 'dev01',
+        upstreamPath: upstream,
+      });
+    }
+  });
 });

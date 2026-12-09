@@ -120,8 +120,10 @@ import { capabilitiesRoutes } from './routes/capabilities.js';
 import { ensureHardwareProbed } from './capabilities/hardware.js';
 import { chatReadRoutes } from './routes/chat-read.js';
 import { promptHistoryRoutes } from './routes/prompt-history.js';
+import { autocompleteMetricsRoutes } from './routes/autocomplete-metrics.js';
 import { PromptHistoryStore } from './prompt-history/store.js';
 import { PromptAutocompleteService } from './prompt-history/autocomplete.js';
+import { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import { AdminService } from './admin/index.js';
 import { GeminiLiveService } from './planner/gemini-live.js';
 import { TelegramBotStore } from './telegram/bots-store.js';
@@ -474,11 +476,16 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // code-server sockets.
   const codeServerSockets = new CodeServerSocketRegistry();
   const promptHistory = new PromptHistoryStore(db);
+  const autocompleteMetrics = new AutocompleteMetricsStore(db);
+  // PA-246: prune expired autocomplete metrics (90d) and events (14d / 20k rows) at boot.
+  let lastAutocompletePruneAt = (options.authClock ?? Date.now)();
+  autocompleteMetrics.prune(lastAutocompletePruneAt);
   const promptAutocomplete = new PromptAutocompleteService({
     db,
     encKey: config.settingsEncKey,
     ...(options.plannerLlmFetch ? { fetchImpl: options.plannerLlmFetch } : {}),
     logger: app.log,
+    metrics: autocompleteMetrics,
   });
   auth.onSessionRevoked((sessionId) => {
     codeServerSockets.closeSession(sessionId);
@@ -502,6 +509,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
           return;
         }
         auth.purgeExpired();
+        // PA-246: periodic retention sweep for autocomplete metrics (90d) and
+        // events (14d / 20k rows), throttled to once per hour.
+        const nowMs = (options.authClock ?? Date.now)();
+        if (nowMs - lastAutocompletePruneAt >= 60 * 60 * 1000) {
+          lastAutocompletePruneAt = nowMs;
+          autocompleteMetrics.prune(nowMs);
+        }
       } catch (err) {
         app.log.warn({ errCode: errorCodeOf(err) }, 'session expiry sweep failed');
       }
@@ -1297,6 +1311,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     codeServerSockets,
     promptHistory,
     promptAutocomplete,
+    autocompleteMetrics,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
   };
@@ -1705,6 +1720,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(sessionRoutes);
   await app.register(chatReadRoutes);
   await app.register(promptHistoryRoutes);
+  await app.register(autocompleteMetricsRoutes);
   await app.register(attachmentRoutes);
   await app.register(agentInstallRoutes);
   await app.register(adminRoutes);

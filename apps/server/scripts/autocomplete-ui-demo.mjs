@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /* global document */
 /**
- * PA-242 + PA-243 + PA-244 acceptance criteria in real Chrome at both desktop (`1440×900`)
- * and phone (`iPhone 13`, `390×844`) viewports against a scratch backend + fake LLM.
+ * PA-242 + PA-243 + PA-244 + PA-245 + PA-246 acceptance criteria in real Chrome
+ * at both desktop (`1440×900`) and phone (`iPhone 13`, `390×844`) viewports
+ * against a scratch backend + fake LLM.
  *
  * Verifies:
  *   1. One-time localStorage migration on first load (oldest first, no duplicates,
@@ -842,6 +843,113 @@ async function main() {
     omniCompletionsProbeCount === probesBeforeExplicit,
     'Explicit Chat selection triggers zero /v1/completions probes',
     `probes=${omniCompletionsProbeCount}`,
+  );
+
+  // ---- PA-246: Autocomplete metrics table, JSONL event log download, opt-in log-text switch, and Clear ----
+  heading('PA-246: Autocomplete metrics table, event log download, log-text toggle & clear');
+  const metricsTable = desktopPage.locator('[data-testid="autocomplete-metrics-table"]');
+  await metricsTable.waitFor({ state: 'visible', timeout: 10_000 });
+  const metricsTableText = (await metricsTable.textContent()) ?? '';
+  const statsApiRes = await apiJson(desktopCtx, 'GET', '/api/autocomplete/stats?days=7');
+  const historyStatsRow = statsApiRes.json?.rows?.find((r) => r.source === 'history');
+  const modelStatsRow = statsApiRes.json?.rows?.find(
+    (r) => r.source === 'model' && r.modelId === acModelId,
+  );
+  check(
+    statsApiRes.status === 200 &&
+      (historyStatsRow?.acceptedPartial ?? 0) >= 1 &&
+      (historyStatsRow?.acceptedFull ?? 0) >= 1 &&
+      historyStatsRow?.contextLevel === 'basic',
+    'Counters recorded after Tab full accept and Ctrl+Right partial accept (context_level=basic)',
+    `history shown=${historyStatsRow?.shown ?? 0}, full=${historyStatsRow?.acceptedFull ?? 0}, partial=${historyStatsRow?.acceptedPartial ?? 0}`,
+  );
+  check(
+    metricsTableText.includes('History') &&
+      metricsTableText.includes('N-gram') &&
+      metricsTableText.includes('Vocabulary') &&
+      metricsTableText.includes('Qwen 2.5 0.5B') &&
+      (modelStatsRow?.requests?.answered ?? 0) >= 1 &&
+      typeof modelStatsRow?.latencyP50Ms === 'number',
+    'Settings -> Providers and Models renders 7-day metrics table per source and model with latency p50/p95',
+    `rows=${statsApiRes.json?.rows?.length ?? 0}, modelLatencyP50=${modelStatsRow?.latencyP50Ms ?? 'null'}ms`,
+  );
+
+  const logTextToggle = desktopPage.locator('[data-testid="autocomplete-log-text-toggle"]');
+  const logTextDisclosure = desktopPage.locator('[data-testid="autocomplete-log-text-disclosure"]');
+  check(
+    !(await logTextToggle.isChecked()) &&
+      ((await logTextDisclosure.textContent()) ?? '').includes('never in server logs'),
+    'autocompleteLogText switch is off by default with disclosure on the card',
+  );
+  await desktopPage.screenshot({ path: path.join(shots, '06e-providers-autocomplete-metrics.png') });
+
+  // Download event log -> verify valid JSONL with null text columns by default
+  const downloadBtn = desktopPage.locator('[data-testid="autocomplete-download-events"]');
+  const [download] = await Promise.all([
+    desktopPage.waitForEvent('download', { timeout: 10_000 }),
+    downloadBtn.click(),
+  ]);
+  const downloadPath = await download.path();
+  const downloadedRaw = downloadPath ? fs.readFileSync(downloadPath, 'utf8') : '';
+  const downloadedEvents = downloadedRaw
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  check(
+    download.suggestedFilename() === 'autocomplete-events.jsonl' &&
+      downloadedEvents.length >= 3 &&
+      downloadedEvents.some((e) => e.outcome === 'accepted_partial') &&
+      downloadedEvents.some((e) => e.outcome === 'accepted_full') &&
+      downloadedEvents.every((e) => e.contextLevel === 'basic') &&
+      downloadedEvents.every((e) => e.typedText === null && e.suggestionText === null),
+    'Download event log produced valid JSONL with null text columns when autocompleteLogText is off',
+    `file=${download.suggestedFilename()}, events=${downloadedEvents.length}`,
+  );
+
+  // Toggle autocompleteLogText on and back off via Settings switch
+  await logTextToggle.click({ force: true });
+  await desktopPage.waitForFunction(
+    () => Boolean(document.querySelector('[data-testid="autocomplete-log-text-toggle"]')?.checked),
+    null,
+    { timeout: 10_000 },
+  );
+  const logTextOnSettings = await apiJson(desktopCtx, 'GET', '/api/planner/settings');
+  await logTextToggle.click({ force: true });
+  await desktopPage.waitForFunction(
+    () => !document.querySelector('[data-testid="autocomplete-log-text-toggle"]')?.checked,
+    null,
+    { timeout: 10_000 },
+  );
+  const logTextOffSettings = await apiJson(desktopCtx, 'GET', '/api/planner/settings');
+  check(
+    logTextOnSettings.json?.autocompleteLogText === true &&
+      logTextOffSettings.json?.autocompleteLogText === false,
+    'autocompleteLogText toggle persists on/off cleanly',
+  );
+
+  // Clear metrics -> empties both metrics table and event log
+  const clearMetricsBtn = desktopPage.locator('[data-testid="autocomplete-clear-metrics"]');
+  await clearMetricsBtn.click();
+  await desktopPage
+    .getByLabel('Clear autocomplete metrics?')
+    .getByRole('button', { name: 'Clear', exact: true })
+    .click();
+  await desktopPage.locator('[data-testid="autocomplete-metrics-empty"]').waitFor({
+    state: 'visible',
+    timeout: 10_000,
+  });
+  const afterClearStats = await apiJson(desktopCtx, 'GET', '/api/autocomplete/stats?days=7');
+  const afterClearEventsRes = await desktopCtx.request.fetch(`${BASE}/api/autocomplete/events`);
+  const afterClearEventsBody = await afterClearEventsRes.text();
+  check(
+    afterClearStats.status === 200 &&
+      afterClearStats.json?.rows?.length === 0 &&
+      afterClearStats.json?.eventCount === 0 &&
+      afterClearEventsRes.status() === 200 &&
+      afterClearEventsBody === '',
+    'Clear metrics emptied both daily counters and the JSONL event log',
+    `rows=${afterClearStats.json?.rows?.length ?? -1}, eventsBytes=${afterClearEventsBody.length}`,
   );
 
   // Restore llama.cpp model and verify deleting the model clears autocompleteModelId cleanly

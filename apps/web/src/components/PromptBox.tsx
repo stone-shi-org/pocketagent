@@ -62,6 +62,7 @@ import {
   type VocabularySources,
 } from '../agent/inline-completion.js';
 import {
+  getCachedAutocompleteLogText,
   getCachedAutocompleteModelId,
   loadAutocompleteModelId,
   MODEL_COMPLETION_DEBOUNCE_MS,
@@ -70,6 +71,10 @@ import {
   subscribeAutocompleteModelChanged,
   type PendingModelCompletion,
 } from '../agent/prompt-autocomplete.js';
+import {
+  AutocompleteImpressionTracker,
+  getAutocompleteMetricsCollector,
+} from '../agent/autocomplete-metrics.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useMediaQuery } from '../hooks/useMediaQuery.js';
 
@@ -1038,6 +1043,30 @@ export function PromptBox({
 
   const [selected, setSelected] = useState(0);
   const coarsePointer = useMediaQuery('(pointer: coarse)');
+  const autocompleteDevice = coarsePointer ? 'phone' : 'desktop';
+
+  // PA-246: per-PromptBox impression tracker wired to the host's async batched collector.
+  const metricsCollector = useMemo(
+    () => getAutocompleteMetricsCollector(hostId, hostApi),
+    [hostApi, hostId],
+  );
+  const impressionTrackerRef = useRef<AutocompleteImpressionTracker | null>(null);
+  const hostIdRef = useRef(hostId);
+  hostIdRef.current = hostId;
+  useEffect(() => {
+    const tracker = new AutocompleteImpressionTracker({
+      collector: metricsCollector,
+      getIncludeText: () => getCachedAutocompleteLogText(hostIdRef.current),
+    });
+    impressionTrackerRef.current = tracker;
+    metricsCollector.registerTracker(tracker);
+    return () => {
+      metricsCollector.unregisterTracker(tracker);
+      if (impressionTrackerRef.current === tracker) {
+        impressionTrackerRef.current = null;
+      }
+    };
+  }, [metricsCollector]);
   // One entry per currently-rendered picker row, so the active one can be
   // scrolled into view on arrow-key navigation — `.slash-picker` scrolls
   // (`max-height` + `overflow-y: auto`) but the browser has no reason to
@@ -1217,6 +1246,8 @@ export function PromptBox({
       scope,
       recentPrompts,
       lastAssistantReply,
+      device: autocompleteDevice,
+      contextLevel: 'basic',
       completePrompt: hostApi.completePrompt,
       onResult: (candidate) => setModelCompletion(candidate),
     });
@@ -1241,9 +1272,20 @@ export function PromptBox({
     completionDismissedForText,
     historyKey,
     lastAssistantReply,
+    autocompleteDevice,
     hostApi,
     autocompleteDebounceMs,
   ]);
+
+  // PA-246: Observe active inline completion transitions (zero network work per keystroke).
+  useEffect(() => {
+    impressionTrackerRef.current?.observe({
+      text,
+      completion: inlineCompletion,
+      device: autocompleteDevice,
+      contextLevel: 'basic',
+    });
+  }, [text, inlineCompletion, autocompleteDevice]);
 
   // Grow with content up to MAX_HEIGHT and keep the ghost mirror layer's
   // height, inner width (accounting for scrollbar), and scrollTop in lockstep.
@@ -1345,6 +1387,7 @@ export function PromptBox({
   }
 
   function recordSentAndClear(sentText: string, contextApplied: boolean): void {
+    impressionTrackerRef.current?.recordSend(sentText);
     if (sentText.trim()) {
       const trimmed = sentText.trim();
       if (historyKey) {
@@ -1640,8 +1683,16 @@ export function PromptBox({
    * reverses an accept in one step, falling back to controlled state update
    * when `execCommand` is unavailable.
    */
-  function insertCompletionChunk(chunk: string, isFullAccept: boolean): void {
+  function insertCompletionChunk(chunk: string, isFullAccept: boolean, isPartial = false): void {
     if (!inlineCompletion || !chunk) return;
+    impressionTrackerRef.current?.recordAccept({
+      completion: inlineCompletion,
+      text,
+      acceptedChunk: chunk,
+      partial: isPartial,
+      device: autocompleteDevice,
+      contextLevel: 'basic',
+    });
     if (isFullAccept) {
       if (inlineCompletion.source === 'suggestion') {
         setSuggestionDismissed(true);
@@ -1832,19 +1883,25 @@ export function PromptBox({
       });
       if (completionAction === 'accept_all' && inlineCompletion) {
         event.preventDefault();
-        insertCompletionChunk(inlineCompletion.remainder, true);
+        insertCompletionChunk(inlineCompletion.remainder, true, false);
         return;
       }
       if (completionAction === 'accept_word' && inlineCompletion) {
         event.preventDefault();
         const word = extractNextWord(inlineCompletion.remainder);
         if (word) {
-          insertCompletionChunk(word, word === inlineCompletion.remainder);
+          insertCompletionChunk(word, word === inlineCompletion.remainder, true);
         }
         return;
       }
       if (completionAction === 'dismiss' && inlineCompletion) {
         event.preventDefault();
+        impressionTrackerRef.current?.recordDismiss({
+          completion: inlineCompletion,
+          text,
+          device: autocompleteDevice,
+          contextLevel: 'basic',
+        });
         setCompletionDismissedForText(text);
         if (inlineCompletion.source === 'suggestion') {
           setSuggestionDismissed(true);

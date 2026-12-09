@@ -1705,6 +1705,11 @@ export const PLANNER_AUTOCOMPLETE_MODEL_LATENCY_MS_KEY = 'planner_autocomplete_m
     changes. */
 export const PLANNER_AUTOCOMPLETE_REQUEST_TYPE_KEY = 'planner_autocomplete_request_type';
 
+/** PA-246: see `PlannerSettingsDto.autocompleteLogText`. Opt-in toggle (off by
+    default) to include `typed_text` and `suggestion_text` in the local SQLite
+    `autocomplete_events` ring buffer for debugging. */
+export const PLANNER_AUTOCOMPLETE_LOG_TEXT_KEY = 'planner_autocomplete_log_text';
+
 /** The global starter chips, as `PlannerStarterPrompt[]` JSON. Absent (or
     unparsable) reads as `DEFAULT_PLANNER_STARTER_PROMPTS`. */
 export const PLANNER_STARTER_PROMPTS_KEY = 'planner_starter_prompts';
@@ -1817,6 +1822,7 @@ export interface PlannerSettingsSnapshot {
   autocompleteModelId: string | null;
   autocompleteModelLatencyMs: number | null;
   autocompleteRequestType: AutocompleteRequestType;
+  autocompleteLogText: boolean;
   starterPrompts: PlannerStarterPrompt[];
 }
 
@@ -1882,6 +1888,7 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
     autocompleteModelId: readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null,
     autocompleteModelLatencyMs: readPlannerAutocompleteModelLatencyMs(db),
     autocompleteRequestType: readPlannerAutocompleteRequestType(db),
+    autocompleteLogText: readPlannerAutocompleteLogText(db),
     starterPrompts:
       parseStarterPrompts(readSetting(db, PLANNER_STARTER_PROMPTS_KEY)) ?? [...DEFAULT_PLANNER_STARTER_PROMPTS],
   };
@@ -1993,6 +2000,16 @@ export function writePlannerAutocompleteRequestType(
   requestType: AutocompleteRequestType,
 ): void {
   writeSetting(db, PLANNER_AUTOCOMPLETE_REQUEST_TYPE_KEY, requestType);
+}
+
+/** PA-246: reads `autocompleteLogText` (off by default). */
+export function readPlannerAutocompleteLogText(db: Db): boolean {
+  return readSetting(db, PLANNER_AUTOCOMPLETE_LOG_TEXT_KEY) === '1';
+}
+
+/** PA-246: persists `autocompleteLogText` without deleting any existing rows. */
+export function writePlannerAutocompleteLogText(db: Db, enabled: boolean): void {
+  writeSetting(db, PLANNER_AUTOCOMPLETE_LOG_TEXT_KEY, enabled ? '1' : '0');
 }
 
 /** PA-244: persists the last measured latency (ms) for the active autocomplete model. */

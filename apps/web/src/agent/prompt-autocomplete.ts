@@ -8,6 +8,11 @@
  * continuation) while the cached setting is `null`.
  */
 
+import type {
+  AutocompleteContextLevel,
+  AutocompleteDevice,
+  PromptCompletionWireMode,
+} from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
 import type { TranscriptItem } from './transcript.js';
@@ -20,6 +25,7 @@ export const WARMUP_COOLDOWN_MS = 30_000;
 export const MAX_LAST_ASSISTANT_REPLY_CHARS = 600;
 
 const modelIdCache = new Map<string, string | null>();
+const logTextCache = new Map<string, boolean>();
 const inFlightLoads = new Map<string, Promise<string | null>>();
 
 type ChangeListener = (hostId: string, modelId: string | null) => void;
@@ -31,6 +37,14 @@ function keyFor(hostId: string): string {
 
 export function getCachedAutocompleteModelId(hostId: string): string | null | undefined {
   return modelIdCache.get(keyFor(hostId));
+}
+
+export function getCachedAutocompleteLogText(hostId: string): boolean {
+  return logTextCache.get(keyFor(hostId)) ?? false;
+}
+
+export function setCachedAutocompleteLogText(hostId: string, enabled: boolean): void {
+  logTextCache.set(keyFor(hostId), Boolean(enabled));
 }
 
 export function setCachedAutocompleteModelId(hostId: string, modelId: string | null): void {
@@ -68,6 +82,7 @@ export async function loadAutocompleteModelId(
     .then((settings) => {
       const id = settings.autocompleteModelId ?? null;
       setCachedAutocompleteModelId(k, id);
+      setCachedAutocompleteLogText(k, Boolean(settings.autocompleteLogText));
       return id;
     })
     .catch(() => null)
@@ -81,6 +96,7 @@ export async function loadAutocompleteModelId(
 
 export function resetAutocompleteModelCache(): void {
   modelIdCache.clear();
+  logTextCache.clear();
   inFlightLoads.clear();
 }
 
@@ -110,6 +126,14 @@ export interface PendingModelCompletion {
   baseText: string;
   /** The suffix returned by `POST /api/complete` for `baseText`. */
   remainder: string;
+  /** PA-246: Server-minted completion request id for event correlation. */
+  requestId?: string | null;
+  /** PA-246: Model row id (`planner_models.id`) that answered. */
+  modelId?: string | null;
+  /** PA-246: Upstream wire mode that answered. */
+  wireMode?: PromptCompletionWireMode | null;
+  /** PA-246: Measured upstream latency in ms. */
+  latencyMs?: number | null;
 }
 
 /**
@@ -227,6 +251,8 @@ export class ModelCompletionController {
     scope: string | null;
     recentPrompts?: readonly string[];
     lastAssistantReply: string | null;
+    device?: AutocompleteDevice;
+    contextLevel?: AutocompleteContextLevel;
     completePrompt: CompletePromptFn;
     onResult: (candidate: PendingModelCompletion) => void;
   }): void {
@@ -254,6 +280,8 @@ export class ModelCompletionController {
               ? { recentPrompts: [...opts.recentPrompts] }
               : {}),
             ...(opts.lastAssistantReply ? { lastAssistantReply: opts.lastAssistantReply } : {}),
+            ...(opts.device !== undefined ? { device: opts.device } : {}),
+            ...(opts.contextLevel !== undefined ? { contextLevel: opts.contextLevel } : {}),
           },
           controller.signal,
         )
@@ -265,7 +293,14 @@ export class ModelCompletionController {
           if (controller.signal.aborted || reqSeq !== this.seq) return;
           const completion = res?.completion ?? '';
           if (!completion) return;
-          const candidate: PendingModelCompletion = { baseText: reqText, remainder: completion };
+          const candidate: PendingModelCompletion = {
+            baseText: reqText,
+            remainder: completion,
+            ...(res.requestId !== undefined ? { requestId: res.requestId } : {}),
+            ...(res.modelId !== undefined ? { modelId: res.modelId } : {}),
+            ...(res.wireMode !== undefined ? { wireMode: res.wireMode } : {}),
+            ...(res.latencyMs !== undefined ? { latencyMs: res.latencyMs } : {}),
+          };
           if (resolveStillContinuingModelSuffix(this.latestText, candidate) === null) {
             return;
           }

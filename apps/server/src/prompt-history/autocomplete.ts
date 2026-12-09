@@ -1,9 +1,14 @@
+import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
+  DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
   isSubscriptionProviderKind,
+  type AutocompleteContextLevel,
   type AutocompleteDetectionReason,
+  type AutocompleteDevice,
   type AutocompleteEffectiveMode,
   type AutocompleteRequestType,
+  type AutocompleteServerOutcome,
   type PromptCompletionResponse,
   type PromptCompletionWireMode,
 } from '@pocketagent/protocol';
@@ -15,6 +20,7 @@ import {
   readPlannerSettings,
   writePlannerAutocompleteModelLatencyMs,
 } from '../planner/store.js';
+import type { AutocompleteMetricsStore } from './metrics-store.js';
 
 const MAX_RECENT_PROMPTS = 5;
 const MAX_RECENT_PROMPT_CHARS = 200;
@@ -238,22 +244,31 @@ function capWordCount(text: string, maxWords: number): string {
   return `${leadingSpace}${tokens.slice(0, maxWords).join(' ')}`;
 }
 
+export interface ExtractedCompletionResult {
+  completion: string;
+  reason: 'answered' | 'empty' | 'filtered';
+}
+
+function countSuggestionWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
 /**
- * Normalizes a raw model continuation and enforces the PA-244 partial-word
- * continuation invariant:
- * - Cuts at first newline and strips control characters.
- * - Keeps ONLY answers that continue `partialWord` (case-insensitively) when
- *   `partialWord` is non-empty, stripping the matched `partialWord` prefix.
- * - Caps output at `MAX_COMPLETION_WORDS` words.
+ * PA-244 / PA-246: Normalizes a raw model continuation, enforces the
+ * partial-word continuation invariant, and distinguishes `empty` (model said
+ * nothing) from `filtered` (non-empty answer discarded by the partial-word
+ * rule) for server-side request metrics.
  */
-export function extractCompletionSuffix(opts: {
+export function extractCompletionSuffixWithReason(opts: {
   typedText: string;
   cutPrompt: string;
   partialWord: string;
   rawAnswer: string;
-}): string {
+}): ExtractedCompletionResult {
   const { typedText, cutPrompt, partialWord, rawAnswer } = opts;
-  if (!rawAnswer) return '';
+  if (!rawAnswer) return { completion: '', reason: 'empty' };
 
   // Stop at the first line break and remove control chars.
   const newlineIdx = rawAnswer.search(/[\r\n]/);
@@ -262,7 +277,7 @@ export function extractCompletionSuffix(opts: {
     '',
   );
 
-  if (!candidate.trim()) return '';
+  if (!candidate.trim()) return { completion: '', reason: 'empty' };
 
   // Strip stray outer quotes that chat-completions models sometimes emit.
   const trimmedOnce = candidate.trim();
@@ -284,25 +299,46 @@ export function extractCompletionSuffix(opts: {
     candidate = candidate.replace(/^[\t ]+/, '');
   }
 
+  if (!candidate.trim()) return { completion: '', reason: 'empty' };
+
   if (partialWord.length > 0) {
     // Only keep answers that genuinely continue the partial word.
     if (!candidate.toLowerCase().startsWith(partialWord.toLowerCase())) {
-      return '';
+      return { completion: '', reason: 'filtered' };
     }
     const suffix = capWordCount(candidate.slice(partialWord.length), MAX_COMPLETION_WORDS);
-    return suffix.trim().length > 0 ? suffix : '';
+    return suffix.trim().length > 0
+      ? { completion: suffix, reason: 'answered' }
+      : { completion: '', reason: 'empty' };
   }
 
   const suffix = capWordCount(candidate, MAX_COMPLETION_WORDS);
-  if (!suffix.trim()) return '';
+  if (!suffix.trim()) return { completion: '', reason: 'empty' };
   if (
     typedText.length > 0 &&
     !/[\t \r\n]$/.test(typedText) &&
     !/^[\t .,;:!?)\]}]/.test(suffix)
   ) {
-    return ` ${suffix}`;
+    return { completion: ` ${suffix}`, reason: 'answered' };
   }
-  return suffix;
+  return { completion: suffix, reason: 'answered' };
+}
+
+/**
+ * Normalizes a raw model continuation and enforces the PA-244 partial-word
+ * continuation invariant:
+ * - Cuts at first newline and strips control characters.
+ * - Keeps ONLY answers that continue `partialWord` (case-insensitively) when
+ *   `partialWord` is non-empty, stripping the matched `partialWord` prefix.
+ * - Caps output at `MAX_COMPLETION_WORDS` words.
+ */
+export function extractCompletionSuffix(opts: {
+  typedText: string;
+  cutPrompt: string;
+  partialWord: string;
+  rawAnswer: string;
+}): string {
+  return extractCompletionSuffixWithReason(opts).completion;
 }
 
 function joinUrl(base: string, suffix: string): string {
@@ -358,6 +394,7 @@ export interface PromptAutocompleteServiceOptions {
   encKey?: Buffer;
   fetchImpl?: typeof fetch;
   logger: FastifyBaseLogger;
+  metrics?: AutocompleteMetricsStore;
   completionTimeoutMs?: number;
   warmupTimeoutMs?: number;
 }
@@ -367,6 +404,8 @@ export interface RunCompletionInput {
   recentPrompts: readonly string[];
   lastAssistantReply?: string | null;
   warmup?: boolean;
+  device?: AutocompleteDevice;
+  contextLevel?: AutocompleteContextLevel;
   signal?: AbortSignal;
 }
 
@@ -894,31 +933,88 @@ export class PromptAutocompleteService {
     const empty: PromptCompletionResponse = { completion: '', latencyMs: null, wireMode: null };
     if (input.signal?.aborted) return empty;
 
+    const isWarmup = input.warmup === true;
+    const typedText = isWarmup ? '' : input.text;
+    const device: AutocompleteDevice = input.device ?? 'desktop';
+    const contextLevel: AutocompleteContextLevel =
+      input.contextLevel ?? DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
+    const requestId = isWarmup ? null : crypto.randomUUID();
+    const requestStartedAt = Date.now();
+
+    const recordMetric = (
+      outcome: AutocompleteServerOutcome,
+      meta: {
+        modelId: string | null;
+        wireMode: PromptCompletionWireMode | null;
+        latencyMs: number | null;
+        suggestionChars?: number;
+        suggestionWords?: number;
+        suggestionText?: string | null;
+      },
+    ): void => {
+      if (isWarmup || !requestId || !this.opts.metrics) return;
+      try {
+        this.opts.metrics.recordServerRequest({
+          requestId,
+          modelId: meta.modelId,
+          wireMode: meta.wireMode,
+          device,
+          contextLevel,
+          outcome,
+          latencyMs: meta.latencyMs,
+          typedPrefixChars: typedText.length,
+          ...(meta.suggestionChars !== undefined ? { suggestionChars: meta.suggestionChars } : {}),
+          ...(meta.suggestionWords !== undefined ? { suggestionWords: meta.suggestionWords } : {}),
+          typedText,
+          ...(meta.suggestionText !== undefined ? { suggestionText: meta.suggestionText } : {}),
+        });
+      } catch {
+        // Metrics failures must never affect completion responses or typing.
+      }
+    };
+
     const settings = readPlannerSettings(this.opts.db);
     const configuredId = settings.autocompleteModelId;
-    if (!configuredId) return empty;
+    if (!configuredId) {
+      if (!isWarmup && typedText.trim().length > 0) {
+        recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
+        return { ...empty, requestId };
+      }
+      return empty;
+    }
 
     const model = readPlannerModelById(this.opts.db, configuredId);
-    if (!model) return empty;
+    if (!model) {
+      if (!isWarmup && typedText.trim().length > 0) {
+        recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
+        return { ...empty, requestId };
+      }
+      return empty;
+    }
     const provider = readPlannerProvider(this.opts.db, model.providerId);
     if (!provider || !provider.baseUrl || isSubscriptionProviderKind(provider.kind)) {
+      if (!isWarmup && typedText.trim().length > 0) {
+        recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
+        return { ...empty, requestId };
+      }
       return empty;
     }
 
     const requestType = settings.autocompleteRequestType;
     const { apiKey, error: secretError } = decryptPlannerProviderSecret(provider, this.opts.encKey);
     if (secretError !== null) {
+      const secretWireMode: PromptCompletionWireMode =
+        requestType === 'chat' ? 'chat-completions' : 'completions';
       this.logFailureBurst({
         providerId: provider.id,
         modelId: model.modelId,
-        wireMode: requestType === 'chat' ? 'chat-completions' : 'completions',
+        wireMode: secretWireMode,
         errorCode: 'secret_unreadable',
       });
-      return empty;
+      recordMetric('error', { modelId: model.id, wireMode: secretWireMode, latencyMs: null });
+      return isWarmup ? empty : { ...empty, requestId, modelId: model.id };
     }
 
-    const isWarmup = input.warmup === true;
-    const typedText = isWarmup ? '' : input.text;
     if (!isWarmup && typedText.trim().length === 0) return empty;
 
     const { cutPrompt, partialWord } = splitTypedPromptAtLastSpace(typedText);
@@ -950,6 +1046,20 @@ export class PromptAutocompleteService {
     const cacheKey = this.wireKey(provider.id, provider.baseUrl, model.modelId);
     const maxTokens = isWarmup ? 1 : MAX_COMPLETION_TOKENS;
 
+    const recordUpstreamFailure = (
+      failedWireMode: PromptCompletionWireMode,
+      errorCode?: string,
+    ): PromptCompletionResponse => {
+      if (input.signal?.aborted) return empty;
+      const isTimeout = timedOut || errorCode === 'timeout';
+      recordMetric(isTimeout ? 'timeout' : 'error', {
+        modelId: model.id,
+        wireMode: failedWireMode,
+        latencyMs: Math.max(0, Date.now() - requestStartedAt),
+      });
+      return isWarmup ? empty : { ...empty, requestId, modelId: model.id };
+    };
+
     try {
       let wireMode: PromptCompletionWireMode;
       let rawText = '';
@@ -978,7 +1088,7 @@ export class PromptAutocompleteService {
               ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
             });
           }
-          return empty;
+          return recordUpstreamFailure('completions', res.errorCode);
         }
         rawText = res.text;
         latencyMs = res.latencyMs;
@@ -1006,7 +1116,7 @@ export class PromptAutocompleteService {
               ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
             });
           }
-          return empty;
+          return recordUpstreamFailure('chat-completions', chatRes.errorCode);
         }
         rawText = chatRes.text;
         latencyMs = chatRes.latencyMs;
@@ -1032,7 +1142,7 @@ export class PromptAutocompleteService {
                 ...(probe.errorCode !== undefined ? { errorCode: probe.errorCode } : {}),
               });
             }
-            return empty;
+            return recordUpstreamFailure('completions', probe.errorCode);
           }
           if (isWarmup && probe.mode === 'completions') {
             this.clearFailureBurst();
@@ -1082,7 +1192,7 @@ export class PromptAutocompleteService {
                     ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
                   });
                 }
-                return empty;
+                return recordUpstreamFailure('chat-completions', chatRes.errorCode);
               }
               rawText = chatRes.text;
               latencyMs = chatRes.latencyMs;
@@ -1116,7 +1226,7 @@ export class PromptAutocompleteService {
                   ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
                 });
               }
-              return empty;
+              return recordUpstreamFailure('chat-completions', chatRes.errorCode);
             }
             rawText = chatRes.text;
             latencyMs = chatRes.latencyMs;
@@ -1128,7 +1238,7 @@ export class PromptAutocompleteService {
               ...(res.status !== undefined ? { status: res.status } : {}),
               ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
             });
-            return empty;
+            return recordUpstreamFailure('completions', res.errorCode);
           }
         } else {
           const chatRes = await this.callChatWithParamFallback({
@@ -1152,7 +1262,7 @@ export class PromptAutocompleteService {
                 ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
               });
             }
-            return empty;
+            return recordUpstreamFailure('chat-completions', chatRes.errorCode);
           }
           rawText = chatRes.text;
           latencyMs = chatRes.latencyMs;
@@ -1165,13 +1275,32 @@ export class PromptAutocompleteService {
         return { completion: '', latencyMs, wireMode };
       }
 
-      const completion = extractCompletionSuffix({
+      const extracted = extractCompletionSuffixWithReason({
         typedText,
         cutPrompt,
         partialWord,
         rawAnswer: rawText,
       });
-      return { completion, latencyMs, wireMode };
+      recordMetric(extracted.reason, {
+        modelId: model.id,
+        wireMode,
+        latencyMs,
+        ...(extracted.reason === 'answered'
+          ? {
+              suggestionChars: extracted.completion.length,
+              suggestionWords: countSuggestionWords(extracted.completion),
+            }
+          : extracted.reason === 'filtered'
+            ? { suggestionText: rawText }
+            : {}),
+      });
+      return {
+        completion: extracted.completion,
+        latencyMs,
+        wireMode,
+        requestId,
+        modelId: model.id,
+      };
     } finally {
       clearTimeout(timer);
       if (input.signal) {
