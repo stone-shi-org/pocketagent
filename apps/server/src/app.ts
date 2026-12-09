@@ -319,6 +319,12 @@ export interface BuildAppOptions {
    */
   plannerAiTitles?: boolean;
   /**
+   * PA-240: follow-up prompt suggestions generated after interactive Pocket
+   * Agent turns. On unless set to false; off in the test harness by default
+   * for the same reason as `plannerAiTitles`.
+   */
+  plannerFollowUpSuggestions?: boolean;
+  /**
    * Where log lines go, instead of the configured transport.
    *
    * Injected in tests for the one thing that cannot be asserted any other way:
@@ -858,6 +864,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // `webhooks`/`cron` cannot — see `attachRunServices` below.
     config,
     aiTitles: options.plannerAiTitles ?? true,
+    followUpSuggestions: options.plannerFollowUpSuggestions ?? true,
     customClaudeProviders,
     workspaces,
     plannerWorkspaces,

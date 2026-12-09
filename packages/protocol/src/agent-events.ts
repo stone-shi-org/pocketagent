@@ -236,6 +236,18 @@ export const TurnCompleteEvent = z.object({
   undone: z.boolean().optional(),
 });
 
+/**
+ * PA-240: Follow-up prompt suggestions generated asynchronously after a Planner
+ * turn completes (`turn_complete`), so suggestion generation never delays turn
+ * settling or blocks the composer. Attached to the matching turn by `turnId`.
+ */
+export const TurnSuggestionsEvent = z.object({
+  kind: z.literal('turn_suggestions'),
+  turnId: z.string(),
+  suggestions: z.array(z.string()),
+});
+export type TurnSuggestionsEvent = z.infer<typeof TurnSuggestionsEvent>;
+
 /** Anything worth surfacing that is not part of the conversation proper. */
 export const NoticeEvent = z.object({
   kind: z.literal('notice'),
@@ -692,6 +704,7 @@ export const AgentEvent = z.discriminatedUnion('kind', [
   PermissionRequestEvent,
   PermissionResolvedEvent,
   TurnCompleteEvent,
+  TurnSuggestionsEvent,
   NoticeEvent,
   RateLimitEvent,
   UserPromptEvent,

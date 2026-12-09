@@ -1037,3 +1037,79 @@ describe('PA-191 note & selection prompt context parsing', () => {
     expect(state.promptSuggestion).toBeNull();
   });
 });
+
+describe('transcript: follow-up suggestions (PA-240)', () => {
+  it('attaches turn_suggestions to the matching turn item by turnId', () => {
+    let state = applyEvents(emptyTranscript(), [
+      { kind: 'user_prompt', id: 'u1', text: 'First' },
+      { kind: 'text', id: 'a1', text: 'Reply 1' },
+      {
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+        isError: false,
+        numTurns: null,
+        durationMs: 100,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+        turnId: 'turn_1',
+      },
+      { kind: 'user_prompt', id: 'u2', text: 'Second' },
+      { kind: 'text', id: 'a2', text: 'Reply 2' },
+      {
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+        isError: false,
+        numTurns: null,
+        durationMs: 120,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+        turnId: 'turn_2',
+      },
+    ]);
+
+    state = applyEvent(state, {
+      kind: 'turn_suggestions',
+      turnId: 'turn_2',
+      suggestions: ['Show an example', 'Compare options'],
+    });
+
+    const turns = state.items.filter((i) => i.type === 'turn');
+    expect(turns).toHaveLength(2);
+    expect(turns[0]!.suggestions).toBeUndefined();
+    expect(turns[1]!.suggestions).toEqual(['Show an example', 'Compare options']);
+  });
+
+  it('ignores turn_suggestions with unknown turnId or empty list and preserves turn_complete.suggestions', () => {
+    let state = applyEvents(emptyTranscript(), [
+      { kind: 'user_prompt', id: 'u1', text: 'Hello' },
+      {
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+        isError: false,
+        numTurns: null,
+        durationMs: 50,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+        turnId: 'turn_1',
+        suggestions: ['Initial chip'],
+      },
+    ]);
+
+    state = applyEvent(state, {
+      kind: 'turn_suggestions',
+      turnId: 'turn_other',
+      suggestions: ['Wrong turn'],
+    });
+    state = applyEvent(state, {
+      kind: 'turn_suggestions',
+      turnId: 'turn_1',
+      suggestions: [],
+    });
+
+    const turns = state.items.filter((i) => i.type === 'turn');
+    expect(turns[0]!.suggestions).toEqual(['Initial chip']);
+  });
+});

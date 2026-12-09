@@ -196,6 +196,13 @@ import { roundTripCostUsd, type PlannerModelPrices } from './cost.js';
 import { budgetContextImages } from './image-budget.js';
 import { isQuotaMessage } from './llm-errors.js';
 import { AI_TITLE_TIMEOUT_MS, buildTitleMessages, sanitizeAiTitle } from './chat-title.js';
+import {
+  FOLLOW_UP_SUGGESTIONS_MAX_TOKENS,
+  FOLLOW_UP_SUGGESTIONS_TIMEOUT_MS,
+  buildFollowUpMessages,
+  extractLastTurnPromptForSuggestions,
+  parseFollowUpSuggestions,
+} from './follow-up-suggestions.js';
 import { deletePinnedItem, isItemPinned, readPinnedItems } from '../chats/pins.js';
 import { deleteChatReadMark, isUnread, markChatRead, readChatReadAt } from '../chats/read-marks.js';
 import {
@@ -566,6 +573,15 @@ export interface PlannerChatServiceOptions {
    * handed an extra request it did not script.
    */
   aiTitles?: boolean;
+  /**
+   * PA-240: generate 2-3 follow-up prompt suggestions after each completed
+   * interactive turn (`scheduleFollowUpSuggestions`). On in the app, off by
+   * default here so tests with a scripted fake LLM are not handed an extra
+   * request they did not script.
+   */
+  followUpSuggestions?: boolean;
+  /** PA-240: override the follow-up suggestion timeout in tests. */
+  followUpSuggestionsTimeoutMs?: number;
   /** Injected in tests so no real network call is ever made. */
   llmFetch?: typeof fetch;
   /** PA-121: injected in tests to shrink the LLM retry delays. */
@@ -1647,6 +1663,7 @@ export class PlannerChatService {
   }
 
   dispose(): void {
+    this.abortFollowUpSuggestions();
     for (const controller of this.turnAbortControllers.values()) {
       controller.abort();
     }
@@ -1792,6 +1809,142 @@ export class PlannerChatService {
   /** PA-165: for tests (and anything else that must not race a title). */
   async settleAiTitles(): Promise<void> {
     while (this.titleJobs.size > 0) await Promise.allSettled([...this.titleJobs]);
+  }
+
+  /** PA-240: follow-up suggestion generations in flight — awaited by `settleFollowUpSuggestions`. */
+  private readonly followUpJobs = new Set<Promise<void>>();
+  private readonly followUpAbortControllers = new Map<string, AbortController>();
+
+  /** PA-240: for tests (and anything else that must not race suggestion generation). */
+  async settleFollowUpSuggestions(): Promise<void> {
+    while (this.followUpJobs.size > 0) await Promise.allSettled([...this.followUpJobs]);
+  }
+
+  private abortFollowUpSuggestions(chatId?: string): void {
+    if (chatId !== undefined) {
+      const controller = this.followUpAbortControllers.get(chatId);
+      if (controller) {
+        controller.abort();
+        this.followUpAbortControllers.delete(chatId);
+      }
+      return;
+    }
+    for (const controller of this.followUpAbortControllers.values()) {
+      controller.abort();
+    }
+    this.followUpAbortControllers.clear();
+  }
+
+  /**
+   * PA-240: generate 2-3 follow-up prompt suggestions asynchronously after a
+   * completed interactive turn settles (`turn_complete`). Never awaited by the
+   * turn and never throws: on failure, timeout, abort, or unusable output, the
+   * completed turn simply has no suggestions.
+   */
+  private scheduleFollowUpSuggestions(
+    chat: PlannerChat,
+    workspacePath: string,
+    turnId: string,
+    chatModelId: string,
+    assistantText: string,
+  ): void {
+    if (!this.opts.followUpSuggestions) return;
+    if (this.shuttingDown || this.terminating) return;
+    if (!assistantText.trim()) return;
+
+    this.abortFollowUpSuggestions(chat.id);
+    const controller = new AbortController();
+    this.followUpAbortControllers.set(chat.id, controller);
+
+    const job = this.generateFollowUpSuggestions(
+      chat.id,
+      workspacePath,
+      turnId,
+      chatModelId,
+      assistantText,
+      controller.signal,
+    )
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        this.opts.logger?.warn(
+          { chatId: chat.id, turnId, error: err instanceof Error ? err.message : String(err) },
+          'planner follow-up suggestion generation failed; skipping chips',
+        );
+      })
+      .finally(() => {
+        if (this.followUpAbortControllers.get(chat.id) === controller) {
+          this.followUpAbortControllers.delete(chat.id);
+        }
+        this.followUpJobs.delete(job);
+      });
+    this.followUpJobs.add(job);
+  }
+
+  private async generateFollowUpSuggestions(
+    chatId: string,
+    workspacePath: string,
+    turnId: string,
+    chatModelId: string,
+    assistantText: string,
+    abortSignal: AbortSignal,
+  ): Promise<void> {
+    if (abortSignal.aborted || this.shuttingDown || this.terminating) return;
+    // Note: `finishTurn` schedules this slightly before `sendMessage`'s `finally`
+    // block calls `endTurn()`, so `this.isBusy(chatId)` can still be true for
+    // `turnId` on the synchronous entry tick. Only bail if a *different* turn
+    // is already active, and re-check `this.isBusy(chatId)` below after the
+    // LLM round trip before persisting.
+    const activeTurnId = this.turnIdByChat.get(chatId);
+    if (activeTurnId && activeTurnId !== turnId) return;
+
+    const events = await this.readEvents(workspacePath, chatId);
+    if (abortSignal.aborted || this.shuttingDown || this.terminating) return;
+    const turnInput = extractLastTurnPromptForSuggestions(events, turnId);
+    if (!turnInput) return;
+
+    const configured = readPlannerSettings(this.opts.db).titleModelId;
+    const configuredRow = configured ? readPlannerModelById(this.opts.db, configured) : null;
+    const ref = configuredRow?.id ?? chatModelId;
+    if (!ref) return;
+    const resolved = resolvePlannerModel(this.opts.db, ref);
+    if (!resolved.modelId || !resolved.provider) return;
+
+    const timeoutMs = this.opts.followUpSuggestionsTimeoutMs ?? FOLLOW_UP_SUGGESTIONS_TIMEOUT_MS;
+    const signal = AbortSignal.any([abortSignal, AbortSignal.timeout(timeoutMs)]);
+    const client = this.clientForProvider(resolved.provider, { retry: false });
+    const messages = buildFollowUpMessages(turnInput.prompt, assistantText, turnInput.notePath);
+
+    let content: string | null = null;
+    for await (const chunk of client.streamComplete(
+      resolved.modelId,
+      messages,
+      undefined,
+      signal,
+      {
+        thinking: false,
+        chatId,
+        maxTokens: FOLLOW_UP_SUGGESTIONS_MAX_TOKENS,
+        forbidToolCalls: true,
+      },
+    )) {
+      if (chunk.type === 'done') content = chunk.content ?? '';
+    }
+
+    const suggestions = parseFollowUpSuggestions(content);
+    if (suggestions.length === 0) return;
+    if (abortSignal.aborted || this.shuttingDown || this.terminating) return;
+    if (this.isBusy(chatId)) return;
+    if (!readPlannerChat(this.opts.db, chatId)) return;
+
+    // Ensure the turn wasn't superseded or cleared while the LLM call ran.
+    const latestEvents = await this.readEvents(workspacePath, chatId);
+    if (!extractLastTurnPromptForSuggestions(latestEvents, turnId)) return;
+
+    await this.persist(workspacePath, chatId, {
+      kind: 'turn_suggestions',
+      turnId,
+      suggestions,
+    });
   }
 
   private async generateAiTitle(
@@ -2567,6 +2720,7 @@ export class PlannerChatService {
       this.subagentSessionsByChat.delete(id);
     }
     this.spawnsThisTurnByChat.delete(id);
+    this.abortFollowUpSuggestions(id);
     const abortController = this.turnAbortControllers.get(id);
     if (abortController) {
       abortController.abort();
@@ -2755,6 +2909,7 @@ export class PlannerChatService {
     // file this is about to delete, recreating a transcript that starts
     // mid-turn. Aborting is what `interrupt` does first, too; nothing is
     // persisted for it here because the history it would land in is going.
+    this.abortFollowUpSuggestions(id);
     const controller = this.turnAbortControllers.get(id);
     if (controller) {
       controller.abort();
@@ -3537,6 +3692,7 @@ export class PlannerChatService {
     }
 
     const abortController = new AbortController();
+    this.abortFollowUpSuggestions(chat.id);
     if (opts.signal) {
       if (opts.signal.aborted) abortController.abort();
       else opts.signal.addEventListener('abort', () => abortController.abort(), { once: true });
@@ -4136,6 +4292,7 @@ export class PlannerChatService {
     this.checkBackInScheduledThisTurn.delete(chat.id);
     const claimedTurnId = this.claimedMailboxTurnByChat.get(chat.id) ?? null;
     this.claimedMailboxTurnByChat.delete(chat.id);
+    const turnOrigin = this.activeTurnOrigins.get(chat.id) ?? null;
     this.activeTurnOrigins.delete(chat.id);
     completePlannerTurnAndCommitMailbox(this.opts.db, chat.id, claimedTurnId);
     // Record outcome for `drainNext` so `ReviewLoopService.onOrchestratorTurnFinished`
@@ -4145,6 +4302,22 @@ export class PlannerChatService {
       isError,
       interrupted: stopReason === 'interrupted',
     });
+    if (
+      this.opts.followUpSuggestions &&
+      !isError &&
+      stopReason !== 'interrupted' &&
+      stopReason !== 'max_tokens' &&
+      !this.shuttingDown &&
+      !this.terminating &&
+      turnOrigin === 'human' &&
+      !chat.parentChatId &&
+      !chat.cronJobId &&
+      turnId &&
+      text.trim().length > 0 &&
+      !this.hasDeliverableQueue(chat.id)
+    ) {
+      this.scheduleFollowUpSuggestions(chat, workspacePath, turnId, modelId, text);
+    }
   }
 
   /**
@@ -5401,6 +5574,7 @@ export class PlannerChatService {
       throw new PlannerChatError('A Pocket Agent turn is running in this chat.', 'busy');
     }
     this.touchLive(chatId);
+    this.abortFollowUpSuggestions(chatId);
     await this.serializeLive(chatId, async () => {
       const workspacePath = this.workspacePathFor(chat);
       const userText = req.userText?.trim();
@@ -6078,7 +6252,15 @@ export class PlannerChatService {
     if (cached) return cached;
 
     const events = await this.history(chatId);
-    const last = events[events.length - 1];
+    // Walk past trailing `turn_suggestions` metadata events appended after `turn_complete`.
+    let last: AgentEvent | undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const candidate = events[i]!;
+      if (candidate.kind !== 'turn_suggestions') {
+        last = candidate;
+        break;
+      }
+    }
     if (!last) return { status: 'running', summary: '(just started, no output yet)' };
     if (last.kind === 'turn_complete') {
       return { status: last.isError ? 'error' : 'done', summary: lastMessageSummary(events) };

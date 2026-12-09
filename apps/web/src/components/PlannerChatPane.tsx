@@ -207,6 +207,9 @@ function eventKey(event: AgentEvent): EventKeyInfo | null {
       ephemeral: false,
     };
   }
+  if (event.kind === 'turn_suggestions') {
+    return { key: `turn_suggestions:${event.turnId}`, ephemeral: false };
+  }
   if (event.kind === 'notice') {
     return { key: `notice:${event.level}:${event.text}`, ephemeral: true };
   }
@@ -2375,6 +2378,7 @@ export function PlannerChatPane({
           <ArtifactHrefContext.Provider value={artifactHref}>
             <Transcript
               state={transcript}
+              busy={isChatBusy}
               starterPrompts={starterPromptsOverride ?? starterPrompts}
               onSelectPrompt={(text) => {
                 const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), PLANNER_SLASH_COMMANDS);

@@ -70,6 +70,7 @@ export function Transcript({
   onOpenChangedFileDiff,
   pinnedNoteKey,
   onPinNotes,
+  busy,
 }: {
   state: TranscriptState;
   /** Messages from the conversation being resumed, shown above this session. */
@@ -97,7 +98,10 @@ export function Transcript({
   pinnedNoteKey?: string | null;
   /** Called when the user clicks "Pin notes" / "Pinned" on an assistant reply. */
   onPinNotes?: (payload: { key: string; markdown: string }) => void;
+  /** Disables interactive turn controls (e.g. follow-up chips) while a send is in flight. */
+  busy?: boolean;
 }): JSX.Element {
+  const effectiveBusy = Boolean(busy || state.busy);
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
@@ -296,7 +300,8 @@ export function Transcript({
             onOpenChangedFileDiff={onOpenChangedFileDiff}
             pinnedNoteKey={pinnedNoteKey}
             onPinNotes={onPinNotes}
-            busy={state.busy}
+            busy={effectiveBusy}
+            isLatestTurn={liveTurns.length === 0 && i === historyTurns.length - 1}
           />
         );
       })}
@@ -329,7 +334,8 @@ export function Transcript({
             onOpenChangedFileDiff={onOpenChangedFileDiff}
             pinnedNoteKey={pinnedNoteKey}
             onPinNotes={onPinNotes}
-            busy={state.busy}
+            busy={effectiveBusy}
+            isLatestTurn={i === liveTurns.length - 1}
           />
         );
       })}
@@ -480,6 +486,7 @@ function TurnPanel({
   pinnedNoteKey,
   onPinNotes,
   busy,
+  isLatestTurn,
 }: {
   turn: TurnNode;
   sticky: boolean;
@@ -499,6 +506,7 @@ function TurnPanel({
   pinnedNoteKey?: string | null;
   onPinNotes?: (payload: { key: string; markdown: string }) => void;
   busy?: boolean;
+  isLatestTurn?: boolean;
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const [isOverflowing, setIsOverflowing] = useState(false);
@@ -635,6 +643,7 @@ function TurnPanel({
             pinnedNoteKey={pinnedNoteKey}
             onPinNotes={onPinNotes}
             busy={busy}
+            isLatestTurn={isLatestTurn}
           />
         ))}
         {/* Replayed disk transcripts omit TurnCompleteEvent; still surface
@@ -663,6 +672,7 @@ function Item({
   pinnedNoteKey,
   onPinNotes,
   busy,
+  isLatestTurn,
 }: {
   item: TranscriptItem;
   onSelectPrompt?: (prompt: string) => void;
@@ -675,6 +685,7 @@ function Item({
   pinnedNoteKey?: string | null;
   onPinNotes?: (payload: { key: string; markdown: string }) => void;
   busy?: boolean;
+  isLatestTurn?: boolean;
 }): JSX.Element | null {
   switch (item.type) {
     case 'text':
@@ -706,6 +717,7 @@ function Item({
           onOpenChangedFileNote={onOpenChangedFileNote}
           onOpenChangedFileDiff={onOpenChangedFileDiff}
           busy={busy}
+          isLatestTurn={isLatestTurn}
         />
       );
     default:
@@ -1139,6 +1151,7 @@ function TurnFooter({
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
   busy,
+  isLatestTurn,
 }: {
   item: Extract<TranscriptItem, { type: 'turn' }>;
   onSelectPrompt?: (prompt: string) => void;
@@ -1149,6 +1162,7 @@ function TurnFooter({
   onOpenChangedFileNote?: (relPath: string) => void;
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
   busy?: boolean;
+  isLatestTurn?: boolean;
 }): JSX.Element {
   const bits: string[] = [];
   if (item.durationMs !== null) bits.push(`${(item.durationMs / 1000).toFixed(1)}s`);
@@ -1172,7 +1186,9 @@ function TurnFooter({
   // (no explicit `timeZone` option) — never the server's.
   if (item.completedAt !== null) bits.push(new Date(item.completedAt).toLocaleTimeString());
 
-  const hasChips = Boolean(item.suggestions && item.suggestions.length > 0 && onSelectPrompt);
+  // Only show follow-up chips on the latest turn so historical turns stay uncluttered
+  // and chips disappear cleanly once a follow-up turn starts.
+  const hasChips = Boolean(isLatestTurn && item.suggestions && item.suggestions.length > 0 && onSelectPrompt);
 
   return (
     <div className="turn-footer-wrap">

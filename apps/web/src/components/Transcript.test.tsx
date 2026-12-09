@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { emptyTranscript, type TurnNode } from '../agent/transcript.js';
 import { Transcript, promptHasHiddenContent, transcriptToMarkdown } from './Transcript.js';
+import { FollowUpChips } from './FollowUpChips.js';
 import { promptHeadlineParts } from '../agent/prompt-headline.js';
 
 describe('transcriptToMarkdown', () => {
@@ -267,5 +268,88 @@ describe('Transcript component', () => {
     expect(html).not.toContain('turn-header pinned docked');
     expect(html).not.toContain('prompt-glass-anchor');
     expect(html).not.toContain('class="prompt-glass"');
+  });
+
+  it('renders FollowUpChips only on the latest completed turn and disables them while busy (PA-240)', async () => {
+    const { applyEvents } = await import('../agent/transcript.js');
+    const singleCompletedState = applyEvents(emptyTranscript(), [
+      { kind: 'user_prompt', id: 'u1', text: 'Summarize the design' },
+      {
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+        isError: false,
+        numTurns: null,
+        durationMs: 250,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+        turnId: 'turn_1',
+      },
+      {
+        kind: 'turn_suggestions',
+        turnId: 'turn_1',
+        suggestions: ['Show an example', 'Turn into a checklist'],
+      },
+    ]);
+
+    const readyHtml = renderToStaticMarkup(
+      <Transcript state={singleCompletedState} onSelectPrompt={() => {}} />,
+    );
+    expect(readyHtml).toContain('aria-label="Follow-up suggestions"');
+    expect(readyHtml).toContain('Show an example');
+    expect(readyHtml).toContain('Turn into a checklist');
+    expect(readyHtml).not.toContain('disabled=""');
+
+    // Busy (e.g. click in flight before user_prompt lands): chips stay rendered but disabled.
+    const busyHtml = renderToStaticMarkup(
+      <Transcript state={singleCompletedState} busy onSelectPrompt={() => {}} />,
+    );
+    expect(busyHtml).toContain('disabled="" class="followup-chip"');
+
+    // Once a follow-up turn starts, historical turn chips clear so only the latest turn shows chips.
+    const followUpStartedState = applyEvents(singleCompletedState, [
+      { kind: 'user_prompt', id: 'u2', text: 'Show an example' },
+    ]);
+    const clearedHtml = renderToStaticMarkup(
+      <Transcript state={followUpStartedState} onSelectPrompt={() => {}} />,
+    );
+    expect(clearedHtml).not.toContain('followup-chips');
+
+    // When the follow-up turn finishes without suggestions, Turn 1's chips stay hidden.
+    const twoCompletedTurnsState = applyEvents(followUpStartedState, [
+      {
+        kind: 'turn_complete',
+        stopReason: 'end_turn',
+        isError: false,
+        numTurns: null,
+        durationMs: 180,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+        turnId: 'turn_2',
+      },
+    ]);
+    const secondDoneHtml = renderToStaticMarkup(
+      <Transcript state={twoCompletedTurnsState} onSelectPrompt={() => {}} />,
+    );
+    expect(secondDoneHtml).not.toContain('followup-chips');
+  });
+
+  it('FollowUpChips renders nothing when empty and invokes onPick on click', () => {
+    expect(renderToStaticMarkup(<FollowUpChips suggestions={[]} onPick={() => {}} />)).toBe('');
+
+    const onPick = vi.fn();
+    const element = FollowUpChips({
+      suggestions: ['Compare tradeoffs', 'Write tests'],
+      onPick,
+      disabled: false,
+    });
+    expect(element).not.toBeNull();
+    const buttons = (element as unknown as { props: { children: Array<{ props: { onClick: () => void } }> } }).props
+      .children;
+    buttons[0]!.props.onClick();
+    buttons[1]!.props.onClick();
+    expect(onPick).toHaveBeenNthCalledWith(1, 'Compare tradeoffs');
+    expect(onPick).toHaveBeenNthCalledWith(2, 'Write tests');
   });
 });

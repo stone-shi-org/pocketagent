@@ -556,6 +556,23 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
         ],
       };
 
+    case 'turn_suggestions': {
+      if (event.suggestions.length === 0) return state;
+      let matchIndex = -1;
+      for (let i = state.items.length - 1; i >= 0; i--) {
+        const item = state.items[i]!;
+        if (item.type === 'turn' && item.turnId === event.turnId) {
+          matchIndex = i;
+          break;
+        }
+      }
+      if (matchIndex === -1) return state;
+      const items = state.items.slice();
+      const target = items[matchIndex] as TurnItem;
+      items[matchIndex] = { ...target, suggestions: event.suggestions };
+      return { ...state, items };
+    }
+
     case 'notice':
       return {
         ...state,

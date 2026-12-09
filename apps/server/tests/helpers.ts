@@ -110,6 +110,7 @@ export async function createTestApp(
   /** PA-165: anything else a test needs to flip on `BuildAppOptions`. */
   extra: {
     plannerAiTitles?: boolean;
+    plannerFollowUpSuggestions?: boolean;
     /** PA-171: fast timings for the remote webhook wait loop. */
     remoteRunTimings?: BuildAppOptions['remoteRunTimings'];
     /**
@@ -176,6 +177,8 @@ export async function createTestApp(
     ...(plannerLlmFetch ? { plannerLlmFetch } : {}),
     // PA-165: off by default, see `BuildAppOptions.plannerAiTitles`.
     plannerAiTitles: extra.plannerAiTitles ?? false,
+    // PA-240: off by default, see `BuildAppOptions.plannerFollowUpSuggestions`.
+    plannerFollowUpSuggestions: extra.plannerFollowUpSuggestions ?? false,
     ...(extra.remoteRunTimings ? { remoteRunTimings: extra.remoteRunTimings } : {}),
     browserOptions: extra.browserOptions ?? { findExecutable: () => null },
     ...(extra.enableDocWorkspaceWatchers !== undefined
