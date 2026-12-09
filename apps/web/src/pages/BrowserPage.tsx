@@ -29,6 +29,7 @@ import {
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { Icon } from '../components/Icon.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useVisualViewportBox } from '../hooks/useVisualViewportBox.js';
 
 /**
  * PA-178: the live view of one shared browser — a project's or a Pocket
@@ -70,29 +71,6 @@ const MAX_DEVICE_SCALE = 2;
 const SUGGEST_DEBOUNCE_MS = 150;
 /** The page reporting a focused field this soon after a tap raises the phone keyboard. */
 const AUTO_KEYBOARD_WINDOW_MS = 2_000;
-
-/** A phone's visible area while its keyboard is up — iOS shrinks only the visual viewport. */
-function useVisualViewportBox(enabled: boolean): { top: number; height: number } | null {
-  const [box, setBox] = useState<{ top: number; height: number } | null>(null);
-  useEffect(() => {
-    const vv = window.visualViewport;
-    if (!enabled || !vv) return;
-    const update = (): void => {
-      // Only when something covers the layout viewport (the keyboard on iOS);
-      // otherwise the page's own CSS height is right and stays untouched.
-      const covered = vv.height < window.innerHeight - 1 || vv.offsetTop > 0;
-      setBox(covered ? { top: Math.round(vv.offsetTop), height: Math.round(vv.height) } : null);
-    };
-    update();
-    vv.addEventListener('resize', update);
-    vv.addEventListener('scroll', update);
-    return () => {
-      vv.removeEventListener('resize', update);
-      vv.removeEventListener('scroll', update);
-    };
-  }, [enabled]);
-  return box;
-}
 
 export function BrowserPage({
   browserId,

@@ -1,5 +1,7 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { KEY_SEQUENCES, ctrlSequence } from './MobileKeyBar.js';
+import { KEY_SEQUENCES, MobileKeyBar, ctrlSequence } from './MobileKeyBar.js';
 
 describe('on-screen key sequences', () => {
   it('emits the same bytes a physical terminal would', () => {
@@ -41,5 +43,23 @@ describe('ctrlSequence', () => {
     expect(ctrlSequence('')).toBeNull();
     expect(ctrlSequence('abc')).toBeNull();
     expect(ctrlSequence('1')).toBeNull();
+  });
+});
+
+describe('MobileKeyBar focus preservation', () => {
+  it('marks every toolbar button non-tabbable so tapping keys on iOS never blurs the terminal textarea', () => {
+    const html = renderToStaticMarkup(
+      createElement(MobileKeyBar, {
+        onSend: () => {},
+        ctrlActive: false,
+        onToggleCtrl: () => {},
+        disabled: false,
+      }),
+    );
+    const buttons = html.match(/<button\b[^>]*>/g) ?? [];
+    expect(buttons.length).toBeGreaterThanOrEqual(10);
+    for (const btn of buttons) {
+      expect(btn).toContain('tabindex="-1"');
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type MouseEvent } from 'react';
 
 /**
  * Sequences the on-screen keys emit. These are exactly the bytes a physical
@@ -35,7 +35,7 @@ export function ctrlSequence(key: string): string | null {
 }
 
 interface Props {
-  onSend: (data: string) => void;
+  onSend: (data: string, opts?: { fromTouch?: boolean }) => void;
   /** True while the Ctrl modifier is latched for the next keypress. */
   ctrlActive: boolean;
   onToggleCtrl: () => void;
@@ -45,17 +45,28 @@ interface Props {
 export function MobileKeyBar({ onSend, ctrlActive, onToggleCtrl, disabled }: Props): JSX.Element {
   const [showMore, setShowMore] = useState(false);
 
+  // On iOS Safari, `pointerdown.preventDefault()` alone does not stop the
+  // follow-up compatibility `mousedown` from shifting focus onto a `<button>`
+  // and blurring xterm's hidden textarea (which bounces the soft keyboard off
+  // and back on). Pairing `tabIndex={-1}` with `onMouseDown` prevention keeps
+  // terminal focus untouched across key taps.
+  const preventFocusSteal = (e: MouseEvent): void => {
+    e.preventDefault();
+  };
+
   const key = (label: string, sequence: string, aria?: string): JSX.Element => (
     <button
       type="button"
       key={label}
+      tabIndex={-1}
       disabled={disabled}
       aria-label={aria ?? label}
+      onMouseDown={preventFocusSteal}
       // pointerDown rather than click: the terminal must not lose focus, and it
       // makes repeated arrow taps feel immediate.
       onPointerDown={(e) => {
         e.preventDefault();
-        onSend(sequence);
+        onSend(sequence, { fromTouch: e.pointerType === 'touch' });
       }}
     >
       {label}
@@ -67,9 +78,11 @@ export function MobileKeyBar({ onSend, ctrlActive, onToggleCtrl, disabled }: Pro
       {key('Esc', KEY_SEQUENCES.escape)}
       <button
         type="button"
+        tabIndex={-1}
         className={ctrlActive ? 'active' : ''}
         disabled={disabled}
         aria-pressed={ctrlActive}
+        onMouseDown={preventFocusSteal}
         onPointerDown={(e) => {
           e.preventDefault();
           onToggleCtrl();
@@ -86,6 +99,8 @@ export function MobileKeyBar({ onSend, ctrlActive, onToggleCtrl, disabled }: Pro
       {key('⏎', KEY_SEQUENCES.enter, 'Enter')}
       <button
         type="button"
+        tabIndex={-1}
+        onMouseDown={preventFocusSteal}
         onPointerDown={(e) => {
           e.preventDefault();
           setShowMore((v) => !v);

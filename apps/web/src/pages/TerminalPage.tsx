@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { SessionInfo, SessionStatus, TerminalHintKind } from '@pocketagent/protocol';
 import { isTerminalStatus } from '@pocketagent/protocol';
 import type { Terminal } from '@xterm/xterm';
@@ -28,6 +28,8 @@ import {
   RecreateShellDialog,
 } from '../components/RecreateShellDialog.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useVisualViewportBox } from '../hooks/useVisualViewportBox.js';
+import { computeCursorScrollTop } from '../terminal/viewport.js';
 
 interface Props {
   sessionId: string;
@@ -35,6 +37,8 @@ interface Props {
   onApiError: (error: unknown) => void;
   /** Navigates to a newly created session — see `reattach` below. */
   onResumed: (sessionId: string) => void;
+  /** False while hidden in an inactive DesktopShell tab so visualViewport listeners stay dormant. */
+  active?: boolean;
 }
 
 const RESIZE_DEBOUNCE_MS = 150;
@@ -56,9 +60,16 @@ function hasStoredTakeOver(info: SessionInfo): boolean {
   return info.adopted && !!info.adoptTargetId && getTakeOverSizePref(info.adoptTargetId);
 }
 
-export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props): JSX.Element {
+export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active = true }: Props): JSX.Element {
   const api = useHostApi();
   const endpoint = useHostEndpoint();
+  const [coarse] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches,
+  );
+  const vvBox = useVisualViewportBox(coarse && active);
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -411,10 +422,14 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
     // resize would undo that and scramble the next full-screen redraw.
     if (adoptedRef.current && !takeOverSizeRef.current) return;
 
+    const wasAtBottom = term.buffer.active.viewportY >= term.buffer.active.baseY - 1;
     try {
       fit.fit();
     } catch {
       return;
+    }
+    if (wasAtBottom) {
+      term.scrollToBottom();
     }
 
     const { cols, rows } = term;
@@ -461,9 +476,15 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
   }, [applyFit]);
 
   // ---- Actions -------------------------------------------------------------
-  const sendRaw = useCallback((data: string) => {
+  const sendRaw = useCallback((data: string, opts?: { fromTouch?: boolean }) => {
+    const term = termRef.current;
+    const wasFocused = Boolean(term?.textarea && document.activeElement === term.textarea);
     connRef.current?.sendInput(data);
-    termRef.current?.focus();
+    // Keep focus on desktop clicks and whenever the terminal already had focus,
+    // but on touch do not force-raise the soft keyboard if the user dismissed it.
+    if (!opts?.fromTouch || wasFocused) {
+      term?.focus();
+    }
   }, []);
 
   const terminate = useCallback(async () => {
@@ -588,10 +609,46 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed }: Props
     if (disclosures.length === 0) setShowDisclosures(false);
   }, [disclosures.length]);
 
+  // When the soft keyboard shrinks the visual viewport on a mirrored (adopted)
+  // tmux pane, we must not resize tmux — instead scroll the fixed-grid host so
+  // the active cursor row stays visible right above the keybar immediately,
+  // before the user even types a character.
+  useLayoutEffect(() => {
+    if (!vvBox || !mirroringAdoptedPane) return;
+    const host = hostRef.current;
+    const term = termRef.current;
+    if (!host || !term) return;
+    const screen = host.querySelector<HTMLElement>('.xterm-screen');
+    const nextScrollTop = computeCursorScrollTop({
+      cursorY: term.buffer.active.cursorY,
+      rows: term.rows,
+      screenHeight: screen?.offsetHeight ?? host.scrollHeight,
+      scrollTop: host.scrollTop,
+      clientHeight: host.clientHeight,
+    });
+    if (nextScrollTop !== null) {
+      host.scrollTop = nextScrollTop;
+    }
+  }, [vvBox, mirroringAdoptedPane]);
+
   const disclosuresDrawerId = `terminal-disclosures-${sessionId}`;
 
   return (
-    <div className="terminal-page">
+    <div
+      className="terminal-page"
+      style={
+        vvBox
+          ? {
+              position: 'fixed',
+              left: 0,
+              right: 0,
+              top: vvBox.top,
+              height: vvBox.height,
+              overflow: 'hidden',
+            }
+          : undefined
+      }
+    >
       <header className="topbar">
         <button type="button" className="round-btn" onClick={onBack} aria-label="Back to sessions">
           <Icon name="chevron-left" size={20} />

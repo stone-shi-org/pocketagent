@@ -90,6 +90,12 @@ export function SessionRoute({
     );
   }
   return (
-    <TerminalPage sessionId={sessionId} onBack={onBack} onApiError={onApiError} onResumed={onResumed} />
+    <TerminalPage
+      sessionId={sessionId}
+      onBack={onBack}
+      onApiError={onApiError}
+      onResumed={onResumed}
+      active={active}
+    />
   );
 }
