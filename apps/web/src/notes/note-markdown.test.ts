@@ -138,4 +138,54 @@ describe('markdownToHtml with Obsidian noteContext (PA-188)', () => {
     ].join('\n');
     expect(extractEmbeddedNotePaths(md, ENTRIES, 'Welcome.md')).toEqual(['Topics/Architecture.md']);
   });
+
+  it('emits 1-based data-source-line attributes only when sourceLineOffset is provided and never inside embeds (PA-256)', () => {
+    const embedded = new Map<string, string>([
+      ['Topics/Architecture.md', '# Embedded Title\n\nEmbedded paragraph.\n'],
+    ]);
+    const body = [
+      '# Main Heading',
+      '',
+      'First paragraph.',
+      '',
+      '- item one',
+      '- item two',
+      '  - nested item',
+      '',
+      '> quoted line',
+      '',
+      '| Col | Val |',
+      '| --- | --- |',
+      '| a | 1 |',
+      '',
+      '```ts',
+      'const x = 1;',
+      '```',
+      '',
+      '![[Architecture]]',
+    ].join('\n');
+
+    // Default (no sourceLineOffset): emits zero data-source-line attributes
+    const withoutOffset = markdownToHtml(body, null, makeCtx({ embeddedNotes: embedded }));
+    expect(withoutOffset).not.toContain('data-source-line=');
+
+    // With sourceLineOffset = 5 (e.g. after 4 lines of frontmatter):
+    const withOffset = markdownToHtml(body, null, {
+      ...makeCtx({ embeddedNotes: embedded }),
+      sourceLineOffset: 5,
+    });
+    expect(withOffset).toContain('<h1 id="main-heading" data-source-line="5">Main Heading</h1>');
+    expect(withOffset).toContain('<p data-source-line="7">First paragraph.</p>');
+    expect(withOffset).toContain('<li data-source-line="9">item one</li>');
+    expect(withOffset).toContain('<li data-source-line="10">item two');
+    expect(withOffset).toContain('<li data-source-line="11">nested item</li>');
+    expect(withOffset).toContain('<blockquote data-source-line="13">');
+    expect(withOffset).toContain('<table data-source-line="15">');
+    expect(withOffset).toContain('<tr data-source-line="17">');
+    expect(withOffset).toContain('<pre data-source-line="19"><code class="language-ts">');
+    // Embedded note content must NOT carry outer data-source-line attributes
+    const embedIdx = withOffset.indexOf('class="note-embed-body"');
+    expect(embedIdx).toBeGreaterThan(-1);
+    expect(withOffset.slice(embedIdx)).not.toContain('data-source-line=');
+  });
 });

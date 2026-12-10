@@ -1,3 +1,4 @@
+import { DEFAULT_HOST_ID } from '../api/host.js';
 import { clampPosition, type ViewportBounds } from './floating-panel.js';
 
 /**
@@ -33,6 +34,13 @@ export const OUTLINE_PANEL_DEFAULT_HEIGHT = 440;
 export const OUTLINE_FLOATING_MARGIN = 16;
 
 const PREF_KEY_PREFIX = 'pocketagent:vault-outline:';
+const LEVEL_PREF_KEY_PREFIX = 'pocketagent:outline-level:';
+
+/** PA-256: Persisted Outline heading-level selector choice (`1..6` or `'all'`). */
+export type OutlineHeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+export type OutlineLevelPref = OutlineHeadingLevel | 'all';
+
+export const DEFAULT_OUTLINE_LEVEL_PREF: OutlineLevelPref = 'all';
 
 export const DEFAULT_OUTLINE_PANEL_PREF: OutlinePanelPref = {
   open: false,
@@ -150,6 +158,47 @@ export function saveOutlinePanelPref(
 ): void {
   try {
     localStorage.setItem(prefKey(hostId, vaultId), serializeOutlinePanelPref(pref));
+  } catch {
+    /* private browsing */
+  }
+}
+
+function levelPrefKey(hostId: string): string {
+  return `${LEVEL_PREF_KEY_PREFIX}${hostId || DEFAULT_HOST_ID}`;
+}
+
+export function parseOutlineLevelPref(raw: string | null | undefined): OutlineLevelPref {
+  if (!raw) return DEFAULT_OUTLINE_LEVEL_PREF;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === 'all') return 'all';
+  if (/^[1-6]$/.test(trimmed)) {
+    return Number(trimmed) as OutlineHeadingLevel;
+  }
+  return DEFAULT_OUTLINE_LEVEL_PREF;
+}
+
+/**
+ * PA-256: Loads the global per-host Outline heading-level selector choice
+ * (`1..6` or `'all'`). Applies across all notes and vaults on the same host.
+ */
+export function loadOutlineLevelPref(hostId: string): OutlineLevelPref {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_OUTLINE_LEVEL_PREF;
+    return parseOutlineLevelPref(localStorage.getItem(levelPrefKey(hostId)));
+  } catch {
+    return DEFAULT_OUTLINE_LEVEL_PREF;
+  }
+}
+
+/**
+ * PA-256: Saves the global per-host Outline heading-level selector choice.
+ * Only updated when the user explicitly selects a level button (`H1`..`H6` / `All`),
+ * never overwritten by fallback display or manual individual heading folds.
+ */
+export function saveOutlineLevelPref(hostId: string, level: OutlineLevelPref): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(levelPrefKey(hostId), String(level));
   } catch {
     /* private browsing */
   }

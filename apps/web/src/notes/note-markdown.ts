@@ -1,4 +1,4 @@
-import { Marked, type TokenizerAndRendererExtension, type Tokens } from 'marked';
+import { Marked, type Token, type TokenizerAndRendererExtension, type Tokens } from 'marked';
 import {
   hasExcalidrawFrontmatter,
   isCanvasPath,
@@ -47,6 +47,62 @@ export interface NoteRenderContext {
   visitedPaths?: ReadonlySet<string>;
   /** Internal nesting depth (capped at MAX_EMBED_DEPTH). */
   depth?: number;
+  /**
+   * PA-256: 1-based line number in the full source document where the rendered
+   * markdown slice begins (e.g. `1` when there is no frontmatter, or the line
+   * after closing `---`). When provided at `depth === 0`, block elements emit
+   * `data-source-line="<line>"` so Read ↔ Edit mode switches map cleanly.
+   */
+  sourceLineOffset?: number;
+}
+
+interface SourceLineTokenMeta {
+  __sourceLine?: number;
+}
+
+function countLineFeeds(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+function sourceLineAttr(token: unknown): string {
+  const ln = (token as SourceLineTokenMeta | null)?.__sourceLine;
+  return typeof ln === 'number' && ln >= 1 ? ` data-source-line="${ln}"` : '';
+}
+
+/**
+ * PA-256: Walks a `marked` block token tree and stamps each block token
+ * (headings, paragraphs, list items, blockquotes, fenced code, tables, hr,
+ * display math) with its 1-based source line number (`__sourceLine`).
+ */
+export function annotateMarkedBlockSourceLines(tokens: readonly Token[], startLine: number): void {
+  let line = Math.max(1, Math.floor(startLine));
+  for (const token of tokens) {
+    const raw = typeof token.raw === 'string' ? token.raw : '';
+    if (token.type !== 'space' && token.type !== 'def') {
+      (token as Token & SourceLineTokenMeta).__sourceLine = line;
+    }
+    if (token.type === 'list') {
+      const listTok = token as Tokens.List;
+      let itemLine = line;
+      for (const item of listTok.items) {
+        (item as Tokens.ListItem & SourceLineTokenMeta).__sourceLine = itemLine;
+        if (Array.isArray(item.tokens) && item.tokens.length > 0) {
+          annotateMarkedBlockSourceLines(item.tokens, itemLine);
+        }
+        itemLine += countLineFeeds(typeof item.raw === 'string' ? item.raw : '');
+      }
+    } else if (token.type === 'blockquote') {
+      const quoteTok = token as Tokens.Blockquote;
+      if (Array.isArray(quoteTok.tokens) && quoteTok.tokens.length > 0) {
+        annotateMarkedBlockSourceLines(quoteTok.tokens, line);
+      }
+    }
+    line += countLineFeeds(raw);
+  }
 }
 
 const MAX_EMBED_DEPTH = 3;
@@ -336,9 +392,10 @@ export function createNoteMarked(
             : embeddedBody;
           const childVisited = new Set(visited);
           childVisited.add(resolved.path);
+          const { sourceLineOffset: _omitSourceLineOffset, ...childBaseCtx } = ctx;
           const childMarked = createNoteMarked(
             {
-              ...ctx,
+              ...childBaseCtx,
               sourcePath: resolved.path,
               visitedPaths: childVisited,
               depth: depth + 1,
@@ -446,18 +503,63 @@ export function createNoteMarked(
     renderer: {
       code(token: Tokens.Code) {
         const lang = (token.lang ?? '').trim().split(/\s+/)[0] ?? '';
+        const lineAttr = sourceLineAttr(token);
         // Preserve raw `<pre><code class="language-mermaid">` for `useMermaidHydration`.
         if (lang.toLowerCase() === 'mermaid') {
-          return false;
+          if (!lineAttr) return false;
+          const normalized = token.text.replace(/\n$/, '') + '\n';
+          return `<pre${lineAttr}><code class="language-mermaid">${escapeHtml(normalized)}</code></pre>\n`;
         }
         const classAttr = lang ? ` class="language-${escapeHtml(lang)}"` : '';
         const highlighted = highlightCodeToHtml(token.text, lang);
-        return `<pre><code${classAttr}>${highlighted}</code></pre>\n`;
+        return `<pre${lineAttr}><code${classAttr}>${highlighted}</code></pre>\n`;
       },
       heading(token: Tokens.Heading) {
         const inner = this.parser.parseInline(token.tokens);
         const slug = headingSlug(token.text);
-        return `<h${token.depth} id="${escapeHtml(slug)}">${inner}</h${token.depth}>\n`;
+        return `<h${token.depth} id="${escapeHtml(slug)}"${sourceLineAttr(token)}>${inner}</h${token.depth}>\n`;
+      },
+      paragraph(token: Tokens.Paragraph) {
+        const lineAttr = sourceLineAttr(token);
+        if (!lineAttr) return false;
+        return `<p${lineAttr}>${this.parser.parseInline(token.tokens)}</p>\n`;
+      },
+      listitem(token: Tokens.ListItem) {
+        const lineAttr = sourceLineAttr(token);
+        if (!lineAttr) return false;
+        return `<li${lineAttr}>${this.parser.parse(token.tokens)}</li>\n`;
+      },
+      blockquote(token: Tokens.Blockquote) {
+        const lineAttr = sourceLineAttr(token);
+        if (!lineAttr) return false;
+        return `<blockquote${lineAttr}>\n${this.parser.parse(token.tokens)}</blockquote>\n`;
+      },
+      hr(token: Tokens.Hr) {
+        const lineAttr = sourceLineAttr(token);
+        if (!lineAttr) return false;
+        return `<hr${lineAttr}>\n`;
+      },
+      table(token: Tokens.Table) {
+        const lineAttr = sourceLineAttr(token);
+        if (!lineAttr) return false;
+        const baseLine = (token as Tokens.Table & SourceLineTokenMeta).__sourceLine;
+        let headerCells = '';
+        for (const cell of token.header) {
+          headerCells += this.tablecell(cell);
+        }
+        const header = this.tablerow({ text: headerCells });
+        let body = '';
+        for (let r = 0; r < token.rows.length; r++) {
+          const row = token.rows[r]!;
+          let rowCells = '';
+          for (const cell of row) {
+            rowCells += this.tablecell(cell);
+          }
+          const rowLineAttr = typeof baseLine === 'number' ? ` data-source-line="${baseLine + 2 + r}"` : '';
+          body += `<tr${rowLineAttr}>\n${rowCells}</tr>\n`;
+        }
+        const bodyHtml = body ? `<tbody>${body}</tbody>` : '';
+        return `<table${lineAttr}>\n<thead>\n${header}</thead>\n${bodyHtml}</table>\n`;
       },
       image(token: Tokens.Image) {
         const artifact = renderArtifactImage(token.href, token.text, resolveArtifact);
@@ -506,4 +608,23 @@ export function createNoteMarked(
   });
 
   return instance;
+}
+
+/**
+ * Renders a note's markdown to HTML using `createNoteMarked`, annotating block
+ * tokens with 1-based `data-source-line` attributes when `ctx.sourceLineOffset`
+ * is specified at top-level (`depth === 0`).
+ */
+export function renderNoteMarkdownToHtml(
+  source: string,
+  ctx: NoteRenderContext,
+  resolveArtifact: ArtifactResolver | null = null,
+): string {
+  const instance = createNoteMarked(ctx, resolveArtifact);
+  if (typeof ctx.sourceLineOffset === 'number' && (ctx.depth ?? 0) === 0) {
+    const tokens = instance.lexer(source);
+    annotateMarkedBlockSourceLines(tokens, ctx.sourceLineOffset);
+    return instance.parser(tokens);
+  }
+  return instance.parse(source, { async: false });
 }

@@ -377,7 +377,11 @@ export function createMathExtensions(): TokenizerAndRendererExtension[] {
     },
     renderer(token) {
       const { tex } = token as MathBlockToken;
-      const rendered = renderMathBlockHtml(tex);
+      const sourceLine = (token as { __sourceLine?: number }).__sourceLine;
+      let rendered = renderMathBlockHtml(tex);
+      if (typeof sourceLine === 'number' && sourceLine >= 1) {
+        rendered = rendered.replace(/^<div\b/, `<div data-source-line="${sourceLine}"`);
+      }
       return activeMathSlotCollector ? activeMathSlotCollector.register(rendered, true) : rendered;
     },
   };

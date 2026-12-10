@@ -3,13 +3,17 @@ import {
   clampOutlineHeight,
   clampOutlinePrefPosition,
   clampOutlineWidth,
+  DEFAULT_OUTLINE_LEVEL_PREF,
   DEFAULT_OUTLINE_PANEL_PREF,
+  loadOutlineLevelPref,
   loadOutlinePanelPref,
   OUTLINE_PANEL_DEFAULT_WIDTH,
   OUTLINE_PANEL_MAX_WIDTH,
   OUTLINE_PANEL_MIN_HEIGHT,
   OUTLINE_PANEL_MIN_WIDTH,
+  parseOutlineLevelPref,
   parseOutlinePanelPref,
+  saveOutlineLevelPref,
   saveOutlinePanelPref,
 } from './outline-panel-pref.js';
 
@@ -94,5 +98,29 @@ describe('outline-panel-pref (PA-204)', () => {
     expect(parseOutlinePanelPref('{not-json')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
     expect(parseOutlinePanelPref('[]')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
     expect(parseOutlinePanelPref(null)).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
+  });
+
+  it('persists global Outline heading-level preference per host and falls back safely on invalid values (PA-256)', () => {
+    expect(loadOutlineLevelPref('local')).toBe(DEFAULT_OUTLINE_LEVEL_PREF);
+
+    saveOutlineLevelPref('local', 2);
+    expect(loadOutlineLevelPref('local')).toBe(2);
+    // Isolated per host
+    expect(loadOutlineLevelPref('mac01')).toBe('all');
+
+    saveOutlineLevelPref('mac01', 3);
+    expect(loadOutlineLevelPref('local')).toBe(2);
+    expect(loadOutlineLevelPref('mac01')).toBe(3);
+
+    saveOutlineLevelPref('local', 'all');
+    expect(loadOutlineLevelPref('local')).toBe('all');
+
+    expect(parseOutlineLevelPref('1')).toBe(1);
+    expect(parseOutlineLevelPref('6')).toBe(6);
+    expect(parseOutlineLevelPref('all')).toBe('all');
+    expect(parseOutlineLevelPref('0')).toBe('all');
+    expect(parseOutlineLevelPref('7')).toBe('all');
+    expect(parseOutlineLevelPref('invalid')).toBe('all');
+    expect(parseOutlineLevelPref(null)).toBe('all');
   });
 });

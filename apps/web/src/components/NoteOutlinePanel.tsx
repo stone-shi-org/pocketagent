@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DRAG_CLICK_THRESHOLD, moveFromDrag } from '../notes/floating-panel.js';
 import {
+  collapseOutlineForPref,
   collapseOutlineToLevel,
   getOutlineLevels,
   isOutlineHeadingVisible,
@@ -9,8 +10,11 @@ import {
 } from '../notes/outline.js';
 import {
   clampOutlinePrefPosition,
+  DEFAULT_OUTLINE_LEVEL_PREF,
   OUTLINE_FLOATING_MARGIN,
   type OutlineDockMode,
+  type OutlineHeadingLevel,
+  type OutlineLevelPref,
   type OutlinePanelPref,
 } from '../notes/outline-panel-pref.js';
 import { Icon } from './Icon.js';
@@ -21,11 +25,14 @@ export interface NoteOutlinePanelProps {
   activeHeadingId: string | null;
   noteKey: string;
   pref: OutlinePanelPref;
+  /** PA-256: Global per-host saved heading-level selector choice (`1..6` or `'all'`). */
+  levelPref?: OutlineLevelPref;
   /** When docked inside a tabbed right-side dock, omit the redundant top title row. */
   inTabbedDock?: boolean;
   /** Right inset (px) when floating so default position avoids overlapping a right-side dock. */
   rightInset?: number;
   onSelectHeading: (heading: OutlineHeading) => void;
+  onChangeLevelPref?: (level: OutlineLevelPref) => void;
   onChangeMode?: (mode: OutlineDockMode) => void;
   onChangeCollapsed?: (collapsed: boolean) => void;
   onMoveFloating?: (x: number, y: number) => void;
@@ -78,40 +85,67 @@ export function NoteOutlinePanel({
   activeHeadingId,
   noteKey,
   pref,
+  levelPref = DEFAULT_OUTLINE_LEVEL_PREF,
   inTabbedDock = false,
   rightInset = 0,
   onSelectHeading,
+  onChangeLevelPref,
   onChangeMode,
   onChangeCollapsed,
   onMoveFloating,
   onClose,
 }: NoteOutlinePanelProps): JSX.Element {
-  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() =>
+    collapseOutlineForPref(headings, levelPref),
+  );
   const [isDragging, setIsDragging] = useState(false);
   const [topInset, setTopInset] = useState<number>(() => notesHeaderTopInset());
   const floatingRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
   const dragRafRef = useRef<number | null>(null);
+  const appliedStateRef = useRef<{
+    noteKey: string;
+    levelPref: OutlineLevelPref;
+    hadHeadings: boolean;
+  }>({
+    noteKey,
+    levelPref,
+    hadHeadings: headings.length > 0,
+  });
 
-  // Reset per-heading collapsed state when switching notes so a fresh note opens expanded.
+  // Apply the saved heading-level selector when switching notes, changing the
+  // saved level, or once initial headings arrive for a newly loaded note.
+  // Never overwrites the saved preference on fallback or manual per-heading folds.
   useEffect(() => {
-    setCollapsedIds(new Set());
-  }, [noteKey]);
-
-  // Prune stale collapsed IDs when headings change live while typing.
-  useEffect(() => {
-    setCollapsedIds((prev) => {
-      if (prev.size === 0) return prev;
+    const prev = appliedStateRef.current;
+    const noteChanged = prev.noteKey !== noteKey;
+    const prefChanged = prev.levelPref !== levelPref;
+    const initialHeadingsArrived = !prev.hadHeadings && headings.length > 0;
+    if (noteChanged || prefChanged || initialHeadingsArrived) {
+      appliedStateRef.current = {
+        noteKey,
+        levelPref,
+        hadHeadings: headings.length > 0,
+      };
+      setCollapsedIds(collapseOutlineForPref(headings, levelPref));
+      return;
+    }
+    if (headings.length === 0 && prev.hadHeadings) {
+      appliedStateRef.current = { noteKey, levelPref, hadHeadings: false };
+    }
+    // Prune stale collapsed IDs when headings change live while typing.
+    setCollapsedIds((cur) => {
+      if (cur.size === 0) return cur;
       const valid = new Set(headings.map((h) => h.id));
       let changed = false;
       const next = new Set<string>();
-      for (const id of prev) {
+      for (const id of cur) {
         if (valid.has(id)) next.add(id);
         else changed = true;
       }
-      return changed ? next : prev;
+      return changed ? next : cur;
     });
-  }, [headings]);
+  }, [noteKey, levelPref, headings]);
 
   // Keep floating panel inside viewport on window resize.
   useEffect(() => {
@@ -204,10 +238,11 @@ export function NoteOutlinePanel({
   }, []);
 
   const applyCollapseLevel = useCallback(
-    (maxLevel: number) => {
-      setCollapsedIds(collapseOutlineToLevel(headings, maxLevel));
+    (level: OutlineLevelPref) => {
+      setCollapsedIds(level === 'all' ? new Set() : collapseOutlineToLevel(headings, level));
+      onChangeLevelPref?.(level);
     },
-    [headings],
+    [headings, onChangeLevelPref],
   );
 
   const startFloatingDrag = useCallback(
@@ -321,7 +356,7 @@ export function NoteOutlinePanel({
               type="button"
               className={`notes-outline-level-btn${isActive ? ' active' : ''}`}
               aria-pressed={isActive}
-              onClick={() => applyCollapseLevel(lvl)}
+              onClick={() => applyCollapseLevel(lvl as OutlineHeadingLevel)}
               title={`Show headings up to H${lvl}`}
             >
               H{lvl}
@@ -332,7 +367,7 @@ export function NoteOutlinePanel({
           type="button"
           className={`notes-outline-level-btn${allExpanded ? ' active' : ''}`}
           aria-pressed={allExpanded}
-          onClick={() => setCollapsedIds(new Set())}
+          onClick={() => applyCollapseLevel('all')}
           title="Expand all headings"
         >
           All

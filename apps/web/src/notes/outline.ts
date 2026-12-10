@@ -1,3 +1,4 @@
+import type { OutlineHeadingLevel, OutlineLevelPref } from './outline-panel-pref.js';
 import { headingSlug } from './wikilink-resolver.js';
 
 /**
@@ -330,6 +331,46 @@ export function collapseOutlineToLevel(
     }
   }
   return next;
+}
+
+/**
+ * PA-256: Resolves the effective display collapse level for `headings` given a
+ * saved preference (`'all'` or `1..6`) without mutating the saved choice.
+ *
+ * - `'all'` always resolves to `'all'`.
+ * - If the note contains at least one heading at `savedLevel`, resolves to `savedLevel`.
+ * - Otherwise picks the nearest shallower heading level present in the note
+ *   (largest level `< savedLevel`), or `'all'` when no shallower heading exists.
+ */
+export function resolveEffectiveOutlineLevel(
+  headings: readonly OutlineHeading[],
+  savedLevel: OutlineLevelPref,
+): OutlineLevelPref {
+  if (savedLevel === 'all' || headings.length === 0) return 'all';
+  const levels = getOutlineLevels(headings);
+  let nearestShallower: number | null = null;
+  for (const lvl of levels) {
+    if (lvl === savedLevel) return savedLevel;
+    if (lvl < savedLevel) {
+      nearestShallower = lvl;
+    } else {
+      break;
+    }
+  }
+  return nearestShallower === null ? 'all' : (nearestShallower as OutlineHeadingLevel);
+}
+
+/**
+ * PA-256: Computes the initial collapsed heading IDs for a note from the user's
+ * persisted Outline heading-level preference.
+ */
+export function collapseOutlineForPref(
+  headings: readonly OutlineHeading[],
+  savedLevel: OutlineLevelPref,
+): Set<string> {
+  const effective = resolveEffectiveOutlineLevel(headings, savedLevel);
+  if (effective === 'all') return new Set();
+  return collapseOutlineToLevel(headings, effective);
 }
 
 /**

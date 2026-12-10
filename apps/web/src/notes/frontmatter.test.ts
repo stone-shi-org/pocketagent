@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseFrontmatter } from './frontmatter.js';
+import { frontmatterBodyStartLine, parseFrontmatter } from './frontmatter.js';
 
 describe('parseFrontmatter (PA-188)', () => {
   it('parses scalars, booleans, numbers, flow lists, and block lists', () => {
@@ -52,5 +52,12 @@ describe('parseFrontmatter (PA-188)', () => {
     const parsed = parseFrontmatter(src);
     expect(parsed.properties).toEqual([{ key: 'status', value: { kind: 'string', value: 'draft' } }]);
     expect(parsed.body).toBe('Body');
+  });
+
+  it('computes exact 1-based frontmatterBodyStartLine for no frontmatter, empty, LF, and BOM+CRLF', () => {
+    expect(frontmatterBodyStartLine('# No frontmatter\nBody')).toBe(1);
+    expect(frontmatterBodyStartLine('---\n---\nHello')).toBe(3);
+    expect(frontmatterBodyStartLine('---\ntitle: Demo\n---\n\n# Heading')).toBe(4);
+    expect(frontmatterBodyStartLine('\uFEFF---\r\nstatus: draft\r\n---\r\nBody')).toBe(4);
   });
 });

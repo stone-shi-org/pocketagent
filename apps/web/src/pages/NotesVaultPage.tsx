@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CALENDAR_VIRTUAL_PATH,
   chatDotState,
@@ -70,8 +70,23 @@ import {
   loadVaultChatPanelOpen,
   saveVaultChatPanelOpen,
 } from '../notes/chat-panel-pref.js';
-import { preserveCodeMirrorCursorPosition, preserveCursorPosition } from '../notes/cursor.js';
-import { parseFrontmatter, type FrontmatterProperty } from '../notes/frontmatter.js';
+import {
+  anchorToTextareaScrollTop,
+  computeReadScrollTopForAnchor,
+  countSourceLines,
+  findTopVisibleRenderedBlock,
+  findVisibleLineRange,
+  preserveCodeMirrorCursorPosition,
+  preserveCursorPosition,
+  resolveReadToEditCursor,
+  textareaScrollTopToAnchor,
+  type ModeRestoreTarget,
+  type ModeScrollAnchor,
+  type RenderedBlockAnchor,
+  type SavedEditPosition,
+  type TextareaScrollMetrics,
+} from '../notes/cursor.js';
+import { frontmatterBodyStartLine, parseFrontmatter, type FrontmatterProperty } from '../notes/frontmatter.js';
 import {
   classifyVaultEvent,
   reconcileDeferredEventsAfterSave,
@@ -119,9 +134,12 @@ import {
   type OutlineHeading,
 } from '../notes/outline.js';
 import {
+  loadOutlineLevelPref,
   loadOutlinePanelPref,
+  saveOutlineLevelPref,
   saveOutlinePanelPref,
   type OutlineDockMode,
+  type OutlineLevelPref,
   type OutlinePanelPref,
 } from '../notes/outline-panel-pref.js';
 import {
@@ -278,6 +296,52 @@ function findReadModeHeadingElement(
   return bySlug[0] ?? all[headingIndex] ?? null;
 }
 
+function collectReadModeBlockAnchors(
+  article: HTMLElement,
+  container: HTMLElement,
+  coordinateMode: 'viewport' | 'content',
+): RenderedBlockAnchor[] {
+  const containerRect = container.getBoundingClientRect();
+  const scrollOffset = coordinateMode === 'content' ? container.scrollTop : 0;
+  const els = article.querySelectorAll<HTMLElement>('[data-source-line]');
+  const out: RenderedBlockAnchor[] = [];
+  for (const el of els) {
+    if (el.closest('.note-embed-body')) continue;
+    if (el.getAttribute('data-mermaid-hydrated') === '1') continue;
+    const line = Number(el.getAttribute('data-source-line'));
+    if (!Number.isInteger(line) || line < 1) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    out.push({
+      line,
+      top: rect.top - containerRect.top + scrollOffset,
+      bottom: rect.bottom - containerRect.top + scrollOffset,
+    });
+  }
+  return out;
+}
+
+function measureTextareaScrollMetrics(ta: HTMLTextAreaElement): TextareaScrollMetrics {
+  const cs = getComputedStyle(ta);
+  const fontSize = parseFloat(cs.fontSize) || 14;
+  const lineHeightPx = parseFloat(cs.lineHeight) || fontSize * 1.6;
+  const paddingTopPx = parseFloat(cs.paddingTop) || 0;
+  const paddingBottomPx = parseFloat(cs.paddingBottom) || 0;
+  const paddingLeftPx = parseFloat(cs.paddingLeft) || 0;
+  const paddingRightPx = parseFloat(cs.paddingRight) || 0;
+  const contentWidthPx = Math.max(1, ta.clientWidth - paddingLeftPx - paddingRightPx);
+  return {
+    scrollTop: ta.scrollTop,
+    scrollHeight: ta.scrollHeight,
+    clientHeight: ta.clientHeight,
+    contentWidthPx,
+    lineHeightPx,
+    charWidthPx: fontSize * 0.6,
+    paddingTopPx,
+    paddingBottomPx,
+  };
+}
+
 /**
  * PA-188 (Notes 1): Full Obsidian-style Notes vault page — file tree, extended
  * Read mode (frontmatter properties, wikilinks, embeds, #tags, create-note
@@ -425,8 +489,16 @@ export function NotesVaultPage({
   const [outlinePref, setOutlinePrefState] = useState<OutlinePanelPref>(() =>
     loadOutlinePanelPref(endpoint.id, vaultId),
   );
+  // PA-256: Global per-host Outline heading-level selector preference (`1..6` or `'all'`).
+  const [outlineLevelPref, setOutlineLevelPrefState] = useState<OutlineLevelPref>(() =>
+    loadOutlineLevelPref(endpoint.id),
+  );
   const [rightDockTab, setRightDockTab] = useState<NotesRightDockTab>('outline');
-  const [outlineHeadings, setOutlineHeadings] = useState<OutlineHeading[]>([]);
+  const [outlineState, setOutlineState] = useState<{ path: string; headings: OutlineHeading[] }>({
+    path: '',
+    headings: [],
+  });
+  const outlineHeadings = outlineState.headings;
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
   const outlineHeadingsRef = useRef<OutlineHeading[]>([]);
   outlineHeadingsRef.current = outlineHeadings;
@@ -444,9 +516,21 @@ export function NotesVaultPage({
     [endpoint.id, vaultId],
   );
 
+  const handleChangeOutlineLevelPref = useCallback(
+    (level: OutlineLevelPref) => {
+      setOutlineLevelPrefState(level);
+      saveOutlineLevelPref(endpoint.id, level);
+    },
+    [endpoint.id],
+  );
+
   useEffect(() => {
     setOutlinePrefState(loadOutlinePanelPref(endpoint.id, vaultId));
   }, [endpoint.id, vaultId]);
+
+  useEffect(() => {
+    setOutlineLevelPrefState(loadOutlineLevelPref(endpoint.id));
+  }, [endpoint.id]);
   const [lastRenameUndo, setLastRenameUndo] = useState<{
     changeId: string;
     fromPath: string;
@@ -510,6 +594,13 @@ export function NotesVaultPage({
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const cmEditorRef = useRef<CodeMirrorNoteEditorHandle | null>(null);
+
+  // PA-256: Preserve scroll & cursor/selection position across Read ↔ Live ↔ Source switches.
+  const modeRestoreSeqRef = useRef(0);
+  const [pendingModeRestore, setPendingModeRestore] = useState<ModeRestoreTarget | null>(null);
+  const lastEditPositionRef = useRef<SavedEditPosition | null>(null);
+  const lastAppliedReadScrollTopRef = useRef<number | null>(null);
+  const appliedNonCmRestoreSeqRef = useRef<number | null>(null);
 
   draftRef.current = draft;
   activeTagRef.current = activeTag;
@@ -939,6 +1030,9 @@ export function NotesVaultPage({
       setCompareDiskContent(null);
       setDeletedNotice(null);
       setCustomViewBypass(false);
+      lastEditPositionRef.current = null;
+      lastAppliedReadScrollTopRef.current = null;
+      setPendingModeRestore(null);
       activePathRef.current = targetPath;
 
       if (defaultNoteViewRegistry.matchVirtualView(targetPath)) {
@@ -1941,6 +2035,8 @@ export function NotesVaultPage({
   // Scroll to heading after navigating via `[[note#heading]]`
   useEffect(() => {
     if (!pendingHeading || loadingNote || !doc) return;
+    setPendingModeRestore(null);
+    lastAppliedReadScrollTopRef.current = null;
     if (mode === 'read') {
       const container = articleRef.current;
       if (!container) return;
@@ -2303,6 +2399,136 @@ export function NotesVaultPage({
     return true;
   }, [handleCloseNoteTab]);
 
+  const handleSelectMode = useCallback(
+    async (nextMode: NoteViewMode, opts?: { fromKeyboard?: boolean }): Promise<void> => {
+      const activeDocPath = activePathRef.current;
+      const currentMode = modeRef.current;
+      if (!activeDocPath || !doc || nextMode === currentMode) return;
+
+      const fromKeyboard = opts?.fromKeyboard === true;
+
+      if (nextMode === 'read') {
+        cancelDebounce();
+        if (draftRef.current !== savedContentRef.current) {
+          const ok = await runSave();
+          if (!ok) return; // Stay in edit mode when conflict banner is showing
+          if (activePathRef.current !== activeDocPath || modeRef.current === 'read') return;
+        }
+
+        let anchor: ModeScrollAnchor | null = null;
+        if (isDesktopRef.current && cmEditorRef.current) {
+          const snap = cmEditorRef.current.getViewportSnapshot();
+          if (snap) {
+            anchor = snap.anchor;
+            lastEditPositionRef.current = {
+              notePath: activeDocPath,
+              content: draftRef.current,
+              selection: { anchor: snap.selection.anchor, head: snap.selection.head },
+              coordinateSpace: 'codemirror',
+            };
+          }
+        } else if (editorTextareaRef.current) {
+          const ta = editorTextareaRef.current;
+          const metrics = measureTextareaScrollMetrics(ta);
+          anchor = textareaScrollTopToAnchor(ta.value, metrics);
+          const selAnchor = ta.selectionDirection === 'backward' ? ta.selectionEnd : ta.selectionStart;
+          const selHead = ta.selectionDirection === 'backward' ? ta.selectionStart : ta.selectionEnd;
+          lastEditPositionRef.current = {
+            notePath: activeDocPath,
+            content: draftRef.current,
+            selection: { anchor: selAnchor, head: selHead },
+            coordinateSpace: 'textarea',
+          };
+        }
+
+        if (anchor) {
+          setPendingModeRestore({
+            seq: ++modeRestoreSeqRef.current,
+            notePath: activeDocPath,
+            anchor,
+          });
+        } else {
+          setPendingModeRestore(null);
+        }
+        setMode('read');
+        return;
+      }
+
+      if (currentMode !== 'read') {
+        if (isDesktopRef.current && cmEditorRef.current) {
+          const snap = cmEditorRef.current.getViewportSnapshot();
+          if (snap) {
+            setPendingModeRestore({
+              seq: ++modeRestoreSeqRef.current,
+              notePath: activeDocPath,
+              anchor: snap.anchor,
+              preserveExistingSelection: true,
+              restoreFocus: snap.hasFocus || fromKeyboard,
+            });
+          }
+        }
+        lastEditModeRef.current = nextMode;
+        setMode(nextMode);
+        return;
+      }
+
+      const container = readerScrollRef.current;
+      const article = articleRef.current;
+      if (container && article) {
+        const content = draftRef.current;
+        const totalLines = countSourceLines(content);
+        const blocks = collectReadModeBlockAnchors(article, container, 'viewport');
+        const atTop = container.scrollTop <= 1;
+        const found = findTopVisibleRenderedBlock(blocks, { totalLines });
+        const anchor: ModeScrollAnchor = atTop
+          ? { line: found?.line ?? 1, offsetPx: found?.offsetPx ?? 0, atTop: true }
+          : (found ?? { line: 1, offsetPx: 0, atTop: true });
+        const visibleLineRange = findVisibleLineRange(blocks, container.clientHeight, totalLines);
+        const savedEdit =
+          lastEditPositionRef.current && lastEditPositionRef.current.notePath === activeDocPath
+            ? lastEditPositionRef.current
+            : null;
+        const readScrolledAway =
+          lastAppliedReadScrollTopRef.current === null ||
+          Math.abs(container.scrollTop - lastAppliedReadScrollTopRef.current) > 32;
+        const targetCoordinateSpace = isDesktopRef.current ? 'codemirror' : 'textarea';
+        const selection = resolveReadToEditCursor({
+          content,
+          anchor,
+          savedEdit,
+          readScrolledAway,
+          visibleLineRange,
+          targetCoordinateSpace,
+          frontmatterBodyLine: frontmatterBodyStartLine(content),
+        });
+        setPendingModeRestore({
+          seq: ++modeRestoreSeqRef.current,
+          notePath: activeDocPath,
+          anchor,
+          selection,
+          restoreFocus: fromKeyboard,
+        });
+      } else {
+        setPendingModeRestore(null);
+      }
+      lastEditModeRef.current = nextMode;
+      setMode(nextMode);
+    },
+    [doc, cancelDebounce, runSave],
+  );
+
+  const handleToggleMode = useCallback(
+    async (opts?: { fromKeyboard?: boolean }): Promise<void> => {
+      if (!doc) return;
+      if (modeRef.current !== 'read') {
+        await handleSelectMode('read', opts);
+      } else {
+        await handleSelectMode(lastEditModeRef.current, opts);
+      }
+    },
+    [doc, handleSelectMode],
+  );
+
   useEffect(() => {
     if (!active) return;
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -2369,14 +2595,7 @@ export function NotesVaultPage({
         setChatPanelOpen((v) => !v);
       } else if (keyLower === 'e' && doc) {
         e.preventDefault();
-        if (mode !== 'read') {
-          cancelDebounce();
-          void runSave().then((ok) => {
-            if (ok) setMode('read');
-          });
-        } else {
-          setMode(lastEditModeRef.current);
-        }
+        void handleToggleMode({ fromKeyboard: true });
       } else if (keyLower === 's' && doc && mode !== 'read') {
         e.preventDefault();
         cancelDebounce();
@@ -2397,6 +2616,7 @@ export function NotesVaultPage({
     handleHistoryStep,
     handleCloseActiveNoteTab,
     handleCycleNoteTab,
+    handleToggleMode,
   ]);
 
   const handleChatPromptSent = useCallback(() => {
@@ -2442,30 +2662,6 @@ export function NotesVaultPage({
       debounceTimerRef.current = null;
       void runSave();
     }, AUTOSAVE_DEBOUNCE_MS);
-  };
-
-  const handleSelectMode = async (nextMode: NoteViewMode): Promise<void> => {
-    if (!doc || nextMode === mode) return;
-    if (nextMode === 'read') {
-      cancelDebounce();
-      if (draftRef.current !== savedContentRef.current) {
-        const ok = await runSave();
-        if (!ok) return; // Stay in edit mode when conflict banner is showing
-      }
-      setMode('read');
-      return;
-    }
-    lastEditModeRef.current = nextMode;
-    setMode(nextMode);
-  };
-
-  const handleToggleMode = async (): Promise<void> => {
-    if (!doc) return;
-    if (mode !== 'read') {
-      await handleSelectMode('read');
-    } else {
-      await handleSelectMode(lastEditModeRef.current);
-    }
   };
 
   const scrollToHeadingInActiveNote = (heading: string): void => {
@@ -3537,6 +3733,7 @@ export function NotesVaultPage({
   }, [indexNotes]);
 
   const parsedFrontmatter = useMemo(() => parseFrontmatter(markdownSource), [markdownSource]);
+  const bodyStartLine = useMemo(() => frontmatterBodyStartLine(markdownSource), [markdownSource]);
 
   const matchedNoteView = useMemo(() => {
     if (!doc) return null;
@@ -3544,7 +3741,7 @@ export function NotesVaultPage({
   }, [doc, parsedFrontmatter]);
 
   const renderNoteMarkdownHtml = useCallback(
-    (markdown: string) => {
+    (markdown: string, sourceLineOffset?: number) => {
       if (!doc) return '';
       return renderMarkdown(markdown, null, {
         entries,
@@ -3552,6 +3749,7 @@ export function NotesVaultPage({
         resolveDownloadUrl: (relPath, inline) => api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
         embeddedNotes,
         aliasesByPath,
+        ...(sourceLineOffset !== undefined ? { sourceLineOffset } : {}),
       });
     },
     [doc, entries, api, vaultId, embeddedNotes, aliasesByPath],
@@ -3559,8 +3757,8 @@ export function NotesVaultPage({
 
   const renderedHtml = useMemo(() => {
     if (!doc || mode !== 'read') return '';
-    return renderNoteMarkdownHtml(parsedFrontmatter.body);
-  }, [doc, mode, parsedFrontmatter.body, renderNoteMarkdownHtml]);
+    return renderNoteMarkdownHtml(parsedFrontmatter.body, bodyStartLine);
+  }, [doc, mode, parsedFrontmatter.body, bodyStartLine, renderNoteMarkdownHtml]);
 
   useEffect(() => {
     if (mode !== 'read') return;
@@ -3575,24 +3773,151 @@ export function NotesVaultPage({
     resolveDownloadUrl: resolveVaultDownloadUrl,
   });
 
+  // PA-256: Restore Read-mode scroll position after switching from Live, Source, or Phone Edit.
+  useLayoutEffect(() => {
+    if (mode !== 'read' || !doc || loadingNote) return;
+    if (!pendingModeRestore || pendingModeRestore.notePath !== doc.path) return;
+    if (appliedNonCmRestoreSeqRef.current === pendingModeRestore.seq) return;
+    const container = readerScrollRef.current;
+    const article = articleRef.current;
+    if (!container || !article) return;
+
+    const restore = pendingModeRestore;
+    appliedNonCmRestoreSeqRef.current = restore.seq;
+    const totalLines = countSourceLines(draftRef.current);
+
+    const applyReadScroll = (): void => {
+      const blocks = collectReadModeBlockAnchors(article, container, 'content');
+      const targetTop = computeReadScrollTopForAnchor(blocks, restore.anchor, {
+        viewportHeight: container.clientHeight,
+        scrollHeight: container.scrollHeight,
+        totalLines,
+      });
+      container.scrollTop = targetTop;
+      lastAppliedReadScrollTopRef.current = container.scrollTop;
+    };
+
+    applyReadScroll();
+
+    let aborted = false;
+    let rafId: number | null = null;
+    const cleanup = (): void => {
+      container.removeEventListener('wheel', abort);
+      container.removeEventListener('touchstart', abort);
+      container.removeEventListener('pointerdown', abort);
+    };
+    const abort = (): void => {
+      aborted = true;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      cleanup();
+      setPendingModeRestore((prev) => (prev?.seq === restore.seq ? null : prev));
+    };
+    container.addEventListener('wheel', abort, { passive: true });
+    container.addEventListener('touchstart', abort, { passive: true });
+    container.addEventListener('pointerdown', abort, { passive: true });
+    // Refine once after `enhanceCodeBlocks` and Mermaid/Excalidraw hydration settle.
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      cleanup();
+      if (!aborted && modeRef.current === 'read' && activePathRef.current === restore.notePath) {
+        applyReadScroll();
+      }
+      setPendingModeRestore((prev) => (prev?.seq === restore.seq ? null : prev));
+    });
+
+    return () => {
+      aborted = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      cleanup();
+    };
+  }, [mode, doc?.path, loadingNote, renderedHtml, pendingModeRestore]);
+
+  // PA-256: Restore Phone `<textarea>` selection and scroll after switching Read → Edit.
+  useLayoutEffect(() => {
+    if (mode === 'read' || isDesktop || !doc || loadingNote) return;
+    if (!pendingModeRestore || pendingModeRestore.notePath !== doc.path) return;
+    if (appliedNonCmRestoreSeqRef.current === pendingModeRestore.seq) return;
+    const ta = editorTextareaRef.current;
+    if (!ta) return;
+
+    const restore = pendingModeRestore;
+    appliedNonCmRestoreSeqRef.current = restore.seq;
+
+    const applyTextareaPosition = (applySelection: boolean): void => {
+      if (applySelection && restore.selection) {
+        const start = Math.min(restore.selection.anchor, restore.selection.head);
+        const end = Math.max(restore.selection.anchor, restore.selection.head);
+        const dir: 'forward' | 'backward' | 'none' =
+          restore.selection.anchor > restore.selection.head ? 'backward' : 'forward';
+        ta.setSelectionRange(start, end, dir);
+      }
+      const metrics = measureTextareaScrollMetrics(ta);
+      ta.scrollTop = anchorToTextareaScrollTop(ta.value, restore.anchor, metrics);
+    };
+
+    applyTextareaPosition(true);
+    if (restore.restoreFocus && document.activeElement !== ta) {
+      ta.focus({ preventScroll: true });
+      applyTextareaPosition(false);
+    }
+
+    let aborted = false;
+    let rafId: number | null = null;
+    const cleanup = (): void => {
+      ta.removeEventListener('wheel', abort);
+      ta.removeEventListener('touchstart', abort);
+      ta.removeEventListener('pointerdown', abort);
+    };
+    const abort = (): void => {
+      aborted = true;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      cleanup();
+      setPendingModeRestore((prev) => (prev?.seq === restore.seq ? null : prev));
+    };
+    ta.addEventListener('wheel', abort, { passive: true });
+    ta.addEventListener('touchstart', abort, { passive: true });
+    ta.addEventListener('pointerdown', abort, { passive: true });
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      cleanup();
+      if (!aborted && modeRef.current !== 'read' && activePathRef.current === restore.notePath) {
+        applyTextareaPosition(false);
+      }
+      setPendingModeRestore((prev) => (prev?.seq === restore.seq ? null : prev));
+    });
+
+    return () => {
+      aborted = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      cleanup();
+    };
+  }, [mode, isDesktop, doc?.path, loadingNote, pendingModeRestore]);
+
   // PA-204: Extract outline headings immediately when opening/switching notes, and debounce live while typing.
   useEffect(() => {
     if (!doc) {
       lastOutlineDocPathRef.current = null;
-      setOutlineHeadings([]);
+      setOutlineState({ path: '', headings: [] });
       setActiveHeadingId(null);
       return;
     }
     if (lastOutlineDocPathRef.current !== doc.path) {
       lastOutlineDocPathRef.current = doc.path;
       const next = extractOutlineHeadings(draft);
-      setOutlineHeadings(next);
+      setOutlineState({ path: doc.path, headings: next });
       setActiveHeadingId(next[0]?.id ?? null);
       return;
     }
+    const currentPath = doc.path;
     const timer = setTimeout(() => {
       const next = extractOutlineHeadings(draft);
-      setOutlineHeadings(next);
+      setOutlineState({ path: currentPath, headings: next });
       setActiveHeadingId((prev) => {
         if (prev && next.some((h) => h.id === prev)) return prev;
         return next[0]?.id ?? null;
@@ -3677,8 +4002,7 @@ export function NotesVaultPage({
     const ta = editorTextareaRef.current;
     const headings = outlineHeadingsRef.current;
     if (!ta || headings.length === 0) return;
-    const lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 22;
-    const topLine = Math.max(1, Math.floor(ta.scrollTop / lineHeight) + 1);
+    const topLine = textareaScrollTopToAnchor(ta.value, measureTextareaScrollMetrics(ta)).line;
     const idx = findActiveHeadingIndexByLine(headings, topLine);
     if (idx >= 0 && headings[idx]) {
       setActiveHeadingId(headings[idx]!.id);
@@ -3698,6 +4022,7 @@ export function NotesVaultPage({
       if (!container || !article) return;
       const targetEl = findReadModeHeadingElement(article, heading, Math.max(0, idx));
       if (!targetEl) return;
+      lastAppliedReadScrollTopRef.current = null;
       const containerRect = container.getBoundingClientRect();
       const targetRect = targetEl.getBoundingClientRect();
       const targetTop = Math.max(0, container.scrollTop + (targetRect.top - containerRect.top) - 16);
@@ -4746,6 +5071,7 @@ export function NotesVaultPage({
                         vaultId={vaultId}
                         path={doc.path}
                         markdownBody={parsedFrontmatter.body}
+                        bodyStartLine={bodyStartLine}
                         renderedFullHtml={renderedHtml}
                         renderMarkdownHtml={renderNoteMarkdownHtml}
                         vaultConfig={vaultConfig}
@@ -4799,7 +5125,7 @@ export function NotesVaultPage({
                           return next;
                         });
                       }}
-                      onToggleReadMode={() => void handleToggleMode()}
+                      onToggleReadMode={() => void handleToggleMode({ fromKeyboard: true })}
                       onSaveNow={() => {
                         cancelDebounce();
                         void runSave();
@@ -4812,6 +5138,10 @@ export function NotesVaultPage({
                       onPrevNoteTab={() => handleCycleNoteTab(-1)}
                       onNextNoteTab={() => handleCycleNoteTab(1)}
                       onScrollTopLineChange={handleCmScrollTopLineChange}
+                      restoreTarget={pendingModeRestore}
+                      onRestoreApplied={(seq) =>
+                        setPendingModeRestore((prev) => (prev?.seq === seq ? null : prev))
+                      }
                     />
                   </Suspense>
                 </div>
@@ -4903,12 +5233,14 @@ export function NotesVaultPage({
             renderOutline={(inTabbedDock) => (
               <NoteOutlinePanel
                 variant="docked"
-                headings={outlineHeadings}
+                headings={outlineState.headings}
                 activeHeadingId={activeHeadingId}
-                noteKey={doc?.path ?? ''}
+                noteKey={outlineState.path}
                 pref={outlinePref}
+                levelPref={outlineLevelPref}
                 inTabbedDock={inTabbedDock}
                 onSelectHeading={handleSelectOutlineHeading}
+                onChangeLevelPref={handleChangeOutlineLevelPref}
                 onChangeMode={handleChangeOutlineMode}
                 onClose={() => updateOutlinePref((prev) => ({ ...prev, open: false }))}
               />
@@ -5249,12 +5581,14 @@ export function NotesVaultPage({
       {showDesktopFloatingOutline && doc && (
         <NoteOutlinePanel
           variant="floating"
-          headings={outlineHeadings}
+          headings={outlineState.headings}
           activeHeadingId={activeHeadingId}
-          noteKey={doc.path}
+          noteKey={outlineState.path}
           pref={outlinePref}
+          levelPref={outlineLevelPref}
           rightInset={rightDockWidth}
           onSelectHeading={handleSelectOutlineHeading}
+          onChangeLevelPref={handleChangeOutlineLevelPref}
           onChangeMode={handleChangeOutlineMode}
           onChangeCollapsed={handleChangeOutlineCollapsed}
           onMoveFloating={handleMoveFloatingOutline}
@@ -5265,11 +5599,13 @@ export function NotesVaultPage({
       {!isDesktop && doc && outlinePref.open && (
         <NoteOutlinePanel
           variant="sheet"
-          headings={outlineHeadings}
+          headings={outlineState.headings}
           activeHeadingId={activeHeadingId}
-          noteKey={doc.path}
+          noteKey={outlineState.path}
           pref={outlinePref}
+          levelPref={outlineLevelPref}
           onSelectHeading={handleSelectOutlineHeading}
+          onChangeLevelPref={handleChangeOutlineLevelPref}
           onClose={() => updateOutlinePref((prev) => ({ ...prev, open: false }))}
         />
       )}

@@ -12,7 +12,7 @@ import {
   hydrateMathSlots,
   withMathSlotCollector,
 } from './math.js';
-import { createNoteMarked, type NoteRenderContext } from '../notes/note-markdown.js';
+import { renderNoteMarkdownToHtml, type NoteRenderContext } from '../notes/note-markdown.js';
 
 export type { NoteRenderContext } from '../notes/note-markdown.js';
 
@@ -106,7 +106,7 @@ export function markdownToHtml(
   resolveSessionImage: SessionImageResolver | null = null,
 ): string {
   if (noteContext) {
-    return createNoteMarked(noteContext, resolveArtifact).parse(source, { async: false });
+    return renderNoteMarkdownToHtml(source, noteContext, resolveArtifact);
   }
   return markedFor(resolveArtifact, resolveSessionImage).parse(source, { async: false });
 }
@@ -144,6 +144,7 @@ export function renderMarkdown(
       'data-note-tag',
       'data-embed-path',
       'data-math-slot',
+      'data-source-line',
     ],
     FORBID_TAGS: ['style', 'form', 'input', 'button'],
     FORBID_ATTR: ['style', 'onerror', 'onload'],

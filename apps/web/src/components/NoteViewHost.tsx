@@ -210,6 +210,8 @@ export interface RegisteredBlockViewHostProps {
   source: string;
   rawFence: string;
   startLine: number;
+  /** Optional 1-based line number in the full note (including frontmatter) for mode-switch sync. */
+  sourceLine?: number;
   vaultConfig: VaultConfigResponse | null;
   entries?: readonly DocFileEntry[];
   fallbackMarkdownHtml: string;
@@ -225,6 +227,7 @@ export function RegisteredBlockViewHost({
   source,
   rawFence,
   startLine,
+  sourceLine,
   vaultConfig,
   entries,
   fallbackMarkdownHtml,
@@ -262,6 +265,7 @@ export function RegisteredBlockViewHost({
       className="notes-block-view-host"
       data-block-view-id={registration.id}
       data-block-language={language}
+      data-source-line={sourceLine ?? startLine}
     >
       {registration.formatVersion && stamp ? (
         <FormatCompatibilityGate
@@ -288,8 +292,10 @@ export interface NoteReadContentProps {
   vaultId: string;
   path: string;
   markdownBody: string;
+  /** 1-based line number in the full note where `markdownBody` begins (1 without frontmatter). */
+  bodyStartLine?: number;
   renderedFullHtml: string;
-  renderMarkdownHtml: (markdown: string) => string;
+  renderMarkdownHtml: (markdown: string, sourceLineOffset?: number) => string;
   vaultConfig: VaultConfigResponse | null;
   entries?: readonly DocFileEntry[];
   articleRef?: RefObject<HTMLElement> | MutableRefObject<HTMLElement | null>;
@@ -313,6 +319,7 @@ export function NoteReadContent({
   vaultId,
   path,
   markdownBody,
+  bodyStartLine = 1,
   renderedFullHtml,
   renderMarkdownHtml,
   vaultConfig,
@@ -357,7 +364,9 @@ export function NoteReadContent({
           <div
             key={`md-${idx}`}
             className="notes-reader-segment"
-            dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(seg.source) }}
+            dangerouslySetInnerHTML={{
+              __html: renderMarkdownHtml(seg.source, bodyStartLine + seg.startLine - 1),
+            }}
           />
         ) : (
           <RegisteredBlockViewHost
@@ -370,9 +379,10 @@ export function NoteReadContent({
             source={seg.source}
             rawFence={seg.rawFence}
             startLine={seg.startLine}
+            sourceLine={bodyStartLine + seg.startLine - 1}
             vaultConfig={vaultConfig}
             entries={entries}
-            fallbackMarkdownHtml={renderMarkdownHtml(seg.rawFence)}
+            fallbackMarkdownHtml={renderMarkdownHtml(seg.rawFence, bodyStartLine + seg.startLine - 1)}
             onNavigateNote={onNavigateNote}
           />
         ),

@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  collapseOutlineForPref,
   collapseOutlineToLevel,
   extractOutlineHeadings,
   findActiveHeadingIndexByLine,
   findActiveHeadingIndexByOffsets,
   getOutlineLevels,
   isOutlineHeadingVisible,
+  resolveEffectiveOutlineLevel,
   resolveVisibleActiveHeadingId,
   stripHeadingMarkdown,
 } from './outline.js';
@@ -189,5 +191,45 @@ describe('outline scroll-tracking helpers (PA-204)', () => {
     expect(findActiveHeadingIndexByLine(headings, 3)).toBe(0);
     expect(findActiveHeadingIndexByLine(headings, 4)).toBe(1);
     expect(findActiveHeadingIndexByLine(headings, 10)).toBe(2);
+  });
+});
+
+describe('resolveEffectiveOutlineLevel & collapseOutlineForPref (PA-256)', () => {
+  it('applies exact level when present, nearest shallower when absent, and all when none shallower', () => {
+    const full = extractOutlineHeadings('# A\n## B\n### C\n#### D\n');
+    expect(resolveEffectiveOutlineLevel(full, 'all')).toBe('all');
+    expect(resolveEffectiveOutlineLevel(full, 2)).toBe(2);
+    const collapsedH2 = collapseOutlineForPref(full, 2);
+    expect(full.filter((_, i) => isOutlineHeadingVisible(full, i, collapsedH2)).map((h) => h.id)).toEqual([
+      'a',
+      'b',
+    ]);
+
+    // Missing H2 in an H1 + H3 note falls back to nearest shallower (H1), hiding H3
+    const h1AndH3 = extractOutlineHeadings('# Chapter 1\n### Detail 1\n# Chapter 2\n');
+    expect(resolveEffectiveOutlineLevel(h1AndH3, 2)).toBe(1);
+    const collapsedFallback = collapseOutlineForPref(h1AndH3, 2);
+    expect(h1AndH3.filter((_, i) => isOutlineHeadingVisible(h1AndH3, i, collapsedFallback)).map((h) => h.id)).toEqual([
+      'chapter-1',
+      'chapter-2',
+    ]);
+
+    // Missing H3 in an H1 + H2 + H4 note falls back to nearest shallower (H2), hiding H4
+    const h1H2H4 = extractOutlineHeadings('# Top\n## Mid\n#### Deep\n');
+    expect(resolveEffectiveOutlineLevel(h1H2H4, 3)).toBe(2);
+    expect(collapseOutlineForPref(h1H2H4, 3).has('mid')).toBe(true);
+
+    // Missing H3 in an H1 + H2-only note falls back to H2, keeping both H1 and H2 expanded
+    const h1H2Only = extractOutlineHeadings('# Top\n## Mid A\n## Mid B\n');
+    expect(resolveEffectiveOutlineLevel(h1H2Only, 3)).toBe(2);
+    expect(collapseOutlineForPref(h1H2Only, 3).size).toBe(0);
+
+    // Saved H1 on an H2 + H3 note (no shallower heading) falls back to 'all'
+    const h2AndH3 = extractOutlineHeadings('## Section\n### Sub\n');
+    expect(resolveEffectiveOutlineLevel(h2AndH3, 1)).toBe('all');
+    expect(collapseOutlineForPref(h2AndH3, 1).size).toBe(0);
+
+    // Empty heading list resolves safely to 'all'
+    expect(resolveEffectiveOutlineLevel([], 2)).toBe('all');
   });
 });

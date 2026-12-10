@@ -140,7 +140,7 @@ export interface BlockViewRegistration {
 }
 
 export type MarkdownBodySegment =
-  | { kind: 'markdown'; source: string }
+  | { kind: 'markdown'; source: string; startLine: number }
   | {
       kind: 'block';
       language: string;
@@ -345,15 +345,23 @@ export class NoteViewRegistry {
     const lines = markdownBody.split(/\r?\n/);
     const segments: MarkdownBodySegment[] = [];
     let mdBuffer: string[] = [];
+    let mdStartLine = 1;
     let matchedAny = false;
 
     const flushMarkdown = (): void => {
       if (mdBuffer.length === 0) return;
       const joined = mdBuffer.join('\n');
       if (joined.trim().length > 0) {
-        segments.push({ kind: 'markdown', source: joined });
+        segments.push({ kind: 'markdown', source: joined, startLine: mdStartLine });
       }
       mdBuffer = [];
+    };
+
+    const pushMarkdownLine = (text: string, lineIndex: number): void => {
+      if (mdBuffer.length === 0) {
+        mdStartLine = lineIndex + 1;
+      }
+      mdBuffer.push(text);
     };
 
     let i = 0;
@@ -361,7 +369,7 @@ export class NoteViewRegistry {
       const line = lines[i]!;
       const openMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)(.*)$/.exec(line);
       if (!openMatch) {
-        mdBuffer.push(line);
+        pushMarkdownLine(line, i);
         i++;
         continue;
       }
@@ -373,7 +381,7 @@ export class NoteViewRegistry {
       const restInfo = openMatch[3] ?? '';
       // Backtick info strings cannot contain backticks per CommonMark.
       if (fenceChar === '`' && restInfo.includes('`')) {
-        mdBuffer.push(line);
+        pushMarkdownLine(line, i);
         i++;
         continue;
       }
@@ -415,7 +423,7 @@ export class NoteViewRegistry {
       // Non-registered fenced block: keep untouched inside markdown buffer.
       const endIdx = closed ? j : lines.length - 1;
       for (let k = i; k <= endIdx; k++) {
-        mdBuffer.push(lines[k]!);
+        pushMarkdownLine(lines[k]!, k);
       }
       i = endIdx + 1;
     }

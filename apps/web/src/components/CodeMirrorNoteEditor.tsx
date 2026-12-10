@@ -2,6 +2,7 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -38,6 +39,7 @@ import {
   type LivePreviewContext,
 } from '../notes/cm-live-preview.js';
 import { obsidianShortcutsExtension } from '../notes/cm-shortcuts.js';
+import type { ModeRestoreTarget, ModeScrollAnchor } from '../notes/cursor.js';
 import { extractTextareaSelection } from '../notes/note-context.js';
 import { headingSlug, isImagePath } from '../notes/wikilink-resolver.js';
 
@@ -49,8 +51,16 @@ import { headingSlug, isImagePath } from '../notes/wikilink-resolver.js';
  * clients keep the Notes 1 plain `<textarea>` and never download CodeMirror.
  */
 
+export interface CodeMirrorViewportSnapshot {
+  selection: { anchor: number; head: number; start: number; end: number };
+  anchor: ModeScrollAnchor;
+  scrollTop: number;
+  hasFocus: boolean;
+}
+
 export interface CodeMirrorNoteEditorHandle {
   getSelection: () => { start: number; end: number };
+  getViewportSnapshot: () => CodeMirrorViewportSnapshot | null;
   getScrollTop: () => number;
   getTopVisibleLine: () => number;
   hasFocus: () => boolean;
@@ -95,6 +105,9 @@ export interface CodeMirrorNoteEditorProps {
   onPrevNoteTab?: () => boolean;
   onNextNoteTab?: () => boolean;
   onScrollTopLineChange?: (lineNumber: number) => void;
+  /** PA-256: One-shot scroll/cursor restore instruction across Read ↔ Live ↔ Source switches. */
+  restoreTarget?: ModeRestoreTarget | null;
+  onRestoreApplied?: (seq: number) => void;
 }
 
 const remoteUpdateAnnotation = Annotation.define<boolean>();
@@ -160,6 +173,9 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const lineSepCompartmentRef = useRef(new Compartment());
     const lastContentRef = useRef<string>(props.content);
     const mountedNotePathRef = useRef<string | null>(null);
+    const lastAppliedModeRef = useRef<'live' | 'source'>(props.mode);
+    const lastAppliedRestoreSeqRef = useRef<number | null>(null);
+    const cancelRestoreRefineRef = useRef<(() => void) | null>(null);
     const lastTopLineRef = useRef<number>(1);
     const scrollRafRef = useRef<number | null>(null);
     const [uploadingCount, setUploadingCount] = useState(0);
@@ -175,6 +191,137 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         return view.state.doc.lineAt(block.from).number;
       } catch {
         return 1;
+      }
+    };
+
+    const readViewportSnapshot = (view: EditorView): CodeMirrorViewportSnapshot => {
+      const scrollTop = view.scrollDOM.scrollTop;
+      const main = view.state.selection.main;
+      const selection = {
+        anchor: main.anchor,
+        head: main.head,
+        start: main.from,
+        end: main.to,
+      };
+      const padTop = view.documentPadding.top;
+      if (scrollTop <= 1) {
+        return {
+          selection,
+          anchor: { line: 1, offsetPx: Math.round(padTop), atTop: true },
+          scrollTop,
+          hasFocus: view.hasFocus,
+        };
+      }
+      try {
+        const docTop = Math.max(0, scrollTop - padTop);
+        let block = view.lineBlockAtHeight(docTop);
+        if (block.bottom - docTop < 4 && block.to < view.state.doc.length) {
+          block = view.lineBlockAt(block.to + 1);
+        }
+        const line = view.state.doc.lineAt(block.from).number;
+        const offsetPx = Math.round(block.top + padTop - scrollTop);
+        return {
+          selection,
+          anchor: { line, offsetPx, atTop: false },
+          scrollTop,
+          hasFocus: view.hasFocus,
+        };
+      } catch {
+        return {
+          selection,
+          anchor: { line: 1, offsetPx: Math.round(padTop), atTop: true },
+          scrollTop,
+          hasFocus: view.hasFocus,
+        };
+      }
+    };
+
+    const applyScrollAnchor = (
+      view: EditorView,
+      anchor: ModeScrollAnchor,
+      restoreFocus = false,
+    ): void => {
+      cancelRestoreRefineRef.current?.();
+      cancelRestoreRefineRef.current = null;
+
+      let aborted = false;
+      let raf1: number | null = null;
+      let raf2: number | null = null;
+      const scroller = view.scrollDOM;
+      const onUserInteract = (): void => {
+        aborted = true;
+        cleanup();
+      };
+      const cleanup = (): void => {
+        if (raf1 !== null) {
+          cancelAnimationFrame(raf1);
+          raf1 = null;
+        }
+        if (raf2 !== null) {
+          cancelAnimationFrame(raf2);
+          raf2 = null;
+        }
+        scroller.removeEventListener('wheel', onUserInteract);
+        scroller.removeEventListener('touchstart', onUserInteract);
+        scroller.removeEventListener('pointerdown', onUserInteract);
+      };
+      cancelRestoreRefineRef.current = cleanup;
+      scroller.addEventListener('wheel', onUserInteract, { passive: true });
+      scroller.addEventListener('touchstart', onUserInteract, { passive: true });
+      scroller.addEventListener('pointerdown', onUserInteract, { passive: true });
+
+      const clampedLine = Math.max(1, Math.min(Math.floor(anchor.line), view.state.doc.lines));
+      const targetPos = view.state.doc.line(clampedLine).from;
+
+      if (anchor.atTop) {
+        scroller.scrollTop = 0;
+      } else {
+        view.dispatch({
+          effects: EditorView.scrollIntoView(targetPos, {
+            y: 'start',
+            yMargin: anchor.offsetPx,
+          }),
+        });
+      }
+
+      const refine = (): void => {
+        if (aborted || viewRef.current !== view) return;
+        if (anchor.atTop) {
+          if (scroller.scrollTop !== 0) scroller.scrollTop = 0;
+          return;
+        }
+        try {
+          const pos = Math.min(targetPos, view.state.doc.length);
+          const block = view.lineBlockAt(pos);
+          const desired = block.top + view.documentPadding.top - anchor.offsetPx;
+          const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+          const clamped = Math.max(0, Math.min(Math.round(desired), maxScroll));
+          if (Math.abs(scroller.scrollTop - clamped) > 1) {
+            scroller.scrollTop = clamped;
+          }
+        } catch {
+          /* ignore if view state changed mid-frame */
+        }
+      };
+
+      // Live Preview block widgets and font metrics settle over 1-2 measure frames;
+      // refine twice unless the user begins scrolling manually.
+      raf1 = requestAnimationFrame(() => {
+        raf1 = null;
+        refine();
+        if (aborted || viewRef.current !== view) return;
+        raf2 = requestAnimationFrame(() => {
+          raf2 = null;
+          refine();
+          cleanup();
+          if (viewRef.current === view) {
+            scheduleReportTopLine(view);
+          }
+        });
+      });
+
+      if (restoreFocus && !view.hasFocus) {
+        view.contentDOM.focus({ preventScroll: true });
       }
     };
 
@@ -353,29 +500,59 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         ],
       });
 
+      const restore = p.restoreTarget;
+      if (restore && restore.notePath === p.notePath && restore.selection) {
+        const docLen = baseState.doc.length;
+        const anchor = Math.max(0, Math.min(restore.selection.anchor, docLen));
+        const head = Math.max(0, Math.min(restore.selection.head, docLen));
+        return baseState.update({ selection: { anchor, head } }).state;
+      }
+
       const initialPos = initialCursorAfterFrontmatter(baseState.doc);
       if (initialPos === 0) return baseState;
       return baseState.update({ selection: { anchor: initialPos } }).state;
     };
 
     // Mount once and reset state whenever the active `notePath` changes.
-    useEffect(() => {
+    useLayoutEffect(() => {
       const host = hostRef.current;
       if (!host) return;
 
+      const curProps = propsRef.current;
+      const restore =
+        curProps.restoreTarget &&
+        curProps.restoreTarget.notePath === curProps.notePath &&
+        lastAppliedRestoreSeqRef.current !== curProps.restoreTarget.seq
+          ? curProps.restoreTarget
+          : null;
+
       if (!viewRef.current) {
-        const state = createEditorState(propsRef.current);
-        lastContentRef.current = propsRef.current.content;
-        mountedNotePathRef.current = propsRef.current.notePath;
+        const state = createEditorState(curProps);
+        lastContentRef.current = curProps.content;
+        mountedNotePathRef.current = curProps.notePath;
+        lastAppliedModeRef.current = curProps.mode;
         lastTopLineRef.current = 1;
         viewRef.current = new EditorView({ state, parent: host });
+        if (restore) {
+          lastAppliedRestoreSeqRef.current = restore.seq;
+          applyScrollAnchor(viewRef.current, restore.anchor, Boolean(restore.restoreFocus));
+          curProps.onRestoreApplied?.(restore.seq);
+        }
         scheduleReportTopLine(viewRef.current);
       } else if (mountedNotePathRef.current !== props.notePath) {
-        const state = createEditorState(propsRef.current);
-        lastContentRef.current = propsRef.current.content;
+        cancelRestoreRefineRef.current?.();
+        cancelRestoreRefineRef.current = null;
+        const state = createEditorState(curProps);
+        lastContentRef.current = curProps.content;
         mountedNotePathRef.current = props.notePath;
+        lastAppliedModeRef.current = curProps.mode;
         lastTopLineRef.current = 1;
         viewRef.current.setState(state);
+        if (restore) {
+          lastAppliedRestoreSeqRef.current = restore.seq;
+          applyScrollAnchor(viewRef.current, restore.anchor, Boolean(restore.restoreFocus));
+          curProps.onRestoreApplied?.(restore.seq);
+        }
         scheduleReportTopLine(viewRef.current);
       }
     }, [props.notePath]);
@@ -395,6 +572,8 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     // Cleanup on unmount
     useEffect(
       () => () => {
+        cancelRestoreRefineRef.current?.();
+        cancelRestoreRefineRef.current = null;
         if (scrollRafRef.current !== null) {
           cancelAnimationFrame(scrollRafRef.current);
           scrollRafRef.current = null;
@@ -407,10 +586,23 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       [],
     );
 
-    // Toggle Live vs Source decorations smoothly via Compartment (preserves undo & cursor).
-    useEffect(() => {
+    // Toggle Live vs Source decorations smoothly via Compartment (preserves undo, cursor, and scroll).
+    useLayoutEffect(() => {
       const view = viewRef.current;
       if (!view) return;
+      if (lastAppliedModeRef.current === props.mode) return;
+      lastAppliedModeRef.current = props.mode;
+
+      const curProps = propsRef.current;
+      const restore =
+        curProps.restoreTarget &&
+        curProps.restoreTarget.notePath === curProps.notePath &&
+        lastAppliedRestoreSeqRef.current !== curProps.restoreTarget.seq
+          ? curProps.restoreTarget
+          : null;
+      const anchor = restore ? restore.anchor : readViewportSnapshot(view).anchor;
+      const restoreFocus = restore ? Boolean(restore.restoreFocus) : view.hasFocus;
+
       view.dispatch({
         effects: modeCompartmentRef.current.reconfigure(
           props.mode === 'live' ? livePreviewDecorationsExtension() : [],
@@ -418,6 +610,11 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       });
       // Re-measure document top padding and line heights when switching Live <-> Source typography.
       view.requestMeasure();
+      if (restore) {
+        lastAppliedRestoreSeqRef.current = restore.seq;
+        curProps.onRestoreApplied?.(restore.seq);
+      }
+      applyScrollAnchor(view, anchor, restoreFocus);
     }, [props.mode]);
 
     // Propagate updated vault entries, embedded notes, aliases, index notes, and tags.
@@ -477,12 +674,15 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           const main = view.state.selection.main;
           return { start: main.from, end: main.to };
         },
+        getViewportSnapshot: () => (viewRef.current ? readViewportSnapshot(viewRef.current) : null),
         getScrollTop: () => viewRef.current?.scrollDOM.scrollTop ?? 0,
         getTopVisibleLine: () => (viewRef.current ? readTopVisibleLine(viewRef.current) : 1),
         hasFocus: () => viewRef.current?.hasFocus ?? false,
         applyExternalContent: (nextContent, cursor, scrollTop, restoreFocus) => {
           const view = viewRef.current;
           if (!view) return;
+          cancelRestoreRefineRef.current?.();
+          cancelRestoreRefineRef.current = null;
           lastContentRef.current = nextContent;
           const specs = buildExternalContentSpecs(
             view.state,
@@ -505,6 +705,8 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         scrollToHeading: (heading) => {
           const view = viewRef.current;
           if (!view) return;
+          cancelRestoreRefineRef.current?.();
+          cancelRestoreRefineRef.current = null;
           const targetSlug = headingSlug(heading);
           const targetLower = heading.trim().toLowerCase();
           const headings = extractDocHeadings(view.state.doc);
@@ -520,6 +722,8 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         scrollToLine: (lineNumber) => {
           const view = viewRef.current;
           if (!view) return;
+          cancelRestoreRefineRef.current?.();
+          cancelRestoreRefineRef.current = null;
           const clamped = Math.max(1, Math.min(lineNumber, view.state.doc.lines));
           const line = view.state.doc.line(clamped);
           view.dispatch({

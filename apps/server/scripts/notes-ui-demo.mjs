@@ -264,9 +264,58 @@ async function createFixtureVault(cookie) {
 
   const summaryMd = '## Highlights\n\nEmbedded summary content from Summary.md.\n';
 
+  // PA-256: Long multi-section note (H1/H2/H3 + paragraphs + lists + code) for scroll/cursor & Outline tests
+  const longSections = [];
+  for (let s = 1; s <= 10; s++) {
+    longSections.push(
+      `## Section ${s}`,
+      '',
+      `Section ${s} opening paragraph with enough text to occupy multiple vertical lines cleanly on desktop and phone viewports.`,
+      '',
+      `### Detail ${s}.1`,
+      '',
+      `- Item ${s}.A discussing subsystem behavior and invariants.`,
+      `- Item ${s}.B verifying round-trip mode switching.`,
+      '',
+      '```ts',
+      `export const section${s} = ${s};`,
+      '```',
+      '',
+    );
+  }
+  const longGuideMd = [
+    '---',
+    'title: Long Guide',
+    'tags:',
+    '  - guide',
+    '---',
+    '',
+    '# Long Guide',
+    '',
+    ...longSections,
+  ].join('\n');
+
+  // PA-256: Note with H1 + H3 only (no H2) to verify nearest-shallower fallback without overwriting H2 pref
+  const shallowGuideMd = [
+    '# Shallow Chapter 1',
+    '',
+    '### Deep Detail A',
+    '',
+    'Paragraph under deep detail A.',
+    '',
+    '# Shallow Chapter 2',
+    '',
+    '### Deep Detail B',
+    '',
+    'Paragraph under deep detail B.',
+    '',
+  ].join('\n');
+
   fs.writeFileSync(path.join(vault.path, 'Welcome.md'), welcomeMd, 'utf8');
   fs.writeFileSync(path.join(vault.path, 'Topics', 'Architecture.md'), archMd, 'utf8');
   fs.writeFileSync(path.join(vault.path, 'Topics', 'Summary.md'), summaryMd, 'utf8');
+  fs.writeFileSync(path.join(vault.path, 'Topics', 'LongGuide.md'), longGuideMd, 'utf8');
+  fs.writeFileSync(path.join(vault.path, 'Topics', 'ShallowGuide.md'), shallowGuideMd, 'utf8');
 
   // Force vault rescan so link & tag index has every fixture file immediately
   await fetch(`${BASE}/api/notes/vaults/${encodeURIComponent(vault.id)}/rescan`, {
@@ -274,14 +323,14 @@ async function createFixtureVault(cookie) {
     headers: { origin: BASE, cookie },
   });
 
-  return { vault, archMd };
+  return { vault, archMd, longGuideMd };
 }
 
 try {
   heading('Start scratch server and seed fixture Obsidian vault');
   check(await waitForHealth(), 'scratch server healthy', BASE);
   const cookie = await apiLogin();
-  const { vault, archMd } = await createFixtureVault(cookie);
+  const { vault, archMd, longGuideMd } = await createFixtureVault(cookie);
   ok('fixture vault created', `${vault.name} (${vault.path})`);
 
   browser = await launchBrowser();
@@ -924,6 +973,206 @@ try {
   }, 8000);
   check(afterReloadTabs, 'desktop note tab layout (open tabs, pinned set, active tab) survives page reload');
 
+  heading('PA-256 Desktop: mode switch keeps scroll & cursor, Outline remembers heading level');
+  const longGuideDiskPath = path.join(vault.path, 'Topics', 'LongGuide.md');
+  const longGuideBeforeBytes = Buffer.from(longGuideMd, 'utf8');
+
+  // Open LongGuide.md and switch to Live mode
+  await page.locator('.vault-tree-row[data-tree-path="Topics/LongGuide.md"] .vault-tree-item-btn').dblclick();
+  await until(async () => (await page.locator('.notes-topbar-path').innerText()).trim() === 'Topics/LongGuide.md', 6000);
+  await page.click('[data-note-mode="live"]');
+  await page.waitForSelector('.cm-notes-mode-live .cm-editor', { timeout: 8000 });
+  await sleep(200);
+
+  // Scroll halfway down LongGuide.md in Live mode and place cursor on a visible line in Section 5
+  const readCmViewportInfo = async () =>
+    page.locator('.cm-notes-editor').evaluate((el) => {
+      const scroller = el.querySelector('.cm-scroller');
+      const scrollerRect = scroller?.getBoundingClientRect();
+      const visibleLines = Array.from(el.querySelectorAll('.cm-lineNumbers .cm-gutterElement'))
+        .map((n) => ({
+          num: Number((n.textContent ?? '').trim()),
+          rect: n.getBoundingClientRect(),
+          active: n.classList.contains('cm-activeLineGutter'),
+          hidden: getComputedStyle(n).visibility === 'hidden',
+        }))
+        .filter(
+          (item) =>
+            !item.hidden &&
+            Number.isInteger(item.num) &&
+            item.num >= 1 &&
+            scrollerRect &&
+            item.rect.bottom > scrollerRect.top + 2 &&
+            item.rect.top < scrollerRect.bottom - 2,
+        );
+      const activeEl = el.querySelector('.cm-activeLineGutter');
+      return {
+        scrollTop: scroller?.scrollTop ?? 0,
+        topLine: visibleLines[0]?.num ?? 1,
+        bottomLine: visibleLines[visibleLines.length - 1]?.num ?? 1,
+        activeLine: activeEl ? Number((activeEl.textContent ?? '').trim()) : null,
+      };
+    });
+
+  await page.locator('.cm-notes-editor .cm-scroller').evaluate((scroller) => {
+    scroller.scrollTop = Math.round((scroller.scrollHeight - scroller.clientHeight) * 0.5);
+  });
+  await sleep(250);
+  const sec5LineEl = page.locator('.cm-content .cm-line', { hasText: 'Section 5 opening paragraph' }).first();
+  const sec5Box = await sec5LineEl.boundingBox();
+  if (sec5Box) {
+    await page.mouse.click(sec5Box.x + 24, sec5Box.y + sec5Box.height / 2);
+  }
+  await sleep(200);
+  const liveBefore = await readCmViewportInfo();
+
+  // Live -> Source: same lines on screen, cursor line unchanged
+  await page.click('[data-note-mode="source"]');
+  await page.waitForSelector('.cm-notes-mode-source .cm-editor', { timeout: 6000 });
+  await sleep(250);
+  const sourceAfter = await readCmViewportInfo();
+  check(
+    sourceAfter.scrollTop > 100 &&
+      Math.abs(sourceAfter.topLine - liveBefore.topLine) <= 4 &&
+      sourceAfter.activeLine === liveBefore.activeLine,
+    'Live -> Source preserves visible lines and cursor position',
+    JSON.stringify({ liveBefore, sourceAfter }),
+  );
+
+  // Source -> Live: same lines on screen, cursor line unchanged
+  await page.click('[data-note-mode="live"]');
+  await page.waitForSelector('.cm-notes-mode-live .cm-editor', { timeout: 6000 });
+  await sleep(250);
+  const liveAfterBack = await readCmViewportInfo();
+  check(
+    liveAfterBack.scrollTop > 100 &&
+      Math.abs(liveAfterBack.topLine - liveBefore.topLine) <= 4 &&
+      liveAfterBack.activeLine === liveBefore.activeLine,
+    'Source -> Live preserves visible lines and cursor position',
+    JSON.stringify({ liveBefore, liveAfterBack }),
+  );
+
+  // Live -> Read: same section on screen (not reset to top)
+  await page.click('[data-note-mode="read"]');
+  await page.waitForSelector('.notes-reader-scroll', { timeout: 6000 });
+  await sleep(250);
+  const readAfterLive = await page.locator('.notes-reader-scroll').evaluate((scroller) => {
+    const scrollerRect = scroller.getBoundingClientRect();
+    const visibleHeadings = Array.from(scroller.querySelectorAll('h1, h2, h3'))
+      .filter((h) => {
+        const r = h.getBoundingClientRect();
+        return r.bottom > scrollerRect.top && r.top < scrollerRect.bottom;
+      })
+      .map((h) => (h.textContent ?? '').trim());
+    const sec5Para = Array.from(scroller.querySelectorAll('p')).find((p) =>
+      (p.textContent ?? '').includes('Section 5 opening paragraph'),
+    );
+    const sec5Rect = sec5Para?.getBoundingClientRect();
+    const sec5Visible = Boolean(
+      sec5Rect && sec5Rect.bottom > scrollerRect.top && sec5Rect.top < scrollerRect.bottom,
+    );
+    return { scrollTop: scroller.scrollTop, visibleHeadings, sec5Visible };
+  });
+  check(
+    readAfterLive.scrollTop > 150 && readAfterLive.sec5Visible,
+    'Live -> Read keeps the same section on screen instead of resetting to top',
+    JSON.stringify(readAfterLive),
+  );
+
+  // Read -> Live (without scrolling in Read, via Ctrl+E): cursor restored where it was, same section on screen
+  await page.keyboard.press('Control+e');
+  await page.waitForSelector('.cm-notes-mode-live .cm-editor', { timeout: 6000 });
+  await sleep(250);
+  const liveAfterReadRoundTrip = await readCmViewportInfo();
+  check(
+    liveAfterReadRoundTrip.scrollTop > 100 &&
+      liveAfterReadRoundTrip.activeLine === liveBefore.activeLine,
+    'Read -> Live via Ctrl+E restores prior cursor and keeps section on screen',
+    JSON.stringify({ liveBefore, liveAfterReadRoundTrip }),
+  );
+
+  // Switch back to Read, scroll to Section 8, switch Read -> Live: cursor lands at Section 8 and stays on screen
+  await page.click('[data-note-mode="read"]');
+  await page.waitForSelector('.notes-reader-scroll', { timeout: 6000 });
+  await sleep(150);
+  await page.locator('.notes-reader-scroll').evaluate((scroller) => {
+    const h = scroller.querySelector('#section-8');
+    if (h) {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const hRect = h.getBoundingClientRect();
+      scroller.scrollTop += hRect.top - scrollerRect.top - 16;
+    }
+  });
+  await sleep(150);
+  const sec8SourceLine = await page.locator('.notes-reader #section-8').getAttribute('data-source-line');
+  await page.click('[data-note-mode="live"]');
+  await page.waitForSelector('.cm-notes-mode-live .cm-editor', { timeout: 6000 });
+  await sleep(250);
+  const liveAtSec8 = await readCmViewportInfo();
+  check(
+    sec8SourceLine !== null &&
+      liveAtSec8.activeLine === Number(sec8SourceLine) &&
+      Math.abs(liveAtSec8.topLine - Number(sec8SourceLine)) <= 3,
+    'Read -> Live after scrolling in Read places cursor at top visible block and keeps height',
+    JSON.stringify({ sec8SourceLine, liveAtSec8 }),
+  );
+
+  // Plain mode switches must not alter file bytes on disk
+  const longGuideAfterBytes = fs.readFileSync(longGuideDiskPath);
+  check(
+    Buffer.compare(longGuideBeforeBytes, longGuideAfterBytes) === 0,
+    'switching Read / Live / Source leaves LongGuide.md byte-identical on disk',
+  );
+
+  // Outline heading-level preference persistence
+  const outlineToggle = page.locator('button[aria-label="Toggle outline"]');
+  await outlineToggle.click();
+  await page.waitForSelector('[data-testid="notes-outline-docked"]', { timeout: 5000 });
+  const outlinePanel = page.locator('[data-testid="notes-outline-docked"]');
+  await outlinePanel.locator('.notes-outline-level-btn', { hasText: 'H2' }).click();
+  await sleep(150);
+  check(
+    (await outlinePanel.locator('.notes-outline-level-btn', { hasText: 'H2' }).getAttribute('aria-pressed')) === 'true' &&
+      (await outlinePanel.locator('.notes-outline-item.level-3').count()) === 0,
+    'Outline H2 selector hides H3 items',
+  );
+
+  // Close outline, open ShallowGuide (only H1 + H3, no H2), reopen outline -> falls back to H1 without overwriting H2
+  await outlineToggle.click();
+  await until(async () => (await outlinePanel.count()) === 0, 4000);
+  await page.locator('.vault-tree-row[data-tree-path="Topics/ShallowGuide.md"] .vault-tree-item-btn').dblclick();
+  await until(async () => (await page.locator('.notes-topbar-path').innerText()).trim() === 'Topics/ShallowGuide.md', 6000);
+  await outlineToggle.click();
+  await page.waitForSelector('[data-testid="notes-outline-docked"]', { timeout: 5000 });
+  await sleep(150);
+  check(
+    (await outlinePanel.locator('.notes-outline-level-btn', { hasText: 'H1' }).getAttribute('aria-pressed')) === 'true' &&
+      (await outlinePanel.locator('.notes-outline-item.level-3').count()) === 0,
+    'Outline on H1+H3 note falls back to nearest shallower level (H1) without losing saved H2',
+  );
+
+  // Switch back to LongGuide.md -> still H2!
+  await page.locator('.vault-tree-row[data-tree-path="Topics/LongGuide.md"] .vault-tree-item-btn').dblclick();
+  await until(async () => (await page.locator('.notes-topbar-path').innerText()).trim() === 'Topics/LongGuide.md', 6000);
+  const restoredH2OnSwitch = await until(
+    async () =>
+      (await outlinePanel.locator('.notes-outline-level-btn', { hasText: 'H2' }).getAttribute('aria-pressed')) === 'true' &&
+      (await outlinePanel.locator('.notes-outline-item.level-3').count()) === 0,
+    5000,
+  );
+  check(restoredH2OnSwitch, 'Outline restores saved H2 choice when opening another note with H2 headings');
+
+  // Reload page -> Outline H2 survives full page reload!
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-testid="notes-outline-docked"]', { timeout: 15_000 });
+  const survivedReloadH2 = await until(
+    async () =>
+      (await page.locator('[data-testid="notes-outline-docked"] .notes-outline-level-btn', { hasText: 'H2' }).getAttribute('aria-pressed')) === 'true' &&
+      (await page.locator('[data-testid="notes-outline-docked"] .notes-outline-item.level-3').count()) === 0,
+    6000,
+  );
+  check(survivedReloadH2, 'Outline heading-level choice (H2) survives full page reload');
+
   await desktopCtx.close();
 
   // ---- Phone viewport session (desktop-only gating + PA-248 phone status bar) ----
@@ -987,6 +1236,52 @@ try {
     'no CodeMirror editor mounted on phone',
   );
   await phonePage.screenshot({ path: path.join(SHOTS, 'notes-phone-plain-editor.png') });
+
+  // PA-256 Phone: Read <-> plain <textarea> preserves scroll and selection
+  await phonePage.locator('button[aria-label="Back to files"]').click();
+  await phonePage.waitForSelector('.vault-tree-row[data-tree-path="Topics/LongGuide.md"]', { timeout: 6000 });
+  await phonePage.locator('.vault-tree-row[data-tree-path="Topics/LongGuide.md"] .vault-tree-item-btn').click();
+  await phonePage.waitForSelector('.notes-reader #section-5', { timeout: 6000 });
+  await phonePage.locator('.notes-reader-scroll').evaluate((scroller) => {
+    const h = scroller.querySelector('#section-5');
+    if (h) {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const hRect = h.getBoundingClientRect();
+      scroller.scrollTop += hRect.top - scrollerRect.top - 16;
+    }
+  });
+  await sleep(150);
+  await phonePage.locator('button:has-text("Edit")').click();
+  await phonePage.waitForSelector('.notes-plain-editor', { timeout: 5000 });
+  await sleep(200);
+  const phoneEditState = await phonePage.locator('.notes-plain-editor').evaluate((ta) => ({
+    scrollTop: ta.scrollTop,
+    selectionStart: ta.selectionStart,
+    atCursor: ta.value.slice(ta.selectionStart, ta.selectionStart + 12),
+  }));
+  check(
+    phoneEditState.scrollTop > 150 && phoneEditState.atCursor.startsWith('## Section 5'),
+    'Phone Read -> Edit places textarea cursor at top visible block and keeps scroll position',
+    JSON.stringify(phoneEditState),
+  );
+  await phonePage.locator('button:has-text("Read")').click();
+  await phonePage.waitForSelector('.notes-reader-scroll', { timeout: 5000 });
+  await sleep(200);
+  const phoneReadBack = await phonePage.locator('.notes-reader-scroll').evaluate((scroller) => {
+    const scrollerRect = scroller.getBoundingClientRect();
+    const h = scroller.querySelector('#section-5');
+    const r = h?.getBoundingClientRect();
+    return {
+      scrollTop: scroller.scrollTop,
+      sec5InView: Boolean(r && r.bottom > scrollerRect.top - 80 && r.top < scrollerRect.bottom),
+    };
+  });
+  check(
+    phoneReadBack.scrollTop > 150 && phoneReadBack.sec5InView,
+    'Phone Edit -> Read keeps the same section on screen',
+    JSON.stringify(phoneReadBack),
+  );
+
   await phoneCtx.close();
 
   console.log(`\nSummary: ${failures === 0 ? 'ALL CHECKS PASSED' : `${failures} FAILURE(S)`}`);

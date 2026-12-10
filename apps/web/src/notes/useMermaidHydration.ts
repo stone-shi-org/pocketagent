@@ -63,6 +63,8 @@ export function useMermaidHydration(
       const code = codeEl.textContent ?? '';
       const host = document.createElement('div');
       host.className = HOST_CLASS;
+      const sourceLine = pre.getAttribute('data-source-line');
+      if (sourceLine) host.setAttribute('data-source-line', sourceLine);
       block.parentNode?.insertBefore(host, block);
       pre.setAttribute(HIDDEN_ATTR, '1');
       pre.style.display = 'none';

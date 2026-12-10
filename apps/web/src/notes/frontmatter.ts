@@ -158,3 +158,21 @@ export function parseFrontmatter(source: string): ParsedFrontmatter {
 
   return { properties, body, raw };
 }
+
+/**
+ * Returns the 1-based line number in `source` where the Markdown body begins
+ * (i.e. `1` when there is no leading YAML frontmatter, or the first line
+ * immediately after the closing `---`/`...` delimiter).
+ */
+export function frontmatterBodyStartLine(source: string): number {
+  const stripped = source.startsWith('\uFEFF') ? source.slice(1) : source;
+  const match =
+    /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(stripped) ??
+    /^---[ \t]*\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(stripped);
+  if (!match) return 1;
+  let newlines = 0;
+  for (let i = 0; i < match[0].length; i++) {
+    if (match[0].charCodeAt(i) === 10) newlines++;
+  }
+  return newlines + 1;
+}

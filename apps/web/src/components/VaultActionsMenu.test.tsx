@@ -167,6 +167,49 @@ describe('NoteOutlinePanel & NotesRightDock markup (PA-204)', () => {
     expect(html).toContain('Overview');
   });
 
+  it('applies saved levelPref on initial render and falls back to nearest shallower level without overwriting pref (PA-256)', () => {
+    const onChangeLevelPref = vi.fn();
+    const h2Html = renderToStaticMarkup(
+      <NoteOutlinePanel
+        variant="docked"
+        headings={sampleHeadings}
+        activeHeadingId="overview"
+        noteKey="guide.md"
+        pref={{ ...DEFAULT_OUTLINE_PANEL_PREF, open: true, mode: 'docked' }}
+        levelPref={2}
+        onSelectHeading={vi.fn()}
+        onChangeLevelPref={onChangeLevelPref}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(h2Html).toContain('Overview');
+    expect(h2Html).toContain('Architecture');
+    expect(h2Html).not.toContain('>Storage<');
+    expect(h2Html).toContain('class="notes-outline-level-btn active" aria-pressed="true" title="Show headings up to H2">H2</button>');
+    expect(onChangeLevelPref).not.toHaveBeenCalled();
+
+    // Note with H1 + H3 only (no H2) falls back to H1 visually without overwriting saved H2
+    const shallowHeadings = extractOutlineHeadings('# Chapter 1\n\n### Deep Note\n\n# Chapter 2\n');
+    const fallbackHtml = renderToStaticMarkup(
+      <NoteOutlinePanel
+        variant="docked"
+        headings={shallowHeadings}
+        activeHeadingId="chapter-1"
+        noteKey="shallow.md"
+        pref={{ ...DEFAULT_OUTLINE_PANEL_PREF, open: true, mode: 'docked' }}
+        levelPref={2}
+        onSelectHeading={vi.fn()}
+        onChangeLevelPref={onChangeLevelPref}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(fallbackHtml).toContain('Chapter 1');
+    expect(fallbackHtml).toContain('Chapter 2');
+    expect(fallbackHtml).not.toContain('Deep Note');
+    expect(fallbackHtml).toContain('class="notes-outline-level-btn active" aria-pressed="true" title="Show headings up to H1">H1</button>');
+    expect(onChangeLevelPref).not.toHaveBeenCalled();
+  });
+
   it('tabs Outline and Backlinks inside NotesRightDock when both are open', () => {
     const html = renderToStaticMarkup(
       <NotesRightDock
