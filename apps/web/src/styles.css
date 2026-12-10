@@ -27448,6 +27448,7 @@ html.embed-mode .pinned-notes-body {
   font: inherit;
   font-size: 12px;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
 }
 
@@ -27501,11 +27502,60 @@ html.embed-mode .pinned-notes-body {
 }
 
 .agent-status-build-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
   font-size: 11px;
   color: var(--text-dim);
+}
+
+.agent-status-build-chat {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.agent-status-build-host {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.agent-status-builds-host-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 4px 0;
+}
+
+.agent-status-builds-host-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.agent-status-builds-host-status {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.agent-status-builds-host-note.is-unavailable .agent-status-builds-host-status {
+  color: var(--warn);
 }
 
 .agent-status-build-time {
@@ -27581,4 +27631,145 @@ html.embed-mode .pinned-notes-body {
   margin-top: 4px;
   font-size: 12px;
   font-weight: 500;
+}
+
+/* PA-261: Hub Agents dashboard Builds card */
+.hub-agents-builds-card {
+  margin-top: 16px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.hub-agents-builds-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.hub-agents-builds-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.hub-agents-builds-seen-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.hub-agents-builds-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.hub-agents-build-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 10px;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.12s ease;
+}
+
+.hub-agents-build-row:last-child {
+  border-bottom: 0;
+}
+
+.hub-agents-build-row:hover {
+  background: var(--bg-elev);
+}
+
+.hub-agents-build-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 10px;
+  padding: 10px 6px 10px 16px;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+}
+
+.hub-agents-build-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.hub-agents-build-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hub-agents-build-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hub-agents-build-chat {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-agents-builds-degraded {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+}
+
+.hub-agents-builds-degraded:first-child {
+  border-top: 0;
+}
+
+.hub-agents-builds-degraded-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.hub-agents-builds-degraded-row:last-child {
+  border-bottom: 0;
+}
+
+.hub-agents-builds-degraded-row .hub-agents-status-text {
+  margin-left: auto;
+}
+
+.hub-agents-builds-empty {
+  padding: 16px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+@media (max-width: 640px) {
+  .hub-agents-build-main {
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    row-gap: 4px;
+    padding: 10px 4px 10px 12px;
+  }
+
+  .hub-agents-build-host {
+    grid-column: 2;
+    justify-self: start;
+  }
 }

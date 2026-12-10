@@ -1,4 +1,10 @@
-import type { HubAgentSummaryResponse } from '@pocketagent/protocol';
+import type { MouseEvent } from 'react';
+import type {
+  HubAgentBuildWatch,
+  HubAgentBuildsResponse,
+  HubAgentSummaryResponse,
+  MarkHubAgentBuildsSeenItem,
+} from '@pocketagent/protocol';
 import {
   AGENT_SUMMARY_BUCKETS,
   formatUpdatedAgo,
@@ -9,8 +15,15 @@ import {
   AgentFleetTotalsRow,
   AgentHostSummaryRow,
 } from '../components/AgentSummaryParts.js';
+import { CiBuildMark } from '../components/CiBuildMark.js';
 import { Icon } from '../components/Icon.js';
+import {
+  formatCiBuildTime,
+  safeExternalCiUrl,
+  summarizeCiBuilds,
+} from '../hosts/useCiBuilds.js';
 import { useHubAgentSummary } from '../hosts/useHubAgentSummary.js';
+import { useHubCiBuilds } from '../hosts/useHubCiBuilds.js';
 
 export interface HubAgentsDashboardContentProps {
   data: HubAgentSummaryResponse | null;
@@ -20,8 +33,193 @@ export interface HubAgentsDashboardContentProps {
   now: number;
   onOpenHostAgents: (hostId: string) => void;
   onRefresh: () => void;
+  /** PA-261: Aggregated fleet CI builds across bound hosts. */
+  ciBuildsData?: HubAgentBuildsResponse | null;
+  ciBuildsLoading?: boolean;
+  onOpenBuildChat?: (watch: HubAgentBuildWatch) => void;
+  onMarkBuildsSeen?: (items?: readonly MarkHubAgentBuildsSeenItem[]) => void;
   /** Present only on the phone route, which renders its own `.home-bar` header. */
   onBack?: () => void;
+}
+
+function HubAgentsBuildsCard({
+  ciBuildsData,
+  loading,
+  now,
+  onOpenBuildChat,
+  onMarkBuildsSeen,
+}: {
+  ciBuildsData: HubAgentBuildsResponse | null;
+  loading: boolean;
+  now: number;
+  onOpenBuildChat?: (watch: HubAgentBuildWatch) => void;
+  onMarkBuildsSeen?: (items?: readonly MarkHubAgentBuildsSeenItem[]) => void;
+}): JSX.Element {
+  const items = ciBuildsData?.items ?? [];
+  const hosts = ciBuildsData?.hosts ?? [];
+  const degradedHosts = hosts.filter((host) => host.status !== 'ok');
+  const summary = summarizeCiBuilds(items);
+  const summaryParts: string[] = [];
+  if (summary.failed > 0) summaryParts.push(`${summary.failed} failed`);
+  if (summary.running > 0) summaryParts.push(`${summary.running} running`);
+  if (summary.queued > 0) summaryParts.push(`${summary.queued} queued`);
+
+  return (
+    <section className="hub-agents-builds-card" aria-label="Agent CI builds">
+      <div className="hub-agents-builds-head">
+        <h2>Builds</h2>
+        {(summary.failed > 0 || summary.running > 0 || summary.queued > 0) && (
+          <span
+            className="agent-status-builds-summary"
+            aria-label={summaryParts.join(', ')}
+          >
+            {summary.failed > 0 && (
+              <span className="agent-status-builds-stat" data-builds-summary="failed">
+                <CiBuildMark state="failed" size="sm" decorative />
+                <span>{summary.failed}</span>
+              </span>
+            )}
+            {summary.running > 0 && (
+              <span className="agent-status-builds-stat" data-builds-summary="running">
+                <CiBuildMark state="running" size="sm" decorative />
+                <span>{summary.running}</span>
+              </span>
+            )}
+            {summary.queued > 0 && (
+              <span className="agent-status-builds-stat" data-builds-summary="queued">
+                <CiBuildMark state="queued" size="sm" decorative />
+                <span>{summary.queued}</span>
+              </span>
+            )}
+          </span>
+        )}
+        {ciBuildsData && ciBuildsData.unseenCount > 0 && onMarkBuildsSeen && (
+          <button
+            type="button"
+            className="secondary hub-agents-builds-seen-btn"
+            onClick={() => onMarkBuildsSeen()}
+          >
+            Mark all seen
+          </button>
+        )}
+      </div>
+
+      {loading && ciBuildsData === null ? (
+        <div className="hub-agents-builds-empty">Loading builds…</div>
+      ) : ciBuildsData === null ? (
+        <div className="hub-agents-builds-empty">Could not load agent builds from the Hub.</div>
+      ) : (
+        <>
+          {items.length > 0 && (
+            <div className="hub-agents-builds-rows">
+              {items.map((watch) => {
+                const buildKey = watch.primaryBuildKey ?? watch.repoName;
+                const extraPlans = Math.max(0, watch.builds.length - 1);
+                const ciHref = safeExternalCiUrl(watch.primaryCiUrl);
+                const timeText = formatCiBuildTime(watch, now);
+
+                const handleClick = (event: MouseEvent<HTMLAnchorElement>): void => {
+                  if (
+                    event.metaKey ||
+                    event.ctrlKey ||
+                    event.shiftKey ||
+                    event.altKey ||
+                    event.button !== 0
+                  ) {
+                    return;
+                  }
+                  if (!onOpenBuildChat) return;
+                  event.preventDefault();
+                  if (watch.unseen) {
+                    onMarkBuildsSeen?.([{ hostId: watch.hostId, id: watch.id }]);
+                  }
+                  onOpenBuildChat(watch);
+                };
+
+                return (
+                  <div
+                    key={`${watch.hostId}:${watch.id}`}
+                    className={`hub-agents-build-row${watch.unseen ? ' is-unseen' : ''}`}
+                    data-build-watch-id={watch.id}
+                    data-build-host-id={watch.hostId}
+                    data-build-state={watch.state}
+                  >
+                    <a
+                      className="hub-agents-build-main"
+                      href={watch.chatUrl}
+                      onClick={handleClick}
+                      title={`${buildKey} (${watch.branch}) — ${watch.chatTitle} · ${watch.label}`}
+                    >
+                      <span className="agent-status-build-mark">
+                        <CiBuildMark state={watch.state} unseen={watch.unseen} size="sm" />
+                      </span>
+                      <span className="hub-agents-build-info">
+                        <span className="hub-agents-build-top">
+                          <span className="agent-status-build-key">{buildKey}</span>
+                          {extraPlans > 0 && (
+                            <span className="agent-status-build-extra">+{extraPlans}</span>
+                          )}
+                          <span className="agent-status-build-branch">{watch.branch}</span>
+                        </span>
+                        <span className="hub-agents-build-chat">{watch.chatTitle}</span>
+                      </span>
+                      <span
+                        className="agent-status-build-host hub-agents-build-host"
+                        data-build-host={watch.hostId}
+                      >
+                        {watch.label}
+                      </span>
+                      <span className="agent-status-build-time">{timeText}</span>
+                    </a>
+                    {ciHref && (
+                      <a
+                        className="agent-status-build-ext"
+                        href={ciHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={`Open ${buildKey} in CI`}
+                        title={`Open ${buildKey} in CI`}
+                      >
+                        ↗
+                      </a>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {degradedHosts.length > 0 && (
+            <div className="hub-agents-builds-degraded" aria-label="Hosts without CI build data">
+              {degradedHosts.map((host) => (
+                <div
+                  key={host.hostId}
+                  className={`hub-agents-builds-degraded-row is-${host.status}`}
+                  data-ci-host-id={host.hostId}
+                  data-ci-host-status={host.status}
+                >
+                  <span
+                    className={`host-dot${host.online ? '' : ' offline'}`}
+                    aria-hidden="true"
+                  />
+                  <span className="hub-agents-host-name">{host.label}</span>
+                  <span className={`hub-agents-status-text is-${host.status}`}>
+                    {host.status === 'unavailable' ? 'upgrade host' : 'unreachable'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {items.length === 0 && degradedHosts.length === 0 && (
+            <div className="hub-agents-builds-empty">
+              No recent agent builds across connected hosts.
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
 }
 
 /**
@@ -37,6 +235,10 @@ export function HubAgentsDashboardContent({
   now,
   onOpenHostAgents,
   onRefresh,
+  ciBuildsData,
+  ciBuildsLoading = false,
+  onOpenBuildChat,
+  onMarkBuildsSeen,
   onBack,
 }: HubAgentsDashboardContentProps): JSX.Element {
   const hostCount = data?.hosts.length ?? 0;
@@ -138,6 +340,16 @@ export function HubAgentsDashboardContent({
               </div>
             </section>
           )}
+
+          {(ciBuildsData !== undefined || ciBuildsLoading) && (
+            <HubAgentsBuildsCard
+              ciBuildsData={ciBuildsData ?? null}
+              loading={ciBuildsLoading}
+              now={now}
+              {...(onOpenBuildChat ? { onOpenBuildChat } : {})}
+              {...(onMarkBuildsSeen ? { onMarkBuildsSeen } : {})}
+            />
+          )}
         </>
       )}
     </div>
@@ -173,6 +385,8 @@ export function HubAgentsDashboardContent({
 export interface HubAgentsDashboardPageProps {
   /** Navigates to `#/h/<hostId>/agents` for the clicked host. */
   onOpenHostAgents: (hostId: string) => void;
+  /** PA-261: Opens the pushing chat for a build row on its owning host. */
+  onOpenBuildChat?: (watch: HubAgentBuildWatch) => void;
   onApiError: (error: unknown) => void;
   /** Pauses polling when false (defaults to true). */
   active?: boolean;
@@ -181,19 +395,25 @@ export interface HubAgentsDashboardPageProps {
 }
 
 /**
- * PA-251: Hub "Agents dashboard" page (`#/hub/agents`).
+ * PA-251 / PA-261: Hub "Agents dashboard" page (`#/hub/agents`).
  *
- * Reads only `GET /api/hub/agents/summary` from the Hub origin via
- * `useHubAgentSummary` (never a host-scoped client), polling every ~5 s while
+ * Reads only `GET /api/hub/agents/summary` and `GET /api/hub/ci/agent-builds`
+ * from the Hub origin via shared pollers (`useHubAgentSummary`,
+ * `useHubCiBuilds`), never a host-scoped client, polling every ~5 s while
  * visible and active.
  */
 export function HubAgentsDashboardPage({
   onOpenHostAgents,
+  onOpenBuildChat,
   onApiError,
   active = true,
   onBack,
 }: HubAgentsDashboardPageProps): JSX.Element {
   const { data, loading, error, lastUpdatedAt, now, refresh } = useHubAgentSummary({
+    enabled: active,
+    onApiError,
+  });
+  const ciBuilds = useHubCiBuilds({
     enabled: active,
     onApiError,
   });
@@ -206,7 +426,14 @@ export function HubAgentsDashboardPage({
       lastUpdatedAt={lastUpdatedAt}
       now={now}
       onOpenHostAgents={onOpenHostAgents}
-      onRefresh={() => void refresh()}
+      onRefresh={() => {
+        void refresh();
+        void ciBuilds.refresh();
+      }}
+      ciBuildsData={ciBuilds.data}
+      ciBuildsLoading={ciBuilds.loading}
+      {...(onOpenBuildChat ? { onOpenBuildChat } : {})}
+      onMarkBuildsSeen={(items) => void ciBuilds.markSeen(items)}
       {...(onBack ? { onBack } : {})}
     />
   );

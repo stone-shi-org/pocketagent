@@ -73,6 +73,7 @@ import {
 import type { AgentBuildWatch } from '@pocketagent/protocol';
 import { useAgentSummary } from '../hosts/useAgentSummary.js';
 import { useCiBuilds } from '../hosts/useCiBuilds.js';
+import { ciBuildsForHubHost, useHubCiBuilds } from '../hosts/useHubCiBuilds.js';
 import {
   firstHostWithNeed,
   resolveFirstPendingApproval,
@@ -389,10 +390,14 @@ export function DesktopShell({
   const hereEndpoint = nav.endpointFor(here);
   const ciBuilds = useCiBuilds({
     endpoint: hereEndpoint,
-    enabled: !hubView && hosts.length > 0,
+    enabled: !hubMode && hosts.length > 0,
     onApiError,
   });
-  const unseenFailedBuilds = hubMode ? 0 : ciBuilds.unseenFailedCount;
+  const hubCiBuilds = useHubCiBuilds({
+    enabled: hubMode,
+    onApiError,
+  });
+  const unseenFailedBuilds = hubMode ? hubCiBuilds.unseenFailedCount : ciBuilds.unseenFailedCount;
   const [statusPanelOpen, setStatusPanelOpenState] = useState<boolean>(loadAgentStatusPanelOpenPref);
   const setStatusPanelOpen = useCallback((open: boolean) => {
     setStatusPanelOpenState(open);
@@ -700,15 +705,19 @@ export function DesktopShell({
 
   const openBuildChat = useCallback(
     (watch: AgentBuildWatch) => {
+      const targetHostId =
+        hubMode && watch.hostId
+          ? (findHostByManageId(hosts, watch.hostId)?.endpoint.id ?? watch.hostId)
+          : here;
       if (watch.chatKind === 'planner' && watch.chatId) {
-        openPermanentTab(here, { name: 'planner-chat', chatId: watch.chatId });
+        openPermanentTab(targetHostId, { name: 'planner-chat', chatId: watch.chatId });
       } else if (watch.sessionId) {
-        openPermanentTab(here, { name: 'terminal', sessionId: watch.sessionId });
+        openPermanentTab(targetHostId, { name: 'terminal', sessionId: watch.sessionId });
       } else if (watch.conversationId) {
-        openPermanentTab(here, { name: 'chat', conversationId: watch.conversationId });
+        openPermanentTab(targetHostId, { name: 'chat', conversationId: watch.conversationId });
       }
     },
-    [here, openPermanentTab],
+    [here, hosts, hubMode, openPermanentTab],
   );
 
   /** PA-219: Clicking a Note vault title (full sidebar or floating panel)
@@ -1646,6 +1655,11 @@ export function DesktopShell({
             // two hosts can share a session id, and highlighting both rows
             // would claim the other machine's chat is the one on screen.
             const activeHere = hostId === here;
+            const hostCiBuilds = hubMode
+              ? ciBuildsForHubHost(hubCiBuilds.items, host.hubHostId ?? hostId)
+              : activeHere
+                ? ciBuilds.items
+                : undefined;
             return (
               <HostProvider
                 key={hostId}
@@ -1701,7 +1715,7 @@ export function DesktopShell({
                     }
                     codeServerBaseUrl={hostState.host?.codeServerBaseUrl}
                     browsers={hostState.browsers}
-                    {...(activeHere ? { ciBuilds: ciBuilds.items } : {})}
+                    {...(hostCiBuilds ? { ciBuilds: hostCiBuilds } : {})}
                   />
                   {/* Between the other two categories, same order as the phone page
                       (PA-25) — the two layouts must not disagree about where a
@@ -1773,7 +1787,7 @@ export function DesktopShell({
                     onOpenCronJob={(jobId) => nav.openOn(hostId, { name: 'cron-job', jobId })}
                     onOpenWebhook={(webhookId) => nav.openOn(hostId, { name: 'webhook', webhookId })}
                     onOpenPlannerChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
-                    {...(activeHere ? { ciBuilds: ciBuilds.items } : {})}
+                    {...(hostCiBuilds ? { ciBuilds: hostCiBuilds } : {})}
                     onApiError={onApiError}
                     emptyHint="Nothing here yet. Start a chat to see it listed."
                   />
@@ -2090,6 +2104,7 @@ export function DesktopShell({
           <Suspense fallback={<PageFallback />}>
             <HubAgentsDashboardPage
               onOpenHostAgents={(hostId) => onNavigate({ name: 'agents' }, { hostId })}
+              onOpenBuildChat={openBuildChat}
               onApiError={onApiError}
             />
           </Suspense>
@@ -2282,13 +2297,12 @@ export function DesktopShell({
           loading={agentSummary.loading}
           error={agentSummary.error}
           hostLabel={standaloneHostLabel}
-          {...(!hubMode
-            ? {
-                ciBuilds: ciBuilds.items,
-                onOpenBuildChat: openBuildChat,
-                onMarkBuildsSeen: (ids: string[]) => void ciBuilds.markSeen(ids),
-              }
-            : {})}
+          ciBuilds={hubMode ? hubCiBuilds.items : ciBuilds.items}
+          {...(hubMode ? { ciBuildsHosts: hubCiBuilds.hosts } : {})}
+          onOpenBuildChat={openBuildChat}
+          onMarkBuildsSeen={(ids: string[]) =>
+            void (hubMode ? hubCiBuilds.markSeen(ids) : ciBuilds.markSeen(ids))
+          }
           onExpand={() => {
             if (hubMode) openHubAgents();
             else openPermanentTab(here, { name: 'agents' });

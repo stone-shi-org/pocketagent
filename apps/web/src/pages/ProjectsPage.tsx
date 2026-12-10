@@ -31,6 +31,7 @@ import { findHostByManageId } from '../hosts/host-status.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { useHostFleet } from '../hosts/useHostFleet.js';
 import { useCiBuilds } from '../hosts/useCiBuilds.js';
+import { ciBuildsForHubHost, useHubCiBuilds } from '../hosts/useHubCiBuilds.js';
 import { useFleetEntry, useOpenFleetChat } from '../hosts/fleet.js';
 import { currentHostId, visibleHosts } from '../hosts/selected-host.js';
 import { loadCollapsedHosts, toggleCollapsedHost } from '../hosts/collapsed-pref.js';
@@ -189,10 +190,15 @@ export function ProjectsPage({
     );
   }, 0);
 
+  const hubMode = directory.source === 'hub';
   const hereEndpoint = nav.endpointFor(here);
   const hereCiBuilds = useCiBuilds({
     endpoint: hereEndpoint,
-    enabled: hosts.length > 0,
+    enabled: !hubMode && hosts.length > 0,
+    onApiError,
+  });
+  const hubCiBuilds = useHubCiBuilds({
+    enabled: hubMode && hosts.length > 0,
     onApiError,
   });
 
@@ -293,6 +299,11 @@ export function ProjectsPage({
           const hostId = host.endpoint.id;
           const state = fleet.stateFor(hostId);
           const planner = fleet.plannerFor(hostId);
+          const hostCiBuilds = hubMode
+            ? ciBuildsForHubHost(hubCiBuilds.items, host.hubHostId ?? hostId)
+            : hostId === here
+              ? hereCiBuilds.items
+              : undefined;
           return (
             <HostProvider
               key={hostId}
@@ -335,7 +346,7 @@ export function ProjectsPage({
                   onApiError={onApiError}
                   codeServerBaseUrl={state.host?.codeServerBaseUrl}
                   browsers={state.browsers}
-                  {...(hostId === here ? { ciBuilds: hereCiBuilds.items } : {})}
+                  {...(hostCiBuilds ? { ciBuilds: hostCiBuilds } : {})}
                 />
                 {/* "Shell" sits between the other two categories (PA-25): a terminal is
                     more likely to be what you came back for than a project folder, but
@@ -378,7 +389,7 @@ export function ProjectsPage({
                   onOpenCronJob={(jobId) => onOpenCronJob(hostId, jobId)}
                   onOpenWebhook={(webhookId) => onOpenWebhook(hostId, webhookId)}
                   onOpenPlannerChat={(chatId) => onOpenPlannerChat(hostId, chatId)}
-                  {...(hostId === here ? { ciBuilds: hereCiBuilds.items } : {})}
+                  {...(hostCiBuilds ? { ciBuilds: hostCiBuilds } : {})}
                   onApiError={onApiError}
                   emptyHint="Nothing here yet. Tap the compose button to start a chat."
                 />

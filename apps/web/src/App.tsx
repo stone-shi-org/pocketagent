@@ -34,6 +34,7 @@ import { buildRemoteHostLinks, type RemoteHostLinks } from './hosts/webhook-remo
 import { HostProvider } from './hosts/HostContext.js';
 import { currentHostId, resolveSelection } from './hosts/selected-host.js';
 import { endpointFor, hostSegmentFor, type HostNav } from './hosts/HostNav.js';
+import { findHostByManageId } from './hosts/host-status.js';
 import { hubViewActive, isHubRoute } from './hosts/hub-view.js';
 import { HubHomePage } from './pages/HubHomePage.js';
 import { isEmbedPath, syncEmbedModeClass } from './embed-mode.js';
@@ -41,6 +42,7 @@ import { AgentStatusSheet } from './components/AgentStatusMiniPanel.js';
 import type { AgentBuildWatch } from '@pocketagent/protocol';
 import { useAgentSummary } from './hosts/useAgentSummary.js';
 import { useCiBuilds } from './hosts/useCiBuilds.js';
+import { useHubCiBuilds } from './hosts/useHubCiBuilds.js';
 import { firstHostWithNeed, resolveFirstPendingApproval } from './hosts/pending-approval-link.js';
 
 /** Shared fallback while a lazily-loaded page's chunk is still fetching —
@@ -193,19 +195,32 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     enabled: phoneLiveEnabled && !phoneHubMode,
     onApiError: handleApiError,
   });
+  const phoneHubCiBuilds = useHubCiBuilds({
+    enabled: phoneLiveEnabled && phoneHubMode,
+    onApiError: handleApiError,
+  });
   const [phoneStatusSheetOpen, setPhoneStatusSheetOpen] = useState(false);
 
   const openPhoneBuildChat = useCallback(
     (watch: AgentBuildWatch) => {
-      if (watch.chatKind === 'planner' && watch.chatId) {
-        navigate({ name: 'planner-chat', chatId: watch.chatId });
-      } else if (watch.sessionId) {
-        navigate({ name: 'terminal', sessionId: watch.sessionId });
-      } else if (watch.conversationId) {
-        navigate({ name: 'chat', conversationId: watch.conversationId });
+      const target: Route | null =
+        watch.chatKind === 'planner' && watch.chatId
+          ? { name: 'planner-chat', chatId: watch.chatId }
+          : watch.sessionId
+            ? { name: 'terminal', sessionId: watch.sessionId }
+            : watch.conversationId
+              ? { name: 'chat', conversationId: watch.conversationId }
+              : null;
+      if (!target) return;
+      if (phoneHubMode && watch.hostId) {
+        const routingHostId =
+          findHostByManageId(hosts, watch.hostId)?.endpoint.id ?? watch.hostId;
+        nav.openOn(routingHostId, target);
+        return;
       }
+      navigate(target);
     },
-    [navigate],
+    [hosts, nav, navigate, phoneHubMode],
   );
 
   const openPhoneFirstPendingApproval = useCallback(async () => {
@@ -235,7 +250,9 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   const phoneLiveStatus = phoneLiveEnabled
     ? {
         totals: phoneSummary.totals,
-        unseenFailedBuilds: phoneHubMode ? 0 : phoneCiBuilds.unseenFailedCount,
+        unseenFailedBuilds: phoneHubMode
+          ? phoneHubCiBuilds.unseenFailedCount
+          : phoneCiBuilds.unseenFailedCount,
         onOpen: () => setPhoneStatusSheetOpen(true),
       }
     : null;
@@ -254,13 +271,12 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         loading={phoneSummary.loading}
         error={phoneSummary.error}
         hostLabel={phoneHostLabel}
-        {...(!phoneHubMode
-          ? {
-              ciBuilds: phoneCiBuilds.items,
-              onOpenBuildChat: openPhoneBuildChat,
-              onMarkBuildsSeen: (ids: string[]) => void phoneCiBuilds.markSeen(ids),
-            }
-          : {})}
+        ciBuilds={phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items}
+        {...(phoneHubMode ? { ciBuildsHosts: phoneHubCiBuilds.hosts } : {})}
+        onOpenBuildChat={openPhoneBuildChat}
+        onMarkBuildsSeen={(ids: string[]) =>
+          void (phoneHubMode ? phoneHubCiBuilds.markSeen(ids) : phoneCiBuilds.markSeen(ids))
+        }
         onExpand={() => {
           if (phoneHubMode) navigate({ name: 'hub-agents' }, { hostId: null });
           else navigate({ name: 'agents' });
@@ -379,6 +395,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
       <Suspense fallback={<PageFallback />}>
         <HubAgentsDashboardPage
           onOpenHostAgents={(hostId) => navigate({ name: 'agents' }, { hostId })}
+          onOpenBuildChat={openPhoneBuildChat}
           onBack={() => navigate({ name: 'hub' }, { hostId: null })}
           onApiError={handleApiError}
         />

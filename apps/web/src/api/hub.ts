@@ -1,7 +1,9 @@
 import {
+  HubAgentBuildsResponse,
   HubAgentSummaryResponse,
   HubDiscoveryResponse,
   HubNotesSearchResponse,
+  MarkHubAgentBuildsSeenResponse,
   PushStatusResponse,
   HubHostListResponse,
   HubTemplateListResponse,
@@ -10,6 +12,7 @@ import {
   type HubNotesSearchRequest,
   type HubTemplate,
   type InstantiateHubTemplateRequest,
+  type MarkHubAgentBuildsSeenRequest,
   type ProvisioningResult,
   type HubHostEntry,
   type HubFleetActionResponse,
@@ -340,6 +343,44 @@ export async function getHubAgentSummary(signal?: AbortSignal): Promise<HubAgent
   const parsed = HubAgentSummaryResponse.safeParse(raw);
   if (!parsed.success) {
     throw new ApiError('The Hub returned an unexpected agent summary response.', 502, 'bad_response');
+  }
+  return parsed.data;
+}
+
+// ---- PA-261 (Epic PA-257): Hub aggregated CI agent builds ----------------------
+
+/**
+ * Aggregated & deduplicated agent CI builds across all bound hosts behind this
+ * Hub (`GET /api/hub/ci/agent-builds`).
+ *
+ * Talks exclusively to the Hub origin with the browser's Hub session cookie.
+ */
+export async function getHubCiAgentBuilds(signal?: AbortSignal): Promise<HubAgentBuildsResponse> {
+  const raw = await hubRequest<unknown>(
+    '/api/hub/ci/agent-builds',
+    signal ? { signal } : undefined,
+  );
+  const parsed = HubAgentBuildsResponse.safeParse(raw);
+  if (!parsed.success) {
+    throw new ApiError('The Hub returned an unexpected CI builds response.', 502, 'bad_response');
+  }
+  return parsed.data;
+}
+
+/**
+ * Mark finished CI builds seen on their owning host(s) via the Hub fan-out
+ * route (`POST /api/hub/ci/agent-builds/seen`).
+ */
+export async function markHubCiAgentBuildsSeen(
+  body: MarkHubAgentBuildsSeenRequest = {},
+): Promise<MarkHubAgentBuildsSeenResponse> {
+  const raw = await hubRequest<unknown>('/api/hub/ci/agent-builds/seen', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  const parsed = MarkHubAgentBuildsSeenResponse.safeParse(raw);
+  if (!parsed.success) {
+    throw new ApiError('The Hub returned an unexpected CI builds seen response.', 502, 'bad_response');
   }
   return parsed.data;
 }
