@@ -1158,13 +1158,17 @@ function ProjectSection({
     }
   };
 
+  const showGitBadge = !nested && project.isGitRepo;
+  const hasMeta = showGitBadge || project.queued.length > 0;
+  const menuOpen = menuState?.cwd === project.cwd;
+
   return (
     <section
       className={`project${nested ? ' project--worktree' : ''}${project.isDeleted ? ' project--deleted' : ''}`}
       data-project={project.cwd}
     >
       <div
-        className="project-head"
+        className={`project-head${hasMeta ? ' project-head--has-meta' : ''}${menuOpen ? ' menu-open' : ''}`}
         onContextMenu={(e) => {
           if (isVirtualWebhooks) return;
           const pos = positionFromContextMenuEvent(e, 260, 214);
@@ -1188,129 +1192,140 @@ function ProjectSection({
               : project.name
           }
         >
-          <span className="project-icon">
-            <Icon
-              name={isVirtualWebhooks ? 'webhook' : nested ? 'branch' : 'folder'}
-              className="folder"
-            />
-            {project.gitStatus && project.gitStatus !== 'clean' && (
+          <span className="project-name-stack">
+            <span className="project-name-row">
+              <span className="project-icon">
+                <Icon
+                  name={isVirtualWebhooks ? 'webhook' : nested ? 'branch' : 'folder'}
+                  className="folder"
+                />
+                {project.gitStatus && project.gitStatus !== 'clean' && (
+                  <span
+                    className={`git-status-dot git-status-dot--${project.gitStatus}`}
+                    role="img"
+                    aria-label={GIT_STATUS_LABEL[project.gitStatus]}
+                    title={
+                      [
+                        project.gitCommit ? project.gitCommit.slice(0, 7) : null,
+                        GIT_STATUS_LABEL[project.gitStatus],
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    }
+                  />
+                )}
+              </span>
               <span
-                className={`git-status-dot git-status-dot--${project.gitStatus}`}
-                role="img"
-                aria-label={GIT_STATUS_LABEL[project.gitStatus]}
+                className="project-label"
                 title={
-                  [
-                    project.gitCommit ? project.gitCommit.slice(0, 7) : null,
-                    GIT_STATUS_LABEL[project.gitStatus],
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')
+                  nested
+                    ? [
+                        project.gitBranch ?? project.name,
+                        project.gitCommit ? project.gitCommit.slice(0, 7) : null,
+                        project.gitStatus ? GIT_STATUS_LABEL[project.gitStatus] : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : project.name
                 }
-              />
+              >
+                {nested ? project.gitBranch ?? project.name : project.name}
+              </span>
+              <Icon name="chevron-down" className={`project-caret${isCollapsed ? ' closed' : ''}`} />
+              {isCollapsed && (
+                <span className="project-count">
+                  {isVirtualWebhooks ? project.webhooks.length : project.chats.length + (project.subagents?.length ?? 0)}
+                </span>
+              )}
+            </span>
+            {hasMeta && (
+              <span className="project-meta-row">
+                {showGitBadge &&
+                  (() => {
+                    const branchText = project.gitBranch ?? 'HEAD';
+                    const shortMod = isShortGitBranch(branchText) ? ' project-git-badge--short' : '';
+                    const statusMod = project.gitStatus ? ` project-git-badge--${project.gitStatus}` : '';
+                    return (
+                      <span
+                        className={`project-git-badge${shortMod}${statusMod}`}
+                        title={
+                          [
+                            branchText,
+                            project.gitCommit ? project.gitCommit.slice(0, 7) : null,
+                            project.gitStatus ? GIT_STATUS_LABEL[project.gitStatus] : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
+                        }
+                      >
+                        <Icon name="branch" size={12} className="project-git-icon" />
+                        <span className="project-git-branch">{branchText}</span>
+                        {project.gitStatus && (
+                          <span
+                            className={`project-git-status project-git-status--${project.gitStatus}`}
+                            role="img"
+                            aria-label={GIT_STATUS_LABEL[project.gitStatus]}
+                          />
+                        )}
+                      </span>
+                    );
+                  })()}
+                {/* Shown even when expanded, and even when collapsed alongside the
+                    chat count: work waiting on this directory is the one thing a
+                    glance at a folded row most needs to surface. */}
+                {project.queued.length > 0 && (
+                  <span className="project-count project-count--queued" title="Waiting for this directory">
+                    {project.queued.length} waiting
+                  </span>
+                )}
+              </span>
             )}
           </span>
-          <span
-            className="project-label"
-            title={
-              nested
-                ? [
-                    project.gitBranch ?? project.name,
-                    project.gitCommit ? project.gitCommit.slice(0, 7) : null,
-                    project.gitStatus ? GIT_STATUS_LABEL[project.gitStatus] : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')
-                : project.name
-            }
-          >
-            {nested ? project.gitBranch ?? project.name : project.name}
-          </span>
-          {!nested &&
-            project.isGitRepo &&
-            (() => {
-              const branchText = project.gitBranch ?? 'HEAD';
-              const shortMod = isShortGitBranch(branchText) ? ' project-git-badge--short' : '';
-              const statusMod = project.gitStatus ? ` project-git-badge--${project.gitStatus}` : '';
-              return (
-                <span
-                  className={`project-git-badge${shortMod}${statusMod}`}
-                  title={
-                    [
-                      branchText,
-                      project.gitCommit ? project.gitCommit.slice(0, 7) : null,
-                      project.gitStatus ? GIT_STATUS_LABEL[project.gitStatus] : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')
-                  }
-                >
-                  <Icon name="branch" size={12} className="project-git-icon" />
-                  <span className="project-git-branch">{branchText}</span>
-                  {project.gitStatus && (
-                    <span
-                      className={`project-git-status project-git-status--${project.gitStatus}`}
-                      role="img"
-                      aria-label={GIT_STATUS_LABEL[project.gitStatus]}
-                    />
-                  )}
-                </span>
-              );
-            })()}
-          <Icon name="chevron-down" className={`project-caret${isCollapsed ? ' closed' : ''}`} />
-          {isCollapsed && (
-            <span className="project-count">
-              {isVirtualWebhooks ? project.webhooks.length : project.chats.length + (project.subagents?.length ?? 0)}
-            </span>
-          )}
-          {/* Shown even when expanded, and even when collapsed alongside the
-              chat count: work waiting on this directory is the one thing a
-              glance at a folded row most needs to surface. */}
-          {project.queued.length > 0 && (
-            <span className="project-count project-count--queued" title="Waiting for this directory">
-              {project.queued.length} waiting
-            </span>
-          )}
         </button>
-        {!isVirtualWebhooks && !project.isDeleted && (
-          <button
-            type="button"
-            className="round-btn plain"
-            onClick={() => onCompose(project.cwd)}
-            aria-label={`New chat in ${project.name}`}
-            title={`New chat in ${project.name}`}
-          >
-            <Icon name="compose" size={19} />
-          </button>
-        )}
-        {codeServerHref && (
-          <a
-            className="round-btn plain"
-            href={codeServerHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={`Open ${project.name} in code-server`}
-            title={`Open ${project.name} in code-server`}
-          >
-            <Icon name="code" size={19} />
-          </a>
-        )}
-        {!isVirtualWebhooks && (
-          <button
-            type="button"
-            className="round-btn plain"
-            onClick={(e) => {
-              if (menuState?.cwd === project.cwd) {
-                setMenuState(null);
-                return;
-              }
-              const pos = positionFromTriggerElement(e.currentTarget, 260, 214);
-              setMenuState({ cwd: project.cwd, pos });
-            }}
-            aria-label={`Options for ${project.name}`}
-            aria-expanded={menuState?.cwd === project.cwd}
-          >
-            <Icon name="ellipsis" size={18} />
-          </button>
+        {(!isVirtualWebhooks || codeServerHref) && (
+          <span className="project-head-actions">
+            {!isVirtualWebhooks && !project.isDeleted && (
+              <button
+                type="button"
+                className="round-btn plain"
+                onClick={() => onCompose(project.cwd)}
+                aria-label={`New chat in ${project.name}`}
+                title={`New chat in ${project.name}`}
+              >
+                <Icon name="compose" size={19} />
+              </button>
+            )}
+            {codeServerHref && (
+              <a
+                className="round-btn plain"
+                href={codeServerHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`Open ${project.name} in code-server`}
+                title={`Open ${project.name} in code-server`}
+              >
+                <Icon name="code" size={19} />
+              </a>
+            )}
+            {!isVirtualWebhooks && (
+              <button
+                type="button"
+                className="round-btn plain"
+                onClick={(e) => {
+                  if (menuState?.cwd === project.cwd) {
+                    setMenuState(null);
+                    return;
+                  }
+                  const pos = positionFromTriggerElement(e.currentTarget, 260, 214);
+                  setMenuState({ cwd: project.cwd, pos });
+                }}
+                aria-label={`Options for ${project.name}`}
+                aria-expanded={menuState?.cwd === project.cwd}
+              >
+                <Icon name="ellipsis" size={18} />
+              </button>
+            )}
+          </span>
         )}
         {menuState?.cwd === project.cwd && !isVirtualWebhooks && (
           <ProjectMenu

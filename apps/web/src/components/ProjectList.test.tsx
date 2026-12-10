@@ -308,6 +308,9 @@ describe('ProjectList tree status (PA-117)', () => {
     expect(html).toContain('<span class="project-git-branch">main</span>');
     expect(html).toContain('class="project-git-badge project-git-badge--dirty"');
     expect(html).toContain('<span class="project-git-branch">feature/pa-180-ui-fix</span>');
+    expect(html).toContain('project-head--has-meta');
+    expect(html).toContain('<span class="project-meta-row">');
+    expect(html).toContain('class="project-head-actions"');
   });
 
   it('labels deferred queued prompts as waiting for session to resume (PA-199 R3-1)', () => {

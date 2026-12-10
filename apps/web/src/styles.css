@@ -4721,6 +4721,21 @@ button.chat-rate-limit-badge {
   gap: 4px;
 }
 
+.project-head--has-meta {
+  align-items: flex-start;
+}
+
+.project-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.project-head--has-meta > .project-head-actions {
+  margin-top: 2px;
+}
+
 .project-name {
   flex: 1;
   min-width: 0;
@@ -4738,6 +4753,39 @@ button.chat-rate-limit-badge {
   font-weight: 650;
   letter-spacing: -0.015em;
   text-align: left;
+}
+
+/* Two-row stack inside `.project-name` for project folders and Notes vaults:
+   line 1 gives the name the full width; line 2 holds status chips (git branch,
+   sync badge, queued count) so chips never squeeze the title down to a few letters. */
+.project-name-stack {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.project-name-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+}
+
+.project-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  padding-left: 32px;
+}
+
+.project-meta-row .project-git-badge {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .project-name:hover:not(:disabled) {
@@ -5828,6 +5876,14 @@ button.chat-rate-limit-badge {
   gap: 5px;
 }
 
+.sidebar.sidebar--compact .project-name-row {
+  gap: 5px;
+}
+
+.sidebar.sidebar--compact .project-meta-row {
+  padding-left: 21px;
+}
+
 .sidebar.sidebar--compact .project--worktree,
 .sidebar.sidebar--compact .deleted-worktrees-group,
 .sidebar.sidebar--compact .subagents-group,
@@ -6367,6 +6423,11 @@ button.chat-rate-limit-badge {
   .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:focus-visible) .project-git-badge {
     background: var(--bg-elev);
   }
+
+  .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:hover),
+  .sidebar .sidebar-segment:has(> .segment-head .segment-toggle:focus-visible) {
+    --project-head-action-bg: var(--bg);
+  }
 }
 
 .sidebar .project {
@@ -6382,6 +6443,27 @@ button.chat-rate-limit-badge {
   font-weight: 600;
   gap: 6px;
   padding: 5px 4px;
+}
+
+.sidebar .project-name-stack {
+  gap: 3px;
+}
+
+.sidebar .project-name-row {
+  gap: 6px;
+}
+
+.sidebar .project-meta-row {
+  gap: 4px;
+  padding-left: 22px;
+}
+
+.sidebar .project-head--has-meta > .notes-vault-caret-btn {
+  margin-top: 2px;
+}
+
+.sidebar .project-head--has-meta > .project-head-actions {
+  margin-top: 1px;
 }
 
 .sidebar .project-name .icon.folder {
@@ -6411,6 +6493,26 @@ button.chat-rate-limit-badge {
   padding: 1px 6px;
   font-size: 11px;
   background: var(--bg);
+}
+
+.sidebar .project-meta-row .project-git-badge {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.sidebar .project-meta-row .notes-sync-badge {
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.sidebar .project-meta-row .notes-watcher-badge {
+  padding: 0 6px;
+  font-size: 10px;
+  line-height: 1.45;
 }
 
 .sidebar .project-git-badge--short {
@@ -6474,6 +6576,46 @@ button.chat-rate-limit-badge {
 .sidebar .project-head:hover .round-btn.plain,
 .sidebar .project-head .round-btn.plain:focus-visible {
   opacity: 1;
+}
+
+/* On hover-capable desktop pointers, float `.project-head-actions` over the
+   right edge of line 1 instead of reserving ~90px of blank layout width at rest,
+   so long vault and project names use the full sidebar width. */
+@media (hover: hover) {
+  .sidebar .project-head-actions {
+    position: absolute;
+    top: 1px;
+    right: 2px;
+    z-index: 2;
+    gap: 2px;
+    margin-top: 0;
+    padding-left: 16px;
+    background: linear-gradient(
+      to right,
+      transparent,
+      var(--project-head-action-bg, var(--bg-elev)) 14px,
+      var(--project-head-action-bg, var(--bg-elev))
+    );
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+  }
+
+  /* Keep the vault expand/collapse caret permanently clickable at the far right. */
+  .sidebar .project-head--has-caret > .project-head-actions {
+    right: 28px;
+  }
+
+  .sidebar .project-head:hover > .project-head-actions,
+  .sidebar .project-head:focus-within > .project-head-actions,
+  .sidebar .project-head.menu-open > .project-head-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .sidebar .project-head-actions > .round-btn.plain {
+    opacity: 1;
+  }
 }
 
 /* Main pane ---------------------------------------------------------------- */
@@ -25468,6 +25610,23 @@ html.embed-mode .projects-page .project-name {
   font-size: 13.5px;
   gap: 6px;
   padding: 5px 4px;
+}
+
+html.embed-mode .projects-page .project-name-row {
+  gap: 6px;
+}
+
+html.embed-mode .projects-page .project-meta-row {
+  gap: 4px;
+  padding-left: 22px;
+}
+
+html.embed-mode .projects-page .project-meta-row .project-git-badge {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 1.45;
 }
 
 html.embed-mode .projects-page .project-name .icon.folder,

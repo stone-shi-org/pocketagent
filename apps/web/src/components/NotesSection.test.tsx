@@ -104,4 +104,52 @@ describe('NotesSection (PA-219)', () => {
     expect(html).toContain('Has Pinned Note');
     expect(html).not.toContain('Unpinned Vault');
   });
+
+  it('places git and sync chips in a dedicated meta row below the vault title so the name stays uncovered', () => {
+    const html = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('local', '')}>
+        <NotesSection
+          vaults={[
+            makeVault({
+              id: 'vault-git',
+              name: 'Stone Knowledge Base',
+              isGitRepo: true,
+              gitBranch: 'master',
+              gitStatus: 'clean',
+              syncStatus: {
+                state: 'idle',
+                paused: false,
+                intervalSeconds: 300,
+                hasRemote: true,
+                remoteName: 'origin',
+                upstreamRef: 'origin/master',
+                ahead: 0,
+                behind: 0,
+                dirtyCount: 0,
+                lastSyncAt: Date.now(),
+                lastAttemptAt: Date.now(),
+                lastError: null,
+                waitingForTurn: false,
+                conflict: null,
+              },
+            }),
+          ]}
+          inlineVaultExplorer
+          onOpenVault={() => {}}
+          onComposeInVault={() => {}}
+          onOpenPlannerChat={() => {}}
+          onRefresh={async () => {}}
+          onApiError={() => {}}
+        />
+      </HostProvider>,
+    );
+
+    expect(html).toContain('project-head--has-meta');
+    expect(html).toContain('project-head--has-caret');
+    expect(html).toContain('<span class="project-name-row">');
+    expect(html).toContain('<span class="project-label">Stone Knowledge Base</span></span><span class="project-meta-row">');
+    expect(html).toContain('project-git-badge');
+    expect(html).toContain('notes-sync-badge');
+    expect(html).toContain('class="project-head-actions"');
+  });
 });

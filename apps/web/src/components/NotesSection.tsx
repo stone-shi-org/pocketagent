@@ -595,10 +595,16 @@ export function NotesSection({
               ? codeServerLink(codeServerBaseUrl, vault.path, endpoint, hubHostId)
               : null;
 
+          const syncBadge = describeVaultSyncBadge(vault.syncStatus);
+          const showSyncBadge = syncBadge !== null && vault.syncStatus?.state !== 'no_remote';
+          const showWatcherBadge = vault.watcherStatus?.state === 'degraded';
+          const hasMeta = vault.isGitRepo || showSyncBadge || showWatcherBadge;
+          const menuOpen = openMenu?.vaultId === vault.id;
+
           return (
             <div key={vault.id} className="project-block notes-vault-row">
               <div
-                className="project-head"
+                className={`project-head${hasMeta ? ' project-head--has-meta' : ''}${inlineVaultExplorer ? ' project-head--has-caret' : ''}${menuOpen ? ' menu-open' : ''}`}
                 onContextMenu={(e) => {
                   if (renaming?.id === vault.id || busyId === vault.id) return;
                   const pos = positionFromContextMenuEvent(e, 320, 214);
@@ -641,61 +647,65 @@ export function NotesSection({
                       onClick={() => handleOpenVaultTitle(vault.id)}
                       title={vault.path}
                     >
-                      <span className="project-icon">
-                        <Icon name="book" className="folder" />
-                        {vault.pinned && (
-                          <span className="project-icon-pin-overlay" aria-hidden="true">
-                            <Icon name="pin" size={9} />
+                      <span className="project-name-stack">
+                        <span className="project-name-row">
+                          <span className="project-icon">
+                            <Icon name="book" className="folder" />
+                            {vault.pinned && (
+                              <span className="project-icon-pin-overlay" aria-hidden="true">
+                                <Icon name="pin" size={9} />
+                              </span>
+                            )}
+                          </span>
+                          <span className="project-label">{vault.name}</span>
+                        </span>
+                        {hasMeta && (
+                          <span className="project-meta-row">
+                            {vault.isGitRepo &&
+                              (() => {
+                                const branchText = vault.gitBranch ?? 'HEAD';
+                                const shortMod = isShortGitBranch(branchText) ? ' project-git-badge--short' : '';
+                                const statusMod = vault.gitStatus ? ` project-git-badge--${vault.gitStatus}` : '';
+                                const statusLabel = vault.gitStatus ? GIT_STATUS_LABEL[vault.gitStatus] : null;
+                                return (
+                                  <span
+                                    className={`project-git-badge${shortMod}${statusMod}`}
+                                    title={[branchText, statusLabel].filter(Boolean).join(' · ')}
+                                  >
+                                    <Icon name="branch" size={12} className="project-git-icon" />
+                                    <span className="project-git-branch">{branchText}</span>
+                                    {vault.gitStatus && (
+                                      <span
+                                        className={`project-git-status project-git-status--${vault.gitStatus}`}
+                                        role="img"
+                                        aria-label={statusLabel ?? vault.gitStatus}
+                                      />
+                                    )}
+                                  </span>
+                                );
+                              })()}
+                            {showSyncBadge && syncBadge && (
+                              <span
+                                className={`notes-sync-badge tone-${syncBadge.tone}`}
+                                title={syncBadge.title}
+                              >
+                                <span>{syncBadge.label}</span>
+                                {syncBadge.aheadBehind && (
+                                  <span className="notes-sync-ab">{syncBadge.aheadBehind}</span>
+                                )}
+                              </span>
+                            )}
+                            {showWatcherBadge && (
+                              <span
+                                className="notes-watcher-badge degraded"
+                                title={vault.watcherStatus?.message ?? 'File watcher degraded; using periodic rescans.'}
+                              >
+                                Polling
+                              </span>
+                            )}
                           </span>
                         )}
                       </span>
-                      <span className="project-label">{vault.name}</span>
-                      {vault.isGitRepo &&
-                        (() => {
-                          const branchText = vault.gitBranch ?? 'HEAD';
-                          const shortMod = isShortGitBranch(branchText) ? ' project-git-badge--short' : '';
-                          const statusMod = vault.gitStatus ? ` project-git-badge--${vault.gitStatus}` : '';
-                          const statusLabel = vault.gitStatus ? GIT_STATUS_LABEL[vault.gitStatus] : null;
-                          return (
-                            <span
-                              className={`project-git-badge${shortMod}${statusMod}`}
-                              title={[branchText, statusLabel].filter(Boolean).join(' · ')}
-                            >
-                              <Icon name="branch" size={12} className="project-git-icon" />
-                              <span className="project-git-branch">{branchText}</span>
-                              {vault.gitStatus && (
-                                <span
-                                  className={`project-git-status project-git-status--${vault.gitStatus}`}
-                                  role="img"
-                                  aria-label={statusLabel ?? vault.gitStatus}
-                                />
-                              )}
-                            </span>
-                          );
-                        })()}
-                      {(() => {
-                        const badge = describeVaultSyncBadge(vault.syncStatus);
-                        if (!badge || vault.syncStatus?.state === 'no_remote') return null;
-                        return (
-                          <span
-                            className={`notes-sync-badge tone-${badge.tone}`}
-                            title={badge.title}
-                          >
-                            <span>{badge.label}</span>
-                            {badge.aheadBehind && (
-                              <span className="notes-sync-ab">{badge.aheadBehind}</span>
-                            )}
-                          </span>
-                        );
-                      })()}
-                      {vault.watcherStatus?.state === 'degraded' && (
-                        <span
-                          className="notes-watcher-badge degraded"
-                          title={vault.watcherStatus.message ?? 'File watcher degraded; using periodic rescans.'}
-                        >
-                          Polling
-                        </span>
-                      )}
                     </button>
                     {inlineVaultExplorer && (
                       <button
@@ -715,23 +725,25 @@ export function NotesSection({
                   </>
                 )}
 
-                <button
-                  type="button"
-                  className="round-btn plain"
-                  onClick={(e) => {
-                    if (openMenu?.vaultId === vault.id) {
-                      setOpenMenu(null);
-                      return;
-                    }
-                    const pos = positionFromTriggerElement(e.currentTarget, 320, 214);
-                    setOpenMenu({ vaultId: vault.id, pos });
-                  }}
-                  aria-label={`Options for ${vault.name}`}
-                  aria-expanded={openMenu?.vaultId === vault.id}
-                  disabled={busyId === vault.id}
-                >
-                  <Icon name="ellipsis" size={18} />
-                </button>
+                <span className="project-head-actions">
+                  <button
+                    type="button"
+                    className="round-btn plain"
+                    onClick={(e) => {
+                      if (openMenu?.vaultId === vault.id) {
+                        setOpenMenu(null);
+                        return;
+                      }
+                      const pos = positionFromTriggerElement(e.currentTarget, 320, 214);
+                      setOpenMenu({ vaultId: vault.id, pos });
+                    }}
+                    aria-label={`Options for ${vault.name}`}
+                    aria-expanded={openMenu?.vaultId === vault.id}
+                    disabled={busyId === vault.id}
+                  >
+                    <Icon name="ellipsis" size={18} />
+                  </button>
+                </span>
 
                 {openMenu?.vaultId === vault.id && (
                   <PortalContextMenu
