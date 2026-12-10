@@ -13,6 +13,7 @@ import {
   AgentsFleetPage,
   CronJobEditorPage,
   CronJobsPage,
+  HubAgentsDashboardPage,
   HubNotesSearchPage,
   HubTemplateEditorPage,
   HubTemplatesPage,
@@ -269,6 +270,22 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     );
   }
 
+  // PA-251 (Epic PA-249): `#/hub/agents` live fleet Agents dashboard (Hub-only, host-less).
+  if (route.name === 'hub-agents') {
+    if (directory.source !== 'hub') {
+      return <NoHub onHome={() => nav.goToHost(null)} />;
+    }
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <HubAgentsDashboardPage
+          onOpenHostAgents={(hostId) => navigate({ name: 'agents' }, { hostId })}
+          onBack={() => navigate({ name: 'hub' }, { hostId: null })}
+          onApiError={handleApiError}
+        />
+      </Suspense>
+    );
+  }
+
   // PA-110: `#/hub` on an install with no Hub gets the same explanation as a
   // template link does, rather than a page of failed requests.
   if (route.name === 'hub' && directory.source !== 'hub') {
@@ -283,6 +300,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
       <HubHomePage
         nav={nav}
         directory={directory}
+        onOpenAgentsDashboard={() => navigate({ name: 'hub-agents' }, { hostId: null })}
         onOpenTemplates={() => navigate({ name: 'hub-templates' }, { hostId: null })}
         onOpenTemplate={(templateId) => navigate({ name: 'hub-template', templateId }, { hostId: null })}
         onOpenNotesSearch={() => navigate({ name: 'hub-notes-search' }, { hostId: null })}
@@ -333,6 +351,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         onApiError={handleApiError}
         onLogout={logout}
         onOpenHub={() => navigate({ name: 'hub' }, { hostId: null })}
+        onOpenHubAgents={() => navigate({ name: 'hub-agents' }, { hostId: null })}
       />
     );
   }

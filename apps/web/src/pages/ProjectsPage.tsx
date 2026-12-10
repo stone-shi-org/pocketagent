@@ -70,6 +70,8 @@ interface Props {
   onLogout: () => void;
   /** PA-110: the Hub's own view, offered from the host sheet when a Hub serves this page. */
   onOpenHub?: () => void;
+  /** PA-251: the Hub's live Agents dashboard (`#/hub/agents`), offered under Hub in `HostSheet`. */
+  onOpenHubAgents?: () => void;
 }
 
 /**
@@ -111,6 +113,7 @@ export function ProjectsPage({
   onApiError,
   onLogout,
   onOpenHub,
+  onOpenHubAgents,
 }: Props): JSX.Element {
   const [search, setSearch] = useState('');
   const [liveOnly, setLiveOnlyState] = useState(loadLiveOnly);
@@ -396,6 +399,11 @@ export function ProjectsPage({
           hubVersion={directory.hubVersion}
           selectedHostId={selected}
           hub={directory.source === 'hub' && onOpenHub ? { active: false, onSelect: onOpenHub } : null}
+          hubAgents={
+            directory.source === 'hub' && onOpenHubAgents
+              ? { active: false, onSelect: onOpenHubAgents }
+              : null
+          }
           fleet={
             fleetAgent
               ? { problem: fleetAgent.problem, onOpen: openFleetAgent, onProblem: onOpenHub ?? (() => undefined) }

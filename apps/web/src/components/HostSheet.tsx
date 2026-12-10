@@ -42,6 +42,7 @@ export function HostSheet({
   canManage,
   hubVersion = null,
   hub = null,
+  hubAgents = null,
   fleet = null,
 }: {
   /**
@@ -56,6 +57,11 @@ export function HostSheet({
    * it is active neither "All hosts" nor any host row is.
    */
   hub?: { active: boolean; onSelect: () => void } | null;
+  /**
+   * PA-251: Hub "Agents dashboard" (`#/hub/agents`), nested under the Hub
+   * entry so phone users can jump straight to live fleet counts.
+   */
+  hubAgents?: { active: boolean; onSelect: () => void } | null;
   hosts: readonly HostRecord[];
   /**
    * The Hub's own version, or null standalone (PA-107). Shown as a footer
@@ -116,6 +122,21 @@ export function HostSheet({
               <Icon name="hub" size={18} />
               <span>Hub</span>
               <span className="sheet-option-detail">Hosts, discovery and templates</span>
+            </button>
+          )}
+
+          {hubAgents && (
+            <button
+              type="button"
+              className={`sheet-option${hubAgents.active ? ' selected' : ''}`}
+              onClick={() => {
+                hubAgents.onSelect();
+                onClose();
+              }}
+            >
+              <Icon name="dashboard" size={18} />
+              <span>Agents dashboard</span>
+              <span className="sheet-option-detail">Live counts across every host</span>
             </button>
           )}
 

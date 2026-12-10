@@ -74,6 +74,7 @@ import {
   AgentsFleetPage,
   CronJobEditorPage,
   CronJobsPage,
+  HubAgentsDashboardPage,
   HubNotesSearchPage,
   HubPage,
   HubTemplateEditorPage,
@@ -362,6 +363,7 @@ export function DesktopShell({
    */
   const tabsAvailable = !(hubMode && hosts.length === 0);
   const openHub = (): void => onNavigate({ name: 'hub' }, { hostId: null });
+  const openHubAgents = (): void => onNavigate({ name: 'hub-agents' }, { hostId: null });
   const openHubNotesSearch = useCallback(
     (query?: string): void =>
       onNavigate(
@@ -1401,6 +1403,7 @@ export function DesktopShell({
                         setShowApproveDevice(true);
                       },
                       'hub-overview': openHub,
+                      'hub-agents': openHubAgents,
                       'hub-add-host': () => setShowAddHost(true),
                       'hub-templates': () => onNavigate({ name: 'hub-templates' }, { hostId: null }),
                       'hub-notes-search': () => openHubNotesSearch(),
@@ -1504,6 +1507,7 @@ export function DesktopShell({
             hosts={hosts}
             fleet={fleetProp}
             onOverview={openHub}
+            onAgentsDashboard={openHubAgents}
             onTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
             onNotesSearch={() => openHubNotesSearch()}
             onOpenHost={(hostId) => nav.goToHost(hostId)}
@@ -1696,6 +1700,7 @@ export function DesktopShell({
           }
           onOpenVaultTitle={openVaultByTitle}
           onHubOverview={openHub}
+          onHubAgentsDashboard={openHubAgents}
           onHubTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
           onHubNotesSearch={() => openHubNotesSearch()}
           onOpenHost={(hostId) => nav.goToHost(hostId)}
@@ -1949,6 +1954,13 @@ export function DesktopShell({
               onApiError={onApiError}
             />
           </Suspense>
+        ) : route.name === 'hub-agents' && directory.source === 'hub' ? (
+          <Suspense fallback={<PageFallback />}>
+            <HubAgentsDashboardPage
+              onOpenHostAgents={(hostId) => onNavigate({ name: 'agents' }, { hostId })}
+              onApiError={onApiError}
+            />
+          </Suspense>
         ) : hubView && !isHubTemplateRoute(route) ? (
           /* PA-110. Host-less, like the template pane below: nothing here is
              any one machine's, and with no host there is no provider to give. */
@@ -2016,6 +2028,8 @@ export function DesktopShell({
         <HostSheet
           hosts={hosts}
           hubVersion={directory.hubVersion}
+          hub={hubMode ? { active: route.name === 'hub', onSelect: openHub } : null}
+          hubAgents={hubMode ? { active: route.name === 'hub-agents', onSelect: openHubAgents } : null}
           fleet={fleetProp}
           selectedHostId={selectedHostId}
           onSelectAll={() => nav.goToHost(null)}
@@ -2161,6 +2175,7 @@ function HubSidebar({
   hosts,
   fleet,
   onOverview,
+  onAgentsDashboard,
   onTemplates,
   onNotesSearch,
   onOpenHost,
@@ -2172,6 +2187,7 @@ function HubSidebar({
   /** PA-134: the Fleet agent's entry, when the fleet is enabled. */
   fleet: { problem: string | null; onOpen: () => void; onProblem: () => void } | null;
   onOverview: () => void;
+  onAgentsDashboard: () => void;
   onTemplates: () => void;
   onNotesSearch: () => void;
   onOpenHost: (hostId: string) => void;
@@ -2182,17 +2198,26 @@ function HubSidebar({
     host: HostRecord;
     pos: ContextMenuPosition;
   } | null>(null);
+  const agentsDashboard = route.name === 'hub-agents';
   const templates = route.name === 'hub-templates' || route.name === 'hub-template';
   const notesSearch = route.name === 'hub-notes-search';
   // Anything else is the overview — including a host route on a Hub with no
   // hosts, which renders the Hub page whatever the URL said.
-  const overview = !templates && !notesSearch;
+  const overview = !agentsDashboard && !templates && !notesSearch;
   return (
     <div className="sidebar-scroll hub-sidebar">
       <nav className="hub-nav" aria-label="Hub">
         <button type="button" className={`hub-nav-item${overview ? ' active' : ''}`} onClick={onOverview}>
           <Icon name="hub" size={17} />
           Overview
+        </button>
+        <button
+          type="button"
+          className={`hub-nav-item${agentsDashboard ? ' active' : ''}`}
+          onClick={onAgentsDashboard}
+        >
+          <Icon name="dashboard" size={17} />
+          Agents dashboard
         </button>
         <button type="button" className={`hub-nav-item${templates ? ' active' : ''}`} onClick={onTemplates}>
           <Icon name="template" size={17} />

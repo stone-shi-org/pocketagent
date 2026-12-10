@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { hubViewActive, isHubRoute, overflowMenuItems, type MenuItemId } from './hub-view.js';
 
-const HUB_ONLY: MenuItemId[] = ['hub-overview', 'hub-add-host', 'hub-templates', 'hub-notes-search'];
+const HUB_ONLY: MenuItemId[] = [
+  'hub-overview',
+  'hub-agents',
+  'hub-add-host',
+  'hub-templates',
+  'hub-notes-search',
+];
 const SERVER_ONLY: MenuItemId[] = [
   'shell',
   'hidden',
@@ -32,6 +38,7 @@ describe('hub view (PA-110)', () => {
 
   it('is selected by a Hub route once hosts exist, and only then', () => {
     expect(hubViewActive('hub', 2, { name: 'hub' })).toBe(true);
+    expect(hubViewActive('hub', 2, { name: 'hub-agents' })).toBe(true);
     expect(hubViewActive('hub', 2, { name: 'hub-notes-search' })).toBe(true);
     expect(hubViewActive('hub', 2, { name: 'hub-notes-search', query: 'roadmap' })).toBe(true);
     expect(hubViewActive('hub', 2, { name: 'hub-templates' })).toBe(true);
@@ -42,6 +49,7 @@ describe('hub view (PA-110)', () => {
 
   it('knows which routes are the Hub’s', () => {
     expect(isHubRoute({ name: 'hub' })).toBe(true);
+    expect(isHubRoute({ name: 'hub-agents' })).toBe(true);
     expect(isHubRoute({ name: 'hub-notes-search' })).toBe(true);
     expect(isHubRoute({ name: 'settings' })).toBe(false);
   });

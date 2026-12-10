@@ -28,6 +28,7 @@ import { OverflowMenu, menuHandlers } from './ProjectsPage.js';
 export function HubHomePage({
   nav,
   directory,
+  onOpenAgentsDashboard,
   onOpenTemplates,
   onOpenTemplate,
   onOpenNotesSearch,
@@ -36,6 +37,7 @@ export function HubHomePage({
 }: {
   nav: HostNav;
   directory: HostDirectory;
+  onOpenAgentsDashboard: () => void;
   onOpenTemplates: () => void;
   onOpenTemplate: (templateId: string) => void;
   onOpenNotesSearch: () => void;
@@ -103,6 +105,7 @@ export function HubHomePage({
                 'approve-device': () => setShowApproveDevice(true),
                 // No 'hub-overview': this page *is* the overview, and an item
                 // with no handler is not rendered.
+                'hub-agents': onOpenAgentsDashboard,
                 'hub-add-host': () => setShowAdd(true),
                 'hub-templates': onOpenTemplates,
                 'hub-notes-search': onOpenNotesSearch,
@@ -134,6 +137,7 @@ export function HubHomePage({
           hubVersion={directory.hubVersion}
           selectedHostId={null}
           hub={{ active: true, onSelect: () => undefined }}
+          hubAgents={{ active: false, onSelect: onOpenAgentsDashboard }}
           fleet={fleetEntry ? { problem: fleetEntry.problem, onOpen: openFleet, onProblem: () => undefined } : null}
           onSelectAll={() => nav.goToHost(null)}
           onSelect={(hostId) => nav.goToHost(hostId)}

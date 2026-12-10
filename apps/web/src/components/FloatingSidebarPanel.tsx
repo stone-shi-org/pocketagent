@@ -44,6 +44,7 @@ interface Props {
   onOpenPlannerChat: (hostId: string, chatId: string) => void;
   onOpenVaultTitle: (hostId: string, vaultId: string) => void;
   onHubOverview: () => void;
+  onHubAgentsDashboard?: () => void;
   onHubTemplates: () => void;
   onHubNotesSearch: () => void;
   onOpenHost: (hostId: string) => void;
@@ -106,6 +107,7 @@ export function FloatingSidebarPanel({
   onOpenPlannerChat,
   onOpenVaultTitle,
   onHubOverview,
+  onHubAgentsDashboard,
   onHubTemplates,
   onHubNotesSearch,
   onOpenHost,
@@ -487,6 +489,7 @@ export function FloatingSidebarPanel({
               <button
                 type="button"
                 className={`floating-sidebar-row${
+                  route.name !== 'hub-agents' &&
                   route.name !== 'hub-templates' &&
                   route.name !== 'hub-template' &&
                   route.name !== 'hub-notes-search'
@@ -498,6 +501,16 @@ export function FloatingSidebarPanel({
                 <Icon name="hub" size={14} />
                 <span className="floating-sidebar-row-title">Overview</span>
               </button>
+              {onHubAgentsDashboard && (
+                <button
+                  type="button"
+                  className={`floating-sidebar-row${route.name === 'hub-agents' ? ' active' : ''}`}
+                  onClick={onHubAgentsDashboard}
+                >
+                  <Icon name="dashboard" size={14} />
+                  <span className="floating-sidebar-row-title">Agents dashboard</span>
+                </button>
+              )}
               <button
                 type="button"
                 className={`floating-sidebar-row${

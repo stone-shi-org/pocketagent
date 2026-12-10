@@ -34,6 +34,7 @@ const ROUTES: { hash: string; route: Route }[] = [
   // PA-110: the Hub's own home. `#/hub` must never be read as a host segment
   // (`HOST_SEGMENT` needs `#/h/`), which this row checks in both directions.
   { hash: '#/hub', route: { name: 'hub' } },
+  { hash: '#/hub/agents', route: { name: 'hub-agents' } },
   { hash: '#/hub/notes', route: { name: 'hub-notes-search' } },
   { hash: '#/hub/notes/nebula%20sync', route: { name: 'hub-notes-search', query: 'nebula sync' } },
   { hash: '#/hub/templates', route: { name: 'hub-templates' } },
@@ -148,6 +149,13 @@ describe('parseLocation: the host prefix does not disturb route ordering', () =>
   it('does not treat a nested h segment as a host', () => {
     // Only a *leading* `#/h/` is a host; `h` as a session id is still a session.
     expect(parseLocation('#/s/h/x')).toEqual({ hostId: null, route: { name: 'terminal', sessionId: 'h' } });
+  });
+
+  it('parses #/hub/agents before generic Hub and host agent routes (PA-251)', () => {
+    expect(parseLocation('#/hub/agents')).toEqual({ hostId: null, route: { name: 'hub-agents' } });
+    expect(parseLocation('#/hub')).toEqual({ hostId: null, route: { name: 'hub' } });
+    expect(parseLocation('#/agents')).toEqual({ hostId: null, route: { name: 'agents' } });
+    expect(parseLocation('#/h/dev01/agents')).toEqual({ hostId: 'dev01', route: { name: 'agents' } });
   });
 });
 
