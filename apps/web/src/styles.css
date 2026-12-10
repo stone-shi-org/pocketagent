@@ -27165,8 +27165,10 @@ html.embed-mode .pinned-notes-body {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  margin: 0 -6px;
   max-height: 220px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .agent-status-row {
@@ -27175,8 +27177,8 @@ html.embed-mode .pinned-notes-body {
   justify-content: space-between;
   gap: 8px;
   padding: 5px 6px;
-  margin: 0 -6px;
-  width: calc(100% + 12px);
+  margin: 0;
+  width: 100%;
   border: 0;
   border-radius: 8px;
   background: transparent;
