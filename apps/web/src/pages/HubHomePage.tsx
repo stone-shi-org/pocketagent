@@ -1,5 +1,7 @@
 import { Suspense, useCallback, useState } from 'react';
+import type { AgentStatusCounts } from '@pocketagent/protocol';
 import { AddHostDialog } from '../components/AddHostDialog.js';
+import { AgentLivePill } from '../components/AgentLiveDock.js';
 import { ApproveDeviceDialog } from '../components/ApproveDeviceDialog.js';
 import { HostSheet } from '../components/HostSheet.js';
 import { Icon } from '../components/Icon.js';
@@ -34,6 +36,7 @@ export function HubHomePage({
   onOpenNotesSearch,
   onApiError,
   onLogout,
+  liveStatus = null,
 }: {
   nav: HostNav;
   directory: HostDirectory;
@@ -43,6 +46,8 @@ export function HubHomePage({
   onOpenNotesSearch: () => void;
   onApiError: (error: unknown) => void;
   onLogout: () => void;
+  /** PA-252: phone header LIVE pill opening the live-agents bottom sheet. */
+  liveStatus?: { totals: AgentStatusCounts | null; onOpen: () => void } | null;
 }): JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const [layoutMode, setLayoutMode] = useLayoutMode();
@@ -76,6 +81,13 @@ export function HubHomePage({
           </button>
         </div>
         <span className="spacer" />
+        {liveStatus && (
+          <AgentLivePill
+            totals={liveStatus.totals}
+            variant="phone"
+            onClick={liveStatus.onOpen}
+          />
+        )}
         <PushToggle compact />
         <button
           type="button"

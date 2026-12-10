@@ -37,6 +37,9 @@ import { endpointFor, hostSegmentFor, type HostNav } from './hosts/HostNav.js';
 import { hubViewActive, isHubRoute } from './hosts/hub-view.js';
 import { HubHomePage } from './pages/HubHomePage.js';
 import { isEmbedPath, syncEmbedModeClass } from './embed-mode.js';
+import { AgentStatusSheet } from './components/AgentStatusMiniPanel.js';
+import { useAgentSummary } from './hosts/useAgentSummary.js';
+import { firstHostWithNeed, resolveFirstPendingApproval } from './hosts/pending-approval-link.js';
 
 /** Shared fallback while a lazily-loaded page's chunk is still fetching —
     same spinner the auth check above uses, so there's no visual seam
@@ -172,6 +175,70 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     if (hostless && !isHubRoute(route)) navigate({ name: 'hub' }, { hostId: null });
   }, [hostless, route, navigate]);
 
+  // PA-252: Phone header LIVE pill + bottom sheet, backed by the same shared
+  // poller (`useAgentSummary`) as the Hub dashboard and desktop mini panel.
+  const phoneLiveEnabled = directory.ready && !desktop && !embedMode;
+  const phoneHubMode = directory.source === 'hub';
+  const phoneSummary = useAgentSummary({
+    source: phoneHubMode ? 'hub' : 'standalone',
+    enabled: phoneLiveEnabled,
+    onApiError: handleApiError,
+  });
+  const [phoneStatusSheetOpen, setPhoneStatusSheetOpen] = useState(false);
+
+  const openPhoneFirstPendingApproval = useCallback(async () => {
+    const target = await resolveFirstPendingApproval({
+      hosts,
+      hubData: phoneSummary.hubData,
+      standaloneData: phoneSummary.standaloneData,
+    });
+    if (target) {
+      nav.openOn(target.hostId, target.route);
+      return;
+    }
+    const fallbackHost = firstHostWithNeed(
+      hosts,
+      phoneSummary.hubData,
+      phoneSummary.standaloneData,
+    );
+    if (fallbackHost) {
+      nav.openOn(fallbackHost, { name: 'agents' });
+    } else if (phoneHubMode) {
+      navigate({ name: 'hub-agents' }, { hostId: null });
+    } else {
+      navigate({ name: 'agents' });
+    }
+  }, [hosts, phoneSummary.hubData, phoneSummary.standaloneData, nav, phoneHubMode, navigate]);
+
+  const phoneLiveStatus = phoneLiveEnabled
+    ? { totals: phoneSummary.totals, onOpen: () => setPhoneStatusSheetOpen(true) }
+    : null;
+
+  const phoneHostLabel =
+    hosts.find((candidate) => candidate.endpoint.id === currentHostId(selection, hosts))?.label ??
+    null;
+
+  const phoneStatusSheet =
+    phoneLiveEnabled && phoneStatusSheetOpen ? (
+      <AgentStatusSheet
+        mode={phoneHubMode ? 'hub' : 'standalone'}
+        hubData={phoneSummary.hubData}
+        standaloneData={phoneSummary.standaloneData}
+        totals={phoneSummary.totals}
+        loading={phoneSummary.loading}
+        error={phoneSummary.error}
+        hostLabel={phoneHostLabel}
+        onExpand={() => {
+          if (phoneHubMode) navigate({ name: 'hub-agents' }, { hostId: null });
+          else navigate({ name: 'agents' });
+        }}
+        onOpenHostAgents={(hostId) => navigate({ name: 'agents' }, { hostId })}
+        onOpenStandaloneAgents={() => navigate({ name: 'agents' })}
+        onOpenFirstNeed={() => void openPhoneFirstPendingApproval()}
+        onClose={() => setPhoneStatusSheetOpen(false)}
+      />
+    ) : null;
+
   // Nothing host-scoped renders until the directory has published its list.
   // That gate is what makes `resolveHostEndpoint`'s default-host fallback
   // harmless: a `#/h/dev02/s/x` deep link never gets a frame in which `dev02`
@@ -297,16 +364,20 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   // on a hostless Hub the list is exactly the dead end this replaces.
   if (hubViewActive(directory.source, hosts.length, route)) {
     return (
-      <HubHomePage
-        nav={nav}
-        directory={directory}
-        onOpenAgentsDashboard={() => navigate({ name: 'hub-agents' }, { hostId: null })}
-        onOpenTemplates={() => navigate({ name: 'hub-templates' }, { hostId: null })}
-        onOpenTemplate={(templateId) => navigate({ name: 'hub-template', templateId }, { hostId: null })}
-        onOpenNotesSearch={() => navigate({ name: 'hub-notes-search' }, { hostId: null })}
-        onApiError={handleApiError}
-        onLogout={logout}
-      />
+      <>
+        <HubHomePage
+          nav={nav}
+          directory={directory}
+          onOpenAgentsDashboard={() => navigate({ name: 'hub-agents' }, { hostId: null })}
+          onOpenTemplates={() => navigate({ name: 'hub-templates' }, { hostId: null })}
+          onOpenTemplate={(templateId) => navigate({ name: 'hub-template', templateId }, { hostId: null })}
+          onOpenNotesSearch={() => navigate({ name: 'hub-notes-search' }, { hostId: null })}
+          onApiError={handleApiError}
+          onLogout={logout}
+          liveStatus={phoneLiveStatus}
+        />
+        {phoneStatusSheet}
+      </>
     );
   }
 
@@ -316,43 +387,47 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   // per-host providers, because the aggregated home shows several at once.
   if (route.name === 'list') {
     return (
-      <ProjectsPage
-        nav={nav}
-        directory={directory}
-        onOpen={(hostId, sessionId) => nav.openOn(hostId, { name: 'terminal', sessionId })}
-        onOpenChat={(hostId, conversationId) =>
-          nav.openOn(hostId, { name: 'chat', conversationId })
-        }
-        onCompose={(hostId, cwd) =>
-          nav.openOn(hostId, cwd ? { name: 'compose', cwd } : { name: 'compose' })
-        }
-        onOpenAgents={() => navigate({ name: 'agents' })}
-        onOpenSettings={() => navigate({ name: 'settings' })}
-        onOpenCron={() => navigate({ name: 'cron' })}
-        onOpenCronJob={(hostId, jobId) => nav.openOn(hostId, { name: 'cron-job', jobId })}
-        onOpenWebhooks={() => navigate({ name: 'webhooks' })}
-        onOpenBrowsers={() => navigate({ name: 'browsers' })}
-        onOpenWebhook={(hostId, webhookId) => nav.openOn(hostId, { name: 'webhook', webhookId })}
-        onOpenPlanner={() => navigate({ name: 'planner' })}
-        onOpenProviders={() => navigate({ name: 'providers' })}
-        onOpenPlannerChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
-        onOpenVault={(hostId, vaultId, notePath) =>
-          nav.openOn(hostId, notePath ? { name: 'notes-vault', vaultId, notePath } : { name: 'notes-vault', vaultId })
-        }
-        onOpenNote={(hostId, vaultId, notePath) =>
-          nav.openOn(hostId, { name: 'notes-vault', vaultId, notePath })
-        }
-        onOpenHubNotesSearch={(query) =>
-          navigate(
-            query ? { name: 'hub-notes-search', query } : { name: 'hub-notes-search' },
-            { hostId: null },
-          )
-        }
-        onApiError={handleApiError}
-        onLogout={logout}
-        onOpenHub={() => navigate({ name: 'hub' }, { hostId: null })}
-        onOpenHubAgents={() => navigate({ name: 'hub-agents' }, { hostId: null })}
-      />
+      <>
+        <ProjectsPage
+          nav={nav}
+          directory={directory}
+          onOpen={(hostId, sessionId) => nav.openOn(hostId, { name: 'terminal', sessionId })}
+          onOpenChat={(hostId, conversationId) =>
+            nav.openOn(hostId, { name: 'chat', conversationId })
+          }
+          onCompose={(hostId, cwd) =>
+            nav.openOn(hostId, cwd ? { name: 'compose', cwd } : { name: 'compose' })
+          }
+          onOpenAgents={() => navigate({ name: 'agents' })}
+          onOpenSettings={() => navigate({ name: 'settings' })}
+          onOpenCron={() => navigate({ name: 'cron' })}
+          onOpenCronJob={(hostId, jobId) => nav.openOn(hostId, { name: 'cron-job', jobId })}
+          onOpenWebhooks={() => navigate({ name: 'webhooks' })}
+          onOpenBrowsers={() => navigate({ name: 'browsers' })}
+          onOpenWebhook={(hostId, webhookId) => nav.openOn(hostId, { name: 'webhook', webhookId })}
+          onOpenPlanner={() => navigate({ name: 'planner' })}
+          onOpenProviders={() => navigate({ name: 'providers' })}
+          onOpenPlannerChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
+          onOpenVault={(hostId, vaultId, notePath) =>
+            nav.openOn(hostId, notePath ? { name: 'notes-vault', vaultId, notePath } : { name: 'notes-vault', vaultId })
+          }
+          onOpenNote={(hostId, vaultId, notePath) =>
+            nav.openOn(hostId, { name: 'notes-vault', vaultId, notePath })
+          }
+          onOpenHubNotesSearch={(query) =>
+            navigate(
+              query ? { name: 'hub-notes-search', query } : { name: 'hub-notes-search' },
+              { hostId: null },
+            )
+          }
+          onApiError={handleApiError}
+          onLogout={logout}
+          onOpenHub={() => navigate({ name: 'hub' }, { hostId: null })}
+          onOpenHubAgents={() => navigate({ name: 'hub-agents' }, { hostId: null })}
+          liveStatus={phoneLiveStatus}
+        />
+        {phoneStatusSheet}
+      </>
     );
   }
 

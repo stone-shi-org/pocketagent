@@ -64,6 +64,17 @@ import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
 import { VaultIcon } from '../components/VaultIcon.js';
 import { FloatingSidebarPanel } from '../components/FloatingSidebarPanel.js';
+import { AgentLivePill } from '../components/AgentLiveDock.js';
+import { AgentStatusMiniPanel } from '../components/AgentStatusMiniPanel.js';
+import {
+  loadAgentStatusPanelOpenPref,
+  saveAgentStatusPanelOpenPref,
+} from '../agent/agent-status-panel-pref.js';
+import { useAgentSummary } from '../hosts/useAgentSummary.js';
+import {
+  firstHostWithNeed,
+  resolveFirstPendingApproval,
+} from '../hosts/pending-approval-link.js';
 import { getCachedVaultIcons, subscribeVaultIcons } from '../notes/vault-icons-store.js';
 import { getLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
 import { resolveVaultTitleNotePath } from '../notes/vault-title-target.js';
@@ -364,6 +375,19 @@ export function DesktopShell({
   const tabsAvailable = !(hubMode && hosts.length === 0);
   const openHub = (): void => onNavigate({ name: 'hub' }, { hostId: null });
   const openHubAgents = (): void => onNavigate({ name: 'hub-agents' }, { hostId: null });
+
+  // PA-252: shared agent status poller feeding the Hub dashboard, floating
+  // mini status panel, and LIVE dock tile / sidebar pill with one 5 s timer.
+  const agentSummary = useAgentSummary({
+    source: hubMode ? 'hub' : 'standalone',
+    enabled: true,
+    onApiError,
+  });
+  const [statusPanelOpen, setStatusPanelOpenState] = useState<boolean>(loadAgentStatusPanelOpenPref);
+  const setStatusPanelOpen = useCallback((open: boolean) => {
+    setStatusPanelOpenState(open);
+    saveAgentStatusPanelOpenPref(open);
+  }, []);
   const openHubNotesSearch = useCallback(
     (query?: string): void =>
       onNavigate(
@@ -781,6 +805,42 @@ export function DesktopShell({
 
   /** The host the chrome reads from: whichever one `here` names. */
   const hereState = fleet.stateFor(here);
+  const standaloneHostLabel =
+    hereState.host?.name ?? hosts.find((candidate) => candidate.endpoint.id === here)?.label ?? null;
+
+  const openFirstPendingApproval = useCallback(async () => {
+    const target = await resolveFirstPendingApproval({
+      hosts,
+      hubData: agentSummary.hubData,
+      standaloneData: agentSummary.standaloneData,
+      fleet,
+    });
+    if (target) {
+      openPermanentTab(target.hostId, target.route);
+      return;
+    }
+    const fallbackHost = firstHostWithNeed(
+      hosts,
+      agentSummary.hubData,
+      agentSummary.standaloneData,
+    );
+    if (fallbackHost) {
+      openPermanentTab(fallbackHost, { name: 'agents' });
+    } else if (hubMode) {
+      onNavigate({ name: 'hub-agents' }, { hostId: null });
+    } else {
+      openPermanentTab(here, { name: 'agents' });
+    }
+  }, [
+    hosts,
+    agentSummary.hubData,
+    agentSummary.standaloneData,
+    fleet,
+    openPermanentTab,
+    hubMode,
+    here,
+    onNavigate,
+  ]);
 
   // Title and live status for the tab strip come from the same polled project
   // lists the sidebar already renders from — no separate fetch per tab. Keyed
@@ -1286,6 +1346,11 @@ export function DesktopShell({
           onAdd={() => setShowAddHost(true)}
           canManage={directory.canManage}
           hub={hubMode ? { active: hubView, onSelect: openHub } : null}
+          liveDock={
+            !statusPanelOpen
+              ? { totals: agentSummary.totals, onRestore: () => setStatusPanelOpen(true) }
+              : null
+          }
         />
       )}
       {isDrawerSidebar && (
@@ -1458,6 +1523,15 @@ export function DesktopShell({
             />
           )}
         </header>
+        {!showRail && !statusPanelOpen && (
+          <div className="sidebar-live-row">
+            <AgentLivePill
+              totals={agentSummary.totals}
+              variant="sidebar"
+              onClick={() => setStatusPanelOpen(true)}
+            />
+          </div>
+        )}
         {!hubView && (
           <>
             <div className="sidebar-actions">
@@ -1704,6 +1778,11 @@ export function DesktopShell({
           onHubTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
           onHubNotesSearch={() => openHubNotesSearch()}
           onOpenHost={(hostId) => nav.goToHost(hostId)}
+          liveDock={
+            !showRail && !statusPanelOpen
+              ? { totals: agentSummary.totals, onRestore: () => setStatusPanelOpen(true) }
+              : null
+          }
         />
       )}
 
@@ -2139,6 +2218,26 @@ export function DesktopShell({
             }}
           />
         </HostProvider>
+      )}
+
+      {statusPanelOpen && (
+        <AgentStatusMiniPanel
+          mode={hubMode ? 'hub' : 'standalone'}
+          hubData={agentSummary.hubData}
+          standaloneData={agentSummary.standaloneData}
+          totals={agentSummary.totals}
+          loading={agentSummary.loading}
+          error={agentSummary.error}
+          hostLabel={standaloneHostLabel}
+          onExpand={() => {
+            if (hubMode) openHubAgents();
+            else openPermanentTab(here, { name: 'agents' });
+          }}
+          onMinimize={() => setStatusPanelOpen(false)}
+          onOpenHostAgents={(hostId) => onNavigate({ name: 'agents' }, { hostId })}
+          onOpenStandaloneAgents={() => openPermanentTab(here, { name: 'agents' })}
+          onOpenFirstNeed={() => void openFirstPendingApproval()}
+        />
       )}
     </div>
   );

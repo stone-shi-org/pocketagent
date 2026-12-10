@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
 import type { HubAgentSummaryResponse } from '@pocketagent/protocol';
-import { ApiError } from '../api/client.js';
-import { getHubAgentSummary } from '../api/hub.js';
+import {
+  AGENT_SUMMARY_POLL_MS,
+  shouldPollAgentSummary,
+  useAgentSummary,
+} from './useAgentSummary.js';
 
 /** Default polling interval for the Hub Agents dashboard and PA-252 mini panel / LIVE tile. */
-export const HUB_AGENT_SUMMARY_POLL_MS = 5_000;
+export const HUB_AGENT_SUMMARY_POLL_MS = AGENT_SUMMARY_POLL_MS;
 
 /**
  * Pure gate deciding whether polling should run right now.
@@ -15,8 +17,7 @@ export function shouldPollHubAgentSummary(
   enabled: boolean,
   visibilityState: string | undefined,
 ): boolean {
-  if (!enabled) return false;
-  return visibilityState !== 'hidden';
+  return shouldPollAgentSummary(enabled, visibilityState);
 }
 
 export interface UseHubAgentSummaryOptions {
@@ -40,81 +41,30 @@ export interface HubAgentSummaryState {
 }
 
 /**
- * PA-251 / PA-252 reusable Hub summary polling hook.
- *
- * Fetches only `GET /api/hub/agents/summary` on the Hub origin every ~5 s
- * while `enabled` is true and the browser tab is visible (`document.visibilityState`),
- * pausing automatically when hidden and refreshing immediately upon return.
+ * PA-251 / PA-252 Hub summary polling hook backed by the shared ref-counted
+ * `useAgentSummary` store so mounting the Hub dashboard alongside the floating
+ * mini panel and LIVE dock tile costs a single `GET /api/hub/agents/summary`
+ * request per ~5 s tick.
  */
 export function useHubAgentSummary({
   enabled = true,
   pollMs = HUB_AGENT_SUMMARY_POLL_MS,
   onApiError,
 }: UseHubAgentSummaryOptions = {}): HubAgentSummaryState {
-  const [data, setData] = useState<HubAgentSummaryResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(enabled);
-  const [error, setError] = useState<string | null>(null);
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
-  const [now, setNow] = useState<number>(() => Date.now());
-  const [visible, setVisible] = useState<boolean>(() =>
-    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
-  );
+  const state = useAgentSummary({
+    source: 'hub',
+    enabled,
+    pollMs,
+    trackClock: true,
+    ...(onApiError ? { onApiError } : {}),
+  });
 
-  const abortRef = useRef<AbortController | null>(null);
-  const seqRef = useRef(0);
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const onVisibility = (): void => {
-      setVisible(document.visibilityState !== 'hidden');
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, []);
-
-  const refresh = useCallback(async () => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const seq = ++seqRef.current;
-
-    try {
-      const next = await getHubAgentSummary(controller.signal);
-      if (seq !== seqRef.current || controller.signal.aborted) return;
-      const receivedAt = Date.now();
-      setData(next);
-      setError(null);
-      setLastUpdatedAt(receivedAt);
-      setNow(receivedAt);
-      setLoading(false);
-    } catch (err) {
-      if (controller.signal.aborted || seq !== seqRef.current) return;
-      onApiError?.(err);
-      setError(err instanceof ApiError ? err.message : 'Could not load agent status summary.');
-      setLoading(false);
-    }
-  }, [onApiError]);
-
-  const pollingActive = shouldPollHubAgentSummary(enabled, visible ? 'visible' : 'hidden');
-
-  useEffect(() => {
-    if (!pollingActive) {
-      abortRef.current?.abort();
-      return;
-    }
-    void refresh();
-    const timer = setInterval(() => void refresh(), pollMs);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [pollingActive, pollMs, refresh]);
-
-  useEffect(() => {
-    if (!pollingActive || lastUpdatedAt === null) return;
-    const tick = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(tick);
-  }, [pollingActive, lastUpdatedAt]);
-
-  return { data, loading, error, lastUpdatedAt, now, refresh };
+  return {
+    data: state.hubData,
+    loading: state.loading,
+    error: state.error,
+    lastUpdatedAt: state.lastUpdatedAt,
+    now: state.now,
+    refresh: state.refresh,
+  };
 }

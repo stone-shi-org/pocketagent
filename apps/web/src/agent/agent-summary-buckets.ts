@@ -20,8 +20,10 @@ export interface AgentSummaryBucketMeta {
   readonly key: AgentSummaryBucketKey;
   /** Primary human-readable label (always paired with colour). */
   readonly label: string;
-  /** Compact column / card label for tight tables and mini panels. */
+  /** Compact column / card label for tight tables. */
   readonly shortLabel: string;
+  /** Compact 1-word label for the 250px floating mini status panel (need / run / new / idle / queue). */
+  readonly miniLabel: string;
   /** Explanatory subtitle shown under the top-row KPI tile. */
   readonly detail: string;
   /** CSS custom property from `:root` in `styles.css`. */
@@ -30,12 +32,13 @@ export interface AgentSummaryBucketMeta {
   readonly hollow: boolean;
 }
 
-/** Canonical five-bucket order shared across totals, stacked mix bars, and host rows. */
+/** Canonical five-bucket order shared across totals, stacked mix bars, dock tiles, and host rows. */
 export const AGENT_SUMMARY_BUCKETS: readonly AgentSummaryBucketMeta[] = [
   {
     key: 'needYou',
     label: 'Need you',
     shortLabel: 'Need',
+    miniLabel: 'need',
     detail: 'Approval / question',
     tokenVar: '--warn',
     hollow: false,
@@ -44,6 +47,7 @@ export const AGENT_SUMMARY_BUCKETS: readonly AgentSummaryBucketMeta[] = [
     key: 'running',
     label: 'Running',
     shortLabel: 'Run',
+    miniLabel: 'run',
     detail: 'Active turn',
     tokenVar: '--accent',
     hollow: false,
@@ -52,6 +56,7 @@ export const AGENT_SUMMARY_BUCKETS: readonly AgentSummaryBucketMeta[] = [
     key: 'unread',
     label: 'Unread',
     shortLabel: 'Unread',
+    miniLabel: 'new',
     detail: 'Finished · unread',
     tokenVar: '--ok',
     hollow: false,
@@ -60,6 +65,7 @@ export const AGENT_SUMMARY_BUCKETS: readonly AgentSummaryBucketMeta[] = [
     key: 'idle',
     label: 'Idle',
     shortLabel: 'Idle',
+    miniLabel: 'idle',
     detail: 'Live · ready',
     tokenVar: '--idle',
     hollow: false,
@@ -68,6 +74,7 @@ export const AGENT_SUMMARY_BUCKETS: readonly AgentSummaryBucketMeta[] = [
     key: 'queued',
     label: 'Queued',
     shortLabel: 'Queued',
+    miniLabel: 'queue',
     detail: 'Waiting for slot',
     tokenVar: '--text-dim',
     hollow: true,
@@ -169,4 +176,96 @@ export function formatUpdatedAgo(updatedAt: number, now: number): string {
 /** Deep-link hash that opens a specific host's own Agents view through the Hub. */
 export function hostAgentsHash(hostId: string): string {
   return `#/h/${encodeURIComponent(hostId)}/agents`;
+}
+
+export interface SummaryDotList {
+  /** Expanded dot buckets in canonical order (amber, blue, green, yellow, queued ring), capped at `maxDots`. */
+  readonly dots: readonly AgentSummaryBucketKey[];
+  /** Count of additional items beyond `maxDots` (`0` when everything fits). */
+  readonly overflow: number;
+  /** Total count across all five buckets. */
+  readonly total: number;
+}
+
+/**
+ * Expands bucket counts into an ordered dot sequence capped at `maxDots`,
+ * always preserving canonical priority: `needYou` (amber) → `running` (blue) →
+ * `unread` (green) → `idle` (yellow) → `queued` (hollow grey ring).
+ */
+export function buildSummaryDots(
+  counts: AgentStatusCounts | null,
+  maxDots: number,
+): SummaryDotList {
+  if (counts === null) return { dots: [], overflow: 0, total: 0 };
+  const cap = Math.max(0, Math.trunc(maxDots));
+  const dots: AgentSummaryBucketKey[] = [];
+  let total = 0;
+
+  for (const bucket of AGENT_SUMMARY_BUCKETS) {
+    const raw = counts[bucket.key];
+    const n = Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
+    total += n;
+    for (let i = 0; i < n && dots.length < cap; i += 1) {
+      dots.push(bucket.key);
+    }
+  }
+
+  return {
+    dots,
+    overflow: Math.max(0, total - dots.length),
+    total,
+  };
+}
+
+/**
+ * Spells out active counts for tooltips and `aria-label` so colour is never
+ * the only signal (e.g. `"2 need you, 5 running, 3 unread, 2 idle, 1 queued"`).
+ */
+export function formatAgentSummaryCountsLabel(counts: AgentStatusCounts | null): string {
+  if (counts === null) return 'No active agents';
+  const parts: string[] = [];
+  for (const bucket of AGENT_SUMMARY_BUCKETS) {
+    const n = counts[bucket.key];
+    if (n > 0) parts.push(`${n} ${bucket.label.toLowerCase()}`);
+  }
+  return parts.length > 0 ? parts.join(', ') : 'No active agents';
+}
+
+export function countsForCodingAgents(summary: AgentStatusSummary): AgentStatusCounts {
+  return {
+    needYou: summary.byKind.coding.needYou,
+    running: summary.byKind.coding.running,
+    unread: summary.byKind.coding.unread,
+    idle: summary.byKind.coding.idle,
+    queued: 0,
+  };
+}
+
+export function countsForPocketAgents(summary: AgentStatusSummary): AgentStatusCounts {
+  return {
+    needYou: summary.byKind.pocket.needYou,
+    running: summary.byKind.pocket.running,
+    unread: summary.byKind.pocket.unread,
+    idle: 0,
+    queued: 0,
+  };
+}
+
+export function countsForQueued(summary: AgentStatusSummary): AgentStatusCounts {
+  return {
+    needYou: 0,
+    running: 0,
+    unread: 0,
+    idle: 0,
+    queued: summary.queued,
+  };
+}
+
+/** Compact status word for mini-panel non-ok host rows (`offline` vs `upgrade`). */
+export function miniPanelHostStatusLabel(
+  entry: HubAgentSummaryHostEntry,
+): 'offline' | 'upgrade host' | null {
+  if (entry.status === 'unreachable') return 'offline';
+  if (entry.status === 'unavailable') return 'upgrade host';
+  return null;
 }

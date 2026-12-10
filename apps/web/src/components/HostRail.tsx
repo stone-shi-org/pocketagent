@@ -1,3 +1,5 @@
+import type { AgentStatusCounts } from '@pocketagent/protocol';
+import { AgentLiveDockTile } from './AgentLiveDock.js';
 import { Icon } from './Icon.js';
 import {
   hostDotClass,
@@ -33,6 +35,7 @@ export function HostRail({
   onAdd,
   canManage,
   hub = null,
+  liveDock = null,
 }: {
   hosts: readonly HostRecord[];
   /** Null in the aggregated "all hosts" view — and while the Hub is selected. */
@@ -47,6 +50,11 @@ export function HostRail({
    * only (see `overflowMenuItems`).
    */
   hub?: { active: boolean; onSelect: () => void } | null;
+  /**
+   * PA-252: LIVE dock tile directly under the Hub tile when the floating mini
+   * status panel is minimised/docked. Clicking restores the floating panel.
+   */
+  liveDock?: { totals: AgentStatusCounts | null; onRestore: () => void } | null;
   onSelectAll: () => void;
   onSelect: (hostId: string) => void;
   onAdd: () => void;
@@ -67,6 +75,12 @@ export function HostRail({
           <Icon name="hub" size={18} />
           <span className="host-tile-label">Hub</span>
         </button>
+      )}
+      {liveDock && (
+        <AgentLiveDockTile totals={liveDock.totals} onRestore={liveDock.onRestore} />
+      )}
+      {(hub || liveDock) && hosts.length > 0 && (
+        <span className="host-rail-divider" aria-hidden="true" />
       )}
       {/* Nothing to aggregate without a host; the Hub tile is the whole rail then. */}
       {hosts.length > 0 && (
