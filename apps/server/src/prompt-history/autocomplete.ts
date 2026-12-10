@@ -21,6 +21,7 @@ import {
   readPlannerSettings,
   writePlannerAutocompleteModelLatencyMs,
 } from '../planner/store.js';
+import { geminiV1BetaUrl, stripGeminiModelPrefix } from '../planner/gemini-api.js';
 import type { AutocompleteMetricsStore } from './metrics-store.js';
 import {
   buildRichAutocompleteContextPrompt,
@@ -93,9 +94,12 @@ interface AutoProbeResult {
   updatedAt: number;
 }
 
+type GeminiThinkingMode = 'budget_zero' | 'level_minimal' | 'omit';
+
 interface EndpointParamFlags {
   sendCachePrompt: boolean;
   sendReasoningEffort: boolean;
+  geminiThinkingMode: GeminiThinkingMode;
   updatedAt: number;
 }
 
@@ -619,6 +623,9 @@ export class PromptAutocompleteService {
     if (!provider || !provider.baseUrl || isSubscriptionProviderKind(provider.kind)) {
       return { effectiveMode: null, detectionReason: null };
     }
+    if (provider.kind === 'gemini') {
+      return { effectiveMode: 'gemini', detectionReason: null };
+    }
     if (settings.autocompleteRequestType === 'completions') {
       return { effectiveMode: 'completions', detectionReason: 'manual' };
     }
@@ -657,14 +664,23 @@ export class PromptAutocompleteService {
     if (cached && Date.now() - cached.updatedAt < WIRE_CACHE_TTL_MS) {
       return cached;
     }
-    return { sendCachePrompt: true, sendReasoningEffort: true, updatedAt: 0 };
+    return {
+      sendCachePrompt: true,
+      sendReasoningEffort: true,
+      geminiThinkingMode: 'budget_zero',
+      updatedAt: 0,
+    };
   }
 
-  private setParamFlags(key: string, patch: Partial<Pick<EndpointParamFlags, 'sendCachePrompt' | 'sendReasoningEffort'>>): void {
+  private setParamFlags(
+    key: string,
+    patch: Partial<Pick<EndpointParamFlags, 'sendCachePrompt' | 'sendReasoningEffort' | 'geminiThinkingMode'>>,
+  ): void {
     const prev = this.getParamFlags(key);
     this.paramFlagsCache.set(key, {
       sendCachePrompt: patch.sendCachePrompt ?? prev.sendCachePrompt,
       sendReasoningEffort: patch.sendReasoningEffort ?? prev.sendReasoningEffort,
+      geminiThinkingMode: patch.geminiThinkingMode ?? prev.geminiThinkingMode,
       updatedAt: Date.now(),
     });
   }
@@ -820,6 +836,177 @@ export class PromptAutocompleteService {
           ? choice.text
           : '';
     return { ok: true, text, latencyMs };
+  }
+
+  private async postGeminiGenerateContent(opts: {
+    baseUrl: string;
+    apiKey: string | null;
+    modelId: string;
+    contextPrompt: string;
+    isWarmup: boolean;
+    thinkingMode: GeminiThinkingMode;
+    signal: AbortSignal;
+    wasTimedOut: () => boolean;
+  }): Promise<
+    | { ok: true; text: string; latencyMs: number }
+    | { ok: false; status?: number; bodyText?: string; errorCode?: string }
+  > {
+    const fetchImpl = this.opts.fetchImpl ?? fetch;
+    const startedAt = Date.now();
+    const bareModel = stripGeminiModelPrefix(opts.modelId);
+    const url = geminiV1BetaUrl(
+      opts.baseUrl,
+      `/models/${encodeURIComponent(bareModel)}:generateContent`,
+    );
+    const userContent = opts.isWarmup
+      ? `${opts.contextPrompt}`
+      : `${opts.contextPrompt}\n\nContinue the "Next user prompt:" line directly with 3 to 8 words:`;
+
+    // Give extra token headroom when thinking cannot be completely disabled
+    // (e.g. Gemini 3 Flash-Lite with `thinkingLevel: 'minimal'`), while
+    // `extractCompletionSuffixWithReason` still caps output at `MAX_COMPLETION_WORDS = 8`.
+    const maxOutputTokens =
+      opts.thinkingMode === 'budget_zero'
+        ? opts.isWarmup
+          ? 1
+          : 16
+        : opts.isWarmup
+          ? 32
+          : 128;
+
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0,
+      stopSequences: ['\n', '\r'],
+      maxOutputTokens,
+      ...(opts.thinkingMode === 'budget_zero'
+        ? { thinkingConfig: { thinkingBudget: 0 } }
+        : opts.thinkingMode === 'level_minimal'
+          ? { thinkingConfig: { thinkingLevel: 'minimal' } }
+          : {}),
+    };
+
+    const body = {
+      systemInstruction: {
+        parts: [{ text: CHAT_SYSTEM_PROMPT }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: userContent }],
+        },
+      ],
+      generationConfig,
+    };
+
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(opts.apiKey ? { 'x-goog-api-key': opts.apiKey } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: opts.signal,
+      });
+    } catch (err) {
+      return { ok: false, errorCode: opts.wasTimedOut() ? 'timeout' : classifyNetworkError(err) };
+    }
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      return { ok: false, status: res.status, bodyText };
+    }
+    let json: unknown;
+    try {
+      json = await res.json();
+    } catch {
+      return { ok: false, status: res.status, errorCode: 'invalid_json' };
+    }
+    const candidates = (
+      json as {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{ text?: unknown; thought?: unknown }>;
+          };
+        }>;
+      }
+    )?.candidates;
+    const parts = candidates?.[0]?.content?.parts;
+    const textChunks: string[] = [];
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        if (part && part.thought !== true && typeof part.text === 'string' && part.text.length > 0) {
+          textChunks.push(part.text);
+        }
+      }
+    }
+    return { ok: true, text: textChunks.join(''), latencyMs };
+  }
+
+  /**
+   * PA-253: Calls native Gemini `:generateContent` with `thinkingBudget: 0` by
+   * default, falling back to `thinkingLevel: 'minimal'` and then omitting
+   * `thinkingConfig` when a model rejects the parameter, caching the working
+   * mode per `(provider, baseUrl, model)`.
+   */
+  private async callGeminiWithThinkingFallback(opts: {
+    cacheKey: string;
+    baseUrl: string;
+    apiKey: string | null;
+    modelId: string;
+    contextPrompt: string;
+    isWarmup: boolean;
+    signal: AbortSignal;
+    wasTimedOut: () => boolean;
+  }): Promise<
+    | { ok: true; text: string; latencyMs: number }
+    | { ok: false; status?: number; bodyText?: string; errorCode?: string }
+  > {
+    const initialMode = this.getParamFlags(opts.cacheKey).geminiThinkingMode;
+    let res = await this.postGeminiGenerateContent({ ...opts, thinkingMode: initialMode });
+    if (res.ok) {
+      this.setParamFlags(opts.cacheKey, { geminiThinkingMode: initialMode });
+      return res;
+    }
+
+    if ((res.status === 400 || res.status === 422) && !opts.signal.aborted) {
+      const bodyText = res.bodyText ?? '';
+      const thinkingUnsupported =
+        /unknown name\s*["']?thinkingconfig|thinking is not supported/i.test(bodyText);
+
+      if (initialMode === 'budget_zero') {
+        if (!thinkingUnsupported) {
+          const minimalRes = await this.postGeminiGenerateContent({
+            ...opts,
+            thinkingMode: 'level_minimal',
+          });
+          if (minimalRes.ok) {
+            this.setParamFlags(opts.cacheKey, { geminiThinkingMode: 'level_minimal' });
+            return minimalRes;
+          }
+          res = minimalRes;
+          if ((minimalRes.status !== 400 && minimalRes.status !== 422) || opts.signal.aborted) {
+            return res;
+          }
+        }
+        const omitRes = await this.postGeminiGenerateContent({ ...opts, thinkingMode: 'omit' });
+        if (omitRes.ok) {
+          this.setParamFlags(opts.cacheKey, { geminiThinkingMode: 'omit' });
+        }
+        return omitRes;
+      }
+
+      if (initialMode === 'level_minimal') {
+        const omitRes = await this.postGeminiGenerateContent({ ...opts, thinkingMode: 'omit' });
+        if (omitRes.ok) {
+          this.setParamFlags(opts.cacheKey, { geminiThinkingMode: 'omit' });
+        }
+        return omitRes;
+      }
+    }
+
+    return res;
   }
 
   /**
@@ -1109,7 +1296,11 @@ export class PromptAutocompleteService {
     const { apiKey, error: secretError } = decryptPlannerProviderSecret(provider, this.opts.encKey);
     if (secretError !== null) {
       const secretWireMode: PromptCompletionWireMode =
-        requestType === 'chat' ? 'chat-completions' : 'completions';
+        provider.kind === 'gemini'
+          ? 'gemini'
+          : requestType === 'chat'
+            ? 'chat-completions'
+            : 'completions';
       this.logFailureBurst({
         providerId: provider.id,
         modelId: model.modelId,
@@ -1196,7 +1387,34 @@ export class PromptAutocompleteService {
       let rawText = '';
       let latencyMs: number | null = null;
 
-      if (requestType === 'completions') {
+      if (provider.kind === 'gemini') {
+        // PA-253: Native Gemini `:generateContent` — skip `/completions` auto-probe.
+        wireMode = 'gemini';
+        const geminiRes = await this.callGeminiWithThinkingFallback({
+          cacheKey,
+          baseUrl: provider.baseUrl,
+          apiKey,
+          modelId: model.modelId,
+          contextPrompt,
+          isWarmup,
+          signal: controller.signal,
+          wasTimedOut: () => timedOut,
+        });
+        if (!geminiRes.ok) {
+          if (!input.signal?.aborted) {
+            this.logFailureBurst({
+              providerId: provider.id,
+              modelId: model.modelId,
+              wireMode: 'gemini',
+              ...(geminiRes.status !== undefined ? { status: geminiRes.status } : {}),
+              ...(geminiRes.errorCode !== undefined ? { errorCode: geminiRes.errorCode } : {}),
+            });
+          }
+          return recordUpstreamFailure('gemini', geminiRes.errorCode);
+        }
+        rawText = geminiRes.text;
+        latencyMs = geminiRes.latencyMs;
+      } else if (requestType === 'completions') {
         // Explicit Plain completion: always /v1/completions, no probing, no fallback.
         wireMode = 'completions';
         const res = await this.callCompletionsWithParamFallback({

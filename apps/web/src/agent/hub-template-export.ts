@@ -1,4 +1,5 @@
 import {
+  GEMINI_PROVIDER_DEFAULTS,
   isApiKeyProviderKind,
   parseTemplatePayload,
   type ClaudeProviderTemplatePayload,
@@ -99,6 +100,7 @@ export function exportPlannerModelToTemplate(m: PlannerModel): PlannerProviderTe
       : {}),
     ...(m.supportsImages !== undefined ? { supportsImages: m.supportsImages } : {}),
     ...(m.supportsPdf !== undefined ? { supportsPdf: m.supportsPdf } : {}),
+    ...(m.capabilities !== undefined ? { capabilities: m.capabilities } : {}),
   };
 }
 
@@ -116,13 +118,15 @@ export function exportPlannerProviderPayload(
   }
   const baseUrl =
     provider.baseUrl ||
-    (provider.kind === 'claude-oauth'
-      ? 'https://api.anthropic.com'
-      : provider.kind === 'codex-oauth'
-        ? 'https://chatgpt.com/backend-api'
-        : provider.kind === 'antigravity-oauth'
-          ? 'https://autopush-cloudaicompanion.sandbox.googleapis.com'
-          : '');
+    (provider.kind === 'gemini'
+      ? GEMINI_PROVIDER_DEFAULTS.baseUrl
+      : provider.kind === 'claude-oauth'
+        ? 'https://api.anthropic.com'
+        : provider.kind === 'codex-oauth'
+          ? 'https://chatgpt.com/backend-api'
+          : provider.kind === 'antigravity-oauth'
+            ? 'https://autopush-cloudaicompanion.sandbox.googleapis.com'
+            : '');
   if (!baseUrl) {
     throw new Error(`Provider "${provider.label}" has no baseUrl configured.`);
   }
@@ -134,7 +138,9 @@ export function exportPlannerProviderPayload(
     kind: provider.kind,
     baseUrl,
     allowUnattended: provider.allowUnattended,
-    ...(provider.endpoints !== undefined ? { endpoints: provider.endpoints } : {}),
+    ...(provider.endpoints !== undefined && provider.kind !== 'gemini'
+      ? { endpoints: provider.endpoints }
+      : {}),
     models: providerModels.map(exportPlannerModelToTemplate),
   };
 }

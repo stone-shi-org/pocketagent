@@ -1,6 +1,14 @@
-import type { PlannerProviderKind } from '@pocketagent/protocol';
+import type {
+  DiscoveredPlannerModel,
+  PlannerModelCapability,
+  PlannerProviderKind,
+} from '@pocketagent/protocol';
 import { OPENCODE_GO_PROVIDER_DEFAULTS } from '@pocketagent/protocol';
 import { isContextOverflowMessage, isQuotaMessage, isRetryableStatus, retryAfterMs } from './llm-errors.js';
+import {
+  inferCapabilitiesFromModelId,
+  inferCapabilitiesFromOpenAiModelEntry,
+} from './model-capabilities.js';
 
 /** OpenAI wire format is snake_case; kept verbatim rather than translated,
     since these objects are serialized straight into the request body and
@@ -283,14 +291,22 @@ export interface PlannerLlmClientOptions {
   retry?: Partial<PlannerLlmRetryPolicy>;
 }
 
+export interface PlannerLlmTestOptions {
+  /** PA-253: explicit model capability tags from `planner_models.capabilities` (`null` = legacy `['chat']`). */
+  capabilities?: readonly PlannerModelCapability[] | null;
+}
+
 /**
  * PA-148: the contract every Pocket Agent LLM provider implementation
- * (`openai-compatible` in phase 1, OAuth providers in later phases) satisfies.
- * Emits the existing `text_delta` / `thinking_delta` / `retry` / `done`
- * stream events and throws `PlannerLlmError` on failure.
+ * (`openai-compatible` in phase 1, OAuth providers in later phases, native
+ * `gemini` in PA-253) satisfies. Emits the existing `text_delta` /
+ * `thinking_delta` / `retry` / `done` stream events and throws
+ * `PlannerLlmError` on failure.
  */
 export interface PlannerLlmProvider {
   listModels(): Promise<string[]>;
+  /** PA-253: optional enriched discovery returning capability tags and token limits alongside IDs. */
+  listModelsDetailed?(): Promise<DiscoveredPlannerModel[]>;
   streamComplete(
     model: string,
     messages: PlannerChatMessage[],
@@ -298,7 +314,10 @@ export interface PlannerLlmProvider {
     signal?: AbortSignal,
     options?: PlannerLlmStreamOptions,
   ): AsyncGenerator<PlannerLlmStreamEvent>;
-  test(model: string): Promise<{ ok: boolean; message: string; latencyMs: number }>;
+  test(
+    model: string,
+    opts?: PlannerLlmTestOptions,
+  ): Promise<{ ok: boolean; message: string; latencyMs: number }>;
 }
 
 /** PA-29: bounds `embed()`'s round trip. Unlike `streamComplete` (which may
@@ -345,15 +364,16 @@ const EMBEDDING_TIMEOUT_MS = 5_000;
 export class PlannerLlmClient implements PlannerLlmProvider {
   constructor(private readonly opts: PlannerLlmClientOptions) {}
 
-  /**
-   * `GET /models`, the standard OpenAI-compatible discovery endpoint —
-   * returns every model id the provider is willing to list, for the settings
-   * page's "query models" button. Unlike `streamComplete`, this is a plain
-   * JSON GET with no streaming to parse.
-   */
-  async listModels(): Promise<string[]> {
+  async listModelsDetailed(): Promise<DiscoveredPlannerModel[]> {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
     const url = joinUrl(this.opts.baseUrl, '/models');
+
+    const opencodeGoFallback = (): DiscoveredPlannerModel[] =>
+      OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => ({
+        id: m.id,
+        displayName: m.label,
+        capabilities: inferCapabilitiesFromModelId(m.id),
+      }));
 
     let res: Response;
     try {
@@ -369,14 +389,14 @@ export class PlannerLlmClient implements PlannerLlmProvider {
       });
     } catch (err) {
       if (this.opts.providerKind === 'opencode-go') {
-        return OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => m.id);
+        return opencodeGoFallback();
       }
       throw new PlannerLlmError(`Could not reach the planner LLM endpoint: ${(err as Error).message}`);
     }
 
     if (!res.ok) {
       if (this.opts.providerKind === 'opencode-go') {
-        return OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => m.id);
+        return opencodeGoFallback();
       }
       const body = await res.text().catch(() => '');
       throw new PlannerLlmError(
@@ -390,7 +410,7 @@ export class PlannerLlmClient implements PlannerLlmProvider {
       parsed = await res.json();
     } catch (err) {
       if (this.opts.providerKind === 'opencode-go') {
-        return OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => m.id);
+        return opencodeGoFallback();
       }
       throw new PlannerLlmError(`Planner LLM endpoint's /models response was not valid JSON: ${(err as Error).message}`);
     }
@@ -398,13 +418,52 @@ export class PlannerLlmClient implements PlannerLlmProvider {
     const data = (parsed as { data?: unknown }).data;
     if (!Array.isArray(data)) {
       if (this.opts.providerKind === 'opencode-go') {
-        return OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => m.id);
+        return opencodeGoFallback();
       }
       throw new PlannerLlmError("Planner LLM endpoint's /models response had no \"data\" array.");
     }
-    return data
-      .map((entry) => (entry && typeof entry === 'object' ? String((entry as { id?: unknown }).id ?? '') : ''))
-      .filter((id) => id.length > 0);
+    const out: DiscoveredPlannerModel[] = [];
+    for (const rawEntry of data) {
+      if (!rawEntry || typeof rawEntry !== 'object') continue;
+      const entry = rawEntry as Record<string, unknown>;
+      const id = String(entry.id ?? '').trim();
+      if (!id) continue;
+      const rawDisplayName =
+        typeof entry.display_name === 'string'
+          ? entry.display_name.trim()
+          : typeof entry.name === 'string'
+            ? entry.name.trim()
+            : '';
+      const rawCtx =
+        entry.context_window ?? entry.context_length ?? entry.max_context_length ?? entry.input_token_limit;
+      const rawMaxOut =
+        entry.max_output_tokens ?? entry.max_completion_tokens ?? entry.output_token_limit;
+      const contextWindow =
+        typeof rawCtx === 'number' && Number.isInteger(rawCtx) && rawCtx > 0 ? rawCtx : undefined;
+      const maxOutputTokens =
+        typeof rawMaxOut === 'number' && Number.isInteger(rawMaxOut) && rawMaxOut > 0
+          ? rawMaxOut
+          : undefined;
+      out.push({
+        id,
+        ...(rawDisplayName && rawDisplayName !== id ? { displayName: rawDisplayName } : {}),
+        capabilities: inferCapabilitiesFromOpenAiModelEntry(entry, id),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * `GET /models`, the standard OpenAI-compatible discovery endpoint —
+   * returns every model id the provider is willing to list, for the settings
+   * page's "query models" button. Unlike `streamComplete`, this is a plain
+   * JSON GET with no streaming to parse.
+   */
+  async listModels(): Promise<string[]> {
+    const detailed = await this.listModelsDetailed();
+    return detailed.map((m) => m.id);
   }
 
   /**

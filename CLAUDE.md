@@ -1972,6 +1972,34 @@ each model's real API key, e.g. `gemini-3.7-flash-high` or `fable-2.0`, with sta
 is shown in **Settings → Providers and Models** (not on the chat screen, PA-152), `allowUnattended` (off by default) gates unattended triggers, and
 `PlannerProviderTemplatePayload` rejects `antigravity-oauth`. In **Settings → Providers and Models** (`ProvidersAndModelsPage.tsx`, PA-152), each provider card and its Models subsection are collapsible, and each model row renders as a single compact line (`label`, `(modelId)`, `Edit`, `Test`, `Remove`) that expands its full configuration and pricing form with **Save** / **Cancel** only when `Edit` is clicked.
 
+**Native Google AI Studio (Gemini) provider & model capability tags (`gemini`, PA-253).** `PlannerProviderKind`
+adds `'gemini'` as a first-class API-key provider (`isApiKeyProviderKind('gemini') === true`,
+excluded from `isSubscriptionProviderKind` and from `CustomClaudeProvidersSection` /
+`custom-providers-store.ts`, which do not show or accept OpenAI/Anthropic endpoints for `gemini`).
+Implemented by `GeminiApiPlannerProvider` (`apps/server/src/planner/gemini-api.ts`) sharing
+generic Gemini schema cleaning, tool-call `thoughtSignature` LRU replay, multimodal `inlineData`
+(images + PDFs), retry-info parsing, and SSE stream parsing in `apps/server/src/planner/gemini-common.ts`
+with `antigravity-gemini-translator.ts` — without Antigravity's `v1internal` envelope,
+`ANTIGRAVITY_DEFAULT_SYSTEM` workaround, or model aliases. Requests hit `<baseUrl>/v1beta`
+(default `https://generativelanguage.googleapis.com`, editable for custom mirrors/proxies) with
+native top-level `systemInstruction` and authenticate strictly via the `x-goog-api-key` header
+(never a `?key=` query param), with encrypted write-only storage in `planner_providers.secret_ciphertext`
+(widening the `planner_providers.kind` CHECK constraint in `migratePlannerProvidersSchema` via
+`!sql.includes("'gemini'")` because `'gemini-oauth'` already contains the bare `gemini` substring).
+Model discovery (`GET /api/planner/providers/:id/models/discover`) paginates `GET /v1beta/models`
+across `nextPageToken` and returns **all** models (stripping `models/`) in `models[]` alongside
+backwards-compatible `modelIds[]`, deriving `capabilities` (`'chat' | 'embedding' | 'live' | 'image' | 'audio'`)
+from `supportedGenerationMethods` and `contextWindow` / `maxOutputTokens` from `inputTokenLimit` /
+`outputTokenLimit` (`apps/server/src/planner/model-capabilities.ts`). Non-Gemini discovery also
+populates `models[]` from upstream metadata or lightweight ID heuristics (`bge-`, `text-embedding`,
+`realtime`/`live`, `imagen`/`dall-e`, `tts`/`whisper`). `planner_models.capabilities_json` is
+nullable (`null` = legacy default `['chat']`), editable on every provider in `PlannerModelRow`,
+carried in Hub `planner-provider` templates and JSON export/import, and used to filter Pocket Agent
+chat, agent default, Chat titles, cron/webhook, and Autocomplete model pickers to `chat`-capable
+models only. `GeminiApiPlannerProvider.test` uses `:streamGenerateContent` for chat models,
+`:embedContent` for embedding-only models, and reports a clear REST limitation message for live-only
+models. `GeminiLiveSettingsSection` keeps its independent `planner_gemini_api_key_enc` configuration.
+
 **Images** (`image-budget.ts`, both sides). The browser downscales an attachment to at most
 2000×2000 and ~4.5 MB of base64 (`apps/web/src/agent/image-budget.ts`) rather than refusing
 photos over 5 MB — on the client because the server has no image library and `sharp` would be
@@ -6592,6 +6620,20 @@ completion stay in sync across devices:
     `<<<END <nonce>>>>`) seeded by session/chat/scope so it is unguessable yet identical across
     keystrokes. The Settings card disclosure lists every `rich` field and provider base URL, and
     nothing from the context is ever logged.
+- **Native Gemini prompt autocomplete (`wireMode: 'gemini'`, PA-253):** Models belonging to a
+  `kind: 'gemini'` provider are eligible in the Autocomplete model picker (filtered to `chat`
+  capability) and skip the `/completions` auto-probe, resolving directly to
+  `autocompleteEffectiveMode: 'gemini'`. `PromptAutocompleteService` calls
+  `POST <baseUrl>/v1beta/models/<model>:generateContent` with `x-goog-api-key`, `systemInstruction`,
+  `temperature: 0`, `stopSequences: ['\n', '\r']`, and `thinkingConfig: { thinkingBudget: 0 }` by
+  default in both `basic` and `rich` context levels, filtering out any `thought: true` response
+  parts. If a model rejects `thinkingBudget: 0` (e.g. Gemini 3 Flash-Lite), it automatically falls
+  back to `thinkingConfig: { thinkingLevel: 'minimal' }` (with larger `maxOutputTokens` headroom
+  while still capping extracted suggestions at `MAX_COMPLETION_WORDS = 8`) and then omitting
+  `thinkingConfig`, caching the working mode per `(provider, baseUrl, model)`. `AutocompleteModelSection`
+  shows `Using: Gemini generateContent.`, disables the `Request type` selector, renders a concise
+  Google AI Studio free-tier limits/terms disclosure, and displays `wireMode: 'gemini'` as `Gemini`
+  in the 7-day metrics table and JSONL event log.
 
 ## Confluence documentation
 

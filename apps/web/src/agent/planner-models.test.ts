@@ -137,4 +137,46 @@ describe('planner-models (PA-148)', () => {
       { value: 'legacy-model', label: 'legacy-model' },
     ]);
   });
+
+  it('PA-253: excludes non-chat models from chat pickers while treating legacy null capabilities as chat', () => {
+    const mixedModels: PlannerModel[] = [
+      { ...MODELS[0]!, capabilities: null },
+      {
+        id: 'pm-chat-img',
+        providerId: 'pp-openrouter',
+        modelId: 'gemini-2.5-flash-image',
+        label: 'Gemini Flash Image',
+        supportsEffort: false,
+        capabilities: ['chat', 'image'],
+        createdAt: 1002,
+        sortOrder: 2,
+      },
+      {
+        id: 'pm-embed',
+        providerId: 'pp-openrouter',
+        modelId: 'gemini-embedding-001',
+        label: 'Gemini Embedding',
+        supportsEffort: false,
+        capabilities: ['embedding'],
+        createdAt: 1003,
+        sortOrder: 3,
+      },
+      {
+        id: 'pm-live',
+        providerId: 'pp-local',
+        modelId: 'gemini-live-audio',
+        label: 'Gemini Live',
+        supportsEffort: false,
+        capabilities: ['live', 'audio'],
+        createdAt: 1004,
+        sortOrder: 4,
+      },
+    ];
+
+    const infos = toPlannerModelInfos(mixedModels, PROVIDERS);
+    expect(infos.map((i) => i.value)).toEqual(['pm-1', 'pm-chat-img']);
+
+    const opts = buildPlannerModelSelectOptions(mixedModels, PROVIDERS, 'Default model');
+    expect(opts.map((o) => o.value)).toEqual(['', 'pm-1', 'pm-chat-img']);
+  });
 });

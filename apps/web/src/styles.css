@@ -12509,6 +12509,13 @@ button.hub-cap-chip.hub-cap-more:hover {
 .planner-model-detail .planner-model-prices { gap: 8px 12px; margin-top: 0; }
 .planner-model-detail-actions { gap: 8px; }
 
+/* PA-253: subtle model capability tag badges & edit checkboxes */
+.planner-model-caps { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-left: 6px; vertical-align: middle; }
+.planner-cap-badge { display: inline-block; padding: 1px 6px; font-size: 11px; line-height: 1.4; font-family: inherit; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-elev); color: var(--text-dim); }
+.planner-cap-badge[data-capability="embedding"] { border-color: var(--accent); color: var(--accent); }
+.planner-cap-badge[data-capability="live"] { border-color: var(--ok); color: var(--ok); }
+.planner-model-capabilities-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+
 /* PA-158: Drag and drop handles and indicators for reordering providers and models */
 .planner-drag-handle {
   display: inline-flex;

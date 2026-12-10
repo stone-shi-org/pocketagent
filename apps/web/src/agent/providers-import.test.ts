@@ -152,6 +152,53 @@ describe('ProvidersImporter', () => {
     expect(body.providerId).toBeUndefined();
     expect(imp.report).toMatchObject({ codeAgentsUpdated: 1, providersCreated: 0 });
   });
+
+  it('PA-253: imports a gemini provider and preserves model capabilities without linking it to Custom Claude', async () => {
+    const createdProviders: unknown[] = [];
+    const createdModels: unknown[] = [];
+    const { api } = fakeApi();
+    const wrappedApi = {
+      ...api,
+      async createPlannerProvider(body: Parameters<typeof api.createPlannerProvider>[0]) {
+        createdProviders.push(body);
+        return api.createPlannerProvider(body);
+      },
+      async createPlannerModel(body: Parameters<typeof api.createPlannerModel>[0]) {
+        createdModels.push(body);
+        return api.createPlannerModel(body);
+      },
+    };
+    const imp = new ProvidersImporter(wrappedApi, [], [], []);
+    await imp.importProvider({
+      label: 'Gemini (Google AI Studio)',
+      kind: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      allowUnattended: false,
+      models: [
+        { modelId: 'gemini-2.5-flash-lite', label: 'Flash-Lite', capabilities: ['chat'] },
+        { modelId: 'gemini-embedding-001', label: 'Embedding', capabilities: ['embedding'] },
+      ],
+    });
+    expect(createdProviders).toEqual([
+      {
+        label: 'Gemini (Google AI Studio)',
+        kind: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com',
+        allowUnattended: false,
+      },
+    ]);
+    expect(createdModels).toEqual([
+      expect.objectContaining({
+        modelId: 'gemini-2.5-flash-lite',
+        capabilities: ['chat'],
+      }),
+      expect.objectContaining({
+        modelId: 'gemini-embedding-001',
+        capabilities: ['embedding'],
+      }),
+    ]);
+    expect(imp.report).toMatchObject({ providersCreated: 1, modelsCreated: 2, warnings: [] });
+  });
 });
 
 describe('helpers', () => {

@@ -14,6 +14,7 @@ import {
   CreatePlannerProviderRequest,
   CreatePlannerWorkspaceRequest,
   DEEPSEEK_PROVIDER_DEFAULTS,
+  GEMINI_PROVIDER_DEFAULTS,
   GeminiLiveTokenRequest,
   GeminiLiveToolCallsRequest,
   GeminiLiveTranscriptRequest,
@@ -22,6 +23,7 @@ import {
   UpdateGeminiLiveSettingsRequest,
   defaultEndpointsForProviderKind,
   isSubscriptionProviderKind,
+  plannerModelHasCapability,
   LIST_MCP_TOOLS_NAME,
   PlannerMemoryTier,
   ExportPlannerSkillRequest,
@@ -656,17 +658,21 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
             ? OPENCODE_ZEN_PROVIDER_DEFAULTS.baseUrl
             : kind === 'opencode-go'
               ? OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl
-              : kind === 'claude-oauth'
-                ? DEFAULT_CLAUDE_OAUTH_BASE_URL
-                : kind === 'codex-oauth'
-                  ? DEFAULT_CODEX_OAUTH_BASE_URL
-                  : kind === 'antigravity-oauth'
-                    ? DEFAULT_ANTIGRAVITY_OAUTH_BASE_URL
-                    : '');
+              : kind === 'gemini'
+                ? GEMINI_PROVIDER_DEFAULTS.baseUrl
+                : kind === 'claude-oauth'
+                  ? DEFAULT_CLAUDE_OAUTH_BASE_URL
+                  : kind === 'codex-oauth'
+                    ? DEFAULT_CODEX_OAUTH_BASE_URL
+                    : kind === 'antigravity-oauth'
+                      ? DEFAULT_ANTIGRAVITY_OAUTH_BASE_URL
+                      : '');
       const endpoints =
-        parsed.data.endpoints && parsed.data.endpoints.length > 0
-          ? parsed.data.endpoints
-          : defaultEndpointsForProviderKind(kind);
+        kind === 'gemini'
+          ? defaultEndpointsForProviderKind('gemini')
+          : parsed.data.endpoints && parsed.data.endpoints.length > 0
+            ? parsed.data.endpoints
+            : defaultEndpointsForProviderKind(kind);
       let secretCiphertext: string | null = null;
       let lastTestedAt: number | null = null;
 
@@ -847,7 +853,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       let updated = updatePlannerProvider(db, id, {
         ...(parsed.data.label !== undefined ? { label: parsed.data.label.trim() } : {}),
         ...(parsed.data.baseUrl !== undefined ? { baseUrl: parsed.data.baseUrl.trim() } : {}),
-        ...(parsed.data.endpoints !== undefined ? { endpoints: parsed.data.endpoints } : {}),
+        ...(parsed.data.endpoints !== undefined && existing.kind !== 'gemini'
+          ? { endpoints: parsed.data.endpoints }
+          : {}),
         ...(parsed.data.allowUnattended !== undefined
           ? { allowUnattended: parsed.data.allowUnattended }
           : {}),
@@ -1149,8 +1157,11 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     const provider = readPlannerProvider(app.pocket.db, id);
     if (!provider) return notFound(reply, 'Provider not found.');
     try {
-      const modelIds = await app.pocket.plannerChats.discoverModels(id);
-      const response: DiscoverPlannerModelsResponse = { modelIds };
+      const models = await app.pocket.plannerChats.discoverModelsDetailed(id);
+      const response: DiscoverPlannerModelsResponse = {
+        modelIds: models.map((m) => m.id),
+        models,
+      };
       return noStore(reply).send(response);
     } catch (err) {
       return mapChatError(reply, err);
@@ -1198,17 +1209,18 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       cacheWritePricePerMTok: parsed.data.cacheWritePricePerMTok ?? null,
       supportsImages: parsed.data.supportsImages ?? null,
       supportsPdf: parsed.data.supportsPdf ?? null,
+      capabilities: parsed.data.capabilities ?? null,
       sortOrder: nextPlannerModelSortOrder(db),
       createdAt: Date.now(),
     };
-    insertPlannerModel(db, row);
+    const inserted = insertPlannerModel(db, row);
     app.pocket.customClaudeProviders?.syncFromPlannerProviders();
     auditConfigChange(request, 'planner model added to the catalog', {
-      model: row.id,
-      provider: row.providerId,
-      modelId: row.modelId,
+      model: inserted.id,
+      provider: inserted.providerId,
+      modelId: inserted.modelId,
     });
-    return reply.code(201).send(row);
+    return reply.code(201).send(inserted);
   });
 
   app.patch('/api/planner/models/:id', async (request, reply) => {
@@ -1286,10 +1298,13 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/planner/models/discover', async (request, reply) => {
     const { providerId } = (request.query ?? {}) as { providerId?: string };
     try {
-      const modelIds = await app.pocket.plannerChats.discoverModels(
+      const models = await app.pocket.plannerChats.discoverModelsDetailed(
         providerId && providerId.length > 0 ? providerId : undefined,
       );
-      const response: DiscoverPlannerModelsResponse = { modelIds };
+      const response: DiscoverPlannerModelsResponse = {
+        modelIds: models.map((m) => m.id),
+        models,
+      };
       return noStore(reply).send(response);
     } catch (err) {
       return mapChatError(reply, err);
@@ -1394,8 +1409,14 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     // PA-165: a title model must be a catalogued model, or a typo would
     // silently fall back to the chat's own model on every new chat.
     const titleModelRef = titleModelId === undefined ? undefined : titleModelId?.trim() || null;
-    if (titleModelRef && !readPlannerModelById(db, titleModelRef)) {
-      return badRequest(reply, 'Title model not found. Pick one from Providers and Models.');
+    if (titleModelRef) {
+      const titleModel = readPlannerModelById(db, titleModelRef);
+      if (!titleModel) {
+        return badRequest(reply, 'Title model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(titleModel, 'chat')) {
+        return badRequest(reply, 'Only chat-capable models can be used for chat titles.');
+      }
     }
     // PA-244: autocomplete model must be a catalogued model on a non-subscription
     // provider (subscription OAuth providers have 1-2s latency, burn usage windows,
@@ -1406,6 +1427,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       const acModel = readPlannerModelById(db, autocompleteModelRef);
       if (!acModel) {
         return badRequest(reply, 'Autocomplete model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(acModel, 'chat')) {
+        return badRequest(reply, 'Only chat-capable models can be used for autocomplete.');
       }
       const acProvider = readPlannerProvider(db, acModel.providerId);
       if (!acProvider) {

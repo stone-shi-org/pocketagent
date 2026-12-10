@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   DEFAULT_PLANNER_IDENTITY_PROMPT,
   DEFAULT_PLANNER_STARTER_PROMPTS,
+  plannerModelHasCapability,
   type PlannerAgentMcpRegistryInfo,
   type PlannerAgentSkillInfo,
   type PlannerAgentToolInfo,
@@ -506,7 +507,10 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
           aria-label="Default model"
         >
           <option value="">Use global last-used model</option>
-          {groupPlannerModelsByProvider(models, providers).map((group) =>
+          {groupPlannerModelsByProvider(
+            models.filter((m) => plannerModelHasCapability(m, 'chat')),
+            providers,
+          ).map((group) =>
             group.provider ? (
               <optgroup key={group.provider.id} label={group.providerLabel}>
                 {group.models.map((m) => (

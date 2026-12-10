@@ -51,7 +51,7 @@ export interface FakeBackend {
     allowUnattended?: boolean;
   }[];
   skills: FakeSkill[];
-  models: { id: string; providerId?: string; modelId: string; label: string }[];
+  models: { id: string; providerId?: string; modelId: string; label: string; capabilities?: string[] | null }[];
   settings: Record<string, unknown>;
   /** Tool names this build knows about; anything else is a 400, as the real
       route's catalog check produces. */
@@ -291,12 +291,18 @@ export async function startFakeBackend(): Promise<FakeBackend> {
         return;
       }
       if (path === '/api/planner/models' && method === 'POST') {
-        const input = body as { providerId?: string; modelId: string; label: string };
+        const input = body as {
+          providerId?: string;
+          modelId: string;
+          label: string;
+          capabilities?: string[] | null;
+        };
         const created = {
           id: `m-${nextId++}`,
           providerId: input.providerId,
           modelId: input.modelId,
           label: input.label,
+          ...(input.capabilities !== undefined ? { capabilities: input.capabilities } : {}),
         };
         state.models.push(created);
         send(201, created);

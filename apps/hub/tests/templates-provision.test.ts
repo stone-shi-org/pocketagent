@@ -220,4 +220,53 @@ describe('instantiating a template on two hosts', () => {
     expect(dev01.registries[0]!.bearerToken).toBe('jira-new-secret');
     expect(dev01.registries[1]!.headerValue).toBe('confluence-new-secret');
   });
+
+  it('PA-253: provisions a gemini planner-provider template carrying model capabilities and encrypted API key', async () => {
+    const id = await createTemplate(hub, {
+      name: 'Gemini AI Studio',
+      kind: 'planner-provider',
+      payload: {
+        label: 'Gemini (Google AI Studio)',
+        kind: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com',
+        allowUnattended: false,
+        models: [
+          {
+            modelId: 'gemini-2.5-flash-lite',
+            label: 'Gemini 2.5 Flash-Lite',
+            capabilities: ['chat'],
+          },
+          {
+            modelId: 'gemini-embedding-001',
+            label: 'Gemini Embedding 001',
+            capabilities: ['embedding'],
+          },
+        ],
+      },
+    });
+
+    const run = await instantiate(hub, id, {
+      hostIds: ['dev01'],
+      secrets: { apiKey: 'AIza-hub-provisioned-key' },
+    });
+    expect(run.results[0]!.outcome).toBe('provisioned');
+    expect(dev01.plannerProviders).toHaveLength(1);
+    expect(dev01.plannerProviders[0]).toMatchObject({
+      label: 'Gemini (Google AI Studio)',
+      kind: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: 'AIza-hub-provisioned-key',
+    });
+    expect(dev01.models).toHaveLength(2);
+    expect(dev01.models).toEqual([
+      expect.objectContaining({
+        modelId: 'gemini-2.5-flash-lite',
+        capabilities: ['chat'],
+      }),
+      expect.objectContaining({
+        modelId: 'gemini-embedding-001',
+        capabilities: ['embedding'],
+      }),
+    ]);
+  });
 });

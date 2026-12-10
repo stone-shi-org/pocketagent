@@ -110,7 +110,7 @@ export function CustomClaudeProvidersSection({ onApiError }: Props): JSX.Element
   }, [load]);
 
   const anthropicProviders = plannerProviders.filter((p) => {
-    if (!isApiKeyProviderKind(p.kind)) return false;
+    if (!isApiKeyProviderKind(p.kind) || p.kind === 'gemini') return false;
     const endpoints = p.endpoints?.length
       ? p.endpoints
       : defaultEndpointsForProviderKind(p.kind);

@@ -1422,7 +1422,13 @@ describe('planner chat routes over HTTP', () => {
 
     const res = await get(t, '/api/planner/models/discover');
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ modelIds: ['gpt-4o', 'gpt-4o-mini'] });
+    expect(res.json()).toEqual({
+      modelIds: ['gpt-4o', 'gpt-4o-mini'],
+      models: [
+        { id: 'gpt-4o', capabilities: ['chat'] },
+        { id: 'gpt-4o-mini', capabilities: ['chat'] },
+      ],
+    });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(fetchImpl.mock.calls[0]![0]).toBe('https://api.example.com/v1/models');
     expect(fetchImpl.mock.calls[0]![1].method).toBe('GET');

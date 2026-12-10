@@ -6,6 +6,8 @@ import {
   AutocompleteModelSection,
   autocompleteModeSummary,
   autocompleteModelDisclosure,
+  autocompleteSourceLabel,
+  computeDiscoveredModelSuggestions,
   computeModelSuggestions,
   ModelLabelEditor,
   PlannerModelRow,
@@ -659,6 +661,252 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(
       autocompleteModelDisclosure('mod-qwen', [localModel], [localProvider], 'rich'),
     ).toContain('http://10.100.0.50:4038/v1');
+  });
+
+  it('PA-253: renders Gemini provider without OpenAI/Anthropic endpoints, shows capability badges/checkboxes on all providers, and supports Gemini autocomplete UI & metrics', () => {
+    const geminiProvider: PlannerProvider = {
+      ...sampleProvider,
+      id: 'prov-gemini',
+      label: 'Gemini (Google AI Studio)',
+      kind: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      hasApiKey: false,
+    };
+    const geminiChatModel: PlannerModel = {
+      ...sampleModel,
+      id: 'mod-gem-chat',
+      providerId: 'prov-gemini',
+      modelId: 'gemini-2.5-flash-lite',
+      label: 'Gemini 2.5 Flash-Lite',
+      capabilities: ['chat'],
+    };
+    const geminiEmbedModel: PlannerModel = {
+      ...sampleModel,
+      id: 'mod-gem-embed',
+      providerId: 'prov-gemini',
+      modelId: 'gemini-embedding-001',
+      label: 'Gemini Embedding 001',
+      capabilities: ['embedding'],
+    };
+    const geminiLiveModel: PlannerModel = {
+      ...sampleModel,
+      id: 'mod-gem-live',
+      providerId: 'prov-gemini',
+      modelId: 'gemini-2.5-flash-native-audio-preview',
+      label: 'Gemini Live Audio',
+      capabilities: ['live', 'audio'],
+    };
+    const legacyOmniModel: PlannerModel = {
+      ...sampleModel,
+      id: 'mod-omni-legacy',
+      providerId: 'prov-1',
+      modelId: 'ds/deepseek-flash-none',
+      label: 'DeepSeek Flash',
+      capabilities: null,
+    };
+
+    // 1. Gemini provider section hides OpenAI/Anthropic endpoints and uses Gemini placeholders
+    const stubApi = {} as ApiClient;
+    const geminiSectionHtml = renderToStaticMarkup(
+      <PlannerProviderSection
+        api={stubApi}
+        provider={geminiProvider}
+        hasLocalAgyAuth={false}
+        models={[geminiChatModel, geminiEmbedModel]}
+        busy={false}
+        testingAll={false}
+        testResults={{}}
+        onSaveProvider={vi.fn()}
+        onReload={vi.fn(async () => {})}
+        onDeleteProvider={vi.fn()}
+        onExportProvider={vi.fn()}
+        onDiscoverModels={vi.fn(async () => ({ modelIds: [] }))}
+        onAddModel={vi.fn()}
+        onSetModelLimit={vi.fn()}
+        onRemoveModel={vi.fn()}
+        onDeleteAllModels={vi.fn()}
+        onTestModel={vi.fn()}
+        onTestAllModels={vi.fn()}
+        onApiError={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    expect(geminiSectionHtml).toContain('https://generativelanguage.googleapis.com');
+    expect(geminiSectionHtml).toContain('placeholder="AIza…"');
+    expect(geminiSectionHtml).not.toContain('/v1/chat/completions');
+    expect(geminiSectionHtml).not.toContain('/v1/messages');
+    expect(geminiSectionHtml).toContain('data-capability="chat"');
+    expect(geminiSectionHtml).toContain('data-capability="embedding"');
+
+    // 2. PlannerModelRow shows default Chat badge for legacy null capabilities and all 5 checkboxes on Edit (e.g. OmniRoute)
+    const legacyRowCompact = renderToStaticMarkup(
+      <PlannerModelRow
+        model={legacyOmniModel}
+        busy={false}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(legacyRowCompact).toContain('data-capability="chat"');
+    expect(legacyRowCompact).toContain('>Chat<');
+
+    const legacyRowEdit = renderToStaticMarkup(
+      <PlannerModelRow
+        model={legacyOmniModel}
+        busy={false}
+        initialEditing={true}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(legacyRowEdit).toContain('aria-label="Capabilities for ds/deepseek-flash-none"');
+    expect(legacyRowEdit).toContain('>Chat<');
+    expect(legacyRowEdit).toContain('>Embedding<');
+    expect(legacyRowEdit).toContain('>Live<');
+    expect(legacyRowEdit).toContain('>Image<');
+    expect(legacyRowEdit).toContain('>Audio<');
+
+    // 3. computeDiscoveredModelSuggestions preserves capability tags and matches id/displayName
+    const suggestions = computeDiscoveredModelSuggestions(
+      [
+        { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash-Lite', capabilities: ['chat'] },
+        { id: 'gemini-embedding-001', displayName: 'Gemini Embedding 001', capabilities: ['embedding'] },
+      ],
+      new Set(['gemini-2.5-flash-lite']),
+      'embed',
+      true,
+    );
+    expect(suggestions).toEqual([
+      { id: 'gemini-embedding-001', displayName: 'Gemini Embedding 001', capabilities: ['embedding'] },
+    ]);
+
+    // 4. AutocompleteModelSection excludes non-chat models, shows Gemini status & free-tier note, disables Request type, and renders Gemini wireMode in metrics table
+    const acHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId="mod-gem-chat"
+        requestType="auto"
+        contextLevel="basic"
+        effectiveMode="gemini"
+        detectionReason={null}
+        latencyMs={92}
+        models={[geminiChatModel, geminiEmbedModel, geminiLiveModel, legacyOmniModel]}
+        providers={[geminiProvider, sampleProvider]}
+        stats={{
+          days: 7,
+          sinceDay: '2026-12-03',
+          untilDay: '2026-12-09',
+          eventCount: 5,
+          totals: {
+            shown: 4,
+            acceptedFull: 3,
+            acceptedPartial: 0,
+            acceptedChars: 90,
+            dismissed: 1,
+            typedThrough: 0,
+            typedThroughChars: 0,
+            diverged: 0,
+          },
+          rows: [
+            {
+              source: 'model',
+              modelId: 'mod-gem-chat',
+              modelLabel: 'Gemini 2.5 Flash-Lite',
+              providerLabel: 'Gemini (Google AI Studio)',
+              wireMode: 'gemini',
+              contextLevel: 'basic',
+              shown: 4,
+              acceptedFull: 3,
+              acceptedPartial: 0,
+              acceptedChars: 90,
+              dismissed: 1,
+              typedThrough: 0,
+              typedThroughChars: 0,
+              diverged: 0,
+              acceptedRate: 0.75,
+              typedThroughRate: 0,
+              dismissedRate: 0.25,
+              requests: {
+                total: 5,
+                answered: 4,
+                empty: 1,
+                filtered: 0,
+                error: 0,
+                timeout: 0,
+                skipped: 0,
+                emptyRate: 0.2,
+                errorRate: 0,
+                emptyOrErrorRate: 0.2,
+              },
+              latencyP50Ms: 92,
+              latencyP95Ms: 160,
+            },
+          ],
+        }}
+        disabled={false}
+        onChange={vi.fn()}
+        onChangeRequestType={vi.fn()}
+        onChangeContextLevel={vi.fn()}
+      />,
+    );
+    expect(acHtml).toContain('Gemini 2.5 Flash-Lite');
+    expect(acHtml).toContain('DeepSeek Flash');
+    expect(acHtml).not.toContain('Gemini Embedding 001');
+    expect(acHtml).not.toContain('Gemini Live Audio');
+    expect(acHtml).toContain('Using: Gemini generateContent.');
+    expect(acHtml).toMatch(/id="planner-autocomplete-request-type"[^>]*disabled/);
+    expect(acHtml).toContain('autocomplete-gemini-disclosure');
+    expect(acHtml).toContain('free-tier');
+    expect(acHtml).toContain('Gemini (Google AI Studio) · Gemini · basic');
+
+    expect(
+      autocompleteModeSummary({
+        autocompleteModelId: 'mod-gem-chat',
+        requestType: 'auto',
+        effectiveMode: 'gemini',
+        detectionReason: null,
+      }),
+    ).toBe('Using: Gemini generateContent.');
+
+    expect(
+      autocompleteSourceLabel({
+        source: 'model',
+        modelId: 'mod-gem-chat',
+        modelLabel: 'Gemini 2.5 Flash-Lite',
+        providerLabel: 'Gemini (Google AI Studio)',
+        wireMode: 'gemini',
+        contextLevel: 'rich',
+        shown: 1,
+        acceptedFull: 1,
+        acceptedPartial: 0,
+        acceptedChars: 20,
+        dismissed: 0,
+        typedThrough: 0,
+        typedThroughChars: 0,
+        diverged: 0,
+        acceptedRate: 1,
+        typedThroughRate: 0,
+        dismissedRate: 0,
+        requests: {
+          total: 1,
+          answered: 1,
+          empty: 0,
+          filtered: 0,
+          error: 0,
+          timeout: 0,
+          skipped: 0,
+          emptyRate: 0,
+          errorRate: 0,
+          emptyOrErrorRate: 0,
+        },
+        latencyP50Ms: 80,
+        latencyP95Ms: 80,
+      }),
+    ).toEqual({
+      primary: 'Gemini 2.5 Flash-Lite',
+      secondary: 'Gemini (Google AI Studio) · Gemini · rich',
+    });
   });
 });
 

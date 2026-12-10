@@ -71,6 +71,8 @@ import type { PlannerWorkspaceRegistry, PlannerWorkspaceRow } from './workspaces
 import type { PlannerMemoryService } from './memory.js';
 import { sanitizeCompetingIdentity } from './antigravity-gemini-translator.js';
 import { AntigravityOAuthPlannerProvider } from './antigravity-oauth.js';
+import { GeminiApiPlannerProvider } from './gemini-api.js';
+import { inferCapabilitiesFromModelId } from './model-capabilities.js';
 import {
   AnthropicApiPlannerProvider,
   isOpencodeAnthropicOnlyModel,
@@ -126,6 +128,7 @@ import {
   isApiKeyProviderKind,
   isTerminalStatus,
   plannerModelSupportsImages,
+  type DiscoveredPlannerModel,
   type PromptAttachment,
   type PromptImage,
 } from '@pocketagent/protocol';
@@ -3204,6 +3207,14 @@ export class PlannerChatService {
         : this.opts.llmRetry
           ? { retry: this.opts.llmRetry }
           : {};
+    if (provider.kind === 'gemini') {
+      return new GeminiApiPlannerProvider({
+        baseUrl: provider.baseUrl,
+        apiKey,
+        ...(this.opts.llmFetch ? { fetchImpl: this.opts.llmFetch } : {}),
+        ...retryOpt,
+      });
+    }
     const hasOpenai = provider.endpoints.includes('openai');
     const hasAnthropic = provider.endpoints.includes('anthropic');
     const anthropicClient = new AnthropicApiPlannerProvider({
@@ -3229,6 +3240,7 @@ export class PlannerChatService {
     if (hasAnthropic && (provider.kind === 'opencode-zen' || provider.kind === 'opencode-go')) {
       return {
         listModels: () => openaiClient.listModels(),
+        listModelsDetailed: () => openaiClient.listModelsDetailed(),
         streamComplete: (model, messages, tools, signal, options) =>
           isOpencodeAnthropicOnlyModel(model)
             ? anthropicClient.streamComplete(model, messages, tools, signal, options)
@@ -3263,7 +3275,7 @@ export class PlannerChatService {
   /** For the settings page's "query models" button — see `listModels`'s doc
       comment. Never touches the model catalog itself; the caller decides
       what to do with the ids. */
-  async discoverModels(providerId?: string): Promise<string[]> {
+  async discoverModelsDetailed(providerId?: string): Promise<DiscoveredPlannerModel[]> {
     const provider =
       providerId !== undefined
         ? readPlannerProvider(this.opts.db, providerId)
@@ -3273,9 +3285,14 @@ export class PlannerChatService {
     }
     const client = this.clientForProvider(provider);
     try {
-      const ids = await client.listModels();
+      const models: DiscoveredPlannerModel[] = client.listModelsDetailed
+        ? await client.listModelsDetailed()
+        : (await client.listModels()).map((id) => ({
+            id,
+            capabilities: inferCapabilitiesFromModelId(id),
+          }));
       if (provider) recordPlannerProviderTestResult(this.opts.db, provider.id, { ok: true });
-      return ids;
+      return models;
     } catch (err) {
       if (provider) {
         const msg = err instanceof PlannerLlmError ? err.message : (err as Error).message;
@@ -3283,6 +3300,11 @@ export class PlannerChatService {
       }
       throw err;
     }
+  }
+
+  async discoverModels(providerId?: string): Promise<string[]> {
+    const models = await this.discoverModelsDetailed(providerId);
+    return models.map((m) => m.id);
   }
 
   /**
@@ -3575,7 +3597,9 @@ export class PlannerChatService {
             modelId: modelOrId.modelId,
           };
     const client = this.clientForProvider(resolved.provider, { retry: false });
-    const result = await client.test(resolved.modelId);
+    const result = await client.test(resolved.modelId, {
+      capabilities: resolved.row?.capabilities ?? null,
+    });
     if (resolved.provider) {
       recordPlannerProviderTestResult(this.opts.db, resolved.provider.id, {
         ok: result.ok,
@@ -4567,6 +4591,7 @@ export class PlannerChatService {
     const cacheControl =
       resolved.provider.kind !== 'codex-oauth' &&
       resolved.provider.kind !== 'antigravity-oauth' &&
+      resolved.provider.kind !== 'gemini' &&
       (usesAnthropicOnly
         ? modelRow?.promptCaching !== false
         : resolvePromptCaching(wireModelId, modelRow?.promptCaching)) &&

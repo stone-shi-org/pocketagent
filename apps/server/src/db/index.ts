@@ -634,7 +634,7 @@ export const PLANNER_PROVIDERS_DDL = `
   CREATE TABLE IF NOT EXISTS planner_providers (
     id                TEXT PRIMARY KEY,
     label             TEXT NOT NULL,
-    kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'deepseek', 'opencode-zen', 'opencode-go', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
+    kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
     base_url          TEXT NOT NULL,
     endpoints_json    TEXT NOT NULL DEFAULT '["openai"]',
     secret_ciphertext TEXT,
@@ -2687,7 +2687,7 @@ function migratePlannerProvidersSchema(db: Db): void {
   const hasEndpointsJson = providerCols.has('endpoints_json');
   if (
     existingProviderTable?.sql &&
-    (!existingProviderTable.sql.includes('opencode-go') || !hasEndpointsJson)
+    (!existingProviderTable.sql.includes("'gemini'") || !hasEndpointsJson)
   ) {
     db.pragma('foreign_keys = OFF');
     try {
@@ -2703,7 +2703,7 @@ function migratePlannerProvidersSchema(db: Db): void {
           CREATE TABLE planner_providers_new (
             id                TEXT PRIMARY KEY,
             label             TEXT NOT NULL,
-            kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'deepseek', 'opencode-zen', 'opencode-go', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
+            kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
             base_url          TEXT NOT NULL,
             endpoints_json    TEXT NOT NULL DEFAULT '["openai"]',
             secret_ciphertext TEXT,
@@ -2777,20 +2777,21 @@ function migratePlannerProvidersSchema(db: Db): void {
         price_cache_read  REAL,
         price_cache_write REAL,
         supports_images   INTEGER,
-        supports_pdf      INTEGER
+        supports_pdf      INTEGER,
+        capabilities_json TEXT
       );
 
       INSERT INTO planner_models_new (
         id, provider_id, model_id, label, sort_order, created_at,
         supports_effort, default_effort, context_window, max_output_tokens,
         prompt_caching, price_input, price_output, price_cache_read,
-        price_cache_write, supports_images, supports_pdf
+        price_cache_write, supports_images, supports_pdf, capabilities_json
       )
       SELECT
         id, 'default', model_id, label, sort_order, created_at,
         supports_effort, default_effort, context_window, max_output_tokens,
         prompt_caching, price_input, price_output, price_cache_read,
-        price_cache_write, supports_images, supports_pdf
+        price_cache_write, supports_images, supports_pdf, capabilities_json
       FROM planner_models;
 
       DROP TABLE planner_models;
@@ -3103,6 +3104,10 @@ export function openDatabase(databasePath: string): Db {
   // PA-137, likewise.
   if (plannerModelColumns.size > 0 && !plannerModelColumns.has('supports_pdf')) {
     db.exec('ALTER TABLE planner_models ADD COLUMN supports_pdf INTEGER');
+  }
+  // PA-253: model capability tags (JSON array of PlannerModelCapability; NULL = legacy ['chat']).
+  if (plannerModelColumns.size > 0 && !plannerModelColumns.has('capabilities_json')) {
+    db.exec('ALTER TABLE planner_models ADD COLUMN capabilities_json TEXT');
   }
   for (const column of ['price_input', 'price_output', 'price_cache_read', 'price_cache_write']) {
     if (plannerModelColumns.size > 0 && !plannerModelColumns.has(column)) {

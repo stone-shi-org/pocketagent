@@ -132,7 +132,7 @@ export const PromptCompletionRequest = z.object({
 });
 export type PromptCompletionRequest = z.infer<typeof PromptCompletionRequest>;
 
-export const PromptCompletionWireMode = z.enum(['completions', 'chat-completions']);
+export const PromptCompletionWireMode = z.enum(['completions', 'chat-completions', 'gemini']);
 export type PromptCompletionWireMode = z.infer<typeof PromptCompletionWireMode>;
 
 export const PromptCompletionResponse = z.object({

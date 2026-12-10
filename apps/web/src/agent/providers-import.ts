@@ -141,9 +141,10 @@ export class ProvidersImporter {
     let target: PlannerProvider;
     try {
       if (existing) {
-        const endpoints = imported.endpoints
-          ? union(endpointsOf(existing), imported.endpoints)
-          : undefined;
+        const endpoints =
+          kind !== 'gemini' && existing.kind !== 'gemini' && imported.endpoints
+            ? union(endpointsOf(existing), imported.endpoints)
+            : undefined;
         target = await this.api.updatePlannerProvider(existing.id, {
           label: imported.label,
           // A subscription provider exports an empty address; the update schema rejects blank.
@@ -158,7 +159,9 @@ export class ProvidersImporter {
           kind,
           ...(imported.baseUrl.trim() ? { baseUrl: imported.baseUrl } : {}),
           allowUnattended: imported.allowUnattended,
-          ...(imported.endpoints !== undefined ? { endpoints: imported.endpoints } : {}),
+          ...(kind !== 'gemini' && imported.endpoints !== undefined
+            ? { endpoints: imported.endpoints }
+            : {}),
         });
         this.report.providersCreated++;
       }
@@ -204,7 +207,9 @@ export class ProvidersImporter {
 
   private matchAnthropicProvider(agent: ClaudeProviderTemplatePayload): PlannerProvider | undefined {
     const url = trimSlashes(agent.baseUrl);
-    const anthropic = this.providers.filter((p) => endpointsOf(p).includes('anthropic'));
+    const anthropic = this.providers.filter(
+      (p) => p.kind !== 'gemini' && endpointsOf(p).includes('anthropic'),
+    );
     return (
       anthropic.find((p) => anthropicBaseUrlOf(p) === url) ??
       // The id is only meaningful on the host that exported it, but there it is exact.

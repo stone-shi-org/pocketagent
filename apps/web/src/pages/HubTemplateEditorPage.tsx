@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  GEMINI_PROVIDER_DEFAULTS,
   isSingletonKind,
   parseTemplatePayload,
   type HubHostEntry,
   type HubTemplate,
   type HubTemplateKind,
+  type PlannerProviderKind,
   type ProvisioningResult,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
@@ -975,13 +977,28 @@ function KindFields({
         <SectionCard
           title="Pocket Agent provider"
           icon="shield"
-          desc="An OpenAI-compatible Pocket Agent LLM provider and its model catalog."
+          desc="A Pocket Agent LLM provider (OpenAI-compatible, DeepSeek, OpenCode, or Gemini) and its model catalog."
         >
+          <SelectRow
+            label="Kind"
+            value={draft.plannerProviderKind ?? 'openai-compatible'}
+            busy={busy}
+            options={[
+              { value: 'openai-compatible', label: 'API endpoint (OpenAI / Anthropic compatible)' },
+              { value: 'deepseek', label: 'DeepSeek' },
+              { value: 'opencode-zen', label: 'OpenCode Zen' },
+              { value: 'opencode-go', label: 'OpenCode Go' },
+              { value: 'gemini', label: 'Gemini (Google AI Studio)' },
+            ]}
+            onChange={(v) => set('plannerProviderKind', v as PlannerProviderKind)}
+          />
           <TextRow
             label="Provider label"
             value={draft.name}
             busy={busy}
-            placeholder="OpenRouter"
+            placeholder={
+              draft.plannerProviderKind === 'gemini' ? GEMINI_PROVIDER_DEFAULTS.label : 'OpenRouter'
+            }
             onChange={(v) => set('name', v)}
           />
           <TextRow
@@ -989,7 +1006,11 @@ function KindFields({
             value={draft.baseUrl}
             busy={busy}
             mono
-            placeholder="https://openrouter.ai/api/v1"
+            placeholder={
+              draft.plannerProviderKind === 'gemini'
+                ? GEMINI_PROVIDER_DEFAULTS.baseUrl
+                : 'https://openrouter.ai/api/v1'
+            }
             onChange={(v) => set('baseUrl', v)}
           />
           <TextRow

@@ -421,12 +421,14 @@ export function planFor(spec: HubTemplatePayload, secrets: FilledSecrets): Provi
         label: p.label,
         kind: p.kind,
         baseUrl: p.baseUrl,
+        ...(p.endpoints && p.kind !== 'gemini' ? { endpoints: p.endpoints } : {}),
         allowUnattended: p.allowUnattended,
         ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),
       };
       const updateBody: Record<string, unknown> = {
         label: p.label,
         baseUrl: p.baseUrl,
+        ...(p.endpoints && p.kind !== 'gemini' ? { endpoints: p.endpoints } : {}),
         allowUnattended: p.allowUnattended,
         ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),
       };

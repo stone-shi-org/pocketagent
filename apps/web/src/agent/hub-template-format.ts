@@ -7,6 +7,7 @@ import {
   type HubTemplatePayload,
   type McpAuthKind,
   type McpTransportKind,
+  type PlannerProviderKind,
   type PlannerProviderTemplateModel,
   type ProvisioningOutcome,
   type SingleMcpRegistryTemplatePayload,
@@ -146,6 +147,7 @@ export interface TemplateDraft {
   body: string;
   isBundle?: boolean;
   mcpRegistries?: SingleMcpRegistryTemplatePayload[];
+  plannerProviderKind?: PlannerProviderKind;
   plannerModels?: PlannerProviderTemplateModel[];
 }
 
@@ -163,6 +165,7 @@ const EMPTY_DRAFT: TemplateDraft = {
   description: '',
   enabled: true,
   providerKind: 'claude-compatible',
+  plannerProviderKind: 'openai-compatible',
   baseUrl: '',
   models: '',
   defaultModel: '',
@@ -252,6 +255,7 @@ export function draftFrom(spec: HubTemplatePayload): TemplateDraft {
       return {
         ...draft,
         name: spec.payload.label,
+        plannerProviderKind: spec.payload.kind,
         baseUrl: spec.payload.baseUrl,
         allowUnattended: spec.payload.allowUnattended,
         models: spec.payload.models
@@ -316,7 +320,7 @@ export function payloadFrom(kind: HubTemplateKind, draft: TemplateDraft): unknow
       );
       return {
         label: draft.name.trim(),
-        kind: 'openai-compatible' as const,
+        kind: draft.plannerProviderKind ?? 'openai-compatible',
         baseUrl: draft.baseUrl.trim(),
         allowUnattended: draft.allowUnattended,
         models: lines(draft.models).map((line) => {

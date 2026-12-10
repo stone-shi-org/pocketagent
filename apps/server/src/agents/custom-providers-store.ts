@@ -286,6 +286,7 @@ export class CustomClaudeProviderStore {
       if (
         !plannerProvider ||
         !isApiKeyProviderKind(plannerProvider.kind) ||
+        plannerProvider.kind === 'gemini' ||
         !plannerProvider.endpoints.includes('anthropic')
       ) {
         continue;
@@ -469,6 +470,7 @@ export class CustomClaudeProviderStore {
     }
     if (
       !isApiKeyProviderKind(plannerProvider.kind) ||
+      plannerProvider.kind === 'gemini' ||
       !plannerProvider.endpoints.includes('anthropic')
     ) {
       throw new CustomClaudeProviderError(

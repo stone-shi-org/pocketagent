@@ -7,6 +7,7 @@ import type {
   PlannerLiveProvider,
   PlannerMemory,
   PlannerMemoryTier,
+  PlannerModelCapability,
   PlannerProvider,
   PlannerProviderAuthMode,
   PlannerProviderEndpoint,
@@ -42,6 +43,7 @@ import {
   encryptSecret,
 } from '../crypto/secret-box.js';
 import { readCodexCliAuthJson } from './codex-oauth.js';
+import { normalizeCapabilities } from './model-capabilities.js';
 import type { PlannerWorkspaceRow, PlannerWorkspaceStore } from './workspaces.js';
 
 // ---- planner_workspaces -----------------------------------------------------
@@ -425,6 +427,7 @@ function toProviderKind(raw: string | null | undefined): PlannerProviderKind {
   if (raw === 'deepseek') return 'deepseek';
   if (raw === 'opencode-zen') return 'opencode-zen';
   if (raw === 'opencode-go') return 'opencode-go';
+  if (raw === 'gemini') return 'gemini';
   if (raw === 'claude-oauth') return 'claude-oauth';
   if (raw === 'codex-oauth') return 'codex-oauth';
   if (raw === 'antigravity-oauth') return 'antigravity-oauth';
@@ -435,6 +438,9 @@ function parseProviderEndpoints(
   rawJson: string | null | undefined,
   kind: PlannerProviderKind,
 ): PlannerProviderEndpoint[] {
+  if (kind === 'gemini') {
+    return defaultEndpointsForProviderKind('gemini');
+  }
   if (rawJson) {
     try {
       const parsed = JSON.parse(rawJson);
@@ -941,9 +947,11 @@ export function insertPlannerProvider(
 ): PlannerProviderRow {
   const kind = row.kind ?? 'openai-compatible';
   const endpoints =
-    row.endpoints && row.endpoints.length > 0
-      ? Array.from(new Set(row.endpoints))
-      : defaultEndpointsForProviderKind(kind);
+    kind === 'gemini'
+      ? defaultEndpointsForProviderKind('gemini')
+      : row.endpoints && row.endpoints.length > 0
+        ? Array.from(new Set(row.endpoints))
+        : defaultEndpointsForProviderKind(kind);
   const full: PlannerProviderRow = {
     id: row.id,
     label: row.label,
@@ -1219,6 +1227,8 @@ export interface PlannerModelRow {
   supportsImages: boolean | null;
   /** PA-137: `null` = off — see `PlannerModel.supportsPdf`. */
   supportsPdf: boolean | null;
+  /** PA-253: capability tags (`null` = legacy default, treated as `['chat']`). */
+  capabilities: PlannerModelCapability[] | null;
 }
 
 /** PA-122: the price columns, camelCase → column name. */
@@ -1239,7 +1249,26 @@ type OptionalModelColumns =
   | 'promptCaching'
   | 'supportsImages'
   | 'supportsPdf'
+  | 'capabilities'
   | PriceField;
+
+function parseModelCapabilities(raw: string | null | undefined): PlannerModelCapability[] | null {
+  if (raw === null || raw === undefined) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return normalizeCapabilities(parsed.filter((item): item is string => typeof item === 'string'));
+  } catch {
+    return null;
+  }
+}
+
+function serializeModelCapabilities(
+  caps: readonly PlannerModelCapability[] | null | undefined,
+): string | null {
+  if (caps === null || caps === undefined) return null;
+  return JSON.stringify(normalizeCapabilities(caps));
+}
 
 function nullableBool(value: number | null | undefined): boolean | null {
   return value === null || value === undefined ? null : value !== 0;
@@ -1267,6 +1296,7 @@ interface PlannerModelDbRow {
   price_cache_write?: number | null;
   supports_images?: number | null;
   supports_pdf?: number | null;
+  capabilities_json?: string | null;
 }
 
 function modelFromDbRow(row: PlannerModelDbRow): PlannerModelRow {
@@ -1288,6 +1318,7 @@ function modelFromDbRow(row: PlannerModelDbRow): PlannerModelRow {
     cacheWritePricePerMTok: row.price_cache_write ?? null,
     supportsImages: nullableBool(row.supports_images),
     supportsPdf: nullableBool(row.supports_pdf),
+    capabilities: parseModelCapabilities(row.capabilities_json),
   };
 }
 
@@ -1319,10 +1350,10 @@ export function insertPlannerModel(
   db.prepare(
     `INSERT INTO planner_models
        (id, provider_id, model_id, label, sort_order, created_at, supports_effort, default_effort, context_window, max_output_tokens,
-        prompt_caching, price_input, price_output, price_cache_read, price_cache_write, supports_images, supports_pdf)
+        prompt_caching, price_input, price_output, price_cache_read, price_cache_write, supports_images, supports_pdf, capabilities_json)
      VALUES (@id, @providerId, @modelId, @label, @sortOrder, @createdAt, @supportsEffort, @defaultEffort, @contextWindow, @maxOutputTokens,
         @promptCaching, @inputPricePerMTok, @outputPricePerMTok, @cacheReadPricePerMTok, @cacheWritePricePerMTok,
-        @supportsImages, @supportsPdf)`,
+        @supportsImages, @supportsPdf, @capabilitiesJson)`,
   ).run({
     id: row.id,
     providerId,
@@ -1341,6 +1372,7 @@ export function insertPlannerModel(
     cacheWritePricePerMTok: row.cacheWritePricePerMTok ?? null,
     supportsImages: boolParam(row.supportsImages),
     supportsPdf: boolParam(row.supportsPdf),
+    capabilitiesJson: serializeModelCapabilities(row.capabilities),
   });
   return readPlannerModelById(db, row.id)!;
 }
@@ -1471,6 +1503,7 @@ export function updatePlannerModel(
     promptCaching?: boolean | null;
     supportsImages?: boolean | null;
     supportsPdf?: boolean | null;
+    capabilities?: PlannerModelCapability[] | null;
   } & Partial<Record<PriceField, number | null>>,
 ): PlannerModelRow | null {
   const assignments: string[] = [];
@@ -1506,6 +1539,10 @@ export function updatePlannerModel(
   if (patch.supportsPdf !== undefined) {
     assignments.push('supports_pdf = @supportsPdf');
     params.supportsPdf = boolParam(patch.supportsPdf);
+  }
+  if (patch.capabilities !== undefined) {
+    assignments.push('capabilities_json = @capabilitiesJson');
+    params.capabilitiesJson = serializeModelCapabilities(patch.capabilities);
   }
   for (const field of Object.keys(PRICE_COLUMNS) as PriceField[]) {
     if (patch[field] === undefined) continue;

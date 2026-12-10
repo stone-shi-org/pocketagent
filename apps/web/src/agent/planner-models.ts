@@ -1,4 +1,9 @@
-import type { ModelInfo, PlannerModel, PlannerProvider } from '@pocketagent/protocol';
+import {
+  plannerModelHasCapability,
+  type ModelInfo,
+  type PlannerModel,
+  type PlannerProvider,
+} from '@pocketagent/protocol';
 
 export interface PlannerModelProviderGroup {
   provider: PlannerProvider | null;
@@ -75,8 +80,9 @@ export function toPlannerModelInfos(
   models: readonly PlannerModel[],
   providers: readonly PlannerProvider[] = [],
 ): ModelInfo[] {
+  const chatModels = models.filter((m) => plannerModelHasCapability(m, 'chat'));
   const out: ModelInfo[] = [];
-  for (const group of groupPlannerModelsByProvider(models, providers)) {
+  for (const group of groupPlannerModelsByProvider(chatModels, providers)) {
     for (const m of group.models) {
       out.push({
         value: m.id,
@@ -102,10 +108,11 @@ export function buildPlannerModelSelectOptions(
   emptyLabel: string,
   currentValue?: string | null,
 ): { value: string; label: string; group?: string }[] {
+  const chatModels = models.filter((m) => plannerModelHasCapability(m, 'chat'));
   const options: { value: string; label: string; group?: string }[] = [
     { value: '', label: emptyLabel },
   ];
-  for (const group of groupPlannerModelsByProvider(models, providers)) {
+  for (const group of groupPlannerModelsByProvider(chatModels, providers)) {
     for (const m of group.models) {
       options.push({
         value: m.id,

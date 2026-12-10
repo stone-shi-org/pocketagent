@@ -318,6 +318,66 @@ describe('fetchHostExportDraft', () => {
     });
   });
 
+  it('PA-253: exports a gemini provider and preserves model capabilities without endpoints', async () => {
+    const client = {
+      listPlannerProviders: vi.fn().mockResolvedValue({
+        providers: [
+          {
+            id: 'pp-gem',
+            label: 'Gemini (Google AI Studio)',
+            kind: 'gemini',
+            baseUrl: 'https://generativelanguage.googleapis.com',
+            endpoints: ['openai'],
+            allowUnattended: false,
+          },
+        ],
+      }),
+      listPlannerModels: vi.fn().mockResolvedValue({
+        models: [
+          {
+            id: 'm-gem-1',
+            providerId: 'pp-gem',
+            modelId: 'gemini-2.5-flash-lite',
+            label: 'Flash-Lite',
+            supportsEffort: true,
+            capabilities: ['chat'],
+          },
+          {
+            id: 'm-gem-2',
+            providerId: 'pp-gem',
+            modelId: 'gemini-embedding-001',
+            label: 'Embedding',
+            supportsEffort: false,
+            capabilities: ['embedding'],
+          },
+        ],
+      }),
+    } as unknown as ApiClient;
+
+    const draft = await fetchHostExportDraft(client, 'planner-provider', 'pp-gem', 'Server-1');
+    expect(draft.defaultName).toBe('Gemini (Google AI Studio)');
+    expect(draft.payload).toEqual({
+      label: 'Gemini (Google AI Studio)',
+      kind: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      allowUnattended: false,
+      models: [
+        {
+          modelId: 'gemini-2.5-flash-lite',
+          label: 'Flash-Lite',
+          supportsEffort: true,
+          capabilities: ['chat'],
+        },
+        {
+          modelId: 'gemini-embedding-001',
+          label: 'Embedding',
+          supportsEffort: false,
+          capabilities: ['embedding'],
+        },
+      ],
+    });
+  });
+
   it('fetches all drafts for mcp-registry', async () => {
     const client = {
       listMcpRegistries: vi.fn().mockResolvedValue({

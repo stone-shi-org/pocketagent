@@ -242,6 +242,7 @@ export const PlannerProviderKind = z.enum([
   'deepseek',
   'opencode-zen',
   'opencode-go',
+  'gemini',
   'claude-oauth',
   'codex-oauth',
   'antigravity-oauth',
@@ -262,12 +263,13 @@ export type PlannerProviderEndpoint = z.infer<typeof PlannerProviderEndpoint>;
  */
 export function isApiKeyProviderKind(
   kind: PlannerProviderKind | string | null | undefined,
-): kind is 'openai-compatible' | 'deepseek' | 'opencode-zen' | 'opencode-go' {
+): kind is 'openai-compatible' | 'deepseek' | 'opencode-zen' | 'opencode-go' | 'gemini' {
   return (
     kind === 'openai-compatible' ||
     kind === 'deepseek' ||
     kind === 'opencode-zen' ||
-    kind === 'opencode-go'
+    kind === 'opencode-go' ||
+    kind === 'gemini'
   );
 }
 
@@ -300,8 +302,8 @@ export function isSubscriptionProviderKind(
 export const AutocompleteRequestType = z.enum(['auto', 'completions', 'chat']);
 export type AutocompleteRequestType = z.infer<typeof AutocompleteRequestType>;
 
-/** PA-245: Effective wire mode currently active for `autocompleteModelId`. */
-export const AutocompleteEffectiveMode = z.enum(['completions', 'chat']);
+/** PA-245 / PA-253: Effective wire mode currently active for `autocompleteModelId`. */
+export const AutocompleteEffectiveMode = z.enum(['completions', 'chat', 'gemini']);
 export type AutocompleteEffectiveMode = z.infer<typeof AutocompleteEffectiveMode>;
 
 /** PA-245: Why `autocompleteEffectiveMode` was chosen (shown on the Settings card). */
@@ -410,6 +412,58 @@ export const OPENCODE_GO_PROVIDER_DEFAULTS = {
     { id: 'qwen3.6-plus', label: 'Qwen3.6 Plus' },
   ] as const,
 } as const;
+
+/**
+ * PA-253: Default settings and curated initial model suggestions for Google AI
+ * Studio (`kind: 'gemini'`, native Gemini REST API `v1beta`).
+ */
+export const GEMINI_PROVIDER_DEFAULTS = {
+  label: 'Gemini (Google AI Studio)',
+  baseUrl: 'https://generativelanguage.googleapis.com',
+  defaultModels: [
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
+    'gemini-3-flash-preview',
+    'gemini-3.1-pro-preview',
+    'gemini-embedding-001',
+  ] as const,
+  models: [
+    { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', capabilities: ['chat'] as const },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', capabilities: ['chat'] as const },
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', capabilities: ['chat'] as const },
+    { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview', capabilities: ['chat'] as const },
+    { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview', capabilities: ['chat'] as const },
+    { id: 'gemini-embedding-001', label: 'Gemini Embedding 001', capabilities: ['embedding'] as const },
+  ] as const,
+} as const;
+
+/**
+ * PA-253: Explicit capability tags for catalogued models across all providers.
+ * Auto-populated from discovery metadata or ID hints and editable per model.
+ */
+export const PLANNER_MODEL_CAPABILITIES = ['chat', 'embedding', 'live', 'image', 'audio'] as const;
+export const PlannerModelCapability = z.enum(PLANNER_MODEL_CAPABILITIES);
+export type PlannerModelCapability = z.infer<typeof PlannerModelCapability>;
+
+/**
+ * PA-253: Effective capabilities of a `PlannerModel` row. Legacy rows with
+ * `capabilities == null` default to `['chat']` so existing models continue
+ * working identically in chat, title, and autocomplete pickers.
+ */
+export function effectivePlannerModelCapabilities(
+  capabilities: readonly PlannerModelCapability[] | null | undefined,
+): readonly PlannerModelCapability[] {
+  if (capabilities == null) return ['chat'];
+  return capabilities;
+}
+
+export function plannerModelHasCapability(
+  model: { capabilities?: readonly PlannerModelCapability[] | null },
+  capability: PlannerModelCapability,
+): boolean {
+  return effectivePlannerModelCapabilities(model.capabilities).includes(capability);
+}
 
 export const PlannerProviderAuthMode = z.enum([
   'setup-token',
@@ -663,6 +717,13 @@ export const PlannerModel = z.object({
    * way; the PDF itself rides beside it only when this is on.
    */
   supportsPdf: z.boolean().nullable().optional(),
+  /**
+   * PA-253: model capability tags (`chat`, `embedding`, `live`, `image`, `audio`).
+   * `null` / omitted = legacy default, treated as `['chat']` everywhere so
+   * existing models keep working unchanged while non-chat models (such as
+   * embedding or live-only models) can be catalogued without cluttering chat pickers.
+   */
+  capabilities: z.array(PlannerModelCapability).nullable().optional(),
 });
 export type PlannerModel = z.infer<typeof PlannerModel>;
 
@@ -710,6 +771,7 @@ export const PlannerModelOptionalFields = {
   cacheWritePricePerMTok: PRICE_PER_MTOK.optional(),
   supportsImages: z.boolean().nullable().optional(),
   supportsPdf: z.boolean().nullable().optional(),
+  capabilities: z.array(PlannerModelCapability).nullable().optional(),
 };
 
 export const PlannerModelListResponse = z.object({
@@ -759,8 +821,23 @@ export type ReorderPlannerModelsRequest = z.infer<typeof ReorderPlannerModelsReq
  * that lists hundreds of models would otherwise bury the handful anyone
  * actually uses.
  */
+/**
+ * PA-253: Metadata returned alongside raw `modelIds` from provider model
+ * discovery so the editor can show capability badges and pre-fill capability
+ * tags and token limits when adding a model.
+ */
+export const DiscoveredPlannerModel = z.object({
+  id: z.string(),
+  displayName: z.string().optional(),
+  capabilities: z.array(PlannerModelCapability).optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+});
+export type DiscoveredPlannerModel = z.infer<typeof DiscoveredPlannerModel>;
+
 export const DiscoverPlannerModelsResponse = z.object({
   modelIds: z.array(z.string()),
+  models: z.array(DiscoveredPlannerModel).optional(),
 });
 export type DiscoverPlannerModelsResponse = z.infer<typeof DiscoverPlannerModelsResponse>;
 

@@ -4,11 +4,15 @@ import {
   CLAUDE_OAUTH_PROVIDER_DISCLOSURE,
   CODEX_OAUTH_PROVIDER_DISCLOSURE,
   DEEPSEEK_PROVIDER_DEFAULTS,
+  GEMINI_PROVIDER_DEFAULTS,
   OPENCODE_GO_PROVIDER_DEFAULTS,
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
+  PLANNER_MODEL_CAPABILITIES,
   defaultEndpointsForProviderKind,
+  effectivePlannerModelCapabilities,
   isSubscriptionProviderKind,
   parseTemplatePayload,
+  plannerModelHasCapability,
   type AutocompleteContextLevel,
   type AutocompleteDetectionReason,
   type AutocompleteEffectiveMode,
@@ -19,7 +23,10 @@ import {
   type ClaudeProviderTemplatePayload,
   type ClaudeProviderUsageResponse,
   type CodexDeviceCodeStartResponse,
+  type DiscoverPlannerModelsResponse,
+  type DiscoveredPlannerModel,
   type PlannerModel,
+  type PlannerModelCapability,
   type PlannerProvider,
   type PlannerProviderEndpoint,
   type PlannerProviderKind,
@@ -56,6 +63,14 @@ import { ProvidersImporter, describeImportReport } from '../agent/providers-impo
 type RuntimeSettings = SettingsResponse['settings'];
 
 const DEBOUNCE_MS = 500;
+
+const CAPABILITY_LABELS: Readonly<Record<PlannerModelCapability, string>> = {
+  chat: 'Chat',
+  embedding: 'Embedding',
+  live: 'Live',
+  image: 'Image',
+  audio: 'Audio',
+};
 
 const ANTIGRAVITY_SUGGESTED_MODELS: readonly string[] = [
   'auto',
@@ -383,6 +398,13 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
           kind: 'antigravity-oauth',
           authMode: hasLocalAgyAuth ? newProviderAntigravityAuthMode : 'oauth',
           ...(baseUrl.length > 0 ? { baseUrl } : {}),
+        });
+      } else if (newProviderKind === 'gemini') {
+        await api.createPlannerProvider({
+          label,
+          kind: 'gemini',
+          ...(baseUrl.length > 0 ? { baseUrl } : {}),
+          ...(apiKey.length > 0 ? { apiKey } : {}),
         });
       } else {
         await api.createPlannerProvider({
@@ -1018,10 +1040,11 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
             </div>
             <p className="planner-row-meta" style={{ marginBottom: 10 }}>
               Configure one or more OpenAI-compatible LLM providers (for example a local vLLM and
-              OpenRouter side by side), a Claude subscription provider (setup-token / OAuth), a
-              Codex (ChatGPT) subscription provider (device-code / <code>~/.codex/auth.json</code>),
-              or an Antigravity (Google) subscription provider (signed-in <code>agy</code> CLI /
-              Google OAuth). Each provider has its own encrypted credential and model catalog.
+              OpenRouter side by side), a native Gemini (Google AI Studio) API-key provider, a Claude
+              subscription provider (setup-token / OAuth), a Codex (ChatGPT) subscription provider
+              (device-code / <code>~/.codex/auth.json</code>), or an Antigravity (Google)
+              subscription provider (signed-in <code>agy</code> CLI / Google OAuth). Each provider
+              has its own encrypted credential and model catalog.
             </p>
 
             {(addingProvider || (providers !== null && providers.length === 0)) && (
@@ -1052,6 +1075,11 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                           setNewProviderLabel('OpenCode Go');
                         }
                         setNewProviderBaseUrl(OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl);
+                      } else if (nextKind === 'gemini') {
+                        if (!newProviderLabel.trim()) {
+                          setNewProviderLabel(GEMINI_PROVIDER_DEFAULTS.label);
+                        }
+                        setNewProviderBaseUrl(GEMINI_PROVIDER_DEFAULTS.baseUrl);
                       } else if (nextKind === 'claude-oauth' && !newProviderLabel.trim()) {
                         setNewProviderLabel('Claude Subscription');
                       } else if (nextKind === 'codex-oauth' && !newProviderLabel.trim()) {
@@ -1068,6 +1096,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                     <option value="deepseek">DeepSeek (OpenAI + Anthropic)</option>
                     <option value="opencode-zen">OpenCode Zen (OpenAI + Anthropic)</option>
                     <option value="opencode-go">OpenCode Go (OpenAI + Anthropic)</option>
+                    <option value="gemini">Gemini (Google AI Studio)</option>
                     <option value="claude-oauth">Claude subscription (setup-token / OAuth)</option>
                     <option value="codex-oauth">Codex (ChatGPT) subscription (device-code / ~/.codex/auth.json)</option>
                     <option value="antigravity-oauth">Antigravity (Google) subscription (signed-in agy CLI / Google OAuth)</option>
@@ -1085,13 +1114,15 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                           ? 'e.g. OpenCode Zen'
                           : newProviderKind === 'opencode-go'
                             ? 'e.g. OpenCode Go'
-                            : newProviderKind === 'claude-oauth'
-                              ? 'e.g. Claude Subscription'
-                              : newProviderKind === 'codex-oauth'
-                                ? 'e.g. Codex Subscription'
-                                : newProviderKind === 'antigravity-oauth'
-                                  ? 'e.g. Antigravity Subscription'
-                                  : 'e.g. OpenRouter, OmniRoute, Anthropic API, Local vLLM'
+                            : newProviderKind === 'gemini'
+                              ? `e.g. ${GEMINI_PROVIDER_DEFAULTS.label}`
+                              : newProviderKind === 'claude-oauth'
+                                ? 'e.g. Claude Subscription'
+                                : newProviderKind === 'codex-oauth'
+                                  ? 'e.g. Codex Subscription'
+                                  : newProviderKind === 'antigravity-oauth'
+                                    ? 'e.g. Antigravity Subscription'
+                                    : 'e.g. OpenRouter, OmniRoute, Anthropic API, Local vLLM'
                     }
                     value={newProviderLabel}
                     disabled={busy}
@@ -1198,68 +1229,72 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                               ? OPENCODE_ZEN_PROVIDER_DEFAULTS.baseUrl
                               : newProviderKind === 'opencode-go'
                                 ? OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl
-                                : newProviderEndpoints.includes('anthropic') &&
-                                    !newProviderEndpoints.includes('openai')
-                                  ? 'https://api.anthropic.com'
-                                  : 'https://openrouter.ai/api/v1'
+                                : newProviderKind === 'gemini'
+                                  ? GEMINI_PROVIDER_DEFAULTS.baseUrl
+                                  : newProviderEndpoints.includes('anthropic') &&
+                                      !newProviderEndpoints.includes('openai')
+                                    ? 'https://api.anthropic.com'
+                                    : 'https://openrouter.ai/api/v1'
                         }
                         value={newProviderBaseUrl}
                         disabled={busy}
                         onChange={(e) => setNewProviderBaseUrl(e.target.value)}
                       />
                     </div>
-                    <div className="planner-field" style={{ marginTop: 8 }}>
-                      <label>Endpoints</label>
-                      <div className="planner-inline" style={{ gap: 16, flexWrap: 'wrap' }}>
-                        <label className="planner-inline-checkbox">
-                          <input
-                            type="checkbox"
-                            checked={newProviderEndpoints.includes('openai')}
-                            disabled={busy}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setNewProviderEndpoints((prev) => {
-                                if (checked) {
-                                  return prev.includes('openai') ? prev : ['openai', ...prev];
-                                }
-                                const next = prev.filter((ep) => ep !== 'openai');
-                                return next.length > 0 ? next : prev;
-                              });
-                            }}
-                          />
-                          <span>OpenAI (<code>/v1/chat/completions</code>)</span>
-                        </label>
-                        <label className="planner-inline-checkbox">
-                          <input
-                            type="checkbox"
-                            checked={newProviderEndpoints.includes('anthropic')}
-                            disabled={busy}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setNewProviderEndpoints((prev) => {
-                                if (checked) {
-                                  return prev.includes('anthropic') ? prev : [...prev, 'anthropic'];
-                                }
-                                const next = prev.filter((ep) => ep !== 'anthropic');
-                                return next.length > 0 ? next : prev;
-                              });
-                            }}
-                          />
-                          <span>Anthropic (<code>/v1/messages</code>)</span>
-                        </label>
+                    {newProviderKind !== 'gemini' && (
+                      <div className="planner-field" style={{ marginTop: 8 }}>
+                        <label>Endpoints</label>
+                        <div className="planner-inline" style={{ gap: 16, flexWrap: 'wrap' }}>
+                          <label className="planner-inline-checkbox">
+                            <input
+                              type="checkbox"
+                              checked={newProviderEndpoints.includes('openai')}
+                              disabled={busy}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setNewProviderEndpoints((prev) => {
+                                  if (checked) {
+                                    return prev.includes('openai') ? prev : ['openai', ...prev];
+                                  }
+                                  const next = prev.filter((ep) => ep !== 'openai');
+                                  return next.length > 0 ? next : prev;
+                                });
+                              }}
+                            />
+                            <span>OpenAI (<code>/v1/chat/completions</code>)</span>
+                          </label>
+                          <label className="planner-inline-checkbox">
+                            <input
+                              type="checkbox"
+                              checked={newProviderEndpoints.includes('anthropic')}
+                              disabled={busy}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setNewProviderEndpoints((prev) => {
+                                  if (checked) {
+                                    return prev.includes('anthropic') ? prev : [...prev, 'anthropic'];
+                                  }
+                                  const next = prev.filter((ep) => ep !== 'anthropic');
+                                  return next.length > 0 ? next : prev;
+                                });
+                              }}
+                            />
+                            <span>Anthropic (<code>/v1/messages</code>)</span>
+                          </label>
+                        </div>
+                        <span className="planner-row-meta">
+                          Pocket Agent uses OpenAI unless only Anthropic is checked. Providers with Anthropic
+                          checked are also selectable in Custom Claude.
+                        </span>
                       </div>
-                      <span className="planner-row-meta">
-                        Pocket Agent uses OpenAI unless only Anthropic is checked. Providers with Anthropic
-                        checked are also selectable in Custom Claude.
-                      </span>
-                    </div>
+                    )}
                     <div className="planner-field" style={{ marginTop: 8 }}>
                       <label htmlFor="new-provider-api-key">API key (optional, write-only)</label>
                       <input
                         id="new-provider-api-key"
                         type="password"
                         autoComplete="off"
-                        placeholder="sk-…"
+                        placeholder={newProviderKind === 'gemini' ? 'AIza…' : 'sk-…'}
                         value={newProviderApiKey}
                         disabled={busy}
                         onChange={(e) => setNewProviderApiKey(e.target.value)}
@@ -1358,6 +1393,11 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                       modelId: input.modelId,
                       label: input.label,
                       supportsEffort: input.supportsEffort,
+                      ...(input.capabilities !== undefined ? { capabilities: input.capabilities } : {}),
+                      ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
+                      ...(input.maxOutputTokens !== undefined
+                        ? { maxOutputTokens: input.maxOutputTokens }
+                        : {}),
                     }),
                   )
                 }
@@ -1391,7 +1431,11 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               >
                 <option value="">Same as the chat</option>
                 {(providers ?? []).map((provider) => {
-                  const providerModels = (models ?? []).filter((m) => m.providerId === provider.id);
+                  const providerModels = (models ?? []).filter(
+                    (m) =>
+                      m.providerId === provider.id &&
+                      (plannerModelHasCapability(m, 'chat') || m.id === plannerSettings?.titleModelId),
+                  );
                   if (providerModels.length === 0) return null;
                   return (
                     <optgroup key={provider.id} label={provider.label}>
@@ -1721,8 +1765,15 @@ export interface PlannerProviderSectionProps {
   onReload: () => Promise<void>;
   onDeleteProvider: () => void;
   onExportProvider: () => void;
-  onDiscoverModels: () => Promise<{ modelIds: string[] }>;
-  onAddModel: (input: { modelId: string; label: string; supportsEffort: boolean }) => void;
+  onDiscoverModels: () => Promise<DiscoverPlannerModelsResponse>;
+  onAddModel: (input: {
+    modelId: string;
+    label: string;
+    supportsEffort: boolean;
+    capabilities?: PlannerModelCapability[] | null;
+    contextWindow?: number | null;
+    maxOutputTokens?: number | null;
+  }) => void;
   onSetModelLimit: (id: string, patch: UpdatePlannerModelRequest) => void;
   onRemoveModel: (id: string) => void;
   onDeleteAllModels: () => void;
@@ -1784,6 +1835,7 @@ export function PlannerProviderSection({
   const isClaudeOAuth = provider.kind === 'claude-oauth';
   const isCodexOAuth = provider.kind === 'codex-oauth';
   const isAntigravityOAuth = provider.kind === 'antigravity-oauth';
+  const isGemini = provider.kind === 'gemini';
   const isSubscriptionOAuth = isClaudeOAuth || isCodexOAuth || isAntigravityOAuth;
   const [providerExpanded, setProviderExpanded] = useState(initialExpanded);
   const [modelsExpanded, setModelsExpanded] = useState(initialModelsExpanded);
@@ -1816,15 +1868,29 @@ export function PlannerProviderSection({
   const [newModelId, setNewModelId] = useState('');
   const [newModelLabel, setNewModelLabel] = useState('');
   const [newModelSupportsEffort, setNewModelSupportsEffort] = useState(true);
+  const [selectedDiscovered, setSelectedDiscovered] = useState<DiscoveredPlannerModel | null>(null);
   const [suggestionsOpen, setSuggestionsOpen] = useState(true);
   const newModelLabelInputRef = useRef<HTMLInputElement | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [discoverMessage, setDiscoverMessage] = useState<string | null>(null);
-  const [discoveredIds, setDiscoveredIds] = useState<string[]>(() => {
-    if (isAntigravityOAuth) return [...ANTIGRAVITY_SUGGESTED_MODELS];
-    if (provider.kind === 'deepseek') return [...DEEPSEEK_PROVIDER_DEFAULTS.defaultModels];
-    if (provider.kind === 'opencode-zen') return [...OPENCODE_ZEN_PROVIDER_DEFAULTS.defaultModels];
-    if (provider.kind === 'opencode-go') return [...OPENCODE_GO_PROVIDER_DEFAULTS.defaultModels];
+  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredPlannerModel[]>(() => {
+    if (isAntigravityOAuth) return ANTIGRAVITY_SUGGESTED_MODELS.map((id) => ({ id }));
+    if (provider.kind === 'gemini') {
+      return GEMINI_PROVIDER_DEFAULTS.models.map((m) => ({
+        id: m.id,
+        displayName: m.label,
+        capabilities: [...m.capabilities],
+      }));
+    }
+    if (provider.kind === 'deepseek') {
+      return DEEPSEEK_PROVIDER_DEFAULTS.models.map((m) => ({ id: m.id, displayName: m.label }));
+    }
+    if (provider.kind === 'opencode-zen') {
+      return OPENCODE_ZEN_PROVIDER_DEFAULTS.models.map((m) => ({ id: m.id, displayName: m.label }));
+    }
+    if (provider.kind === 'opencode-go') {
+      return OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => ({ id: m.id, displayName: m.label }));
+    }
     return [];
   });
 
@@ -1872,7 +1938,9 @@ export function PlannerProviderSection({
       label: trimmedLabel,
       ...(trimmedBaseUrl.length > 0 ? { baseUrl: trimmedBaseUrl } : {}),
       ...(!isSubscriptionOAuth && trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
-      ...(!isSubscriptionOAuth && endpointsInput.length > 0 ? { endpoints: endpointsInput } : {}),
+      ...(!isSubscriptionOAuth && !isGemini && endpointsInput.length > 0
+        ? { endpoints: endpointsInput }
+        : {}),
       ...(isClaudeOAuth && trimmedSetupToken.length > 0 ? { setupToken: trimmedSetupToken } : {}),
     });
     setApiKeyInput('');
@@ -2122,14 +2190,26 @@ export function PlannerProviderSection({
     const trimmedId = newModelId.trim();
     const trimmedLabel = newModelLabel.trim() || trimmedId;
     if (!trimmedId) return;
+    const matched =
+      (selectedDiscovered && selectedDiscovered.id === trimmedId ? selectedDiscovered : null) ??
+      discoveredModels.find((m) => m.id === trimmedId) ??
+      null;
+    const clampTokenLimit = (v: number | undefined): number | undefined =>
+      v !== undefined && Number.isInteger(v) && v >= 1024 && v <= 10_000_000 ? v : undefined;
+    const ctx = clampTokenLimit(matched?.contextWindow);
+    const maxOut = clampTokenLimit(matched?.maxOutputTokens);
     onAddModel({
       modelId: trimmedId,
       label: trimmedLabel,
       supportsEffort: newModelSupportsEffort,
+      ...(matched?.capabilities !== undefined ? { capabilities: matched.capabilities } : {}),
+      ...(ctx !== undefined ? { contextWindow: ctx } : {}),
+      ...(maxOut !== undefined ? { maxOutputTokens: maxOut } : {}),
     });
     setNewModelId('');
     setNewModelLabel('');
     setNewModelSupportsEffort(true);
+    setSelectedDiscovered(null);
     setSuggestionsOpen(false);
   };
 
@@ -2138,11 +2218,16 @@ export function PlannerProviderSection({
     setDiscoverMessage(null);
     void (async () => {
       try {
-        const { modelIds } = await onDiscoverModels();
-        setDiscoveredIds(modelIds);
+        const res = await onDiscoverModels();
+        const nextModels: DiscoveredPlannerModel[] =
+          res.models && res.models.length > 0
+            ? res.models
+            : res.modelIds.map((id) => ({ id }));
+        setDiscoveredModels(nextModels);
+        setSuggestionsOpen(true);
         setDiscoverMessage(
-          modelIds.length > 0
-            ? `${modelIds.length} model${modelIds.length === 1 ? '' : 's'} available — start typing an id below to pick one.`
+          nextModels.length > 0
+            ? `${nextModels.length} model${nextModels.length === 1 ? '' : 's'} available — start typing an id below to pick one.`
             : 'The endpoint listed no models.',
         );
       } catch (err) {
@@ -2154,15 +2239,19 @@ export function PlannerProviderSection({
     })();
   };
 
-  const selectDiscoveredModel = (modelId: string): void => {
-    setNewModelId(modelId);
+  const selectDiscoveredModel = (item: DiscoveredPlannerModel): void => {
+    setNewModelId(item.id);
+    if (!newModelLabel.trim() && item.displayName) {
+      setNewModelLabel(item.displayName);
+    }
+    setSelectedDiscovered(item);
     setSuggestionsOpen(false);
     newModelLabelInputRef.current?.focus();
   };
 
   const configuredModelIds = new Set(models.map((m) => m.modelId));
-  const modelSuggestions = computeModelSuggestions(
-    discoveredIds,
+  const modelSuggestions = computeDiscoveredModelSuggestions(
+    discoveredModels,
     configuredModelIds,
     newModelId,
     suggestionsOpen,
@@ -2758,9 +2847,11 @@ export function PlannerProviderSection({
                     ? OPENCODE_ZEN_PROVIDER_DEFAULTS.baseUrl
                     : provider.kind === 'opencode-go'
                       ? OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl
-                      : endpointsInput.includes('anthropic') && !endpointsInput.includes('openai')
-                        ? 'https://api.anthropic.com'
-                        : 'https://api.openai.com/v1'
+                      : isGemini
+                        ? GEMINI_PROVIDER_DEFAULTS.baseUrl
+                        : endpointsInput.includes('anthropic') && !endpointsInput.includes('openai')
+                          ? 'https://api.anthropic.com'
+                          : 'https://api.openai.com/v1'
               }
               value={baseUrlInput}
               disabled={busy}
@@ -2768,33 +2859,35 @@ export function PlannerProviderSection({
             />
           </div>
 
-          <div className="planner-field" style={{ marginTop: 8 }}>
-            <label>Endpoints</label>
-            <div className="planner-inline" style={{ gap: 16, flexWrap: 'wrap' }}>
-              <label className="planner-inline-checkbox">
-                <input
-                  type="checkbox"
-                  checked={endpointsInput.includes('openai')}
-                  disabled={busy}
-                  onChange={(e) => toggleEndpoint('openai', e.target.checked)}
-                />
-                <span>OpenAI (<code>/v1/chat/completions</code>)</span>
-              </label>
-              <label className="planner-inline-checkbox">
-                <input
-                  type="checkbox"
-                  checked={endpointsInput.includes('anthropic')}
-                  disabled={busy}
-                  onChange={(e) => toggleEndpoint('anthropic', e.target.checked)}
-                />
-                <span>Anthropic (<code>/v1/messages</code>)</span>
-              </label>
+          {!isGemini && (
+            <div className="planner-field" style={{ marginTop: 8 }}>
+              <label>Endpoints</label>
+              <div className="planner-inline" style={{ gap: 16, flexWrap: 'wrap' }}>
+                <label className="planner-inline-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={endpointsInput.includes('openai')}
+                    disabled={busy}
+                    onChange={(e) => toggleEndpoint('openai', e.target.checked)}
+                  />
+                  <span>OpenAI (<code>/v1/chat/completions</code>)</span>
+                </label>
+                <label className="planner-inline-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={endpointsInput.includes('anthropic')}
+                    disabled={busy}
+                    onChange={(e) => toggleEndpoint('anthropic', e.target.checked)}
+                  />
+                  <span>Anthropic (<code>/v1/messages</code>)</span>
+                </label>
+              </div>
+              <span className="planner-row-meta">
+                Pocket Agent uses OpenAI unless only Anthropic is checked. Providers with Anthropic
+                checked are also selectable in Custom Claude.
+              </span>
             </div>
-            <span className="planner-row-meta">
-              Pocket Agent uses OpenAI unless only Anthropic is checked. Providers with Anthropic
-              checked are also selectable in Custom Claude.
-            </span>
-          </div>
+          )}
 
           <div className="planner-field" style={{ marginTop: 8 }}>
             <label htmlFor={`provider-api-key-${provider.id}`}>API key (write-only)</label>
@@ -2802,7 +2895,13 @@ export function PlannerProviderSection({
               id={`provider-api-key-${provider.id}`}
               type="password"
               autoComplete="off"
-              placeholder={provider.hasApiKey ? '••••••••  (leave blank to keep)' : 'sk-…'}
+              placeholder={
+                provider.hasApiKey
+                  ? '••••••••  (leave blank to keep)'
+                  : isGemini
+                    ? 'AIza…'
+                    : 'sk-…'
+              }
               value={apiKeyInput}
               disabled={busy}
               onChange={(e) => setApiKeyInput(e.target.value)}
@@ -2973,10 +3072,14 @@ export function PlannerProviderSection({
             <div className="planner-inline" style={{ marginTop: 10 }}>
               <input
                 type="text"
-                placeholder="Model id, e.g. gpt-4o-mini"
+                placeholder={isGemini ? 'Model id, e.g. gemini-2.5-flash-lite' : 'Model id, e.g. gpt-4o-mini'}
                 value={newModelId}
                 onChange={(e) => {
-                  setNewModelId(e.target.value);
+                  const nextVal = e.target.value;
+                  setNewModelId(nextVal);
+                  if (selectedDiscovered && selectedDiscovered.id !== nextVal.trim()) {
+                    setSelectedDiscovered(null);
+                  }
                   setSuggestionsOpen(true);
                 }}
                 onFocus={() => setSuggestionsOpen(true)}
@@ -3010,24 +3113,48 @@ export function PlannerProviderSection({
               </button>
             </div>
 
+            {selectedDiscovered && (
+              <p className="planner-row-meta" style={{ marginTop: 6 }}>
+                Pre-filled from discovery:
+                {selectedDiscovered.capabilities && selectedDiscovered.capabilities.length > 0
+                  ? ` ${selectedDiscovered.capabilities.map((c) => CAPABILITY_LABELS[c]).join(', ')}`
+                  : ''}
+                {selectedDiscovered.contextWindow
+                  ? ` · ${selectedDiscovered.contextWindow.toLocaleString()} ctx`
+                  : ''}
+                {selectedDiscovered.maxOutputTokens
+                  ? ` · ${selectedDiscovered.maxOutputTokens.toLocaleString()} max out`
+                  : ''}
+              </p>
+            )}
+
             {modelSuggestions.length > 0 && (
               <div className="planner-suggestions" role="listbox" aria-label="Matching models">
-                {modelSuggestions.map((modelId) => (
+                {modelSuggestions.map((item) => (
                   <button
-                    key={modelId}
+                    key={item.id}
                     type="button"
                     role="option"
                     aria-selected={false}
                     className="planner-suggestion"
                     disabled={busy}
-                    onClick={() => selectDiscoveredModel(modelId)}
+                    onClick={() => selectDiscoveredModel(item)}
                   >
-                    {modelId}
+                    <span>{item.id}</span>
+                    {item.capabilities && item.capabilities.length > 0 && (
+                      <span className="planner-model-caps">
+                        {item.capabilities.map((cap) => (
+                          <span key={cap} className="planner-cap-badge" data-capability={cap}>
+                            {CAPABILITY_LABELS[cap]}
+                          </span>
+                        ))}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
             )}
-            {newModelId.trim().length > 0 && discoveredIds.length === 0 && (
+            {newModelId.trim().length > 0 && discoveredModels.length === 0 && (
               <p className="planner-row-meta" style={{ marginTop: 6 }}>
                 Query the endpoint above to get suggestions, or type a full id and a label and press Add.
               </p>
@@ -3121,6 +3248,9 @@ export function PlannerModelRow({
   const [cacheWritePriceDraft, setCacheWritePriceDraft] = useState(
     model.cacheWritePricePerMTok != null ? String(model.cacheWritePricePerMTok) : '',
   );
+  const [capabilitiesDraft, setCapabilitiesDraft] = useState<PlannerModelCapability[]>(() => [
+    ...effectivePlannerModelCapabilities(model.capabilities),
+  ]);
 
   const resetDrafts = useCallback(() => {
     setLabelDraft(model.label);
@@ -3134,6 +3264,7 @@ export function PlannerModelRow({
     setOutputPriceDraft(model.outputPricePerMTok != null ? String(model.outputPricePerMTok) : '');
     setCacheReadPriceDraft(model.cacheReadPricePerMTok != null ? String(model.cacheReadPricePerMTok) : '');
     setCacheWritePriceDraft(model.cacheWritePricePerMTok != null ? String(model.cacheWritePricePerMTok) : '');
+    setCapabilitiesDraft([...effectivePlannerModelCapabilities(model.capabilities)]);
   }, [model]);
 
   useEffect(() => {
@@ -3238,8 +3369,11 @@ export function PlannerModelRow({
       outputPricePerMTok: outPriceRes.value,
       cacheReadPricePerMTok: cacheReadRes.value,
       cacheWritePricePerMTok: cacheWriteRes.value,
+      capabilities: PLANNER_MODEL_CAPABILITIES.filter((cap) => capabilitiesDraft.includes(cap)),
     });
   };
+
+  const effectiveCapabilities = effectivePlannerModelCapabilities(model.capabilities);
 
   return (
     <div
@@ -3280,6 +3414,15 @@ export function PlannerModelRow({
           </span>
           <span className="planner-model-name">{model.label}</span>{' '}
           <span className="planner-row-meta">({model.modelId})</span>
+          {effectiveCapabilities.length > 0 && (
+            <span className="planner-model-caps">
+              {effectiveCapabilities.map((cap) => (
+                <span key={cap} className="planner-cap-badge" data-capability={cap}>
+                  {CAPABILITY_LABELS[cap]}
+                </span>
+              ))}
+            </span>
+          )}
           {testResult === 'testing' && <span className="planner-row-meta"> — testing…</span>}
           {testResult && testResult !== 'testing' && (
             <span className={testResult.ok ? 'planner-test-ok' : 'planner-test-fail'}>
@@ -3427,6 +3570,34 @@ export function PlannerModelRow({
           </div>
 
           <div
+            className="planner-model-capabilities-row"
+            role="group"
+            aria-label={`Capabilities for ${model.modelId}`}
+          >
+            <span className="planner-row-meta">Capabilities:</span>
+            {PLANNER_MODEL_CAPABILITIES.map((cap) => (
+              <label key={cap} className="planner-inline-checkbox">
+                <input
+                  type="checkbox"
+                  checked={capabilitiesDraft.includes(cap)}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setCapabilitiesDraft((prev) =>
+                      checked
+                        ? prev.includes(cap)
+                          ? prev
+                          : [...prev, cap]
+                        : prev.filter((c) => c !== cap),
+                    );
+                  }}
+                />
+                <span>{CAPABILITY_LABELS[cap]}</span>
+              </label>
+            ))}
+          </div>
+
+          <div
             className="planner-model-prices"
             title="USD per million tokens, used to show each turn's cost. Optional — with no input and output price a turn shows no cost. An empty cache price is charged at the input price. A cost the provider reports itself is used instead."
           >
@@ -3517,6 +3688,29 @@ export function computeModelSuggestions(
   if (typedModelId.length === 0) return [];
   return discoveredIds
     .filter((id) => !configuredModelIds.has(id) && id.toLowerCase().includes(typedModelId))
+    .slice(0, 12);
+}
+
+/**
+ * PA-253: Enriched type-ahead matches carrying discovered capability tags and
+ * token limits alongside each model id.
+ */
+export function computeDiscoveredModelSuggestions(
+  discoveredModels: readonly DiscoveredPlannerModel[],
+  configuredModelIds: ReadonlySet<string>,
+  typedInput: string,
+  suggestionsOpen = true,
+): DiscoveredPlannerModel[] {
+  if (!suggestionsOpen) return [];
+  const typedModelId = typedInput.trim().toLowerCase();
+  if (typedModelId.length === 0) return [];
+  return discoveredModels
+    .filter(
+      (m) =>
+        !configuredModelIds.has(m.id) &&
+        (m.id.toLowerCase().includes(typedModelId) ||
+          (m.displayName?.toLowerCase().includes(typedModelId) ?? false)),
+    )
     .slice(0, 12);
 }
 
@@ -3810,8 +4004,12 @@ export function autocompleteModeSummary(opts: {
   effectiveMode: AutocompleteEffectiveMode | null;
   detectionReason: AutocompleteDetectionReason | null;
   probing?: boolean;
+  isGeminiProvider?: boolean;
 }): string | null {
   if (!opts.autocompleteModelId) return null;
+  if (opts.effectiveMode === 'gemini' || opts.isGeminiProvider) {
+    return 'Using: Gemini generateContent.';
+  }
   if (opts.probing && opts.requestType === 'auto') {
     return 'Detecting request type…';
   }
@@ -3862,7 +4060,9 @@ export function autocompleteSourceLabel(row: AutocompleteStatsRow): {
           ? 'Plain'
           : row.wireMode === 'chat-completions'
             ? 'Chat'
-            : null;
+            : row.wireMode === 'gemini'
+              ? 'Gemini'
+              : null;
       const parts = [row.providerLabel, wireLabel, row.contextLevel].filter(
         (v): v is string => Boolean(v),
       );
@@ -3937,6 +4137,13 @@ export function AutocompleteModelSection({
   onClearMetrics?: () => void;
 }): JSX.Element {
   const eligibleProviders = (providers ?? []).filter((p) => !isSubscriptionProviderKind(p.kind));
+  const selectedModel = autocompleteModelId
+    ? ((models ?? []).find((m) => m.id === autocompleteModelId) ?? null)
+    : null;
+  const selectedProvider = selectedModel
+    ? ((providers ?? []).find((p) => p.id === selectedModel.providerId) ?? null)
+    : null;
+  const isGeminiSelected = selectedProvider?.kind === 'gemini' || effectiveMode === 'gemini';
   const disclosure = autocompleteModelDisclosure(autocompleteModelId, models, providers, contextLevel);
   const modeSummary = autocompleteModeSummary({
     autocompleteModelId,
@@ -3944,6 +4151,7 @@ export function AutocompleteModelSection({
     effectiveMode,
     detectionReason,
     probing,
+    isGeminiProvider: selectedProvider?.kind === 'gemini',
   });
   const hasStatsRows = (stats?.rows.length ?? 0) > 0;
   const hasEvents = (stats?.eventCount ?? 0) > 0;
@@ -3954,11 +4162,11 @@ export function AutocompleteModelSection({
       <p className="planner-row-meta" style={{ marginBottom: 10 }}>
         When local prompt history and word prediction have nothing to show, this model suggests a
         short inline continuation (3–8 words) after a brief typing pause. Non-reasoning models are
-        recommended (e.g. OmniRoute&apos;s <code>ds/deepseek-flash-none</code>), as reasoning
-        models can spend the short token budget before answering. Subscription OAuth providers are
-        excluded; through OmniRoute, avoid its <code>agy/</code>, <code>antigravity/</code>,{' '}
-        <code>cc/</code>, <code>claude/</code>, and <code>gweb/</code> routes for the same
-        terms-of-service reason.
+        recommended (e.g. OmniRoute&apos;s <code>ds/deepseek-flash-none</code> or{' '}
+        <code>gemini-2.5-flash-lite</code>), as reasoning models can spend the short token budget
+        before answering. Subscription OAuth providers are excluded; through OmniRoute, avoid its{' '}
+        <code>agy/</code>, <code>antigravity/</code>, <code>cc/</code>, <code>claude/</code>, and{' '}
+        <code>gweb/</code> routes for the same terms-of-service reason.
       </p>
       <div className="planner-field-row">
         <div className="planner-field">
@@ -3971,7 +4179,11 @@ export function AutocompleteModelSection({
           >
             <option value="">Disabled (local history &amp; prediction only)</option>
             {eligibleProviders.map((provider) => {
-              const providerModels = (models ?? []).filter((m) => m.providerId === provider.id);
+              const providerModels = (models ?? []).filter(
+                (m) =>
+                  m.providerId === provider.id &&
+                  (plannerModelHasCapability(m, 'chat') || m.id === autocompleteModelId),
+              );
               if (providerModels.length === 0) return null;
               return (
                 <optgroup
@@ -3993,7 +4205,12 @@ export function AutocompleteModelSection({
           <select
             id="planner-autocomplete-request-type"
             value={requestType}
-            disabled={disabled || !autocompleteModelId}
+            disabled={disabled || !autocompleteModelId || isGeminiSelected}
+            title={
+              isGeminiSelected
+                ? 'Native Gemini providers always use generateContent; Request type applies only to OpenAI-compatible endpoints.'
+                : undefined
+            }
             onChange={(e) => onChangeRequestType?.(e.target.value as AutocompleteRequestType)}
           >
             <option value="auto">Auto</option>
@@ -4017,6 +4234,19 @@ export function AutocompleteModelSection({
       {modeSummary && (
         <p className="planner-row-meta" data-testid="autocomplete-mode-status" style={{ marginTop: 8 }}>
           {modeSummary}
+          {isGeminiSelected
+            ? ' Request type is not applicable to native Gemini providers.'
+            : ''}
+        </p>
+      )}
+      {isGeminiSelected && (
+        <p
+          className="planner-row-meta"
+          data-testid="autocomplete-gemini-disclosure"
+          style={{ marginTop: 6 }}
+        >
+          Note: Google AI Studio free-tier API keys carry stricter RPM/RPD limits and different
+          data-usage terms than billed API keys.
         </p>
       )}
       {disclosure && (
