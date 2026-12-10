@@ -4059,6 +4059,8 @@ export function autocompleteSourceLabel(row: AutocompleteStatsRow): {
       return { primary: 'N-gram', secondary: null };
     case 'vocabulary':
       return { primary: 'Vocabulary', secondary: null };
+    case 'dictionary':
+      return { primary: 'Dictionary', secondary: null };
     case 'model': {
       const primary =
         row.modelLabel ??

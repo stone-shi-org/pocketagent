@@ -14,6 +14,7 @@
  *    - Mid-word: current-token completion from session/project vocabulary
  *      (project files, session transcript files & symbols, branches, Jira keys,
  *      slash commands), or mid-word continuation of a confident n-gram phrase.
+ *      Last, PA-254 finishes a plain English word from the frequency dictionary.
  *    - After words / trailing space: 1-3 word next-word prediction from the
  *      scope's history n-gram table (2-3 words of context, gated by count and
  *      share confidence thresholds).
@@ -29,6 +30,7 @@ import {
   resolveStillContinuingModelSuffix,
   type PendingModelCompletion,
 } from './prompt-autocomplete.js';
+import { extractDictionaryToken, matchDictionaryWord, type WordDictionary } from './dictionary.js';
 import {
   extractTrailingToken,
   matchVocabularyToken,
@@ -37,7 +39,13 @@ import {
 
 export const MIN_HISTORY_COMPLETION_CHARS = 3;
 
-export type InlineCompletionSource = 'suggestion' | 'history' | 'ngram' | 'vocabulary' | 'model';
+export type InlineCompletionSource =
+  | 'suggestion'
+  | 'history'
+  | 'ngram'
+  | 'vocabulary'
+  | 'dictionary'
+  | 'model';
 
 export interface InlineCompletion {
   /** Full resulting text if the whole completion is accepted. */
@@ -81,6 +89,8 @@ export interface InlineCompletionOptions {
   ngramTable?: NgramTable | null;
   /** PA-243: Prebuilt session/project vocabulary for mid-word token completion. */
   vocabulary?: CompletionVocabulary | null;
+  /** PA-254: Lazily loaded English word dictionary (finishes the current word only). */
+  wordDictionary?: WordDictionary | null;
   /** PA-244: Async model continuation from `POST /api/complete`. Only fills an
       empty ghost (never replaces Priorities 1-3). */
   modelCompletion?: PendingModelCompletion | null;
@@ -238,6 +248,18 @@ export function resolveInlineCompletion(
         }
       }
     }
+
+    // PA-254: finish a plain English word. Lowest of the local sources, so a
+    // file name, branch, history match or confident phrase always wins.
+    if (options.wordDictionary) {
+      const wordToken = extractDictionaryToken(text);
+      if (wordToken) {
+        const word = matchDictionaryWord(wordToken, options.wordDictionary);
+        if (word !== null) {
+          return buildCompletionFromRemainder(text, word.slice(wordToken.length), 'dictionary');
+        }
+      }
+    }
   }
 
   // Priority 4 (PA-244): Async model continuation — strictly fills an empty ghost
@@ -350,6 +372,14 @@ export {
   type NgramTable,
   type PredictNextWordsOptions,
 } from './ngram.js';
+export {
+  buildWordDictionary,
+  countPersonalWords,
+  extractDictionaryToken,
+  matchDictionaryWord,
+  MIN_DICTIONARY_PREFIX_CHARS,
+  type WordDictionary,
+} from './dictionary.js';
 export {
   MIN_VOCAB_PREFIX_CHARS,
   buildCompletionVocabulary,

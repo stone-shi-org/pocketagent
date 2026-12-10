@@ -26,7 +26,8 @@ const SOURCE_ORDER: Record<AutocompleteMetricSource, number> = {
   history: 1,
   ngram: 2,
   vocabulary: 3,
-  model: 4,
+  dictionary: 4,
+  model: 5,
 };
 
 /** Formats an epoch millisecond timestamp as UTC `YYYY-MM-DD`. */

@@ -33,6 +33,7 @@ export const AutocompleteMetricSource = z.enum([
   'history',
   'ngram',
   'vocabulary',
+  'dictionary',
   'model',
 ]);
 export type AutocompleteMetricSource = z.infer<typeof AutocompleteMetricSource>;

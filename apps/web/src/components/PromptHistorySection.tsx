@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { PromptHistoryScopeSummary } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { notifyPromptHistoryCleared } from '../agent/prompt-history.js';
+import {
+  readWordCompletionEnabled,
+  subscribeWordCompletionEnabled,
+  writeWordCompletionEnabled,
+} from '../agent/word-completion-pref.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 
@@ -28,6 +33,11 @@ export function PromptHistorySection({ onApiError }: Props): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmScope, setConfirmScope] = useState<string | null>(null);
+  const wordCompletion = useSyncExternalStore(
+    subscribeWordCompletionEnabled,
+    readWordCompletionEnabled,
+    () => true,
+  );
 
   const load = useCallback(async () => {
     try {
@@ -93,6 +103,27 @@ export function PromptHistorySection({ onApiError }: Props): JSX.Element {
             >
               Clear prompt history
             </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="settings-row">
+        <div className="settings-row-main">
+          <div className="settings-row-info">
+            <span className="settings-row-label">Word completion</span>
+            <p className="transport-hint">
+              Finish the English word you are typing as ghost text. Uses a bundled word list in
+              this browser; nothing is sent anywhere. Applies to this browser only.
+            </p>
+          </div>
+          <div className="settings-row-control">
+            <input
+              type="checkbox"
+              checked={wordCompletion}
+              onChange={(e) => writeWordCompletionEnabled(e.target.checked)}
+              aria-label="Word completion"
+              data-testid="word-completion-toggle"
+            />
           </div>
         </div>
       </div>

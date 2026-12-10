@@ -6494,6 +6494,15 @@ completion stay in sync across devices:
      `apps/server/src/prompt-history/vocabulary.ts` + `prompt-vocabulary-cache.ts`), files and code
      symbols extracted from the current session's transcript tool calls, Jira issue keys, and slash
      command names (e.g. `fix the Prom` → `ptBox.tsx`).
+  4. **English word completion (`source: 'dictionary'`, PA-254, `dictionary.ts`):** last of the local
+     sources, so a file name, branch, history entry or confident phrase always wins. Finishes only
+     the word being typed (3+ plain letters at a token boundary; paths, identifiers, `@` and `/`
+     tokens are skipped) from a frequency-ordered English list (`dictionary/english-words.txt`, ~40k
+     words plus programming terms, derived from `wordfreq`, CC BY-SA 4.0, see `NOTICE.md`) loaded as
+     a separate lazy chunk the first time such a word is typed. Words the user typed at least twice in
+     the scope's history rank ahead of the generic list. A typed word that is already a very common
+     word is not extended, and the winner must clearly outrank the runner-up. Per-browser on/off in
+     Settings → Prompt History (`word-completion-pref.ts`, default on). Own row in the PA-246 table.
   All sources share the same suppression rules (non-end caret, active selection, `isComposing`,
   open `/`/`@`/history picker, active voice recording/transcribing, disabled, or `Esc` dismissed)
   and accept controls: desktop `Tab` (only intercepted while a ghost is visible), `Ctrl/Alt+Right`

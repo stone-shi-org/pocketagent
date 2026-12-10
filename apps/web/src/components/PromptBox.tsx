@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
@@ -23,6 +24,12 @@ import {
   type UploadAttachmentResponse,
 } from '@pocketagent/protocol';
 import { readImageFile } from '../agent/image-attachment.js';
+import { buildWordDictionary, countPersonalWords, extractDictionaryToken } from '../agent/dictionary.js';
+import { getLoadedEnglishWords, loadEnglishWords } from '../agent/dictionary-loader.js';
+import {
+  readWordCompletionEnabled,
+  subscribeWordCompletionEnabled,
+} from '../agent/word-completion-pref.js';
 import {
   fileAttachProblem,
   filesBlockSend,
@@ -853,6 +860,39 @@ export function PromptBox({
       commands,
     });
   }, [workspaceFiles, vocabularySources, commands, historyItems]);
+  // PA-254: English word completion. The word list is a lazily loaded chunk,
+  // requested the first time a 3+ letter word is typed with the feature on.
+  const wordCompletionOn = useSyncExternalStore(
+    subscribeWordCompletionEnabled,
+    readWordCompletionEnabled,
+    () => true,
+  );
+  const [englishWords, setEnglishWords] = useState<readonly string[] | null>(() =>
+    getLoadedEnglishWords(),
+  );
+  const wantsEnglishWords = wordCompletionOn && !disabled && extractDictionaryToken(text) !== '';
+  useEffect(() => {
+    if (!wantsEnglishWords || englishWords !== null) return;
+    let live = true;
+    loadEnglishWords().then(
+      (words) => {
+        if (live) setEnglishWords(words);
+      },
+      () => {
+        /* chunk failed to load: no dictionary ghost until the next attempt */
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [wantsEnglishWords, englishWords]);
+  const wordDictionary = useMemo(
+    () =>
+      wordCompletionOn && englishWords !== null
+        ? buildWordDictionary(englishWords, countPersonalWords(historyItems.map((i) => i.text)))
+        : null,
+    [wordCompletionOn, englishWords, historyItems],
+  );
   const historyEntries = useMemo(
     () => [...historyItems].reverse().map((item) => item.text),
     [historyItems],
@@ -1205,6 +1245,7 @@ export function PromptBox({
       suggestionDismissed,
       ngramTable,
       vocabulary: completionVocabulary,
+      wordDictionary,
       now: frecencyNowMs,
     },
   );
@@ -1229,6 +1270,7 @@ export function PromptBox({
         suggestionDismissed,
         ngramTable,
         vocabulary: completionVocabulary,
+        wordDictionary,
         modelCompletion,
         now: frecencyNowMs,
       },
