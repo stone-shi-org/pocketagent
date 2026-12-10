@@ -64,6 +64,7 @@ describe('the Hub /mcp gate', () => {
     const paths = [
       '/api/hub/hosts',
       '/api/hub/fleet',
+      '/api/hub/agents/summary',
       '/api/hub/templates',
       '/api/push/status',
       '/api/auth/me',

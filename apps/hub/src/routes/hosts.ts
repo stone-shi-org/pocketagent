@@ -6,7 +6,11 @@ import {
   UpdateHubHostRequest,
   type HubHostListResponse,
 } from '@pocketagent/protocol';
-import { probeBackendCapabilities, readBackendHostId } from '../registry/health.js';
+import {
+  probeBackendAgentSummary,
+  probeBackendCapabilities,
+  readBackendHostId,
+} from '../registry/health.js';
 
 /** Ceiling on the one call that carries an operator's master token. */
 const BIND_TIMEOUT_MS = 15_000;
@@ -184,9 +188,10 @@ export const hubHostRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const [backendHostId, capabilities] = await Promise.all([
+    const [backendHostId, capabilities, agentSummary] = await Promise.all([
       readBackendHostId(row.base_url, minted.data.token, app.hub.fetchImpl),
       probeBackendCapabilities(row.base_url, minted.data.token, app.hub.fetchImpl),
+      probeBackendAgentSummary(row.base_url, minted.data.token, app.hub.fetchImpl),
     ]);
     registry.bind(
       request.params.id,
@@ -196,6 +201,7 @@ export const hubHostRoutes: FastifyPluginAsync = async (app) => {
     if (capabilities !== null) {
       registry.recordCapabilities(request.params.id, capabilities);
     }
+    registry.recordAgentSummary(request.params.id, agentSummary);
     // The credential id and label, never the token — an audit line must not be
     // one step away from recovering a credential.
     request.log.info(
@@ -212,6 +218,7 @@ export const hubHostRoutes: FastifyPluginAsync = async (app) => {
       request.log.warn({ hostId: request.params.id, err: (err as Error).message }, 'hub mcp attach: not offered');
     });
     await health.reconcile();
+    health.refreshSummarySchedule(request.params.id);
     await pushRelay.reconcile();
     return reply.send({ host: registry.entryFor(registry.getRow(request.params.id)!) });
   });

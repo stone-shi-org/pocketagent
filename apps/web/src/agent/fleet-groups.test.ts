@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { PlannerChat, PlannerModel, ProjectInfo, QueuedRunSummary, SessionInfo } from '@pocketagent/protocol';
+import {
+  summarizeAgentStatus,
+  type PlannerChat,
+  type PlannerModel,
+  type ProjectInfo,
+  type QueuedRunSummary,
+  type SessionInfo,
+} from '@pocketagent/protocol';
 import { agentAccentClass, agentIconName } from './agent-icon.js';
 import {
   activeFleetPlannerChats,
@@ -637,5 +644,118 @@ describe('PA-182: formatting, custom-claude icon, and storage prefs', () => {
       detail: 'custom/unknown',
     });
     expect(resolveFleetPlannerModelLabel(null, models)).toBeNull();
+  });
+});
+
+describe('PA-250: summarizeAgentStatus parity with buildFleetKanban', () => {
+  it('matches Kanban column counts across coding, PA-199 resuming, Pocket Agent, terminal/shell, and queued fixtures', () => {
+    const wt = projectInfo({
+      cwd: '/repos/alpha/.worktrees/wt-1',
+      name: 'wt-1',
+      gitBranch: 'feat/wt',
+      queued: [queuedRun({ id: 'q-prompt-1', kind: 'prompt', position: 2, queuedAt: 600 })],
+    });
+    const projA = projectInfo({
+      cwd: '/repos/alpha',
+      name: 'alpha',
+      queued: [queuedRun({ id: 'q-wh-1', kind: 'webhook', position: 1, queuedAt: 500 })],
+      worktrees: [wt],
+    });
+    const projB = projectInfo({
+      cwd: '/repos/beta',
+      name: 'beta',
+    });
+
+    const sessions: SessionInfo[] = [
+      // Coding: approval (needYou)
+      session({ id: 's-app', cwd: '/repos/alpha', busy: true, busySince: 900, pendingApprovalsCount: 1 }),
+      // Coding: running
+      session({ id: 's-run', cwd: '/repos/beta', busy: true, busySince: 800 }),
+      // Coding: PA-199 resuming (counts as running even with interrupted status)
+      session({
+        id: 's-resuming',
+        cwd: '/repos/beta',
+        status: 'interrupted',
+        busy: false,
+        busySince: null,
+        resuming: true,
+        resumingReason: 'Resuming after restart',
+      }),
+      // Coding: unread
+      session({ id: 's-unr', cwd: '/repos/alpha', busy: false, busySince: null, unread: true }),
+      // Coding: idle
+      session({ id: 's-idl', cwd: '/repos/alpha', busy: false, busySince: null, unread: false }),
+      // Excluded: terminal & shell & exited
+      session({ id: 't-raw', cwd: '/repos/beta', transport: 'terminal', busy: true, busySince: 700 }),
+      session({ id: 't-shell', cwd: '/repos/beta', agent: 'shell', transport: 'terminal' }),
+      session({ id: 's-dead', cwd: '/repos/beta', status: 'exited', busy: false }),
+    ];
+
+    const plannerChats: PlannerChat[] = [
+      // Pocket: approval (needYou)
+      plannerChat({ id: 'p-app', busy: true, awaitingApproval: true, lastActivityAt: 1000 }),
+      // Pocket: running (busy)
+      plannerChat({ id: 'p-run', busy: true, lastActivityAt: 950 }),
+      // Pocket: running (waiting on subagents)
+      plannerChat({ id: 'p-sub', busy: false, pendingSubagentsCount: 1, lastActivityAt: 920 }),
+      // Pocket: running (waiting on wake timer)
+      plannerChat({
+        id: 'p-timer',
+        busy: false,
+        pendingWakeTimer: { dueAt: Date.now() + 60_000, delaySeconds: 60 },
+        lastActivityAt: 910,
+      }),
+      // Pocket: unread
+      plannerChat({ id: 'p-unr', unread: true, lastActivityAt: 850 }),
+      // Excluded: read idle, unread cron chat, unread cron subagent
+      plannerChat({ id: 'p-idle', busy: false, unread: false, lastActivityAt: 700 }),
+      plannerChat({ id: 'p-cron-unr', cronJobId: 'cron-1', unread: true, lastActivityAt: 800 }),
+      plannerChat({ id: 'p-cron-sub-unr', parentChatId: 'p-cron-unr', unread: true, lastActivityAt: 790 }),
+      // Included: running cron chat
+      plannerChat({ id: 'p-cron-run', cronJobId: 'cron-2', busy: true, lastActivityAt: 930 }),
+    ];
+
+    const projects = [projA, projB];
+    const board = buildFleetKanban({ sessions, plannerChats, projects });
+    const queuedCount = extractFleetQueuedRuns(projects).length;
+    const summary = summarizeAgentStatus({
+      sessions,
+      plannerChats,
+      queuedCount,
+      now: board.statusSummary.computedAt,
+    });
+
+    // Summary produced standalone equals the Kanban board's own statusSummary.
+    expect(summary).toEqual(board.statusSummary);
+
+    // Column-by-column parity with Kanban lanes:
+    const [pendingCol, inProgressCol, idleCol] = board.columns;
+    const pendingApprovals = pendingCol!.items.filter((i) => i.kind !== 'queued');
+    const pendingQueued = pendingCol!.items.filter((i) => i.kind === 'queued');
+    const idleUnread = idleCol!.items.filter((i) => i.kind !== 'queued' && i.dotState === 'unread');
+    const idleRead = idleCol!.items.filter((i) => i.kind === 'session' && i.dotState === 'idle');
+
+    expect(summary.needYou).toBe(pendingApprovals.length);
+    expect(summary.queued).toBe(pendingQueued.length);
+    expect(summary.needYou + summary.queued).toBe(pendingCol!.items.length);
+    expect(summary.running).toBe(inProgressCol!.items.length);
+    expect(summary.unread).toBe(idleUnread.length);
+    expect(summary.idle).toBe(idleRead.length);
+    expect(summary.unread + summary.idle).toBe(idleCol!.items.length);
+
+    // Exact expected counts:
+    expect(summary).toMatchObject({
+      needYou: 2,
+      running: 6,
+      unread: 2,
+      idle: 1,
+      queued: 2,
+      byKind: {
+        coding: { needYou: 1, running: 2, unread: 1, idle: 1 },
+        pocket: { needYou: 1, running: 4, unread: 1 },
+      },
+    });
+    // Terminals stayed in the separate terminal section, never counted in the Kanban or summary.
+    expect(board.terminals.map((t) => t.session.id)).toEqual(['t-raw', 't-shell']);
   });
 });

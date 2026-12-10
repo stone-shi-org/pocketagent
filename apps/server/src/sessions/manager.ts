@@ -3007,6 +3007,15 @@ export class SessionManager {
     return this.voiceModeSessions.has(id);
   }
 
+  /** Live sessions currently held in memory (no SQLite history rows). */
+  listLive(): SessionInfo[] {
+    const infos: SessionInfo[] = [];
+    for (const session of this.live.values()) {
+      infos.push(this.toInfo(session));
+    }
+    return infos;
+  }
+
   /** Live sessions first, then recent history from SQLite. */
   list(limit = 50): SessionInfo[] {
     const infos: SessionInfo[] = [];

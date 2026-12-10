@@ -47,6 +47,7 @@ import { HubMcpServer } from './mcp/server.js';
 import { HubMcpTokenStore } from './mcp/tokens.js';
 import { createNotesSearchLimiter, DispatchLimiter } from './mcp/tools.js';
 import { hubFleetRoutes } from './routes/fleet.js';
+import { hubAgentSummaryRoutes } from './routes/agents-summary.js';
 import { hubMcpTokenRoutes } from './routes/mcp-tokens.js';
 import { hubNotesRoutes } from './routes/notes.js';
 import { HubPushService } from './push/service.js';
@@ -163,6 +164,8 @@ export interface BuildHubOptions {
   readonly serveStatic?: boolean;
   /** Disabled in tests that assert on the registry without a live poller. */
   readonly startHealthPoller?: boolean;
+  /** PA-250: override the per-host `/api/agents/summary` poll cadence in tests. */
+  readonly healthSummaryIntervalMs?: number;
   /** Disabled in tests that assert without a live push relay. */
   readonly startPushRelay?: boolean;
   /**
@@ -233,7 +236,14 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const registry = new HostRegistry(db, config.settingsEncKey);
   const sockets = new SocketRegistry();
-  const health = new HealthPoller({ registry, fetchImpl, log: app.log });
+  const health = new HealthPoller({
+    registry,
+    fetchImpl,
+    ...(options.healthSummaryIntervalMs === undefined
+      ? {}
+      : { summaryIntervalMs: options.healthSummaryIntervalMs }),
+    log: app.log,
+  });
   const auth = new HubAuthService(db, config.authToken, config.sessionTtlMs, {
     maxLifetimeMs: config.sessionMaxLifetimeMs,
     ...(options.authClock ? { now: options.authClock } : {}),
@@ -515,6 +525,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   await app.register(hubTemplateRoutes);
   await app.register(hubPushRoutes);
   await app.register(hubFleetRoutes);
+  await app.register(hubAgentSummaryRoutes);
   await app.register(hubMcpTokenRoutes);
   await app.register(hubNotesRoutes, {
     ...(options.notesSearchTimeoutMs === undefined ? {} : { timeoutMs: options.notesSearchTimeoutMs }),

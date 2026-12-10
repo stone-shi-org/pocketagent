@@ -13,6 +13,7 @@ import rateLimit from '@fastify/rate-limit';
 import { AgentInstallService, type InstallRunner, type ScriptFetcher } from './agents/install.js';
 import { adminRoutes } from './routes/admin.js';
 import { agentInstallRoutes } from './routes/agent-install.js';
+import { agentSummaryRoutes } from './routes/agent-summary.js';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import {
@@ -1707,6 +1708,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(promptHistoryRoutes);
   await app.register(attachmentRoutes);
   await app.register(agentInstallRoutes);
+  await app.register(agentSummaryRoutes);
   await app.register(adminRoutes);
   await app.register(worktreeRoutes);
   await app.register(cronRoutes);

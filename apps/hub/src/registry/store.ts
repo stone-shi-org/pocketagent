@@ -3,6 +3,7 @@ import {
   HUB_TOKEN_PREFIX_LENGTH,
   MCP_TOKEN_PREFIX_LENGTH,
   type HubFleetTokenState,
+  type HubHostAgentSummary,
   type HubHostCapabilities,
   type HubHostEntry,
   type HubHostStatus,
@@ -51,6 +52,7 @@ export interface ResolvedHost {
 export class HostRegistry {
   private readonly health = new Map<string, HostHealth>();
   private readonly capabilities = new Map<string, HubHostCapabilities>();
+  private readonly agentSummaries = new Map<string, HubHostAgentSummary>();
 
   constructor(
     private readonly db: HubDb,
@@ -266,6 +268,7 @@ export class HostRegistry {
     this.db.prepare('DELETE FROM hub_hosts WHERE id = ?').run(id);
     this.health.delete(id);
     this.capabilities.delete(id);
+    this.agentSummaries.delete(id);
     // Removing the default leaves the bare `/api/*` mount unrouted, so promote
     // the oldest survivor rather than leaving the Hub in a state where its own
     // UI cannot load. Nothing is chosen cleverly: "the next one" is
@@ -297,6 +300,20 @@ export class HostRegistry {
 
   capabilitiesFor(id: string): HubHostCapabilities | null {
     return this.capabilities.get(id) ?? null;
+  }
+
+  /** PA-250: cache the last `/api/agents/summary` probe for one host in memory. */
+  recordAgentSummary(id: string, state: HubHostAgentSummary | null): void {
+    if (state === null) {
+      this.agentSummaries.delete(id);
+      return;
+    }
+    this.agentSummaries.set(id, state);
+  }
+
+  /** PA-250: last cached `/api/agents/summary` probe for one host, or null if never polled / unbound. */
+  agentSummaryFor(id: string): HubHostAgentSummary | null {
+    return this.agentSummaries.get(id) ?? null;
   }
 
   /** Project a row plus its last probe into the shape the browser reads. */

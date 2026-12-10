@@ -307,6 +307,11 @@ export class DurableTurnsService {
     return this.resumingSessions.has(sessionId);
   }
 
+  /** PA-250: session ids currently parked in the PA-199 boot re-activation gate. */
+  resumingSessionIds(): string[] {
+    return [...this.resumingSessions.keys()];
+  }
+
   sessionResumingInfo(sessionId: string): { reason: string } | null {
     const entry = this.resumingSessions.get(sessionId);
     return entry ? { reason: entry.reason } : null;
