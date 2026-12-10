@@ -5,6 +5,7 @@ import { PromptImage } from './prompt-image.js';
 import { AttachmentIdList, MAX_INLINE_EXTRACT_MAX_TOKENS, MAX_INLINE_TEXT_MAX_BYTES } from './prompt-attachment.js';
 import { SessionInfo } from './session.js';
 import { PlannerLiveProvider } from './gemini-live.js';
+import { AutocompleteContextLevel } from './prompt-history.js';
 
 /**
  * PA-6, phase 1 (foundation): the planner — an LLM chat (any OpenAI-compatible
@@ -968,6 +969,13 @@ export const PlannerSettingsDto = z.object({
    */
   autocompleteLogText: z.boolean().optional(),
   /**
+   * PA-247: Context richness level sent to `autocompleteModelId` (`'basic'` or
+   * `'rich'`, default `'basic'`). Stored beside `autocompleteModelId`, shown on
+   * the same card, refused from MCP principals, and omitted from Hub templates.
+   * Also feeds PA-246's `context_level` metric dimension.
+   */
+  autocompleteContextLevel: AutocompleteContextLevel.optional(),
+  /**
    * The starter chips every agent's empty chat shows, unless that agent has
    * its own list (`PlannerWorkspace.starterPrompts`). Reads as
    * `DEFAULT_PLANNER_STARTER_PROMPTS` until saved. Optional so an older
@@ -1040,6 +1048,9 @@ export const UpdatePlannerSettingsRequest = z.object({
   /** PA-246: see `PlannerSettingsDto.autocompleteLogText`. Opt-in text logging
       in `autocomplete_events` SQLite ring buffer (refused from MCP). */
   autocompleteLogText: z.boolean().optional(),
+  /** PA-247: see `PlannerSettingsDto.autocompleteContextLevel` (`'basic' | 'rich'`,
+      default `'basic'`; refused from MCP). */
+  autocompleteContextLevel: AutocompleteContextLevel.optional(),
   /** See `PlannerSettingsDto.starterPrompts`. `null` resets to
       `DEFAULT_PLANNER_STARTER_PROMPTS`; `[]` shows no chips. */
   starterPrompts: PlannerStarterPromptList.nullable().optional(),

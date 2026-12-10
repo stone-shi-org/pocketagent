@@ -2,14 +2,26 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   PromptCompletionRequest,
   RecordPromptHistoryRequest,
+  type AutocompleteContextLevel,
   type DeletePromptHistoryResponse,
   type PromptCompletionResponse,
+  type PromptHistoryEntry,
   type PromptHistoryListResponse,
   type PromptHistoryScopesResponse,
   type PromptVocabularyResponse,
   type RecordPromptHistoryResponse,
 } from '@pocketagent/protocol';
+import { readPlannerAutocompleteContextLevel } from '../planner/store.js';
+import type { RunCompletionRichContext } from '../prompt-history/autocomplete.js';
 import {
+  extractConversationTailFromEvents,
+  extractJiraKeysFromBranches,
+  extractJiraKeysFromText,
+  selectTopAndRecentPrompts,
+  type RichConversationTail,
+} from '../prompt-history/rich-context.js';
+import {
+  CODE_HISTORY_SCOPE_PREFIX,
   PromptHistoryScopeError,
   resolvePromptHistoryScope,
   type PromptHistoryScopeTarget,
@@ -296,8 +308,13 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
       return reply.header('cache-control', 'no-store').send(empty);
     }
 
+    const effectiveContextLevel: AutocompleteContextLevel =
+      body.contextLevel ?? readPlannerAutocompleteContextLevel(app.pocket.db);
+
     // Resolve scope history server-side when a target is provided; silently
     // fall back to client-supplied recentPrompts if no valid scope exists.
+    let resolvedScope: string | null = null;
+    let scopeEntries: PromptHistoryEntry[] = [];
     let recentPrompts: string[] = [];
     if (
       body.scope !== undefined ||
@@ -306,7 +323,7 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
       body.projectPath !== undefined
     ) {
       try {
-        const scope = await resolvePromptHistoryScope(
+        resolvedScope = await resolvePromptHistoryScope(
           {
             workspaces: app.pocket.workspaces,
             sessions: app.pocket.sessions,
@@ -319,9 +336,9 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
             ...(body.projectPath !== undefined ? { projectPath: body.projectPath } : {}),
           },
         );
+        scopeEntries = app.pocket.promptHistory.list(resolvedScope);
         // `list(scope)` returns newest-first; take 5 most recent, oldest-first for natural chronology.
-        recentPrompts = app.pocket.promptHistory
-          .list(scope)
+        recentPrompts = scopeEntries
           .slice(0, 5)
           .reverse()
           .map((e) => e.text);
@@ -331,6 +348,116 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
     }
     if (recentPrompts.length === 0 && body.recentPrompts && body.recentPrompts.length > 0) {
       recentPrompts = body.recentPrompts.slice(-5);
+    }
+
+    // PA-247: Only gather project vocabulary, frecency top prompts, and
+    // conversation tail when effective context level is `'rich'`, keeping
+    // `'basic'` requests zero-overhead and byte-identical.
+    let richContext: RunCompletionRichContext | undefined;
+    if (effectiveContextLevel === 'rich') {
+      const selectedPrompts =
+        scopeEntries.length > 0
+          ? selectTopAndRecentPrompts(scopeEntries)
+          : { topPrompts: [], recentPrompts };
+
+      // 1. Project words: files & branches from the same vocabulary PA-243 builds
+      //    (cached per server instance for 60s), plus Jira keys.
+      let vocab: PromptVocabularyResponse = { files: [], branches: [] };
+      let rawProjectDir: string | null = null;
+      if (body.sessionId !== undefined) {
+        rawProjectDir = app.pocket.sessions.find(body.sessionId)?.cwd ?? null;
+      }
+      if (!rawProjectDir && body.projectPath !== undefined && body.projectPath.trim().length > 0) {
+        rawProjectDir = body.projectPath;
+      }
+      if (!rawProjectDir && resolvedScope?.startsWith(CODE_HISTORY_SCOPE_PREFIX)) {
+        rawProjectDir = resolvedScope.slice(CODE_HISTORY_SCOPE_PREFIX.length);
+      }
+      if (rawProjectDir) {
+        try {
+          const resolvedDir = await app.pocket.workspaces.resolveWorkspacePath(rawProjectDir);
+          vocab = await app.pocket.promptAutocomplete.getProjectVocabulary(resolvedDir);
+        } catch {
+          // Degrade silently on missing/uncontained directories.
+        }
+      }
+
+      // 2. Conversation tail: last 2 user prompts, files touched in last turn
+      //    (from tool-call inputs only, never tool output), and last assistant reply.
+      let serverTail: RichConversationTail | null = null;
+      let conversationTitle = '';
+      if (body.sessionId !== undefined) {
+        const snap = app.pocket.sessions.getStructuredEvents(body.sessionId);
+        if (snap) {
+          conversationTitle = snap.title;
+          serverTail = extractConversationTailFromEvents(snap.events, { cwd: snap.cwd });
+        }
+      } else if (body.chatId !== undefined) {
+        const chat = app.pocket.plannerChats.get(body.chatId);
+        if (chat) {
+          conversationTitle = chat.title ?? '';
+          const cachedTail = app.pocket.promptAutocomplete.getCachedChatTail(
+            chat.id,
+            chat.lastActivityAt,
+          );
+          if (cachedTail) {
+            serverTail = cachedTail;
+          } else {
+            try {
+              const events = await app.pocket.plannerChats.history(chat.id);
+              serverTail = extractConversationTailFromEvents(events);
+              app.pocket.promptAutocomplete.setCachedChatTail(
+                chat.id,
+                chat.lastActivityAt,
+                serverTail,
+              );
+            } catch {
+              serverTail = null;
+            }
+          }
+        }
+      }
+
+      const tailUserPrompts =
+        serverTail && serverTail.userPrompts.length > 0
+          ? serverTail.userPrompts
+          : (body.recentUserPrompts ?? []);
+      const tailTouchedFiles =
+        serverTail && serverTail.touchedFiles.length > 0
+          ? serverTail.touchedFiles
+          : (body.touchedFiles ?? []);
+      const tailLastReply = serverTail?.lastAssistantReply ?? body.lastAssistantReply ?? null;
+
+      // 3. Collect Jira keys from branches, title, recent history, and conversation tail (never tool output).
+      const jiraSet = new Set<string>();
+      for (const k of extractJiraKeysFromBranches(vocab.branches)) jiraSet.add(k);
+      for (const k of extractJiraKeysFromText(conversationTitle)) jiraSet.add(k);
+      for (const entry of scopeEntries.slice(0, 50)) {
+        for (const k of extractJiraKeysFromText(entry.text)) jiraSet.add(k);
+      }
+      for (const up of tailUserPrompts) {
+        for (const k of extractJiraKeysFromText(up)) jiraSet.add(k);
+      }
+      if (tailLastReply) {
+        for (const k of extractJiraKeysFromText(tailLastReply)) jiraSet.add(k);
+      }
+
+      const nonceSeed = body.sessionId ?? body.chatId ?? resolvedScope ?? 'default';
+      richContext = {
+        projectWords: {
+          files: vocab.files,
+          branches: vocab.branches,
+          jiraKeys: Array.from(jiraSet),
+        },
+        topPrompts: selectedPrompts.topPrompts,
+        recentPrompts: selectedPrompts.recentPrompts,
+        conversationTail: {
+          userPrompts: tailUserPrompts,
+          touchedFiles: tailTouchedFiles,
+          lastAssistantReply: tailLastReply,
+        },
+        nonceSeed,
+      };
     }
 
     // Propagate browser AbortController disconnect to the upstream LLM fetch.
@@ -351,7 +478,8 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
         lastAssistantReply: body.lastAssistantReply ?? null,
         warmup: isWarmup,
         ...(body.device !== undefined ? { device: body.device } : {}),
-        ...(body.contextLevel !== undefined ? { contextLevel: body.contextLevel } : {}),
+        contextLevel: effectiveContextLevel,
+        ...(richContext !== undefined ? { richContext } : {}),
         signal: abortController.signal,
       });
       return reply.header('cache-control', 'no-store').send(result);

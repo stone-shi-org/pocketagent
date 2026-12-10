@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* global document */
 /**
- * PA-242 + PA-243 + PA-244 + PA-245 + PA-246 acceptance criteria in real Chrome
+ * PA-242 + PA-243 + PA-244 + PA-245 + PA-246 + PA-247 acceptance criteria in real Chrome
  * at both desktop (`1440×900`) and phone (`iPhone 13`, `390×844`) viewports
  * against a scratch backend + fake LLM.
  *
@@ -78,6 +78,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 // Fake OpenAI-compatible LLM so Pocket Agent turns & PA-244/PA-245 completions run fast with zero external calls.
 let llmWarmupCount = 0;
 let llmCompletionCount = 0;
+let llmCapturedPrompts = [];
 let omniCompletionsProbeCount = 0;
 let omniChatCompletionCount = 0;
 const llm = http.createServer((req, res) => {
@@ -126,9 +127,12 @@ const llm = http.createServer((req, res) => {
       }
       llmCompletionCount += 1;
       const prompt = String(body.prompt ?? '');
+      llmCapturedPrompts.push(prompt);
       const text = prompt.includes('Summarize the ')
         ? 'deployment metrics and alerts'
-        : 'push the changes now';
+        : prompt.includes('Inspect rich ')
+          ? 'context pipeline and fencing'
+          : 'push the changes now';
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -927,6 +931,107 @@ async function main() {
       logTextOffSettings.json?.autocompleteLogText === false,
     'autocompleteLogText toggle persists on/off cleanly',
   );
+
+  // ---- PA-247: Context level setting (Basic / Rich), updated disclosure, rich completion & metrics row ----
+  heading('PA-247: Autocomplete context level (Basic / Rich), disclosure & rich request');
+  await desktopPage.locator('#planner-autocomplete-model').selectOption(acModelId);
+  await desktopPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="autocomplete-mode-status"]')
+        ?.textContent?.includes('Using: Plain completion') ?? false,
+    null,
+    { timeout: 10_000 },
+  );
+  const contextLevelSelect = desktopPage.locator('#planner-autocomplete-context-level');
+  await contextLevelSelect.waitFor({ state: 'visible', timeout: 10_000 });
+  check(
+    (await contextLevelSelect.inputValue()) === 'basic',
+    'autocompleteContextLevel defaults to basic on the Settings card',
+  );
+  await contextLevelSelect.selectOption('rich');
+  await desktopPage.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-testid="autocomplete-model-disclosure"]')
+        ?.textContent?.includes('Raw tool output, attachments, and note content are never sent.') ??
+      false,
+    null,
+    { timeout: 10_000 },
+  );
+  const richDisclosureText =
+    (await desktopPage.locator('[data-testid="autocomplete-model-disclosure"]').textContent()) ?? '';
+  const richSettings = await apiJson(desktopCtx, 'GET', '/api/planner/settings');
+  check(
+    richSettings.json?.autocompleteContextLevel === 'rich' &&
+      richDisclosureText.includes(LLM_URL) &&
+      richDisclosureText.includes('file names') &&
+      richDisclosureText.includes('recent prompts') &&
+      richDisclosureText.includes('last assistant reply'),
+    'Switching Context to Rich persists setting and updates disclosure with fields + base URL',
+    richDisclosureText,
+  );
+  await desktopPage.screenshot({ path: path.join(shots, '06f-providers-autocomplete-rich.png') });
+
+  // Fire a rich completion from the Pocket Agent chat and accept it via Tab
+  const promptsBeforeRich = llmCapturedPrompts.length;
+  await desktopPage.goto(`${BASE}/#/planner/${chatId}`, { waitUntil: 'networkidle' });
+  const richTextarea = desktopPage.locator('.promptbar:visible textarea');
+  await richTextarea.waitFor({ state: 'visible', timeout: 15_000 });
+  await richTextarea.fill('');
+  await richTextarea.type('Inspect rich cont', { delay: 15 });
+  const richGhost = desktopPage.locator('.promptbar:visible [data-testid="prompt-ghost"]');
+  await richGhost.waitFor({ state: 'visible', timeout: 5_000 });
+  const richGhostRem = await richGhost.locator('.prompt-ghost-remainder').textContent();
+  check(
+    (await richGhost.getAttribute('data-source')) === 'model' &&
+      richGhostRem === 'ext pipeline and fencing',
+    'Rich completion filled empty ghost after typing pause',
+    `rem=${JSON.stringify(richGhostRem)}`,
+  );
+  const richPromptSent =
+    llmCapturedPrompts
+      .slice(promptsBeforeRich)
+      .find((p) => p.includes('Next user prompt:\nInspect rich ')) ?? '';
+  const idxRichTop = richPromptSent.indexOf('Top user prompts:');
+  const idxRichTail = richPromptSent.indexOf('<<<CONVERSATION tail ');
+  const idxRichEnd = richPromptSent.indexOf('<<<END ');
+  const idxRichTyped = richPromptSent.indexOf('Next user prompt:\nInspect rich ');
+  check(
+    idxRichTop >= 0 &&
+      idxRichTail > idxRichTop &&
+      idxRichEnd > idxRichTail &&
+      idxRichTyped > idxRichEnd,
+    'Rich upstream prompt includes top frecency prompts and nonce-fenced conversation tail in cache-friendly order',
+    `chars=${richPromptSent.length}`,
+  );
+  await richTextarea.press('Tab');
+  check(
+    (await richTextarea.inputValue()) === 'Inspect rich context pipeline and fencing',
+    'Tab accepted rich model continuation',
+  );
+
+  // Navigate back to Providers & Models (flushes metrics) and verify a `rich` row appears beside `basic`
+  await desktopPage.goto(`${BASE}/#/providers`, { waitUntil: 'networkidle' });
+  await desktopPage
+    .locator('tr[data-source="model"][data-context-level="rich"]')
+    .waitFor({ state: 'visible', timeout: 10_000 });
+  const richStatsRes = await apiJson(desktopCtx, 'GET', '/api/autocomplete/stats?days=7');
+  const richModelRow = richStatsRes.json?.rows?.find(
+    (r) => r.source === 'model' && r.modelId === acModelId && r.contextLevel === 'rich',
+  );
+  const basicModelRow = richStatsRes.json?.rows?.find(
+    (r) => r.source === 'model' && r.modelId === acModelId && r.contextLevel === 'basic',
+  );
+  check(
+    Boolean(richModelRow) &&
+      Boolean(basicModelRow) &&
+      (richModelRow?.requests?.answered ?? 0) >= 1 &&
+      (richModelRow?.acceptedFull ?? 0) >= 1,
+    '7-day metrics table separates basic vs rich rows for the same model',
+    `basic_req=${basicModelRow?.requests?.answered ?? 0}, rich_req=${richModelRow?.requests?.answered ?? 0}, rich_accepted=${richModelRow?.acceptedFull ?? 0}`,
+  );
+  await desktopPage.locator('#planner-autocomplete-context-level').selectOption('basic');
 
   // Clear metrics -> empties both metrics table and event log
   const clearMetricsBtn = desktopPage.locator('[data-testid="autocomplete-clear-metrics"]');

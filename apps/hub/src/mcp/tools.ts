@@ -408,11 +408,12 @@ const FORBIDDEN_SECRET_KEYS = new Set([
   'headerValue',
 ]);
 
-/** PA-244 / PA-245 / PA-246: prompt autocomplete settings are human-only and per-backend. */
+/** PA-244 / PA-245 / PA-246 / PA-247: prompt autocomplete settings are human-only and per-backend. */
 const FORBIDDEN_AUTOCOMPLETE_KEYS = new Set([
   'autocompleteModelId',
   'autocompleteRequestType',
   'autocompleteLogText',
+  'autocompleteContextLevel',
 ]);
 
 function rejectForbiddenPatchKeys(patch: Record<string, unknown>, toolName: string): void {

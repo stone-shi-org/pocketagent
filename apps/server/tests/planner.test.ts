@@ -770,6 +770,7 @@ describe('planner routes over HTTP', () => {
       autocompleteEffectiveMode: null,
       autocompleteDetectionReason: null,
       autocompleteLogText: false,
+      autocompleteContextLevel: 'basic',
       // Starter chips read as the built-in list until one is saved.
       starterPrompts: DEFAULT_PLANNER_STARTER_PROMPTS,
       // Was a hardcoded `MAX_TOOL_ITERATIONS = 8` in `chats.ts`; now a

@@ -8,10 +8,11 @@
  * continuation) while the cached setting is `null`.
  */
 
-import type {
-  AutocompleteContextLevel,
-  AutocompleteDevice,
-  PromptCompletionWireMode,
+import {
+  DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
+  type AutocompleteContextLevel,
+  type AutocompleteDevice,
+  type PromptCompletionWireMode,
 } from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
@@ -26,10 +27,13 @@ export const MAX_LAST_ASSISTANT_REPLY_CHARS = 600;
 
 const modelIdCache = new Map<string, string | null>();
 const logTextCache = new Map<string, boolean>();
+const contextLevelCache = new Map<string, AutocompleteContextLevel>();
 const inFlightLoads = new Map<string, Promise<string | null>>();
 
 type ChangeListener = (hostId: string, modelId: string | null) => void;
+type ContextLevelChangeListener = (hostId: string, level: AutocompleteContextLevel) => void;
 const changeListeners = new Set<ChangeListener>();
+const contextLevelListeners = new Set<ContextLevelChangeListener>();
 
 function keyFor(hostId: string): string {
   return hostId || DEFAULT_HOST_ID;
@@ -45,6 +49,35 @@ export function getCachedAutocompleteLogText(hostId: string): boolean {
 
 export function setCachedAutocompleteLogText(hostId: string, enabled: boolean): void {
   logTextCache.set(keyFor(hostId), Boolean(enabled));
+}
+
+export function getCachedAutocompleteContextLevel(hostId: string): AutocompleteContextLevel {
+  return contextLevelCache.get(keyFor(hostId)) ?? DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
+}
+
+export function setCachedAutocompleteContextLevel(
+  hostId: string,
+  level: AutocompleteContextLevel | null | undefined,
+): void {
+  const k = keyFor(hostId);
+  const normalized: AutocompleteContextLevel =
+    level === 'rich' ? 'rich' : DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
+  const prev = contextLevelCache.get(k);
+  contextLevelCache.set(k, normalized);
+  if (prev !== normalized) {
+    for (const listener of contextLevelListeners) {
+      listener(k, normalized);
+    }
+  }
+}
+
+export function subscribeAutocompleteContextLevelChanged(
+  listener: ContextLevelChangeListener,
+): () => void {
+  contextLevelListeners.add(listener);
+  return () => {
+    contextLevelListeners.delete(listener);
+  };
 }
 
 export function setCachedAutocompleteModelId(hostId: string, modelId: string | null): void {
@@ -83,6 +116,7 @@ export async function loadAutocompleteModelId(
       const id = settings.autocompleteModelId ?? null;
       setCachedAutocompleteModelId(k, id);
       setCachedAutocompleteLogText(k, Boolean(settings.autocompleteLogText));
+      setCachedAutocompleteContextLevel(k, settings.autocompleteContextLevel ?? 'basic');
       return id;
     })
     .catch(() => null)
@@ -97,7 +131,126 @@ export async function loadAutocompleteModelId(
 export function resetAutocompleteModelCache(): void {
   modelIdCache.clear();
   logTextCache.clear();
+  contextLevelCache.clear();
   inFlightLoads.clear();
+}
+
+const CLIENT_TOOL_SINGLE_PATH_KEYS = [
+  'file_path',
+  'filePath',
+  'path',
+  'notebook_path',
+  'target_file',
+  'TargetFile',
+  'AbsolutePath',
+  'Path',
+  'outputPath',
+  'output_path',
+  'fromPath',
+  'toPath',
+  'from_path',
+  'to_path',
+  'old_path',
+  'new_path',
+  'source',
+  'destination',
+  'dest',
+  'relPath',
+  'rel_path',
+] as const;
+
+const CLIENT_TOOL_ARRAY_PATH_KEYS = ['paths', 'files', 'file_paths', 'filePaths'] as const;
+
+function normalizeClientToolPath(raw: string, cwd?: string | null): string | null {
+  const trimmed = raw.replace(/[\r\n]+/g, ' ').trim();
+  if (!trimmed || trimmed.length > 260 || /^https?:\/\//i.test(trimmed)) return null;
+  let rel = trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (cwd) {
+    const cleanCwd = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (cleanCwd && rel.startsWith(`${cleanCwd}/`)) {
+      rel = rel.slice(cleanCwd.length + 1);
+    }
+  }
+  rel = rel.replace(/\/+$/, '');
+  if (!rel || rel === '.' || rel === '..' || rel === '/') return null;
+  return rel;
+}
+
+export interface ClientAutocompleteConversationTail {
+  recentUserPrompts: string[];
+  touchedFiles: string[];
+}
+
+/**
+ * PA-247: Extracts this chat's last two user prompts (already stripped of
+ * attachments and note blocks by `userPromptView`) and the file paths touched
+ * in the last turn from tool-call inputs ONLY (never raw tool output).
+ * Used as a fallback when the server's live event buffer has no events yet
+ * (e.g. `ChatPreviewPane` or a freshly resumed transcript).
+ */
+export function extractConversationTailForAutocomplete(
+  items: readonly TranscriptItem[],
+  cwd?: string | null,
+): ClientAutocompleteConversationTail {
+  const userPrompts: string[] = [];
+  let lastUserIdx = -1;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item && item.type === 'text' && item.role === 'user') {
+      lastUserIdx = i;
+      const trimmed = item.text.trim();
+      if (trimmed.length > 0) {
+        userPrompts.push(trimmed.length > 1000 ? trimmed.slice(0, 1000) : trimmed);
+      }
+    }
+  }
+
+  let turnStartIdx = lastUserIdx;
+  if (turnStartIdx === -1) {
+    let seenTurn = false;
+    turnStartIdx = 0;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if (items[i]?.type === 'turn') {
+        if (!seenTurn) seenTurn = true;
+        else {
+          turnStartIdx = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  const touchedSet = new Set<string>();
+  const touchedFiles: string[] = [];
+  const pushPath = (val: unknown): void => {
+    if (typeof val !== 'string') return;
+    const norm = normalizeClientToolPath(val, cwd);
+    if (norm && !touchedSet.has(norm)) {
+      touchedSet.add(norm);
+      touchedFiles.push(norm);
+    }
+  };
+
+  for (let i = turnStartIdx; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item || item.type !== 'tool') continue;
+    if (item.filePath) pushPath(item.filePath);
+    for (const key of CLIENT_TOOL_SINGLE_PATH_KEYS) {
+      pushPath(item.input[key]);
+    }
+    for (const key of CLIENT_TOOL_ARRAY_PATH_KEYS) {
+      const arr = item.input[key];
+      if (Array.isArray(arr)) {
+        for (const el of arr) pushPath(el);
+      }
+    }
+    if (touchedFiles.length >= 20) break;
+  }
+
+  return {
+    recentUserPrompts: userPrompts.slice(-2),
+    touchedFiles: touchedFiles.slice(0, 20),
+  };
 }
 
 /**
@@ -134,6 +287,8 @@ export interface PendingModelCompletion {
   wireMode?: PromptCompletionWireMode | null;
   /** PA-246: Measured upstream latency in ms. */
   latencyMs?: number | null;
+  /** PA-247: Context richness level that actually generated this completion. */
+  contextLevel?: AutocompleteContextLevel;
 }
 
 /**
@@ -211,7 +366,13 @@ export class ModelCompletionController {
     enabled: boolean;
     disabled: boolean;
     scope: string | null;
+    sessionId?: string;
+    chatId?: string;
+    projectPath?: string;
     lastAssistantReply: string | null;
+    recentUserPrompts?: readonly string[];
+    touchedFiles?: readonly string[];
+    contextLevel?: AutocompleteContextLevel;
     completePrompt: CompletePromptFn;
   }): boolean {
     if (!opts.enabled || opts.disabled) return false;
@@ -220,6 +381,7 @@ export class ModelCompletionController {
     if (nowMs - this.lastWarmupAt < WARMUP_COOLDOWN_MS) return false;
     this.lastWarmupAt = nowMs;
 
+    const isRich = opts.contextLevel === 'rich';
     const controller = new AbortController();
     this.abortController = controller;
     this.requestKind = 'warmup';
@@ -228,7 +390,17 @@ export class ModelCompletionController {
         {
           text: '',
           ...(opts.scope !== null ? { scope: opts.scope } : {}),
+          ...(isRich && opts.sessionId ? { sessionId: opts.sessionId } : {}),
+          ...(isRich && opts.chatId ? { chatId: opts.chatId } : {}),
+          ...(isRich && opts.projectPath ? { projectPath: opts.projectPath } : {}),
           ...(opts.lastAssistantReply ? { lastAssistantReply: opts.lastAssistantReply } : {}),
+          ...(isRich && opts.recentUserPrompts && opts.recentUserPrompts.length > 0
+            ? { recentUserPrompts: [...opts.recentUserPrompts] }
+            : {}),
+          ...(isRich && opts.touchedFiles && opts.touchedFiles.length > 0
+            ? { touchedFiles: [...opts.touchedFiles] }
+            : {}),
+          ...(opts.contextLevel !== undefined ? { contextLevel: opts.contextLevel } : {}),
           warmup: true,
         },
         controller.signal,
@@ -249,14 +421,20 @@ export class ModelCompletionController {
     text: string;
     debounceMs: number;
     scope: string | null;
+    sessionId?: string;
+    chatId?: string;
+    projectPath?: string;
     recentPrompts?: readonly string[];
     lastAssistantReply: string | null;
+    recentUserPrompts?: readonly string[];
+    touchedFiles?: readonly string[];
     device?: AutocompleteDevice;
     contextLevel?: AutocompleteContextLevel;
     completePrompt: CompletePromptFn;
     onResult: (candidate: PendingModelCompletion) => void;
   }): void {
     const reqText = opts.text;
+    const isRich = opts.contextLevel === 'rich';
     this.timer = setTimeout(() => {
       this.timer = null;
       if (this.latestText !== reqText) return;
@@ -276,10 +454,19 @@ export class ModelCompletionController {
           {
             text: reqText,
             ...(opts.scope !== null ? { scope: opts.scope } : {}),
+            ...(isRich && opts.sessionId ? { sessionId: opts.sessionId } : {}),
+            ...(isRich && opts.chatId ? { chatId: opts.chatId } : {}),
+            ...(isRich && opts.projectPath ? { projectPath: opts.projectPath } : {}),
             ...(opts.recentPrompts && opts.recentPrompts.length > 0
               ? { recentPrompts: [...opts.recentPrompts] }
               : {}),
             ...(opts.lastAssistantReply ? { lastAssistantReply: opts.lastAssistantReply } : {}),
+            ...(isRich && opts.recentUserPrompts && opts.recentUserPrompts.length > 0
+              ? { recentUserPrompts: [...opts.recentUserPrompts] }
+              : {}),
+            ...(isRich && opts.touchedFiles && opts.touchedFiles.length > 0
+              ? { touchedFiles: [...opts.touchedFiles] }
+              : {}),
             ...(opts.device !== undefined ? { device: opts.device } : {}),
             ...(opts.contextLevel !== undefined ? { contextLevel: opts.contextLevel } : {}),
           },
@@ -300,6 +487,11 @@ export class ModelCompletionController {
             ...(res.modelId !== undefined ? { modelId: res.modelId } : {}),
             ...(res.wireMode !== undefined ? { wireMode: res.wireMode } : {}),
             ...(res.latencyMs !== undefined ? { latencyMs: res.latencyMs } : {}),
+            ...(res.contextLevel !== undefined
+              ? { contextLevel: res.contextLevel }
+              : opts.contextLevel !== undefined
+                ? { contextLevel: opts.contextLevel }
+                : {}),
           };
           if (resolveStillContinuingModelSuffix(this.latestText, candidate) === null) {
             return;

@@ -595,5 +595,70 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(statsHtml).toContain('autocomplete-log-text-disclosure');
     expect(statsHtml).toContain('never in server logs');
   });
+
+  it('PA-247: renders Context selector (Basic / Rich) and updates disclosure for rich context', () => {
+    const localProvider: PlannerProvider = {
+      ...sampleProvider,
+      id: 'prov-llama',
+      label: 'Local llama.cpp',
+      kind: 'openai-compatible',
+      baseUrl: 'http://10.100.0.50:4038/v1',
+    };
+    const localModel: PlannerModel = {
+      ...sampleModel,
+      id: 'mod-qwen',
+      providerId: 'prov-llama',
+      modelId: 'qwen2.5-0.5b',
+      label: 'Qwen 2.5 0.5B',
+    };
+
+    const basicHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId="mod-qwen"
+        requestType="auto"
+        contextLevel="basic"
+        effectiveMode="completions"
+        detectionReason="probe_plain"
+        latencyMs={55}
+        models={[localModel]}
+        providers={[localProvider]}
+        disabled={false}
+        onChange={vi.fn()}
+        onChangeRequestType={vi.fn()}
+        onChangeContextLevel={vi.fn()}
+      />,
+    );
+    expect(basicHtml).toContain('id="planner-autocomplete-context-level"');
+    expect(basicHtml).toContain('>Basic<');
+    expect(basicHtml).toContain('>Rich<');
+    expect(basicHtml).toContain(
+      'Drafts and recent prompt context are sent to Local llama.cpp (http://10.100.0.50:4038/v1) for inline completion.',
+    );
+
+    const richHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId="mod-qwen"
+        requestType="auto"
+        contextLevel="rich"
+        effectiveMode="completions"
+        detectionReason="probe_plain"
+        latencyMs={68}
+        models={[localModel]}
+        providers={[localProvider]}
+        disabled={false}
+        onChange={vi.fn()}
+        onChangeRequestType={vi.fn()}
+        onChangeContextLevel={vi.fn()}
+      />,
+    );
+    expect(richHtml).toContain('http://10.100.0.50:4038/v1');
+    expect(richHtml).toContain('file names');
+    expect(richHtml).toContain('recent prompts');
+    expect(richHtml).toContain('last assistant reply');
+    expect(richHtml).toContain('Raw tool output, attachments, and note content are never sent.');
+    expect(
+      autocompleteModelDisclosure('mod-qwen', [localModel], [localProvider], 'rich'),
+    ).toContain('http://10.100.0.50:4038/v1');
+  });
 });
 

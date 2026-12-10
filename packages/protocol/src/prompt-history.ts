@@ -100,12 +100,12 @@ export type AutocompleteContextLevel = z.infer<typeof AutocompleteContextLevel>;
 export const DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL: AutocompleteContextLevel = 'basic';
 
 /**
- * PA-244 / PA-246: Request body for `POST /api/complete` — model-backed inline
+ * PA-244 / PA-246 / PA-247: Request body for `POST /api/complete` — model-backed inline
  * prompt continuation (3-8 words) when local phases 1-2 have nothing to show,
  * or a lightweight `warmup: true` call on prompt-box focus.
  *
  * Never logged server-side (drafts, context, and completions are never written
- * to logs).
+ * to logs). Raw tool output, attachments, and note content are never sent.
  */
 export const PromptCompletionRequest = z.object({
   text: z.string().max(LIMITS.maxInputChars).default(''),
@@ -115,10 +115,14 @@ export const PromptCompletionRequest = z.object({
   projectPath: z.string().min(1).optional(),
   lastAssistantReply: z.string().max(4000).optional(),
   recentPrompts: z.array(z.string().max(1000)).max(10).optional(),
+  /** PA-247: Last two user prompts of this chat (stripped of attachments/notes), fallback when server transcript is empty. */
+  recentUserPrompts: z.array(z.string().max(1000)).max(2).optional(),
+  /** PA-247: File names touched in the last turn (from tool-call inputs only, never tool output), fallback when server transcript is empty. */
+  touchedFiles: z.array(z.string().max(300)).max(20).optional(),
   warmup: z.boolean().optional(),
   /** PA-246: Client form factor for server-side request metrics (`desktop` / `phone`). */
   device: AutocompleteDevice.optional(),
-  /** PA-246 / PA-247: Context richness level (`basic` now; PA-247 adds `rich`). */
+  /** PA-246 / PA-247: Context richness level (`basic` or `rich`). When omitted, server uses `autocompleteContextLevel`. */
   contextLevel: AutocompleteContextLevel.optional(),
 });
 export type PromptCompletionRequest = z.infer<typeof PromptCompletionRequest>;
@@ -137,5 +141,7 @@ export const PromptCompletionResponse = z.object({
   requestId: z.string().nullable().optional(),
   /** PA-246: Model row id (`planner_models.id`) that handled the request, or null when skipped/failed. */
   modelId: z.string().nullable().optional(),
+  /** PA-247: Context richness level actually used to produce this completion. */
+  contextLevel: AutocompleteContextLevel.optional(),
 });
 export type PromptCompletionResponse = z.infer<typeof PromptCompletionResponse>;

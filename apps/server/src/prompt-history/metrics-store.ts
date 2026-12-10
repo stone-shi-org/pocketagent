@@ -273,11 +273,12 @@ export class AutocompleteMetricsStore {
       for (const ev of events) {
         const ts = Math.min(ev.ts, maxAllowedTs);
         const day = utcDayString(ts);
-        // Local sources always carry null model_id / wire_mode.
+        // Local sources always carry null model_id / wire_mode and 'basic' context_level
+        // so switching autocompleteContextLevel never splits local rows in the Settings table.
         const isModel = ev.source === 'model';
         const modelId = isModel ? ev.modelId?.trim() || null : null;
         const wireMode: PromptCompletionWireMode | null = isModel ? (ev.wireMode ?? null) : null;
-        const contextLevel: AutocompleteContextLevel = ev.contextLevel ?? 'basic';
+        const contextLevel: AutocompleteContextLevel = isModel ? (ev.contextLevel ?? 'basic') : 'basic';
 
         const shownDelta = ev.alreadyCountedShown ? 0 : 1;
         const acceptedFullDelta = ev.outcome === 'accepted_full' ? 1 : 0;

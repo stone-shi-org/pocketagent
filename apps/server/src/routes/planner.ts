@@ -204,6 +204,7 @@ import {
   writePlannerAutocompleteModelId,
   writePlannerAutocompleteModelLatencyMs,
   writePlannerAutocompleteRequestType,
+  writePlannerAutocompleteContextLevel,
   writePlannerAutocompleteLogText,
   writePlannerStarterPrompts,
   readPlannerModelById,
@@ -1369,14 +1370,17 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       autocompleteModelId,
       autocompleteRequestType,
       autocompleteLogText,
+      autocompleteContextLevel,
       starterPrompts,
     } = parsed.data;
-    // PA-244 / PA-245 / PA-246: prompt autocomplete settings direct human draft
-    // keystrokes and opt-in text logging and are strictly human-configured (never MCP).
+    // PA-244 / PA-245 / PA-246 / PA-247: prompt autocomplete settings direct
+    // human draft keystrokes, rich context selection, and opt-in text logging,
+    // and are strictly human-configured (never MCP).
     if (
       (autocompleteModelId !== undefined ||
         autocompleteRequestType !== undefined ||
-        autocompleteLogText !== undefined) &&
+        autocompleteLogText !== undefined ||
+        autocompleteContextLevel !== undefined) &&
       request.mcpPrincipal !== undefined
     ) {
       return reply.code(403).send({
@@ -1489,6 +1493,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
     if (autocompleteLogText !== undefined) {
       writePlannerAutocompleteLogText(db, autocompleteLogText);
+    }
+    if (autocompleteContextLevel !== undefined) {
+      writePlannerAutocompleteContextLevel(db, autocompleteContextLevel);
     }
     if (starterPrompts !== undefined) writePlannerStarterPrompts(db, starterPrompts);
     // Field names only: API keys may be among them.

@@ -53,7 +53,10 @@ import {
   type VocabularySources,
 } from '../agent/inline-completion.js';
 import {
+  extractConversationTailForAutocomplete,
   extractLastAssistantReply,
+  setCachedAutocompleteContextLevel,
+  setCachedAutocompleteLogText,
   setCachedAutocompleteModelId,
 } from '../agent/prompt-autocomplete.js';
 import {
@@ -507,6 +510,11 @@ export function PlannerChatPane({
         setStarterPrompts(effectivePlannerStarterPrompts(agent?.starterPrompts, plannerSettings?.starterPrompts));
         if (plannerSettings) {
           setCachedAutocompleteModelId(endpoint.id, plannerSettings.autocompleteModelId ?? null);
+          setCachedAutocompleteLogText(endpoint.id, Boolean(plannerSettings.autocompleteLogText));
+          setCachedAutocompleteContextLevel(
+            endpoint.id,
+            plannerSettings.autocompleteContextLevel ?? 'basic',
+          );
         }
       })
       .catch(() => {});
@@ -1023,6 +1031,11 @@ export function PlannerChatPane({
     () => extractLastAssistantReply(transcript?.items ?? []),
     [transcript?.items],
   );
+  const autocompleteTail = useMemo(
+    () => extractConversationTailForAutocomplete(transcript?.items ?? []),
+    [transcript?.items],
+  );
+  const autocompleteTarget = useMemo(() => ({ chatId }), [chatId]);
 
   const refreshArtifacts = useCallback(async () => {
     setArtifactsLoading(true);
@@ -2702,6 +2715,9 @@ export function PlannerChatPane({
         workspaceFiles={workspaceFilePaths}
         vocabularySources={vocabularySources}
         lastAssistantReply={lastAssistantReply}
+        autocompleteTarget={autocompleteTarget}
+        recentUserPrompts={autocompleteTail.recentUserPrompts}
+        touchedFiles={autocompleteTail.touchedFiles}
         noteContext={noteContext}
         onDismissNoteChip={onDismissNoteChip}
         onDismissSelectionChip={onDismissSelectionChip}

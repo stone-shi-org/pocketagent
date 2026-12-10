@@ -9,6 +9,7 @@ import {
   defaultEndpointsForProviderKind,
   isSubscriptionProviderKind,
   parseTemplatePayload,
+  type AutocompleteContextLevel,
   type AutocompleteDetectionReason,
   type AutocompleteEffectiveMode,
   type AutocompleteRequestType,
@@ -37,6 +38,7 @@ import { GeminiLiveSettingsSection } from '../components/GeminiLiveSettingsSecti
 import { Icon } from '../components/Icon.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
+  setCachedAutocompleteContextLevel,
   setCachedAutocompleteLogText,
   setCachedAutocompleteModelId,
 } from '../agent/prompt-autocomplete.js';
@@ -73,6 +75,8 @@ interface Props {
   onApiError: (error: unknown) => void;
   /** Present only on the phone route or tab strip close action. */
   onBack?: () => void;
+  /** True while this tab is visible on desktop; transitions false -> true flush & refresh autocomplete metrics. */
+  active?: boolean;
 }
 
 /**
@@ -81,7 +85,7 @@ interface Props {
  * the self-hosted TTS/STT voice pipeline settings, and Gemini Live
  * configuration in one place.
  */
-export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Element {
+export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Props): JSX.Element {
   const api = useHostApi();
   const hostEndpoint = useHostEndpoint();
   const hostId = hostEndpoint.id;
@@ -156,6 +160,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
       setPlannerSettings(se);
       setCachedAutocompleteModelId(hostId, se.autocompleteModelId ?? null);
       setCachedAutocompleteLogText(hostId, Boolean(se.autocompleteLogText));
+      setCachedAutocompleteContextLevel(hostId, se.autocompleteContextLevel ?? 'basic');
       setAutocompleteStats(acStats);
       setEmbeddingBaseUrlInput(se.embeddingBaseUrl ?? '');
       setEmbeddingModelIdInput(se.embeddingModelId ?? '');
@@ -172,6 +177,29 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
   useEffect(() => {
     void load();
   }, [load]);
+
+  // PA-246 / PA-247: On Desktop, the Providers & Models utility tab stays mounted
+  // across tab switches, so flush buffered client metrics and refresh the 7-day
+  // table whenever the tab becomes active again.
+  const prevActiveRef = useRef(active);
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (!wasActive && active) {
+      let cancelled = false;
+      void (async () => {
+        await flushAutocompleteMetrics(hostId).catch(() => false);
+        const fresh = await api.getAutocompleteStats(7).catch(() => null);
+        if (!cancelled && fresh) {
+          setAutocompleteStats(fresh);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, [active, api, hostId]);
 
   useEffect(() => {
     if (!runtimeData?.settings.liveSttUrl) {
@@ -498,6 +526,14 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
     void withBusy(async () => {
       const updated = await api.updatePlannerSettings({ autocompleteLogText: enabled });
       setCachedAutocompleteLogText(hostId, Boolean(updated.autocompleteLogText));
+    });
+  };
+
+  /** PA-247: basic vs rich context sent to the autocomplete model. */
+  const saveAutocompleteContextLevel = (value: AutocompleteContextLevel): void => {
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings({ autocompleteContextLevel: value });
+      setCachedAutocompleteContextLevel(hostId, updated.autocompleteContextLevel ?? 'basic');
     });
   };
 
@@ -1379,6 +1415,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
           <AutocompleteModelSection
             autocompleteModelId={plannerSettings?.autocompleteModelId ?? null}
             requestType={plannerSettings?.autocompleteRequestType ?? 'auto'}
+            contextLevel={plannerSettings?.autocompleteContextLevel ?? 'basic'}
             effectiveMode={plannerSettings?.autocompleteEffectiveMode ?? null}
             detectionReason={plannerSettings?.autocompleteDetectionReason ?? null}
             probing={probingAutocomplete}
@@ -1396,6 +1433,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack }: Props): JSX.Eleme
             disabled={busy || !plannerSettings}
             onChange={saveAutocompleteModel}
             onChangeRequestType={saveAutocompleteRequestType}
+            onChangeContextLevel={saveAutocompleteContextLevel}
             onToggleLogText={saveAutocompleteLogText}
             onDownloadEvents={downloadAutocompleteEvents}
             onClearMetrics={() => setConfirmingClearAutocompleteMetrics(true)}
@@ -3736,14 +3774,15 @@ export function resolveAutocompleteModelLatencyMs(
 }
 
 /**
- * PA-244: privacy disclosure for the configured autocomplete model — names the
- * provider and its base URL and states explicitly that prompt drafts and recent
- * context are sent there.
+ * PA-244 / PA-247: privacy disclosure for the configured autocomplete model —
+ * names the provider and its base URL and states explicitly what context is
+ * sent there for `basic` vs `rich` mode.
  */
 export function autocompleteModelDisclosure(
   autocompleteModelId: string | null,
   models: PlannerModel[] | null,
   providers: PlannerProvider[] | null,
+  contextLevel: AutocompleteContextLevel = 'basic',
 ): string | null {
   if (!autocompleteModelId) return null;
   const model = models?.find((m) => m.id === autocompleteModelId);
@@ -3751,11 +3790,13 @@ export function autocompleteModelDisclosure(
     return 'This model is no longer in the catalog, so prompt autocomplete uses local history and prediction only.';
   }
   const provider = providers?.find((p) => p.id === model.providerId);
-  if (!provider) {
-    return 'Drafts and recent prompt context are sent to this provider for inline completion.';
+  const target = provider
+    ? `${provider.label}${provider.baseUrl ? ` (${provider.baseUrl})` : ''}`
+    : 'this provider';
+  if (contextLevel === 'rich') {
+    return `Rich context sends file names (project vocabulary and files touched in the last turn), git branches, Jira keys, frequent and recent prompts, this chat's last two user prompts, the last assistant reply, and your current draft to ${target} for inline completion. Raw tool output, attachments, and note content are never sent.`;
   }
-  const urlSuffix = provider.baseUrl ? ` (${provider.baseUrl})` : '';
-  return `Drafts and recent prompt context are sent to ${provider.label}${urlSuffix} for inline completion.`;
+  return `Drafts and recent prompt context are sent to ${target} for inline completion.`;
 }
 
 /**
@@ -3855,6 +3896,7 @@ export function formatLatencyP50P95(p50: number | null, p95: number | null): str
 export function AutocompleteModelSection({
   autocompleteModelId,
   requestType = 'auto',
+  contextLevel = 'basic',
   effectiveMode = null,
   detectionReason = null,
   probing = false,
@@ -3868,12 +3910,14 @@ export function AutocompleteModelSection({
   disabled,
   onChange,
   onChangeRequestType,
+  onChangeContextLevel,
   onToggleLogText,
   onDownloadEvents,
   onClearMetrics,
 }: {
   autocompleteModelId: string | null;
   requestType?: AutocompleteRequestType;
+  contextLevel?: AutocompleteContextLevel;
   effectiveMode?: AutocompleteEffectiveMode | null;
   detectionReason?: AutocompleteDetectionReason | null;
   probing?: boolean;
@@ -3887,12 +3931,13 @@ export function AutocompleteModelSection({
   disabled: boolean;
   onChange: (value: string) => void;
   onChangeRequestType?: (value: AutocompleteRequestType) => void;
+  onChangeContextLevel?: (value: AutocompleteContextLevel) => void;
   onToggleLogText?: (enabled: boolean) => void;
   onDownloadEvents?: () => void;
   onClearMetrics?: () => void;
 }): JSX.Element {
   const eligibleProviders = (providers ?? []).filter((p) => !isSubscriptionProviderKind(p.kind));
-  const disclosure = autocompleteModelDisclosure(autocompleteModelId, models, providers);
+  const disclosure = autocompleteModelDisclosure(autocompleteModelId, models, providers, contextLevel);
   const modeSummary = autocompleteModeSummary({
     autocompleteModelId,
     requestType,
@@ -3954,6 +3999,18 @@ export function AutocompleteModelSection({
             <option value="auto">Auto</option>
             <option value="completions">Plain completion</option>
             <option value="chat">Chat</option>
+          </select>
+        </div>
+        <div className="planner-field">
+          <label htmlFor="planner-autocomplete-context-level">Context</label>
+          <select
+            id="planner-autocomplete-context-level"
+            value={contextLevel}
+            disabled={disabled || !autocompleteModelId}
+            onChange={(e) => onChangeContextLevel?.(e.target.value as AutocompleteContextLevel)}
+          >
+            <option value="basic">Basic</option>
+            <option value="rich">Rich</option>
           </select>
         </div>
       </div>

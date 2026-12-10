@@ -19,7 +19,10 @@ import {
   getCachedProjectVocabulary,
   loadProjectVocabulary,
 } from '../agent/prompt-vocabulary-cache.js';
-import { extractLastAssistantReply } from '../agent/prompt-autocomplete.js';
+import {
+  extractConversationTailForAutocomplete,
+  extractLastAssistantReply,
+} from '../agent/prompt-autocomplete.js';
 import { PickerSheet, type SelectorOption } from './SelectorRow.js';
 import { Icon } from './Icon.js';
 import { setPendingPrompt } from '../agent/pending-prompt.js';
@@ -262,6 +265,14 @@ export function ChatPreviewPane({
     };
   }, [history, targetCwd, conversation?.title, conversation?.gitBranch, projectVocab]);
   const lastAssistantReply = useMemo(() => extractLastAssistantReply(history), [history]);
+  const autocompleteTail = useMemo(
+    () => extractConversationTailForAutocomplete(history, targetCwd),
+    [history, targetCwd],
+  );
+  const autocompleteTarget = useMemo(
+    () => (targetCwd ? { projectPath: targetCwd } : undefined),
+    [targetCwd],
+  );
   const cachedCommands = useCachedAgentCommands(
     api,
     agent,
@@ -380,6 +391,9 @@ export function ChatPreviewPane({
           workspaceFiles={workspaceFiles}
           vocabularySources={vocabularySources}
           lastAssistantReply={lastAssistantReply}
+          autocompleteTarget={autocompleteTarget}
+          recentUserPrompts={autocompleteTail.recentUserPrompts}
+          touchedFiles={autocompleteTail.touchedFiles}
           noteContext={noteContext}
           onDismissNoteChip={onDismissNoteChip}
           onDismissSelectionChip={onDismissSelectionChip}

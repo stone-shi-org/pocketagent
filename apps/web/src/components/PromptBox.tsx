@@ -14,6 +14,7 @@ import {
   isNoContextSlashCommand,
   LIMITS,
   type AgentModeInfo,
+  type AutocompleteContextLevel,
   type EffortLevel,
   type ModelInfo,
   type PromptImage,
@@ -62,12 +63,14 @@ import {
   type VocabularySources,
 } from '../agent/inline-completion.js';
 import {
+  getCachedAutocompleteContextLevel,
   getCachedAutocompleteLogText,
   getCachedAutocompleteModelId,
   loadAutocompleteModelId,
   MODEL_COMPLETION_DEBOUNCE_MS,
   ModelCompletionController,
   resolveStillContinuingModelSuffix,
+  subscribeAutocompleteContextLevelChanged,
   subscribeAutocompleteModelChanged,
   type PendingModelCompletion,
 } from '../agent/prompt-autocomplete.js';
@@ -434,11 +437,36 @@ interface Props {
    */
   lastAssistantReply?: string | null;
   /**
+   * PA-247: server target identifiers (`sessionId`, `chatId`, `projectPath`)
+   * forwarded in `rich` autocomplete mode so the server can read project
+   * vocabulary and authoritative conversation tail directly.
+   */
+  autocompleteTarget?: {
+    sessionId?: string;
+    chatId?: string;
+    projectPath?: string;
+  };
+  /**
+   * PA-247: fallback last 2 user prompts of this chat (stripped of attachments
+   * and note content) for `rich` autocomplete when the server buffer is empty.
+   */
+  recentUserPrompts?: readonly string[];
+  /**
+   * PA-247: fallback file names touched in the last turn (from tool-call
+   * inputs only, never raw tool output) for `rich` autocomplete.
+   */
+  touchedFiles?: readonly string[];
+  /**
    * PA-244: optional override for whether an autocomplete model is configured
    * on this host (mainly for deterministic unit tests). When omitted, reads
    * and subscribes to the host's cached `plannerSettings.autocompleteModelId`.
    */
   autocompleteModelEnabled?: boolean;
+  /**
+   * PA-247: optional override for `autocompleteContextLevel` (mainly for unit
+   * tests). When omitted, reads and subscribes to the host's cached setting.
+   */
+  autocompleteContextLevel?: AutocompleteContextLevel;
   /** PA-244: optional override for the typing-pause debounce (defaults to 300ms). */
   autocompleteDebounceMs?: number;
   /**
@@ -752,7 +780,11 @@ export function PromptBox({
   workspaceFiles = [],
   vocabularySources,
   lastAssistantReply = null,
+  autocompleteTarget,
+  recentUserPrompts,
+  touchedFiles,
   autocompleteModelEnabled,
+  autocompleteContextLevel,
   autocompleteDebounceMs = MODEL_COMPLETION_DEBOUNCE_MS,
   noteContext = null,
   onDismissNoteChip,
@@ -839,14 +871,21 @@ export function PromptBox({
   const [completionDismissedForText, setCompletionDismissedForText] = useState<string | null>(null);
   const suppressDismissResetRef = useRef(false);
 
-  // PA-244: model-backed continuation state (strictly at most one request in flight).
+  // PA-244 / PA-247: model-backed continuation state (strictly at most one request in flight).
   const [cachedAutocompleteEnabled, setCachedAutocompleteEnabled] = useState<boolean>(() =>
     autocompleteModelEnabled !== undefined
       ? autocompleteModelEnabled
       : Boolean(getCachedAutocompleteModelId(hostId)),
   );
+  const [cachedContextLevel, setCachedContextLevel] = useState<AutocompleteContextLevel>(() =>
+    autocompleteContextLevel !== undefined
+      ? autocompleteContextLevel
+      : getCachedAutocompleteContextLevel(hostId),
+  );
   const effectiveAutocompleteEnabled =
     autocompleteModelEnabled !== undefined ? autocompleteModelEnabled : cachedAutocompleteEnabled;
+  const effectiveContextLevel: AutocompleteContextLevel =
+    autocompleteContextLevel !== undefined ? autocompleteContextLevel : cachedContextLevel;
   const [modelCompletion, setModelCompletion] = useState<PendingModelCompletion | null>(null);
   const modelControllerRef = useRef<ModelCompletionController | null>(null);
   if (modelControllerRef.current === null) {
@@ -857,25 +896,40 @@ export function PromptBox({
   historyItemsRef.current = historyItems;
 
   useEffect(() => {
-    if (autocompleteModelEnabled !== undefined) return;
-    const cached = getCachedAutocompleteModelId(hostId);
-    setCachedAutocompleteEnabled(Boolean(cached));
-    const unsubscribe = subscribeAutocompleteModelChanged((changedHostId, modelId) => {
-      if (changedHostId === hostId) {
+    if (autocompleteModelEnabled !== undefined && autocompleteContextLevel !== undefined) return;
+    if (autocompleteModelEnabled === undefined) {
+      setCachedAutocompleteEnabled(Boolean(getCachedAutocompleteModelId(hostId)));
+    }
+    if (autocompleteContextLevel === undefined) {
+      setCachedContextLevel(getCachedAutocompleteContextLevel(hostId));
+    }
+    const unsubscribeModel = subscribeAutocompleteModelChanged((changedHostId, modelId) => {
+      if (changedHostId === hostId && autocompleteModelEnabled === undefined) {
         setCachedAutocompleteEnabled(Boolean(modelId));
+      }
+    });
+    const unsubscribeContext = subscribeAutocompleteContextLevelChanged((changedHostId, level) => {
+      if (changedHostId === hostId && autocompleteContextLevel === undefined) {
+        setCachedContextLevel(level);
       }
     });
     let cancelled = false;
     void loadAutocompleteModelId(hostApi, hostId).then((modelId) => {
       if (!cancelled) {
-        setCachedAutocompleteEnabled(Boolean(modelId));
+        if (autocompleteModelEnabled === undefined) {
+          setCachedAutocompleteEnabled(Boolean(modelId));
+        }
+        if (autocompleteContextLevel === undefined) {
+          setCachedContextLevel(getCachedAutocompleteContextLevel(hostId));
+        }
       }
     });
     return () => {
       cancelled = true;
-      unsubscribe();
+      unsubscribeModel();
+      unsubscribeContext();
     };
-  }, [autocompleteModelEnabled, hostApi, hostId]);
+  }, [autocompleteModelEnabled, autocompleteContextLevel, hostApi, hostId]);
 
   useEffect(() => {
     const controller = modelControllerRef.current;
@@ -1244,10 +1298,15 @@ export function PromptBox({
       text,
       debounceMs: autocompleteDebounceMs,
       scope,
+      ...(autocompleteTarget?.sessionId ? { sessionId: autocompleteTarget.sessionId } : {}),
+      ...(autocompleteTarget?.chatId ? { chatId: autocompleteTarget.chatId } : {}),
+      ...(autocompleteTarget?.projectPath ? { projectPath: autocompleteTarget.projectPath } : {}),
       recentPrompts,
       lastAssistantReply,
+      ...(recentUserPrompts && recentUserPrompts.length > 0 ? { recentUserPrompts } : {}),
+      ...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
       device: autocompleteDevice,
-      contextLevel: 'basic',
+      contextLevel: effectiveContextLevel,
       completePrompt: hostApi.completePrompt,
       onResult: (candidate) => setModelCompletion(candidate),
     });
@@ -1262,6 +1321,7 @@ export function PromptBox({
     localInlineCompletion,
     modelCompletion,
     effectiveAutocompleteEnabled,
+    effectiveContextLevel,
     disabled,
     isComposing,
     pickerOpen,
@@ -1271,21 +1331,30 @@ export function PromptBox({
     isTranscribing,
     completionDismissedForText,
     historyKey,
+    autocompleteTarget?.sessionId,
+    autocompleteTarget?.chatId,
+    autocompleteTarget?.projectPath,
     lastAssistantReply,
+    recentUserPrompts,
+    touchedFiles,
     autocompleteDevice,
     hostApi,
     autocompleteDebounceMs,
   ]);
 
-  // PA-246: Observe active inline completion transitions (zero network work per keystroke).
+  // PA-246 / PA-247: Observe active inline completion transitions (zero network work per keystroke).
+  const activeMetricContextLevel: AutocompleteContextLevel =
+    inlineCompletion?.source === 'model'
+      ? (inlineCompletion.contextLevel ?? effectiveContextLevel)
+      : 'basic';
   useEffect(() => {
     impressionTrackerRef.current?.observe({
       text,
       completion: inlineCompletion,
       device: autocompleteDevice,
-      contextLevel: 'basic',
+      contextLevel: activeMetricContextLevel,
     });
-  }, [text, inlineCompletion, autocompleteDevice]);
+  }, [text, inlineCompletion, autocompleteDevice, activeMetricContextLevel]);
 
   // Grow with content up to MAX_HEIGHT and keep the ghost mirror layer's
   // height, inner width (accounting for scrollbar), and scrollTop in lockstep.
@@ -1691,7 +1760,7 @@ export function PromptBox({
       acceptedChunk: chunk,
       partial: isPartial,
       device: autocompleteDevice,
-      contextLevel: 'basic',
+      contextLevel: activeMetricContextLevel,
     });
     if (isFullAccept) {
       if (inlineCompletion.source === 'suggestion') {
@@ -1900,7 +1969,7 @@ export function PromptBox({
           completion: inlineCompletion,
           text,
           device: autocompleteDevice,
-          contextLevel: 'basic',
+          contextLevel: activeMetricContextLevel,
         });
         setCompletionDismissedForText(text);
         if (inlineCompletion.source === 'suggestion') {
@@ -2316,7 +2385,13 @@ export function PromptBox({
                   enabled: effectiveAutocompleteEnabled,
                   disabled,
                   scope,
+                  ...(autocompleteTarget?.sessionId ? { sessionId: autocompleteTarget.sessionId } : {}),
+                  ...(autocompleteTarget?.chatId ? { chatId: autocompleteTarget.chatId } : {}),
+                  ...(autocompleteTarget?.projectPath ? { projectPath: autocompleteTarget.projectPath } : {}),
                   lastAssistantReply,
+                  ...(recentUserPrompts && recentUserPrompts.length > 0 ? { recentUserPrompts } : {}),
+                  ...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
+                  contextLevel: effectiveContextLevel,
                   completePrompt: hostApi.completePrompt,
                 });
               }}

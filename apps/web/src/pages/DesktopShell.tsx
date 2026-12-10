@@ -1806,6 +1806,7 @@ export function DesktopShell({
                     <ProvidersAndModelsPage
                       onBack={() => closeTab(tab.id)}
                       onApiError={onApiError}
+                      active={tab.id === activeTabId}
                     />
                   </Suspense>
                 ) : tab.route.name === 'cron' ? (

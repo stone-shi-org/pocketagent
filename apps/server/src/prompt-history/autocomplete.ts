@@ -11,6 +11,7 @@ import {
   type AutocompleteServerOutcome,
   type PromptCompletionResponse,
   type PromptCompletionWireMode,
+  type PromptVocabularyResponse,
 } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 import {
@@ -21,6 +22,12 @@ import {
   writePlannerAutocompleteModelLatencyMs,
 } from '../planner/store.js';
 import type { AutocompleteMetricsStore } from './metrics-store.js';
+import {
+  buildRichAutocompleteContextPrompt,
+  type RichConversationTail,
+  type RichProjectWords,
+} from './rich-context.js';
+import { collectProjectVocabulary } from './vocabulary.js';
 
 const MAX_RECENT_PROMPTS = 5;
 const MAX_RECENT_PROMPT_CHARS = 200;
@@ -31,6 +38,9 @@ const DEFAULT_COMPLETION_TIMEOUT_MS = 5_000;
 const DEFAULT_WARMUP_TIMEOUT_MS = 10_000;
 const FAILURE_LOG_COOLDOWN_MS = 60_000;
 const WIRE_CACHE_TTL_MS = 30 * 60_000;
+const VOCAB_CACHE_TTL_MS = 60_000;
+const VOCAB_CACHE_MAX_ENTRIES = 64;
+const CHAT_TAIL_CACHE_MAX_ENTRIES = 64;
 
 /**
  * PA-245: Short fixed plain-completion probe prompt.
@@ -399,6 +409,15 @@ export interface PromptAutocompleteServiceOptions {
   warmupTimeoutMs?: number;
 }
 
+export interface RunCompletionRichContext {
+  projectWords?: RichProjectWords | null;
+  topPrompts?: readonly string[];
+  recentPrompts?: readonly string[];
+  conversationTail?: Partial<RichConversationTail> | null;
+  nonceSeed?: string;
+  nonce?: string;
+}
+
 export interface RunCompletionInput {
   text: string;
   recentPrompts: readonly string[];
@@ -406,6 +425,8 @@ export interface RunCompletionInput {
   warmup?: boolean;
   device?: AutocompleteDevice;
   contextLevel?: AutocompleteContextLevel;
+  /** PA-247: Rich context payload (ignored when effective contextLevel is `'basic'`). */
+  richContext?: RunCompletionRichContext;
   signal?: AbortSignal;
 }
 
@@ -431,6 +452,14 @@ export class PromptAutocompleteService {
   private readonly paramFlagsCache = new Map<string, EndpointParamFlags>();
   private readonly inFlightProbes = new Map<string, InFlightProbe>();
   private readonly testLatencyCache = new Map<string, number>();
+  private readonly projectVocabCache = new Map<
+    string,
+    { vocab: PromptVocabularyResponse; expiresAt: number }
+  >();
+  private readonly chatTailCache = new Map<
+    string,
+    { lastActivityAt: number; tail: RichConversationTail }
+  >();
   private inFailureBurst = false;
   private lastFailureLogAt = 0;
 
@@ -492,10 +521,52 @@ export class PromptAutocompleteService {
     }
   }
 
-  /** Clears all cached probe results and optional-param flags. */
+  /** Clears all cached probe results, optional-param flags, and rich-context caches. */
   invalidateAll(): void {
     this.autoProbeCache.clear();
     this.paramFlagsCache.clear();
+    this.projectVocabCache.clear();
+    this.chatTailCache.clear();
+  }
+
+  /**
+   * PA-247: Short-TTL per-instance cache around `collectProjectVocabulary` so
+   * rich autocomplete requests never spawn git subprocesses on every typing pause.
+   */
+  async getProjectVocabulary(projectDir: string): Promise<PromptVocabularyResponse> {
+    const now = Date.now();
+    const cached = this.projectVocabCache.get(projectDir);
+    if (cached && cached.expiresAt > now) {
+      return cached.vocab;
+    }
+    const vocab = await collectProjectVocabulary(projectDir);
+    if (this.projectVocabCache.size >= VOCAB_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.projectVocabCache.keys().next().value;
+      if (oldestKey !== undefined) this.projectVocabCache.delete(oldestKey);
+    }
+    this.projectVocabCache.set(projectDir, { vocab, expiresAt: now + VOCAB_CACHE_TTL_MS });
+    return vocab;
+  }
+
+  /**
+   * PA-247: Caches the extracted conversation tail for a Pocket Agent chat
+   * keyed by `(chatId, lastActivityAt)` so consecutive keystrokes avoid
+   * re-reading the JSONL transcript from disk.
+   */
+  getCachedChatTail(chatId: string, lastActivityAt: number): RichConversationTail | null {
+    const cached = this.chatTailCache.get(chatId);
+    if (cached && cached.lastActivityAt === lastActivityAt) {
+      return cached.tail;
+    }
+    return null;
+  }
+
+  setCachedChatTail(chatId: string, lastActivityAt: number, tail: RichConversationTail): void {
+    if (this.chatTailCache.size >= CHAT_TAIL_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.chatTailCache.keys().next().value;
+      if (oldestKey !== undefined) this.chatTailCache.delete(oldestKey);
+    }
+    this.chatTailCache.set(chatId, { lastActivityAt, tail });
   }
 
   /**
@@ -936,8 +1007,9 @@ export class PromptAutocompleteService {
     const isWarmup = input.warmup === true;
     const typedText = isWarmup ? '' : input.text;
     const device: AutocompleteDevice = input.device ?? 'desktop';
+    const settings = readPlannerSettings(this.opts.db);
     const contextLevel: AutocompleteContextLevel =
-      input.contextLevel ?? DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
+      input.contextLevel ?? settings.autocompleteContextLevel ?? DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
     const requestId = isWarmup ? null : crypto.randomUUID();
     const requestStartedAt = Date.now();
 
@@ -973,7 +1045,6 @@ export class PromptAutocompleteService {
       }
     };
 
-    const settings = readPlannerSettings(this.opts.db);
     const configuredId = settings.autocompleteModelId;
     if (!configuredId) {
       if (!isWarmup && typedText.trim().length > 0) {
@@ -1018,11 +1089,33 @@ export class PromptAutocompleteService {
     if (!isWarmup && typedText.trim().length === 0) return empty;
 
     const { cutPrompt, partialWord } = splitTypedPromptAtLastSpace(typedText);
-    const contextPrompt = buildAutocompleteContextPrompt({
-      recentPrompts: input.recentPrompts,
-      lastAssistantReply: input.lastAssistantReply,
-      cutPrompt,
-    });
+    const builtRich =
+      contextLevel === 'rich'
+        ? buildRichAutocompleteContextPrompt({
+            projectWords: input.richContext?.projectWords ?? null,
+            topPrompts: input.richContext?.topPrompts ?? [],
+            recentPrompts: input.richContext?.recentPrompts ?? input.recentPrompts,
+            conversationTail: input.richContext?.conversationTail ?? {
+              lastAssistantReply: input.lastAssistantReply ?? null,
+            },
+            cutPrompt,
+            contextWindow: model.contextWindow ?? null,
+            ...(input.richContext?.nonceSeed !== undefined
+              ? { nonceSeed: input.richContext.nonceSeed }
+              : {}),
+            ...(input.richContext?.nonce !== undefined
+              ? { nonce: input.richContext.nonce }
+              : {}),
+          })
+        : null;
+    const contextPrompt =
+      builtRich !== null
+        ? builtRich.prompt
+        : buildAutocompleteContextPrompt({
+            recentPrompts: input.recentPrompts,
+            lastAssistantReply: input.lastAssistantReply,
+            cutPrompt,
+          });
 
     const timeoutMs = isWarmup
       ? (this.opts.warmupTimeoutMs ?? DEFAULT_WARMUP_TIMEOUT_MS)
@@ -1275,12 +1368,19 @@ export class PromptAutocompleteService {
         return { completion: '', latencyMs, wireMode };
       }
 
-      const extracted = extractCompletionSuffixWithReason({
-        typedText,
-        cutPrompt,
-        partialWord,
-        rawAnswer: rawText,
-      });
+      const rawContainsFenceEcho =
+        builtRich !== null &&
+        (rawText.includes('<<<CONVERSATION') ||
+          rawText.includes('<<<END') ||
+          (builtRich.nonce.length >= 8 && rawText.includes(builtRich.nonce.slice(0, 8))));
+      const extracted = rawContainsFenceEcho
+        ? ({ completion: '', reason: 'filtered' } as const)
+        : extractCompletionSuffixWithReason({
+            typedText,
+            cutPrompt,
+            partialWord,
+            rawAnswer: rawText,
+          });
       recordMetric(extracted.reason, {
         modelId: model.id,
         wireMode,
@@ -1300,6 +1400,7 @@ export class PromptAutocompleteService {
         wireMode,
         requestId,
         modelId: model.id,
+        contextLevel,
       };
     } finally {
       clearTimeout(timer);

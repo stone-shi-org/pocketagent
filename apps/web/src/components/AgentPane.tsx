@@ -61,7 +61,10 @@ import {
   getCachedProjectVocabulary,
   loadProjectVocabulary,
 } from '../agent/prompt-vocabulary-cache.js';
-import { extractLastAssistantReply } from '../agent/prompt-autocomplete.js';
+import {
+  extractConversationTailForAutocomplete,
+  extractLastAssistantReply,
+} from '../agent/prompt-autocomplete.js';
 import { PickerSheet, type SelectorOption } from './SelectorRow.js';
 import { ConnectionBadge, StatusBadge } from './StatusBadge.js';
 import {
@@ -391,6 +394,17 @@ export function AgentPane({
     const allItems = history.length > 0 ? [...history, ...transcript.items] : transcript.items;
     return extractLastAssistantReply(allItems);
   }, [history, transcript.items]);
+  const autocompleteTail = useMemo(() => {
+    const allItems = history.length > 0 ? [...history, ...transcript.items] : transcript.items;
+    return extractConversationTailForAutocomplete(allItems, session?.cwd);
+  }, [history, transcript.items, session?.cwd]);
+  const autocompleteTarget = useMemo(
+    () => ({
+      sessionId,
+      ...(session?.cwd ? { projectPath: session.cwd } : {}),
+    }),
+    [sessionId, session?.cwd],
+  );
   /**
    * Prompts of ours parked on a busy working tree (PA-11), oldest first.
    *
@@ -2526,6 +2540,9 @@ export function AgentPane({
         workspaceFiles={workspaceFiles}
         vocabularySources={vocabularySources}
         lastAssistantReply={lastAssistantReply}
+        autocompleteTarget={autocompleteTarget}
+        recentUserPrompts={autocompleteTail.recentUserPrompts}
+        touchedFiles={autocompleteTail.touchedFiles}
         noteContext={noteContext}
         onDismissNoteChip={onDismissNoteChip}
         onDismissSelectionChip={onDismissSelectionChip}

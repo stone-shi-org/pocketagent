@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import type {
+  AutocompleteContextLevel,
   AutocompleteRequestType,
   PlannerChat,
   PlannerLiveProvider,
@@ -16,6 +17,7 @@ import {
   ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE,
   CLAUDE_OAUTH_PROVIDER_DISCLOSURE,
   CODEX_OAUTH_PROVIDER_DISCLOSURE,
+  DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
   DEFAULT_INLINE_EXTRACT_MAX_TOKENS,
   DEFAULT_INLINE_TEXT_MAX_BYTES,
   MAX_INLINE_EXTRACT_MAX_TOKENS,
@@ -1710,6 +1712,10 @@ export const PLANNER_AUTOCOMPLETE_REQUEST_TYPE_KEY = 'planner_autocomplete_reque
     `autocomplete_events` ring buffer for debugging. */
 export const PLANNER_AUTOCOMPLETE_LOG_TEXT_KEY = 'planner_autocomplete_log_text';
 
+/** PA-247: see `PlannerSettingsDto.autocompleteContextLevel`. `'basic'` (default)
+    or `'rich'`; stored beside `autocompleteModelId`. */
+export const PLANNER_AUTOCOMPLETE_CONTEXT_LEVEL_KEY = 'planner_autocomplete_context_level';
+
 /** The global starter chips, as `PlannerStarterPrompt[]` JSON. Absent (or
     unparsable) reads as `DEFAULT_PLANNER_STARTER_PROMPTS`. */
 export const PLANNER_STARTER_PROMPTS_KEY = 'planner_starter_prompts';
@@ -1823,6 +1829,7 @@ export interface PlannerSettingsSnapshot {
   autocompleteModelLatencyMs: number | null;
   autocompleteRequestType: AutocompleteRequestType;
   autocompleteLogText: boolean;
+  autocompleteContextLevel: AutocompleteContextLevel;
   starterPrompts: PlannerStarterPrompt[];
 }
 
@@ -1889,6 +1896,7 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
     autocompleteModelLatencyMs: readPlannerAutocompleteModelLatencyMs(db),
     autocompleteRequestType: readPlannerAutocompleteRequestType(db),
     autocompleteLogText: readPlannerAutocompleteLogText(db),
+    autocompleteContextLevel: readPlannerAutocompleteContextLevel(db),
     starterPrompts:
       parseStarterPrompts(readSetting(db, PLANNER_STARTER_PROMPTS_KEY)) ?? [...DEFAULT_PLANNER_STARTER_PROMPTS],
   };
@@ -2010,6 +2018,21 @@ export function readPlannerAutocompleteLogText(db: Db): boolean {
 /** PA-246: persists `autocompleteLogText` without deleting any existing rows. */
 export function writePlannerAutocompleteLogText(db: Db, enabled: boolean): void {
   writeSetting(db, PLANNER_AUTOCOMPLETE_LOG_TEXT_KEY, enabled ? '1' : '0');
+}
+
+/** PA-247: reads `autocompleteContextLevel` (defaults to `'basic'` when absent or unrecognized). */
+export function readPlannerAutocompleteContextLevel(db: Db): AutocompleteContextLevel {
+  const raw = readSetting(db, PLANNER_AUTOCOMPLETE_CONTEXT_LEVEL_KEY);
+  if (raw === 'rich') return 'rich';
+  return DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
+}
+
+/** PA-247: persists `autocompleteContextLevel` (`'basic' | 'rich'`). */
+export function writePlannerAutocompleteContextLevel(
+  db: Db,
+  level: AutocompleteContextLevel,
+): void {
+  writeSetting(db, PLANNER_AUTOCOMPLETE_CONTEXT_LEVEL_KEY, level);
 }
 
 /** PA-244: persists the last measured latency (ms) for the active autocomplete model. */

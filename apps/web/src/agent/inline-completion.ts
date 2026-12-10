@@ -22,7 +22,7 @@
  * in the ghost layer; accepting the full completion inserts the entire entry.
  */
 
-import type { PromptCompletionWireMode } from '@pocketagent/protocol';
+import type { AutocompleteContextLevel, PromptCompletionWireMode } from '@pocketagent/protocol';
 import { findBestFrecencyMatch, type HistoryCandidate } from './frecency.js';
 import { predictNextWords, trailingLineWords, type NgramTable } from './ngram.js';
 import {
@@ -50,11 +50,12 @@ export interface InlineCompletion {
   source: InlineCompletionSource;
   /** True when `remainder` spans additional lines beyond the current line. */
   multiline: boolean;
-  /** PA-246: Optional correlation metadata propagated from `source === 'model'`. */
+  /** PA-246 / PA-247: Optional correlation metadata propagated from `source === 'model'`. */
   requestId?: string | null;
   modelId?: string | null;
   wireMode?: PromptCompletionWireMode | null;
   latencyMs?: number | null;
+  contextLevel?: AutocompleteContextLevel;
 }
 
 export interface InlineCompletionCaret {
@@ -251,6 +252,7 @@ export function resolveInlineCompletion(
       ...(meta?.modelId !== undefined ? { modelId: meta.modelId } : {}),
       ...(meta?.wireMode !== undefined ? { wireMode: meta.wireMode } : {}),
       ...(meta?.latencyMs !== undefined ? { latencyMs: meta.latencyMs } : {}),
+      ...(meta?.contextLevel !== undefined ? { contextLevel: meta.contextLevel } : {}),
     };
   }
 

@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PromptCompletionRequest, PromptCompletionResponse } from '@pocketagent/protocol';
 import {
+  extractConversationTailForAutocomplete,
   extractLastAssistantReply,
+  getCachedAutocompleteContextLevel,
   getCachedAutocompleteModelId,
   loadAutocompleteModelId,
   MODEL_COMPLETION_DEBOUNCE_MS,
   ModelCompletionController,
   resetAutocompleteModelCache,
   resolveStillContinuingModelSuffix,
+  setCachedAutocompleteContextLevel,
   setCachedAutocompleteModelId,
+  subscribeAutocompleteContextLevelChanged,
   subscribeAutocompleteModelChanged,
   WARMUP_COOLDOWN_MS,
   type PendingModelCompletion,
@@ -275,5 +279,118 @@ describe('prompt-autocomplete client helpers & controller (PA-244)', () => {
     expect(signals[0]?.aborted).toBe(true);
     expect(signals[1]?.aborted).toBe(false);
     expect(controller.inFlightCount).toBe(1);
+  });
+
+  it('PA-247: caches autocompleteContextLevel, extracts last-turn tail without tool results, and sends rich fields only in rich mode', async () => {
+    const levelChanges: Array<[string, string]> = [];
+    const unsub = subscribeAutocompleteContextLevelChanged((hostId, lvl) => {
+      levelChanges.push([hostId, lvl]);
+    });
+    expect(getCachedAutocompleteContextLevel('local')).toBe('basic');
+    setCachedAutocompleteContextLevel('local', 'rich');
+    expect(getCachedAutocompleteContextLevel('local')).toBe('rich');
+    expect(levelChanges).toEqual([['local', 'rich']]);
+    unsub();
+
+    // Extract last 2 user prompts + last-turn touched files (ignoring earlier turns & tool results).
+    const tail = extractConversationTailForAutocomplete(
+      [
+        { type: 'text', key: 'u1', role: 'user', text: 'Old first prompt', streaming: false },
+        {
+          type: 'tool',
+          key: 't0',
+          toolUseId: 't0',
+          name: 'Edit',
+          summary: 'Edit old.ts',
+          filePath: '/repo/src/old.ts',
+          input: { file_path: '/repo/src/old.ts' },
+          result: 'OLD_SECRET_TOOL_RESULT',
+          resultTruncated: false,
+          isError: false,
+          awaitingApproval: false,
+          denied: false,
+        },
+        { type: 'text', key: 'u2', role: 'user', text: 'Second user prompt', streaming: false },
+        { type: 'text', key: 'a2', role: 'assistant', text: 'Reply 2', streaming: false },
+        { type: 'text', key: 'u3', role: 'user', text: 'Latest user prompt', streaming: false },
+        {
+          type: 'tool',
+          key: 't1',
+          toolUseId: 't1',
+          name: 'Edit',
+          summary: 'Edit PromptBox.tsx',
+          filePath: '/repo/apps/web/src/components/PromptBox.tsx',
+          input: {
+            file_path: '/repo/apps/web/src/components/PromptBox.tsx',
+            old_string: 'SECRET_STRING_NEVER_EXTRACT',
+          },
+          result: 'RAW_TOOL_OUTPUT_SECRET=1234',
+          resultTruncated: false,
+          isError: false,
+          awaitingApproval: false,
+          denied: false,
+        },
+      ],
+      '/repo',
+    );
+    expect(tail).toEqual({
+      recentUserPrompts: ['Second user prompt', 'Latest user prompt'],
+      touchedFiles: ['apps/web/src/components/PromptBox.tsx'],
+    });
+
+    // Controller omits rich-only fields in basic mode and includes them in rich mode.
+    const seenBodies: PromptCompletionRequest[] = [];
+    const completePrompt = vi.fn(async (body: PromptCompletionRequest) => {
+      seenBodies.push(body);
+      return {
+        completion: 'ptBox.tsx tests',
+        latencyMs: 42,
+        wireMode: 'completions' as const,
+        requestId: 'req-rich-1',
+        modelId: 'm1',
+        contextLevel: body.contextLevel,
+      };
+    });
+
+    const controller = new ModelCompletionController(() => 10_000);
+    controller.setLatestText('fix Prom');
+    controller.scheduleCompletion({
+      text: 'fix Prom',
+      debounceMs: 100,
+      scope: 'code:/repo',
+      sessionId: 'sess-1',
+      lastAssistantReply: 'Done',
+      recentUserPrompts: tail.recentUserPrompts,
+      touchedFiles: tail.touchedFiles,
+      contextLevel: 'basic',
+      completePrompt,
+      onResult: () => {},
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(seenBodies[0]).not.toHaveProperty('touchedFiles');
+    expect(seenBodies[0]).not.toHaveProperty('recentUserPrompts');
+    expect(seenBodies[0]).not.toHaveProperty('sessionId');
+
+    const richResults: PendingModelCompletion[] = [];
+    controller.scheduleCompletion({
+      text: 'fix Prom',
+      debounceMs: 100,
+      scope: 'code:/repo',
+      sessionId: 'sess-1',
+      lastAssistantReply: 'Done',
+      recentUserPrompts: tail.recentUserPrompts,
+      touchedFiles: tail.touchedFiles,
+      contextLevel: 'rich',
+      completePrompt,
+      onResult: (r) => richResults.push(r),
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(seenBodies[1]).toMatchObject({
+      sessionId: 'sess-1',
+      contextLevel: 'rich',
+      recentUserPrompts: ['Second user prompt', 'Latest user prompt'],
+      touchedFiles: ['apps/web/src/components/PromptBox.tsx'],
+    });
+    expect(richResults[0]?.contextLevel).toBe('rich');
   });
 });
