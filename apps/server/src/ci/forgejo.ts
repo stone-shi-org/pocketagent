@@ -4,6 +4,7 @@ import {
   type CiBuildState,
   type CiConnectionSummary,
 } from '@pocketagent/protocol';
+import { readBoundedTailText } from './failure-logs.js';
 
 /**
  * PA-260: Forgejo 15.0.12 Actions REST client, remote matcher, and redacted
@@ -66,6 +67,12 @@ export interface ForgejoTestOutcome {
   ok: boolean;
   message: string;
   serverVersion: string | null;
+}
+
+export interface ForgejoFailureLogResult {
+  jobs: string[];
+  text: string;
+  upstreamTruncated: boolean;
 }
 
 export class ForgejoHttpError extends Error {
@@ -282,6 +289,7 @@ export function parseForgejoRunItem(
   const workflow = cleanWorkflowId(obj.workflow_id);
   const buildNumber =
     parsePositiveInt(obj.index_in_repo) ?? parsePositiveInt(obj.run_number);
+  const externalRunId = parsePositiveInt(obj.id);
 
   // PA-260 display key: `<repo> · <workflow file>` plus `#<runNumber>` when available.
   const buildKey =
@@ -323,6 +331,7 @@ export function parseForgejoRunItem(
       startedAt,
       finishedAt,
       durationMs,
+      ...(externalRunId !== null ? { externalRunId: String(externalRunId) } : {}),
     },
     commitSha,
   };
@@ -502,4 +511,221 @@ export async function fetchForgejoRunsForCommit(
     }
     throw err;
   }
+}
+
+const MAX_FORGEJO_FAILED_JOBS = 5;
+const FORGEJO_LOGS_404_MESSAGE =
+  'Forgejo did not expose Actions job logs (HTTP 404). The REST job logs API requires Forgejo 16+; open the build link in Forgejo to inspect the logs.';
+
+interface ForgejoJobDescriptor {
+  id: number;
+  label: string;
+  status: string;
+}
+
+function parseForgejoJobList(raw: unknown): ForgejoJobDescriptor[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'object' &&
+        raw !== null &&
+        Array.isArray((raw as Record<string, unknown>).jobs)
+      ? ((raw as Record<string, unknown>).jobs as unknown[])
+      : [];
+
+  const out: ForgejoJobDescriptor[] = [];
+  for (const item of arr) {
+    if (typeof item !== 'object' || item === null) continue;
+    const obj = item as Record<string, unknown>;
+    const id = parsePositiveInt(obj.id);
+    if (id === null) continue;
+    const status = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `job-${id}`;
+    out.push({ id, label: name, status });
+  }
+  return out;
+}
+
+function selectFailingForgejoJobs(jobs: readonly ForgejoJobDescriptor[]): ForgejoJobDescriptor[] {
+  const failed = jobs.filter((j) => j.status === 'failure' || j.status === 'failed');
+  if (failed.length > 0) return failed.slice(0, MAX_FORGEJO_FAILED_JOBS);
+
+  const nonSuccess = jobs.filter((j) => j.status !== 'success' && j.status !== 'skipped');
+  if (nonSuccess.length > 0) return nonSuccess.slice(0, MAX_FORGEJO_FAILED_JOBS);
+
+  return jobs.slice(0, MAX_FORGEJO_FAILED_JOBS);
+}
+
+async function fetchForgejoPlainTextTail(
+  url: string,
+  token: string,
+  opts: ForgejoRequestOptions = {},
+): Promise<{ text: string; truncated: boolean }> {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_FORGEJO_FETCH_TIMEOUT_MS;
+
+  let res: Response;
+  try {
+    res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: 'text/plain',
+      },
+      redirect: 'error',
+      signal: buildAbortSignal(timeoutMs, opts.signal),
+    });
+  } catch (err) {
+    const aborted =
+      err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    throw new ForgejoHttpError(
+      aborted ? 'Request to Forgejo timed out.' : 'Could not reach Forgejo server.',
+      0,
+      true,
+    );
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    throw new ForgejoHttpError(
+      `Forgejo rejected the access token (HTTP ${res.status}). Check that the PAT is valid and has read:repository scope.`,
+      res.status,
+      false,
+    );
+  }
+  if (res.status === 404) {
+    throw new ForgejoHttpError(FORGEJO_LOGS_404_MESSAGE, 404, false);
+  }
+  if (res.status === 429 || res.status >= 500) {
+    throw new ForgejoHttpError(`Forgejo returned HTTP ${res.status}.`, res.status, true);
+  }
+  if (!res.ok) {
+    throw new ForgejoHttpError(`Forgejo returned HTTP ${res.status}.`, res.status, false);
+  }
+
+  return readBoundedTailText(res);
+}
+
+/**
+ * PA-262: Fetch failing job log tails for a failed Forgejo Actions workflow run.
+ *
+ * Official Forgejo REST API (verified from upstream Forgejo source
+ * `https://codeberg.org/forgejo/forgejo/src/branch/forgejo/routers/api/v1/api.go`
+ * and `routers/api/v1/repo/action.go`; introduced after Forgejo v15.0.12 in
+ * Forgejo 16+):
+ * 1. `GET /api/v1/repos/{owner}/{repo}/actions/runs/{run_id}/jobs`
+ *    (`ListActionRunJobs`, returns `ActionRunJob[]` with `id`, `name`, `status`).
+ * 2. `GET /api/v1/repos/{owner}/{repo}/actions/jobs/{job_id}/logs`
+ *    (`GetActionJobLogs`, returns `text/plain; charset=utf-8`).
+ *
+ * Verification status: **UNVERIFIED LIVE** (no Forgejo PAT is available in this
+ * environment, and `https://git.shifamily.com` currently runs Forgejo 15.0.12
+ * whose live `/swagger.v1.json` does not yet expose `/actions/runs/{run_id}/jobs`
+ * or `/actions/jobs/{job_id}/logs`, while `OAuth2.Verify` rejects PAT auth on
+ * web log download routes). If the server answers 404, throws a clear
+ * `ForgejoHttpError` noting the Forgejo 16+ requirement.
+ *
+ * Security invariants:
+ * - Never includes the PAT, raw response body, or log text in thrown errors.
+ * - Streams plaintext logs through `readBoundedTailText` with `redirect: 'error'`.
+ */
+export async function fetchForgejoFailureLogs(
+  normalizedBaseUrl: string,
+  token: string,
+  owner: string,
+  repo: string,
+  opts: ForgejoRequestOptions & {
+    runId?: string | null;
+    buildNumber?: number | null;
+    sha?: string | null;
+  } = {},
+): Promise<ForgejoFailureLogResult> {
+  const base = normalizedBaseUrl.replace(/\/+$/, '');
+  const encOwner = encodeURIComponent(owner);
+  const encRepo = encodeURIComponent(repo);
+
+  let resolvedRunId: string | null =
+    typeof opts.runId === 'string' && /^\d+$/.test(opts.runId.trim()) ? opts.runId.trim() : null;
+
+  // Backwards-compatibility fallback for persisted watches recorded before
+  // `externalRunId` was stored: look up the numeric run `id` by `head_sha`.
+  if (resolvedRunId === null && opts.sha && HEX_40_RE.test(opts.sha.trim())) {
+    const runsUrl =
+      `${base}/api/v1/repos/${encOwner}/${encRepo}/actions/runs` +
+      `?head_sha=${encodeURIComponent(opts.sha.trim().toLowerCase())}&limit=10`;
+    const runsRaw = await fetchForgejoJson(runsUrl, token, opts);
+    const list =
+      typeof runsRaw === 'object' &&
+      runsRaw !== null &&
+      Array.isArray((runsRaw as Record<string, unknown>).workflow_runs)
+        ? ((runsRaw as Record<string, unknown>).workflow_runs as unknown[])
+        : [];
+    let fallbackId: number | null = null;
+    for (const item of list) {
+      if (typeof item !== 'object' || item === null) continue;
+      const obj = item as Record<string, unknown>;
+      const id = parsePositiveInt(obj.id);
+      if (id === null) continue;
+      const idx = parsePositiveInt(obj.index_in_repo) ?? parsePositiveInt(obj.run_number);
+      if (opts.buildNumber !== null && opts.buildNumber !== undefined && idx === opts.buildNumber) {
+        resolvedRunId = String(id);
+        break;
+      }
+      if (
+        fallbackId === null &&
+        typeof obj.status === 'string' &&
+        mapForgejoRunState(obj.status) === 'failed'
+      ) {
+        fallbackId = id;
+      }
+    }
+    if (resolvedRunId === null && fallbackId !== null) {
+      resolvedRunId = String(fallbackId);
+    }
+  }
+
+  if (resolvedRunId === null) {
+    throw new ForgejoHttpError(
+      'Could not resolve the Forgejo Actions run ID for this failed build.',
+      404,
+      false,
+    );
+  }
+
+  const jobsUrl = `${base}/api/v1/repos/${encOwner}/${encRepo}/actions/runs/${encodeURIComponent(resolvedRunId)}/jobs`;
+  let jobsRaw: unknown;
+  try {
+    jobsRaw = await fetchForgejoJson(jobsUrl, token, opts);
+  } catch (err) {
+    if (err instanceof ForgejoHttpError && err.status === 404) {
+      throw new ForgejoHttpError(FORGEJO_LOGS_404_MESSAGE, 404, false);
+    }
+    throw err;
+  }
+
+  const allJobs = parseForgejoJobList(jobsRaw);
+  const targets = selectFailingForgejoJobs(allJobs);
+  if (targets.length === 0) {
+    throw new ForgejoHttpError('No jobs were found for this Forgejo Actions run.', 404, false);
+  }
+
+  const sections: string[] = [];
+  const jobLabels: string[] = [];
+  let upstreamTruncated = false;
+
+  for (const job of targets) {
+    const logUrl = `${base}/api/v1/repos/${encOwner}/${encRepo}/actions/jobs/${encodeURIComponent(String(job.id))}/logs`;
+    const downloaded = await fetchForgejoPlainTextTail(logUrl, token, opts);
+    if (downloaded.truncated) upstreamTruncated = true;
+    jobLabels.push(job.label);
+    if (targets.length === 1) {
+      sections.push(downloaded.text);
+    } else {
+      sections.push(`=== Job: ${job.label} ===\n${downloaded.text || '(no log output returned)'}`);
+    }
+  }
+
+  return {
+    jobs: jobLabels,
+    text: sections.join('\n\n'),
+    upstreamTruncated,
+  };
 }

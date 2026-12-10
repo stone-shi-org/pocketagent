@@ -2,12 +2,14 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   CreateCiConnectionRequest,
   MarkAgentBuildsSeenRequest,
+  SendCiFailureRequest,
   UpdateCiConnectionRequest,
   type AgentBuildsListResponse,
   type CiConnectionListResponse,
   type MarkAgentBuildsSeenResponse,
 } from '@pocketagent/protocol';
 import { CiConnectionError } from '../ci/connections-store.js';
+import { CiFailureSendError } from '../ci/failure-logs.js';
 import { auditConfigChange } from './shared.js';
 
 /**
@@ -167,4 +169,53 @@ export const ciRoutes: FastifyPluginAsync = async (app) => {
     const body: MarkAgentBuildsSeenResponse = { ok: true, marked };
     return reply.header('cache-control', 'no-store').send(body);
   });
+
+  /**
+   * PA-262: Human-triggered "Send failure to agent".
+   *
+   * Strictly browser cookie session or bound Hub credential (`pah_`) only;
+   * `pam_` / `pan_` / `phm_` / `pax_` bearers and in-process MCP principals
+   * are refused. Never logs CI log text or the formatted prompt.
+   */
+  app.post<{ Params: { id: string } }>(
+    '/api/ci/agent-builds/:id/send-failure',
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply)) return reply;
+      const parsed = SendCiFailureRequest.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid send-failure request.',
+          },
+        });
+      }
+      try {
+        const result = await ci.sendFailureToAgent(request.params.id, {
+          ...(parsed.data.buildKey ? { buildKey: parsed.data.buildKey } : {}),
+        });
+        // Metadata only — NEVER log fetched log text or prompt content.
+        auditConfigChange(request, 'ci failure sent to agent', {
+          watchId: result.watchId,
+          buildKey: result.buildKey,
+          chatKind: result.chatKind,
+          ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+          ...(result.chatId ? { chatId: result.chatId } : {}),
+          delivery: result.delivery,
+          resumed: result.resumed,
+          truncated: result.truncated,
+          lineCount: result.lineCount,
+          byteCount: result.byteCount,
+        });
+        return reply.header('cache-control', 'no-store').send(result);
+      } catch (err) {
+        if (err instanceof CiFailureSendError) {
+          return reply.code(err.statusCode).send({
+            error: { code: err.code, message: err.message },
+          });
+        }
+        return mapConnectionError(reply, err);
+      }
+    },
+  );
 };

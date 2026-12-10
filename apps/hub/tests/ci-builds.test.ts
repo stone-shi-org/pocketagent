@@ -664,5 +664,34 @@ describe('PA-261: Hub CI agent-builds probing, aggregation, deduplication, and s
     const seenBody = MarkHubAgentBuildsSeenResponse.parse(await seenRes.json());
     expect(seenBody.marked).toBe(1);
     expect(backend.context.ci.tracker.list().unseenFailedCount).toBe(0);
+
+    // PA-262: Host-scoped `POST /h/<hostId>/api/ci/agent-builds/:id/send-failure`
+    // is refused for `phm_` Hub MCP tokens (401), and routed with `pah_` for a
+    // Hub browser cookie session (never hitting `/mcp`).
+    const phm = hub.context.mcpTokens.mint('Hub MCP');
+    const phmSend = await fetch(`${hub.baseUrl}/h/dev01/api/ci/agent-builds/${watch!.id}/send-failure`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${phm.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(phmSend.status).toBe(401);
+
+    // Browser cookie session reaches the backend via `pah_` (backend answers 404
+    // for missing planner chat `pchat-real-1`, proving the Hub proxied through
+    // with valid `pah_` authentication rather than 401/403).
+    const cookieSend = await fetch(`${hub.baseUrl}/h/dev01/api/ci/agent-builds/${watch!.id}/send-failure`, {
+      method: 'POST',
+      headers: {
+        cookie: hub.cookie,
+        origin: hub.baseUrl,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(cookieSend.status).toBe(404);
+    expect((await cookieSend.json()).error.code).toBe('not_found');
   });
 });

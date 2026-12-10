@@ -1,4 +1,5 @@
 import type { CiBuildRun, CiBuildState } from '@pocketagent/protocol';
+import { MAX_CI_LOG_LINES, readBoundedTailText } from './failure-logs.js';
 
 /**
  * PA-259: Atlassian Bamboo REST client & pure response mapper.
@@ -39,6 +40,12 @@ export interface BambooTestOutcome {
   ok: boolean;
   message: string;
   serverVersion: string | null;
+}
+
+export interface BambooFailureLogResult {
+  jobs: string[];
+  text: string;
+  upstreamTruncated: boolean;
 }
 
 export class BambooHttpError extends Error {
@@ -384,4 +391,252 @@ export async function fetchBambooByCheckoutChangeset(
     }
     throw err;
   }
+}
+
+const MAX_BAMBOO_FAILED_JOBS = 5;
+
+interface BambooJobDescriptor {
+  key: string;
+  label: string;
+}
+
+function extractFailedBambooJobs(raw: unknown): BambooJobDescriptor[] {
+  if (typeof raw !== 'object' || raw === null) return [];
+  const stagesObj = (raw as Record<string, unknown>).stages;
+  if (typeof stagesObj !== 'object' || stagesObj === null) return [];
+  const stages = (stagesObj as Record<string, unknown>).stage;
+  if (!Array.isArray(stages)) return [];
+
+  const failed: BambooJobDescriptor[] = [];
+  const seen = new Set<string>();
+
+  for (const stage of stages) {
+    if (typeof stage !== 'object' || stage === null) continue;
+    const resultsObj = (stage as Record<string, unknown>).results;
+    if (typeof resultsObj !== 'object' || resultsObj === null) continue;
+    const jobs = (resultsObj as Record<string, unknown>).result;
+    if (!Array.isArray(jobs)) continue;
+
+    for (const job of jobs) {
+      if (typeof job !== 'object' || job === null) continue;
+      const obj = job as Record<string, unknown>;
+      const buildState =
+        typeof obj.buildState === 'string'
+          ? obj.buildState
+          : typeof obj.state === 'string'
+            ? obj.state
+            : '';
+      if (buildState !== 'Failed') continue;
+
+      const key =
+        typeof obj.buildResultKey === 'string' && obj.buildResultKey.trim()
+          ? obj.buildResultKey.trim()
+          : typeof obj.key === 'string' && obj.key.trim()
+            ? obj.key.trim()
+            : null;
+      if (!key || !BUILD_KEY_RE.test(key) || seen.has(key)) continue;
+      seen.add(key);
+
+      const planObj =
+        typeof obj.plan === 'object' && obj.plan !== null ? (obj.plan as Record<string, unknown>) : null;
+      const name =
+        typeof obj.planName === 'string' && obj.planName.trim()
+          ? obj.planName.trim()
+          : typeof planObj?.shortName === 'string' && planObj.shortName.trim()
+            ? planObj.shortName.trim()
+            : null;
+      failed.push({ key, label: name ? `${key} (${name})` : key });
+      if (failed.length >= MAX_BAMBOO_FAILED_JOBS) return failed;
+    }
+  }
+
+  return failed;
+}
+
+function extractBambooLogLines(raw: unknown): {
+  lines: string[];
+  truncated: boolean;
+  logFileUrls: string[];
+} {
+  if (typeof raw !== 'object' || raw === null) {
+    return { lines: [], truncated: false, logFileUrls: [] };
+  }
+  const obj = raw as Record<string, unknown>;
+  const logEntriesObj = obj.logEntries;
+  const lines: string[] = [];
+  let truncated = false;
+
+  if (typeof logEntriesObj === 'object' && logEntriesObj !== null) {
+    const rec = logEntriesObj as Record<string, unknown>;
+    const entries = rec.logEntry;
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (typeof entry !== 'object' || entry === null) continue;
+        const e = entry as Record<string, unknown>;
+        // Prefer `unstyledLog` (plain text): verified live on Bamboo 12.1.8
+        // (`PA-PD-JOB1-231`) where `log` HTML-escapes `&` / `>` as `&amp;` / `&gt;`.
+        if (typeof e.unstyledLog === 'string') {
+          lines.push(e.unstyledLog);
+        } else if (typeof e.log === 'string') {
+          lines.push(e.log);
+        }
+      }
+      if (typeof rec.size === 'number' && Number.isFinite(rec.size) && rec.size > lines.length) {
+        truncated = true;
+      }
+    }
+  }
+
+  const logFileUrls: string[] = [];
+  if (Array.isArray(obj.logFiles)) {
+    for (const item of obj.logFiles) {
+      if (typeof item === 'string' && item.trim()) {
+        logFileUrls.push(item.trim());
+      }
+    }
+  }
+
+  return { lines, truncated, logFileUrls };
+}
+
+function isSameOriginUrl(candidate: string, baseUrl: string): string | null {
+  try {
+    const a = new URL(candidate);
+    const b = new URL(baseUrl);
+    if ((a.protocol !== 'http:' && a.protocol !== 'https:') || a.username || a.password) {
+      return null;
+    }
+    if (a.origin.toLowerCase() !== b.origin.toLowerCase()) return null;
+    return a.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBambooPlainTextTail(
+  url: string,
+  token: string,
+  opts: BambooRequestOptions = {},
+): Promise<{ text: string; truncated: boolean }> {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_BAMBOO_FETCH_TIMEOUT_MS;
+
+  let res: Response;
+  try {
+    res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'text/plain',
+      },
+      redirect: 'error',
+      signal: buildAbortSignal(timeoutMs, opts.signal),
+    });
+  } catch (err) {
+    const aborted =
+      err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    throw new BambooHttpError(
+      aborted ? 'Request to Bamboo timed out.' : 'Could not reach Bamboo server.',
+      0,
+      true,
+    );
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    throw new BambooHttpError(`Bamboo rejected the access token (HTTP ${res.status}).`, res.status, false);
+  }
+  if (!res.ok) {
+    throw new BambooHttpError(`Bamboo returned HTTP ${res.status} while downloading build log.`, res.status, res.status === 429 || res.status >= 500);
+  }
+
+  return readBoundedTailText(res);
+}
+
+/**
+ * PA-262: Fetch the failing job log tail for a failed Bamboo build result.
+ *
+ * Endpoint contract:
+ * 1. `GET /rest/api/latest/result/{buildResultKey}?expand=stages.stage.results.result`
+ *    (verified live against Bamboo 12.1.8 on `PA-PD-231` via Bamboo MCP) to find
+ *    every job whose `buildState === "Failed"`.
+ * 2. For each failed job (or `buildResultKey` directly if no stage jobs are
+ *    expanded): `GET /rest/api/latest/result/{jobKey}?expand=logEntries[-200:]&max-results=200`
+ *    — `stages.stage.results.result`, `expand=logEntries[-N:]`, and `unstyledLog`
+ *    were verified live on Bamboo 12.1.8 (`PA-PD-JOB1-231`), while `&max-results=200`
+ *    follows the official Atlassian Bamboo REST API pagination docs
+ *    (https://developer.atlassian.com/server/bamboo/rest/api-group-api/) to raise
+ *    Bamboo's default 25-entry page limit (unverified live directly with a raw PAT).
+ * 3. If `logEntries` is empty and a same-origin `logFiles[0]` URL is present,
+ *    attempts a bounded same-origin text fetch as fallback.
+ *
+ * Security invariants:
+ * - Never logs or embeds log text or PATs in thrown errors.
+ * - `redirect: 'error'` and strict same-origin validation on any `logFiles` URL.
+ */
+export async function fetchBambooFailureLogs(
+  normalizedBaseUrl: string,
+  token: string,
+  buildResultKey: string,
+  opts: BambooRequestOptions & { maxLines?: number } = {},
+): Promise<BambooFailureLogResult> {
+  const key = buildResultKey.trim();
+  if (!key || !BUILD_KEY_RE.test(key)) {
+    throw new BambooHttpError('Invalid Bamboo build key.', 400, false);
+  }
+
+  const base = normalizedBaseUrl.replace(/\/+$/, '');
+  const maxLines = Math.max(1, opts.maxLines ?? MAX_CI_LOG_LINES);
+
+  const planRaw = await fetchBambooJson(
+    `${base}/rest/api/latest/result/${encodeURIComponent(key)}?expand=stages.stage.results.result`,
+    token,
+    opts,
+  );
+  const failedJobs = extractFailedBambooJobs(planRaw);
+  const targets: BambooJobDescriptor[] =
+    failedJobs.length > 0 ? failedJobs : [{ key, label: key }];
+
+  const perJobLineCap =
+    targets.length > 1 ? Math.max(40, Math.floor(maxLines / targets.length)) : maxLines;
+
+  const sections: string[] = [];
+  const jobLabels: string[] = [];
+  let upstreamTruncated = false;
+
+  for (const job of targets) {
+    const jobUrl =
+      `${base}/rest/api/latest/result/${encodeURIComponent(job.key)}` +
+      `?expand=${encodeURIComponent(`logEntries[-${perJobLineCap}:]`)}&max-results=${perJobLineCap}`;
+    const jobRaw = await fetchBambooJson(jobUrl, token, opts);
+    const extracted = extractBambooLogLines(jobRaw);
+    if (extracted.truncated) upstreamTruncated = true;
+
+    let jobText = extracted.lines.join('\n');
+    if (!jobText.trim() && extracted.logFileUrls.length > 0) {
+      const safeFileUrl = isSameOriginUrl(extracted.logFileUrls[0]!, base);
+      if (safeFileUrl) {
+        try {
+          const downloaded = await fetchBambooPlainTextTail(safeFileUrl, token, opts);
+          jobText = downloaded.text;
+          if (downloaded.truncated) upstreamTruncated = true;
+        } catch {
+          // Best-effort fallback only — `download/*/build_logs/*` may require
+          // browser cookies on some Bamboo instances.
+        }
+      }
+    }
+
+    jobLabels.push(job.label);
+    if (targets.length === 1) {
+      sections.push(jobText);
+    } else {
+      sections.push(`=== Job: ${job.label} ===\n${jobText || '(no log entries returned)'}`);
+    }
+  }
+
+  return {
+    jobs: jobLabels,
+    text: sections.join('\n\n'),
+    upstreamTruncated,
+  };
 }

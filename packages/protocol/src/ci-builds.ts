@@ -100,6 +100,12 @@ export const CiBuildRun = z.object({
   durationMs: z.number().int().nonnegative().nullable(),
   /** Optional 0–100 progress percentage reported by Bamboo single-result polls. */
   progressPct: z.number().int().min(0).max(100).nullable().optional(),
+  /**
+   * Optional provider-native numeric/string run ID when distinct from `buildNumber`
+   * (e.g. Forgejo's global `ActionRun.id` vs per-repo `index_in_repo`, used by
+   * PA-262 to fetch job logs via `/actions/runs/{run_id}/jobs`).
+   */
+  externalRunId: z.string().min(1).nullable().optional(),
 });
 export type CiBuildRun = z.infer<typeof CiBuildRun>;
 
@@ -157,6 +163,48 @@ export const MarkAgentBuildsSeenResponse = z.object({
   marked: z.number().int().nonnegative(),
 });
 export type MarkAgentBuildsSeenResponse = z.infer<typeof MarkAgentBuildsSeenResponse>;
+
+/**
+ * PA-262: Human-triggered request to fetch a failed CI build's log tail and
+ * deliver it as a sanitized, nonce-fenced user prompt to the chat that pushed.
+ *
+ * Strictly human-initiated (cookie session or bound Hub `pah_` credential);
+ * never called automatically, never exposed via `/mcp`, and never carries
+ * raw log text in responses or server logs.
+ */
+export const SendCiFailureRequest = z.object({
+  /** Optional specific failing build key when a push triggered multiple failing builds. */
+  buildKey: z.string().trim().min(1).max(256).optional(),
+});
+export type SendCiFailureRequest = z.infer<typeof SendCiFailureRequest>;
+
+export const SendCiFailureResponse = z.object({
+  ok: z.literal(true),
+  watchId: z.string().min(1),
+  buildKey: z.string().min(1),
+  chatKind: AgentBuildWatchChatKind,
+  /** Target coding session ID (may be newly created if a finished session was resumed). */
+  sessionId: z.string().nullable(),
+  /** Target Pocket Agent chat ID when `chatKind === 'planner'`. */
+  chatId: z.string().nullable(),
+  /** True when a finished coding session was resumed into a new live session. */
+  resumed: z.boolean(),
+  /** `'sent'` when delivered immediately, `'queued'` when parked behind a busy tree or chat. */
+  delivery: z.enum(['sent', 'queued']),
+  /** 1-based queue position when `delivery === 'queued'`. */
+  position: z.number().int().positive().nullable().optional(),
+  /** Queue entry ID when `delivery === 'queued'`. */
+  promptId: z.string().nullable().optional(),
+  /** True when the log tail was truncated to the 200-line / 32 KB cap. */
+  truncated: z.boolean(),
+  /** Number of lines included in the fenced log tail (metadata only — never log text). */
+  lineCount: z.number().int().nonnegative(),
+  /** UTF-8 byte length of the fenced log tail (metadata only). */
+  byteCount: z.number().int().nonnegative(),
+  /** Failing job key(s) or name(s) whose log tails were fetched (sanitized metadata). */
+  jobs: z.array(z.string()),
+});
+export type SendCiFailureResponse = z.infer<typeof SendCiFailureResponse>;
 
 /**
  * PA-261: Cached per-host outcome of probing `GET /api/ci/agent-builds` from

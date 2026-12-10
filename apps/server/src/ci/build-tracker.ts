@@ -257,6 +257,24 @@ export class BuildTracker {
     return { items, unseenFailedCount, unseenCount };
   }
 
+  /** PA-262: Read one persisted watch item by ID (returns `null` if expired or absent). */
+  get(id: string): AgentBuildWatch | null {
+    this.prune();
+    const row = this.readRowById(id);
+    return row ? this.rowToDto(row) : null;
+  }
+
+  /**
+   * PA-262: Update a watch's `session_id` after resuming a finished coding
+   * session so follow-up clicks and deep links land on the live resumed session.
+   */
+  updateSessionId(watchId: string, sessionId: string): void {
+    const now = this.now();
+    this.opts.db
+      .prepare('UPDATE ci_watches SET session_id = ?, updated_at = ? WHERE id = ?')
+      .run(sessionId, now, watchId);
+  }
+
   /**
    * Mark finished watches as seen server-side (PA-165 pattern), so viewing the
    * Live Panel on one device clears unseen markers on all devices.

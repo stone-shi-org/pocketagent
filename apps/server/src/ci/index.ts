@@ -1,22 +1,43 @@
 import type { FastifyBaseLogger } from 'fastify';
-import type { TestCiConnectionResponse } from '@pocketagent/protocol';
+import {
+  FORGEJO_REPO_RE,
+  clampTitle,
+  type AgentBuildWatch,
+  type AgentEvent,
+  type CiBuildRun,
+  type SendCiFailureResponse,
+  type TestCiConnectionResponse,
+} from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 import type { DocWorkspaceService } from '../doc-workspaces/index.js';
-import type { PlannerChatService } from '../planner/chats.js';
+import { PlannerChatError, type PlannerChatService } from '../planner/chats.js';
 import type { PushService } from '../push/index.js';
-import type { SessionManager } from '../sessions/manager.js';
-import type { WorkspaceRegistry } from '../workspaces/index.js';
-import { testBambooConnection } from './bamboo.js';
+import { SessionError, type SessionManager, type StructuredLikeSession } from '../sessions/manager.js';
+import type { PromptQueueService } from '../sessions/prompt-queue.js';
+import { WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
+import { BambooHttpError, fetchBambooFailureLogs, testBambooConnection } from './bamboo.js';
 import { BuildTracker } from './build-tracker.js';
-import { CiConnectionStore } from './connections-store.js';
-import { testForgejoConnection } from './forgejo.js';
+import { CiConnectionError, CiConnectionStore } from './connections-store.js';
+import { CiFailureSendError, formatCiFailurePrompt } from './failure-logs.js';
+import {
+  ForgejoHttpError,
+  fetchForgejoFailureLogs,
+  matchForgejoConnection,
+  testForgejoConnection,
+} from './forgejo.js';
 import { PushDetector, type AttributionTurnCandidate } from './push-detector.js';
 
 export * from './bamboo.js';
 export * from './build-tracker.js';
 export * from './connections-store.js';
+export * from './failure-logs.js';
 export * from './forgejo.js';
 export * from './push-detector.js';
+
+export interface ResumingSessionLookup {
+  sessionId: string;
+  cwd: string;
+}
 
 export interface CiBuildWatchServiceOptions {
   db: Db;
@@ -24,8 +45,12 @@ export interface CiBuildWatchServiceOptions {
   workspaces: WorkspaceRegistry;
   docWorkspaces: DocWorkspaceService;
   sessions: SessionManager;
+  promptQueue: PromptQueueService;
   plannerChats: PlannerChatService;
   push: PushService;
+  /** PA-262: boot-gate lookup so sending to a resuming session queues visibly. */
+  resumingSessionFor?: (sessionId: string) => ResumingSessionLookup | null;
+  resumingSessionForConversation?: (conversationId: string) => ResumingSessionLookup | null;
   /** Optional `fetch` override for tests. */
   fetchImpl?: typeof fetch;
   /** Enable background 15 s reflog scanner & 10 s CI poller (default true). */
@@ -43,8 +68,10 @@ export class CiBuildWatchService {
   readonly pushDetector: PushDetector;
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly enableBackgroundPolling: boolean;
+  private readonly opts: CiBuildWatchServiceOptions;
 
   constructor(opts: CiBuildWatchServiceOptions) {
+    this.opts = opts;
     this.fetchImpl = opts.fetchImpl;
     this.enableBackgroundPolling = opts.enableBackgroundPolling ?? true;
 
@@ -129,4 +156,526 @@ export class CiBuildWatchService {
       testedAt,
     };
   }
+
+  /**
+   * PA-262: Human-initiated "Send failure to agent".
+   *
+   * Fetches the failing job's log tail from Bamboo or Forgejo, sanitizes with
+   * `sanitizeUntrustedText`, caps to ~200 lines / 32 KB, wraps inside a fresh
+   * per-delivery `<<<CI …>>>` nonce fence, and delivers it as the person's own
+   * message into the pushing coding session (via `PromptQueueService.submit`,
+   * resuming finished sessions the same way existing "continue" paths do) or
+   * Pocket Agent chat (via `sendMessage` when idle, or `queuePrompt` when busy).
+   *
+   * Security invariants:
+   * - Never called automatically, never exposed to MCP or unattended triggers.
+   * - Never logs the fetched log text or formatted prompt.
+   */
+  async sendFailureToAgent(
+    watchId: string,
+    opts: { buildKey?: string } = {},
+  ): Promise<SendCiFailureResponse> {
+    const watch = this.tracker.get(watchId);
+    if (!watch) {
+      throw new CiFailureSendError('No such CI build watch.', 'not_found', 404);
+    }
+
+    const targetBuild = selectFailedBuild(watch, opts.buildKey);
+
+    // Pre-validate that the destination chat/session still exists and is usable
+    // before spending a CI API call to download logs.
+    await this.precheckDestination(watch);
+
+    const conn = this.requireConnection(targetBuild.connectionId);
+    const token = this.connections.decryptToken(conn.id);
+    if (token === null) {
+      throw new CiFailureSendError(
+        'This CI server token could not be decrypted. Re-enter it in Settings → CI servers.',
+        'token_undecryptable',
+        409,
+      );
+    }
+
+    const fetched = await this.fetchFailedBuildLogs(watch, targetBuild, conn, token);
+
+    const formatted = formatCiFailurePrompt({
+      buildKey: targetBuild.buildKey,
+      branch: watch.branch,
+      sha: watch.sha,
+      repoName: watch.repoName,
+      ciUrl: targetBuild.ciUrl ?? watch.primaryCiUrl,
+      jobs: fetched.jobs,
+      rawLogText: fetched.text,
+      upstreamTruncated: fetched.upstreamTruncated,
+    });
+
+    if (watch.chatKind === 'planner') {
+      return this.deliverToPlannerChat(watch, targetBuild, formatted);
+    }
+    return this.deliverToCodingSession(watch, targetBuild, formatted);
+  }
+
+  private requireConnection(connectionId: string) {
+    try {
+      return this.connections.get(connectionId);
+    } catch (err) {
+      if (err instanceof CiConnectionError && err.code === 'not_found') {
+        throw new CiFailureSendError(
+          'The CI server connection for this build no longer exists.',
+          'not_found',
+          404,
+        );
+      }
+      throw err;
+    }
+  }
+
+  private async precheckDestination(watch: AgentBuildWatch): Promise<void> {
+    if (watch.chatKind === 'planner') {
+      if (!watch.chatId || !this.opts.plannerChats.get(watch.chatId)) {
+        throw new CiFailureSendError(
+          'The Pocket Agent chat that pushed this commit no longer exists.',
+          'not_found',
+          404,
+        );
+      }
+      if (this.opts.plannerChats.isLiveActive(watch.chatId)) {
+        throw new CiFailureSendError(
+          'Gemini Live is active in this chat; pause it before sending CI failure logs.',
+          'busy',
+          409,
+        );
+      }
+      return;
+    }
+
+    // Coding session precheck
+    if (this.findResumingSession(watch) !== null) return;
+
+    const live = this.findLiveStructuredSession(watch);
+    if (live !== null) return;
+
+    if (watch.sessionId) {
+      const direct = this.opts.sessions.get(watch.sessionId);
+      if (direct && direct.isAlive() && direct.transport !== 'structured') {
+        throw new CiFailureSendError(
+          'CI failure logs can only be sent to structured coding sessions.',
+          'unsupported_transport',
+          400,
+        );
+      }
+    }
+
+    const persisted = watch.sessionId ? this.opts.sessions.find(watch.sessionId) : undefined;
+    const resumeId = persisted?.agentSessionId ?? watch.conversationId;
+    if (!resumeId) {
+      throw new CiFailureSendError(
+        'This finished coding session cannot be resumed because it has no saved conversation ID.',
+        'not_resumable',
+        409,
+      );
+    }
+
+    const rawCwd = persisted?.cwd ?? watch.repoPath;
+    try {
+      await this.opts.workspaces.resolveWorkspacePath(rawCwd);
+    } catch (err) {
+      if (err instanceof WorkspaceError) {
+        const status = err.code === 'forbidden' ? 403 : err.code === 'not_found' ? 404 : 400;
+        throw new CiFailureSendError(err.message, err.code, status);
+      }
+      throw err;
+    }
+  }
+
+  private async fetchFailedBuildLogs(
+    watch: AgentBuildWatch,
+    build: CiBuildRun,
+    conn: ReturnType<CiConnectionStore['get']>,
+    token: string,
+  ): Promise<{ jobs: string[]; text: string; upstreamTruncated: boolean }> {
+    const reqOpts = this.fetchImpl ? { fetchImpl: this.fetchImpl } : {};
+    try {
+      if (build.kind === 'forgejo') {
+        const slug = resolveForgejoOwnerRepo(watch, build, conn);
+        if (!slug) {
+          throw new CiFailureSendError(
+            'Could not determine the Forgejo owner/repository for this build.',
+            'ci_logs_unavailable',
+            400,
+          );
+        }
+        return await fetchForgejoFailureLogs(conn.baseUrl, token, slug.owner, slug.repo, {
+          ...reqOpts,
+          runId: build.externalRunId ?? null,
+          buildNumber: build.buildNumber,
+          sha: watch.sha,
+        });
+      }
+      return await fetchBambooFailureLogs(conn.baseUrl, token, build.buildKey, reqOpts);
+    } catch (err) {
+      if (err instanceof CiFailureSendError) throw err;
+      if (err instanceof BambooHttpError || err instanceof ForgejoHttpError) {
+        if (err.status === 401 || err.status === 403) {
+          throw new CiFailureSendError(err.message, 'ci_auth_error', 502);
+        }
+        if (err.status === 404) {
+          throw new CiFailureSendError(err.message, 'ci_logs_unavailable', 404);
+        }
+        if (err.status === 400) {
+          throw new CiFailureSendError(err.message, 'bad_request', 400);
+        }
+        throw new CiFailureSendError(err.message, 'ci_unreachable', 502);
+      }
+      throw err;
+    }
+  }
+
+  private async deliverToPlannerChat(
+    watch: AgentBuildWatch,
+    build: CiBuildRun,
+    formatted: ReturnType<typeof formatCiFailurePrompt>,
+  ): Promise<SendCiFailureResponse> {
+    const chatId = watch.chatId;
+    if (!chatId || !this.opts.plannerChats.get(chatId)) {
+      throw new CiFailureSendError(
+        'The Pocket Agent chat that pushed this commit no longer exists.',
+        'not_found',
+        404,
+      );
+    }
+
+    const queueIntoPlanner = (): SendCiFailureResponse => {
+      try {
+        const queued = this.opts.plannerChats.queuePrompt(chatId, formatted.prompt);
+        const position = Math.max(1, this.opts.plannerChats.queuedPrompts(chatId).length);
+        this.tracker.markSeen([watch.id]);
+        return {
+          ok: true,
+          watchId: watch.id,
+          buildKey: build.buildKey,
+          chatKind: 'planner',
+          sessionId: null,
+          chatId,
+          resumed: false,
+          delivery: 'queued',
+          position,
+          promptId: queued.id,
+          truncated: formatted.truncated,
+          lineCount: formatted.lineCount,
+          byteCount: formatted.byteCount,
+          jobs: formatted.jobs,
+        };
+      } catch (err) {
+        if (err instanceof PlannerChatError) {
+          const status =
+            err.code === 'not_found'
+              ? 404
+              : err.code === 'busy' || err.code === 'not_configured'
+                ? 409
+                : 400;
+          throw new CiFailureSendError(err.message, err.code, status);
+        }
+        throw err;
+      }
+    };
+
+    if (this.opts.plannerChats.isBusy(chatId)) {
+      return queueIntoPlanner();
+    }
+
+    const gen = this.opts.plannerChats.sendMessage(chatId, formatted.prompt, {
+      origin: 'human',
+    });
+    let first: IteratorResult<AgentEvent>;
+    try {
+      first = await gen.next();
+    } catch (err) {
+      if (err instanceof PlannerChatError) {
+        if (err.code === 'busy') {
+          return queueIntoPlanner();
+        }
+        const status =
+          err.code === 'not_found' ? 404 : err.code === 'not_configured' ? 409 : 400;
+        throw new CiFailureSendError(err.message, err.code, status);
+      }
+      throw err;
+    }
+
+    // `user_prompt` has already been emitted & persisted by the first yield.
+    // Drain the rest of the turn asynchronously so observers receive live events.
+    if (!first.done) {
+      void (async () => {
+        try {
+          for await (const _ev of gen) {
+            // drained — observers receive events via PlannerChatService.emit
+          }
+        } catch (err) {
+          // Never log the prompt or CI log text; log structured error code/name only.
+          this.opts.logger.warn(
+            {
+              watchId: watch.id,
+              chatId,
+              errorType: err instanceof Error ? err.name : 'unknown',
+            },
+            'background planner turn ended with error after CI failure prompt',
+          );
+        }
+      })();
+    }
+
+    this.tracker.markSeen([watch.id]);
+    return {
+      ok: true,
+      watchId: watch.id,
+      buildKey: build.buildKey,
+      chatKind: 'planner',
+      sessionId: null,
+      chatId,
+      resumed: false,
+      delivery: 'sent',
+      position: null,
+      promptId: null,
+      truncated: formatted.truncated,
+      lineCount: formatted.lineCount,
+      byteCount: formatted.byteCount,
+      jobs: formatted.jobs,
+    };
+  }
+
+  private findResumingSession(watch: AgentBuildWatch): ResumingSessionLookup | null {
+    if (watch.sessionId) {
+      const bySession = this.opts.resumingSessionFor?.(watch.sessionId);
+      if (bySession) return bySession;
+    }
+    if (watch.conversationId) {
+      const byConv = this.opts.resumingSessionForConversation?.(watch.conversationId);
+      if (byConv) return byConv;
+    }
+    return null;
+  }
+
+  private findLiveStructuredSession(watch: AgentBuildWatch): StructuredLikeSession | null {
+    if (watch.sessionId) {
+      const direct = this.opts.sessions.get(watch.sessionId);
+      if (direct && direct.isAlive() && direct.transport === 'structured') {
+        return direct;
+      }
+    }
+    if (watch.conversationId) {
+      const holder = this.opts.sessions.findLiveConversationHolder(watch.conversationId);
+      if (holder && holder.isAlive()) {
+        return holder;
+      }
+    }
+    return null;
+  }
+
+  private async deliverToCodingSession(
+    watch: AgentBuildWatch,
+    build: CiBuildRun,
+    formatted: ReturnType<typeof formatCiFailurePrompt>,
+  ): Promise<SendCiFailureResponse> {
+    // 1. If the session is currently in the boot resume gate, park visibly behind it.
+    const resuming = this.findResumingSession(watch);
+    if (resuming) {
+      const parked = this.opts.promptQueue.submitForResumingSession(
+        resuming.sessionId,
+        resuming.cwd,
+        formatted.prompt,
+        { turnContext: { origin: 'human' } },
+      );
+      if (!parked.queued) {
+        throw new CiFailureSendError(
+          'The prompt queue is full for this resuming session.',
+          'queue_full',
+          409,
+        );
+      }
+      this.tracker.markSeen([watch.id]);
+      return {
+        ok: true,
+        watchId: watch.id,
+        buildKey: build.buildKey,
+        chatKind: 'session',
+        sessionId: resuming.sessionId,
+        chatId: null,
+        resumed: false,
+        delivery: 'queued',
+        position: parked.position,
+        promptId: parked.promptId,
+        truncated: formatted.truncated,
+        lineCount: formatted.lineCount,
+        byteCount: formatted.byteCount,
+        jobs: formatted.jobs,
+      };
+    }
+
+    // 2. Use the live structured session if still running, or resume the finished
+    //    conversation the exact same way existing "continue" paths do.
+    let targetLive = this.findLiveStructuredSession(watch);
+    let resumed = false;
+
+    if (!targetLive) {
+      const persisted = watch.sessionId ? this.opts.sessions.find(watch.sessionId) : undefined;
+      const resumeAgentSessionId = persisted?.agentSessionId ?? watch.conversationId;
+      if (!resumeAgentSessionId) {
+        throw new CiFailureSendError(
+          'This finished coding session cannot be resumed because it has no saved conversation ID.',
+          'not_resumable',
+          409,
+        );
+      }
+
+      let resolvedCwd: string;
+      try {
+        resolvedCwd = await this.opts.workspaces.resolveWorkspacePath(
+          persisted?.cwd ?? watch.repoPath,
+        );
+      } catch (err) {
+        if (err instanceof WorkspaceError) {
+          const status = err.code === 'forbidden' ? 403 : err.code === 'not_found' ? 404 : 400;
+          throw new CiFailureSendError(err.message, err.code, status);
+        }
+        throw err;
+      }
+
+      const agent = persisted?.agent ?? 'claude';
+      const titleSource = persisted?.title ?? watch.chatTitle;
+      const title = titleSource ? clampTitle(titleSource) : undefined;
+
+      try {
+        const created = await this.opts.sessions.create({
+          agent,
+          cwd: resolvedCwd,
+          cols: 80,
+          rows: 24,
+          ...(title ? { title } : {}),
+          transport: 'structured',
+          resumeAgentSessionId,
+          forkSession: false,
+          skipPermissions: persisted?.skipPermissionsEnabled ?? false,
+        });
+        if (created.transport !== 'structured') {
+          throw new CiFailureSendError(
+            'Resumed session is not a structured coding session.',
+            'unsupported_transport',
+            400,
+          );
+        }
+        targetLive = created;
+        resumed = true;
+        this.tracker.updateSessionId(watch.id, created.id);
+      } catch (err) {
+        if (err instanceof SessionError) {
+          throw new CiFailureSendError(err.message, err.code, err.statusCode);
+        }
+        throw err;
+      }
+    }
+
+    // 3. Submit via `PromptQueueService.submit` so a busy working tree queues
+    //    visibly rather than forcing a concurrent turn.
+    const outcome = this.opts.promptQueue.submit(targetLive, formatted.prompt, {
+      turnContext: { origin: 'human' },
+    });
+
+    if (outcome.queued) {
+      this.tracker.markSeen([watch.id]);
+      return {
+        ok: true,
+        watchId: watch.id,
+        buildKey: build.buildKey,
+        chatKind: 'session',
+        sessionId: targetLive.id,
+        chatId: null,
+        resumed,
+        delivery: 'queued',
+        position: outcome.position,
+        promptId: outcome.promptId,
+        truncated: formatted.truncated,
+        lineCount: formatted.lineCount,
+        byteCount: formatted.byteCount,
+        jobs: formatted.jobs,
+      };
+    }
+
+    if (!outcome.sent) {
+      throw new CiFailureSendError(
+        outcome.full
+          ? 'The prompt queue is full for this session.'
+          : 'The target coding session ended before the prompt could be sent.',
+        outcome.full ? 'queue_full' : 'session_ended',
+        409,
+      );
+    }
+
+    this.tracker.markSeen([watch.id]);
+    return {
+      ok: true,
+      watchId: watch.id,
+      buildKey: build.buildKey,
+      chatKind: 'session',
+      sessionId: targetLive.id,
+      chatId: null,
+      resumed,
+      delivery: 'sent',
+      position: null,
+      promptId: null,
+      truncated: formatted.truncated,
+      lineCount: formatted.lineCount,
+      byteCount: formatted.byteCount,
+      jobs: formatted.jobs,
+    };
+  }
+}
+
+function selectFailedBuild(watch: AgentBuildWatch, requestedBuildKey?: string): CiBuildRun {
+  if (requestedBuildKey) {
+    const exact = watch.builds.find((b) => b.buildKey === requestedBuildKey);
+    if (!exact) {
+      throw new CiFailureSendError(
+        'The requested CI build was not found on this watch item.',
+        'not_found',
+        404,
+      );
+    }
+    if (exact.state !== 'failed') {
+      throw new CiFailureSendError(
+        'Only failed CI builds can be sent to the agent.',
+        'build_not_failed',
+        409,
+      );
+    }
+    return exact;
+  }
+
+  const failed = watch.builds.find((b) => b.state === 'failed');
+  if (watch.state !== 'failed' || !failed) {
+    throw new CiFailureSendError(
+      'Only failed CI builds can be sent to the agent.',
+      'build_not_failed',
+      409,
+    );
+  }
+  return failed;
+}
+
+function resolveForgejoOwnerRepo(
+  watch: AgentBuildWatch,
+  build: CiBuildRun,
+  conn: Pick<ReturnType<CiConnectionStore['get']>, 'baseUrl' | 'sshHost'>,
+): { owner: string; repo: string } | null {
+  const fromRemote = matchForgejoConnection(watch.remoteUrl, conn);
+  if (fromRemote) return { owner: fromRemote.owner, repo: fromRemote.repo };
+
+  // Fallback to `planKey` (`owner/repo:workflow.yml`) if the remote URL changed.
+  const repoPart = build.planKey.split(':')[0]?.trim() ?? '';
+  if (FORGEJO_REPO_RE.test(repoPart)) {
+    const slash = repoPart.indexOf('/');
+    if (slash > 0) {
+      return { owner: repoPart.slice(0, slash), repo: repoPart.slice(slash + 1) };
+    }
+  }
+  return null;
 }

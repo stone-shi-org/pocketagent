@@ -1259,8 +1259,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     workspaces,
     docWorkspaces,
     sessions,
+    promptQueue,
     plannerChats,
     push,
+    resumingSessionFor: (id) => {
+      const info = durableTurns.resumingSessionFor(id);
+      return info ? { sessionId: id, cwd: info.cwd } : null;
+    },
+    resumingSessionForConversation: (convId) => {
+      const ref = durableTurns.resumingSessionForConversation(convId);
+      if (!ref) return null;
+      const info = durableTurns.resumingSessionFor(ref.sessionId);
+      return info ? { sessionId: ref.sessionId, cwd: info.cwd } : null;
+    },
     ...(options.ciFetch ? { fetchImpl: options.ciFetch } : {}),
     enableBackgroundPolling: options.enableCiWatch ?? true,
     logger: app.log,
