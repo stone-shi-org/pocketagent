@@ -1181,6 +1181,61 @@ CREATE TABLE IF NOT EXISTS starred_notes (
 );
 `;
 
+/**
+ * PA-259: CI server connections (Bamboo + Forgejo schema; Bamboo client in PA-259,
+ * Forgejo client in PA-260). Tokens are stored strictly as AES-256-GCM
+ * `secret-box` ciphertext; never revealed over HTTP or written to logs.
+ */
+export const CI_CONNECTIONS_DDL = `
+CREATE TABLE IF NOT EXISTS ci_connections (
+  id                TEXT PRIMARY KEY,
+  kind              TEXT NOT NULL CHECK (kind IN ('bamboo', 'forgejo')),
+  label             TEXT NOT NULL,
+  base_url          TEXT NOT NULL,
+  ssh_host          TEXT,
+  secret_ciphertext TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  last_tested_at    INTEGER,
+  last_error        TEXT
+);
+`;
+
+/**
+ * PA-259: Persisted agent-push build watches (survives server restarts,
+ * 24 h retention). Stores IDs, keys, states, timing, and sanitized URLs ONLY —
+ * never commit messages, Bamboo triggerSentence/buildReason, or Forgejo
+ * title/event_payload text.
+ */
+export const CI_WATCHES_DDL = `
+CREATE TABLE IF NOT EXISTS ci_watches (
+  id              TEXT PRIMARY KEY,
+  repo_path       TEXT NOT NULL,
+  repo_name       TEXT NOT NULL,
+  remote          TEXT NOT NULL,
+  remote_url      TEXT,
+  branch          TEXT NOT NULL,
+  sha             TEXT NOT NULL,
+  pushed_at       INTEGER NOT NULL,
+  chat_kind       TEXT NOT NULL CHECK (chat_kind IN ('session', 'planner')),
+  session_id      TEXT,
+  conversation_id TEXT,
+  chat_id         TEXT,
+  chat_title      TEXT NOT NULL,
+  state           TEXT NOT NULL,
+  builds_json     TEXT NOT NULL DEFAULT '[]',
+  started_at      INTEGER,
+  finished_at     INTEGER,
+  seen_at         INTEGER,
+  notified_state  TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ci_watches_pushed_at
+  ON ci_watches (pushed_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ci_watches_dedup
+  ON ci_watches (repo_path, remote, branch, sha);
+`;
+
 const PA199_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
   { column: 'model', ddl: 'ALTER TABLE sessions ADD COLUMN model TEXT' },
   { column: 'effort', ddl: 'ALTER TABLE sessions ADD COLUMN effort TEXT' },
@@ -2574,6 +2629,11 @@ export const MIGRATIONS: readonly string[] = [
   ${AUTOCOMPLETE_METRICS_DDL}
   ${AUTOCOMPLETE_EVENTS_DDL}
   `,
+  // PA-259: agent build watch CI server connections and watched pushes.
+  `
+  ${CI_CONNECTIONS_DDL}
+  ${CI_WATCHES_DDL}
+  `,
 ];
 
 /**
@@ -3465,6 +3525,9 @@ export function openDatabase(databasePath: string): Db {
   // PA-246, same positional-migration hazard: ensure autocomplete metrics tables exist.
   db.exec(AUTOCOMPLETE_METRICS_DDL);
   db.exec(AUTOCOMPLETE_EVENTS_DDL);
+  // PA-259, same positional-migration hazard: ensure CI build watch tables exist.
+  db.exec(CI_CONNECTIONS_DDL);
+  db.exec(CI_WATCHES_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;

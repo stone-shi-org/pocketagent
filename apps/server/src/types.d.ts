@@ -59,6 +59,7 @@ import type { CodeServerSocketRegistry } from './code-server/index.js';
 import type { PromptHistoryStore } from './prompt-history/store.js';
 import type { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 import type { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
+import type { CiBuildWatchService } from './ci/index.js';
 
 export interface PocketContext {
   config: Config;
@@ -184,6 +185,8 @@ export interface PocketContext {
   promptAutocomplete: PromptAutocompleteService;
   /** PA-246: Autocomplete daily metrics counters and bounded event log ring buffer. */
   autocompleteMetrics: AutocompleteMetricsStore;
+  /** PA-259: Agent build watch — encrypted CI server connections, push detector, and Bamboo tracker. */
+  ci: CiBuildWatchService;
 }
 
 declare module 'fastify' {
