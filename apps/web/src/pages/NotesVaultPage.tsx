@@ -71,15 +71,24 @@ import {
   breakoutHostSegment,
   openBreakoutWindow,
   openNoteInFullApp,
+  openRouteInFullApp,
 } from '../notes/breakout.js';
 import {
+  clampBreakoutChatWidth,
   clampBreakoutTreeWidth,
+  DEFAULT_BREAKOUT_CHAT_WIDTH,
   DEFAULT_BREAKOUT_LAYOUT_PREF,
   DEFAULT_BREAKOUT_TREE_WIDTH,
+  isBreakoutChatVisible,
   loadBreakoutLayoutPref,
+  MAX_BREAKOUT_CHAT_WIDTH,
   MAX_BREAKOUT_TREE_WIDTH,
+  MIN_BREAKOUT_CHAT_WIDTH,
   MIN_BREAKOUT_TREE_WIDTH,
   saveBreakoutLayoutPref,
+  setBreakoutChatOpen,
+  shouldPollVaultChatDot,
+  toggleBreakoutChat,
   toggleBreakoutTree,
   toggleBreakoutZen,
   type BreakoutLayoutPref,
@@ -87,6 +96,7 @@ import {
 import {
   loadVaultChatPanelOpen,
   saveVaultChatPanelOpen,
+  type VaultActiveChatRef,
 } from '../notes/chat-panel-pref.js';
 import {
   anchorToTextareaScrollTop,
@@ -258,7 +268,7 @@ interface Props {
   notePath?: string;
   /** PA-165 / PA-191: false while this vault sits in a hidden desktop tab. */
   active?: boolean;
-  /** PA-255: distraction-free breakout window (tree + note tabs + note only, no AI chat or app shell). */
+  /** PA-255 / PA-263: focused breakout window (tree + note tabs + note + collapsible vault AI chat, no app shell). */
   breakout?: boolean;
   onSelectNote: (notePath: string | undefined) => void;
   /** PA-255: in-place fallback when opening the current note in the full app (e.g. phone or closed opener). */
@@ -405,19 +415,24 @@ export function NotesVaultPage({
   const storageHostId = breakout ? (hubHostId ?? endpoint.id) : endpoint.id;
   const hostSegment = breakoutHostSegment(endpoint, hubHostId);
 
-  // PA-255: Breakout layout state (tree width, tree collapsed, Zen toggle) + phone tree sheet
+  // PA-255 / PA-263: Breakout layout & chat state (tree width, tree collapsed, Zen, chat open/width/active) + phone tree sheet
   const [breakoutLayout, setBreakoutLayoutState] = useState<BreakoutLayoutPref>(() =>
     breakout ? loadBreakoutLayoutPref(storageHostId, vaultId) : { ...DEFAULT_BREAKOUT_LAYOUT_PREF },
   );
+  const breakoutLayoutRef = useRef<BreakoutLayoutPref>(breakoutLayout);
+  breakoutLayoutRef.current = breakoutLayout;
   const [phoneTreeSheetOpen, setPhoneTreeSheetOpen] = useState(false);
   const [isResizingBreakoutTree, setIsResizingBreakoutTree] = useState(false);
   const isResizingBreakoutTreeRef = useRef(false);
+  const [isResizingBreakoutChat, setIsResizingBreakoutChat] = useState(false);
+  const isResizingBreakoutChatRef = useRef(false);
   const breakoutTreeRef = useRef<VaultFileTreeHandle | null>(null);
 
   const updateBreakoutLayout = useCallback(
     (updater: (prev: BreakoutLayoutPref) => BreakoutLayoutPref) => {
       setBreakoutLayoutState((prev) => {
         const next = updater(prev);
+        breakoutLayoutRef.current = next;
         if (breakout) {
           saveBreakoutLayoutPref(storageHostId, vaultId, next);
         }
@@ -429,11 +444,14 @@ export function NotesVaultPage({
 
   useEffect(() => {
     if (!breakout) return;
-    setBreakoutLayoutState(loadBreakoutLayoutPref(storageHostId, vaultId));
+    const loaded = loadBreakoutLayoutPref(storageHostId, vaultId);
+    breakoutLayoutRef.current = loaded;
+    setBreakoutLayoutState(loaded);
     setPhoneTreeSheetOpen(false);
   }, [breakout, storageHostId, vaultId]);
 
-  // PA-191 / PA-201: per-vault floating AI chat pill/window state & IDE note context
+  // PA-191 / PA-201 / PA-263: per-vault AI chat state (main app uses `chat-panel-pref`;
+  // breakout persists open/closed, width, and active chat inside `breakoutLayout`).
   const [chatPanelOpen, setChatPanelOpenState] = useState<boolean>(() =>
     breakout ? false : loadVaultChatPanelOpen(endpoint.id, vaultId),
   );
@@ -450,17 +468,57 @@ export function NotesVaultPage({
   const [diffTarget, setDiffTarget] = useState<ChangedFileDiffTarget | null>(null);
   const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
 
+  const isChatPanelVisible = breakout
+    ? isBreakoutChatVisible(breakoutLayout, isDesktop)
+    : chatPanelOpen;
+
   const setChatPanelOpen = useCallback(
     (next: boolean | ((prev: boolean) => boolean)) => {
-      if (breakout) return;
+      if (breakout) {
+        updateBreakoutLayout((prev) => {
+          const desktopNow = isDesktopRef.current;
+          const prevVisible = isBreakoutChatVisible(prev, desktopNow);
+          const resolved = typeof next === 'function' ? next(prevVisible) : next;
+          if (resolved && !desktopNow) {
+            setPhoneTreeSheetOpen(false);
+          }
+          return setBreakoutChatOpen(prev, resolved, desktopNow);
+        });
+        return;
+      }
       setChatPanelOpenState((prev) => {
         const resolved = typeof next === 'function' ? next(prev) : next;
         saveVaultChatPanelOpen(endpoint.id, vaultId, resolved);
         return resolved;
       });
     },
-    [breakout, endpoint.id, vaultId],
+    [breakout, endpoint.id, vaultId, updateBreakoutLayout],
   );
+
+  const handleToggleChatPanel = useCallback(() => {
+    if (breakout) {
+      updateBreakoutLayout((prev) => {
+        const desktopNow = isDesktopRef.current;
+        const next = toggleBreakoutChat(prev, desktopNow);
+        if (next.chatOpen && !desktopNow) {
+          setPhoneTreeSheetOpen(false);
+        }
+        return next;
+      });
+      return;
+    }
+    setChatPanelOpen((v) => !v);
+  }, [breakout, updateBreakoutLayout, setChatPanelOpen]);
+
+  const breakoutActiveChatStore = useMemo(() => {
+    if (!breakout) return undefined;
+    return {
+      load: (): VaultActiveChatRef | null => breakoutLayoutRef.current.activeChat,
+      save: (next: VaultActiveChatRef | null): void => {
+        updateBreakoutLayout((prev) => ({ ...prev, activeChat: next }));
+      },
+    };
+  }, [breakout, storageHostId, vaultId, updateBreakoutLayout]);
 
   useEffect(() => {
     setChatPanelOpenState(breakout ? false : loadVaultChatPanelOpen(endpoint.id, vaultId));
@@ -2143,10 +2201,12 @@ export function NotesVaultPage({
     }
   }, [breakout, endpoint.id, vaultId, notePath, loadBacklinks]);
 
-  // PA-191: Keep the topbar AI Chat status dot updated even while the panel is collapsed.
-  // PA-255: Breakout windows have no AI chat or status dots, so skip chat polling entirely.
+  // PA-191 / PA-263: Keep the topbar AI Chat status dot updated even while the
+  // panel is collapsed (or hidden by Zen mode in a breakout window).
   useEffect(() => {
-    if (breakout || !active || chatPanelOpen || !vault) return;
+    if (!shouldPollVaultChatDot({ active, chatVisible: isChatPanelVisible, hasVault: Boolean(vault) }) || !vault) {
+      return;
+    }
     let cancelled = false;
     const poll = async (): Promise<void> => {
       try {
@@ -2167,7 +2227,7 @@ export function NotesVaultPage({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [api, breakout, active, chatPanelOpen, vault]);
+  }, [api, active, isChatPanelVisible, vault]);
 
   // PA-191: Capture selection in Read mode without losing it when focus moves to the chat panel.
   const captureArticleSelection = useCallback(() => {
@@ -2620,6 +2680,80 @@ export function NotesVaultPage({
     [updateBreakoutLayout],
   );
 
+  // PA-263: Drag & keyboard resizer for the desktop breakout right-hand AI chat panel.
+  const handleBreakoutChatResizerPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>): void => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      isResizingBreakoutChatRef.current = true;
+      setIsResizingBreakoutChat(true);
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const startX = e.clientX;
+      const startWidth = breakoutLayoutRef.current.chatWidth;
+
+      const onMove = (moveEvent: PointerEvent): void => {
+        if (!isResizingBreakoutChatRef.current) return;
+        // Panel is on the right: dragging left increases width.
+        const clamped = clampBreakoutChatWidth(startWidth + (startX - moveEvent.clientX));
+        setBreakoutLayoutState((prev) => {
+          if (prev.chatWidth === clamped) return prev;
+          const next = { ...prev, chatWidth: clamped };
+          breakoutLayoutRef.current = next;
+          return next;
+        });
+      };
+
+      const finish = (endEvent: PointerEvent): void => {
+        if (!isResizingBreakoutChatRef.current) return;
+        isResizingBreakoutChatRef.current = false;
+        setIsResizingBreakoutChat(false);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+        const finalWidth = clampBreakoutChatWidth(startWidth + (startX - endEvent.clientX));
+        updateBreakoutLayout((prev) => ({ ...prev, chatWidth: finalWidth }));
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    },
+    [updateBreakoutLayout],
+  );
+
+  const handleBreakoutChatResizerDoubleClick = useCallback((): void => {
+    updateBreakoutLayout((prev) => ({ ...prev, chatWidth: DEFAULT_BREAKOUT_CHAT_WIDTH }));
+  }, [updateBreakoutLayout]);
+
+  const handleBreakoutChatResizerKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>): void => {
+      const step = e.shiftKey ? 32 : 16;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        updateBreakoutLayout((prev) => ({
+          ...prev,
+          chatWidth: clampBreakoutChatWidth(prev.chatWidth + step),
+        }));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        updateBreakoutLayout((prev) => ({
+          ...prev,
+          chatWidth: clampBreakoutChatWidth(prev.chatWidth - step),
+        }));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        updateBreakoutLayout((prev) => ({ ...prev, chatWidth: DEFAULT_BREAKOUT_CHAT_WIDTH }));
+      }
+    },
+    [updateBreakoutLayout],
+  );
+
   // PA-255: Dismiss phone breakout tree sheet on Escape.
   useEffect(() => {
     if (!breakout || isDesktop || !phoneTreeSheetOpen) return;
@@ -2853,9 +2987,9 @@ export function NotesVaultPage({
       } else if (keyLower === 'o' && e.shiftKey && !e.altKey && doc) {
         e.preventDefault();
         toggleOutline();
-      } else if (!breakout && keyLower === 'l' && e.shiftKey) {
+      } else if (keyLower === 'l' && e.shiftKey) {
         e.preventDefault();
-        setChatPanelOpen((v) => !v);
+        handleToggleChatPanel();
       } else if (keyLower === 'e' && doc) {
         e.preventDefault();
         void handleToggleMode({ fromKeyboard: true });
@@ -2874,7 +3008,7 @@ export function NotesVaultPage({
     mode,
     cancelDebounce,
     runSave,
-    setChatPanelOpen,
+    handleToggleChatPanel,
     loadLinkIndexData,
     toggleOutline,
     handleToggleBreakoutTree,
@@ -2903,6 +3037,65 @@ export function NotesVaultPage({
       void runSave();
     }
   }, [cancelDebounce, runSave]);
+
+  // PA-263: "Promote to full tab" from a breakout chat panel opens the chat in
+  // the main app using the same opener / new-tab / in-place logic as "Open in
+  // full app" (the breakout itself has no session tab strip).
+  const handlePromoteSession = useCallback(
+    (sessionId: string): void => {
+      if (!breakout) {
+        onOpenSession?.(sessionId);
+        return;
+      }
+      if (!isDesktopRef.current) {
+        void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+          openRouteInFullApp({
+            route: { name: 'terminal', sessionId },
+            hostId: hostSegment,
+            isDesktop: false,
+            ...(onOpenSession ? { onNavigateInPlace: () => onOpenSession(sessionId) } : {}),
+          });
+        });
+        return;
+      }
+      flushDirtyDraftForChat();
+      openRouteInFullApp({
+        route: { name: 'terminal', sessionId },
+        hostId: hostSegment,
+        isDesktop: true,
+        ...(onOpenSession ? { onNavigateInPlace: () => onOpenSession(sessionId) } : {}),
+      });
+    },
+    [breakout, hostSegment, onOpenSession, guardBeforeLeavingNote, flushDirtyDraftForChat],
+  );
+
+  const handlePromotePlannerChat = useCallback(
+    (chatId: string): void => {
+      if (!breakout) {
+        onOpenPlannerChat(chatId);
+        return;
+      }
+      if (!isDesktopRef.current) {
+        void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+          openRouteInFullApp({
+            route: { name: 'planner-chat', chatId },
+            hostId: hostSegment,
+            isDesktop: false,
+            onNavigateInPlace: () => onOpenPlannerChat(chatId),
+          });
+        });
+        return;
+      }
+      flushDirtyDraftForChat();
+      openRouteInFullApp({
+        route: { name: 'planner-chat', chatId },
+        hostId: hostSegment,
+        isDesktop: true,
+        onNavigateInPlace: () => onOpenPlannerChat(chatId),
+      });
+    },
+    [breakout, hostSegment, onOpenPlannerChat, guardBeforeLeavingNote, flushDirtyDraftForChat],
+  );
 
   const handleDraftChange = (nextValue: string): void => {
     setDraft(nextValue);
@@ -4369,6 +4562,7 @@ export function NotesVaultPage({
   // desktop tree sidebar and phone tree sheet.
   const showDesktopBreakoutTree =
     breakout && isDesktop && !breakoutLayout.zen && !breakoutLayout.treeCollapsed;
+  const showDesktopBreakoutChat = breakout && isDesktop && isChatPanelVisible && Boolean(vault);
   const showTreePane = !breakout && !isDesktop && !notePath;
   const showContentPane = isDesktop || breakout || Boolean(notePath);
   const showDesktopDockedOutline = isDesktop && Boolean(doc) && outlinePref.open && outlinePref.mode === 'docked';
@@ -5329,15 +5523,16 @@ export function NotesVaultPage({
           </button>
         )}
 
-        {!breakout && vault && (
+        {vault && (
           <button
             type="button"
-            className={`notes-btn small notes-chat-toggle-btn${chatPanelOpen ? ' primary' : ''}`}
-            onClick={() => setChatPanelOpen((v) => !v)}
-            aria-expanded={chatPanelOpen}
+            className={`notes-btn small notes-chat-toggle-btn${isChatPanelVisible ? ' primary' : ''}`}
+            data-testid="notes-chat-toggle-btn"
+            onClick={handleToggleChatPanel}
+            aria-expanded={isChatPanelVisible}
             aria-label="Toggle AI chat"
             title={
-              chatPanelOpen
+              isChatPanelVisible
                 ? 'Hide AI chat panel (Ctrl/Cmd+Shift+L)'
                 : 'Open AI chat panel (Ctrl/Cmd+Shift+L)'
             }
@@ -5359,7 +5554,7 @@ export function NotesVaultPage({
             title={
               breakoutLayout.zen
                 ? 'Exit Zen mode (Ctrl/Cmd+Shift+\\)'
-                : 'Zen mode — hide tree & tabs (Ctrl/Cmd+Shift+\\)'
+                : 'Zen mode — hide tree, tabs & chat (Ctrl/Cmd+Shift+\\)'
             }
           >
             <Icon name="expand" size={14} />
@@ -5919,12 +6114,13 @@ export function NotesVaultPage({
                         cancelDebounce();
                         void runSave();
                       }}
-                      {...(!breakout
-                        ? { onToggleChatPanel: () => setChatPanelOpen((v) => !v) }
-                        : {
+                      onToggleChatPanel={handleToggleChatPanel}
+                      {...(breakout
+                        ? {
                             onToggleTree: handleToggleBreakoutTree,
                             onToggleZen: handleToggleBreakoutZen,
-                          })}
+                          }
+                        : {})}
                       onToggleOutline={toggleOutline}
                       onNavigateBack={() => void handleHistoryStep(-1)}
                       onNavigateForward={() => void handleHistoryStep(1)}
@@ -6053,6 +6249,57 @@ export function NotesVaultPage({
               />
             )}
           />
+        )}
+
+        {showDesktopBreakoutChat && vault && (
+          <>
+            <div
+              className={`notes-chat-resizer${isResizingBreakoutChat ? ' resizing' : ''}`}
+              data-testid="notes-breakout-chat-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize AI chat panel"
+              aria-valuenow={breakoutLayout.chatWidth}
+              aria-valuemin={MIN_BREAKOUT_CHAT_WIDTH}
+              aria-valuemax={MAX_BREAKOUT_CHAT_WIDTH}
+              tabIndex={0}
+              title="Drag to resize AI chat panel (double-click or Home to reset)"
+              onPointerDown={handleBreakoutChatResizerPointerDown}
+              onDoubleClick={handleBreakoutChatResizerDoubleClick}
+              onKeyDown={handleBreakoutChatResizerKeyDown}
+            />
+            <aside
+              className="notes-chat-panel notes-breakout-chat-panel"
+              data-testid="notes-breakout-chat-panel"
+              style={{ width: `min(${breakoutLayout.chatWidth}px, max(280px, calc(100% - 280px)))` }}
+              role="region"
+              aria-label="Vault AI chat"
+              onFocus={flushDirtyDraftForChat}
+            >
+              <VaultChatPanel
+                vault={vault}
+                vaultFiles={vaultFilePaths}
+                noteContext={activeNoteContext}
+                onDismissNoteChip={() => setNoteChipDismissed(true)}
+                onDismissSelectionChip={() => setSelectionChipDismissed(true)}
+                onRestoreNoteChip={() => setNoteChipDismissed(false)}
+                onPromptSent={handleChatPromptSent}
+                panelVisible={active && isChatPanelVisible}
+                launchRequest={chatLaunchRequest}
+                {...(breakoutActiveChatStore ? { activeChatStore: breakoutActiveChatStore } : {})}
+                onVaultUpdated={setVault}
+                onOpenNote={handleOpenNoteFromChat}
+                onOpenDiff={setDiffTarget}
+                onOpenFullSession={handlePromoteSession}
+                onOpenFullPlannerChat={handlePromotePlannerChat}
+                onClose={() => setChatPanelOpen(false)}
+                onTurnComplete={handleChatTurnComplete}
+                onUndoTurnCompleted={handleChatUndoCompleted}
+                onDotStateChange={setVaultChatDot}
+                onApiError={onApiError}
+              />
+            </aside>
+          </>
         )}
       </div>
 
@@ -6238,7 +6485,7 @@ export function NotesVaultPage({
           noteKey={outlineState.path}
           pref={outlinePref}
           levelPref={outlineLevelPref}
-          rightInset={rightDockWidth}
+          rightInset={rightDockWidth + (showDesktopBreakoutChat ? breakoutLayout.chatWidth : 0)}
           onSelectHeading={handleSelectOutlineHeading}
           onChangeLevelPref={handleChangeOutlineLevelPref}
           onChangeMode={handleChangeOutlineMode}
@@ -6290,9 +6537,10 @@ export function NotesVaultPage({
         />
       )}
 
-      {!breakout && !isDesktop && chatPanelOpen && vault && (
+      {!isDesktop && isChatPanelVisible && vault && (
         <div
           className="notes-chat-sheet"
+          data-testid="notes-chat-sheet"
           role="dialog"
           aria-modal="true"
           aria-label="Vault AI chat"
@@ -6306,13 +6554,14 @@ export function NotesVaultPage({
             onDismissSelectionChip={() => setSelectionChipDismissed(true)}
             onRestoreNoteChip={() => setNoteChipDismissed(false)}
             onPromptSent={handleChatPromptSent}
-            panelVisible={active && chatPanelOpen}
+            panelVisible={active && isChatPanelVisible}
             launchRequest={chatLaunchRequest}
+            {...(breakoutActiveChatStore ? { activeChatStore: breakoutActiveChatStore } : {})}
             onVaultUpdated={setVault}
             onOpenNote={handleOpenNoteFromChat}
             onOpenDiff={setDiffTarget}
-            onOpenFullSession={onOpenSession}
-            onOpenFullPlannerChat={onOpenPlannerChat}
+            onOpenFullSession={breakout ? handlePromoteSession : onOpenSession}
+            onOpenFullPlannerChat={breakout ? handlePromotePlannerChat : onOpenPlannerChat}
             onClose={() => setChatPanelOpen(false)}
             onTurnComplete={handleChatTurnComplete}
             onUndoTurnCompleted={handleChatUndoCompleted}

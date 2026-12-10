@@ -245,6 +245,92 @@ describe('PA-191 extracted panes (AgentPane, PlannerChatPane, ChatPreviewPane, V
     expect(html).not.toContain('Terminal');
   });
 
+  it('uses custom activeChatStore when provided (breakout isolation) without touching main chat-panel-pref (PA-263)', () => {
+    const mainStorage = new Map<string, string>();
+    mainStorage.set(
+      'pocketagent:vault-chat-active:local:vault-1',
+      JSON.stringify({ kind: 'coding-session', sessionId: 'main-sess-1' }),
+    );
+    const fakeLocalStorage = {
+      getItem: (k: string) => mainStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        mainStorage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        mainStorage.delete(k);
+      },
+    };
+    const originalLocalStorage = globalThis.localStorage;
+    (globalThis as unknown as { localStorage: typeof fakeLocalStorage }).localStorage = fakeLocalStorage;
+
+    try {
+      // Breakout panel with no active chat stays on chat list even though main app has `main-sess-1`.
+      const saveSpy = vi.fn();
+      const breakoutListHtml = renderToStaticMarkup(
+        <VaultChatPanel
+          vault={makeVault()}
+          vaultFiles={vaultFiles}
+          noteContext={sampleContext}
+          onDismissNoteChip={vi.fn()}
+          onDismissSelectionChip={vi.fn()}
+          onRestoreNoteChip={vi.fn()}
+          panelVisible
+          activeChatStore={{ load: () => null, save: saveSpy }}
+          onVaultUpdated={vi.fn()}
+          onOpenNote={vi.fn()}
+          onOpenDiff={vi.fn()}
+          onOpenFullSession={vi.fn()}
+          onOpenFullPlannerChat={vi.fn()}
+          onClose={vi.fn()}
+          onApiError={vi.fn()}
+        />,
+      );
+      expect(breakoutListHtml).toContain('Vault AI chats');
+      expect(breakoutListHtml).not.toContain('agent-pane--embedded');
+      expect(saveSpy).not.toHaveBeenCalled();
+
+      // Breakout panel seeded with its own Pocket Agent chat mounts PlannerChatPane with
+      // current-note/selection context chips and the "Open chat in full view" promote button.
+      const breakoutPocketHtml = renderToStaticMarkup(
+        <VaultChatPanel
+          vault={makeVault({ autoApproveEdits: true })}
+          vaultFiles={vaultFiles}
+          noteContext={sampleContext}
+          onDismissNoteChip={vi.fn()}
+          onDismissSelectionChip={vi.fn()}
+          onRestoreNoteChip={vi.fn()}
+          panelVisible
+          activeChatStore={{
+            load: () => ({ kind: 'pocket', chatId: 'breakout-pocket-1' }),
+            save: saveSpy,
+          }}
+          onVaultUpdated={vi.fn()}
+          onOpenNote={vi.fn()}
+          onOpenDiff={vi.fn()}
+          onOpenFullSession={vi.fn()}
+          onOpenFullPlannerChat={vi.fn()}
+          onClose={vi.fn()}
+          onApiError={vi.fn()}
+        />,
+      );
+      expect(breakoutPocketHtml).toContain('planner-chat-pane--embedded');
+      expect(breakoutPocketHtml).toContain('Auto-approve edits is enabled');
+      expect(breakoutPocketHtml).toContain('aria-label="Current note context"');
+      expect(breakoutPocketHtml).toContain('L4–5');
+      expect(breakoutPocketHtml).toContain('aria-label="Open chat in full view"');
+      // Main app's persisted active chat was never overwritten.
+      expect(mainStorage.get('pocketagent:vault-chat-active:local:vault-1')).toBe(
+        JSON.stringify({ kind: 'coding-session', sessionId: 'main-sess-1' }),
+      );
+    } finally {
+      if (originalLocalStorage !== undefined) {
+        globalThis.localStorage = originalLocalStorage;
+      } else {
+        delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+      }
+    }
+  });
+
   it('gates voice capture and TTS playback strictly on pane `active` so two copies of the same chat never double-capture or double-speak (MF-1)', () => {
     // Scenario: session S is mounted in BOTH the vault panel and a full desktop tab,
     // with server voice mode enabled (`voiceModeEnabled = true`).

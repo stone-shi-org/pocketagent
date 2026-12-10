@@ -139,6 +139,15 @@ export interface VaultChatPanelProps {
   panelVisible: boolean;
   /** Triggered by Vault Actions or worktree buttons to open New Chat in a specific mode. */
   launchRequest?: { kind: 'coding' | 'pocket'; seq: number; cwd?: string } | null;
+  /**
+   * PA-263: Optional custom persistence for the panel's selected chat.
+   * Breakout windows supply a store backed by `pocketagent:breakout:<host>:<vault>`
+   * so breakout active-chat selection stays isolated from `chat-panel-pref`.
+   */
+  activeChatStore?: {
+    load: () => VaultActiveChatRef | null;
+    save: (next: VaultActiveChatRef | null) => void;
+  };
   onVaultUpdated: (vault: NoteVaultInfo) => void;
   onOpenNote: (relPath: string) => void;
   onOpenDiff: (target: ChangedFileDiffTarget) => void;
@@ -170,6 +179,7 @@ export function VaultChatPanel({
   onPromptSent,
   panelVisible,
   launchRequest = null,
+  activeChatStore,
   onVaultUpdated,
   onOpenNote,
   onOpenDiff,
@@ -185,11 +195,26 @@ export function VaultChatPanel({
   const api = useHostApi();
   const endpoint = useHostEndpoint();
 
+  const loadStoredActiveChat = useCallback(
+    () => (activeChatStore ? activeChatStore.load() : loadVaultActiveChat(endpoint.id, vault.id)),
+    [activeChatStore, endpoint.id, vault.id],
+  );
+  const saveStoredActiveChat = useCallback(
+    (next: VaultActiveChatRef | null) => {
+      if (activeChatStore) {
+        activeChatStore.save(next);
+      } else {
+        saveVaultActiveChat(endpoint.id, vault.id, next);
+      }
+    },
+    [activeChatStore, endpoint.id, vault.id],
+  );
+
   const [activeChat, setActiveChatState] = useState<VaultActiveChatRef | null>(() =>
-    loadVaultActiveChat(endpoint.id, vault.id),
+    loadStoredActiveChat(),
   );
   const [view, setView] = useState<'list' | 'chat' | 'new'>(() =>
-    loadVaultActiveChat(endpoint.id, vault.id) ? 'chat' : 'list',
+    loadStoredActiveChat() ? 'chat' : 'list',
   );
   const [filter, setFilter] = useState<'all' | 'coding' | 'pocket'>('all');
 
@@ -225,10 +250,10 @@ export function VaultChatPanel({
   const setActiveChat = useCallback(
     (next: VaultActiveChatRef | null) => {
       setActiveChatState(next);
-      saveVaultActiveChat(endpoint.id, vault.id, next);
+      saveStoredActiveChat(next);
       setLivePaneDot(null);
     },
-    [endpoint.id, vault.id],
+    [saveStoredActiveChat],
   );
 
   const activeChatKey =
@@ -307,12 +332,12 @@ export function VaultChatPanel({
 
   // Re-initialize active chat when switching vaults
   useEffect(() => {
-    const stored = loadVaultActiveChat(endpoint.id, vault.id);
+    const stored = loadStoredActiveChat();
     setActiveChatState(stored);
     setView(stored ? 'chat' : 'list');
     setTargetCwd(vault.path);
     setLivePaneDot(null);
-  }, [endpoint.id, vault.id, vault.path]);
+  }, [loadStoredActiveChat, vault.path]);
 
   // Honor external launch requests (e.g. Vault Actions -> New coding/Pocket chat)
   const [lastLaunchSeq, setLastLaunchSeq] = useState(0);

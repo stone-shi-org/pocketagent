@@ -65,29 +65,32 @@ export function saveVaultChatPanelWidth(width: number): void {
   }
 }
 
+export function parseVaultActiveChatRef(raw: unknown): VaultActiveChatRef | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind === 'coding-session' && typeof rec.sessionId === 'string' && rec.sessionId) {
+    return { kind: 'coding-session', sessionId: rec.sessionId };
+  }
+  if (
+    rec.kind === 'coding-preview' &&
+    typeof rec.conversationId === 'string' &&
+    rec.conversationId &&
+    typeof rec.cwd === 'string' &&
+    rec.cwd
+  ) {
+    return { kind: 'coding-preview', conversationId: rec.conversationId, cwd: rec.cwd };
+  }
+  if (rec.kind === 'pocket' && typeof rec.chatId === 'string' && rec.chatId) {
+    return { kind: 'pocket', chatId: rec.chatId };
+  }
+  return null;
+}
+
 export function loadVaultActiveChat(hostId: string, vaultId: string): VaultActiveChatRef | null {
   try {
     const raw = localStorage.getItem(activeChatKey(hostId, vaultId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object') return null;
-    const rec = parsed as Record<string, unknown>;
-    if (rec.kind === 'coding-session' && typeof rec.sessionId === 'string' && rec.sessionId) {
-      return { kind: 'coding-session', sessionId: rec.sessionId };
-    }
-    if (
-      rec.kind === 'coding-preview' &&
-      typeof rec.conversationId === 'string' &&
-      rec.conversationId &&
-      typeof rec.cwd === 'string' &&
-      rec.cwd
-    ) {
-      return { kind: 'coding-preview', conversationId: rec.conversationId, cwd: rec.cwd };
-    }
-    if (rec.kind === 'pocket' && typeof rec.chatId === 'string' && rec.chatId) {
-      return { kind: 'pocket', chatId: rec.chatId };
-    }
-    return null;
+    return parseVaultActiveChatRef(JSON.parse(raw) as unknown);
   } catch {
     return null;
   }

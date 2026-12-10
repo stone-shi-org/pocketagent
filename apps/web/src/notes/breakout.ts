@@ -8,7 +8,7 @@
  */
 
 import type { HostEndpoint } from '../api/host.js';
-import { locationToHash } from '../hooks/useHashRoute.js';
+import { locationToHash, type Route } from '../hooks/useHashRoute.js';
 import { formatNoteNavLabel } from './note-nav-history.js';
 
 export const BREAKOUT_WINDOW_FEATURES = 'popup,width=980,height=760';
@@ -71,12 +71,27 @@ export function buildBreakoutNoteUrl(opts: {
   return `${buildAppBaseUrl(opts.location)}${buildBreakoutHash(opts.vaultId, opts.notePath, opts.hostId ?? null)}`;
 }
 
+export function buildFullAppRouteHash(
+  route: Route,
+  hostId: string | null = null,
+): string {
+  return locationToHash(route, hostId);
+}
+
+export function buildFullAppRouteUrl(opts: {
+  route: Route;
+  hostId?: string | null;
+  location?: Pick<Location, 'origin' | 'pathname'>;
+}): string {
+  return `${buildAppBaseUrl(opts.location)}${buildFullAppRouteHash(opts.route, opts.hostId ?? null)}`;
+}
+
 export function buildFullAppNoteHash(
   vaultId: string,
   notePath?: string,
   hostId: string | null = null,
 ): string {
-  return locationToHash(
+  return buildFullAppRouteHash(
     notePath
       ? { name: 'notes-vault', vaultId, notePath }
       : { name: 'notes-vault', vaultId },
@@ -144,23 +159,23 @@ export interface FullAppWindowLike extends BreakoutWindowLike {
 }
 
 /**
- * Navigates back to the normal `#/notes/...` route from a breakout window:
+ * Navigates back to a full-app route from a breakout window (used by both
+ * "Open in full app" and chat "Promote to full tab", PA-255 / PA-263):
  * - If the originating full-app window (`window.opener`) is still open,
  *   renavigates and focuses it.
  * - Otherwise on desktop, opens a new full-app tab (falling back to in-place
  *   navigation if blocked).
  * - On phone (no popup windows), navigates in place.
  */
-export function openNoteInFullApp(opts: {
-  vaultId: string;
-  notePath?: string;
+export function openRouteInFullApp(opts: {
+  route: Route;
   hostId?: string | null;
   isDesktop: boolean;
   onNavigateInPlace?: () => void;
   win?: FullAppWindowLike;
 }): 'opener' | 'new-tab' | 'in-place' {
   const win = opts.win ?? (typeof window !== 'undefined' ? (window as unknown as FullAppWindowLike) : undefined);
-  const fullHash = buildFullAppNoteHash(opts.vaultId, opts.notePath, opts.hostId ?? null);
+  const fullHash = buildFullAppRouteHash(opts.route, opts.hostId ?? null);
 
   if (win) {
     try {
@@ -175,9 +190,8 @@ export function openNoteInFullApp(opts: {
     }
 
     if (opts.isDesktop) {
-      const fullUrl = buildFullAppNoteUrl({
-        vaultId: opts.vaultId,
-        ...(opts.notePath ? { notePath: opts.notePath } : {}),
+      const fullUrl = buildFullAppRouteUrl({
+        route: opts.route,
         hostId: opts.hostId ?? null,
         location: win.location,
       });
@@ -199,6 +213,28 @@ export function openNoteInFullApp(opts: {
     win.location.hash = fullHash;
   }
   return 'in-place';
+}
+
+/**
+ * Navigates back to the normal `#/notes/...` route from a breakout window.
+ */
+export function openNoteInFullApp(opts: {
+  vaultId: string;
+  notePath?: string;
+  hostId?: string | null;
+  isDesktop: boolean;
+  onNavigateInPlace?: () => void;
+  win?: FullAppWindowLike;
+}): 'opener' | 'new-tab' | 'in-place' {
+  return openRouteInFullApp({
+    route: opts.notePath
+      ? { name: 'notes-vault', vaultId: opts.vaultId, notePath: opts.notePath }
+      : { name: 'notes-vault', vaultId: opts.vaultId },
+    hostId: opts.hostId ?? null,
+    isDesktop: opts.isDesktop,
+    ...(opts.onNavigateInPlace ? { onNavigateInPlace: opts.onNavigateInPlace } : {}),
+    ...(opts.win ? { win: opts.win } : {}),
+  });
 }
 
 /**

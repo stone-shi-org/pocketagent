@@ -31,7 +31,12 @@ describe('hub view (PA-110)', () => {
   });
 
   it('is the home screen of a Hub with no hosts — the reported bug', () => {
-    for (const route of [{ name: 'list' }, { name: 'settings' }, { name: 'compose' }] as const) {
+    for (const route of [
+      { name: 'list' },
+      { name: 'settings' },
+      { name: 'compose' },
+      { name: 'notes-breakout', vaultId: 'v-1' },
+    ] as const) {
       expect(hubViewActive('hub', 0, route)).toBe(true);
     }
   });

@@ -16643,8 +16643,11 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .notes-chat-resizer:hover,
-.notes-chat-resizer:active {
+.notes-chat-resizer:active,
+.notes-chat-resizer:focus-visible,
+.notes-chat-resizer.resizing {
   background: color-mix(in srgb, var(--accent) 30%, transparent);
+  outline: none;
 }
 
 .notes-chat-panel {
@@ -27423,5 +27426,9 @@ html.embed-mode .pinned-notes-body {
   min-height: 0;
   padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.notes-breakout-chat-panel {
+  min-width: min(320px, 50%);
 }
 

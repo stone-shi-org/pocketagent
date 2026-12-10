@@ -84,6 +84,13 @@ export function App(): JSX.Element {
     syncEmbedModeClass();
   }, []);
 
+  // PA-54 / PA-263: Unlock Web Audio on the very first user gesture (including
+  // the login screen and Notes breakout windows, which now host the vault AI
+  // chat panel and its voice/TTS features).
+  useEffect(() => {
+    return registerAudioUnlockListeners();
+  }, []);
+
   if (auth === 'checking') {
     return <div className="spinner">Loading…</div>;
   }
@@ -111,12 +118,6 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   const embedMode = isEmbedPath();
   const desktop = useIsDesktop() && !embedMode;
   const directory = useHostDirectory();
-
-  // PA-255: Breakout windows have no chat/voice UI and must never touch audio or mic.
-  useEffect(() => {
-    if (isBreakout) return;
-    return registerAudioUnlockListeners();
-  }, [isBreakout]);
 
   /** Any 401 from anywhere in the app drops us back to the login screen. */
   const handleApiError = useCallback(
@@ -180,7 +181,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
 
   // PA-252: Phone header LIVE pill + bottom sheet, backed by the same shared
   // poller (`useAgentSummary`) as the Hub dashboard and desktop mini panel.
-  // PA-255: Disabled in Notes breakout windows so no status dots or chat pollers run.
+  // PA-255 / PA-263: Disabled in Notes breakout windows (no global LIVE pill/fleet poller).
   const phoneLiveEnabled = directory.ready && !desktop && !embedMode && !isBreakout;
   const phoneHubMode = directory.source === 'hub';
   const phoneSummary = useAgentSummary({
@@ -255,14 +256,13 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     return <UnknownHost hostId={selection.hostId} onAllHosts={() => nav.goToHost(null)} />;
   }
 
-  // PA-255: Notes breakout window (`#/breakout/notes/<vaultId>[/<notePath>]`
+  // PA-255 / PA-263: Notes breakout window (`#/breakout/notes/<vaultId>[/<notePath>]`
   // or `#/h/<hostId>/breakout/notes/...`). Bypasses `DesktopShell`, the host
-  // rail, Pocket Agents, Shell, Projects, session/chat tabs, AI chat, and voice
-  // on both desktop and phone while keeping normal app-shell framing headers.
-  if (route.name === 'notes-breakout') {
-    if (hostless) {
-      return <div className="spinner">Loading…</div>;
-    }
+  // rail, Pocket Agents, Shell, Projects, and session/chat tab strip on both
+  // desktop and phone while keeping normal app-shell framing headers and the
+  // collapsible vault AI chat panel (collapsed by default). On a hostless Hub,
+  // fall through so the Hub home view renders instead of spinning on "Loading…".
+  if (route.name === 'notes-breakout' && !hostless) {
     const breakoutHostId = currentHostId(selection, hosts);
     const breakoutHostRecord = hosts.find((candidate) => candidate.endpoint.id === breakoutHostId);
     return (
@@ -291,7 +291,8 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
               )
             }
             onComposeInVault={() => undefined}
-            onOpenPlannerChat={() => undefined}
+            onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
+            onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
             onBack={() => navigate({ name: 'list' })}
             onApiError={handleApiError}
           />

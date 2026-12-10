@@ -650,11 +650,13 @@ export function PlannerChatPane({
   }, []);
 
   const shouldStream = active && isDocumentVisible;
-  // PA-191: Coordinate TTS ownership across panes sharing `chatId` so
-  // standalone full-page tabs keep playing in-flight TTS across tab switches
-  // while hidden embedded panels and duplicate copies stay silent.
+  // PA-191 / PA-263: Coordinate mic & TTS ownership across panes and windows
+  // sharing `chatId` so standalone full-page tabs keep playing in-flight TTS
+  // across tab switches while hidden embedded panels and duplicate copies stay
+  // silent and never double-capture the mic.
   const voiceOwnerRef = useRef<VoiceOwnerHandle | null>(null);
   const voiceOwnedRef = useRef(!embedded || active);
+  const [voiceOwned, setVoiceOwned] = useState(() => !embedded || active);
   useEffect(() => {
     const handle = voiceOwners.register(
       `planner:${chatId}`,
@@ -662,29 +664,36 @@ export function PlannerChatPane({
       () => {
         const owned = handle.ownsVoice();
         voiceOwnedRef.current = owned;
+        setVoiceOwned(owned);
         if (!owned) ttsQueueRef.current?.stop();
       },
     );
     voiceOwnerRef.current = handle;
-    voiceOwnedRef.current = handle.ownsVoice();
-    if (!voiceOwnedRef.current) ttsQueueRef.current?.stop();
+    const initialOwned = handle.ownsVoice();
+    voiceOwnedRef.current = initialOwned;
+    setVoiceOwned(initialOwned);
+    if (!initialOwned) ttsQueueRef.current?.stop();
     return () => {
       handle.release();
       if (voiceOwnerRef.current === handle) voiceOwnerRef.current = null;
       voiceOwnedRef.current = false;
+      setVoiceOwned(false);
     };
   }, [chatId]);
 
   useEffect(() => {
     const handle = voiceOwnerRef.current;
     if (!handle) {
-      voiceOwnedRef.current = !embedded || active;
-      if (!voiceOwnedRef.current) ttsQueueRef.current?.stop();
+      const fallbackOwned = !embedded || active;
+      voiceOwnedRef.current = fallbackOwned;
+      setVoiceOwned(fallbackOwned);
+      if (!fallbackOwned) ttsQueueRef.current?.stop();
       return;
     }
     handle.update({ active, embedded });
     const owned = handle.ownsVoice();
     voiceOwnedRef.current = owned;
+    setVoiceOwned(owned);
     if (!owned) ttsQueueRef.current?.stop();
   }, [active, embedded]);
   // PA-36: this page had no "gone" detection at all before — a deleted chat
@@ -1793,7 +1802,7 @@ export function PlannerChatPane({
   // PA-96: Gemini Live replaces the whole pipeline below for an agent set to
   // it — no VAD, no utterance harness, no live-stt, no `<speak>` talk-back.
   useEffect(() => {
-    if (!geminiLive || !shouldStream) return;
+    if (!geminiLive || !shouldStream || !voiceOwned) return;
     let cancelled = false;
     const controller = new GeminiLiveController({
       chatId,
@@ -1843,10 +1852,10 @@ export function PlannerChatPane({
       setMicLevel(0);
       setIsSpeaking(false);
     };
-  }, [geminiLive, shouldStream, chatId, api, showLiveListenNotice, micVersion]);
+  }, [geminiLive, shouldStream, voiceOwned, chatId, api, showLiveListenNotice, micVersion]);
 
   useEffect(() => {
-    if (!pipelineLiveActive || !shouldStream) {
+    if (!pipelineLiveActive || !shouldStream || !voiceOwned) {
       if (!geminiLive) setMicLevel(0);
       return;
     }
@@ -1954,7 +1963,7 @@ export function PlannerChatPane({
       }
       if (!geminiLive) setMicLevel(0);
     };
-  }, [pipelineLiveActive, shouldStream, geminiLive, chatId, api, showLiveListenNotice, micVersion]);
+  }, [pipelineLiveActive, shouldStream, voiceOwned, geminiLive, chatId, api, showLiveListenNotice, micVersion]);
 
   const answerBrowserHelp = (outcome: 'done' | 'cancel'): void => {
     const help = transcript?.browserHelp[0];

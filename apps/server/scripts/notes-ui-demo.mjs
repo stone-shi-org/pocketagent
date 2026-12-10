@@ -1213,9 +1213,11 @@ try {
   check(
     (await breakoutPage.locator('.desktop-shell').count()) === 0 &&
       (await breakoutPage.locator('.host-rail').count()) === 0 &&
-      (await breakoutPage.locator('.notes-chat-toggle-btn').count()) === 0 &&
-      (await breakoutPage.locator('.floating-chat-pill').count()) === 0,
-    'Breakout omits app shell, host rail, AI chat button, and floating chat pill',
+      (await breakoutPage.locator('[data-testid="notes-floating-chat-launcher"]').count()) === 0 &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"]').count()) === 0 &&
+      (await breakoutPage.locator('[data-testid="notes-chat-toggle-btn"]').isVisible()) &&
+      (await breakoutPage.locator('[data-testid="notes-chat-toggle-btn"]').getAttribute('aria-expanded')) === 'false',
+    'Breakout omits app shell, host rail, and floating chat pill; chat panel is collapsed by default with toggle button visible',
   );
   check(
     (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').isVisible()) &&
@@ -1274,13 +1276,91 @@ try {
     `pages=${desktopCtx.pages().length}, title=${await breakoutPage.title()}`,
   );
 
-  // Ctrl+Shift+L must NOT open AI chat in breakout
+  // ---- PA-263: Desktop breakout AI chat panel (collapsed by default, Ctrl+Shift+L, resize, isolated persistence, Zen, promote) ----
+  // Seed a Pocket Agent chat attached to this vault so the breakout panel can open and promote a real chat.
+  const seededChatRes = await fetch(`${BASE}/api/planner/chats`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: BASE, cookie },
+    body: JSON.stringify({ docWorkspaceId: vault.id, title: 'Breakout Assistant' }),
+  });
+  check(seededChatRes.ok, 'Seeded Pocket Agent vault chat for PA-263 breakout checks', `status=${seededChatRes.status}`);
+  const seededChat = await seededChatRes.json();
+
+  // Ctrl+Shift+L opens the right-hand AI chat panel in breakout, and toggles it closed again
   await breakoutPage.bringToFront();
   await breakoutPage.keyboard.press('Control+Shift+L');
-  await sleep(200);
+  const chatOpenedByShortcut = await until(
+    async () =>
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"]').isVisible()) &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"] .vault-chat-panel').isVisible()) &&
+      (await breakoutPage.locator('[data-testid="notes-chat-toggle-btn"]').getAttribute('aria-expanded')) === 'true',
+    5000,
+  );
+  check(chatOpenedByShortcut, 'Ctrl/Cmd+Shift+L opens the right-hand AI chat panel in desktop breakout');
+
+  await breakoutPage.keyboard.press('Control+Shift+L');
+  const chatClosedByShortcut = await until(
+    async () =>
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"]').count()) === 0 &&
+      (await breakoutPage.locator('[data-testid="notes-chat-toggle-btn"]').getAttribute('aria-expanded')) === 'false',
+    4000,
+  );
+  check(chatClosedByShortcut, 'Ctrl/Cmd+Shift+L collapses the breakout AI chat panel');
+
+  // Reopen via topbar toggle, select the seeded Pocket Agent chat, verify note context chip & resize persistence
+  await breakoutPage.locator('[data-testid="notes-chat-toggle-btn"]').click();
+  await breakoutPage.waitForSelector('[data-testid="notes-breakout-chat-panel"] .vault-chat-row', { timeout: 8000 });
+  await breakoutPage
+    .locator('[data-testid="notes-breakout-chat-panel"] .vault-chat-row', { hasText: 'Breakout Assistant' })
+    .click();
+  const chatContextVisible = await until(
+    async () => {
+      const chip = breakoutPage.locator('[data-testid="notes-breakout-chat-panel"] [aria-label="Current note context"]');
+      return (await chip.isVisible()) && (await chip.innerText()).includes('Architecture.md');
+    },
+    6000,
+  );
+  check(chatContextVisible, 'Breakout AI chat pane displays current-note context chip for Architecture.md');
+
+  // Resize right-hand chat panel via keyboard on resizer (ArrowRight narrows by 16px × 4 = 64px: 420 -> 356px)
+  const chatPanelEl = breakoutPage.locator('[data-testid="notes-breakout-chat-panel"]');
+  const chatWidthBefore = Math.round((await chatPanelEl.boundingBox()).width);
+  const chatResizer = breakoutPage.locator('[data-testid="notes-breakout-chat-resizer"]');
+  await chatResizer.focus();
+  for (let i = 0; i < 4; i += 1) {
+    await breakoutPage.keyboard.press('ArrowRight');
+  }
+  const chatResized = await until(async () => {
+    const box = await chatPanelEl.boundingBox();
+    return box && Math.round(box.width) <= chatWidthBefore - 48;
+  }, 4000);
+  const chatWidthAfter = Math.round((await chatPanelEl.boundingBox()).width);
   check(
-    (await breakoutPage.locator('.floating-vault-chat-window, .notes-chat-sheet, .vault-chat-panel').count()) === 0,
-    'Ctrl/Cmd+Shift+L does not open AI chat in breakout',
+    chatResized,
+    'Breakout right-hand AI chat panel is resizable',
+    `before=${chatWidthBefore}px after=${chatWidthAfter}px`,
+  );
+  await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"] textarea').click();
+  await breakoutPage.screenshot({ path: path.join(SHOTS, 'notes-breakout-desktop-chat.png') });
+
+  // Verify breakout chat state is persisted under `pocketagent:breakout:*` and did not touch main `chat-panel-pref`
+  const storageIsolation = await breakoutPage.evaluate((vId) => {
+    const breakoutKey = `pocketagent:breakout:local:${encodeURIComponent(vId)}`;
+    const breakoutRaw = window.localStorage.getItem(breakoutKey);
+    const mainOpen = window.localStorage.getItem(`pocketagent:vault-chat-open:local:${vId}`);
+    const mainActive = window.localStorage.getItem(`pocketagent:vault-chat-active:local:${vId}`);
+    const parsed = breakoutRaw ? JSON.parse(breakoutRaw) : null;
+    return { parsed, mainOpen, mainActive };
+  }, vault.id);
+  check(
+    storageIsolation.parsed?.chatOpen === true &&
+      storageIsolation.parsed?.chatWidth === chatWidthAfter &&
+      storageIsolation.parsed?.activeChat?.kind === 'pocket' &&
+      storageIsolation.parsed?.activeChat?.chatId === seededChat.id &&
+      storageIsolation.mainOpen === null &&
+      storageIsolation.mainActive === null,
+    'Breakout chat open/width/activeChat persist under pocketagent:breakout:* without altering main chat-panel-pref',
+    JSON.stringify(storageIsolation),
   );
 
   // Ctrl+\ collapses and restores the breakout file tree
@@ -1315,17 +1395,18 @@ try {
     'Breakout collapsed folders persist independently from main app tree',
   );
 
-  // Zen toggle hides tree, tab strip, and status bar, and survives full reload independently of main app
+  // Zen toggle hides tree, tab strip, status bar, AND the open AI chat panel, and survives full reload
   await breakoutPage.locator('[data-testid="notes-breakout-zen-btn"]').click();
   const zenEntered = await until(
     async () =>
       (await breakoutPage.locator('[data-testid="notes-breakout-page"]').getAttribute('data-zen')) === '1' &&
       (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').count()) === 0 &&
       (await breakoutPage.locator('[data-testid="notes-tab-bar"]').count()) === 0 &&
-      (await breakoutPage.locator('[data-testid="notes-status-bar"]').count()) === 0,
+      (await breakoutPage.locator('[data-testid="notes-status-bar"]').count()) === 0 &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"]').count()) === 0,
     4000,
   );
-  check(zenEntered, 'Zen toggle hides file tree, tab strip, and status bar');
+  check(zenEntered, 'Zen toggle hides file tree, tab strip, status bar, and AI chat panel');
   await breakoutPage.screenshot({ path: path.join(SHOTS, 'notes-breakout-zen.png') });
 
   await breakoutPage.reload({ waitUntil: 'domcontentloaded' });
@@ -1334,7 +1415,8 @@ try {
     async () =>
       (await breakoutPage.locator('[data-testid="notes-breakout-page"]').getAttribute('data-zen')) === '1' &&
       (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').count()) === 0 &&
-      (await breakoutPage.locator('[data-testid="notes-tab-bar"]').count()) === 0,
+      (await breakoutPage.locator('[data-testid="notes-tab-bar"]').count()) === 0 &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"]').count()) === 0,
     5000,
   );
   check(zenPersisted, 'Zen state persists across breakout reload independently of main app');
@@ -1343,15 +1425,60 @@ try {
     'Main app sidebar remains unaffected by breakout Zen mode',
   );
 
-  // Exit Zen mode
+  // Exit Zen mode -> restores tree, tab strip, AND the AI chat panel with its saved width & active chat
   await breakoutPage.locator('[data-testid="notes-breakout-zen-btn"]').click();
   const zenExited = await until(
     async () =>
       (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').isVisible()) &&
-      (await breakoutPage.locator('[data-testid="notes-tab-bar"]').isVisible()),
-    4000,
+      (await breakoutPage.locator('[data-testid="notes-tab-bar"]').isVisible()) &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"]').isVisible()) &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"] .planner-chat-pane--embedded').isVisible()),
+    6000,
   );
-  check(zenExited, 'Exiting Zen mode restores file tree and note tab strip');
+  const restoredChatWidth = Math.round((await chatPanelEl.boundingBox()).width);
+  check(
+    zenExited && Math.abs(restoredChatWidth - chatWidthAfter) <= 2,
+    'Exiting Zen mode restores file tree, note tab strip, and AI chat panel with saved width and active chat',
+    `restoredWidth=${restoredChatWidth}px expected=${chatWidthAfter}px`,
+  );
+
+  // Reload breakout with chat open -> chat open/width/activeChat survive reload independently of main app
+  await breakoutPage.reload({ waitUntil: 'domcontentloaded' });
+  await breakoutPage.waitForSelector('[data-testid="notes-breakout-chat-panel"]', { timeout: 15_000 });
+  const chatSurvivedReload = await until(
+    async () =>
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"] .planner-chat-pane--embedded').isVisible()) &&
+      Math.abs(Math.round((await chatPanelEl.boundingBox()).width) - chatWidthAfter) <= 2,
+    6000,
+  );
+  check(chatSurvivedReload, 'Breakout chat open state, width, and active chat survive page reload');
+  check(
+    (await page.locator('[data-testid="notes-floating-chat-window"]').count()) === 0,
+    'Main app chat panel remains closed while breakout chat panel is open',
+  );
+
+  // Promote to full tab -> opens the chat in the main app opener window and detaches breakout pane
+  await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"] button[aria-label="Open chat in full view"]').click();
+  const promotedToOpener = await until(
+    async () =>
+      page.url().includes(`#/planner/${encodeURIComponent(seededChat.id)}`) &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"] .planner-chat-pane--embedded').count()) === 0,
+    6000,
+  );
+  check(
+    promotedToOpener,
+    '"Promote to full tab" opens the chat in the main app opener window and detaches the breakout pane',
+    page.url(),
+  );
+
+  // Collapse breakout chat panel and return main window to the vault before conflict & full-app tests
+  await breakoutPage.locator('[data-testid="notes-chat-toggle-btn"]').click();
+  await until(async () => (await breakoutPage.locator('[data-testid="notes-breakout-chat-panel"]').count()) === 0, 4000);
+  await page.bringToFront();
+  await page.goto(`${BASE}/#/notes/${encodeURIComponent(vault.id)}/Welcome.md`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await page.waitForSelector('.vault-tree-row[data-tree-path="Topics/Summary.md"]', { timeout: 10_000 });
 
   // Simultaneous editing between breakout and main app: no lost edits, conflict banner surfaces cleanly
   await page.bringToFront();
@@ -1543,22 +1670,25 @@ try {
     JSON.stringify(phoneReadBack),
   );
 
-  // ---- PA-255: Phone breakout mode (chrome-less slim head + ☰ tree sheet, no new window) ----
-  heading('PA-255 Phone breakout: slim head with ☰ tree sheet and in-place full-app return');
+  // ---- PA-255 / PA-263: Phone breakout mode (chrome-less slim head + ☰ tree sheet + AI chat sheet, no new window) ----
+  heading('PA-255 / PA-263 Phone breakout: slim head with ☰ tree sheet, AI chat sheet, and in-place full-app return');
   const phonePagesBeforeBreakout = phoneCtx.pages().length;
   await phonePage.goto(`${BASE}/#/breakout/notes/${encodeURIComponent(vault.id)}/Welcome.md`, {
     waitUntil: 'domcontentloaded',
   });
   await phonePage.waitForSelector('[data-testid="notes-breakout-page"]', { timeout: 15_000 });
   await phonePage.waitForSelector('.notes-reader', { timeout: 10_000 });
+  await phonePage.waitForSelector('[data-testid="notes-chat-toggle-btn"]', { timeout: 10_000 });
 
   check(
     (await phonePage.locator('[data-testid="notes-breakout-menu-btn"]').isVisible()) &&
+      (await phonePage.locator('[data-testid="notes-chat-toggle-btn"]').isVisible()) &&
+      (await phonePage.locator('[data-testid="notes-chat-toggle-btn"]').getAttribute('aria-expanded')) === 'false' &&
+      (await phonePage.locator('[data-testid="notes-chat-sheet"]').count()) === 0 &&
       (await phonePage.locator('.desktop-shell').count()) === 0 &&
       (await phonePage.locator('[data-testid="notes-tab-bar"]').count()) === 0 &&
-      (await phonePage.locator('.notes-chat-toggle-btn').count()) === 0 &&
       (await phonePage.locator('.agent-live-pill').count()) === 0,
-    'Phone breakout renders chrome-less slim head with ☰ and no desktop shell, tabs, AI chat, or LIVE pill',
+    'Phone breakout renders slim head with ☰ and collapsed AI chat button, and no desktop shell, tabs, or LIVE pill',
   );
   check(
     (await phonePage.title()) === 'Welcome',
@@ -1583,11 +1713,38 @@ try {
   check(
     phoneBreakoutBox.titleWidth >= 30 &&
       phoneBreakoutBox.fullAppRight <= phoneBreakoutBox.vw &&
+      phoneBreakoutBox.moreRight > 0 &&
       phoneBreakoutBox.moreRight <= phoneBreakoutBox.vw,
     'Phone breakout slim head displays note title and fits all controls within viewport',
     JSON.stringify(phoneBreakoutBox),
   );
   await phonePage.screenshot({ path: path.join(SHOTS, 'notes-breakout-phone.png') });
+
+  // Tap AI Chat button on phone breakout -> opens full-screen chat sheet with note context chip
+  await phonePage.locator('[data-testid="notes-chat-toggle-btn"]').click();
+  await phonePage.waitForSelector('[data-testid="notes-chat-sheet"] .vault-chat-row', { timeout: 8000 });
+  check(
+    await phonePage.locator('[data-testid="notes-chat-sheet"]').isVisible(),
+    'Phone breakout chat toggle opens full-screen AI chat sheet',
+  );
+  await phonePage
+    .locator('[data-testid="notes-chat-sheet"] .vault-chat-row', { hasText: 'Breakout Assistant' })
+    .click();
+  const phoneChatContext = await until(
+    async () => {
+      const chip = phonePage.locator('[data-testid="notes-chat-sheet"] [aria-label="Current note context"]');
+      return (await chip.isVisible()) && (await chip.innerText()).includes('Welcome.md');
+    },
+    6000,
+  );
+  check(phoneChatContext, 'Phone breakout AI chat sheet opens vault chat with current-note context chip');
+  await phonePage.screenshot({ path: path.join(SHOTS, 'notes-breakout-phone-chat.png') });
+  await phonePage.locator('[data-testid="notes-chat-sheet"] button[aria-label="Close AI chat panel"]').click();
+  const phoneChatClosed = await until(
+    async () => (await phonePage.locator('[data-testid="notes-chat-sheet"]').count()) === 0,
+    4000,
+  );
+  check(phoneChatClosed, 'Closing phone breakout AI chat sheet returns cleanly to the note');
 
   // Tap ☰ -> opens tree sheet; pick Architecture.md -> loads note & closes sheet
   await phonePage.locator('[data-testid="notes-breakout-menu-btn"]').click();

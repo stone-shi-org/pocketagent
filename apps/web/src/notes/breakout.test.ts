@@ -9,8 +9,11 @@ import {
   buildBreakoutHash,
   buildBreakoutNoteUrl,
   buildFullAppNoteHash,
+  buildFullAppRouteHash,
+  buildFullAppRouteUrl,
   openBreakoutWindow,
   openNoteInFullApp,
+  openRouteInFullApp,
 } from './breakout.js';
 
 describe('notes breakout helpers (PA-255)', () => {
@@ -144,6 +147,77 @@ describe('notes breakout helpers (PA-255)', () => {
       },
     });
     expect(viaPhone).toBe('in-place');
+    expect(open).not.toHaveBeenCalled();
+    expect(onNavigateInPlace).toHaveBeenCalledTimes(1);
+  });
+
+  it('promotes coding sessions and Pocket Agent chats to full app using the same opener/new-tab/in-place logic (PA-263)', () => {
+    expect(buildFullAppRouteHash({ name: 'terminal', sessionId: 'sess-42' }, null)).toBe('#/s/sess-42');
+    expect(buildFullAppRouteHash({ name: 'terminal', sessionId: 'sess-42' }, 'dev02')).toBe(
+      '#/h/dev02/s/sess-42',
+    );
+    expect(
+      buildFullAppRouteUrl({
+        route: { name: 'planner-chat', chatId: 'chat-7' },
+        hostId: 'alpha',
+        location: { origin: 'https://hub.example.com', pathname: '/' },
+      }),
+    ).toBe('https://hub.example.com/#/h/alpha/planner/chat-7');
+
+    // Open opener -> navigates opener to promoted coding session and focuses it
+    const openerFocus = vi.fn();
+    const opener = { closed: false, location: { hash: '#/notes/v-1/Welcome.md' }, focus: openerFocus };
+    const open = vi.fn();
+    const onNavigateInPlace = vi.fn();
+
+    const promotedCoding = openRouteInFullApp({
+      route: { name: 'terminal', sessionId: 'sess-42' },
+      hostId: 'dev01',
+      isDesktop: true,
+      onNavigateInPlace,
+      win: {
+        location: { origin: 'https://hub.example.com', pathname: '/', hash: '' },
+        open,
+        opener,
+      },
+    });
+    expect(promotedCoding).toBe('opener');
+    expect(opener.location.hash).toBe('#/h/dev01/s/sess-42');
+    expect(openerFocus).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
+
+    // Closed opener on desktop -> opens Pocket Agent chat in new full-app tab
+    const tabFocus = vi.fn();
+    open.mockReturnValueOnce({ focus: tabFocus });
+    const promotedPocketTab = openRouteInFullApp({
+      route: { name: 'planner-chat', chatId: 'chat-7' },
+      hostId: null,
+      isDesktop: true,
+      onNavigateInPlace,
+      win: {
+        location: { origin: 'http://127.0.0.1:8787', pathname: '/', hash: '' },
+        open,
+        opener: { closed: true, location: { hash: '' } },
+      },
+    });
+    expect(promotedPocketTab).toBe('new-tab');
+    expect(open).toHaveBeenCalledWith('http://127.0.0.1:8787/#/planner/chat-7', '_blank');
+    expect(tabFocus).toHaveBeenCalledTimes(1);
+
+    // Phone -> navigates in-place without calling window.open
+    open.mockClear();
+    const promotedPhone = openRouteInFullApp({
+      route: { name: 'planner-chat', chatId: 'chat-7' },
+      hostId: null,
+      isDesktop: false,
+      onNavigateInPlace,
+      win: {
+        location: { origin: 'http://127.0.0.1:8787', pathname: '/', hash: '' },
+        open,
+        opener: null,
+      },
+    });
+    expect(promotedPhone).toBe('in-place');
     expect(open).not.toHaveBeenCalled();
     expect(onNavigateInPlace).toHaveBeenCalledTimes(1);
   });
