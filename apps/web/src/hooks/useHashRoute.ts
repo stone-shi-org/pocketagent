@@ -42,6 +42,12 @@ export type Route =
   /** PA-188: an Obsidian-style Notes vault, optionally deep-linked to a specific note path. */
   | { name: 'notes-vault'; vaultId: string; notePath?: string }
   /**
+   * PA-255: distraction-free Notes breakout window (tree + note tabs + note only).
+   * Served on the normal app shell (`/`), never `/embed/`, so `X-Frame-Options: DENY`
+   * and `frame-ancestors 'none'` remain unchanged.
+   */
+  | { name: 'notes-breakout'; vaultId: string; notePath?: string }
+  /**
    * The Hub's config templates (PA-70) — see `HubTemplatesPage`.
    *
    * Never carries a host segment, and that is the point: a template lives on
@@ -208,6 +214,16 @@ function parse(hash: string): Route {
   const browser = /^#\/browser\/([^/?]+)/.exec(hash);
   if (browser?.[1]) return { name: 'browser', browserId: decodeURIComponent(browser[1]) };
 
+  // PA-255: Detail breakout route parsed before the generic `notes-vault` route.
+  const notesBreakout = /^#\/breakout\/notes\/([^/?]+)(?:\/(.*))?$/.exec(hash);
+  if (notesBreakout?.[1]) {
+    const vaultId = decodeURIComponent(notesBreakout[1]);
+    const rawNote = notesBreakout[2] ? decodeURIComponent(notesBreakout[2]) : '';
+    return rawNote
+      ? { name: 'notes-breakout', vaultId, notePath: rawNote }
+      : { name: 'notes-breakout', vaultId };
+  }
+
   const notesVault = /^#\/notes\/([^/?]+)(?:\/(.*))?$/.exec(hash);
   if (notesVault?.[1]) {
     const vaultId = decodeURIComponent(notesVault[1]);
@@ -260,6 +276,10 @@ function toHash(route: Route): string {
       return route.notePath
         ? `#/notes/${encodeURIComponent(route.vaultId)}/${encodeURIComponent(route.notePath)}`
         : `#/notes/${encodeURIComponent(route.vaultId)}`;
+    case 'notes-breakout':
+      return route.notePath
+        ? `#/breakout/notes/${encodeURIComponent(route.vaultId)}/${encodeURIComponent(route.notePath)}`
+        : `#/breakout/notes/${encodeURIComponent(route.vaultId)}`;
     case 'hub':
       return '#/hub';
     case 'hub-agents':

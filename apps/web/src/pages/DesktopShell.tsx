@@ -1822,13 +1822,19 @@ export function DesktopShell({
 
         {tabsAvailable && openTabs.length > 0 && (
           <div className={`tab-panels${activeTabId === null ? ' collapsed' : ''}`}>
-            {openTabs.map((tab) => (
+            {openTabs.map((tab) => {
+              const tabHostRecord = hosts.find((candidate) => candidate.endpoint.id === tab.hostId);
+              return (
               /* Every panel stays mounted (only the active one is visible),
                  and each is bound to its own host — which is what keeps a live
                  session on host A streaming while the sidebar shows host B:
                  the pane's client and socket come from this provider, not from
                  whichever host is currently selected. */
-              <HostProvider key={tab.id} endpoint={nav.endpointFor(tab.hostId)}>
+              <HostProvider
+                key={tab.id}
+                endpoint={nav.endpointFor(tab.hostId)}
+                {...(tabHostRecord?.hubHostId ? { hubHostId: tabHostRecord.hubHostId } : {})}
+              >
                 <div className={`tab-panel${tab.id === activeTabId ? '' : ' inactive'}`}>
                 {tab.route.name === 'terminal' ? (
                   <SessionRoute
@@ -2031,7 +2037,8 @@ export function DesktopShell({
                 )}
                 </div>
               </HostProvider>
-            ))}
+              );
+            })}
           </div>
         )}
 

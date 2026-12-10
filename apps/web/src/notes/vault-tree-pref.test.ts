@@ -39,6 +39,14 @@ describe('vault-tree-pref', () => {
     // Other vault on same host and same vaultId on another host stay independent
     expect(loadVaultCollapsedDirs('host-a', 'vault-2').size).toBe(0);
     expect(loadVaultCollapsedDirs('host-b', 'vault-1').size).toBe(0);
+
+    // PA-255: Breakout collapsed folders stay independent from the main app's
+    saveVaultCollapsedDirs('host-a', 'vault-1', ['Daily'], 'breakout');
+    expect(Array.from(loadVaultCollapsedDirs('host-a', 'vault-1', 'main'))).toEqual([
+      'Projects',
+      'Archive/2025',
+    ]);
+    expect(Array.from(loadVaultCollapsedDirs('host-a', 'vault-1', 'breakout'))).toEqual(['Daily']);
   });
 
   it('falls back to default host when hostId is empty and removes storage key when cleared', () => {

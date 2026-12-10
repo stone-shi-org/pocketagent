@@ -31,6 +31,12 @@ const ROUTES: { hash: string; route: Route }[] = [
     hash: '#/notes/vault-1/Topics%2FArchitecture.md',
     route: { name: 'notes-vault', vaultId: 'vault-1', notePath: 'Topics/Architecture.md' },
   },
+  // PA-255: Notes breakout routes (bare and with note path).
+  { hash: '#/breakout/notes/vault-1', route: { name: 'notes-breakout', vaultId: 'vault-1' } },
+  {
+    hash: '#/breakout/notes/vault-1/Topics%2FArchitecture.md',
+    route: { name: 'notes-breakout', vaultId: 'vault-1', notePath: 'Topics/Architecture.md' },
+  },
   // PA-110: the Hub's own home. `#/hub` must never be read as a host segment
   // (`HOST_SEGMENT` needs `#/h/`), which this row checks in both directions.
   { hash: '#/hub', route: { name: 'hub' } },
@@ -112,6 +118,17 @@ describe('parseLocation: an explicit host segment', () => {
       route: { name: 'notes-vault', vaultId: 'v-1', notePath: 'Projects/Q1 Plan 100%.md' },
     });
   });
+
+  it('parses Hub-origin Notes breakout deep links with slash-separated folder paths (PA-255)', () => {
+    expect(parseLocation('#/h/dev01/breakout/notes/v-1/Projects/Q1%20Plan%20100%25.md')).toEqual({
+      hostId: 'dev01',
+      route: { name: 'notes-breakout', vaultId: 'v-1', notePath: 'Projects/Q1 Plan 100%.md' },
+    });
+    expect(parseLocation('#/breakout/notes/v-1/')).toEqual({
+      hostId: null,
+      route: { name: 'notes-breakout', vaultId: 'v-1' },
+    });
+  });
 });
 
 /**
@@ -156,6 +173,21 @@ describe('parseLocation: the host prefix does not disturb route ordering', () =>
     expect(parseLocation('#/hub')).toEqual({ hostId: null, route: { name: 'hub' } });
     expect(parseLocation('#/agents')).toEqual({ hostId: null, route: { name: 'agents' } });
     expect(parseLocation('#/h/dev01/agents')).toEqual({ hostId: 'dev01', route: { name: 'agents' } });
+  });
+
+  it('parses #/breakout/notes/... separately from #/notes/... with and without host prefix (PA-255)', () => {
+    expect(parseLocation('#/breakout/notes/v-1/Welcome.md')).toEqual({
+      hostId: null,
+      route: { name: 'notes-breakout', vaultId: 'v-1', notePath: 'Welcome.md' },
+    });
+    expect(parseLocation('#/h/dev02/breakout/notes/v-1/Welcome.md')).toEqual({
+      hostId: 'dev02',
+      route: { name: 'notes-breakout', vaultId: 'v-1', notePath: 'Welcome.md' },
+    });
+    expect(parseLocation('#/notes/v-1/Welcome.md')).toEqual({
+      hostId: null,
+      route: { name: 'notes-vault', vaultId: 'v-1', notePath: 'Welcome.md' },
+    });
   });
 });
 

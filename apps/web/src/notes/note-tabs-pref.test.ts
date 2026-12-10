@@ -143,4 +143,39 @@ describe('note-tabs-pref persistence (PA-248)', () => {
     expect(() => saveNoteTabsState('local', 'v1', emptyNoteTabsState(), throwingStorage)).not.toThrow();
     expect(loadNoteTabsState('local', 'v1', throwingStorage)).toEqual(emptyNoteTabsState());
   });
+
+  it('isolates breakout note tabs from main-app note tabs for the same (host, vault) (PA-255)', () => {
+    const storage = createMemoryStorage();
+    const mainTabs: NoteTabsState = {
+      tabs: [
+        {
+          id: 'm1',
+          path: 'MainOnly.md',
+          history: { entries: ['MainOnly.md'], index: 0 },
+          lastUsedAt: 10,
+        },
+      ],
+      activeTabId: 'm1',
+    };
+    const breakoutTabs: NoteTabsState = {
+      tabs: [
+        {
+          id: 'b1',
+          path: 'BreakoutOnly.md',
+          history: { entries: ['BreakoutOnly.md'], index: 0 },
+          lastUsedAt: 20,
+        },
+      ],
+      activeTabId: 'b1',
+    };
+
+    saveNoteTabsState('local', 'vault-1', mainTabs, storage, 'main');
+    saveNoteTabsState('local', 'vault-1', breakoutTabs, storage, 'breakout');
+
+    expect(noteTabsStorageKey('local', 'vault-1', 'breakout')).not.toBe(
+      noteTabsStorageKey('local', 'vault-1', 'main'),
+    );
+    expect(loadNoteTabsState('local', 'vault-1', storage, 'main')).toEqual(mainTabs);
+    expect(loadNoteTabsState('local', 'vault-1', storage, 'breakout')).toEqual(breakoutTabs);
+  });
 });

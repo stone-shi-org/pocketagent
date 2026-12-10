@@ -50,8 +50,15 @@ export const DEFAULT_OUTLINE_PANEL_PREF: OutlinePanelPref = {
   height: OUTLINE_PANEL_DEFAULT_HEIGHT,
 };
 
-function prefKey(hostId: string, vaultId: string): string {
-  return `${PREF_KEY_PREFIX}${hostId}:${vaultId}`;
+export type OutlinePanelStorageScope = 'main' | 'breakout';
+
+function prefKey(
+  hostId: string,
+  vaultId: string,
+  scope: OutlinePanelStorageScope = 'main',
+): string {
+  const scopePart = scope === 'breakout' ? 'breakout:' : '';
+  return `${PREF_KEY_PREFIX}${scopePart}${hostId}:${vaultId}`;
 }
 
 export function clampOutlineWidth(width: number): number {
@@ -143,9 +150,10 @@ export function loadOutlinePanelPref(
   hostId: string,
   vaultId: string,
   bounds?: ViewportBounds,
+  scope: OutlinePanelStorageScope = 'main',
 ): OutlinePanelPref {
   try {
-    return parseOutlinePanelPref(localStorage.getItem(prefKey(hostId, vaultId)), bounds);
+    return parseOutlinePanelPref(localStorage.getItem(prefKey(hostId, vaultId, scope)), bounds);
   } catch {
     return { ...DEFAULT_OUTLINE_PANEL_PREF };
   }
@@ -155,9 +163,10 @@ export function saveOutlinePanelPref(
   hostId: string,
   vaultId: string,
   pref: OutlinePanelPref,
+  scope: OutlinePanelStorageScope = 'main',
 ): void {
   try {
-    localStorage.setItem(prefKey(hostId, vaultId), serializeOutlinePanelPref(pref));
+    localStorage.setItem(prefKey(hostId, vaultId, scope), serializeOutlinePanelPref(pref));
   } catch {
     /* private browsing */
   }

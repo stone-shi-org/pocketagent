@@ -99,6 +99,10 @@ export interface CodeMirrorNoteEditorProps {
   onSaveNow?: () => void;
   onToggleChatPanel?: () => void;
   onToggleOutline?: () => void;
+  /** PA-255: Toggle breakout file tree (`Cmd/Ctrl+\`). */
+  onToggleTree?: () => void;
+  /** PA-255: Toggle breakout Zen mode (`Cmd/Ctrl+Shift+\`). */
+  onToggleZen?: () => void;
   onNavigateBack?: () => void;
   onNavigateForward?: () => void;
   onCloseNoteTab?: () => boolean;
@@ -417,8 +421,12 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             onQuickSwitcher: () => propsRef.current.onQuickSwitcher?.(),
             onToggleReadMode: () => propsRef.current.onToggleReadMode?.(),
             onSaveNow: () => propsRef.current.onSaveNow?.(),
-            onToggleChatPanel: () => propsRef.current.onToggleChatPanel?.(),
+            ...(p.onToggleChatPanel
+              ? { onToggleChatPanel: () => propsRef.current.onToggleChatPanel?.() }
+              : {}),
             onToggleOutline: () => propsRef.current.onToggleOutline?.(),
+            ...(p.onToggleTree ? { onToggleTree: () => propsRef.current.onToggleTree?.() } : {}),
+            ...(p.onToggleZen ? { onToggleZen: () => propsRef.current.onToggleZen?.() } : {}),
             onNavigateBack: () => propsRef.current.onNavigateBack?.(),
             onNavigateForward: () => propsRef.current.onNavigateForward?.(),
             onCloseNoteTab: () => propsRef.current.onCloseNoteTab?.() === true,

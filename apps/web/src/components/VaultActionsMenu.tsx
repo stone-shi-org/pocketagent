@@ -8,6 +8,11 @@ export interface VaultActionsMenuProps {
   >;
   syncPaused: boolean;
   togglingAutoApprove: boolean;
+  /** PA-255: In breakout mode, omit all AI/chat/non-notes actions. */
+  breakout?: boolean;
+  onOpenInFullApp?: () => void;
+  /** PA-255: Optional phone/menu entry to enter breakout mode from the note actions menu. */
+  onOpenBreakout?: () => void;
   onClose: () => void;
   onNewCodingChat: () => void;
   onNewPocketChat: () => void;
@@ -37,6 +42,9 @@ export function VaultActionsMenu({
   vault,
   syncPaused,
   togglingAutoApprove,
+  breakout = false,
+  onOpenInFullApp,
+  onOpenBreakout,
   onClose,
   onNewCodingChat,
   onNewPocketChat,
@@ -49,6 +57,53 @@ export function VaultActionsMenu({
   onRefreshTree,
 }: VaultActionsMenuProps): JSX.Element {
   const autoApproveOn = Boolean(vault.autoApproveEdits && vault.versionStoreAvailable);
+
+  if (breakout) {
+    return (
+      <div className="menu project-menu notes-actions-menu" role="menu" aria-label="Vault actions">
+        {vault.isGitRepo && (
+          <>
+            <MenuItem
+              label="Sync now"
+              onClick={() => {
+                onClose();
+                onSyncNow();
+              }}
+            />
+            <MenuItem
+              label={syncPaused ? 'Resume sync' : 'Pause sync'}
+              onClick={() => {
+                onClose();
+                onTogglePauseSync();
+              }}
+            />
+            <MenuSeparator />
+          </>
+        )}
+
+        <MenuItem
+          label="Refresh file tree"
+          onClick={() => {
+            onClose();
+            onRefreshTree();
+          }}
+        />
+
+        {onOpenInFullApp && (
+          <>
+            <MenuSeparator />
+            <MenuItem
+              label="Open in full app"
+              onClick={() => {
+                onClose();
+                onOpenInFullApp();
+              }}
+            />
+          </>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="menu project-menu notes-actions-menu" role="menu" aria-label="Vault actions">
@@ -129,6 +184,15 @@ export function VaultActionsMenu({
           onRefreshTree();
         }}
       />
+      {onOpenBreakout && (
+        <MenuItem
+          label="Open in breakout"
+          onClick={() => {
+            onClose();
+            onOpenBreakout();
+          }}
+        />
+      )}
     </div>
   );
 }

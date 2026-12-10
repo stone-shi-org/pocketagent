@@ -17,8 +17,8 @@ interface Props {
   vaultName: string;
   vaultPath: string;
   onResolved: (status: VaultSyncStatus) => void;
-  onAskCodingAgent: (cwd: string, prompt: string) => void;
-  onAskPocketAgent: (prompt: string) => void;
+  onAskCodingAgent?: (cwd: string, prompt: string) => void;
+  onAskPocketAgent?: (prompt: string) => void;
   onClose: () => void;
   onApiError: (error: unknown) => void;
 }
@@ -227,37 +227,43 @@ export function VaultConflictDialog({
                 );
               })}
 
-              <div className="notes-conflict-agent-box">
-                <div className="notes-conflict-agent-title">Prefer an agent to merge?</div>
-                <p className="notes-conflict-agent-hint">
-                  Ask an agent to combine both sides on disk, then reopen this dialog and choose{' '}
-                  <strong>Use on-disk file</strong>.
-                </p>
-                <div className="notes-conflict-agent-actions">
-                  <button
-                    type="button"
-                    className="notes-btn small"
-                    onClick={() => onAskPocketAgent(buildAgentConflictPrompt(vaultName, conflict))}
-                  >
-                    <Icon name="brain" size={14} />
-                    <span>Ask Pocket Agent</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="notes-btn small"
-                    onClick={() =>
-                      onAskCodingAgent(vaultPath, buildAgentConflictPrompt(vaultName, conflict))
-                    }
-                  >
-                    <Icon name="compose" size={14} />
-                    <span>Ask coding agent</span>
-                  </button>
-                  <button type="button" className="notes-btn small" onClick={handleCopyPrompt}>
-                    <Icon name={copiedPrompt ? 'check' : 'copy'} size={14} />
-                    <span>{copiedPrompt ? 'Prompt copied' : 'Copy prompt'}</span>
-                  </button>
+              {(onAskPocketAgent || onAskCodingAgent) && (
+                <div className="notes-conflict-agent-box">
+                  <div className="notes-conflict-agent-title">Prefer an agent to merge?</div>
+                  <p className="notes-conflict-agent-hint">
+                    Ask an agent to combine both sides on disk, then reopen this dialog and choose{' '}
+                    <strong>Use on-disk file</strong>.
+                  </p>
+                  <div className="notes-conflict-agent-actions">
+                    {onAskPocketAgent && (
+                      <button
+                        type="button"
+                        className="notes-btn small"
+                        onClick={() => onAskPocketAgent(buildAgentConflictPrompt(vaultName, conflict))}
+                      >
+                        <Icon name="brain" size={14} />
+                        <span>Ask Pocket Agent</span>
+                      </button>
+                    )}
+                    {onAskCodingAgent && (
+                      <button
+                        type="button"
+                        className="notes-btn small"
+                        onClick={() =>
+                          onAskCodingAgent(vaultPath, buildAgentConflictPrompt(vaultName, conflict))
+                        }
+                      >
+                        <Icon name="compose" size={14} />
+                        <span>Ask coding agent</span>
+                      </button>
+                    )}
+                    <button type="button" className="notes-btn small" onClick={handleCopyPrompt}>
+                      <Icon name={copiedPrompt ? 'check' : 'copy'} size={14} />
+                      <span>{copiedPrompt ? 'Prompt copied' : 'Copy prompt'}</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </aside>
 
             {activeFile && (

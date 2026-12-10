@@ -27,6 +27,7 @@ import {
   remapCollapsedDirsOnRename,
   removeCollapsedDirsUnder,
   saveVaultCollapsedDirs,
+  type VaultTreeStorageScope,
 } from '../notes/vault-tree-pref.js';
 import {
   baseNameOf,
@@ -189,6 +190,8 @@ interface Props {
   hostId?: string;
   /** Vault id for persisting per-vault folder expand/collapse state. */
   vaultId?: string;
+  /** PA-255: Isolates collapsed-folder persistence in breakout windows from the main app. */
+  storageScope?: VaultTreeStorageScope;
   entries: readonly DocFileEntry[];
   obsidianConfig: ObsidianVaultConfig;
   selectedPath: string | null;
@@ -245,6 +248,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   {
     hostId,
     vaultId,
+    storageScope = 'main',
     entries,
     obsidianConfig,
     selectedPath,
@@ -282,14 +286,18 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   },
   ref,
 ): JSX.Element {
-  const persistTargetRef = useRef({ hostId: hostId ?? '', vaultId: vaultId ?? '' });
-  persistTargetRef.current = { hostId: hostId ?? '', vaultId: vaultId ?? '' };
-  const persistKey = vaultId ? `${hostId ?? ''}\0${vaultId}` : null;
+  const persistTargetRef = useRef({
+    hostId: hostId ?? '',
+    vaultId: vaultId ?? '',
+    storageScope,
+  });
+  persistTargetRef.current = { hostId: hostId ?? '', vaultId: vaultId ?? '', storageScope };
+  const persistKey = vaultId ? `${storageScope}\0${hostId ?? ''}\0${vaultId}` : null;
   const loadedKeyRef = useRef<string | null>(persistKey);
 
   const [filter, setFilter] = useState('');
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() =>
-    vaultId ? loadVaultCollapsedDirs(hostId ?? '', vaultId) : new Set(),
+    vaultId ? loadVaultCollapsedDirs(hostId ?? '', vaultId, storageScope) : new Set(),
   );
   const [openMenu, setOpenMenu] = useState<OpenMenuState | null>(null);
   const [modal, setModal] = useState<ModalAction | null>(null);
@@ -329,8 +337,8 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     if (loadedKeyRef.current === persistKey) return;
     loadedKeyRef.current = persistKey;
     clearExpandTimer();
-    setCollapsedDirs(vaultId ? loadVaultCollapsedDirs(hostId ?? '', vaultId) : new Set());
-  }, [persistKey, hostId, vaultId]);
+    setCollapsedDirs(vaultId ? loadVaultCollapsedDirs(hostId ?? '', vaultId, storageScope) : new Set());
+  }, [persistKey, hostId, vaultId, storageScope]);
 
   const updateCollapsedDirs = (updater: (prev: Set<string>) => Set<string>): void => {
     setCollapsedDirs((prev) => {
@@ -338,7 +346,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       if (next !== prev) {
         const target = persistTargetRef.current;
         if (target.vaultId) {
-          saveVaultCollapsedDirs(target.hostId, target.vaultId, next);
+          saveVaultCollapsedDirs(target.hostId, target.vaultId, next, target.storageScope);
         }
       }
       return next;

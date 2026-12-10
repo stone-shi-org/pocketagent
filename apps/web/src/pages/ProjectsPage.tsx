@@ -64,6 +64,8 @@ interface Props {
   onOpenPlannerChat: (hostId: string, chatId: string) => void;
   /** PA-188 / PA-195: opens a Notes vault (and optionally a specific note) from the Notes home section. */
   onOpenVault: (hostId: string, vaultId: string, notePath?: string) => void;
+  /** PA-255: opens a Notes vault in distraction-free breakout view in-place on phone (no new window). */
+  onOpenBreakout?: (hostId: string, vaultId: string, notePath?: string) => void;
   /** PA-196: opens a specific note on a host (from Hub cross-machine Notes search). */
   onOpenNote?: (hostId: string, vaultId: string, notePath: string) => void;
   /** PA-196: opens the full Hub Notes search page (`#/hub/notes`). */
@@ -112,6 +114,7 @@ export function ProjectsPage({
   onOpenProviders,
   onOpenPlannerChat,
   onOpenVault,
+  onOpenBreakout,
   onOpenNote,
   onOpenHubNotesSearch,
   onApiError,
@@ -351,6 +354,12 @@ export function ProjectsPage({
                   {...(onOpenNote ? { onOpenHubNote: onOpenNote } : {})}
                   {...(onOpenHubNotesSearch ? { onOpenHubNotesSearch } : {})}
                   onOpenVault={(vaultId, notePath) => onOpenVault(hostId, vaultId, notePath)}
+                  {...(onOpenBreakout
+                    ? {
+                        onOpenBreakout: (vaultId: string, notePath?: string) =>
+                          onOpenBreakout(hostId, vaultId, notePath),
+                      }
+                    : {})}
                   onComposeInVault={(cwd) => onCompose(hostId, cwd)}
                   onOpenPlannerChat={(chatId) => onOpenPlannerChat(hostId, chatId)}
                   onRefresh={() => fleet.refreshHost(hostId)}

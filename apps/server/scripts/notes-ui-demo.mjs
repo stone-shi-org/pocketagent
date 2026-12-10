@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global getComputedStyle, DataTransfer, ClipboardEvent */
+/* global window, document, getComputedStyle, DataTransfer, ClipboardEvent */
 /**
  * PA-194 (Notes 7) acceptance criteria, in real Chrome, at desktop and phone
  * viewports:
@@ -1173,6 +1173,267 @@ try {
   );
   check(survivedReloadH2, 'Outline heading-level choice (H2) survives full page reload');
 
+  // ---- PA-255: Notes breakout mode (desktop popup, reuse, Zen, persistence isolation, conflict, full-app return) ----
+  heading('PA-255 Desktop breakout: popup window, reuse, shortcuts, Zen persistence, live sync/conflict');
+  // Verify breakout URL response headers match normal app shell (no framing allowed)
+  const breakoutHeadRes = await fetch(`${BASE}/`);
+  const breakoutXfo = (breakoutHeadRes.headers.get('x-frame-options') || '').toUpperCase();
+  const breakoutCsp = breakoutHeadRes.headers.get('content-security-policy') || '';
+  check(
+    breakoutXfo === 'DENY' && breakoutCsp.includes("frame-ancestors 'none'"),
+    'breakout route keeps normal app shell framing headers (X-Frame-Options: DENY + frame-ancestors none)',
+    `xfo=${breakoutXfo}`,
+  );
+
+  // Switch main window to Welcome.md and verify Breakout button sits next to star/pin
+  await page.locator('.vault-tree-row[data-tree-path="Welcome.md"] .vault-tree-item-btn').dblclick();
+  await until(async () => (await page.locator('.notes-topbar-path').innerText()).trim() === 'Welcome.md', 6000);
+  const breakoutBtn = page.locator('[data-note-action="breakout"]');
+  check(
+    (await breakoutBtn.isVisible()) &&
+      (await breakoutBtn.getAttribute('title')) === 'Breakout (open in focused window)',
+    'Breakout button renders in note head next to star/pin with expected tooltip',
+  );
+
+  // Click Breakout -> opens focused popup window on #/breakout/notes/<vault>/<note>
+  const [breakoutPage] = await Promise.all([
+    desktopCtx.waitForEvent('page'),
+    breakoutBtn.click(),
+  ]);
+  await breakoutPage.waitForSelector('[data-testid="notes-breakout-page"]', { timeout: 15_000 });
+  await breakoutPage.waitForSelector('.notes-reader', { timeout: 10_000 });
+  await breakoutPage.waitForSelector('[data-testid="notes-breakout-tree"]', { timeout: 10_000 });
+
+  check(
+    breakoutPage.url().includes(`#/breakout/notes/${encodeURIComponent(vault.id)}/Welcome.md`) &&
+      !breakoutPage.url().includes('/embed/'),
+    'Breakout popup opens on #/breakout/notes/<vault>/<note> (not /embed/)',
+    breakoutPage.url(),
+  );
+  check(
+    (await breakoutPage.locator('.desktop-shell').count()) === 0 &&
+      (await breakoutPage.locator('.host-rail').count()) === 0 &&
+      (await breakoutPage.locator('.notes-chat-toggle-btn').count()) === 0 &&
+      (await breakoutPage.locator('.floating-chat-pill').count()) === 0,
+    'Breakout omits app shell, host rail, AI chat button, and floating chat pill',
+  );
+  check(
+    (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').isVisible()) &&
+      (await breakoutPage.locator('[data-testid="notes-tab-bar"]').isVisible()),
+    'Breakout shows vault file tree and vault-scoped note tabs',
+  );
+  const breakoutTitle1 = await until(async () => (await breakoutPage.title()) === 'Welcome', 5000);
+  check(breakoutTitle1, 'Breakout document.title matches active note name', await breakoutPage.title());
+  const desktopBreakoutBox = await breakoutPage.evaluate(() => {
+    const vw = window.innerWidth;
+    const tree = document.querySelector('[data-testid="notes-breakout-tree"]');
+    const treeRect = tree?.getBoundingClientRect();
+    const treeActions = tree?.querySelector('.notes-breakout-tree-actions');
+    const treeActionsRect = treeActions?.getBoundingClientRect();
+    const titleEl = document.querySelector('.notes-topbar--breakout .notes-topbar-title strong');
+    const titleRect = titleEl?.getBoundingClientRect();
+    const fullAppEl = document.querySelector('[data-testid="notes-breakout-full-app-btn"]');
+    const fullAppRect = fullAppEl?.getBoundingClientRect();
+    const moreEl = document.querySelector('.notes-topbar--breakout button[aria-label="Vault actions"]');
+    const moreRect = moreEl?.getBoundingClientRect();
+    return {
+      vw,
+      treeRight: treeRect ? Math.round(treeRect.right) : 0,
+      actionsRight: treeActionsRect ? Math.round(treeActionsRect.right) : 0,
+      titleWidth: titleRect ? Math.round(titleRect.width) : 0,
+      fullAppRight: fullAppRect ? Math.round(fullAppRect.right) : 0,
+      moreRight: moreRect ? Math.round(moreRect.right) : 0,
+    };
+  });
+  check(
+    desktopBreakoutBox.actionsRight <= desktopBreakoutBox.treeRight + 1 &&
+      desktopBreakoutBox.titleWidth >= 30 &&
+      desktopBreakoutBox.fullAppRight <= desktopBreakoutBox.vw &&
+      desktopBreakoutBox.moreRight <= desktopBreakoutBox.vw,
+    'Desktop breakout tree and slim head fit cleanly without overflow or clipped buttons',
+    JSON.stringify(desktopBreakoutBox),
+  );
+  await breakoutPage.screenshot({ path: path.join(SHOTS, 'notes-breakout-desktop.png') });
+
+  // Clicking Breakout again in main window on a different note reuses the same popup window
+  const pageCountBeforeReuse = desktopCtx.pages().length;
+  await page.locator('.vault-tree-row[data-tree-path="Topics/Architecture.md"] .vault-tree-item-btn').dblclick();
+  await until(
+    async () => (await page.locator('.notes-topbar-path').innerText()).trim() === 'Topics/Architecture.md',
+    6000,
+  );
+  await breakoutBtn.click();
+  const reusedPopup = await until(
+    async () =>
+      breakoutPage.url().includes('Architecture.md') && (await breakoutPage.title()) === 'Architecture',
+    6000,
+  );
+  check(
+    reusedPopup && desktopCtx.pages().length === pageCountBeforeReuse,
+    'Clicking Breakout again reuses the existing per-vault popup window and navigates it',
+    `pages=${desktopCtx.pages().length}, title=${await breakoutPage.title()}`,
+  );
+
+  // Ctrl+Shift+L must NOT open AI chat in breakout
+  await breakoutPage.bringToFront();
+  await breakoutPage.keyboard.press('Control+Shift+L');
+  await sleep(200);
+  check(
+    (await breakoutPage.locator('.floating-vault-chat-window, .notes-chat-sheet, .vault-chat-panel').count()) === 0,
+    'Ctrl/Cmd+Shift+L does not open AI chat in breakout',
+  );
+
+  // Ctrl+\ collapses and restores the breakout file tree
+  await breakoutPage.keyboard.press('Control+Backslash');
+  const treeHiddenByShortcut = await until(
+    async () => (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').count()) === 0,
+    4000,
+  );
+  await breakoutPage.keyboard.press('Control+Backslash');
+  const treeRestoredByShortcut = await until(
+    async () => await breakoutPage.locator('[data-testid="notes-breakout-tree"]').isVisible(),
+    4000,
+  );
+  check(
+    treeHiddenByShortcut && treeRestoredByShortcut,
+    'Ctrl/Cmd+\\ collapses and restores breakout file tree',
+  );
+
+  // Collapse Topics folder in breakout and confirm main app's folder expansion stays independent
+  const breakoutTopicsToggle = breakoutPage.locator(
+    '[data-testid="notes-breakout-tree"] .vault-tree-row[data-tree-path="Topics"] .vault-tree-item-btn',
+  );
+  if (await breakoutTopicsToggle.isVisible()) {
+    await breakoutTopicsToggle.click();
+    await sleep(150);
+  }
+  const mainStillExpandedTopics = await page
+    .locator('.vault-tree-row[data-tree-path="Topics/Architecture.md"]')
+    .isVisible();
+  check(
+    mainStillExpandedTopics,
+    'Breakout collapsed folders persist independently from main app tree',
+  );
+
+  // Zen toggle hides tree, tab strip, and status bar, and survives full reload independently of main app
+  await breakoutPage.locator('[data-testid="notes-breakout-zen-btn"]').click();
+  const zenEntered = await until(
+    async () =>
+      (await breakoutPage.locator('[data-testid="notes-breakout-page"]').getAttribute('data-zen')) === '1' &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').count()) === 0 &&
+      (await breakoutPage.locator('[data-testid="notes-tab-bar"]').count()) === 0 &&
+      (await breakoutPage.locator('[data-testid="notes-status-bar"]').count()) === 0,
+    4000,
+  );
+  check(zenEntered, 'Zen toggle hides file tree, tab strip, and status bar');
+  await breakoutPage.screenshot({ path: path.join(SHOTS, 'notes-breakout-zen.png') });
+
+  await breakoutPage.reload({ waitUntil: 'domcontentloaded' });
+  await breakoutPage.waitForSelector('[data-testid="notes-breakout-page"]', { timeout: 15_000 });
+  const zenPersisted = await until(
+    async () =>
+      (await breakoutPage.locator('[data-testid="notes-breakout-page"]').getAttribute('data-zen')) === '1' &&
+      (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').count()) === 0 &&
+      (await breakoutPage.locator('[data-testid="notes-tab-bar"]').count()) === 0,
+    5000,
+  );
+  check(zenPersisted, 'Zen state persists across breakout reload independently of main app');
+  check(
+    await page.locator('.sidebar').isVisible(),
+    'Main app sidebar remains unaffected by breakout Zen mode',
+  );
+
+  // Exit Zen mode
+  await breakoutPage.locator('[data-testid="notes-breakout-zen-btn"]').click();
+  const zenExited = await until(
+    async () =>
+      (await breakoutPage.locator('[data-testid="notes-breakout-tree"]').isVisible()) &&
+      (await breakoutPage.locator('[data-testid="notes-tab-bar"]').isVisible()),
+    4000,
+  );
+  check(zenExited, 'Exiting Zen mode restores file tree and note tab strip');
+
+  // Simultaneous editing between breakout and main app: no lost edits, conflict banner surfaces cleanly
+  await page.bringToFront();
+  await page.locator('.vault-tree-row[data-tree-path="Topics/Summary.md"] .vault-tree-item-btn').dblclick();
+  await until(
+    async () => (await page.locator('.notes-topbar-path').innerText()).trim() === 'Topics/Summary.md',
+    6000,
+  );
+  await page.locator('[data-note-mode="source"]').click();
+  await page.waitForSelector('.cm-content', { timeout: 6000 });
+
+  await breakoutPage.bringToFront();
+  await breakoutPage.locator('[data-testid="notes-breakout-tree"] .vault-tree-row[data-tree-path="Topics"] .vault-tree-item-btn').click();
+  await breakoutPage.waitForSelector(
+    '[data-testid="notes-breakout-tree"] .vault-tree-row[data-tree-path="Topics/Summary.md"]',
+    { timeout: 6000 },
+  );
+  await breakoutPage
+    .locator('[data-testid="notes-breakout-tree"] .vault-tree-row[data-tree-path="Topics/Summary.md"] .vault-tree-item-btn')
+    .dblclick();
+  await until(
+    async () => (await breakoutPage.locator('.notes-topbar-path').innerText()).trim() === 'Topics/Summary.md',
+    6000,
+  );
+  await breakoutPage.locator('[data-note-mode="source"]').click();
+  await breakoutPage.waitForSelector('.cm-content', { timeout: 6000 });
+
+  // Type an unsaved draft in breakout, then save a competing edit from main app -> conflict banner in breakout without losing draft
+  await breakoutPage.locator('.cm-content').click();
+  await breakoutPage.keyboard.press('End');
+  await breakoutPage.keyboard.type('\nBreakout draft line');
+
+  await page.bringToFront();
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('End');
+  await page.keyboard.type('\nMain window saved line');
+  await page.keyboard.press('Control+s');
+  await until(
+    async () => (await page.locator('.notes-save-pill').innerText()).trim() === 'Saved',
+    6000,
+  );
+
+  await breakoutPage.bringToFront();
+  const conflictInBreakout = await until(
+    async () =>
+      (await breakoutPage.locator('.notes-conflict-banner').isVisible()) &&
+      (await breakoutPage.locator('.cm-content').innerText()).includes('Breakout draft line'),
+    8000,
+  );
+  check(
+    conflictInBreakout,
+    'Concurrent edit between main window and breakout triggers conflict banner with unsaved draft preserved',
+  );
+  // Reload disk version in breakout so the window is clean before testing Open in full app
+  await breakoutPage.locator('.notes-conflict-banner button:has-text("Reload")').click();
+  await until(
+    async () => (await breakoutPage.locator('.notes-conflict-banner').count()) === 0,
+    5000,
+  );
+
+  // Open a different note in breakout and click "Open in full app" -> navigates the opener to that note
+  await breakoutPage
+    .locator('[data-testid="notes-breakout-tree"] .vault-tree-row[data-tree-path="Welcome.md"] .vault-tree-item-btn')
+    .dblclick();
+  await until(
+    async () => (await breakoutPage.locator('.notes-topbar-path').innerText()).trim() === 'Welcome.md',
+    6000,
+  );
+  await breakoutPage.locator('[data-testid="notes-breakout-full-app-btn"]').click();
+  const openerNavigated = await until(
+    async () =>
+      page.url().includes(`#/notes/${encodeURIComponent(vault.id)}/Welcome.md`) &&
+      (await page.locator('.notes-topbar-path').innerText()).trim() === 'Welcome.md',
+    6000,
+  );
+  check(
+    openerNavigated,
+    '"Open in full app" navigates the opener window to the normal #/notes/... route',
+    page.url(),
+  );
+  await breakoutPage.close();
+
   await desktopCtx.close();
 
   // ---- Phone viewport session (desktop-only gating + PA-248 phone status bar) ----
@@ -1280,6 +1541,88 @@ try {
     phoneReadBack.scrollTop > 150 && phoneReadBack.sec5InView,
     'Phone Edit -> Read keeps the same section on screen',
     JSON.stringify(phoneReadBack),
+  );
+
+  // ---- PA-255: Phone breakout mode (chrome-less slim head + ☰ tree sheet, no new window) ----
+  heading('PA-255 Phone breakout: slim head with ☰ tree sheet and in-place full-app return');
+  const phonePagesBeforeBreakout = phoneCtx.pages().length;
+  await phonePage.goto(`${BASE}/#/breakout/notes/${encodeURIComponent(vault.id)}/Welcome.md`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await phonePage.waitForSelector('[data-testid="notes-breakout-page"]', { timeout: 15_000 });
+  await phonePage.waitForSelector('.notes-reader', { timeout: 10_000 });
+
+  check(
+    (await phonePage.locator('[data-testid="notes-breakout-menu-btn"]').isVisible()) &&
+      (await phonePage.locator('.desktop-shell').count()) === 0 &&
+      (await phonePage.locator('[data-testid="notes-tab-bar"]').count()) === 0 &&
+      (await phonePage.locator('.notes-chat-toggle-btn').count()) === 0 &&
+      (await phonePage.locator('.agent-live-pill').count()) === 0,
+    'Phone breakout renders chrome-less slim head with ☰ and no desktop shell, tabs, AI chat, or LIVE pill',
+  );
+  check(
+    (await phonePage.title()) === 'Welcome',
+    'Phone breakout document.title matches note name',
+    await phonePage.title(),
+  );
+  const phoneBreakoutBox = await phonePage.evaluate(() => {
+    const vw = window.innerWidth;
+    const titleEl = document.querySelector('.notes-topbar--breakout .notes-topbar-title strong');
+    const titleRect = titleEl?.getBoundingClientRect();
+    const fullAppEl = document.querySelector('[data-testid="notes-breakout-full-app-btn"]');
+    const fullAppRect = fullAppEl?.getBoundingClientRect();
+    const moreEl = document.querySelector('.notes-topbar--breakout button[aria-label="Vault actions"]');
+    const moreRect = moreEl?.getBoundingClientRect();
+    return {
+      vw,
+      titleWidth: titleRect ? Math.round(titleRect.width) : 0,
+      fullAppRight: fullAppRect ? Math.round(fullAppRect.right) : 0,
+      moreRight: moreRect ? Math.round(moreRect.right) : 0,
+    };
+  });
+  check(
+    phoneBreakoutBox.titleWidth >= 30 &&
+      phoneBreakoutBox.fullAppRight <= phoneBreakoutBox.vw &&
+      phoneBreakoutBox.moreRight <= phoneBreakoutBox.vw,
+    'Phone breakout slim head displays note title and fits all controls within viewport',
+    JSON.stringify(phoneBreakoutBox),
+  );
+  await phonePage.screenshot({ path: path.join(SHOTS, 'notes-breakout-phone.png') });
+
+  // Tap ☰ -> opens tree sheet; pick Architecture.md -> loads note & closes sheet
+  await phonePage.locator('[data-testid="notes-breakout-menu-btn"]').click();
+  await phonePage.waitForSelector('[data-testid="notes-breakout-tree-sheet"]', { timeout: 5000 });
+  check(
+    await phonePage.locator('[data-testid="notes-breakout-tree-sheet"]').isVisible(),
+    'Phone ☰ button opens the file tree as a slide-over sheet',
+  );
+  await phonePage
+    .locator('[data-testid="notes-breakout-tree-sheet"] .vault-tree-row[data-tree-path="Topics/Architecture.md"] .vault-tree-item-btn')
+    .click();
+  const phoneBreakoutSwitched = await until(
+    async () =>
+      (await phonePage.locator('[data-testid="notes-breakout-tree-sheet"]').count()) === 0 &&
+      (await phonePage.title()) === 'Architecture',
+    6000,
+  );
+  check(
+    phoneBreakoutSwitched,
+    'Selecting a note from the phone tree sheet loads it and closes the sheet',
+    await phonePage.title(),
+  );
+
+  // Tap "Open in full app" on phone -> navigates in-place without spawning a new window
+  await phonePage.locator('[data-testid="notes-breakout-full-app-btn"]').click();
+  const phoneReturnedToFull = await until(
+    async () =>
+      phonePage.url().includes(`#/notes/${encodeURIComponent(vault.id)}/`) &&
+      !phonePage.url().includes('#/breakout/'),
+    6000,
+  );
+  check(
+    phoneReturnedToFull && phoneCtx.pages().length === phonePagesBeforeBreakout,
+    'Phone "Open in full app" returns to #/notes/... in-place with no new window',
+    `pages=${phoneCtx.pages().length}, url=${phonePage.url()}`,
   );
 
   await phoneCtx.close();

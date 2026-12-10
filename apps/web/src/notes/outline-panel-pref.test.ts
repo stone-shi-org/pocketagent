@@ -70,6 +70,27 @@ describe('outline-panel-pref (PA-204)', () => {
     // Different vault or host stays isolated
     expect(loadOutlinePanelPref('local', 'v2')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
     expect(loadOutlinePanelPref('mac01', 'v1')).toEqual(DEFAULT_OUTLINE_PANEL_PREF);
+    // Breakout scope persists independently from main app (PA-255)
+    expect(loadOutlinePanelPref('local', 'v1', undefined, 'breakout')).toEqual(
+      DEFAULT_OUTLINE_PANEL_PREF,
+    );
+    saveOutlinePanelPref(
+      'local',
+      'v1',
+      {
+        open: true,
+        mode: 'docked',
+        collapsed: false,
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 360,
+      },
+      'breakout',
+    );
+    expect(loadOutlinePanelPref('local', 'v1', undefined, 'breakout').open).toBe(true);
+    expect(loadOutlinePanelPref('local', 'v1', undefined, 'breakout').mode).toBe('docked');
+    expect(loadOutlinePanelPref('local', 'v1').mode).toBe('floating');
   });
 
   it('clamps width, height, and floating coordinates within viewport bounds', () => {

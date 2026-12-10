@@ -13,17 +13,28 @@ import { DEFAULT_HOST_ID } from '../api/host.js';
  * and corrupted values safely fall back to the default (all expanded).
  */
 
+export type VaultTreeStorageScope = 'main' | 'breakout';
+
 const KEY_PREFIX = 'pocketagent:vault-tree-collapsed:';
 
-function storageKey(hostId: string, vaultId: string): string {
-  return `${KEY_PREFIX}${hostId || DEFAULT_HOST_ID}:${vaultId}`;
+function storageKey(
+  hostId: string,
+  vaultId: string,
+  scope: VaultTreeStorageScope = 'main',
+): string {
+  const scopePart = scope === 'breakout' ? 'breakout:' : '';
+  return `${KEY_PREFIX}${scopePart}${hostId || DEFAULT_HOST_ID}:${vaultId}`;
 }
 
-export function loadVaultCollapsedDirs(hostId: string, vaultId: string): Set<string> {
+export function loadVaultCollapsedDirs(
+  hostId: string,
+  vaultId: string,
+  scope: VaultTreeStorageScope = 'main',
+): Set<string> {
   if (!vaultId) return new Set();
   try {
     if (typeof localStorage === 'undefined') return new Set();
-    const raw = localStorage.getItem(storageKey(hostId, vaultId));
+    const raw = localStorage.getItem(storageKey(hostId, vaultId, scope));
     if (!raw) return new Set();
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
@@ -38,11 +49,12 @@ export function saveVaultCollapsedDirs(
   hostId: string,
   vaultId: string,
   dirs: Iterable<string>,
+  scope: VaultTreeStorageScope = 'main',
 ): void {
   if (!vaultId) return;
   try {
     if (typeof localStorage === 'undefined') return;
-    const key = storageKey(hostId, vaultId);
+    const key = storageKey(hostId, vaultId, scope);
     const cleaned = Array.from(new Set(dirs)).filter(
       (item) => typeof item === 'string' && item.length > 0,
     );

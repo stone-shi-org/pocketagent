@@ -16,7 +16,9 @@ export interface MenuItemProps {
   target?: string;
   rel?: string;
   title?: string;
-  onClick?: () => void;
+  onClick?: (e: React.MouseEvent<HTMLElement>) => void;
+  onAuxClick?: (e: React.MouseEvent<HTMLElement>) => void;
+  onMouseDown?: (e: React.MouseEvent<HTMLElement>) => void;
 }
 
 export function MenuItem({
@@ -29,6 +31,8 @@ export function MenuItem({
   rel,
   title,
   onClick,
+  onAuxClick,
+  onMouseDown,
 }: MenuItemProps): JSX.Element {
   const className = `menu-item${danger ? ' danger' : ''}`;
   const content = (
@@ -48,6 +52,8 @@ export function MenuItem({
         rel={rel}
         title={title}
         onClick={onClick}
+        onAuxClick={onAuxClick}
+        onMouseDown={onMouseDown}
       >
         {content}
       </a>
@@ -62,6 +68,8 @@ export function MenuItem({
       disabled={disabled}
       title={title}
       onClick={onClick}
+      onAuxClick={onAuxClick}
+      onMouseDown={onMouseDown}
     >
       {content}
     </button>

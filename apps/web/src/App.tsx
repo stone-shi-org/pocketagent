@@ -84,10 +84,6 @@ export function App(): JSX.Element {
     syncEmbedModeClass();
   }, []);
 
-  useEffect(() => {
-    return registerAudioUnlockListeners();
-  }, []);
-
   if (auth === 'checking') {
     return <div className="spinner">Loading…</div>;
   }
@@ -111,9 +107,16 @@ export function App(): JSX.Element {
 
 function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Element {
   const [route, navigate, , hashHostId] = useHashRoute();
+  const isBreakout = route.name === 'notes-breakout';
   const embedMode = isEmbedPath();
   const desktop = useIsDesktop() && !embedMode;
   const directory = useHostDirectory();
+
+  // PA-255: Breakout windows have no chat/voice UI and must never touch audio or mic.
+  useEffect(() => {
+    if (isBreakout) return;
+    return registerAudioUnlockListeners();
+  }, [isBreakout]);
 
   /** Any 401 from anywhere in the app drops us back to the login screen. */
   const handleApiError = useCallback(
@@ -177,7 +180,8 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
 
   // PA-252: Phone header LIVE pill + bottom sheet, backed by the same shared
   // poller (`useAgentSummary`) as the Hub dashboard and desktop mini panel.
-  const phoneLiveEnabled = directory.ready && !desktop && !embedMode;
+  // PA-255: Disabled in Notes breakout windows so no status dots or chat pollers run.
+  const phoneLiveEnabled = directory.ready && !desktop && !embedMode && !isBreakout;
   const phoneHubMode = directory.source === 'hub';
   const phoneSummary = useAgentSummary({
     source: phoneHubMode ? 'hub' : 'standalone',
@@ -249,6 +253,51 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
 
   if (selection.mode === 'unknown') {
     return <UnknownHost hostId={selection.hostId} onAllHosts={() => nav.goToHost(null)} />;
+  }
+
+  // PA-255: Notes breakout window (`#/breakout/notes/<vaultId>[/<notePath>]`
+  // or `#/h/<hostId>/breakout/notes/...`). Bypasses `DesktopShell`, the host
+  // rail, Pocket Agents, Shell, Projects, session/chat tabs, AI chat, and voice
+  // on both desktop and phone while keeping normal app-shell framing headers.
+  if (route.name === 'notes-breakout') {
+    if (hostless) {
+      return <div className="spinner">Loading…</div>;
+    }
+    const breakoutHostId = currentHostId(selection, hosts);
+    const breakoutHostRecord = hosts.find((candidate) => candidate.endpoint.id === breakoutHostId);
+    return (
+      <HostProvider
+        endpoint={nav.endpointFor(breakoutHostId)}
+        {...(breakoutHostRecord?.hubHostId ? { hubHostId: breakoutHostRecord.hubHostId } : {})}
+      >
+        <Suspense fallback={<PageFallback />}>
+          <NotesVaultPage
+            key={`breakout:${breakoutHostId}:${route.vaultId}`}
+            vaultId={route.vaultId}
+            {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
+            breakout
+            onSelectNote={(nextPath) =>
+              navigate(
+                nextPath
+                  ? { name: 'notes-breakout', vaultId: route.vaultId, notePath: nextPath }
+                  : { name: 'notes-breakout', vaultId: route.vaultId },
+              )
+            }
+            onOpenInFullApp={() =>
+              navigate(
+                route.notePath
+                  ? { name: 'notes-vault', vaultId: route.vaultId, notePath: route.notePath }
+                  : { name: 'notes-vault', vaultId: route.vaultId },
+              )
+            }
+            onComposeInVault={() => undefined}
+            onOpenPlannerChat={() => undefined}
+            onBack={() => navigate({ name: 'list' })}
+            onApiError={handleApiError}
+          />
+        </Suspense>
+      </HostProvider>
+    );
   }
 
   // Desktop keeps the list and the sessions on screen together, so the shell
@@ -411,6 +460,14 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
           onOpenVault={(hostId, vaultId, notePath) =>
             nav.openOn(hostId, notePath ? { name: 'notes-vault', vaultId, notePath } : { name: 'notes-vault', vaultId })
           }
+          onOpenBreakout={(hostId, vaultId, notePath) =>
+            nav.openOn(
+              hostId,
+              notePath
+                ? { name: 'notes-breakout', vaultId, notePath }
+                : { name: 'notes-breakout', vaultId },
+            )
+          }
           onOpenNote={(hostId, vaultId, notePath) =>
             nav.openOn(hostId, { name: 'notes-vault', vaultId, notePath })
           }
@@ -432,9 +489,13 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   }
 
   const hostId = currentHostId(selection, hosts);
+  const hostRecord = hosts.find((candidate) => candidate.endpoint.id === hostId);
 
   return (
-    <HostProvider endpoint={nav.endpointFor(hostId)}>
+    <HostProvider
+      endpoint={nav.endpointFor(hostId)}
+      {...(hostRecord?.hubHostId ? { hubHostId: hostRecord.hubHostId } : {})}
+    >
       <PhoneRoute
         route={route}
         navigate={navigate}
@@ -686,6 +747,13 @@ function PhoneRoute({
               nextPath
                 ? { name: 'notes-vault', vaultId: route.vaultId, notePath: nextPath }
                 : { name: 'notes-vault', vaultId: route.vaultId },
+            )
+          }
+          onOpenBreakoutInPlace={(nextPath) =>
+            navigate(
+              nextPath
+                ? { name: 'notes-breakout', vaultId: route.vaultId, notePath: nextPath }
+                : { name: 'notes-breakout', vaultId: route.vaultId },
             )
           }
           onComposeInVault={(cwd) => navigate({ name: 'compose', cwd })}

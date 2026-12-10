@@ -101,6 +101,45 @@ describe('MenuItem & VaultActionsMenu (PA-204)', () => {
     expect(html).toContain('<span class="menu-item-label">Search index</span><span class="menu-item-value">Keyword</span>');
     expect(html).not.toContain('Sync now');
   });
+
+  it('omits AI chat, auto-approve, search index, and worktree items in breakout mode (PA-255)', () => {
+    const html = renderToStaticMarkup(
+      <VaultActionsMenu
+        vault={{
+          path: '/tmp/vault',
+          isGitRepo: true,
+          autoApproveEdits: false,
+          versionStoreAvailable: true,
+          indexMode: 'keyword',
+        }}
+        syncPaused={false}
+        togglingAutoApprove={false}
+        breakout
+        onOpenInFullApp={vi.fn()}
+        onClose={vi.fn()}
+        onNewCodingChat={vi.fn()}
+        onNewPocketChat={vi.fn()}
+        onOpenFullComposer={vi.fn()}
+        onToggleAutoApprove={vi.fn()}
+        onOpenSearchIndex={vi.fn()}
+        onSyncNow={vi.fn()}
+        onTogglePauseSync={vi.fn()}
+        onOpenCreateWorktree={vi.fn()}
+        onRefreshTree={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Sync now');
+    expect(html).toContain('Pause sync');
+    expect(html).toContain('Refresh file tree');
+    expect(html).toContain('Open in full app');
+    expect(html).not.toContain('New coding chat');
+    expect(html).not.toContain('New Pocket Agent chat');
+    expect(html).not.toContain('Full-page composer');
+    expect(html).not.toContain('Auto-approve edits');
+    expect(html).not.toContain('Search index');
+    expect(html).not.toContain('Reorganize in worktree');
+  });
 });
 
 describe('NoteOutlinePanel & NotesRightDock markup (PA-204)', () => {

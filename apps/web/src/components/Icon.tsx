@@ -84,7 +84,9 @@ export type IconName =
   | 'calendar'
   | 'dashboard'
   | 'pin'
-  | 'star';
+  | 'star'
+  | 'external-link'
+  | 'menu';
 
 interface Props {
   name: IconName;
@@ -724,5 +726,21 @@ const PATHS: Record<IconName, JSX.Element> = {
   // 5-point star icon for starred notes and the virtual Starred folder.
   star: (
     <path d="M12 3.2 14.65 8.56l5.92.86-4.29 4.18 1.01 5.9L12 16.71 6.71 19.5l1.01-5.9L3.43 9.42l5.92-.86Z" />
+  ),
+  // PA-255: Pop out / open in breakout window or return to full app.
+  'external-link': (
+    <>
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+      <polyline points="15 3 21 3 21 9" />
+      <line x1="10" y1="14" x2="21" y2="3" />
+    </>
+  ),
+  // PA-255: Hamburger menu trigger for the phone breakout file tree sheet.
+  menu: (
+    <>
+      <line x1="4" y1="6.5" x2="20" y2="6.5" />
+      <line x1="4" y1="12" x2="20" y2="12" />
+      <line x1="4" y1="17.5" x2="20" y2="17.5" />
+    </>
   ),
 };

@@ -54,7 +54,7 @@ import { VaultBacklinksPanel } from '../components/VaultBacklinksPanel.js';
 import { FloatingVaultChatPanel } from '../components/FloatingVaultChatPanel.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
-import { VaultFileTree } from '../components/VaultFileTree.js';
+import { VaultFileTree, type VaultFileTreeHandle } from '../components/VaultFileTree.js';
 import { VaultIcon } from '../components/VaultIcon.js';
 import {
   VaultIconPickerDialog,
@@ -64,8 +64,26 @@ import { VaultPinnedDashboards } from '../components/VaultPinnedDashboards.js';
 import { VaultQuickSwitcher } from '../components/VaultQuickSwitcher.js';
 import { VaultTagsView } from '../components/VaultTagsView.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
-import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { useIsDesktop, useIsWidePane } from '../hooks/useMediaQuery.js';
+import {
+  breakoutDocumentTitle,
+  breakoutHostSegment,
+  openBreakoutWindow,
+  openNoteInFullApp,
+} from '../notes/breakout.js';
+import {
+  clampBreakoutTreeWidth,
+  DEFAULT_BREAKOUT_LAYOUT_PREF,
+  DEFAULT_BREAKOUT_TREE_WIDTH,
+  loadBreakoutLayoutPref,
+  MAX_BREAKOUT_TREE_WIDTH,
+  MIN_BREAKOUT_TREE_WIDTH,
+  saveBreakoutLayoutPref,
+  toggleBreakoutTree,
+  toggleBreakoutZen,
+  type BreakoutLayoutPref,
+} from '../notes/breakout-layout-pref.js';
 import {
   loadVaultChatPanelOpen,
   saveVaultChatPanelOpen,
@@ -126,7 +144,11 @@ import {
   type NoteTabsState,
 } from '../notes/note-tabs.js';
 import { dispatchNoteTabShortcut, isEditableKeyboardTarget } from '../notes/note-tab-shortcuts.js';
-import { loadNoteTabsState, saveNoteTabsState } from '../notes/note-tabs-pref.js';
+import {
+  loadNoteTabsState,
+  saveNoteTabsState,
+  type NoteTabsStorageScope,
+} from '../notes/note-tabs-pref.js';
 import {
   extractOutlineHeadings,
   findActiveHeadingIndexByLine,
@@ -199,11 +221,13 @@ function initNoteTabsForVault(
   vaultId: string,
   initialNotePath: string | undefined,
   isDesktop: boolean,
+  scope: NoteTabsStorageScope = 'main',
 ): NoteTabsState {
   if (!isDesktop) return emptyNoteTabsState();
-  let state = loadNoteTabsState(hostId, vaultId);
+  let state = loadNoteTabsState(hostId, vaultId, undefined, scope);
   if (initialNotePath) {
-    const intent = consumePendingVaultNoteOpenIntent(hostId, vaultId, initialNotePath);
+    const intent =
+      scope === 'main' ? consumePendingVaultNoteOpenIntent(hostId, vaultId, initialNotePath) : null;
     if (intent) {
       state = noteTabsReducer(state, {
         type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
@@ -212,7 +236,7 @@ function initNoteTabsForVault(
     } else {
       state = noteTabsReducer(state, { type: 'syncUrl', path: initialNotePath });
     }
-    saveNoteTabsState(hostId, vaultId, state);
+    saveNoteTabsState(hostId, vaultId, state, undefined, scope);
   }
   return state;
 }
@@ -234,7 +258,13 @@ interface Props {
   notePath?: string;
   /** PA-165 / PA-191: false while this vault sits in a hidden desktop tab. */
   active?: boolean;
+  /** PA-255: distraction-free breakout window (tree + note tabs + note only, no AI chat or app shell). */
+  breakout?: boolean;
   onSelectNote: (notePath: string | undefined) => void;
+  /** PA-255: in-place fallback when opening the current note in the full app (e.g. phone or closed opener). */
+  onOpenInFullApp?: () => void;
+  /** PA-255: phone in-place navigation into `#/breakout/notes/...` (no new window). */
+  onOpenBreakoutInPlace?: (notePath?: string) => void;
   onComposeInVault: (cwd: string) => void;
   onOpenSession?: (sessionId: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
@@ -352,7 +382,10 @@ export function NotesVaultPage({
   vaultId,
   notePath,
   active = true,
+  breakout = false,
   onSelectNote,
+  onOpenInFullApp,
+  onOpenBreakoutInPlace,
   onComposeInVault,
   onOpenSession,
   onOpenPlannerChat,
@@ -362,13 +395,47 @@ export function NotesVaultPage({
 }: Props): JSX.Element {
   const api = useHostApi();
   const endpoint = useHostEndpoint();
+  const hubHostId = useHubHostId();
   const isDesktop = useIsDesktop();
   const isWidePane = useIsWidePane();
-  const showToolbarLabels = isDesktop && isWidePane;
+  const showToolbarLabels = isDesktop && isWidePane && !breakout;
+  const storageScope: NoteTabsStorageScope = breakout ? 'breakout' : 'main';
+  // Breakout persists layout, tabs, collapsed folders, and outline dock state
+  // under its own `(hostId, vaultId)` namespace independent of the main app.
+  const storageHostId = breakout ? (hubHostId ?? endpoint.id) : endpoint.id;
+  const hostSegment = breakoutHostSegment(endpoint, hubHostId);
+
+  // PA-255: Breakout layout state (tree width, tree collapsed, Zen toggle) + phone tree sheet
+  const [breakoutLayout, setBreakoutLayoutState] = useState<BreakoutLayoutPref>(() =>
+    breakout ? loadBreakoutLayoutPref(storageHostId, vaultId) : { ...DEFAULT_BREAKOUT_LAYOUT_PREF },
+  );
+  const [phoneTreeSheetOpen, setPhoneTreeSheetOpen] = useState(false);
+  const [isResizingBreakoutTree, setIsResizingBreakoutTree] = useState(false);
+  const isResizingBreakoutTreeRef = useRef(false);
+  const breakoutTreeRef = useRef<VaultFileTreeHandle | null>(null);
+
+  const updateBreakoutLayout = useCallback(
+    (updater: (prev: BreakoutLayoutPref) => BreakoutLayoutPref) => {
+      setBreakoutLayoutState((prev) => {
+        const next = updater(prev);
+        if (breakout) {
+          saveBreakoutLayoutPref(storageHostId, vaultId, next);
+        }
+        return next;
+      });
+    },
+    [breakout, storageHostId, vaultId],
+  );
+
+  useEffect(() => {
+    if (!breakout) return;
+    setBreakoutLayoutState(loadBreakoutLayoutPref(storageHostId, vaultId));
+    setPhoneTreeSheetOpen(false);
+  }, [breakout, storageHostId, vaultId]);
 
   // PA-191 / PA-201: per-vault floating AI chat pill/window state & IDE note context
   const [chatPanelOpen, setChatPanelOpenState] = useState<boolean>(() =>
-    loadVaultChatPanelOpen(endpoint.id, vaultId),
+    breakout ? false : loadVaultChatPanelOpen(endpoint.id, vaultId),
   );
   const [chatLaunchRequest, setChatLaunchRequest] = useState<{
     kind: 'coding' | 'pocket';
@@ -385,20 +452,21 @@ export function NotesVaultPage({
 
   const setChatPanelOpen = useCallback(
     (next: boolean | ((prev: boolean) => boolean)) => {
+      if (breakout) return;
       setChatPanelOpenState((prev) => {
         const resolved = typeof next === 'function' ? next(prev) : next;
         saveVaultChatPanelOpen(endpoint.id, vaultId, resolved);
         return resolved;
       });
     },
-    [endpoint.id, vaultId],
+    [breakout, endpoint.id, vaultId],
   );
 
   useEffect(() => {
-    setChatPanelOpenState(loadVaultChatPanelOpen(endpoint.id, vaultId));
+    setChatPanelOpenState(breakout ? false : loadVaultChatPanelOpen(endpoint.id, vaultId));
     setVaultChatDot(null);
     setDiffTarget(null);
-  }, [endpoint.id, vaultId]);
+  }, [breakout, endpoint.id, vaultId]);
 
   const openChatPanelForNew = useCallback(
     (kind: 'coding' | 'pocket', cwd?: string) => {
@@ -457,7 +525,7 @@ export function NotesVaultPage({
   const [syncActionError, setSyncActionError] = useState<string | null>(null);
   const [pendingHeading, setPendingHeading] = useState<string | null>(null);
   const [noteTabsState, setNoteTabsState] = useState<NoteTabsState>(() =>
-    initNoteTabsForVault(endpoint.id, vaultId, notePath, isDesktop),
+    initNoteTabsForVault(storageHostId, vaultId, notePath, isDesktop, storageScope),
   );
   const [phoneNavHistory, setPhoneNavHistory] = useState<NoteNavHistory>(() =>
     notePath ? singleEntryNoteHistory(notePath) : emptyNoteNavHistory(),
@@ -487,7 +555,7 @@ export function NotesVaultPage({
 
   // PA-204 (Notes v2): Outline panel state (per-vault persisted open/floating/docked/position) + right-side dock tab
   const [outlinePref, setOutlinePrefState] = useState<OutlinePanelPref>(() =>
-    loadOutlinePanelPref(endpoint.id, vaultId),
+    loadOutlinePanelPref(storageHostId, vaultId, undefined, storageScope),
   );
   // PA-256: Global per-host Outline heading-level selector preference (`1..6` or `'all'`).
   const [outlineLevelPref, setOutlineLevelPrefState] = useState<OutlineLevelPref>(() =>
@@ -509,11 +577,11 @@ export function NotesVaultPage({
     (updater: (prev: OutlinePanelPref) => OutlinePanelPref) => {
       setOutlinePrefState((prev) => {
         const next = updater(prev);
-        saveOutlinePanelPref(endpoint.id, vaultId, next);
+        saveOutlinePanelPref(storageHostId, vaultId, next, storageScope);
         return next;
       });
     },
-    [endpoint.id, vaultId],
+    [storageHostId, vaultId, storageScope],
   );
 
   const handleChangeOutlineLevelPref = useCallback(
@@ -525,8 +593,8 @@ export function NotesVaultPage({
   );
 
   useEffect(() => {
-    setOutlinePrefState(loadOutlinePanelPref(endpoint.id, vaultId));
-  }, [endpoint.id, vaultId]);
+    setOutlinePrefState(loadOutlinePanelPref(storageHostId, vaultId, undefined, storageScope));
+  }, [storageHostId, vaultId, storageScope]);
 
   useEffect(() => {
     setOutlineLevelPrefState(loadOutlineLevelPref(endpoint.id));
@@ -581,7 +649,7 @@ export function NotesVaultPage({
   );
   const phoneNavHistoryRef = useRef<NoteNavHistory>(phoneNavHistory);
   phoneNavHistoryRef.current = phoneNavHistory;
-  const lastTabsVaultKeyRef = useRef(`${endpoint.id}\0${vaultId}`);
+  const lastTabsVaultKeyRef = useRef(`${storageScope}\0${storageHostId}\0${vaultId}`);
   /** Tracks the path of our own `onSelectNote` calls so the `notePath` effect
       does not treat internal tab/link transitions as external URL edits. */
   const internalTargetPathRef = useRef<string | null | undefined>(undefined);
@@ -626,11 +694,11 @@ export function NotesVaultPage({
       if (next !== noteTabsStateRef.current) {
         noteTabsStateRef.current = next;
         setNoteTabsState(next);
-        saveNoteTabsState(endpoint.id, vaultId, next);
+        saveNoteTabsState(storageHostId, vaultId, next, undefined, storageScope);
       }
       return next;
     },
-    [endpoint.id, vaultId],
+    [storageHostId, vaultId, storageScope],
   );
 
   // A note tab's pin mirrors its note's own pin (`entry.pinned`, server-side),
@@ -660,7 +728,7 @@ export function NotesVaultPage({
 
   const lastDesktopForTabsRef = useRef(isDesktop);
   useEffect(() => {
-    const key = `${endpoint.id}\0${vaultId}`;
+    const key = `${storageScope}\0${storageHostId}\0${vaultId}`;
     const vaultChanged = lastTabsVaultKeyRef.current !== key;
     const enteredDesktop = isDesktop && !lastDesktopForTabsRef.current;
     lastDesktopForTabsRef.current = isDesktop;
@@ -674,16 +742,22 @@ export function NotesVaultPage({
       phoneNavHistoryRef.current = resetPhone;
       setPhoneNavHistory(resetPhone);
     }
-    const restored = initNoteTabsForVault(endpoint.id, vaultId, notePathRef.current, isDesktop);
+    const restored = initNoteTabsForVault(
+      storageHostId,
+      vaultId,
+      notePathRef.current,
+      isDesktop,
+      storageScope,
+    );
     noteTabsStateRef.current = restored;
     setNoteTabsState(restored);
-  }, [endpoint.id, vaultId, isDesktop]);
+  }, [storageHostId, vaultId, isDesktop, storageScope]);
 
   // If the vault opened without a `notePath` on desktop but persisted tabs exist
   // for this (host, vault), restore the active persisted tab into the URL once.
   const restoredVaultKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    const key = `${endpoint.id}\0${vaultId}`;
+    const key = `${storageScope}\0${storageHostId}\0${vaultId}`;
     if (restoredVaultKeyRef.current === key) return;
     restoredVaultKeyRef.current = key;
     if (!isDesktop || notePath) return;
@@ -691,7 +765,7 @@ export function NotesVaultPage({
     if (active?.path) {
       navigateInternalPath(active.path);
     }
-  }, [endpoint.id, vaultId, isDesktop, notePath, navigateInternalPath]);
+  }, [storageHostId, vaultId, isDesktop, notePath, storageScope, navigateInternalPath]);
 
   useEffect(() => {
     const navEl = breadcrumbsNavRef.current;
@@ -2058,18 +2132,21 @@ export function NotesVaultPage({
     setNoteChipDismissed(false);
     setSelectionChipDismissed(false);
     if (notePath) {
-      setLastOpenedNotePath(endpoint.id, vaultId, notePath);
+      if (!breakout) {
+        setLastOpenedNotePath(endpoint.id, vaultId, notePath);
+      }
       setRecentNotePaths((prev) => [notePath, ...prev.filter((p) => p !== notePath)].slice(0, 25));
       void loadBacklinks(notePath);
     } else {
       setBacklinks(null);
       setBacklinksError(null);
     }
-  }, [notePath, loadBacklinks]);
+  }, [breakout, endpoint.id, vaultId, notePath, loadBacklinks]);
 
   // PA-191: Keep the topbar AI Chat status dot updated even while the panel is collapsed.
+  // PA-255: Breakout windows have no AI chat or status dots, so skip chat polling entirely.
   useEffect(() => {
-    if (!active || chatPanelOpen || !vault) return;
+    if (breakout || !active || chatPanelOpen || !vault) return;
     let cancelled = false;
     const poll = async (): Promise<void> => {
       try {
@@ -2090,7 +2167,7 @@ export function NotesVaultPage({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [api, active, chatPanelOpen, vault]);
+  }, [api, breakout, active, chatPanelOpen, vault]);
 
   // PA-191: Capture selection in Read mode without losing it when focus moves to the chat panel.
   const captureArticleSelection = useCallback(() => {
@@ -2372,10 +2449,188 @@ export function NotesVaultPage({
     (tabId: string): void => {
       const target = noteTabsStateRef.current.tabs.find((t) => t.id === tabId);
       if (!target || defaultNoteViewRegistry.matchVirtualView(target.path)) return;
+      if (breakout) {
+        setSidebarTab('files');
+        setTrashOpen(false);
+        setActiveTag(null);
+        setTagMatchingPaths(null);
+        updateBreakoutLayout((prev) => ({ ...prev, zen: false, treeCollapsed: false }));
+        requestAnimationFrame(() => {
+          breakoutTreeRef.current?.revealPath(target.path);
+        });
+        return;
+      }
       emitVaultRevealFile({ hostId: endpoint.id, vaultId, path: target.path });
     },
-    [endpoint.id, vaultId],
+    [breakout, endpoint.id, vaultId, updateBreakoutLayout],
   );
+
+  const handleToggleBreakoutTree = useCallback((): void => {
+    if (!breakout) return;
+    if (!isDesktopRef.current) {
+      setPhoneTreeSheetOpen((v) => !v);
+      return;
+    }
+    updateBreakoutLayout(toggleBreakoutTree);
+  }, [breakout, updateBreakoutLayout]);
+
+  const handleToggleBreakoutZen = useCallback((): void => {
+    if (!breakout || !isDesktopRef.current) return;
+    updateBreakoutLayout(toggleBreakoutZen);
+  }, [breakout, updateBreakoutLayout]);
+
+  const handleOpenBreakout = useCallback(
+    (opts?: { newTab?: boolean }): void => {
+      if (!isDesktopRef.current && onOpenBreakoutInPlace) {
+        void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+          onOpenBreakoutInPlace(notePath);
+        });
+        return;
+      }
+      // Flush any clean debounced edits in the background without awaiting so
+      // `window.open` stays synchronous inside the user click gesture.
+      if (
+        activePathRef.current &&
+        isEditableNotePath(activePathRef.current) &&
+        !conflictRef.current &&
+        !inFlightSaveRef.current &&
+        draftRef.current !== savedContentRef.current
+      ) {
+        cancelDebounce();
+        void runSave();
+      }
+      openBreakoutWindow({
+        vaultId,
+        ...(notePath ? { notePath } : {}),
+        hostId: hostSegment,
+        newTab: opts?.newTab === true,
+      });
+    },
+    [
+      vaultId,
+      notePath,
+      hostSegment,
+      onOpenBreakoutInPlace,
+      guardBeforeLeavingNote,
+      cancelDebounce,
+      runSave,
+    ],
+  );
+
+  const handleOpenInFullApp = useCallback((): void => {
+    if (!isDesktopRef.current) {
+      void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+        openNoteInFullApp({
+          vaultId,
+          ...(notePath ? { notePath } : {}),
+          hostId: hostSegment,
+          isDesktop: false,
+          ...(onOpenInFullApp ? { onNavigateInPlace: onOpenInFullApp } : {}),
+        });
+      });
+      return;
+    }
+    if (
+      activePathRef.current &&
+      isEditableNotePath(activePathRef.current) &&
+      !conflictRef.current &&
+      !inFlightSaveRef.current &&
+      draftRef.current !== savedContentRef.current
+    ) {
+      cancelDebounce();
+      void runSave();
+    }
+    openNoteInFullApp({
+      vaultId,
+      ...(notePath ? { notePath } : {}),
+      hostId: hostSegment,
+      isDesktop: true,
+      ...(onOpenInFullApp ? { onNavigateInPlace: onOpenInFullApp } : {}),
+    });
+  }, [
+    vaultId,
+    notePath,
+    hostSegment,
+    onOpenInFullApp,
+    guardBeforeLeavingNote,
+    cancelDebounce,
+    runSave,
+  ]);
+
+  const handleBreakoutResizerMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>): void => {
+      e.preventDefault();
+      isResizingBreakoutTreeRef.current = true;
+      setIsResizingBreakoutTree(true);
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const treeLeft = e.currentTarget.parentElement?.getBoundingClientRect().left ?? 0;
+
+      const onMouseMove = (moveEvent: MouseEvent): void => {
+        if (!isResizingBreakoutTreeRef.current) return;
+        const clamped = clampBreakoutTreeWidth(moveEvent.clientX - treeLeft);
+        setBreakoutLayoutState((prev) =>
+          prev.treeWidth === clamped ? prev : { ...prev, treeWidth: clamped },
+        );
+      };
+
+      const onMouseUp = (upEvent: MouseEvent): void => {
+        if (!isResizingBreakoutTreeRef.current) return;
+        isResizingBreakoutTreeRef.current = false;
+        setIsResizingBreakoutTree(false);
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+        const finalWidth = clampBreakoutTreeWidth(upEvent.clientX - treeLeft);
+        updateBreakoutLayout((prev) => ({ ...prev, treeWidth: finalWidth }));
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [updateBreakoutLayout],
+  );
+
+  const handleBreakoutResizerDoubleClick = useCallback((): void => {
+    updateBreakoutLayout((prev) => ({ ...prev, treeWidth: DEFAULT_BREAKOUT_TREE_WIDTH }));
+  }, [updateBreakoutLayout]);
+
+  const handleBreakoutResizerKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>): void => {
+      const step = e.shiftKey ? 32 : 16;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        updateBreakoutLayout((prev) => ({
+          ...prev,
+          treeWidth: clampBreakoutTreeWidth(prev.treeWidth - step),
+        }));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        updateBreakoutLayout((prev) => ({
+          ...prev,
+          treeWidth: clampBreakoutTreeWidth(prev.treeWidth + step),
+        }));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        updateBreakoutLayout((prev) => ({ ...prev, treeWidth: DEFAULT_BREAKOUT_TREE_WIDTH }));
+      }
+    },
+    [updateBreakoutLayout],
+  );
+
+  // PA-255: Dismiss phone breakout tree sheet on Escape.
+  useEffect(() => {
+    if (!breakout || isDesktop || !phoneTreeSheetOpen) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        setPhoneTreeSheetOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [breakout, isDesktop, phoneTreeSheetOpen]);
 
   const handleCycleNoteTab = useCallback(
     (delta: -1 | 1): boolean => {
@@ -2580,7 +2835,15 @@ export function NotesVaultPage({
         }
       }
       if (!(e.metaKey || e.ctrlKey)) return;
-      if (keyLower === 'o' && !e.shiftKey && !e.altKey) {
+      if (
+        breakout &&
+        !e.altKey &&
+        (e.code === 'Backslash' || e.key === '\\' || e.key === '|')
+      ) {
+        e.preventDefault();
+        if (e.shiftKey) handleToggleBreakoutZen();
+        else handleToggleBreakoutTree();
+      } else if (keyLower === 'o' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setQuickSwitcherOpen((v) => {
           const next = !v;
@@ -2590,7 +2853,7 @@ export function NotesVaultPage({
       } else if (keyLower === 'o' && e.shiftKey && !e.altKey && doc) {
         e.preventDefault();
         toggleOutline();
-      } else if (keyLower === 'l' && e.shiftKey) {
+      } else if (!breakout && keyLower === 'l' && e.shiftKey) {
         e.preventDefault();
         setChatPanelOpen((v) => !v);
       } else if (keyLower === 'e' && doc) {
@@ -2606,6 +2869,7 @@ export function NotesVaultPage({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     active,
+    breakout,
     doc,
     mode,
     cancelDebounce,
@@ -2613,6 +2877,8 @@ export function NotesVaultPage({
     setChatPanelOpen,
     loadLinkIndexData,
     toggleOutline,
+    handleToggleBreakoutTree,
+    handleToggleBreakoutZen,
     handleHistoryStep,
     handleCloseActiveNoteTab,
     handleCycleNoteTab,
@@ -3276,7 +3542,13 @@ export function NotesVaultPage({
         setSidebarTab('files');
         setTrashOpen(false);
         if (isDesktop) {
-          emitVaultTagFilter({ hostId: endpoint.id, vaultId, tag: res.filteredTag ?? cleaned });
+          if (breakout) {
+            updateBreakoutLayout((prev) => ({ ...prev, zen: false, treeCollapsed: false }));
+          } else {
+            emitVaultTagFilter({ hostId: endpoint.id, vaultId, tag: res.filteredTag ?? cleaned });
+          }
+        } else if (breakout) {
+          setPhoneTreeSheetOpen(true);
         } else if (notePath) {
           await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
             onSelectNote(undefined);
@@ -3286,7 +3558,18 @@ export function NotesVaultPage({
         onApiError(err);
       }
     },
-    [api, endpoint.id, vaultId, isDesktop, notePath, onSelectNote, onApiError, guardBeforeLeavingNote],
+    [
+      api,
+      breakout,
+      endpoint.id,
+      vaultId,
+      isDesktop,
+      notePath,
+      onSelectNote,
+      onApiError,
+      guardBeforeLeavingNote,
+      updateBreakoutLayout,
+    ],
   );
 
   const handleClearTagFilter = useCallback(() => {
@@ -4080,10 +4363,14 @@ export function NotesVaultPage({
   );
 
   // PA-201: On desktop, the vault's Files/Tags explorer lives inside the main
-  // left sidebar (`NotesSection` -> `VaultSidebarExplorer`), so NotesVaultPage
-  // only renders its inline tree pane on mobile (`!isDesktop && !notePath`).
-  const showTreePane = !isDesktop && !notePath;
-  const showContentPane = isDesktop || Boolean(notePath);
+  // left sidebar (`NotesSection` -> `VaultSidebarExplorer`), so normal
+  // `NotesVaultPage` only renders its inline tree pane on mobile (`!isDesktop && !notePath`).
+  // PA-255: Breakout mode has no DesktopShell, so it owns its own collapsible
+  // desktop tree sidebar and phone tree sheet.
+  const showDesktopBreakoutTree =
+    breakout && isDesktop && !breakoutLayout.zen && !breakoutLayout.treeCollapsed;
+  const showTreePane = !breakout && !isDesktop && !notePath;
+  const showContentPane = isDesktop || breakout || Boolean(notePath);
   const showDesktopDockedOutline = isDesktop && Boolean(doc) && outlinePref.open && outlinePref.mode === 'docked';
   const showDesktopFloatingOutline =
     isDesktop && active && Boolean(doc) && outlinePref.open && outlinePref.mode === 'floating';
@@ -4154,6 +4441,25 @@ export function NotesVaultPage({
     () => (notePath ? defaultNoteViewRegistry.matchVirtualView(notePath) : null),
     [notePath],
   );
+
+  // PA-255: Keep `document.title` set to the active note name (falling back to
+  // vault name) inside breakout windows so the OS window switcher reads clearly.
+  useEffect(() => {
+    if (!breakout) return;
+    const originalTitle = document.title || 'PocketAgent';
+    return () => {
+      document.title = originalTitle;
+    };
+  }, [breakout]);
+
+  useEffect(() => {
+    if (!breakout) return;
+    document.title = breakoutDocumentTitle({
+      notePath: notePath ?? null,
+      vaultName: vault?.name ?? null,
+      virtualLabel: matchedVirtualView?.label ?? null,
+    });
+  }, [breakout, notePath, vault?.name, matchedVirtualView?.label]);
   const canNavigateBack = canGoBack(activeTrail);
   const canNavigateForward = canGoForward(activeTrail);
   const backTargetPath = peekBackPath(activeTrail);
@@ -4242,10 +4548,508 @@ export function NotesVaultPage({
     });
   }, [endpoint.id, vaultId, scheduleTreeRefresh, loadVaultConfig]);
 
+  const showBreakoutTabs =
+    breakout && isDesktop && !breakoutLayout.zen && noteTabsForBar.length > 0;
+  const showNestedTabs = !breakout && isDesktop && noteTabsForBar.length > 0;
+  const showStatusBar =
+    !(breakout && isDesktop && breakoutLayout.zen) &&
+    Boolean(notePath || watcherStatus || (!breakout && vault?.isGitRepo && syncBadge));
+
+  const renderNoteTabBar = (): JSX.Element => (
+    <TabBar
+      tabs={noteTabsForBar}
+      activeId={noteTabsState.activeTabId}
+      className="tab-bar--nested"
+      ariaLabel="Open notes"
+      testId="notes-tab-bar"
+      scrollOverflow
+      closeOnMiddleClick
+      onSelect={(id) => void handleSelectNoteTab(id)}
+      onDoubleClickTab={handleDoubleClickNoteTab}
+      onClose={(id) => void handleCloseNoteTab(id)}
+      onReorder={handleReorderNoteTabs}
+      onTogglePin={handleTogglePinNoteTab}
+      onCloseAll={handleCloseAllNoteTabs}
+      onCloseOthers={handleCloseOtherNoteTabs}
+      onCloseToRight={handleCloseNoteTabsToRight}
+      onRevealInTree={handleRevealNoteTabInTree}
+      canRevealTab={(id) => {
+        const target = noteTabsState.tabs.find((t) => t.id === id);
+        return Boolean(target && !defaultNoteViewRegistry.matchVirtualView(target.path));
+      }}
+    />
+  );
+
+  const renderSyncStatusControl = (placement: 'up' | 'down'): JSX.Element | null => {
+    if (!vault?.isGitRepo || !syncBadge) return null;
+    // In the slim breakout head, omit the passive "Local only" badge when there
+    // is no remote configured so the note title keeps room; keep real sync
+    // states (synced, syncing, paused, error, conflict) immediately visible.
+    if (placement === 'down' && syncStatus?.state === 'no_remote') return null;
+    const isUp = placement === 'up';
+    const testId = isUp ? 'notes-status-sync' : 'notes-head-sync';
+    return (
+      <div className={`notes-sync-anchor${isUp ? ' notes-sync-anchor--up' : ''}`}>
+        {syncStatus?.state === 'conflict' ? (
+          <div className="notes-status-sync-group">
+            <button
+              type="button"
+              className="notes-status-item notes-status-sync tone-danger is-prominent"
+              data-testid={testId}
+              role="alert"
+              onClick={() => setConflictDialogOpen(true)}
+              title={`Git sync paused — conflict in ${syncStatus.conflict?.files.length ?? 0} ${(syncStatus.conflict?.files.length ?? 0) === 1 ? 'file' : 'files'}. Click to resolve.`}
+            >
+              <Icon name="info" size={13} />
+              <span>
+                Sync conflict ({syncStatus.conflict?.files.length ?? 0}) · Resolve…
+              </span>
+            </button>
+            <button
+              type="button"
+              className="notes-status-item notes-status-sync-caret tone-danger"
+              onClick={() => setSyncPopoverOpen((v) => !v)}
+              aria-expanded={syncPopoverOpen}
+              aria-label="Git sync details"
+              title="Git sync details"
+            >
+              <Icon name="chevron-down" size={12} />
+            </button>
+          </div>
+        ) : syncStatus?.state === 'error' ? (
+          <div className="notes-status-sync-group">
+            <button
+              type="button"
+              className="notes-status-item notes-status-sync tone-danger is-prominent"
+              data-testid={testId}
+              role="alert"
+              onClick={() => setSyncPopoverOpen((v) => !v)}
+              aria-expanded={syncPopoverOpen}
+              title={syncStatus.lastError ?? syncBadge.title}
+            >
+              <Icon name="rotate" size={13} className={syncingNow ? 'spin' : undefined} />
+              <span>{syncingNow ? 'Syncing…' : 'Sync failed'}</span>
+            </button>
+            <button
+              type="button"
+              className="notes-status-item notes-status-sync-retry tone-danger"
+              disabled={syncingNow}
+              onClick={() => void handleSyncNow()}
+              title="Retry Git sync"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className={`notes-status-item notes-status-sync tone-${syncBadge.tone}`}
+            data-testid={testId}
+            onClick={() => setSyncPopoverOpen((v) => !v)}
+            aria-expanded={syncPopoverOpen}
+            title={syncBadge.title}
+          >
+            <Icon
+              name="rotate"
+              size={13}
+              className={syncStatus?.state === 'syncing' || syncingNow ? 'spin' : undefined}
+            />
+            <span>{syncBadge.label}</span>
+            {syncBadge.aheadBehind && (
+              <span className="notes-sync-ab">{syncBadge.aheadBehind}</span>
+            )}
+          </button>
+        )}
+
+        {syncPopoverOpen && syncStatus && (
+          <>
+            <div
+              className="menu-backdrop"
+              onClick={() => setSyncPopoverOpen(false)}
+              role="presentation"
+            />
+            <div
+              className={`notes-sync-popover${isUp ? ' notes-sync-popover--up' : ''}`}
+              role="dialog"
+              aria-label="Git sync status"
+            >
+              <div className="notes-sync-popover-head">
+                <strong>Git sync</strong>
+                <span className={`notes-sync-badge tone-${syncBadge.tone}`}>
+                  {syncBadge.label}
+                </span>
+              </div>
+              <dl className="notes-sync-meta">
+                <div>
+                  <dt>Last sync</dt>
+                  <dd>{formatRelativeSyncTime(syncStatus.lastSyncAt)}</dd>
+                </div>
+                <div>
+                  <dt>Ahead / behind</dt>
+                  <dd>{formatAheadBehind(syncStatus.ahead, syncStatus.behind) ?? 'In sync'}</dd>
+                </div>
+                {syncStatus.upstreamRef && (
+                  <div>
+                    <dt>Upstream</dt>
+                    <dd>
+                      <code>{syncStatus.upstreamRef}</code>
+                    </dd>
+                  </div>
+                )}
+                {syncStatus.dirtyCount > 0 && (
+                  <div>
+                    <dt>Local changes</dt>
+                    <dd>{syncStatus.dirtyCount} uncommitted</dd>
+                  </div>
+                )}
+              </dl>
+
+              {syncStatus.lastError && (
+                <div className="notes-sync-error-box" role="alert">
+                  {syncStatus.lastError}
+                </div>
+              )}
+
+              <div className="notes-sync-popover-controls">
+                <button
+                  type="button"
+                  className="notes-btn small primary"
+                  disabled={syncingNow || syncStatus.state === 'syncing'}
+                  onClick={() => void handleSyncNow()}
+                >
+                  <Icon name="rotate" size={14} />
+                  <span>{syncingNow || syncStatus.state === 'syncing' ? 'Syncing…' : 'Sync now'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="notes-btn small"
+                  onClick={() => void handleTogglePauseSync()}
+                >
+                  <Icon name={syncStatus.paused ? 'play' : 'stop'} size={13} />
+                  <span>{syncStatus.paused ? 'Resume sync' : 'Pause sync'}</span>
+                </button>
+                {syncStatus.state === 'conflict' && (
+                  <button
+                    type="button"
+                    className="notes-btn small danger"
+                    onClick={() => {
+                      setSyncPopoverOpen(false);
+                      setConflictDialogOpen(true);
+                    }}
+                  >
+                    Resolve conflicts…
+                  </button>
+                )}
+              </div>
+
+              <label className="notes-sync-interval-field">
+                <span>Auto-sync interval</span>
+                <select
+                  value={syncStatus.intervalSeconds}
+                  onChange={(e) => void handleIntervalChange(Number(e.target.value))}
+                >
+                  {SYNC_INTERVAL_OPTIONS.map((opt) => (
+                    <option key={opt.seconds} value={opt.seconds}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  {!SYNC_INTERVAL_OPTIONS.some((o) => o.seconds === syncStatus.intervalSeconds) && (
+                    <option value={syncStatus.intervalSeconds}>
+                      Every {syncStatus.intervalSeconds}s
+                    </option>
+                  )}
+                </select>
+              </label>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const renderTreeExplorer = (opts: {
+    phoneStyle: boolean;
+    closeSheetOnSelect: boolean;
+    compactBreakout?: boolean;
+  }): JSX.Element => {
+    const closeSheet = (): void => {
+      if (opts.closeSheetOnSelect) setPhoneTreeSheetOpen(false);
+    };
+    if (loadingTree) {
+      return <div className="spinner">Loading vault…</div>;
+    }
+    if (!vault) return <></>;
+    const compact = opts.compactBreakout === true;
+    return (
+      <div className="notes-breakout-tree-body">
+        <div className="vault-sidebar-tabs" role="tablist" aria-label="Vault sidebar">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'files'}
+            className={`vault-sidebar-tab${sidebarTab === 'files' ? ' active' : ''}`}
+            onClick={() => setSidebarTab('files')}
+          >
+            <Icon name="folder" size={14} />
+            <span>Files</span>
+            {activeTag && <span className="vault-sidebar-tag-dot" title={`Filtered by #${activeTag}`} />}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'tags'}
+            className={`vault-sidebar-tab${sidebarTab === 'tags' ? ' active' : ''}`}
+            onClick={() => {
+              setSidebarTab('tags');
+              void loadLinkIndexData();
+            }}
+          >
+            <span>#</span>
+            <span>Tags</span>
+            {vaultTags.length > 0 && <span className="project-count">{vaultTags.length}</span>}
+          </button>
+        </div>
+
+        {compact && sidebarTab === 'files' && (
+          <div className="notes-breakout-tree-actions">
+            <button
+              type="button"
+              className="notes-btn small"
+              onClick={() => breakoutTreeRef.current?.openNewNote()}
+              title="New note"
+              aria-label="New note"
+            >
+              <Icon name="plus" size={14} />
+              <span>New note</span>
+            </button>
+            <button
+              type="button"
+              className="notes-nav-btn"
+              onClick={() => breakoutTreeRef.current?.openNewFolder()}
+              title="New folder"
+              aria-label="New folder"
+            >
+              <Icon name="folder" size={14} />
+            </button>
+            <button
+              type="button"
+              className="notes-nav-btn"
+              onClick={() => breakoutTreeRef.current?.triggerUpload()}
+              title="Upload attachment"
+              aria-label="Upload attachment"
+            >
+              <Icon name="upload" size={14} />
+            </button>
+            <span className="spacer" />
+            <button
+              type="button"
+              className={`notes-nav-btn${trashOpen ? ' active' : ''}`}
+              onClick={() => setTrashOpen((v) => !v)}
+              title="Trash (restorable deleted files)"
+              aria-label="Trash"
+              aria-pressed={trashOpen}
+            >
+              <Icon name="trash" size={14} />
+            </button>
+          </div>
+        )}
+
+        <VaultPinnedDashboards
+          vaultId={vaultId}
+          vaultConfig={vaultConfig}
+          iconsData={iconsData}
+          selectedPath={notePath ?? null}
+          phone={opts.phoneStyle}
+          onSelectDashboard={(p) => {
+            closeSheet();
+            void openNoteDirect(p, { mode: 'permanent' });
+          }}
+          onVaultConfigUpdated={setVaultConfig}
+          onRefreshIcons={refreshIcons}
+          onApiError={onApiError}
+        />
+
+        <button
+          type="button"
+          className={`vault-virtual-entry${opts.phoneStyle ? ' phone' : ''}${notePath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
+          data-virtual-entry="calendar"
+          onClick={() => {
+            closeSheet();
+            void openNoteDirect(CALENDAR_VIRTUAL_PATH, { mode: 'permanent' });
+          }}
+        >
+          <Icon name="calendar" size={15} className="vault-virtual-entry-icon" />
+          <span>Calendar</span>
+        </button>
+
+        {sidebarTab === 'tags' ? (
+          <VaultTagsView
+            tags={vaultTags}
+            loading={loadingTags}
+            activeTag={activeTag}
+            onSelectTag={(tag) => void handleSelectTag(tag)}
+            onClearTag={handleClearTagFilter}
+          />
+        ) : (
+          <VaultFileTree
+            ref={breakout ? breakoutTreeRef : undefined}
+            hostId={storageHostId}
+            vaultId={vaultId}
+            storageScope={storageScope}
+            embedded={compact}
+            showFilter={compact}
+            entries={entries}
+            obsidianConfig={vault.obsidianConfig}
+            selectedPath={notePath ?? null}
+            trashEntries={trashEntries}
+            trashOpen={trashOpen}
+            activeTag={activeTag}
+            tagMatchingPaths={tagMatchingPaths}
+            onClearTagFilter={handleClearTagFilter}
+            truncated={treeTruncated}
+            truncationReason={treeTruncationReason}
+            maxEntries={treeMaxEntries}
+            onToggleTrash={() => setTrashOpen((v) => !v)}
+            onSelectFile={(p) => {
+              closeSheet();
+              void openNoteDirect(p, { mode: 'preview' });
+            }}
+            onOpenFilePermanent={(p) => {
+              closeSheet();
+              void openNoteDirect(p, { mode: 'permanent' });
+            }}
+            onCreateNote={async (p) => {
+              closeSheet();
+              await handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`);
+            }}
+            onCreateBoard={async (p) => {
+              closeSheet();
+              await handleCreateBoard(p);
+            }}
+            onCreateDrawing={async (p) => {
+              closeSheet();
+              await handleCreateDrawing(p);
+            }}
+            excalidrawConfig={vault.excalidrawConfig}
+            onCreateCanvas={async (p) => {
+              closeSheet();
+              await handleCreateCanvas(p);
+            }}
+            onCreateDashboard={async (p) => {
+              closeSheet();
+              await handleCreateDashboard(p);
+            }}
+            onCreateFolder={handleCreateFolder}
+            onPreviewRename={handlePreviewRename}
+            onRenameEntry={handleRenameEntry}
+            onDeleteEntry={handleDeleteEntry}
+            onRestoreTrash={async (vid) => {
+              closeSheet();
+              await handleRestoreTrash(vid);
+            }}
+            onUploadAttachment={async (file, dir) => {
+              closeSheet();
+              await handleUploadAttachment(file, dir);
+            }}
+            iconsData={iconsData}
+            onChangeIcon={handleOpenIconPickerForEntry}
+            onTogglePin={handleToggleNotePin}
+            onToggleStar={handleToggleNoteStar}
+          />
+        )}
+      </div>
+    );
+  };
+
   return (
-    <div className="app notes-vault-page">
-      <header className={`topbar notes-topbar${isDesktop && !isWidePane ? ' notes-topbar--compact' : ''}`}>
-        {isDesktop ? null : notePath ? (
+    <div
+      className={[
+        'app',
+        'notes-vault-page',
+        breakout ? 'notes-vault-page--breakout' : '',
+        breakout && isDesktop ? 'notes-vault-page--breakout-desktop' : '',
+        breakout && !isDesktop ? 'notes-vault-page--breakout-phone' : '',
+        breakout && isDesktop && breakoutLayout.zen ? 'notes-vault-page--zen' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      data-testid={breakout ? 'notes-breakout-page' : undefined}
+      data-breakout={breakout ? '1' : undefined}
+      data-zen={breakout && isDesktop ? (breakoutLayout.zen ? '1' : '0') : undefined}
+    >
+      {showDesktopBreakoutTree && (
+        <aside
+          className="notes-tree-pane notes-breakout-tree"
+          data-testid="notes-breakout-tree"
+          style={{ width: `min(${breakoutLayout.treeWidth}px, 45vw)` }}
+        >
+          <div className="notes-breakout-tree-head">
+            <span className="notes-breakout-tree-brand" title={vault?.path}>
+              <Icon name="book" size={15} />
+              <strong>{vault?.name ?? 'Notes'}</strong>
+            </span>
+            <button
+              type="button"
+              className="notes-nav-btn"
+              onClick={handleToggleBreakoutTree}
+              aria-label="Hide file tree"
+              title="Hide file tree (Ctrl/Cmd+\)"
+            >
+              <Icon name="dock-left" size={15} />
+            </button>
+          </div>
+          {renderTreeExplorer({ phoneStyle: false, closeSheetOnSelect: false, compactBreakout: true })}
+          <div
+            className={`sidebar-resizer notes-breakout-tree-resizer${isResizingBreakoutTree ? ' resizing' : ''}`}
+            data-testid="notes-breakout-tree-resizer"
+            onMouseDown={handleBreakoutResizerMouseDown}
+            onDoubleClick={handleBreakoutResizerDoubleClick}
+            onKeyDown={handleBreakoutResizerKeyDown}
+            tabIndex={0}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize file tree"
+            aria-valuenow={breakoutLayout.treeWidth}
+            aria-valuemin={MIN_BREAKOUT_TREE_WIDTH}
+            aria-valuemax={MAX_BREAKOUT_TREE_WIDTH}
+            title="Drag to resize file tree (double-click or Home to reset)"
+          />
+        </aside>
+      )}
+
+      <div className={breakout ? 'notes-breakout-main' : 'notes-vault-main-shell'}>
+        {showBreakoutTabs && renderNoteTabBar()}
+
+      <header
+        className={`topbar notes-topbar${breakout ? ' notes-topbar--breakout' : ''}${isDesktop && !isWidePane ? ' notes-topbar--compact' : ''}`}
+      >
+        {breakout ? (
+          isDesktop ? (
+            <button
+              type="button"
+              className={`notes-nav-btn notes-breakout-tree-toggle${showDesktopBreakoutTree ? ' active' : ''}`}
+              data-testid="notes-breakout-tree-toggle"
+              onClick={handleToggleBreakoutTree}
+              aria-pressed={showDesktopBreakoutTree}
+              aria-label={showDesktopBreakoutTree ? 'Hide file tree' : 'Show file tree'}
+              title={showDesktopBreakoutTree ? 'Hide file tree (Ctrl/Cmd+\\)' : 'Show file tree (Ctrl/Cmd+\\)'}
+            >
+              <Icon name="dock-left" size={15} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="round-btn plain"
+              data-testid="notes-breakout-menu-btn"
+              onClick={() => setPhoneTreeSheetOpen((v) => !v)}
+              aria-label="Open file tree"
+              aria-expanded={phoneTreeSheetOpen}
+              title="Open file tree"
+            >
+              <Icon name="menu" size={20} />
+            </button>
+          )
+        ) : isDesktop ? null : notePath ? (
           <button
             type="button"
             className="round-btn plain"
@@ -4277,7 +5081,7 @@ export function NotesVaultPage({
           {matchedVirtualView ? (
             <>
               <Icon name="calendar" size={16} />
-              {!isDesktop ? (
+              {!isDesktop || breakout ? (
                 <strong>{matchedVirtualView.label}</strong>
               ) : (
                 <>
@@ -4288,7 +5092,7 @@ export function NotesVaultPage({
             </>
           ) : (
             <>
-              {notePath && (
+              {notePath ? (
                 <button
                   type="button"
                   className="notes-header-icon-btn"
@@ -4303,8 +5107,15 @@ export function NotesVaultPage({
                     size={16}
                   />
                 </button>
-              )}
-              {!isDesktop && notePath ? (
+              ) : breakout ? (
+                <Icon name="book" size={16} />
+              ) : null}
+              {breakout && notePath ? (
+                <>
+                  <strong title={notePath}>{formatNoteNavLabel(notePath, resolveVirtualNavLabel)}</strong>
+                  {isDesktop && <span className="notes-topbar-path">{notePath}</span>}
+                </>
+              ) : !isDesktop && notePath ? (
                 <strong title={notePath}>{notePath.split('/').pop() ?? notePath}</strong>
               ) : (
                 <>
@@ -4316,44 +5127,93 @@ export function NotesVaultPage({
           )}
         </div>
 
-        <span className="spacer" />
+        {!breakout && <span className="spacer" />}
 
-        {isDesktop && notePath && !matchedVirtualView &&
-          (() => {
-            const activeEntry = entries.find((e) => !e.isDir && e.path === notePath) ?? null;
-            const isStarred = Boolean(activeEntry?.starred);
-            const isPinned = Boolean(activeEntry?.pinned);
-            return (
-              <div className="notes-topbar-note-marks" role="group" aria-label="Note actions">
-                <button
-                  type="button"
-                  className={`notes-nav-btn notes-nav-btn--star${isStarred ? ' starred' : ''}`}
-                  onClick={() => void handleToggleNoteStar(notePath, !isStarred)}
-                  aria-label={isStarred ? 'Unstar note' : 'Star note'}
-                  aria-pressed={isStarred}
-                  title={isStarred ? 'Starred — click to unstar' : 'Star note'}
-                  data-note-action="star"
-                >
-                  <Icon name="star" size={14} />
-                </button>
-                <button
-                  type="button"
-                  className={`notes-nav-btn notes-nav-btn--pin${isPinned ? ' pinned' : ''}`}
-                  onClick={() => void handleToggleNotePin(notePath, !isPinned)}
-                  aria-label={isPinned ? 'Unpin note' : 'Pin note'}
-                  aria-pressed={isPinned}
-                  title={isPinned ? 'Pinned — click to unpin' : 'Pin note'}
-                  data-note-action="pin"
-                >
-                  <Icon name="pin" size={14} />
-                </button>
-              </div>
-            );
-          })()}
+        {isDesktop &&
+          (notePath && !matchedVirtualView ? (
+            (() => {
+              const activeEntry = entries.find((e) => !e.isDir && e.path === notePath) ?? null;
+              const isStarred = Boolean(activeEntry?.starred);
+              const isPinned = Boolean(activeEntry?.pinned);
+              return (
+                <div className="notes-topbar-note-marks" role="group" aria-label="Note actions">
+                  <button
+                    type="button"
+                    className={`notes-nav-btn notes-nav-btn--star${isStarred ? ' starred' : ''}`}
+                    onClick={() => void handleToggleNoteStar(notePath, !isStarred)}
+                    aria-label={isStarred ? 'Unstar note' : 'Star note'}
+                    aria-pressed={isStarred}
+                    title={isStarred ? 'Starred — click to unstar' : 'Star note'}
+                    data-note-action="star"
+                  >
+                    <Icon name="star" size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`notes-nav-btn notes-nav-btn--pin${isPinned ? ' pinned' : ''}`}
+                    onClick={() => void handleToggleNotePin(notePath, !isPinned)}
+                    aria-label={isPinned ? 'Unpin note' : 'Pin note'}
+                    aria-pressed={isPinned}
+                    title={isPinned ? 'Pinned — click to unpin' : 'Pin note'}
+                    data-note-action="pin"
+                  >
+                    <Icon name="pin" size={14} />
+                  </button>
+                  {!breakout && (
+                    <button
+                      type="button"
+                      className="notes-nav-btn notes-nav-btn--breakout"
+                      onClick={(e) =>
+                        handleOpenBreakout({ newTab: e.shiftKey || e.metaKey || e.ctrlKey })
+                      }
+                      onMouseDown={(e) => {
+                        if (e.button === 1) e.preventDefault();
+                      }}
+                      onAuxClick={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          handleOpenBreakout({ newTab: true });
+                        }
+                      }}
+                      aria-label="Breakout (open in focused window)"
+                      title="Breakout (open in focused window)"
+                      data-note-action="breakout"
+                    >
+                      <Icon name="external-link" size={14} />
+                    </button>
+                  )}
+                </div>
+              );
+            })()
+          ) : !breakout && vault ? (
+            <div className="notes-topbar-note-marks" role="group" aria-label="Note actions">
+              <button
+                type="button"
+                className="notes-nav-btn notes-nav-btn--breakout"
+                onClick={(e) =>
+                  handleOpenBreakout({ newTab: e.shiftKey || e.metaKey || e.ctrlKey })
+                }
+                onMouseDown={(e) => {
+                  if (e.button === 1) e.preventDefault();
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    handleOpenBreakout({ newTab: true });
+                  }
+                }}
+                aria-label="Breakout (open in focused window)"
+                title="Breakout (open in focused window)"
+                data-note-action="breakout"
+              >
+                <Icon name="external-link" size={14} />
+              </button>
+            </div>
+          ) : null)}
 
         {doc && (
           <>
-            {(showToolbarLabels || saveState !== 'saved') && (
+            {(showToolbarLabels || (breakout && isDesktop) || saveState !== 'saved') && (
               <span className={`notes-save-pill state-${saveState}`} aria-live="polite">
                 {saveState === 'saving'
                   ? 'Saving…'
@@ -4366,6 +5226,7 @@ export function NotesVaultPage({
                         : 'Saved'}
               </span>
             )}
+            {breakout && renderSyncStatusControl('down')}
             {isDesktop ? (
               <div className="notes-mode-switch" role="group" aria-label="Editor mode">
                 <button
@@ -4416,6 +5277,8 @@ export function NotesVaultPage({
           </>
         )}
 
+        {!doc && breakout && renderSyncStatusControl('down')}
+
         {vault && (
           <button
             type="button"
@@ -4449,7 +5312,7 @@ export function NotesVaultPage({
           </button>
         )}
 
-        {notePath && (
+        {notePath && !(breakout && !isDesktop) && (
           <button
             type="button"
             className={`notes-btn small${backlinksOpen ? ' primary' : ''}`}
@@ -4466,7 +5329,7 @@ export function NotesVaultPage({
           </button>
         )}
 
-        {vault && (
+        {!breakout && vault && (
           <button
             type="button"
             className={`notes-btn small notes-chat-toggle-btn${chatPanelOpen ? ' primary' : ''}`}
@@ -4482,6 +5345,39 @@ export function NotesVaultPage({
             <Icon name="agents" size={15} />
             {showToolbarLabels && <span>AI Chat</span>}
             {vaultChatDot && <ChatStatusDot state={vaultChatDot} />}
+          </button>
+        )}
+
+        {breakout && isDesktop && (
+          <button
+            type="button"
+            className={`notes-btn small notes-breakout-zen-btn${breakoutLayout.zen ? ' primary active' : ''}`}
+            data-testid="notes-breakout-zen-btn"
+            onClick={handleToggleBreakoutZen}
+            aria-pressed={breakoutLayout.zen}
+            aria-label={breakoutLayout.zen ? 'Exit Zen mode' : 'Zen mode'}
+            title={
+              breakoutLayout.zen
+                ? 'Exit Zen mode (Ctrl/Cmd+Shift+\\)'
+                : 'Zen mode — hide tree & tabs (Ctrl/Cmd+Shift+\\)'
+            }
+          >
+            <Icon name="expand" size={14} />
+            {!showDesktopBreakoutTree && isWidePane && <span>Zen</span>}
+          </button>
+        )}
+
+        {breakout && (
+          <button
+            type="button"
+            className="notes-btn small notes-breakout-full-app-btn"
+            data-testid="notes-breakout-full-app-btn"
+            onClick={handleOpenInFullApp}
+            aria-label="Open in full app"
+            title="Open in full app"
+          >
+            <Icon name="external-link" size={14} />
+            {isDesktop && !showDesktopBreakoutTree && isWidePane && <span>Full app</span>}
           </button>
         )}
 
@@ -4503,6 +5399,11 @@ export function NotesVaultPage({
                   vault={vault}
                   syncPaused={Boolean(syncStatus?.paused)}
                   togglingAutoApprove={togglingAutoApprove}
+                  breakout={breakout}
+                  {...(breakout ? { onOpenInFullApp: handleOpenInFullApp } : {})}
+                  {...(!breakout && !isDesktop && onOpenBreakoutInPlace
+                    ? { onOpenBreakout: () => handleOpenBreakout() }
+                    : {})}
                   onClose={() => setActionsMenuOpen(false)}
                   onNewCodingChat={() => openChatPanelForNew('coding', vault.path)}
                   onNewPocketChat={() => openChatPanelForNew('pocket')}
@@ -4536,7 +5437,7 @@ export function NotesVaultPage({
         </div>
       )}
 
-      {worktrees.length > 0 && (
+      {!breakout && worktrees.length > 0 && (
         <div className="notes-worktree-bar" role="region" aria-label="Vault reorganization worktrees">
           <span className="notes-worktree-bar-label">
             <Icon name="branch" size={14} />
@@ -4637,135 +5538,13 @@ export function NotesVaultPage({
       <div className={`notes-vault-body${isDesktop ? ' desktop' : ' phone'}`}>
         {showTreePane && (
           <aside className="notes-tree-pane">
-            {loadingTree ? (
-              <div className="spinner">Loading vault…</div>
-            ) : vault ? (
-              <>
-                <div className="vault-sidebar-tabs" role="tablist" aria-label="Vault sidebar">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={sidebarTab === 'files'}
-                    className={`vault-sidebar-tab${sidebarTab === 'files' ? ' active' : ''}`}
-                    onClick={() => setSidebarTab('files')}
-                  >
-                    <Icon name="folder" size={14} />
-                    <span>Files</span>
-                    {activeTag && <span className="vault-sidebar-tag-dot" title={`Filtered by #${activeTag}`} />}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={sidebarTab === 'tags'}
-                    className={`vault-sidebar-tab${sidebarTab === 'tags' ? ' active' : ''}`}
-                    onClick={() => {
-                      setSidebarTab('tags');
-                      void loadLinkIndexData();
-                    }}
-                  >
-                    <span>#</span>
-                    <span>Tags</span>
-                    {vaultTags.length > 0 && <span className="project-count">{vaultTags.length}</span>}
-                  </button>
-                </div>
-
-                <VaultPinnedDashboards
-                  vaultId={vaultId}
-                  vaultConfig={vaultConfig}
-                  iconsData={iconsData}
-                  selectedPath={notePath ?? null}
-                  phone
-                  onSelectDashboard={(p) => void openNoteDirect(p, { mode: 'permanent' })}
-                  onVaultConfigUpdated={setVaultConfig}
-                  onRefreshIcons={refreshIcons}
-                  onApiError={onApiError}
-                />
-
-                <button
-                  type="button"
-                  className={`vault-virtual-entry phone${notePath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
-                  data-virtual-entry="calendar"
-                  onClick={() => void openNoteDirect(CALENDAR_VIRTUAL_PATH, { mode: 'permanent' })}
-                >
-                  <Icon name="calendar" size={15} className="vault-virtual-entry-icon" />
-                  <span>Calendar</span>
-                </button>
-
-                {sidebarTab === 'tags' ? (
-                  <VaultTagsView
-                    tags={vaultTags}
-                    loading={loadingTags}
-                    activeTag={activeTag}
-                    onSelectTag={(tag) => void handleSelectTag(tag)}
-                    onClearTag={handleClearTagFilter}
-                  />
-                ) : (
-                  <VaultFileTree
-                    hostId={endpoint.id}
-                    vaultId={vaultId}
-                    entries={entries}
-                    obsidianConfig={vault.obsidianConfig}
-                    selectedPath={notePath ?? null}
-                    trashEntries={trashEntries}
-                    trashOpen={trashOpen}
-                    activeTag={activeTag}
-                    tagMatchingPaths={tagMatchingPaths}
-                    onClearTagFilter={handleClearTagFilter}
-                    truncated={treeTruncated}
-                    truncationReason={treeTruncationReason}
-                    maxEntries={treeMaxEntries}
-                    onToggleTrash={() => setTrashOpen((v) => !v)}
-                    onSelectFile={(p) => void openNoteDirect(p, { mode: 'preview' })}
-                    onOpenFilePermanent={(p) => void openNoteDirect(p, { mode: 'permanent' })}
-                    onCreateNote={(p) => handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`)}
-                    onCreateBoard={handleCreateBoard}
-                    onCreateDrawing={handleCreateDrawing}
-                    excalidrawConfig={vault.excalidrawConfig}
-                    onCreateCanvas={handleCreateCanvas}
-                    onCreateDashboard={handleCreateDashboard}
-                    onCreateFolder={handleCreateFolder}
-                    onPreviewRename={handlePreviewRename}
-                    onRenameEntry={handleRenameEntry}
-                    onDeleteEntry={handleDeleteEntry}
-                    onRestoreTrash={handleRestoreTrash}
-                    onUploadAttachment={handleUploadAttachment}
-                    iconsData={iconsData}
-                    onChangeIcon={handleOpenIconPickerForEntry}
-                    onTogglePin={handleToggleNotePin}
-                    onToggleStar={handleToggleNoteStar}
-                  />
-                )}
-              </>
-            ) : null}
+            {renderTreeExplorer({ phoneStyle: true, closeSheetOnSelect: false })}
           </aside>
         )}
 
         {showContentPane && (
           <section className="notes-content-pane">
-            {isDesktop && noteTabsForBar.length > 0 && (
-              <TabBar
-                tabs={noteTabsForBar}
-                activeId={noteTabsState.activeTabId}
-                className="tab-bar--nested"
-                ariaLabel="Open notes"
-                testId="notes-tab-bar"
-                scrollOverflow
-                closeOnMiddleClick
-                onSelect={(id) => void handleSelectNoteTab(id)}
-                onDoubleClickTab={handleDoubleClickNoteTab}
-                onClose={(id) => void handleCloseNoteTab(id)}
-                onReorder={handleReorderNoteTabs}
-                onTogglePin={handleTogglePinNoteTab}
-                onCloseAll={handleCloseAllNoteTabs}
-                onCloseOthers={handleCloseOtherNoteTabs}
-                onCloseToRight={handleCloseNoteTabsToRight}
-                onRevealInTree={handleRevealNoteTabInTree}
-                canRevealTab={(id) => {
-                  const target = noteTabsState.tabs.find((t) => t.id === id);
-                  return Boolean(target && !defaultNoteViewRegistry.matchVirtualView(target.path));
-                }}
-              />
-            )}
+            {showNestedTabs && renderNoteTabBar()}
             <VaultConfigStatusBanner vaultConfig={vaultConfig} />
             {conflict && conflict.kind === 'modified' && (
               <div className="notes-conflict-banner" role="alert">
@@ -4987,6 +5766,16 @@ export function NotesVaultPage({
                 <Icon name="book" size={32} />
                 <h3>{vault?.name ?? 'Notes vault'}</h3>
                 <p>Select a note from the file tree or create a new one.</p>
+                {breakout && !isDesktop && (
+                  <button
+                    type="button"
+                    className="notes-btn primary"
+                    onClick={() => setPhoneTreeSheetOpen(true)}
+                  >
+                    <Icon name="menu" size={15} />
+                    <span>Browse files</span>
+                  </button>
+                )}
                 {vault && (
                   <p className="notes-vault-meta">
                     <span>{vault.workspaceLabel}</span>
@@ -5130,7 +5919,12 @@ export function NotesVaultPage({
                         cancelDebounce();
                         void runSave();
                       }}
-                      onToggleChatPanel={() => setChatPanelOpen((v) => !v)}
+                      {...(!breakout
+                        ? { onToggleChatPanel: () => setChatPanelOpen((v) => !v) }
+                        : {
+                            onToggleTree: handleToggleBreakoutTree,
+                            onToggleZen: handleToggleBreakoutZen,
+                          })}
                       onToggleOutline={toggleOutline}
                       onNavigateBack={() => void handleHistoryStep(-1)}
                       onNavigateForward={() => void handleHistoryStep(1)}
@@ -5262,7 +6056,7 @@ export function NotesVaultPage({
         )}
       </div>
 
-      {(notePath || watcherStatus || (vault?.isGitRepo && syncBadge)) && (
+      {showStatusBar && (
         <footer
           className={[
             'notes-status-bar',
@@ -5397,185 +6191,43 @@ export function NotesVaultPage({
                 </button>
               ))}
 
-            {vault?.isGitRepo && syncBadge && (
-              <div className="notes-sync-anchor notes-sync-anchor--up">
-                {syncStatus?.state === 'conflict' ? (
-                  <div className="notes-status-sync-group">
-                    <button
-                      type="button"
-                      className="notes-status-item notes-status-sync tone-danger is-prominent"
-                      data-testid="notes-status-sync"
-                      role="alert"
-                      onClick={() => setConflictDialogOpen(true)}
-                      title={`Git sync paused — conflict in ${syncStatus.conflict?.files.length ?? 0} ${(syncStatus.conflict?.files.length ?? 0) === 1 ? 'file' : 'files'}. Click to resolve.`}
-                    >
-                      <Icon name="info" size={13} />
-                      <span>
-                        Sync conflict ({syncStatus.conflict?.files.length ?? 0}) · Resolve…
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="notes-status-item notes-status-sync-caret tone-danger"
-                      onClick={() => setSyncPopoverOpen((v) => !v)}
-                      aria-expanded={syncPopoverOpen}
-                      aria-label="Git sync details"
-                      title="Git sync details"
-                    >
-                      <Icon name="chevron-down" size={12} />
-                    </button>
-                  </div>
-                ) : syncStatus?.state === 'error' ? (
-                  <div className="notes-status-sync-group">
-                    <button
-                      type="button"
-                      className="notes-status-item notes-status-sync tone-danger is-prominent"
-                      data-testid="notes-status-sync"
-                      role="alert"
-                      onClick={() => setSyncPopoverOpen((v) => !v)}
-                      aria-expanded={syncPopoverOpen}
-                      title={syncStatus.lastError ?? syncBadge.title}
-                    >
-                      <Icon name="rotate" size={13} className={syncingNow ? 'spin' : undefined} />
-                      <span>{syncingNow ? 'Syncing…' : 'Sync failed'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="notes-status-item notes-status-sync-retry tone-danger"
-                      disabled={syncingNow}
-                      onClick={() => void handleSyncNow()}
-                      title="Retry Git sync"
-                    >
-                      Retry
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className={`notes-status-item notes-status-sync tone-${syncBadge.tone}`}
-                    data-testid="notes-status-sync"
-                    onClick={() => setSyncPopoverOpen((v) => !v)}
-                    aria-expanded={syncPopoverOpen}
-                    title={syncBadge.title}
-                  >
-                    <Icon
-                      name="rotate"
-                      size={13}
-                      className={syncStatus?.state === 'syncing' || syncingNow ? 'spin' : undefined}
-                    />
-                    <span>{syncBadge.label}</span>
-                    {syncBadge.aheadBehind && (
-                      <span className="notes-sync-ab">{syncBadge.aheadBehind}</span>
-                    )}
-                  </button>
-                )}
-
-                {syncPopoverOpen && syncStatus && (
-                  <>
-                    <div
-                      className="menu-backdrop"
-                      onClick={() => setSyncPopoverOpen(false)}
-                      role="presentation"
-                    />
-                    <div
-                      className="notes-sync-popover notes-sync-popover--up"
-                      role="dialog"
-                      aria-label="Git sync status"
-                    >
-                      <div className="notes-sync-popover-head">
-                        <strong>Git sync</strong>
-                        <span className={`notes-sync-badge tone-${syncBadge.tone}`}>
-                          {syncBadge.label}
-                        </span>
-                      </div>
-                      <dl className="notes-sync-meta">
-                        <div>
-                          <dt>Last sync</dt>
-                          <dd>{formatRelativeSyncTime(syncStatus.lastSyncAt)}</dd>
-                        </div>
-                        <div>
-                          <dt>Ahead / behind</dt>
-                          <dd>{formatAheadBehind(syncStatus.ahead, syncStatus.behind) ?? 'In sync'}</dd>
-                        </div>
-                        {syncStatus.upstreamRef && (
-                          <div>
-                            <dt>Upstream</dt>
-                            <dd>
-                              <code>{syncStatus.upstreamRef}</code>
-                            </dd>
-                          </div>
-                        )}
-                        {syncStatus.dirtyCount > 0 && (
-                          <div>
-                            <dt>Local changes</dt>
-                            <dd>{syncStatus.dirtyCount} uncommitted</dd>
-                          </div>
-                        )}
-                      </dl>
-
-                      {syncStatus.lastError && (
-                        <div className="notes-sync-error-box" role="alert">
-                          {syncStatus.lastError}
-                        </div>
-                      )}
-
-                      <div className="notes-sync-popover-controls">
-                        <button
-                          type="button"
-                          className="notes-btn small primary"
-                          disabled={syncingNow || syncStatus.state === 'syncing'}
-                          onClick={() => void handleSyncNow()}
-                        >
-                          <Icon name="rotate" size={14} />
-                          <span>{syncingNow || syncStatus.state === 'syncing' ? 'Syncing…' : 'Sync now'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="notes-btn small"
-                          onClick={() => void handleTogglePauseSync()}
-                        >
-                          <Icon name={syncStatus.paused ? 'play' : 'stop'} size={13} />
-                          <span>{syncStatus.paused ? 'Resume sync' : 'Pause sync'}</span>
-                        </button>
-                        {syncStatus.state === 'conflict' && (
-                          <button
-                            type="button"
-                            className="notes-btn small danger"
-                            onClick={() => {
-                              setSyncPopoverOpen(false);
-                              setConflictDialogOpen(true);
-                            }}
-                          >
-                            Resolve conflicts…
-                          </button>
-                        )}
-                      </div>
-
-                      <label className="notes-sync-interval-field">
-                        <span>Auto-sync interval</span>
-                        <select
-                          value={syncStatus.intervalSeconds}
-                          onChange={(e) => void handleIntervalChange(Number(e.target.value))}
-                        >
-                          {SYNC_INTERVAL_OPTIONS.map((opt) => (
-                            <option key={opt.seconds} value={opt.seconds}>
-                              {opt.label}
-                            </option>
-                          ))}
-                          {!SYNC_INTERVAL_OPTIONS.some((o) => o.seconds === syncStatus.intervalSeconds) && (
-                            <option value={syncStatus.intervalSeconds}>
-                              Every {syncStatus.intervalSeconds}s
-                            </option>
-                          )}
-                        </select>
-                      </label>
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
+            {!breakout && renderSyncStatusControl('up')}
           </div>
         </footer>
+      )}
+      </div>
+
+      {breakout && !isDesktop && phoneTreeSheetOpen && (
+        <div
+          className="notes-breakout-sheet-backdrop"
+          role="presentation"
+          onClick={() => setPhoneTreeSheetOpen(false)}
+        >
+          <aside
+            className="notes-breakout-sheet"
+            data-testid="notes-breakout-tree-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${vault?.name ?? 'Vault'} files`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="notes-breakout-tree-head">
+              <span className="notes-breakout-tree-brand" title={vault?.path}>
+                <Icon name="book" size={15} />
+                <strong>{vault?.name ?? 'Notes'}</strong>
+              </span>
+              <button
+                type="button"
+                className="round-btn plain"
+                onClick={() => setPhoneTreeSheetOpen(false)}
+                aria-label="Close file tree"
+              >
+                <Icon name="close" size={18} />
+              </button>
+            </div>
+            {renderTreeExplorer({ phoneStyle: true, closeSheetOnSelect: true, compactBreakout: true })}
+          </aside>
+        </div>
       )}
 
       {showDesktopFloatingOutline && doc && (
@@ -5610,7 +6262,7 @@ export function NotesVaultPage({
         />
       )}
 
-      {isDesktop && active && vault && (
+      {!breakout && isDesktop && active && vault && (
         <FloatingVaultChatPanel
           open={chatPanelOpen}
           dotState={vaultChatDot}
@@ -5638,7 +6290,7 @@ export function NotesVaultPage({
         />
       )}
 
-      {!isDesktop && chatPanelOpen && vault && (
+      {!breakout && !isDesktop && chatPanelOpen && vault && (
         <div
           className="notes-chat-sheet"
           role="dialog"
@@ -5747,8 +6399,12 @@ export function NotesVaultPage({
             scheduleTreeRefresh();
             void syncActiveNoteWithDisk();
           }}
-          onAskCodingAgent={handleAskAgentResolveCoding}
-          onAskPocketAgent={(prompt) => void handleAskAgentResolvePocket(prompt)}
+          {...(!breakout
+            ? {
+                onAskCodingAgent: handleAskAgentResolveCoding,
+                onAskPocketAgent: (prompt: string) => void handleAskAgentResolvePocket(prompt),
+              }
+            : {})}
           onClose={() => setConflictDialogOpen(false)}
           onApiError={onApiError}
         />

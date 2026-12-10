@@ -265,6 +265,10 @@ export interface ObsidianShortcutHandlers {
   onSaveNow?: () => void;
   onToggleChatPanel?: () => void;
   onToggleOutline?: () => void;
+  /** PA-255: Toggle breakout file tree (`Cmd/Ctrl+\`). */
+  onToggleTree?: () => void;
+  /** PA-255: Toggle breakout Zen mode (`Cmd/Ctrl+Shift+\`). */
+  onToggleZen?: () => void;
   onNavigateBack?: () => void;
   onNavigateForward?: () => void;
   /** Return `true` when the shortcut acted; returning `false` lets the key pass through. */
@@ -364,6 +368,22 @@ export function obsidianShortcutsExtension(handlers: ObsidianShortcutHandlers): 
     ),
     EditorView.domEventHandlers({
       keydown(event) {
+        if (
+          (event.metaKey || event.ctrlKey) &&
+          !event.altKey &&
+          (event.code === 'Backslash' || event.key === '\\' || event.key === '|')
+        ) {
+          if (event.shiftKey && handlers.onToggleZen) {
+            event.preventDefault();
+            handlers.onToggleZen();
+            return true;
+          }
+          if (!event.shiftKey && handlers.onToggleTree) {
+            event.preventDefault();
+            handlers.onToggleTree();
+            return true;
+          }
+        }
         return handleCodeMirrorNoteTabKeydown(event, handlers);
       },
     }),

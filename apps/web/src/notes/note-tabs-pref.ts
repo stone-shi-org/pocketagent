@@ -26,8 +26,15 @@ const KEY_PREFIX = 'pocketagent:note-tabs:v1:';
 /** Maximum per-tab trail entries persisted to localStorage so storage stays bounded. */
 export const MAX_PERSISTED_NOTE_TRAIL = 30;
 
-export function noteTabsStorageKey(hostId: string, vaultId: string): string {
-  return `${KEY_PREFIX}${encodeURIComponent(hostId)}:${encodeURIComponent(vaultId)}`;
+export type NoteTabsStorageScope = 'main' | 'breakout';
+
+export function noteTabsStorageKey(
+  hostId: string,
+  vaultId: string,
+  scope: NoteTabsStorageScope = 'main',
+): string {
+  const scopePart = scope === 'breakout' ? 'breakout:' : '';
+  return `${KEY_PREFIX}${scopePart}${encodeURIComponent(hostId)}:${encodeURIComponent(vaultId)}`;
 }
 
 function defaultLocalStorage(): StorageLike | null {
@@ -81,10 +88,11 @@ export function loadNoteTabsState(
   hostId: string,
   vaultId: string,
   storage: StorageLike | null = defaultLocalStorage(),
+  scope: NoteTabsStorageScope = 'main',
 ): NoteTabsState {
   if (!storage || !hostId || !vaultId) return emptyNoteTabsState();
   try {
-    const raw = storage.getItem(noteTabsStorageKey(hostId, vaultId));
+    const raw = storage.getItem(noteTabsStorageKey(hostId, vaultId, scope));
     if (!raw) return emptyNoteTabsState();
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return emptyNoteTabsState();
@@ -145,6 +153,7 @@ export function saveNoteTabsState(
   vaultId: string,
   state: NoteTabsState,
   storage: StorageLike | null = defaultLocalStorage(),
+  scope: NoteTabsStorageScope = 'main',
 ): void {
   if (!storage || !hostId || !vaultId) return;
   try {
@@ -165,7 +174,7 @@ export function saveNoteTabsState(
       }),
       activeTabId: state.activeTabId,
     };
-    storage.setItem(noteTabsStorageKey(hostId, vaultId), JSON.stringify(payload));
+    storage.setItem(noteTabsStorageKey(hostId, vaultId, scope), JSON.stringify(payload));
   } catch {
     /* private browsing or quota full — best effort only */
   }

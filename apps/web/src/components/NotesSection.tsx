@@ -21,6 +21,7 @@ import {
   saveNotesCollapsed,
 } from '../hosts/tree-pref.js';
 import { describeCaptureSyncOutcome } from '../notes/capture-pref.js';
+import { breakoutHostSegment, openBreakoutWindow } from '../notes/breakout.js';
 import { describeVaultSyncBadge } from '../notes/sync-format.js';
 import { getLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
 import { resolveVaultTitleNotePath } from '../notes/vault-title-target.js';
@@ -67,6 +68,8 @@ interface Props {
   onOpenVault: (vaultId: string, notePath?: string) => void;
   /** PA-219: Clicking the vault title itself opens the vault according to landing/recent note rules. */
   onOpenVaultTitle?: (vaultId: string) => void;
+  /** PA-255: Phone in-place breakout navigation (when omitted, desktop opens a named popup window). */
+  onOpenBreakout?: (vaultId: string, notePath?: string) => void;
   /** Mirror a vault pin toggle onto any open tab without opening a new one. */
   onVaultPinChanged?: (vaultId: string, pinned: boolean) => void;
   onComposeInVault: (cwd: string) => void;
@@ -100,6 +103,7 @@ export function NotesSection({
   onOpenHubNotesSearch,
   onOpenVault,
   onOpenVaultTitle,
+  onOpenBreakout,
   onVaultPinChanged,
   onComposeInVault,
   onOpenPlannerChat,
@@ -757,6 +761,47 @@ export function NotesSection({
                         setOpenMenu(null);
                         if (inlineVaultExplorer) expandVault(vault.id);
                         onOpenVault(vault.id);
+                      }}
+                    />
+                    <MenuItem
+                      label="Breakout window"
+                      title={
+                        onOpenBreakout
+                          ? 'Open in distraction-free breakout view'
+                          : 'Breakout (open in focused window)'
+                      }
+                      onClick={(e) => {
+                        setOpenMenu(null);
+                        const targetNotePath = isActive && activeNotePath ? activeNotePath : undefined;
+                        if (onOpenBreakout) {
+                          onOpenBreakout(vault.id, targetNotePath);
+                          return;
+                        }
+                        openBreakoutWindow({
+                          vaultId: vault.id,
+                          ...(targetNotePath ? { notePath: targetNotePath } : {}),
+                          hostId: breakoutHostSegment(endpoint, hubHostId),
+                          newTab: e.shiftKey || e.metaKey || e.ctrlKey,
+                        });
+                      }}
+                      onMouseDown={(e) => {
+                        if (e.button === 1) e.preventDefault();
+                      }}
+                      onAuxClick={(e) => {
+                        if (e.button !== 1) return;
+                        e.preventDefault();
+                        setOpenMenu(null);
+                        const targetNotePath = isActive && activeNotePath ? activeNotePath : undefined;
+                        if (onOpenBreakout) {
+                          onOpenBreakout(vault.id, targetNotePath);
+                          return;
+                        }
+                        openBreakoutWindow({
+                          vaultId: vault.id,
+                          ...(targetNotePath ? { notePath: targetNotePath } : {}),
+                          hostId: breakoutHostSegment(endpoint, hubHostId),
+                          newTab: true,
+                        });
                       }}
                     />
                     <MenuItem

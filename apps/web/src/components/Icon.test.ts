@@ -86,6 +86,8 @@ describe('Icon component', () => {
       'dock-left',
       'dock-right',
       'float-window',
+      'external-link',
+      'menu',
     ];
 
     for (const name of iconNames) {
