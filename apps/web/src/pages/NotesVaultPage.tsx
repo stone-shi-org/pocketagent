@@ -490,6 +490,11 @@ export function NotesVaultPage({
   notePathRef.current = notePath;
   const noteTabsStateRef = useRef<NoteTabsState>(noteTabsState);
   noteTabsStateRef.current = noteTabsState;
+  const entriesRef = useRef<DocFileEntry[]>(entries);
+  entriesRef.current = entries;
+  const handleToggleNotePinRef = useRef<(relPath: string, nextPinned: boolean) => Promise<void>>(
+    async () => {},
+  );
   const phoneNavHistoryRef = useRef<NoteNavHistory>(phoneNavHistory);
   phoneNavHistoryRef.current = phoneNavHistory;
   const lastTabsVaultKeyRef = useRef(`${endpoint.id}\0${vaultId}`);
@@ -536,6 +541,18 @@ export function NotesVaultPage({
     },
     [endpoint.id, vaultId],
   );
+
+  // A note tab's pin mirrors its note's own pin (`entry.pinned`, server-side),
+  // so a pin made on another device, in the tree, or from the topbar shows in
+  // the strip. Only real notes in the loaded tree are reconciled.
+  useEffect(() => {
+    if (!isDesktop || entries.length === 0) return;
+    const pins = new Map<string, boolean>();
+    for (const entry of entries) {
+      if (!entry.isDir) pins.set(entry.path, Boolean(entry.pinned));
+    }
+    applyNoteTabsAction({ type: 'syncNotePins', pins });
+  }, [isDesktop, entries, noteTabsState, applyNoteTabsAction]);
 
   const updatePhoneNavHistory = useCallback((updater: (prev: NoteNavHistory) => NoteNavHistory) => {
     setPhoneNavHistory((prev) => {
@@ -2234,7 +2251,16 @@ export function NotesVaultPage({
     (tabId: string): void => {
       const target = noteTabsStateRef.current.tabs.find((t) => t.id === tabId);
       if (!target) return;
-      applyNoteTabsAction({ type: 'setPinned', id: tabId, pinned: !target.pinned });
+      const nextPinned = !target.pinned;
+      // A tab showing a real note shares that note's own pin, so pinning from
+      // the strip pins the note (tree + topbar) and vice versa. Virtual views
+      // (calendar, dashboards) have no note pin and stay tab-only.
+      const isNote = entriesRef.current.some((e) => !e.isDir && e.path === target.path);
+      if (isNote) {
+        void handleToggleNotePinRef.current(target.path, nextPinned);
+        return;
+      }
+      applyNoteTabsAction({ type: 'setPinned', id: tabId, pinned: nextPinned });
     },
     [applyNoteTabsAction],
   );
@@ -3099,6 +3125,9 @@ export function NotesVaultPage({
   };
 
   const handleToggleNotePin = async (relPath: string, nextPinned: boolean): Promise<void> => {
+    // A pinned note is also a pinned note tab (opened at the front if it has
+    // no tab yet); unpinning it unpins its tab.
+    applyNoteTabsAction({ type: 'pinPath', path: relPath, pinned: nextPinned });
     setEntries((prev) =>
       prev.map((entry) =>
         entry.path === relPath ? { ...entry, ...(nextPinned ? { pinned: true } : { pinned: undefined }) } : entry,
@@ -3113,6 +3142,8 @@ export function NotesVaultPage({
       await loadTree();
     }
   };
+
+  handleToggleNotePinRef.current = handleToggleNotePin;
 
   const handleToggleNoteStar = async (relPath: string, nextStarred: boolean): Promise<void> => {
     setEntries((prev) =>

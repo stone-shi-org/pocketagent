@@ -240,4 +240,40 @@ describe('note-tabs reducer (PA-248)', () => {
     expect(tabsToCloseOnCloseOthers([], 'x')).toEqual([]);
     expect(tabsToCloseOnCloseToRight([], 'x')).toEqual([]);
   });
+  it('pinning a note pins its open tab and moves it to the front', () => {
+    let state = emptyNoteTabsState();
+    state = noteTabsReducer(state, { type: 'openPermanent', path: 'A.md', newTabId: 'a', now: 1 });
+    state = noteTabsReducer(state, { type: 'openPermanent', path: 'B.md', newTabId: 'b', now: 2 });
+    state = noteTabsReducer(state, { type: 'pinPath', path: 'B.md', pinned: true });
+    expect(state.tabs.map((t) => [t.id, Boolean(t.pinned)])).toEqual([['b', true], ['a', false]]);
+    expect(state.activeTabId).toBe('b');
+    state = noteTabsReducer(state, { type: 'pinPath', path: 'B.md', pinned: false });
+    expect(state.tabs.every((t) => !t.pinned)).toBe(true);
+  });
+
+  it('pinning a note with no tab opens a pinned tab at the front without moving focus', () => {
+    let state = emptyNoteTabsState();
+    state = noteTabsReducer(state, { type: 'openPermanent', path: 'A.md', newTabId: 'a', now: 1 });
+    state = noteTabsReducer(state, { type: 'pinPath', path: 'C.md', pinned: true, newTabId: 'c' });
+    expect(state.tabs.map((t) => t.id)).toEqual(['c', 'a']);
+    expect(state.tabs[0]?.pinned).toBe(true);
+    expect(state.activeTabId).toBe('a');
+    // Unpinning a note with no tab is a no-op.
+    const same = noteTabsReducer(state, { type: 'pinPath', path: 'Z.md', pinned: false });
+    expect(same).toBe(state);
+  });
+
+  it('syncNotePins mirrors note pins onto tabs and leaves virtual views alone', () => {
+    let state = emptyNoteTabsState();
+    state = noteTabsReducer(state, { type: 'openPermanent', path: 'A.md', newTabId: 'a', now: 1 });
+    state = noteTabsReducer(state, { type: 'openPermanent', path: 'calendar', newTabId: 'cal', now: 2 });
+    state = noteTabsReducer(state, { type: 'setPinned', id: 'cal', pinned: true });
+    state = noteTabsReducer(state, {
+      type: 'syncNotePins',
+      pins: new Map([['A.md', true]]),
+    });
+    expect(state.tabs.filter((t) => t.pinned).map((t) => t.id).sort()).toEqual(['a', 'cal']);
+    const again = noteTabsReducer(state, { type: 'syncNotePins', pins: new Map([['A.md', true]]) });
+    expect(again).toBe(state);
+  });
 });

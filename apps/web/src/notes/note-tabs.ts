@@ -83,6 +83,12 @@ export type NoteTabsAction =
   | { type: 'jumpHistory'; targetIndex: number; now?: number }
   | { type: 'select'; id: string; now?: number }
   | { type: 'setPinned'; id: string; pinned: boolean }
+  /** Pin/unpin every tab showing `path` (a note's own pin). Pinning a note
+      with no open tab adds a pinned tab without moving focus. */
+  | { type: 'pinPath'; path: string; pinned: boolean; now?: number; newTabId?: string }
+  /** Reconcile tab pins with the notes' own pins (path → pinned). Paths not
+      in the map (virtual views, notes past the tree cap) are left alone. */
+  | { type: 'syncNotePins'; pins: ReadonlyMap<string, boolean> }
   | { type: 'reorder'; orderedIds: string[] }
   | { type: 'close'; id: string; now?: number }
   | { type: 'closeMany'; ids: readonly string[]; preferredActiveId?: string | null; now?: number }
@@ -381,6 +387,42 @@ export function noteTabsReducer(state: NoteTabsState, action: NoteTabsAction): N
         id: action.id,
         pinned: action.pinned,
       });
+      return nextTabs === state.tabs ? state : { tabs: nextTabs, activeTabId: state.activeTabId };
+    }
+
+    case 'pinPath': {
+      const matching = state.tabs.filter((t) => t.path === action.path);
+      if (matching.length > 0) {
+        const updates = new Map(matching.map((t) => [t.id, action.pinned] as const));
+        const nextTabs = genericTabListReducer(state.tabs, { type: 'syncPinned', updates });
+        return nextTabs === state.tabs ? state : { tabs: nextTabs, activeTabId: state.activeTabId };
+      }
+      if (!action.pinned || !action.path) return state;
+      const existingIds = new Set(state.tabs.map((t) => t.id));
+      const newId = action.newTabId && !existingIds.has(action.newTabId)
+        ? action.newTabId
+        : createNoteTabId(existingIds);
+      const added = genericTabListReducer(state.tabs, {
+        type: 'openPermanent',
+        item: {
+          id: newId,
+          path: action.path,
+          history: singleEntryNoteHistory(action.path),
+          lastUsedAt: nextUsedTimestamp(state.tabs, action.now),
+        },
+      });
+      const pinned = genericTabListReducer(added, { type: 'setPinned', id: newId, pinned: true });
+      return { tabs: pinned, activeTabId: state.activeTabId ?? newId };
+    }
+
+    case 'syncNotePins': {
+      const updates = new Map<string, boolean>();
+      for (const tab of state.tabs) {
+        const desired = action.pins.get(tab.path);
+        if (desired !== undefined && desired !== Boolean(tab.pinned)) updates.set(tab.id, desired);
+      }
+      if (updates.size === 0) return state;
+      const nextTabs = genericTabListReducer(state.tabs, { type: 'syncPinned', updates });
       return nextTabs === state.tabs ? state : { tabs: nextTabs, activeTabId: state.activeTabId };
     }
 
