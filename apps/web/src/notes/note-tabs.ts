@@ -47,7 +47,9 @@ export type NoteTabsAction =
   | {
       type: 'openPreview';
       path: string;
-      /** Defaults to `true` (tree/URL opens reset the target tab's trail to `[path]`). */
+      /** Only applies when focusing an already-open tab; defaults to `false` so
+          focusing preserves its Back/Forward trail. New/replaced tabs always
+          start with a fresh single-entry trail `[path]`. */
       resetTrail?: boolean;
       dirtyTabId?: string | null;
       now?: number;
@@ -57,7 +59,9 @@ export type NoteTabsAction =
   | {
       type: 'openPermanent';
       path: string;
-      /** Defaults to `true` (Quick Switcher, creation, capture, backlink, tree double-click). */
+      /** Only applies when focusing an already-open tab; defaults to `false` so
+          focusing preserves its Back/Forward trail. New tabs always start with
+          a fresh single-entry trail `[path]`. */
       resetTrail?: boolean;
       /** Open a fresh tab even if `path` is already open elsewhere (e.g. explicit new-tab request). */
       forceNew?: boolean;
@@ -221,7 +225,7 @@ export function noteTabsReducer(state: NoteTabsState, action: NoteTabsAction): N
     case 'openPreview': {
       if (!action.path) return state;
       const usedAt = nextUsedTimestamp(state.tabs, action.now);
-      const resetTrail = action.resetTrail !== false;
+      const resetTrail = action.resetTrail === true;
       const existing = findTabByPath(state, action.path);
       if (existing) {
         const nextTabs = bumpAndOptionallyReset(
@@ -256,7 +260,7 @@ export function noteTabsReducer(state: NoteTabsState, action: NoteTabsAction): N
     case 'openPermanent': {
       if (!action.path) return state;
       const usedAt = nextUsedTimestamp(state.tabs, action.now);
-      const resetTrail = action.resetTrail !== false;
+      const resetTrail = action.resetTrail === true;
       const existing = action.forceNew ? null : findTabByPath(state, action.path);
       if (existing) {
         const promoted = genericTabListReducer(state.tabs, {

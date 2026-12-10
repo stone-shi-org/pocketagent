@@ -59,6 +59,8 @@ interface Props {
   scrollOverflow?: boolean;
   /** Optional double-click callback on a tab (e.g. promote a preview tab to permanent). */
   onDoubleClickTab?: (id: string) => void;
+  /** When true, middle-clicking a tab closes it (enabled for nested note tabs only). */
+  closeOnMiddleClick?: boolean;
   /** Optional right-click menu action: "Close tabs to the right". */
   onCloseToRight?: (sourceTabId: string) => void;
   /** Optional right-click menu action: "Reveal in file tree". */
@@ -103,6 +105,7 @@ export function TabBar({
   testId,
   scrollOverflow = false,
   onDoubleClickTab,
+  closeOnMiddleClick = false,
   onCloseToRight,
   onRevealInTree,
   canRevealTab,
@@ -231,7 +234,7 @@ export function TabBar({
       onClick={() => onSelect(tab.id)}
       onDoubleClick={() => onDoubleClickTab?.(tab.id)}
       onAuxClick={(e) => {
-        if (e.button === 1) {
+        if (closeOnMiddleClick && e.button === 1) {
           e.preventDefault();
           onClose(tab.id);
         }

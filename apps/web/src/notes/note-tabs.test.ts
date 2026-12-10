@@ -85,16 +85,28 @@ describe('note-tabs reducer (PA-248)', () => {
     expect(getActiveNoteTab(state)?.path).toBe('B.md');
   });
 
-  it('Quick Switcher / direct open focuses an already-open tab and resets its trail', () => {
+  it('Quick Switcher / direct open focuses an already-open tab and preserves its trail unless resetTrail is set', () => {
     let state = emptyNoteTabsState();
     state = noteTabsReducer(state, { type: 'openPermanent', path: 'Welcome.md', newTabId: 't1', now: 1 });
     state = noteTabsReducer(state, { type: 'navigateLink', path: 'Topics/Arch.md', now: 2 });
     state = noteTabsReducer(state, { type: 'openPermanent', path: 'calendar', newTabId: 't2', now: 3 });
 
-    // Focusing Topics/Arch.md from Quick Switcher activates t1 and resets its trail
+    // Focusing Topics/Arch.md from Quick Switcher activates t1 and keeps its Back history
     state = noteTabsReducer(state, { type: 'openPermanent', path: 'Topics/Arch.md', now: 4 });
     expect(state.tabs).toHaveLength(2);
     expect(state.activeTabId).toBe('t1');
+    expect(getActiveNoteTab(state)?.history).toEqual({
+      entries: ['Welcome.md', 'Topics/Arch.md'],
+      index: 1,
+    });
+
+    // Explicit resetTrail: true resets the tab's trail when requested
+    state = noteTabsReducer(state, {
+      type: 'openPermanent',
+      path: 'Topics/Arch.md',
+      resetTrail: true,
+      now: 5,
+    });
     expect(getActiveNoteTab(state)?.history).toEqual({ entries: ['Topics/Arch.md'], index: 0 });
   });
 

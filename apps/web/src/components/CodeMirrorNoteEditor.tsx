@@ -91,9 +91,9 @@ export interface CodeMirrorNoteEditorProps {
   onToggleOutline?: () => void;
   onNavigateBack?: () => void;
   onNavigateForward?: () => void;
-  onCloseNoteTab?: () => void;
-  onPrevNoteTab?: () => void;
-  onNextNoteTab?: () => void;
+  onCloseNoteTab?: () => boolean;
+  onPrevNoteTab?: () => boolean;
+  onNextNoteTab?: () => boolean;
   onScrollTopLineChange?: (lineNumber: number) => void;
 }
 
@@ -274,9 +274,9 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             onToggleOutline: () => propsRef.current.onToggleOutline?.(),
             onNavigateBack: () => propsRef.current.onNavigateBack?.(),
             onNavigateForward: () => propsRef.current.onNavigateForward?.(),
-            onCloseNoteTab: () => propsRef.current.onCloseNoteTab?.(),
-            onPrevNoteTab: () => propsRef.current.onPrevNoteTab?.(),
-            onNextNoteTab: () => propsRef.current.onNextNoteTab?.(),
+            onCloseNoteTab: () => propsRef.current.onCloseNoteTab?.() === true,
+            onPrevNoteTab: () => propsRef.current.onPrevNoteTab?.() === true,
+            onNextNoteTab: () => propsRef.current.onNextNoteTab?.() === true,
           }),
           keymap.of([indentWithTab, ...markdownKeymap, ...defaultKeymap, ...historyKeymap]),
           EditorView.updateListener.of((update) => {

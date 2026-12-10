@@ -101,6 +101,7 @@ import {
   type NoteNavHistory,
 } from '../notes/note-nav-history.js';
 import {
+  emptyNoteTabsState,
   getActiveNoteTab,
   noteTabsReducer,
   tabsToCloseOnCloseAll,
@@ -109,6 +110,7 @@ import {
   type NoteTabsAction,
   type NoteTabsState,
 } from '../notes/note-tabs.js';
+import { dispatchNoteTabShortcut, isEditableKeyboardTarget } from '../notes/note-tab-shortcuts.js';
 import { loadNoteTabsState, saveNoteTabsState } from '../notes/note-tabs-pref.js';
 import {
   extractOutlineHeadings,
@@ -178,7 +180,9 @@ function initNoteTabsForVault(
   hostId: string,
   vaultId: string,
   initialNotePath: string | undefined,
+  isDesktop: boolean,
 ): NoteTabsState {
+  if (!isDesktop) return emptyNoteTabsState();
   let state = loadNoteTabsState(hostId, vaultId);
   if (initialNotePath) {
     const intent = consumePendingVaultNoteOpenIntent(hostId, vaultId, initialNotePath);
@@ -186,7 +190,6 @@ function initNoteTabsForVault(
       state = noteTabsReducer(state, {
         type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
         path: initialNotePath,
-        resetTrail: true,
       });
     } else {
       state = noteTabsReducer(state, { type: 'syncUrl', path: initialNotePath });
@@ -194,12 +197,6 @@ function initNoteTabsForVault(
     saveNoteTabsState(hostId, vaultId, state);
   }
   return state;
-}
-
-function isEditableKeyboardTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
 /**
@@ -396,7 +393,7 @@ export function NotesVaultPage({
   const [syncActionError, setSyncActionError] = useState<string | null>(null);
   const [pendingHeading, setPendingHeading] = useState<string | null>(null);
   const [noteTabsState, setNoteTabsState] = useState<NoteTabsState>(() =>
-    initNoteTabsForVault(endpoint.id, vaultId, notePath),
+    initNoteTabsForVault(endpoint.id, vaultId, notePath, isDesktop),
   );
   const [phoneNavHistory, setPhoneNavHistory] = useState<NoteNavHistory>(() =>
     notePath ? singleEntryNoteHistory(notePath) : emptyNoteNavHistory(),
@@ -528,6 +525,7 @@ export function NotesVaultPage({
 
   const applyNoteTabsAction = useCallback(
     (action: NoteTabsAction): NoteTabsState => {
+      if (!isDesktopRef.current) return noteTabsStateRef.current;
       const next = noteTabsReducer(noteTabsStateRef.current, action);
       if (next !== noteTabsStateRef.current) {
         noteTabsStateRef.current = next;
@@ -552,20 +550,26 @@ export function NotesVaultPage({
     onSelectNoteRef.current(targetPath ?? undefined);
   }, []);
 
+  const lastDesktopForTabsRef = useRef(isDesktop);
   useEffect(() => {
     const key = `${endpoint.id}\0${vaultId}`;
-    if (lastTabsVaultKeyRef.current === key) return;
-    lastTabsVaultKeyRef.current = key;
-    internalTargetPathRef.current = undefined;
-    const restored = initNoteTabsForVault(endpoint.id, vaultId, notePathRef.current);
+    const vaultChanged = lastTabsVaultKeyRef.current !== key;
+    const enteredDesktop = isDesktop && !lastDesktopForTabsRef.current;
+    lastDesktopForTabsRef.current = isDesktop;
+    if (!vaultChanged && !enteredDesktop) return;
+    if (vaultChanged) {
+      lastTabsVaultKeyRef.current = key;
+      internalTargetPathRef.current = undefined;
+      const resetPhone = notePathRef.current
+        ? singleEntryNoteHistory(notePathRef.current)
+        : emptyNoteNavHistory();
+      phoneNavHistoryRef.current = resetPhone;
+      setPhoneNavHistory(resetPhone);
+    }
+    const restored = initNoteTabsForVault(endpoint.id, vaultId, notePathRef.current, isDesktop);
     noteTabsStateRef.current = restored;
     setNoteTabsState(restored);
-    const resetPhone = notePathRef.current
-      ? singleEntryNoteHistory(notePathRef.current)
-      : emptyNoteNavHistory();
-    phoneNavHistoryRef.current = resetPhone;
-    setPhoneNavHistory(resetPhone);
-  }, [endpoint.id, vaultId]);
+  }, [endpoint.id, vaultId, isDesktop]);
 
   // If the vault opened without a `notePath` on desktop but persisted tabs exist
   // for this (host, vault), restore the active persisted tab into the URL once.
@@ -661,7 +665,7 @@ export function NotesVaultPage({
     landingAppliedVaultRef.current = vaultId;
     if (landingPage && pinned.length > 0 && pinned[0]?.path) {
       if (isDesktop) {
-        applyNoteTabsAction({ type: 'openPermanent', path: pinned[0].path, resetTrail: true });
+        applyNoteTabsAction({ type: 'openPermanent', path: pinned[0].path });
       } else {
         updatePhoneNavHistory(() => singleEntryNoteHistory(pinned[0]!.path));
       }
@@ -1657,7 +1661,6 @@ export function NotesVaultPage({
               applyNoteTabsAction({
                 type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
                 path,
-                resetTrail: true,
               });
             } else {
               applyNoteTabsAction({ type: 'syncUrl', path });
@@ -1740,7 +1743,6 @@ export function NotesVaultPage({
         applyNoteTabsAction({
           type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
           path: intent.path,
-          resetTrail: true,
         });
       } else {
         updatePhoneNavHistory(() => singleEntryNoteHistory(intent.path));
@@ -2133,7 +2135,6 @@ export function NotesVaultPage({
         if (!nextActive) return;
         setPendingHeading(null);
         if (nextActive.path !== notePathRef.current) {
-          setMode('read');
           navigateInternalPath(nextActive.path);
         }
       });
@@ -2163,7 +2164,6 @@ export function NotesVaultPage({
         setPendingHeading(null);
         if (nextActive) {
           if (nextActive.path !== notePathRef.current) {
-            setMode('read');
             navigateInternalPath(nextActive.path);
           }
         } else {
@@ -2190,7 +2190,6 @@ export function NotesVaultPage({
         setPendingHeading(null);
         if (nextActive) {
           if (nextActive.path !== notePathRef.current) {
-            setMode('read');
             navigateInternalPath(nextActive.path);
           }
         } else {
@@ -2257,21 +2256,25 @@ export function NotesVaultPage({
   );
 
   const handleCycleNoteTab = useCallback(
-    (delta: -1 | 1): void => {
+    (delta: -1 | 1): boolean => {
       const { tabs, activeTabId } = noteTabsStateRef.current;
-      if (tabs.length < 2 || !activeTabId) return;
+      if (tabs.length < 2 || !activeTabId) return false;
       const idx = tabs.findIndex((t) => t.id === activeTabId);
-      if (idx === -1) return;
+      if (idx === -1) return false;
       const nextIdx = (idx + delta + tabs.length) % tabs.length;
       const target = tabs[nextIdx];
-      if (target) void handleSelectNoteTab(target.id);
+      if (!target) return false;
+      void handleSelectNoteTab(target.id);
+      return true;
     },
     [handleSelectNoteTab],
   );
 
-  const handleCloseActiveNoteTab = useCallback((): void => {
+  const handleCloseActiveNoteTab = useCallback((): boolean => {
     const activeId = noteTabsStateRef.current.activeTabId;
-    if (activeId) void handleCloseNoteTab(activeId);
+    if (!activeId) return false;
+    void handleCloseNoteTab(activeId);
+    return true;
   }, [handleCloseNoteTab]);
 
   useEffect(() => {
@@ -2289,23 +2292,6 @@ export function NotesVaultPage({
           e.preventDefault();
           void handleHistoryStep(1);
           return;
-        }
-        if (isDesktopRef.current) {
-          if (keyLower === 'w' && noteTabsStateRef.current.activeTabId) {
-            e.preventDefault();
-            handleCloseActiveNoteTab();
-            return;
-          }
-          if (e.key === '[' && noteTabsStateRef.current.tabs.length > 1) {
-            e.preventDefault();
-            handleCycleNoteTab(-1);
-            return;
-          }
-          if (e.key === ']' && noteTabsStateRef.current.tabs.length > 1) {
-            e.preventDefault();
-            handleCycleNoteTab(1);
-            return;
-          }
         }
       }
       if (
@@ -2325,22 +2311,20 @@ export function NotesVaultPage({
           void handleHistoryStep(1);
           return;
         }
-        if (isDesktopRef.current) {
-          if (keyLower === 'w' && noteTabsStateRef.current.activeTabId) {
-            e.preventDefault();
-            handleCloseActiveNoteTab();
-            return;
-          }
-          if ((e.key === '[' || e.key === 'PageUp') && noteTabsStateRef.current.tabs.length > 1) {
-            e.preventDefault();
-            handleCycleNoteTab(-1);
-            return;
-          }
-          if ((e.key === ']' || e.key === 'PageDown') && noteTabsStateRef.current.tabs.length > 1) {
-            e.preventDefault();
-            handleCycleNoteTab(1);
-            return;
-          }
+      }
+      if (isDesktopRef.current) {
+        if (
+          dispatchNoteTabShortcut(
+            e,
+            {},
+            {
+              onClose: handleCloseActiveNoteTab,
+              onPrev: () => handleCycleNoteTab(-1),
+              onNext: () => handleCycleNoteTab(1),
+            },
+          )
+        ) {
+          return;
         }
       }
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -2490,7 +2474,6 @@ export function NotesVaultPage({
         applyNoteTabsAction({
           type: openMode === 'permanent' ? 'openPermanent' : 'openPreview',
           path: targetPath,
-          resetTrail: true,
         });
       } else {
         updatePhoneNavHistory(() => singleEntryNoteHistory(targetPath));
@@ -2506,7 +2489,6 @@ export function NotesVaultPage({
         applyNoteTabsAction({
           type: openMode === 'permanent' ? 'openPermanent' : 'openPreview',
           path: targetPath,
-          resetTrail: true,
           ...(opts?.forceNew ? { forceNew: true } : {}),
           dirtyTabId: getDirtyTabId(),
         });
@@ -2839,19 +2821,29 @@ export function NotesVaultPage({
         if (freshEntries) {
           const entryPaths = new Set(freshEntries.map((e) => e.path));
           const pr = err.partialRename;
-          // Rewrite any open tabs and trails whose files actually moved on disk.
+          // Rewrite any open tabs and per-tab/phone trail entries whose files actually moved on disk.
           if (pr.isDir) {
-            const movedPaths = noteTabsStateRef.current.tabs
-              .map((t) => t.path)
-              .filter((p) => p.startsWith(`${pr.fromPath}/`));
-            for (const oldPath of movedPaths) {
-              const candidate = `${pr.toPath}/${oldPath.slice(pr.fromPath.length + 1)}`;
+            const prefix = `${pr.fromPath}/`;
+            const candidateOldPaths = new Set<string>();
+            for (const tab of noteTabsStateRef.current.tabs) {
+              if (tab.path.startsWith(prefix)) candidateOldPaths.add(tab.path);
+              for (const entry of tab.history.entries) {
+                if (entry.startsWith(prefix)) candidateOldPaths.add(entry);
+              }
+            }
+            for (const entry of phoneNavHistoryRef.current.entries) {
+              if (entry.startsWith(prefix)) candidateOldPaths.add(entry);
+            }
+            for (const oldPath of candidateOldPaths) {
+              const candidate = `${pr.toPath}/${oldPath.slice(prefix.length)}`;
               if (!entryPaths.has(oldPath) && entryPaths.has(candidate)) {
                 applyNoteTabsAction({ type: 'renamePath', fromPath: oldPath, toPath: candidate, isDir: false });
+                updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, oldPath, candidate, false));
               }
             }
           } else if (!entryPaths.has(pr.fromPath) && entryPaths.has(pr.toPath)) {
             applyNoteTabsAction({ type: 'renamePath', fromPath: pr.fromPath, toPath: pr.toPath, isDir: false });
+            updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, pr.fromPath, pr.toPath, false));
           }
           if (notePath) {
             if (notePath === pr.fromPath && !entryPaths.has(notePath) && entryPaths.has(pr.toPath)) {
@@ -4402,6 +4394,7 @@ export function NotesVaultPage({
                 ariaLabel="Open notes"
                 testId="notes-tab-bar"
                 scrollOverflow
+                closeOnMiddleClick
                 onSelect={(id) => void handleSelectNoteTab(id)}
                 onDoubleClickTab={handleDoubleClickNoteTab}
                 onClose={(id) => void handleCloseNoteTab(id)}
