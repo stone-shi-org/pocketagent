@@ -43,6 +43,7 @@ import { ApiError, type ApiClient } from '../api/client.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { GeminiLiveSettingsSection } from '../components/GeminiLiveSettingsSection.js';
 import { Icon } from '../components/Icon.js';
+import { TopbarDisclosureBadge } from '../components/TopbarDisclosureBadge.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
   setCachedAutocompleteContextLevel,
@@ -971,6 +972,14 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
 
   const runtimeBusy = (key: string): boolean => pendingRuntime.has(key);
   const runtimeSettings = runtimeData?.settings;
+  const newProviderDisclosure =
+    newProviderKind === 'claude-oauth'
+      ? CLAUDE_OAUTH_PROVIDER_DISCLOSURE
+      : newProviderKind === 'codex-oauth'
+        ? CODEX_OAUTH_PROVIDER_DISCLOSURE
+        : newProviderKind === 'antigravity-oauth'
+          ? ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE
+          : null;
 
   return (
     <div className="planner-page">
@@ -1049,7 +1058,18 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
 
             {(addingProvider || (providers !== null && providers.length === 0)) && (
               <div className="planner-provider-add-form" style={{ marginBottom: 16 }}>
-                <h4>New provider</h4>
+                <div className="planner-section-header" style={{ marginBottom: 8 }}>
+                  <h4>New provider</h4>
+                  {newProviderDisclosure && (
+                    <TopbarDisclosureBadge
+                      variant="warn"
+                      icon="info"
+                      label="Subscription"
+                      tooltip={newProviderDisclosure}
+                      keepLabel
+                    />
+                  )}
+                </div>
                 <div className="planner-field">
                   <label htmlFor="new-provider-kind">Kind</label>
                   <select
@@ -1130,91 +1150,76 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                   />
                 </div>
                 {newProviderKind === 'claude-oauth' ? (
-                  <>
-                    <div className="warn-callout" role="note" style={{ marginTop: 8 }}>
-                      {CLAUDE_OAUTH_PROVIDER_DISCLOSURE}
-                    </div>
-                    <div className="planner-field" style={{ marginTop: 8 }}>
-                      <label htmlFor="new-provider-setup-token">
-                        Setup token from <code>claude setup-token</code> (recommended, optional on create)
-                      </label>
-                      <input
-                        id="new-provider-setup-token"
-                        type="password"
-                        autoComplete="off"
-                        placeholder="Paste token from claude setup-token (validated live before saving, or leave blank to use OAuth)"
-                        value={newProviderSetupToken}
-                        disabled={busy}
-                        onChange={(e) => setNewProviderSetupToken(e.target.value)}
-                      />
-                      <span className="planner-row-meta">
-                        Run <code>claude setup-token</code> in a terminal to mint an inference-only token
-                        (~1 year, no refresh token, no conflict with the <code>claude</code> CLI&apos;s own
-                        login). Or leave blank and sign in via OAuth after creating the provider.
-                      </span>
-                    </div>
-                  </>
+                  <div className="planner-field" style={{ marginTop: 8 }}>
+                    <label htmlFor="new-provider-setup-token">
+                      Setup token from <code>claude setup-token</code> (recommended, optional on create)
+                    </label>
+                    <input
+                      id="new-provider-setup-token"
+                      type="password"
+                      autoComplete="off"
+                      placeholder="Paste token from claude setup-token (validated live before saving, or leave blank to use OAuth)"
+                      value={newProviderSetupToken}
+                      disabled={busy}
+                      onChange={(e) => setNewProviderSetupToken(e.target.value)}
+                    />
+                    <span className="planner-row-meta">
+                      Run <code>claude setup-token</code> in a terminal to mint an inference-only token
+                      (~1 year, no refresh token, no conflict with the <code>claude</code> CLI&apos;s own
+                      login). Or leave blank and sign in via OAuth after creating the provider.
+                    </span>
+                  </div>
                 ) : newProviderKind === 'codex-oauth' ? (
-                  <>
-                    <div className="warn-callout" role="note" style={{ marginTop: 8 }}>
-                      {CODEX_OAUTH_PROVIDER_DISCLOSURE}
-                    </div>
-                    <div className="planner-field" style={{ marginTop: 8 }}>
-                      <label htmlFor="new-provider-codex-auth-mode">Credential source</label>
-                      <select
-                        id="new-provider-codex-auth-mode"
-                        value={newProviderCodexAuthMode}
-                        disabled={busy}
-                        onChange={(e) =>
-                          setNewProviderCodexAuthMode(e.target.value as 'device-code' | 'cli-readonly')
-                        }
-                      >
-                        <option value="device-code">
-                          Device-code login (sign in at auth.openai.com/codex/device after creating)
-                        </option>
-                        <option value="cli-readonly">
-                          Read ~/.codex/auth.json read-only (re-read on every request, never modified)
-                        </option>
-                      </select>
-                      <span className="planner-row-meta">
-                        Device-code login stores encrypted credentials in PocketAgent and rotates refresh
-                        tokens automatically (~5 minutes before expiry). Read-only CLI mode reads{' '}
-                        <code>~/.codex/auth.json</code> on every request without ever writing or refreshing
-                        that file.
-                      </span>
-                    </div>
-                  </>
+                  <div className="planner-field" style={{ marginTop: 8 }}>
+                    <label htmlFor="new-provider-codex-auth-mode">Credential source</label>
+                    <select
+                      id="new-provider-codex-auth-mode"
+                      value={newProviderCodexAuthMode}
+                      disabled={busy}
+                      onChange={(e) =>
+                        setNewProviderCodexAuthMode(e.target.value as 'device-code' | 'cli-readonly')
+                      }
+                    >
+                      <option value="device-code">
+                        Device-code login (sign in at auth.openai.com/codex/device after creating)
+                      </option>
+                      <option value="cli-readonly">
+                        Read ~/.codex/auth.json read-only (re-read on every request, never modified)
+                      </option>
+                    </select>
+                    <span className="planner-row-meta">
+                      Device-code login stores encrypted credentials in PocketAgent and rotates refresh
+                      tokens automatically (~5 minutes before expiry). Read-only CLI mode reads{' '}
+                      <code>~/.codex/auth.json</code> on every request without ever writing or refreshing
+                      that file.
+                    </span>
+                  </div>
                 ) : newProviderKind === 'antigravity-oauth' ? (
-                  <>
-                    <div className="warn-callout" role="note" style={{ marginTop: 8 }}>
-                      {ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE}
-                    </div>
-                    <div className="planner-field" style={{ marginTop: 8 }}>
-                      <label htmlFor="new-provider-antigravity-auth-mode">Credential source</label>
-                      <select
-                        id="new-provider-antigravity-auth-mode"
-                        value={hasLocalAgyAuth ? newProviderAntigravityAuthMode : 'oauth'}
-                        disabled={busy}
-                        onChange={(e) =>
-                          setNewProviderAntigravityAuthMode(e.target.value as 'cli-import' | 'oauth')
-                        }
-                      >
-                        {hasLocalAgyAuth && (
-                          <option value="cli-import">
-                            Use the signed-in Antigravity CLI (~/.gemini/antigravity-cli/antigravity-oauth-token)
-                          </option>
-                        )}
-                        <option value="oauth">
-                          Sign in with Google OAuth (paste loopback redirect URL after creating)
+                  <div className="planner-field" style={{ marginTop: 8 }}>
+                    <label htmlFor="new-provider-antigravity-auth-mode">Credential source</label>
+                    <select
+                      id="new-provider-antigravity-auth-mode"
+                      value={hasLocalAgyAuth ? newProviderAntigravityAuthMode : 'oauth'}
+                      disabled={busy}
+                      onChange={(e) =>
+                        setNewProviderAntigravityAuthMode(e.target.value as 'cli-import' | 'oauth')
+                      }
+                    >
+                      {hasLocalAgyAuth && (
+                        <option value="cli-import">
+                          Use the signed-in Antigravity CLI (~/.gemini/antigravity-cli/antigravity-oauth-token)
                         </option>
-                      </select>
-                      <span className="planner-row-meta">
-                        {hasLocalAgyAuth
-                          ? 'Reuses the signed-in agy CLI refresh token on this host (strictly read-only — never modifies the CLI token file) and refreshes PocketAgent’s own encrypted access token.'
-                          : 'No local ~/.gemini/antigravity-cli/antigravity-oauth-token found on this host — sign in with Google OAuth after creating the provider.'}
-                      </span>
-                    </div>
-                  </>
+                      )}
+                      <option value="oauth">
+                        Sign in with Google OAuth (paste loopback redirect URL after creating)
+                      </option>
+                    </select>
+                    <span className="planner-row-meta">
+                      {hasLocalAgyAuth
+                        ? 'Reuses the signed-in agy CLI refresh token on this host (strictly read-only — never modifies the CLI token file) and refreshes PocketAgent’s own encrypted access token.'
+                        : 'No local ~/.gemini/antigravity-cli/antigravity-oauth-token found on this host — sign in with Google OAuth after creating the provider.'}
+                    </span>
+                  </div>
                 ) : (
                   <>
                     <div className="planner-field" style={{ marginTop: 8 }}>
@@ -2343,6 +2348,15 @@ export function PlannerProviderSection({
           </button>
         </div>
         <div className="planner-section-actions">
+          {provider.providerDisclosure && (
+            <TopbarDisclosureBadge
+              variant="warn"
+              icon="info"
+              label="Subscription"
+              tooltip={provider.providerDisclosure}
+              keepLabel
+            />
+          )}
           {!isSubscriptionOAuth && (
             <button
               type="button"
@@ -2369,12 +2383,6 @@ export function PlannerProviderSection({
 
       {providerExpanded && (
         <div className="planner-provider-body" style={{ marginTop: 10 }}>
-      {provider.providerDisclosure && (
-        <div className="warn-callout" role="note" style={{ marginBottom: 10 }}>
-          {provider.providerDisclosure}
-        </div>
-      )}
-
       {provider.keyUnreadable && (
         <div className="error-box" role="alert" style={{ marginBottom: 10 }}>
           The stored credential for this provider cannot be decrypted with the current{' '}

@@ -46,9 +46,25 @@ describe('TopbarDisclosureBadge', () => {
     );
 
     expect(html).toContain('topbar-badge--info');
+    expect(html).not.toContain('topbar-badge--keep-label');
     expect(html).toContain('Notes search');
     expect(html).toContain('role="tooltip"');
     expect(html).toContain(disclosure);
+  });
+
+  it('adds topbar-badge--keep-label when keepLabel is set', () => {
+    const html = renderToStaticMarkup(
+      <TopbarDisclosureBadge
+        variant="warn"
+        icon="info"
+        label="Subscription"
+        tooltip="Uses a subscription OAuth token."
+        keepLabel
+      />,
+    );
+
+    expect(html).toContain('topbar-badge--keep-label');
+    expect(html).toContain('>Subscription<');
   });
 });
 

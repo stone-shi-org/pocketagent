@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { PlannerModel, PlannerProvider } from '@pocketagent/protocol';
+import {
+  ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE,
+  CLAUDE_OAUTH_PROVIDER_DISCLOSURE,
+  CODEX_OAUTH_PROVIDER_DISCLOSURE,
+  type PlannerModel,
+  type PlannerProvider,
+} from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
 import {
   AutocompleteModelSection,
@@ -907,6 +913,98 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
       primary: 'Gemini 2.5 Flash-Lite',
       secondary: 'Gemini (Google AI Studio) · Gemini · rich',
     });
+  });
+
+  it('renders a compact Subscription badge with tooltip instead of a big warn-callout for Claude, Codex, and Antigravity OAuth providers', () => {
+    const stubApi = {} as ApiClient;
+    const cases: Array<{
+      kind: PlannerProvider['kind'];
+      label: string;
+      disclosure: string;
+    }> = [
+      {
+        kind: 'claude-oauth',
+        label: 'Claude Subscription',
+        disclosure: CLAUDE_OAUTH_PROVIDER_DISCLOSURE,
+      },
+      {
+        kind: 'codex-oauth',
+        label: 'Codex Subscription',
+        disclosure: CODEX_OAUTH_PROVIDER_DISCLOSURE,
+      },
+      {
+        kind: 'antigravity-oauth',
+        label: 'Antigravity Subscription',
+        disclosure: ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE,
+      },
+    ];
+
+    for (const c of cases) {
+      const html = renderToStaticMarkup(
+        <PlannerProviderSection
+          api={stubApi}
+          provider={{
+            ...sampleProvider,
+            id: `prov-${c.kind}`,
+            label: c.label,
+            kind: c.kind,
+            providerDisclosure: c.disclosure,
+          }}
+          hasLocalAgyAuth={false}
+          models={[]}
+          busy={false}
+          testingAll={false}
+          testResults={{}}
+          onSaveProvider={vi.fn()}
+          onReload={vi.fn(async () => {})}
+          onDeleteProvider={vi.fn()}
+          onExportProvider={vi.fn()}
+          onDiscoverModels={vi.fn(async () => ({ modelIds: [] }))}
+          onAddModel={vi.fn()}
+          onSetModelLimit={vi.fn()}
+          onRemoveModel={vi.fn()}
+          onDeleteAllModels={vi.fn()}
+          onTestModel={vi.fn()}
+          onTestAllModels={vi.fn()}
+          onApiError={vi.fn()}
+          onError={vi.fn()}
+        />,
+      );
+
+      expect(html).not.toContain('warn-callout');
+      expect(html).toContain('topbar-badge--warn');
+      expect(html).toContain('topbar-badge--keep-label');
+      expect(html).toContain('>Subscription<');
+      expect(html).toContain('role="tooltip"');
+      expect(html).toContain(c.disclosure.replace(/'/g, '&#x27;'));
+    }
+
+    const apiKeyHtml = renderToStaticMarkup(
+      <PlannerProviderSection
+        api={stubApi}
+        provider={{ ...sampleProvider, providerDisclosure: null }}
+        hasLocalAgyAuth={false}
+        models={[]}
+        busy={false}
+        testingAll={false}
+        testResults={{}}
+        onSaveProvider={vi.fn()}
+        onReload={vi.fn(async () => {})}
+        onDeleteProvider={vi.fn()}
+        onExportProvider={vi.fn()}
+        onDiscoverModels={vi.fn(async () => ({ modelIds: [] }))}
+        onAddModel={vi.fn()}
+        onSetModelLimit={vi.fn()}
+        onRemoveModel={vi.fn()}
+        onDeleteAllModels={vi.fn()}
+        onTestModel={vi.fn()}
+        onTestAllModels={vi.fn()}
+        onApiError={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    expect(apiKeyHtml).not.toContain('topbar-badge--warn');
+    expect(apiKeyHtml).not.toContain('warn-callout');
   });
 });
 

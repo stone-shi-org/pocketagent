@@ -150,6 +150,8 @@ interface LegacyProps {
   icon: IconName;
   label: string;
   tooltip: string;
+  /** Keep the text label visible on narrow screens instead of collapsing to icon-only. */
+  keepLabel?: boolean;
 }
 
 /**
@@ -157,17 +159,26 @@ interface LegacyProps {
  * for isolated call sites and tests; session/chat headers prefer the grouped
  * `<DisclosurePillButton>` + `<DisclosureDrawer>` pair above.
  */
-export function TopbarDisclosureBadge({ variant, icon, label, tooltip }: LegacyProps): JSX.Element {
+export function TopbarDisclosureBadge({
+  variant,
+  icon,
+  label,
+  tooltip,
+  keepLabel = false,
+}: LegacyProps): JSX.Element {
   const [open, setOpen] = useState(false);
 
   return (
     <button
       type="button"
-      className={`topbar-badge topbar-badge--${variant}${open ? ' open' : ''}`}
+      className={`topbar-badge topbar-badge--${variant}${keepLabel ? ' topbar-badge--keep-label' : ''}${open ? ' open' : ''}`}
       aria-label={`${label}: ${tooltip}`}
       aria-expanded={open}
       onClick={() => setOpen((v) => !v)}
       onBlur={() => setOpen(false)}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') setOpen(false);
+      }}
     >
       <Icon name={icon} size={13} />
       <span className="topbar-badge-label">{label}</span>

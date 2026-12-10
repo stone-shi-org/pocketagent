@@ -855,10 +855,10 @@ input[type='number']::-webkit-outer-spin-button {
   transform: translateY(0);
 }
 @media (max-width: 520px) {
-  .topbar-badge {
+  .topbar-badge:not(.topbar-badge--keep-label) {
     padding: 6px;
   }
-  .topbar-badge-label {
+  .topbar-badge:not(.topbar-badge--keep-label) .topbar-badge-label {
     display: none;
   }
 }
@@ -9630,6 +9630,7 @@ button.chat-rate-limit-badge {
    "Test all") — its own class rather than reusing `.planner-inline`, which
    is written for form rows, not a heading + button pair. */
 .planner-section-header {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -9637,8 +9638,23 @@ button.chat-rate-limit-badge {
   flex-wrap: wrap;
 }
 
-.planner-section-header h3 {
+.planner-section-header h3,
+.planner-section-header h4 {
   margin: 0;
+}
+
+/* Anchor inline provider disclosure tooltips to the full header width on narrow
+   screens so a wrapped action bar never clips the tooltip off the viewport. */
+@media (max-width: 640px) {
+  .planner-section-header .topbar-badge {
+    position: static;
+  }
+  .planner-section-header .topbar-badge-tooltip {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+  }
 }
 
 .planner-section-actions {
