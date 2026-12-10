@@ -1,13 +1,19 @@
 import {
   chatDotState,
+  codingSessionStatusDot,
   isTerminalStatus,
   plannerChatDotState,
+  plannerChatSummaryDot,
+  summarizeAgentStatus,
+  type AgentStatusSummary,
   type ChatDotState,
   type PlannerChat,
   type PlannerModel,
   type ProjectInfo,
   type QueuedRunSummary,
   type SessionInfo,
+  type SummarizeCodingSessionInput,
+  type SummarizePlannerChatInput,
 } from '@pocketagent/protocol';
 import type { IconName } from '../components/Icon.js';
 
@@ -71,6 +77,7 @@ export function groupFleet(sessions: readonly SessionInfo[]): FleetGroup[] {
  */
 export function isFinishedFleetAgent(session: SessionInfo): boolean {
   if (session.transport !== 'structured') return false;
+  if (session.resuming === true) return false;
   if (session.busy) return false;
   if ((session.pendingApprovalsCount ?? 0) > 0) return false;
   return true;
@@ -348,6 +355,14 @@ export function sessionFleetDotState(
   session: SessionInfo,
   awaitingApprovalOverride?: boolean,
 ): ChatDotState {
+  if (session.transport === 'structured' && session.agent !== 'shell') {
+    return (
+      codingSessionStatusDot({
+        ...session,
+        awaitingApproval: awaitingApprovalOverride === true,
+      }) ?? 'idle'
+    );
+  }
   const awaitingApproval = (session.pendingApprovalsCount ?? 0) > 0 || awaitingApprovalOverride === true;
   const busySince =
     session.busySince ?? (session.busy ? (session.startedAt ?? session.createdAt) : null);
@@ -359,20 +374,6 @@ export function sessionFleetDotState(
       unread: session.unread,
     }) ?? 'idle'
   );
-}
-
-function isScheduledPlannerChat(
-  chat: PlannerChat,
-  chatById: ReadonlyMap<string, PlannerChat>,
-): boolean {
-  let cur: PlannerChat | undefined = chat;
-  const seen = new Set<string>();
-  while (cur && !seen.has(cur.id)) {
-    if (cur.cronJobId) return true;
-    seen.add(cur.id);
-    cur = cur.parentChatId ? chatById.get(cur.parentChatId) : undefined;
-  }
-  return false;
 }
 
 /**
@@ -389,12 +390,7 @@ function isScheduledPlannerChat(
 export function activeFleetPlannerChats(chats: readonly PlannerChat[]): PlannerChat[] {
   const chatById = new Map(chats.map((c) => [c.id, c]));
   return chats
-    .filter((chat) => {
-      const dot = plannerChatDotState(chat);
-      if (dot === null) return false;
-      if (dot === 'unread' && isScheduledPlannerChat(chat, chatById)) return false;
-      return true;
-    })
+    .filter((chat) => plannerChatSummaryDot(chat, chatById) !== null)
     .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
 }
 
@@ -469,6 +465,8 @@ export interface FleetKanbanBoard {
   terminals: FleetTerminalItem[];
   projectOptions: FleetProjectFilterOption[];
   totalVisibleCards: number;
+  /** PA-250: counts computed with `summarizeAgentStatus` over the visible Kanban items. */
+  statusSummary: AgentStatusSummary;
   summary: string;
 }
 
@@ -556,14 +554,21 @@ export function buildFleetKanban(input: BuildFleetKanbanInput): FleetKanbanBoard
   const allTerminals: FleetTerminalItem[] = [];
 
   for (const session of sessions) {
+    if (isTerminalStatus(session.status) && session.resuming !== true) continue;
     const project = resolveProjectContext(session, projectMap);
     const provenance = provenanceMap.get(session.id) ?? null;
-    const dotState = sessionFleetDotState(session, awaitingApprovalOverrides?.get(session.id));
 
-    if (session.transport === 'terminal') {
+    if (session.transport === 'terminal' || session.agent === 'shell') {
+      const dotState = sessionFleetDotState(session, awaitingApprovalOverrides?.get(session.id));
       allTerminals.push({ session, dotState, project, provenance });
       continue;
     }
+
+    const dotState = codingSessionStatusDot({
+      ...session,
+      awaitingApproval: awaitingApprovalOverrides?.get(session.id) === true,
+    });
+    if (dotState === null) continue;
 
     const baseTime =
       session.busySince ??
@@ -606,13 +611,13 @@ export function buildFleetKanban(input: BuildFleetKanbanInput): FleetKanbanBoard
     });
   }
 
-  for (const chat of activeFleetPlannerChats(plannerChats)) {
-    const liveApproval = plannerAwaitingApprovalOverrides?.get(chat.id);
-    const effectiveDot =
-      plannerChatDotState({
-        ...chat,
-        awaitingApproval: chat.awaitingApproval || liveApproval === true,
-      }) ?? 'unread';
+  const effectivePlannerChats = plannerChats.map((chat) =>
+    plannerAwaitingApprovalOverrides?.get(chat.id) === true
+      ? { ...chat, awaitingApproval: true }
+      : chat,
+  );
+  for (const chat of activeFleetPlannerChats(effectivePlannerChats)) {
+    const effectiveDot = plannerChatDotState(chat) ?? 'unread';
 
     let column: FleetKanbanColumnKey;
     if (effectiveDot === 'approval') {
@@ -684,20 +689,37 @@ export function buildFleetKanban(input: BuildFleetKanbanInput): FleetKanbanBoard
     idle: [],
   };
 
-  let pendingCount = 0;
-  let runningCount = 0;
-  let unreadCount = 0;
-  let idleCount = 0;
+  const visibleSessions: SummarizeCodingSessionInput[] = [];
+  const visiblePlannerChats: SummarizePlannerChatInput[] = [];
+  let visibleQueuedCount = 0;
 
   for (const entry of allKanbanItems) {
     if (hideIdle && entry.item.kind === 'session' && entry.item.dotState === 'idle') continue;
     if (activeFilter && entry.item.groupKey !== activeFilter) continue;
     buckets[entry.column].push(entry.item);
-    if (entry.column === 'pending') pendingCount += 1;
-    else if (entry.column === 'in_progress') runningCount += 1;
-    else if (entry.item.kind !== 'queued' && entry.item.dotState === 'unread') unreadCount += 1;
-    else idleCount += 1;
+    if (entry.item.kind === 'session') {
+      visibleSessions.push({
+        ...entry.item.session,
+        awaitingApproval: awaitingApprovalOverrides?.get(entry.item.session.id) === true,
+      });
+    } else if (entry.item.kind === 'planner') {
+      visiblePlannerChats.push(entry.item.chat);
+    } else {
+      visibleQueuedCount += 1;
+    }
   }
+
+  // PA-250: compute counts through the shared protocol helper so the board's
+  // header summary and `GET /api/agents/summary` cannot drift.
+  const statusSummary = summarizeAgentStatus({
+    sessions: visibleSessions,
+    plannerChats: visiblePlannerChats,
+    queuedCount: visibleQueuedCount,
+  });
+  const pendingCount = statusSummary.needYou + statusSummary.queued;
+  const runningCount = statusSummary.running;
+  const unreadCount = statusSummary.unread;
+  const idleCount = statusSummary.idle;
 
   const terminals = activeFilter
     ? allTerminals.filter((t) => t.project.projectKey === activeFilter)
@@ -732,6 +754,7 @@ export function buildFleetKanban(input: BuildFleetKanbanInput): FleetKanbanBoard
     terminals,
     projectOptions,
     totalVisibleCards,
+    statusSummary,
     summary,
   };
 }

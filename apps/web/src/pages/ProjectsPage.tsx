@@ -1,5 +1,7 @@
 import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../hosts/tree-pref.js';
+import type { AgentStatusCounts } from '@pocketagent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AgentLivePill } from '../components/AgentLiveDock.js';
 import { NewSessionDialog } from '../components/NewSessionDialog.js';
 import { HiddenProjects } from '../components/HiddenProjects.js';
 import { AddProject } from '../components/AddProject.js';
@@ -70,6 +72,10 @@ interface Props {
   onLogout: () => void;
   /** PA-110: the Hub's own view, offered from the host sheet when a Hub serves this page. */
   onOpenHub?: () => void;
+  /** PA-251: the Hub's live Agents dashboard (`#/hub/agents`), offered under Hub in `HostSheet`. */
+  onOpenHubAgents?: () => void;
+  /** PA-252: phone header LIVE pill opening the live-agents bottom sheet. */
+  liveStatus?: { totals: AgentStatusCounts | null; onOpen: () => void } | null;
 }
 
 /**
@@ -111,6 +117,8 @@ export function ProjectsPage({
   onApiError,
   onLogout,
   onOpenHub,
+  onOpenHubAgents,
+  liveStatus = null,
 }: Props): JSX.Element {
   const [search, setSearch] = useState('');
   const [liveOnly, setLiveOnlyState] = useState(loadLiveOnly);
@@ -198,6 +206,13 @@ export function ProjectsPage({
           />
         </div>
         <span className="spacer" />
+        {liveStatus && (
+          <AgentLivePill
+            totals={liveStatus.totals}
+            variant="phone"
+            onClick={liveStatus.onOpen}
+          />
+        )}
         <button
           type="button"
           className="round-btn"
@@ -396,6 +411,11 @@ export function ProjectsPage({
           hubVersion={directory.hubVersion}
           selectedHostId={selected}
           hub={directory.source === 'hub' && onOpenHub ? { active: false, onSelect: onOpenHub } : null}
+          hubAgents={
+            directory.source === 'hub' && onOpenHubAgents
+              ? { active: false, onSelect: onOpenHubAgents }
+              : null
+          }
           fleet={
             fleetAgent
               ? { problem: fleetAgent.problem, onOpen: openFleetAgent, onProblem: onOpenHub ?? (() => undefined) }

@@ -291,6 +291,7 @@ import type {
   UpdateNoteTaskRequest,
   UpdateNoteTaskResponse,
 } from '@pocketagent/protocol';
+import { AgentStatusSummary } from '@pocketagent/protocol';
 import { DEFAULT_HOST, hostUrl, type HostEndpoint } from './host.js';
 
 export class ApiError extends Error {
@@ -728,6 +729,16 @@ export function createApiClient(endpoint: HostEndpoint) {
       }),
 
     listSessions: () => request<{ sessions: SessionInfo[] }>('/api/sessions'),
+
+    /** PA-250/PA-252: counts-only agent status summary for this backend (`GET /api/agents/summary`). */
+    getAgentSummary: async (signal?: AbortSignal): Promise<AgentStatusSummary> => {
+      const raw = await request<unknown>('/api/agents/summary', signal ? { signal } : undefined);
+      const parsed = AgentStatusSummary.safeParse(raw);
+      if (!parsed.success) {
+        throw new ApiError('The server returned an unexpected agent summary response.', 502, 'bad_response');
+      }
+      return parsed.data;
+    },
 
     /** Everything the home screen draws, in one round trip. */
     listProjects: (includeHidden = false) =>

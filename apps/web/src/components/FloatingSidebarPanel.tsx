@@ -3,6 +3,7 @@ import {
   chatDotState,
   plannerChatDotLabel,
   plannerChatDotState,
+  type AgentStatusCounts,
   type ChatDotState,
   type NoteVaultInfo,
 } from '@pocketagent/protocol';
@@ -23,6 +24,7 @@ import {
   type FloatingSidebarPos,
 } from '../agent/floating-sidebar-pref.js';
 import { DRAG_CLICK_THRESHOLD, moveFromDrag } from '../notes/floating-panel.js';
+import { AgentLivePill } from './AgentLiveDock.js';
 import { ChatStatusDot } from './ChatStatusDot.js';
 import { Icon } from './Icon.js';
 import { allChats } from './ProjectList.js';
@@ -44,6 +46,7 @@ interface Props {
   onOpenPlannerChat: (hostId: string, chatId: string) => void;
   onOpenVaultTitle: (hostId: string, vaultId: string) => void;
   onHubOverview: () => void;
+  onHubAgentsDashboard?: () => void;
   onHubTemplates: () => void;
   onHubNotesSearch: () => void;
   onOpenHost: (hostId: string) => void;
@@ -51,6 +54,8 @@ interface Props {
   initialMinimized?: boolean;
   /** Optional idle fade override for testing/SSR snapshots. */
   initialIdle?: boolean;
+  /** PA-252: standalone desktop LIVE pill fallback while the left sidebar is collapsed. */
+  liveDock?: { totals: AgentStatusCounts | null; onRestore: () => void } | null;
 }
 
 interface RunningEntry {
@@ -106,11 +111,13 @@ export function FloatingSidebarPanel({
   onOpenPlannerChat,
   onOpenVaultTitle,
   onHubOverview,
+  onHubAgentsDashboard,
   onHubTemplates,
   onHubNotesSearch,
   onOpenHost,
   initialMinimized,
   initialIdle = false,
+  liveDock = null,
 }: Props): JSX.Element {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -487,6 +494,7 @@ export function FloatingSidebarPanel({
               <button
                 type="button"
                 className={`floating-sidebar-row${
+                  route.name !== 'hub-agents' &&
                   route.name !== 'hub-templates' &&
                   route.name !== 'hub-template' &&
                   route.name !== 'hub-notes-search'
@@ -498,6 +506,16 @@ export function FloatingSidebarPanel({
                 <Icon name="hub" size={14} />
                 <span className="floating-sidebar-row-title">Overview</span>
               </button>
+              {onHubAgentsDashboard && (
+                <button
+                  type="button"
+                  className={`floating-sidebar-row${route.name === 'hub-agents' ? ' active' : ''}`}
+                  onClick={onHubAgentsDashboard}
+                >
+                  <Icon name="dashboard" size={14} />
+                  <span className="floating-sidebar-row-title">Agents dashboard</span>
+                </button>
+              )}
               <button
                 type="button"
                 className={`floating-sidebar-row${
@@ -569,6 +587,15 @@ export function FloatingSidebarPanel({
               <Icon name="agents" size={15} />
             </button>
           </div>
+          {liveDock && (
+            <div className="floating-sidebar-live-row">
+              <AgentLivePill
+                totals={liveDock.totals}
+                variant="sidebar"
+                onClick={liveDock.onRestore}
+              />
+            </div>
+          )}
 
           <div className="floating-sidebar-section">
             <div className="floating-sidebar-section-label">

@@ -1,13 +1,23 @@
 import {
+  AgentStatusSummary,
   HealthResponse,
   HostCapabilities,
   HostListResponse,
+  type HubHostAgentSummary,
   type HubHostCapabilities,
 } from '@pocketagent/protocol';
 import type { HostRegistry } from './store.js';
 
 /** How often each enabled host is probed. */
 export const HEALTH_INTERVAL_MS = 30_000;
+
+/**
+ * PA-250: How often each bound online host's `/api/agents/summary` counts are
+ * refreshed so the Hub dashboard, floating panel, and LIVE dock tile feel live
+ * with one tiny request per host per tick. Failing or 404 hosts back off up to
+ * `HEALTH_INTERVAL_MS`.
+ */
+export const AGENT_SUMMARY_INTERVAL_MS = 5_000;
 
 /** Per-probe ceiling. A host that has gone away must not hold a slot open. */
 export const HEALTH_TIMEOUT_MS = 8_000;
@@ -16,6 +26,7 @@ export interface HealthPollerOptions {
   readonly registry: HostRegistry;
   readonly fetchImpl?: typeof fetch;
   readonly intervalMs?: number;
+  readonly summaryIntervalMs?: number;
   readonly log?: { warn: (obj: unknown, msg: string) => void };
 }
 
@@ -38,8 +49,11 @@ export interface HealthPollerOptions {
  */
 export class HealthPoller {
   private readonly timers = new Map<string, NodeJS.Timeout>();
+  private readonly summaryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly summaryFailures = new Map<string, number>();
   private readonly fetchImpl: typeof fetch;
   private readonly intervalMs: number;
+  private readonly summaryIntervalMs: number;
   /**
    * Starts *stopped*, so nothing probes until `start()` is called.
    *
@@ -54,6 +68,7 @@ export class HealthPoller {
   constructor(private readonly options: HealthPollerOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.intervalMs = options.intervalMs ?? HEALTH_INTERVAL_MS;
+    this.summaryIntervalMs = options.summaryIntervalMs ?? AGENT_SUMMARY_INTERVAL_MS;
   }
 
   /**
@@ -73,6 +88,9 @@ export class HealthPoller {
     this.stopped = true;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
+    for (const timer of this.summaryTimers.values()) clearTimeout(timer);
+    this.summaryTimers.clear();
+    this.summaryFailures.clear();
   }
 
   /**
@@ -93,11 +111,24 @@ export class HealthPoller {
         this.timers.delete(id);
       }
     }
+    for (const [id, timer] of this.summaryTimers) {
+      if (!wanted.has(id)) {
+        clearTimeout(timer);
+        this.summaryTimers.delete(id);
+      }
+    }
+    for (const id of [...this.summaryFailures.keys()]) {
+      if (!wanted.has(id)) {
+        this.summaryFailures.delete(id);
+      }
+    }
     await Promise.all(rows.filter((row) => !this.timers.has(row.id)).map((row) => this.tick(row.id)));
   }
 
   private schedule(id: string): void {
     if (this.stopped) return;
+    const prev = this.timers.get(id);
+    if (prev) clearTimeout(prev);
     const timer = setTimeout(() => {
       void this.tick(id);
     }, this.intervalMs);
@@ -105,6 +136,46 @@ export class HealthPoller {
     // exit on SIGTERM without waiting out a 30 s timer.
     timer.unref?.();
     this.timers.set(id, timer);
+  }
+
+  private summaryDelayFor(id: string): number {
+    const failures = this.summaryFailures.get(id) ?? 0;
+    const maxDelay = Math.max(this.intervalMs, this.summaryIntervalMs);
+    if (failures === 0) return this.summaryIntervalMs;
+    return Math.min(this.summaryIntervalMs * 2 ** Math.min(failures, 6), maxDelay);
+  }
+
+  private scheduleSummary(id: string, delayOverrideMs?: number): void {
+    if (this.stopped) return;
+    const prev = this.summaryTimers.get(id);
+    if (prev) clearTimeout(prev);
+    const delay = delayOverrideMs ?? this.summaryDelayFor(id);
+    const timer = setTimeout(() => {
+      void this.summaryTick(id);
+    }, delay);
+    timer.unref?.();
+    this.summaryTimers.set(id, timer);
+  }
+
+  private recordSummaryBackoff(id: string, ok: boolean): void {
+    if (ok) {
+      this.summaryFailures.delete(id);
+      return;
+    }
+    const next = Math.min((this.summaryFailures.get(id) ?? 0) + 1, 6);
+    this.summaryFailures.set(id, next);
+  }
+
+  /**
+   * Reset backoff and put an enabled host back onto the fast (~5 s) summary
+   * cadence (called right after binding a previously unbound host).
+   */
+  refreshSummarySchedule(id: string): void {
+    if (this.stopped) return;
+    const row = this.options.registry.getRow(id);
+    if (row === null || row.enabled !== 1) return;
+    this.summaryFailures.delete(id);
+    this.scheduleSummary(id);
   }
 
   private async tick(id: string): Promise<void> {
@@ -122,23 +193,64 @@ export class HealthPoller {
     if (health.error !== null) {
       this.options.log?.warn({ hostId: id, error: health.error }, 'host health probe failed');
     }
-    // PA-133: fetch the capability card on the same tick, only for bound hosts
-    // that hold a credential. An older backend without `GET /api/capabilities`
-    // answers 404 → recorded as `unavailable`, never an error.
+    // PA-133 / PA-250: fetch the capability card and agent status summary on
+    // the same tick for bound online hosts. An older backend without either
+    // route answers 404 → recorded as `unavailable`, never an error or zero.
     const credential = this.options.registry.credentialFor(row);
     if (credential === null) {
       this.options.registry.recordCapabilities(id, null);
-    } else if (health.online) {
-      const capabilities = await probeBackendCapabilities(
-        row.base_url,
-        credential,
-        this.fetchImpl,
-      );
+      this.options.registry.recordAgentSummary(id, null);
+      this.summaryFailures.delete(id);
+    } else if (!health.online) {
+      this.options.registry.recordAgentSummary(id, { status: 'unreachable', fetchedAt: Date.now() });
+      this.recordSummaryBackoff(id, false);
+    } else {
+      const [capabilities, agentSummary] = await Promise.all([
+        probeBackendCapabilities(row.base_url, credential, this.fetchImpl),
+        probeBackendAgentSummary(row.base_url, credential, this.fetchImpl),
+      ]);
       if (capabilities !== null) {
         this.options.registry.recordCapabilities(id, capabilities);
       }
+      this.options.registry.recordAgentSummary(id, agentSummary);
+      this.recordSummaryBackoff(id, agentSummary.status === 'ok');
     }
+    if (this.stopped) return;
     this.schedule(id);
+    this.scheduleSummary(id, credential === null ? this.intervalMs : undefined);
+  }
+
+  /**
+   * PA-250: faster (~5 s) per-host summary poll for bound online hosts.
+   * Offline, failing, and 404 hosts back off exponentially up to `intervalMs`.
+   */
+  private async summaryTick(id: string): Promise<void> {
+    if (this.stopped) return;
+    const row = this.options.registry.getRow(id);
+    if (row === null || row.enabled !== 1) {
+      this.summaryTimers.delete(id);
+      this.summaryFailures.delete(id);
+      return;
+    }
+    const credential = this.options.registry.credentialFor(row);
+    if (credential === null) {
+      this.options.registry.recordAgentSummary(id, null);
+      this.summaryFailures.delete(id);
+      this.scheduleSummary(id, this.intervalMs);
+      return;
+    }
+    const health = this.options.registry.healthFor(id);
+    if (!health.online) {
+      this.options.registry.recordAgentSummary(id, { status: 'unreachable', fetchedAt: Date.now() });
+      this.recordSummaryBackoff(id, false);
+      this.scheduleSummary(id);
+      return;
+    }
+    const agentSummary = await probeBackendAgentSummary(row.base_url, credential, this.fetchImpl);
+    if (this.stopped) return;
+    this.options.registry.recordAgentSummary(id, agentSummary);
+    this.recordSummaryBackoff(id, agentSummary.status === 'ok');
+    this.scheduleSummary(id);
   }
 
   private async probe(baseUrl: string): Promise<{
@@ -282,6 +394,51 @@ export async function probeBackendCapabilities(
     return { status: 'ok', card: parsed.data, fetchedAt: Date.now() };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * PA-250: probe a bound backend's `GET /api/agents/summary` with its scoped
+ * `pah_` credential.
+ *
+ * Probe-not-version, like PA-133:
+ * - HTTP 404 (or unparseable 200 payload from an older build) → `{ status: 'unavailable' }`
+ *   so the UI can show "upgrade host", never zero counts.
+ * - Network error / timeout / non-404 error → `{ status: 'unreachable' }`.
+ */
+export async function probeBackendAgentSummary(
+  baseUrl: string,
+  credential: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<HubHostAgentSummary> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(`${baseUrl.replace(/\/$/, '')}/api/agents/summary`, {
+      headers: { accept: 'application/json', authorization: `Bearer ${credential}` },
+      signal: controller.signal,
+    });
+    if (response.status === 404) {
+      return { status: 'unavailable', fetchedAt: Date.now() };
+    }
+    if (!response.ok) {
+      return { status: 'unreachable', fetchedAt: Date.now() };
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      return { status: 'unavailable', fetchedAt: Date.now() };
+    }
+    const parsed = AgentStatusSummary.safeParse(body);
+    if (!parsed.success) {
+      return { status: 'unavailable', fetchedAt: Date.now() };
+    }
+    return { status: 'ok', summary: parsed.data, fetchedAt: Date.now() };
+  } catch {
+    return { status: 'unreachable', fetchedAt: Date.now() };
   } finally {
     clearTimeout(timer);
   }

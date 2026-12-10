@@ -1,5 +1,7 @@
 import { Suspense, useCallback, useState } from 'react';
+import type { AgentStatusCounts } from '@pocketagent/protocol';
 import { AddHostDialog } from '../components/AddHostDialog.js';
+import { AgentLivePill } from '../components/AgentLiveDock.js';
 import { ApproveDeviceDialog } from '../components/ApproveDeviceDialog.js';
 import { HostSheet } from '../components/HostSheet.js';
 import { Icon } from '../components/Icon.js';
@@ -28,19 +30,24 @@ import { OverflowMenu, menuHandlers } from './ProjectsPage.js';
 export function HubHomePage({
   nav,
   directory,
+  onOpenAgentsDashboard,
   onOpenTemplates,
   onOpenTemplate,
   onOpenNotesSearch,
   onApiError,
   onLogout,
+  liveStatus = null,
 }: {
   nav: HostNav;
   directory: HostDirectory;
+  onOpenAgentsDashboard: () => void;
   onOpenTemplates: () => void;
   onOpenTemplate: (templateId: string) => void;
   onOpenNotesSearch: () => void;
   onApiError: (error: unknown) => void;
   onLogout: () => void;
+  /** PA-252: phone header LIVE pill opening the live-agents bottom sheet. */
+  liveStatus?: { totals: AgentStatusCounts | null; onOpen: () => void } | null;
 }): JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const [layoutMode, setLayoutMode] = useLayoutMode();
@@ -74,6 +81,13 @@ export function HubHomePage({
           </button>
         </div>
         <span className="spacer" />
+        {liveStatus && (
+          <AgentLivePill
+            totals={liveStatus.totals}
+            variant="phone"
+            onClick={liveStatus.onOpen}
+          />
+        )}
         <PushToggle compact />
         <button
           type="button"
@@ -103,6 +117,7 @@ export function HubHomePage({
                 'approve-device': () => setShowApproveDevice(true),
                 // No 'hub-overview': this page *is* the overview, and an item
                 // with no handler is not rendered.
+                'hub-agents': onOpenAgentsDashboard,
                 'hub-add-host': () => setShowAdd(true),
                 'hub-templates': onOpenTemplates,
                 'hub-notes-search': onOpenNotesSearch,
@@ -134,6 +149,7 @@ export function HubHomePage({
           hubVersion={directory.hubVersion}
           selectedHostId={null}
           hub={{ active: true, onSelect: () => undefined }}
+          hubAgents={{ active: false, onSelect: onOpenAgentsDashboard }}
           fleet={fleetEntry ? { problem: fleetEntry.problem, onOpen: openFleet, onProblem: () => undefined } : null}
           onSelectAll={() => nav.goToHost(null)}
           onSelect={(hostId) => nav.goToHost(hostId)}

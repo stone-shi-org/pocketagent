@@ -85,3 +85,8 @@ export const NotesVaultPage = lazy(() =>
 export const HubNotesSearchPage = lazy(() =>
   import('./pages/HubNotesSearchPage.js').then((m) => ({ default: m.HubNotesSearchPage })),
 );
+
+/** PA-251 (Epic PA-249): Hub live Agents dashboard — fetched only behind a Hub. */
+export const HubAgentsDashboardPage = lazy(() =>
+  import('./pages/HubAgentsDashboardPage.js').then((m) => ({ default: m.HubAgentsDashboardPage })),
+);

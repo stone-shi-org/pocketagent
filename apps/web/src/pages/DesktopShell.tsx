@@ -64,6 +64,17 @@ import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
 import { VaultIcon } from '../components/VaultIcon.js';
 import { FloatingSidebarPanel } from '../components/FloatingSidebarPanel.js';
+import { AgentLivePill } from '../components/AgentLiveDock.js';
+import { AgentStatusMiniPanel } from '../components/AgentStatusMiniPanel.js';
+import {
+  loadAgentStatusPanelOpenPref,
+  saveAgentStatusPanelOpenPref,
+} from '../agent/agent-status-panel-pref.js';
+import { useAgentSummary } from '../hosts/useAgentSummary.js';
+import {
+  firstHostWithNeed,
+  resolveFirstPendingApproval,
+} from '../hosts/pending-approval-link.js';
 import { getCachedVaultIcons, subscribeVaultIcons } from '../notes/vault-icons-store.js';
 import { getLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
 import { emitVaultNoteOpenIntent } from '../notes/vault-sidebar-bus.js';
@@ -75,6 +86,7 @@ import {
   AgentsFleetPage,
   CronJobEditorPage,
   CronJobsPage,
+  HubAgentsDashboardPage,
   HubNotesSearchPage,
   HubPage,
   HubTemplateEditorPage,
@@ -363,6 +375,20 @@ export function DesktopShell({
    */
   const tabsAvailable = !(hubMode && hosts.length === 0);
   const openHub = (): void => onNavigate({ name: 'hub' }, { hostId: null });
+  const openHubAgents = (): void => onNavigate({ name: 'hub-agents' }, { hostId: null });
+
+  // PA-252: shared agent status poller feeding the Hub dashboard, floating
+  // mini status panel, and LIVE dock tile / sidebar pill with one 5 s timer.
+  const agentSummary = useAgentSummary({
+    source: hubMode ? 'hub' : 'standalone',
+    enabled: true,
+    onApiError,
+  });
+  const [statusPanelOpen, setStatusPanelOpenState] = useState<boolean>(loadAgentStatusPanelOpenPref);
+  const setStatusPanelOpen = useCallback((open: boolean) => {
+    setStatusPanelOpenState(open);
+    saveAgentStatusPanelOpenPref(open);
+  }, []);
   const openHubNotesSearch = useCallback(
     (query?: string): void =>
       onNavigate(
@@ -780,6 +806,42 @@ export function DesktopShell({
 
   /** The host the chrome reads from: whichever one `here` names. */
   const hereState = fleet.stateFor(here);
+  const standaloneHostLabel =
+    hereState.host?.name ?? hosts.find((candidate) => candidate.endpoint.id === here)?.label ?? null;
+
+  const openFirstPendingApproval = useCallback(async () => {
+    const target = await resolveFirstPendingApproval({
+      hosts,
+      hubData: agentSummary.hubData,
+      standaloneData: agentSummary.standaloneData,
+      fleet,
+    });
+    if (target) {
+      openPermanentTab(target.hostId, target.route);
+      return;
+    }
+    const fallbackHost = firstHostWithNeed(
+      hosts,
+      agentSummary.hubData,
+      agentSummary.standaloneData,
+    );
+    if (fallbackHost) {
+      openPermanentTab(fallbackHost, { name: 'agents' });
+    } else if (hubMode) {
+      onNavigate({ name: 'hub-agents' }, { hostId: null });
+    } else {
+      openPermanentTab(here, { name: 'agents' });
+    }
+  }, [
+    hosts,
+    agentSummary.hubData,
+    agentSummary.standaloneData,
+    fleet,
+    openPermanentTab,
+    hubMode,
+    here,
+    onNavigate,
+  ]);
 
   // Title and live status for the tab strip come from the same polled project
   // lists the sidebar already renders from — no separate fetch per tab. Keyed
@@ -1285,6 +1347,11 @@ export function DesktopShell({
           onAdd={() => setShowAddHost(true)}
           canManage={directory.canManage}
           hub={hubMode ? { active: hubView, onSelect: openHub } : null}
+          liveDock={
+            !statusPanelOpen
+              ? { totals: agentSummary.totals, onRestore: () => setStatusPanelOpen(true) }
+              : null
+          }
         />
       )}
       {isDrawerSidebar && (
@@ -1402,6 +1469,7 @@ export function DesktopShell({
                         setShowApproveDevice(true);
                       },
                       'hub-overview': openHub,
+                      'hub-agents': openHubAgents,
                       'hub-add-host': () => setShowAddHost(true),
                       'hub-templates': () => onNavigate({ name: 'hub-templates' }, { hostId: null }),
                       'hub-notes-search': () => openHubNotesSearch(),
@@ -1456,6 +1524,15 @@ export function DesktopShell({
             />
           )}
         </header>
+        {!showRail && !statusPanelOpen && (
+          <div className="sidebar-live-row">
+            <AgentLivePill
+              totals={agentSummary.totals}
+              variant="sidebar"
+              onClick={() => setStatusPanelOpen(true)}
+            />
+          </div>
+        )}
         {!hubView && (
           <>
             <div className="sidebar-actions">
@@ -1505,6 +1582,7 @@ export function DesktopShell({
             hosts={hosts}
             fleet={fleetProp}
             onOverview={openHub}
+            onAgentsDashboard={openHubAgents}
             onTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
             onNotesSearch={() => openHubNotesSearch()}
             onOpenHost={(hostId) => nav.goToHost(hostId)}
@@ -1709,9 +1787,15 @@ export function DesktopShell({
           }
           onOpenVaultTitle={openVaultByTitle}
           onHubOverview={openHub}
+          onHubAgentsDashboard={openHubAgents}
           onHubTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
           onHubNotesSearch={() => openHubNotesSearch()}
           onOpenHost={(hostId) => nav.goToHost(hostId)}
+          liveDock={
+            !showRail && !statusPanelOpen
+              ? { totals: agentSummary.totals, onRestore: () => setStatusPanelOpen(true) }
+              : null
+          }
         />
       )}
 
@@ -1969,6 +2053,13 @@ export function DesktopShell({
               onApiError={onApiError}
             />
           </Suspense>
+        ) : route.name === 'hub-agents' && directory.source === 'hub' ? (
+          <Suspense fallback={<PageFallback />}>
+            <HubAgentsDashboardPage
+              onOpenHostAgents={(hostId) => onNavigate({ name: 'agents' }, { hostId })}
+              onApiError={onApiError}
+            />
+          </Suspense>
         ) : hubView && !isHubTemplateRoute(route) ? (
           /* PA-110. Host-less, like the template pane below: nothing here is
              any one machine's, and with no host there is no provider to give. */
@@ -2036,6 +2127,8 @@ export function DesktopShell({
         <HostSheet
           hosts={hosts}
           hubVersion={directory.hubVersion}
+          hub={hubMode ? { active: route.name === 'hub', onSelect: openHub } : null}
+          hubAgents={hubMode ? { active: route.name === 'hub-agents', onSelect: openHubAgents } : null}
           fleet={fleetProp}
           selectedHostId={selectedHostId}
           onSelectAll={() => nav.goToHost(null)}
@@ -2146,6 +2239,26 @@ export function DesktopShell({
           />
         </HostProvider>
       )}
+
+      {statusPanelOpen && (
+        <AgentStatusMiniPanel
+          mode={hubMode ? 'hub' : 'standalone'}
+          hubData={agentSummary.hubData}
+          standaloneData={agentSummary.standaloneData}
+          totals={agentSummary.totals}
+          loading={agentSummary.loading}
+          error={agentSummary.error}
+          hostLabel={standaloneHostLabel}
+          onExpand={() => {
+            if (hubMode) openHubAgents();
+            else openPermanentTab(here, { name: 'agents' });
+          }}
+          onMinimize={() => setStatusPanelOpen(false)}
+          onOpenHostAgents={(hostId) => onNavigate({ name: 'agents' }, { hostId })}
+          onOpenStandaloneAgents={() => openPermanentTab(here, { name: 'agents' })}
+          onOpenFirstNeed={() => void openFirstPendingApproval()}
+        />
+      )}
     </div>
   );
 }
@@ -2181,6 +2294,7 @@ function HubSidebar({
   hosts,
   fleet,
   onOverview,
+  onAgentsDashboard,
   onTemplates,
   onNotesSearch,
   onOpenHost,
@@ -2192,6 +2306,7 @@ function HubSidebar({
   /** PA-134: the Fleet agent's entry, when the fleet is enabled. */
   fleet: { problem: string | null; onOpen: () => void; onProblem: () => void } | null;
   onOverview: () => void;
+  onAgentsDashboard: () => void;
   onTemplates: () => void;
   onNotesSearch: () => void;
   onOpenHost: (hostId: string) => void;
@@ -2202,17 +2317,26 @@ function HubSidebar({
     host: HostRecord;
     pos: ContextMenuPosition;
   } | null>(null);
+  const agentsDashboard = route.name === 'hub-agents';
   const templates = route.name === 'hub-templates' || route.name === 'hub-template';
   const notesSearch = route.name === 'hub-notes-search';
   // Anything else is the overview — including a host route on a Hub with no
   // hosts, which renders the Hub page whatever the URL said.
-  const overview = !templates && !notesSearch;
+  const overview = !agentsDashboard && !templates && !notesSearch;
   return (
     <div className="sidebar-scroll hub-sidebar">
       <nav className="hub-nav" aria-label="Hub">
         <button type="button" className={`hub-nav-item${overview ? ' active' : ''}`} onClick={onOverview}>
           <Icon name="hub" size={17} />
           Overview
+        </button>
+        <button
+          type="button"
+          className={`hub-nav-item${agentsDashboard ? ' active' : ''}`}
+          onClick={onAgentsDashboard}
+        >
+          <Icon name="dashboard" size={17} />
+          Agents dashboard
         </button>
         <button type="button" className={`hub-nav-item${templates ? ' active' : ''}`} onClick={onTemplates}>
           <Icon name="template" size={17} />

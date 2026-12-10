@@ -1,4 +1,5 @@
 import {
+  HubAgentSummaryResponse,
   HubDiscoveryResponse,
   HubNotesSearchResponse,
   PushStatusResponse,
@@ -318,6 +319,27 @@ export async function searchHubNotes(
   const parsed = HubNotesSearchResponse.safeParse(raw);
   if (!parsed.success) {
     throw new ApiError('The Hub returned an unexpected Notes search response.', 502, 'bad_response');
+  }
+  return parsed.data;
+}
+
+// ---- PA-251 (Epic PA-249): Hub live agents dashboard ---------------------------
+
+/**
+ * Live per-host agent status counts aggregated by the Hub (`GET /api/hub/agents/summary`).
+ *
+ * Talks exclusively to the Hub origin with the browser's Hub session cookie
+ * (never through a host-scoped client). Counts only — never carries session or
+ * chat metadata.
+ */
+export async function getHubAgentSummary(signal?: AbortSignal): Promise<HubAgentSummaryResponse> {
+  const raw = await hubRequest<unknown>(
+    '/api/hub/agents/summary',
+    signal ? { signal } : undefined,
+  );
+  const parsed = HubAgentSummaryResponse.safeParse(raw);
+  if (!parsed.success) {
+    throw new ApiError('The Hub returned an unexpected agent summary response.', 502, 'bad_response');
   }
   return parsed.data;
 }

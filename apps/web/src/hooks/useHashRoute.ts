@@ -61,6 +61,11 @@ export type Route =
    * Host-less like `#/hub` and `#/hub/templates`.
    */
   | { name: 'hub-notes-search'; query?: string }
+  /**
+   * PA-251 (Epic PA-249): Hub live Agents dashboard showing fleet totals and
+   * one row per host. Host-less like `#/hub` and `#/hub/templates`.
+   */
+  | { name: 'hub-agents' }
   /** One template's editor and its instantiate flow. `newTemplateId(kind)`
       for an unsaved one — the kind cannot be changed later, so it has to be
       chosen before the form exists and rides in this segment. */
@@ -193,6 +198,9 @@ function parse(hash: string): Route {
     return query ? { name: 'hub-notes-search', query } : { name: 'hub-notes-search' };
   }
 
+  // PA-251: before the bare `#/hub` check, same detail-before-generic ordering.
+  if (/^#\/hub\/agents$/.exec(hash)) return { name: 'hub-agents' };
+
   if (/^#\/hub$/.exec(hash)) return { name: 'hub' };
 
   if (/^#\/browsers$/.exec(hash)) return { name: 'browsers' };
@@ -254,6 +262,8 @@ function toHash(route: Route): string {
         : `#/notes/${encodeURIComponent(route.vaultId)}`;
     case 'hub':
       return '#/hub';
+    case 'hub-agents':
+      return '#/hub/agents';
     case 'hub-notes-search':
       return route.query ? `#/hub/notes/${encodeURIComponent(route.query)}` : '#/hub/notes';
     case 'hub-templates':

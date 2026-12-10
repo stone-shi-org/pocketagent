@@ -149,7 +149,7 @@ export function AgentsFleetPage({
       }
 
       const alive = sessionsRes.value.sessions
-        .filter((s) => !isTerminalStatus(s.status))
+        .filter((s) => !isTerminalStatus(s.status) || s.resuming === true)
         .sort((a, b) => (b.startedAt ?? b.createdAt) - (a.startedAt ?? a.createdAt));
       setSessions(alive);
 

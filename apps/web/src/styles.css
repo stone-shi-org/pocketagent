@@ -26210,3 +26210,866 @@ html.embed-mode .pinned-notes-body {
   max-width: min(320px, 85%);
   box-shadow: -8px 0 24px rgb(0 0 0 / 18%);
 }
+
+/* ============================================================================
+   PA-251 (Epic PA-249): Hub live Agents dashboard & shared bucket primitives
+   ============================================================================ */
+
+.agent-bucket-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.agent-bucket-dot.is-sm {
+  width: 6px;
+  height: 6px;
+}
+
+.agent-bucket-dot--needYou { background: var(--warn); }
+.agent-bucket-dot--running { background: var(--accent); }
+.agent-bucket-dot--unread { background: var(--ok); }
+.agent-bucket-dot--idle { background: var(--idle); }
+.agent-bucket-dot--queued {
+  background: transparent;
+  border: 1.5px solid var(--text-dim);
+}
+
+.agent-mix-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.agent-mix-seg {
+  height: 100%;
+  min-width: 4px;
+}
+
+.agent-mix-seg:first-child {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+}
+
+.agent-mix-seg:last-child {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+}
+
+.agent-mix-seg--needYou { background: var(--warn); }
+.agent-mix-seg--running { background: var(--accent); }
+.agent-mix-seg--unread { background: var(--ok); }
+.agent-mix-seg--idle { background: var(--idle); }
+.agent-mix-seg--queued {
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1.5px var(--text-dim);
+  border-radius: 999px;
+}
+
+.hub-agents-page {
+  max-width: 1120px;
+}
+
+.hub-agents-phone .hub-agents-page {
+  overflow: visible;
+  padding: 14px 16px 48px;
+}
+
+.hub-agents-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.hub-agents-title {
+  min-width: 0;
+}
+
+.hub-agents-title h1 {
+  margin: 0 0 4px;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.hub-agents-subtitle {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text-dim);
+}
+
+.hub-agents-refresh {
+  flex: none;
+  color: var(--text-dim);
+}
+
+.hub-agents-totals {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.hub-agents-kpi {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+}
+
+.hub-agents-kpi-value {
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 8px;
+  color: var(--text);
+}
+
+.hub-agents-kpi--needYou .hub-agents-kpi-value { color: var(--warn); }
+.hub-agents-kpi--running .hub-agents-kpi-value { color: var(--accent); }
+.hub-agents-kpi--unread .hub-agents-kpi-value { color: var(--ok); }
+.hub-agents-kpi--idle .hub-agents-kpi-value { color: var(--text); }
+.hub-agents-kpi--queued .hub-agents-kpi-value { color: var(--text-dim); }
+
+.hub-agents-kpi.is-zero .hub-agents-kpi-value {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.hub-agents-kpi-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.hub-agents-kpi-detail {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.hub-agents-table {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.hub-agents-table-head,
+.hub-agents-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.3fr) minmax(120px, 1.8fr) 336px minmax(110px, 0.9fr);
+  gap: 14px;
+  align-items: center;
+}
+
+.hub-agents-table-head {
+  padding: 10px 18px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.hub-agents-col-counts,
+.hub-agents-counts {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  text-align: right;
+}
+
+.hub-agents-col-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.hub-agents-col-split {
+  text-align: right;
+}
+
+.hub-agents-row {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.hub-agents-row:last-child {
+  border-bottom: 0;
+}
+
+.hub-agents-row:hover {
+  background: var(--bg-elev);
+}
+
+.hub-agents-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.hub-agents-host-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hub-agents-host-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-agents-row.is-unavailable .hub-agents-host-name {
+  color: var(--text-dim);
+}
+
+.hub-agents-host-platform {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.hub-agents-mix-cell {
+  min-width: 0;
+}
+
+.hub-agents-count {
+  position: relative;
+}
+
+.hub-agents-count-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.hub-agents-count-num {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.hub-agents-count--needYou:not(.is-zero):not(.is-dash) .hub-agents-count-num {
+  color: var(--warn);
+  font-weight: 700;
+}
+
+.hub-agents-count--queued:not(.is-zero):not(.is-dash) .hub-agents-count-num {
+  color: var(--text-dim);
+}
+
+.hub-agents-count.is-zero .hub-agents-count-num,
+.hub-agents-count.is-dash .hub-agents-count-num {
+  color: var(--text-dim);
+  font-weight: 400;
+  opacity: 0.65;
+}
+
+.hub-agents-split-cell {
+  text-align: right;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.hub-agents-status-text {
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.hub-agents-status-text.is-unavailable {
+  color: var(--warn);
+}
+
+.hub-agents-empty {
+  padding: 28px 18px;
+  text-align: center;
+  color: var(--text-dim);
+}
+
+@media (max-width: 960px) {
+  .hub-agents-totals {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .hub-agents-totals {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .hub-agents-kpi:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .hub-agents-table {
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    overflow: visible;
+  }
+
+  .hub-agents-table-head {
+    display: none;
+  }
+
+  .hub-agents-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .hub-agents-row {
+    grid-template-columns: 1fr auto;
+    gap: 10px;
+    padding: 14px;
+    background: var(--bg-elev-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .hub-agents-row:last-child {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .hub-agents-host-cell {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .hub-agents-split-cell {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: center;
+  }
+
+  .hub-agents-mix-cell {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .hub-agents-counts {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+    text-align: center;
+  }
+
+  .hub-agents-count {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 6px 4px;
+    border-radius: 8px;
+    background: var(--bg-elev);
+  }
+
+  .hub-agents-count-label {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10.5px;
+    color: var(--text-dim);
+  }
+}
+
+/* ============================================================================
+   PA-252 (Epic PA-249): Floating mini status panel, LIVE dock tile/pills & sheet
+   ============================================================================ */
+
+.agent-live-dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.agent-live-dot--needYou { background: var(--warn); }
+.agent-live-dot--running { background: var(--accent); }
+.agent-live-dot--unread { background: var(--ok); }
+.agent-live-dot--idle { background: var(--idle); }
+.agent-live-dot--queued {
+  background: transparent;
+  border: 1.5px solid var(--text-dim);
+}
+
+/* Only amber (`needYou`) pulses; blue, green, yellow and queued stay steady. */
+.agent-live-dot--needYou.is-pulsing {
+  animation: pulse 0.9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-live-dot--needYou.is-pulsing {
+    animation: none;
+  }
+}
+
+.agent-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  line-height: 1;
+}
+
+.agent-live-beacon {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-dim);
+}
+
+.agent-live-word {
+  color: var(--text-dim);
+}
+
+.is-active > .agent-live-badge .agent-live-beacon {
+  background: var(--danger);
+}
+
+.is-active > .agent-live-badge .agent-live-word {
+  color: var(--danger);
+}
+
+.agent-live-overflow {
+  font-size: 9.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--text-dim);
+}
+
+/* Hub desktop HostRail LIVE dock tile (directly under Hub tile) */
+.host-rail-divider {
+  display: block;
+  height: 1px;
+  margin: 4px 8px;
+  background: var(--border);
+  flex: none;
+}
+
+.host-tile.agent-live-tile {
+  padding: 8px 6px;
+  gap: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.host-tile.agent-live-tile:hover {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+
+.host-tile.agent-live-tile.is-empty {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.host-tile.agent-live-tile.is-empty:hover {
+  background: var(--bg-elev);
+  border-color: var(--border);
+}
+
+.agent-live-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  max-width: 37px;
+  justify-content: center;
+  align-items: center;
+}
+
+/* Standalone desktop sidebar header & phone header LIVE pills */
+.sidebar-live-row {
+  padding: 0 12px 6px 18px;
+  display: flex;
+  align-items: center;
+}
+
+.sidebar.sidebar--compact .sidebar-live-row {
+  padding: 0 10px 6px 12px;
+}
+
+.floating-sidebar-live-row {
+  display: flex;
+  align-items: center;
+}
+
+.agent-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  flex: none;
+  box-shadow: var(--shadow-sm);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.agent-live-pill:hover {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+
+.agent-live-pill:focus-visible,
+.host-tile.agent-live-tile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.agent-live-pill--sidebar {
+  padding: 4px 10px;
+  min-height: 26px;
+}
+
+.agent-live-pill--phone {
+  padding: 5px 9px;
+  min-height: 28px;
+  max-width: 170px;
+}
+
+.agent-live-pill.is-empty {
+  background: var(--bg-elev);
+  box-shadow: none;
+}
+
+.agent-live-pill-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2.5px;
+  max-width: 49px;
+  align-items: center;
+}
+
+.agent-live-pill-grid .agent-live-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.agent-live-pill-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.agent-live-pill-dots .agent-live-dot {
+  width: 6px;
+  height: 6px;
+}
+
+/* Floating desktop mini status panel (~250px, translucent macOS stats-widget style) */
+.agent-status-panel {
+  position: fixed;
+  z-index: 46;
+  width: 252px;
+  max-width: calc(100vw - 24px);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 75%, transparent);
+  box-shadow: var(--shadow-md);
+  color: var(--text);
+  overflow: hidden;
+}
+
+.agent-status-panel.is-dragging {
+  user-select: none;
+  border-color: var(--accent);
+}
+
+.agent-status-panel-inner {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px 13px;
+  gap: 10px;
+}
+
+.agent-status-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 22px;
+}
+
+.agent-status-header.is-draggable {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.agent-status-panel.is-dragging .agent-status-header.is-draggable {
+  cursor: grabbing;
+}
+
+.agent-status-header-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-dim);
+}
+
+.agent-status-header-dot.is-active {
+  background: var(--text-dim);
+}
+
+.agent-status-header-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-status-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.agent-status-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.agent-status-icon-btn:hover {
+  background: color-mix(in srgb, var(--bg-elev) 85%, transparent);
+  color: var(--text);
+}
+
+.agent-status-icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.agent-status-totals {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 2px;
+  text-align: center;
+}
+
+.agent-status-total {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 2px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  min-width: 0;
+}
+
+.agent-status-total.is-actionable {
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.agent-status-total.is-actionable:hover {
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
+.agent-status-total.is-actionable:focus-visible {
+  outline: 2px solid var(--warn);
+  outline-offset: 1px;
+}
+
+.agent-status-total-num {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.agent-status-total--needYou .agent-status-total-num { color: var(--warn); }
+.agent-status-total--running .agent-status-total-num { color: var(--accent); }
+.agent-status-total--unread .agent-status-total-num { color: var(--ok); }
+.agent-status-total--idle .agent-status-total-num { color: var(--text); }
+.agent-status-total--queued .agent-status-total-num { color: var(--text-dim); }
+
+.agent-status-total.is-zero .agent-status-total-num {
+  color: var(--text-dim);
+  font-weight: 450;
+  opacity: 0.65;
+}
+
+.agent-status-total-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.agent-status-divider {
+  height: 1px;
+  background: var(--border);
+}
+
+.agent-status-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.agent-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 6px;
+  margin: 0 -6px;
+  width: calc(100% + 12px);
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-decoration: none;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.agent-status-row:hover {
+  background: color-mix(in srgb, var(--bg-elev) 85%, transparent);
+}
+
+.agent-status-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.agent-status-row.is-unavailable .agent-status-row-name {
+  color: var(--text-dim);
+}
+
+.agent-status-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.agent-status-row-dots {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  flex: none;
+}
+
+.agent-status-row-empty {
+  color: var(--text-dim);
+  font-size: 12px;
+  opacity: 0.7;
+  flex: none;
+}
+
+.agent-status-row-status {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.agent-status-row-status.is-unavailable {
+  color: var(--warn);
+}
+
+.agent-status-empty {
+  padding: 6px 2px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  text-align: center;
+}
+
+/* Phone bottom sheet container */
+.sheet.agent-status-sheet {
+  padding-top: 8px;
+}
+
+.sheet.agent-status-sheet .agent-status-panel-inner {
+  padding: 4px 2px 10px;
+}
+
+.sheet.agent-status-sheet .agent-status-rows {
+  max-height: 45vh;
+}

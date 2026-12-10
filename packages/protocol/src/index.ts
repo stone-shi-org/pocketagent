@@ -49,6 +49,7 @@ export * from './browser.js';
 export * from './export-import.js';
 export * from './capabilities.js';
 export * from './chat-status.js';
+export * from './agent-summary.js';
 export * from './page-watch.js';
 export * from './passkeys.js';
 export * from './device-auth.js';
