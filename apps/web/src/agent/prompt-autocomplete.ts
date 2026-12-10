@@ -373,6 +373,7 @@ export class ModelCompletionController {
     recentUserPrompts?: readonly string[];
     touchedFiles?: readonly string[];
     contextLevel?: AutocompleteContextLevel;
+    onContextLevel?: (level: AutocompleteContextLevel) => void;
     completePrompt: CompletePromptFn;
   }): boolean {
     if (!opts.enabled || opts.disabled) return false;
@@ -400,11 +401,15 @@ export class ModelCompletionController {
           ...(isRich && opts.touchedFiles && opts.touchedFiles.length > 0
             ? { touchedFiles: [...opts.touchedFiles] }
             : {}),
-          ...(opts.contextLevel !== undefined ? { contextLevel: opts.contextLevel } : {}),
           warmup: true,
         },
         controller.signal,
       )
+      .then((res) => {
+        if (!controller.signal.aborted && (res?.contextLevel === 'basic' || res?.contextLevel === 'rich')) {
+          opts.onContextLevel?.(res.contextLevel);
+        }
+      })
       .catch(() => {
         // Warm-up failures are silent.
       })
@@ -430,6 +435,7 @@ export class ModelCompletionController {
     touchedFiles?: readonly string[];
     device?: AutocompleteDevice;
     contextLevel?: AutocompleteContextLevel;
+    onContextLevel?: (level: AutocompleteContextLevel) => void;
     completePrompt: CompletePromptFn;
     onResult: (candidate: PendingModelCompletion) => void;
   }): void {
@@ -468,7 +474,6 @@ export class ModelCompletionController {
               ? { touchedFiles: [...opts.touchedFiles] }
               : {}),
             ...(opts.device !== undefined ? { device: opts.device } : {}),
-            ...(opts.contextLevel !== undefined ? { contextLevel: opts.contextLevel } : {}),
           },
           controller.signal,
         )
@@ -477,7 +482,13 @@ export class ModelCompletionController {
             this.abortController = null;
             this.requestKind = null;
           }
-          if (controller.signal.aborted || reqSeq !== this.seq) return;
+          if (controller.signal.aborted) return;
+          // Sync stale per-tab cache from the server's authoritative contextLevel
+          // even if completion was empty or a newer keystroke superseded seq.
+          if (res?.contextLevel === 'basic' || res?.contextLevel === 'rich') {
+            opts.onContextLevel?.(res.contextLevel);
+          }
+          if (reqSeq !== this.seq) return;
           const completion = res?.completion ?? '';
           if (!completion) return;
           const candidate: PendingModelCompletion = {
@@ -487,11 +498,7 @@ export class ModelCompletionController {
             ...(res.modelId !== undefined ? { modelId: res.modelId } : {}),
             ...(res.wireMode !== undefined ? { wireMode: res.wireMode } : {}),
             ...(res.latencyMs !== undefined ? { latencyMs: res.latencyMs } : {}),
-            ...(res.contextLevel !== undefined
-              ? { contextLevel: res.contextLevel }
-              : opts.contextLevel !== undefined
-                ? { contextLevel: opts.contextLevel }
-                : {}),
+            ...(res.contextLevel !== undefined ? { contextLevel: res.contextLevel } : {}),
           };
           if (resolveStillContinuingModelSuffix(this.latestText, candidate) === null) {
             return;

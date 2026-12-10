@@ -41,6 +41,7 @@ const WIRE_CACHE_TTL_MS = 30 * 60_000;
 const VOCAB_CACHE_TTL_MS = 60_000;
 const VOCAB_CACHE_MAX_ENTRIES = 64;
 const CHAT_TAIL_CACHE_MAX_ENTRIES = 64;
+const SESSION_TAIL_CACHE_MAX_ENTRIES = 64;
 
 /**
  * PA-245: Short fixed plain-completion probe prompt.
@@ -424,8 +425,12 @@ export interface RunCompletionInput {
   lastAssistantReply?: string | null;
   warmup?: boolean;
   device?: AutocompleteDevice;
+  /**
+   * PA-247: Ignored — the server's `autocompleteContextLevel` setting is
+   * strictly authoritative so callers can never escalate from `'basic'` to `'rich'`.
+   */
   contextLevel?: AutocompleteContextLevel;
-  /** PA-247: Rich context payload (ignored when effective contextLevel is `'basic'`). */
+  /** PA-247: Rich context payload (ignored when server `autocompleteContextLevel` is `'basic'`). */
   richContext?: RunCompletionRichContext;
   signal?: AbortSignal;
 }
@@ -459,6 +464,10 @@ export class PromptAutocompleteService {
   private readonly chatTailCache = new Map<
     string,
     { lastActivityAt: number; tail: RichConversationTail }
+  >();
+  private readonly sessionTailCache = new Map<
+    string,
+    { lastSeq: number; tail: RichConversationTail }
   >();
   private inFailureBurst = false;
   private lastFailureLogAt = 0;
@@ -527,6 +536,7 @@ export class PromptAutocompleteService {
     this.paramFlagsCache.clear();
     this.projectVocabCache.clear();
     this.chatTailCache.clear();
+    this.sessionTailCache.clear();
   }
 
   /**
@@ -567,6 +577,27 @@ export class PromptAutocompleteService {
       if (oldestKey !== undefined) this.chatTailCache.delete(oldestKey);
     }
     this.chatTailCache.set(chatId, { lastActivityAt, tail });
+  }
+
+  /**
+   * PA-247: Caches the extracted conversation tail for a live structured coding
+   * session keyed by `(sessionId, lastSeq)` so consecutive typing pauses do not
+   * replay `EventBuffer` when no new events have arrived.
+   */
+  getCachedSessionTail(sessionId: string, lastSeq: number): RichConversationTail | null {
+    const cached = this.sessionTailCache.get(sessionId);
+    if (cached && cached.lastSeq === lastSeq) {
+      return cached.tail;
+    }
+    return null;
+  }
+
+  setCachedSessionTail(sessionId: string, lastSeq: number, tail: RichConversationTail): void {
+    if (this.sessionTailCache.size >= SESSION_TAIL_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.sessionTailCache.keys().next().value;
+      if (oldestKey !== undefined) this.sessionTailCache.delete(oldestKey);
+    }
+    this.sessionTailCache.set(sessionId, { lastSeq, tail });
   }
 
   /**
@@ -1008,8 +1039,11 @@ export class PromptAutocompleteService {
     const typedText = isWarmup ? '' : input.text;
     const device: AutocompleteDevice = input.device ?? 'desktop';
     const settings = readPlannerSettings(this.opts.db);
+    // PA-247: The server's stored `autocompleteContextLevel` setting is strictly
+    // authoritative — callers can never opt into `'rich'` without server opt-in
+    // and stale tabs on other devices cannot override a Settings change.
     const contextLevel: AutocompleteContextLevel =
-      input.contextLevel ?? settings.autocompleteContextLevel ?? DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
+      settings.autocompleteContextLevel ?? DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
     const requestId = isWarmup ? null : crypto.randomUUID();
     const requestStartedAt = Date.now();
 
@@ -1049,26 +1083,26 @@ export class PromptAutocompleteService {
     if (!configuredId) {
       if (!isWarmup && typedText.trim().length > 0) {
         recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
-        return { ...empty, requestId };
+        return { ...empty, requestId, contextLevel };
       }
-      return empty;
+      return { ...empty, contextLevel };
     }
 
     const model = readPlannerModelById(this.opts.db, configuredId);
     if (!model) {
       if (!isWarmup && typedText.trim().length > 0) {
         recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
-        return { ...empty, requestId };
+        return { ...empty, requestId, contextLevel };
       }
-      return empty;
+      return { ...empty, contextLevel };
     }
     const provider = readPlannerProvider(this.opts.db, model.providerId);
     if (!provider || !provider.baseUrl || isSubscriptionProviderKind(provider.kind)) {
       if (!isWarmup && typedText.trim().length > 0) {
         recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
-        return { ...empty, requestId };
+        return { ...empty, requestId, contextLevel };
       }
-      return empty;
+      return { ...empty, contextLevel };
     }
 
     const requestType = settings.autocompleteRequestType;
@@ -1083,10 +1117,12 @@ export class PromptAutocompleteService {
         errorCode: 'secret_unreadable',
       });
       recordMetric('error', { modelId: model.id, wireMode: secretWireMode, latencyMs: null });
-      return isWarmup ? empty : { ...empty, requestId, modelId: model.id };
+      return isWarmup
+        ? { ...empty, contextLevel }
+        : { ...empty, requestId, modelId: model.id, contextLevel };
     }
 
-    if (!isWarmup && typedText.trim().length === 0) return empty;
+    if (!isWarmup && typedText.trim().length === 0) return { ...empty, contextLevel };
 
     const { cutPrompt, partialWord } = splitTypedPromptAtLastSpace(typedText);
     const builtRich =
@@ -1150,7 +1186,9 @@ export class PromptAutocompleteService {
         wireMode: failedWireMode,
         latencyMs: Math.max(0, Date.now() - requestStartedAt),
       });
-      return isWarmup ? empty : { ...empty, requestId, modelId: model.id };
+      return isWarmup
+        ? { ...empty, contextLevel }
+        : { ...empty, requestId, modelId: model.id, contextLevel };
     };
 
     try {
@@ -1240,7 +1278,7 @@ export class PromptAutocompleteService {
           if (isWarmup && probe.mode === 'completions') {
             this.clearFailureBurst();
             writePlannerAutocompleteModelLatencyMs(this.opts.db, probe.latencyMs);
-            return { completion: '', latencyMs: probe.latencyMs, wireMode: 'completions' };
+            return { completion: '', latencyMs: probe.latencyMs, wireMode: 'completions', contextLevel };
           }
           wireMode = probe.mode;
         } else {
@@ -1365,7 +1403,7 @@ export class PromptAutocompleteService {
       this.clearFailureBurst();
       if (isWarmup && latencyMs !== null) {
         writePlannerAutocompleteModelLatencyMs(this.opts.db, latencyMs);
-        return { completion: '', latencyMs, wireMode };
+        return { completion: '', latencyMs, wireMode, contextLevel };
       }
 
       const rawContainsFenceEcho =

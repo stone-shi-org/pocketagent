@@ -3080,16 +3080,34 @@ export class SessionManager {
   }
 
   /**
+   * PA-247: O(1) metadata check for a live structured session's event buffer
+   * sequence number so rich autocomplete can reuse its cached conversation tail
+   * across typing pauses without replaying the entire buffer.
+   */
+  getStructuredEventMeta(id: string): { lastSeq: number; cwd: string; title: string } | null {
+    const session = this.live.get(id);
+    if (!session || session.transport !== 'structured') return null;
+    return {
+      lastSeq: session.buffer.getLastSeq(),
+      cwd: session.spec.cwd,
+      title: this.displayTitle(session),
+    };
+  }
+
+  /**
    * PA-247: Read-only snapshot of buffered normalized events for a live
    * structured session, used to build rich autocomplete conversation tail
    * (never raw terminal PTY bytes).
    */
-  getStructuredEvents(id: string): { events: AgentEvent[]; cwd: string; title: string } | null {
+  getStructuredEvents(
+    id: string,
+  ): { events: AgentEvent[]; lastSeq: number; cwd: string; title: string } | null {
     const session = this.live.get(id);
     if (!session || session.transport !== 'structured') return null;
     const replay = session.buffer.replayAfter(0);
     return {
       events: replay.events.map((entry) => entry.event),
+      lastSeq: replay.toSeq,
       cwd: session.spec.cwd,
       title: this.displayTitle(session),
     };

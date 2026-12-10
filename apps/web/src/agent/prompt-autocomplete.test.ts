@@ -338,21 +338,23 @@ describe('prompt-autocomplete client helpers & controller (PA-244)', () => {
       touchedFiles: ['apps/web/src/components/PromptBox.tsx'],
     });
 
-    // Controller omits rich-only fields in basic mode and includes them in rich mode.
+    // Controller never sends client-chosen contextLevel, omits rich-only fields in basic mode,
+    // and syncs stale cache + attributes candidate.contextLevel strictly from the server response.
     const seenBodies: PromptCompletionRequest[] = [];
+    let serverLevel: 'basic' | 'rich' = 'basic';
     const completePrompt = vi.fn(async (body: PromptCompletionRequest) => {
       seenBodies.push(body);
       return {
-        completion: 'ptBox.tsx tests',
+        completion: body.warmup ? '' : 'ptBox.tsx tests',
         latencyMs: 42,
         wireMode: 'completions' as const,
-        requestId: 'req-rich-1',
+        requestId: body.warmup ? null : 'req-1',
         modelId: 'm1',
-        contextLevel: body.contextLevel,
+        contextLevel: serverLevel,
       };
     });
 
-    const controller = new ModelCompletionController(() => 10_000);
+    const controller = new ModelCompletionController(() => 50_000);
     controller.setLatestText('fix Prom');
     controller.scheduleCompletion({
       text: 'fix Prom',
@@ -367,11 +369,16 @@ describe('prompt-autocomplete client helpers & controller (PA-244)', () => {
       onResult: () => {},
     });
     await vi.advanceTimersByTimeAsync(100);
+    expect(seenBodies[0]).not.toHaveProperty('contextLevel');
     expect(seenBodies[0]).not.toHaveProperty('touchedFiles');
     expect(seenBodies[0]).not.toHaveProperty('recentUserPrompts');
     expect(seenBodies[0]).not.toHaveProperty('sessionId');
 
-    const richResults: PendingModelCompletion[] = [];
+    // Stale tab still has 'rich' cached, but operator switched server back to 'basic':
+    // response's authoritative contextLevel ('basic') wins for metrics AND syncs the tab cache.
+    const syncedLevels: string[] = [];
+    const results: PendingModelCompletion[] = [];
+    serverLevel = 'basic';
     controller.scheduleCompletion({
       text: 'fix Prom',
       debounceMs: 100,
@@ -381,16 +388,35 @@ describe('prompt-autocomplete client helpers & controller (PA-244)', () => {
       recentUserPrompts: tail.recentUserPrompts,
       touchedFiles: tail.touchedFiles,
       contextLevel: 'rich',
+      onContextLevel: (lvl) => syncedLevels.push(lvl),
       completePrompt,
-      onResult: (r) => richResults.push(r),
+      onResult: (r) => results.push(r),
     });
     await vi.advanceTimersByTimeAsync(100);
+    expect(seenBodies[1]).not.toHaveProperty('contextLevel');
     expect(seenBodies[1]).toMatchObject({
       sessionId: 'sess-1',
-      contextLevel: 'rich',
       recentUserPrompts: ['Second user prompt', 'Latest user prompt'],
       touchedFiles: ['apps/web/src/components/PromptBox.tsx'],
     });
-    expect(richResults[0]?.contextLevel).toBe('rich');
+    expect(results[0]?.contextLevel).toBe('basic');
+    expect(syncedLevels).toEqual(['basic']);
+
+    // Warmup also refreshes stale per-tab cache from server's authoritative response.
+    serverLevel = 'rich';
+    const warmupSynced: string[] = [];
+    controller.triggerWarmup({
+      enabled: true,
+      disabled: false,
+      scope: 'code:/repo',
+      lastAssistantReply: 'Done',
+      contextLevel: 'basic',
+      onContextLevel: (lvl) => warmupSynced.push(lvl),
+      completePrompt,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(seenBodies[2]).not.toHaveProperty('contextLevel');
+    expect(warmupSynced).toEqual(['rich']);
   });
 });

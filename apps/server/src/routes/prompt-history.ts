@@ -308,8 +308,12 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
       return reply.header('cache-control', 'no-store').send(empty);
     }
 
+    // PA-247: The server's `autocompleteContextLevel` setting is strictly
+    // authoritative — ignore `body.contextLevel` so clients can never escalate
+    // to `'rich'` without server-side opt-in and stale browser tabs on other
+    // devices cannot override a Settings change.
     const effectiveContextLevel: AutocompleteContextLevel =
-      body.contextLevel ?? readPlannerAutocompleteContextLevel(app.pocket.db);
+      readPlannerAutocompleteContextLevel(app.pocket.db);
 
     // Resolve scope history server-side when a target is provided; silently
     // fall back to client-supplied recentPrompts if no valid scope exists.
@@ -387,10 +391,26 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
       let serverTail: RichConversationTail | null = null;
       let conversationTitle = '';
       if (body.sessionId !== undefined) {
-        const snap = app.pocket.sessions.getStructuredEvents(body.sessionId);
-        if (snap) {
-          conversationTitle = snap.title;
-          serverTail = extractConversationTailFromEvents(snap.events, { cwd: snap.cwd });
+        const meta = app.pocket.sessions.getStructuredEventMeta(body.sessionId);
+        if (meta) {
+          conversationTitle = meta.title;
+          const cachedSessionTail = app.pocket.promptAutocomplete.getCachedSessionTail(
+            body.sessionId,
+            meta.lastSeq,
+          );
+          if (cachedSessionTail) {
+            serverTail = cachedSessionTail;
+          } else {
+            const snap = app.pocket.sessions.getStructuredEvents(body.sessionId);
+            if (snap) {
+              serverTail = extractConversationTailFromEvents(snap.events, { cwd: snap.cwd });
+              app.pocket.promptAutocomplete.setCachedSessionTail(
+                body.sessionId,
+                snap.lastSeq,
+                serverTail,
+              );
+            }
+          }
         }
       } else if (body.chatId !== undefined) {
         const chat = app.pocket.plannerChats.get(body.chatId);
@@ -478,7 +498,6 @@ export const promptHistoryRoutes: FastifyPluginAsync = async (app) => {
         lastAssistantReply: body.lastAssistantReply ?? null,
         warmup: isWarmup,
         ...(body.device !== undefined ? { device: body.device } : {}),
-        contextLevel: effectiveContextLevel,
         ...(richContext !== undefined ? { richContext } : {}),
         signal: abortController.signal,
       });

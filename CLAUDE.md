@@ -6561,10 +6561,15 @@ completion stay in sync across devices:
   default, `'rich'` opt-in) stored beside `autocompleteModelId` in SQLite settings, shown as a
   **Context** selector on the **Settings → Providers and Models** Autocomplete model card, omitted
   from Hub templates, and refused from MCP principals in both `apps/server` (`PATCH /api/planner/settings`
-  `403`, `FORBIDDEN_AUTOCOMPLETE_KEYS`) and `apps/hub` (`FORBIDDEN_AUTOCOMPLETE_KEYS`). It directly
-  drives PA-246's `context_level` dimension so `basic` and `rich` are measured side-by-side on the
-  same model (local non-model sources stay pinned to `'basic'` so they never split into duplicate
-  table rows).
+  `403`, `FORBIDDEN_AUTOCOMPLETE_KEYS`) and `apps/hub` (`FORBIDDEN_AUTOCOMPLETE_KEYS`). The server's
+  stored setting is strictly authoritative on `POST /api/complete` (any client-sent `contextLevel`
+  is ignored so a stale tab or crafted request can never opt into `'rich'` when the operator chose
+  `'basic'`), and every `/api/complete` response (including focus warm-ups) echoes the authoritative
+  `contextLevel` so open tabs on other devices immediately resync their client cache and PA-246
+  metrics attribution. Local non-model sources stay pinned to `'basic'` so they never split into
+  duplicate table rows. Live structured coding-session tails are cached per `(sessionId, lastSeq)`
+  and Pocket Agent chat tails per `(chatId, lastActivityAt)` to avoid re-scanning transcripts across
+  typing pauses.
   - **`basic` byte-identity:** When `'basic'`, `POST /api/complete` performs zero extra work and
     produces byte-identical `/v1/completions` and `/v1/chat/completions` JSON bodies to PA-244/PA-245
     (pinned by unit test).

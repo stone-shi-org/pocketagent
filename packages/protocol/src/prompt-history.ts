@@ -122,7 +122,12 @@ export const PromptCompletionRequest = z.object({
   warmup: z.boolean().optional(),
   /** PA-246: Client form factor for server-side request metrics (`desktop` / `phone`). */
   device: AutocompleteDevice.optional(),
-  /** PA-246 / PA-247: Context richness level (`basic` or `rich`). When omitted, server uses `autocompleteContextLevel`. */
+  /**
+   * PA-246 / PA-247: Deprecated client hint accepted for backwards compatibility
+   * only. Ignored server-side — the server's `autocompleteContextLevel` setting
+   * is strictly authoritative so clients can never opt into `'rich'` without
+   * the operator's server-side opt-in.
+   */
   contextLevel: AutocompleteContextLevel.optional(),
 });
 export type PromptCompletionRequest = z.infer<typeof PromptCompletionRequest>;
@@ -141,7 +146,7 @@ export const PromptCompletionResponse = z.object({
   requestId: z.string().nullable().optional(),
   /** PA-246: Model row id (`planner_models.id`) that handled the request, or null when skipped/failed. */
   modelId: z.string().nullable().optional(),
-  /** PA-247: Context richness level actually used to produce this completion. */
+  /** PA-247: Authoritative context level enforced by the server (also syncs stale tabs). */
   contextLevel: AutocompleteContextLevel.optional(),
 });
 export type PromptCompletionResponse = z.infer<typeof PromptCompletionResponse>;

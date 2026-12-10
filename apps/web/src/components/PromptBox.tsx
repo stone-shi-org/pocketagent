@@ -70,6 +70,7 @@ import {
   MODEL_COMPLETION_DEBOUNCE_MS,
   ModelCompletionController,
   resolveStillContinuingModelSuffix,
+  setCachedAutocompleteContextLevel,
   subscribeAutocompleteContextLevelChanged,
   subscribeAutocompleteModelChanged,
   type PendingModelCompletion,
@@ -1307,6 +1308,7 @@ export function PromptBox({
       ...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
       device: autocompleteDevice,
       contextLevel: effectiveContextLevel,
+      onContextLevel: (level) => setCachedAutocompleteContextLevel(hostIdRef.current, level),
       completePrompt: hostApi.completePrompt,
       onResult: (candidate) => setModelCompletion(candidate),
     });
@@ -1343,9 +1345,11 @@ export function PromptBox({
   ]);
 
   // PA-246 / PA-247: Observe active inline completion transitions (zero network work per keystroke).
+  // For `source === 'model'`, trust the authoritative `contextLevel` echoed by the server response
+  // (defaulting to `'basic'` when absent) rather than a potentially stale per-tab setting cache.
   const activeMetricContextLevel: AutocompleteContextLevel =
     inlineCompletion?.source === 'model'
-      ? (inlineCompletion.contextLevel ?? effectiveContextLevel)
+      ? (inlineCompletion.contextLevel ?? 'basic')
       : 'basic';
   useEffect(() => {
     impressionTrackerRef.current?.observe({
@@ -2392,6 +2396,7 @@ export function PromptBox({
                   ...(recentUserPrompts && recentUserPrompts.length > 0 ? { recentUserPrompts } : {}),
                   ...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
                   contextLevel: effectiveContextLevel,
+                  onContextLevel: (level) => setCachedAutocompleteContextLevel(hostIdRef.current, level),
                   completePrompt: hostApi.completePrompt,
                 });
               }}

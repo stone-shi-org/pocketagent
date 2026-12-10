@@ -712,14 +712,39 @@ describe('PA-247 basic byte-identity pinning, autocompleteContextLevel setting, 
     expect(chatPrompt).not.toContain('TOP_SECRET_TOOL_OUTPUT_DO_NOT_SEND');
     expect(chatPrompt).not.toContain('secret-plan.pdf');
 
-    // 3. Also run one basic request and verify PA-246 stats separate basic vs rich on the same model!
+    // 3. Switch the server setting back to basic and verify PA-246 stats separate basic vs rich
+    //    on the same model — AND a stale client still sending `contextLevel: 'rich'` is clamped to basic!
+    const patchBackBasic = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteContextLevel: 'basic' },
+    });
+    expect(patchBackBasic.statusCode).toBe(200);
+    expect(patchBackBasic.json().autocompleteContextLevel).toBe('basic');
+
     const basicRes = await t.app.inject({
       method: 'POST',
       url: '/api/complete',
       headers: { cookie: t.cookie },
-      payload: { text: 'now fix ap', contextLevel: 'basic' },
+      payload: {
+        text: 'now fix ap',
+        projectPath: repoDir,
+        contextLevel: 'rich',
+        recentUserPrompts: ['Should never be sent after operator switched back to basic'],
+        touchedFiles: ['src/apptools.ts'],
+        lastAssistantReply: 'Edited src/apptools.ts to fix the parser.',
+      },
     });
     expect(basicRes.statusCode).toBe(200);
+    expect(basicRes.json().contextLevel).toBe('basic');
+    const clampedPrompt = capturedPrompts[2]!;
+    expect(clampedPrompt).not.toContain('Project vocabulary:');
+    expect(clampedPrompt).not.toContain('Top user prompts:');
+    expect(clampedPrompt).not.toContain('<<<CONVERSATION');
+    expect(clampedPrompt).not.toContain('Files touched:');
+    expect(clampedPrompt).not.toContain('Should never be sent after operator switched back to basic');
+
     const statsRes = await t.app.inject({
       method: 'GET',
       url: '/api/autocomplete/stats?days=7',
@@ -743,6 +768,122 @@ describe('PA-247 basic byte-identity pinning, autocompleteContextLevel setting, 
     expect(allLogs).not.toContain('Edited src/apptools.ts');
     expect(allLogs).not.toContain('ptools.ts unit tests');
     expect(allLogs).not.toContain('TOP_SECRET_TOOL_OUTPUT_DO_NOT_SEND');
+  });
+
+  it('enforces server autocompleteContextLevel=basic even when client sends contextLevel=rich (pinned basic body + response + metrics + warmup)', async () => {
+    const rawBodies: Array<{ url: string; rawBody: string }> = [];
+    const t = await createAppWithFetch((async (url, init) => {
+      rawBodies.push({ url: String(url), rawBody: String(init?.body ?? '') });
+      return new Response(
+        JSON.stringify({
+          usage: { prompt_tokens: 12, completion_tokens: 4 },
+          choices: [{ text: 'database connection pool' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch);
+
+    const provRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/providers',
+      headers: { cookie: t.cookie },
+      payload: { label: 'Local', kind: 'openai-compatible', baseUrl: 'http://local.enforce/v1' },
+    });
+    const modRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/models',
+      headers: { cookie: t.cookie },
+      payload: { providerId: provRes.json().id, modelId: 'qwen2.5-0.5b', label: 'Qwen 0.5B' },
+    });
+    const modelRowId = modRes.json().id as string;
+
+    // Server setting remains 'basic' (default).
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteModelId: modelRowId, autocompleteRequestType: 'completions' },
+    });
+
+    // 1. Stale/crafted POST /api/complete carrying contextLevel: 'rich' + rich hints
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: {
+        text: 'check the datab',
+        contextLevel: 'rich',
+        recentPrompts: ['Run pnpm test', 'Check build status'],
+        lastAssistantReply: 'All 42 tests passed with zero warnings.',
+        recentUserPrompts: ['Sensitive tail prompt that must not be sent in basic'],
+        touchedFiles: ['apps/web/src/components/PromptBox.tsx'],
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().contextLevel).toBe('basic');
+
+    // Upstream JSON body is byte-identical to the pinned basic body.
+    const expectedBasicBody = JSON.stringify({
+      model: 'qwen2.5-0.5b',
+      prompt:
+        'Recent user prompts:\n- Run pnpm test\n- Check build status\n\n' +
+        'Last assistant reply:\nAll 42 tests passed with zero warnings.\n\n' +
+        'Next user prompt:\ncheck the ',
+      max_tokens: 8,
+      temperature: 0,
+      stop: ['\n', '\r'],
+      cache_prompt: true,
+    });
+    expect(rawBodies[0]!.url).toBe('http://local.enforce/v1/completions');
+    expect(rawBodies[0]!.rawBody).toBe(expectedBasicBody);
+
+    // 2. Warmup also echoes authoritative contextLevel: 'basic' so stale tabs self-heal on focus.
+    const warmRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: {
+        text: '',
+        warmup: true,
+        contextLevel: 'rich',
+        touchedFiles: ['apps/web/src/components/PromptBox.tsx'],
+      },
+    });
+    expect(warmRes.statusCode).toBe(200);
+    expect(warmRes.json().contextLevel).toBe('basic');
+
+    // 3. Direct PromptAutocompleteService.complete() call also enforces server setting.
+    const directRes = await t.context.promptAutocomplete.complete({
+      text: 'check the datab',
+      recentPrompts: ['Run pnpm test', 'Check build status'],
+      lastAssistantReply: 'All 42 tests passed with zero warnings.',
+      contextLevel: 'rich',
+      richContext: {
+        projectWords: { files: ['secret.ts'], branches: ['epic/pa-241'], jiraKeys: ['PA-247'] },
+        topPrompts: ['Top prompt'],
+        conversationTail: { touchedFiles: ['secret.ts'], lastAssistantReply: 'reply' },
+      },
+    });
+    expect(directRes.contextLevel).toBe('basic');
+    expect(rawBodies[2]!.rawBody).toBe(expectedBasicBody);
+
+    // 4. PA-246 metrics recorded strictly under context_level = 'basic' (zero 'rich' rows).
+    const statsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/stats?days=7',
+      headers: { cookie: t.cookie },
+    });
+    const rows = statsRes.json().rows as Array<{ contextLevel: string; requests: { answered: number } }>;
+    expect(rows.some((r) => r.contextLevel === 'rich')).toBe(false);
+    expect(rows.find((r) => r.contextLevel === 'basic')?.requests.answered).toBe(2);
+
+    // 5. Session tail cache helper keys cleanly by (sessionId, lastSeq).
+    const tail = { userPrompts: ['u1'], touchedFiles: ['src/a.ts'], lastAssistantReply: 'ok' };
+    t.context.promptAutocomplete.setCachedSessionTail('sess-1', 10, tail);
+    expect(t.context.promptAutocomplete.getCachedSessionTail('sess-1', 10)).toEqual(tail);
+    expect(t.context.promptAutocomplete.getCachedSessionTail('sess-1', 11)).toBeNull();
+    t.context.promptAutocomplete.invalidateAll();
+    expect(t.context.promptAutocomplete.getCachedSessionTail('sess-1', 10)).toBeNull();
   });
 
   it('filters out any model completion that echoes the internal fence nonce or markers', async () => {
