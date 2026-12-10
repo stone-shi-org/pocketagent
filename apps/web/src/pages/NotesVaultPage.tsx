@@ -42,6 +42,7 @@ import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
 import { NoteOutlinePanel } from '../components/NoteOutlinePanel.js';
 import { NotesRightDock, type NotesRightDockTab } from '../components/NotesRightDock.js';
+import { TabBar, type Tab } from '../components/TabBar.js';
 import {
   NoteReadContent,
   RegisteredNoteViewHost,
@@ -95,9 +96,22 @@ import {
   pushNoteHistory,
   removeHistoryPaths,
   rewriteHistoryPaths,
+  singleEntryNoteHistory,
   stepNoteHistory,
   type NoteNavHistory,
 } from '../notes/note-nav-history.js';
+import {
+  emptyNoteTabsState,
+  getActiveNoteTab,
+  noteTabsReducer,
+  tabsToCloseOnCloseAll,
+  tabsToCloseOnCloseOthers,
+  tabsToCloseOnCloseToRight,
+  type NoteTabsAction,
+  type NoteTabsState,
+} from '../notes/note-tabs.js';
+import { dispatchNoteTabShortcut, isEditableKeyboardTarget } from '../notes/note-tab-shortcuts.js';
+import { loadNoteTabsState, saveNoteTabsState } from '../notes/note-tabs-pref.js';
 import {
   extractOutlineHeadings,
   findActiveHeadingIndexByLine,
@@ -126,6 +140,7 @@ import {
   flushPendingDraftOnPageHide,
   flushPendingDraftOnUnmount,
   handleBeforeUnloadGuard,
+  hasUnsavedEditorState,
   readStashedDraft,
   reconcileSettledSaveAfterUnmount,
   type UnsavedEditorSnapshot,
@@ -135,8 +150,12 @@ import { useVaultIcons } from '../notes/vault-icons-store.js';
 import { useExcalidrawEmbedHydration } from '../notes/useExcalidrawEmbedHydration.js';
 import { useMermaidHydration } from '../notes/useMermaidHydration.js';
 import {
+  consumePendingVaultNoteOpenIntent,
+  emitVaultRevealFile,
   emitVaultTagFilter,
   emitVaultTreeChanged,
+  subscribeVaultNoteOpenIntent,
+  subscribeVaultPathMutation,
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
 import { setLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
@@ -157,10 +176,27 @@ const OUTLINE_DEBOUNCE_MS = 200;
 const resolveVirtualNavLabel = (path: string): string | null =>
   defaultNoteViewRegistry.matchVirtualView(path)?.label ?? null;
 
-function isEditableKeyboardTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+function initNoteTabsForVault(
+  hostId: string,
+  vaultId: string,
+  initialNotePath: string | undefined,
+  isDesktop: boolean,
+): NoteTabsState {
+  if (!isDesktop) return emptyNoteTabsState();
+  let state = loadNoteTabsState(hostId, vaultId);
+  if (initialNotePath) {
+    const intent = consumePendingVaultNoteOpenIntent(hostId, vaultId, initialNotePath);
+    if (intent) {
+      state = noteTabsReducer(state, {
+        type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
+        path: initialNotePath,
+      });
+    } else {
+      state = noteTabsReducer(state, { type: 'syncUrl', path: initialNotePath });
+    }
+    saveNoteTabsState(hostId, vaultId, state);
+  }
+  return state;
 }
 
 /**
@@ -356,8 +392,11 @@ export function NotesVaultPage({
   const [confirmDiscardBranch, setConfirmDiscardBranch] = useState<string | null>(null);
   const [syncActionError, setSyncActionError] = useState<string | null>(null);
   const [pendingHeading, setPendingHeading] = useState<string | null>(null);
-  const [navHistory, setNavHistory] = useState<NoteNavHistory>(() =>
-    notePath ? pushNoteHistory(emptyNoteNavHistory(), notePath) : emptyNoteNavHistory(),
+  const [noteTabsState, setNoteTabsState] = useState<NoteTabsState>(() =>
+    initNoteTabsForVault(endpoint.id, vaultId, notePath, isDesktop),
+  );
+  const [phoneNavHistory, setPhoneNavHistory] = useState<NoteNavHistory>(() =>
+    notePath ? singleEntryNoteHistory(notePath) : emptyNoteNavHistory(),
   );
   const [embeddedNotes, setEmbeddedNotes] = useState<Map<string, string>>(() => new Map());
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
@@ -449,10 +488,14 @@ export function NotesVaultPage({
   onSelectNoteRef.current = onSelectNote;
   const notePathRef = useRef<string | undefined>(notePath);
   notePathRef.current = notePath;
-  const navHistoryRef = useRef<NoteNavHistory>(navHistory);
-  navHistoryRef.current = navHistory;
-  const lastHistoryVaultIdRef = useRef(vaultId);
-  const pendingHistoryTargetRef = useRef<string | null>(null);
+  const noteTabsStateRef = useRef<NoteTabsState>(noteTabsState);
+  noteTabsStateRef.current = noteTabsState;
+  const phoneNavHistoryRef = useRef<NoteNavHistory>(phoneNavHistory);
+  phoneNavHistoryRef.current = phoneNavHistory;
+  const lastTabsVaultKeyRef = useRef(`${endpoint.id}\0${vaultId}`);
+  /** Tracks the path of our own `onSelectNote` calls so the `notePath` effect
+      does not treat internal tab/link transitions as external URL edits. */
+  const internalTargetPathRef = useRef<string | null | undefined>(undefined);
   const breadcrumbsNavRef = useRef<HTMLElement | null>(null);
   const landingAppliedVaultRef = useRef<string | null>(null);
   const externalNavSeqRef = useRef(0);
@@ -470,43 +513,83 @@ export function NotesVaultPage({
   modeRef.current = mode;
   isDesktopRef.current = isDesktop;
 
-  const updateNavHistory = useCallback((updater: (prev: NoteNavHistory) => NoteNavHistory) => {
-    setNavHistory((prev) => {
+  const activeNoteTab = useMemo(
+    () => (isDesktop ? getActiveNoteTab(noteTabsState) : null),
+    [isDesktop, noteTabsState],
+  );
+  const activeTrail = isDesktop
+    ? (activeNoteTab?.history ?? emptyNoteNavHistory())
+    : phoneNavHistory;
+  const activeTrailRef = useRef<NoteNavHistory>(activeTrail);
+  activeTrailRef.current = activeTrail;
+
+  const applyNoteTabsAction = useCallback(
+    (action: NoteTabsAction): NoteTabsState => {
+      if (!isDesktopRef.current) return noteTabsStateRef.current;
+      const next = noteTabsReducer(noteTabsStateRef.current, action);
+      if (next !== noteTabsStateRef.current) {
+        noteTabsStateRef.current = next;
+        setNoteTabsState(next);
+        saveNoteTabsState(endpoint.id, vaultId, next);
+      }
+      return next;
+    },
+    [endpoint.id, vaultId],
+  );
+
+  const updatePhoneNavHistory = useCallback((updater: (prev: NoteNavHistory) => NoteNavHistory) => {
+    setPhoneNavHistory((prev) => {
       const next = updater(prev);
-      navHistoryRef.current = next;
+      phoneNavHistoryRef.current = next;
       return next;
     });
   }, []);
 
-  const recordNoteVisit = useCallback(
-    (targetPath: string) => {
-      if (!targetPath) return;
-      if (pendingHistoryTargetRef.current === targetPath) {
-        pendingHistoryTargetRef.current = null;
-        return;
-      }
-      pendingHistoryTargetRef.current = null;
-      updateNavHistory((prev) => pushNoteHistory(prev, targetPath));
-    },
-    [updateNavHistory],
-  );
+  const navigateInternalPath = useCallback((targetPath: string | null) => {
+    internalTargetPathRef.current = targetPath;
+    onSelectNoteRef.current(targetPath ?? undefined);
+  }, []);
 
+  const lastDesktopForTabsRef = useRef(isDesktop);
   useEffect(() => {
-    if (lastHistoryVaultIdRef.current === vaultId) return;
-    lastHistoryVaultIdRef.current = vaultId;
-    pendingHistoryTargetRef.current = null;
-    const reset = notePath
-      ? pushNoteHistory(emptyNoteNavHistory(), notePath)
-      : emptyNoteNavHistory();
-    navHistoryRef.current = reset;
-    setNavHistory(reset);
-  }, [vaultId, notePath]);
+    const key = `${endpoint.id}\0${vaultId}`;
+    const vaultChanged = lastTabsVaultKeyRef.current !== key;
+    const enteredDesktop = isDesktop && !lastDesktopForTabsRef.current;
+    lastDesktopForTabsRef.current = isDesktop;
+    if (!vaultChanged && !enteredDesktop) return;
+    if (vaultChanged) {
+      lastTabsVaultKeyRef.current = key;
+      internalTargetPathRef.current = undefined;
+      const resetPhone = notePathRef.current
+        ? singleEntryNoteHistory(notePathRef.current)
+        : emptyNoteNavHistory();
+      phoneNavHistoryRef.current = resetPhone;
+      setPhoneNavHistory(resetPhone);
+    }
+    const restored = initNoteTabsForVault(endpoint.id, vaultId, notePathRef.current, isDesktop);
+    noteTabsStateRef.current = restored;
+    setNoteTabsState(restored);
+  }, [endpoint.id, vaultId, isDesktop]);
+
+  // If the vault opened without a `notePath` on desktop but persisted tabs exist
+  // for this (host, vault), restore the active persisted tab into the URL once.
+  const restoredVaultKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = `${endpoint.id}\0${vaultId}`;
+    if (restoredVaultKeyRef.current === key) return;
+    restoredVaultKeyRef.current = key;
+    if (!isDesktop || notePath) return;
+    const active = getActiveNoteTab(noteTabsStateRef.current);
+    if (active?.path) {
+      navigateInternalPath(active.path);
+    }
+  }, [endpoint.id, vaultId, isDesktop, notePath, navigateInternalPath]);
 
   useEffect(() => {
     const navEl = breadcrumbsNavRef.current;
     if (!navEl) return;
     navEl.scrollLeft = navEl.scrollWidth;
-  }, [navHistory.index, navHistory.entries.length, notePath]);
+  }, [activeTrail.index, activeTrail.entries.length, notePath]);
 
   const loadWorktrees = useCallback(async () => {
     try {
@@ -573,7 +656,7 @@ export function NotesVaultPage({
   // is enabled and the vault was opened without an explicit note path. Runs at
   // most once per vault visit so phone users can still navigate back to the file tree.
   useEffect(() => {
-    if (notePath) {
+    if (notePath || (isDesktop && noteTabsStateRef.current.tabs.length > 0)) {
       landingAppliedVaultRef.current = vaultId;
       return;
     }
@@ -581,9 +664,14 @@ export function NotesVaultPage({
     const { pinned, landingPage } = normalizeVaultDashboardsConfig(vaultConfig.config.dashboards);
     landingAppliedVaultRef.current = vaultId;
     if (landingPage && pinned.length > 0 && pinned[0]?.path) {
-      onSelectNoteRef.current(pinned[0].path);
+      if (isDesktop) {
+        applyNoteTabsAction({ type: 'openPermanent', path: pinned[0].path });
+      } else {
+        updatePhoneNavHistory(() => singleEntryNoteHistory(pinned[0]!.path));
+      }
+      navigateInternalPath(pinned[0].path);
     }
-  }, [vaultId, notePath, vaultConfig]);
+  }, [vaultId, notePath, vaultConfig, isDesktop, applyNoteTabsAction, updatePhoneNavHistory, navigateInternalPath]);
 
   const loadLinkIndexData = useCallback(async () => {
     setLoadingTags(true);
@@ -835,7 +923,6 @@ export function NotesVaultPage({
       setDeletedNotice(null);
       setCustomViewBypass(false);
       activePathRef.current = targetPath;
-      recordNoteVisit(targetPath);
 
       if (defaultNoteViewRegistry.matchVirtualView(targetPath)) {
         setDoc(null);
@@ -924,7 +1011,7 @@ export function NotesVaultPage({
         }
       }
     },
-    [api, vaultId, cancelDebounce, onApiError, recordNoteVisit],
+    [api, vaultId, cancelDebounce, onApiError],
   );
 
   /**
@@ -1172,6 +1259,23 @@ export function NotesVaultPage({
     }
   }, [api, vaultId, cancelDebounce, reloadActiveNoteInPlace]);
 
+  const clearActiveFileState = useCallback(() => {
+    cancelDebounce();
+    deferredActiveEventsRef.current = [];
+    conflictRef.current = false;
+    activePathRef.current = null;
+    versionRef.current = null;
+    savedContentRef.current = '';
+    draftRef.current = '';
+    setDoc(null);
+    setAttachmentPreview(null);
+    setConflict(null);
+    setCompareOpen(false);
+    setCompareDiskContent(null);
+    setDeletedNotice(null);
+    setNoteError(null);
+  }, [cancelDebounce]);
+
   const applyLiveReloadActions = useCallback(
     (actions: readonly LiveReloadAction[]) => {
       for (const action of actions) {
@@ -1236,13 +1340,19 @@ export function NotesVaultPage({
           case 'follow_active_rename':
             activePathRef.current = action.toPath;
             skipNextLoadPathRef.current = action.toPath;
-            updateNavHistory((prev) => rewriteHistoryPaths(prev, action.fromPath, action.toPath, false));
+            applyNoteTabsAction({
+              type: 'renamePath',
+              fromPath: action.fromPath,
+              toPath: action.toPath,
+              isDir: false,
+            });
+            updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, action.fromPath, action.toPath, false));
             setDoc((prev) =>
               prev && prev.path === action.fromPath
                 ? { ...prev, path: action.toPath, name: action.toPath.split('/').pop() ?? prev.name }
                 : prev,
             );
-            onSelectNote(action.toPath);
+            navigateInternalPath(action.toPath);
             if (versionRef.current && action.version !== versionRef.current) {
               void reloadActiveNoteInPlace(action.toPath, false);
             }
@@ -1261,7 +1371,22 @@ export function NotesVaultPage({
             break;
 
           case 'show_deleted_notice':
-            setDeletedNotice({ actorLabel: action.actorLabel, changedAt: action.changedAt });
+            if (isDesktopRef.current && activePathRef.current) {
+              const next = applyNoteTabsAction({
+                type: 'deletePath',
+                path: activePathRef.current,
+                isDir: false,
+              });
+              const nextActive = getActiveNoteTab(next);
+              if (nextActive) {
+                navigateInternalPath(nextActive.path);
+              } else {
+                clearActiveFileState();
+                navigateInternalPath(null);
+              }
+            } else {
+              setDeletedNotice({ actorLabel: action.actorLabel, changedAt: action.changedAt });
+            }
             break;
 
           case 'show_deleted_conflict':
@@ -1285,16 +1410,18 @@ export function NotesVaultPage({
       }
     },
     [
+      applyNoteTabsAction,
       cancelDebounce,
+      clearActiveFileState,
       fetchCompareDiskContent,
       loadVaultConfig,
       loadWorktrees,
-      onSelectNote,
+      navigateInternalPath,
       reloadActiveNoteInPlace,
       scheduleBacklinksRefresh,
       scheduleTreeRefresh,
       syncActiveNoteWithDisk,
-      updateNavHistory,
+      updatePhoneNavHistory,
     ],
   );
   applyLiveReloadActionsRef.current = applyLiveReloadActions;
@@ -1302,6 +1429,49 @@ export function NotesVaultPage({
   const handleVaultEvent = useCallback(
     (event: NoteVaultEvent) => {
       const isDirty = draftRef.current !== savedContentRef.current || conflictRef.current;
+      // Keep inactive desktop note tabs and per-tab trails synchronized with external
+      // file renames and deletions even when the affected note is not the active tab.
+      if (event.type === 'file_renamed' && event.fromPath && event.toPath) {
+        const affectsActive = activePathRef.current === event.fromPath;
+        if (!affectsActive) {
+          applyNoteTabsAction({
+            type: 'renamePath',
+            fromPath: event.fromPath,
+            toPath: event.toPath,
+            isDir: false,
+          });
+          updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, event.fromPath, event.toPath, false));
+        } else if (isDirty) {
+          // Active tab has a conflicting draft: rewrite sibling tabs only, keeping the
+          // active tab's path intact while the rename-conflict banner is shown.
+          applyNoteTabsAction({
+            type: 'renamePath',
+            fromPath: event.fromPath,
+            toPath: event.toPath,
+            isDir: false,
+            skipTabId: noteTabsStateRef.current.activeTabId,
+          });
+        }
+      } else if (event.type === 'file_deleted' && event.path) {
+        const affectsActive = activePathRef.current === event.path;
+        if (!affectsActive) {
+          applyNoteTabsAction({
+            type: 'deletePath',
+            path: event.path,
+            isDir: false,
+          });
+          updatePhoneNavHistory((prev) => removeHistoryPaths(prev, event.path, false));
+        } else if (isDirty) {
+          // Keep the active tab with its deleted-conflict draft while stripping
+          // the deleted path from sibling tabs/trails.
+          applyNoteTabsAction({
+            type: 'deletePath',
+            path: event.path,
+            isDir: false,
+            keepTabId: noteTabsStateRef.current.activeTabId,
+          });
+        }
+      }
       const actions = classifyVaultEvent(event, {
         activePath: activePathRef.current,
         currentVersion: versionRef.current,
@@ -1311,7 +1481,7 @@ export function NotesVaultPage({
       });
       applyLiveReloadActions(actions);
     },
-    [applyLiveReloadActions],
+    [applyLiveReloadActions, applyNoteTabsAction, updatePhoneNavHistory],
   );
 
   useVaultEvents({
@@ -1336,23 +1506,6 @@ export function NotesVaultPage({
       inFlightSave: inFlightSaveRef.current !== null,
     };
   }, []);
-
-  const clearActiveFileState = useCallback(() => {
-    cancelDebounce();
-    deferredActiveEventsRef.current = [];
-    conflictRef.current = false;
-    activePathRef.current = null;
-    versionRef.current = null;
-    savedContentRef.current = '';
-    draftRef.current = '';
-    setDoc(null);
-    setAttachmentPreview(null);
-    setConflict(null);
-    setCompareOpen(false);
-    setCompareDiskContent(null);
-    setDeletedNotice(null);
-    setNoteError(null);
-  }, [cancelDebounce]);
 
   const buildDiscardLeaveDialog = useCallback((defaultTitle: string): { title: string; body: string } => {
     if (conflictRef.current) {
@@ -1482,6 +1635,12 @@ export function NotesVaultPage({
     hasMountedNoteEffectRef.current = true;
     lastEffectNotePathRef.current = nextPath;
 
+    const wasInternal =
+      internalTargetPathRef.current !== undefined && internalTargetPathRef.current === nextPath;
+    if (wasInternal) {
+      internalTargetPathRef.current = undefined;
+    }
+
     if (skipNextLoadPathRef.current !== null && skipNextLoadPathRef.current === nextPath) {
       skipNextLoadPathRef.current = null;
       return;
@@ -1494,9 +1653,39 @@ export function NotesVaultPage({
       cancelDebounce,
       runSave,
       loadNext: (path) => {
+        if (!wasInternal) {
+          const intent = consumePendingVaultNoteOpenIntent(endpoint.id, vaultId, path);
+          if (isDesktopRef.current) {
+            if (intent) {
+              if (intent.heading) setPendingHeading(intent.heading);
+              applyNoteTabsAction({
+                type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
+                path,
+              });
+            } else {
+              applyNoteTabsAction({ type: 'syncUrl', path });
+            }
+          } else {
+            if (intent?.heading) setPendingHeading(intent.heading);
+            if (intent) {
+              updatePhoneNavHistory(() => singleEntryNoteHistory(path));
+            } else {
+              updatePhoneNavHistory((prev) =>
+                prev.index >= 0 && prev.entries[prev.index] === path
+                  ? prev
+                  : singleEntryNoteHistory(path),
+              );
+            }
+          }
+        }
         void loadActiveFile(path);
       },
-      clearActive: clearActiveFileState,
+      clearActive: () => {
+        clearActiveFileState();
+        if (!wasInternal && isDesktopRef.current) {
+          applyNoteTabsAction({ type: 'syncUrl', path: null });
+        }
+      },
       bounceToPrev: (prevPath) => {
         skipNextLoadPathRef.current = prevPath;
         onSelectNoteRef.current(prevPath);
@@ -1519,6 +1708,8 @@ export function NotesVaultPage({
       },
     });
   }, [
+    endpoint.id,
+    vaultId,
     notePath,
     loadActiveFile,
     clearActiveFileState,
@@ -1526,6 +1717,145 @@ export function NotesVaultPage({
     cancelDebounce,
     currentUnsavedSnapshot,
     runSave,
+    applyNoteTabsAction,
+    updatePhoneNavHistory,
+  ]);
+
+  // PA-248: Handle open intents from the desktop left sidebar (tree single-click,
+  // double-click, capture "Open", Calendar, pinned dashboards, Hub search) and
+  // rename/delete mutations from `VaultSidebarExplorer`.
+  useEffect(() => {
+    const unsubIntent = subscribeVaultNoteOpenIntent((intent) => {
+      if (intent.hostId !== endpoint.id || intent.vaultId !== vaultId) return;
+      const samePath = intent.path === activePathRef.current;
+      // When leaving a dirty/conflicted note, defer tab mutation until the
+      // `notePath` effect's `executeExternalNoteNavigation` flushes or confirms.
+      if (!samePath && decideLeaveNoteAction(currentUnsavedSnapshot()).kind !== 'proceed') {
+        return;
+      }
+      consumePendingVaultNoteOpenIntent(endpoint.id, vaultId, intent.path);
+      if (intent.heading) setPendingHeading(intent.heading);
+      if (!samePath) {
+        setMode('read');
+        internalTargetPathRef.current = intent.path;
+      }
+      if (isDesktopRef.current) {
+        applyNoteTabsAction({
+          type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
+          path: intent.path,
+        });
+      } else {
+        updatePhoneNavHistory(() => singleEntryNoteHistory(intent.path));
+      }
+    });
+
+    const unsubMutation = subscribeVaultPathMutation((notice) => {
+      if (notice.hostId !== endpoint.id || notice.vaultId !== vaultId) return false;
+      const activePath = activePathRef.current;
+      const snap = currentUnsavedSnapshot();
+      const activeDirty = hasUnsavedEditorState(snap);
+
+      if (notice.kind === 'renamed') {
+        const affectsActive =
+          Boolean(activePath) &&
+          (activePath === notice.fromPath ||
+            (notice.isDir && activePath !== null && activePath.startsWith(`${notice.fromPath}/`)));
+
+        if (affectsActive && activeDirty) {
+          applyNoteTabsAction({
+            type: 'renamePath',
+            fromPath: notice.fromPath,
+            toPath: notice.toPath,
+            isDir: notice.isDir,
+            skipTabId: noteTabsStateRef.current.activeTabId,
+          });
+          return true;
+        }
+
+        applyNoteTabsAction({
+          type: 'renamePath',
+          fromPath: notice.fromPath,
+          toPath: notice.toPath,
+          isDir: notice.isDir,
+        });
+        updatePhoneNavHistory((prev) =>
+          rewriteHistoryPaths(prev, notice.fromPath, notice.toPath, notice.isDir),
+        );
+
+        if (affectsActive && activePath) {
+          const nextActivePath =
+            activePath === notice.fromPath
+              ? notice.toPath
+              : `${notice.toPath}/${activePath.slice(notice.fromPath.length + 1)}`;
+          activePathRef.current = nextActivePath;
+          skipNextLoadPathRef.current = nextActivePath;
+          setDoc((prev) =>
+            prev && prev.path === activePath
+              ? { ...prev, path: nextActivePath, name: nextActivePath.split('/').pop() ?? prev.name }
+              : prev,
+          );
+          navigateInternalPath(nextActivePath);
+        }
+        return true;
+      }
+
+      // Deleted file or folder from sidebar explorer
+      const affectsActive =
+        Boolean(activePath) &&
+        (activePath === notice.path ||
+          (notice.isDir && activePath !== null && activePath.startsWith(`${notice.path}/`)));
+
+      if (affectsActive && activeDirty) {
+        applyNoteTabsAction({
+          type: 'deletePath',
+          path: notice.path,
+          isDir: notice.isDir,
+          keepTabId: noteTabsStateRef.current.activeTabId,
+        });
+        cancelDebounce();
+        conflictRef.current = true;
+        setConflict({ kind: 'deleted', actorLabel: 'you', changedAt: Date.now() });
+        setSaveState('conflict');
+        return true;
+      }
+
+      const next = applyNoteTabsAction({
+        type: 'deletePath',
+        path: notice.path,
+        isDir: notice.isDir,
+      });
+      updatePhoneNavHistory((prev) => removeHistoryPaths(prev, notice.path, notice.isDir));
+
+      if (affectsActive) {
+        if (isDesktopRef.current) {
+          const nextActive = getActiveNoteTab(next);
+          if (nextActive) {
+            navigateInternalPath(nextActive.path);
+          } else {
+            clearActiveFileState();
+            navigateInternalPath(null);
+          }
+        } else {
+          clearActiveFileState();
+          navigateInternalPath(null);
+        }
+      }
+      return true;
+    });
+
+    return () => {
+      unsubIntent();
+      unsubMutation();
+    };
+  }, [
+    endpoint.id,
+    vaultId,
+    applyNoteTabsAction,
+    updatePhoneNavHistory,
+    currentUnsavedSnapshot,
+    cancelDebounce,
+    clearActiveFileState,
+    navigateInternalPath,
   ]);
 
   // Flush any pending non-conflicted edit on unmount (e.g. closing a desktop vault tab,
@@ -1734,46 +2064,224 @@ export function NotesVaultPage({
     });
   }, [isDesktop, backlinksOpen, outlinePref.open, outlinePref.mode, doc, rightDockTab]);
 
+  const getDirtyTabId = useCallback((): string | null => {
+    if (!isDesktopRef.current) return null;
+    return hasUnsavedEditorState(currentUnsavedSnapshot()) ? noteTabsStateRef.current.activeTabId : null;
+  }, [currentUnsavedSnapshot]);
+
   const handleHistoryStep = useCallback(
     async (delta: -1 | 1): Promise<void> => {
-      if (!stepNoteHistory(navHistoryRef.current, delta)) return;
+      if (!stepNoteHistory(activeTrailRef.current, delta)) return;
       await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
-        const stepped = stepNoteHistory(navHistoryRef.current, delta);
+        if (isDesktopRef.current) {
+          const next = applyNoteTabsAction({ type: 'stepHistory', delta });
+          const nextActive = getActiveNoteTab(next);
+          if (!nextActive) return;
+          setPendingHeading(null);
+          if (nextActive.path !== notePathRef.current) {
+            navigateInternalPath(nextActive.path);
+          }
+          return;
+        }
+        const stepped = stepNoteHistory(phoneNavHistoryRef.current, delta);
         if (!stepped) return;
         setPendingHeading(null);
-        navHistoryRef.current = stepped.history;
-        setNavHistory(stepped.history);
+        phoneNavHistoryRef.current = stepped.history;
+        setPhoneNavHistory(stepped.history);
         if (stepped.path !== notePathRef.current) {
-          pendingHistoryTargetRef.current = stepped.path;
-          onSelectNoteRef.current(stepped.path);
+          navigateInternalPath(stepped.path);
         }
       });
     },
-    [guardBeforeLeavingNote],
+    [guardBeforeLeavingNote, applyNoteTabsAction, navigateInternalPath],
   );
 
   const handleHistoryJump = useCallback(
     async (targetIndex: number): Promise<void> => {
-      if (!jumpNoteHistory(navHistoryRef.current, targetIndex)) return;
+      if (!jumpNoteHistory(activeTrailRef.current, targetIndex)) return;
       await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
-        const jumped = jumpNoteHistory(navHistoryRef.current, targetIndex);
+        if (isDesktopRef.current) {
+          const next = applyNoteTabsAction({ type: 'jumpHistory', targetIndex });
+          const nextActive = getActiveNoteTab(next);
+          if (!nextActive) return;
+          setPendingHeading(null);
+          if (nextActive.path !== notePathRef.current) {
+            navigateInternalPath(nextActive.path);
+          }
+          return;
+        }
+        const jumped = jumpNoteHistory(phoneNavHistoryRef.current, targetIndex);
         if (!jumped) return;
         setPendingHeading(null);
-        navHistoryRef.current = jumped.history;
-        setNavHistory(jumped.history);
+        phoneNavHistoryRef.current = jumped.history;
+        setPhoneNavHistory(jumped.history);
         if (jumped.path !== notePathRef.current) {
-          pendingHistoryTargetRef.current = jumped.path;
-          onSelectNoteRef.current(jumped.path);
+          navigateInternalPath(jumped.path);
         }
       });
     },
-    [guardBeforeLeavingNote],
+    [guardBeforeLeavingNote, applyNoteTabsAction, navigateInternalPath],
   );
+
+  const handleSelectNoteTab = useCallback(
+    async (tabId: string): Promise<void> => {
+      const current = noteTabsStateRef.current;
+      if (tabId === current.activeTabId) return;
+      const target = current.tabs.find((t) => t.id === tabId);
+      if (!target) return;
+      await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+        const next = applyNoteTabsAction({ type: 'select', id: tabId });
+        const nextActive = getActiveNoteTab(next);
+        if (!nextActive) return;
+        setPendingHeading(null);
+        if (nextActive.path !== notePathRef.current) {
+          navigateInternalPath(nextActive.path);
+        }
+      });
+    },
+    [guardBeforeLeavingNote, applyNoteTabsAction, navigateInternalPath],
+  );
+
+  const handleDoubleClickNoteTab = useCallback(
+    (tabId: string): void => {
+      applyNoteTabsAction({ type: 'promotePreview', id: tabId });
+    },
+    [applyNoteTabsAction],
+  );
+
+  const handleCloseNoteTab = useCallback(
+    async (tabId: string): Promise<void> => {
+      const current = noteTabsStateRef.current;
+      if (!current.tabs.some((t) => t.id === tabId)) return;
+      if (tabId !== current.activeTabId) {
+        // Inactive note tabs are always saved; close immediately without guarding.
+        applyNoteTabsAction({ type: 'close', id: tabId });
+        return;
+      }
+      await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+        const next = applyNoteTabsAction({ type: 'close', id: tabId });
+        const nextActive = getActiveNoteTab(next);
+        setPendingHeading(null);
+        if (nextActive) {
+          if (nextActive.path !== notePathRef.current) {
+            navigateInternalPath(nextActive.path);
+          }
+        } else {
+          clearActiveFileState();
+          navigateInternalPath(null);
+        }
+      });
+    },
+    [guardBeforeLeavingNote, applyNoteTabsAction, clearActiveFileState, navigateInternalPath],
+  );
+
+  const handleCloseManyNoteTabs = useCallback(
+    async (idsToClose: readonly string[], preferredActiveId?: string | null): Promise<void> => {
+      if (idsToClose.length === 0) return;
+      const activeId = noteTabsStateRef.current.activeTabId;
+      const closesActive = activeId !== null && idsToClose.includes(activeId);
+      const execute = (): void => {
+        const next = applyNoteTabsAction({
+          type: 'closeMany',
+          ids: idsToClose,
+          ...(preferredActiveId !== undefined ? { preferredActiveId } : {}),
+        });
+        const nextActive = getActiveNoteTab(next);
+        setPendingHeading(null);
+        if (nextActive) {
+          if (nextActive.path !== notePathRef.current) {
+            navigateInternalPath(nextActive.path);
+          }
+        } else {
+          clearActiveFileState();
+          navigateInternalPath(null);
+        }
+      };
+      if (closesActive) {
+        await guardBeforeLeavingNote('Discard unsaved conflict edits?', execute);
+      } else {
+        execute();
+      }
+    },
+    [guardBeforeLeavingNote, applyNoteTabsAction, clearActiveFileState, navigateInternalPath],
+  );
+
+  const handleCloseAllNoteTabs = useCallback(
+    (sourceTabId?: string): void => {
+      const toClose = tabsToCloseOnCloseAll(noteTabsStateRef.current.tabs, sourceTabId).map((t) => t.id);
+      void handleCloseManyNoteTabs(toClose);
+    },
+    [handleCloseManyNoteTabs],
+  );
+
+  const handleCloseOtherNoteTabs = useCallback(
+    (keepId: string): void => {
+      const toClose = tabsToCloseOnCloseOthers(noteTabsStateRef.current.tabs, keepId).map((t) => t.id);
+      void handleCloseManyNoteTabs(toClose, keepId);
+    },
+    [handleCloseManyNoteTabs],
+  );
+
+  const handleCloseNoteTabsToRight = useCallback(
+    (sourceTabId: string): void => {
+      const toClose = tabsToCloseOnCloseToRight(noteTabsStateRef.current.tabs, sourceTabId).map((t) => t.id);
+      void handleCloseManyNoteTabs(toClose, sourceTabId);
+    },
+    [handleCloseManyNoteTabs],
+  );
+
+  const handleTogglePinNoteTab = useCallback(
+    (tabId: string): void => {
+      const target = noteTabsStateRef.current.tabs.find((t) => t.id === tabId);
+      if (!target) return;
+      applyNoteTabsAction({ type: 'setPinned', id: tabId, pinned: !target.pinned });
+    },
+    [applyNoteTabsAction],
+  );
+
+  const handleReorderNoteTabs = useCallback(
+    (orderedIds: string[]): void => {
+      applyNoteTabsAction({ type: 'reorder', orderedIds });
+    },
+    [applyNoteTabsAction],
+  );
+
+  const handleRevealNoteTabInTree = useCallback(
+    (tabId: string): void => {
+      const target = noteTabsStateRef.current.tabs.find((t) => t.id === tabId);
+      if (!target || defaultNoteViewRegistry.matchVirtualView(target.path)) return;
+      emitVaultRevealFile({ hostId: endpoint.id, vaultId, path: target.path });
+    },
+    [endpoint.id, vaultId],
+  );
+
+  const handleCycleNoteTab = useCallback(
+    (delta: -1 | 1): boolean => {
+      const { tabs, activeTabId } = noteTabsStateRef.current;
+      if (tabs.length < 2 || !activeTabId) return false;
+      const idx = tabs.findIndex((t) => t.id === activeTabId);
+      if (idx === -1) return false;
+      const nextIdx = (idx + delta + tabs.length) % tabs.length;
+      const target = tabs[nextIdx];
+      if (!target) return false;
+      void handleSelectNoteTab(target.id);
+      return true;
+    },
+    [handleSelectNoteTab],
+  );
+
+  const handleCloseActiveNoteTab = useCallback((): boolean => {
+    const activeId = noteTabsStateRef.current.activeTabId;
+    if (!activeId) return false;
+    void handleCloseNoteTab(activeId);
+    return true;
+  }, [handleCloseNoteTab]);
 
   useEffect(() => {
     if (!active) return;
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.defaultPrevented) return;
+      const keyLower = e.key.toLowerCase();
       if ((e.metaKey || e.ctrlKey) && e.altKey && !e.shiftKey) {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
@@ -1793,33 +2301,47 @@ export function NotesVaultPage({
         !e.shiftKey &&
         !isEditableKeyboardTarget(e.target)
       ) {
-        if (e.key === 'ArrowLeft' && canGoBack(navHistoryRef.current)) {
+        if (e.key === 'ArrowLeft' && canGoBack(activeTrailRef.current)) {
           e.preventDefault();
           void handleHistoryStep(-1);
           return;
         }
-        if (e.key === 'ArrowRight' && canGoForward(navHistoryRef.current)) {
+        if (e.key === 'ArrowRight' && canGoForward(activeTrailRef.current)) {
           e.preventDefault();
           void handleHistoryStep(1);
           return;
         }
       }
+      if (isDesktopRef.current) {
+        if (
+          dispatchNoteTabShortcut(
+            e,
+            {},
+            {
+              onClose: handleCloseActiveNoteTab,
+              onPrev: () => handleCycleNoteTab(-1),
+              onNext: () => handleCycleNoteTab(1),
+            },
+          )
+        ) {
+          return;
+        }
+      }
       if (!(e.metaKey || e.ctrlKey)) return;
-      const key = e.key.toLowerCase();
-      if (key === 'o' && !e.shiftKey && !e.altKey) {
+      if (keyLower === 'o' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setQuickSwitcherOpen((v) => {
           const next = !v;
           if (next) void loadLinkIndexData();
           return next;
         });
-      } else if (key === 'o' && e.shiftKey && !e.altKey && doc) {
+      } else if (keyLower === 'o' && e.shiftKey && !e.altKey && doc) {
         e.preventDefault();
         toggleOutline();
-      } else if (key === 'l' && e.shiftKey) {
+      } else if (keyLower === 'l' && e.shiftKey) {
         e.preventDefault();
         setChatPanelOpen((v) => !v);
-      } else if (key === 'e' && doc) {
+      } else if (keyLower === 'e' && doc) {
         e.preventDefault();
         if (mode !== 'read') {
           cancelDebounce();
@@ -1829,7 +2351,7 @@ export function NotesVaultPage({
         } else {
           setMode(lastEditModeRef.current);
         }
-      } else if (key === 's' && doc && mode !== 'read') {
+      } else if (keyLower === 's' && doc && mode !== 'read') {
         e.preventDefault();
         cancelDebounce();
         void runSave();
@@ -1847,6 +2369,8 @@ export function NotesVaultPage({
     loadLinkIndexData,
     toggleOutline,
     handleHistoryStep,
+    handleCloseActiveNoteTab,
+    handleCycleNoteTab,
   ]);
 
   const handleChatPromptSent = useCallback(() => {
@@ -1873,6 +2397,13 @@ export function NotesVaultPage({
     draftRef.current = nextValue;
     // PA-191: Editing invalidates previously captured selection line numbers.
     setNoteSelection(null);
+    // PA-248: Starting to edit a preview tab promotes it to permanent.
+    if (isDesktopRef.current && nextValue !== savedContentRef.current) {
+      const currentTab = getActiveNoteTab(noteTabsStateRef.current);
+      if (currentTab?.preview) {
+        applyNoteTabsAction({ type: 'promotePreview', id: currentTab.id });
+      }
+    }
     if (conflictRef.current) return;
     if (nextValue === savedContentRef.current) {
       cancelDebounce();
@@ -1911,21 +2442,83 @@ export function NotesVaultPage({
     }
   };
 
-  const handleNavigateFile = async (
+  const scrollToHeadingInActiveNote = (heading: string): void => {
+    if (modeRef.current === 'read' && articleRef.current) {
+      const el = articleRef.current.querySelector<HTMLElement>(`[id="${CSS.escape(headingSlug(heading))}"]`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (isDesktopRef.current && cmEditorRef.current) {
+      cmEditorRef.current.scrollToHeading(heading);
+    }
+  };
+
+  /**
+   * Opens a note directly (tree, Quick Switcher, backlinks, chat, Calendar,
+   * pinned dashboard, Trash restore, attachment upload, or Ctrl/Cmd+click link).
+   * Always resets the target tab's trail (or phone trail) to `[targetPath]`.
+   */
+  const openNoteDirect = async (
+    targetPath: string,
+    opts?: {
+      mode?: 'preview' | 'permanent';
+      heading?: string | null;
+      preserveMode?: boolean;
+      forceNew?: boolean;
+    },
+  ): Promise<void> => {
+    const openMode = opts?.mode ?? 'permanent';
+    const isSameActive =
+      targetPath === notePath && (!isDesktopRef.current || getActiveNoteTab(noteTabsStateRef.current)?.path === targetPath);
+    if (isSameActive) {
+      if (opts?.heading) scrollToHeadingInActiveNote(opts.heading);
+      if (isDesktopRef.current) {
+        applyNoteTabsAction({
+          type: openMode === 'permanent' ? 'openPermanent' : 'openPreview',
+          path: targetPath,
+        });
+      } else {
+        updatePhoneNavHistory(() => singleEntryNoteHistory(targetPath));
+      }
+      return;
+    }
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+      if (opts?.heading) setPendingHeading(opts.heading);
+      if (!opts?.preserveMode) {
+        setMode('read');
+      }
+      if (isDesktopRef.current) {
+        applyNoteTabsAction({
+          type: openMode === 'permanent' ? 'openPermanent' : 'openPreview',
+          path: targetPath,
+          ...(opts?.forceNew ? { forceNew: true } : {}),
+          dirtyTabId: getDirtyTabId(),
+        });
+      } else {
+        updatePhoneNavHistory(() => singleEntryNoteHistory(targetPath));
+      }
+      navigateInternalPath(targetPath);
+    });
+  };
+
+  /**
+   * Navigates via an in-note link / wikilink. Normal clicks navigate inside the
+   * current tab and extend its link trail; Ctrl/Cmd+click or middle-click on
+   * desktop opens a new permanent tab.
+   */
+  const handleLinkNavigation = async (
     targetPath: string,
     heading?: string | null,
-    opts?: { preserveMode?: boolean },
+    opts?: { preserveMode?: boolean; newTab?: boolean },
   ): Promise<void> => {
+    if (isDesktopRef.current && opts?.newTab) {
+      await openNoteDirect(targetPath, {
+        mode: 'permanent',
+        ...(heading !== undefined ? { heading } : {}),
+        ...(opts.preserveMode !== undefined ? { preserveMode: opts.preserveMode } : {}),
+      });
+      return;
+    }
     if (targetPath === notePath) {
-      // Same-note heading jump does not leave the open note.
-      if (heading) {
-        if (modeRef.current === 'read' && articleRef.current) {
-          const el = articleRef.current.querySelector<HTMLElement>(`[id="${CSS.escape(headingSlug(heading))}"]`);
-          el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        } else if (isDesktopRef.current && cmEditorRef.current) {
-          cmEditorRef.current.scrollToHeading(heading);
-        }
-      }
+      if (heading) scrollToHeadingInActiveNote(heading);
       return;
     }
     await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
@@ -1933,8 +2526,38 @@ export function NotesVaultPage({
       if (!opts?.preserveMode) {
         setMode('read');
       }
-      onSelectNote(targetPath);
+      if (isDesktopRef.current) {
+        applyNoteTabsAction({
+          type: 'navigateLink',
+          path: targetPath,
+          dirtyTabId: getDirtyTabId(),
+        });
+      } else {
+        updatePhoneNavHistory((prev) => {
+          const base =
+            prev.entries.length > 0
+              ? prev
+              : activePathRef.current
+                ? singleEntryNoteHistory(activePathRef.current)
+                : prev;
+          return pushNoteHistory(base, targetPath);
+        });
+      }
+      navigateInternalPath(targetPath);
     });
+  };
+
+  const openCreatedNoteInTab = (createdPath: string): void => {
+    if (isDesktopRef.current) {
+      applyNoteTabsAction({
+        type: 'openPermanent',
+        path: createdPath,
+        resetTrail: true,
+      });
+    } else {
+      updatePhoneNavHistory(() => singleEntryNoteHistory(createdPath));
+    }
+    navigateInternalPath(createdPath);
   };
 
   const handleCreateNote = async (relPath: string, initialContent = ''): Promise<void> => {
@@ -1952,8 +2575,7 @@ export function NotesVaultPage({
       setConflict(null);
       setSaveState('saved');
       setMode(lastEditModeRef.current);
-      recordNoteVisit(created.path);
-      onSelectNote(created.path);
+      openCreatedNoteInTab(created.path);
     });
   };
 
@@ -1977,8 +2599,7 @@ export function NotesVaultPage({
       setSaveState('saved');
       setCustomViewBypass(false);
       setMode('read');
-      recordNoteVisit(created.path);
-      onSelectNote(created.path);
+      openCreatedNoteInTab(created.path);
     });
   };
 
@@ -2002,8 +2623,7 @@ export function NotesVaultPage({
       setSaveState('saved');
       setCustomViewBypass(false);
       setMode('read');
-      recordNoteVisit(created.path);
-      onSelectNote(created.path);
+      openCreatedNoteInTab(created.path);
     });
   };
 
@@ -2027,8 +2647,7 @@ export function NotesVaultPage({
       setSaveState('saved');
       setCustomViewBypass(false);
       setMode('read');
-      recordNoteVisit(created.path);
-      onSelectNote(created.path);
+      openCreatedNoteInTab(created.path);
     });
   };
 
@@ -2073,8 +2692,7 @@ export function NotesVaultPage({
       setSaveState('saved');
       setCustomViewBypass(false);
       setMode('read');
-      recordNoteVisit(created.path);
-      onSelectNote(created.path);
+      openCreatedNoteInTab(created.path);
     });
   };
 
@@ -2082,6 +2700,12 @@ export function NotesVaultPage({
   const handleCustomViewNoteSaved = useCallback(
     (saved: { content: string; version: string }) => {
       cancelDebounce();
+      if (isDesktopRef.current) {
+        const currentTab = getActiveNoteTab(noteTabsStateRef.current);
+        if (currentTab?.preview) {
+          applyNoteTabsAction({ type: 'promotePreview', id: currentTab.id });
+        }
+      }
       setDoc((prev) => (prev ? { ...prev, content: saved.content, version: saved.version } : prev));
       setDraft(saved.content);
       draftRef.current = saved.content;
@@ -2090,7 +2714,7 @@ export function NotesVaultPage({
       setConflict(null);
       setSaveState('saved');
     },
-    [cancelDebounce],
+    [cancelDebounce, applyNoteTabsAction],
   );
 
   const handleCreateNoteFromLink = (rawTarget: string): void => {
@@ -2194,25 +2818,52 @@ export function NotesVaultPage({
           })),
         });
         const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]);
-        if (freshEntries && notePath) {
+        if (freshEntries) {
           const entryPaths = new Set(freshEntries.map((e) => e.path));
-          if (notePath === err.partialRename.fromPath && !entryPaths.has(notePath) && entryPaths.has(err.partialRename.toPath)) {
-            updateNavHistory((prev) =>
-              rewriteHistoryPaths(prev, err.partialRename!.fromPath, err.partialRename!.toPath, false),
-            );
-            activePathRef.current = err.partialRename.toPath;
-            onSelectNote(err.partialRename.toPath);
-          } else if (notePath.startsWith(`${err.partialRename.fromPath}/`)) {
-            const nextNote = `${err.partialRename.toPath}/${notePath.slice(err.partialRename.fromPath.length + 1)}`;
-            if (!entryPaths.has(notePath) && entryPaths.has(nextNote)) {
-              updateNavHistory((prev) =>
-                rewriteHistoryPaths(prev, err.partialRename!.fromPath, err.partialRename!.toPath, true),
-              );
-              activePathRef.current = nextNote;
-              onSelectNote(nextNote);
+          const pr = err.partialRename;
+          // Rewrite any open tabs and per-tab/phone trail entries whose files actually moved on disk.
+          if (pr.isDir) {
+            const prefix = `${pr.fromPath}/`;
+            const candidateOldPaths = new Set<string>();
+            for (const tab of noteTabsStateRef.current.tabs) {
+              if (tab.path.startsWith(prefix)) candidateOldPaths.add(tab.path);
+              for (const entry of tab.history.entries) {
+                if (entry.startsWith(prefix)) candidateOldPaths.add(entry);
+              }
             }
-          } else if (entryPaths.has(notePath)) {
-            await reloadActiveNoteInPlace(notePath, false).catch(() => undefined);
+            for (const entry of phoneNavHistoryRef.current.entries) {
+              if (entry.startsWith(prefix)) candidateOldPaths.add(entry);
+            }
+            for (const oldPath of candidateOldPaths) {
+              const candidate = `${pr.toPath}/${oldPath.slice(prefix.length)}`;
+              if (!entryPaths.has(oldPath) && entryPaths.has(candidate)) {
+                applyNoteTabsAction({ type: 'renamePath', fromPath: oldPath, toPath: candidate, isDir: false });
+                updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, oldPath, candidate, false));
+              }
+            }
+          } else if (!entryPaths.has(pr.fromPath) && entryPaths.has(pr.toPath)) {
+            applyNoteTabsAction({ type: 'renamePath', fromPath: pr.fromPath, toPath: pr.toPath, isDir: false });
+            updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, pr.fromPath, pr.toPath, false));
+          }
+          if (notePath) {
+            if (notePath === pr.fromPath && !entryPaths.has(notePath) && entryPaths.has(pr.toPath)) {
+              updatePhoneNavHistory((prev) =>
+                rewriteHistoryPaths(prev, pr.fromPath, pr.toPath, false),
+              );
+              activePathRef.current = pr.toPath;
+              navigateInternalPath(pr.toPath);
+            } else if (notePath.startsWith(`${pr.fromPath}/`)) {
+              const nextNote = `${pr.toPath}/${notePath.slice(pr.fromPath.length + 1)}`;
+              if (!entryPaths.has(notePath) && entryPaths.has(nextNote)) {
+                updatePhoneNavHistory((prev) =>
+                  rewriteHistoryPaths(prev, pr.fromPath, pr.toPath, true),
+                );
+                activePathRef.current = nextNote;
+                navigateInternalPath(nextNote);
+              }
+            } else if (entryPaths.has(notePath)) {
+              await reloadActiveNoteInPlace(notePath, false).catch(() => undefined);
+            }
           }
         }
         scheduleBacklinksRefresh();
@@ -2227,15 +2878,21 @@ export function NotesVaultPage({
       affectedCount: res.updatedNotePaths.length,
       linkCount: res.totalLinkUpdates,
     });
-    updateNavHistory((prev) => rewriteHistoryPaths(prev, res.fromPath, res.toPath, res.isDir));
+    applyNoteTabsAction({
+      type: 'renamePath',
+      fromPath: res.fromPath,
+      toPath: res.toPath,
+      isDir: res.isDir,
+    });
+    updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, res.fromPath, res.toPath, res.isDir));
     await Promise.all([loadTree(), loadLinkIndexData()]);
     if (notePath === res.fromPath) {
       activePathRef.current = res.toPath;
-      onSelectNote(res.toPath);
+      navigateInternalPath(res.toPath);
     } else if (notePath && notePath.startsWith(`${res.fromPath}/`)) {
       const nextNote = `${res.toPath}/${notePath.slice(res.fromPath.length + 1)}`;
       activePathRef.current = nextNote;
-      onSelectNote(nextNote);
+      navigateInternalPath(nextNote);
     } else if (notePath && res.updatedNotePaths.includes(notePath)) {
       await reloadActiveNoteInPlace(notePath, false);
     }
@@ -2254,6 +2911,41 @@ export function NotesVaultPage({
       assumeRestoredIfUnknown: boolean,
     ): Promise<void> => {
       const entryPaths = freshEntries ? new Set(freshEntries.map((e) => e.path)) : null;
+      // Follow restored paths for every open desktop note tab (not just the active one).
+      for (const tab of noteTabsStateRef.current.tabs) {
+        if (tab.path === target.toPath) {
+          const restored =
+            restoredSet !== null
+              ? restoredSet.has(target.fromPath)
+              : entryPaths !== null
+                ? !entryPaths.has(target.toPath) && entryPaths.has(target.fromPath)
+                : assumeRestoredIfUnknown;
+          if (restored) {
+            applyNoteTabsAction({
+              type: 'renamePath',
+              fromPath: target.toPath,
+              toPath: target.fromPath,
+              isDir: false,
+            });
+          }
+        } else if (tab.path.startsWith(`${target.toPath}/`)) {
+          const restoredPath = `${target.fromPath}/${tab.path.slice(target.toPath.length + 1)}`;
+          const restored =
+            restoredSet !== null
+              ? restoredSet.has(restoredPath)
+              : entryPaths !== null
+                ? !entryPaths.has(tab.path) && entryPaths.has(restoredPath)
+                : assumeRestoredIfUnknown;
+          if (restored) {
+            applyNoteTabsAction({
+              type: 'renamePath',
+              fromPath: tab.path,
+              toPath: restoredPath,
+              isDir: false,
+            });
+          }
+        }
+      }
       if (notePath === target.toPath) {
         const restored =
           restoredSet !== null
@@ -2262,9 +2954,9 @@ export function NotesVaultPage({
               ? !entryPaths.has(target.toPath) && entryPaths.has(target.fromPath)
               : assumeRestoredIfUnknown;
         if (restored) {
-          updateNavHistory((prev) => rewriteHistoryPaths(prev, target.toPath, target.fromPath, false));
+          updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, target.toPath, target.fromPath, false));
           activePathRef.current = target.fromPath;
-          onSelectNote(target.fromPath);
+          navigateInternalPath(target.fromPath);
         }
       } else if (notePath && notePath.startsWith(`${target.toPath}/`)) {
         const restoredPath = `${target.fromPath}/${notePath.slice(target.toPath.length + 1)}`;
@@ -2275,9 +2967,9 @@ export function NotesVaultPage({
               ? !entryPaths.has(notePath) && entryPaths.has(restoredPath)
               : assumeRestoredIfUnknown;
         if (restored) {
-          updateNavHistory((prev) => rewriteHistoryPaths(prev, notePath, restoredPath, false));
+          updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, notePath, restoredPath, false));
           activePathRef.current = restoredPath;
-          onSelectNote(restoredPath);
+          navigateInternalPath(restoredPath);
         }
       } else if (notePath) {
         const shouldReload =
@@ -2322,7 +3014,13 @@ export function NotesVaultPage({
         return;
       }
       setLastRenameUndo(null);
-      updateNavHistory((prev) =>
+      applyNoteTabsAction({
+        type: 'renamePath',
+        fromPath: target.toPath,
+        toPath: target.fromPath,
+        isDir: target.isDir,
+      });
+      updatePhoneNavHistory((prev) =>
         rewriteHistoryPaths(prev, target.toPath, target.fromPath, target.isDir),
       );
       const [freshEntries] = await Promise.all([loadTree(), loadLinkIndexData()]);
@@ -2385,7 +3083,8 @@ export function NotesVaultPage({
       setTreeError(err instanceof ApiError ? err.message : 'Could not delete item.');
       throw err;
     }
-    updateNavHistory((prev) => removeHistoryPaths(prev, targetPath, isDir));
+    const next = applyNoteTabsAction({ type: 'deletePath', path: targetPath, isDir });
+    updatePhoneNavHistory((prev) => removeHistoryPaths(prev, targetPath, isDir));
     await loadTree();
     emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
     if (notePath === targetPath || (notePath && notePath.startsWith(`${targetPath}/`))) {
@@ -2394,7 +3093,8 @@ export function NotesVaultPage({
       savedContentRef.current = '';
       draftRef.current = '';
       setConflict(null);
-      onSelectNote(undefined);
+      const nextActive = isDesktopRef.current ? getActiveNoteTab(next) : null;
+      navigateInternalPath(nextActive?.path ?? null);
     }
   };
 
@@ -2437,9 +3137,7 @@ export function NotesVaultPage({
     await loadTree();
     setTrashOpen(false);
     if (res.relPath) {
-      await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
-        onSelectNote(res.relPath);
-      });
+      await openNoteDirect(res.relPath, { mode: 'permanent' });
     }
   };
 
@@ -2447,12 +3145,32 @@ export function NotesVaultPage({
     try {
       const uploaded = await api.uploadDocWorkspaceFile(vaultId, file, { dir });
       await loadTree();
-      await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
-        onSelectNote(uploaded.path);
-      });
+      await openNoteDirect(uploaded.path, { mode: 'permanent' });
     } catch (err) {
       onApiError(err);
       setTreeError(err instanceof ApiError ? err.message : 'Could not upload file.');
+    }
+  };
+
+  const handleArticleMouseDown = (e: React.MouseEvent<HTMLElement>): void => {
+    if (e.button !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-note-path]')) {
+      // Prevent browser autoscroll when middle-clicking an internal note link.
+      e.preventDefault();
+    }
+  };
+
+  const handleArticleAuxClick = (e: React.MouseEvent<HTMLElement>): void => {
+    if (e.button !== 1) return;
+    const target = e.target as HTMLElement | null;
+    const noteLink = target?.closest<HTMLElement>('[data-note-path]');
+    if (!noteLink) return;
+    e.preventDefault();
+    const targetPath = noteLink.getAttribute('data-note-path');
+    const heading = noteLink.getAttribute('data-note-heading');
+    if (targetPath) {
+      void handleLinkNavigation(targetPath, heading, { newTab: true });
     }
   };
 
@@ -2466,7 +3184,11 @@ export function NotesVaultPage({
       e.preventDefault();
       const targetPath = noteLink.getAttribute('data-note-path');
       const heading = noteLink.getAttribute('data-note-heading');
-      if (targetPath) void handleNavigateFile(targetPath, heading);
+      if (targetPath) {
+        void handleLinkNavigation(targetPath, heading, {
+          newTab: e.metaKey || e.ctrlKey,
+        });
+      }
       return;
     }
 
@@ -2553,7 +3275,8 @@ export function NotesVaultPage({
       activePathRef.current = toPath;
       skipNextLoadPathRef.current = toPath;
       if (prevPath) {
-        updateNavHistory((prev) => rewriteHistoryPaths(prev, prevPath, toPath, false));
+        applyNoteTabsAction({ type: 'renamePath', fromPath: prevPath, toPath, isDir: false });
+        updatePhoneNavHistory((prev) => rewriteHistoryPaths(prev, prevPath, toPath, false));
       }
       savedContentRef.current = draftRef.current;
       versionRef.current = res.version;
@@ -2573,7 +3296,7 @@ export function NotesVaultPage({
       setConflict(null);
       setCompareOpen(false);
       setSaveState('saved');
-      onSelectNote(toPath);
+      navigateInternalPath(toPath);
       scheduleTreeRefresh();
     } catch (err) {
       onApiError(err);
@@ -2657,7 +3380,7 @@ export function NotesVaultPage({
 
   const handleOpenNoteFromChat = useCallback(
     (targetPath: string) => {
-      void handleNavigateFile(targetPath);
+      void openNoteDirect(targetPath, { mode: 'permanent' });
       if (!isDesktop) {
         setChatPanelOpen(false);
       }
@@ -3075,10 +3798,10 @@ export function NotesVaultPage({
     () => (notePath ? defaultNoteViewRegistry.matchVirtualView(notePath) : null),
     [notePath],
   );
-  const canNavigateBack = canGoBack(navHistory);
-  const canNavigateForward = canGoForward(navHistory);
-  const backTargetPath = peekBackPath(navHistory);
-  const forwardTargetPath = peekForwardPath(navHistory);
+  const canNavigateBack = canGoBack(activeTrail);
+  const canNavigateForward = canGoForward(activeTrail);
+  const backTargetPath = peekBackPath(activeTrail);
+  const forwardTargetPath = peekForwardPath(activeTrail);
   const backTargetLabel = backTargetPath
     ? formatNoteNavLabel(backTargetPath, resolveVirtualNavLabel)
     : null;
@@ -3086,7 +3809,7 @@ export function NotesVaultPage({
     ? formatNoteNavLabel(forwardTargetPath, resolveVirtualNavLabel)
     : null;
   const navBreadcrumbs = useMemo(() => {
-    const items = buildNoteBreadcrumbs(navHistory, {
+    const items = buildNoteBreadcrumbs(activeTrail, {
       maxVisible: isDesktop ? 5 : 4,
       resolveVirtualLabel: resolveVirtualNavLabel,
     });
@@ -3102,7 +3825,52 @@ export function NotesVaultPage({
       ];
     }
     return items;
-  }, [navHistory, isDesktop, notePath]);
+  }, [activeTrail, isDesktop, notePath]);
+
+  const noteTabsForBar = useMemo<Tab[]>(() => {
+    if (!isDesktop) return [];
+    const baseLabelCounts = new Map<string, number>();
+    for (const tab of noteTabsState.tabs) {
+      const label = formatNoteNavLabel(tab.path, resolveVirtualNavLabel);
+      baseLabelCounts.set(label, (baseLabelCounts.get(label) ?? 0) + 1);
+    }
+    return noteTabsState.tabs.map((tab) => {
+      const isVirtual = Boolean(defaultNoteViewRegistry.matchVirtualView(tab.path));
+      const baseLabel = formatNoteNavLabel(tab.path, resolveVirtualNavLabel);
+      let title = baseLabel;
+      if (!isVirtual && (baseLabelCounts.get(baseLabel) ?? 0) > 1) {
+        const parts = tab.path.split('/');
+        if (parts.length > 1) {
+          title = `${parts[parts.length - 2]}/${baseLabel}`;
+        }
+      }
+      return {
+        id: tab.id,
+        title,
+        status: null,
+        preview: Boolean(tab.preview),
+        pinned: Boolean(tab.pinned),
+        icon: isVirtual ? (
+          <Icon name="calendar" size={14} className="tab-note-icon" />
+        ) : (
+          <VaultIcon
+            icon={iconsData?.icons[tab.path]}
+            svgs={iconsData?.svgs}
+            fallback={isImagePath(tab.path) ? 'attach' : 'file'}
+            size={14}
+            className="tab-note-icon"
+          />
+        ),
+      };
+    });
+  }, [isDesktop, noteTabsState.tabs, iconsData]);
+
+  const statusBarAlertTone =
+    syncStatus?.state === 'conflict' || syncStatus?.state === 'error'
+      ? 'danger'
+      : watcherStatus?.state === 'degraded'
+        ? 'warning'
+        : 'normal';
   const showDesktopDockedBacklinks =
     isDesktop && Boolean(notePath) && !matchedVirtualView && !loadingNote && backlinksOpen;
   const rightDockOpen = showDesktopDockedOutline || showDesktopDockedBacklinks;
@@ -3194,134 +3962,38 @@ export function NotesVaultPage({
 
         <span className="spacer" />
 
-        {vault?.isGitRepo && syncBadge && (isDesktop || !notePath) && (
-          <div className="notes-sync-anchor">
-            <button
-              type="button"
-              className={`notes-sync-pill tone-${syncBadge.tone}`}
-              onClick={() => setSyncPopoverOpen((v) => !v)}
-              aria-expanded={syncPopoverOpen}
-              title={syncBadge.title}
-            >
-              <Icon name="rotate" size={13} className={syncStatus?.state === 'syncing' || syncingNow ? 'spin' : undefined} />
-              <span>{syncBadge.label}</span>
-              {syncBadge.aheadBehind && (
-                <span className="notes-sync-ab">{syncBadge.aheadBehind}</span>
-              )}
-            </button>
-            {syncPopoverOpen && syncStatus && (
-              <>
-                <div
-                  className="menu-backdrop"
-                  onClick={() => setSyncPopoverOpen(false)}
-                  role="presentation"
-                />
-                <div className="notes-sync-popover" role="dialog" aria-label="Git sync status">
-                  <div className="notes-sync-popover-head">
-                    <strong>Git sync</strong>
-                    <span className={`notes-sync-badge tone-${syncBadge.tone}`}>
-                      {syncBadge.label}
-                    </span>
-                  </div>
-                  <dl className="notes-sync-meta">
-                    <div>
-                      <dt>Last sync</dt>
-                      <dd>{formatRelativeSyncTime(syncStatus.lastSyncAt)}</dd>
-                    </div>
-                    <div>
-                      <dt>Ahead / behind</dt>
-                      <dd>{formatAheadBehind(syncStatus.ahead, syncStatus.behind) ?? 'In sync'}</dd>
-                    </div>
-                    {syncStatus.upstreamRef && (
-                      <div>
-                        <dt>Upstream</dt>
-                        <dd>
-                          <code>{syncStatus.upstreamRef}</code>
-                        </dd>
-                      </div>
-                    )}
-                    {syncStatus.dirtyCount > 0 && (
-                      <div>
-                        <dt>Local changes</dt>
-                        <dd>{syncStatus.dirtyCount} uncommitted</dd>
-                      </div>
-                    )}
-                  </dl>
-
-                  {syncStatus.lastError && (
-                    <div className="notes-sync-error-box" role="alert">
-                      {syncStatus.lastError}
-                    </div>
-                  )}
-
-                  <div className="notes-sync-popover-controls">
-                    <button
-                      type="button"
-                      className="notes-btn small primary"
-                      disabled={syncingNow || syncStatus.state === 'syncing'}
-                      onClick={() => void handleSyncNow()}
-                    >
-                      <Icon name="rotate" size={14} />
-                      <span>{syncingNow || syncStatus.state === 'syncing' ? 'Syncing…' : 'Sync now'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="notes-btn small"
-                      onClick={() => void handleTogglePauseSync()}
-                    >
-                      <Icon name={syncStatus.paused ? 'play' : 'stop'} size={13} />
-                      <span>{syncStatus.paused ? 'Resume sync' : 'Pause sync'}</span>
-                    </button>
-                    {syncStatus.state === 'conflict' && (
-                      <button
-                        type="button"
-                        className="notes-btn small danger"
-                        onClick={() => {
-                          setSyncPopoverOpen(false);
-                          setConflictDialogOpen(true);
-                        }}
-                      >
-                        Resolve conflicts…
-                      </button>
-                    )}
-                  </div>
-
-                  <label className="notes-sync-interval-field">
-                    <span>Auto-sync interval</span>
-                    <select
-                      value={syncStatus.intervalSeconds}
-                      onChange={(e) => void handleIntervalChange(Number(e.target.value))}
-                    >
-                      {SYNC_INTERVAL_OPTIONS.map((opt) => (
-                        <option key={opt.seconds} value={opt.seconds}>
-                          {opt.label}
-                        </option>
-                      ))}
-                      {!SYNC_INTERVAL_OPTIONS.some((o) => o.seconds === syncStatus.intervalSeconds) && (
-                        <option value={syncStatus.intervalSeconds}>
-                          Every {syncStatus.intervalSeconds}s
-                        </option>
-                      )}
-                    </select>
-                  </label>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-        {watcherStatus?.state === 'degraded' && (
-          <button
-            type="button"
-            className="notes-watcher-pill degraded"
-            onClick={() => void handleRescanVault()}
-            disabled={rescanning}
-            title={watcherStatus.message ?? 'File watcher degraded; click to rescan and retry.'}
-          >
-            <Icon name="info" size={13} />
-            <span>{rescanning ? 'Scanning…' : 'Polling'}</span>
-          </button>
-        )}
+        {isDesktop && notePath && !matchedVirtualView &&
+          (() => {
+            const activeEntry = entries.find((e) => !e.isDir && e.path === notePath) ?? null;
+            const isStarred = Boolean(activeEntry?.starred);
+            const isPinned = Boolean(activeEntry?.pinned);
+            return (
+              <div className="notes-topbar-note-marks" role="group" aria-label="Note actions">
+                <button
+                  type="button"
+                  className={`notes-nav-btn notes-nav-btn--star${isStarred ? ' starred' : ''}`}
+                  onClick={() => void handleToggleNoteStar(notePath, !isStarred)}
+                  aria-label={isStarred ? 'Unstar note' : 'Star note'}
+                  aria-pressed={isStarred}
+                  title={isStarred ? 'Starred — click to unstar' : 'Star note'}
+                  data-note-action="star"
+                >
+                  <Icon name="star" size={14} />
+                </button>
+                <button
+                  type="button"
+                  className={`notes-nav-btn notes-nav-btn--pin${isPinned ? ' pinned' : ''}`}
+                  onClick={() => void handleToggleNotePin(notePath, !isPinned)}
+                  aria-label={isPinned ? 'Unpin note' : 'Pin note'}
+                  aria-pressed={isPinned}
+                  title={isPinned ? 'Pinned — click to unpin' : 'Pin note'}
+                  data-note-action="pin"
+                >
+                  <Icon name="pin" size={14} />
+                </button>
+              </div>
+            );
+          })()}
 
         {doc && (
           <>
@@ -3492,71 +4164,6 @@ export function NotesVaultPage({
         )}
       </header>
 
-      {watcherStatus?.state === 'degraded' && (
-        <div className="notes-watcher-banner" role="status">
-          <div className="notes-watcher-banner-text">
-            <strong>Live file watcher degraded</strong>
-            <span>
-              {watcherStatus.message ??
-                `Falling back to periodic rescans every ${Math.round(watcherStatus.rescanIntervalMs / 1000)}s.`}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="notes-btn small"
-            onClick={() => void handleRescanVault()}
-            disabled={rescanning}
-          >
-            <Icon name="rotate" size={14} />
-            <span>{rescanning ? 'Scanning…' : 'Scan & retry'}</span>
-          </button>
-        </div>
-      )}
-
-      {syncStatus?.state === 'conflict' && (
-        <div className="notes-sync-banner conflict" role="alert">
-          <div className="notes-sync-banner-text">
-            <strong>
-              Git sync paused — conflict in {syncStatus.conflict?.files.length ?? 0}{' '}
-              {(syncStatus.conflict?.files.length ?? 0) === 1 ? 'file' : 'files'}
-            </strong>
-            <span>
-              Rebase was aborted safely so neither edit was lost. Review both sides or ask an agent
-              to reconcile them.
-            </span>
-          </div>
-          <div className="notes-sync-banner-actions">
-            <button
-              type="button"
-              className="notes-btn small primary"
-              onClick={() => setConflictDialogOpen(true)}
-            >
-              Resolve conflicts…
-            </button>
-          </div>
-        </div>
-      )}
-
-      {syncStatus?.state === 'error' && syncStatus.lastError && (
-        <div className="notes-sync-banner error" role="alert">
-          <div className="notes-sync-banner-text">
-            <strong>Git sync failed</strong>
-            <span className="notes-sync-error-inline">{syncStatus.lastError}</span>
-          </div>
-          <div className="notes-sync-banner-actions">
-            <button
-              type="button"
-              className="notes-btn small"
-              disabled={syncingNow}
-              onClick={() => void handleSyncNow()}
-            >
-              <Icon name="rotate" size={14} />
-              <span>{syncingNow ? 'Syncing…' : 'Retry sync'}</span>
-            </button>
-          </div>
-        </div>
-      )}
-
       {syncActionError && (
         <div className="notes-sync-banner error" role="alert">
           <div className="notes-sync-banner-text">
@@ -3712,7 +4319,7 @@ export function NotesVaultPage({
                   iconsData={iconsData}
                   selectedPath={notePath ?? null}
                   phone
-                  onSelectDashboard={(p) => void handleNavigateFile(p)}
+                  onSelectDashboard={(p) => void openNoteDirect(p, { mode: 'permanent' })}
                   onVaultConfigUpdated={setVaultConfig}
                   onRefreshIcons={refreshIcons}
                   onApiError={onApiError}
@@ -3722,7 +4329,7 @@ export function NotesVaultPage({
                   type="button"
                   className={`vault-virtual-entry phone${notePath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
                   data-virtual-entry="calendar"
-                  onClick={() => void handleNavigateFile(CALENDAR_VIRTUAL_PATH)}
+                  onClick={() => void openNoteDirect(CALENDAR_VIRTUAL_PATH, { mode: 'permanent' })}
                 >
                   <Icon name="calendar" size={15} className="vault-virtual-entry-icon" />
                   <span>Calendar</span>
@@ -3752,7 +4359,8 @@ export function NotesVaultPage({
                     truncationReason={treeTruncationReason}
                     maxEntries={treeMaxEntries}
                     onToggleTrash={() => setTrashOpen((v) => !v)}
-                    onSelectFile={(p) => void handleNavigateFile(p)}
+                    onSelectFile={(p) => void openNoteDirect(p, { mode: 'preview' })}
+                    onOpenFilePermanent={(p) => void openNoteDirect(p, { mode: 'permanent' })}
                     onCreateNote={(p) => handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`)}
                     onCreateBoard={handleCreateBoard}
                     onCreateDrawing={handleCreateDrawing}
@@ -3778,118 +4386,29 @@ export function NotesVaultPage({
 
         {showContentPane && (
           <section className="notes-content-pane">
-            {notePath && (
-              <div className="notes-nav-bar" data-testid="notes-nav-bar">
-                <div className="notes-nav-controls" role="group" aria-label="Note history">
-                  <button
-                    type="button"
-                    className="notes-nav-btn"
-                    disabled={!canNavigateBack}
-                    onClick={() => void handleHistoryStep(-1)}
-                    aria-label={backTargetLabel ? `Back to ${backTargetLabel}` : 'Back'}
-                    title={backTargetLabel ? `Back to ${backTargetLabel}` : 'No previous note'}
-                    data-note-nav="back"
-                  >
-                    <Icon name="arrow-left" size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    className="notes-nav-btn"
-                    disabled={!canNavigateForward}
-                    onClick={() => void handleHistoryStep(1)}
-                    aria-label={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'Forward'}
-                    title={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'No next note'}
-                    data-note-nav="forward"
-                  >
-                    <Icon name="arrow-right" size={15} />
-                  </button>
-                </div>
-
-                <nav
-                  ref={breadcrumbsNavRef}
-                  className="notes-breadcrumbs"
-                  aria-label="Note navigation history"
-                >
-                  <ol className="notes-breadcrumbs-list">
-                    {navBreadcrumbs.map((item, idx) => (
-                      <li
-                        key={item.kind === 'ellipsis' ? 'ellipsis' : `${item.index}:${item.path}`}
-                        className="notes-breadcrumb-item"
-                      >
-                        {idx > 0 && (
-                          <Icon name="chevron-right" size={12} className="notes-breadcrumb-sep" />
-                        )}
-                        {item.kind === 'ellipsis' ? (
-                          <span
-                            className="notes-breadcrumb-ellipsis"
-                            title={`${item.hiddenCount} earlier ${item.hiddenCount === 1 ? 'note' : 'notes'}: ${item.hiddenPaths.map((p) => formatNoteNavLabel(p, resolveVirtualNavLabel)).join(' › ')}`}
-                            aria-label={`${item.hiddenCount} earlier notes`}
-                          >
-                            …
-                          </span>
-                        ) : item.current ? (
-                          <span
-                            className="notes-breadcrumb-current"
-                            aria-current="page"
-                            title={matchedVirtualView ? matchedVirtualView.label : item.path}
-                          >
-                            {item.label}
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="notes-breadcrumb-link"
-                            onClick={() => void handleHistoryJump(item.index)}
-                            title={resolveVirtualNavLabel(item.path) ?? item.path}
-                            data-note-crumb-path={item.path}
-                          >
-                            {item.label}
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ol>
-                </nav>
-
-                {isDesktop && !matchedVirtualView && (
-                  <span className="notes-nav-path" title={notePath}>
-                    {notePath}
-                  </span>
-                )}
-
-                {!matchedVirtualView &&
-                  (() => {
-                    const activeEntry = entries.find((e) => !e.isDir && e.path === notePath) ?? null;
-                    const isStarred = Boolean(activeEntry?.starred);
-                    const isPinned = Boolean(activeEntry?.pinned);
-                    return (
-                      <div className="notes-nav-actions" role="group" aria-label="Note actions">
-                        <button
-                          type="button"
-                          className={`notes-nav-btn notes-nav-btn--star${isStarred ? ' starred' : ''}`}
-                          onClick={() => void handleToggleNoteStar(notePath, !isStarred)}
-                          aria-label={isStarred ? 'Unstar note' : 'Star note'}
-                          aria-pressed={isStarred}
-                          title={isStarred ? 'Starred — click to unstar' : 'Star note'}
-                          data-note-action="star"
-                        >
-                          <Icon name="star" size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className={`notes-nav-btn notes-nav-btn--pin${isPinned ? ' pinned' : ''}`}
-                          onClick={() => void handleToggleNotePin(notePath, !isPinned)}
-                          aria-label={isPinned ? 'Unpin note' : 'Pin note'}
-                          aria-pressed={isPinned}
-                          title={isPinned ? 'Pinned — click to unpin' : 'Pin note'}
-                          data-note-action="pin"
-                        >
-                          <Icon name="pin" size={14} />
-                        </button>
-                      </div>
-                    );
-                  })()}
-              </div>
+            {isDesktop && noteTabsForBar.length > 0 && (
+              <TabBar
+                tabs={noteTabsForBar}
+                activeId={noteTabsState.activeTabId}
+                className="tab-bar--nested"
+                ariaLabel="Open notes"
+                testId="notes-tab-bar"
+                scrollOverflow
+                closeOnMiddleClick
+                onSelect={(id) => void handleSelectNoteTab(id)}
+                onDoubleClickTab={handleDoubleClickNoteTab}
+                onClose={(id) => void handleCloseNoteTab(id)}
+                onReorder={handleReorderNoteTabs}
+                onTogglePin={handleTogglePinNoteTab}
+                onCloseAll={handleCloseAllNoteTabs}
+                onCloseOthers={handleCloseOtherNoteTabs}
+                onCloseToRight={handleCloseNoteTabsToRight}
+                onRevealInTree={handleRevealNoteTabInTree}
+                canRevealTab={(id) => {
+                  const target = noteTabsState.tabs.find((t) => t.id === id);
+                  return Boolean(target && !defaultNoteViewRegistry.matchVirtualView(target.path));
+                }}
+              />
             )}
             <VaultConfigStatusBanner vaultConfig={vaultConfig} />
             {conflict && conflict.kind === 'modified' && (
@@ -3973,8 +4492,24 @@ export function NotesVaultPage({
                     className="notes-btn small"
                     onClick={() => {
                       savedContentRef.current = '';
+                      conflictRef.current = false;
                       setConflict(null);
-                      onSelectNote(undefined);
+                      if (isDesktopRef.current && noteTabsStateRef.current.activeTabId) {
+                        const next = applyNoteTabsAction({
+                          type: 'close',
+                          id: noteTabsStateRef.current.activeTabId,
+                        });
+                        const nextActive = getActiveNoteTab(next);
+                        if (nextActive) {
+                          navigateInternalPath(nextActive.path);
+                        } else {
+                          clearActiveFileState();
+                          navigateInternalPath(null);
+                        }
+                      } else {
+                        clearActiveFileState();
+                        navigateInternalPath(null);
+                      }
                     }}
                   >
                     Discard
@@ -4015,11 +4550,18 @@ export function NotesVaultPage({
                     type="button"
                     className="notes-btn small"
                     onClick={() => {
-                      updateNavHistory((prev) =>
+                      applyNoteTabsAction({
+                        type: 'renamePath',
+                        fromPath: conflict.fromPath,
+                        toPath: conflict.toPath,
+                        isDir: false,
+                      });
+                      updatePhoneNavHistory((prev) =>
                         rewriteHistoryPaths(prev, conflict.fromPath, conflict.toPath, false),
                       );
+                      conflictRef.current = false;
                       setConflict(null);
-                      onSelectNote(conflict.toPath);
+                      navigateInternalPath(conflict.toPath);
                     }}
                   >
                     Reload new path
@@ -4074,7 +4616,7 @@ export function NotesVaultPage({
                   vaultConfig,
                   refreshNonce: virtualRefreshNonce,
                   onVaultConfigUpdated: setVaultConfig,
-                  onNavigateNote: (target, heading) => void handleNavigateFile(target, heading),
+                  onNavigateNote: (target, heading) => void handleLinkNavigation(target, heading),
                   onRefreshTree: async () => {
                     await loadTree();
                     emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
@@ -4128,7 +4670,7 @@ export function NotesVaultPage({
                         onReloadNote: async () => {
                           await reloadActiveNoteInPlace(doc.path, true);
                         },
-                        onNavigateNote: (target, heading) => void handleNavigateFile(target, heading),
+                        onNavigateNote: (target, heading) => void handleLinkNavigation(target, heading),
                       }}
                       fallbackMarkdownHtml={renderedHtml}
                       onShowMarkdown={() => setCustomViewBypass(true)}
@@ -4179,9 +4721,11 @@ export function NotesVaultPage({
                         entries={entries}
                         articleRef={articleRef}
                         onArticleClick={handleArticleClick}
+                        onArticleAuxClick={handleArticleAuxClick}
+                        onArticleMouseDown={handleArticleMouseDown}
                         onMouseUp={captureArticleSelection}
                         onKeyUp={captureArticleSelection}
-                        onNavigateNote={(target, heading) => void handleNavigateFile(target, heading)}
+                        onNavigateNote={(target, heading) => void handleLinkNavigation(target, heading)}
                       />
                     </>
                   )}
@@ -4207,8 +4751,11 @@ export function NotesVaultPage({
                         setNoteSelection(sel);
                         if (sel) setSelectionChipDismissed(false);
                       }}
-                      onNavigateNote={(target, heading) =>
-                        void handleNavigateFile(target, heading, { preserveMode: true })
+                      onNavigateNote={(target, heading, opts) =>
+                        void handleLinkNavigation(target, heading, {
+                          preserveMode: true,
+                          ...(opts?.newTab ? { newTab: true } : {}),
+                        })
                       }
                       onCreateNote={handleCreateNoteFromLink}
                       onSelectTag={(tag) => void handleSelectTag(tag)}
@@ -4230,6 +4777,9 @@ export function NotesVaultPage({
                       onToggleOutline={toggleOutline}
                       onNavigateBack={() => void handleHistoryStep(-1)}
                       onNavigateForward={() => void handleHistoryStep(1)}
+                      onCloseNoteTab={handleCloseActiveNoteTab}
+                      onPrevNoteTab={() => handleCycleNoteTab(-1)}
+                      onNextNoteTab={() => handleCycleNoteTab(1)}
                       onScrollTopLineChange={handleCmScrollTopLineChange}
                     />
                   </Suspense>
@@ -4298,7 +4848,7 @@ export function NotesVaultPage({
                 open={backlinksOpen}
                 iconsData={iconsData}
                 onToggleOpen={() => setBacklinksOpen((v) => !v)}
-                onOpenNote={(target) => void handleNavigateFile(target)}
+                onOpenNote={(target) => void openNoteDirect(target, { mode: 'permanent' })}
               />
             )}
           </section>
@@ -4342,12 +4892,328 @@ export function NotesVaultPage({
                 inTabbedDock={inTabbedDock}
                 iconsData={iconsData}
                 onToggleOpen={() => setBacklinksOpen(false)}
-                onOpenNote={(target) => void handleNavigateFile(target)}
+                onOpenNote={(target) => void openNoteDirect(target, { mode: 'permanent' })}
               />
             )}
           />
         )}
       </div>
+
+      {(notePath || watcherStatus || (vault?.isGitRepo && syncBadge)) && (
+        <footer
+          className={[
+            'notes-status-bar',
+            statusBarAlertTone === 'danger' ? 'notes-status-bar--danger' : '',
+            statusBarAlertTone === 'warning' ? 'notes-status-bar--warning' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
+          data-testid="notes-status-bar"
+          aria-label="Note status bar"
+        >
+          <div className="notes-status-bar-left">
+            {notePath && (
+              <>
+                <div className="notes-nav-controls" role="group" aria-label="Note history">
+                  <button
+                    type="button"
+                    className="notes-nav-btn"
+                    disabled={!canNavigateBack}
+                    onClick={() => void handleHistoryStep(-1)}
+                    aria-label={backTargetLabel ? `Back to ${backTargetLabel}` : 'Back'}
+                    title={backTargetLabel ? `Back to ${backTargetLabel}` : 'No previous note'}
+                    data-note-nav="back"
+                  >
+                    <Icon name="arrow-left" size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="notes-nav-btn"
+                    disabled={!canNavigateForward}
+                    onClick={() => void handleHistoryStep(1)}
+                    aria-label={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'Forward'}
+                    title={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'No next note'}
+                    data-note-nav="forward"
+                  >
+                    <Icon name="arrow-right" size={14} />
+                  </button>
+                </div>
+
+                <nav
+                  ref={breadcrumbsNavRef}
+                  className="notes-breadcrumbs"
+                  aria-label="Note navigation trail"
+                >
+                  <ol className="notes-breadcrumbs-list">
+                    {navBreadcrumbs.map((item, idx) => (
+                      <li
+                        key={item.kind === 'ellipsis' ? 'ellipsis' : `${item.index}:${item.path}`}
+                        className="notes-breadcrumb-item"
+                      >
+                        {idx > 0 && (
+                          <Icon name="chevron-right" size={12} className="notes-breadcrumb-sep" />
+                        )}
+                        {item.kind === 'ellipsis' ? (
+                          <span
+                            className="notes-breadcrumb-ellipsis"
+                            title={`${item.hiddenCount} earlier ${item.hiddenCount === 1 ? 'note' : 'notes'}: ${item.hiddenPaths.map((p) => formatNoteNavLabel(p, resolveVirtualNavLabel)).join(' › ')}`}
+                            aria-label={`${item.hiddenCount} earlier notes`}
+                          >
+                            …
+                          </span>
+                        ) : item.current ? (
+                          <span
+                            className="notes-breadcrumb-current"
+                            aria-current="page"
+                            title={matchedVirtualView ? matchedVirtualView.label : item.path}
+                          >
+                            {item.label}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="notes-breadcrumb-link"
+                            onClick={() => void handleHistoryJump(item.index)}
+                            title={resolveVirtualNavLabel(item.path) ?? item.path}
+                            data-note-crumb-path={item.path}
+                          >
+                            {item.label}
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                </nav>
+              </>
+            )}
+          </div>
+
+          <div className="notes-status-bar-right">
+            {watcherStatus &&
+              (watcherStatus.state === 'degraded' ? (
+                <button
+                  type="button"
+                  className="notes-status-item notes-status-watcher is-warning"
+                  data-testid="notes-status-watcher"
+                  onClick={() => void handleRescanVault()}
+                  disabled={rescanning}
+                  role="status"
+                  title={
+                    watcherStatus.message ??
+                    `Live file watcher degraded — polling every ${Math.round(watcherStatus.rescanIntervalMs / 1000)}s. Click to scan and retry.`
+                  }
+                >
+                  <Icon name="info" size={13} />
+                  <span>
+                    {rescanning ? 'Scanning…' : isDesktop ? 'Watcher degraded · Scan & retry' : 'Polling · Retry'}
+                  </span>
+                </button>
+              ) : watcherStatus.state === 'watching' ? (
+                <button
+                  type="button"
+                  className="notes-status-item notes-status-watcher is-ok"
+                  data-testid="notes-status-watcher"
+                  onClick={() => void handleRescanVault()}
+                  disabled={rescanning}
+                  title="Live file watcher active — click to rescan vault"
+                >
+                  <span className="notes-status-dot is-ok" aria-hidden="true" />
+                  <span>{rescanning ? 'Scanning…' : 'Live watch'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="notes-status-item notes-status-watcher"
+                  data-testid="notes-status-watcher"
+                  onClick={() => void handleRescanVault()}
+                  disabled={rescanning}
+                  title="File watcher stopped — click to rescan vault"
+                >
+                  <Icon name="info" size={13} />
+                  <span>{rescanning ? 'Scanning…' : 'Watcher stopped'}</span>
+                </button>
+              ))}
+
+            {vault?.isGitRepo && syncBadge && (
+              <div className="notes-sync-anchor notes-sync-anchor--up">
+                {syncStatus?.state === 'conflict' ? (
+                  <div className="notes-status-sync-group">
+                    <button
+                      type="button"
+                      className="notes-status-item notes-status-sync tone-danger is-prominent"
+                      data-testid="notes-status-sync"
+                      role="alert"
+                      onClick={() => setConflictDialogOpen(true)}
+                      title={`Git sync paused — conflict in ${syncStatus.conflict?.files.length ?? 0} ${(syncStatus.conflict?.files.length ?? 0) === 1 ? 'file' : 'files'}. Click to resolve.`}
+                    >
+                      <Icon name="info" size={13} />
+                      <span>
+                        Sync conflict ({syncStatus.conflict?.files.length ?? 0}) · Resolve…
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-status-item notes-status-sync-caret tone-danger"
+                      onClick={() => setSyncPopoverOpen((v) => !v)}
+                      aria-expanded={syncPopoverOpen}
+                      aria-label="Git sync details"
+                      title="Git sync details"
+                    >
+                      <Icon name="chevron-down" size={12} />
+                    </button>
+                  </div>
+                ) : syncStatus?.state === 'error' ? (
+                  <div className="notes-status-sync-group">
+                    <button
+                      type="button"
+                      className="notes-status-item notes-status-sync tone-danger is-prominent"
+                      data-testid="notes-status-sync"
+                      role="alert"
+                      onClick={() => setSyncPopoverOpen((v) => !v)}
+                      aria-expanded={syncPopoverOpen}
+                      title={syncStatus.lastError ?? syncBadge.title}
+                    >
+                      <Icon name="rotate" size={13} className={syncingNow ? 'spin' : undefined} />
+                      <span>{syncingNow ? 'Syncing…' : 'Sync failed'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-status-item notes-status-sync-retry tone-danger"
+                      disabled={syncingNow}
+                      onClick={() => void handleSyncNow()}
+                      title="Retry Git sync"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className={`notes-status-item notes-status-sync tone-${syncBadge.tone}`}
+                    data-testid="notes-status-sync"
+                    onClick={() => setSyncPopoverOpen((v) => !v)}
+                    aria-expanded={syncPopoverOpen}
+                    title={syncBadge.title}
+                  >
+                    <Icon
+                      name="rotate"
+                      size={13}
+                      className={syncStatus?.state === 'syncing' || syncingNow ? 'spin' : undefined}
+                    />
+                    <span>{syncBadge.label}</span>
+                    {syncBadge.aheadBehind && (
+                      <span className="notes-sync-ab">{syncBadge.aheadBehind}</span>
+                    )}
+                  </button>
+                )}
+
+                {syncPopoverOpen && syncStatus && (
+                  <>
+                    <div
+                      className="menu-backdrop"
+                      onClick={() => setSyncPopoverOpen(false)}
+                      role="presentation"
+                    />
+                    <div
+                      className="notes-sync-popover notes-sync-popover--up"
+                      role="dialog"
+                      aria-label="Git sync status"
+                    >
+                      <div className="notes-sync-popover-head">
+                        <strong>Git sync</strong>
+                        <span className={`notes-sync-badge tone-${syncBadge.tone}`}>
+                          {syncBadge.label}
+                        </span>
+                      </div>
+                      <dl className="notes-sync-meta">
+                        <div>
+                          <dt>Last sync</dt>
+                          <dd>{formatRelativeSyncTime(syncStatus.lastSyncAt)}</dd>
+                        </div>
+                        <div>
+                          <dt>Ahead / behind</dt>
+                          <dd>{formatAheadBehind(syncStatus.ahead, syncStatus.behind) ?? 'In sync'}</dd>
+                        </div>
+                        {syncStatus.upstreamRef && (
+                          <div>
+                            <dt>Upstream</dt>
+                            <dd>
+                              <code>{syncStatus.upstreamRef}</code>
+                            </dd>
+                          </div>
+                        )}
+                        {syncStatus.dirtyCount > 0 && (
+                          <div>
+                            <dt>Local changes</dt>
+                            <dd>{syncStatus.dirtyCount} uncommitted</dd>
+                          </div>
+                        )}
+                      </dl>
+
+                      {syncStatus.lastError && (
+                        <div className="notes-sync-error-box" role="alert">
+                          {syncStatus.lastError}
+                        </div>
+                      )}
+
+                      <div className="notes-sync-popover-controls">
+                        <button
+                          type="button"
+                          className="notes-btn small primary"
+                          disabled={syncingNow || syncStatus.state === 'syncing'}
+                          onClick={() => void handleSyncNow()}
+                        >
+                          <Icon name="rotate" size={14} />
+                          <span>{syncingNow || syncStatus.state === 'syncing' ? 'Syncing…' : 'Sync now'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="notes-btn small"
+                          onClick={() => void handleTogglePauseSync()}
+                        >
+                          <Icon name={syncStatus.paused ? 'play' : 'stop'} size={13} />
+                          <span>{syncStatus.paused ? 'Resume sync' : 'Pause sync'}</span>
+                        </button>
+                        {syncStatus.state === 'conflict' && (
+                          <button
+                            type="button"
+                            className="notes-btn small danger"
+                            onClick={() => {
+                              setSyncPopoverOpen(false);
+                              setConflictDialogOpen(true);
+                            }}
+                          >
+                            Resolve conflicts…
+                          </button>
+                        )}
+                      </div>
+
+                      <label className="notes-sync-interval-field">
+                        <span>Auto-sync interval</span>
+                        <select
+                          value={syncStatus.intervalSeconds}
+                          onChange={(e) => void handleIntervalChange(Number(e.target.value))}
+                        >
+                          {SYNC_INTERVAL_OPTIONS.map((opt) => (
+                            <option key={opt.seconds} value={opt.seconds}>
+                              {opt.label}
+                            </option>
+                          ))}
+                          {!SYNC_INTERVAL_OPTIONS.some((o) => o.seconds === syncStatus.intervalSeconds) && (
+                            <option value={syncStatus.intervalSeconds}>
+                              Every {syncStatus.intervalSeconds}s
+                            </option>
+                          )}
+                        </select>
+                      </label>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </footer>
+      )}
 
       {showDesktopFloatingOutline && doc && (
         <NoteOutlinePanel
@@ -4468,7 +5334,7 @@ export function NotesVaultPage({
           obsidianConfig={vault.obsidianConfig}
           currentNotePath={notePath ?? null}
           iconsData={iconsData}
-          onSelectNote={(p) => void handleNavigateFile(p)}
+          onSelectNote={(p) => void openNoteDirect(p, { mode: 'permanent' })}
           onCreateNote={(relPath) => {
             const title = stripMarkdownExtension(relPath.split('/').pop() ?? 'Untitled');
             void handleCreateNote(relPath, `# ${title}\n\n`).catch((err) => {

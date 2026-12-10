@@ -88,7 +88,7 @@ export interface LivePreviewContext {
   aliasesByPath: ReadonlyMap<string, readonly string[]>;
   embeddedNotes: ReadonlyMap<string, string>;
   resolveDownloadUrl: (relPath: string, inline?: boolean) => string;
-  onNavigateNote: (path: string, heading?: string | null) => void;
+  onNavigateNote: (path: string, heading?: string | null, opts?: { newTab?: boolean }) => void;
   onCreateNote: (rawTarget: string) => void;
   onSelectTag: (tag: string) => void;
 }
@@ -124,6 +124,14 @@ function isSafeExternalHref(href: string): boolean {
     trimmed.startsWith('https://') ||
     trimmed.startsWith('mailto:')
   );
+}
+
+function isLinkActivationButton(e: MouseEvent): boolean {
+  return e.button === 0 || e.button === 1;
+}
+
+function linkOpenOpts(e: MouseEvent): { newTab?: boolean } | undefined {
+  return e.button === 1 || e.metaKey || e.ctrlKey ? { newTab: true } : undefined;
 }
 
 function parseEmbedWidth(alias: string | null): number | null {
@@ -526,12 +534,12 @@ class TableWidget extends WidgetType {
       if (!target) return;
 
       const noteLink = target.closest<HTMLElement>('[data-note-path]');
-      if (noteLink && !(e as MouseEvent).altKey) {
+      if (noteLink && !e.altKey && isLinkActivationButton(e)) {
         e.preventDefault();
         e.stopPropagation();
         const p = noteLink.getAttribute('data-note-path');
         const heading = noteLink.getAttribute('data-note-heading');
-        if (p) this.ctx.onNavigateNote(p, heading);
+        if (p) this.ctx.onNavigateNote(p, heading, linkOpenOpts(e));
         return;
       }
 
@@ -689,12 +697,13 @@ class ExcalidrawEmbedWidget extends WidgetType {
         e.stopPropagation();
       });
       link.addEventListener('mousedown', (e) => {
+        if (!isLinkActivationButton(e)) return;
         e.preventDefault();
         e.stopPropagation();
         if (e.altKey) {
           focusPosInView(view, this.editPos);
         } else {
-          this.ctx.onNavigateNote(this.targetPath, null);
+          this.ctx.onNavigateNote(this.targetPath, null, linkOpenOpts(e));
         }
       });
 
@@ -775,12 +784,13 @@ class ExcalidrawEmbedWidget extends WidgetType {
       e.stopPropagation();
     });
     body.addEventListener('mousedown', (e) => {
+      if (!isLinkActivationButton(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.altKey) {
         focusPosInView(view, this.editPos);
       } else {
-        this.ctx.onNavigateNote(this.targetPath, null);
+        this.ctx.onNavigateNote(this.targetPath, null, linkOpenOpts(e));
       }
     });
 
@@ -834,12 +844,13 @@ class NoteEmbedWidget extends WidgetType {
       e.stopPropagation();
     });
     link.addEventListener('mousedown', (e) => {
+      if (!isLinkActivationButton(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.altKey) {
         focusPosInView(view, this.editPos);
       } else {
-        this.ctx.onNavigateNote(this.targetPath, this.heading);
+        this.ctx.onNavigateNote(this.targetPath, this.heading, linkOpenOpts(e));
       }
     });
 
@@ -892,12 +903,12 @@ class NoteEmbedWidget extends WidgetType {
     body.addEventListener('mousedown', (e) => {
       const target = e.target as HTMLElement | null;
       const innerNoteLink = target?.closest<HTMLElement>('[data-note-path]');
-      if (innerNoteLink && !e.altKey) {
+      if (innerNoteLink && !e.altKey && isLinkActivationButton(e)) {
         e.preventDefault();
         e.stopPropagation();
         const p = innerNoteLink.getAttribute('data-note-path');
         const h = innerNoteLink.getAttribute('data-note-heading');
-        if (p) this.ctx.onNavigateNote(p, h);
+        if (p) this.ctx.onNavigateNote(p, h, linkOpenOpts(e));
         return;
       }
       const innerCreate = target?.closest<HTMLElement>('[data-note-create]');
@@ -1087,6 +1098,7 @@ class WikilinkWidget extends WidgetType {
     });
 
     a.addEventListener('mousedown', (e) => {
+      if (!isLinkActivationButton(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.altKey) {
@@ -1094,7 +1106,7 @@ class WikilinkWidget extends WidgetType {
         return;
       }
       if (this.resolved.resolved) {
-        this.ctx.onNavigateNote(this.resolved.path, this.resolved.heading);
+        this.ctx.onNavigateNote(this.resolved.path, this.resolved.heading, linkOpenOpts(e));
       } else {
         const target = this.parsed.targetPath || this.rawInner;
         this.ctx.onCreateNote(target);
@@ -1164,6 +1176,7 @@ class MarkdownLinkWidget extends WidgetType {
     });
 
     a.addEventListener('mousedown', (e) => {
+      if (!isLinkActivationButton(e)) return;
       if (e.altKey) {
         e.preventDefault();
         e.stopPropagation();
@@ -1173,7 +1186,7 @@ class MarkdownLinkWidget extends WidgetType {
       if (this.resolvedVaultPath) {
         e.preventDefault();
         e.stopPropagation();
-        this.ctx.onNavigateNote(this.resolvedVaultPath, this.resolvedHeading);
+        this.ctx.onNavigateNote(this.resolvedVaultPath, this.resolvedHeading, linkOpenOpts(e));
       } else if (this.unresolvedMdTarget) {
         e.preventDefault();
         e.stopPropagation();
@@ -1356,12 +1369,13 @@ class CanvasEmbedWidget extends WidgetType {
       e.stopPropagation();
     });
     link.addEventListener('mousedown', (e) => {
+      if (!isLinkActivationButton(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.altKey) {
         focusPosInView(view, this.editPos);
       } else {
-        this.ctx.onNavigateNote(this.targetPath, null);
+        this.ctx.onNavigateNote(this.targetPath, null, linkOpenOpts(e));
       }
     });
     head.appendChild(link);
@@ -1406,12 +1420,13 @@ class CanvasEmbedWidget extends WidgetType {
       e.stopPropagation();
     });
     body.addEventListener('mousedown', (e) => {
+      if (!isLinkActivationButton(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.altKey) {
         focusPosInView(view, this.editPos);
       } else {
-        this.ctx.onNavigateNote(this.targetPath, null);
+        this.ctx.onNavigateNote(this.targetPath, null, linkOpenOpts(e));
       }
     });
 

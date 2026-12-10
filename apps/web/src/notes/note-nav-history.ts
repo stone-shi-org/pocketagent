@@ -46,6 +46,37 @@ export function emptyNoteNavHistory(): NoteNavHistory {
   return { entries: [], index: -1 };
 }
 
+/** Creates a fresh single-entry trail (used when opening a note directly rather than following a link). */
+export function singleEntryNoteHistory(path: string): NoteNavHistory {
+  if (!path) return emptyNoteNavHistory();
+  return { entries: [path], index: 0 };
+}
+
+/**
+ * Caps a history stack for storage while keeping `index` within bounds and
+ * preserving the active trail leading up to `index` (plus any forward entries
+ * that fit within `maxEntries`).
+ */
+export function trimHistoryForPersistence(
+  history: NoteNavHistory,
+  maxEntries: number,
+): NoteNavHistory {
+  const limit = Math.max(1, maxEntries);
+  if (history.entries.length === 0) return emptyNoteNavHistory();
+  const clampedIndex = Math.max(0, Math.min(history.index, history.entries.length - 1));
+  if (history.entries.length <= limit) {
+    return clampedIndex === history.index ? history : { entries: history.entries, index: clampedIndex };
+  }
+  // Prefer keeping entries up to `clampedIndex` (the active trail), then as many
+  // forward entries as fit within `limit`.
+  const start = Math.max(0, clampedIndex - limit + 1);
+  const end = Math.min(history.entries.length, start + limit);
+  return {
+    entries: history.entries.slice(start, end),
+    index: clampedIndex - start,
+  };
+}
+
 export function canGoBack(history: NoteNavHistory): boolean {
   return history.index > 0;
 }

@@ -66,6 +66,7 @@ import { VaultIcon } from '../components/VaultIcon.js';
 import { FloatingSidebarPanel } from '../components/FloatingSidebarPanel.js';
 import { getCachedVaultIcons, subscribeVaultIcons } from '../notes/vault-icons-store.js';
 import { getLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
+import { emitVaultNoteOpenIntent } from '../notes/vault-sidebar-bus.js';
 import { resolveVaultTitleNotePath } from '../notes/vault-title-target.js';
 import { UsageBar } from '../components/UsageBar.js';
 import { OverflowMenu, menuHandlers } from './ProjectsPage.js';
@@ -1518,9 +1519,15 @@ export function DesktopShell({
               <HubNotesSearch
                 compact
                 hosts={hosts}
-                onOpenNote={(routingHostId, vaultId, notePath) =>
-                  openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath })
-                }
+                onOpenNote={(routingHostId, vaultId, notePath) => {
+                  emitVaultNoteOpenIntent({
+                    hostId: routingHostId,
+                    vaultId,
+                    path: notePath,
+                    mode: 'permanent',
+                  });
+                  openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath });
+                }}
                 onExpand={(q) => openHubNotesSearch(q)}
                 onApiError={onApiError}
               />
@@ -1622,9 +1629,15 @@ export function DesktopShell({
                     hubMode={hubMode}
                     showHubSearchBox={hubMode && visible.length === 1}
                     hubHosts={hosts}
-                    onOpenHubNote={(routingHostId, vaultId, notePath) =>
-                      openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath })
-                    }
+                    onOpenHubNote={(routingHostId, vaultId, notePath) => {
+                      emitVaultNoteOpenIntent({
+                        hostId: routingHostId,
+                        vaultId,
+                        path: notePath,
+                        mode: 'permanent',
+                      });
+                      openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath });
+                    }}
                     onOpenHubNotesSearch={openHubNotesSearch}
                     onOpenVault={(vaultId, notePath) =>
                       openPermanentTab(
@@ -1943,9 +1956,15 @@ export function DesktopShell({
             <HubNotesSearchPage
               hosts={hosts}
               {...(route.query !== undefined ? { initialQuery: route.query } : {})}
-              onOpenNote={(routingHostId, vaultId, notePath) =>
-                openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath })
-              }
+              onOpenNote={(routingHostId, vaultId, notePath) => {
+                emitVaultNoteOpenIntent({
+                  hostId: routingHostId,
+                  vaultId,
+                  path: notePath,
+                  mode: 'permanent',
+                });
+                openPermanentTab(routingHostId, { name: 'notes-vault', vaultId, notePath });
+              }}
               onQuerySubmitted={(nextQuery) => openHubNotesSearch(nextQuery)}
               onApiError={onApiError}
             />

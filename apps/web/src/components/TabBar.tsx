@@ -49,6 +49,24 @@ interface Props {
   /** Right-click menu: "Close all except this one" — called with the id of
       the tab that was right-clicked. */
   onCloseOthers: (keepId: string) => void;
+  /** Optional extra class name (e.g. `tab-bar--nested` for the inner note tab strip). */
+  className?: string;
+  /** Optional accessible label for the tablist container. */
+  ariaLabel?: string;
+  /** Optional `data-testid` for the tablist container. */
+  testId?: string;
+  /** When true, overflow tabs scroll horizontally and the active tab scrolls into view. */
+  scrollOverflow?: boolean;
+  /** Optional double-click callback on a tab (e.g. promote a preview tab to permanent). */
+  onDoubleClickTab?: (id: string) => void;
+  /** When true, middle-clicking a tab closes it (enabled for nested note tabs only). */
+  closeOnMiddleClick?: boolean;
+  /** Optional right-click menu action: "Close tabs to the right". */
+  onCloseToRight?: (sourceTabId: string) => void;
+  /** Optional right-click menu action: "Reveal in file tree". */
+  onRevealInTree?: (id: string) => void;
+  /** Optional predicate deciding whether "Reveal in file tree" is shown for a tab. */
+  canRevealTab?: (id: string) => boolean;
 }
 
 /** Where a tab's right-click menu opens, and which tab it's for. */
@@ -82,6 +100,15 @@ export function TabBar({
   onTogglePin,
   onCloseAll,
   onCloseOthers,
+  className,
+  ariaLabel,
+  testId,
+  scrollOverflow = false,
+  onDoubleClickTab,
+  closeOnMiddleClick = false,
+  onCloseToRight,
+  onRevealInTree,
+  canRevealTab,
 }: Props): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null);
   const listTriggerRef = useRef<HTMLButtonElement>(null);
@@ -100,6 +127,17 @@ export function TabBar({
   const order = liveOrder ?? tabs.map((t) => t.id);
   const byId = new Map(tabs.map((t) => [t.id, t]));
   const ordered = order.map((id) => byId.get(id)).filter((t): t is Tab => t !== undefined);
+
+  // Keep the active tab visible when the strip overflows horizontally.
+  useEffect(() => {
+    if (!scrollOverflow || !activeId) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const el = Array.from(container.querySelectorAll<HTMLElement>('[data-tab-id]')).find(
+      (node) => node.dataset.tabId === activeId,
+    );
+    el?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [scrollOverflow, activeId, tabs.length]);
 
   function toggleTabList(): void {
     if (listMenuAt) {
@@ -125,6 +163,7 @@ export function TabBar({
   }, [listMenuAt, contextMenu]);
 
   function startDrag(e: React.PointerEvent<HTMLDivElement>, id: string): void {
+    if (e.button !== 0) return;
     // A click on the close button lands here first (it's inside the tab); let
     // it through as a click instead of arming a drag.
     if ((e.target as HTMLElement).closest('button')) return;
@@ -173,9 +212,77 @@ export function TabBar({
     setLiveOrder(null);
   }
 
+  const renderTab = (tab: Tab): JSX.Element => (
+    <div
+      key={tab.id}
+      data-tab-id={tab.id}
+      role="tab"
+      aria-selected={tab.id === activeId}
+      className={[
+        'tab',
+        tab.id === activeId ? 'active' : '',
+        tab.id === draggingId ? 'dragging' : '',
+        tab.preview ? 'preview' : '',
+        tab.pinned ? 'pinned' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      onPointerDown={(e) => startDrag(e, tab.id)}
+      onPointerMove={drag}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onClick={() => onSelect(tab.id)}
+      onDoubleClick={() => onDoubleClickTab?.(tab.id)}
+      onAuxClick={(e) => {
+        if (closeOnMiddleClick && e.button === 1) {
+          e.preventDefault();
+          onClose(tab.id);
+        }
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        const maxLeft = typeof window !== 'undefined' ? Math.max(8, window.innerWidth - 220) : e.clientX;
+        const maxTop = typeof window !== 'undefined' ? Math.max(8, window.innerHeight - 240) : e.clientY;
+        setContextMenu({
+          tabId: tab.id,
+          x: Math.min(e.clientX, maxLeft),
+          y: Math.min(e.clientY, maxTop),
+        });
+      }}
+      title={tab.pinned ? `${tab.title} (pinned)` : tab.title}
+    >
+      {tab.pinned && (
+        <Icon name="pin" size={12} className="tab-pin-icon" aria-label="Pinned tab" />
+      )}
+      <ChatStatusDot state={tab.status} label={tab.statusLabel} />
+      {tab.icon}
+      {tab.hostLabel && <span className="tab-host">{tab.hostLabel}</span>}
+      <span className="tab-title">{tab.title}</span>
+      <button
+        type="button"
+        className="tab-close"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose(tab.id);
+        }}
+        aria-label={`Close ${tab.title}`}
+      >
+        <Icon name="close" size={13} />
+      </button>
+    </div>
+  );
+
   return (
     <>
-      <div className="tab-bar" ref={containerRef} role="tablist">
+      <div
+        className={['tab-bar', scrollOverflow ? 'tab-bar--scrollable' : '', className ?? '']
+          .filter(Boolean)
+          .join(' ')}
+        ref={containerRef}
+        role="tablist"
+        aria-label={ariaLabel}
+        data-testid={testId}
+      >
         {/* Chrome's own "search tabs" chevron: a fixed-width dropdown ahead of
             the (shrinking) tab strip, listing every open tab regardless of
             whether it currently has room to show its own label. */}
@@ -229,59 +336,22 @@ export function TabBar({
           )}
         </div>
 
-        {ordered.map((tab) => (
-          <div
-            key={tab.id}
-            data-tab-id={tab.id}
-            role="tab"
-            aria-selected={tab.id === activeId}
-            className={[
-              'tab',
-              tab.id === activeId ? 'active' : '',
-              tab.id === draggingId ? 'dragging' : '',
-              tab.preview ? 'preview' : '',
-              tab.pinned ? 'pinned' : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
-            onPointerDown={(e) => startDrag(e, tab.id)}
-            onPointerMove={drag}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            onClick={() => onSelect(tab.id)}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setContextMenu({ tabId: tab.id, x: e.clientX, y: e.clientY });
-            }}
-            title={tab.pinned ? `${tab.title} (pinned)` : tab.title}
-          >
-            {tab.pinned && (
-              <Icon name="pin" size={12} className="tab-pin-icon" aria-label="Pinned tab" />
-            )}
-            <ChatStatusDot state={tab.status} label={tab.statusLabel} />
-            {tab.icon}
-            {tab.hostLabel && <span className="tab-host">{tab.hostLabel}</span>}
-            <span className="tab-title">{tab.title}</span>
-            <button
-              type="button"
-              className="tab-close"
-              onClick={(e) => {
-                e.stopPropagation();
-                onClose(tab.id);
-              }}
-              aria-label={`Close ${tab.title}`}
-            >
-              <Icon name="close" size={13} />
-            </button>
-          </div>
-        ))}
+        {scrollOverflow ? (
+          <div className="tab-bar-scroll">{ordered.map(renderTab)}</div>
+        ) : (
+          ordered.map(renderTab)
+        )}
       </div>
 
       {contextMenu && (() => {
         const menuTab = ordered.find((t) => t.id === contextMenu.tabId);
+        const menuIndex = ordered.findIndex((t) => t.id === contextMenu.tabId);
         const closeableOthersCount = ordered.filter(
           (t) => !t.pinned && t.id !== contextMenu.tabId,
         ).length;
+        const closeableRightCount =
+          menuIndex >= 0 ? ordered.slice(menuIndex + 1).filter((t) => !t.pinned).length : 0;
+        const showReveal = Boolean(onRevealInTree) && (!canRevealTab || canRevealTab(contextMenu.tabId));
         return (
           <>
             <div className="menu-backdrop" onClick={() => setContextMenu(null)} role="presentation" />
@@ -301,6 +371,19 @@ export function TabBar({
               >
                 {menuTab?.pinned ? 'Unpin tab' : 'Pin tab'}
               </button>
+              {showReveal && onRevealInTree && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const targetId = contextMenu.tabId;
+                    setContextMenu(null);
+                    onRevealInTree(targetId);
+                  }}
+                >
+                  Reveal in file tree
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"
@@ -324,6 +407,20 @@ export function TabBar({
               >
                 Close all except this one
               </button>
+              {onCloseToRight && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={closeableRightCount === 0}
+                  onClick={() => {
+                    const targetId = contextMenu.tabId;
+                    setContextMenu(null);
+                    onCloseToRight(targetId);
+                  }}
+                >
+                  Close tabs to the right
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"

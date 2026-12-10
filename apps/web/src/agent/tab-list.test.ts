@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   fallbackAfterClose,
+  genericTabListReducer,
   tabIdFor,
   tabListReducer,
   tabsToCloseOnCloseAll,
   tabsToCloseOnCloseOthers,
+  tabsToCloseOnCloseToRight,
+  type BaseTabItem,
   type OpenTab,
 } from './tab-list.js';
+import { singleEntryNoteHistory } from '../notes/note-nav-history.js';
+import type { NoteTab } from '../notes/note-tabs.js';
 
 /** Every fixture is on this host unless a test says otherwise. */
 const H = 'local';
@@ -495,4 +500,115 @@ describe('tab pinning & close-all/except semantics', () => {
     // Close Except from a pinned tab leaves all pinned tabs open and closes unpinned tabs
     expect(tabsToCloseOnCloseOthers(list, p1.id).map((t) => t.id)).toEqual([tabC.id, tabP.id]);
   });
+});
+
+interface GenericStripCase<T extends BaseTabItem> {
+  name: string;
+  items: [Omit<T, 'preview' | 'pinned'>, Omit<T, 'preview' | 'pinned'>, Omit<T, 'preview' | 'pinned'>, Omit<T, 'preview' | 'pinned'>];
+}
+
+function runSharedGenericReducerSuite<T extends BaseTabItem>(strip: GenericStripCase<T>): void {
+  const [a, b, c, d] = strip.items;
+
+  describe(`genericTabListReducer (${strip.name})`, () => {
+    it('reuses a single unpinned preview slot and promotes preview in place', () => {
+      let tabs: T[] = [];
+      tabs = genericTabListReducer(tabs, { type: 'openPreview', item: a });
+      expect(tabs.map((t) => [t.id, Boolean(t.preview)])).toEqual([[a.id, true]]);
+
+      tabs = genericTabListReducer(tabs, { type: 'openPreview', item: b });
+      expect(tabs.map((t) => [t.id, Boolean(t.preview)])).toEqual([[b.id, true]]);
+
+      tabs = genericTabListReducer(tabs, { type: 'openPermanent', item: b });
+      expect(tabs.map((t) => [t.id, Boolean(t.preview)])).toEqual([[b.id, false]]);
+
+      // Opening another preview appends without replacing the now-permanent tab
+      tabs = genericTabListReducer(tabs, { type: 'openPreview', item: c });
+      expect(tabs.map((t) => [t.id, Boolean(t.preview)])).toEqual([
+        [b.id, false],
+        [c.id, true],
+      ]);
+    });
+
+    it('partitions pinned tabs first, clears preview on pin, and preserves pin groups on reorder', () => {
+      let tabs: T[] = [];
+      tabs = genericTabListReducer(tabs, { type: 'openPermanent', item: a });
+      tabs = genericTabListReducer(tabs, { type: 'openPermanent', item: b });
+      tabs = genericTabListReducer(tabs, { type: 'openPreview', item: c });
+      tabs = genericTabListReducer(tabs, { type: 'openPermanent', item: d });
+
+      tabs = genericTabListReducer(tabs, { type: 'setPinned', id: c.id, pinned: true });
+      expect(tabs.map((t) => [t.id, Boolean(t.pinned), Boolean(t.preview)])).toEqual([
+        [c.id, true, false],
+        [a.id, false, false],
+        [b.id, false, false],
+        [d.id, false, false],
+      ]);
+
+      tabs = genericTabListReducer(tabs, { type: 'setPinned', id: b.id, pinned: true });
+      expect(tabs.map((t) => t.id)).toEqual([c.id, b.id, a.id, d.id]);
+
+      // Drag reorder cannot move unpinned ahead of pinned
+      tabs = genericTabListReducer(tabs, {
+        type: 'reorder',
+        orderedIds: [d.id, b.id, a.id, c.id],
+      });
+      expect(tabs.map((t) => t.id)).toEqual([b.id, c.id, d.id, a.id]);
+
+      // Unpin moves tab to the front of the unpinned group
+      tabs = genericTabListReducer(tabs, { type: 'setPinned', id: b.id, pinned: false });
+      expect(tabs.map((t) => [t.id, Boolean(t.pinned)])).toEqual([
+        [c.id, true],
+        [b.id, false],
+        [d.id, false],
+        [a.id, false],
+      ]);
+    });
+
+    it('enforces identical Close All, Close Others, Close to Right, and fallbackAfterClose semantics', () => {
+      let tabs: T[] = [];
+      tabs = genericTabListReducer(tabs, { type: 'openPermanent', item: a, pinned: true });
+      tabs = genericTabListReducer(tabs, { type: 'openPermanent', item: b, pinned: true });
+      tabs = genericTabListReducer(tabs, { type: 'openPermanent', item: c });
+      tabs = genericTabListReducer(tabs, { type: 'openPermanent', item: d });
+
+      // Close All from unpinned closes only unpinned tabs
+      expect(tabsToCloseOnCloseAll(tabs, c.id).map((t) => t.id)).toEqual([c.id, d.id]);
+      // Close All from pinned closes itself + unpinned, keeping sibling pinned tabs
+      expect(tabsToCloseOnCloseAll(tabs, a.id).map((t) => t.id)).toEqual([a.id, c.id, d.id]);
+      // Close Others from unpinned keeps pinned + keepId
+      expect(tabsToCloseOnCloseOthers(tabs, c.id).map((t) => t.id)).toEqual([d.id]);
+      // Close Others from pinned keeps all pinned and closes unpinned
+      expect(tabsToCloseOnCloseOthers(tabs, a.id).map((t) => t.id)).toEqual([c.id, d.id]);
+      // Close to Right skips pinned tabs and closes only unpinned tabs strictly to the right
+      expect(tabsToCloseOnCloseToRight(tabs, a.id).map((t) => t.id)).toEqual([c.id, d.id]);
+      expect(tabsToCloseOnCloseToRight(tabs, c.id).map((t) => t.id)).toEqual([d.id]);
+      expect(tabsToCloseOnCloseToRight(tabs, d.id)).toEqual([]);
+
+      // Neighbor fallback after close
+      expect(fallbackAfterClose(tabs, c.id)?.id).toBe(d.id);
+      expect(fallbackAfterClose(tabs, d.id)?.id).toBe(c.id);
+      expect(fallbackAfterClose([tabs[0]!], a.id)).toBeNull();
+    });
+  });
+}
+
+runSharedGenericReducerSuite<OpenTab>({
+  name: 'outer workspace strip (OpenTab)',
+  items: [
+    { id: tabA.id, hostId: tabA.hostId, route: tabA.route },
+    { id: tabB.id, hostId: tabB.hostId, route: tabB.route },
+    { id: tabC.id, hostId: tabC.hostId, route: tabC.route },
+    { id: tabP.id, hostId: tabP.hostId, route: tabP.route },
+  ],
+});
+
+runSharedGenericReducerSuite<NoteTab>({
+  name: 'inner note strip (NoteTab)',
+  items: [
+    { id: 'nt:1', path: 'Welcome.md', history: singleEntryNoteHistory('Welcome.md'), lastUsedAt: 1 },
+    { id: 'nt:2', path: 'Topics/Architecture.md', history: singleEntryNoteHistory('Topics/Architecture.md'), lastUsedAt: 2 },
+    { id: 'nt:3', path: 'Topics/Summary.md', history: singleEntryNoteHistory('Topics/Summary.md'), lastUsedAt: 3 },
+    { id: 'nt:4', path: 'calendar', history: singleEntryNoteHistory('calendar'), lastUsedAt: 4 },
+  ],
 });

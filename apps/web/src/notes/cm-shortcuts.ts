@@ -1,5 +1,6 @@
 import { Prec, EditorSelection, type ChangeSpec, type Extension, type StateCommand } from '@codemirror/state';
-import { keymap } from '@codemirror/view';
+import { EditorView, keymap } from '@codemirror/view';
+import { dispatchNoteTabShortcut, type NoteTabKeyEventLike } from './note-tab-shortcuts.js';
 
 /**
  * PA-194 (Notes 7): Common Obsidian keyboard shortcuts for CodeMirror 6.
@@ -266,71 +267,105 @@ export interface ObsidianShortcutHandlers {
   onToggleOutline?: () => void;
   onNavigateBack?: () => void;
   onNavigateForward?: () => void;
+  /** Return `true` when the shortcut acted; returning `false` lets the key pass through. */
+  onCloseNoteTab?: () => boolean;
+  /** Return `true` when the shortcut acted; returning `false` lets the key pass through. */
+  onPrevNoteTab?: () => boolean;
+  /** Return `true` when the shortcut acted; returning `false` lets the key pass through. */
+  onNextNoteTab?: () => boolean;
+}
+
+export function handleCodeMirrorNoteTabKeydown(
+  event: NoteTabKeyEventLike,
+  handlers: Pick<ObsidianShortcutHandlers, 'onCloseNoteTab' | 'onPrevNoteTab' | 'onNextNoteTab'>,
+): boolean {
+  return dispatchNoteTabShortcut(
+    event,
+    { isEditable: true, allowCmdAltInEditable: true },
+    {
+      onClose: handlers.onCloseNoteTab,
+      onPrev: handlers.onPrevNoteTab,
+      onNext: handlers.onNextNoteTab,
+    },
+  );
 }
 
 /**
  * Builds the high-priority CodeMirror keymap for Obsidian editing shortcuts
  * plus deterministic forwarding of vault-level shortcuts (`Ctrl/Cmd+O`, `E`,
  * `S`, `Shift+L`) so CodeMirror never swallows them.
+ *
+ * Note-tab shortcuts are intentionally handled via `domEventHandlers` with
+ * `dispatchNoteTabShortcut` rather than `keymap.of(['Mod-Alt-['])`: CodeMirror's
+ * keymap matches exact key names before its AltGr exemption, which would
+ * swallow `[` (AltGr+8) and `]` (AltGr+9) on Windows European keyboards where
+ * AltGr sets `ctrlKey && altKey`.
  */
 export function obsidianShortcutsExtension(handlers: ObsidianShortcutHandlers): Extension {
-  return Prec.high(
-    keymap.of([
-      { key: 'Mod-b', run: toggleBoldCommand },
-      { key: 'Mod-i', run: toggleItalicCommand },
-      { key: 'Mod-k', run: insertLinkCommand },
-      { key: 'Mod-l', run: toggleCheckboxCommand },
-      { key: 'Mod-Enter', run: toggleExistingCheckboxCommand },
-      { key: 'Mod-Shift-x', run: toggleStrikethroughCommand },
-      {
-        key: 'Mod-o',
-        run: () => {
-          handlers.onQuickSwitcher?.();
-          return Boolean(handlers.onQuickSwitcher);
+  return [
+    Prec.high(
+      keymap.of([
+        { key: 'Mod-b', run: toggleBoldCommand },
+        { key: 'Mod-i', run: toggleItalicCommand },
+        { key: 'Mod-k', run: insertLinkCommand },
+        { key: 'Mod-l', run: toggleCheckboxCommand },
+        { key: 'Mod-Enter', run: toggleExistingCheckboxCommand },
+        { key: 'Mod-Shift-x', run: toggleStrikethroughCommand },
+        {
+          key: 'Mod-o',
+          run: () => {
+            handlers.onQuickSwitcher?.();
+            return Boolean(handlers.onQuickSwitcher);
+          },
         },
-      },
-      {
-        key: 'Mod-e',
-        run: () => {
-          handlers.onToggleReadMode?.();
-          return Boolean(handlers.onToggleReadMode);
+        {
+          key: 'Mod-e',
+          run: () => {
+            handlers.onToggleReadMode?.();
+            return Boolean(handlers.onToggleReadMode);
+          },
         },
-      },
-      {
-        key: 'Mod-s',
-        run: () => {
-          handlers.onSaveNow?.();
-          return Boolean(handlers.onSaveNow);
+        {
+          key: 'Mod-s',
+          run: () => {
+            handlers.onSaveNow?.();
+            return Boolean(handlers.onSaveNow);
+          },
         },
-      },
-      {
-        key: 'Mod-Shift-l',
-        run: () => {
-          handlers.onToggleChatPanel?.();
-          return Boolean(handlers.onToggleChatPanel);
+        {
+          key: 'Mod-Shift-l',
+          run: () => {
+            handlers.onToggleChatPanel?.();
+            return Boolean(handlers.onToggleChatPanel);
+          },
         },
-      },
-      {
-        key: 'Mod-Shift-o',
-        run: () => {
-          handlers.onToggleOutline?.();
-          return Boolean(handlers.onToggleOutline);
+        {
+          key: 'Mod-Shift-o',
+          run: () => {
+            handlers.onToggleOutline?.();
+            return Boolean(handlers.onToggleOutline);
+          },
         },
-      },
-      {
-        key: 'Mod-Alt-ArrowLeft',
-        run: () => {
-          handlers.onNavigateBack?.();
-          return Boolean(handlers.onNavigateBack);
+        {
+          key: 'Mod-Alt-ArrowLeft',
+          run: () => {
+            handlers.onNavigateBack?.();
+            return Boolean(handlers.onNavigateBack);
+          },
         },
-      },
-      {
-        key: 'Mod-Alt-ArrowRight',
-        run: () => {
-          handlers.onNavigateForward?.();
-          return Boolean(handlers.onNavigateForward);
+        {
+          key: 'Mod-Alt-ArrowRight',
+          run: () => {
+            handlers.onNavigateForward?.();
+            return Boolean(handlers.onNavigateForward);
+          },
         },
+      ]),
+    ),
+    EditorView.domEventHandlers({
+      keydown(event) {
+        return handleCodeMirrorNoteTabKeydown(event, handlers);
       },
-    ]),
-  );
+    }),
+  ];
 }

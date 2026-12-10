@@ -6685,6 +6685,80 @@ button.chat-rate-limit-badge {
   font-style: italic;
 }
 
+/* PA-248: Nested scrollable note tab strip inside a Notes vault tab */
+.tab-bar--scrollable {
+  align-items: stretch;
+}
+
+.tab-bar-scroll {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.tab-bar-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+
+.tab-bar-scroll::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+.tab-bar-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tab-bar--nested {
+  background: color-mix(in srgb, var(--bg-elev) 62%, var(--bg));
+  padding: 4px 8px 0;
+  border-bottom: 1px solid var(--border);
+  min-height: 33px;
+}
+
+.tab-bar--nested .tab-list-trigger {
+  width: 22px;
+  height: 22px;
+}
+
+.tab-bar--nested .tab {
+  flex: 0 0 auto;
+  min-width: 96px;
+  max-width: 196px;
+  padding: 5px 6px 5px 10px;
+  gap: 6px;
+  font-size: 12.5px;
+  border-radius: 7px 7px 0 0;
+}
+
+.tab-bar--nested .tab.pinned {
+  flex: 0 0 auto;
+  min-width: 84px;
+  max-width: 164px;
+}
+
+.tab-bar--nested .tab.active {
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 550;
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.tab-bar--nested .tab-close {
+  width: 18px;
+  height: 18px;
+}
+
+.tab-note-icon {
+  flex: none;
+}
+
 /* One panel per open tab, stacked in the same box. `visibility`, not
    `display: none` — `TerminalPage`'s `ResizeObserver` would read a
    `display:none` panel's collapse to 0x0 as a real resize and push it at a
@@ -14479,6 +14553,177 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   }
 }
 
+.notes-topbar-note-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+/* PA-248: Bottom status bar under the note (per-tab link trail + sync/watcher state) */
+.notes-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 3px 12px;
+  min-height: 30px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elev) 58%, var(--bg));
+  flex: none;
+  font-size: 12px;
+}
+
+.notes-status-bar--warning {
+  border-top-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg-elev));
+}
+
+.notes-status-bar--danger {
+  border-top-color: color-mix(in srgb, var(--danger) 48%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-elev));
+}
+
+.notes-status-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.notes-status-bar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.notes-status-bar .notes-nav-btn {
+  width: 22px;
+  height: 22px;
+}
+
+.notes-status-bar .notes-breadcrumb-link,
+.notes-status-bar .notes-breadcrumb-current,
+.notes-status-bar .notes-breadcrumb-ellipsis {
+  font-size: 12px;
+  padding: 2px 5px;
+}
+
+.notes-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.notes-status-item:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+}
+
+.notes-status-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.notes-status-item:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.notes-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-dim);
+}
+
+.notes-status-dot.is-ok {
+  background: var(--ok);
+}
+
+.notes-status-watcher.is-warning {
+  color: var(--warn);
+  font-weight: 600;
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 14%, var(--bg));
+}
+
+.notes-status-watcher.is-warning:hover:not(:disabled) {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 22%, var(--bg));
+  border-color: color-mix(in srgb, var(--warn) 65%, var(--border));
+}
+
+.notes-status-sync.tone-ok {
+  color: var(--ok);
+}
+
+.notes-status-sync.tone-info {
+  color: var(--accent);
+}
+
+.notes-status-sync.tone-warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+}
+
+.notes-status-sync.tone-danger,
+.notes-status-sync-caret.tone-danger,
+.notes-status-sync-retry.tone-danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg));
+}
+
+.notes-status-sync.is-prominent {
+  font-weight: 600;
+  border-color: color-mix(in srgb, var(--danger) 52%, var(--border));
+  background: color-mix(in srgb, var(--danger) 15%, var(--bg));
+}
+
+.notes-status-sync.is-prominent:hover:not(:disabled),
+.notes-status-sync-caret.tone-danger:hover:not(:disabled),
+.notes-status-sync-retry.tone-danger:hover:not(:disabled) {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 22%, var(--bg));
+}
+
+.notes-status-sync-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.notes-status-sync-caret {
+  padding: 2px 5px;
+}
+
+.notes-status-sync-retry {
+  font-weight: 600;
+}
+
+.notes-sync-popover--up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
 @media (max-width: 720px) {
   .notes-nav-bar {
     padding: 4px 8px;
@@ -14488,6 +14733,22 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   .notes-nav-btn {
     width: 28px;
     height: 28px;
+  }
+
+  .notes-status-bar {
+    padding: 4px 8px;
+    gap: 6px;
+    min-height: 34px;
+  }
+
+  .notes-status-bar .notes-nav-btn {
+    width: 26px;
+    height: 26px;
+  }
+
+  .notes-status-item {
+    padding: 3px 6px;
+    font-size: 11px;
   }
 }
 
@@ -19514,7 +19775,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   position: fixed;
   z-index: 70;
   right: 20px;
-  bottom: 20px;
+  bottom: 44px;
   display: inline-flex;
   align-items: center;
   gap: 8px;

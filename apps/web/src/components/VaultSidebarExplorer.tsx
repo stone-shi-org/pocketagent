@@ -19,7 +19,10 @@ import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useVaultEvents } from '../notes/useVaultEvents.js';
 import { useVaultIcons } from '../notes/vault-icons-store.js';
 import {
+  emitVaultNoteOpenIntent,
+  emitVaultPathMutation,
   emitVaultTreeChanged,
+  subscribeVaultRevealFile,
   subscribeVaultTagFilter,
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
@@ -110,6 +113,7 @@ export function VaultSidebarExplorer({
     changeId: string;
     fromPath: string;
     toPath: string;
+    isDir: boolean;
     linkCount: number;
     affectedCount: number;
   } | null>(null);
@@ -246,11 +250,38 @@ export function VaultSidebarExplorer({
       setTrashOpen(false);
       void loadTags(cleaned);
     });
+    const unsubReveal = subscribeVaultRevealFile((req) => {
+      if (req.hostId !== hostId || req.vaultId !== vaultId) return;
+      setTab('files');
+      setTrashOpen(false);
+      setActiveTag(null);
+      setTagMatchingPaths(null);
+      requestAnimationFrame(() => {
+        treeRef.current?.revealPath(req.path);
+      });
+    });
     return () => {
       unsubTree();
       unsubTag();
+      unsubReveal();
     };
   }, [hostId, vaultId, scheduleRefresh, loadTags]);
+
+  const openNotePreview = useCallback(
+    (path: string) => {
+      emitVaultNoteOpenIntent({ hostId, vaultId, path, mode: 'preview' });
+      onSelectNote(path);
+    },
+    [hostId, vaultId, onSelectNote],
+  );
+
+  const openNotePermanent = useCallback(
+    (path: string) => {
+      emitVaultNoteOpenIntent({ hostId, vaultId, path, mode: 'permanent' });
+      onSelectNote(path);
+    },
+    [hostId, vaultId, onSelectNote],
+  );
 
   const handleSelectTag = async (rawTag: string): Promise<void> => {
     const cleaned = rawTag.trim().replace(/^#+/, '').toLowerCase();
@@ -277,7 +308,7 @@ export function VaultSidebarExplorer({
     const created = await api.createNote(vaultId, { path: relPath, content: `# ${title}\n\n` });
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
-    onSelectNote(created.path);
+    openNotePermanent(created.path);
   };
 
   const handleCreateBoard = async (relPath: string): Promise<void> => {
@@ -287,7 +318,7 @@ export function VaultSidebarExplorer({
     });
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
-    onSelectNote(created.path);
+    openNotePermanent(created.path);
   };
 
   const handleCreateDrawing = async (relPath: string): Promise<void> => {
@@ -297,7 +328,7 @@ export function VaultSidebarExplorer({
     });
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
-    onSelectNote(created.path);
+    openNotePermanent(created.path);
   };
 
   const handleCreateCanvas = async (relPath: string): Promise<void> => {
@@ -307,7 +338,7 @@ export function VaultSidebarExplorer({
     });
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
-    onSelectNote(created.path);
+    openNotePermanent(created.path);
   };
 
   /** PA-211: Creates a new dashboard note from starter template and pins it in `vault.json`. */
@@ -339,7 +370,7 @@ export function VaultSidebarExplorer({
     }
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
-    onSelectNote(created.path);
+    openNotePermanent(created.path);
   };
 
   const handleCreateFolder = async (relPath: string): Promise<void> => {
@@ -394,15 +425,26 @@ export function VaultSidebarExplorer({
       changeId: res.changeId,
       fromPath: res.fromPath,
       toPath: res.toPath,
+      isDir: res.isDir,
       linkCount: res.totalLinkUpdates,
       affectedCount: res.updatedNotePaths.length,
     });
     await Promise.all([loadTree(), loadTags()]);
     emitVaultTreeChanged({ hostId, vaultId });
-    if (selectedPath === res.fromPath) {
-      onSelectNote(res.toPath);
-    } else if (selectedPath && selectedPath.startsWith(`${res.fromPath}/`)) {
-      onSelectNote(`${res.toPath}/${selectedPath.slice(res.fromPath.length + 1)}`);
+    const handled = emitVaultPathMutation({
+      kind: 'renamed',
+      hostId,
+      vaultId,
+      fromPath: res.fromPath,
+      toPath: res.toPath,
+      isDir: res.isDir,
+    });
+    if (!handled) {
+      if (selectedPath === res.fromPath) {
+        onSelectNote(res.toPath);
+      } else if (selectedPath && selectedPath.startsWith(`${res.fromPath}/`)) {
+        onSelectNote(`${res.toPath}/${selectedPath.slice(res.fromPath.length + 1)}`);
+      }
     }
   };
 
@@ -415,10 +457,20 @@ export function VaultSidebarExplorer({
       setLastRenameUndo(null);
       await Promise.all([loadTree(), loadTags()]);
       emitVaultTreeChanged({ hostId, vaultId });
-      if (selectedPath === target.toPath) {
-        onSelectNote(target.fromPath);
-      } else if (selectedPath && selectedPath.startsWith(`${target.toPath}/`)) {
-        onSelectNote(`${target.fromPath}/${selectedPath.slice(target.toPath.length + 1)}`);
+      const handled = emitVaultPathMutation({
+        kind: 'renamed',
+        hostId,
+        vaultId,
+        fromPath: target.toPath,
+        toPath: target.fromPath,
+        isDir: target.isDir,
+      });
+      if (!handled) {
+        if (selectedPath === target.toPath) {
+          onSelectNote(target.fromPath);
+        } else if (selectedPath && selectedPath.startsWith(`${target.toPath}/`)) {
+          onSelectNote(`${target.fromPath}/${selectedPath.slice(target.toPath.length + 1)}`);
+        }
       }
     } catch (err) {
       onApiError(err);
@@ -429,13 +481,25 @@ export function VaultSidebarExplorer({
   };
 
   const handleDeleteEntry = async (targetPath: string): Promise<void> => {
+    const isDir =
+      entries.some((e) => e.path === targetPath && e.isDir) ||
+      entries.some((e) => e.path.startsWith(`${targetPath}/`));
     try {
       await api.deleteDocWorkspaceFile(vaultId, targetPath);
       await loadTree();
       emitVaultTreeChanged({ hostId, vaultId });
       await onNotePinChanged?.();
-      if (selectedPath === targetPath || (selectedPath && selectedPath.startsWith(`${targetPath}/`))) {
-        onSelectNote(undefined);
+      const handled = emitVaultPathMutation({
+        kind: 'deleted',
+        hostId,
+        vaultId,
+        path: targetPath,
+        isDir,
+      });
+      if (!handled) {
+        if (selectedPath === targetPath || (selectedPath && selectedPath.startsWith(`${targetPath}/`))) {
+          onSelectNote(undefined);
+        }
       }
     } catch (err) {
       onApiError(err);
@@ -485,7 +549,7 @@ export function VaultSidebarExplorer({
     emitVaultTreeChanged({ hostId, vaultId });
     setTrashOpen(false);
     if (res.relPath) {
-      onSelectNote(res.relPath);
+      openNotePermanent(res.relPath);
     }
   };
 
@@ -494,7 +558,7 @@ export function VaultSidebarExplorer({
       const uploaded = await api.uploadDocWorkspaceFile(vaultId, file, { dir });
       await loadTree();
       emitVaultTreeChanged({ hostId, vaultId });
-      onSelectNote(uploaded.path);
+      openNotePermanent(uploaded.path);
     } catch (err) {
       onApiError(err);
       setTreeError(err instanceof ApiError ? err.message : 'Could not upload file.');
@@ -756,7 +820,7 @@ export function VaultSidebarExplorer({
             vaultConfig={vaultConfig}
             iconsData={iconsData}
             selectedPath={selectedPath}
-            onSelectDashboard={(p) => onSelectNote(p)}
+            onSelectDashboard={(p) => openNotePermanent(p)}
             onVaultConfigUpdated={setVaultConfig}
             onRefreshIcons={refreshIcons}
             onApiError={onApiError}
@@ -766,7 +830,7 @@ export function VaultSidebarExplorer({
             className={`vault-virtual-entry${selectedPath === CALENDAR_VIRTUAL_PATH ? ' active' : ''}`}
             data-virtual-entry="calendar"
             aria-current={selectedPath === CALENDAR_VIRTUAL_PATH ? 'page' : undefined}
-            onClick={() => onSelectNote(CALENDAR_VIRTUAL_PATH)}
+            onClick={() => openNotePermanent(CALENDAR_VIRTUAL_PATH)}
           >
             <Icon name="calendar" size={14} className="vault-virtual-entry-icon" />
             <span>Calendar</span>
@@ -802,7 +866,8 @@ export function VaultSidebarExplorer({
             truncationReason={truncationReason}
             maxEntries={maxEntries}
             onToggleTrash={() => setTrashOpen((v) => !v)}
-            onSelectFile={(p) => onSelectNote(p)}
+            onSelectFile={(p) => openNotePreview(p)}
+            onOpenFilePermanent={(p) => openNotePermanent(p)}
             onCreateNote={handleCreateNote}
             onCreateBoard={handleCreateBoard}
             onCreateDrawing={handleCreateDrawing}

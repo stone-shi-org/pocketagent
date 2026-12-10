@@ -11,7 +11,9 @@ import {
   pushNoteHistory,
   removeHistoryPaths,
   rewriteHistoryPaths,
+  singleEntryNoteHistory,
   stepNoteHistory,
+  trimHistoryForPersistence,
 } from './note-nav-history.js';
 
 describe('note-nav-history', () => {
@@ -225,5 +227,29 @@ describe('note-nav-history', () => {
     expect(removeHistoryPaths({ entries: ['Only.md'], index: 0 }, 'Only.md', false)).toEqual(
       emptyNoteNavHistory(),
     );
+  });
+
+  it('resets a trail to a single entry and trims long trails for persistence while preserving index', () => {
+    expect(singleEntryNoteHistory('')).toEqual(emptyNoteNavHistory());
+    expect(singleEntryNoteHistory('Welcome.md')).toEqual({ entries: ['Welcome.md'], index: 0 });
+
+    const long = {
+      entries: ['N1.md', 'N2.md', 'N3.md', 'N4.md', 'N5.md', 'N6.md'],
+      index: 4,
+    };
+    expect(trimHistoryForPersistence(long, 3)).toEqual({
+      entries: ['N3.md', 'N4.md', 'N5.md'],
+      index: 2,
+    });
+
+    // When stepped back near the start, forward entries that fit within the cap are retained
+    const backed = {
+      entries: ['N1.md', 'N2.md', 'N3.md', 'N4.md', 'N5.md'],
+      index: 1,
+    };
+    expect(trimHistoryForPersistence(backed, 3)).toEqual({
+      entries: ['N1.md', 'N2.md', 'N3.md'],
+      index: 1,
+    });
   });
 });
