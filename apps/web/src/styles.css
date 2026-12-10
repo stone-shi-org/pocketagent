@@ -27437,3 +27437,668 @@ html.embed-mode .pinned-notes-body {
   min-width: min(320px, 50%);
 }
 
+/* ============================================================================
+   PA-257 / PA-259: Agent build watch (CiBuildMark, Live Panel Builds, chat rows)
+   ============================================================================ */
+
+.ci-build-mark {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.ci-build-mark--sm {
+  width: 11px;
+  height: 11px;
+}
+
+.ci-build-mark--md {
+  width: 13px;
+  height: 13px;
+}
+
+.ci-build-mark-svg {
+  display: block;
+}
+
+.ci-build-mark--passed {
+  color: var(--ok);
+}
+
+.ci-build-mark--failed {
+  color: var(--danger);
+}
+
+.ci-build-mark--running {
+  color: var(--accent);
+}
+
+.ci-build-mark--pending {
+  color: var(--text-dim);
+}
+
+.ci-build-mark--neutral {
+  color: var(--border-strong);
+}
+
+.ci-build-mark--running.is-pulsing .ci-build-mark-svg {
+  animation: ci-build-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes ci-build-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ci-build-mark--running.is-pulsing .ci-build-mark-svg {
+    animation: none;
+  }
+}
+
+/* "Not seen" blue pip sits just off the marker's top-right corner, never on top of the glyph. */
+.ci-build-mark-pip {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--bg);
+  pointer-events: none;
+}
+
+/* LIVE pill & dock tile failed-build badge */
+.agent-live-ci-fail {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  flex: none;
+}
+
+/* Chat row trailing CI build marker (ProjectList & PocketAgentsSection) */
+.chat-row:has(> .chat-ci-mark) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-row:has(> .chat-ci-mark) > .chat-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-ci-mark {
+  margin-left: auto;
+  margin-right: 4px;
+}
+
+/* Live Panel "Builds" section */
+.agent-status-builds {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+}
+
+.agent-status-builds-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 2px;
+}
+
+.agent-status-builds-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.agent-status-builds-summary {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.agent-status-builds-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.agent-status-builds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.agent-status-build-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 7px;
+  transition: background 0.12s ease;
+}
+
+.agent-status-build-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+}
+
+.agent-status-build-failure-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 5px 25px;
+  min-width: 0;
+}
+
+.agent-status-build-feedback {
+  font-size: 11px;
+  color: var(--text-dim);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.agent-status-build-feedback.is-error {
+  color: var(--danger);
+}
+
+.agent-status-build-row:hover {
+  background: color-mix(in srgb, var(--bg-elev) 85%, transparent);
+}
+
+.agent-status-build-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  column-gap: 7px;
+  align-items: start;
+  padding: 5px 4px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.agent-status-build-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  border-radius: 7px;
+}
+
+.agent-status-build-mark {
+  padding-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.agent-status-build-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.agent-status-build-top {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.agent-status-build-key {
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+
+.agent-status-build-extra {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-dim);
+  flex: none;
+}
+
+.agent-status-build-branch {
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.agent-status-build-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.agent-status-build-chat {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-status-build-host {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.agent-status-builds-host-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 4px 0;
+}
+
+.agent-status-builds-host-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.agent-status-builds-host-status {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.agent-status-builds-host-note.is-unavailable .agent-status-builds-host-status {
+  color: var(--warn);
+}
+
+.agent-status-build-time {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding-top: 1px;
+}
+
+.agent-status-build-ext {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 5px 5px 2px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--accent);
+  text-decoration: none;
+  border-radius: 6px;
+}
+
+.agent-status-build-ext:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.agent-status-build-ext:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.agent-status-builds-more {
+  align-self: flex-start;
+  padding: 3px 6px;
+  margin-top: 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.agent-status-builds-more:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+/* Settings → CI servers */
+.ci-servers-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ci-server-warn-badge {
+  color: var(--warn);
+}
+
+.ci-server-status.is-ok,
+.ci-server-test-result.is-ok {
+  color: var(--ok);
+}
+
+.ci-server-status.is-error,
+.ci-server-test-result.is-error {
+  color: var(--danger);
+}
+
+.ci-server-test-result {
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* PA-261: Hub Agents dashboard Builds card */
+.hub-agents-builds-card {
+  margin-top: 16px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.hub-agents-builds-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.hub-agents-builds-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.hub-agents-builds-seen-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.hub-agents-builds-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.hub-agents-build-row {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.12s ease;
+}
+
+.hub-agents-build-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-right: 10px;
+}
+
+.hub-agents-build-feedback {
+  padding: 0 16px 8px 42px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.hub-agents-build-feedback.is-error {
+  color: var(--danger);
+}
+
+/* PA-262: "Send failure to agent" button & in-chat failed CI build banner. */
+.ci-send-failure-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg-elev));
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.ci-send-failure-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 20%, var(--bg-elev));
+  border-color: var(--danger);
+}
+
+.ci-send-failure-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.ci-send-failure-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.ci-send-failure-btn--compact {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+
+.ci-failure-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  margin: 6px 12px 0;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-elev));
+  font-size: 12px;
+  color: var(--text);
+}
+
+.ci-failure-banner-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ci-failure-banner-info {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ci-failure-banner-key {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ci-failure-banner-branch {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.ci-failure-banner-label {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.ci-failure-banner-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.ci-failure-banner-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.hub-agents-build-row:last-child {
+  border-bottom: 0;
+}
+
+.hub-agents-build-row:hover {
+  background: var(--bg-elev);
+}
+
+.hub-agents-build-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 10px;
+  padding: 10px 6px 10px 16px;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+}
+
+.hub-agents-build-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.hub-agents-build-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hub-agents-build-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hub-agents-build-chat {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-agents-builds-degraded {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+}
+
+.hub-agents-builds-degraded:first-child {
+  border-top: 0;
+}
+
+.hub-agents-builds-degraded-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.hub-agents-builds-degraded-row:last-child {
+  border-bottom: 0;
+}
+
+.hub-agents-builds-degraded-row .hub-agents-status-text {
+  margin-left: auto;
+}
+
+.hub-agents-builds-empty {
+  padding: 16px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+@media (max-width: 640px) {
+  .hub-agents-build-main {
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    row-gap: 4px;
+    padding: 10px 4px 10px 12px;
+  }
+
+  .hub-agents-build-host {
+    grid-column: 2;
+    justify-self: start;
+  }
+}

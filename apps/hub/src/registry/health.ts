@@ -1,10 +1,14 @@
 import {
+  AgentBuildsListResponse,
   AgentStatusSummary,
   HealthResponse,
   HostCapabilities,
   HostListResponse,
+  isCiBuildInFlightState,
+  isCiBuildTerminalState,
   type HubHostAgentSummary,
   type HubHostCapabilities,
+  type HubHostCiBuilds,
 } from '@pocketagent/protocol';
 import type { HostRegistry } from './store.js';
 
@@ -19,6 +23,13 @@ export const HEALTH_INTERVAL_MS = 30_000;
  */
 export const AGENT_SUMMARY_INTERVAL_MS = 5_000;
 
+/**
+ * PA-261: How long recent browser demand on `GET /api/hub/ci/agent-builds`
+ * keeps `/api/ci/agent-builds` on the fast ~5 s summary cadence even when no
+ * builds are currently in flight.
+ */
+export const CI_BUILDS_DEMAND_TTL_MS = 15_000;
+
 /** Per-probe ceiling. A host that has gone away must not hold a slot open. */
 export const HEALTH_TIMEOUT_MS = 8_000;
 
@@ -27,6 +38,7 @@ export interface HealthPollerOptions {
   readonly fetchImpl?: typeof fetch;
   readonly intervalMs?: number;
   readonly summaryIntervalMs?: number;
+  readonly ciBuildsDemandTtlMs?: number;
   readonly log?: { warn: (obj: unknown, msg: string) => void };
 }
 
@@ -51,9 +63,13 @@ export class HealthPoller {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly summaryTimers = new Map<string, NodeJS.Timeout>();
   private readonly summaryFailures = new Map<string, number>();
+  private readonly ciBuildsFailures = new Map<string, number>();
+  private readonly ciBuildsNextAllowedAt = new Map<string, number>();
   private readonly fetchImpl: typeof fetch;
   private readonly intervalMs: number;
   private readonly summaryIntervalMs: number;
+  private readonly ciBuildsDemandTtlMs: number;
+  private lastCiBuildsDemandAt = 0;
   /**
    * Starts *stopped*, so nothing probes until `start()` is called.
    *
@@ -69,6 +85,7 @@ export class HealthPoller {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.intervalMs = options.intervalMs ?? HEALTH_INTERVAL_MS;
     this.summaryIntervalMs = options.summaryIntervalMs ?? AGENT_SUMMARY_INTERVAL_MS;
+    this.ciBuildsDemandTtlMs = options.ciBuildsDemandTtlMs ?? CI_BUILDS_DEMAND_TTL_MS;
   }
 
   /**
@@ -91,6 +108,8 @@ export class HealthPoller {
     for (const timer of this.summaryTimers.values()) clearTimeout(timer);
     this.summaryTimers.clear();
     this.summaryFailures.clear();
+    this.ciBuildsFailures.clear();
+    this.ciBuildsNextAllowedAt.clear();
   }
 
   /**
@@ -120,6 +139,12 @@ export class HealthPoller {
     for (const id of [...this.summaryFailures.keys()]) {
       if (!wanted.has(id)) {
         this.summaryFailures.delete(id);
+      }
+    }
+    for (const id of [...this.ciBuildsFailures.keys()]) {
+      if (!wanted.has(id)) {
+        this.ciBuildsFailures.delete(id);
+        this.ciBuildsNextAllowedAt.delete(id);
       }
     }
     await Promise.all(rows.filter((row) => !this.timers.has(row.id)).map((row) => this.tick(row.id)));
@@ -166,6 +191,41 @@ export class HealthPoller {
     this.summaryFailures.set(id, next);
   }
 
+  private recordCiBuildsBackoff(id: string, ok: boolean): void {
+    if (ok) {
+      this.ciBuildsFailures.delete(id);
+      this.ciBuildsNextAllowedAt.delete(id);
+      return;
+    }
+    const next = Math.min((this.ciBuildsFailures.get(id) ?? 0) + 1, 6);
+    this.ciBuildsFailures.set(id, next);
+    const maxDelay = Math.max(this.intervalMs, this.summaryIntervalMs);
+    const delay = Math.min(this.summaryIntervalMs * 2 ** next, maxDelay);
+    this.ciBuildsNextAllowedAt.set(id, Date.now() + delay);
+  }
+
+  private hasActiveCiBuildsDemand(now = Date.now()): boolean {
+    return this.lastCiBuildsDemandAt > 0 && now - this.lastCiBuildsDemandAt <= this.ciBuildsDemandTtlMs;
+  }
+
+  private hostHasInFlightCiBuilds(id: string): boolean {
+    const cached = this.options.registry.ciBuildsFor(id);
+    if (!cached || cached.status !== 'ok') return false;
+    return cached.response.items.some(
+      (watch) =>
+        isCiBuildInFlightState(watch.state) ||
+        watch.builds.some((run) => !isCiBuildTerminalState(run.state)),
+    );
+  }
+
+  /**
+   * PA-261: Note that a browser is actively viewing/polling Hub CI builds so
+   * bound hosts keep probing `/api/ci/agent-builds` on the fast ~5 s cadence.
+   */
+  noteCiBuildsDemand(now = Date.now()): void {
+    this.lastCiBuildsDemandAt = now;
+  }
+
   /**
    * Reset backoff and put an enabled host back onto the fast (~5 s) summary
    * cadence (called right after binding a previously unbound host).
@@ -175,6 +235,8 @@ export class HealthPoller {
     const row = this.options.registry.getRow(id);
     if (row === null || row.enabled !== 1) return;
     this.summaryFailures.delete(id);
+    this.ciBuildsFailures.delete(id);
+    this.ciBuildsNextAllowedAt.delete(id);
     this.scheduleSummary(id);
   }
 
@@ -193,27 +255,36 @@ export class HealthPoller {
     if (health.error !== null) {
       this.options.log?.warn({ hostId: id, error: health.error }, 'host health probe failed');
     }
-    // PA-133 / PA-250: fetch the capability card and agent status summary on
-    // the same tick for bound online hosts. An older backend without either
-    // route answers 404 → recorded as `unavailable`, never an error or zero.
+    // PA-133 / PA-250 / PA-261: fetch capabilities, agent status summary, and
+    // CI agent builds on the same tick for bound online hosts. An older backend
+    // without a route answers 404 → recorded as `unavailable`, never an error or zero.
     const credential = this.options.registry.credentialFor(row);
     if (credential === null) {
       this.options.registry.recordCapabilities(id, null);
       this.options.registry.recordAgentSummary(id, null);
+      this.options.registry.recordCiBuilds(id, null);
       this.summaryFailures.delete(id);
+      this.ciBuildsFailures.delete(id);
+      this.ciBuildsNextAllowedAt.delete(id);
     } else if (!health.online) {
-      this.options.registry.recordAgentSummary(id, { status: 'unreachable', fetchedAt: Date.now() });
+      const now = Date.now();
+      this.options.registry.recordAgentSummary(id, { status: 'unreachable', fetchedAt: now });
+      this.options.registry.recordCiBuilds(id, { status: 'unreachable', fetchedAt: now });
       this.recordSummaryBackoff(id, false);
+      this.recordCiBuildsBackoff(id, false);
     } else {
-      const [capabilities, agentSummary] = await Promise.all([
+      const [capabilities, agentSummary, ciBuilds] = await Promise.all([
         probeBackendCapabilities(row.base_url, credential, this.fetchImpl),
         probeBackendAgentSummary(row.base_url, credential, this.fetchImpl),
+        probeBackendCiBuilds(row.base_url, credential, this.fetchImpl),
       ]);
       if (capabilities !== null) {
         this.options.registry.recordCapabilities(id, capabilities);
       }
       this.options.registry.recordAgentSummary(id, agentSummary);
+      this.options.registry.recordCiBuilds(id, ciBuilds);
       this.recordSummaryBackoff(id, agentSummary.status === 'ok');
+      this.recordCiBuildsBackoff(id, ciBuilds.status === 'ok');
     }
     if (this.stopped) return;
     this.schedule(id);
@@ -221,8 +292,11 @@ export class HealthPoller {
   }
 
   /**
-   * PA-250: faster (~5 s) per-host summary poll for bound online hosts.
-   * Offline, failing, and 404 hosts back off exponentially up to `intervalMs`.
+   * PA-250 / PA-261: faster (~5 s) per-host summary poll for bound online hosts.
+   * Probes `/api/ci/agent-builds` alongside `/api/agents/summary` whenever the
+   * panel is open (recent demand) or anything on this host is in flight.
+   * Offline, failing, and 404 hosts back off exponentially up to `intervalMs`
+   * independently per probe so a 404 on CI builds never slows down agent summary.
    */
   private async summaryTick(id: string): Promise<void> {
     if (this.stopped) return;
@@ -230,26 +304,51 @@ export class HealthPoller {
     if (row === null || row.enabled !== 1) {
       this.summaryTimers.delete(id);
       this.summaryFailures.delete(id);
+      this.ciBuildsFailures.delete(id);
+      this.ciBuildsNextAllowedAt.delete(id);
       return;
     }
     const credential = this.options.registry.credentialFor(row);
     if (credential === null) {
       this.options.registry.recordAgentSummary(id, null);
+      this.options.registry.recordCiBuilds(id, null);
       this.summaryFailures.delete(id);
+      this.ciBuildsFailures.delete(id);
+      this.ciBuildsNextAllowedAt.delete(id);
       this.scheduleSummary(id, this.intervalMs);
       return;
     }
     const health = this.options.registry.healthFor(id);
     if (!health.online) {
-      this.options.registry.recordAgentSummary(id, { status: 'unreachable', fetchedAt: Date.now() });
+      const now = Date.now();
+      this.options.registry.recordAgentSummary(id, { status: 'unreachable', fetchedAt: now });
+      this.options.registry.recordCiBuilds(id, { status: 'unreachable', fetchedAt: now });
       this.recordSummaryBackoff(id, false);
+      this.recordCiBuildsBackoff(id, false);
       this.scheduleSummary(id);
       return;
     }
-    const agentSummary = await probeBackendAgentSummary(row.base_url, credential, this.fetchImpl);
-    if (this.stopped) return;
-    this.options.registry.recordAgentSummary(id, agentSummary);
-    this.recordSummaryBackoff(id, agentSummary.status === 'ok');
+    const now = Date.now();
+    const shouldProbeCiBuilds =
+      (this.hasActiveCiBuildsDemand(now) || this.hostHasInFlightCiBuilds(id)) &&
+      now >= (this.ciBuildsNextAllowedAt.get(id) ?? 0);
+
+    if (shouldProbeCiBuilds) {
+      const [agentSummary, ciBuilds] = await Promise.all([
+        probeBackendAgentSummary(row.base_url, credential, this.fetchImpl),
+        probeBackendCiBuilds(row.base_url, credential, this.fetchImpl),
+      ]);
+      if (this.stopped) return;
+      this.options.registry.recordAgentSummary(id, agentSummary);
+      this.options.registry.recordCiBuilds(id, ciBuilds);
+      this.recordSummaryBackoff(id, agentSummary.status === 'ok');
+      this.recordCiBuildsBackoff(id, ciBuilds.status === 'ok');
+    } else {
+      const agentSummary = await probeBackendAgentSummary(row.base_url, credential, this.fetchImpl);
+      if (this.stopped) return;
+      this.options.registry.recordAgentSummary(id, agentSummary);
+      this.recordSummaryBackoff(id, agentSummary.status === 'ok');
+    }
     this.scheduleSummary(id);
   }
 
@@ -437,6 +536,51 @@ export async function probeBackendAgentSummary(
       return { status: 'unavailable', fetchedAt: Date.now() };
     }
     return { status: 'ok', summary: parsed.data, fetchedAt: Date.now() };
+  } catch {
+    return { status: 'unreachable', fetchedAt: Date.now() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * PA-261: probe a bound backend's `GET /api/ci/agent-builds` with its scoped
+ * `pah_` credential.
+ *
+ * Probe-not-version, like PA-133 and PA-250:
+ * - HTTP 404 (or unparseable 200 payload from an older build) → `{ status: 'unavailable' }`
+ *   so the UI can show "upgrade host", never "no builds".
+ * - Network error / timeout / non-404 error → `{ status: 'unreachable' }`.
+ */
+export async function probeBackendCiBuilds(
+  baseUrl: string,
+  credential: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<HubHostCiBuilds> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(`${baseUrl.replace(/\/$/, '')}/api/ci/agent-builds`, {
+      headers: { accept: 'application/json', authorization: `Bearer ${credential}` },
+      signal: controller.signal,
+    });
+    if (response.status === 404) {
+      return { status: 'unavailable', fetchedAt: Date.now() };
+    }
+    if (!response.ok) {
+      return { status: 'unreachable', fetchedAt: Date.now() };
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      return { status: 'unavailable', fetchedAt: Date.now() };
+    }
+    const parsed = AgentBuildsListResponse.safeParse(body);
+    if (!parsed.success) {
+      return { status: 'unavailable', fetchedAt: Date.now() };
+    }
+    return { status: 'ok', response: parsed.data, fetchedAt: Date.now() };
   } catch {
     return { status: 'unreachable', fetchedAt: Date.now() };
   } finally {

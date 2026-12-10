@@ -55,7 +55,7 @@ interface Props {
   /** Optional idle fade override for testing/SSR snapshots. */
   initialIdle?: boolean;
   /** PA-252: standalone desktop LIVE pill fallback while the left sidebar is collapsed. */
-  liveDock?: { totals: AgentStatusCounts | null; onRestore: () => void } | null;
+  liveDock?: { totals: AgentStatusCounts | null; unseenFailedBuilds?: number; onRestore: () => void } | null;
 }
 
 interface RunningEntry {
@@ -591,6 +591,9 @@ export function FloatingSidebarPanel({
             <div className="floating-sidebar-live-row">
               <AgentLivePill
                 totals={liveDock.totals}
+                {...(liveDock.unseenFailedBuilds !== undefined
+                  ? { unseenFailedBuilds: liveDock.unseenFailedBuilds }
+                  : {})}
                 variant="sidebar"
                 onClick={liveDock.onRestore}
               />

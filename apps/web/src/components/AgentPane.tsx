@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AgentBuildWatch,
   AskUserQuestionAnswer,
   ConversationInfo,
   EffortLevel,
@@ -7,6 +8,7 @@ import type {
   PermissionRequestEvent,
   PromptImage,
   AgentInfo,
+  SendCiFailureResponse,
   SessionArtifact,
   SessionInfo,
   SessionStatus,
@@ -81,6 +83,8 @@ import { Icon } from './Icon.js';
 import { notifyApproval, notifyTurnComplete, ensureNotificationPermission } from '../agent/notifications.js';
 import { takePendingPrompt, setPendingPrompt } from '../agent/pending-prompt.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { latestBuildForSession, useCiBuilds } from '../hosts/useCiBuilds.js';
+import { CiBuildFailureBanner } from './CiBuildFailureBanner.js';
 import { BrowserButton, useBrowserScope } from './BrowserButton.js';
 import { useMarkChatRead } from '../agent/chat-read.js';
 import { LiveListenController } from '../audio/live-listen.js';
@@ -220,6 +224,49 @@ export function AgentPane({
   const [transcript, setTranscript] = useState<TranscriptState>(emptyTranscript);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [status, setStatus] = useState<SessionStatus>('starting');
+  const ciBuilds = useCiBuilds({
+    endpoint,
+    enabled: active && !embedded,
+    onApiError,
+  });
+  const latestCiBuild = useMemo(
+    () => latestBuildForSession(ciBuilds.items, sessionId, session?.agentSessionId ?? null),
+    [ciBuilds.items, sessionId, session?.agentSessionId],
+  );
+  const [sendingCiFailure, setSendingCiFailure] = useState(false);
+  const [ciFailureResult, setCiFailureResult] = useState<SendCiFailureResponse | null>(null);
+  const [ciFailureError, setCiFailureError] = useState<string | null>(null);
+  useEffect(() => {
+    setCiFailureResult(null);
+    setCiFailureError(null);
+  }, [sessionId, latestCiBuild?.id]);
+  const handleSendCiFailure = useCallback(
+    (watch: AgentBuildWatch) => {
+      if (sendingCiFailure) return;
+      setSendingCiFailure(true);
+      setCiFailureResult(null);
+      setCiFailureError(null);
+      void api
+        .sendCiBuildFailure(watch.id)
+        .then((res) => {
+          setCiFailureResult(res);
+          void ciBuilds.refresh();
+          if (res.resumed && res.sessionId && res.sessionId !== sessionId) {
+            onResumed(res.sessionId);
+          }
+        })
+        .catch((err) => {
+          onApiError(err);
+          setCiFailureError(
+            err instanceof ApiError ? err.message : 'Could not send CI failure to agent.',
+          );
+        })
+        .finally(() => {
+          setSendingCiFailure(false);
+        });
+    },
+    [api, ciBuilds, onApiError, onResumed, sendingCiFailure, sessionId],
+  );
   const [connection, setConnection] = useState<ConnectionState>('connecting');
   const [fatal, setFatal] = useState<string | null>(null);
   // PA-36: narrower than `fatal` on purpose — `fatal` also covers a stale
@@ -2409,6 +2456,18 @@ export function AgentPane({
           </span>
         </div>
       ))}
+
+      {!fatal && (
+        <CiBuildFailureBanner
+          watch={latestCiBuild}
+          sending={sendingCiFailure}
+          result={ciFailureResult}
+          error={ciFailureError}
+          onSendFailure={handleSendCiFailure}
+          onDismissResult={() => setCiFailureResult(null)}
+          onDismissError={() => setCiFailureError(null)}
+        />
+      )}
 
       <SessionImageHrefContext.Provider value={sessionImageHref}>
         <Transcript

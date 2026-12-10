@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AgentBuildWatch,
   AgentEvent,
   DocFileEntry,
   DocWorkspace,
@@ -14,6 +15,7 @@ import type {
   PlannerToolApprovalChoice,
   PromptImage,
   QueuedPromptSummary,
+  SendCiFailureResponse,
   SessionInfo,
   SlashCommandInfo,
   PlannerArtifact,
@@ -70,6 +72,8 @@ import {
 import { toPlannerModelInfos } from '../agent/planner-models.js';
 import { applyEvent, applyEvents, emptyTranscript, markTurnUndone, type TranscriptState } from '../agent/transcript.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { latestBuildForPlannerChat, useCiBuilds } from '../hosts/useCiBuilds.js';
+import { CiBuildFailureBanner } from './CiBuildFailureBanner.js';
 import { BrowserButton, useBrowserScope, useOpenBrowser } from './BrowserButton.js';
 import { useMarkChatRead } from '../agent/chat-read.js';
 import { LiveListenController } from '../audio/live-listen.js';
@@ -401,6 +405,46 @@ export function PlannerChatPane({
   useMarkChatRead('planner', chatId, { active, turnSignal: turnsFinished });
   const [chat, setChat] = useState<PlannerChat | null>(null);
   const [models, setModels] = useState<PlannerModel[]>([]);
+  const ciBuilds = useCiBuilds({
+    endpoint,
+    enabled: active && !embedded,
+    onApiError,
+  });
+  const latestCiBuild = useMemo(
+    () => latestBuildForPlannerChat(ciBuilds.items, chatId),
+    [ciBuilds.items, chatId],
+  );
+  const [sendingCiFailure, setSendingCiFailure] = useState(false);
+  const [ciFailureResult, setCiFailureResult] = useState<SendCiFailureResponse | null>(null);
+  const [ciFailureError, setCiFailureError] = useState<string | null>(null);
+  useEffect(() => {
+    setCiFailureResult(null);
+    setCiFailureError(null);
+  }, [chatId, latestCiBuild?.id]);
+  const handleSendCiFailure = useCallback(
+    (watch: AgentBuildWatch) => {
+      if (sendingCiFailure) return;
+      setSendingCiFailure(true);
+      setCiFailureResult(null);
+      setCiFailureError(null);
+      void api
+        .sendCiBuildFailure(watch.id)
+        .then((res) => {
+          setCiFailureResult(res);
+          void ciBuilds.refresh();
+        })
+        .catch((err) => {
+          onApiError(err);
+          setCiFailureError(
+            err instanceof ApiError ? err.message : 'Could not send CI failure to agent.',
+          );
+        })
+        .finally(() => {
+          setSendingCiFailure(false);
+        });
+    },
+    [api, ciBuilds, onApiError, sendingCiFailure],
+  );
   const [providers, setProviders] = useState<PlannerProvider[]>([]);
   // PA-122: messages sent while the chat was busy, not yet delivered.
   const [queued, setQueued] = useState<QueuedPromptSummary[]>([]);
@@ -2413,6 +2457,16 @@ export function PlannerChatPane({
           {error}
         </div>
       )}
+
+      <CiBuildFailureBanner
+        watch={latestCiBuild}
+        sending={sendingCiFailure}
+        result={ciFailureResult}
+        error={ciFailureError}
+        onSendFailure={handleSendCiFailure}
+        onDismissResult={() => setCiFailureResult(null)}
+        onDismissError={() => setCiFailureError(null)}
+      />
 
       {pinnedNote && (
         <ArtifactHrefContext.Provider value={artifactHref}>

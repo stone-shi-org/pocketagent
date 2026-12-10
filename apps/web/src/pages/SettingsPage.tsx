@@ -7,6 +7,7 @@ import {
 import { ApiError } from '../api/client.js';
 import { Icon, type IconName } from '../components/Icon.js';
 import { CustomClaudeProvidersSection } from '../components/CustomClaudeProvidersSection.js';
+import { CiServersSection } from '../components/CiServersSection.js';
 import { CodingAgentsSection } from '../components/CodingAgentsSection.js';
 import { TelegramSection } from '../components/TelegramSection.js';
 import { HostAdminSection } from '../components/HostAdminSection.js';
@@ -797,6 +798,14 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
             desc="Pair a Telegram bot's chats to a Pocket Agent so it can be reached from Telegram."
           >
             <TelegramSection onApiError={onApiError} />
+          </SectionCard>
+
+          <SectionCard
+            title="CI servers"
+            icon="server"
+            desc="Track CI builds for commits agents push and notify when they finish. Access tokens are stored encrypted and never revealed."
+          >
+            <CiServersSection onApiError={onApiError} />
           </SectionCard>
 
           <SectionCard title="Integrations" icon="attach">

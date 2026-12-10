@@ -70,7 +70,10 @@ import {
   loadAgentStatusPanelOpenPref,
   saveAgentStatusPanelOpenPref,
 } from '../agent/agent-status-panel-pref.js';
+import type { AgentBuildWatch, SendCiFailureResponse } from '@pocketagent/protocol';
 import { useAgentSummary } from '../hosts/useAgentSummary.js';
+import { useCiBuilds } from '../hosts/useCiBuilds.js';
+import { ciBuildsForHubHost, useHubCiBuilds } from '../hosts/useHubCiBuilds.js';
 import {
   firstHostWithNeed,
   resolveFirstPendingApproval,
@@ -384,6 +387,17 @@ export function DesktopShell({
     enabled: true,
     onApiError,
   });
+  const hereEndpoint = nav.endpointFor(here);
+  const ciBuilds = useCiBuilds({
+    endpoint: hereEndpoint,
+    enabled: !hubMode && hosts.length > 0,
+    onApiError,
+  });
+  const hubCiBuilds = useHubCiBuilds({
+    enabled: hubMode,
+    onApiError,
+  });
+  const unseenFailedBuilds = hubMode ? hubCiBuilds.unseenFailedCount : ciBuilds.unseenFailedCount;
   const [statusPanelOpen, setStatusPanelOpenState] = useState<boolean>(loadAgentStatusPanelOpenPref);
   const setStatusPanelOpen = useCallback((open: boolean) => {
     setStatusPanelOpenState(open);
@@ -687,6 +701,59 @@ export function DesktopShell({
       navOn(hostId, tabRoute);
     },
     [navOn],
+  );
+
+  const openBuildChat = useCallback(
+    (watch: AgentBuildWatch) => {
+      const targetHostId =
+        hubMode && watch.hostId
+          ? (findHostByManageId(hosts, watch.hostId)?.endpoint.id ?? watch.hostId)
+          : here;
+      if (watch.chatKind === 'planner' && watch.chatId) {
+        openPermanentTab(targetHostId, { name: 'planner-chat', chatId: watch.chatId });
+      } else if (watch.sessionId) {
+        openPermanentTab(targetHostId, { name: 'terminal', sessionId: watch.sessionId });
+      } else if (watch.conversationId) {
+        openPermanentTab(targetHostId, { name: 'chat', conversationId: watch.conversationId });
+      }
+    },
+    [here, hosts, hubMode, openPermanentTab],
+  );
+
+  /**
+   * PA-262: Human-triggered "Send failure to agent" from the Live Panel or Hub
+   * Agents dashboard. Routes strictly through the owning host's scoped client
+   * (`/h/<hostId>/api/ci/agent-builds/:id/send-failure` in Hub mode, or the
+   * active host endpoint in standalone mode) and opens the pushing chat so the
+   * person sees their fenced prompt in the transcript.
+   */
+  const sendBuildFailure = useCallback(
+    async (watch: AgentBuildWatch): Promise<SendCiFailureResponse> => {
+      const targetEndpoint =
+        hubMode && watch.hostId
+          ? {
+              id: watch.hostId,
+              label: watch.hostLabel ?? watch.hostId,
+              basePath: `/h/${encodeURIComponent(watch.hostId)}`,
+            }
+          : nav.endpointFor(here);
+      try {
+        const res = await clientFor(targetEndpoint).sendCiBuildFailure(watch.id);
+        void (hubMode ? hubCiBuilds.refresh() : ciBuilds.refresh());
+        const nextWatch: AgentBuildWatch =
+          res.chatKind === 'session' && res.sessionId
+            ? { ...watch, sessionId: res.sessionId }
+            : res.chatKind === 'planner' && res.chatId
+              ? { ...watch, chatId: res.chatId }
+              : watch;
+        openBuildChat(nextWatch);
+        return res;
+      } catch (err) {
+        onApiError(err);
+        throw err;
+      }
+    },
+    [ciBuilds, here, hubCiBuilds, hubMode, nav, onApiError, openBuildChat],
   );
 
   /** PA-219: Clicking a Note vault title (full sidebar or floating panel)
@@ -1349,7 +1416,11 @@ export function DesktopShell({
           hub={hubMode ? { active: hubView, onSelect: openHub } : null}
           liveDock={
             !statusPanelOpen
-              ? { totals: agentSummary.totals, onRestore: () => setStatusPanelOpen(true) }
+              ? {
+                  totals: agentSummary.totals,
+                  unseenFailedBuilds,
+                  onRestore: () => setStatusPanelOpen(true),
+                }
               : null
           }
         />
@@ -1528,6 +1599,7 @@ export function DesktopShell({
           <div className="sidebar-live-row">
             <AgentLivePill
               totals={agentSummary.totals}
+              unseenFailedBuilds={unseenFailedBuilds}
               variant="sidebar"
               onClick={() => setStatusPanelOpen(true)}
             />
@@ -1619,6 +1691,11 @@ export function DesktopShell({
             // two hosts can share a session id, and highlighting both rows
             // would claim the other machine's chat is the one on screen.
             const activeHere = hostId === here;
+            const hostCiBuilds = hubMode
+              ? ciBuildsForHubHost(hubCiBuilds.items, host.hubHostId ?? hostId)
+              : activeHere
+                ? ciBuilds.items
+                : undefined;
             return (
               <HostProvider
                 key={hostId}
@@ -1674,6 +1751,7 @@ export function DesktopShell({
                     }
                     codeServerBaseUrl={hostState.host?.codeServerBaseUrl}
                     browsers={hostState.browsers}
+                    {...(hostCiBuilds ? { ciBuilds: hostCiBuilds } : {})}
                   />
                   {/* Between the other two categories, same order as the phone page
                       (PA-25) — the two layouts must not disagree about where a
@@ -1745,6 +1823,7 @@ export function DesktopShell({
                     onOpenCronJob={(jobId) => nav.openOn(hostId, { name: 'cron-job', jobId })}
                     onOpenWebhook={(webhookId) => nav.openOn(hostId, { name: 'webhook', webhookId })}
                     onOpenPlannerChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
+                    {...(hostCiBuilds ? { ciBuilds: hostCiBuilds } : {})}
                     onApiError={onApiError}
                     emptyHint="Nothing here yet. Start a chat to see it listed."
                   />
@@ -1793,7 +1872,11 @@ export function DesktopShell({
           onOpenHost={(hostId) => nav.goToHost(hostId)}
           liveDock={
             !showRail && !statusPanelOpen
-              ? { totals: agentSummary.totals, onRestore: () => setStatusPanelOpen(true) }
+              ? {
+                  totals: agentSummary.totals,
+                  unseenFailedBuilds,
+                  onRestore: () => setStatusPanelOpen(true),
+                }
               : null
           }
         />
@@ -2064,6 +2147,8 @@ export function DesktopShell({
           <Suspense fallback={<PageFallback />}>
             <HubAgentsDashboardPage
               onOpenHostAgents={(hostId) => onNavigate({ name: 'agents' }, { hostId })}
+              onOpenBuildChat={openBuildChat}
+              onSendBuildFailure={sendBuildFailure}
               onApiError={onApiError}
             />
           </Suspense>
@@ -2256,6 +2341,13 @@ export function DesktopShell({
           loading={agentSummary.loading}
           error={agentSummary.error}
           hostLabel={standaloneHostLabel}
+          ciBuilds={hubMode ? hubCiBuilds.items : ciBuilds.items}
+          {...(hubMode ? { ciBuildsHosts: hubCiBuilds.hosts } : {})}
+          onOpenBuildChat={openBuildChat}
+          onSendBuildFailure={sendBuildFailure}
+          onMarkBuildsSeen={(ids: string[]) =>
+            void (hubMode ? hubCiBuilds.markSeen(ids) : ciBuilds.markSeen(ids))
+          }
           onExpand={() => {
             if (hubMode) openHubAgents();
             else openPermanentTab(here, { name: 'agents' });

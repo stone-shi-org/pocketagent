@@ -37,6 +37,7 @@ import {
   type ActiveTurnParkedKind,
 } from '../db/index.js';
 import type { AgentAdapter } from '../agents/types.js';
+import type { AttributionTurnCandidate } from '../ci/push-detector.js';
 import type { AgentRegistry } from '../agents/registry.js';
 import { resolveApprovalDisclosure, resolveExecutable } from '../agents/registry.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
@@ -333,6 +334,22 @@ export class SessionManager {
   private shuttingDown = false;
   /** PA-199 (Round 4 §3): true once `shutdown()` has begun `terminate()`ing live children. */
   private terminating = false;
+  /**
+   * PA-259: Recent structured turn activity windows for agent-push attribution.
+   *
+   * Because `PushDetector` polls reflogs every 15 s, a push executed near the
+   * end of a turn is often scanned seconds after `busySince` clears. Recording
+   * bounded in-memory `[startedAt, endedAt]` windows alongside live `isMidTurn`
+   * checks ensures those pushes are still attributed within the ±30 s window.
+   */
+  private readonly structuredTurnHistory: {
+    sessionId: string;
+    conversationId: string | null;
+    title: string;
+    cwd: string;
+    startedAt: number;
+    endedAt: number | null;
+  }[] = [];
   private shutdownPreserve = { human: true, unattended: true };
   private readonly shutdownInterruptedIds = new Set<string>();
   /** PA-199: creation-time caller opt-in (`input.skipPermissions === true` only, excluding global/forced). */
@@ -962,6 +979,8 @@ export class SessionManager {
         ...(ctx.cronRunId !== undefined ? { cronRunId: ctx.cronRunId } : {}),
       });
       const bg = this.backgroundCommandsFor(session);
+      const startedAt = ctx.preserveStartedAt ?? session.busySince ?? Date.now();
+      this.recordStructuredTurnStart(session, startedAt);
       upsertActiveTurn(this.opts.db, {
         kind: 'session',
         target_id: session.id,
@@ -969,7 +988,7 @@ export class SessionManager {
         parent_chat_id: ctx.parentChatId ?? null,
         webhook_delivery_id: ctx.webhookDeliveryId ?? null,
         cron_run_id: ctx.cronRunId ?? null,
-        started_at: ctx.preserveStartedAt ?? session.busySince ?? Date.now(),
+        started_at: startedAt,
         parked_kind: parkedKindFromPermissions(session.pendingPermissions()),
         background_commands_json: bg.length > 0 ? JSON.stringify(bg) : null,
         ...(ctx.attempts !== undefined ? { attempts: ctx.attempts } : {}),
@@ -1006,6 +1025,8 @@ export class SessionManager {
       ...(ctx.cronRunId !== undefined ? { cronRunId: ctx.cronRunId } : {}),
     });
     const bg = this.backgroundCommandsFor(session);
+    const startedAt = ctx.preserveStartedAt ?? Date.now();
+    this.recordStructuredTurnStart(session, startedAt);
     upsertActiveTurn(this.opts.db, {
       kind: 'session',
       target_id: session.id,
@@ -1013,7 +1034,7 @@ export class SessionManager {
       parent_chat_id: ctx.parentChatId ?? null,
       webhook_delivery_id: ctx.webhookDeliveryId ?? null,
       cron_run_id: ctx.cronRunId ?? null,
-      started_at: ctx.preserveStartedAt ?? Date.now(),
+      started_at: startedAt,
       parked_kind: parkedKindFromPermissions(session.pendingPermissions()),
       background_commands_json: bg.length > 0 ? JSON.stringify(bg) : null,
       ...(ctx.attempts !== undefined ? { attempts: ctx.attempts } : {}),
@@ -1054,7 +1075,103 @@ export class SessionManager {
             : {}),
       });
     }
+    this.recordStructuredTurnEnd(session);
     deleteActiveTurn(this.opts.db, 'session', session.id);
+  }
+
+  private recordStructuredTurnStart(session: StructuredLikeSession, startedAt: number): void {
+    const now = Date.now();
+    this.pruneStructuredTurnHistory(now);
+    const open = this.structuredTurnHistory.find(
+      (entry) => entry.sessionId === session.id && entry.endedAt === null,
+    );
+    if (open) {
+      open.title = this.displayTitle(session);
+      open.conversationId = session.agentSessionId ?? open.conversationId;
+      return;
+    }
+    this.structuredTurnHistory.push({
+      sessionId: session.id,
+      conversationId: session.agentSessionId ?? null,
+      title: this.displayTitle(session),
+      cwd: session.spec.cwd,
+      startedAt,
+      endedAt: null,
+    });
+  }
+
+  private recordStructuredTurnEnd(session: ManagedSession): void {
+    const now = Date.now();
+    for (const entry of this.structuredTurnHistory) {
+      if (entry.sessionId === session.id && entry.endedAt === null) {
+        entry.endedAt = now;
+        entry.title = this.displayTitle(session);
+        if (session.transport === 'structured') {
+          entry.conversationId = session.agentSessionId ?? entry.conversationId;
+        }
+      }
+    }
+    this.pruneStructuredTurnHistory(now);
+  }
+
+  private pruneStructuredTurnHistory(now: number): void {
+    const cutoff = now - 60 * 60 * 1000;
+    let writeIdx = 0;
+    for (let i = 0; i < this.structuredTurnHistory.length; i++) {
+      const entry = this.structuredTurnHistory[i]!;
+      if (entry.endedAt === null || entry.endedAt >= cutoff) {
+        this.structuredTurnHistory[writeIdx++] = entry;
+      }
+    }
+    this.structuredTurnHistory.length = writeIdx;
+    if (this.structuredTurnHistory.length > 500) {
+      this.structuredTurnHistory.splice(0, this.structuredTurnHistory.length - 500);
+    }
+  }
+
+  /**
+   * PA-259: Structured session turn windows (currently `isMidTurn` via
+   * `busySince` plus recently completed turns) for `PushDetector` attribution.
+   */
+  recentStructuredTurnActivity(now = Date.now()): AttributionTurnCandidate[] {
+    this.pruneStructuredTurnHistory(now);
+    const out: AttributionTurnCandidate[] = [];
+    const activeIds = new Set<string>();
+
+    for (const session of this.live.values()) {
+      if (!isMidTurn(session)) continue;
+      activeIds.add(session.id);
+      out.push({
+        chatKind: 'session',
+        sessionId: session.id,
+        conversationId: session.transport === 'structured' ? (session.agentSessionId ?? null) : null,
+        chatId: null,
+        chatTitle: this.displayTitle(session),
+        cwds: [session.spec.cwd],
+        startedAt: session.busySince,
+        endedAt: null,
+      });
+    }
+
+    for (const entry of this.structuredTurnHistory) {
+      if (entry.endedAt === null && activeIds.has(entry.sessionId)) continue;
+      const live = this.live.get(entry.sessionId);
+      out.push({
+        chatKind: 'session',
+        sessionId: entry.sessionId,
+        conversationId:
+          live && live.transport === 'structured'
+            ? (live.agentSessionId ?? entry.conversationId)
+            : entry.conversationId,
+        chatId: null,
+        chatTitle: live ? this.displayTitle(live) : entry.title,
+        cwds: [entry.cwd],
+        startedAt: entry.startedAt,
+        endedAt: entry.endedAt,
+      });
+    }
+
+    return out;
   }
 
   /**
@@ -1135,6 +1252,9 @@ export class SessionManager {
       // sets `killed` without ever emitting one, so without this a killed
       // session's tree would stay blocked until the 30s sweep noticed.
       if (session.status !== 'running' && session.status !== 'starting') {
+        if (session.transport === 'structured') {
+          this.recordStructuredTurnEnd(session);
+        }
         this.notifyTreeIdle(session.spec.cwd);
         this.notesMcpRelease?.(session.id);
         this.notifySessionExit(session.id);

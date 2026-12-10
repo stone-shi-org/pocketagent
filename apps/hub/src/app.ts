@@ -48,6 +48,7 @@ import { HubMcpTokenStore } from './mcp/tokens.js';
 import { createNotesSearchLimiter, DispatchLimiter } from './mcp/tools.js';
 import { hubFleetRoutes } from './routes/fleet.js';
 import { hubAgentSummaryRoutes } from './routes/agents-summary.js';
+import { hubCiBuildsRoutes } from './routes/ci-builds.js';
 import { hubMcpTokenRoutes } from './routes/mcp-tokens.js';
 import { hubNotesRoutes } from './routes/notes.js';
 import { HubPushService } from './push/service.js';
@@ -526,6 +527,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   await app.register(hubPushRoutes);
   await app.register(hubFleetRoutes);
   await app.register(hubAgentSummaryRoutes);
+  await app.register(hubCiBuildsRoutes);
   await app.register(hubMcpTokenRoutes);
   await app.register(hubNotesRoutes, {
     ...(options.notesSearchTimeoutMs === undefined ? {} : { timeoutMs: options.notesSearchTimeoutMs }),

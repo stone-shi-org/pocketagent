@@ -253,11 +253,17 @@ export class PushNotificationRelay {
     payload: PushPayload,
   ): Promise<void> {
     const isDefault = row.is_default === 1;
+    // PA-261: CI build notifications (`ci-*` tag) always carry the `[host]`
+    // title prefix and `/#/h/<hostId>/…` deep link even for the default host,
+    // so multi-host build alerts on mobile unambiguously name the host and open
+    // the exact pushing chat through the Hub.
+    const isCiBuildTag = Boolean(payload.tag?.startsWith('ci-'));
+    const shouldRewriteHost = !isDefault || isCiBuildTag;
 
     // Rewrite deep-link URL so tapping the notification opens the session on
     // the machine it actually belongs to.
     let url = payload.url;
-    if (!isDefault) {
+    if (shouldRewriteHost && !url.startsWith('/#/h/')) {
       if (url.startsWith('/#/s/')) {
         url = `/#/h/${encodeURIComponent(row.id)}${url.slice(2)}`;
       } else if (url === '/' || url === '/#/') {
@@ -269,7 +275,11 @@ export class PushNotificationRelay {
       }
     }
 
-    const title = isDefault ? payload.title : `[${row.label}] ${payload.title}`;
+    const hostPrefix = `[${row.label}] `;
+    const title =
+      shouldRewriteHost && !payload.title.startsWith(hostPrefix)
+        ? `${hostPrefix}${payload.title}`
+        : payload.title;
     const tag = payload.tag ? `${row.id}-${payload.tag}` : `push-${row.id}`;
 
     await this.options.pushService.send({

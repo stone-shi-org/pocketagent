@@ -55,6 +55,7 @@ import {
   upsertActiveTurn,
   upsertPlannerTimer,
 } from '../db/index.js';
+import type { AttributionTurnCandidate } from '../ci/push-detector.js';
 import type { Config } from '../config/index.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import { isProtectedWorkspacePath, type DocWorkspaceService } from '../doc-workspaces/index.js';
@@ -1193,15 +1194,147 @@ export class PlannerChatService {
   private readonly turnAbortControllers = new Map<string, AbortController>();
   /** PA-121: per-chat correction of the token estimate — see `TokenCalibration`. */
   private readonly calibration = new TokenCalibration();
+  /**
+   * PA-259: Bounded turn activity history (including working directories touched
+   * by shell/doc tools during each turn) so `PushDetector` can attribute
+   * `git push` commands run by Pocket Agent chats within ±30 s.
+   */
+  private readonly plannerTurnHistory: {
+    chatId: string;
+    title: string;
+    cwds: Set<string>;
+    startedAt: number;
+    endedAt: number | null;
+  }[] = [];
 
   /** Marks a turn as running; returns the release callback for a `finally`. */
   private beginTurn(chatId: string): () => void {
-    this.activeTurns.set(chatId, (this.activeTurns.get(chatId) ?? 0) + 1);
+    const prevCount = this.activeTurns.get(chatId) ?? 0;
+    this.activeTurns.set(chatId, prevCount + 1);
+    if (prevCount === 0) {
+      this.recordPlannerTurnStart(chatId);
+    }
     return () => {
       const remaining = (this.activeTurns.get(chatId) ?? 1) - 1;
       if (remaining > 0) this.activeTurns.set(chatId, remaining);
-      else this.activeTurns.delete(chatId);
+      else {
+        this.activeTurns.delete(chatId);
+        this.recordPlannerTurnEnd(chatId);
+      }
     };
+  }
+
+  private recordPlannerTurnStart(chatId: string): void {
+    const now = Date.now();
+    this.prunePlannerTurnHistory(now);
+    const chat = this.get(chatId);
+    const cwds = new Set<string>();
+    if (chat?.docWorkspaceId && this.opts.docWorkspaces) {
+      const docWs = this.opts.docWorkspaces.get(chat.docWorkspaceId);
+      if (docWs && docWs.kind !== 'notes') {
+        cwds.add(docWs.path);
+      }
+    }
+    const existing = this.plannerTurnHistory.find(
+      (entry) => entry.chatId === chatId && entry.endedAt === null,
+    );
+    if (existing) {
+      for (const dir of cwds) existing.cwds.add(dir);
+      if (chat) existing.title = chat.title ?? chat.workspaceName ?? existing.title;
+      return;
+    }
+    this.plannerTurnHistory.push({
+      chatId,
+      title: chat?.title ?? chat?.workspaceName ?? chatId,
+      cwds,
+      startedAt: now,
+      endedAt: null,
+    });
+  }
+
+  private recordPlannerTurnEnd(chatId: string): void {
+    const now = Date.now();
+    const chat = this.get(chatId);
+    for (const entry of this.plannerTurnHistory) {
+      if (entry.chatId === chatId && entry.endedAt === null) {
+        entry.endedAt = now;
+        if (chat) entry.title = chat.title ?? chat.workspaceName ?? entry.title;
+      }
+    }
+    this.prunePlannerTurnHistory(now);
+  }
+
+  private recordPlannerTurnToolCwds(
+    chat: PlannerChat,
+    tool: PlannerToolDefinition,
+    args: Record<string, unknown>,
+  ): void {
+    const open = this.plannerTurnHistory.find(
+      (entry) => entry.chatId === chat.id && entry.endedAt === null,
+    );
+    if (!open) return;
+
+    const addIfValid = (raw: string): void => {
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      const base = this.workspacePathFor(chat);
+      const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(base, trimmed);
+      open.cwds.add(resolved);
+    };
+
+    if (typeof args.cwd === 'string' && args.cwd.trim()) {
+      addIfValid(args.cwd);
+    }
+
+    // For shell tools (`bash` / `exec_command`), also catch explicit workspace
+    // paths passed via `cd <path>` or `git -C <path>` when `args.cwd` was omitted.
+    if ((tool.name === 'bash' || tool.name === 'exec_command') && typeof args.command === 'string') {
+      const cmd = args.command;
+      for (const root of this.opts.workspaces.getRoots()) {
+        if (root && cmd.includes(root)) {
+          open.cwds.add(root);
+        }
+      }
+    }
+  }
+
+  private prunePlannerTurnHistory(now: number): void {
+    const cutoff = now - 60 * 60 * 1000;
+    let writeIdx = 0;
+    for (let i = 0; i < this.plannerTurnHistory.length; i++) {
+      const entry = this.plannerTurnHistory[i]!;
+      if (entry.endedAt === null || entry.endedAt >= cutoff) {
+        this.plannerTurnHistory[writeIdx++] = entry;
+      }
+    }
+    this.plannerTurnHistory.length = writeIdx;
+    if (this.plannerTurnHistory.length > 500) {
+      this.plannerTurnHistory.splice(0, this.plannerTurnHistory.length - 500);
+    }
+  }
+
+  /**
+   * PA-259: Active and recent Pocket Agent turn windows for `PushDetector` attribution.
+   */
+  recentTurnActivity(now = Date.now()): AttributionTurnCandidate[] {
+    this.prunePlannerTurnHistory(now);
+    const out: AttributionTurnCandidate[] = [];
+    for (const entry of this.plannerTurnHistory) {
+      if (entry.cwds.size === 0) continue;
+      const chat = this.get(entry.chatId);
+      const stillPending = [...this.pendingTurns.values()].some((p) => p.chatId === entry.chatId);
+      out.push({
+        chatKind: 'planner',
+        sessionId: null,
+        conversationId: null,
+        chatId: entry.chatId,
+        chatTitle: chat?.title ?? chat?.workspaceName ?? entry.title,
+        cwds: [...entry.cwds],
+        startedAt: entry.startedAt,
+        endedAt: stillPending ? null : entry.endedAt,
+      });
+    }
+    return out;
   }
 
   /**
@@ -6027,6 +6160,7 @@ export class PlannerChatService {
       }
     };
 
+    this.recordPlannerTurnToolCwds(chat, tool, args);
     const touchedVaultIds = this.collectTouchedNotesVaultIds(tool, args, chat);
     if (touchedVaultIds.length === 0) {
       return execCore();

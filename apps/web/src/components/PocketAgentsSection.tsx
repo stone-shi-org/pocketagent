@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { BrowserTreeEntry, DocWorkspace, PlannerChat, PlannerWorkspace } from '@pocketagent/protocol';
+import type {
+  AgentBuildWatch,
+  BrowserTreeEntry,
+  DocWorkspace,
+  PlannerChat,
+  PlannerWorkspace,
+} from '@pocketagent/protocol';
 import { isPlannerChatActive, plannerChatDotLabel, plannerChatDotState } from '@pocketagent/protocol';
 import { ChatStatusDot } from './ChatStatusDot.js';
+import { CiBuildMark } from './CiBuildMark.js';
+import { formatChatCiBuildLabel, latestBuildForPlannerChat } from '../hosts/useCiBuilds.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
 import { BrowserTreeRow, pocketBrowserIdFor, useOpenBrowser } from './BrowserButton.js';
@@ -73,6 +81,8 @@ interface Props {
    * Null or absent where the host has none, so no "Open browser" either.
    */
   browsers?: BrowserTreeEntry[] | null;
+  /** PA-259: Watched CI builds on this host for chat-row markers. */
+  ciBuilds?: readonly AgentBuildWatch[];
 }
 
 /**
@@ -101,6 +111,7 @@ export function PocketAgentsSection({
   activeChatId,
   codeServerBaseUrl,
   browsers = null,
+  ciBuilds,
 }: Props): JSX.Element | null {
   const api = useHostApi();
   const openBrowser = useOpenBrowser();
@@ -442,6 +453,18 @@ export function PocketAgentsSection({
                     )}
                     {chat.title ?? 'Untitled chat'}
                   </span>
+                  {(() => {
+                    const ci = latestBuildForPlannerChat(ciBuilds, chat.id);
+                    return ci ? (
+                      <CiBuildMark
+                        state={ci.state}
+                        unseen={ci.unseen}
+                        size="sm"
+                        label={formatChatCiBuildLabel(ci)}
+                        className="chat-ci-mark"
+                      />
+                    ) : null;
+                  })()}
                 </button>
                 <button
                   type="button"
@@ -492,6 +515,18 @@ export function PocketAgentsSection({
                       </span>
                       {sub.title ?? 'Untitled chat'}
                     </span>
+                    {(() => {
+                      const ci = latestBuildForPlannerChat(ciBuilds, sub.id);
+                      return ci ? (
+                        <CiBuildMark
+                          state={ci.state}
+                          unseen={ci.unseen}
+                          size="sm"
+                          label={formatChatCiBuildLabel(ci)}
+                          className="chat-ci-mark"
+                        />
+                      ) : null;
+                    })()}
                   </button>
                   <button
                     type="button"
@@ -677,6 +712,18 @@ export function PocketAgentsSection({
                       </span>
                       {chat.title ?? 'Untitled chat'}
                     </span>
+                    {(() => {
+                      const ci = latestBuildForPlannerChat(ciBuilds, chat.id);
+                      return ci ? (
+                        <CiBuildMark
+                          state={ci.state}
+                          unseen={ci.unseen}
+                          size="sm"
+                          label={formatChatCiBuildLabel(ci)}
+                          className="chat-ci-mark"
+                        />
+                      ) : null;
+                    })()}
                   </button>
                   <button
                     type="button"
@@ -872,6 +919,18 @@ export function PocketAgentsSection({
                               {chat.workspaceName}
                             </span>
                           </span>
+                          {(() => {
+                            const ci = latestBuildForPlannerChat(ciBuilds, chat.id);
+                            return ci ? (
+                              <CiBuildMark
+                                state={ci.state}
+                                unseen={ci.unseen}
+                                size="sm"
+                                label={formatChatCiBuildLabel(ci)}
+                                className="chat-ci-mark"
+                              />
+                            ) : null;
+                          })()}
                         </button>
                         <button
                           type="button"
@@ -922,6 +981,18 @@ export function PocketAgentsSection({
                               </span>
                               {sub.title ?? 'Untitled chat'}
                             </span>
+                            {(() => {
+                              const ci = latestBuildForPlannerChat(ciBuilds, sub.id);
+                              return ci ? (
+                                <CiBuildMark
+                                  state={ci.state}
+                                  unseen={ci.unseen}
+                                  size="sm"
+                                  label={formatChatCiBuildLabel(ci)}
+                                  className="chat-ci-mark"
+                                />
+                              ) : null;
+                            })()}
                           </button>
                           <button
                             type="button"

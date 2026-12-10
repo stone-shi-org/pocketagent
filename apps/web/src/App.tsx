@@ -31,14 +31,18 @@ import {
 import { api } from './api/client.js';
 import { useHostDirectory } from './hosts/directory.js';
 import { buildRemoteHostLinks, type RemoteHostLinks } from './hosts/webhook-remote.js';
-import { HostProvider } from './hosts/HostContext.js';
+import { HostProvider, clientFor } from './hosts/HostContext.js';
 import { currentHostId, resolveSelection } from './hosts/selected-host.js';
 import { endpointFor, hostSegmentFor, type HostNav } from './hosts/HostNav.js';
+import { findHostByManageId } from './hosts/host-status.js';
 import { hubViewActive, isHubRoute } from './hosts/hub-view.js';
 import { HubHomePage } from './pages/HubHomePage.js';
 import { isEmbedPath, syncEmbedModeClass } from './embed-mode.js';
 import { AgentStatusSheet } from './components/AgentStatusMiniPanel.js';
+import type { AgentBuildWatch, SendCiFailureResponse } from '@pocketagent/protocol';
 import { useAgentSummary } from './hosts/useAgentSummary.js';
+import { useCiBuilds } from './hosts/useCiBuilds.js';
+import { useHubCiBuilds } from './hosts/useHubCiBuilds.js';
 import { firstHostWithNeed, resolveFirstPendingApproval } from './hosts/pending-approval-link.js';
 
 /** Shared fallback while a lazily-loaded page's chunk is still fetching —
@@ -189,7 +193,76 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     enabled: phoneLiveEnabled,
     onApiError: handleApiError,
   });
+  const phoneHostId = currentHostId(selection, hosts);
+  const phoneEndpoint = useMemo(() => endpointFor(hosts, phoneHostId), [hosts, phoneHostId]);
+  const phoneCiBuilds = useCiBuilds({
+    endpoint: phoneEndpoint,
+    enabled: phoneLiveEnabled && !phoneHubMode,
+    onApiError: handleApiError,
+  });
+  const phoneHubCiBuilds = useHubCiBuilds({
+    enabled: phoneLiveEnabled && phoneHubMode,
+    onApiError: handleApiError,
+  });
   const [phoneStatusSheetOpen, setPhoneStatusSheetOpen] = useState(false);
+
+  const openPhoneBuildChat = useCallback(
+    (watch: AgentBuildWatch) => {
+      const target: Route | null =
+        watch.chatKind === 'planner' && watch.chatId
+          ? { name: 'planner-chat', chatId: watch.chatId }
+          : watch.sessionId
+            ? { name: 'terminal', sessionId: watch.sessionId }
+            : watch.conversationId
+              ? { name: 'chat', conversationId: watch.conversationId }
+              : null;
+      if (!target) return;
+      if (phoneHubMode && watch.hostId) {
+        const routingHostId =
+          findHostByManageId(hosts, watch.hostId)?.endpoint.id ?? watch.hostId;
+        nav.openOn(routingHostId, target);
+        return;
+      }
+      navigate(target);
+    },
+    [hosts, nav, navigate, phoneHubMode],
+  );
+
+  const sendPhoneBuildFailure = useCallback(
+    async (watch: AgentBuildWatch): Promise<SendCiFailureResponse> => {
+      const targetEndpoint =
+        phoneHubMode && watch.hostId
+          ? {
+              id: watch.hostId,
+              label: watch.hostLabel ?? watch.hostId,
+              basePath: `/h/${encodeURIComponent(watch.hostId)}`,
+            }
+          : phoneEndpoint;
+      try {
+        const res = await clientFor(targetEndpoint).sendCiBuildFailure(watch.id);
+        void (phoneHubMode ? phoneHubCiBuilds.refresh() : phoneCiBuilds.refresh());
+        const nextWatch: AgentBuildWatch =
+          res.chatKind === 'session' && res.sessionId
+            ? { ...watch, sessionId: res.sessionId }
+            : res.chatKind === 'planner' && res.chatId
+              ? { ...watch, chatId: res.chatId }
+              : watch;
+        openPhoneBuildChat(nextWatch);
+        return res;
+      } catch (err) {
+        handleApiError(err);
+        throw err;
+      }
+    },
+    [
+      handleApiError,
+      openPhoneBuildChat,
+      phoneCiBuilds,
+      phoneEndpoint,
+      phoneHubCiBuilds,
+      phoneHubMode,
+    ],
+  );
 
   const openPhoneFirstPendingApproval = useCallback(async () => {
     const target = await resolveFirstPendingApproval({
@@ -216,11 +289,17 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   }, [hosts, phoneSummary.hubData, phoneSummary.standaloneData, nav, phoneHubMode, navigate]);
 
   const phoneLiveStatus = phoneLiveEnabled
-    ? { totals: phoneSummary.totals, onOpen: () => setPhoneStatusSheetOpen(true) }
+    ? {
+        totals: phoneSummary.totals,
+        unseenFailedBuilds: phoneHubMode
+          ? phoneHubCiBuilds.unseenFailedCount
+          : phoneCiBuilds.unseenFailedCount,
+        onOpen: () => setPhoneStatusSheetOpen(true),
+      }
     : null;
 
   const phoneHostLabel =
-    hosts.find((candidate) => candidate.endpoint.id === currentHostId(selection, hosts))?.label ??
+    hosts.find((candidate) => candidate.endpoint.id === phoneHostId)?.label ??
     null;
 
   const phoneStatusSheet =
@@ -233,6 +312,13 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         loading={phoneSummary.loading}
         error={phoneSummary.error}
         hostLabel={phoneHostLabel}
+        ciBuilds={phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items}
+        {...(phoneHubMode ? { ciBuildsHosts: phoneHubCiBuilds.hosts } : {})}
+        onOpenBuildChat={openPhoneBuildChat}
+        onSendBuildFailure={sendPhoneBuildFailure}
+        onMarkBuildsSeen={(ids: string[]) =>
+          void (phoneHubMode ? phoneHubCiBuilds.markSeen(ids) : phoneCiBuilds.markSeen(ids))
+        }
         onExpand={() => {
           if (phoneHubMode) navigate({ name: 'hub-agents' }, { hostId: null });
           else navigate({ name: 'agents' });
@@ -396,6 +482,8 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
       <Suspense fallback={<PageFallback />}>
         <HubAgentsDashboardPage
           onOpenHostAgents={(hostId) => navigate({ name: 'agents' }, { hostId })}
+          onOpenBuildChat={openPhoneBuildChat}
+          onSendBuildFailure={sendPhoneBuildFailure}
           onBack={() => navigate({ name: 'hub' }, { hostId: null })}
           onApiError={handleApiError}
         />

@@ -14,6 +14,8 @@ import { AgentInstallService, type InstallRunner, type ScriptFetcher } from './a
 import { adminRoutes } from './routes/admin.js';
 import { agentInstallRoutes } from './routes/agent-install.js';
 import { agentSummaryRoutes } from './routes/agent-summary.js';
+import { ciRoutes } from './routes/ci.js';
+import { CiBuildWatchService } from './ci/index.js';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import {
@@ -330,6 +332,10 @@ export interface BuildAppOptions {
    * for the same reason as `plannerAiTitles`.
    */
   plannerFollowUpSuggestions?: boolean;
+  /** PA-259: injected in tests so CI server tests and Bamboo polls never hit real networks. */
+  ciFetch?: typeof fetch;
+  /** PA-259: enable background reflog push detector and 10 s CI poll loop (default true). */
+  enableCiWatch?: boolean;
   /**
    * Where log lines go, instead of the configured transport.
    *
@@ -1245,6 +1251,39 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     return cdpUrl ? { [BROWSER_CDP_ENV]: cdpUrl } : {};
   });
 
+  // PA-259 / PA-260: Agent build watch (CI server connections, 15 s reflog
+  // PushDetector, 10 s Bamboo + Forgejo Actions BuildTracker, Web Push on finish).
+  const ci = new CiBuildWatchService({
+    db,
+    encKey: config.settingsEncKey,
+    workspaces,
+    docWorkspaces,
+    sessions,
+    promptQueue,
+    plannerChats,
+    push,
+    resumingSessionFor: (id) => {
+      const info = durableTurns.resumingSessionFor(id);
+      return info ? { sessionId: id, cwd: info.cwd } : null;
+    },
+    resumingSessionForConversation: (convId) => {
+      const ref = durableTurns.resumingSessionForConversation(convId);
+      if (!ref) return null;
+      const info = durableTurns.resumingSessionFor(ref.sessionId);
+      return info ? { sessionId: ref.sessionId, cwd: info.cwd } : null;
+    },
+    ...(options.ciFetch ? { fetchImpl: options.ciFetch } : {}),
+    enableBackgroundPolling: options.enableCiWatch ?? true,
+    logger: app.log,
+  });
+
+  // PA-260: Optional speed-up — authenticated inbound `forgejo-actions` webhook
+  // deliveries nudge BuildTracker to re-poll matching Forgejo watches right away
+  // (nudge only; Forgejo REST polling stays the sole source of truth).
+  webhooks.setForgejoActionsBuildNudge(({ repoFullName, sha }) => {
+    void ci.tracker.nudgeForgejo(repoFullName, sha);
+  });
+
   localCommands.attachServices({ sessions, workspaces, usage });
 
   const context: PocketContext = {
@@ -1313,6 +1352,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     promptHistory,
     promptAutocomplete,
     autocompleteMetrics,
+    ci,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
   };
@@ -1387,6 +1427,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   // PA-190: wire live turn-completion / idle hooks and start interval sync sweep.
   notesSync.init();
+
+  // PA-259: seed remote-tracking reflog offsets and resume polling any persisted in-flight CI watches.
+  await ci.start();
 
   // No reconciliation needed at boot — a due workspace is simply discovered
   // on the first tick, whenever the server last shut down.
@@ -1725,6 +1768,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(attachmentRoutes);
   await app.register(agentInstallRoutes);
   await app.register(agentSummaryRoutes);
+  await app.register(ciRoutes);
   await app.register(adminRoutes);
   await app.register(worktreeRoutes);
   await app.register(cronRoutes);
@@ -2009,6 +2053,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     telegramPoller.stop();
     telegramBridge.stop();
     pageWatch.stop();
+    ci.stop();
 
     // PA-199 (Round 4 §3): synchronous cutoff point — snapshot active turns and
     // stop scheduling/accepting new triggers BEFORE closing shared browsers so

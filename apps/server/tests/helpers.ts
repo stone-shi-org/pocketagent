@@ -143,6 +143,9 @@ export async function createTestApp(
     sessionTouchIntervalMs?: number;
     /** PA-228: override periodic session-expiry sweep interval in tests. */
     sessionExpirySweepIntervalMs?: number;
+    /** PA-259: inject fake fetch & opt into background CI watch polling in tests. */
+    ciFetch?: typeof fetch;
+    enableCiWatch?: boolean;
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -186,6 +189,8 @@ export async function createTestApp(
       : {}),
     ...(extra.docWorkspaceWatcherOptions ? { docWorkspaceWatcherOptions: extra.docWorkspaceWatcherOptions } : {}),
     enableNotesSync: extra.enableNotesSync ?? false,
+    enableCiWatch: extra.enableCiWatch ?? false,
+    ...(extra.ciFetch ? { ciFetch: extra.ciFetch } : {}),
     ...(extra.notesSyncSweepTickMs !== undefined ? { notesSyncSweepTickMs: extra.notesSyncSweepTickMs } : {}),
     ...(extra.notesSyncGitEnv ? { notesSyncGitEnv: extra.notesSyncGitEnv } : {}),
     ...(extra.notesVaultOptions ? { notesVaultOptions: extra.notesVaultOptions } : {}),

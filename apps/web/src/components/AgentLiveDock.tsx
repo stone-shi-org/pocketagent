@@ -4,6 +4,7 @@ import {
   formatAgentSummaryCountsLabel,
   type AgentSummaryBucketKey,
 } from '../agent/agent-summary-buckets.js';
+import { CiBuildMark } from './CiBuildMark.js';
 
 /**
  * PA-252: individual status dot inside the LIVE dock tile, LIVE pills, and
@@ -35,14 +36,19 @@ export function AgentLiveDot({ bucket }: { bucket: AgentSummaryBucketKey }): JSX
  */
 export function AgentLiveDockTile({
   totals,
+  unseenFailedBuilds = 0,
   onRestore,
 }: {
   totals: AgentStatusCounts | null;
+  unseenFailedBuilds?: number;
   onRestore: () => void;
 }): JSX.Element {
   const { dots, overflow, total } = buildSummaryDots(totals, 12);
-  const hasActivity = total > 0;
-  const countsLabel = formatAgentSummaryCountsLabel(totals);
+  const hasFailedBuilds = unseenFailedBuilds > 0;
+  const hasActivity = total > 0 || hasFailedBuilds;
+  const countsLabel = hasFailedBuilds
+    ? `${formatAgentSummaryCountsLabel(totals)}; ${unseenFailedBuilds} failed CI ${unseenFailedBuilds === 1 ? 'build' : 'builds'}`
+    : formatAgentSummaryCountsLabel(totals);
 
   return (
     <button
@@ -52,12 +58,19 @@ export function AgentLiveDockTile({
       aria-label={countsLabel}
       title={countsLabel}
       data-live-state={hasActivity ? 'active' : 'empty'}
+      data-ci-unseen-failed={hasFailedBuilds ? unseenFailedBuilds : undefined}
     >
       <span className="agent-live-badge">
         <span className="agent-live-beacon" aria-hidden="true" />
         <span className="agent-live-word">LIVE</span>
       </span>
-      {hasActivity && (
+      {hasFailedBuilds && (
+        <span className="agent-live-ci-fail" aria-hidden="true">
+          <CiBuildMark state="failed" size="sm" decorative />
+          <span>{unseenFailedBuilds}</span>
+        </span>
+      )}
+      {total > 0 && (
         <span className="agent-live-grid" aria-hidden="true">
           {dots.map((bucket, idx) => (
             <AgentLiveDot key={`${bucket}-${idx}`} bucket={bucket} />
@@ -84,17 +97,22 @@ export function AgentLiveDockTile({
  */
 export function AgentLivePill({
   totals,
+  unseenFailedBuilds = 0,
   variant,
   onClick,
 }: {
   totals: AgentStatusCounts | null;
+  unseenFailedBuilds?: number;
   variant: 'sidebar' | 'phone';
   onClick: () => void;
 }): JSX.Element {
   const maxDots = variant === 'phone' ? 6 : 12;
   const { dots, overflow, total } = buildSummaryDots(totals, maxDots);
-  const hasActivity = total > 0;
-  const countsLabel = formatAgentSummaryCountsLabel(totals);
+  const hasFailedBuilds = unseenFailedBuilds > 0;
+  const hasActivity = total > 0 || hasFailedBuilds;
+  const countsLabel = hasFailedBuilds
+    ? `${formatAgentSummaryCountsLabel(totals)}; ${unseenFailedBuilds} failed CI ${unseenFailedBuilds === 1 ? 'build' : 'builds'}`
+    : formatAgentSummaryCountsLabel(totals);
 
   return (
     <button
@@ -105,12 +123,19 @@ export function AgentLivePill({
       title={countsLabel}
       data-live-variant={variant}
       data-live-state={hasActivity ? 'active' : 'empty'}
+      data-ci-unseen-failed={hasFailedBuilds ? unseenFailedBuilds : undefined}
     >
       <span className="agent-live-badge">
         <span className="agent-live-beacon" aria-hidden="true" />
         <span className="agent-live-word">LIVE</span>
       </span>
-      {hasActivity && (
+      {hasFailedBuilds && (
+        <span className="agent-live-ci-fail" aria-hidden="true">
+          <CiBuildMark state="failed" size="sm" decorative />
+          <span>{unseenFailedBuilds}</span>
+        </span>
+      )}
+      {total > 0 && (
         <span
           className={variant === 'sidebar' ? 'agent-live-pill-grid' : 'agent-live-pill-dots'}
           aria-hidden="true"

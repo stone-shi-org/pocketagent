@@ -30,6 +30,7 @@ pnpm demo:passkeys-ui     # PA-225: WebAuthn passkeys via Chrome virtual authent
 pnpm demo:device-auth-ui  # PA-224: device approval ("sign in with another device") & active session revocation over plain HTTP on backend & Hub, phone & desktop viewports
 pnpm demo:code-server-ui  # PA-228/PA-238: /code/ & Hub /h/<id>/code/ SSO reverse proxy against Unix-socket fake code-server over plain HTTP LAN and HTTPS reverse proxy, desktop & phone, revocation/removal teardown
 pnpm demo:autocomplete-ui  # PA-242..PA-247: server-side prompt history migration, cross-device sync, inline ghost-text completion (zero network requests while typing when unset), frecency ranking, n-gram next-word predictor, mid-word vocabulary completion, 500-entry benchmark, model continuation via /api/complete + Autocomplete model, Request type (Auto probe / Plain / Chat) & Context (Basic / Rich) settings card, nonce-fenced rich context prompt order, async metrics counters & 7-day table + JSONL event log download/clear + opt-in log-text switch, Ctrl+Right/Tab/Ctrl+Z/Esc, phone Use button, picker delete, Settings clear — real Chrome
+pnpm demo:build-watch     # PA-260..PA-262 (Epic PA-257): two scratch backends + Hub + stub Bamboo & Forgejo + local bare git remotes (incl. sshHost iqb) + RFC 8291 push receiver; Settings CI test, scripted agent pushes -> Bamboo queued/running/failed & passed + Forgejo running/passed & failed in Hub Live Panel, LIVE dock ▼ badge, #/hub/agents Builds card, PA-262 "Send failure to agent" (Bamboo + Forgejo log endpoints -> fenced user message in pushing chat), phone sheet, deep-link open, offline host degradation — real Chrome
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
@@ -205,6 +206,7 @@ pnpm demo:passkeys-ui     # PA-225: scratch backend + Hub; WebAuthn passkeys via
 pnpm demo:device-auth-ui  # PA-224: scratch backend (plain HTTP) + Hub; device approval via overflow menu & Settings, Deny, active login sessions & per-session sign-out — real Chrome
 pnpm demo:code-server-ui  # PA-228/PA-238: Unix-socket fake code-server + plain-HTTP & HTTPS backends and Hubs; signed-out redirect/no-dial, desktop & phone SSO + WS echo (standalone, Hub default & named hosts), logout/revoke/host-removal WS teardown — real Chrome
 pnpm demo:autocomplete-ui  # PA-242..PA-247: scratch backend + fake LLM; legacy localStorage one-time migration, zero-network inline ghost-text mirror, frecency + n-gram + mid-word vocabulary completion, 500-entry benchmark, PA-244/PA-245/PA-247 Autocomplete model, Request type & Context (Basic / Rich) picker + OmniRoute-like auto-detection + updated disclosure + warm-up + cache-friendly nonce-fenced rich model continuation, PA-246 async metrics counters & 7-day Settings table (basic vs rich rows) + JSONL event log download/clear + opt-in log-text switch, Ctrl+Right/Tab/Ctrl+Z/Esc, cross-device Desktop → Phone sync, phone Use button, picker delete, Settings clear — real Chrome
+pnpm demo:build-watch     # PA-260..PA-262 (Epic PA-257): two scratch backends + Hub + stub Bamboo & Forgejo + local bare git remotes (incl. sshHost iqb) + RFC 8291 push receiver; Settings CI test, scripted agent pushes -> Bamboo queued/running/failed & passed + Forgejo running/passed & failed in Hub Live Panel, LIVE dock ▼ badge, #/hub/agents Builds card, PA-262 "Send failure to agent" (Bamboo + Forgejo log endpoints -> fenced user message in pushing chat), phone sheet, deep-link open, decrypted pass/fail push, offline host unreachable — real Chrome
 ```
 
 The first four read the token from `.env` and default to `:8787`. The rest expect a
@@ -443,6 +445,29 @@ JSONL event log download (with `typedText`/`suggestionText` strictly `null` by d
 upstream completion in cache-friendly order with a nonce-fenced conversation tail separated onto its
 own `context_level = 'rich'` metrics row, and Clear emptying both counters and events;
 and Settings → "Clear prompt history" clears all server-side history.
+
+`pnpm demo:build-watch` covers PA-260, PA-261, and PA-262's acceptance criteria in real Chrome at desktop (`1440×900`)
+and phone (`390×844`) viewports against two scratch backends (`dev01`, `mac01`), a scratch Hub,
+local bare git remotes (including a Forgejo-style `interview-question-bank` repo using
+`ssh://git@forgejo-ssh.demo.local:2222/...` with `remote.origin.pushurl` pointing at a local bare
+remote to exercise `sshHost` matching), a stub Bamboo 12.1.8 server (including `stages.stage.results.result`
+and job `logEntries` log-tail endpoints), a stub Forgejo Actions server (including `/actions/runs/{run_id}/jobs`
+and `/actions/jobs/{job_id}/logs` log-tail endpoints), a fake OpenAI-compatible LLM, and a self-signed
+HTTPS Web Push receiver with RFC 8291 decryption:
+verifies Settings → CI servers Forgejo display and live Test button; scripted agent turns push
+commits so Bamboo transitions `queued → running → failed` on `dev01` and `passed` on `mac01` while
+Forgejo transitions `interview-question-bank · build-image.yml #42` `running → passed` and `#43`
+`failed` on `dev01` (verifying Bamboo and Forgejo each query only their own pushes); verifies each
+Hub Live Panel state with host chips, the Hub `LIVE` dock tile `▼` badge while a failure is unseen
+(clearing after viewing fans out `/api/hub/ci/agent-builds/seen`), decrypted pass and fail push
+notifications (`[host]` title prefix and `/#/h/<hostId>/planner/…` deep link), the `#/hub/agents`
+Builds card, PA-262's `"Send failure to agent"` button (rendered only on failed items, pressing it on
+failed Bamboo `PA-DEMO-1` and failed Forgejo `#43` fetches failing job log tails, opens the pushing
+chat on `dev01`, verifies the sanitized, nonce-fenced `<<<CI …>>>` prompt appears as a `user_prompt`
+in the transcript, and verifies the in-chat failed CI banner), opening the pushing chat from the deep
+link and phone `AgentStatusSheet`, stopped-host `unreachable` reporting (never "no builds"), and zero
+leaked tokens, commit messages, Bamboo `triggerSentence`, Forgejo `title`/`event_payload`, or CI
+failure log text across API responses, DOM, push payloads, and server/Hub logs.
 
 `pnpm demo:docker` is the other odd one out: it needs no running server and no `PA_BASE`, because it
 builds the image and starts its own container with a throwaway data root, HOME and git
@@ -6250,6 +6275,45 @@ These are load-bearing. Several were bugs first.
     `apps/web/src/components/PocketAgentsSection.test.tsx`,
     `apps/web/src/components/ProjectList.test.tsx`,
     `apps/web/src/components/NotesSection.test.tsx`, and `pnpm demo:code-server-ui`.
+- **Agent build watch security, privacy, and polling invariants (PA-257, PA-259, PA-260, PA-261).** CI server
+  connections (`ci_connections`, `apps/server/src/ci/connections-store.ts`) encrypt access tokens
+  at rest with `crypto/secret-box.ts`, are write-only (blank/omitted on `PATCH` keeps the stored
+  token; no reveal route), degrade cleanly without failing boot when `POCKETAGENT_SETTINGS_ENC_KEY`
+  is unset (PA-28 rule), and audit every mutation via `auditConfigChange` with IDs/names only —
+  tokens never appear in any HTTP response or log line. All `/api/ci/*` routes accept ONLY browser
+  cookie sessions or bound Hub credentials (`pah_`), refusing `pam_`/`pan_`/`phm_`/`pax_` tokens
+  with `401` and in-process MCP principals (`InternalApiClient`) with `403`, and are excluded from
+  `isAllowedProvisionRoute`, `/mcp`, and planner `update_settings`. On the Hub,
+  `GET /api/hub/ci/agent-builds` and `POST /api/hub/ci/agent-builds/seen` (`apps/hub/src/routes/ci-builds.ts`)
+  accept Hub browser cookie sessions only (refusing `phm_` and `pah_` bearers with `401`), probe
+  each bound host's `/api/ci/agent-builds` by capability rather than version (`404` → `unavailable`,
+  offline/error → `unreachable`, never collapsed into "no builds"), dedupe builds across hosts by
+  normalized CI base URL + build key (Bamboo) or repo + run id (Forgejo), rewrite chat links to
+  `/#/h/<hostId>/…`, and fan out `/seen` to all owning hosts (including deduped sibling hosts).
+  `PushNotificationRelay` (`apps/hub/src/push/relay.ts`) always applies the `[host]` title prefix
+  and `/#/h/<hostId>/…` deep-link rewrite for `ci-` tagged notifications on both default and
+  non-default hosts. `PushDetector` (`apps/server/src/ci/push-detector.ts`) reads remote-tracking
+  reflogs without spawning `git`, tracks `{ ino, offset }` across `git reflog expire`/`git gc`
+  rotations, excludes Notes vaults, and drops any push not attributed to a structured session
+  (`isMidTurn`/`busySince` + recent turn history) or Pocket Agent turn active in a tree of that
+  repo within ±30 s. `BuildTracker` (`apps/server/src/ci/build-tracker.ts`) maps Bamboo states by
+  switching on `lifeCycleState` first (`NotBuilt` with `finished: false` maps to `cancelled`),
+  routes Forgejo pushes exclusively by matching the parsed remote hostname against `baseUrl` or
+  `sshHost` (validated via `FORGEJO_REPO_RE`) so Bamboo-only and Forgejo-only pushes are each
+  queried only where they apply, normalizes Forgejo epoch-zero timestamps and nanosecond durations,
+  accepts authenticated inbound `forgejo-actions` webhook deliveries as a re-poll nudge only
+  (polling stays authoritative), persists only IDs/keys/states/timing/sanitized URLs in `ci_watches`
+  (never commit messages, Bamboo `triggerSentence`/`buildReason`/`reasonSummary`, or Forgejo
+  `title`/`event_payload`), polls at 10 s only while watches are in flight (stopping when idle,
+  strictly 1 in-flight sequence per connection with per-fetch timeouts and error backoff),
+  transitions unmatched watches to the display-only `no-build` state after 15 min (never an
+  approval timeout), and delivers pass/fail Web Push notifications through `PushService` /
+  `/api/push/events` carrying build key, branch, and chat title only. Asserted in
+  `apps/server/tests/ci-push-detector.test.ts`, `apps/server/tests/ci-build-tracker.test.ts`,
+  `apps/server/tests/ci-forgejo.test.ts`, `apps/server/tests/ci-routes.test.ts`,
+  `apps/hub/tests/ci-builds.test.ts`, `apps/hub/tests/push-relay.test.ts`,
+  `apps/hub/tests/fleet-mcp-gate.test.ts`, `apps/web/src/components/CiBuildMark.test.tsx`,
+  `apps/web/src/components/HubCiBuilds.test.tsx`, and `pnpm demo:build-watch`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
 
@@ -6643,6 +6707,120 @@ completion stay in sync across devices:
   shows `Using: Gemini generateContent.`, disables the `Request type` selector, renders a concise
   Google AI Studio free-tier limits/terms disclosure, and displays `wireMode: 'gemini'` as `Gemini`
   in the 7-day metrics table and JSONL event log.
+
+### Agent Build Watch (PA-257, PA-258, PA-259, PA-260, PA-261, PA-262)
+
+Tracks CI builds of commits pushed by PocketAgent agents with zero project/plan watch lists — each
+attributed agent push becomes a watched commit that ages out after 24 h (capped at 100 rows):
+
+- **CI server connections (`apps/server/src/ci/connections-store.ts`, `routes/ci.ts`):** Stored in
+  `ci_connections` (`kind`: `bamboo` | `forgejo`, plus optional `ssh_host` for Forgejo instances
+  whose SSH hostname differs from their HTTPS `base_url`, per `docs/build-watch-phase0-findings.md`).
+  Managed from **Settings → CI servers** (`CiServersSection.tsx`) via `/api/ci/connections` and
+  `POST /api/ci/connections/:id/test`. Tokens are encrypted with `POCKETAGENT_SETTINGS_ENC_KEY`
+  (`secret-box`), write-only with no reveal route, and unavailable (not a boot failure) when the
+  key is unset. Only browser cookie sessions and bound Hub credentials (`pah_`) may read or write;
+  `pam_`/`pan_`/`phm_`/`pax_` tokens, in-process MCP principals, `isAllowedProvisionRoute`, `/mcp`,
+  and planner `update_settings` are refused.
+- **Zero-subprocess push detection & attribution (`apps/server/src/ci/push-detector.ts`):** Every
+  15 s, `PushDetector` stats and tails `<common gitdir>/logs/refs/remotes/<remote>/<branch>` across
+  added project folders (excluding Notes vaults), tracking `{ ino, offset }` per file so only newly
+  appended lines are parsed and `git reflog expire`/`git gc` inode rotations never replay history or
+  miss new pushes. Only exact tab-delimited `update by push` entries count. A push is kept only if a
+  structured session (`SessionManager.recentStructuredTurnActivity`, backed by `isMidTurn`/`busySince`
+  and bounded turn history) or a Pocket Agent turn (`PlannerChatService.recentTurnActivity`) was
+  active in a working tree sharing `<common gitdir>` within ±30 s of `pushedAt` (breaking worktree
+  ties via `<gitdir>/HEAD`); human pushes are dropped.
+- **Bamboo & Forgejo Actions build tracking & Web Push (`apps/server/src/ci/bamboo.ts`,
+  `apps/server/src/ci/forgejo.ts`, `build-tracker.ts`):**
+  Implements PA-258's 3-endpoint Bamboo lookup (server-wide active sweep `Pending,Queued,InProgress`,
+  per-build `GET /rest/api/latest/result/{buildResultKey}`, and `byChangeset/{sha}` with
+  `byCheckoutChangeset/{sha}` fallback), mapping `lifeCycleState` first so `NotBuilt` cancelled
+  builds with `finished: false` map cleanly to `cancelled`. For Forgejo 15.0.12 (PA-260),
+  `matchForgejoConnection` parses `ssh://[user@]host[:port]/owner/repo[.git]`, SCP
+  `[user@]host:owner/repo[.git]`, and `https?://` remotes, validates `<owner>/<repo>` with
+  `FORGEJO_REPO_RE`, and matches when the remote host equals the connection's `baseUrl` hostname
+  or optional `sshHost` (e.g. `git-ssh.shifamily.com` vs `https://git.shifamily.com`). Matched
+  pushes query `GET /api/v1/repos/{owner}/{repo}/actions/runs?head_sha={sha}&limit=10` with
+  `Authorization: token <PAT>` (`read:repository` scope), map `waiting`/`blocked` → `queued`,
+  `running` → `running`, `success` → `passed`, `failure` → `failed`, `cancelled`/`skipped` →
+  `cancelled`, normalize epoch-zero `"1970-01-01T00:00:00Z"` timestamps to `null`, convert
+  nanosecond `duration` to ms, format display keys as `<repo> · <workflow_id> #<index_in_repo>`,
+  discard untrusted `title`/`event_payload` immediately, and test connections via
+  `GET /api/v1/version` + `GET /api/v1/user/repos?limit=1`. Forgejo-matched pushes are never sent
+  to Bamboo and non-Forgejo pushes are never sent to Forgejo. Authenticated inbound
+  `forgejo-actions` webhook deliveries optionally nudge `BuildTracker.nudgeForgejo(repoFullName, sha)`
+  for an immediate re-poll (nudge only; Forgejo REST polling stays authoritative). Multiple
+  triggered plans/workflows group under one push displaying its worst state (`failed` > `running` >
+  `queued` > `waiting` > `cancelled` > `passed`, or display-only `no-build` after 15 min). Polls
+  every 10 s while in flight, stops when idle, serializes 1 in-flight request sequence per
+  connection with fetch timeouts and exponential backoff, persists redacted metadata in `ci_watches`
+  across restarts, exposes `GET /api/ci/agent-builds` and `POST /api/ci/agent-builds/seen`
+  (server-side read state), and delivers Web Push notifications on every pass and fail
+  (`Build passed|failed · <buildKey>`, `<branch> — <chat title>`, deep link `/#/s/<sessionId>` or
+  `/#/planner/<chatId>`, tag `ci-<watchId>`) through `PushService` and `/api/push/events` so the
+  PA-73 Hub relay works unchanged.
+- **Hub probing, aggregation, deduplication & push relay (`apps/hub/src/registry/health.ts`,
+  `apps/hub/src/routes/ci-builds.ts`, `apps/hub/src/push/relay.ts`, `packages/protocol/src/ci-builds.ts`):**
+  `HealthPoller` probes each bound host's `GET /api/ci/agent-builds` with its `pah_` credential on
+  the 30 s health tick, immediately on bind, and alongside PA-250's ~5 s summary tick whenever any
+  build on that host is in flight or browser demand on `GET /api/hub/ci/agent-builds` is active
+  (`noteCiBuildsDemand`), with independent exponential backoff so a `404` on CI builds never slows
+  `/api/agents/summary`. Probe-not-version: `404` caches `unavailable` ("upgrade host") and offline/
+  error caches `unreachable` (never shown as "no builds"). `GET /api/hub/ci/agent-builds` (Hub
+  cookie only; `phm_` returns `401`) aggregates items across online bound hosts via
+  `aggregateHubAgentBuilds`, tagging each row with `hostId`, `label`/`hostLabel`, and Hub deep link
+  `chatUrl` (`/#/h/<hostId>/…`), and deduplicating watches sharing a normalized CI base URL plus
+  Bamboo build key or Forgejo `<owner>/<repo>` + run id (retaining fresher terminal status and all
+  owning `(hostId, watchId)` pairs in `sources`). `POST /api/hub/ci/agent-builds/seen` (Hub cookie
+  only) fans out to every owning host (including deduped siblings) and updates the Hub cache in
+  place. `PushNotificationRelay` always prefixes `[host]` and rewrites `/#/h/<hostId>/…` for `ci-`
+  tagged notifications on both default and non-default hosts.
+- **Web UI (`CiBuildMark.tsx`, `CiBuildFailureBanner.tsx`, `useCiBuilds.ts`, `useHubCiBuilds.ts`,
+  `AgentStatusMiniPanel.tsx`, `AgentLiveDock.tsx`, `HubAgentsDashboardPage.tsx`, `ProjectList.tsx`,
+  `PocketAgentsSection.tsx`, `AgentPane.tsx`, `ChatPreviewPane.tsx`, `PlannerChatPane.tsx`):**
+  Shape-coded accessible markers (`▲` passed, `▼` failed, `▶` pulsing running, `△` hollow
+  queued/waiting, `◆` cancelled/no-build) with an off-corner blue pip for unseen finished builds; a
+  "Builds" section in `AgentStatusPanelBody` and phone `AgentStatusSheet` (with summary strip, host
+  chips and `/#/h/<hostId>/…` links in Hub mode, degraded-host `upgrade host`/`unreachable` notes,
+  row→chat navigation, and `↗` CI link in a new tab); `▼` failed-build badge on the `LIVE` pill and
+  Hub `HostRail` dock tile while unseen failures exist; a Builds card on the Hub Agents dashboard
+  (`#/hub/agents`) backed by the shared ~5 s `useHubCiBuilds` poller; per-chat latest push markers
+  across hosts in both desktop and phone lists; and PA-262's `"Send failure to agent"` button shown
+  strictly on `failed` watch items (Live Panel row, phone sheet, Hub Agents dashboard Builds card,
+  and in-chat `CiBuildFailureBanner` in `AgentPane`/`ChatPreviewPane`/`PlannerChatPane`), routed via
+  host-scoped `useHostApi()` / `clientFor(...)` (`/h/<hostId>/api/ci/agent-builds/:id/send-failure`
+  in Hub mode, never the module-level `api` singleton).
+- **Human-triggered "Send failure to agent" (PA-262 — `apps/server/src/ci/failure-logs.ts`,
+  `bamboo.ts`, `forgejo.ts`, `ci/index.ts`, `routes/ci.ts`):**
+  `POST /api/ci/agent-builds/:id/send-failure` is strictly human-triggered — never automatic, never
+  exposed as a `/mcp` tool, excluded from `isAllowedProvisionRoute`, and restricted to browser cookie
+  sessions or bound Hub `pah_` credentials (`pam_`/`pan_`/`phm_`/`pax_` get `401`, in-process MCP
+  principals get `403`). On press, the server fetches the failing job's log tail:
+  - **Bamboo:** `GET /rest/api/latest/result/{buildResultKey}?expand=stages.stage.results.result` to
+    find failed jobs, then `GET /rest/api/latest/result/{jobKey}?expand=logEntries[-200:]&max-results=200`
+    preferring plain `unstyledLog` (`stages.stage.results.result`, `expand=logEntries[-N:]`, and
+    `unstyledLog` verified live on Bamboo 12.1.8 `PA-PD-231`/`PA-PD-JOB1-231`; `&max-results=200`
+    follows the Atlassian Bamboo REST API pagination docs, unverified live with a raw PAT), with a
+    best-effort bounded same-origin `logFiles[0]` fallback when `logEntries` is empty.
+  - **Forgejo:** `GET /api/v1/repos/{owner}/{repo}/actions/runs/{run_id}/jobs` (using stored
+    `externalRunId` or falling back to `runs?head_sha=`) followed by
+    `GET /api/v1/repos/{owner}/{repo}/actions/jobs/{job_id}/logs` (`text/plain`, streamed via
+    `readBoundedTailText`), implemented per upstream Forgejo source (`routers/api/v1/api.go` &
+    `routers/api/v1/repo/action.go`, Forgejo 16+). **Unverified live** — no Forgejo PAT is configured
+    and `https://git.shifamily.com` currently runs Forgejo `15.0.12` whose live `/swagger.v1.json`
+    does not yet expose `/actions/runs/{run_id}/jobs` or `/actions/jobs/{job_id}/logs` (and whose
+    `OAuth2.Verify` rejects PAT auth on web log download routes); a `404` surfaces a clear Forgejo
+    16+ message.
+  The fetched tail is sanitized with `sanitizeUntrustedText`, capped strictly to the last **200 lines
+  and 32 KB UTF-8**, defanged against marker/nonce injection, wrapped in a fresh per-delivery
+  `<<<CI <buildKey> <nonce>>>>` … `<<<END <nonce>>>>` data fence, and delivered as the person's own
+  message (`user_prompt`, transparently visible in the transcript): coding sessions go through
+  `PromptQueueService.submit` (visibly queuing without forcing when the working tree is busy, and
+  resuming finished sessions via `sessions.create({ resumeAgentSessionId, forkSession: false })` just
+  like existing "continue" paths); Pocket Agent chats go through `PlannerChatService.sendMessage`
+  when idle or `PlannerChatService.queuePrompt` when busy. Raw log text and prompt content are never
+  written to server or Hub logs or returned in HTTP responses.
 
 ## Confluence documentation
 

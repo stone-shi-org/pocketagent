@@ -52,6 +52,7 @@
     "demo:notes-capture-ui": "pnpm -F @pocketagent/server exec node scripts/notes-capture-demo.mjs",
     "demo:notes-hub": "pnpm -F @pocketagent/hub exec node scripts/notes-hub-demo.mjs",
     "demo:agents-dashboard": "pnpm -F @pocketagent/hub exec node scripts/agents-dashboard-demo.mjs",
+    "demo:build-watch": "pnpm -F @pocketagent/hub exec node scripts/build-watch-demo.mjs",
     "demo:page-watch": "pnpm -F @pocketagent/server exec node scripts/page-watch-demo.mjs",
     "demo:passkeys-ui": "pnpm -F @pocketagent/server exec node scripts/passkeys-ui-demo.mjs",
     "demo:device-auth-ui": "pnpm -F @pocketagent/server exec node scripts/device-auth-ui-demo.mjs",
