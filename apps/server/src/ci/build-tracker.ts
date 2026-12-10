@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import {
+  FORGEJO_REPO_RE,
   compareCiBuildSeverityDesc,
   isCiBuildNotifiableFinishState,
   isCiBuildTerminalState,
@@ -25,6 +26,12 @@ import {
   type BambooParsedBuild,
 } from './bamboo.js';
 import type { CiConnectionStore, CiConnectionWithCredential } from './connections-store.js';
+import {
+  ForgejoHttpError,
+  fetchForgejoRunsForCommit,
+  matchForgejoConnection,
+  type ForgejoParsedRemote,
+} from './forgejo.js';
 import type { AttributedPush } from './push-detector.js';
 
 /**
@@ -82,7 +89,16 @@ interface ConnectionPollState {
   inFlight: boolean;
   consecutiveErrors: number;
   nextAllowedAt: number;
+  /** Set when a Forgejo webhook nudge arrives mid-poll so one follow-up poll runs on completion. */
+  repollRequested: boolean;
 }
+
+interface MatchedForgejoWatch {
+  row: CiWatchRow;
+  remote: ForgejoParsedRemote;
+}
+
+const HEX_40_RE = /^[0-9a-f]{40}$/i;
 
 export interface BuildTrackerOptions {
   db: Db;
@@ -274,8 +290,19 @@ export class BuildTracker {
   }
 
   /**
-   * Execute one poll cycle across all Bamboo connections in parallel (each
-   * connection serialized to at most 1 in-flight request sequence at a time).
+   * Execute one poll cycle across all applicable CI connections in parallel
+   * (each connection serialized to at most 1 in-flight request sequence at a
+   * time).
+   *
+   * Routing invariant (PA-260):
+   * - A Forgejo connection only queries pushes whose remote host matches its
+   *   `baseUrl` hostname or optional `sshHost` (and whose path matches
+   *   `FORGEJO_REPO_RE`).
+   * - Bamboo connections only query pushes that do NOT match any configured
+   *   Forgejo connection (or that already have builds recorded on that Bamboo
+   *   connection), so Bamboo-only and Forgejo-only pushes are each looked up
+   *   only where they apply.
+   *
    * Exposed for deterministic unit tests.
    */
   async pollOnce(): Promise<void> {
@@ -288,11 +315,46 @@ export class BuildTracker {
       return;
     }
 
+    // Check every configured Forgejo connection (even if currently undecryptable)
+    // so pushes targeting a configured Forgejo host are never routed to Bamboo.
+    const allForgejoConns = this.opts.connections.list().filter((c) => c.kind === 'forgejo');
+    const forgejoMatchedWatchIds = new Set<string>();
+    for (const row of inFlightRows) {
+      if (allForgejoConns.some((conn) => matchForgejoConnection(row.remote_url, conn) !== null)) {
+        forgejoMatchedWatchIds.add(row.id);
+      }
+    }
+
+    const tasks: Promise<void>[] = [];
+
+    const forgejoConns = this.opts.connections.listWithCredentials('forgejo');
+    for (const entry of forgejoConns) {
+      const matched: MatchedForgejoWatch[] = [];
+      for (const row of inFlightRows) {
+        const remote = matchForgejoConnection(row.remote_url, entry.connection);
+        if (remote) {
+          matched.push({ row, remote });
+        }
+      }
+      if (matched.length > 0) {
+        tasks.push(this.pollForgejoConnection(entry, matched));
+      }
+    }
+
     const bambooConns = this.opts.connections.listWithCredentials('bamboo');
-    if (bambooConns.length > 0) {
-      await Promise.allSettled(
-        bambooConns.map((entry) => this.pollBambooConnection(entry, inFlightRows)),
+    for (const entry of bambooConns) {
+      const applicableRows = inFlightRows.filter(
+        (row) =>
+          !forgejoMatchedWatchIds.has(row.id) ||
+          hasBuildOnConnection(row.builds_json, entry.connection.id),
       );
+      if (applicableRows.length > 0) {
+        tasks.push(this.pollBambooConnection(entry, applicableRows));
+      }
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
     }
 
     this.expireTimedOutWaitingWatches();
@@ -300,13 +362,73 @@ export class BuildTracker {
   }
 
   /**
-   * Notify the tracker that connections changed (e.g. a new Bamboo server was
-   * added while watches are waiting) so backoff resets and polling resumes.
+   * PA-260 optional speed-up: an authenticated inbound `forgejo-actions`
+   * webhook delivery for `(repoFullName, sha)` triggers an immediate re-poll
+   * for any matching in-flight Forgejo watch.
+   *
+   * Strictly a nudge — never trusts webhook status/title/payload; the Forgejo
+   * REST poll stays the sole source of truth, and 1-in-flight / backoff
+   * guardrails remain enforced.
+   */
+  async nudgeForgejo(repoFullName: string, sha: string): Promise<boolean> {
+    if (this.stopped) return false;
+    const wantRepo = repoFullName.trim().toLowerCase();
+    const wantSha = sha.trim().toLowerCase();
+    if (!FORGEJO_REPO_RE.test(wantRepo) || !HEX_40_RE.test(wantSha)) {
+      return false;
+    }
+
+    const inFlightRows = this.readInFlightRows();
+    if (inFlightRows.length === 0) return false;
+
+    const forgejoConns = this.opts.connections.listWithCredentials('forgejo');
+    if (forgejoConns.length === 0) return false;
+
+    let nudged = false;
+    const tasks: Promise<void>[] = [];
+
+    for (const entry of forgejoConns) {
+      const matched: MatchedForgejoWatch[] = [];
+      for (const row of inFlightRows) {
+        if (row.sha.toLowerCase() !== wantSha) continue;
+        const remote = matchForgejoConnection(row.remote_url, entry.connection);
+        if (remote && remote.fullName.toLowerCase() === wantRepo) {
+          matched.push({ row, remote });
+        }
+      }
+      if (matched.length === 0) continue;
+
+      nudged = true;
+      const state = this.getConnState(entry.connection.id);
+      if (state.inFlight) {
+        state.repollRequested = true;
+      } else {
+        tasks.push(this.pollForgejoConnection(entry, matched));
+      }
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+      this.expireTimedOutWaitingWatches();
+      this.syncTimer();
+    }
+    return nudged;
+  }
+
+  /**
+   * Notify the tracker that connections changed (e.g. a new CI server was
+   * added or credentials/sshHost were updated while watches are waiting) so
+   * backoff resets and polling resumes.
    */
   onConnectionsChanged(): void {
     const liveIds = new Set(this.opts.connections.list().map((c) => c.id));
-    for (const id of this.connState.keys()) {
-      if (!liveIds.has(id)) this.connState.delete(id);
+    for (const [id, state] of this.connState) {
+      if (!liveIds.has(id)) {
+        this.connState.delete(id);
+      } else {
+        state.consecutiveErrors = 0;
+        state.nextAllowedAt = 0;
+      }
     }
     this.syncTimer();
   }
@@ -316,10 +438,114 @@ export class BuildTracker {
   private getConnState(connId: string): ConnectionPollState {
     let state = this.connState.get(connId);
     if (!state) {
-      state = { inFlight: false, consecutiveErrors: 0, nextAllowedAt: 0 };
+      state = { inFlight: false, consecutiveErrors: 0, nextAllowedAt: 0, repollRequested: false };
       this.connState.set(connId, state);
     }
     return state;
+  }
+
+  private async pollForgejoConnection(
+    entry: CiConnectionWithCredential,
+    matchedWatches: readonly MatchedForgejoWatch[],
+    allowFollowUp = true,
+  ): Promise<void> {
+    const { connection, token } = entry;
+    const state = this.getConnState(connection.id);
+    const now = this.now();
+
+    // Strictly 1 in-flight request sequence per connection, and honour backoff.
+    if (state.inFlight) return;
+    if (now < state.nextAllowedAt) return;
+
+    state.inFlight = true;
+    state.repollRequested = false;
+    const reqOpts = {
+      ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
+      timeoutMs: this.fetchTimeoutMs,
+      ...(this.abortController ? { signal: this.abortController.signal } : {}),
+    };
+
+    let succeeded = false;
+    try {
+      const discoveredByWatch = new Map<string, Map<string, CiBuildRun>>();
+      const runsCache = new Map<string, CiBuildRun[]>();
+
+      // Sequential per connection so at most 1 HTTP request is in flight per
+      // Forgejo server at a time; deduplicate identical `(owner/repo, sha)`
+      // queries within the same tick.
+      for (const { row, remote } of matchedWatches) {
+        const cacheKey = `${remote.fullName.toLowerCase()}\0${row.sha.toLowerCase()}`;
+        let runs = runsCache.get(cacheKey);
+        if (runs === undefined) {
+          const parsed = await fetchForgejoRunsForCommit(
+            connection.baseUrl,
+            token,
+            connection.id,
+            remote.owner,
+            remote.repo,
+            row.sha,
+            reqOpts,
+          );
+          runs = parsed.map((item) => item.run);
+          runsCache.set(cacheKey, runs);
+        }
+        if (runs.length === 0) continue;
+
+        let map = discoveredByWatch.get(row.id);
+        if (!map) {
+          map = new Map();
+          discoveredByWatch.set(row.id, map);
+        }
+        for (const run of runs) {
+          map.set(run.buildKey, run);
+        }
+      }
+
+      for (const [watchId, updates] of discoveredByWatch) {
+        await this.applyBuildUpdates(watchId, updates);
+      }
+
+      // Reset backoff on clean poll cycle.
+      state.consecutiveErrors = 0;
+      state.nextAllowedAt = 0;
+      succeeded = true;
+    } catch (err) {
+      if (this.stopped) return;
+      state.repollRequested = false;
+      state.consecutiveErrors += 1;
+      const delayMs = Math.min(
+        MAX_BACKOFF_MS,
+        BASE_BACKOFF_MS * 2 ** (state.consecutiveErrors - 1),
+      );
+      state.nextAllowedAt = this.now() + delayMs;
+      const reason = err instanceof ForgejoHttpError ? err.message : 'poll error';
+      this.opts.logger.warn(
+        {
+          connectionId: connection.id,
+          consecutiveErrors: state.consecutiveErrors,
+          backoffMs: delayMs,
+          reason,
+        },
+        'Forgejo build watch poll failed; backing off',
+      );
+    } finally {
+      state.inFlight = false;
+    }
+
+    // If a webhook nudge arrived while this poll was in flight and the poll
+    // succeeded cleanly, run one immediate follow-up poll for any watches still
+    // in flight on this connection.
+    if (allowFollowUp && succeeded && !this.stopped && state.repollRequested) {
+      state.repollRequested = false;
+      const remaining: MatchedForgejoWatch[] = [];
+      for (const row of this.readInFlightRows()) {
+        const remote = matchForgejoConnection(row.remote_url, connection);
+        if (remote) remaining.push({ row, remote });
+      }
+      if (remaining.length > 0) {
+        await this.pollForgejoConnection(entry, remaining, false);
+      }
+    }
   }
 
   private async pollBambooConnection(
@@ -755,6 +981,10 @@ export class BuildTracker {
 
 function buildDedupeKey(b: Pick<CiBuildRun, 'connectionId' | 'buildKey'>): string {
   return `${b.connectionId}\0${b.buildKey}`;
+}
+
+function hasBuildOnConnection(buildsJson: string, connectionId: string): boolean {
+  return parseBuildsJson(buildsJson).some((b) => b.connectionId === connectionId);
 }
 
 function sortBuilds(builds: readonly CiBuildRun[]): CiBuildRun[] {

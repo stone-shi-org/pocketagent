@@ -9,11 +9,13 @@ import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { testBambooConnection } from './bamboo.js';
 import { BuildTracker } from './build-tracker.js';
 import { CiConnectionStore } from './connections-store.js';
+import { testForgejoConnection } from './forgejo.js';
 import { PushDetector, type AttributionTurnCandidate } from './push-detector.js';
 
 export * from './bamboo.js';
 export * from './build-tracker.js';
 export * from './connections-store.js';
+export * from './forgejo.js';
 export * from './push-detector.js';
 
 export interface CiBuildWatchServiceOptions {
@@ -32,8 +34,8 @@ export interface CiBuildWatchServiceOptions {
 }
 
 /**
- * PA-259: Top-level coordinator for CI connections, reflog push detection, and
- * Bamboo build tracking.
+ * PA-259 / PA-260: Top-level coordinator for CI connections, reflog push
+ * detection, and Bamboo + Forgejo Actions build tracking.
  */
 export class CiBuildWatchService {
   readonly connections: CiConnectionStore;
@@ -82,7 +84,7 @@ export class CiBuildWatchService {
         const created = this.tracker.recordPush(attributed);
         if (created && this.enableBackgroundPolling) {
           // Trigger an immediate initial poll so fast webhook-triggered Bamboo
-          // builds appear without waiting a full 10 s tick.
+          // or Forgejo Actions builds appear without waiting a full 10 s tick.
           void this.tracker.pollOnce();
         }
       },
@@ -111,16 +113,14 @@ export class CiBuildWatchService {
       return { ok: false, message, serverVersion: null, testedAt };
     }
 
-    if (conn.kind === 'forgejo') {
-      const message =
-        'Forgejo Actions build lookup is scheduled for PA-260; connection credentials are saved and ready.';
-      this.connections.recordTestResult(id, false, message, testedAt);
-      return { ok: false, message, serverVersion: null, testedAt };
-    }
-
-    const result = await testBambooConnection(conn.baseUrl, token, {
-      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-    });
+    const result =
+      conn.kind === 'forgejo'
+        ? await testForgejoConnection(conn.baseUrl, token, {
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          })
+        : await testBambooConnection(conn.baseUrl, token, {
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          });
     this.connections.recordTestResult(id, result.ok, result.ok ? null : result.message, testedAt);
     return {
       ok: result.ok,

@@ -49,12 +49,13 @@ function kindLabel(kind: CiConnectionKind): string {
 }
 
 /**
- * PA-259: Settings → CI servers section.
+ * PA-259 / PA-260: Settings → CI servers section.
  *
- * Manages encrypted CI server connections (`ci_connections`) with write-only
- * access tokens (blank keeps the stored token; no reveal route) and an inline
- * Test button calling `POST /api/ci/connections/:id/test`. Follows the PA-28
- * `encryptionAvailable` pattern when `POCKETAGENT_SETTINGS_ENC_KEY` is unset.
+ * Manages encrypted CI server connections (`ci_connections`) for Bamboo and
+ * Forgejo Actions with write-only access tokens (blank keeps the stored token;
+ * no reveal route) and an inline Test button calling
+ * `POST /api/ci/connections/:id/test`. Follows the PA-28 `encryptionAvailable`
+ * pattern when `POCKETAGENT_SETTINGS_ENC_KEY` is unset.
  */
 export function CiServersSection({ onApiError }: Props): JSX.Element {
   const api = useHostApi();
@@ -310,7 +311,7 @@ export function CiServersSection({ onApiError }: Props): JSX.Element {
             </select>
             {form.kind === 'forgejo' && (
               <p className="transport-hint">
-                Forgejo credentials can be saved now; Actions run polling lands in the next milestone (PA-260).
+                Watches Forgejo Actions runs for agent pushes whose Git remote matches the base URL host (or optional SSH host). Requires a PAT with <code>read:repository</code> scope.
               </p>
             )}
           </div>

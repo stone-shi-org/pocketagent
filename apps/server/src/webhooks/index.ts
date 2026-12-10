@@ -793,6 +793,14 @@ export class WebhookService {
   private resumingSessionFor: (
     idOrConversationId: string,
   ) => { sessionId: string; cwd: string; treeRoot: string } | null = () => null;
+  /**
+   * PA-260: Optional build-watch speed-up hook invoked on authenticated,
+   * non-duplicate `forgejo-actions` deliveries carrying a valid commit SHA.
+   * Nudge only; polling stays the source of truth.
+   */
+  private forgejoActionsBuildNudge:
+    | ((nudge: { repoFullName: string; sha: string }) => void)
+    | null = null;
 
   setPendingReactivationChecker(fn: (deliveryId: string) => boolean): void {
     this.isDeliveryPendingReactivation = fn;
@@ -806,6 +814,12 @@ export class WebhookService {
     fn: (idOrConversationId: string) => { sessionId: string; cwd: string; treeRoot: string } | null,
   ): void {
     this.resumingSessionFor = fn;
+  }
+
+  setForgejoActionsBuildNudge(
+    fn: ((nudge: { repoFullName: string; sha: string }) => void) | null,
+  ): void {
+    this.forgejoActionsBuildNudge = fn;
   }
 
   /**
@@ -1095,6 +1109,23 @@ export class WebhookService {
         };
       }
       throw err;
+    }
+
+    // PA-260: Optional speed-up — authenticated, non-duplicate `forgejo-actions`
+    // deliveries nudge `BuildTracker` to re-poll matching watches immediately,
+    // even if this webhook's filter (e.g. `Failed`-only) declines to run an agent.
+    if (hook.type === 'forgejo-actions' && this.forgejoActionsBuildNudge !== null) {
+      const fjFacts = facts as ForgejoActionsEventFacts;
+      if (fjFacts.sha && /^[0-9a-f]{40}$/i.test(fjFacts.sha)) {
+        try {
+          this.forgejoActionsBuildNudge({
+            repoFullName: fjFacts.repoFullName,
+            sha: fjFacts.sha.toLowerCase(),
+          });
+        } catch {
+          // Nudge is strictly best-effort and must never affect webhook delivery.
+        }
+      }
     }
 
     return this.dispatch(hook, deliveryId, facts, payload);

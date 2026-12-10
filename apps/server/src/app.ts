@@ -1251,8 +1251,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     return cdpUrl ? { [BROWSER_CDP_ENV]: cdpUrl } : {};
   });
 
-  // PA-259: Agent build watch (CI server connections, 15 s reflog PushDetector,
-  // 10 s Bamboo BuildTracker, Web Push on finish).
+  // PA-259 / PA-260: Agent build watch (CI server connections, 15 s reflog
+  // PushDetector, 10 s Bamboo + Forgejo Actions BuildTracker, Web Push on finish).
   const ci = new CiBuildWatchService({
     db,
     encKey: config.settingsEncKey,
@@ -1264,6 +1264,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ...(options.ciFetch ? { fetchImpl: options.ciFetch } : {}),
     enableBackgroundPolling: options.enableCiWatch ?? true,
     logger: app.log,
+  });
+
+  // PA-260: Optional speed-up — authenticated inbound `forgejo-actions` webhook
+  // deliveries nudge BuildTracker to re-poll matching Forgejo watches right away
+  // (nudge only; Forgejo REST polling stays the sole source of truth).
+  webhooks.setForgejoActionsBuildNudge(({ repoFullName, sha }) => {
+    void ci.tracker.nudgeForgejo(repoFullName, sha);
   });
 
   localCommands.attachServices({ sessions, workspaces, usage });

@@ -72,6 +72,21 @@ describe('PA-259: /api/ci/* routes, encryption posture, auth refusals, and secre
         }
         return new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401 });
       }
+      if (url === 'https://git.shifamily.com/api/v1/version') {
+        return new Response(JSON.stringify({ version: '15.0.12+gitea-1.22.0' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === 'https://git.shifamily.com/api/v1/user/repos?limit=1') {
+        if (lastSeenAuthHeader === `token ${SECRET_FORGEJO_TOKEN}`) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401 });
+      }
       return new Response(JSON.stringify({ results: { result: [] } }), { status: 200 });
     };
 
@@ -129,7 +144,8 @@ describe('PA-259: /api/ci/* routes, encryption posture, auth refusals, and secre
       },
     });
     expect(createForgejo.statusCode).toBe(201);
-    expect(createForgejo.json()).toMatchObject({
+    const forgejoConn = createForgejo.json();
+    expect(forgejoConn).toMatchObject({
       kind: 'forgejo',
       label: 'Forgejo',
       baseUrl: 'https://git.shifamily.com',
@@ -137,6 +153,20 @@ describe('PA-259: /api/ci/* routes, encryption posture, auth refusals, and secre
       decryptable: true,
     });
     expect(createForgejo.body).not.toContain(SECRET_FORGEJO_TOKEN);
+
+    // Test Forgejo connection -> 200 ok with Forgejo version & `token <PAT>` auth
+    const testForgejoRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/ci/connections/${forgejoConn.id}/test`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(testForgejoRes.statusCode).toBe(200);
+    expect(testForgejoRes.json()).toMatchObject({
+      ok: true,
+      serverVersion: '15.0.12+gitea-1.22.0',
+    });
+    expect(lastSeenAuthHeader).toBe(`token ${SECRET_FORGEJO_TOKEN}`);
+    expect(testForgejoRes.body).not.toContain(SECRET_FORGEJO_TOKEN);
 
     // Test Bamboo connection -> 200 ok with server version
     const testRes = await t.app.inject({
@@ -410,5 +440,163 @@ describe('PA-259: /api/ci/* routes, encryption posture, auth refusals, and secre
     } finally {
       unsubscribe();
     }
+  });
+
+  it('nudges BuildTracker on an authenticated inbound forgejo-actions webhook delivery while keeping Forgejo polling authoritative', async () => {
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    let forgejoPolls = 0;
+
+    const fakeCiFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes(`/api/v1/repos/stoneshi/interview-question-bank/actions/runs?head_sha=${sha}`)) {
+        forgejoPolls += 1;
+        return new Response(
+          JSON.stringify({
+            total_count: 1,
+            workflow_runs: [
+              {
+                id: 1428,
+                index_in_repo: 42,
+                workflow_id: 'build-image.yml',
+                commit_sha: sha,
+                status: 'failure', // Deliberately disagrees with webhook's `success` to prove polling is authoritative!
+                started: '2026-12-10T20:00:05Z',
+                stopped: '2026-12-10T20:01:05Z',
+                duration: 60_000_000_000,
+                html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank/actions/runs/42',
+                title: 'UNTRUSTED_WEBHOOK_NUDGE_TITLE',
+                event_payload: '{"commits":[{"message":"UNTRUSTED_MSG"}]}',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ total_count: 0, workflow_runs: [] }), { status: 200 });
+    };
+
+    t = await createTestApp(
+      { POCKETAGENT_SETTINGS_ENC_KEY: TEST_ENC_KEY_B64 },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { ciFetch: fakeCiFetch },
+    );
+
+    t.context.ci.connections.create({
+      kind: 'forgejo',
+      label: 'Forgejo',
+      baseUrl: 'https://git.shifamily.com',
+      sshHost: 'git-ssh.shifamily.com',
+      token: SECRET_FORGEJO_TOKEN,
+    });
+
+    const watch = t.context.ci.tracker.recordPush({
+      push: {
+        gitdir: '/repo/iqb/.git',
+        repoPath: '/repo/iqb',
+        remote: 'origin',
+        remoteUrl: 'ssh://git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+        branch: 'main',
+        oldSha: '0'.repeat(40),
+        newSha: sha,
+        pushedAt: Date.now(),
+      },
+      attribution: {
+        chatKind: 'planner',
+        sessionId: null,
+        conversationId: null,
+        chatId: 'pchat-iqb',
+        chatTitle: 'PrepLeet CI fix',
+      },
+    })!;
+
+    // Create a `forgejo-actions` webhook filtered to Failed-only so a passing
+    // webhook delivery is filtered out for agent dispatch yet STILL nudges
+    // BuildTracker to re-poll immediately.
+    const hookRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/webhooks',
+      headers: authHeaders(t.cookie),
+      payload: {
+        name: 'Forgejo CI nudge test',
+        slug: 'fj-ci-nudge',
+        cwd: t.projectDir,
+        agent: 'claude',
+        authMode: 'hmac',
+        overlapPolicy: 'allow',
+        directoryPolicy: 'allow',
+        config: {
+          type: 'forgejo-actions',
+          filter: { buildStates: ['Failed'] },
+        },
+      },
+    });
+    expect(hookRes.statusCode, hookRes.body).toBe(201);
+    const webhookSecret: string = hookRes.json().secret;
+
+    const payloadBody = JSON.stringify({
+      action: 'success',
+      repository: {
+        full_name: 'stoneshi/interview-question-bank',
+        html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank',
+      },
+      workflow_run: {
+        id: 1428,
+        index_in_repo: 42,
+        workflow_id: 'build-image.yml',
+        commit_sha: sha,
+        status: 'success',
+        html_url: 'https://git.shifamily.com/stoneshi/interview-question-bank/actions/runs/42',
+      },
+    });
+
+    // 1. Bad signature MUST NOT trigger a poll
+    const badSigRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/hooks/fj-ci-nudge',
+      headers: {
+        'content-type': 'application/json',
+        'x-forgejo-event': 'action_run_success',
+        'x-forgejo-signature': 'deadbeef',
+      },
+      payload: payloadBody,
+    });
+    expect(badSigRes.statusCode).toBe(401);
+    expect(forgejoPolls).toBe(0);
+
+    // 2. Valid HMAC signature nudges BuildTracker immediately even though webhook filter drops `Successful`
+    const sig = crypto.createHmac('sha256', webhookSecret).update(payloadBody).digest('hex');
+    const goodRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/hooks/fj-ci-nudge',
+      headers: {
+        'content-type': 'application/json',
+        'x-forgejo-event': 'action_run_success',
+        'x-forgejo-signature': sig,
+      },
+      payload: payloadBody,
+    });
+    expect(goodRes.statusCode).toBe(202);
+    expect(goodRes.json().status).toBe('filtered');
+
+    // Wait briefly for the async fire-and-forget nudge poll to settle
+    for (let i = 0; i < 30 && t.context.ci.tracker.list().items[0]?.state === 'waiting'; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    expect(forgejoPolls).toBe(1);
+    const updated = t.context.ci.tracker.list().items.find((i) => i.id === watch.id)!;
+    // Reflects Forgejo REST API (`failed`), NOT the webhook body's `success`!
+    expect(updated.state).toBe('failed');
+    expect(updated.primaryBuildKey).toBe('interview-question-bank · build-image.yml #42');
+    expect(JSON.stringify(updated)).not.toContain('UNTRUSTED_');
   });
 });
