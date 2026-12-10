@@ -89,6 +89,7 @@ describe('PA-250: Hub agent summary polling, caching, and GET /api/hub/agents/su
       const url = String(input);
       if (url === 'http://live01.test/health') return healthResponse('1.8.0');
       if (url === 'http://live01.test/api/capabilities') return new Response('', { status: 404 });
+      if (url === 'http://live01.test/api/ci/agent-builds') return new Response('', { status: 404 });
       if (url === 'http://live01.test/api/agents/summary') {
         liveSummaryCalls += 1;
         authSeen.live01 = new Headers(init?.headers).get('authorization');
@@ -105,6 +106,7 @@ describe('PA-250: Hub agent summary polling, caching, and GET /api/hub/agents/su
 
       if (url === 'http://old01.test/health') return healthResponse('1.4.0');
       if (url === 'http://old01.test/api/capabilities') return new Response('', { status: 404 });
+      if (url === 'http://old01.test/api/ci/agent-builds') return new Response('', { status: 404 });
       if (url === 'http://old01.test/api/agents/summary') {
         oldSummaryCalls += 1;
         authSeen.old01 = new Headers(init?.headers).get('authorization');
@@ -196,14 +198,17 @@ describe('PA-250: Hub agent summary polling, caching, and GET /api/hub/agents/su
         );
       }
       if (url === 'http://host-a.test/api/agents/summary') return summaryResponse(summaryA);
+      if (url === 'http://host-a.test/api/ci/agent-builds') return new Response('', { status: 404 });
 
       if (url === 'http://host-b.test/health') return healthResponse('1.8.0');
       if (url === 'http://host-b.test/api/capabilities') return new Response('', { status: 404 });
       if (url === 'http://host-b.test/api/agents/summary') return summaryResponse(summaryB);
+      if (url === 'http://host-b.test/api/ci/agent-builds') return new Response('', { status: 404 });
 
       if (url === 'http://host-old.test/health') return healthResponse('1.3.0');
       if (url === 'http://host-old.test/api/capabilities') return new Response('', { status: 404 });
       if (url === 'http://host-old.test/api/agents/summary') return new Response('', { status: 404 });
+      if (url === 'http://host-old.test/api/ci/agent-builds') return new Response('', { status: 404 });
 
       if (url === 'http://host-off.test/health') throw new Error('ECONNREFUSED');
       throw new Error(`unexpected url ${url}`);

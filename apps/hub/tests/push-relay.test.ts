@@ -117,6 +117,114 @@ describe('HubPushService & PushNotificationRelay', () => {
       relay.stop();
     });
 
+    it('always prefixes [host] and rewrites /#/h/<hostId>/... deep links for ci- tags on both default and non-default hosts (PA-261)', async () => {
+      const sentPayloads: PushPayload[] = [];
+      const mockPushService = {
+        send: async (p: PushPayload) => {
+          sentPayloads.push(p);
+          return { sent: 1, pruned: 0 };
+        },
+      } as unknown as HubPushService;
+
+      // dev01 is auto-promoted to default; mac01 is non-default.
+      hub.context.registry.create({
+        id: 'dev01',
+        label: 'dev01',
+        baseUrl: 'http://127.0.0.1:8881',
+      });
+      hub.context.registry.bind('dev01', { id: 'c1', token: 'pah_dev01_tok' }, 'b-dev01');
+
+      hub.context.registry.create({
+        id: 'mac01',
+        label: 'mac01',
+        baseUrl: 'http://127.0.0.1:8882',
+      });
+      hub.context.registry.bind('mac01', { id: 'c2', token: 'pah_mac01_tok' }, 'b-mac01');
+
+      const fakeFetch: typeof fetch = (async (url: string | URL | Request) => {
+        const u = url.toString();
+        if (u.includes(':8881/api/push/events')) {
+          const stream = new ReadableStream({
+            start(controller) {
+              const ciFail: PushPayload = {
+                title: 'Build failed · PA-PD-242',
+                body: 'feat/ci-watch — Fix build watch',
+                url: '/#/s/sess-dev-1',
+                tag: 'ci-ciw-1',
+              };
+              const regularApproval: PushPayload = {
+                title: 'Approval needed',
+                body: 'Run bash',
+                url: '/#/s/sess-dev-1',
+                tag: 'approval-sess-dev-1',
+              };
+              controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(ciFail)}\n\n`));
+              controller.enqueue(
+                new TextEncoder().encode(`data: ${JSON.stringify(regularApproval)}\n\n`),
+              );
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        if (u.includes(':8882/api/push/events')) {
+          const stream = new ReadableStream({
+            start(controller) {
+              const ciPass: PushPayload = {
+                title: 'Build passed · PA-PD-243',
+                body: 'main — Release build',
+                url: '/#/planner/chat-mac-7',
+                tag: 'ci-ciw-2',
+              };
+              controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(ciPass)}\n\n`));
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch;
+
+      const relay = new PushNotificationRelay({
+        registry: hub.context.registry,
+        pushService: mockPushService,
+        fetchImpl: fakeFetch,
+      });
+
+      await relay.start();
+      await new Promise((r) => setTimeout(r, 100));
+      relay.stop();
+
+      const devCi = sentPayloads.find((p) => p.tag === 'dev01-ci-ciw-1');
+      expect(devCi).toEqual({
+        title: '[dev01] Build failed · PA-PD-242',
+        body: 'feat/ci-watch — Fix build watch',
+        url: '/#/h/dev01/s/sess-dev-1',
+        tag: 'dev01-ci-ciw-1',
+      });
+
+      const macCi = sentPayloads.find((p) => p.tag === 'mac01-ci-ciw-2');
+      expect(macCi).toEqual({
+        title: '[mac01] Build passed · PA-PD-243',
+        body: 'main — Release build',
+        url: '/#/h/mac01/planner/chat-mac-7',
+        tag: 'mac01-ci-ciw-2',
+      });
+
+      // Default host non-ci notifications keep existing PA-73 behavior unchanged.
+      const devApproval = sentPayloads.find((p) => p.tag === 'dev01-approval-sess-dev-1');
+      expect(devApproval).toEqual({
+        title: 'Approval needed',
+        body: 'Run bash',
+        url: '/#/s/sess-dev-1',
+        tag: 'dev01-approval-sess-dev-1',
+      });
+    });
+
     it('tracks host push stream status (connected, unsupported, unbound)', async () => {
       // 1. Unbound host
       hub.context.registry.create({

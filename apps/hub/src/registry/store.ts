@@ -5,6 +5,7 @@ import {
   type HubFleetTokenState,
   type HubHostAgentSummary,
   type HubHostCapabilities,
+  type HubHostCiBuilds,
   type HubHostEntry,
   type HubHostStatus,
 } from '@pocketagent/protocol';
@@ -53,6 +54,7 @@ export class HostRegistry {
   private readonly health = new Map<string, HostHealth>();
   private readonly capabilities = new Map<string, HubHostCapabilities>();
   private readonly agentSummaries = new Map<string, HubHostAgentSummary>();
+  private readonly ciBuilds = new Map<string, HubHostCiBuilds>();
 
   constructor(
     private readonly db: HubDb,
@@ -269,6 +271,7 @@ export class HostRegistry {
     this.health.delete(id);
     this.capabilities.delete(id);
     this.agentSummaries.delete(id);
+    this.ciBuilds.delete(id);
     // Removing the default leaves the bare `/api/*` mount unrouted, so promote
     // the oldest survivor rather than leaving the Hub in a state where its own
     // UI cannot load. Nothing is chosen cleverly: "the next one" is
@@ -314,6 +317,20 @@ export class HostRegistry {
   /** PA-250: last cached `/api/agents/summary` probe for one host, or null if never polled / unbound. */
   agentSummaryFor(id: string): HubHostAgentSummary | null {
     return this.agentSummaries.get(id) ?? null;
+  }
+
+  /** PA-261: cache the last `/api/ci/agent-builds` probe for one host in memory. */
+  recordCiBuilds(id: string, state: HubHostCiBuilds | null): void {
+    if (state === null) {
+      this.ciBuilds.delete(id);
+      return;
+    }
+    this.ciBuilds.set(id, state);
+  }
+
+  /** PA-261: last cached `/api/ci/agent-builds` probe for one host, or null if never polled / unbound. */
+  ciBuildsFor(id: string): HubHostCiBuilds | null {
+    return this.ciBuilds.get(id) ?? null;
   }
 
   /** Project a row plus its last probe into the shape the browser reads. */

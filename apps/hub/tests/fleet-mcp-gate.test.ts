@@ -65,6 +65,7 @@ describe('the Hub /mcp gate', () => {
       '/api/hub/hosts',
       '/api/hub/fleet',
       '/api/hub/agents/summary',
+      '/api/hub/ci/agent-builds',
       '/api/hub/templates',
       '/api/push/status',
       '/api/auth/me',
@@ -93,6 +94,12 @@ describe('the Hub /mcp gate', () => {
       body: JSON.stringify({ query: 'roadmap' }),
     });
     expect(notesSearch.status).toBe(401);
+    const ciBuildsSeen = await fetch(`${hub.baseUrl}/api/hub/ci/agent-builds/seen`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...bearer(token) },
+      body: JSON.stringify({}),
+    });
+    expect(ciBuildsSeen.status).toBe(401);
   });
 
   it('is not the gate for /mcpx or /mcp/x (exact match)', async () => {

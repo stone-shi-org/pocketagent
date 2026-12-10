@@ -9,6 +9,7 @@ import {
 import {
   probeBackendAgentSummary,
   probeBackendCapabilities,
+  probeBackendCiBuilds,
   readBackendHostId,
 } from '../registry/health.js';
 
@@ -188,10 +189,11 @@ export const hubHostRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const [backendHostId, capabilities, agentSummary] = await Promise.all([
+    const [backendHostId, capabilities, agentSummary, ciBuilds] = await Promise.all([
       readBackendHostId(row.base_url, minted.data.token, app.hub.fetchImpl),
       probeBackendCapabilities(row.base_url, minted.data.token, app.hub.fetchImpl),
       probeBackendAgentSummary(row.base_url, minted.data.token, app.hub.fetchImpl),
+      probeBackendCiBuilds(row.base_url, minted.data.token, app.hub.fetchImpl),
     ]);
     registry.bind(
       request.params.id,
@@ -202,6 +204,7 @@ export const hubHostRoutes: FastifyPluginAsync = async (app) => {
       registry.recordCapabilities(request.params.id, capabilities);
     }
     registry.recordAgentSummary(request.params.id, agentSummary);
+    registry.recordCiBuilds(request.params.id, ciBuilds);
     // The credential id and label, never the token — an audit line must not be
     // one step away from recovering a credential.
     request.log.info(
