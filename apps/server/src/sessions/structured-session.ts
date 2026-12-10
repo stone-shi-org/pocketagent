@@ -569,6 +569,14 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         ? { additionalDirectories: [...this.spec.additionalDirectories] }
         : {}),
       ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+      // Claude Code's own system prompt, plus one line about this UI. Without
+      // `systemPrompt` the SDK runs its minimal "You are a Claude agent, built
+      // on Anthropic's Claude Agent SDK" prompt, and every way of appending
+      // (this option, or `--append-system-prompt` through `extraArgs`) also
+      // switches to the full `claude_code` one — measured against CLI 2.1.328.
+      // So the full prompt is a deliberate choice here: it is what a person
+      // running `claude` in a terminal gets, which is what this app presents.
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: CLAUDE_SESSION_UI_HINT },
     };
 
     try {
@@ -1491,6 +1499,21 @@ function extractPathSafe(input: Record<string, unknown>): string | null {
 }
 
 /** Never let one malformed SDK payload kill the pump loop. */
+/**
+ * What a Claude session is told about the PocketAgent chat it is talking to.
+ * Without it, Claude says it "can't show images in this chat" and draws ASCII
+ * art instead (prod session 7qozmxo4XJdQ), although `session-image-refs.ts`
+ * renders a local image reference inline. The working-directory clause is
+ * load-bearing: `GET /api/sessions/:id/file` serves only files inside the
+ * session's cwd, so an image saved to `/tmp` would not render.
+ */
+export const CLAUDE_SESSION_UI_HINT =
+  'You are being used through PocketAgent, a web UI that renders your replies as Markdown. ' +
+  'Images can be shown inline: save the image file (PNG, JPEG, GIF, WebP or SVG) inside the ' +
+  'working directory (for scratch files, `.pocketagent/` is gitignored) and reference it in your ' +
+  'reply as `![caption](relative/or/absolute/path.png)`. Files outside the working directory ' +
+  'will not render. Images you open with the Read tool are also shown to the user.';
+
 function normalizeSdkMessageSafe(message: unknown): AgentEvent[] {
   try {
     return normalizeSdkMessage(message);

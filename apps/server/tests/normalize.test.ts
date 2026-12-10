@@ -521,6 +521,47 @@ describe('normalizeSdkMessage: tool results', () => {
     expect(event.truncated).toBe(true);
     expect(event.content.length).toBeLessThan(huge.length);
   });
+
+  // `Read` on a PNG hands the model the picture; the card used to get only the
+  // word "[image]", so a person could not see what the agent was looking at.
+  it('carries an image block through to the tool card', () => {
+    const events = normalizeSdkMessage({
+      type: 'user',
+      message: {
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 't',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+            ],
+          },
+        ],
+      },
+    });
+    expect(events[0]).toMatchObject({
+      content: '[image]',
+      image: { mediaType: 'image/png', data: 'iVBORw0KGgo=' },
+    });
+    expect(AgentEvent.safeParse(events[0]).success).toBe(true);
+  });
+
+  it('keeps the placeholder only for an image the event schema cannot carry', () => {
+    for (const source of [
+      { type: 'url', url: 'https://example.com/a.png' },
+      { type: 'base64', media_type: 'image/tiff', data: 'AAAA' },
+      { type: 'base64', media_type: 'image/png', data: 'x'.repeat(8 * 1024 * 1024) },
+    ]) {
+      const events = normalizeSdkMessage({
+        type: 'user',
+        message: {
+          content: [{ type: 'tool_result', tool_use_id: 't', content: [{ type: 'image', source }] }],
+        },
+      });
+      expect(events[0]).toMatchObject({ content: '[image]' });
+      expect(events[0]).not.toHaveProperty('image');
+    }
+  });
 });
 
 describe('normalizeSdkMessage: result', () => {

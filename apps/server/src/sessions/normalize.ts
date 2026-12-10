@@ -1,6 +1,8 @@
 import path from 'node:path';
 import {
   cleanCompactionErrorMessage,
+  MAX_IMAGE_BASE64_CHARS,
+  PromptImage,
   type AgentEvent,
   type AgentModeInfo,
   type ModelInfo,
@@ -473,6 +475,7 @@ function normalizeUser(message: Record<string, unknown>): AgentEvent[] {
     if (str(raw.type) !== 'tool_result') continue;
 
     const text = stringifyToolResult(raw.content);
+    const image = extractToolResultImage(raw.content);
     events.push({
       kind: 'tool_result',
       id: `tr_${str(raw.tool_use_id) ?? events.length}`,
@@ -480,6 +483,7 @@ function normalizeUser(message: Record<string, unknown>): AgentEvent[] {
       content: clamp(text, MAX_RESULT_CHARS),
       truncated: text.length > MAX_RESULT_CHARS,
       isError: raw.is_error === true,
+      ...(image ? { image } : {}),
     });
   }
 
@@ -595,6 +599,29 @@ export function extractPath(input: Record<string, unknown>): string | null {
     if (isString(value) && value.length > 0) return value;
   }
   return null;
+}
+
+/**
+ * The first image in a Claude tool result (`Read` on a PNG, an MCP screenshot
+ * tool), so the tool card can show what the model was shown instead of the
+ * bare `[image]` placeholder. The SDK's block is Anthropic's own
+ * `{ type: 'image', source: { type: 'base64', media_type, data } }`; a URL
+ * source, an unsupported type or anything over `MAX_IMAGE_BASE64_CHARS` is
+ * left as the placeholder, because the event schema caps the field and a
+ * frame that fails validation would drop the whole result.
+ */
+export function extractToolResultImage(content: unknown): PromptImage | undefined {
+  if (!Array.isArray(content)) return undefined;
+  for (const block of content) {
+    if (!isRecord(block) || str(block.type) !== 'image') continue;
+    const source = isRecord(block.source) ? block.source : null;
+    if (!source || str(source.type) !== 'base64') continue;
+    const data = str(source.data);
+    if (!data || data.length > MAX_IMAGE_BASE64_CHARS) continue;
+    const parsed = PromptImage.safeParse({ mediaType: str(source.media_type), data });
+    if (parsed.success) return parsed.data;
+  }
+  return undefined;
 }
 
 function stringifyToolResult(content: unknown): string {
