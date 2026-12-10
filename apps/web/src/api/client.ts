@@ -12,6 +12,8 @@ import type {
   CiConnectionSummary,
   CreateCiConnectionRequest,
   MarkAgentBuildsSeenResponse,
+  SendCiFailureRequest,
+  SendCiFailureResponse,
   TestCiConnectionResponse,
   UpdateCiConnectionRequest,
   AgentUsageInfo,
@@ -2769,6 +2771,16 @@ export function createApiClient(endpoint: HostEndpoint) {
         method: 'POST',
         body: JSON.stringify(ids !== undefined ? { ids } : {}),
       }),
+
+    /** PA-262: Fetch a failed CI build's log tail and send it as a fenced user prompt to the pushing chat. */
+    sendCiBuildFailure: (watchId: string, body?: SendCiFailureRequest) =>
+      request<SendCiFailureResponse>(
+        `/api/ci/agent-builds/${encodeURIComponent(watchId)}/send-failure`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+        },
+      ),
   };
 }
 

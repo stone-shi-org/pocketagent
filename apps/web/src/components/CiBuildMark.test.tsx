@@ -4,6 +4,7 @@ import type {
   AgentBuildWatch,
   AgentStatusCounts,
   AgentStatusSummary,
+  CiBuildState,
   PlannerChat,
   PlannerWorkspace,
   ProjectInfo,
@@ -20,6 +21,7 @@ import {
 import { AgentLiveDockTile, AgentLivePill } from './AgentLiveDock.js';
 import { AgentStatusPanelBody } from './AgentStatusMiniPanel.js';
 import { CiBuildMark } from './CiBuildMark.js';
+import { CiBuildFailureBanner } from './CiBuildFailureBanner.js';
 import { PocketAgentsSection } from './PocketAgentsSection.js';
 import { ProjectList, type ProjectsState } from './ProjectList.js';
 
@@ -420,5 +422,74 @@ describe('PA-259: CiBuildMark & Live Panel Builds section', () => {
     expect(plannerHtml).toContain('Ship build watch');
     expect(plannerHtml).toContain('chat-ci-mark');
     expect(plannerHtml).toContain('data-ci-state="passed"');
+  });
+
+  it('PA-262: renders "Send failure to agent" ONLY on failed watch items in the Live Panel and in-chat banner', () => {
+    const failedWatch = makeWatch({
+      id: 'ciw-fail-btn',
+      state: 'failed',
+      unseen: true,
+      primaryBuildKey: 'PA-PD-231',
+      branch: 'feat/pa-262',
+    });
+    const nonFailedStates: CiBuildState[] = [
+      'waiting',
+      'queued',
+      'running',
+      'passed',
+      'cancelled',
+      'no-build',
+    ];
+    const nonFailedWatches = nonFailedStates.map((state, idx) =>
+      makeWatch({
+        id: `ciw-nonfail-${idx}`,
+        state,
+        unseen: false,
+        primaryBuildKey: `PA-OK-${idx}`,
+        branch: 'main',
+        pushedAt: NOW - (idx + 2) * 60_000,
+      }),
+    );
+
+    // Live Panel: button appears strictly on the failed watch row (1 button total)
+    const panelHtml = renderToStaticMarkup(
+      <AgentStatusPanelBody
+        mode="standalone"
+        hubData={null}
+        standaloneData={null}
+        totals={null}
+        loading={false}
+        error={null}
+        onExpand={() => {}}
+        ciBuilds={[failedWatch, ...nonFailedWatches.slice(0, 3)]}
+        onSendBuildFailure={() => {}}
+        now={NOW}
+      />,
+    );
+    expect(panelHtml.match(/Send failure to agent/g)).toHaveLength(1);
+    expect(panelHtml).toContain('data-send-failure-watch-id="ciw-fail-btn"');
+    for (const w of nonFailedWatches.slice(0, 3)) {
+      expect(panelHtml).not.toContain(`data-send-failure-watch-id="${w.id}"`);
+    }
+
+    // In-chat banner: renders ONLY on failed watch items
+    const failedBannerHtml = renderToStaticMarkup(
+      <CiBuildFailureBanner watch={failedWatch} onSendFailure={() => {}} />,
+    );
+    expect(failedBannerHtml).toContain('Send failure to agent');
+    expect(failedBannerHtml).toContain('PA-PD-231');
+    expect(failedBannerHtml).toContain('feat/pa-262');
+    expect(failedBannerHtml).toContain('data-send-failure-watch-id="ciw-fail-btn"');
+
+    // In-chat banner returns empty markup for null and every non-failed state
+    expect(
+      renderToStaticMarkup(<CiBuildFailureBanner watch={null} onSendFailure={() => {}} />),
+    ).toBe('');
+    for (const w of nonFailedWatches) {
+      expect(
+        renderToStaticMarkup(<CiBuildFailureBanner watch={w} onSendFailure={() => {}} />),
+        `banner must be hidden for state=${w.state}`,
+      ).toBe('');
+    }
   });
 });

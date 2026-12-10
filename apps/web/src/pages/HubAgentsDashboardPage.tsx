@@ -1,10 +1,12 @@
-import type { MouseEvent } from 'react';
+import { useState, type MouseEvent } from 'react';
 import type {
   HubAgentBuildWatch,
   HubAgentBuildsResponse,
   HubAgentSummaryResponse,
   MarkHubAgentBuildsSeenItem,
+  SendCiFailureResponse,
 } from '@pocketagent/protocol';
+import { ApiError } from '../api/client.js';
 import {
   AGENT_SUMMARY_BUCKETS,
   formatUpdatedAgo,
@@ -38,6 +40,8 @@ export interface HubAgentsDashboardContentProps {
   ciBuildsLoading?: boolean;
   onOpenBuildChat?: (watch: HubAgentBuildWatch) => void;
   onMarkBuildsSeen?: (items?: readonly MarkHubAgentBuildsSeenItem[]) => void;
+  /** PA-262: Human-triggered "Send failure to agent" on failed build rows only. */
+  onSendBuildFailure?: (watch: HubAgentBuildWatch) => Promise<SendCiFailureResponse | void> | void;
   /** Present only on the phone route, which renders its own `.home-bar` header. */
   onBack?: () => void;
 }
@@ -48,13 +52,20 @@ function HubAgentsBuildsCard({
   now,
   onOpenBuildChat,
   onMarkBuildsSeen,
+  onSendBuildFailure,
 }: {
   ciBuildsData: HubAgentBuildsResponse | null;
   loading: boolean;
   now: number;
   onOpenBuildChat?: (watch: HubAgentBuildWatch) => void;
   onMarkBuildsSeen?: (items?: readonly MarkHubAgentBuildsSeenItem[]) => void;
+  onSendBuildFailure?: (watch: HubAgentBuildWatch) => Promise<SendCiFailureResponse | void> | void;
 }): JSX.Element {
+  const [sendingRowKey, setSendingRowKey] = useState<string | null>(null);
+  const [feedbackByRowKey, setFeedbackByRowKey] = useState<
+    Record<string, { ok: boolean; text: string }>
+  >({});
+
   const items = ciBuildsData?.items ?? [];
   const hosts = ciBuildsData?.hosts ?? [];
   const degradedHosts = hosts.filter((host) => host.status !== 'ok');
@@ -63,6 +74,35 @@ function HubAgentsBuildsCard({
   if (summary.failed > 0) summaryParts.push(`${summary.failed} failed`);
   if (summary.running > 0) summaryParts.push(`${summary.running} running`);
   if (summary.queued > 0) summaryParts.push(`${summary.queued} queued`);
+
+  const handleSendFailure = async (watch: HubAgentBuildWatch, rowKey: string): Promise<void> => {
+    if (!onSendBuildFailure || sendingRowKey !== null) return;
+    setSendingRowKey(rowKey);
+    setFeedbackByRowKey((prev) => {
+      if (!(rowKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
+    });
+    try {
+      const res = await onSendBuildFailure(watch);
+      const text =
+        res && res.delivery === 'queued'
+          ? `Queued${res.position ? ` (#${res.position})` : ''}`
+          : 'Sent to agent';
+      setFeedbackByRowKey((prev) => ({ ...prev, [rowKey]: { ok: true, text } }));
+    } catch (err) {
+      const text =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Could not send CI failure.';
+      setFeedbackByRowKey((prev) => ({ ...prev, [rowKey]: { ok: false, text } }));
+    } finally {
+      setSendingRowKey((cur) => (cur === rowKey ? null : cur));
+    }
+  };
 
   return (
     <section className="hub-agents-builds-card" aria-label="Agent CI builds">
@@ -136,52 +176,80 @@ function HubAgentsBuildsCard({
                   onOpenBuildChat(watch);
                 };
 
+                const rowKey = `${watch.hostId}:${watch.id}`;
+                const feedback = feedbackByRowKey[rowKey];
+
                 return (
                   <div
-                    key={`${watch.hostId}:${watch.id}`}
+                    key={rowKey}
                     className={`hub-agents-build-row${watch.unseen ? ' is-unseen' : ''}`}
                     data-build-watch-id={watch.id}
                     data-build-host-id={watch.hostId}
                     data-build-state={watch.state}
                   >
-                    <a
-                      className="hub-agents-build-main"
-                      href={watch.chatUrl}
-                      onClick={handleClick}
-                      title={`${buildKey} (${watch.branch}) — ${watch.chatTitle} · ${watch.label}`}
-                    >
-                      <span className="agent-status-build-mark">
-                        <CiBuildMark state={watch.state} unseen={watch.unseen} size="sm" />
-                      </span>
-                      <span className="hub-agents-build-info">
-                        <span className="hub-agents-build-top">
-                          <span className="agent-status-build-key">{buildKey}</span>
-                          {extraPlans > 0 && (
-                            <span className="agent-status-build-extra">+{extraPlans}</span>
-                          )}
-                          <span className="agent-status-build-branch">{watch.branch}</span>
-                        </span>
-                        <span className="hub-agents-build-chat">{watch.chatTitle}</span>
-                      </span>
-                      <span
-                        className="agent-status-build-host hub-agents-build-host"
-                        data-build-host={watch.hostId}
-                      >
-                        {watch.label}
-                      </span>
-                      <span className="agent-status-build-time">{timeText}</span>
-                    </a>
-                    {ciHref && (
+                    <div className="hub-agents-build-line">
                       <a
-                        className="agent-status-build-ext"
-                        href={ciHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={`Open ${buildKey} in CI`}
-                        title={`Open ${buildKey} in CI`}
+                        className="hub-agents-build-main"
+                        href={watch.chatUrl}
+                        onClick={handleClick}
+                        title={`${buildKey} (${watch.branch}) — ${watch.chatTitle} · ${watch.label}`}
                       >
-                        ↗
+                        <span className="agent-status-build-mark">
+                          <CiBuildMark state={watch.state} unseen={watch.unseen} size="sm" />
+                        </span>
+                        <span className="hub-agents-build-info">
+                          <span className="hub-agents-build-top">
+                            <span className="agent-status-build-key">{buildKey}</span>
+                            {extraPlans > 0 && (
+                              <span className="agent-status-build-extra">+{extraPlans}</span>
+                            )}
+                            <span className="agent-status-build-branch">{watch.branch}</span>
+                          </span>
+                          <span className="hub-agents-build-chat">{watch.chatTitle}</span>
+                        </span>
+                        <span
+                          className="agent-status-build-host hub-agents-build-host"
+                          data-build-host={watch.hostId}
+                        >
+                          {watch.label}
+                        </span>
+                        <span className="agent-status-build-time">{timeText}</span>
                       </a>
+                      {watch.state === 'failed' && onSendBuildFailure && (
+                        <button
+                          type="button"
+                          className="ci-send-failure-btn"
+                          data-send-failure-watch-id={watch.id}
+                          data-send-failure-host-id={watch.hostId}
+                          disabled={sendingRowKey !== null}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void handleSendFailure(watch, rowKey);
+                          }}
+                        >
+                          {sendingRowKey === rowKey ? 'Sending…' : 'Send failure to agent'}
+                        </button>
+                      )}
+                      {ciHref && (
+                        <a
+                          className="agent-status-build-ext"
+                          href={ciHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Open ${buildKey} in CI`}
+                          title={`Open ${buildKey} in CI`}
+                        >
+                          ↗
+                        </a>
+                      )}
+                    </div>
+                    {feedback && (
+                      <div
+                        className={`hub-agents-build-feedback${feedback.ok ? '' : ' is-error'}`}
+                        role={feedback.ok ? 'status' : 'alert'}
+                      >
+                        {feedback.text}
+                      </div>
                     )}
                   </div>
                 );
@@ -239,6 +307,7 @@ export function HubAgentsDashboardContent({
   ciBuildsLoading = false,
   onOpenBuildChat,
   onMarkBuildsSeen,
+  onSendBuildFailure,
   onBack,
 }: HubAgentsDashboardContentProps): JSX.Element {
   const hostCount = data?.hosts.length ?? 0;
@@ -348,6 +417,7 @@ export function HubAgentsDashboardContent({
               now={now}
               {...(onOpenBuildChat ? { onOpenBuildChat } : {})}
               {...(onMarkBuildsSeen ? { onMarkBuildsSeen } : {})}
+              {...(onSendBuildFailure ? { onSendBuildFailure } : {})}
             />
           )}
         </>
@@ -387,6 +457,8 @@ export interface HubAgentsDashboardPageProps {
   onOpenHostAgents: (hostId: string) => void;
   /** PA-261: Opens the pushing chat for a build row on its owning host. */
   onOpenBuildChat?: (watch: HubAgentBuildWatch) => void;
+  /** PA-262: Human-triggered "Send failure to agent" routed to the watch's owning host. */
+  onSendBuildFailure?: (watch: HubAgentBuildWatch) => Promise<SendCiFailureResponse | void> | void;
   onApiError: (error: unknown) => void;
   /** Pauses polling when false (defaults to true). */
   active?: boolean;
@@ -405,6 +477,7 @@ export interface HubAgentsDashboardPageProps {
 export function HubAgentsDashboardPage({
   onOpenHostAgents,
   onOpenBuildChat,
+  onSendBuildFailure,
   onApiError,
   active = true,
   onBack,
@@ -433,6 +506,7 @@ export function HubAgentsDashboardPage({
       ciBuildsData={ciBuilds.data}
       ciBuildsLoading={ciBuilds.loading}
       {...(onOpenBuildChat ? { onOpenBuildChat } : {})}
+      {...(onSendBuildFailure ? { onSendBuildFailure } : {})}
       onMarkBuildsSeen={(items) => void ciBuilds.markSeen(items)}
       {...(onBack ? { onBack } : {})}
     />

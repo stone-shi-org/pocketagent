@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { AgentInfo, ConversationInfo, PromptImage } from '@pocketagent/protocol';
+import type {
+  AgentBuildWatch,
+  AgentInfo,
+  ConversationInfo,
+  PromptImage,
+  SendCiFailureResponse,
+} from '@pocketagent/protocol';
 import { clampTitle, mergeSlashCommandsForAgent, usesClaudeTranscripts } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { applyEvents, emptyTranscript, type TranscriptItem } from '../agent/transcript.js';
@@ -28,6 +34,8 @@ import { Icon } from './Icon.js';
 import { setPendingPrompt } from '../agent/pending-prompt.js';
 import { ConversationWatchConnection } from '../api/ws-client.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { latestBuildForSession, useCiBuilds } from '../hosts/useCiBuilds.js';
+import { CiBuildFailureBanner } from './CiBuildFailureBanner.js';
 
 export interface ChatPreviewPaneProps {
   conversationId: string;
@@ -94,6 +102,50 @@ export function ChatPreviewPane({
   const [agent, setAgent] = useState('claude');
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [pickingAgent, setPickingAgent] = useState(false);
+
+  const ciBuilds = useCiBuilds({
+    endpoint,
+    enabled: !embedded && !missing,
+    onApiError,
+  });
+  const latestCiBuild = useMemo(
+    () => latestBuildForSession(ciBuilds.items, null, conversationId),
+    [ciBuilds.items, conversationId],
+  );
+  const [sendingCiFailure, setSendingCiFailure] = useState(false);
+  const [ciFailureResult, setCiFailureResult] = useState<SendCiFailureResponse | null>(null);
+  const [ciFailureError, setCiFailureError] = useState<string | null>(null);
+  useEffect(() => {
+    setCiFailureResult(null);
+    setCiFailureError(null);
+  }, [conversationId, latestCiBuild?.id]);
+  const handleSendCiFailure = useCallback(
+    (watch: AgentBuildWatch) => {
+      if (sendingCiFailure) return;
+      setSendingCiFailure(true);
+      setCiFailureResult(null);
+      setCiFailureError(null);
+      void api
+        .sendCiBuildFailure(watch.id)
+        .then((res) => {
+          setCiFailureResult(res);
+          void ciBuilds.refresh();
+          if (res.sessionId) {
+            onStarted(res.sessionId);
+          }
+        })
+        .catch((err) => {
+          onApiError(err);
+          setCiFailureError(
+            err instanceof ApiError ? err.message : 'Could not send CI failure to agent.',
+          );
+        })
+        .finally(() => {
+          setSendingCiFailure(false);
+        });
+    },
+    [api, ciBuilds, onApiError, onStarted, sendingCiFailure],
+  );
 
   const conversationImageHref = useCallback(
     (filePath: string) => api.conversationFileUrl(conversationId, filePath),
@@ -315,6 +367,18 @@ export function ChatPreviewPane({
         <div className="notice" onClick={() => setNotice(null)} role="status">
           {notice} <span style={{ opacity: 0.7 }}>(tap to dismiss)</span>
         </div>
+      )}
+
+      {!missing && (
+        <CiBuildFailureBanner
+          watch={latestCiBuild}
+          sending={sendingCiFailure}
+          result={ciFailureResult}
+          error={ciFailureError}
+          onSendFailure={handleSendCiFailure}
+          onDismissResult={() => setCiFailureResult(null)}
+          onDismissError={() => setCiFailureError(null)}
+        />
       )}
 
       <SessionImageHrefContext.Provider value={conversationImageHref}>

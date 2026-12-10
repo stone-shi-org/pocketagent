@@ -7,7 +7,9 @@ import type {
   HubAgentSummaryHostEntry,
   HubAgentSummaryResponse,
   HubAgentSummaryTotals,
+  SendCiFailureResponse,
 } from '@pocketagent/protocol';
+import { ApiError } from '../api/client.js';
 import {
   formatCiBuildTime,
   safeExternalCiUrl,
@@ -93,6 +95,8 @@ export interface AgentStatusPanelBodyProps {
   onOpenBuildChat?: (watch: AgentBuildWatch) => void;
   /** PA-259 / PA-261: Marks finished builds seen server-side when the panel is viewed. */
   onMarkBuildsSeen?: (ids: string[]) => void;
+  /** PA-262: Human-triggered "Send failure to agent" button on failed build rows only. */
+  onSendBuildFailure?: (watch: AgentBuildWatch) => Promise<SendCiFailureResponse | void> | void;
   /** Optional clock override for deterministic SSR / unit tests. */
   now?: number;
   /** Optional drag props attached to the header bar by the desktop floating wrapper. */
@@ -109,17 +113,52 @@ function CiBuildsPanelSection({
   degradedHosts,
   onOpenBuildChat,
   onMarkBuildsSeen,
+  onSendBuildFailure,
   now,
 }: {
   builds: readonly AgentBuildWatch[];
   degradedHosts: readonly HubAgentBuildsHostEntry[];
   onOpenBuildChat?: (watch: AgentBuildWatch) => void;
   onMarkBuildsSeen?: (ids: string[]) => void;
+  onSendBuildFailure?: (watch: AgentBuildWatch) => Promise<SendCiFailureResponse | void> | void;
   now?: number;
 }): JSX.Element | null {
   const [showAll, setShowAll] = useState(false);
+  const [sendingRowKey, setSendingRowKey] = useState<string | null>(null);
+  const [feedbackByRowKey, setFeedbackByRowKey] = useState<
+    Record<string, { ok: boolean; text: string }>
+  >({});
 
   if (builds.length === 0 && degradedHosts.length === 0) return null;
+
+  const handleSendFailure = async (watch: AgentBuildWatch, rowKey: string): Promise<void> => {
+    if (!onSendBuildFailure || sendingRowKey !== null) return;
+    setSendingRowKey(rowKey);
+    setFeedbackByRowKey((prev) => {
+      if (!(rowKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
+    });
+    try {
+      const res = await onSendBuildFailure(watch);
+      const text =
+        res && res.delivery === 'queued'
+          ? `Queued${res.position ? ` (#${res.position})` : ''}`
+          : 'Sent to agent';
+      setFeedbackByRowKey((prev) => ({ ...prev, [rowKey]: { ok: true, text } }));
+    } catch (err) {
+      const text =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Could not send CI failure.';
+      setFeedbackByRowKey((prev) => ({ ...prev, [rowKey]: { ok: false, text } }));
+    } finally {
+      setSendingRowKey((cur) => (cur === rowKey ? null : cur));
+    }
+  };
 
   const summary = summarizeCiBuilds(builds);
   const effectiveNow = now ?? Date.now();
@@ -204,61 +243,91 @@ function CiBuildsPanelSection({
               </>
             );
 
+            const rowKey = watch.hostId ? `${watch.hostId}:${watch.id}` : watch.id;
+            const feedback = feedbackByRowKey[rowKey];
+
             return (
               <div
-                key={watch.hostId ? `${watch.hostId}:${watch.id}` : watch.id}
+                key={rowKey}
                 className={`agent-status-build-row${watch.unseen ? ' is-unseen' : ''}`}
                 data-build-watch-id={watch.id}
                 data-build-host-id={watch.hostId ?? undefined}
                 data-build-state={watch.state}
               >
-                {chatHref ? (
-                  <a
-                    className="agent-status-build-main"
-                    href={chatHref}
-                    onClick={(event) => {
-                      if (
-                        event.metaKey ||
-                        event.ctrlKey ||
-                        event.shiftKey ||
-                        event.altKey ||
-                        event.button !== 0
-                      ) {
-                        return;
-                      }
-                      event.preventDefault();
-                      if (watch.unseen) onMarkBuildsSeen?.([watch.id]);
-                      onOpenBuildChat?.(watch);
-                    }}
-                    title={rowTitle}
-                  >
-                    {inner}
-                  </a>
-                ) : (
-                  <button
-                    type="button"
-                    className="agent-status-build-main"
-                    onClick={() => {
-                      if (watch.unseen) onMarkBuildsSeen?.([watch.id]);
-                      onOpenBuildChat?.(watch);
-                    }}
-                    title={rowTitle}
-                  >
-                    {inner}
-                  </button>
-                )}
-                {ciHref && (
-                  <a
-                    className="agent-status-build-ext"
-                    href={ciHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => e.stopPropagation()}
-                    aria-label={`Open ${buildKey} in CI`}
-                    title={`Open ${buildKey} in CI`}
-                  >
-                    ↗
-                  </a>
+                <div className="agent-status-build-line">
+                  {chatHref ? (
+                    <a
+                      className="agent-status-build-main"
+                      href={chatHref}
+                      onClick={(event) => {
+                        if (
+                          event.metaKey ||
+                          event.ctrlKey ||
+                          event.shiftKey ||
+                          event.altKey ||
+                          event.button !== 0
+                        ) {
+                          return;
+                        }
+                        event.preventDefault();
+                        if (watch.unseen) onMarkBuildsSeen?.([watch.id]);
+                        onOpenBuildChat?.(watch);
+                      }}
+                      title={rowTitle}
+                    >
+                      {inner}
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      className="agent-status-build-main"
+                      onClick={() => {
+                        if (watch.unseen) onMarkBuildsSeen?.([watch.id]);
+                        onOpenBuildChat?.(watch);
+                      }}
+                      title={rowTitle}
+                    >
+                      {inner}
+                    </button>
+                  )}
+                  {ciHref && (
+                    <a
+                      className="agent-status-build-ext"
+                      href={ciHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      aria-label={`Open ${buildKey} in CI`}
+                      title={`Open ${buildKey} in CI`}
+                    >
+                      ↗
+                    </a>
+                  )}
+                </div>
+                {watch.state === 'failed' && onSendBuildFailure && (
+                  <div className="agent-status-build-failure-bar">
+                    <button
+                      type="button"
+                      className="ci-send-failure-btn ci-send-failure-btn--compact"
+                      data-send-failure-watch-id={watch.id}
+                      data-send-failure-host-id={watch.hostId ?? undefined}
+                      disabled={sendingRowKey !== null}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void handleSendFailure(watch, rowKey);
+                      }}
+                    >
+                      {sendingRowKey === rowKey ? 'Sending…' : 'Send failure to agent'}
+                    </button>
+                    {feedback && (
+                      <span
+                        className={`agent-status-build-feedback${feedback.ok ? '' : ' is-error'}`}
+                        role={feedback.ok ? 'status' : 'alert'}
+                      >
+                        {feedback.text}
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
             );
@@ -382,6 +451,7 @@ export function AgentStatusPanelBody({
   ciBuildsHosts,
   onOpenBuildChat,
   onMarkBuildsSeen,
+  onSendBuildFailure,
   now,
   dragProps,
 }: AgentStatusPanelBodyProps): JSX.Element {
@@ -562,6 +632,7 @@ export function AgentStatusPanelBody({
           degradedHosts={degradedCiHosts}
           {...(onOpenBuildChat ? { onOpenBuildChat } : {})}
           {...(onMarkBuildsSeen ? { onMarkBuildsSeen } : {})}
+          {...(onSendBuildFailure ? { onSendBuildFailure } : {})}
           {...(now !== undefined ? { now } : {})}
         />
       )}
@@ -787,6 +858,7 @@ export function AgentStatusSheet({
   onOpenFirstNeed,
   onOpenBuildChat,
   onMarkBuildsSeen,
+  onSendBuildFailure,
   ...rest
 }: AgentStatusSheetProps): JSX.Element {
   useEffect(() => {
@@ -855,6 +927,15 @@ export function AgentStatusSheet({
               }
             : {})}
           {...(onMarkBuildsSeen ? { onMarkBuildsSeen } : {})}
+          {...(onSendBuildFailure
+            ? {
+                onSendBuildFailure: async (watch) => {
+                  const res = await onSendBuildFailure(watch);
+                  onClose();
+                  return res;
+                },
+              }
+            : {})}
         />
         <button type="button" className="sheet-cancel" onClick={onClose}>
           Close

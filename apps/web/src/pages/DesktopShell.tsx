@@ -70,7 +70,7 @@ import {
   loadAgentStatusPanelOpenPref,
   saveAgentStatusPanelOpenPref,
 } from '../agent/agent-status-panel-pref.js';
-import type { AgentBuildWatch } from '@pocketagent/protocol';
+import type { AgentBuildWatch, SendCiFailureResponse } from '@pocketagent/protocol';
 import { useAgentSummary } from '../hosts/useAgentSummary.js';
 import { useCiBuilds } from '../hosts/useCiBuilds.js';
 import { ciBuildsForHubHost, useHubCiBuilds } from '../hosts/useHubCiBuilds.js';
@@ -718,6 +718,42 @@ export function DesktopShell({
       }
     },
     [here, hosts, hubMode, openPermanentTab],
+  );
+
+  /**
+   * PA-262: Human-triggered "Send failure to agent" from the Live Panel or Hub
+   * Agents dashboard. Routes strictly through the owning host's scoped client
+   * (`/h/<hostId>/api/ci/agent-builds/:id/send-failure` in Hub mode, or the
+   * active host endpoint in standalone mode) and opens the pushing chat so the
+   * person sees their fenced prompt in the transcript.
+   */
+  const sendBuildFailure = useCallback(
+    async (watch: AgentBuildWatch): Promise<SendCiFailureResponse> => {
+      const targetEndpoint =
+        hubMode && watch.hostId
+          ? {
+              id: watch.hostId,
+              label: watch.hostLabel ?? watch.hostId,
+              basePath: `/h/${encodeURIComponent(watch.hostId)}`,
+            }
+          : nav.endpointFor(here);
+      try {
+        const res = await clientFor(targetEndpoint).sendCiBuildFailure(watch.id);
+        void (hubMode ? hubCiBuilds.refresh() : ciBuilds.refresh());
+        const nextWatch: AgentBuildWatch =
+          res.chatKind === 'session' && res.sessionId
+            ? { ...watch, sessionId: res.sessionId }
+            : res.chatKind === 'planner' && res.chatId
+              ? { ...watch, chatId: res.chatId }
+              : watch;
+        openBuildChat(nextWatch);
+        return res;
+      } catch (err) {
+        onApiError(err);
+        throw err;
+      }
+    },
+    [ciBuilds, here, hubCiBuilds, hubMode, nav, onApiError, openBuildChat],
   );
 
   /** PA-219: Clicking a Note vault title (full sidebar or floating panel)
@@ -2105,6 +2141,7 @@ export function DesktopShell({
             <HubAgentsDashboardPage
               onOpenHostAgents={(hostId) => onNavigate({ name: 'agents' }, { hostId })}
               onOpenBuildChat={openBuildChat}
+              onSendBuildFailure={sendBuildFailure}
               onApiError={onApiError}
             />
           </Suspense>
@@ -2300,6 +2337,7 @@ export function DesktopShell({
           ciBuilds={hubMode ? hubCiBuilds.items : ciBuilds.items}
           {...(hubMode ? { ciBuildsHosts: hubCiBuilds.hosts } : {})}
           onOpenBuildChat={openBuildChat}
+          onSendBuildFailure={sendBuildFailure}
           onMarkBuildsSeen={(ids: string[]) =>
             void (hubMode ? hubCiBuilds.markSeen(ids) : ciBuilds.markSeen(ids))
           }

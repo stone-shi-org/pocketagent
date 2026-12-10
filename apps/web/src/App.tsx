@@ -31,7 +31,7 @@ import {
 import { api } from './api/client.js';
 import { useHostDirectory } from './hosts/directory.js';
 import { buildRemoteHostLinks, type RemoteHostLinks } from './hosts/webhook-remote.js';
-import { HostProvider } from './hosts/HostContext.js';
+import { HostProvider, clientFor } from './hosts/HostContext.js';
 import { currentHostId, resolveSelection } from './hosts/selected-host.js';
 import { endpointFor, hostSegmentFor, type HostNav } from './hosts/HostNav.js';
 import { findHostByManageId } from './hosts/host-status.js';
@@ -39,7 +39,7 @@ import { hubViewActive, isHubRoute } from './hosts/hub-view.js';
 import { HubHomePage } from './pages/HubHomePage.js';
 import { isEmbedPath, syncEmbedModeClass } from './embed-mode.js';
 import { AgentStatusSheet } from './components/AgentStatusMiniPanel.js';
-import type { AgentBuildWatch } from '@pocketagent/protocol';
+import type { AgentBuildWatch, SendCiFailureResponse } from '@pocketagent/protocol';
 import { useAgentSummary } from './hosts/useAgentSummary.js';
 import { useCiBuilds } from './hosts/useCiBuilds.js';
 import { useHubCiBuilds } from './hosts/useHubCiBuilds.js';
@@ -223,6 +223,42 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     [hosts, nav, navigate, phoneHubMode],
   );
 
+  const sendPhoneBuildFailure = useCallback(
+    async (watch: AgentBuildWatch): Promise<SendCiFailureResponse> => {
+      const targetEndpoint =
+        phoneHubMode && watch.hostId
+          ? {
+              id: watch.hostId,
+              label: watch.hostLabel ?? watch.hostId,
+              basePath: `/h/${encodeURIComponent(watch.hostId)}`,
+            }
+          : phoneEndpoint;
+      try {
+        const res = await clientFor(targetEndpoint).sendCiBuildFailure(watch.id);
+        void (phoneHubMode ? phoneHubCiBuilds.refresh() : phoneCiBuilds.refresh());
+        const nextWatch: AgentBuildWatch =
+          res.chatKind === 'session' && res.sessionId
+            ? { ...watch, sessionId: res.sessionId }
+            : res.chatKind === 'planner' && res.chatId
+              ? { ...watch, chatId: res.chatId }
+              : watch;
+        openPhoneBuildChat(nextWatch);
+        return res;
+      } catch (err) {
+        handleApiError(err);
+        throw err;
+      }
+    },
+    [
+      handleApiError,
+      openPhoneBuildChat,
+      phoneCiBuilds,
+      phoneEndpoint,
+      phoneHubCiBuilds,
+      phoneHubMode,
+    ],
+  );
+
   const openPhoneFirstPendingApproval = useCallback(async () => {
     const target = await resolveFirstPendingApproval({
       hosts,
@@ -274,6 +310,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         ciBuilds={phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items}
         {...(phoneHubMode ? { ciBuildsHosts: phoneHubCiBuilds.hosts } : {})}
         onOpenBuildChat={openPhoneBuildChat}
+        onSendBuildFailure={sendPhoneBuildFailure}
         onMarkBuildsSeen={(ids: string[]) =>
           void (phoneHubMode ? phoneHubCiBuilds.markSeen(ids) : phoneCiBuilds.markSeen(ids))
         }
@@ -396,6 +433,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         <HubAgentsDashboardPage
           onOpenHostAgents={(hostId) => navigate({ name: 'agents' }, { hostId })}
           onOpenBuildChat={openPhoneBuildChat}
+          onSendBuildFailure={sendPhoneBuildFailure}
           onBack={() => navigate({ name: 'hub' }, { hostId: null })}
           onApiError={handleApiError}
         />

@@ -18,7 +18,7 @@ import {
 } from '../hosts/useHubCiBuilds.js';
 import { HubAgentsDashboardContent } from '../pages/HubAgentsDashboardPage.js';
 import { AgentLiveDockTile, AgentLivePill } from './AgentLiveDock.js';
-import { AgentStatusMiniPanel, AgentStatusSheet } from './AgentStatusMiniPanel.js';
+import { AgentStatusMiniPanel, AgentStatusPanelBody, AgentStatusSheet } from './AgentStatusMiniPanel.js';
 import { HostRail } from './HostRail.js';
 
 const NOW = 1_765_400_120_000;
@@ -588,5 +588,81 @@ describe('PA-261: createHubCiBuildsStore shared poller & markSeen fan-out', () =
     subB.unsubscribe();
     expect(store.isPolling()).toBe(false);
     store.dispose();
+  });
+
+  it('PA-262: renders "Send failure to agent" ONLY on failed rows in Hub Live Panel and Hub Agents dashboard Builds card', () => {
+    const failedWatch = makeHubWatch({
+      id: 'ciw-hub-fail',
+      hostId: 'dev01',
+      label: 'dev01',
+      hostLabel: 'dev01',
+      state: 'failed',
+      unseen: true,
+      primaryBuildKey: 'PA-PD-231',
+    });
+    const passedWatch = makeHubWatch({
+      id: 'ciw-hub-pass',
+      hostId: 'mac01',
+      label: 'mac01',
+      hostLabel: 'mac01',
+      state: 'passed',
+      unseen: false,
+      primaryBuildKey: 'PA-PD-241',
+    });
+    const runningWatch = makeHubWatch({
+      id: 'ciw-hub-run',
+      hostId: 'dev01',
+      label: 'dev01',
+      hostLabel: 'dev01',
+      state: 'running',
+      unseen: false,
+      primaryBuildKey: 'PA-PD-242',
+    });
+
+    const hubSummary = aggregateHubAgentSummaries(sampleSummaryHosts(), NOW);
+    const panelHtml = renderToStaticMarkup(
+      <AgentStatusPanelBody
+        mode="hub"
+        hubData={hubSummary}
+        standaloneData={null}
+        totals={hubSummary.totals}
+        loading={false}
+        error={null}
+        onExpand={() => {}}
+        ciBuilds={[failedWatch, passedWatch, runningWatch]}
+        ciBuildsHosts={sampleCiHosts()}
+        onSendBuildFailure={() => {}}
+        now={NOW}
+      />,
+    );
+    expect(panelHtml.match(/Send failure to agent/g)).toHaveLength(1);
+    expect(panelHtml).toContain('data-send-failure-watch-id="ciw-hub-fail"');
+    expect(panelHtml).toContain('data-send-failure-host-id="dev01"');
+    expect(panelHtml).not.toContain('data-send-failure-watch-id="ciw-hub-pass"');
+    expect(panelHtml).not.toContain('data-send-failure-watch-id="ciw-hub-run"');
+
+    const dashHtml = renderToStaticMarkup(
+      <HubAgentsDashboardContent
+        data={hubSummary}
+        loading={false}
+        error={null}
+        lastUpdatedAt={NOW}
+        now={NOW}
+        onOpenHostAgents={() => {}}
+        onRefresh={() => {}}
+        ciBuildsData={{
+          items: [failedWatch, passedWatch, runningWatch],
+          unseenFailedCount: 1,
+          unseenCount: 1,
+          hosts: sampleCiHosts(),
+          computedAt: NOW,
+        }}
+        onSendBuildFailure={() => {}}
+      />,
+    );
+    expect(dashHtml.match(/Send failure to agent/g)).toHaveLength(1);
+    expect(dashHtml).toContain('data-send-failure-watch-id="ciw-hub-fail"');
+    expect(dashHtml).not.toContain('data-send-failure-watch-id="ciw-hub-pass"');
+    expect(dashHtml).not.toContain('data-send-failure-watch-id="ciw-hub-run"');
   });
 });
