@@ -1657,6 +1657,82 @@ describe('normalizeCodexEvent: items', () => {
     expect(events[0]).toMatchObject({ kind: 'tool_result', isError: true, content: 'approval request failed' });
   });
 
+  // Shape recorded from a real codex-cli 0.174.0 `image_gen` call (result shortened).
+  const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  it('carries a generated image inline and names where it was saved', () => {
+    const events = normalizeCodexEvent({
+      method: 'item/completed',
+      params: {
+        threadId: 't',
+        item: {
+          type: 'imageGeneration',
+          id: 'exec-a37',
+          status: 'completed',
+          revisedPrompt: 'A chat bubble with two eyes',
+          result: PNG_B64,
+          savedPath: '/home/u/.codex/generated_images/t/exec-a37.png',
+          failure: null,
+          transparentBackground: false,
+        },
+      },
+    });
+    expect(events).toEqual([
+      {
+        kind: 'tool_use',
+        id: 'exec-a37',
+        name: 'imageGeneration',
+        input: { prompt: 'A chat bubble with two eyes' },
+        summary: 'Generate image',
+        filePath: null,
+      },
+      {
+        kind: 'tool_result',
+        id: 'cx_tr_exec-a37',
+        toolUseId: 'exec-a37',
+        content: 'Saved to /home/u/.codex/generated_images/t/exec-a37.png',
+        truncated: false,
+        isError: false,
+        image: { mediaType: 'image/png', data: PNG_B64 },
+      },
+    ]);
+    for (const event of events) expect(AgentEvent.safeParse(event).success).toBe(true);
+  });
+
+  it('keeps the card without a preview for a fileId-only or failed generation', () => {
+    const fileOnly = normalizeCodexEvent({
+      method: 'item/completed',
+      params: { threadId: 't', item: { type: 'imageGeneration', id: 'g1', status: 'completed', fileId: 'f_1' } },
+    });
+    expect(fileOnly[1]).toMatchObject({ kind: 'tool_result', isError: false });
+    expect(fileOnly[1]).not.toHaveProperty('image');
+    const failed = normalizeCodexEvent({
+      method: 'item/completed',
+      params: {
+        threadId: 't',
+        item: { type: 'imageGeneration', id: 'g2', status: 'failed', result: '', failure: { message: 'blocked' } },
+      },
+    });
+    expect(failed[1]).toMatchObject({ isError: true, content: 'Image generation failed: blocked' });
+  });
+
+  it('shows an imageView item as a card naming the file', () => {
+    expect(
+      normalizeCodexEvent({
+        method: 'item/started',
+        params: { threadId: 't', item: { type: 'imageView', id: 'v1', path: '/repo/shot.png' } },
+      }),
+    ).toEqual([
+      {
+        kind: 'tool_use',
+        id: 'v1',
+        name: 'imageView',
+        input: { path: '/repo/shot.png' },
+        summary: 'View image /repo/shot.png',
+        filePath: '/repo/shot.png',
+      },
+    ]);
+  });
+
   it('ignores unknown item types', () => {
     expect(
       normalizeCodexEvent({ method: 'item/started', params: { threadId: 't', item: { type: 'webSearch', id: 'x' } } }),

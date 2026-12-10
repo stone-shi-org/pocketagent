@@ -455,6 +455,21 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
       const files = event.filePath && !state.files.includes(event.filePath)
         ? [...state.files, event.filePath]
         : state.files;
+      // A repeated id updates the card it already opened rather than adding a
+      // second one (and a duplicate React key): Codex's `imageGeneration` is
+      // reported with its `tool_use` on completion, since `item/started` is
+      // not guaranteed for it.
+      const existing = state.items.findIndex((i) => i.type === 'tool' && i.toolUseId === event.id);
+      if (existing >= 0) {
+        const items = [...state.items];
+        items[existing] = {
+          ...(items[existing] as ToolItem),
+          summary: event.summary,
+          filePath: event.filePath,
+          input: event.input,
+        };
+        return { ...state, files, items };
+      }
       return {
         ...state,
         ...(state.promptSuggestion !== null ? { promptSuggestion: null } : {}),

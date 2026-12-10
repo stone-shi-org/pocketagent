@@ -29,6 +29,13 @@ import { DocRedlineView } from './DocRedlineView.js';
  */
 const LONG_RUNNING_MS = 60_000;
 
+/**
+ * Tools whose image *is* the result (Codex's built-in image generation), so it
+ * is shown under the bar without expanding the card — a generated image
+ * hidden behind a collapsed card reads as "no image was made".
+ */
+const IMAGE_FIRST_TOOLS = new Set(['imageGeneration']);
+
 export function ToolCard({ item }: { item: ToolItem }): JSX.Element {
   const [open, setOpen] = useState(false);
   const plan = planFromToolInput(item.name, item.input);
@@ -103,6 +110,14 @@ export function ToolCard({ item }: { item: ToolItem }): JSX.Element {
         </button>
       </div>
 
+      {item.resultImage && IMAGE_FIRST_TOOLS.has(item.name) && (
+        <img
+          className="prompt-image tool-result-image tool-result-image--shown"
+          src={`data:${item.resultImage.mediaType};base64,${item.resultImage.data}`}
+          alt={item.summary}
+        />
+      )}
+
       {open && (
         <div className="tool-body">
           {lockWarning && <div className="notice inline warn">{lockWarning}</div>}
@@ -125,7 +140,7 @@ export function ToolCard({ item }: { item: ToolItem }): JSX.Element {
                 {item.result || '(empty)'}
                 {item.resultTruncated && '\n… truncated'}
               </pre>
-              {item.resultImage && (
+              {item.resultImage && !IMAGE_FIRST_TOOLS.has(item.name) && (
                 <img
                   className="prompt-image tool-result-image"
                   src={`data:${item.resultImage.mediaType};base64,${item.resultImage.data}`}

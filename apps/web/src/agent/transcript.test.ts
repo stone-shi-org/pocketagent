@@ -1113,3 +1113,24 @@ describe('transcript: follow-up suggestions (PA-240)', () => {
     expect(turns[0]!.suggestions).toEqual(['Initial chip']);
   });
 });
+
+describe('repeated tool_use ids', () => {
+  it('updates the card it already opened instead of adding a second one', () => {
+    const state = applyEvents(emptyTranscript(), [
+      { kind: 'tool_use', id: 'g1', name: 'imageGeneration', input: {}, summary: 'Generate image', filePath: null },
+      { kind: 'tool_use', id: 'g1', name: 'imageGeneration', input: { prompt: 'p' }, summary: 'Generate image', filePath: null },
+      {
+        kind: 'tool_result',
+        id: 'r1',
+        toolUseId: 'g1',
+        content: 'Saved',
+        truncated: false,
+        isError: false,
+        image: { mediaType: 'image/png', data: 'iVBORw0KGgo=' },
+      },
+    ]);
+    const tools = state.items.filter((i) => i.type === 'tool');
+    expect(tools).toHaveLength(1);
+    expect(tools[0]).toMatchObject({ input: { prompt: 'p' }, result: 'Saved', resultImage: { mediaType: 'image/png' } });
+  });
+});

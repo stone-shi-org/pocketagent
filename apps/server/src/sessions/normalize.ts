@@ -1883,7 +1883,100 @@ function normalizeCodexItem(itemRaw: unknown, phase: 'started' | 'completed'): A
     ];
   }
 
+  if (type === 'imageGeneration') return normalizeCodexImageGeneration(itemRaw, id, phase);
+
+  if (type === 'imageView') {
+    // `view_image` on a local file: the item carries only the path, never the
+    // bytes, so the card names the file and shows no preview.
+    const filePath = str(itemRaw.path) ?? null;
+    if (phase === 'started') {
+      return [
+        {
+          kind: 'tool_use',
+          id,
+          name: 'imageView',
+          input: filePath ? { path: filePath } : {},
+          summary: filePath ? `View image ${clamp(filePath, 80)}` : 'View image',
+          filePath,
+        },
+      ];
+    }
+    return [
+      { kind: 'tool_result', id: `cx_tr_${id}`, toolUseId: id, content: '', truncated: false, isError: false },
+    ];
+  }
+
   return [];
+}
+
+/**
+ * Codex's built-in `image_gen` tool (`ImageGenerationThreadItem`, measured
+ * against codex-cli 0.174.0). A completed item carries the generated image
+ * inline as base64 in `result` (~1.4 MB for a 1254² PNG) plus `savedPath`
+ * under `$CODEX_HOME/generated_images/<thread>/`, which is outside the
+ * session's cwd and so unreachable through the session file route — the
+ * inline bytes are the only way to show it. A `fileId`-only item (the
+ * attachment-store variant) or one over `MAX_IMAGE_BASE64_CHARS` gets the
+ * card without a preview rather than a broken one.
+ */
+function normalizeCodexImageGeneration(
+  item: Record<string, unknown>,
+  id: string,
+  phase: 'started' | 'completed',
+): AgentEvent[] {
+  const revisedPrompt = str(item.revisedPrompt) ?? null;
+  const toolUse: AgentEvent = {
+    kind: 'tool_use',
+    id,
+    name: 'imageGeneration',
+    input: revisedPrompt ? { prompt: revisedPrompt } : {},
+    summary: 'Generate image',
+    filePath: null,
+  };
+  if (phase === 'started') return [toolUse];
+
+  const status = str(item.status);
+  const failure = item.failure;
+  const failed = status === 'failed' || (failure !== null && failure !== undefined);
+  const savedPath = str(item.savedPath) ?? null;
+  const image = failed ? undefined : codexGeneratedImage(str(item.result));
+  const content = failed
+    ? `Image generation failed${isRecord(failure) && str(failure.message) ? `: ${str(failure.message)}` : ''}`
+    : savedPath
+      ? `Saved to ${savedPath}`
+      : '[image]';
+  return [
+    // `item/started` is not guaranteed for this item type (the rollout records
+    // only its completion), so the card is opened here too; the web reducer
+    // treats a repeated `tool_use` id as an update, not a second card.
+    toolUse,
+    {
+      kind: 'tool_result',
+      id: `cx_tr_${id}`,
+      toolUseId: id,
+      content: clamp(content, MAX_RESULT_CHARS),
+      truncated: false,
+      isError: failed,
+      ...(image ? { image } : {}),
+    },
+  ];
+}
+
+/** The generated image's media type is not on the item, so sniff the base64 magic. */
+function codexGeneratedImage(data: string | undefined): PromptImage | undefined {
+  if (!data || data.length > MAX_IMAGE_BASE64_CHARS) return undefined;
+  const mediaType = data.startsWith('iVBORw0KGgo')
+    ? 'image/png'
+    : data.startsWith('/9j/')
+      ? 'image/jpeg'
+      : data.startsWith('R0lGOD')
+        ? 'image/gif'
+        : data.startsWith('UklGR')
+          ? 'image/webp'
+          : null;
+  if (!mediaType) return undefined;
+  const parsed = PromptImage.safeParse({ mediaType, data });
+  return parsed.success ? parsed.data : undefined;
 }
 
 /** Best-effort: never confirmed live (reasoning summaries were empty in the one run tested). */
