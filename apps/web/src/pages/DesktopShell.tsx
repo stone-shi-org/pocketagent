@@ -70,7 +70,9 @@ import {
   loadAgentStatusPanelOpenPref,
   saveAgentStatusPanelOpenPref,
 } from '../agent/agent-status-panel-pref.js';
+import type { AgentBuildWatch } from '@pocketagent/protocol';
 import { useAgentSummary } from '../hosts/useAgentSummary.js';
+import { useCiBuilds } from '../hosts/useCiBuilds.js';
 import {
   firstHostWithNeed,
   resolveFirstPendingApproval,
@@ -384,6 +386,13 @@ export function DesktopShell({
     enabled: true,
     onApiError,
   });
+  const hereEndpoint = nav.endpointFor(here);
+  const ciBuilds = useCiBuilds({
+    endpoint: hereEndpoint,
+    enabled: !hubView && hosts.length > 0,
+    onApiError,
+  });
+  const unseenFailedBuilds = hubMode ? 0 : ciBuilds.unseenFailedCount;
   const [statusPanelOpen, setStatusPanelOpenState] = useState<boolean>(loadAgentStatusPanelOpenPref);
   const setStatusPanelOpen = useCallback((open: boolean) => {
     setStatusPanelOpenState(open);
@@ -687,6 +696,19 @@ export function DesktopShell({
       navOn(hostId, tabRoute);
     },
     [navOn],
+  );
+
+  const openBuildChat = useCallback(
+    (watch: AgentBuildWatch) => {
+      if (watch.chatKind === 'planner' && watch.chatId) {
+        openPermanentTab(here, { name: 'planner-chat', chatId: watch.chatId });
+      } else if (watch.sessionId) {
+        openPermanentTab(here, { name: 'terminal', sessionId: watch.sessionId });
+      } else if (watch.conversationId) {
+        openPermanentTab(here, { name: 'chat', conversationId: watch.conversationId });
+      }
+    },
+    [here, openPermanentTab],
   );
 
   /** PA-219: Clicking a Note vault title (full sidebar or floating panel)
@@ -1349,7 +1371,11 @@ export function DesktopShell({
           hub={hubMode ? { active: hubView, onSelect: openHub } : null}
           liveDock={
             !statusPanelOpen
-              ? { totals: agentSummary.totals, onRestore: () => setStatusPanelOpen(true) }
+              ? {
+                  totals: agentSummary.totals,
+                  unseenFailedBuilds,
+                  onRestore: () => setStatusPanelOpen(true),
+                }
               : null
           }
         />
@@ -1528,6 +1554,7 @@ export function DesktopShell({
           <div className="sidebar-live-row">
             <AgentLivePill
               totals={agentSummary.totals}
+              unseenFailedBuilds={unseenFailedBuilds}
               variant="sidebar"
               onClick={() => setStatusPanelOpen(true)}
             />
@@ -1674,6 +1701,7 @@ export function DesktopShell({
                     }
                     codeServerBaseUrl={hostState.host?.codeServerBaseUrl}
                     browsers={hostState.browsers}
+                    {...(activeHere ? { ciBuilds: ciBuilds.items } : {})}
                   />
                   {/* Between the other two categories, same order as the phone page
                       (PA-25) — the two layouts must not disagree about where a
@@ -1745,6 +1773,7 @@ export function DesktopShell({
                     onOpenCronJob={(jobId) => nav.openOn(hostId, { name: 'cron-job', jobId })}
                     onOpenWebhook={(webhookId) => nav.openOn(hostId, { name: 'webhook', webhookId })}
                     onOpenPlannerChat={(chatId) => openPermanentTab(hostId, { name: 'planner-chat', chatId })}
+                    {...(activeHere ? { ciBuilds: ciBuilds.items } : {})}
                     onApiError={onApiError}
                     emptyHint="Nothing here yet. Start a chat to see it listed."
                   />
@@ -1793,7 +1822,11 @@ export function DesktopShell({
           onOpenHost={(hostId) => nav.goToHost(hostId)}
           liveDock={
             !showRail && !statusPanelOpen
-              ? { totals: agentSummary.totals, onRestore: () => setStatusPanelOpen(true) }
+              ? {
+                  totals: agentSummary.totals,
+                  unseenFailedBuilds,
+                  onRestore: () => setStatusPanelOpen(true),
+                }
               : null
           }
         />
@@ -2249,6 +2282,13 @@ export function DesktopShell({
           loading={agentSummary.loading}
           error={agentSummary.error}
           hostLabel={standaloneHostLabel}
+          {...(!hubMode
+            ? {
+                ciBuilds: ciBuilds.items,
+                onOpenBuildChat: openBuildChat,
+                onMarkBuildsSeen: (ids: string[]) => void ciBuilds.markSeen(ids),
+              }
+            : {})}
           onExpand={() => {
             if (hubMode) openHubAgents();
             else openPermanentTab(here, { name: 'agents' });

@@ -6,7 +6,14 @@ import type {
   BrowserTreeEntry,
   AdoptableTarget,
   AgentCommandsResponse,
+  AgentBuildsListResponse,
   AgentEvent,
+  CiConnectionListResponse,
+  CiConnectionSummary,
+  CreateCiConnectionRequest,
+  MarkAgentBuildsSeenResponse,
+  TestCiConnectionResponse,
+  UpdateCiConnectionRequest,
   AgentUsageInfo,
   BrowseEntry,
   CreateWorktreeRequest,
@@ -2721,6 +2728,46 @@ export function createApiClient(endpoint: HostEndpoint) {
     clearAutocompleteEvents: () =>
       request<ClearAutocompleteMetricsResponse>('/api/autocomplete/events', {
         method: 'DELETE',
+      }),
+
+    /** PA-259: List configured CI server connections (tokens are never returned). */
+    listCiConnections: () => request<CiConnectionListResponse>('/api/ci/connections'),
+
+    /** PA-259: Create a CI server connection (token encrypted at rest). */
+    createCiConnection: (body: CreateCiConnectionRequest) =>
+      request<CiConnectionSummary>('/api/ci/connections', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-259: Update a CI server connection (blank/omitted token keeps existing). */
+    updateCiConnection: (id: string, body: UpdateCiConnectionRequest) =>
+      request<CiConnectionSummary>(`/api/ci/connections/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-259: Delete a CI server connection. */
+    deleteCiConnection: (id: string) =>
+      request<void>(`/api/ci/connections/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+
+    /** PA-259: Test connectivity and credentials of a saved CI server connection. */
+    testCiConnection: (id: string) =>
+      request<TestCiConnectionResponse>(`/api/ci/connections/${encodeURIComponent(id)}/test`, {
+        method: 'POST',
+      }),
+
+    /** PA-259: List active and recent agent-push CI build watches on this host. */
+    listCiAgentBuilds: (signal?: AbortSignal) =>
+      request<AgentBuildsListResponse>('/api/ci/agent-builds', signal ? { signal } : {}),
+
+    /** PA-259: Mark finished CI build watches as seen server-side across devices. */
+    markCiAgentBuildsSeen: (ids?: string[]) =>
+      request<MarkAgentBuildsSeenResponse>('/api/ci/agent-builds/seen', {
+        method: 'POST',
+        body: JSON.stringify(ids !== undefined ? { ids } : {}),
       }),
   };
 }

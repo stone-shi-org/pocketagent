@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AgentBuildWatch,
   BrowserTreeEntry,
   ChatSummary,
   DeleteRemoteBranchRequest,
@@ -12,6 +13,8 @@ import type {
 } from '@pocketagent/protocol';
 import { chatDotState, describeCron, usesClaudeTranscripts } from '@pocketagent/protocol';
 import { ChatStatusDot } from './ChatStatusDot.js';
+import { CiBuildMark } from './CiBuildMark.js';
+import { formatChatCiBuildLabel, latestBuildForSession } from '../hosts/useCiBuilds.js';
 import { hostDotClass, type HostStatus } from '../hosts/host-status.js';
 import type { HostCompatibilityState } from '../api/negotiate.js';
 import { ApiError, type ApiClient } from '../api/client.js';
@@ -699,6 +702,8 @@ interface ListProps {
   onOpenWebhook?: (webhookId: string) => void;
   /** Opens a planner chat. Omitted where planner navigation is handled by hash fallback. */
   onOpenPlannerChat?: (chatId: string) => void;
+  /** PA-259: Watched CI builds on this host for chat-row markers. */
+  ciBuilds?: readonly AgentBuildWatch[];
   /** Only reached by `DeleteWorktreeFlow`, for a failure outside its own handled rejections. */
   onApiError: (error: unknown) => void;
 }
@@ -718,6 +723,7 @@ export function ProjectList({
   onOpenCronJob,
   onOpenWebhook,
   onOpenPlannerChat,
+  ciBuilds,
   onApiError,
 }: ListProps): JSX.Element {
   const endpoint = useHostEndpoint();
@@ -862,6 +868,7 @@ export function ProjectList({
     onOpenWebhook,
     onOpenPlannerChat,
     onChatPinChanged,
+    ciBuilds,
     onApiError,
   };
 
@@ -1000,6 +1007,7 @@ interface ProjectSectionProps {
   onOpenWebhook?: (webhookId: string) => void;
   onOpenPlannerChat?: (chatId: string) => void;
   onChatPinChanged?: (chat: ChatSummary, pinned: boolean) => void;
+  ciBuilds?: readonly AgentBuildWatch[];
   onApiError: (error: unknown) => void;
 }
 
@@ -1038,6 +1046,7 @@ function ProjectSection({
   onOpenWebhook,
   onOpenPlannerChat,
   onChatPinChanged,
+  ciBuilds,
   onApiError,
 }: ProjectSectionProps): JSX.Element {
   const api = useHostApi();
@@ -1736,6 +1745,18 @@ function ProjectSection({
                       )}
                       {chat.title}
                     </span>
+                    {(() => {
+                      const ci = latestBuildForSession(ciBuilds, chat.sessionId, chat.conversationId);
+                      return ci ? (
+                        <CiBuildMark
+                          state={ci.state}
+                          unseen={ci.unseen}
+                          size="sm"
+                          label={formatChatCiBuildLabel(ci)}
+                          className="chat-ci-mark"
+                        />
+                      ) : null;
+                    })()}
                     {chat.resuming && (
                       <span className="cron-line-when">
                         {chat.resumingReason ?? 'resuming'}
@@ -1892,6 +1913,18 @@ function ProjectSection({
                     )}
                     {chat.title}
                   </span>
+                  {(() => {
+                    const ci = latestBuildForSession(ciBuilds, chat.sessionId, chat.conversationId);
+                    return ci ? (
+                      <CiBuildMark
+                        state={ci.state}
+                        unseen={ci.unseen}
+                        size="sm"
+                        label={formatChatCiBuildLabel(ci)}
+                        className="chat-ci-mark"
+                      />
+                    ) : null;
+                  })()}
                 </button>
                 <button
                   type="button"
@@ -1962,6 +1995,7 @@ function ProjectSection({
                   {...(onOpenWebhook ? { onOpenWebhook } : {})}
                   {...(onOpenPlannerChat ? { onOpenPlannerChat } : {})}
                   {...(onChatPinChanged ? { onChatPinChanged } : {})}
+                  {...(ciBuilds ? { ciBuilds } : {})}
                 />
               ))}
 
@@ -2034,6 +2068,7 @@ function ProjectSection({
                         {...(onOpenWebhook ? { onOpenWebhook } : {})}
                         {...(onOpenPlannerChat ? { onOpenPlannerChat } : {})}
                         {...(onChatPinChanged ? { onChatPinChanged } : {})}
+                        {...(ciBuilds ? { ciBuilds } : {})}
                       />
                     ))}
                   {confirmingDeleteAllDeleted && (

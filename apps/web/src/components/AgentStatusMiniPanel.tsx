@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
 import type {
+  AgentBuildWatch,
   AgentStatusCounts,
   AgentStatusSummary,
   HubAgentSummaryHostEntry,
   HubAgentSummaryResponse,
   HubAgentSummaryTotals,
 } from '@pocketagent/protocol';
+import {
+  formatCiBuildTime,
+  safeExternalCiUrl,
+  summarizeCiBuilds,
+} from '../hosts/useCiBuilds.js';
+import { CiBuildMark } from './CiBuildMark.js';
 import {
   AGENT_SUMMARY_BUCKETS,
   bucketCount,
@@ -77,11 +84,149 @@ export interface AgentStatusPanelBodyProps {
   onOpenStandaloneAgents?: () => void;
   /** Clicking `need` when > 0 opens the first pending approval's deep link. */
   onOpenFirstNeed?: () => void;
+  /** PA-259: Watched CI builds for commits agents pushed. Hidden when empty. */
+  ciBuilds?: readonly AgentBuildWatch[];
+  /** PA-259: Clicking a build row opens the chat that pushed that commit. */
+  onOpenBuildChat?: (watch: AgentBuildWatch) => void;
+  /** PA-259: Marks finished builds seen server-side when the panel is viewed. */
+  onMarkBuildsSeen?: (ids: string[]) => void;
+  /** Optional clock override for deterministic SSR / unit tests. */
+  now?: number;
   /** Optional drag props attached to the header bar by the desktop floating wrapper. */
   dragProps?: {
     onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => void;
     onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => void;
   };
+}
+
+const DEFAULT_VISIBLE_BUILDS = 4;
+
+function CiBuildsPanelSection({
+  builds,
+  onOpenBuildChat,
+  onMarkBuildsSeen,
+  now,
+}: {
+  builds: readonly AgentBuildWatch[];
+  onOpenBuildChat?: (watch: AgentBuildWatch) => void;
+  onMarkBuildsSeen?: (ids: string[]) => void;
+  now?: number;
+}): JSX.Element | null {
+  const [showAll, setShowAll] = useState(false);
+
+  if (builds.length === 0) return null;
+
+  const summary = summarizeCiBuilds(builds);
+  const effectiveNow = now ?? Date.now();
+  const visibleBuilds = showAll ? builds : builds.slice(0, DEFAULT_VISIBLE_BUILDS);
+  const hiddenCount = Math.max(0, builds.length - visibleBuilds.length);
+
+  const summaryParts: string[] = [];
+  if (summary.failed > 0) summaryParts.push(`${summary.failed} failed`);
+  if (summary.running > 0) summaryParts.push(`${summary.running} running`);
+  if (summary.queued > 0) summaryParts.push(`${summary.queued} queued`);
+
+  return (
+    <section className="agent-status-builds" aria-label="CI builds">
+      <div className="agent-status-builds-head">
+        <span className="agent-status-builds-title">Builds</span>
+        {(summary.failed > 0 || summary.running > 0 || summary.queued > 0) && (
+          <span
+            className="agent-status-builds-summary"
+            aria-label={summaryParts.join(', ')}
+          >
+            {summary.failed > 0 && (
+              <span className="agent-status-builds-stat" data-builds-summary="failed">
+                <CiBuildMark state="failed" size="sm" decorative />
+                <span>{summary.failed}</span>
+              </span>
+            )}
+            {summary.running > 0 && (
+              <span className="agent-status-builds-stat" data-builds-summary="running">
+                <CiBuildMark state="running" size="sm" decorative />
+                <span>{summary.running}</span>
+              </span>
+            )}
+            {summary.queued > 0 && (
+              <span className="agent-status-builds-stat" data-builds-summary="queued">
+                <CiBuildMark state="queued" size="sm" decorative />
+                <span>{summary.queued}</span>
+              </span>
+            )}
+          </span>
+        )}
+      </div>
+
+      <div className="agent-status-builds-list">
+        {visibleBuilds.map((watch) => {
+          const buildKey = watch.primaryBuildKey ?? watch.repoName;
+          const extraPlans = Math.max(0, watch.builds.length - 1);
+          const ciHref = safeExternalCiUrl(watch.primaryCiUrl);
+          const timeText = formatCiBuildTime(watch, effectiveNow);
+          const subtitle = watch.hostLabel
+            ? `${watch.chatTitle} · ${watch.hostLabel}`
+            : watch.chatTitle;
+
+          return (
+            <div
+              key={watch.id}
+              className={`agent-status-build-row${watch.unseen ? ' is-unseen' : ''}`}
+              data-build-watch-id={watch.id}
+              data-build-state={watch.state}
+            >
+              <button
+                type="button"
+                className="agent-status-build-main"
+                onClick={() => {
+                  if (watch.unseen) onMarkBuildsSeen?.([watch.id]);
+                  onOpenBuildChat?.(watch);
+                }}
+                title={`${buildKey} (${watch.branch}) — ${watch.chatTitle}`}
+              >
+                <span className="agent-status-build-mark">
+                  <CiBuildMark state={watch.state} unseen={watch.unseen} size="sm" />
+                </span>
+                <span className="agent-status-build-body">
+                  <span className="agent-status-build-top">
+                    <span className="agent-status-build-key">{buildKey}</span>
+                    {extraPlans > 0 && (
+                      <span className="agent-status-build-extra">+{extraPlans}</span>
+                    )}
+                    <span className="agent-status-build-branch">{watch.branch}</span>
+                  </span>
+                  <span className="agent-status-build-sub">{subtitle}</span>
+                </span>
+                <span className="agent-status-build-time">{timeText}</span>
+              </button>
+              {ciHref && (
+                <a
+                  className="agent-status-build-ext"
+                  href={ciHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  aria-label={`Open ${buildKey} in CI`}
+                  title={`Open ${buildKey} in CI`}
+                >
+                  ↗
+                </a>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          className="agent-status-builds-more"
+          onClick={() => setShowAll(true)}
+        >
+          {hiddenCount} earlier today
+        </button>
+      )}
+    </section>
+  );
 }
 
 function DotStrip({ counts, maxDots = ROW_MAX_DOTS }: { counts: AgentStatusCounts; maxDots?: number }): JSX.Element {
@@ -163,6 +308,10 @@ export function AgentStatusPanelBody({
   onOpenHostAgents,
   onOpenStandaloneAgents,
   onOpenFirstNeed,
+  ciBuilds,
+  onOpenBuildChat,
+  onMarkBuildsSeen,
+  now,
   dragProps,
 }: AgentStatusPanelBodyProps): JSX.Element {
   const counts: AgentStatusCounts = totals ?? ZERO_TOTALS;
@@ -331,6 +480,15 @@ export function AgentStatusPanelBody({
       ) : (
         <div className="agent-status-empty">No active agents</div>
       )}
+
+      {ciBuilds && ciBuilds.length > 0 && (
+        <CiBuildsPanelSection
+          builds={ciBuilds}
+          {...(onOpenBuildChat ? { onOpenBuildChat } : {})}
+          {...(onMarkBuildsSeen ? { onMarkBuildsSeen } : {})}
+          {...(now !== undefined ? { now } : {})}
+        />
+      )}
     </div>
   );
 }
@@ -394,7 +552,34 @@ export function AgentStatusMiniPanel({
 
   useEffect(() => {
     reclamp();
-  }, [reclamp, bodyProps.hubData?.hosts.length, bodyProps.mode]);
+  }, [reclamp, bodyProps.hubData?.hosts.length, bodyProps.ciBuilds?.length, bodyProps.mode]);
+
+  // PA-259: viewing the Live Panel while visible marks unseen finished CI
+  // builds seen server-side (like PA-165 read marks), syncing across devices.
+  const unseenKey = (bodyProps.ciBuilds ?? [])
+    .filter((b) => b.unseen)
+    .map((b) => b.id)
+    .join(',');
+  const markBuildsSeenRef = useRef(bodyProps.onMarkBuildsSeen);
+  markBuildsSeenRef.current = bodyProps.onMarkBuildsSeen;
+  useEffect(() => {
+    if (!unseenKey || !markBuildsSeenRef.current) return;
+    const ids = unseenKey.split(',');
+    const markIfVisible = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      markBuildsSeenRef.current?.(ids);
+    };
+    const timer = window.setTimeout(markIfVisible, 800);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', markIfVisible);
+    }
+    return () => {
+      window.clearTimeout(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', markIfVisible);
+      }
+    };
+  }, [unseenKey]);
 
   useEffect(() => {
     window.addEventListener('resize', reclamp);
@@ -510,6 +695,8 @@ export function AgentStatusSheet({
   onOpenHostAgents,
   onOpenStandaloneAgents,
   onOpenFirstNeed,
+  onOpenBuildChat,
+  onMarkBuildsSeen,
   ...rest
 }: AgentStatusSheetProps): JSX.Element {
   useEffect(() => {
@@ -519,6 +706,17 @@ export function AgentStatusSheet({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
+
+  const unseenKey = (rest.ciBuilds ?? [])
+    .filter((b) => b.unseen)
+    .map((b) => b.id)
+    .join(',');
+  const markBuildsSeenRef = useRef(onMarkBuildsSeen);
+  markBuildsSeenRef.current = onMarkBuildsSeen;
+  useEffect(() => {
+    if (!unseenKey || !markBuildsSeenRef.current) return;
+    markBuildsSeenRef.current(unseenKey.split(','));
+  }, [unseenKey]);
 
   return (
     <div className="sheet-backdrop" onClick={onClose} role="presentation">
@@ -558,6 +756,15 @@ export function AgentStatusSheet({
                 },
               }
             : {})}
+          {...(onOpenBuildChat
+            ? {
+                onOpenBuildChat: (watch) => {
+                  onClose();
+                  onOpenBuildChat(watch);
+                },
+              }
+            : {})}
+          {...(onMarkBuildsSeen ? { onMarkBuildsSeen } : {})}
         />
         <button type="button" className="sheet-cancel" onClick={onClose}>
           Close

@@ -30,6 +30,7 @@ import { EditHostDialog } from '../components/EditHostDialog.js';
 import { findHostByManageId } from '../hosts/host-status.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { useHostFleet } from '../hosts/useHostFleet.js';
+import { useCiBuilds } from '../hosts/useCiBuilds.js';
 import { useFleetEntry, useOpenFleetChat } from '../hosts/fleet.js';
 import { currentHostId, visibleHosts } from '../hosts/selected-host.js';
 import { loadCollapsedHosts, toggleCollapsedHost } from '../hosts/collapsed-pref.js';
@@ -75,7 +76,7 @@ interface Props {
   /** PA-251: the Hub's live Agents dashboard (`#/hub/agents`), offered under Hub in `HostSheet`. */
   onOpenHubAgents?: () => void;
   /** PA-252: phone header LIVE pill opening the live-agents bottom sheet. */
-  liveStatus?: { totals: AgentStatusCounts | null; onOpen: () => void } | null;
+  liveStatus?: { totals: AgentStatusCounts | null; unseenFailedBuilds?: number; onOpen: () => void } | null;
 }
 
 /**
@@ -188,6 +189,13 @@ export function ProjectsPage({
     );
   }, 0);
 
+  const hereEndpoint = nav.endpointFor(here);
+  const hereCiBuilds = useCiBuilds({
+    endpoint: hereEndpoint,
+    enabled: hosts.length > 0,
+    onApiError,
+  });
+
   const hereState = fleet.stateFor(here);
 
   return (
@@ -209,6 +217,9 @@ export function ProjectsPage({
         {liveStatus && (
           <AgentLivePill
             totals={liveStatus.totals}
+            {...(liveStatus.unseenFailedBuilds !== undefined
+              ? { unseenFailedBuilds: liveStatus.unseenFailedBuilds }
+              : {})}
             variant="phone"
             onClick={liveStatus.onOpen}
           />
@@ -324,6 +335,7 @@ export function ProjectsPage({
                   onApiError={onApiError}
                   codeServerBaseUrl={state.host?.codeServerBaseUrl}
                   browsers={state.browsers}
+                  {...(hostId === here ? { ciBuilds: hereCiBuilds.items } : {})}
                 />
                 {/* "Shell" sits between the other two categories (PA-25): a terminal is
                     more likely to be what you came back for than a project folder, but
@@ -366,6 +378,7 @@ export function ProjectsPage({
                   onOpenCronJob={(jobId) => onOpenCronJob(hostId, jobId)}
                   onOpenWebhook={(webhookId) => onOpenWebhook(hostId, webhookId)}
                   onOpenPlannerChat={(chatId) => onOpenPlannerChat(hostId, chatId)}
+                  {...(hostId === here ? { ciBuilds: hereCiBuilds.items } : {})}
                   onApiError={onApiError}
                   emptyHint="Nothing here yet. Tap the compose button to start a chat."
                 />

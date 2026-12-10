@@ -27257,3 +27257,328 @@ html.embed-mode .pinned-notes-body {
 .sheet.agent-status-sheet .agent-status-rows {
   max-height: 45vh;
 }
+
+/* ============================================================================
+   PA-257 / PA-259: Agent build watch (CiBuildMark, Live Panel Builds, chat rows)
+   ============================================================================ */
+
+.ci-build-mark {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.ci-build-mark--sm {
+  width: 11px;
+  height: 11px;
+}
+
+.ci-build-mark--md {
+  width: 13px;
+  height: 13px;
+}
+
+.ci-build-mark-svg {
+  display: block;
+}
+
+.ci-build-mark--passed {
+  color: var(--ok);
+}
+
+.ci-build-mark--failed {
+  color: var(--danger);
+}
+
+.ci-build-mark--running {
+  color: var(--accent);
+}
+
+.ci-build-mark--pending {
+  color: var(--text-dim);
+}
+
+.ci-build-mark--neutral {
+  color: var(--border-strong);
+}
+
+.ci-build-mark--running.is-pulsing .ci-build-mark-svg {
+  animation: ci-build-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes ci-build-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ci-build-mark--running.is-pulsing .ci-build-mark-svg {
+    animation: none;
+  }
+}
+
+/* "Not seen" blue pip sits just off the marker's top-right corner, never on top of the glyph. */
+.ci-build-mark-pip {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--bg);
+  pointer-events: none;
+}
+
+/* LIVE pill & dock tile failed-build badge */
+.agent-live-ci-fail {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  flex: none;
+}
+
+/* Chat row trailing CI build marker (ProjectList & PocketAgentsSection) */
+.chat-row:has(> .chat-ci-mark) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-row:has(> .chat-ci-mark) > .chat-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-ci-mark {
+  margin-left: auto;
+  margin-right: 4px;
+}
+
+/* Live Panel "Builds" section */
+.agent-status-builds {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+}
+
+.agent-status-builds-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 2px;
+}
+
+.agent-status-builds-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.agent-status-builds-summary {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.agent-status-builds-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.agent-status-builds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.agent-status-build-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  border-radius: 7px;
+  transition: background 0.12s ease;
+}
+
+.agent-status-build-row:hover {
+  background: color-mix(in srgb, var(--bg-elev) 85%, transparent);
+}
+
+.agent-status-build-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  column-gap: 7px;
+  align-items: start;
+  padding: 5px 4px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-status-build-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  border-radius: 7px;
+}
+
+.agent-status-build-mark {
+  padding-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.agent-status-build-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.agent-status-build-top {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.agent-status-build-key {
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+
+.agent-status-build-extra {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-dim);
+  flex: none;
+}
+
+.agent-status-build-branch {
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.agent-status-build-sub {
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-status-build-time {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding-top: 1px;
+}
+
+.agent-status-build-ext {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 5px 5px 2px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--accent);
+  text-decoration: none;
+  border-radius: 6px;
+}
+
+.agent-status-build-ext:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.agent-status-build-ext:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.agent-status-builds-more {
+  align-self: flex-start;
+  padding: 3px 6px;
+  margin-top: 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.agent-status-builds-more:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+/* Settings → CI servers */
+.ci-servers-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ci-server-warn-badge {
+  color: var(--warn);
+}
+
+.ci-server-status.is-ok,
+.ci-server-test-result.is-ok {
+  color: var(--ok);
+}
+
+.ci-server-status.is-error,
+.ci-server-test-result.is-error {
+  color: var(--danger);
+}
+
+.ci-server-test-result {
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 500;
+}
