@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 /**
- * PA-261 (Epic PA-257) acceptance criteria in real Chrome at desktop (1440×900)
- * and phone (390×844) viewports:
+ * PA-260 / PA-261 (Epic PA-257) acceptance criteria in real Chrome at desktop
+ * (1440×900) and phone (390×844) viewports:
  *
- *   1. Starts a local bare git remote + two clones, a stub Bamboo 12.1.8 server,
+ *   1. Starts local bare git remotes + clones (including a Forgejo-style `iqb`
+ *      repo whose `remote.origin.url` uses `ssh://git@forgejo-ssh.demo.local:2222/…`
+ *      to test PA-258's SSH host mismatch), a stub Bamboo 12.1.8 server,
  *      a stub Forgejo 15.0.12 server, a fake OpenAI-compatible streaming LLM, a
  *      self-signed HTTPS Web Push service with RFC 8291 decryption, two scratch
  *      PocketAgent backends (`dev01`, `mac01`), and a scratch Hub — all on
  *      loopback with throwaway state, killed strictly by child pid on exit.
  *   2. Registers and binds both backends to the Hub through the real `hub-bind`
  *      handshake, subscribes the fake push endpoint to the Hub, and configures
- *      CI connections (Bamboo on both hosts; Forgejo on `dev01` — Forgejo lookup
- *      assertions are skipped with a note until PA-260 lands).
+ *      and tests CI connections (Bamboo on both hosts; Forgejo with `sshHost`
+ *      on `dev01`, testing `/api/v1/version` + `/api/v1/user/repos?limit=1`).
  *   3. Scripted Pocket Agent turn on `dev01` commits (`SECRET_COMMIT_MSG_DO_NOT_LEAK`)
  *      and pushes to the local bare remote:
  *      - Stub Bamboo transitions the build `Queued` -> `InProgress` -> `Failed`
@@ -22,20 +24,30 @@
  *        `/#/h/dev01/planner/<chatId>`); asserts LIVE dock tile shows the `▼` badge;
  *        restores panel, asserts `failed` row + external CI link + unseen pip cleared
  *        on view (and dock badge clears when minimized again).
- *   4. Scripted Pocket Agent turn on `mac01` pushes a second commit whose Bamboo
+ *   4. Scripted Pocket Agent turn on `dev01` in `interview-question-bank` pushes
+ *      a commit whose remote uses `sshHost` (`forgejo-ssh.demo.local:2222`):
+ *      - Stub Forgejo transitions `build-image.yml #42` `running` -> `success`
+ *        (injecting epoch-zero `stopped`, nanosecond `duration`, and adversarial
+ *        `title` / `event_payload` fields).
+ *      - Asserts Live Panel shows `interview-question-bank · build-image.yml #42`
+ *        transitioning `running` -> `passed`, decrypted Forgejo pass Web Push
+ *        arrives, and strict Bamboo/Forgejo separation holds (neither CI server
+ *        is queried for the other's push).
+ *   5. Scripted Pocket Agent turn on `mac01` pushes a third commit whose Bamboo
  *      build goes `InProgress` -> `Successful` (`passed`):
  *      - Asserts decrypted RFC 8291 Web Push arrives for pass
  *        (`[mac01] Build passed · PA-DEMO-2`, `/#/h/mac01/planner/<chatId>`).
  *      - Asserts Live Panel shows both `dev01` and `mac01` rows with host chips,
- *        Hub Agents dashboard (`#/hub/agents`) shows the Builds card with both
- *        hosts' rows, and following the push deep link opens the pushing chat.
- *   5. Phone Chrome (`390×844`): opens header `LIVE` pill -> `AgentStatusSheet`,
+ *        Hub Agents dashboard (`#/hub/agents`) shows the Builds card with Bamboo
+ *        and Forgejo rows, and following the push deep link opens the pushing chat.
+ *   6. Phone Chrome (`390×844`): opens header `LIVE` pill -> `AgentStatusSheet`,
  *      asserts the Builds section with host chips and zero horizontal overflow,
  *      and taps a build row to open its pushing chat.
- *   6. Stops `mac01` and verifies `unreachable` status (never "no builds") in
+ *   7. Stops `mac01` and verifies `unreachable` status (never "no builds") in
  *      `/api/hub/ci/agent-builds` and on `#/hub/agents`.
- *   7. Verifies no CI tokens, commit messages, or Bamboo trigger sentences ever
- *      leak into API responses, push payloads, DOM, or logs.
+ *   8. Verifies no CI tokens, commit messages, Bamboo trigger sentences, or
+ *      Forgejo `title`/`event_payload` strings ever leak into API responses,
+ *      push payloads, DOM, or logs.
  *
  * `pnpm build` first. Run with: pnpm demo:build-watch
  * Screenshots land in $PA_SCREENSHOTS (default: temp dir, removed unless set).
@@ -57,7 +69,6 @@ const bad = (label, detail = '') => {
   failures += 1;
   console.log(`  ❌ ${label}${detail ? ` — ${detail}` : ''}`);
 };
-const skip = (label, detail = '') => console.log(`  ⏭️  ${label}${detail ? ` — ${detail}` : ''}`);
 const check = (cond, label, detail = '') => (cond ? ok(label, detail) : bad(label, detail));
 const heading = (title) => console.log(`\n[${++step}] ${title}`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -77,8 +88,11 @@ const HUB_ENC_KEY = crypto.randomBytes(32).toString('base64');
 const BACKEND_TOKENS = { dev01: token(), mac01: token() };
 const BAMBOO_PAT = `bamboo_pat_${crypto.randomBytes(12).toString('hex')}`;
 const FORGEJO_PAT = `forgejo_pat_${crypto.randomBytes(12).toString('hex')}`;
+const FORGEJO_SSH_HOST = 'forgejo-ssh.demo.local';
 const SECRET_COMMIT_MSG = 'SECRET_COMMIT_MSG_DO_NOT_LEAK_9911';
 const SECRET_TRIGGER = 'SECRET_BAMBOO_TRIGGER_SENTENCE_8822';
+const SECRET_FORGEJO_TITLE = 'SECRET_FORGEJO_TITLE_DO_NOT_LEAK_7733';
+const SECRET_FORGEJO_PAYLOAD = 'SECRET_FORGEJO_EVENT_PAYLOAD_6644';
 
 let cleanedUp = false;
 function cleanup() {
@@ -192,6 +206,36 @@ function setupGitRepos() {
     execFileSync('git', ['-C', repoDir, 'config', 'user.email', `${host}@example.com`], { stdio: 'ignore' });
     repos[host] = fs.realpathSync(repoDir);
   }
+
+  // PA-260: Dedicated Forgejo-backed `interview-question-bank` clone on dev01.
+  // Its `remote.origin.url` mirrors real iqb (`ssh://git@<sshHost>:2222/stoneshi/interview-question-bank.git`)
+  // while `remote.origin.pushurl` targets a local bare repo so pushes succeed offline
+  // and update `.git/logs/refs/remotes/origin/main` with `update by push`.
+  const forgejoBareDir = path.join(scratch, 'forgejo-iqb.git');
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', forgejoBareDir], { stdio: 'ignore' });
+  const iqbSeedDir = path.join(scratch, 'iqb-seed');
+  execFileSync('git', ['clone', forgejoBareDir, iqbSeedDir], { stdio: 'ignore' });
+  execFileSync('git', ['-C', iqbSeedDir, 'config', 'user.name', 'Demo Agent'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', iqbSeedDir, 'config', 'user.email', 'demo@example.com'], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(iqbSeedDir, 'README.md'), '# Interview Question Bank Demo\n');
+  execFileSync('git', ['-C', iqbSeedDir, 'add', 'README.md'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', iqbSeedDir, 'commit', '-m', 'Initial iqb commit'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', iqbSeedDir, 'push', '-u', 'origin', 'main'], { stdio: 'ignore' });
+
+  const iqbDir = path.join(scratch, 'dev01', 'workspace', 'interview-question-bank');
+  execFileSync('git', ['clone', forgejoBareDir, iqbDir], { stdio: 'ignore' });
+  execFileSync('git', ['-C', iqbDir, 'config', 'user.name', 'Agent dev01'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', iqbDir, 'config', 'user.email', 'dev01@example.com'], { stdio: 'ignore' });
+  execFileSync(
+    'git',
+    ['-C', iqbDir, 'remote', 'set-url', 'origin', `ssh://git@${FORGEJO_SSH_HOST}:2222/stoneshi/interview-question-bank.git`],
+    { stdio: 'ignore' },
+  );
+  execFileSync('git', ['-C', iqbDir, 'remote', 'set-url', '--push', 'origin', forgejoBareDir], {
+    stdio: 'ignore',
+  });
+  repos.iqb = fs.realpathSync(iqbDir);
+
   return { bareDir, repos };
 }
 
@@ -200,6 +244,8 @@ function setupGitRepos() {
 async function startStubBamboo() {
   /** @type {Map<string, { key: string, planKey: string, buildNumber: number, sha: string, lifeCycleState: string, buildState: string, startedAt?: string, completedAt?: string, durationMs?: number }>} */
   const buildsByKey = new Map();
+  /** @type {Set<string>} */
+  const seenShas = new Set();
 
   function formatBambooResult(b, baseUrl) {
     const finished = b.lifeCycleState === 'Finished';
@@ -267,6 +313,7 @@ async function startStubBamboo() {
     );
     if (byCs) {
       const sha = byCs[1].toLowerCase();
+      seenShas.add(sha);
       const matched = [...buildsByKey.values()]
         .filter((b) => b.sha.toLowerCase() === sha)
         .map((b) => formatBambooResult(b, baseUrl));
@@ -298,6 +345,7 @@ async function startStubBamboo() {
 
   return {
     baseUrl,
+    seenShas,
     setBuild(build) {
       buildsByKey.set(build.key, build);
     },
@@ -305,8 +353,19 @@ async function startStubBamboo() {
 }
 
 async function startStubForgejo() {
+  /** @type {Map<string, Array<Record<string, unknown>>>} */
+  const runsByRepoSha = new Map();
+  /** @type {Set<string>} */
+  const seenShas = new Set();
+  let baseUrl = '';
+
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (/^\/[^/]+\/[^/]+\/actions\/runs\/\d+$/.test(url.pathname)) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<html><body><h1>Stub Forgejo ${url.pathname}</h1></body></html>`);
+      return;
+    }
     if (url.pathname === '/api/v1/version') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ version: '15.0.12+gitea-1.22.0' }));
@@ -319,12 +378,24 @@ async function startStubForgejo() {
     }
     if (url.pathname === '/api/v1/user/repos') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify([]));
+      res.end(
+        JSON.stringify([
+          {
+            full_name: 'stoneshi/interview-question-bank',
+            ssh_url: `ssh://git@${FORGEJO_SSH_HOST}:2222/stoneshi/interview-question-bank.git`,
+          },
+        ]),
+      );
       return;
     }
-    if (/^\/api\/v1\/repos\/[^/]+\/[^/]+\/actions\/runs$/.test(url.pathname)) {
+    const runsMatch = /^\/api\/v1\/repos\/([^/]+\/[^/]+)\/actions\/runs$/.exec(url.pathname);
+    if (runsMatch) {
+      const repoFull = runsMatch[1].toLowerCase();
+      const sha = (url.searchParams.get('head_sha') ?? '').toLowerCase();
+      if (sha) seenShas.add(sha);
+      const runs = runsByRepoSha.get(`${repoFull}\0${sha}`) ?? [];
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ total_count: 0, workflow_runs: [] }));
+      res.end(JSON.stringify({ total_count: runs.length, workflow_runs: runs }));
       return;
     }
     res.writeHead(404, { 'content-type': 'application/json' });
@@ -332,7 +403,35 @@ async function startStubForgejo() {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   httpServers.push(server);
-  return { baseUrl: `http://127.0.0.1:${server.address().port}` };
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return {
+    baseUrl,
+    seenShas,
+    setRun(repoFullName, sha, run) {
+      const key = `${repoFullName.toLowerCase()}\0${sha.toLowerCase()}`;
+      runsByRepoSha.set(key, [
+        {
+          id: run.id ?? 1428,
+          index_in_repo: run.indexInRepo,
+          workflow_id: run.workflowId,
+          commit_sha: sha.toLowerCase(),
+          prettyref: 'main',
+          event: 'push',
+          status: run.status,
+          created: run.created ?? new Date().toISOString(),
+          started: run.started ?? '1970-01-01T00:00:00Z',
+          stopped: run.stopped ?? '1970-01-01T00:00:00Z',
+          ...(run.durationNs !== undefined ? { duration: run.durationNs } : {}),
+          html_url: `${baseUrl}/${repoFullName}/actions/runs/${run.indexInRepo}`,
+          // Deliberately inject untrusted Forgejo fields to verify redaction.
+          title: SECRET_FORGEJO_TITLE,
+          event_payload: JSON.stringify({
+            commits: [{ message: SECRET_FORGEJO_PAYLOAD }],
+          }),
+        },
+      ]);
+    },
+  };
 }
 
 // ---- Fake OpenAI-compatible streaming LLM (runs scripted git push) -----------
@@ -371,7 +470,12 @@ async function startFakeLlm(repoByModel) {
 
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       if (isTitle) {
-        const title = body.model === 'mac-pusher' ? 'Ship passing build demo' : 'Fix CI watch demo';
+        const title =
+          body.model === 'mac-pusher'
+            ? 'Ship passing build demo'
+            : body.model === 'iqb-pusher'
+              ? 'Ship Forgejo iqb workflow'
+              : 'Fix CI watch demo';
         res.end(
           `data: ${JSON.stringify({ choices: [{ delta: { content: title }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
         );
@@ -379,16 +483,19 @@ async function startFakeLlm(repoByModel) {
       }
 
       const results = toolResultsSinceUser(messages);
-      const repoDir = repoByModel[body.model];
-      if (results.length === 0 && repoDir) {
+      const spec = repoByModel[body.model];
+      if (results.length === 0 && spec) {
+        const pushCmd = spec.pull
+          ? `git pull --rebase origin main && git commit --allow-empty -m "${SECRET_COMMIT_MSG}" && git push origin main && git rev-parse HEAD`
+          : `git commit --allow-empty -m "${SECRET_COMMIT_MSG}" && git push origin main && git rev-parse HEAD`;
         const call = {
           index: 0,
           id: `call_${crypto.randomBytes(4).toString('hex')}`,
           function: {
             name: 'exec_command',
             arguments: JSON.stringify({
-              cwd: repoDir,
-              command: `git pull --rebase origin main && git commit --allow-empty -m "${SECRET_COMMIT_MSG}" && git push origin main && git rev-parse HEAD`,
+              cwd: spec.dir,
+              command: pushCmd,
             }),
           },
         };
@@ -587,8 +694,9 @@ async function main() {
   const bamboo = await startStubBamboo();
   const forgejo = await startStubForgejo();
   const llmUrl = await startFakeLlm({
-    'dev-pusher': repos.dev01,
-    'mac-pusher': repos.mac01,
+    'dev-pusher': { dir: repos.dev01, pull: true },
+    'iqb-pusher': { dir: repos.iqb, pull: false },
+    'mac-pusher': { dir: repos.mac01, pull: true },
   });
   const pushPort = await freePort();
   const pushSrv = await startPushService(pushPort);
@@ -596,7 +704,7 @@ async function main() {
   const devPort = await freePort();
   const macPort = await freePort();
   const hubPort = await freePort();
-  const devBackend = startBackend('dev01', devPort, repos.dev01);
+  const devBackend = startBackend('dev01', devPort, `${repos.dev01},${repos.iqb}`);
   const macBackend = startBackend('mac01', macPort, repos.mac01);
   const hubProc = startHub(hubPort, pushSrv.cert);
 
@@ -667,20 +775,30 @@ async function main() {
     kind: 'forgejo',
     label: 'Stub Forgejo',
     baseUrl: forgejo.baseUrl,
+    sshHost: FORGEJO_SSH_HOST,
     token: FORGEJO_PAT,
   });
-  check(createdFj.ok, 'saved stub Forgejo connection on dev01', createdFj.body?.id ?? '');
+  check(createdFj.ok, 'saved stub Forgejo connection (with sshHost) on dev01', createdFj.body?.id ?? '');
+  check(
+    createdFj.body?.sshHost === FORGEJO_SSH_HOST,
+    'Forgejo connection stores normalized sshHost',
+    createdFj.body?.sshHost ?? '',
+  );
+  check(!createdFj.raw.includes(FORGEJO_PAT), 'Forgejo PAT never returned in create response');
   const testedFj = await apiJson(
     hubUrl,
     hubCookie,
     'POST',
     `/h/dev01/api/ci/connections/${encodeURIComponent(createdFj.body.id)}/test`,
   );
-  if (!testedFj.body?.ok) {
-    skip('Forgejo Actions build lookup path (PA-260 not yet implemented)', testedFj.body?.message ?? '');
-  } else {
-    ok('Forgejo connection test succeeded', testedFj.body?.message ?? '');
-  }
+  check(
+    testedFj.ok &&
+      testedFj.body?.ok === true &&
+      testedFj.body?.serverVersion === '15.0.12+gitea-1.22.0',
+    'Forgejo connection test succeeded via /api/v1/version + /api/v1/user/repos',
+    testedFj.body?.message ?? '',
+  );
+  check(!testedFj.raw.includes(FORGEJO_PAT), 'Forgejo PAT never returned in test response');
 
   // Configure fake LLM + allow exec_command + create Pocket Agent chats on both hosts.
   const devCookie = await loginCookie(devUrl, BACKEND_TOKENS.dev01);
@@ -702,6 +820,12 @@ async function main() {
     check(chat.ok && Boolean(chat.body?.id), `created Pocket Agent chat on ${id}`, chat.body?.id ?? '');
     chats[id] = chat.body.id;
   }
+  const iqbChat = await apiJson(devUrl, devCookie, 'POST', '/api/planner/chats', {
+    modelId: 'iqb-pusher',
+    title: 'Ship Forgejo iqb workflow',
+  });
+  check(iqbChat.ok && Boolean(iqbChat.body?.id), 'created Forgejo iqb Pocket Agent chat on dev01', iqbChat.body?.id ?? '');
+  chats.iqb = iqbChat.body.id;
 
   heading('Desktop Chrome (1440×900): queued -> running -> failed, LIVE dock badge, decrypted fail push');
   const executablePath = resolveChromiumExecutable();
@@ -715,6 +839,29 @@ async function main() {
     const desktopPage = await desktopCtx.newPage();
 
     await signInBrowser(desktopPage, hubUrl, HUB_TOKEN, '#/hub');
+
+    // Open Settings -> CI servers on dev01 to verify Forgejo UI & live Test button.
+    await desktopPage.goto(`${hubUrl}/#/h/dev01/settings`, { waitUntil: 'domcontentloaded' });
+    const ciSection = desktopPage.locator('.ci-servers-section');
+    await ciSection.waitFor({ timeout: 15_000 });
+    const fjRow = ciSection.locator('.provider-row').filter({ hasText: 'Stub Forgejo' });
+    await fjRow.waitFor({ timeout: 10_000 });
+    const fjRowText = (await fjRow.textContent()) ?? '';
+    check(
+      fjRowText.includes('Forgejo') && fjRowText.includes(FORGEJO_SSH_HOST),
+      'Settings -> CI servers displays Stub Forgejo row with SSH host',
+      FORGEJO_SSH_HOST,
+    );
+    await fjRow.locator('button', { hasText: 'Test' }).click();
+    const sawFjTestUi = await waitFor(
+      async () =>
+        ((await fjRow.locator('.ci-server-test-result.is-ok').textContent().catch(() => '')) ?? '').includes(
+          '15.0.12+gitea-1.22.0',
+        ),
+      10_000,
+    );
+    check(sawFjTestUi, 'Settings -> CI servers Forgejo Test button succeeds in UI');
+    await desktopPage.goto(`${hubUrl}/#/hub`, { waitUntil: 'domcontentloaded' });
 
     // Open the Hub Live Panel from the HostRail LIVE dock tile.
     const liveTile = desktopPage.locator('.host-rail .agent-live-tile');
@@ -858,9 +1005,102 @@ async function main() {
     const badgeCleared = (await liveTile.getAttribute('data-ci-unseen-failed')) === null;
     check(badgeCleared, 'LIVE dock tile ▼ badge clears once failure has been seen');
 
-    heading('Second host (mac01) passing build, decrypted pass push, Hub Agents dashboard & deep link');
+    heading('Forgejo Actions (PA-260): sshHost match, running -> passed, decrypted push & Bamboo/Forgejo separation');
     await liveTile.click();
     await panel.waitFor({ timeout: 5_000 });
+
+    await runPlannerTurn(devUrl, devCookie, chats.iqb, 'Commit and push iqb change to origin/main');
+    const iqbSha = execFileSync('git', ['-C', repos.iqb, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).trim();
+    ok('dev01 agent turn pushed commit to Forgejo-backed iqb repo', iqbSha.slice(0, 8));
+
+    forgejo.setRun('stoneshi/interview-question-bank', iqbSha, {
+      id: 1428,
+      indexInRepo: 42,
+      workflowId: 'build-image.yml',
+      status: 'running',
+      started: new Date().toISOString(),
+      stopped: '1970-01-01T00:00:00Z',
+      durationNs: 15_000_000_000,
+    });
+
+    const sawForgejoRunning = await waitFor(
+      async () =>
+        (await panel
+          .locator('.agent-status-build-row[data-build-state="running"]')
+          .filter({ hasText: 'interview-question-bank · build-image.yml #42' })
+          .count()) > 0,
+      35_000,
+    );
+    check(
+      sawForgejoRunning,
+      'Desktop Hub Live Panel shows Forgejo run "interview-question-bank · build-image.yml #42" in running state',
+    );
+
+    forgejo.setRun('stoneshi/interview-question-bank', iqbSha, {
+      id: 1428,
+      indexInRepo: 42,
+      workflowId: 'build-image.yml',
+      status: 'success',
+      started: new Date(Date.now() - 20_000).toISOString(),
+      stopped: new Date().toISOString(),
+      durationNs: 20_000_000_000,
+    });
+
+    const forgejoPassPush = await waitFor(
+      () =>
+        pushReceived.find(
+          (p) =>
+            typeof p.title === 'string' &&
+            p.title.includes('interview-question-bank · build-image.yml #42'),
+        ),
+      25_000,
+    );
+    check(Boolean(forgejoPassPush), 'Decrypted Web Push arrived for Forgejo passing build', forgejoPassPush?.title ?? '');
+    if (forgejoPassPush) {
+      check(
+        forgejoPassPush.title === '[dev01] Build passed · interview-question-bank · build-image.yml #42',
+        'Forgejo pass push title has [dev01] prefix and Forgejo display key',
+        forgejoPassPush.title,
+      );
+      check(
+        forgejoPassPush.url === `/#/h/dev01/planner/${chats.iqb}`,
+        'Forgejo pass push deep link targets /#/h/dev01/planner/<iqbChatId>',
+        forgejoPassPush.url,
+      );
+      check(
+        typeof forgejoPassPush.body === 'string' &&
+          !forgejoPassPush.body.includes(SECRET_COMMIT_MSG) &&
+          !forgejoPassPush.body.includes(SECRET_FORGEJO_TITLE) &&
+          !forgejoPassPush.body.includes(SECRET_FORGEJO_PAYLOAD),
+        'Forgejo push body has branch & chat title only (no commit message, title, or event_payload)',
+        forgejoPassPush.body,
+      );
+    }
+
+    const sawForgejoPassed = await waitFor(
+      async () =>
+        (await panel
+          .locator('.agent-status-build-row[data-build-state="passed"]')
+          .filter({ hasText: 'interview-question-bank · build-image.yml #42' })
+          .count()) > 0,
+      20_000,
+    );
+    check(
+      sawForgejoPassed,
+      'Desktop Hub Live Panel transitions Forgejo run to passed state',
+    );
+    check(
+      !bamboo.seenShas.has(iqbSha.toLowerCase()),
+      'Stub Bamboo was NEVER queried for the Forgejo-only iqb push',
+    );
+    check(
+      !forgejo.seenShas.has(devSha.toLowerCase()),
+      'Stub Forgejo was NEVER queried for the Bamboo-only dev01 push',
+    );
+
+    heading('Second host (mac01) passing build, decrypted pass push, Hub Agents dashboard & deep link');
 
     await runPlannerTurn(macUrl, macCookie, chats.mac01, 'Commit and push change 2 to origin/main');
     const macSha = execFileSync('git', ['-C', repos.mac01, 'rev-parse', 'HEAD'], {
@@ -920,16 +1160,27 @@ async function main() {
     await buildsCard.waitFor({ timeout: 15_000 });
     const cardHasBoth = await waitFor(async () => {
       const text = (await buildsCard.textContent()) ?? '';
-      return text.includes('PA-DEMO-1') && text.includes('PA-DEMO-2') && text.includes('dev01') && text.includes('mac01');
+      return (
+        text.includes('PA-DEMO-1') &&
+        text.includes('PA-DEMO-2') &&
+        text.includes('interview-question-bank · build-image.yml #42') &&
+        text.includes('dev01') &&
+        text.includes('mac01')
+      );
     }, 15_000);
-    check(cardHasBoth, 'Hub Agents dashboard (#/hub/agents) Builds card shows both hosts rows and chips');
+    check(
+      cardHasBoth,
+      'Hub Agents dashboard (#/hub/agents) Builds card shows Bamboo & Forgejo rows across both hosts',
+    );
     const panelAndCardText = `${(await panel.textContent()) ?? ''}\n${(await buildsCard.textContent()) ?? ''}`;
     check(
       !panelAndCardText.includes(SECRET_COMMIT_MSG) &&
         !panelAndCardText.includes(SECRET_TRIGGER) &&
+        !panelAndCardText.includes(SECRET_FORGEJO_TITLE) &&
+        !panelAndCardText.includes(SECRET_FORGEJO_PAYLOAD) &&
         !panelAndCardText.includes(BAMBOO_PAT) &&
         !panelAndCardText.includes(FORGEJO_PAT),
-      'Zero commit messages, triggerSentences, or tokens appear in Live Panel or Builds card DOM',
+      'Zero commit messages, triggerSentences, Forgejo title/event_payload, or tokens appear in Live Panel or Builds card DOM',
     );
     await desktopPage.screenshot({ path: path.join(shots, '05-desktop-hub-agents-builds.png') });
 
@@ -948,9 +1199,11 @@ async function main() {
       apiBuildsRes.ok &&
         !apiBuildsRes.raw.includes(SECRET_COMMIT_MSG) &&
         !apiBuildsRes.raw.includes(SECRET_TRIGGER) &&
+        !apiBuildsRes.raw.includes(SECRET_FORGEJO_TITLE) &&
+        !apiBuildsRes.raw.includes(SECRET_FORGEJO_PAYLOAD) &&
         !apiBuildsRes.raw.includes(BAMBOO_PAT) &&
         !apiBuildsRes.raw.includes(FORGEJO_PAT),
-      'Zero commit messages, triggerSentences, or tokens appear in /api/hub/ci/agent-builds response',
+      'Zero commit messages, triggerSentences, Forgejo title/event_payload, or tokens appear in /api/hub/ci/agent-builds response',
     );
 
     heading('Phone Chrome (390×844): LIVE pill -> AgentStatusSheet Builds section & row navigation');
@@ -970,9 +1223,18 @@ async function main() {
 
     const phoneHasBuilds = await waitFor(async () => {
       const text = (await sheet.textContent()) ?? '';
-      return text.includes('PA-DEMO-1') && text.includes('PA-DEMO-2') && text.includes('dev01') && text.includes('mac01');
+      return (
+        text.includes('PA-DEMO-1') &&
+        text.includes('PA-DEMO-2') &&
+        text.includes('interview-question-bank · build-image.yml #42') &&
+        text.includes('dev01') &&
+        text.includes('mac01')
+      );
     }, 15_000);
-    check(phoneHasBuilds, 'Phone AgentStatusSheet shows Builds section across dev01 and mac01 with host chips');
+    check(
+      phoneHasBuilds,
+      'Phone AgentStatusSheet shows Bamboo & Forgejo builds across dev01 and mac01 with host chips',
+    );
     const phoneOverflow = await phonePage.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth + 1,
     );
@@ -1016,9 +1278,17 @@ async function main() {
     check(
       !allLogs.includes(SECRET_COMMIT_MSG) &&
         !allLogs.includes(SECRET_TRIGGER) &&
+        !allLogs.includes(SECRET_FORGEJO_TITLE) &&
+        !allLogs.includes(SECRET_FORGEJO_PAYLOAD) &&
         !allPush.includes(SECRET_COMMIT_MSG) &&
-        !allPush.includes(SECRET_TRIGGER),
-      'No commit messages or Bamboo triggerSentences appear in logs or push payloads',
+        !allPush.includes(SECRET_TRIGGER) &&
+        !allPush.includes(SECRET_FORGEJO_TITLE) &&
+        !allPush.includes(SECRET_FORGEJO_PAYLOAD),
+      'No commit messages, Bamboo triggerSentences, or Forgejo title/event_payload appear in logs or push payloads',
+    );
+    check(
+      !forgejo.seenShas.has(macSha.toLowerCase()),
+      'Stub Forgejo was NEVER queried for the Bamboo-only mac01 push',
     );
   } finally {
     await browser.close();
