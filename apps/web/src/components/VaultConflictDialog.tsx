@@ -241,7 +241,7 @@ export function VaultConflictDialog({
                         className="notes-btn small"
                         onClick={() => onAskPocketAgent(buildAgentConflictPrompt(vaultName, conflict))}
                       >
-                        <Icon name="brain" size={14} />
+                        <Icon name="agent-generic" size={14} />
                         <span>Ask Pocket Agent</span>
                       </button>
                     )}

@@ -164,7 +164,7 @@ export function PlannerAgentCard({
             title={`Pocket Agent: ${chat.workspaceName}`}
             aria-label={`Pocket Agent: ${chat.workspaceName}`}
           >
-            <Icon name="brain" size={20} />
+            <Icon name="agent-generic" size={20} />
           </span>
           <span className="agent-card-title">
             <span className="title" title={title}>
