@@ -564,6 +564,8 @@ try {
   await page.waitForSelector('.cm-tooltip-autocomplete', { timeout: 5000 });
   const linkMenuText = await page.locator('.cm-tooltip-autocomplete').innerText();
   check(linkMenuText.includes('Architecture'), '[[ autocomplete lists Architecture from link index');
+  // Allow CodeMirror's 75ms autocomplete `interactionDelay` to elapse before pressing Enter
+  await sleep(100);
   await page.keyboard.press('Enter');
   await sleep(150);
 
@@ -571,6 +573,7 @@ try {
   await page.waitForSelector('.cm-tooltip-autocomplete', { timeout: 5000 });
   const tagMenuText = await page.locator('.cm-tooltip-autocomplete').innerText();
   check(tagMenuText.includes('#design'), '# tag autocomplete lists #design');
+  await sleep(100);
   await page.keyboard.press('Enter');
   await sleep(150);
 
@@ -686,10 +689,11 @@ try {
     return pathLabel.trim() === 'Topics/Architecture.md';
   }, 8000);
   check(navigated, 'clicking wikilink in Live Preview navigates to Topics/Architecture.md');
-  check(
-    await page.locator('.cm-notes-mode-live .cm-editor').isVisible(),
-    'navigation from Live Preview keeps Live Preview open',
+  const liveStayedOpen = await until(
+    () => page.locator('.cm-notes-mode-live .cm-editor').isVisible(),
+    6000,
   );
+  check(liveStayedOpen, 'navigation from Live Preview keeps Live Preview open');
 
   // Open, edit, undo (no net change), and save -> Architecture.md stays byte-identical on disk
   const archBeforeBytes = Buffer.from(archMd, 'utf8');
@@ -731,16 +735,20 @@ try {
     JSON.stringify(treeAlignment),
   );
 
-  const navBar = page.locator('[data-testid="notes-nav-bar"]');
-  const backBtn = navBar.locator('[data-note-nav="back"]');
-  const fwdBtn = navBar.locator('[data-note-nav="forward"]');
-  check(await navBar.isVisible(), 'notes navigation bar is visible');
-  const crumbsAfterLink = await navBar
+  const statusBar = page.locator('[data-testid="notes-status-bar"]');
+  const backBtn = statusBar.locator('[data-note-nav="back"]');
+  const fwdBtn = statusBar.locator('[data-note-nav="forward"]');
+  check(await statusBar.isVisible(), 'notes status bar is visible under the note');
+  check(
+    await statusBar.locator('[data-testid="notes-status-watcher"]').isVisible(),
+    'watcher status indicator is shown in the status bar',
+  );
+  const crumbsAfterLink = await statusBar
     .locator('.notes-breadcrumb-link, .notes-breadcrumb-current')
     .allInnerTexts();
   check(
     crumbsAfterLink.join(' > ') === 'Welcome > Architecture',
-    'breadcrumb trail shows Welcome > Architecture after wikilink jump',
+    'per-tab status bar trail shows Welcome > Architecture after wikilink jump',
     JSON.stringify(crumbsAfterLink),
   );
   check(
@@ -775,7 +783,7 @@ try {
     'after stepping Forward, Back is enabled and Forward is disabled',
   );
 
-  await navBar.locator('.notes-breadcrumb-link[data-note-crumb-path="Welcome.md"]').click();
+  await statusBar.locator('.notes-breadcrumb-link[data-note-crumb-path="Welcome.md"]').click();
   const jumpedViaCrumb = await until(async () => {
     const pathLabel = await page.locator('.notes-topbar-path').innerText();
     return pathLabel.trim() === 'Welcome.md';
@@ -785,10 +793,141 @@ try {
     'clicking earlier breadcrumb jumps directly to Welcome.md and preserves Forward history',
   );
 
+  heading('PA-248 Desktop note tabs: preview reuse, double-click promote, Ctrl+click, pin, Close All, reload');
+  const noteTabBar = page.locator('[data-testid="notes-tab-bar"]');
+  check(await noteTabBar.isVisible(), 'nested desktop note tab strip is visible inside the vault tab');
+  check(
+    (await noteTabBar.locator('.tab').count()) === 1 &&
+      (await noteTabBar.locator('.tab.preview').count()) === 0,
+    'edited Welcome tab was automatically promoted from preview to permanent',
+  );
+
+  // Single-click Summary.md in tree -> opens in preview slot with a fresh 1-entry trail (no Welcome > Summary)
+  await page.locator('.vault-tree-row[data-tree-path="Topics/Summary.md"] .vault-tree-item-btn').click();
+  const openedSummary = await until(async () => {
+    const pathLabel = await page.locator('.notes-topbar-path').innerText();
+    return pathLabel.trim() === 'Topics/Summary.md';
+  }, 6000);
+  const summaryCrumbs = await statusBar
+    .locator('.notes-breadcrumb-link, .notes-breadcrumb-current')
+    .allInnerTexts();
+  check(
+    openedSummary &&
+      (await noteTabBar.locator('.tab').count()) === 2 &&
+      (await noteTabBar.locator('.tab.preview').count()) === 1 &&
+      summaryCrumbs.join(' > ') === 'Summary',
+    'tree single-click opens Summary in preview tab with clean 1-entry trail (no cross-note trail)',
+    JSON.stringify({ tabs: await noteTabBar.locator('.tab .tab-title').allInnerTexts(), summaryCrumbs }),
+  );
+
+  // Single-click Architecture.md in tree -> reuses preview slot, NO Summary > Architecture trail
+  await page.locator('.vault-tree-row[data-tree-path="Topics/Architecture.md"] .vault-tree-item-btn').click();
+  const openedArch = await until(async () => {
+    const pathLabel = await page.locator('.notes-topbar-path').innerText();
+    return pathLabel.trim() === 'Topics/Architecture.md';
+  }, 6000);
+  const archTreeCrumbs = await statusBar
+    .locator('.notes-breadcrumb-link, .notes-breadcrumb-current')
+    .allInnerTexts();
+  check(
+    openedArch &&
+      (await noteTabBar.locator('.tab').count()) === 2 &&
+      (await noteTabBar.locator('.tab.preview').count()) === 1 &&
+      archTreeCrumbs.join(' > ') === 'Architecture',
+    'second tree single-click reuses preview slot with no Summary > Architecture trail',
+    JSON.stringify({ tabs: await noteTabBar.locator('.tab .tab-title').allInnerTexts(), archTreeCrumbs }),
+  );
+
+  // Double-click Architecture.md in tree -> makes preview tab permanent
+  await page.locator('.vault-tree-row[data-tree-path="Topics/Architecture.md"] .vault-tree-item-btn').dblclick();
+  const promotedArch = await until(
+    async () => (await noteTabBar.locator('.tab.preview').count()) === 0,
+    4000,
+  );
+  check(promotedArch, 'double-clicking tree item promotes preview note tab to permanent');
+
+  // Switch back to Welcome tab and Ctrl+click [[Architecture]] or open Summary via tree preview
+  await noteTabBar.locator('.tab', { hasText: 'Welcome' }).click();
+  await until(async () => (await page.locator('.notes-topbar-path').innerText()).trim() === 'Welcome.md', 6000);
+  // Close Architecture tab so Ctrl+click opens it fresh as a new permanent tab
+  await noteTabBar.locator('.tab', { hasText: 'Architecture' }).locator('.tab-close').click();
+  await until(async () => (await noteTabBar.locator('.tab').count()) === 1, 4000);
+
+  // Ctrl+click [[Architecture]] in Read mode opens a new permanent tab
+  await page.locator('.notes-reader [data-note-path="Topics/Architecture.md"]').first().click({
+    modifiers: ['Control'],
+  });
+  const ctrlOpenedArch = await until(async () => {
+    const titles = await noteTabBar.locator('.tab .tab-title').allInnerTexts();
+    return titles.length === 2 && titles.includes('Welcome') && titles.includes('Architecture');
+  }, 6000);
+  check(
+    ctrlOpenedArch && (await noteTabBar.locator('.tab.preview').count()) === 0,
+    'Ctrl+click on wikilink opens target note in a new permanent tab',
+  );
+
+  // Open Summary as a preview tab so we have 3 tabs: Welcome, Architecture, Summary(preview)
+  await page.locator('.vault-tree-row[data-tree-path="Topics/Summary.md"] .vault-tree-item-btn').click();
+  await until(async () => (await noteTabBar.locator('.tab').count()) === 3, 5000);
+
+  // Right-click Architecture tab -> verify "Pin tab" wording (never "Pin note") and pin it
+  await noteTabBar.locator('.tab', { hasText: 'Architecture' }).click({ button: 'right' });
+  const tabCtxMenu = page.locator('.tab-context-menu');
+  await tabCtxMenu.waitFor({ state: 'visible', timeout: 4000 });
+  const ctxLabels = await tabCtxMenu.locator('[role="menuitem"]').allInnerTexts();
+  check(
+    ctxLabels.includes('Pin tab') && !ctxLabels.includes('Pin note'),
+    'tab context menu uses "Pin tab" wording (never "Pin note")',
+    JSON.stringify(ctxLabels),
+  );
+  await tabCtxMenu.locator('[role="menuitem"]', { hasText: 'Pin tab' }).click();
+  const pinnedFirst = await until(async () => {
+    const first = noteTabBar.locator('.tab').first();
+    const cls = (await first.getAttribute('class')) ?? '';
+    const txt = await first.locator('.tab-title').innerText();
+    return cls.includes('pinned') && txt.trim() === 'Architecture';
+  }, 4000);
+  check(pinnedFirst, 'pinning a note tab moves it to the front pinned group');
+
+  // Invoke Close All from an unpinned tab -> pinned Architecture tab survives
+  await noteTabBar.locator('.tab', { hasText: 'Summary' }).click({ button: 'right' });
+  await tabCtxMenu.waitFor({ state: 'visible', timeout: 4000 });
+  await tabCtxMenu.getByRole('menuitem', { name: 'Close All', exact: true }).click();
+  const onlyPinnedLeft = await until(async () => {
+    const titles = await noteTabBar.locator('.tab .tab-title').allInnerTexts();
+    return titles.length === 1 && titles[0]?.trim() === 'Architecture';
+  }, 5000);
+  check(onlyPinnedLeft, 'Close All from an unpinned tab keeps pinned note tabs open');
+
+  // Open Welcome as a second tab, then reload page -> verify layout survives reload
+  await page.locator('.vault-tree-row[data-tree-path="Welcome.md"] .vault-tree-item-btn').dblclick();
+  await until(async () => (await noteTabBar.locator('.tab').count()) === 2, 5000);
+  await page.screenshot({ path: path.join(SHOTS, 'notes-desktop-tabs-statusbar.png') });
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-testid="notes-tab-bar"]', { timeout: 15_000 });
+  const afterReloadTabs = await until(async () => {
+    const tabs = await page.locator('[data-testid="notes-tab-bar"] .tab').evaluateAll((els) =>
+      els.map((el) => ({
+        title: el.querySelector('.tab-title')?.textContent?.trim() ?? '',
+        pinned: el.classList.contains('pinned'),
+        active: el.classList.contains('active'),
+      })),
+    );
+    return (
+      tabs.length === 2 &&
+      tabs[0]?.title === 'Architecture' &&
+      tabs[0]?.pinned === true &&
+      tabs[1]?.title === 'Welcome' &&
+      tabs[1]?.active === true
+    );
+  }, 8000);
+  check(afterReloadTabs, 'desktop note tab layout (open tabs, pinned set, active tab) survives page reload');
+
   await desktopCtx.close();
 
-  // ---- Phone viewport session (desktop-only gating) ----
-  heading('Phone viewport keeps Notes 1 plain editor (no CodeMirror mounted)');
+  // ---- Phone viewport session (desktop-only gating + PA-248 phone status bar) ----
+  heading('Phone viewport: no tab strip, status bar present, link-only trail, plain editor');
   const phoneCtx = await browser.newContext({ ...devices['iPhone 13'] });
   const phonePage = await phoneCtx.newPage();
   await phonePage.goto(`${BASE}/#/notes/${encodeURIComponent(vault.id)}/Welcome.md`, {
@@ -797,10 +936,41 @@ try {
   await phonePage.fill('input[type="password"]', MASTER);
   await phonePage.click('button[type="submit"]');
   await phonePage.waitForSelector('.notes-reader', { timeout: 15_000 });
+  const phoneStatusBar = phonePage.locator('[data-testid="notes-status-bar"]');
   check(
-    await phonePage.locator('[data-testid="notes-nav-bar"]').isVisible(),
-    'notes navigation bar is visible on phone',
+    (await phonePage.locator('[data-testid="notes-tab-bar"]').count()) === 0,
+    'phone does not render desktop note-tab strip',
   );
+  check(
+    await phoneStatusBar.isVisible(),
+    'status bar is visible on phone',
+  );
+  check(
+    await phoneStatusBar.locator('[data-testid="notes-status-watcher"]').isVisible(),
+    'phone status bar shows watcher state',
+  );
+
+  // Follow wikilink on phone -> trail extends to Welcome > Architecture
+  await phonePage.locator('.notes-reader [data-note-path="Topics/Architecture.md"]').first().click();
+  const phoneLinkTrail = await until(async () => {
+    const crumbs = await phoneStatusBar
+      .locator('.notes-breadcrumb-link, .notes-breadcrumb-current')
+      .allInnerTexts();
+    return crumbs.join(' > ') === 'Welcome > Architecture';
+  }, 6000);
+  check(phoneLinkTrail, 'phone wikilink click extends status bar trail to Welcome > Architecture');
+
+  // Open Summary.md directly from phone file tree -> trail resets to Summary (no Architecture > Summary)
+  await phonePage.locator('button[aria-label="Back to files"]').click();
+  await phonePage.waitForSelector('.vault-tree-row[data-tree-path="Topics/Summary.md"]', { timeout: 6000 });
+  await phonePage.locator('.vault-tree-row[data-tree-path="Topics/Summary.md"] .vault-tree-item-btn').click();
+  const phoneTreeReset = await until(async () => {
+    const crumbs = await phoneStatusBar
+      .locator('.notes-breadcrumb-link, .notes-breadcrumb-current')
+      .allInnerTexts();
+    return crumbs.join(' > ') === 'Summary';
+  }, 6000);
+  check(phoneTreeReset, 'phone tree open resets status bar trail (no cross-note trail)');
 
   check(
     (await phonePage.locator('.notes-mode-switch').count()) === 0,

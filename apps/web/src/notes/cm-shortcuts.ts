@@ -266,6 +266,9 @@ export interface ObsidianShortcutHandlers {
   onToggleOutline?: () => void;
   onNavigateBack?: () => void;
   onNavigateForward?: () => void;
+  onCloseNoteTab?: () => void;
+  onPrevNoteTab?: () => void;
+  onNextNoteTab?: () => void;
 }
 
 /**
@@ -329,6 +332,27 @@ export function obsidianShortcutsExtension(handlers: ObsidianShortcutHandlers): 
         run: () => {
           handlers.onNavigateForward?.();
           return Boolean(handlers.onNavigateForward);
+        },
+      },
+      {
+        key: 'Mod-Alt-w',
+        run: () => {
+          handlers.onCloseNoteTab?.();
+          return Boolean(handlers.onCloseNoteTab);
+        },
+      },
+      {
+        key: 'Mod-Alt-[',
+        run: () => {
+          handlers.onPrevNoteTab?.();
+          return Boolean(handlers.onPrevNoteTab);
+        },
+      },
+      {
+        key: 'Mod-Alt-]',
+        run: () => {
+          handlers.onNextNoteTab?.();
+          return Boolean(handlers.onNextNoteTab);
         },
       },
     ]),

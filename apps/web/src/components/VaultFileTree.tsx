@@ -176,6 +176,7 @@ export interface VaultFileTreeHandle {
   openNewDashboard: (folder?: string) => void;
   openNewFolder: (folder?: string) => void;
   triggerUpload: () => void;
+  revealPath: (path: string) => void;
 }
 
 interface OpenMenuState {
@@ -209,6 +210,8 @@ interface Props {
   maxEntries?: number | null;
   onToggleTrash: () => void;
   onSelectFile: (path: string) => void;
+  /** PA-248: Double-click or Ctrl/Cmd/middle-click on a file row opens/promotes a permanent note tab. */
+  onOpenFilePermanent?: (path: string) => void;
   onCreateNote: (relPath: string) => Promise<void>;
   /** PA-206: Creates a new Obsidian Kanban board in the plugin's template shape. */
   onCreateBoard?: (relPath: string) => Promise<void>;
@@ -258,6 +261,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     maxEntries = null,
     onToggleTrash,
     onSelectFile,
+    onOpenFilePermanent,
     onCreateNote,
     onCreateBoard,
     onCreateDrawing,
@@ -303,6 +307,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   const expandTimerRef = useRef<{ dir: string; timer: ReturnType<typeof setTimeout> } | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const treeScrollRef = useRef<HTMLDivElement | null>(null);
 
   const clearExpandTimer = (): void => {
     if (expandTimerRef.current) {
@@ -448,6 +453,23 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     }
   };
 
+  const expandAncestorsOf = (filePath: string): void => {
+    const parts = filePath.split('/');
+    if (parts.length <= 1) return;
+    const ancestors: string[] = [];
+    for (let i = 1; i < parts.length; i++) {
+      ancestors.push(parts.slice(0, i).join('/'));
+    }
+    updateCollapsedDirs((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const dir of ancestors) {
+        if (next.delete(dir)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  };
+
   useImperativeHandle(
     ref,
     () => ({
@@ -458,6 +480,19 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       openNewDashboard: (folder = '') => openModal({ kind: 'new-dashboard', folder }),
       openNewFolder: (folder = '') => openModal({ kind: 'new-folder', folder }),
       triggerUpload: () => uploadInputRef.current?.click(),
+      revealPath: (targetPath: string) => {
+        if (!targetPath) return;
+        setFilter('');
+        expandAncestorsOf(targetPath);
+        requestAnimationFrame(() => {
+          const container = treeScrollRef.current;
+          if (!container) return;
+          const row = Array.from(container.querySelectorAll<HTMLElement>('[data-tree-path]')).find(
+            (el) => el.dataset.treePath === targetPath,
+          );
+          row?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        });
+      },
     }),
     [excalidrawConfig],
   );
@@ -842,7 +877,26 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             aria-selected={isSelected}
             aria-expanded={node.isDir ? !isCollapsed : undefined}
             className="vault-tree-item-btn"
-            onClick={() => (node.isDir ? toggleDir(node.path) : onSelectFile(node.path))}
+            onClick={(e) => {
+              if (node.isDir) {
+                toggleDir(node.path);
+              } else if ((e.metaKey || e.ctrlKey) && onOpenFilePermanent) {
+                onOpenFilePermanent(node.path);
+              } else {
+                onSelectFile(node.path);
+              }
+            }}
+            onDoubleClick={() => {
+              if (!node.isDir && onOpenFilePermanent) {
+                onOpenFilePermanent(node.path);
+              }
+            }}
+            onAuxClick={(e) => {
+              if (!node.isDir && e.button === 1 && onOpenFilePermanent) {
+                e.preventDefault();
+                onOpenFilePermanent(node.path);
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
@@ -970,7 +1024,20 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                     tabIndex={0}
                     aria-selected={isSelected}
                     className="vault-tree-item-btn"
-                    onClick={() => onSelectFile(entry.path)}
+                    onClick={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && onOpenFilePermanent) {
+                        onOpenFilePermanent(entry.path);
+                      } else {
+                        onSelectFile(entry.path);
+                      }
+                    }}
+                    onDoubleClick={() => onOpenFilePermanent?.(entry.path)}
+                    onAuxClick={(e) => {
+                      if (e.button === 1 && onOpenFilePermanent) {
+                        e.preventDefault();
+                        onOpenFilePermanent(entry.path);
+                      }
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
@@ -1335,6 +1402,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         </div>
       ) : (
         <div
+          ref={treeScrollRef}
           className={`vault-tree-scroll${dropTargetDir === '' ? ' vault-tree-scroll--drop-root' : ''}`}
           role="tree"
           aria-label="Vault files"
@@ -1388,7 +1456,20 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                     <button
                       type="button"
                       className="vault-tree-item-btn"
-                      onClick={() => onSelectFile(entry.path)}
+                      onClick={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && onOpenFilePermanent) {
+                          onOpenFilePermanent(entry.path);
+                        } else {
+                          onSelectFile(entry.path);
+                        }
+                      }}
+                      onDoubleClick={() => onOpenFilePermanent?.(entry.path)}
+                      onAuxClick={(e) => {
+                        if (e.button === 1 && onOpenFilePermanent) {
+                          e.preventDefault();
+                          onOpenFilePermanent(entry.path);
+                        }
+                      }}
                       title={entry.path}
                     >
                       <VaultIcon

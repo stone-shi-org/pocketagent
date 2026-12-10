@@ -79,7 +79,7 @@ export interface CodeMirrorNoteEditorProps {
   resolveDownloadUrl: (relPath: string, inline?: boolean) => string;
   onChange: (nextContent: string) => void;
   onSelectionChange: (selection: NoteSelectionContext | null) => void;
-  onNavigateNote: (path: string, heading?: string | null) => void;
+  onNavigateNote: (path: string, heading?: string | null, opts?: { newTab?: boolean }) => void;
   onCreateNote: (rawTarget: string) => void;
   onSelectTag: (tag: string) => void;
   onUploadImage: (file: File) => Promise<NoteAttachmentUploadResponse>;
@@ -91,6 +91,9 @@ export interface CodeMirrorNoteEditorProps {
   onToggleOutline?: () => void;
   onNavigateBack?: () => void;
   onNavigateForward?: () => void;
+  onCloseNoteTab?: () => void;
+  onPrevNoteTab?: () => void;
+  onNextNoteTab?: () => void;
   onScrollTopLineChange?: (lineNumber: number) => void;
 }
 
@@ -195,7 +198,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       aliasesByPath: p.aliasesByPath,
       embeddedNotes: p.embeddedNotes,
       resolveDownloadUrl: p.resolveDownloadUrl,
-      onNavigateNote: (targetPath, heading) => propsRef.current.onNavigateNote(targetPath, heading),
+      onNavigateNote: (targetPath, heading, opts) => propsRef.current.onNavigateNote(targetPath, heading, opts),
       onCreateNote: (rawTarget) => propsRef.current.onCreateNote(rawTarget),
       onSelectTag: (tag) => propsRef.current.onSelectTag(tag),
     });
@@ -271,6 +274,9 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             onToggleOutline: () => propsRef.current.onToggleOutline?.(),
             onNavigateBack: () => propsRef.current.onNavigateBack?.(),
             onNavigateForward: () => propsRef.current.onNavigateForward?.(),
+            onCloseNoteTab: () => propsRef.current.onCloseNoteTab?.(),
+            onPrevNoteTab: () => propsRef.current.onPrevNoteTab?.(),
+            onNextNoteTab: () => propsRef.current.onNextNoteTab?.(),
           }),
           keymap.of([indentWithTab, ...markdownKeymap, ...defaultKeymap, ...historyKeymap]),
           EditorView.updateListener.of((update) => {

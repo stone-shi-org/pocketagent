@@ -24,7 +24,12 @@ import { describeCaptureSyncOutcome } from '../notes/capture-pref.js';
 import { describeVaultSyncBadge } from '../notes/sync-format.js';
 import { getLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
 import { resolveVaultTitleNotePath } from '../notes/vault-title-target.js';
-import { emitVaultTreeChanged, subscribeVaultTagFilter } from '../notes/vault-sidebar-bus.js';
+import {
+  emitVaultNoteOpenIntent,
+  emitVaultTreeChanged,
+  subscribeVaultRevealFile,
+  subscribeVaultTagFilter,
+} from '../notes/vault-sidebar-bus.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { CreateVaultDialog } from './CreateVaultDialog.js';
 import { HubNotesSearch } from './HubNotesSearch.js';
@@ -127,22 +132,34 @@ export function NotesSection({
     setCollapsedVaults(loadCollapsedVaults(hostId));
   }, [hostId]);
 
-  // PA-201: Clicking a `#tag` inside an open note auto-expands the vault in the
-  // main left sidebar so the filtered file list is immediately visible.
+  // PA-201 / PA-248: Clicking a `#tag` inside an open note or choosing
+  // "Reveal in file tree" on a note tab auto-expands the vault in the main
+  // left sidebar so the file row is immediately visible.
   useEffect(() => {
     if (!inlineVaultExplorer) return;
-    return subscribeVaultTagFilter((req) => {
-      if (req.hostId !== hostId) return;
+    const expandFor = (vaultId: string): void => {
       setCollapsed(false);
       saveNotesCollapsed(hostId, false);
       setCollapsedVaults((prev) => {
-        if (!prev.has(req.vaultId)) return prev;
+        if (!prev.has(vaultId)) return prev;
         const next = new Set(prev);
-        next.delete(req.vaultId);
+        next.delete(vaultId);
         saveCollapsedVaults(hostId, next);
         return next;
       });
+    };
+    const unsubTag = subscribeVaultTagFilter((req) => {
+      if (req.hostId !== hostId) return;
+      expandFor(req.vaultId);
     });
+    const unsubReveal = subscribeVaultRevealFile((req) => {
+      if (req.hostId !== hostId) return;
+      expandFor(req.vaultId);
+    });
+    return () => {
+      unsubTag();
+      unsubReveal();
+    };
   }, [hostId, inlineVaultExplorer]);
 
   const toggleVaultCollapsed = (vaultId: string): void => {
@@ -326,6 +343,7 @@ export function NotesSection({
       });
       emitVaultTreeChanged({ hostId, vaultId: vault.id });
       if (inlineVaultExplorer) expandVault(vault.id);
+      emitVaultNoteOpenIntent({ hostId, vaultId: vault.id, path: created.path, mode: 'permanent' });
       onOpenVault(vault.id, created.path);
     } catch (err) {
       onApiError(err);
@@ -354,6 +372,7 @@ export function NotesSection({
       });
       emitVaultTreeChanged({ hostId, vaultId: vault.id });
       if (inlineVaultExplorer) expandVault(vault.id);
+      emitVaultNoteOpenIntent({ hostId, vaultId: vault.id, path: created.path, mode: 'permanent' });
       onOpenVault(vault.id, created.path);
     } catch (err) {
       onApiError(err);
@@ -407,6 +426,7 @@ export function NotesSection({
       }
       emitVaultTreeChanged({ hostId, vaultId: vault.id });
       if (inlineVaultExplorer) expandVault(vault.id);
+      emitVaultNoteOpenIntent({ hostId, vaultId: vault.id, path: created.path, mode: 'permanent' });
       onOpenVault(vault.id, created.path);
     } catch (err) {
       onApiError(err);
@@ -515,6 +535,12 @@ export function NotesSection({
                 const targetVaultId = lastCapture.vaultId;
                 const targetPath = lastCapture.path;
                 setLastCapture(null);
+                emitVaultNoteOpenIntent({
+                  hostId,
+                  vaultId: targetVaultId,
+                  path: targetPath,
+                  mode: 'permanent',
+                });
                 onOpenVault(targetVaultId, targetPath);
               }}
             >

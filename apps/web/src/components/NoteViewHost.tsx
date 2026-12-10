@@ -294,6 +294,8 @@ export interface NoteReadContentProps {
   entries?: readonly DocFileEntry[];
   articleRef?: RefObject<HTMLElement> | MutableRefObject<HTMLElement | null>;
   onArticleClick?: MouseEventHandler<HTMLElement>;
+  onArticleAuxClick?: MouseEventHandler<HTMLElement>;
+  onArticleMouseDown?: MouseEventHandler<HTMLElement>;
   onMouseUp?: MouseEventHandler<HTMLElement>;
   onKeyUp?: KeyboardEventHandler<HTMLElement>;
   onNavigateNote?: (targetPath: string, heading?: string) => void;
@@ -317,6 +319,8 @@ export function NoteReadContent({
   entries,
   articleRef,
   onArticleClick,
+  onArticleAuxClick,
+  onArticleMouseDown,
   onMouseUp,
   onKeyUp,
   onNavigateNote,
@@ -329,6 +333,8 @@ export function NoteReadContent({
         ref={articleRef}
         className="notes-reader answer"
         onClick={onArticleClick}
+        onAuxClick={onArticleAuxClick}
+        onMouseDown={onArticleMouseDown}
         onMouseUp={onMouseUp}
         onKeyUp={onKeyUp}
         dangerouslySetInnerHTML={{ __html: renderedFullHtml }}
@@ -341,6 +347,8 @@ export function NoteReadContent({
       ref={articleRef}
       className="notes-reader answer"
       onClick={onArticleClick}
+      onAuxClick={onArticleAuxClick}
+      onMouseDown={onArticleMouseDown}
       onMouseUp={onMouseUp}
       onKeyUp={onKeyUp}
     >
