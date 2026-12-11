@@ -480,11 +480,10 @@ export function DayPlannerTimeline({
                         >
                           {block.completed && <Icon name="check" size={11} />}
                         </button>
-                        <div className="dp-block-text">
+                        <div className="dp-block-text" title={`${timeLabel} · ${block.title}`}>
                           <span className="dp-block-time">{timeLabel}</span>
                           <span
                             className="dp-block-title"
-                            title={block.title}
                             onDoubleClick={(ev) => {
                               ev.stopPropagation();
                               onOpenBlockNote?.(block.path);

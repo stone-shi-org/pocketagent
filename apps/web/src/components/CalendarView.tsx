@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import {
   addDaysIso,
   buildMonthCalendarGrid,
@@ -20,8 +29,13 @@ import {
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { renderMarkdown } from '../agent/markdown.js';
-import { useHostApi } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
+import {
+  loadCalendarViewPref,
+  saveCalendarViewPref,
+  type CalendarDailyNoteMode,
+} from '../notes/calendar-pref.js';
 import type { VirtualViewComponentProps } from '../notes/view-registry.js';
 import { DayPlannerTimeline } from './DayPlannerTimeline.js';
 import { Icon } from './Icon.js';
@@ -243,10 +257,13 @@ export default function CalendarView({
   onApiError,
 }: VirtualViewComponentProps): JSX.Element {
   const api = useHostApi();
+  const hostId = useHostEndpoint().id;
   const isDesktop = useIsDesktop();
 
   const [clock, setClock] = useState(() => getBrowserTodayParts());
-  const [mode, setMode] = useState<CalendarViewMode>('month');
+  const [mode, setModeState] = useState<CalendarViewMode>(
+    () => loadCalendarViewPref(hostId, vaultId).mode,
+  );
   const [anchorDate, setAnchorDate] = useState<string>(() => getBrowserTodayParts().todayIso);
   const [selectedDate, setSelectedDate] = useState<string>(() => getBrowserTodayParts().todayIso);
   const [data, setData] = useState<CalendarRangeResponse | null>(null);
@@ -258,8 +275,35 @@ export default function CalendarView({
 
   // Day view side-by-side daily note state
   const [dailyDoc, setDailyDoc] = useState<NoteDocumentResponse | null>(null);
+  const [dailyDraft, setDailyDraft] = useState('');
   const [dailyDocLoading, setDailyDocLoading] = useState(false);
-  const [dailyNoteMode, setDailyNoteMode] = useState<'read' | 'source'>('read');
+  const [dailySaving, setDailySaving] = useState(false);
+  const [dailyConflict, setDailyConflict] = useState(false);
+  const [dailyNoteMode, setDailyNoteModeState] = useState<CalendarDailyNoteMode>(
+    () => loadCalendarViewPref(hostId, vaultId).dailyNoteMode,
+  );
+
+  const setMode = useCallback(
+    (next: CalendarViewMode) => {
+      setModeState(next);
+      saveCalendarViewPref(hostId, vaultId, { mode: next });
+    },
+    [hostId, vaultId],
+  );
+
+  const setDailyNoteMode = useCallback(
+    (next: CalendarDailyNoteMode) => {
+      setDailyNoteModeState(next);
+      saveCalendarViewPref(hostId, vaultId, { dailyNoteMode: next });
+    },
+    [hostId, vaultId],
+  );
+
+  useEffect(() => {
+    const pref = loadCalendarViewPref(hostId, vaultId);
+    setModeState(pref.mode);
+    setDailyNoteModeState(pref.dailyNoteMode);
+  }, [hostId, vaultId]);
 
   // Calendar vault.json settings popover state
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -388,36 +432,166 @@ export default function CalendarView({
     return map;
   }, [data?.blocks]);
 
-  // Day view: load the daily note content beside the timeline whenever Day view is active.
+  // Day view: load and edit the daily note content beside the timeline whenever Day view is active.
   const activeDaySummary = effectiveMode === 'day' ? dayMap.get(anchorDate) ?? null : null;
   const activeDayNotePath = activeDaySummary?.dailyNoteExists ? activeDaySummary.dailyNotePath : null;
   const activeDayNoteVersion = activeDaySummary?.dailyNoteVersion ?? null;
+  const dailyDirty = dailyDoc !== null && dailyDraft !== dailyDoc.content;
 
-  const loadDayNote = useCallback(async () => {
-    if (effectiveMode !== 'day' || !activeDayNotePath) {
-      setDailyDoc(null);
-      setDailyDocLoading(false);
-      return;
-    }
-    setDailyDocLoading(true);
-    try {
-      const loaded = await api.readNote(vaultId, activeDayNotePath);
-      setDailyDoc(loaded);
-    } catch {
-      setDailyDoc(null);
-    } finally {
-      setDailyDocLoading(false);
-    }
-  }, [api, vaultId, effectiveMode, activeDayNotePath]);
+  const dailyDocRef = useRef<NoteDocumentResponse | null>(null);
+  dailyDocRef.current = dailyDoc;
+  const dailyDraftRef = useRef(dailyDraft);
+  dailyDraftRef.current = dailyDraft;
+  const dailyDirtyRef = useRef(dailyDirty);
+  dailyDirtyRef.current = dailyDirty;
+  const dailySavingRef = useRef(false);
+  const loadedDayNotePathRef = useRef<string | null>(null);
+  const dayNoteSeqRef = useRef(0);
+  const dailyConflictRef = useRef(dailyConflict);
+  dailyConflictRef.current = dailyConflict;
+
+  const loadDayNote = useCallback(
+    async (opts?: { forceResetDraft?: boolean }) => {
+      const seq = ++dayNoteSeqRef.current;
+      if (effectiveMode !== 'day' || !activeDayNotePath) {
+        loadedDayNotePathRef.current = null;
+        setDailyDoc(null);
+        setDailyDraft('');
+        setDailyConflict(false);
+        setDailyDocLoading(false);
+        return;
+      }
+      const isSameLoadedPath =
+        !opts?.forceResetDraft &&
+        loadedDayNotePathRef.current === activeDayNotePath &&
+        dailyDocRef.current?.path === activeDayNotePath;
+      if (!isSameLoadedPath) {
+        setDailyDocLoading(true);
+      }
+      try {
+        const loaded = await api.readNote(vaultId, activeDayNotePath);
+        if (seq !== dayNoteSeqRef.current) return;
+        if (isSameLoadedPath && dailyDirtyRef.current) {
+          if (dailyDocRef.current && loaded.version !== dailyDocRef.current.version) {
+            setDailyConflict(true);
+          }
+          return;
+        }
+        loadedDayNotePathRef.current = loaded.path;
+        setDailyDoc(loaded);
+        setDailyDraft(loaded.content);
+        setDailyConflict(false);
+      } catch {
+        if (seq !== dayNoteSeqRef.current) return;
+        if (!isSameLoadedPath) {
+          loadedDayNotePathRef.current = null;
+          setDailyDoc(null);
+          setDailyDraft('');
+          setDailyConflict(false);
+        }
+      } finally {
+        if (seq === dayNoteSeqRef.current) {
+          setDailyDocLoading(false);
+        }
+      }
+    },
+    [api, vaultId, effectiveMode, activeDayNotePath],
+  );
 
   useEffect(() => {
     void loadDayNote();
   }, [loadDayNote, activeDayNoteVersion, refreshNonce]);
 
+  const saveDailyNote = useCallback(async () => {
+    const doc = dailyDocRef.current;
+    const contentToSave = dailyDraftRef.current;
+    if (!doc || dailySavingRef.current || contentToSave === doc.content) return;
+
+    dailySavingRef.current = true;
+    setDailySaving(true);
+    try {
+      const res = await api.saveNote(vaultId, {
+        path: doc.path,
+        content: contentToSave,
+        baseVersion: doc.version,
+      });
+      if (loadedDayNotePathRef.current === doc.path) {
+        const updatedDoc: NoteDocumentResponse = {
+          ...doc,
+          content: contentToSave,
+          version: res.version,
+          size: res.size,
+          mtimeMs: res.mtimeMs,
+        };
+        dailyDocRef.current = updatedDoc;
+        setDailyDoc(updatedDoc);
+        setDailyConflict(false);
+      }
+      setNotice(null);
+      await loadCalendar({ silent: true });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        if (loadedDayNotePathRef.current === doc.path) {
+          setDailyConflict(true);
+        }
+        setNotice('Daily note changed on disk — reload from disk to sync before saving.');
+      } else {
+        onApiError(err);
+        setNotice(err instanceof ApiError ? err.message : 'Could not save daily note.');
+      }
+    } finally {
+      dailySavingRef.current = false;
+      setDailySaving(false);
+    }
+  }, [api, vaultId, loadCalendar, onApiError]);
+
+  // Flush pending edits with keepalive if the user switches tabs before the debounce fires.
+  useEffect(() => {
+    return () => {
+      const doc = dailyDocRef.current;
+      const draft = dailyDraftRef.current;
+      if (doc && !dailySavingRef.current && !dailyConflictRef.current && draft !== doc.content) {
+        void api
+          .saveNote(vaultId, { path: doc.path, content: draft, baseVersion: doc.version }, { keepalive: true })
+          .catch(() => undefined);
+      }
+    };
+  }, [api, vaultId]);
+
+  useEffect(() => {
+    if (
+      effectiveMode !== 'day' ||
+      dailyNoteMode !== 'edit' ||
+      !dailyDirty ||
+      dailySaving ||
+      dailyConflict
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void saveDailyNote();
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [effectiveMode, dailyNoteMode, dailyDirty, dailyDraft, dailySaving, dailyConflict, saveDailyNote]);
+
+  const handleDailyEditorKeyDown = (ev: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      void saveDailyNote();
+    }
+  };
+
+  const handleSwitchDailyNoteMode = (nextMode: CalendarDailyNoteMode): void => {
+    if (nextMode === 'read' && dailyDirty && !dailyConflict) {
+      void saveDailyNote();
+    }
+    setDailyNoteMode(nextMode);
+  };
+
   const dailyNoteHtml = useMemo(() => {
     if (!dailyDoc) return '';
-    return renderMarkdown(dailyDoc.content);
-  }, [dailyDoc]);
+    return renderMarkdown(dailyDirty ? dailyDraft : dailyDoc.content);
+  }, [dailyDoc, dailyDirty, dailyDraft]);
 
   const handleOpenPeriodicNote = useCallback(
     async (kind: CalendarPeriodicNoteKind, date: string, opts?: { stayInDayView?: boolean }) => {
@@ -437,7 +611,10 @@ export default function CalendarView({
         if (opts?.stayInDayView) {
           await loadCalendar({ silent: true });
           const loaded = await api.readNote(vaultId, res.path);
+          loadedDayNotePathRef.current = loaded.path;
           setDailyDoc(loaded);
+          setDailyDraft(loaded.content);
+          setDailyConflict(false);
         } else {
           onNavigateNote(res.path);
         }
@@ -1418,19 +1595,49 @@ export default function CalendarView({
                   <div className="cal-day-note-actions">
                     {dailyDoc && (
                       <>
+                        {dailyNoteMode === 'edit' && (
+                          <span className={`cal-day-note-status${dailyConflict ? ' conflict' : dailyDirty ? ' dirty' : ''}`}>
+                            {dailyConflict
+                              ? 'Conflict'
+                              : dailySaving
+                                ? 'Saving…'
+                                : dailyDirty
+                                  ? 'Unsaved'
+                                  : 'Saved'}
+                          </span>
+                        )}
+                        {dailyConflict && (
+                          <button
+                            type="button"
+                            className="notes-btn small"
+                            onClick={() => void loadDayNote({ forceResetDraft: true })}
+                          >
+                            Reload
+                          </button>
+                        )}
+                        {dailyNoteMode === 'edit' && dailyDirty && !dailyConflict && (
+                          <button
+                            type="button"
+                            className="notes-btn small primary"
+                            disabled={dailySaving}
+                            onClick={() => void saveDailyNote()}
+                          >
+                            Save
+                          </button>
+                        )}
                         <button
                           type="button"
                           className={`notes-btn small${dailyNoteMode === 'read' ? ' active' : ''}`}
-                          onClick={() => setDailyNoteMode('read')}
+                          onClick={() => handleSwitchDailyNoteMode('read')}
                         >
                           Markdown
                         </button>
                         <button
                           type="button"
-                          className={`notes-btn small${dailyNoteMode === 'source' ? ' active' : ''}`}
-                          onClick={() => setDailyNoteMode('source')}
+                          className={`notes-btn small${dailyNoteMode === 'edit' ? ' active' : ''}`}
+                          onClick={() => handleSwitchDailyNoteMode('edit')}
                         >
-                          Source
+                          Edit
                         </button>
                         <button
                           type="button"
@@ -1444,14 +1651,19 @@ export default function CalendarView({
                   </div>
                 </div>
 
-                <div className="cal-day-note-body">
+                <div className={`cal-day-note-body${dailyNoteMode === 'edit' && dailyDoc ? ' editing' : ''}`}>
                   {dailyDocLoading ? (
                     <div className="spinner">Loading daily note…</div>
                   ) : dailyDoc ? (
-                    dailyNoteMode === 'source' ? (
-                      <pre className="cal-day-note-source">
-                        <code>{dailyDoc.content}</code>
-                      </pre>
+                    dailyNoteMode === 'edit' ? (
+                      <textarea
+                        className="cal-day-note-editor"
+                        aria-label={`Edit ${dailyDoc.path}`}
+                        value={dailyDraft}
+                        onChange={(ev) => setDailyDraft(ev.target.value)}
+                        onKeyDown={handleDailyEditorKeyDown}
+                        spellCheck={false}
+                      />
                     ) : (
                       <article
                         className="notes-reader answer cal-day-note-reader"

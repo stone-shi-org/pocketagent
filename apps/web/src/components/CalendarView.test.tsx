@@ -8,6 +8,7 @@ import {
 import { DEFAULT_HOST } from '../api/host.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { locationToHash, parseLocation } from '../hooks/useHashRoute.js';
+import { saveCalendarViewPref } from '../notes/calendar-pref.js';
 import { registerBuiltInNoteViews } from '../notes/register-views.js';
 import { defaultNoteViewRegistry } from '../notes/view-registry.js';
 import { DayPlannerTimeline, layoutDayPlannerBlocks } from './DayPlannerTimeline.js';
@@ -155,5 +156,34 @@ describe('PA-207: Calendar virtual route, view registry, and Day Planner timelin
     expect(html).toContain('Month');
     expect(html).toContain('Day');
     expect(html).toContain('Settings');
+  });
+
+  it('restores the last selected calendar mode from localStorage on remount', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    });
+    try {
+      saveCalendarViewPref(DEFAULT_HOST.id, 'vault-persisted', { mode: 'day' });
+      const html = renderToStaticMarkup(
+        <HostProvider endpoint={DEFAULT_HOST}>
+          <CalendarView
+            vaultId="vault-persisted"
+            vault={null}
+            entries={[]}
+            vaultConfig={null}
+            refreshNonce={0}
+            onNavigateNote={vi.fn()}
+            onApiError={vi.fn()}
+          />
+        </HostProvider>,
+      );
+      expect(html).toContain('data-calendar-mode="day"');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
