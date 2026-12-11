@@ -251,7 +251,10 @@ describe('planner shell command argv & boot warning (PA-268)', () => {
     };
   }
 
-  it('spawns PowerShell and cmd with family-specific argv in planner bash/exec_command', async () => {
+  // PA-276: spawns `#!/bin/sh` stub scripts to inspect argv (POSIX-only).
+  it.skipIf(process.platform === 'win32')(
+    'spawns PowerShell and cmd with family-specific argv in planner bash/exec_command (POSIX shebang stub)',
+    async () => {
     t = await createTestApp();
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-268-planner-'));
     const fakePwsh = path.join(tempDir, 'pwsh');

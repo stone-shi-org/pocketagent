@@ -939,7 +939,8 @@ describe('pi adapter: structured, forced skip-permissions (no approval concept a
   });
 });
 
-describe('PTY lifecycle', () => {
+// PA-276: spawns `/bin/bash` over node-pty (POSIX shell PTY test).
+describe.skipIf(process.platform === 'win32')('PTY lifecycle (POSIX bash PTY)', () => {
   let t: TestApp;
 
   beforeEach(async () => {

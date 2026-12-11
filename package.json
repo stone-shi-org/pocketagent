@@ -12,6 +12,7 @@
     "build": "pnpm -F @pocketagent/protocol build && pnpm -F @pocketagent/node-kit build && pnpm -F @pocketagent/server build && pnpm -F @pocketagent/hub build && pnpm -F @pocketagent/web build && pnpm -F @pocketagent/extension build",
     "start": "pnpm -F @pocketagent/server start",
     "test": "pnpm protocol && vitest run",
+    "test:windows": "pnpm protocol && vitest run --config vitest.windows.config.ts",
     "test:watch": "pnpm protocol && vitest",
     "lint": "pnpm protocol && eslint .",
     "lint:fix": "pnpm protocol && eslint . --fix",

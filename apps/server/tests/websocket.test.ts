@@ -31,7 +31,8 @@ interface Client {
   close: () => Promise<void>;
 }
 
-describe('websocket terminal transport', () => {
+// PA-276: spawns `/bin/bash` PTY sessions over WebSocket (POSIX shell PTY test).
+describe.skipIf(process.platform === 'win32')('websocket terminal transport (POSIX bash PTY)', () => {
   let t: TestApp;
   let baseUrl: string;
   const clients: Client[] = [];

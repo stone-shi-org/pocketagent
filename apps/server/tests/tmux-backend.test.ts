@@ -21,8 +21,10 @@ async function tmuxAvailable(): Promise<boolean> {
   }
 }
 
-const HAS_TMUX = await tmuxAvailable();
-const describeTmux = HAS_TMUX ? describe : describe.skip;
+const IS_WIN32 = process.platform === 'win32';
+const HAS_TMUX = !IS_WIN32 && (await tmuxAvailable());
+// PA-276: tmux is unsupported on Windows (lite host profile; direct backend only).
+const describeTmux = describe.skipIf(IS_WIN32 || !HAS_TMUX);
 
 async function killTestServer(): Promise<void> {
   try {
@@ -85,7 +87,8 @@ describe('backend selection', () => {
   });
 });
 
-describe('DirectPtyBackend', () => {
+// PA-276: spawns `/bin/bash` with cwd `/tmp` (POSIX PTY test).
+describe.skipIf(IS_WIN32)('DirectPtyBackend (POSIX bash PTY)', () => {
   it('is always available and reports no external id', async () => {
     const backend = new DirectPtyBackend();
     expect((await backend.checkAvailable()).available).toBe(true);

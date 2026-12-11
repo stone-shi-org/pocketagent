@@ -1,0 +1,95 @@
+---
+# Separate, non-blocking Bamboo plan for Windows CI verification (PA-276).
+#
+# ## Why this is a separate plan (non-blocking for Linux releases)
+#
+# Bamboo YAML Specs v2 has no per-stage "allow failure" flag: any failing job
+# inside `bamboo-specs.yaml` (`PA-PA`) fails the entire release plan, and a
+# job requiring a Windows agent that is offline or not yet provisioned would
+# stall Linux builds in the queue. Keeping Windows CI in its own plan
+# (`PA-PAWIN`) lets Windows verification run automatically on commits without
+# blocking Linux Docker image builds or tagged releases (`PA-PA`) until the
+# Windows job is consistently green.
+#
+# ## One-time setup on Bamboo (when a Windows remote agent is available)
+#
+#   1. Provision a Windows 11 / Windows Server remote agent with the toolchain
+#      documented in `docs/windows-ci.md` (Git, Node 22, pnpm 12.3.4 via
+#      corepack, pwsh 7, Python 3.12, VS 2022 Build Tools VCTools, Defender
+#      exclusions).
+#   2. Add the custom capability `pocketagent.windows.agent = true` on that
+#      Windows agent so the Linux `build-server` agent can never pick up this
+#      job.
+#   3. Create/import this plan (`PA-PAWIN`) from this spec file in the Bamboo UI
+#      (or move specs under `bamboo-specs/` once multi-spec scanning is enabled).
+#   4. Leave `notifications` webhook `url` empty in git; configure any webhook
+#      endpoint in the Bamboo UI only.
+version: 2
+
+plan:
+  project-key: PA
+  key: PAWIN
+  name: pocketagent-windows-ci
+  description: >-
+    Non-blocking Windows CI verification (PA-276): runs frozen-lockfile
+    install, protocol and workspace builds, the Windows-safe Vitest subset
+    (including real-Windows NTFS/taskkill/PATHEXT tests and CRLF/O_NOFOLLOW
+    invariants), lint, and typecheck on a Windows agent. Allowed to fail
+    without blocking Linux releases in PA-PA until green.
+
+stages:
+  - Windows Verification (Non-Blocking):
+      manual: false
+      final: false
+      jobs:
+        - Windows Test and Build
+
+Windows Test and Build:
+  key: WIN1
+  tasks:
+    - checkout:
+        description: Checkout Default Repository
+        force-clean-build: false
+    - script:
+        description: Run Windows install, tests, build, lint, and typecheck
+        interpreter: SHELL
+        scripts:
+          - |-
+            pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\test.ps1
+            exit /b %ERRORLEVEL%
+    - test-parser:
+        type: junit
+        description: Parse Windows vitest results
+        ignore-time: false
+        test-results:
+          - 'test-reports/*.xml'
+
+  requirements:
+    # Explicitly pins this job to a Windows agent advertising this custom
+    # capability so the Linux `build-server` agent never attempts to run it.
+    - pocketagent.windows.agent
+
+triggers:
+  - polling:
+      period: 180
+
+branches:
+  create: manually
+  delete: never
+
+notifications:
+  - events:
+      - plan-failed
+    recipients:
+      # Deliberately blank in git (same invariant as bamboo-specs.yaml): do not
+      # commit webhook slugs, credentials, or internal hostnames.
+      - webhook:
+          name: Notify Pocket Agent
+          url: ''
+
+labels:
+  - windows
+  - non-blocking
+
+other:
+  concurrent-build-plugin: system-default

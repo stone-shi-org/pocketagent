@@ -416,8 +416,11 @@ describe('BrowserService (PA-178)', () => {
     expect(inst.launched.cdpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
     const profile = path.join(fake.dataDir, 'browser-profiles', 'pocket-agent-1');
     expect(fake.launches[0]).toContain(`--user-data-dir=${profile}`);
-    expect(fs.statSync(profile).mode & 0o777).toBe(0o700);
-    expect(fs.statSync(path.join(fake.dataDir, 'browser-profiles')).mode & 0o777).toBe(0o700);
+    if (process.platform !== 'win32') {
+      // POSIX 0700 mode bits are ignored on Windows (PA-271 / finding G).
+      expect(fs.statSync(profile).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(path.join(fake.dataDir, 'browser-profiles')).mode & 0o777).toBe(0o700);
+    }
     // The sandbox probe failed in the fake, so it is disclosed and --no-sandbox is used.
     expect(service!.sandboxAvailable()).toBe(false);
     expect(fake.launches[0]).toContain('--no-sandbox');

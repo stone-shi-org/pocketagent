@@ -68,6 +68,19 @@ export function makeConfig(overrides: Record<string, string> = {}): Config {
     POCKETAGENT_SHELL: '/bin/bash',
     PATH: process.env.PATH,
     HOME: process.env.HOME,
+    ...(process.platform === 'win32'
+      ? {
+          LOCALAPPDATA: process.env.LOCALAPPDATA,
+          USERPROFILE: process.env.USERPROFILE,
+          SYSTEMROOT: process.env.SYSTEMROOT,
+          COMSPEC: process.env.COMSPEC,
+          PATHEXT: process.env.PATHEXT,
+          // PA-276: tests use `:memory:` SQLite and isolated temp workspaces;
+          // do not fail `createTestApp()` if the Windows CI runner happens to
+          // have an existing `%LOCALAPPDATA%\PocketAgent` with inherited ACLs.
+          POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL: 'true',
+        }
+      : {}),
     ...overrides,
   } as NodeJS.ProcessEnv);
 }

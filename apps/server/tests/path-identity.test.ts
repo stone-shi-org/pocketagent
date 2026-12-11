@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { recordAttachmentRoot } from '../src/attachments/retention.js';
@@ -129,7 +130,7 @@ describe('PA-270: canonical path identity (win32 / darwin / linux)', () => {
     expect(ws.remove('c:/src/repo/')).toBe(true);
     expect(ws.getRoots()).toEqual([]);
 
-    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join('/tmp', 'pa270-pw-')));
+    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa270-pw-')));
     try {
       const subA = path.join(tmpRoot, 'agent-a');
       fs.mkdirSync(subA);

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   ConversationStore,
@@ -68,7 +69,7 @@ describe('readTranscriptMeta', () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = fs.realpathSync(fs.mkdtempSync('/tmp/pa-meta-'));
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-meta-')));
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -324,7 +325,7 @@ describe('ConversationStore', () => {
 
   beforeEach(() => {
     ws = makeWorkspace();
-    projectsDir = fs.mkdtempSync('/tmp/pa-projects-');
+    projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-projects-'));
   });
   afterEach(() => {
     ws.cleanup();
@@ -401,7 +402,7 @@ describe('ConversationStore', () => {
   });
 
   it('never lists a conversation outside the workspace roots', async () => {
-    const outside = fs.mkdtempSync('/tmp/pa-outside-');
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-outside-'));
     try {
       writeTranscript(outside, 'secret-conv');
       writeTranscript(ws.project, 'allowed-conv');
@@ -442,7 +443,7 @@ describe('ConversationStore', () => {
     });
 
     it('refuses a cwd outside the workspace roots rather than reading anything', async () => {
-      const outside = fs.mkdtempSync('/tmp/pa-outside-title-');
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-outside-title-'));
       try {
         writeTranscript(outside, 'secret-conv');
         const store = new ConversationStore({
@@ -728,7 +729,7 @@ describe('ConversationStore.history', () => {
 
   beforeEach(() => {
     ws = makeWorkspace();
-    projectsDir = fs.realpathSync(fs.mkdtempSync('/tmp/pa-hist-'));
+    projectsDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-hist-')));
     store = new ConversationStore({
       projectsDir,
       workspaces: new WorkspaceRegistry([ws.root]),
@@ -765,7 +766,7 @@ describe('ConversationStore.history', () => {
   });
 
   it('refuses a conversation outside the workspace roots', async () => {
-    const outside = fs.realpathSync(fs.mkdtempSync('/tmp/pa-hist-out-'));
+    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-hist-out-')));
     try {
       const dir = path.join(projectsDir, encodeProjectDir(outside));
       fs.mkdirSync(dir, { recursive: true });
@@ -958,7 +959,7 @@ describe('ConversationStore on win32 (PA-267)', () => {
   };
 
   beforeEach(() => {
-    projectsDir = fs.mkdtempSync('/tmp/pa-win32-projects-');
+    projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-win32-projects-'));
   });
 
   afterEach(() => {

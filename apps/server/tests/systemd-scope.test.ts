@@ -25,7 +25,8 @@ afterEach(() => {
   for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-describe('scopedCommandOrPlain', () => {
+// PA-276: exercises POSIX `#!/bin/sh` + `chmod 0o755` PATH discovery for Linux systemd-run.
+describe.skipIf(process.platform === 'win32')('scopedCommandOrPlain (POSIX systemd-run PATH lookup)', () => {
   it('wraps in systemd-run when it is on PATH', () => {
     const dir = tmpDir(true);
     expect(findSystemdRun(dir)).toBe(path.join(dir, 'systemd-run'));

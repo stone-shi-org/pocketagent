@@ -605,7 +605,10 @@ describe('Hub /h/<id>/code/* live WebSocket teardown (PA-238)', () => {
   });
 });
 
-describe('End-to-end 2-hop Hub -> real Backend -> Unix-socket code-server (PA-238)', () => {
+// PA-276: binds a POSIX filesystem Unix domain socket (`code-server.sock`), which is unsupported on Windows.
+describe.skipIf(process.platform === 'win32')(
+  'End-to-end 2-hop Hub -> real Backend -> Unix-socket code-server (PA-238; POSIX Unix socket)',
+  () => {
   let hub: TestHub | null = null;
   let backend: TestApp | null = null;
   let csServer: http.Server | null = null;

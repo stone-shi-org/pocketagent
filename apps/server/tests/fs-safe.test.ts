@@ -36,7 +36,11 @@ describe('fs-safe openNoFollow / openNoFollowAsync (PA-271)', () => {
     }
   });
 
-  describe('POSIX branch (real filesystem)', () => {
+  // PA-276: exercises kernel O_NOFOLLOW and unprivileged file symlinks on POSIX.
+  // Real Windows NTFS junction/symlink coverage lives in `windows-real.test.ts`.
+  describe.skipIf(process.platform === 'win32')(
+    'POSIX branch (real filesystem — requires POSIX O_NOFOLLOW and unprivileged symlinks)',
+    () => {
     it('opens a regular file for reading and refuses symlinks with ELOOP', () => {
       const dir = makeTmpDir();
       const target = path.join(dir, 'real.txt');
@@ -133,7 +137,9 @@ describe('fs-safe openNoFollow / openNoFollowAsync (PA-271)', () => {
         code: 'ELOOP',
       });
     });
+  });
 
+  describe('POSIX branch (mocked fs)', () => {
     it('ORs O_NOFOLLOW directly into flags on POSIX without extra lstat/fstat', () => {
       const openSync = vi.fn(() => 42);
       const lstatSync = vi.fn();

@@ -34,7 +34,8 @@ function valueAfter(plist: string, key: string): string | undefined {
   return new RegExp(`<key>${key}</key>\\s*<(?:string|integer)>([^<]*)</`).exec(plist)?.[1];
 }
 
-describe('macOS LaunchAgent plist', () => {
+// PA-276: executes bash against scripts/macos/pocketagent-launchagent.sh (POSIX-only).
+describe.skipIf(process.platform === 'win32')('macOS LaunchAgent plist (requires bash)', () => {
   it('is a per-user agent pinned to the GUI session, restarted on any exit', () => {
     const plist = render();
     expect(valueAfter(plist, 'Label')).toBe('com.pocketagent.server');

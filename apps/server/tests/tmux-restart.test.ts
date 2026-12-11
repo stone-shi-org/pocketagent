@@ -16,8 +16,10 @@ async function tmuxAvailable(): Promise<boolean> {
   }
 }
 
-const HAS_TMUX = await tmuxAvailable();
-const describeTmux = HAS_TMUX ? describe : describe.skip;
+const IS_WIN32 = process.platform === 'win32';
+const HAS_TMUX = !IS_WIN32 && (await tmuxAvailable());
+// PA-276: tmux is unsupported on Windows (lite host profile; direct backend only).
+const describeTmux = describe.skipIf(IS_WIN32 || !HAS_TMUX);
 
 async function killTestServer(): Promise<void> {
   await execFileAsync('tmux', ['-L', TEST_SOCKET, 'kill-server']).catch(() => {});

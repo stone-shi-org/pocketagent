@@ -29,8 +29,11 @@ async function can(cmd: string, args: string[]): Promise<boolean> {
   }
 }
 
+const IS_WIN32 = process.platform === 'win32';
 const CAN_RUN =
-  (await can('tmux', ['-V'])) && (await can('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true']));
+  !IS_WIN32 &&
+  (await can('tmux', ['-V'])) &&
+  (await can('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true']));
 const itScoped = CAN_RUN ? it : it.skip;
 
 const cgroupOf = (pid: number | string) => fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8').trim();
@@ -60,7 +63,8 @@ afterEach(async () => {
   await execFileAsync('tmux', ['-L', SOCKET, 'kill-server']).catch(() => {});
 });
 
-describe('creating a session on an adopted socket', () => {
+// PA-276: requires Linux tmux + systemd-run --user --scope (unsupported on Windows).
+describe.skipIf(IS_WIN32)('creating a session on an adopted socket (Linux tmux + systemd-run)', () => {
   itScoped('starts the tmux server in its own scope, outside this process\'s cgroup', async () => {
     await service('app.slice').create('scoped', os.tmpdir());
 
