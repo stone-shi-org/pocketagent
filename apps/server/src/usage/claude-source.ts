@@ -14,10 +14,13 @@ const TIMEOUT_MS = 15_000;
 
 // Matches rate limit lines `/usage` prints, e.g.
 // "Current session: 46% used · resets Aug 13, 4:29pm (America/Los_Angeles)",
+// "Current session: 12% used · 1h 14m of 5h · resets Dec 11, 2:30pm (America/Los_Angeles)",
 // "Weekly limit: 30% used · resets Aug 20, 4:29pm (America/Los_Angeles)" or
-// "Current week (all models): 30% used · resets …". The parenthesised scope of
-// a "Current week" line is captured so a per-model weekly limit stays
-// distinguishable from the all-models one.
+// "Current week (all models): 30% used · resets …". Newer Claude Code builds
+// insert an elapsed-window segment (`· 1h 14m of 5h`) before `· resets`, so any
+// `·`-separated segments on the same line before `resets` are skipped. The
+// parenthesised scope of a "Current week" line is captured so a per-model
+// weekly limit stays distinguishable from the all-models one.
 /**
  * Removed from the probe's environment so `/usage` answers from the CLI's own
  * login (`~/.claude/.credentials.json`) rather than a setup token. The CLI
@@ -39,7 +42,7 @@ const NO_USAGE_LINE_ERROR =
   'on this host; a setup token cannot read them.';
 
 const USAGE_LINE_GLOBAL =
-  /(Current session|Session limit|Current week(?:\s*\(([^)]*)\))?|Weekly limit|7-day limit|5-hour limit|Weekly):\s*(\d+)%\s*used\s*·\s*resets\s+(.+?)\s*\(([^)]+)\)/gi;
+  /(Current session|Session limit|Current week(?:\s*\(([^)]*)\))?|Weekly limit|7-day limit|5-hour limit|Weekly):\s*(\d+)%\s*used(?:[ \t]*·[^\n]*?)?[ \t]*·[ \t]*resets[ \t]+(.+?)[ \t]*\(([^)]+)\)/gi;
 
 function unavailable(error: string | null = null): AgentUsageInfo {
   return {

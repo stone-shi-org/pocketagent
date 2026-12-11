@@ -198,6 +198,30 @@ describe('GET /api/usage', () => {
       expect(windows[1]).toMatchObject({ label: 'Weekly', percentUsed: 30, resetsAtLabel: 'Aug 20, 4:29pm' });
     });
 
+    it('parses lines that include an elapsed window segment before resets', async () => {
+      const fake = makeFakeClaude(
+        'You are currently using your subscription to power your Claude Code usage\n\n' +
+          'Current session: 12% used · 1h 14m of 5h · resets Dec 11, 2:30pm (America/Los_Angeles)\n' +
+          'Current week (all models): 30% used · 3d 10h of 7d · resets Dec 18, 4:29pm (America/Los_Angeles)\n',
+      );
+      fakes.push(fake);
+      t = await createTestApp({ ...NO_CODEX, ...NO_AGY, POCKETAGENT_CLAUDE_BIN: fake.bin });
+
+      const res = await t.app.inject({ method: 'GET', url: '/api/usage', headers: headers(t) });
+      const claude = findAgent(res.json().usage, 'claude') as Record<string, unknown>;
+      expect(claude.available).toBe(true);
+      expect(claude.percentUsed).toBe(12);
+      expect(claude.windowLabel).toBe('5-hour');
+      expect(claude.resetsAtLabel).toBe('Dec 11, 2:30pm');
+      expect(claude.timezone).toBe('America/Los_Angeles');
+      expect(claude.error).toBeNull();
+      const windows = claude.windows as Array<{ label: string; percentUsed: number; resetsAtLabel: string }>;
+      expect(windows).toEqual([
+        { label: '5-hour', percentUsed: 12, resetsAtLabel: 'Dec 11, 2:30pm', timezone: 'America/Los_Angeles' },
+        { label: 'Weekly', percentUsed: 30, resetsAtLabel: 'Dec 18, 4:29pm', timezone: 'America/Los_Angeles' },
+      ]);
+    });
+
     it('probes from the temp directory, never from a workspace', async () => {
       // Regression: the probe used to run in `workspaceRoots[0] ?? cwd()`, and
       // since every `claude -p` invocation files a transcript under the
