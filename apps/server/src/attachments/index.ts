@@ -5,12 +5,14 @@ import crypto from 'node:crypto';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
+  escapeWindowsReservedFilename,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_NAME_CHARS,
   type PromptAttachment,
   type PromptImage,
   type UploadAttachmentResponse,
 } from '@pocketagent/protocol';
+import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { isContained } from '../workspaces/index.js';
 
 /**
@@ -83,7 +85,7 @@ export function sanitizeAttachmentName(raw: string): string {
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
     // Zero-width, BOM, bidi overrides and isolates.
     .replace(/[\u200B-\u200F\uFEFF\u202A-\u202E\u2066-\u2069]/g, '')
-    // Reserved on some filesystem or shell somewhere, and never needed.
+    // Reserved on Windows / POSIX / shells (`:` prevents NTFS alternate data streams).
     .replace(/[<>:"|?*`$]/g, '_')
     .replace(/\s+/g, ' ')
     .trim()
@@ -97,7 +99,13 @@ export function sanitizeAttachmentName(raw: string): string {
   let stem = ext ? name.slice(0, -rawExt.length) : name;
   stem = stem.replace(/[.\s]+$/, '');
   if (stem.length === 0) stem = 'file';
+  stem = escapeWindowsReservedFilename(stem, '_');
   stem = truncateUtf8(stem, MAX_SAFE_NAME_BYTES - Buffer.byteLength(ext));
+  stem = escapeWindowsReservedFilename(stem, '_');
+  if (Buffer.byteLength(`${stem}${ext}`) > MAX_SAFE_NAME_BYTES) {
+    const cap = Math.max(1, MAX_SAFE_NAME_BYTES - Buffer.byteLength(ext) - 1);
+    stem = `${truncateUtf8(stem.slice(0, -1), cap)}_`;
+  }
   return `${stem}${ext}`;
 }
 
@@ -120,11 +128,18 @@ function stamp(now: Date): string {
   );
 }
 
-/** `report.pdf` → `report_20261012-143005_a1b2.pdf`. */
+/**
+ * `report.pdf` → `report_20261012-143005_a1b2.pdf`.
+ * Re-sanitizes the input name so direct callers cannot introduce Windows-unsafe
+ * characters (`:`, `<>"|?*`), reserved device names, or trailing dots/spaces.
+ */
 export function uniqueAttachmentName(safeName: string, now = new Date(), hex = crypto.randomBytes(2).toString('hex')): string {
-  const ext = path.extname(safeName);
-  const stem = ext ? safeName.slice(0, -ext.length) : safeName;
-  return `${stem}_${stamp(now)}_${hex}${ext}`;
+  const sanitized = sanitizeAttachmentName(safeName);
+  const rawExt = path.extname(sanitized);
+  const ext = EXTENSION_RE.test(rawExt) ? rawExt : '';
+  const stem = ext ? sanitized.slice(0, -ext.length) : sanitized;
+  const safeHex = hex.replace(/[^A-Za-z0-9_-]/g, '') || '0000';
+  return `${stem}_${stamp(now)}_${safeHex}${ext}`;
 }
 
 // ---- Landing -----------------------------------------------------------------
@@ -170,7 +185,8 @@ export function plannerLandingTarget(workspacePath: string): LandingTarget {
 function prepareLandingDir(target: LandingTarget): { realRoot: string; realDir: string } {
   let realRoot: string;
   try {
-    realRoot = fs.realpathSync(target.root);
+    fs.statSync(target.root);
+    realRoot = canonicalizePath(target.root);
   } catch {
     throw new AttachmentError('The directory this chat runs in no longer exists.', 'not_found');
   }
@@ -198,7 +214,7 @@ function prepareLandingDir(target: LandingTarget): { realRoot: string; realDir: 
       );
     }
   }
-  const realDir = fs.realpathSync(current);
+  const realDir = canonicalizePath(current);
   if (!isContained(realRoot, realDir)) {
     throw new AttachmentError('Refusing to save an attachment outside the chat\'s directory.', 'forbidden');
   }
@@ -640,12 +656,13 @@ export function removeLandedAttachments(
 ): number {
   let realRoot: string;
   try {
-    realRoot = fs.realpathSync(root);
+    fs.statSync(root);
+    realRoot = canonicalizePath(root);
   } catch {
     return 0;
   }
   const allowed = [SESSION_ATTACHMENTS_DIR, PLANNER_UPLOADS_DIR, ...extraDirs].map((dir) =>
-    path.join(realRoot, ...dir.split('/').filter(Boolean)),
+    canonicalPathKey(path.join(realRoot, ...dir.split('/').filter(Boolean))),
   );
   let removed = 0;
   for (const attachment of attachments) {
@@ -657,9 +674,9 @@ export function removeLandedAttachments(
     }
     for (const rel of rels) {
       const abs = path.resolve(realRoot, ...rel.split('/'));
-      if (!allowed.some((dir) => path.dirname(abs) === dir)) continue;
+      if (!allowed.some((dir) => canonicalPathKey(path.dirname(abs)) === dir)) continue;
       try {
-        if (fs.realpathSync(path.dirname(abs)) !== path.dirname(abs)) continue;
+        if (canonicalPathKey(path.dirname(abs)) !== canonicalPathKey(canonicalizePath(path.dirname(abs)))) continue;
         const stat = fs.lstatSync(abs);
         if (!stat.isFile()) continue;
         fs.unlinkSync(abs);

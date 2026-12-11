@@ -1,4 +1,3 @@
-import path from 'node:path';
 import {
   PROMPT_HISTORY_MAX_ENTRIES,
   type PromptHistoryEntry,
@@ -6,6 +5,7 @@ import {
 } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 import { findWorktreeRoot, treeRootOf } from '../git/worktree-paths.js';
+import { canonicalPathKey, pathModuleFor, type PathIdentityOptions } from '../path-identity.js';
 import { findMainRepoCwd } from '../projects/index.js';
 import { WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
 
@@ -64,7 +64,10 @@ export interface PromptHistoryScopeDeps {
 export async function resolveCodeProjectScope(
   workspaces: WorkspaceRegistry,
   requestedPath: string,
+  opts: PathIdentityOptions = {},
 ): Promise<string> {
+  const platform = opts.platform ?? process.platform;
+  const pathMod = pathModuleFor(platform);
   let real: string;
   try {
     real = await workspaces.resolveWorkspacePath(requestedPath);
@@ -80,19 +83,20 @@ export async function resolveCodeProjectScope(
   // Normalize to working tree root first (rolls subdirectories of a worktree up
   // to the worktree root), then roll linked worktrees up to the main checkout so
   // all worktrees of a project share one history scope.
-  const treeRoot = treeRootOf(real);
-  const wtRoot = findWorktreeRoot(treeRoot);
+  const displayTreeRoot = findWorktreeRoot(real, platform) ?? real;
+  const treeKey = treeRootOf(real, opts);
+  const wtRoot = findWorktreeRoot(displayTreeRoot, platform);
   const candidateMain =
-    wtRoot !== null ? path.dirname(path.dirname(wtRoot)) : await findMainRepoCwd(treeRoot);
+    wtRoot !== null ? pathMod.dirname(pathMod.dirname(wtRoot)) : await findMainRepoCwd(treeKey);
 
-  let projectRoot = treeRoot;
+  let projectRoot = displayTreeRoot;
   if (candidateMain !== null) {
     try {
       // Only roll up when the main checkout itself is inside a configured
       // workspace root — never allow a linked worktree to escape containment.
       projectRoot = await workspaces.resolveWorkspacePath(candidateMain);
     } catch {
-      projectRoot = treeRoot;
+      projectRoot = displayTreeRoot;
     }
   }
 
@@ -161,21 +165,76 @@ export async function resolvePromptHistoryScope(
  * ghost-text completion, and is never written to server logs.
  */
 export class PromptHistoryStore {
+  private readonly pathOpts: PathIdentityOptions;
+
   constructor(
     private readonly db: Db,
     private readonly maxEntries = PROMPT_HISTORY_MAX_ENTRIES,
-  ) {}
+    opts: PathIdentityOptions = {},
+  ) {
+    this.pathOpts = opts;
+  }
+
+  private get platform(): NodeJS.Platform {
+    return this.pathOpts.platform ?? process.platform;
+  }
+
+  private canonicalScopeKey(scope: string): string {
+    if (!scope.startsWith(CODE_HISTORY_SCOPE_PREFIX)) return scope;
+    const rawPath = scope.slice(CODE_HISTORY_SCOPE_PREFIX.length);
+    return `${CODE_HISTORY_SCOPE_PREFIX}${canonicalPathKey(rawPath, this.pathOpts)}`;
+  }
+
+  /**
+   * On case-insensitive platforms (`win32`, `darwin`), finds any existing
+   * `code:...` scopes in SQLite whose `canonicalPathKey` matches `scope` so
+   * legacy/mixed-case keys share one history bucket without splitting rows.
+   */
+  private matchingStoredScopes(scope: string): string[] {
+    if (
+      !scope.startsWith(CODE_HISTORY_SCOPE_PREFIX) ||
+      (this.platform !== 'win32' && this.platform !== 'darwin')
+    ) {
+      return [scope];
+    }
+    const targetKey = this.canonicalScopeKey(scope);
+    const stored = this.db
+      .prepare("SELECT DISTINCT scope FROM prompt_history WHERE scope LIKE 'code:%'")
+      .all() as { scope: string }[];
+    const matches = stored
+      .map((r) => r.scope)
+      .filter((s) => this.canonicalScopeKey(s) === targetKey);
+    if (matches.length === 0) return [scope];
+    // Prefer exact match first if present.
+    if (matches.includes(scope)) {
+      return [scope, ...matches.filter((s) => s !== scope)];
+    }
+    return matches;
+  }
 
   /** Entries for `scope`, newest first (`last_used_at DESC, id DESC`). */
   list(scope: string): PromptHistoryEntry[] {
+    const scopes = this.matchingStoredScopes(scope);
+    if (scopes.length === 1) {
+      const rows = this.db
+        .prepare(
+          `SELECT id, scope, text, created_at, last_used_at, use_count
+             FROM prompt_history
+            WHERE scope = ?
+            ORDER BY last_used_at DESC, id DESC`,
+        )
+        .all(scopes[0]) as PromptHistoryRow[];
+      return rows.map(rowToEntry);
+    }
+    const placeholders = scopes.map(() => '?').join(', ');
     const rows = this.db
       .prepare(
         `SELECT id, scope, text, created_at, last_used_at, use_count
            FROM prompt_history
-          WHERE scope = ?
+          WHERE scope IN (${placeholders})
           ORDER BY last_used_at DESC, id DESC`,
       )
-      .all(scope) as PromptHistoryRow[];
+      .all(...scopes) as PromptHistoryRow[];
     return rows.map(rowToEntry);
   }
 
@@ -190,14 +249,30 @@ export class PromptHistoryStore {
       )
       .all() as { scope: string; count: number; last_used_at: number }[];
     let totalCount = 0;
-    const scopes: PromptHistoryScopeSummary[] = rows.map((row) => {
+    const byKey = new Map<string, PromptHistoryScopeSummary>();
+    for (const row of rows) {
       totalCount += row.count;
-      return {
-        scope: row.scope,
-        count: row.count,
-        lastUsedAt: row.last_used_at,
-      };
-    });
+      const key =
+        this.platform === 'win32' || this.platform === 'darwin'
+          ? this.canonicalScopeKey(row.scope)
+          : row.scope;
+      const existing = byKey.get(key);
+      if (existing) {
+        existing.count += row.count;
+        if (row.last_used_at > existing.lastUsedAt) {
+          existing.lastUsedAt = row.last_used_at;
+        }
+      } else {
+        byKey.set(key, {
+          scope: row.scope,
+          count: row.count,
+          lastUsedAt: row.last_used_at,
+        });
+      }
+    }
+    const scopes = [...byKey.values()].sort(
+      (a, b) => b.lastUsedAt - a.lastUsedAt || a.scope.localeCompare(b.scope),
+    );
     return { totalCount, scopes };
   }
 
@@ -211,9 +286,10 @@ export class PromptHistoryStore {
     if (!text) return null;
 
     const tx = this.db.transaction((): PromptHistoryEntry => {
+      const effectiveScope = this.matchingStoredScopes(scope)[0] ?? scope;
       const maxRow = this.db
         .prepare('SELECT MAX(last_used_at) AS max_ts FROM prompt_history WHERE scope = ?')
-        .get(scope) as { max_ts: number | null } | undefined;
+        .get(effectiveScope) as { max_ts: number | null } | undefined;
       // Ensure strictly monotonic recency per scope even when two sends arrive
       // within the same millisecond (e.g. burst sends or deterministic tests).
       const ts = Math.max(now, (maxRow?.max_ts ?? 0) + 1);
@@ -226,9 +302,9 @@ export class PromptHistoryStore {
              last_used_at = excluded.last_used_at,
              use_count = prompt_history.use_count + 1`,
         )
-        .run(scope, text, ts, ts);
+        .run(effectiveScope, text, ts, ts);
 
-      this.evictOverflow(scope);
+      this.evictOverflow(effectiveScope);
 
       const row = this.db
         .prepare(
@@ -236,7 +312,7 @@ export class PromptHistoryStore {
              FROM prompt_history
             WHERE scope = ? AND text = ?`,
         )
-        .get(scope, text) as PromptHistoryRow;
+        .get(effectiveScope, text) as PromptHistoryRow;
       return rowToEntry(row);
     });
 
@@ -262,9 +338,10 @@ export class PromptHistoryStore {
     if (ordered.length === 0) return 0;
 
     const tx = this.db.transaction((): number => {
+      const effectiveScope = this.matchingStoredScopes(scope)[0] ?? scope;
       const existingMin = this.db
         .prepare('SELECT MIN(last_used_at) AS min_ts FROM prompt_history WHERE scope = ?')
-        .get(scope) as { min_ts: number | null } | undefined;
+        .get(effectiveScope) as { min_ts: number | null } | undefined;
 
       // Place migrated legacy entries before any already-synced server rows
       // (while preserving their relative oldest-first ordering) so a second
@@ -283,11 +360,11 @@ export class PromptHistoryStore {
       let inserted = 0;
       for (let i = 0; i < ordered.length; i += 1) {
         const ts = baseTs + i;
-        const result = insert.run(scope, ordered[i], ts, ts);
+        const result = insert.run(effectiveScope, ordered[i], ts, ts);
         inserted += result.changes;
       }
 
-      this.evictOverflow(scope);
+      this.evictOverflow(effectiveScope);
       return inserted;
     });
 
@@ -300,7 +377,15 @@ export class PromptHistoryStore {
   }
 
   clearScope(scope: string): number {
-    const result = this.db.prepare('DELETE FROM prompt_history WHERE scope = ?').run(scope);
+    const scopes = this.matchingStoredScopes(scope);
+    if (scopes.length === 1) {
+      const result = this.db.prepare('DELETE FROM prompt_history WHERE scope = ?').run(scopes[0]);
+      return result.changes;
+    }
+    const placeholders = scopes.map(() => '?').join(', ');
+    const result = this.db
+      .prepare(`DELETE FROM prompt_history WHERE scope IN (${placeholders})`)
+      .run(...scopes);
     return result.changes;
   }
 

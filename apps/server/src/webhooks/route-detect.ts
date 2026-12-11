@@ -18,6 +18,7 @@ import {
 } from '../db/index.js';
 import { execSafeGit } from '../git/safe-git.js';
 import { findWorktreeRoot, treeRootOf } from '../git/worktree-paths.js';
+import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { readGitOriginUrl, readGitOriginUrlSync } from '../routes/capabilities.js';
 import { buildChildEnv } from '../sessions/env.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
@@ -134,7 +135,9 @@ export function validateAndPruneRouteCacheSync(
   for (const row of rows) {
     let real: string;
     try {
-      real = fsSync.realpathSync(path.resolve(row.cwd));
+      const resolved = path.resolve(row.cwd);
+      fsSync.statSync(resolved);
+      real = canonicalizePath(resolved);
       if (!fsSync.statSync(real).isDirectory()) {
         deleteWebhookRouteCacheEntry(db, row.webhook_id, row.route_key);
         continue;
@@ -224,10 +227,12 @@ export async function discoverCandidateRepos(
       }
     }
 
-    if (byCwd.has(realRepo)) return;
+    const repoKey = canonicalPathKey(realRepo);
+    if (byCwd.has(repoKey)) return;
     if (!(await hasGitMarker(realRepo))) return;
 
-    const treeRoots = new Set<string>([treeRootOf(realRepo)]);
+    const seenTreeKeys = new Set<string>([treeRootOf(realRepo)]);
+    const treeRoots: string[] = [realRepo];
     const worktreesDir = path.join(realRepo, '.worktrees');
     try {
       const entries = await fs.readdir(worktreesDir, { withFileTypes: true });
@@ -237,7 +242,11 @@ export async function discoverCandidateRepos(
         try {
           const realWt = await workspaces.resolveWorkspacePath(wtPath);
           if (await hasGitMarker(realWt)) {
-            treeRoots.add(treeRootOf(realWt));
+            const wtKey = treeRootOf(realWt);
+            if (!seenTreeKeys.has(wtKey)) {
+              seenTreeKeys.add(wtKey);
+              treeRoots.push(realWt);
+            }
           }
         } catch {
           // Ignore worktrees that fail containment or do not exist.
@@ -247,10 +256,10 @@ export async function discoverCandidateRepos(
       // No `.worktrees` directory.
     }
 
-    byCwd.set(realRepo, {
+    byCwd.set(repoKey, {
       cwd: realRepo,
       gitRemote: await readGitOriginUrl(realRepo),
-      treeRoots: [...treeRoots],
+      treeRoots,
     });
   };
 
@@ -485,7 +494,7 @@ async function detectFromPastDeliveries(
             )
             .all(hook.id, `${keyUpper}-%`) as { cwd: string }[]);
 
-  const counts = new Map<string, number>();
+  const counts = new Map<string, { cwd: string; count: number }>();
 
   for (const r of [...deliveryRows, ...issueSessionRows]) {
     if (!r.cwd) continue;
@@ -495,7 +504,9 @@ async function detectFromPastDeliveries(
     const candidatePath = wtRoot !== null ? path.dirname(path.dirname(wtRoot)) : treeRootOf(r.cwd);
     try {
       const resolved = await workspaces.resolveWorkspacePath(candidatePath);
-      counts.set(resolved, (counts.get(resolved) ?? 0) + 1);
+      const key = canonicalPathKey(resolved);
+      const prev = counts.get(key);
+      counts.set(key, { cwd: prev?.cwd ?? resolved, count: (prev?.count ?? 0) + 1 });
     } catch {
       // Stale path outside workspaces; ignore.
     }
@@ -503,8 +514,7 @@ async function detectFromPastDeliveries(
 
   if (counts.size === 0) return null;
 
-  const ranked = [...counts.entries()]
-    .map(([cwd, count]) => ({ cwd, count }))
+  const ranked = [...counts.values()]
     .sort((a, b) => b.count - a.count || a.cwd.localeCompare(b.cwd));
 
   const top = ranked[0]!;

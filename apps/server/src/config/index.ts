@@ -14,6 +14,7 @@ import { isValidChromeExtensionId } from '../security-headers.js';
 import { parseCodeServerTarget, type CodeServerTarget } from '../code-server/target.js';
 import type { ExecutableLookupOptions } from '../agents/registry.js';
 import { resolveDefaultShell } from '../agents/shell.js';
+import { canonicalizePath, canonicalPathKey, isContained, pathModuleFor } from '../path-identity.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Repo root, whether running from `src/` (tsx/strip-types) or `dist/`. */
@@ -424,22 +425,24 @@ then add to ${path.join(REPO_ROOT, '.env')}:
 Or run:  pnpm generate-token
 `.trim();
 
-function canonicalizeRoots(raw: string): string[] {
+function canonicalizeRoots(raw: string, platform: NodeJS.Platform = process.platform): string[] {
   const parts = raw
     .split(',')
     .map((p) => p.trim())
     .filter((p) => p.length > 0);
 
+  const pathMod = pathModuleFor(platform);
   const seen = new Set<string>();
   const roots: string[] = [];
   const problems: string[] = [];
 
   for (const part of parts) {
-    const expanded = part.startsWith('~') ? path.join(os.homedir(), part.slice(1)) : part;
-    const absolute = path.resolve(expanded);
+    const expanded = part.startsWith('~') ? pathMod.join(os.homedir(), part.slice(1)) : part;
+    const absolute = pathMod.resolve(platform === 'win32' ? expanded.replace(/\//g, '\\') : expanded);
     let real: string;
     try {
-      real = fs.realpathSync(absolute);
+      const rawReal = platform === 'win32' ? fs.realpathSync.native(absolute) : fs.realpathSync(absolute);
+      real = canonicalizePath(rawReal, { platform, realpathSync: () => rawReal });
     } catch {
       problems.push(`  ${part} -> does not exist or is not readable`);
       continue;
@@ -448,12 +451,13 @@ function canonicalizeRoots(raw: string): string[] {
       problems.push(`  ${part} -> not a directory`);
       continue;
     }
-    if (real === '/') {
+    if (real === pathMod.parse(real).root) {
       problems.push(`  ${part} -> refusing to use "/" as a workspace root`);
       continue;
     }
-    if (!seen.has(real)) {
-      seen.add(real);
+    const key = canonicalPathKey(real, { platform, realpathSync: () => real });
+    if (!seen.has(key)) {
+      seen.add(key);
       roots.push(real);
     }
   }
@@ -468,25 +472,8 @@ function canonicalizeRoots(raw: string): string[] {
  * Resolves the deepest ancestor that *does* exist and re-appends the rest, so
  * a symlinked parent is still collapsed before containment is tested.
  */
-function realpathUncreated(target: string): string {
-  const absolute = path.resolve(target);
-  let current = absolute;
-  const tail: string[] = [];
-  for (;;) {
-    let real: string;
-    try {
-      real = fs.realpathSync(current);
-    } catch {
-      const parent = path.dirname(current);
-      // Reached the filesystem root without finding anything that exists:
-      // nothing to resolve, so the plain absolute path is the best answer.
-      if (parent === current) return absolute;
-      tail.unshift(path.basename(current));
-      current = parent;
-      continue;
-    }
-    return tail.length > 0 ? path.join(real, ...tail) : real;
-  }
+function realpathUncreated(target: string, platform: NodeJS.Platform = process.platform): string {
+  return canonicalizePath(target, { platform });
 }
 
 /**
@@ -551,14 +538,6 @@ export function resolveNotesVaultsDir(raw: string | undefined): string {
   return path.resolve(expandHomeDir(configured));
 }
 
-function isContainedPath(root: string, target: string, platform: NodeJS.Platform): boolean {
-  const a = platform === 'darwin' ? root.toLowerCase() : root;
-  const b = platform === 'darwin' ? target.toLowerCase() : target;
-  if (a === b) return true;
-  const rel = path.relative(a, b);
-  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
 /**
  * Validates a candidate default Notes vaults folder (or auto-creatable vault
  * parent dir). Checks symlinks and existing ancestors before anything runs
@@ -606,14 +585,14 @@ export function notesVaultsDirProblem(
       walk = parent;
     }
   }
-  const candidateReal = realpathUncreated(absolute);
-  if (candidateReal === path.parse(candidateReal).root) {
+  const candidateReal = realpathUncreated(absolute, platform);
+  if (candidateReal === pathModuleFor(platform).parse(candidateReal).root) {
     return 'Refusing to use filesystem root "/" as the default vaults folder.';
   }
-  const dataDirReal = realpathUncreated(dataDir);
+  const dataDirReal = realpathUncreated(dataDir, platform);
   if (
-    isContainedPath(dataDirReal, candidateReal, platform) ||
-    isContainedPath(candidateReal, dataDirReal, platform)
+    isContained(dataDirReal, candidateReal, platform) ||
+    isContained(candidateReal, dataDirReal, platform)
   ) {
     return 'Default vaults folder cannot be inside or contain the PocketAgent data directory.';
   }
@@ -669,24 +648,17 @@ function resolveDataDir(
   const expanded = configured.startsWith('~')
     ? path.join(os.homedir(), configured.slice(1))
     : configured;
-  const resolved = realpathUncreated(expanded);
+  const resolved = realpathUncreated(expanded, platform);
 
-  if (resolved === '/') {
+  if (resolved === pathModuleFor(platform).parse(resolved).root) {
     throw new ConfigError('POCKETAGENT_DATA_DIR refuses to use "/" as the data root.');
   }
 
   for (const root of workspaceRoots) {
-    // On macOS (`darwin`), the default APFS volume is case-insensitive.
-    // `realpathUncreated` canonicalizes the existing ancestor via `F_GETPATH`,
-    // but any uncreated tail segments keep their input casing — so compare
-    // case-insensitively on `darwin` to prevent a differently-cased uncreated
-    // child from bypassing the workspace-root containment refusal.
-    const rel =
-      platform === 'darwin'
-        ? path.relative(root.toLowerCase(), resolved.toLowerCase())
-        : path.relative(root, resolved);
-    const inside = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-    if (inside) {
+    // On `darwin` (APFS) and `win32` (NTFS), `isContained` compares
+    // case-insensitively (unified via `path-identity.ts`) so differently-cased
+    // uncreated tails cannot bypass the workspace-root containment refusal.
+    if (isContained(root, resolved, platform)) {
       throw new ConfigError(
         `POCKETAGENT_DATA_DIR (${resolved}) is inside the workspace root ${root}.\n\n` +
           `The data root holds pocketagent.db — webhook signing secrets and ` +
@@ -746,7 +718,7 @@ export function loadConfig(
 
   // Hoisted out of the returned object literal because `resolveDataDir` has to
   // test the data root against these.
-  const workspaceRoots = canonicalizeRoots(rootsRaw);
+  const workspaceRoots = canonicalizeRoots(rootsRaw, platform);
 
   const dataDir = resolveDataDir(e.POCKETAGENT_DATA_DIR, workspaceRoots, platform);
   const databasePath = path.join(dataDir, 'pocketagent.db');

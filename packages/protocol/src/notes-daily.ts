@@ -1,4 +1,5 @@
 import type { ObsidianDailyNotesConfig } from './notes.js';
+import { escapeWindowsReservedFilename } from './filename-safety.js';
 
 /**
  * PA-195 (Notes 8): Pure, zero-dependency Obsidian Daily Notes & Quick Capture
@@ -463,12 +464,6 @@ function isProtectedSegment(segment: string): boolean {
 }
 
 /**
- * Windows NTFS / Win32 reserved device names (case-insensitive, even when
- * followed by `.md` or another extension) that break git checkout on Windows.
- */
-const WINDOWS_RESERVED_STEM_RE = /^(?:con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i;
-
-/**
  * Characters that carry no valid filename/folder identity on their own:
  * control bytes, OS-forbidden filename characters (`/ \ : * ? " < > |`),
  * dots, and whitespace. A segment made exclusively of these (e.g. `***`,
@@ -497,8 +492,8 @@ export function findDisallowedFolderSegment(raw: string): string | null {
 
 /**
  * Sanitizes a single note/folder path segment against OS-forbidden filename
- * characters, control bytes, and Windows reserved device names while preserving
- * spaces and Unicode text.
+ * characters, control bytes, trailing dots/spaces, and Windows reserved device
+ * names while preserving spaces and Unicode text.
  */
 export function sanitizeNoteFilenameSegment(raw: string, maxChars = 100): string {
   const nfc = raw.normalize('NFC');
@@ -507,20 +502,12 @@ export function sanitizeNoteFilenameSegment(raw: string, maxChars = 100): string
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
     .replace(/[/\\:*?"<>|]/g, '-')
     .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^\.+/, '')
-    .replace(/\.+$/, '')
-    .trim();
+    .replace(/^[.\s]+|[.\s]+$/g, '');
   if (!cleaned || isProtectedSegment(cleaned)) return '';
-  let out = cleaned.slice(0, maxChars).replace(/\.+$/, '').trim();
+  let out = cleaned.slice(0, maxChars).replace(/[.\s]+$/, '');
   if (!out || isProtectedSegment(out)) return '';
-  const firstDot = out.indexOf('.');
-  const stem = (firstDot >= 0 ? out.slice(0, firstDot) : out).trim();
-  if (WINDOWS_RESERVED_STEM_RE.test(stem)) {
-    const suffix = firstDot >= 0 ? out.slice(firstDot) : '';
-    const safeStem = `${stem}_`;
-    out = `${safeStem}${suffix}`.slice(0, maxChars).replace(/\.+$/, '').trim();
-  }
+  out = escapeWindowsReservedFilename(out, '_').slice(0, maxChars).replace(/[.\s]+$/, '');
+  if (!out || isProtectedSegment(out)) return '';
   return out;
 }
 

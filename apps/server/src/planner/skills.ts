@@ -4,6 +4,8 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
+  hasWindowsUnsafeFilenameSegment,
+  isWindowsReservedFilename,
   PAGE_WATCH_PRESET_GENERAL_QA_SLUG,
   PAGE_WATCH_PRESET_INTERVIEW_SLUG,
   SKILL_PROJECT_DIRS,
@@ -15,6 +17,7 @@ import {
   writeSetting,
   type Db,
 } from '../db/index.js';
+import { canonicalPathKey } from '../path-identity.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import { MAX_FILE_READ_BYTES } from './tools.js';
 import { readDisabledSkillNames, readGlobalDisabledSkillNames } from './store.js';
@@ -63,7 +66,7 @@ export class SkillRegistryError extends Error {
 const SLUG_PATTERN = /^[a-z0-9-]+$/;
 
 export function isValidSkillSlug(slug: string): boolean {
-  return SLUG_PATTERN.test(slug);
+  return SLUG_PATTERN.test(slug) && !isWindowsReservedFilename(slug);
 }
 
 /**
@@ -448,11 +451,12 @@ export class SkillRegistryService {
     }
     let slug = baseSlug;
     let suffix = 2;
-    while (this.global.has(slug) && path.join(this.skillsRoot, slug) !== sourceDir) {
+    const sourceKey = canonicalPathKey(sourceDir);
+    while (this.global.has(slug) && canonicalPathKey(path.join(this.skillsRoot, slug)) !== sourceKey) {
       slug = `${baseSlug}-${suffix++}`;
     }
     const target = path.join(this.skillsRoot, slug);
-    if (target !== sourceDir) {
+    if (canonicalPathKey(target) !== sourceKey) {
       await fsp.cp(sourceDir, target, { recursive: true });
     }
 
@@ -742,6 +746,13 @@ export class SkillRegistryService {
     const live = this.find(opts.skillId);
     if (!live) throw new SkillRegistryError(`No such skill: ${opts.skillId}`, 'not_found', 404);
     const { slug, name } = live.summary;
+    if (!isValidSkillSlug(slug)) {
+      throw new SkillRegistryError(
+        `Skill slug "${slug}" is not a valid Windows-safe directory name.`,
+        'invalid',
+        400,
+      );
+    }
     let sourceReal: string;
     try {
       sourceReal = await fsp.realpath(live.dirPath);
@@ -986,6 +997,13 @@ async function collectExportEntries(root: string, skillName: string): Promise<Ex
     const dirents = await fsp.readdir(path.join(root, relDir), { withFileTypes: true });
     for (const d of dirents.sort((a, b) => a.name.localeCompare(b.name))) {
       const rel = relDir ? path.join(relDir, d.name) : d.name;
+      if (hasWindowsUnsafeFilenameSegment(d.name)) {
+        throw new SkillRegistryError(
+          `"${skillName}" contains "${rel}", which uses a Windows-unsafe filename or reserved device name.`,
+          'invalid',
+          400,
+        );
+      }
       const st = await fsp.lstat(path.join(root, rel));
       if (st.isSymbolicLink()) {
         throw new SkillRegistryError(
@@ -1053,10 +1071,12 @@ async function readNoFollow(file: string): Promise<Buffer> {
 }
 
 function slugifyDirName(name: string): string {
-  return name
+  const slug = name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
+  if (!slug) return '';
+  return isWindowsReservedFilename(slug) ? `${slug}-skill` : slug;
 }
 
 /**

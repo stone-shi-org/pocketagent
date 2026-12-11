@@ -65,6 +65,22 @@ describe('sanitizeAttachmentName', () => {
     ['archive.tar.gz', 'archive.tar.gz'],
     ['UPPER.PDF', 'UPPER.pdf'],
     ['trailing dots...', 'trailing dots'],
+    ['a.txt:hidden', 'a.txt_hidden'],
+    ['b.txt.', 'b.txt'],
+    ['b.txt. . ', 'b.txt'],
+    ['CON', 'CON_'],
+    ['con.txt', 'con_.txt'],
+    ['CON.tar.gz', 'CON_.tar.gz'],
+    ['PRN.md', 'PRN_.md'],
+    ['aux', 'aux_'],
+    ['NUL.log', 'NUL_.log'],
+    ['COM1', 'COM1_'],
+    ['com9.pdf', 'com9_.pdf'],
+    ['LPT1', 'LPT1_'],
+    ['lpt9.txt', 'lpt9_.txt'],
+    ['CONIN$', 'CONIN_'],
+    ['CONOUT$.txt', 'CONOUT_.txt'],
+    ['Conference.pdf', 'Conference.pdf'],
   ])('%j → %j', (raw, expected) => {
     expect(sanitizeAttachmentName(raw)).toBe(expected);
   });
@@ -93,6 +109,14 @@ describe('uniqueAttachmentName', () => {
     const name = uniqueAttachmentName('report.pdf', new Date(2026, 9, 12, 14, 30, 5), 'a1b2');
     expect(name).toBe('report_20261012-143005_a1b2.pdf');
     expect(uniqueAttachmentName('README', new Date(2026, 0, 2, 3, 4, 5), 'ffff')).toBe('README_20260102-030405_ffff');
+  });
+
+  it('produces Windows-safe filenames even for unsanitized inputs (PA-270)', () => {
+    const now = new Date(2026, 9, 12, 14, 30, 5);
+    expect(uniqueAttachmentName('a.txt:hidden', now, 'a1b2')).toBe('a.txt_hidden_20261012-143005_a1b2');
+    expect(uniqueAttachmentName('b.txt.', now, 'a1b2')).toBe('b_20261012-143005_a1b2.txt');
+    expect(uniqueAttachmentName('CON.txt', now, 'a1b2')).toBe('CON__20261012-143005_a1b2.txt');
+    expect(uniqueAttachmentName('CON', now, 'a1b2')).toBe('CON__20261012-143005_a1b2');
   });
 });
 

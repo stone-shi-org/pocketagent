@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { clampTitle, PromptImage, type AgentEvent, type ConversationInfo } from '@pocketagent/protocol';
 import { normalizeSdkMessage } from '../sessions/normalize.js';
+import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -83,7 +84,7 @@ export class ConversationStore {
     }
 
     const normalizeCwdKey = (value: string): string =>
-      this.platform === 'win32' ? value.toLowerCase() : value;
+      canonicalPathKey(value, { platform: this.platform });
     const liveCwds = new Set((await this.listRunningCwds()).map(normalizeCwdKey));
 
     // Cheap necessary condition: a conversation under root R lives in a
@@ -612,7 +613,7 @@ export function parseLsofCwds(lsofOutput: string): string[] {
     if (!line.startsWith('n/')) continue;
     const rawCwd = line.slice(1);
     try {
-      cwds.add(fsSync.realpathSync(rawCwd));
+      cwds.add(canonicalizePath(rawCwd));
     } catch {
       cwds.add(rawCwd);
     }

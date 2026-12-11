@@ -1,4 +1,4 @@
-import path from 'node:path';
+import { canonicalPathKey, pathModuleFor, type PathIdentityOptions } from '../path-identity.js';
 
 /**
  * Pure path arithmetic for worktrees, in its own module on purpose.
@@ -26,28 +26,40 @@ export function slugifyBranch(branch: string): string {
  * `cron-expr.ts` and `webhook-template.ts` in `packages/protocol` instead of
  * duplicated per side.
  */
-export function worktreePathFor(projectCwd: string, branch: string): string {
-  return path.join(projectCwd, '.worktrees', slugifyBranch(branch));
+export function worktreePathFor(
+  projectCwd: string,
+  branch: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return pathModuleFor(platform).join(projectCwd, '.worktrees', slugifyBranch(branch));
 }
 
 /**
  * If `dir` is inside a worktree (`<main>/.worktrees/<slug>/...`), returns the
  * worktree root `<main>/.worktrees/<slug>`.
  */
-export function findWorktreeRoot(dir: string): string | null {
-  const marker = `${path.sep}.worktrees${path.sep}`;
-  const idx = dir.indexOf(marker);
+export function findWorktreeRoot(
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const pathMod = pathModuleFor(platform);
+  const normalized = platform === 'win32' ? dir.replace(/\//g, '\\') : dir;
+  const marker = `${pathMod.sep}.worktrees${pathMod.sep}`;
+  const idx =
+    platform === 'win32' || platform === 'darwin'
+      ? normalized.toLowerCase().indexOf(marker)
+      : normalized.indexOf(marker);
   if (idx === -1) return null;
-  const mainPart = dir.slice(0, idx);
-  const after = dir.slice(idx + marker.length);
-  const slug = after.split(path.sep)[0];
+  const mainPart = normalized.slice(0, idx);
+  const after = normalized.slice(idx + marker.length);
+  const slug = after.split(pathMod.sep)[0];
   if (!slug) return null;
-  return path.join(mainPart, '.worktrees', slug);
+  return pathMod.join(mainPart, '.worktrees', slug);
 }
 
 /**
- * The working tree a directory belongs to — the worktree root when `dir` is
- * inside one, else `dir` itself.
+ * The canonical working tree identity a directory belongs to — the worktree
+ * root when `dir` is inside one, else `dir` itself.
  *
  * This is the identity the run queue serializes on. It is deliberately *not* a
  * containment test: a run in `<project>` does not conflict with a run in
@@ -59,7 +71,8 @@ export function findWorktreeRoot(dir: string): string | null {
  * `<tree>/apps/server` occupies `<tree>` — the same roll-up `ProjectService`
  * already applies to chat rows.
  */
-export function treeRootOf(dir: string): string {
-  const normalized = path.resolve(dir);
-  return findWorktreeRoot(normalized) ?? normalized;
+export function treeRootOf(dir: string, opts: PathIdentityOptions = {}): string {
+  const platform = opts.platform ?? process.platform;
+  const key = canonicalPathKey(dir, opts);
+  return findWorktreeRoot(key, platform) ?? key;
 }

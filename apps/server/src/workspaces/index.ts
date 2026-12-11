@@ -1,7 +1,17 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { WorkspaceEntry } from '@pocketagent/protocol';
+import {
+  canonicalizePath,
+  canonicalPathKey,
+  isContained,
+  pathModuleFor,
+  type PathIdentityOptions,
+} from '../path-identity.js';
+
+export { isContained };
 
 export class WorkspaceError extends Error {
   override readonly name = 'WorkspaceError';
@@ -11,19 +21,6 @@ export class WorkspaceError extends Error {
   ) {
     super(message);
   }
-}
-
-/**
- * True when `target` is `root` itself or lives beneath it.
- *
- * Both arguments must already be canonicalized (symlinks resolved). We compare
- * with `path.relative` rather than `startsWith` so that `/home/me/srcEVIL` is
- * not treated as being inside `/home/me/src`.
- */
-export function isContained(root: string, target: string): boolean {
-  if (target === root) return true;
-  const rel = path.relative(root, target);
-  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 /** Reject NUL bytes and other things that have no business in a path. */
@@ -53,16 +50,43 @@ function assertWellFormed(requested: string): void {
  */
 export class WorkspaceRegistry {
   private roots: string[];
+  private readonly platform: NodeJS.Platform;
+  private readonly pathOpts: PathIdentityOptions;
 
   constructor(
     seed: readonly string[],
     private readonly store?: WorkspaceStore,
+    opts?: PathIdentityOptions,
   ) {
-    this.roots = store ? store.load([...seed]) : [...seed];
+    this.platform = opts?.platform ?? process.platform;
+    this.pathOpts = opts ?? { platform: this.platform };
+    const loaded = store ? store.load([...seed]) : [...seed];
+    const seen = new Set<string>();
+    const deduped: string[] = [];
+    for (const root of loaded) {
+      const key = canonicalPathKey(root, this.pathOpts);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(root);
+    }
+    this.roots = deduped;
   }
 
   getRoots(): readonly string[] {
     return this.roots;
+  }
+
+  hasRoot(targetPath: string): boolean {
+    const key = canonicalPathKey(targetPath, this.pathOpts);
+    return this.roots.some((r) => canonicalPathKey(r, this.pathOpts) === key);
+  }
+
+  private realpathExisting(absolute: string): string {
+    const realpathFn =
+      this.pathOpts.realpathSync ??
+      (this.platform === 'win32' ? fsSync.realpathSync.native : fsSync.realpathSync);
+    const real = realpathFn(absolute);
+    return canonicalizePath(real, { ...this.pathOpts, realpathSync: () => real });
   }
 
   /**
@@ -77,13 +101,16 @@ export class WorkspaceRegistry {
    */
   async add(requested: string, opts: { create?: boolean } = {}): Promise<string> {
     assertWellFormed(requested);
+    const pathMod = pathModuleFor(this.platform);
     let real: string;
     try {
       real = await this.canonicalDirectory(requested);
     } catch (err) {
       if (opts.create && err instanceof WorkspaceError && err.code === 'not_found') {
-        const absolute = path.resolve(
-          requested.startsWith('~') ? path.join(homedir(), requested.slice(1)) : requested,
+        const expanded =
+          requested.startsWith('~') ? pathMod.join(homedir(), requested.slice(1)) : requested;
+        const absolute = pathMod.resolve(
+          this.platform === 'win32' ? expanded.replace(/\//g, '\\') : expanded,
         );
         try {
           await fs.mkdir(absolute, { recursive: true });
@@ -98,10 +125,10 @@ export class WorkspaceRegistry {
         throw err;
       }
     }
-    if (real === '/') {
+    if (real === pathMod.parse(real).root) {
       throw new WorkspaceError('Refusing to use "/" as a project folder.', 'forbidden');
     }
-    if (!this.roots.includes(real)) {
+    if (!this.hasRoot(real)) {
       this.roots = [...this.roots, real].sort();
       this.store?.add(real);
     }
@@ -109,21 +136,26 @@ export class WorkspaceRegistry {
   }
 
   /** Forget a folder. Sessions already running in it are left alone. */
-  remove(path: string): boolean {
-    if (!this.roots.includes(path)) return false;
-    this.roots = this.roots.filter((r) => r !== path);
-    this.store?.remove(path);
+  remove(targetPath: string): boolean {
+    const key = canonicalPathKey(targetPath, this.pathOpts);
+    const match = this.roots.find((r) => canonicalPathKey(r, this.pathOpts) === key);
+    if (!match) return false;
+    this.roots = this.roots.filter((r) => canonicalPathKey(r, this.pathOpts) !== key);
+    this.store?.remove(match);
     return true;
   }
 
   /** Resolve and validate a directory without adding it, for the picker. */
   async canonicalDirectory(requested: string): Promise<string> {
-    const absolute = path.resolve(
-      requested.startsWith('~') ? path.join(homedir(), requested.slice(1)) : requested,
+    const pathMod = pathModuleFor(this.platform);
+    const expanded =
+      requested.startsWith('~') ? pathMod.join(homedir(), requested.slice(1)) : requested;
+    const absolute = pathMod.resolve(
+      this.platform === 'win32' ? expanded.replace(/\//g, '\\') : expanded,
     );
     let real: string;
     try {
-      real = await fs.realpath(absolute);
+      real = this.realpathExisting(absolute);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -148,11 +180,14 @@ export class WorkspaceRegistry {
   async resolveWorkspacePath(requested: string): Promise<string> {
     assertWellFormed(requested);
 
-    const absolute = path.resolve(requested);
+    const pathMod = pathModuleFor(this.platform);
+    const absolute = pathMod.resolve(
+      this.platform === 'win32' ? requested.replace(/\//g, '\\') : requested,
+    );
 
     let real: string;
     try {
-      real = await fs.realpath(absolute);
+      real = this.realpathExisting(absolute);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -173,7 +208,7 @@ export class WorkspaceRegistry {
       throw new WorkspaceError('Path is not a directory.', 'not_a_directory');
     }
 
-    const allowed = this.roots.some((root) => isContained(root, real));
+    const allowed = this.roots.some((root) => isContained(root, real, this.platform));
     if (!allowed) {
       throw new WorkspaceError(
         'Directory is outside the configured workspace roots.',
@@ -192,11 +227,22 @@ export class WorkspaceRegistry {
    * and carries no information.
    */
   labelFor(canonicalPath: string): string {
-    const home = homedir();
-    if (canonicalPath === home) return '~';
-    return canonicalPath.startsWith(`${home}/`)
-      ? `~/${canonicalPath.slice(home.length + 1)}`
-      : canonicalPath;
+    const home = canonicalizePath(homedir(), this.pathOpts);
+    if (canonicalPathKey(canonicalPath, this.pathOpts) === canonicalPathKey(home, this.pathOpts)) {
+      return '~';
+    }
+    if (isContained(home, canonicalPath, this.platform)) {
+      const rel = pathModuleFor(this.platform)
+        .relative(canonicalPathKey(home, this.pathOpts), canonicalPathKey(canonicalPath, this.pathOpts))
+        .replace(/\\/g, '/');
+      // Keep display casing from `canonicalPath` by slicing `home.length + 1` when prefix matches directly.
+      const prefix = `${home}${pathModuleFor(this.platform).sep}`;
+      if (canonicalPath.length > prefix.length && canonicalPathKey(canonicalPath.slice(0, home.length), this.pathOpts) === canonicalPathKey(home, this.pathOpts)) {
+        return `~/${canonicalPath.slice(prefix.length).replace(/\\/g, '/')}`;
+      }
+      return `~/${rel}`;
+    }
+    return canonicalPath;
   }
 
   /**

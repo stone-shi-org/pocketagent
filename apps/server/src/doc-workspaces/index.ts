@@ -67,6 +67,7 @@ import {
   readPlannerSettings,
   revealPlannerEmbeddingApiKey,
 } from '../planner/store.js';
+import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { isContained } from '../workspaces/index.js';
 import { buildDocumentChunks, sanitizeLocationLabel, type DocChunkDraft } from './chunker.js';
 import { computeLineDiff, computeXlsxDiff } from './diff.js';
@@ -1638,7 +1639,9 @@ export class DocWorkspaceService {
 
     let realPath: string;
     try {
-      realPath = fs.realpathSync(resolved);
+      // Confirm existence first so missing paths report the expected error.
+      fs.statSync(resolved);
+      realPath = canonicalizePath(resolved);
     } catch {
       throw new DocWorkspaceValidationError(`Directory does not exist: ${resolved}`);
     }
@@ -1658,16 +1661,12 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError('Path cannot be inside or contain the PocketAgent data directory');
     }
 
+    const realKey = canonicalPathKey(realPath);
     const existing = this.list();
     for (const other of existing) {
       if (excludeId && other.id === excludeId) continue;
-      let otherReal = other.path;
-      try {
-        otherReal = fs.realpathSync(other.path);
-      } catch {
-        // Keep stored path if temporarily missing.
-      }
-      if (otherReal === realPath) {
+      const otherKey = canonicalPathKey(other.path);
+      if (otherKey === realKey) {
         throw new DocWorkspaceValidationError(`Folder is already registered as workspace "${other.name}"`);
       }
     }

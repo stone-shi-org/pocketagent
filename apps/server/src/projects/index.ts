@@ -32,6 +32,7 @@ import { GitStatusTracker } from '../git/status.js';
 // `findWorktreeRoot` lives in a pure path module rather than here, so the run
 // queue can roll a cwd up to its working tree without importing this service.
 import { findWorktreeRoot } from '../git/worktree-paths.js';
+import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { buildEffectiveSessionPins, isSessionPinned, readAllPinnedItems } from '../chats/pins.js';
 import { readChatReadMarks, sessionAttention, type ReadMarks } from '../chats/read-marks.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
@@ -257,10 +258,22 @@ export class ProjectService {
   async list(sessions: SessionInfo[], includeHidden = false): Promise<ProjectInfo[]> {
     const conversations = await this.conversations.list(this.conversationLimit);
     const removedChats = readHiddenChats(this.db);
-    const visibility = readProjectVisibility(this.db);
+    const visibility = new Map<string, boolean>();
+    for (const [k, v] of readProjectVisibility(this.db)) {
+      visibility.set(canonicalPathKey(k), v);
+    }
     const readMarks = readChatReadMarks(this.db, 'session');
     const pinned = buildEffectiveSessionPins(readAllPinnedItems(this.db), sessions);
     const byCwd = new Map<string, ChatSummary[]>();
+    const displayByKey = new Map<string, string>();
+    const keyFor = (cwd: string, preferDisplay = false): string => {
+      if (cwd === VIRTUAL_WEBHOOKS_CWD) return VIRTUAL_WEBHOOKS_CWD;
+      const key = canonicalPathKey(cwd);
+      if (preferDisplay || !displayByKey.has(key)) {
+        displayByKey.set(key, canonicalizePath(cwd));
+      }
+      return key;
+    };
 
     // A resumed session and the transcript it came from are one chat, not two.
     // The session is the live view of it, so it wins and the transcript row is
@@ -287,7 +300,8 @@ export class ProjectService {
     const cronByConversation = readCronRunConversationIds(this.db);
     const cronByCwd = new Map<string, CronJobSummary[]>();
     for (const row of readCronJobs(this.db)) {
-      const list = cronByCwd.get(row.cwd) ?? [];
+      const key = keyFor(row.cwd);
+      const list = cronByCwd.get(key) ?? [];
       list.push({
         id: row.id,
         name: row.name,
@@ -298,7 +312,7 @@ export class ProjectService {
         lastRunStatus: (row.last_run_status as CronRunStatus | null) ?? null,
         skipPermissionsEnabled: row.skip_permissions === 1,
       });
-      cronByCwd.set(row.cwd, list);
+      cronByCwd.set(key, list);
     }
 
     // The same two maps for inbound webhooks. Keyed on the conversation id for
@@ -315,8 +329,8 @@ export class ProjectService {
       } catch {
         isAutoMap = false;
       }
-      const targetCwd = isAutoMap ? VIRTUAL_WEBHOOKS_CWD : row.cwd;
-      const list = webhookByCwd.get(targetCwd) ?? [];
+      const targetKey = isAutoMap ? VIRTUAL_WEBHOOKS_CWD : keyFor(row.cwd);
+      const list = webhookByCwd.get(targetKey) ?? [];
       list.push({
         id: row.id,
         name: row.name,
@@ -327,7 +341,7 @@ export class ProjectService {
         lastDeliveryStatus: (row.last_delivery_status as WebhookDeliveryStatus | null) ?? null,
         skipPermissionsEnabled: row.skip_permissions === 1,
       });
-      webhookByCwd.set(targetCwd, list);
+      webhookByCwd.set(targetKey, list);
     }
 
     // PA-75: Provenance for planner-spawned subagents. Keyed on conversation id
@@ -381,7 +395,7 @@ export class ProjectService {
         session.plannerChatId ??
         plannerChatBySession.get(session.id) ??
         null;
-      push(byCwd, session.cwd, {
+      push(byCwd, keyFor(session.cwd), {
         ...chatFromSession(
           session,
           readMarks,
@@ -402,7 +416,8 @@ export class ProjectService {
 
     // Every configured directory gets a place, even an empty one.
     for (const entry of await this.workspaces.list()) {
-      if (!byCwd.has(entry.path)) byCwd.set(entry.path, []);
+      const key = keyFor(entry.path, true);
+      if (!byCwd.has(key)) byCwd.set(key, []);
     }
 
     // So does every directory a scheduled job points at. A job is visible from
@@ -411,16 +426,16 @@ export class ProjectService {
     // has no chats yet would otherwise have no row to hang from and silently
     // disappear until its first run. Containment is still enforced below, so
     // this cannot conjure a project outside every added folder.
-    for (const cwd of cronByCwd.keys()) {
-      if (!byCwd.has(cwd)) byCwd.set(cwd, []);
+    for (const key of cronByCwd.keys()) {
+      if (!byCwd.has(key)) byCwd.set(key, []);
     }
 
     // And every directory a webhook points at, for the same reason and more so:
     // a webhook may never fire at all, so waiting for a first delivery to give
     // it a row would hide the one case worth looking at.
-    for (const cwd of webhookByCwd.keys()) {
-      if (cwd === VIRTUAL_WEBHOOKS_CWD) continue;
-      if (!byCwd.has(cwd)) byCwd.set(cwd, []);
+    for (const key of webhookByCwd.keys()) {
+      if (key === VIRTUAL_WEBHOOKS_CWD) continue;
+      if (!byCwd.has(key)) byCwd.set(key, []);
     }
 
     // And every working tree something is queued on (PA-11). A queue can form
@@ -428,9 +443,11 @@ export class ProjectService {
     // that tree may have no chat of its own yet — and a queue nobody can see is
     // indistinguishable from work that was silently dropped, which is precisely
     // what this feature exists to avoid.
-    const queuedByTree = this.getQueuedWork();
-    for (const cwd of queuedByTree.keys()) {
-      if (!byCwd.has(cwd)) byCwd.set(cwd, []);
+    const queuedByTree = new Map<string, QueuedRunSummary[]>();
+    for (const [tree, items] of this.getQueuedWork()) {
+      const key = keyFor(tree);
+      queuedByTree.set(key, [...(queuedByTree.get(key) ?? []), ...items]);
+      if (!byCwd.has(key)) byCwd.set(key, []);
     }
 
     for (const conversation of conversations) {
@@ -438,7 +455,7 @@ export class ProjectService {
       // Removed from the list by the user. The transcript is still on disk and
       // still resumable from a terminal; it just stops being offered here.
       if (removedChats.has(conversation.id)) continue;
-      push(byCwd, conversation.cwd, {
+      push(byCwd, keyFor(conversation.cwd), {
         id: conversation.id,
         sessionId: null,
         conversationId: conversation.id,
@@ -465,8 +482,8 @@ export class ProjectService {
     }
 
     const roots = this.workspaces.getRoots();
-    const added = new Set(roots);
-    const noteVaultPaths = this.getNoteVaultPaths();
+    const added = new Set(roots.map((r) => canonicalPathKey(r)));
+    const noteVaultPaths = new Set([...this.getNoteVaultPaths()].map((p) => canonicalPathKey(p)));
     // `mainRepoCwd` rides along with each draft only long enough to decide
     // where it belongs; it is stripped before anything is returned.
     const drafts: (ProjectInfo & { mainRepoCwd: string | null })[] = [];
@@ -500,36 +517,45 @@ export class ProjectService {
     // Re-map any chat cwd that lives inside a worktree subdirectory (e.g.
     // `<main>/.worktrees/<slug>/apps/server`) to the actual worktree root so
     // it doesn't spawn phantom worktrees named after subdirectories.
-    for (const cwd of Array.from(byCwd.keys())) {
-      if (cwd === VIRTUAL_WEBHOOKS_CWD) continue;
-      const wtRoot = findWorktreeRoot(cwd);
-      if (wtRoot && wtRoot !== cwd) {
-        const list = byCwd.get(cwd) ?? [];
-        const targetList = byCwd.get(wtRoot) ?? [];
-        targetList.push(...list);
-        byCwd.set(wtRoot, targetList);
-        byCwd.delete(cwd);
+    for (const key of Array.from(byCwd.keys())) {
+      if (key === VIRTUAL_WEBHOOKS_CWD) continue;
+      const display = displayByKey.get(key) ?? key;
+      const wtRoot = findWorktreeRoot(display);
+      if (wtRoot) {
+        const wtKey = keyFor(wtRoot);
+        if (wtKey !== key) {
+          const list = byCwd.get(key) ?? [];
+          const targetList = byCwd.get(wtKey) ?? [];
+          targetList.push(...list);
+          byCwd.set(wtKey, targetList);
+          byCwd.delete(key);
+        }
       }
     }
 
     // Ensure that if any worktree (live or deleted) has chats, its main checkout
     // directory is also considered for drafts so the worktree can fold into it.
-    for (const cwd of Array.from(byCwd.keys())) {
-      if (cwd === VIRTUAL_WEBHOOKS_CWD) continue;
-      const mainCwd = await findMainRepoCwd(cwd);
-      if (mainCwd && !byCwd.has(mainCwd)) {
-        byCwd.set(mainCwd, []);
+    for (const key of Array.from(byCwd.keys())) {
+      if (key === VIRTUAL_WEBHOOKS_CWD) continue;
+      const display = displayByKey.get(key) ?? key;
+      const mainCwd = await findMainRepoCwd(display);
+      if (mainCwd) {
+        const mainKey = keyFor(mainCwd);
+        if (!byCwd.has(mainKey)) {
+          byCwd.set(mainKey, []);
+        }
       }
     }
 
-    for (const [cwd, chats] of byCwd) {
-      if (cwd === VIRTUAL_WEBHOOKS_CWD) continue;
+    for (const [key, chats] of byCwd) {
+      if (key === VIRTUAL_WEBHOOKS_CWD) continue;
+      const cwd = displayByKey.get(key) ?? key;
       // A project is a folder you added, or a directory inside one. Chats in a
       // directory that is no longer either are not shown: "remove this folder"
       // has to actually remove it, and a folder with history in it is exactly
       // the case where doing nothing would look broken. Nothing is deleted —
       // adding the folder back brings its chats back with it.
-      if (!added.has(cwd) && !roots.some((root) => isContained(root, cwd))) continue;
+      if (!added.has(key) && !roots.some((root) => isContained(root, cwd))) continue;
 
       const mainRepoCwd = await findMainRepoCwd(cwd);
       // PA-188: Vaults (and any subfolder or linked worktree inside them) are
@@ -537,7 +563,7 @@ export class ProjectService {
       // worktrees work unchanged, but they belong in the Notes category rather
       // than the Projects list.
       const isInsideNoteVault = (candidate: string): boolean => {
-        if (noteVaultPaths.has(candidate)) return true;
+        if (noteVaultPaths.has(canonicalPathKey(candidate))) return true;
         for (const vaultPath of noteVaultPaths) {
           if (isContained(vaultPath, candidate)) return true;
         }
@@ -563,17 +589,17 @@ export class ProjectService {
         gitStatus: isRepo ? await this.gitStatus.get(cwd) : null,
         gitCommit: isRepo ? await readGitCommit(cwd) : null,
         hidden,
-        isWorkspace: added.has(cwd),
+        isWorkspace: added.has(key),
         chats: regularChats,
         subagents: subagentChats,
-        cronJobs: cronByCwd.get(cwd) ?? [],
-        webhooks: webhookByCwd.get(cwd) ?? [],
+        cronJobs: cronByCwd.get(key) ?? [],
+        webhooks: webhookByCwd.get(key) ?? [],
         // PA-27: the same "one chat, not two" rule `resumedFrom` applies above
         // for a resumed session — a `per-issue` waiter that names a
         // conversation already sitting in `chats` is that conversation's next
         // turn, not a second one, so the placeholder is dropped in favour of
         // the chat row it will resume.
-        queued: (queuedByTree.get(cwd) ?? []).filter(
+        queued: (queuedByTree.get(key) ?? []).filter(
           (item) =>
             item.resumesConversationId === null ||
             !chats.some((c) => c.conversationId === item.resumesConversationId),
@@ -590,11 +616,11 @@ export class ProjectService {
     // visible get folded; one that points at a hidden or never-added
     // directory has nowhere to nest and is shown as its own top-level row
     // instead, same as before this grouping existed.
-    const draftsByCwd = new Map(drafts.map((d) => [d.cwd, d]));
+    const draftsByCwd = new Map(drafts.map((d) => [canonicalPathKey(d.cwd), d]));
     const projects: ProjectInfo[] = [];
     for (const draft of drafts) {
       const { mainRepoCwd, ...info } = draft;
-      const parent = mainRepoCwd ? draftsByCwd.get(mainRepoCwd) : undefined;
+      const parent = mainRepoCwd ? draftsByCwd.get(canonicalPathKey(mainRepoCwd)) : undefined;
       if (parent) parent.worktrees.push(info);
       else projects.push(info);
     }
@@ -639,35 +665,36 @@ export class ProjectService {
   ): Promise<NoteVaultCodingChat[]> {
     const includeWorktrees = opts.includeWorktrees ?? true;
     const structuredOnly = opts.structuredOnly ?? false;
-    const targetReal = await canonicalPath(targetCwd);
+    const targetKey = canonicalPathKey(targetCwd);
 
     const cwdMatchCache = new Map<string, { matched: boolean; effectiveCwd: string; isWorktree: boolean }>();
     const matchCwd = async (
       rawCwd: string,
     ): Promise<{ matched: boolean; effectiveCwd: string; isWorktree: boolean }> => {
-      const cached = cwdMatchCache.get(rawCwd);
+      const cacheKey = canonicalPathKey(rawCwd);
+      const cached = cwdMatchCache.get(cacheKey);
       if (cached) return cached;
       const wtRoot = findWorktreeRoot(rawCwd);
       const effectiveCwd = wtRoot ?? rawCwd;
-      const effectiveReal = await canonicalPath(effectiveCwd);
-      if (effectiveReal === targetReal) {
+      const effectiveKey = canonicalPathKey(effectiveCwd);
+      if (effectiveKey === targetKey) {
         const res = { matched: true, effectiveCwd, isWorktree: false };
-        cwdMatchCache.set(rawCwd, res);
+        cwdMatchCache.set(cacheKey, res);
         return res;
       }
       if (includeWorktrees) {
         const mainCwd = await findMainRepoCwd(effectiveCwd);
         if (mainCwd) {
-          const mainReal = await canonicalPath(mainCwd);
-          if (mainReal === targetReal) {
+          const mainKey = canonicalPathKey(mainCwd);
+          if (mainKey === targetKey) {
             const res = { matched: true, effectiveCwd, isWorktree: true };
-            cwdMatchCache.set(rawCwd, res);
+            cwdMatchCache.set(cacheKey, res);
             return res;
           }
         }
       }
       const res = { matched: false, effectiveCwd, isWorktree: false };
-      cwdMatchCache.set(rawCwd, res);
+      cwdMatchCache.set(cacheKey, res);
       return res;
     };
 
@@ -688,9 +715,10 @@ export class ProjectService {
 
     const branchByCwd = new Map<string, string | null>();
     const getBranch = async (cwd: string): Promise<string | null> => {
-      if (branchByCwd.has(cwd)) return branchByCwd.get(cwd) ?? null;
+      const key = canonicalPathKey(cwd);
+      if (branchByCwd.has(key)) return branchByCwd.get(key) ?? null;
       const branch = await readGitBranch(cwd);
-      branchByCwd.set(cwd, branch);
+      branchByCwd.set(key, branch);
       return branch;
     };
 
@@ -814,7 +842,7 @@ export class ProjectService {
  * `dist` means it, and the default patterns must not quietly re-hide it.
  */
 export function isHidden(cwd: string, visibility: Map<string, boolean>): boolean {
-  const explicit = visibility.get(cwd);
+  const explicit = visibility.get(cwd) ?? visibility.get(canonicalPathKey(cwd));
   if (explicit !== undefined) return explicit;
   return AUTO_HIDDEN_DIRS.has(path.basename(cwd));
 }
@@ -1028,12 +1056,12 @@ async function resolveGitDir(
   }
   const match = /^gitdir:\s*(.+)$/m.exec(indirection.trim());
   if (!match?.[1]) return null;
-  const gitDir = path.isAbsolute(match[1]) ? match[1] : path.resolve(dir, match[1]);
+  const gitDir = path.resolve(dir, match[1].trim());
 
   let commonDir = gitDir;
   try {
     const c = (await fs.readFile(path.join(gitDir, 'commondir'), 'utf8')).trim();
-    commonDir = path.isAbsolute(c) ? c : path.resolve(gitDir, c);
+    commonDir = path.resolve(gitDir, c);
   } catch {
     commonDir = path.dirname(path.dirname(gitDir));
   }
@@ -1042,7 +1070,7 @@ async function resolveGitDir(
   const dotGit = path.dirname(worktreesDir);
   const mainRepoCwd =
     path.basename(worktreesDir) === 'worktrees' && path.basename(dotGit) === '.git'
-      ? path.dirname(dotGit)
+      ? canonicalizePath(path.dirname(dotGit))
       : null;
   return { gitDir, commonDir, mainRepoCwd };
 }
@@ -1132,23 +1160,14 @@ export async function findMainRepoCwd(dir: string): Promise<string | null> {
   if (info?.mainRepoCwd) return info.mainRepoCwd;
   // Fallback for worktrees that no longer exist on disk (e.g. deleted worktree
   // whose chats are still retained). Standard worktrees are nested at `<main>/.worktrees/<slug>`.
-  const marker = `${path.sep}.worktrees${path.sep}`;
-  const idx = dir.indexOf(marker);
-  if (idx !== -1) {
-    const candidateMain = dir.slice(0, idx);
+  const wtRoot = findWorktreeRoot(dir);
+  if (wtRoot !== null) {
+    const candidateMain = path.dirname(path.dirname(wtRoot));
     if (await isGitRepo(candidateMain)) {
-      return candidateMain;
+      return canonicalizePath(candidateMain);
     }
   }
   return null;
-}
-
-async function canonicalPath(target: string): Promise<string> {
-  try {
-    return await fs.realpath(target);
-  } catch {
-    return path.resolve(target);
-  }
 }
 
 async function pathExists(target: string): Promise<boolean> {

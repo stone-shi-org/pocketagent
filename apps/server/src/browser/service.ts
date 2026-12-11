@@ -12,6 +12,7 @@ import {
   type BrowserTreeEntry,
 } from '@pocketagent/protocol';
 import { forgetHistoryCopies, suggestFromHistory } from './history.js';
+import { canonicalizePath, canonicalPathKey, type PathIdentityOptions } from '../path-identity.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import { CdpConnection } from './cdp.js';
@@ -109,8 +110,12 @@ export const DEFAULT_BROWSER_IDLE_MS = 15 * 60_000;
 const SWEEP_INTERVAL_MS = 60_000;
 const CLOSE_GRACE_MS = 5_000;
 
-export function projectBrowserId(canonicalRoot: string): string {
-  return `project-${crypto.createHash('sha256').update(canonicalRoot).digest('hex').slice(0, 16)}`;
+export function projectBrowserId(
+  canonicalRoot: string,
+  opts: PathIdentityOptions = {},
+): string {
+  const key = canonicalPathKey(canonicalRoot, opts);
+  return `project-${crypto.createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
 }
 
 export function pocketBrowserId(plannerWorkspaceId: string): string | null {
@@ -119,11 +124,7 @@ export function pocketBrowserId(plannerWorkspaceId: string): string | null {
 }
 
 function realpathOrSelf(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
+  return canonicalizePath(p);
 }
 
 export class BrowserService {
@@ -232,7 +233,7 @@ export class BrowserService {
    */
   private ensureProfileRoot(): string {
     fs.mkdirSync(this.profileRoot, { recursive: true, mode: 0o700 });
-    const real = fs.realpathSync(this.profileRoot);
+    const real = canonicalizePath(this.profileRoot);
     for (const root of this.opts.workspaces.getRoots()) {
       if (isContained(realpathOrSelf(root), real)) {
         throw new BrowserError(
@@ -478,8 +479,9 @@ export class BrowserService {
     const dir = this.profileDirFor(id);
     forgetHistoryCopies(dir);
     if (!fs.existsSync(dir)) return;
-    const real = fs.realpathSync(dir);
-    if (!isContained(fs.realpathSync(this.profileRoot), real) || real === fs.realpathSync(this.profileRoot)) {
+    const real = canonicalizePath(dir);
+    const profileReal = canonicalizePath(this.profileRoot);
+    if (!isContained(profileReal, real) || canonicalPathKey(real) === canonicalPathKey(profileReal)) {
       throw new BrowserError('Refusing to delete outside the profile store.', 'invalid');
     }
     await fs.promises.rm(real, { recursive: true, force: true });

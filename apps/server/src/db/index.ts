@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { SessionStatus } from '@pocketagent/protocol';
 import { CLIENT_ERRORS_DDL } from '@pocketagent/node-kit';
+import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 
 export type Db = Database.Database;
 
@@ -2878,15 +2879,43 @@ export function readWorkspaces(db: Db): string[] {
   return rows.map((r) => r.path);
 }
 
-export function insertWorkspace(db: Db, path: string): void {
+export function insertWorkspace(
+  db: Db,
+  wsPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  const canonical = canonicalizePath(wsPath, { platform });
+  if (platform === 'win32' || platform === 'darwin') {
+    const key = canonicalPathKey(canonical, { platform });
+    const existing = readWorkspaces(db).find(
+      (row) => canonicalPathKey(row, { platform }) === key,
+    );
+    if (existing !== undefined) return;
+  }
   db.prepare('INSERT OR IGNORE INTO workspaces (path, added_at) VALUES (?, ?)').run(
-    path,
+    canonical,
     Date.now(),
   );
 }
 
-export function deleteWorkspace(db: Db, path: string): boolean {
-  return db.prepare('DELETE FROM workspaces WHERE path = ?').run(path).changes > 0;
+export function deleteWorkspace(
+  db: Db,
+  wsPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const exact = db.prepare('DELETE FROM workspaces WHERE path = ?').run(wsPath).changes;
+  if (exact > 0) return true;
+  if (platform === 'win32' || platform === 'darwin') {
+    const targetKey = canonicalPathKey(wsPath, { platform });
+    let deleted = 0;
+    for (const row of readWorkspaces(db)) {
+      if (canonicalPathKey(row, { platform }) === targetKey) {
+        deleted += db.prepare('DELETE FROM workspaces WHERE path = ?').run(row).changes;
+      }
+    }
+    return deleted > 0;
+  }
+  return false;
 }
 
 /**
@@ -3606,11 +3635,23 @@ export function readProjectVisibility(db: Db): Map<string, boolean> {
   return new Map(rows.map((r) => [r.cwd, r.hidden === 1]));
 }
 
-export function setProjectVisibility(db: Db, cwd: string, hidden: boolean): void {
+export function setProjectVisibility(
+  db: Db,
+  cwd: string,
+  hidden: boolean,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  let target = cwd;
+  if (platform === 'win32' || platform === 'darwin') {
+    const key = canonicalPathKey(cwd, { platform });
+    const rows = db.prepare('SELECT cwd FROM project_visibility').all() as { cwd: string }[];
+    const match = rows.find((r) => canonicalPathKey(r.cwd, { platform }) === key);
+    target = match ? match.cwd : canonicalizePath(cwd, { platform });
+  }
   db.prepare(
     `INSERT INTO project_visibility (cwd, hidden, created_at) VALUES (?, ?, ?)
        ON CONFLICT(cwd) DO UPDATE SET hidden = excluded.hidden`,
-  ).run(cwd, hidden ? 1 : 0, Date.now());
+  ).run(target, hidden ? 1 : 0, Date.now());
 }
 
 export function readHiddenChats(db: Db): Set<string> {
@@ -3846,7 +3887,7 @@ export interface AgentCommandsCacheRow {
 
 function normalizeCacheCwd(cwd: string): string {
   const trimmed = cwd.trim();
-  return trimmed ? path.resolve(trimmed) : '';
+  return trimmed ? canonicalPathKey(trimmed) : '';
 }
 
 /**

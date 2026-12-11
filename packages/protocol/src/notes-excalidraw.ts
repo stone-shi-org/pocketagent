@@ -1,5 +1,6 @@
 import LZString from 'lz-string';
 import { z } from 'zod';
+import { escapeWindowsReservedFilename } from './filename-safety.js';
 import { formatMomentDate, resolveLocalDateParts, type LocalDateOptions } from './notes-daily.js';
 
 /**
@@ -1027,10 +1028,11 @@ export function computeExcalidrawSceneSignature(
 // ---- New Drawing Creation (v2.29.4 fileUtils.ts + constants.ts) -------------
 
 function sanitizeDrawingFilenameSegment(raw: string): string {
-  return raw
+  const cleaned = raw
     .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_')
     .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  return cleaned ? escapeWindowsReservedFilename(cleaned, '_') : '';
 }
 
 /**

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
+import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { isContained } from '../workspaces/index.js';
 
 /**
@@ -140,7 +141,8 @@ export async function resolveGitDirsForPath(
 ): Promise<{ gitDir: string; commonGitDir: string; isWorktree: boolean } | null> {
   let current: string;
   try {
-    current = await fs.realpath(path.resolve(startDir));
+    await fs.stat(path.resolve(startDir));
+    current = canonicalizePath(startDir);
   } catch {
     return null;
   }
@@ -159,7 +161,8 @@ export async function resolveGitDirsForPath(
 
     if (stat.isDirectory()) {
       try {
-        const real = await fs.realpath(dotGit);
+        await fs.stat(dotGit);
+        const real = canonicalizePath(dotGit);
         return { gitDir: real, commonGitDir: real, isWorktree: false };
       } catch {
         return null;
@@ -172,15 +175,18 @@ export async function resolveGitDirsForPath(
         const match = /^gitdir:\s*(.+)$/m.exec(pointer);
         if (!match?.[1]) return null;
         const gitDirRaw = path.resolve(current, match[1].trim());
-        const gitDir = await fs.realpath(gitDirRaw);
+        await fs.stat(gitDirRaw);
+        const gitDir = canonicalizePath(gitDirRaw);
 
         let commonGitDir = gitDir;
         let isWorktree = false;
         try {
           const commonRaw = (await fs.readFile(path.join(gitDir, 'commondir'), 'utf8')).trim();
           if (commonRaw) {
-            commonGitDir = await fs.realpath(path.resolve(gitDir, commonRaw));
-            isWorktree = commonGitDir !== gitDir;
+            const commonCandidate = path.resolve(gitDir, commonRaw);
+            await fs.stat(commonCandidate);
+            commonGitDir = canonicalizePath(commonCandidate);
+            isWorktree = canonicalPathKey(commonGitDir) !== canonicalPathKey(gitDir);
           }
         } catch {
           // Submodule or standalone gitdir pointer without separate commondir.
@@ -895,16 +901,17 @@ export class PushDetector {
       const vaultGitDirs = new Set<string>();
       for (const vp of vaultPaths) {
         const vg = await resolveCommonGitDir(vp);
-        if (vg) vaultGitDirs.add(vg);
+        if (vg) vaultGitDirs.add(canonicalPathKey(vg));
       }
 
       // Deduplicate added project folders by `<common gitdir>`, preferring a
       // main checkout (`.git` directory) over a linked worktree when both exist.
-      const reposByGitDir = new Map<string, { repoPath: string; isWorktree: boolean }>();
+      const reposByGitDir = new Map<string, { commonGitDir: string; repoPath: string; isWorktree: boolean }>();
       for (const rawRoot of this.opts.getWorkspaceRoots()) {
         let realRoot: string;
         try {
-          realRoot = await fs.realpath(path.resolve(rawRoot));
+          await fs.stat(path.resolve(rawRoot));
+          realRoot = canonicalizePath(rawRoot);
         } catch {
           continue;
         }
@@ -913,11 +920,13 @@ export class PushDetector {
         }
         const resolved = await resolveGitDirsForPath(realRoot);
         if (!resolved) continue;
-        if (vaultGitDirs.has(resolved.commonGitDir)) continue;
+        const gitDirKey = canonicalPathKey(resolved.commonGitDir);
+        if (vaultGitDirs.has(gitDirKey)) continue;
 
-        const prev = reposByGitDir.get(resolved.commonGitDir);
+        const prev = reposByGitDir.get(gitDirKey);
         if (!prev || (prev.isWorktree && !resolved.isWorktree)) {
-          reposByGitDir.set(resolved.commonGitDir, {
+          reposByGitDir.set(gitDirKey, {
+            commonGitDir: resolved.commonGitDir,
             repoPath: realRoot,
             isWorktree: resolved.isWorktree,
           });
@@ -928,13 +937,15 @@ export class PushDetector {
       const rawPushes: DetectedPush[] = [];
       const remoteUrlCache = new Map<string, string | null>();
 
-      for (const [commonGitDir, repo] of reposByGitDir) {
+      for (const [commonGitDirKey, repo] of reposByGitDir) {
+        const commonGitDir = repo.commonGitDir;
         const remotesDir = path.join(commonGitDir, 'logs', 'refs', 'remotes');
         const files = await listRemoteReflogFiles(remotesDir);
-        const isFirstSeenRepo = !this.seededGitDirs.has(commonGitDir);
+        const isFirstSeenRepo = !this.seededGitDirs.has(commonGitDirKey);
 
         for (const file of files) {
-          activeFiles.add(file.filePath);
+          const fileKey = canonicalPathKey(file.filePath);
+          activeFiles.add(fileKey);
           let stat;
           try {
             stat = await fs.stat(file.filePath);
@@ -942,12 +953,12 @@ export class PushDetector {
             continue;
           }
 
-          const prev = this.cursors.get(file.filePath);
+          const prev = this.cursors.get(fileKey);
 
           // On initial boot or first time a repo folder is seen, record current
           // EOF so pre-existing reflog history is never replayed.
           if (opts.seedOnly || (isFirstSeenRepo && prev === undefined)) {
-            this.cursors.set(file.filePath, { ino: stat.ino, offset: stat.size });
+            this.cursors.set(fileKey, { ino: stat.ino, offset: stat.size });
             continue;
           }
 
@@ -969,7 +980,7 @@ export class PushDetector {
 
           const bytesToRead = stat.size - readOffset;
           if (bytesToRead <= 0) {
-            this.cursors.set(file.filePath, { ino: stat.ino, offset: stat.size });
+            this.cursors.set(fileKey, { ino: stat.ino, offset: stat.size });
             continue;
           }
 
@@ -980,11 +991,11 @@ export class PushDetector {
           // is never split mid-line.
           const lastNewline = chunk.lastIndexOf(0x0a);
           if (lastNewline === -1) {
-            this.cursors.set(file.filePath, { ino: stat.ino, offset: readOffset });
+            this.cursors.set(fileKey, { ino: stat.ino, offset: readOffset });
             continue;
           }
           const nextOffset = readOffset + lastNewline + 1;
-          this.cursors.set(file.filePath, { ino: stat.ino, offset: nextOffset });
+          this.cursors.set(fileKey, { ino: stat.ino, offset: nextOffset });
 
           const text = chunk.subarray(0, lastNewline).toString('utf8');
           for (const line of text.split('\n')) {
@@ -999,11 +1010,11 @@ export class PushDetector {
               continue;
             }
 
-            const dedupKey = `${commonGitDir}\0${file.remote}\0${file.branch}\0${parsed.oldSha}\0${parsed.newSha}\0${parsed.pushedAt}`;
+            const dedupKey = `${commonGitDirKey}\0${file.remote}\0${file.branch}\0${parsed.oldSha}\0${parsed.newSha}\0${parsed.pushedAt}`;
             if (this.emittedKeys.has(dedupKey)) continue;
             this.emittedKeys.set(dedupKey, now);
 
-            const remoteCacheKey = `${commonGitDir}\0${file.remote}`;
+            const remoteCacheKey = `${commonGitDirKey}\0${file.remote}`;
             let remoteUrl: string | null;
             if (remoteUrlCache.has(remoteCacheKey)) {
               remoteUrl = remoteUrlCache.get(remoteCacheKey) ?? null;
@@ -1025,7 +1036,7 @@ export class PushDetector {
           }
         }
 
-        this.seededGitDirs.add(commonGitDir);
+        this.seededGitDirs.add(commonGitDirKey);
       }
 
       // Drop cursors for deleted remote branches / removed workspace folders.
@@ -1066,7 +1077,8 @@ export class PushDetector {
     const out: string[] = [];
     for (const raw of this.opts.getExcludedVaultPaths()) {
       try {
-        out.push(await fs.realpath(path.resolve(raw)));
+        await fs.stat(path.resolve(raw));
+        out.push(canonicalizePath(raw));
       } catch {
         // Vault directory may not exist on disk yet.
       }

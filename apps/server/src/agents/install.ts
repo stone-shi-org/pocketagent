@@ -623,17 +623,17 @@ function describeCommand(job: InstallJob): string {
  * this process.
  */
 export function officialInstallerPath(platform: NodeJS.Platform = process.platform): string {
-  const demoted = new Set(installPrefixBinDirs().map((d) => path.resolve(d)));
+  const demoted = new Set(installPrefixBinDirs().map((d) => normalizeDir(d, platform)));
   const pathDirs = (process.env.PATH ?? '')
     .split(path.delimiter)
     .filter(Boolean)
-    .filter((d) => !demoted.has(path.resolve(d)));
+    .filter((d) => !demoted.has(normalizeDir(d, platform)));
   const dirs = [
     path.join(os.homedir(), '.local', 'bin'),
     ...darwinSystemBinDirs(pathDirs, platform),
     ...pathDirs,
     path.dirname(process.execPath),
-  ].filter((d) => !demoted.has(path.resolve(d)));
+  ].filter((d) => !demoted.has(normalizeDir(d, platform)));
   return [...new Set(dirs)].join(path.delimiter);
 }
 

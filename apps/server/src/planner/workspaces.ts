@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { PlannerLiveProvider, PlannerStarterPrompt } from '@pocketagent/protocol';
+import { canonicalizePath, canonicalPathKey, pathModuleFor, type PathIdentityOptions } from '../path-identity.js';
 import { isContained } from '../workspaces/index.js';
 
 export class PlannerWorkspaceError extends Error {
@@ -93,9 +95,21 @@ export interface PlannerWorkspaceStore {
  */
 export class PlannerWorkspaceRegistry {
   private rows: PlannerWorkspaceRow[];
+  private readonly platform: NodeJS.Platform;
+  private readonly pathOpts: PathIdentityOptions;
 
-  constructor(private readonly store: PlannerWorkspaceStore) {
+  constructor(private readonly store: PlannerWorkspaceStore, opts?: PathIdentityOptions) {
     this.rows = store.list();
+    this.platform = opts?.platform ?? process.platform;
+    this.pathOpts = opts ?? { platform: this.platform };
+  }
+
+  private realpathExisting(target: string): string {
+    const realpathFn =
+      this.pathOpts.realpathSync ??
+      (this.platform === 'win32' ? fsSync.realpathSync.native : fsSync.realpathSync);
+    const real = realpathFn(target);
+    return canonicalizePath(real, { ...this.pathOpts, realpathSync: () => real });
   }
 
   list(): PlannerWorkspaceRow[] {
@@ -131,7 +145,7 @@ export class PlannerWorkspaceRegistry {
     const defaultPath = path.join(root, 'default');
     await fs.mkdir(defaultPath, { recursive: true });
     await fs.mkdir(path.join(defaultPath, 'artifacts'), { recursive: true });
-    const real = await fs.realpath(defaultPath);
+    const real = this.realpathExisting(defaultPath);
     const row: PlannerWorkspaceRow = {
       id: crypto.randomUUID(),
       name: 'Pocket Agent',
@@ -188,15 +202,17 @@ export class PlannerWorkspaceRegistry {
           'invalid',
         );
       }
-      const existingDirNames = new Set(this.rows.map((r) => path.basename(r.path)));
+      const existingDirNames = new Set(
+        this.rows.map((r) => pathModuleFor(this.platform).basename(r.path).toLowerCase()),
+      );
       let dirName = slug;
       let suffix = 2;
-      while (existingDirNames.has(dirName)) {
+      while (existingDirNames.has(dirName.toLowerCase())) {
         dirName = `${slug}-${suffix++}`;
       }
       const dirPath = path.join(root, dirName);
       await fs.mkdir(dirPath, { recursive: true });
-      real = await fs.realpath(dirPath);
+      real = this.realpathExisting(dirPath);
     }
     await fs.mkdir(path.join(real, 'artifacts'), { recursive: true });
 
@@ -404,13 +420,16 @@ export class PlannerWorkspaceRegistry {
    * has without tripping its own collision check.
    */
   private async resolveWorkspaceDirectory(requested: string, create: boolean, excludeId?: string): Promise<string> {
-    const absolute = path.resolve(requested);
+    const pathMod = pathModuleFor(this.platform);
+    const absolute = pathMod.resolve(
+      this.platform === 'win32' ? requested.replace(/\//g, '\\') : requested,
+    );
     if (create) {
       await fs.mkdir(absolute, { recursive: true });
     }
     let real: string;
     try {
-      real = await fs.realpath(absolute);
+      real = this.realpathExisting(absolute);
     } catch {
       throw new PlannerWorkspaceError(`${requested} does not exist. Pass createPath to create it.`, 'invalid');
     }
@@ -418,7 +437,8 @@ export class PlannerWorkspaceRegistry {
     if (!stat.isDirectory()) {
       throw new PlannerWorkspaceError(`${requested} is not a directory.`, 'invalid');
     }
-    if (this.rows.some((r) => r.path === real && r.id !== excludeId)) {
+    const realKey = canonicalPathKey(real, this.pathOpts);
+    if (this.rows.some((r) => canonicalPathKey(r.path, this.pathOpts) === realKey && r.id !== excludeId)) {
       throw new PlannerWorkspaceError('Another agent already uses this exact directory.', 'invalid');
     }
     return real;
@@ -434,7 +454,7 @@ export class PlannerWorkspaceRegistry {
    * adds; unused by any route in phase 1.
    */
   contains(target: string): boolean {
-    return this.rows.some((r) => isContained(r.path, target));
+    return this.rows.some((r) => isContained(r.path, target, this.platform));
   }
 }
 

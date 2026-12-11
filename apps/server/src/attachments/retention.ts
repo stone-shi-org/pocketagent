@@ -7,6 +7,7 @@ import {
   PromptAttachment,
 } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
+import { canonicalizePath, canonicalPathKey, type PathIdentityOptions } from '../path-identity.js';
 import { isContained } from '../workspaces/index.js';
 import { PLANNER_UPLOADS_DIR, SESSION_ATTACHMENTS_DIR } from './index.js';
 
@@ -38,11 +39,17 @@ const SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Records that a coding-agent prompt landed files under `root` (its cwd). */
-export function recordAttachmentRoot(db: Db, root: string, now = Date.now()): void {
+export function recordAttachmentRoot(
+  db: Db,
+  root: string,
+  now = Date.now(),
+  opts: PathIdentityOptions = {},
+): void {
+  const canonical = canonicalPathKey(root, opts);
   db.prepare(
     `INSERT INTO attachment_roots (root, last_landed_at) VALUES (?, ?)
      ON CONFLICT (root) DO UPDATE SET last_landed_at = excluded.last_landed_at`,
-  ).run(root, now);
+  ).run(canonical, now);
 }
 
 export interface AttachmentRetentionOptions {
@@ -99,24 +106,41 @@ export class AttachmentRetentionService {
     const cutoff = this.now() - days * DAY_MS;
     const protectedNames = this.queuedNames();
 
-    const dirs = new Set<string>();
-    for (const root of this.sessionRoots()) dirs.add(path.join(root, ...SESSION_ATTACHMENTS_DIR.split('/')));
-    for (const root of this.opts.plannerRoots()) dirs.add(path.join(root, ...PLANNER_UPLOADS_DIR.split('/')));
+    const dirsByKey = new Map<string, string>();
+    for (const root of this.sessionRoots()) {
+      const dir = path.join(root, ...SESSION_ATTACHMENTS_DIR.split('/'));
+      const key = canonicalPathKey(dir);
+      if (!dirsByKey.has(key)) dirsByKey.set(key, dir);
+    }
+    for (const root of this.opts.plannerRoots()) {
+      const dir = path.join(root, ...PLANNER_UPLOADS_DIR.split('/'));
+      const key = canonicalPathKey(dir);
+      if (!dirsByKey.has(key)) dirsByKey.set(key, dir);
+    }
 
-    for (const dir of dirs) {
+    for (const dir of dirsByKey.values()) {
       const root = path.dirname(path.dirname(dir));
       let realRoot: string;
       let realDir: string;
       try {
-        realRoot = fs.realpathSync(root);
-        realDir = fs.realpathSync(dir);
+        // Verify both exist on disk before canonicalizing so missing dirs skip.
+        fs.statSync(root);
+        fs.statSync(dir);
+        realRoot = canonicalizePath(root);
+        realDir = canonicalizePath(dir);
       } catch {
         continue; // never landed anything, or the tree is gone
       }
       // The directory itself must be exactly where it should be: a
       // `.pocketagent` or `artifacts` symlink pointing elsewhere is skipped,
       // the same rule landing applies before writing.
-      if (realDir !== path.join(realRoot, path.relative(root, dir)) || !isContained(realRoot, realDir)) continue;
+      if (
+        canonicalPathKey(realDir) !==
+          canonicalPathKey(path.join(realRoot, path.relative(root, dir))) ||
+        !isContained(realRoot, realDir)
+      ) {
+        continue;
+      }
       result.directories++;
       let entries: fs.Dirent[];
       try {

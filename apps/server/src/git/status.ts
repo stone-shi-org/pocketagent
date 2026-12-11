@@ -1,4 +1,5 @@
 import type { GitStatus } from '@pocketagent/protocol';
+import { canonicalPathKey } from '../path-identity.js';
 import {
   buildBatchModeGitSshCommand,
   execSafeGit,
@@ -48,26 +49,27 @@ export class GitStatusTracker {
 
   /** `cwd` must already be known to be a git repository — this always spawns on a miss. */
   async get(cwd: string): Promise<GitStatus | null> {
-    const cached = this.cache.get(cwd);
+    const key = canonicalPathKey(cwd);
+    const cached = this.cache.get(key);
     if (cached && Date.now() - cached.computedAt < this.ttlMs) return cached.status;
 
-    const pending = this.inFlight.get(cwd);
+    const pending = this.inFlight.get(key);
     if (pending) return pending;
 
-    const promise = computeGitStatus(cwd).finally(() => this.inFlight.delete(cwd));
-    this.inFlight.set(cwd, promise);
+    const promise = computeGitStatus(cwd).finally(() => this.inFlight.delete(key));
+    this.inFlight.set(key, promise);
     const status = await promise;
 
     // A transient failure (e.g. a `git gc` running concurrently, or the
     // directory vanishing mid-poll) keeps serving the last known-good status
     // rather than flipping the indicator off and back on every few seconds.
     if (status === null) return cached?.status ?? null;
-    this.cache.set(cwd, { status, computedAt: Date.now() });
+    this.cache.set(key, { status, computedAt: Date.now() });
     return status;
   }
 
   invalidate(cwd: string): void {
-    this.cache.delete(cwd);
+    this.cache.delete(canonicalPathKey(cwd));
   }
 }
 

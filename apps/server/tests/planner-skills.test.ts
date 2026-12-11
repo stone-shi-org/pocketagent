@@ -944,4 +944,37 @@ describe('exporting a skill into a project (PA-55)', () => {
     const names = [...PLANNER_TOOLS.map((tool) => tool.name), ...MCP_TOOLS.map((tool) => tool.name)];
     expect(names.filter((n) => /export/i.test(n) && /skill/i.test(n))).toEqual([]);
   });
+
+  it('rejects Windows reserved skill slugs and unsafe filenames during export (PA-270)', async () => {
+    const { isValidSkillSlug } = await import('../src/planner/skills.js');
+    for (const badSlug of ['con', 'prn', 'aux', 'nul', 'com1', 'com9', 'lpt1', 'lpt9']) {
+      expect(isValidSkillSlug(badSlug)).toBe(false);
+    }
+    expect(isValidSkillSlug('con-skill')).toBe(true);
+
+    t = await createTestApp();
+    const ws = t.context.plannerWorkspaces.getDefault()!;
+    const reservedSkill = await t.context.skills.writeWorkspaceSkill(ws.id, {
+      name: 'CON',
+      description: 'Should get a safe slug',
+      body: 'Body',
+    });
+    expect(reservedSkill.slug).toBe('con-skill');
+
+    const { id, dir } = await agentSkill();
+    await fs.writeFile(path.join(dir, 'a.txt:hidden'), 'ads');
+    const resColon = await exportReq(id, { projectPath: t.projectDir, targets: ['claude'] });
+    expect(resColon.statusCode).toBe(400);
+    expect(resColon.json().error.message).toContain('Windows-unsafe');
+    await fs.rm(path.join(dir, 'a.txt:hidden'));
+
+    await fs.writeFile(path.join(dir, 'CON.md'), 'reserved');
+    const resDevice = await exportReq(id, { projectPath: t.projectDir, targets: ['claude'] });
+    expect(resDevice.statusCode).toBe(400);
+    await fs.rm(path.join(dir, 'CON.md'));
+
+    await fs.writeFile(path.join(dir, 'b.txt.'), 'trailing-dot');
+    const resDot = await exportReq(id, { projectPath: t.projectDir, targets: ['claude'] });
+    expect(resDot.statusCode).toBe(400);
+  });
 });

@@ -71,6 +71,7 @@ import {
   resolveNotesVaultsDir,
 } from '../config/index.js';
 import { insertNoteCapture, readNoteCapture, type Db } from '../db/index.js';
+import { canonicalizePath } from '../path-identity.js';
 import {
   DocVersionConflictError,
   DocWorkspaceAlreadyExistsError,
@@ -425,11 +426,7 @@ export class NotesVaultService {
     const out = new Set<string>();
     for (const ws of this.docWorkspaces.list('notes')) {
       out.add(ws.path);
-      try {
-        out.add(fs.realpathSync(ws.path));
-      } catch {
-        // Keep stored path if directory is temporarily absent.
-      }
+      out.add(canonicalizePath(ws.path));
     }
     return out;
   }
@@ -600,7 +597,7 @@ export class NotesVaultService {
     name: string,
     log?: { warn: (obj: object, msg?: string) => void },
   ): Promise<NoteVaultInfo> {
-    const alreadyRoot = this.workspaces.getRoots().includes(fs.realpathSync(targetPath));
+    const alreadyRoot = this.workspaces.hasRoot(targetPath);
     let registeredPath: string;
     try {
       registeredPath = await this.workspaces.add(targetPath);

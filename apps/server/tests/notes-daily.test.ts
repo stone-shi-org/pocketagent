@@ -317,6 +317,9 @@ describe('PA-195 (Notes 8): daily note, template, inbox, and timestamp append he
       expect(sanitizeNoteFilenameSegment('\u0001\u0002')).toBe('');
       expect(sanitizeNoteFilenameSegment('---')).toBe('---');
       expect(sanitizeNoteFilenameSegment('Inbox: phone')).toBe('Inbox- phone');
+      expect(sanitizeNoteFilenameSegment('a.txt:hidden')).toBe('a.txt-hidden');
+      expect(sanitizeNoteFilenameSegment('b.txt.')).toBe('b.txt');
+      expect(sanitizeNoteFilenameSegment('b.txt. . ')).toBe('b.txt');
 
       // Shared folder and daily-format validators refuse hidden segments AND empty-sanitizing names.
       expect(validateCaptureFolderPath('***', { allowEmpty: false })).toEqual({

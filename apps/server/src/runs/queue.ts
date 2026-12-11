@@ -1,4 +1,5 @@
 import { treeRootOf } from '../git/worktree-paths.js';
+import { canonicalPathKey, type PathIdentityOptions } from '../path-identity.js';
 
 /**
  * Serializes agent work that would otherwise share one working tree.
@@ -78,6 +79,10 @@ export interface RunQueueOptions {
   maxPerKey?: number;
   /** Queued items across every key. */
   maxTotal?: number;
+  /** Platform override for tests (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Realpath override for tests. */
+  realpathSync?: (target: string) => string;
 }
 
 /**
@@ -120,7 +125,18 @@ export class RunQueue {
    */
   private pumpAgain = false;
 
-  constructor(private readonly opts: RunQueueOptions) {}
+  private readonly pathOpts: PathIdentityOptions;
+
+  constructor(private readonly opts: RunQueueOptions) {
+    this.pathOpts = {
+      ...(opts.platform !== undefined ? { platform: opts.platform } : {}),
+      ...(opts.realpathSync !== undefined ? { realpathSync: opts.realpathSync } : {}),
+    };
+  }
+
+  private keyOf(key: string): string {
+    return canonicalPathKey(key, this.pathOpts);
+  }
 
   private get maxPerKey(): number {
     return this.opts.maxPerKey ?? DEFAULT_MAX_QUEUED_PER_KEY;
@@ -157,11 +173,12 @@ export class RunQueue {
         // anything already waiting or holding a grant so no duplicate copy is
         // adopted and no ghost grant can permanently block a tree.
         if (this.owner.has(item.id) || this.isGranted(item.id)) continue;
-        const list = this.waiting.get(item.key) ?? [];
+        const key = this.keyOf(item.key);
+        const list = this.waiting.get(key) ?? [];
         if (list.some((existing) => existing.id === item.id)) continue;
         this.owner.set(item.id, store);
         list.push(item);
-        this.waiting.set(item.key, list);
+        this.waiting.set(key, list);
         adopted.push(item);
       }
     }
@@ -182,12 +199,13 @@ export class RunQueue {
    * failure this class exists to prevent.
    */
   tryAcquire(key: string, itemId: string): AcquireOutcome {
-    const holder = this.holderOf(key);
+    const normalizedKey = this.keyOf(key);
+    const holder = this.holderOf(normalizedKey);
     if (holder === null) {
-      this.granted.set(key, itemId);
+      this.granted.set(normalizedKey, itemId);
       return { granted: true };
     }
-    return { granted: false, position: (this.waiting.get(key)?.length ?? 0) + 1, holder };
+    return { granted: false, position: (this.waiting.get(normalizedKey)?.length ?? 0) + 1, holder };
   }
 
   /**
@@ -198,12 +216,13 @@ export class RunQueue {
    */
   enqueue(item: QueuedItem, store: QueueStore): boolean {
     if (this.owner.has(item.id) || this.isGranted(item.id)) return true;
-    const list = this.waiting.get(item.key) ?? [];
+    const key = this.keyOf(item.key);
+    const list = this.waiting.get(key) ?? [];
     if (list.some((existing) => existing.id === item.id)) return true;
     if (list.length >= this.maxPerKey || this.depth() >= this.maxTotal) return false;
     list.push(item);
     list.sort((a, b) => a.enqueuedAt - b.enqueuedAt);
-    this.waiting.set(item.key, list);
+    this.waiting.set(key, list);
     this.owner.set(item.id, store);
     store.onQueued(item, list.indexOf(item) + 1);
     return true;
@@ -216,11 +235,12 @@ export class RunQueue {
    */
   requeue(item: QueuedItem, store: QueueStore): void {
     if (this.owner.has(item.id) || this.isGranted(item.id)) return;
-    const list = this.waiting.get(item.key) ?? [];
+    const key = this.keyOf(item.key);
+    const list = this.waiting.get(key) ?? [];
     if (list.some((existing) => existing.id === item.id)) return;
     list.push(item);
     list.sort((a, b) => a.enqueuedAt - b.enqueuedAt);
-    this.waiting.set(item.key, list);
+    this.waiting.set(key, list);
     this.owner.set(item.id, store);
     store.onQueued(item, list.indexOf(item) + 1);
   }
@@ -241,7 +261,8 @@ export class RunQueue {
    * which is the definition the whole design rests on.
    */
   started(key: string, itemId: string): void {
-    if (this.granted.get(key) === itemId) this.granted.delete(key);
+    const normalizedKey = this.keyOf(key);
+    if (this.granted.get(normalizedKey) === itemId) this.granted.delete(normalizedKey);
   }
 
   /**
@@ -252,7 +273,8 @@ export class RunQueue {
    * settled must not evict the run that took its place.
    */
   release(key: string, itemId: string): void {
-    if (this.granted.get(key) === itemId) this.granted.delete(key);
+    const normalizedKey = this.keyOf(key);
+    if (this.granted.get(normalizedKey) === itemId) this.granted.delete(normalizedKey);
     if (this.pumping) {
       this.pumpAgain = true;
       return;
@@ -388,10 +410,11 @@ export class RunQueue {
    * released tree stays blocked forever.
    */
   holderOf(key: string): string | null {
+    const normalizedKey = this.keyOf(key);
     for (const busy of this.opts.busyTreeRoots()) {
-      if (treeRootOf(busy) === key) return busy;
+      if (treeRootOf(busy, this.pathOpts) === normalizedKey) return busy;
     }
-    const claimed = this.granted.get(key);
+    const claimed = this.granted.get(normalizedKey);
     return claimed !== undefined ? claimed : null;
   }
 
@@ -404,12 +427,12 @@ export class RunQueue {
    * path and concludes yes every time.
    */
   grantedTo(key: string): string | null {
-    return this.granted.get(key) ?? null;
+    return this.granted.get(this.keyOf(key)) ?? null;
   }
 
   /** Waiters in one key, or across every key when omitted. */
   depth(key?: string): number {
-    if (key !== undefined) return this.waiting.get(key)?.length ?? 0;
+    if (key !== undefined) return this.waiting.get(this.keyOf(key))?.length ?? 0;
     let total = 0;
     for (const [, list] of this.waiting) total += list.length;
     return total;

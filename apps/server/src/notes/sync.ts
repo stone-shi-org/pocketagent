@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
+import type fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -39,6 +39,7 @@ import {
   spawnSafeGit,
 } from '../git/safe-git.js';
 import { findWorktreeRoot, treeRootOf } from '../git/worktree-paths.js';
+import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import type { RunQueue } from '../runs/queue.js';
 import { buildChildEnv } from '../sessions/env.js';
@@ -601,12 +602,7 @@ export class NotesSyncService {
     const vaultTree = treeRootOf(vaultRealPath);
     if (this.sessions) {
       for (const busy of this.sessions.busyTreeRoots()) {
-        let busyReal = busy;
-        try {
-          busyReal = fs.realpathSync(busy);
-        } catch {
-          busyReal = path.resolve(busy);
-        }
+        const busyReal = canonicalizePath(busy);
         // A session inside any linked `.worktrees/<x>` occupies only its worktree.
         if (findWorktreeRoot(busyReal) !== null) continue;
         const busyTree = treeRootOf(busyReal);
@@ -3077,12 +3073,7 @@ export class NotesSyncService {
     treeRoot: string,
     opts: { includeContainedVaults?: boolean } = {},
   ): DocWorkspace[] {
-    let dirReal = treeRoot;
-    try {
-      dirReal = fs.realpathSync(treeRoot);
-    } catch {
-      dirReal = path.resolve(treeRoot);
-    }
+    const dirReal = canonicalizePath(treeRoot);
     // Linked worktrees (`.worktrees/<branch>`) never trigger main-vault sync/push.
     if (findWorktreeRoot(dirReal) !== null) return [];
     const normalizedTree = treeRootOf(dirReal);
@@ -3090,14 +3081,11 @@ export class NotesSyncService {
 
     const matches: DocWorkspace[] = [];
     for (const ws of this.docWorkspaces.list('notes')) {
-      let vaultReal = ws.path;
-      try {
-        vaultReal = fs.realpathSync(ws.path);
-      } catch {
-        vaultReal = path.resolve(ws.path);
-      }
+      const vaultReal = canonicalizePath(ws.path);
       const vaultTree = treeRootOf(vaultReal);
-      const isDirectOrSubdir = vaultTree === normalizedTree || isContained(vaultTree, normalizedTree);
+      const isDirectOrSubdir =
+        canonicalPathKey(vaultTree) === canonicalPathKey(normalizedTree) ||
+        isContained(vaultTree, normalizedTree);
       const isParentOfVault = includeContained && isContained(normalizedTree, vaultTree);
       if (isDirectOrSubdir || isParentOfVault) {
         matches.push(ws);
