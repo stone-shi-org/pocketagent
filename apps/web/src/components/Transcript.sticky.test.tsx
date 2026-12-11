@@ -389,4 +389,129 @@ describe('useStackedOffsets sticky pill stacking', () => {
     expect(commits).toBeLessThanOrEqual(2);
     expect(setStateCalls).toBeLessThanOrEqual(2);
   });
+
+  it('freezes sticky after MAX_STICKY_LAYOUT_PASSES so oscillating geometry never triggers React #185', () => {
+    const state = {
+      ...emptyTranscript(),
+      items: [
+        { type: 'text' as const, key: 'u0', role: 'user' as const, text: 'Prompt 0', streaming: false },
+        { type: 'text' as const, key: 'a0', role: 'assistant' as const, text: 'Answer 0', streaming: false },
+        { type: 'text' as const, key: 'u1', role: 'user' as const, text: 'Prompt 1', streaming: false },
+        { type: 'text' as const, key: 'a1', role: 'assistant' as const, text: 'Answer 1', streaming: false },
+        { type: 'text' as const, key: 'u2', role: 'user' as const, text: 'Prompt 2', streaming: false },
+        { type: 'text' as const, key: 'a2', role: 'assistant' as const, text: 'Answer 2', streaming: false },
+        { type: 'text' as const, key: 'u3', role: 'user' as const, text: 'Prompt 3', streaming: false },
+        { type: 'text' as const, key: 'a3', role: 'assistant' as const, text: 'Answer 3', streaming: false },
+      ],
+    };
+
+    const containerEl = {
+      scrollTop: 500,
+      scrollHeight: 2000,
+      clientHeight: 600,
+      getBoundingClientRect: () => ({
+        width: 400,
+        height: 600,
+        top: 0,
+        bottom: 600,
+        left: 0,
+        right: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }),
+    } as unknown as HTMLDivElement;
+
+    const stickyByKey = new Map<string, boolean>();
+    const makeHeader = (key: string, fixedTop: number | null) =>
+      ({
+        getBoundingClientRect: () => {
+          const isSticky = stickyByKey.get(key) ?? false;
+          // For turn `u3`, simulate a boundary geometry that flips past the
+          // sticky threshold whenever `sticky` toggles (which would otherwise
+          // ping-pong `stickySignature` indefinitely across layout passes).
+          const top = fixedTop !== null ? fixedTop : isSticky ? 200 : 100;
+          return {
+            width: 360,
+            height: 40,
+            top,
+            bottom: top + 40,
+            left: 0,
+            right: 360,
+            x: 0,
+            y: top,
+            toJSON: () => ({}),
+          };
+        },
+      }) as unknown as HTMLElement;
+
+    const headers = new Map<string, HTMLElement>([
+      ['u0', makeHeader('u0', -300)],
+      ['u1', makeHeader('u1', 10)],
+      ['u2', makeHeader('u2', 58)],
+      ['u3', makeHeader('u3', null)],
+    ]);
+
+    const collectTurnPanels = (node: unknown): Array<{ key: string; sticky: boolean; setHeaderRef?: (el: HTMLElement | null) => void }> => {
+      if (!node || typeof node !== 'object') return [];
+      if (Array.isArray(node)) return node.flatMap(collectTurnPanels);
+      const el = node as { key?: unknown; props?: { sticky?: unknown; setHeaderRef?: unknown; children?: unknown } };
+      const out: Array<{ key: string; sticky: boolean; setHeaderRef?: (el: HTMLElement | null) => void }> = [];
+      if (typeof el.key === 'string' && el.props && typeof el.props.sticky === 'boolean') {
+        out.push({
+          key: el.key,
+          sticky: el.props.sticky,
+          ...(typeof el.props.setHeaderRef === 'function'
+            ? { setHeaderRef: el.props.setHeaderRef as (el: HTMLElement | null) => void }
+            : {}),
+        });
+      }
+      if (el.props?.children !== undefined) {
+        out.push(...collectTurnPanels(el.props.children));
+      }
+      return out;
+    };
+
+    let alternateLanesDirty = false;
+    let scheduled = false;
+    let setStateCalls = 0;
+
+    hookState.onSetState = (_idx, changed) => {
+      setStateCalls++;
+      if (changed || alternateLanesDirty) {
+        scheduled = true;
+      }
+    };
+
+    let commits = 0;
+    const renderTranscript = (): void => {
+      hookState.cursor = { state: 0, ref: 0, layoutEffect: 0, effect: 0, callback: 0, memo: 0 };
+      const tree = Transcript({ state });
+      const rootRef = (tree as unknown as { ref?: { current: HTMLDivElement | null } }).ref;
+      if (rootRef && rootRef.current === null) {
+        rootRef.current = containerEl;
+      }
+      for (const panel of collectTurnPanels(tree)) {
+        stickyByKey.set(panel.key, panel.sticky);
+        panel.setHeaderRef?.(headers.get(panel.key) ?? null);
+      }
+    };
+
+    renderTranscript();
+    do {
+      commits++;
+      if (commits > 50) {
+        throw new Error('Minified React error #185: Maximum update depth exceeded');
+      }
+      scheduled = false;
+      flushList(hookState.layoutEffects);
+      if (scheduled) {
+        alternateLanesDirty = true;
+        renderTranscript();
+      }
+    } while (scheduled);
+
+    expect(commits).toBeLessThanOrEqual(6);
+    expect(setStateCalls).toBeLessThanOrEqual(6);
+  });
 });

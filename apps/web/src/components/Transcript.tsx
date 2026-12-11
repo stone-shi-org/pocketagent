@@ -56,6 +56,11 @@ const TOP_INSET = 10;
     `.transcript-glass-panel`, matching `TOP_INSET` for balanced framing. */
 const PANEL_BOTTOM_PAD = 10;
 
+/** Maximum consecutive `stickySignature`-driven layout re-syncs allowed per
+    content/scroll change before freezing `sticky` to guarantee React #185
+    (`Maximum update depth exceeded`) can never trigger on boundary layouts. */
+const MAX_STICKY_LAYOUT_PASSES = 3;
+
 /** Stable empty fallback so omitting `history` (e.g. Pocket Agent chats)
     never allocates a fresh `[]` per render and retriggers layout effects. */
 const EMPTY_HISTORY: TranscriptItem[] = [];
@@ -160,6 +165,12 @@ export function Transcript({
   });
   const scrollOverlayRef = useRef(scrollOverlay);
   scrollOverlayRef.current = scrollOverlay;
+  const stickyLayoutPassesRef = useRef(0);
+  const prevLayoutInputsRef = useRef<{
+    allKeysSignature: string;
+    promptTurnsSignature: string;
+    heightsSignature: string;
+  } | null>(null);
 
   const latestLayoutRef = useRef({
     allKeys,
@@ -168,7 +179,7 @@ export function Transcript({
   });
   latestLayoutRef.current = { allKeys, promptTurnIndices, resolvedHeights };
 
-  const syncScrollOverlay = useCallback((): void => {
+  const syncScrollOverlay = useCallback((options?: { freezeSticky?: boolean }): void => {
     const container = scrollRef.current;
     if (!container) return;
     const { allKeys: keys, promptTurnIndices: promptIndices, resolvedHeights: curHeights } =
@@ -188,7 +199,10 @@ export function Transcript({
       }
     }
 
-    const nextSticky = computeStickyTurnIndices(promptIndices, relTops, liveHeights);
+    const current = scrollOverlayRef.current;
+    const nextSticky = options?.freezeSticky
+      ? (current.sticky ?? new Set(promptIndices.slice(-STICKY_WINDOW)))
+      : computeStickyTurnIndices(promptIndices, relTops, liveHeights);
     const nextTops = computeActiveStickyTops(promptIndices, nextSticky, liveHeights);
     const nextDocked = new Set<number>();
     let maxBottom = 0;
@@ -214,7 +228,6 @@ export function Transcript({
     // is still non-zero from the previous synchronous commit skips the eager
     // bailout even if the updater returns `prev`, which would schedule another
     // nested commit and risk hitting error #185.
-    const current = scrollOverlayRef.current;
     if (
       current.panelHeight === nextHeight &&
       current.sticky !== null &&
@@ -256,9 +269,27 @@ export function Transcript({
 
   // Re-sync after commits that change turns, header heights, or the sticky set
   // (e.g. once newly pinned pills receive their updated `top`, dock state
-  // settles synchronously before paint with zero flicker).
+  // settles synchronously before paint with zero flicker). Cap consecutive
+  // `stickySignature`-only re-syncs so oscillating sticky geometry can never
+  // spin synchronously into React #185.
   useLayoutEffect(() => {
-    syncScrollOverlay();
+    const prev = prevLayoutInputsRef.current;
+    const inputsChanged =
+      prev === null ||
+      prev.allKeysSignature !== allKeysSignature ||
+      prev.promptTurnsSignature !== promptTurnsSignature ||
+      prev.heightsSignature !== heightsSignature;
+    if (inputsChanged) {
+      prevLayoutInputsRef.current = {
+        allKeysSignature,
+        promptTurnsSignature,
+        heightsSignature,
+      };
+      stickyLayoutPassesRef.current = 0;
+    }
+    const freezeSticky = stickyLayoutPassesRef.current >= MAX_STICKY_LAYOUT_PASSES;
+    stickyLayoutPassesRef.current += 1;
+    syncScrollOverlay(freezeSticky ? { freezeSticky: true } : undefined);
   }, [allKeysSignature, promptTurnsSignature, heightsSignature, stickySignature, syncScrollOverlay]);
 
   // Follow the tail when new items/history arrive, without hijacking manual
@@ -269,6 +300,7 @@ export function Transcript({
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
+    stickyLayoutPassesRef.current = 0;
     syncScrollOverlay();
   }, [state.items.length, history?.length, syncScrollOverlay]);
 
@@ -290,10 +322,12 @@ export function Transcript({
       if (scrollRafRef.current === null) {
         scrollRafRef.current = requestAnimationFrame(() => {
           scrollRafRef.current = null;
+          stickyLayoutPassesRef.current = 0;
           syncScrollOverlay();
         });
       }
     } else {
+      stickyLayoutPassesRef.current = 0;
       syncScrollOverlay();
     }
   };
