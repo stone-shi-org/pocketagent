@@ -3841,9 +3841,34 @@ export function NotesVaultPage({
   const handleRestoreTrash = async (versionId: string): Promise<void> => {
     const res = await api.restoreDocWorkspaceTrash(vaultId, versionId);
     await loadTree();
+    emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
     setTrashOpen(false);
     if (res.relPath) {
       await openNoteDirect(res.relPath, { mode: 'permanent' });
+    }
+  };
+
+  const handleDeleteTrashItem = async (versionId: string): Promise<void> => {
+    try {
+      await api.deleteDocWorkspaceTrashItem(vaultId, versionId);
+      await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not delete item from trash.');
+      throw err;
+    }
+  };
+
+  const handleEmptyTrash = async (): Promise<void> => {
+    try {
+      await api.emptyDocWorkspaceTrash(vaultId);
+      await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not empty trash.');
+      throw err;
     }
   };
 
@@ -5144,6 +5169,8 @@ export function NotesVaultPage({
               closeSheet();
               await handleRestoreTrash(vid);
             }}
+            onDeleteTrashItem={handleDeleteTrashItem}
+            onEmptyTrash={handleEmptyTrash}
             onUploadAttachment={async (file, dir) => {
               closeSheet();
               await handleUploadAttachment(file, dir);

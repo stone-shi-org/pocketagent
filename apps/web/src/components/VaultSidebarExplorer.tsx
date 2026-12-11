@@ -553,6 +553,30 @@ export function VaultSidebarExplorer({
     }
   };
 
+  const handleDeleteTrashItem = async (versionId: string): Promise<void> => {
+    try {
+      await api.deleteDocWorkspaceTrashItem(vaultId, versionId);
+      await loadTree();
+      emitVaultTreeChanged({ hostId, vaultId });
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not delete item from trash.');
+      throw err;
+    }
+  };
+
+  const handleEmptyTrash = async (): Promise<void> => {
+    try {
+      await api.emptyDocWorkspaceTrash(vaultId);
+      await loadTree();
+      emitVaultTreeChanged({ hostId, vaultId });
+    } catch (err) {
+      onApiError(err);
+      setTreeError(err instanceof ApiError ? err.message : 'Could not empty trash.');
+      throw err;
+    }
+  };
+
   const handleUploadAttachment = async (file: File, dir: string): Promise<void> => {
     try {
       const uploaded = await api.uploadDocWorkspaceFile(vaultId, file, { dir });
@@ -879,6 +903,8 @@ export function VaultSidebarExplorer({
             onRenameEntry={handleRenameEntry}
             onDeleteEntry={handleDeleteEntry}
             onRestoreTrash={handleRestoreTrash}
+            onDeleteTrashItem={handleDeleteTrashItem}
+            onEmptyTrash={handleEmptyTrash}
             onUploadAttachment={handleUploadAttachment}
             iconsData={iconsData}
             onChangeIcon={handleOpenIconPicker}

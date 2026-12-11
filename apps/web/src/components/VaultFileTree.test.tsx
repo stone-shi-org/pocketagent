@@ -528,4 +528,83 @@ describe('VaultFileTree note pins and virtual Starred directory', () => {
     expect(html).not.toContain('data-tree-path="UnpinnedDir"');
     expect(html).not.toContain('data-virtual-dir="starred"');
   });
+
+  it('renders Empty trash and permanent-delete actions in Trash view when handlers are provided', () => {
+    const trashItem = {
+      relPath: 'Old/Scratch.md',
+      name: 'Scratch.md',
+      size: 42,
+      deletedAt: 1_700_000_000_000,
+      actor: 'user',
+      chatId: null,
+      versionId: 'ver-trash-1',
+      sha256: 'a'.repeat(64),
+      summary: 'Moved to trash',
+    };
+
+    const nonEmptyHtml = renderToStaticMarkup(
+      <VaultFileTree
+        entries={[]}
+        obsidianConfig={DEFAULT_OBSIDIAN_CONFIG}
+        selectedPath={null}
+        trashEntries={[trashItem]}
+        trashOpen={true}
+        onToggleTrash={vi.fn()}
+        onSelectFile={vi.fn()}
+        onCreateNote={vi.fn(async () => undefined)}
+        onCreateFolder={vi.fn(async () => undefined)}
+        onPreviewRename={vi.fn(async () => ({
+          fromPath: 'a.md',
+          toPath: 'b.md',
+          isDir: false,
+          linkStyle: 'wikilink' as const,
+          movedFileCount: 1,
+          affectedNoteCount: 0,
+          affectedNotes: [],
+          totalLinkUpdates: 0,
+        }))}
+        onRenameEntry={vi.fn(async () => undefined)}
+        onDeleteEntry={vi.fn(async () => undefined)}
+        onRestoreTrash={vi.fn(async () => undefined)}
+        onDeleteTrashItem={vi.fn(async () => undefined)}
+        onEmptyTrash={vi.fn(async () => undefined)}
+        onUploadAttachment={vi.fn(async () => undefined)}
+      />,
+    );
+    expect(nonEmptyHtml).toContain('Empty trash');
+    expect(nonEmptyHtml).toContain('Delete Old/Scratch.md permanently');
+    expect(nonEmptyHtml).toContain('Restore');
+
+    const emptyHtml = renderToStaticMarkup(
+      <VaultFileTree
+        entries={[]}
+        obsidianConfig={DEFAULT_OBSIDIAN_CONFIG}
+        selectedPath={null}
+        trashEntries={[]}
+        trashOpen={true}
+        onToggleTrash={vi.fn()}
+        onSelectFile={vi.fn()}
+        onCreateNote={vi.fn(async () => undefined)}
+        onCreateFolder={vi.fn(async () => undefined)}
+        onPreviewRename={vi.fn(async () => ({
+          fromPath: 'a.md',
+          toPath: 'b.md',
+          isDir: false,
+          linkStyle: 'wikilink' as const,
+          movedFileCount: 1,
+          affectedNoteCount: 0,
+          affectedNotes: [],
+          totalLinkUpdates: 0,
+        }))}
+        onRenameEntry={vi.fn(async () => undefined)}
+        onDeleteEntry={vi.fn(async () => undefined)}
+        onRestoreTrash={vi.fn(async () => undefined)}
+        onDeleteTrashItem={vi.fn(async () => undefined)}
+        onEmptyTrash={vi.fn(async () => undefined)}
+        onUploadAttachment={vi.fn(async () => undefined)}
+      />,
+    );
+    expect(emptyHtml).toContain('Trash is empty.');
+    expect(emptyHtml).not.toContain('Empty trash');
+  });
 });

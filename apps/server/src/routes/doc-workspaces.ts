@@ -472,6 +472,30 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
+  app.delete('/api/doc-workspaces/:id/trash', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const response = await runWithVaultLockIfNotes(id, async () =>
+        app.pocket.docWorkspaces.emptyTrash(id),
+      );
+      return noStore(reply).send(response);
+    } catch (err) {
+      return mapDocWorkspaceError(reply, err);
+    }
+  });
+
+  app.delete('/api/doc-workspaces/:id/trash/:versionId', async (request, reply) => {
+    const { id, versionId } = request.params as { id: string; versionId: string };
+    try {
+      const response = await runWithVaultLockIfNotes(id, async () =>
+        app.pocket.docWorkspaces.purgeTrashItem(id, versionId),
+      );
+      return noStore(reply).send(response);
+    } catch (err) {
+      return mapDocWorkspaceError(reply, err);
+    }
+  });
+
   app.get('/api/doc-workspaces/:id/files/preview', async (request, reply) => {
     const { id } = request.params as { id: string };
     const query = request.query as { path?: string };

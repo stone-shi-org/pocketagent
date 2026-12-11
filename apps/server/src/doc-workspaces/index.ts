@@ -22,6 +22,7 @@ import {
   type DocSearchResultHit,
   type DocTrashEntry,
   type DocTrashListResponse,
+  type DocTrashPurgeResponse,
   type DocTurnChangedFile,
   type DocVersionCompareResponse,
   type DocWorkspace,
@@ -5822,6 +5823,135 @@ export class DocWorkspaceService {
     });
   }
 
+  /**
+   * Permanently deletes a single trashed file and all of its stored version
+   * history rows, then sweeps unreferenced version blobs. Refuses to delete
+   * history for a live file on disk or a non-trashed version.
+   */
+  purgeTrashItem(workspaceId: string, versionId: string): DocTrashPurgeResponse {
+    this.require(workspaceId);
+    const trimmedId = versionId.trim();
+    if (!trimmedId) {
+      throw new DocWorkspaceValidationError('Trash versionId is required.');
+    }
+
+    const row = this.db
+      .prepare('SELECT id, rel_path, tombstone FROM doc_file_versions WHERE workspace_id = ? AND id = ?')
+      .get(workspaceId, trimmedId) as { id: string; rel_path: string; tombstone: number } | undefined;
+    if (!row) {
+      throw new DocWorkspaceNotFoundError(`Trash entry not found: ${trimmedId}`);
+    }
+
+    const trashed = this.listTrash(workspaceId).entries.find(
+      (entry) => entry.versionId === trimmedId && entry.relPath === row.rel_path,
+    );
+    if (!trashed) {
+      throw new DocWorkspaceValidationError(
+        'Item is no longer in Trash (it may have been restored or superseded) and cannot be permanently deleted.',
+      );
+    }
+
+    const res = this.db
+      .prepare('DELETE FROM doc_file_versions WHERE workspace_id = ? AND rel_path = ?')
+      .run(workspaceId, trashed.relPath);
+    const freedBlobs = this.sweepUnreferencedVersionBlobs(workspaceId, true);
+
+    (this.logger?.info ?? this.logger?.warn)?.(
+      { workspaceId, deletedFiles: 1, deletedVersions: res.changes, freedBlobs },
+      'permanently deleted trashed workspace file',
+    );
+
+    return {
+      ok: true,
+      deletedFiles: 1,
+      deletedVersions: res.changes,
+      freedBlobs,
+    };
+  }
+
+  /**
+   * Empties Trash for a workspace by permanently deleting all stored version
+   * history rows for every currently-trashed path (latest version is a
+   * tombstone and file does not exist on disk), then sweeping unreferenced
+   * version blobs. Live files and their version history are untouched.
+   */
+  emptyTrash(workspaceId: string): DocTrashPurgeResponse {
+    this.require(workspaceId);
+    const entries = this.listTrash(workspaceId).entries;
+    if (entries.length === 0) {
+      return { ok: true, deletedFiles: 0, deletedVersions: 0, freedBlobs: 0 };
+    }
+
+    const delStmt = this.db.prepare(
+      'DELETE FROM doc_file_versions WHERE workspace_id = ? AND rel_path = ?',
+    );
+    const deleteAll = this.db.transaction((items: readonly DocTrashEntry[]): number => {
+      let totalVersions = 0;
+      for (const item of items) {
+        totalVersions += delStmt.run(workspaceId, item.relPath).changes;
+      }
+      return totalVersions;
+    });
+
+    const deletedVersions = deleteAll(entries);
+    const freedBlobs = this.sweepUnreferencedVersionBlobs(workspaceId, true);
+
+    (this.logger?.info ?? this.logger?.warn)?.(
+      { workspaceId, deletedFiles: entries.length, deletedVersions, freedBlobs },
+      'emptied document workspace trash',
+    );
+
+    return {
+      ok: true,
+      deletedFiles: entries.length,
+      deletedVersions,
+      freedBlobs,
+    };
+  }
+
+  private sweepUnreferencedVersionBlobs(workspaceId: string, includeLiveDocFiles = true): number {
+    if (!this.isVersionStoreAvailable(workspaceId)) {
+      return 0;
+    }
+    const versionsDir = this.versionsDirFor(workspaceId);
+    const remainingVersionRows = this.db
+      .prepare('SELECT sha256, prev_sha256 FROM doc_file_versions WHERE workspace_id = ?')
+      .all(workspaceId) as Array<{ sha256: string; prev_sha256: string | null }>;
+    const referenced = new Set<string>();
+    for (const r of remainingVersionRows) {
+      referenced.add(r.sha256);
+      if (r.prev_sha256) referenced.add(r.prev_sha256);
+    }
+    if (includeLiveDocFiles) {
+      const liveRows = this.db
+        .prepare('SELECT sha256 FROM doc_files WHERE workspace_id = ?')
+        .all(workspaceId) as Array<{ sha256: string }>;
+      for (const lr of liveRows) {
+        referenced.add(lr.sha256);
+      }
+    }
+    let removed = 0;
+    try {
+      for (const name of fs.readdirSync(versionsDir)) {
+        if (name.includes('.tmp.')) continue;
+        const p = path.join(versionsDir, name);
+        const st = fs.lstatSync(p);
+        if (!st.isFile()) continue;
+        if (!referenced.has(name)) {
+          try {
+            fs.rmSync(p, { force: true });
+            removed++;
+          } catch {
+            // Ignore unlink errors.
+          }
+        }
+      }
+    } catch {
+      // Ignore directory read errors.
+    }
+    return removed;
+  }
+
   // ---- Turn Changes & Undo This Turn ----------------------------------------
 
   isTurnUndone(turnId: string, _workspaceId?: string): boolean {
@@ -6945,38 +7075,7 @@ export class DocWorkspaceService {
       return { totalBytes, files };
     };
 
-    let prunedBlobs = 0;
-    const sweepUnreferencedBlobs = (includeLiveDocFiles: boolean): void => {
-      const remainingVersionRows = this.db
-        .prepare('SELECT sha256, prev_sha256, turn_id FROM doc_file_versions WHERE workspace_id = ?')
-        .all(workspaceId) as Array<{ sha256: string; prev_sha256: string | null; turn_id: string | null }>;
-      const referenced = new Set<string>();
-      for (const r of remainingVersionRows) {
-        referenced.add(r.sha256);
-        if (r.prev_sha256) referenced.add(r.prev_sha256);
-      }
-      if (includeLiveDocFiles) {
-        const liveRows = this.db
-          .prepare('SELECT sha256 FROM doc_files WHERE workspace_id = ?')
-          .all(workspaceId) as Array<{ sha256: string }>;
-        for (const lr of liveRows) {
-          referenced.add(lr.sha256);
-        }
-      }
-      const { files } = computeBlobUsage();
-      for (const sha of files.keys()) {
-        if (!referenced.has(sha)) {
-          try {
-            fs.rmSync(path.join(versionsDir, sha), { force: true });
-            prunedBlobs++;
-          } catch {
-            // Ignore unlink errors.
-          }
-        }
-      }
-    };
-
-    sweepUnreferencedBlobs(true);
+    let prunedBlobs = this.sweepUnreferencedVersionBlobs(workspaceId, true);
 
     if (computeBlobUsage().totalBytes > this.versionBudgetBytes) {
       const prunableRows = (
@@ -6989,7 +7088,7 @@ export class DocWorkspaceService {
         if (computeBlobUsage().totalBytes <= this.versionBudgetBytes) break;
         this.db.prepare('DELETE FROM doc_file_versions WHERE id = ?').run(r.id);
         rowsToDelete.add(r.id);
-        sweepUnreferencedBlobs(false);
+        prunedBlobs += this.sweepUnreferencedVersionBlobs(workspaceId, false);
       }
     }
 

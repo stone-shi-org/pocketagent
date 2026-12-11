@@ -223,6 +223,7 @@ import type {
   DocRestoreVersionRequest,
   DocRestoreVersionResponse,
   DocTrashListResponse,
+  DocTrashPurgeResponse,
   DocTrashRestoreRequest,
   DocFileKind,
   DocWorkspaceSearchResponse,
@@ -2185,6 +2186,22 @@ export function createApiClient(endpoint: HostEndpoint) {
         {
           method: 'POST',
           body: JSON.stringify(body ?? {}),
+        },
+      ),
+
+    deleteDocWorkspaceTrashItem: (id: string, versionId: string) =>
+      request<DocTrashPurgeResponse>(
+        `/api/doc-workspaces/${encodeURIComponent(id)}/trash/${encodeURIComponent(versionId)}`,
+        {
+          method: 'DELETE',
+        },
+      ),
+
+    emptyDocWorkspaceTrash: (id: string) =>
+      request<DocTrashPurgeResponse>(
+        `/api/doc-workspaces/${encodeURIComponent(id)}/trash`,
+        {
+          method: 'DELETE',
         },
       ),
 

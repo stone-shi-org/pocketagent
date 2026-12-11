@@ -14361,6 +14361,15 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   font-size: 12px;
 }
 
+.notes-btn.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border-strong));
+}
+
+.notes-btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg));
+}
+
 .notes-btn.primary {
   background: var(--accent);
   border-color: var(--accent);
@@ -15261,8 +15270,27 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 4px 8px 8px;
   font-size: 13px;
+}
+
+.vault-trash-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.vault-trash-empty-btn {
+  color: var(--danger);
+}
+
+.vault-trash-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .vault-trash-item {

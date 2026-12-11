@@ -206,6 +206,9 @@ export function WorkspacePanel({
   const [trashEntries, setTrashEntries] = useState<DocTrashEntry[]>([]);
   const [trashLoading, setTrashLoading] = useState(false);
   const [trashError, setTrashError] = useState<string | null>(null);
+  const [confirmPurgeTrash, setConfirmPurgeTrash] = useState<
+    { kind: 'all' } | { kind: 'item'; item: DocTrashEntry } | null
+  >(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -417,6 +420,32 @@ export function WorkspacePanel({
         }
       }
       setTrashError(err instanceof ApiError ? err.message : 'Could not restore file from trash.');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleConfirmPurgeTrash = async (): Promise<void> => {
+    if (!confirmPurgeTrash) return;
+    setBusyAction(true);
+    setTrashError(null);
+    try {
+      if (confirmPurgeTrash.kind === 'all') {
+        await api.emptyDocWorkspaceTrash(workspace.id);
+      } else {
+        await api.deleteDocWorkspaceTrashItem(workspace.id, confirmPurgeTrash.item.versionId);
+      }
+      setConfirmPurgeTrash(null);
+      const res = await api.listDocWorkspaceTrash(workspace.id);
+      setTrashEntries(res.entries);
+    } catch (err) {
+      setTrashError(
+        err instanceof ApiError
+          ? err.message
+          : confirmPurgeTrash.kind === 'all'
+            ? 'Could not empty trash.'
+            : 'Could not permanently delete file from trash.',
+      );
     } finally {
       setBusyAction(false);
     }
@@ -1098,6 +1127,16 @@ export function WorkspacePanel({
               </button>
               <span className="doc-workspace-preview-title">Trash</span>
               <div className="doc-workspace-preview-actions">
+                {trashEntries.length > 0 && (
+                  <button
+                    type="button"
+                    className="planner-btn small danger"
+                    onClick={() => setConfirmPurgeTrash({ kind: 'all' })}
+                    disabled={trashLoading || busyAction}
+                  >
+                    Empty trash
+                  </button>
+                )}
                 <button
                   type="button"
                   className="planner-btn small"
@@ -1164,6 +1203,16 @@ export function WorkspacePanel({
                           title="View file history"
                         >
                           History
+                        </button>
+                        <button
+                          type="button"
+                          className="planner-btn small danger"
+                          disabled={busyAction}
+                          onClick={() => setConfirmPurgeTrash({ kind: 'item', item })}
+                          aria-label={`Delete ${item.relPath} permanently`}
+                          title="Delete permanently"
+                        >
+                          <Icon name="trash" size={13} />
                         </button>
                       </div>
                     </li>
@@ -1686,6 +1735,36 @@ export function WorkspacePanel({
             busy={busyAction}
             onConfirm={() => void handleDelete()}
             onCancel={() => setDeletingEntry(null)}
+          />
+        )}
+
+        {confirmPurgeTrash && (
+          <ConfirmDialog
+            title={
+              confirmPurgeTrash.kind === 'all'
+                ? 'Empty Trash?'
+                : `Delete "${confirmPurgeTrash.item.name}" permanently?`
+            }
+            body={
+              confirmPurgeTrash.kind === 'all'
+                ? `Permanently delete ${trashEntries.length} ${trashEntries.length === 1 ? 'item' : 'items'} and their saved version history from Trash? This cannot be undone.`
+                : `"${confirmPurgeTrash.item.relPath}" and its saved version history will be permanently removed from Trash. This cannot be undone.`
+            }
+            confirmLabel={
+              confirmPurgeTrash.kind === 'all'
+                ? busyAction
+                  ? 'Emptying…'
+                  : 'Empty trash'
+                : busyAction
+                  ? 'Deleting…'
+                  : 'Delete permanently'
+            }
+            danger={true}
+            busy={busyAction}
+            onConfirm={() => void handleConfirmPurgeTrash()}
+            onCancel={() => {
+              if (!busyAction) setConfirmPurgeTrash(null);
+            }}
           />
         )}
       </aside>

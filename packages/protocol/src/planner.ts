@@ -2193,6 +2193,14 @@ export const DocTrashRestoreRequest = z.object({
 });
 export type DocTrashRestoreRequest = z.infer<typeof DocTrashRestoreRequest>;
 
+export const DocTrashPurgeResponse = z.object({
+  ok: z.literal(true),
+  deletedFiles: z.number().int().nonnegative(),
+  deletedVersions: z.number().int().nonnegative(),
+  freedBlobs: z.number().int().nonnegative(),
+});
+export type DocTrashPurgeResponse = z.infer<typeof DocTrashPurgeResponse>;
+
 export const UndoTurnConflict = z.object({
   relPath: z.string(),
   currentActor: z.string(),

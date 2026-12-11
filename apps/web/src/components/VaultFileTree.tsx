@@ -231,6 +231,8 @@ interface Props {
   onRenameEntry: (fromPath: string, toPath: string, updateLinks: boolean) => Promise<void>;
   onDeleteEntry: (path: string) => Promise<void>;
   onRestoreTrash: (versionId: string) => Promise<void>;
+  onDeleteTrashItem?: (versionId: string) => Promise<void>;
+  onEmptyTrash?: () => Promise<void>;
   onUploadAttachment: (file: File, dir: string) => Promise<void>;
   /** PA-205: Resolved folder/file icons and preloaded sanitized SVG data URLs. */
   iconsData?: VaultIconsResponse | null;
@@ -277,6 +279,8 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     onRenameEntry,
     onDeleteEntry,
     onRestoreTrash,
+    onDeleteTrashItem,
+    onEmptyTrash,
     onUploadAttachment,
     iconsData = null,
     onChangeIcon,
@@ -306,6 +310,10 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   const [renamePreview, setRenamePreview] = useState<NoteRenamePreviewResponse | null>(null);
   const [updateLinksChecked, setUpdateLinksChecked] = useState(true);
   const [confirmDelete, setConfirmDelete] = useState<DocFileEntry | null>(null);
+  const [confirmPurgeTrash, setConfirmPurgeTrash] = useState<
+    { kind: 'all' } | { kind: 'item'; item: DocTrashEntry } | null
+  >(null);
+  const [trashBusy, setTrashBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [dragSource, setDragSource] = useState<{ path: string; isDir: boolean } | null>(null);
@@ -1380,9 +1388,21 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
         <div className="vault-trash-list">
           <div className="vault-trash-head">
             <strong>Trash</strong>
-            <button type="button" className="notes-link-btn" onClick={onToggleTrash}>
-              Back to files
-            </button>
+            <div className="vault-trash-head-actions">
+              {onEmptyTrash && trashEntries.length > 0 && (
+                <button
+                  type="button"
+                  className="notes-link-btn vault-trash-empty-btn"
+                  disabled={trashBusy}
+                  onClick={() => setConfirmPurgeTrash({ kind: 'all' })}
+                >
+                  Empty trash
+                </button>
+              )}
+              <button type="button" className="notes-link-btn" onClick={onToggleTrash}>
+                Back to files
+              </button>
+            </div>
           </div>
           {trashEntries.length === 0 ? (
             <div className="project-empty">Trash is empty.</div>
@@ -1397,13 +1417,28 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                     Deleted by {item.actor}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  className="notes-btn small"
-                  onClick={() => void onRestoreTrash(item.versionId)}
-                >
-                  Restore
-                </button>
+                <div className="vault-trash-item-actions">
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    disabled={trashBusy}
+                    onClick={() => void onRestoreTrash(item.versionId)}
+                  >
+                    Restore
+                  </button>
+                  {onDeleteTrashItem && (
+                    <button
+                      type="button"
+                      className="notes-btn small danger"
+                      disabled={trashBusy}
+                      aria-label={`Delete ${item.relPath} permanently`}
+                      title="Delete permanently"
+                      onClick={() => setConfirmPurgeTrash({ kind: 'item', item })}
+                    >
+                      <Icon name="trash" size={13} />
+                    </button>
+                  )}
+                </div>
               </div>
             ))
           )}
@@ -1795,6 +1830,56 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                       }
                     } catch {
                       /* caller handles errors */
+                    }
+                  })();
+                }}
+              />,
+              portalTarget,
+            )
+          : null)}
+      {confirmPurgeTrash &&
+        (portalTarget
+          ? createPortal(
+              <ConfirmDialog
+                title={
+                  confirmPurgeTrash.kind === 'all'
+                    ? 'Empty Trash?'
+                    : `Delete "${confirmPurgeTrash.item.name}" permanently?`
+                }
+                body={
+                  confirmPurgeTrash.kind === 'all'
+                    ? `Permanently delete ${trashEntries.length} ${trashEntries.length === 1 ? 'item' : 'items'} and their saved version history from Trash? This cannot be undone.`
+                    : `"${confirmPurgeTrash.item.relPath}" and its saved version history will be permanently removed from Trash. This cannot be undone.`
+                }
+                confirmLabel={
+                  confirmPurgeTrash.kind === 'all'
+                    ? trashBusy
+                      ? 'Emptying…'
+                      : 'Empty trash'
+                    : trashBusy
+                      ? 'Deleting…'
+                      : 'Delete permanently'
+                }
+                danger
+                busy={trashBusy}
+                onCancel={() => {
+                  if (!trashBusy) setConfirmPurgeTrash(null);
+                }}
+                onConfirm={() => {
+                  const target = confirmPurgeTrash;
+                  void (async () => {
+                    setTrashBusy(true);
+                    try {
+                      if (target.kind === 'all') {
+                        await onEmptyTrash?.();
+                      } else {
+                        await onDeleteTrashItem?.(target.item.versionId);
+                      }
+                      setConfirmPurgeTrash(null);
+                    } catch {
+                      /* caller handles errors */
+                    } finally {
+                      setTrashBusy(false);
                     }
                   })();
                 }}

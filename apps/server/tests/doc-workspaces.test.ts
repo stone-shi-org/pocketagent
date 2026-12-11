@@ -835,6 +835,87 @@ describe('Document Workspaces Phase 2 (PA-143)', () => {
 
     const trashAfterRes = await get(`/api/doc-workspaces/${ws.id}/trash`);
     expect(trashAfterRes.json().entries).toHaveLength(0);
+
+    // 8. Permanent delete of a single trash item + Empty Trash (preserving live files & shared blobs)
+    const sharedBody = 'Shared content kept by live file\n';
+    const uniqueBodyA = 'Unique trashed note A\n';
+    const uniqueBodyB = 'Unique trashed note B\n';
+    await t.context.docWorkspaces.createTextFile(ws.id, 'live-shared.md', sharedBody, 'user');
+    await t.context.docWorkspaces.createTextFile(ws.id, 'trash-shared.md', sharedBody, 'user');
+    await t.context.docWorkspaces.createTextFile(ws.id, 'trash-a.md', uniqueBodyA, 'user');
+    await t.context.docWorkspaces.createTextFile(ws.id, 'trash-b.md', uniqueBodyB, 'user');
+
+    // Refuses to purge a live file's version via the trash endpoint
+    const liveVersions = (
+      await get(`/api/doc-workspaces/${ws.id}/files/versions?path=live-shared.md`)
+    ).json().versions;
+    expect(liveVersions.length).toBeGreaterThanOrEqual(1);
+    const livePurgeAttempt = await del(
+      `/api/doc-workspaces/${ws.id}/trash/${encodeURIComponent(liveVersions[0].id)}`,
+    );
+    expect(livePurgeAttempt.statusCode).toBe(400);
+
+    // Unknown trash versionId -> 404
+    const missingPurge = await del(`/api/doc-workspaces/${ws.id}/trash/nonexistent-version-id`);
+    expect(missingPurge.statusCode).toBe(404);
+
+    // Move three files to Trash
+    expect((await del(`/api/doc-workspaces/${ws.id}/files?path=trash-shared.md`)).statusCode).toBe(200);
+    expect((await del(`/api/doc-workspaces/${ws.id}/files?path=trash-a.md`)).statusCode).toBe(200);
+    expect((await del(`/api/doc-workspaces/${ws.id}/files?path=trash-b.md`)).statusCode).toBe(200);
+
+    const threeTrash = (await get(`/api/doc-workspaces/${ws.id}/trash`)).json().entries;
+    expect(threeTrash).toHaveLength(3);
+    const trashAEntry = threeTrash.find((e: { relPath: string }) => e.relPath === 'trash-a.md');
+    expect(trashAEntry).toBeDefined();
+
+    // Permanently delete a single trashed item (`trash-a.md`)
+    const purgeOneRes = await del(
+      `/api/doc-workspaces/${ws.id}/trash/${encodeURIComponent(trashAEntry.versionId)}`,
+    );
+    expect(purgeOneRes.statusCode).toBe(200);
+    expect(purgeOneRes.json()).toMatchObject({ ok: true, deletedFiles: 1 });
+    expect(purgeOneRes.json().deletedVersions).toBeGreaterThanOrEqual(1);
+    expect(purgeOneRes.json().freedBlobs).toBeGreaterThanOrEqual(1);
+
+    // `trash-a.md` is gone from Trash and from version history
+    const afterPurgeOneTrash = (await get(`/api/doc-workspaces/${ws.id}/trash`)).json().entries;
+    expect(afterPurgeOneTrash).toHaveLength(2);
+    expect(afterPurgeOneTrash.some((e: { relPath: string }) => e.relPath === 'trash-a.md')).toBe(false);
+    const trashAVersions = (
+      await get(`/api/doc-workspaces/${ws.id}/files/versions?path=trash-a.md`)
+    ).json().versions;
+    expect(trashAVersions).toHaveLength(0);
+
+    // Empty remaining Trash (`trash-shared.md` + `trash-b.md`)
+    const emptyRes = await del(`/api/doc-workspaces/${ws.id}/trash`);
+    expect(emptyRes.statusCode).toBe(200);
+    expect(emptyRes.json()).toMatchObject({ ok: true, deletedFiles: 2 });
+    expect(emptyRes.json().deletedVersions).toBeGreaterThanOrEqual(2);
+    expect(emptyRes.json().freedBlobs).toBeGreaterThanOrEqual(1);
+
+    // Trash is now empty, and calling Empty Trash again is a clean no-op
+    expect((await get(`/api/doc-workspaces/${ws.id}/trash`)).json().entries).toHaveLength(0);
+    const emptyAgainRes = await del(`/api/doc-workspaces/${ws.id}/trash`);
+    expect(emptyAgainRes.statusCode).toBe(200);
+    expect(emptyAgainRes.json()).toEqual({
+      ok: true,
+      deletedFiles: 0,
+      deletedVersions: 0,
+      freedBlobs: 0,
+    });
+
+    // Live file with shared content and its version blob remain intact
+    expect(fs.readFileSync(path.join(wsPath, 'live-shared.md'), 'utf8')).toBe(sharedBody);
+    const liveVersionsAfter = (
+      await get(`/api/doc-workspaces/${ws.id}/files/versions?path=live-shared.md`)
+    ).json().versions;
+    expect(liveVersionsAfter.length).toBeGreaterThanOrEqual(1);
+    const liveBlobDownload = await get(
+      `/api/doc-workspaces/${ws.id}/versions/${encodeURIComponent(liveVersionsAfter[0].id)}/download`,
+    );
+    expect(liveBlobDownload.statusCode).toBe(200);
+    expect(liveBlobDownload.payload).toBe(sharedBody);
   });
 
   it('enforces optimistic concurrency baseVersion checks across mutating tools and tracks per-chat last-read versions', async () => {
