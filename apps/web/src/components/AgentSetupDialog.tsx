@@ -195,9 +195,9 @@ export function AgentSetupDialog({ focusAgentId, onApiError, onChanged, onClose 
         ) : (
           ordered.map((agent) => {
             const state = setupStateOf(agent);
-            const badge = setupBadge(state);
-            const hint = setupHint(agent);
             const entry = catalogById.get(agent.id as InstallableAgentId);
+            const badge = setupBadge(state, entry);
+            const hint = setupHint(agent, entry);
             const offer = canOfferInstall(agent, entry, prefix?.detectable ?? false);
             const primary = primaryInstallAction(agent);
             const busy = installing === agent.id;
@@ -236,7 +236,16 @@ export function AgentSetupDialog({ focusAgentId, onApiError, onChanged, onClose 
                       </span>
                     </>
                   )}
-                  {entry !== undefined && (
+                  {entry !== undefined &&
+                    entry.method === 'unavailable' &&
+                    state !== 'not-installed' &&
+                    entry.unavailableReason && (
+                      <>
+                        <br />
+                        <span className="planner-row-meta">{entry.unavailableReason}</span>
+                      </>
+                    )}
+                  {entry !== undefined && entry.method !== 'unavailable' && (
                     <>
                       <br />
                       <span className="planner-row-meta" style={{ wordBreak: 'break-all' }}>

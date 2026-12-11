@@ -398,6 +398,8 @@ export interface BuildAppOptions {
    * Paired with `agentInstallRunner` — the runner is what would execute it.
    */
   agentInstallFetchScript?: ScriptFetcher;
+  /** PA-274: override platform on `AgentInstallService` in tests (no real network/install). */
+  agentInstallPlatform?: NodeJS.Platform;
   /** Injected in tests to make the poller's reconcile tick fast enough to
       assert against without a real 10s wait. */
   telegramReconcileIntervalMs?: number;
@@ -1009,6 +1011,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     installPrefix: () => config.agentInstallPrefix,
     ...(options.agentInstallRunner ? { runner: options.agentInstallRunner } : {}),
     ...(options.agentInstallFetchScript ? { fetchScript: options.agentInstallFetchScript } : {}),
+    ...(options.agentInstallPlatform ? { platform: options.agentInstallPlatform } : {}),
     logger: app.log,
   });
 

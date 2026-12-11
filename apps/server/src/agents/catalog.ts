@@ -74,8 +74,8 @@ export interface OfficialScriptEntry {
   /** The executable name, resolved through `resolveExecutable` after an install. */
   binName: string;
   scriptUrl: string;
-  interpreter: 'bash' | 'sh';
-  /** Platforms (`process.platform`) verified in the upstream installer script (PA-126). */
+  interpreter: 'bash' | 'sh' | 'pwsh';
+  /** Platforms (`process.platform`) verified in the upstream installer script (PA-126, PA-274). */
   supportedPlatforms: readonly NodeJS.Platform[];
   /** Fixed arguments for a Settings install: the vendor's current release. */
   installArgs: readonly string[];
@@ -140,9 +140,29 @@ export interface NpmEntry {
   notes: readonly string[];
 }
 
-export type CatalogEntry = OfficialScriptEntry | NpmEntry;
+/**
+ * An agent that has no verified automated installer on this OS platform (PA-274).
+ *
+ * Surfaced honestly in the setup dialog with `reason` instead of attempting a
+ * bash-only script that fails. `officialPathFragments` and version-source
+ * metadata are retained so a manually installed binary is still recognized and
+ * version-checked.
+ */
+export interface UnavailableCatalogEntry {
+  method: 'unavailable';
+  displayName: string;
+  binName: string;
+  supportedPlatforms: readonly NodeJS.Platform[];
+  reason: string;
+  officialPathFragments: readonly string[];
+  legacyNpmPackage: string | null;
+  npmVersionPackage?: string | null;
+  notes: readonly string[];
+}
 
-const CATALOG: Readonly<Record<InstallableAgentId, CatalogEntry>> = Object.freeze({
+export type CatalogEntry = OfficialScriptEntry | NpmEntry | UnavailableCatalogEntry;
+
+const POSIX_CATALOG: Readonly<Record<InstallableAgentId, CatalogEntry>> = Object.freeze({
   claude: {
     method: 'official-script',
     displayName: 'Claude Code',
@@ -283,10 +303,167 @@ const CATALOG: Readonly<Record<InstallableAgentId, CatalogEntry>> = Object.freez
   },
 });
 
+/**
+ * Native Windows (`win32`) installer catalog (PA-274).
+ *
+ * Every script's behaviour below was inspected directly from the upstream
+ * PowerShell script and vendor documentation on 2026-12-11 (never guessed):
+ *
+ * - **claude**: `https://claude.ai/install.ps1` (redirects to
+ *   `https://downloads.claude.ai/claude-code-releases/bootstrap.ps1`, HTTP 200).
+ *   Non-interactive; verifies SHA-256 against the release manifest and invokes
+ *   `claude.exe install`, placing the launcher at `%USERPROFILE%\.local\bin\claude.exe`
+ *   and versioned binaries under `%USERPROFILE%\.local\share\claude\versions\`.
+ *   Also verified live on the Windows 11 spike VM (`docs/windows-phase0-findings.md`).
+ * - **codex**: `https://chatgpt.com/codex/install.ps1` (redirects to
+ *   Authenticode-signed `https://releases.openai.com/codex/install.ps1`, HTTP 200).
+ *   Respects `CODEX_NON_INTERACTIVE=1` (and redirected stdin/stdout), so it never
+ *   launches Codex or uninstalls conflicting npm installs unattended. Installs
+ *   under `%USERPROFILE%\.codex\packages\standalone\releases\` and creates a
+ *   junction at `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`.
+ * - **opencode**: No native PowerShell installer exists — both
+ *   `https://opencode.ai/v2/install.ps1` and `https://opencode.ai/install.ps1`
+ *   return HTTP 404. Its official script `https://opencode.ai/v2/install` is
+ *   `#!/usr/bin/env bash` (Unix / Git Bash / WSL only), and
+ *   `https://opencode.ai/docs` states "Windows package managers are not supported"
+ *   while offering manual `npm install -g @opencode/cli` or Windows zip archives.
+ *   Marked `unavailable` honestly rather than running a bash script that fails.
+ * - **agy**: `https://antigravity.google/cli/install.ps1` (HTTP 200).
+ *   Non-interactive; verifies SHA-512 against its release manifest, installs
+ *   `%LOCALAPPDATA%\agy\bin\agy.exe`, and runs `agy.exe install`. Exits without
+ *   updating when `agy.exe` already exists, so updates run `agy update`.
+ * - **pi**: `https://pi.dev/install.ps1` (HTTP 200).
+ *   Non-interactive when stdin is redirected (`[Console]::IsInputRedirected`);
+ *   installs managed Pi under `%USERPROFILE%\.pi\agent\install\releases\` and
+ *   writes `%USERPROFILE%\.pi\agent\bin\pi.cmd` (requires Node.js >= 22.19 & npm).
+ */
+const WIN32_CATALOG: Readonly<Record<InstallableAgentId, CatalogEntry>> = Object.freeze({
+  claude: {
+    method: 'official-script',
+    displayName: 'Claude Code',
+    binName: 'claude',
+    scriptUrl: 'https://claude.ai/install.ps1',
+    interpreter: 'pwsh',
+    supportedPlatforms: ['win32'],
+    installArgs: [],
+    imageInstallArgs: null,
+    imagePinVar: null,
+    env: {},
+    update: { kind: 'binary', args: ['update'], description: 'Runs `claude update` on the copy that runs.' },
+    officialPathFragments: ['/.local/share/claude/versions/', '/.local/bin/claude.exe'],
+    legacyNpmPackage: '@anthropic-ai/claude-code',
+    homeDirs: ['.local', '.local/bin', '.local/share', '.local/state', '.claude', '.cache'],
+    selfUpdating: true,
+    notes: [
+      'Installs a native binary under %USERPROFILE%\\.local\\share\\claude and links %USERPROFILE%\\.local\\bin\\claude.exe.',
+      'Requires Git for Windows for Claude Code’s Bash tool.',
+    ],
+  },
+  codex: {
+    method: 'official-script',
+    displayName: 'Codex',
+    binName: 'codex',
+    scriptUrl: 'https://chatgpt.com/codex/install.ps1',
+    interpreter: 'pwsh',
+    supportedPlatforms: ['win32'],
+    installArgs: [],
+    imageInstallArgs: null,
+    imagePinVar: null,
+    env: { CODEX_NON_INTERACTIVE: '1' },
+    update: {
+      kind: 'script',
+      description: 'Re-runs the official PowerShell installer, which updates the standalone copy in place.',
+    },
+    officialPathFragments: ['/.codex/packages/standalone/', '/programs/openai/codex/bin/codex.exe'],
+    legacyNpmPackage: '@openai/codex',
+    homeDirs: ['.codex', 'AppData/Local'],
+    selfUpdating: true,
+    notes: [
+      'Installs to %USERPROFILE%\\.codex\\packages\\standalone and links %LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin\\codex.exe.',
+      'Adds %LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin to your user PATH.',
+    ],
+  },
+  opencode: {
+    method: 'unavailable',
+    displayName: 'opencode',
+    binName: 'opencode',
+    supportedPlatforms: ['linux', 'darwin'],
+    reason:
+      'opencode does not provide a native Windows PowerShell installer (its official script at https://opencode.ai/v2/install requires bash). Install it manually on Windows via `npm install -g @opencode/cli` or the Windows zip archive from https://opencode.ai/docs.',
+    officialPathFragments: ['/.opencode/bin/opencode', '/.opencode/bin/opencode.exe'],
+    legacyNpmPackage: 'opencode-ai',
+    npmVersionPackage: '@opencode/cli',
+    notes: [],
+  },
+  agy: {
+    method: 'official-script',
+    displayName: 'Antigravity CLI',
+    binName: 'agy',
+    scriptUrl: 'https://antigravity.google/cli/install.ps1',
+    interpreter: 'pwsh',
+    supportedPlatforms: ['win32'],
+    installArgs: [],
+    imageInstallArgs: null,
+    imagePinVar: null,
+    env: {},
+    update: { kind: 'binary', args: ['update'], description: 'Runs `agy update` on the copy that runs.' },
+    officialPathFragments: ['/agy/bin/agy.exe', '/.local/bin/agy.exe'],
+    legacyNpmPackage: null,
+    homeDirs: ['AppData/Local'],
+    selfUpdating: true,
+    notes: [
+      'Always installs the latest release; the version cannot be chosen.',
+      'Installs %LOCALAPPDATA%\\agy\\bin\\agy.exe and runs `agy install` afterwards.',
+    ],
+  },
+  pi: {
+    method: 'official-script',
+    displayName: 'pi',
+    binName: 'pi',
+    scriptUrl: 'https://pi.dev/install.ps1',
+    interpreter: 'pwsh',
+    supportedPlatforms: ['win32'],
+    installArgs: [],
+    imageInstallArgs: null,
+    imagePinVar: null,
+    env: {},
+    update: {
+      kind: 'binary',
+      args: ['update', '--self', '--no-approve'],
+      description: 'Runs `pi update --self` on the copy that runs.',
+    },
+    officialPathFragments: ['/.pi/agent/'],
+    legacyNpmPackage: '@earendil-works/pi-coding-agent',
+    homeDirs: ['.pi'],
+    selfUpdating: false,
+    notes: [
+      'Needs Node.js 22.19 or newer and npm on the server’s PATH.',
+      'Always installs the latest release; the version cannot be chosen.',
+      'Installs managed Pi under %USERPROFILE%\\.pi\\agent and links %USERPROFILE%\\.pi\\agent\\bin\\pi.cmd.',
+      'Refuses to replace a pi it did not install — remove that copy first.',
+    ],
+  },
+});
+
 /** The catalog as the browser sees it: disclosure of what would run, never input. */
-export function installableAgents(): InstallableAgent[] {
+export function installableAgents(platform: NodeJS.Platform = process.platform): InstallableAgent[] {
   return INSTALLABLE_AGENT_IDS.map((id) => {
-    const entry = CATALOG[id];
+    const entry = catalogEntry(id, platform);
+    if (entry.method === 'unavailable') {
+      return {
+        id,
+        displayName: entry.displayName,
+        method: 'unavailable',
+        source: '',
+        packageName: '',
+        version: null,
+        pinnable: false,
+        selfUpdating: false,
+        updateDescription: '',
+        unavailableReason: entry.reason,
+        notes: [...entry.notes],
+      };
+    }
     const source = entry.method === 'npm' ? entry.packageName : entry.scriptUrl;
     return {
       id,
@@ -299,23 +476,28 @@ export function installableAgents(): InstallableAgent[] {
       selfUpdating: entry.method === 'npm' ? false : entry.selfUpdating,
       updateDescription:
         entry.method === 'npm' ? `Installs ${entry.packageName}@latest into the install prefix.` : entry.update.description,
+      unavailableReason: null,
       notes: [...entry.notes],
     };
   });
 }
 
-export function catalogEntry(id: InstallableAgentId): CatalogEntry {
-  return CATALOG[id];
+export function catalogEntry(
+  id: InstallableAgentId,
+  platform: NodeJS.Platform = process.platform,
+): CatalogEntry {
+  return platform === 'win32' ? WIN32_CATALOG[id] : POSIX_CATALOG[id];
 }
 
 /**
- * Whether an installer entry supports the current OS platform (PA-126).
+ * Whether an installer entry supports the current OS platform (PA-126, PA-274).
  * Returns a clear refusal reason when it does not, or `null` when supported.
  */
 export function catalogPlatformProblem(
   entry: CatalogEntry,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
+  if (entry.method === 'unavailable') return entry.reason;
   const supported = entry.supportedPlatforms;
   if (!supported || supported.includes(platform)) return null;
   return (
@@ -337,8 +519,8 @@ export function isOfficialInstallPath(
   realPath: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const entry = CATALOG[id];
-  if (entry.method !== 'official-script') return false;
+  const entry = catalogEntry(id, platform);
+  if (entry.method === 'npm') return false;
   if (platform === 'win32') {
     const normalized = path.win32.resolve(realPath).replace(/\\/g, '/').toLowerCase();
     return entry.officialPathFragments.some((fragment) => {

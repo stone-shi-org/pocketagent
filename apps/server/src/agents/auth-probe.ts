@@ -5,8 +5,9 @@ import { buildChildEnv } from '../sessions/env.js';
 import { usageProbeCwd } from '../usage/probe-cwd.js';
 import { recordAgentAuthProbe, type Db } from '../db/index.js';
 import type { AgentAdapter, AgentAuthResult } from './types.js';
-import { resolveExecutable } from './registry.js';
+import { buildExecutableSpawnSpec, resolveExecutable } from './registry.js';
 import type { AgentRegistry } from './registry.js';
+import { killProcessTree } from '../process-tree.js';
 
 /**
  * Generous for a read-only status call. `claude auth status` answers in ~0.2s,
@@ -58,7 +59,13 @@ export async function probeAgentAuth(adapter: AgentAdapter): Promise<AgentAuthRe
   }>((resolve) => {
     let child;
     try {
-      child = spawn(executable, probe.args, { cwd, env });
+      const spec = buildExecutableSpawnSpec(executable, probe.args);
+      child = spawn(spec.command, spec.args, {
+        cwd,
+        env,
+        windowsHide: true,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+      });
     } catch (err) {
       resolve({ stdout: '', stderr: `Could not start ${executable}: ${(err as Error).message}`, code: null, timedOut: false });
       return;
@@ -69,11 +76,12 @@ export async function probeAgentAuth(adapter: AgentAdapter): Promise<AgentAuthRe
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Already gone; the close handler below has nothing left to do.
-      }
+      killProcessTree(child.pid, {
+        signal: 'SIGKILL',
+        fallbackKill: () => {
+          child.kill('SIGKILL');
+        },
+      });
       resolve({ stdout, stderr, code: null, timedOut: true });
     }, AUTH_PROBE_TIMEOUT_MS);
     timer.unref?.();

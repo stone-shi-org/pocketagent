@@ -57,6 +57,21 @@ describe('setupBadge', () => {
     expect(setupBadge('signed-out').tone).toBe('warn');
     expect(setupBadge('not-installed').tone).toBe('missing');
   });
+
+  it('presents unavailable platform entries as Unavailable only when not installed (PA-274)', () => {
+    expect(setupBadge('not-installed', { method: 'unavailable' })).toEqual({
+      label: 'Unavailable',
+      tone: 'neutral',
+    });
+    expect(setupBadge('ready', { method: 'unavailable' })).toEqual({
+      label: 'Ready',
+      tone: 'ok',
+    });
+    expect(setupBadge('not-installed', { method: 'official-script' })).toEqual({
+      label: 'Not installed',
+      tone: 'missing',
+    });
+  });
 });
 
 describe('installedVersionOf', () => {
@@ -165,6 +180,16 @@ describe('setupHint', () => {
     const hint = setupHint({ id: 'pi', displayName: 'pi', available: true, setupState: 'unknown' });
     expect(hint).toMatch(/cannot report/i);
   });
+
+  it('explains why an agent is unavailable on this platform instead of offering Install (PA-274)', () => {
+    const reason = 'opencode does not provide a native Windows PowerShell installer.';
+    const hint = setupHint(
+      { id: 'opencode', displayName: 'opencode', available: false },
+      { method: 'unavailable', unavailableReason: reason },
+    );
+    expect(hint).toBe(reason);
+    expect(hint).not.toMatch(/Install it below/);
+  });
 });
 
 describe('isInstallable / canOfferInstall', () => {
@@ -193,10 +218,12 @@ describe('isInstallable / canOfferInstall', () => {
     expect(canOfferInstall({ id: 'claude' }, npm, true)).toBe(true);
   });
 
-  it('suppresses the action when the result would be invisible or the catalog has no entry', () => {
+  it('suppresses the action when the result would be invisible, unavailable on this platform, or missing from catalog', () => {
     expect(canOfferInstall({ id: 'claude', binOverridden: true }, official, true)).toBe(false);
     expect(canOfferInstall({ id: 'shell' }, official, true)).toBe(false);
     expect(canOfferInstall({ id: 'claude' }, undefined, true)).toBe(false);
+    expect(canOfferInstall({ id: 'opencode' }, { method: 'unavailable' }, true)).toBe(false);
+    expect(canOfferInstall({ id: 'opencode' }, { method: 'unavailable' }, false)).toBe(false);
   });
 });
 

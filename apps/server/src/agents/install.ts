@@ -27,11 +27,13 @@ import {
 } from './catalog.js';
 import {
   agentBinSearchDirs,
+  buildExecutableSpawnSpec,
   darwinSystemBinDirs,
   executableSearchDirs,
   findExecutableCandidates,
   installPrefixBinDirs,
   normalizeDir,
+  resolveExecutable,
   type ExecutableLookupOptions,
   type PathModule,
 } from './registry.js';
@@ -80,7 +82,7 @@ type InstallPlan =
   | {
       kind: 'script';
       scriptUrl: string;
-      interpreter: 'bash' | 'sh';
+      interpreter: 'bash' | 'sh' | 'pwsh';
       args: string[];
       env: Record<string, string>;
       source: string;
@@ -189,12 +191,33 @@ export class AgentInstallService {
       npmBin?: string;
       runner?: InstallRunner;
       fetchScript?: ScriptFetcher;
+      /** Override OS platform (defaults to `process.platform`; injectable for Linux tests). */
+      platform?: NodeJS.Platform;
+      /** Override executable lookup options (injectable for Linux tests of win32 layouts). */
+      lookupOptions?: ExecutableLookupOptions;
+      /** Override home writability preflight options (injectable for tests). */
+      homeWritabilityOptions?: HomeWritabilityOptions;
       logger?: { info: (o: object, m?: string) => void; warn: (o: object, m?: string) => void };
     },
   ) {}
 
+  private get platform(): NodeJS.Platform {
+    return this.deps.platform ?? process.platform;
+  }
+
+  private get lookupOpts(): ExecutableLookupOptions | undefined {
+    if (this.deps.lookupOptions !== undefined) {
+      return { platform: this.platform, ...this.deps.lookupOptions };
+    }
+    return this.deps.platform !== undefined ? { platform: this.deps.platform } : undefined;
+  }
+
+  private get pathMod(): PathModule {
+    return this.deps.lookupOptions?.pathModule ?? path;
+  }
+
   catalog(): InstallableAgent[] {
-    return installableAgents();
+    return installableAgents(this.platform);
   }
 
   /**
@@ -203,9 +226,11 @@ export class AgentInstallService {
    * fallback.
    */
   prefixDetectable(): boolean {
-    const binDir = `${this.deps.installPrefix().replace(/\/+$/, '')}/bin`;
-    if (agentBinSearchDirs().some((dir) => dir === binDir)) return true;
-    return executableSearchDirs().includes(binDir);
+    const p = this.pathMod;
+    const binDir = normalizeDir(p.join(this.deps.installPrefix(), 'bin'), this.platform, p);
+    const opts = this.lookupOpts;
+    if (agentBinSearchDirs(opts).some((dir) => normalizeDir(dir, this.platform, p) === binDir)) return true;
+    return executableSearchDirs(opts).some((dir) => normalizeDir(dir, this.platform, p) === binDir);
   }
 
   /** The live job for an id, if any — used by the route to decide attach vs start. */
@@ -232,14 +257,14 @@ export class AgentInstallService {
     const busy = [...this.jobs.values()].find((j) => j.state === 'running');
     if (busy !== undefined) {
       throw new AgentInstallError(
-        `An install of ${catalogEntry(busy.id).displayName} is already running. Wait for it to finish, then try again.`,
+        `An install of ${catalogEntry(busy.id, this.platform).displayName} is already running. Wait for it to finish, then try again.`,
         'busy',
         409,
       );
     }
-    const entry = catalogEntry(id);
+    const entry = catalogEntry(id, this.platform);
     if (action !== 'remove-prefix-copy') {
-      const platformProblem = catalogPlatformProblem(entry);
+      const platformProblem = catalogPlatformProblem(entry, this.platform);
       if (platformProblem !== null) {
         recordAgentInstall(this.deps.db, id, { ok: false, error: platformProblem });
         this.deps.logger?.warn({ agent: id, action, error: platformProblem }, 'agent CLI job refused');
@@ -254,7 +279,13 @@ export class AgentInstallService {
       );
     }
     if (entry.method === 'official-script' && action !== 'remove-prefix-copy') {
-      const problem = homeWritabilityProblem(entry.homeDirs);
+      const writabilityOpts: HomeWritabilityOptions | undefined =
+        this.deps.homeWritabilityOptions !== undefined
+          ? { platform: this.platform, ...this.deps.homeWritabilityOptions }
+          : this.deps.platform !== undefined
+            ? { platform: this.deps.platform }
+            : undefined;
+      const problem = homeWritabilityProblem(entry.homeDirs, writabilityOpts);
       if (problem !== null) {
         // Persisted as well as answered, so the Settings row still says why
         // after the dialog is closed — this is not a transient condition.
@@ -287,20 +318,24 @@ export class AgentInstallService {
    * carried only an id and an action.
    */
   private planFor(id: InstallableAgentId, entry: CatalogEntry, action: InstallAgentAction): InstallPlan {
+    const opts = this.lookupOpts;
+    const p = this.pathMod;
+    const npmCommand = this.deps.npmBin ?? resolveExecutable('npm', opts) ?? 'npm';
+
     if (action === 'remove-prefix-copy') {
-      const copy = prefixCopyOf(entry.binName);
+      const copy = prefixCopyOf(entry.binName, opts);
       if (copy === null || entry.legacyNpmPackage === null) {
         throw new AgentInstallError(
-          `There is no ${entry.displayName} copy in an install prefix (${installPrefixBinDirs().join(', ')}) to remove.`,
+          `There is no ${entry.displayName} copy in an install prefix (${installPrefixBinDirs(opts).join(', ')}) to remove.`,
           'nothing_to_remove',
           409,
         );
       }
-      const prefix = path.dirname(path.dirname(copy.path));
+      const prefix = p.dirname(p.dirname(copy.path));
       const { args, env } = npmUninstallCommand(entry.legacyNpmPackage, prefix);
       return {
         kind: 'exec',
-        command: this.deps.npmBin ?? 'npm',
+        command: npmCommand,
         args,
         env,
         unsetEnv: [],
@@ -309,11 +344,15 @@ export class AgentInstallService {
       };
     }
 
+    if (entry.method === 'unavailable') {
+      throw new AgentInstallError(entry.reason, 'unsupported_platform', 409);
+    }
+
     if (entry.method === 'npm') {
       const { args, env } = npmInstallCommand(entry, this.deps.installPrefix(), action === 'update' ? 'latest' : 'pinned');
       return {
         kind: 'exec',
-        command: this.deps.npmBin ?? 'npm',
+        command: npmCommand,
         args,
         env,
         unsetEnv: [],
@@ -321,14 +360,14 @@ export class AgentInstallService {
       };
     }
 
-    const officialEnv = { ...entry.env, PATH: officialInstallerPath() };
+    const officialEnv = { ...entry.env, PATH: officialInstallerPath(this.platform, opts) };
     if (action === 'update' && entry.update.kind === 'binary') {
       // The copy that runs, and only if it is the official one: updating a
       // stray copy in place would "succeed" and leave the official install —
       // the one a human's shell runs — exactly as stale as before. With no
       // official copy yet, an update is a fresh official install.
-      const running = findExecutableCandidates(entry.binName)[0];
-      if (running !== undefined && isOfficialInstallPath(id, running.realPath)) {
+      const running = findExecutableCandidates(entry.binName, opts)[0];
+      if (running !== undefined && isOfficialInstallPath(id, running.realPath, this.platform)) {
         return {
           kind: 'exec',
           command: running.path,
@@ -373,12 +412,13 @@ export class AgentInstallService {
       let env: Record<string, string>;
       let unsetEnv: string[];
       if (job.plan.kind === 'script') {
-        const fetched = await this.fetchInstaller(job.plan.scriptUrl);
+        const fetched = await this.fetchInstaller(job.plan.scriptUrl, job.plan.interpreter);
+        const scriptFileName = job.plan.interpreter === 'pwsh' ? 'install.ps1' : 'install.sh';
         if ('error' in fetched) {
           job.error = fetched.error;
         } else {
           scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketagent-installer-'));
-          const file = path.join(scriptDir, 'install.sh');
+          const file = path.join(scriptDir, scriptFileName);
           fs.writeFileSync(file, fetched.body, { mode: 0o600 });
           const sha256 = createHash('sha256').update(fetched.body).digest('hex');
           emitLog(`Downloaded ${fetched.finalUrl} (${fetched.body.length} bytes, sha256 ${sha256})\n`);
@@ -387,8 +427,21 @@ export class AgentInstallService {
             'running official agent installer',
           );
         }
-        command = job.plan.interpreter;
-        args = scriptDir === null ? [] : [path.join(scriptDir, 'install.sh'), ...job.plan.args];
+        if (scriptDir === null) {
+          command = job.plan.interpreter;
+          args = [];
+        } else if (job.plan.interpreter === 'pwsh') {
+          const inv = resolvePowerShellInstallerInvocation(
+            path.join(scriptDir, scriptFileName),
+            job.plan.args,
+            this.lookupOpts,
+          );
+          command = inv.command;
+          args = inv.args;
+        } else {
+          command = job.plan.interpreter;
+          args = [path.join(scriptDir, scriptFileName), ...job.plan.args];
+        }
         env = job.plan.env;
         unsetEnv = [...UNSET_FOR_OFFICIAL];
       } else {
@@ -463,29 +516,32 @@ export class AgentInstallService {
    * runs *must* be the official install.
    */
   private verify(job: InstallJob, entry: CatalogEntry, log: (chunk: string) => void): string | null {
+    const opts = this.lookupOpts;
+    const p = this.pathMod;
     if (job.action === 'remove-prefix-copy') {
       const prefix = job.plan.kind === 'exec' ? job.plan.removePrefix : undefined;
-      const left = findExecutableCandidates(entry.binName).find(
-        (c) => prefix !== undefined && path.dirname(c.path) === path.join(prefix, 'bin'),
+      const prefixBin = prefix !== undefined ? normalizeDir(p.join(prefix, 'bin'), this.platform, p) : null;
+      const left = findExecutableCandidates(entry.binName, opts).find(
+        (c) => prefixBin !== null && normalizeDir(p.dirname(c.path), this.platform, p) === prefixBin,
       );
       return left === undefined
         ? null
         : `npm uninstall finished, but ${left.path} is still there. Remove it by hand.`;
     }
-    const candidates = findExecutableCandidates(entry.binName);
+    const candidates = findExecutableCandidates(entry.binName, opts);
     const running = candidates[0];
     if (running === undefined) {
-      return `${describeCommand(job)} finished, but "${entry.binName}" is not in any directory this server searches (${executableSearchDirs().join(':')}).`;
+      return `${describeCommand(job)} finished, but "${entry.binName}" is not in any directory this server searches (${executableSearchDirs(opts).join(p.delimiter)}).`;
     }
     log(`${entry.binName} now resolves to ${running.path}${running.realPath !== running.path ? ` → ${running.realPath}` : ''}\n`);
     if (entry.method === 'npm') {
-      const prefixBin = path.join(this.deps.installPrefix().replace(/\/+$/, ''), 'bin');
-      if (path.dirname(running.path) !== prefixBin) {
+      const prefixBin = p.join(this.deps.installPrefix(), 'bin');
+      if (normalizeDir(p.dirname(running.path), this.platform, p) !== normalizeDir(prefixBin, this.platform, p)) {
         return `${entry.packageName} installed into ${prefixBin}, but the copy that runs is ${running.path}. Remove that copy, or it will keep running instead.`;
       }
       return null;
     }
-    if (!isOfficialInstallPath(job.id, running.realPath)) {
+    if (!isOfficialInstallPath(job.id, running.realPath, this.platform)) {
       return (
         `${describeCommand(job)} finished, but the copy of ${entry.binName} that runs is ${running.path}` +
         `${running.realPath !== running.path ? ` (→ ${running.realPath})` : ''}, not the official install. ` +
@@ -495,7 +551,10 @@ export class AgentInstallService {
     return null;
   }
 
-  private async fetchInstaller(url: string): Promise<{ body: Buffer; finalUrl: string } | { error: string }> {
+  private async fetchInstaller(
+    url: string,
+    interpreter: 'bash' | 'sh' | 'pwsh',
+  ): Promise<{ body: Buffer; finalUrl: string } | { error: string }> {
     if (!url.startsWith('https://')) return { error: `Refusing to fetch an installer over a non-HTTPS URL: ${url}` };
     let fetched: { body: Buffer; finalUrl: string };
     try {
@@ -509,9 +568,26 @@ export class AgentInstallService {
     if (fetched.body.length === 0 || fetched.body.length > MAX_SCRIPT_BYTES) {
       return { error: `The installer at ${url} is ${fetched.body.length} bytes, which is not a plausible installer script; refusing to run it.` };
     }
-    // An HTML error page (a captive portal, a region block) would otherwise be
-    // handed to bash, which fails with a baffling syntax error.
-    if (!fetched.body.subarray(0, 2).equals(Buffer.from('#!'))) {
+    if (interpreter === 'pwsh') {
+      // PowerShell scripts rarely carry a `#!` line (`claude.ai/install.ps1`
+      // starts with `param(`, `codex/install.ps1` with `[CmdletBinding()]`), so
+      // instead guard against binary payloads and HTML/XML error pages (captive
+      // portals, region blocks, 404 pages).
+      if (fetched.body.subarray(0, 1024).includes(0)) {
+        return { error: `The response from ${url} is not a PowerShell script (binary content); refusing to run it.` };
+      }
+      const head = fetched.body
+        .subarray(0, 512)
+        .toString('utf8')
+        .replace(/^\uFEFF/, '')
+        .trimStart()
+        .toLowerCase();
+      if (head.length === 0 || head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<head') || head.startsWith('<?xml')) {
+        return { error: `The response from ${url} is not a PowerShell script (looks like HTML/XML); refusing to run it.` };
+      }
+    } else if (!fetched.body.subarray(0, 2).equals(Buffer.from('#!'))) {
+      // An HTML error page (a captive portal, a region block) would otherwise be
+      // handed to bash, which fails with a baffling syntax error.
       return { error: `The response from ${url} is not a shell script (no #! line); refusing to run it.` };
     }
     return fetched;
@@ -539,7 +615,7 @@ export class AgentInstallService {
 
   private subscriber(job: InstallJob, attached: boolean): InstallSubscribe {
     return (afterSeq, onEvent) => {
-      const entry = catalogEntry(job.id);
+      const entry = catalogEntry(job.id, this.platform);
       onEvent({
         kind: 'install_started',
         id: job.id,
@@ -622,25 +698,73 @@ function describeCommand(job: InstallJob): string {
  * `node`/`npm` and a systemd unit's PATH often does not name the Node running
  * this process.
  */
-export function officialInstallerPath(platform: NodeJS.Platform = process.platform): string {
-  const demoted = new Set(installPrefixBinDirs().map((d) => normalizeDir(d, platform)));
-  const pathDirs = (process.env.PATH ?? '')
-    .split(path.delimiter)
+/**
+ * Build the argv for running a downloaded `.ps1` official installer on Windows
+ * (PA-274): prefers `pwsh -NoProfile -File <temp>.ps1`, falling back to
+ * `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <temp>.ps1` only
+ * when `pwsh` is absent (Windows PowerShell 5.1 defaults to `Restricted` and
+ * otherwise refuses `-File`). Never uses `-Command` and never interpolates
+ * client-supplied input.
+ */
+export function resolvePowerShellInstallerInvocation(
+  scriptFile: string,
+  scriptArgs: readonly string[],
+  lookupOpts?: ExecutableLookupOptions,
+): { command: string; args: string[] } {
+  const opts: ExecutableLookupOptions = { platform: 'win32', ...lookupOpts };
+  const pwsh = resolveExecutable('pwsh.exe', opts);
+  if (pwsh !== null) {
+    return {
+      command: pwsh,
+      args: ['-NoProfile', '-File', scriptFile, ...scriptArgs],
+    };
+  }
+  const powershell = resolveExecutable('powershell.exe', opts);
+  return {
+    command: powershell ?? 'powershell.exe',
+    args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFile, ...scriptArgs],
+  };
+}
+
+export function officialInstallerPath(
+  platform: NodeJS.Platform = process.platform,
+  opts?: ExecutableLookupOptions,
+): string {
+  const resolvedOpts: ExecutableLookupOptions = { ...opts, platform };
+  const p = resolvedOpts.pathModule ?? path;
+  const home = resolvedOpts.homeDir ?? os.homedir();
+  const envPath = resolvedOpts.envPath !== undefined ? resolvedOpts.envPath : (process.env.PATH ?? '');
+  const demoted = new Set(installPrefixBinDirs(resolvedOpts).map((d) => normalizeDir(d, platform, p)));
+  const pathDirs = envPath
+    .split(p.delimiter)
     .filter(Boolean)
-    .filter((d) => !demoted.has(normalizeDir(d, platform)));
-  const dirs = [
-    path.join(os.homedir(), '.local', 'bin'),
-    ...darwinSystemBinDirs(pathDirs, platform),
+    .filter((d) => !demoted.has(normalizeDir(d, platform, p)));
+  const candidates = [
+    p.join(home, '.local', 'bin'),
+    ...darwinSystemBinDirs(pathDirs, platform, p),
     ...pathDirs,
-    path.dirname(process.execPath),
-  ].filter((d) => !demoted.has(normalizeDir(d, platform)));
-  return [...new Set(dirs)].join(path.delimiter);
+    p.dirname(process.execPath),
+  ].filter((d) => !demoted.has(normalizeDir(d, platform, p)));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of candidates) {
+    const key = normalizeDir(dir, platform, p);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(dir);
+  }
+  return out.join(p.delimiter);
 }
 
 /** The npm-prefix copy of a binary, if the search order finds one. */
-function prefixCopyOf(binName: string): { path: string; realPath: string } | null {
-  const prefixBins = new Set(installPrefixBinDirs().map((d) => normalizeDir(d)));
-  return findExecutableCandidates(binName).find((c) => prefixBins.has(normalizeDir(path.dirname(c.path)))) ?? null;
+function prefixCopyOf(
+  binName: string,
+  opts?: ExecutableLookupOptions,
+): { path: string; realPath: string } | null {
+  const platform = opts?.platform ?? process.platform;
+  const p = opts?.pathModule ?? path;
+  const prefixBins = new Set(installPrefixBinDirs(opts).map((d) => normalizeDir(d, platform, p)));
+  return findExecutableCandidates(binName, opts).find((c) => prefixBins.has(normalizeDir(p.dirname(c.path), platform, p))) ?? null;
 }
 
 /**
@@ -726,10 +850,45 @@ export function outputTail(output: string, maxLines = 3, maxChars = 400): string
   return tail.length > maxChars ? `…${tail.slice(-maxChars)}` : tail;
 }
 
+export interface HomeWritabilityFs {
+  existsSync(p: string): boolean;
+  accessSync(p: string, mode?: number): void;
+  statSync(p: string): { uid: number };
+  openSync?: (p: string, flags: number) => number;
+  closeSync?: (fd: number) => void;
+  unlinkSync?: (p: string) => void;
+}
+
+export interface HomeWritabilityOptions {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  pathModule?: Pick<PathModule, 'join' | 'dirname' | 'sep' | 'resolve'>;
+  fsModule?: HomeWritabilityFs;
+  /** Override Windows username in `icacls` hint (defaults to `os.userInfo().username`). */
+  username?: string;
+}
+
+function safeCurrentUsername(): string | null {
+  try {
+    const name = os.userInfo().username?.trim();
+    return name || null;
+  } catch {
+    return null;
+  }
+}
+
+function isParentDirOf(parent: string, child: string, platform: NodeJS.Platform, sep: string): boolean {
+  const a = platform === 'win32' ? parent.toLowerCase() : parent;
+  const b = platform === 'win32' ? child.toLowerCase() : child;
+  if (a === b) return false;
+  const prefix = a.endsWith(sep) ? a : `${a}${sep}`;
+  return b.startsWith(prefix);
+}
+
 /**
  * Whether the directories an official installer writes under `$HOME` are
  * writable by this process, and if not, the sentence that says how to fix it
- * (PA-104). Null when everything is writable.
+ * (PA-104, Windows `icacls` path in PA-274). Null when everything is writable.
  *
  * Checked *before* running anything because the installer's own failure is
  * opaque and, worse, partial: on test01 `claude update` downloaded 2.1.283 and
@@ -743,30 +902,75 @@ export function outputTail(output: string, maxLines = 3, maxChars = 400): string
  * A path that does not exist yet is judged by its nearest existing parent,
  * which is what the installer will actually have to write into.
  */
-export function homeWritabilityProblem(relDirs: readonly string[]): string | null {
-  const home = os.homedir();
+export function homeWritabilityProblem(
+  relDirs: readonly string[],
+  opts?: HomeWritabilityOptions,
+): string | null {
+  const platform = opts?.platform ?? process.platform;
+  const p = opts?.pathModule ?? (platform === 'win32' ? path.win32 : path);
+  const fsMod: HomeWritabilityFs = opts?.fsModule ?? fs;
+  const home = opts?.homeDir ?? os.homedir();
   const blocked = new Map<string, number | null>();
   for (const rel of ['', ...relDirs]) {
-    let dir = path.join(home, rel);
-    while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir);
+    let dir = rel === '' ? home : p.join(home, rel);
+    while (!fsMod.existsSync(dir) && dir !== p.dirname(dir)) dir = p.dirname(dir);
+    let writable = true;
     try {
-      fs.accessSync(dir, fs.constants.W_OK);
+      fsMod.accessSync(dir, fs.constants.W_OK);
+      // On Windows, `accessSync(W_OK)` only checks the legacy DOS read-only
+      // attribute and ignores NTFS directory ACLs. Probe actual file creation
+      // when real fs primitives are available.
+      if (platform === 'win32' && fsMod.openSync && fsMod.closeSync && fsMod.unlinkSync) {
+        const probe = p.join(dir, `.pocketagent-write-test-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+        let fd: number | null = null;
+        try {
+          fd = fsMod.openSync(probe, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY);
+        } finally {
+          if (fd !== null) {
+            try {
+              fsMod.closeSync(fd);
+            } catch {
+              // Ignore close error on cleanup
+            }
+            try {
+              fsMod.unlinkSync(probe);
+            } catch {
+              // Best-effort probe cleanup
+            }
+          }
+        }
+      }
     } catch {
+      writable = false;
+    }
+    if (!writable) {
       let owner: number | null = null;
-      try {
-        owner = fs.statSync(dir).uid;
-      } catch {
-        // Unreadable too; the owner is simply unknown.
+      if (platform !== 'win32') {
+        try {
+          owner = fsMod.statSync(dir).uid;
+        } catch {
+          // Unreadable too; the owner is simply unknown.
+        }
       }
       blocked.set(dir, owner);
     }
   }
   if (blocked.size === 0) return null;
-  // Report only the outermost offenders: a chown of `~/.local` covers
+  // Report only the outermost offenders: fixing `~/.local` covers
   // `~/.local/share` beneath it.
-  const roots = [...blocked.keys()].filter(
-    (d) => ![...blocked.keys()].some((o) => o !== d && d.startsWith(`${o}${path.sep}`)),
+  const allBlocked = [...blocked.keys()];
+  const roots = allBlocked.filter(
+    (d) => !allBlocked.some((o) => isParentDirOf(o, d, platform, p.sep)),
   );
+  if (platform === 'win32') {
+    const user = opts?.username ?? safeCurrentUsername() ?? '%USERNAME%';
+    const commands = roots.map((d) => `icacls "${d}" /grant "${user}:(OI)(CI)F" /T`).join(' && ');
+    return (
+      `The installer cannot write its official location: ${roots.join(', ')} is not writable by ${user}. ` +
+      `Fix the directory permissions from an elevated PowerShell or Command Prompt: \`${commands}\`. ` +
+      `Nothing was installed.`
+    );
+  }
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;
   const gid = typeof process.getgid === 'function' ? process.getgid() : null;
   const who = uid !== null ? `uid ${uid}` : 'this server’s user';
@@ -829,11 +1033,13 @@ function createDefaultRunner(logger?: ProcessTreeLogger): InstallRunner {
       for (const key of unsetEnv) delete childEnv[key];
       let child;
       try {
-        child = spawn(command, args, {
+        const spec = buildExecutableSpawnSpec(command, args);
+        child = spawn(spec.command, spec.args, {
           cwd,
           env: childEnv,
           detached: process.platform !== 'win32',
           windowsHide: true,
+          windowsVerbatimArguments: spec.windowsVerbatimArguments,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
       } catch (err) {

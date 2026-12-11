@@ -69,7 +69,13 @@ export interface SetupBadge {
  * and colouring it green would be the same lie as defaulting to `ready`. It is
  * also not `warn` — nothing is wrong, the CLI simply cannot be asked.
  */
-export function setupBadge(state: AgentSetupState): SetupBadge {
+export function setupBadge(
+  state: AgentSetupState,
+  entry?: Partial<Pick<InstallableAgent, 'method'>>,
+): SetupBadge {
+  if (state === 'not-installed' && entry?.method === 'unavailable') {
+    return { label: 'Unavailable', tone: 'neutral' };
+  }
   switch (state) {
     case 'not-installed':
       return { label: 'Not installed', tone: 'missing' };
@@ -134,17 +140,26 @@ export function updateBadge(
  * this pointer explicitly, and it is the difference between a legible state
  * and a dead end.
  */
-export function setupHint(agent: {
-  id: string;
-  displayName: string;
-  available: boolean;
-  setupState?: AgentSetupState;
-  setupDetail?: string | null;
-  binOverridden?: boolean;
-}): string | null {
+export function setupHint(
+  agent: {
+    id: string;
+    displayName: string;
+    available: boolean;
+    setupState?: AgentSetupState;
+    setupDetail?: string | null;
+    binOverridden?: boolean;
+  },
+  entry?: Partial<Pick<InstallableAgent, 'method' | 'unavailableReason'>>,
+): string | null {
   const state = setupStateOf(agent);
   if (state === 'ready') return null;
   if (state === 'not-installed') {
+    if (entry?.method === 'unavailable') {
+      return (
+        entry.unavailableReason ??
+        `${agent.displayName} cannot be installed automatically on this host.`
+      );
+    }
     const reason = uninstallableReason(agent.id);
     if (reason !== null) return reason;
     if (agent.binOverridden === true) {
@@ -173,10 +188,11 @@ export function setupHint(agent: {
  *
  * Offered for an installed agent too — that is an update, done in place
  * through the agent's own update path (PA-104). What suppresses it is an agent
- * the catalog does not cover, or one whose binary is pinned to an explicit
- * path, where the result would be invisible. The npm install prefix only
- * matters for an npm-method entry: an official installer never writes there.
- * An older host's catalog has no `method`, and everything it offered was npm.
+ * the catalog does not cover, one unavailable on this host's OS platform
+ * (PA-274), or one whose binary is pinned to an explicit path, where the result
+ * would be invisible. The npm install prefix only matters for an npm-method
+ * entry: an official installer never writes there. An older host's catalog has
+ * no `method`, and everything it offered was npm.
  */
 export function canOfferInstall(
   agent: { id: string; binOverridden?: boolean },
@@ -186,6 +202,7 @@ export function canOfferInstall(
   if (!isInstallable(agent.id)) return false;
   if (agent.binOverridden === true) return false;
   if (entry === undefined) return false;
+  if (entry.method === 'unavailable') return false;
   return entry.method === 'official-script' ? true : prefixDetectable;
 }
 

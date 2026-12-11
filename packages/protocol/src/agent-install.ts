@@ -45,33 +45,37 @@ export type InstallableAgentId = (typeof INSTALLABLE_AGENT_IDS)[number];
 export const UNINSTALLABLE_AGENT_NOTES: Readonly<Record<string, string>> = Object.freeze({});
 
 /**
- * How an agent is installed (PA-104).
+ * How an agent is installed (PA-104, extended for Windows in PA-274).
  *
- * `official-script` is the vendor's own installer (`claude.ai/install.sh`,
- * `chatgpt.com/codex/install.sh`, …), fetched from a fixed HTTPS URL the server
- * owns and run as `[interpreter, file, ...fixedArgs]`. It installs into the
- * agent's *official* location — the same one a human gets from a login shell —
- * which is the whole point: before PA-104, Settings put a second copy into
- * `~/.npm-global`, the server ran that one, and a human at the same shell ran
- * a different binary.
+ * `official-script` is the vendor's own installer (`claude.ai/install.sh` on
+ * POSIX, `claude.ai/install.ps1` on Windows, …), fetched from a fixed HTTPS URL
+ * the server owns and run as `[interpreter, ...fixedFlags, file, ...fixedArgs]`.
+ * It installs into the agent's *official* location — the same one a human gets
+ * from a login shell — which is the whole point: before PA-104, Settings put a
+ * second copy into `~/.npm-global`, the server ran that one, and a human at the
+ * same shell ran a different binary.
  *
  * `npm` remains only as the fallback for an agent with no official installer.
  * No agent currently in the catalog uses it.
+ *
+ * `unavailable` means this agent has no verified automated installer for the
+ * host's OS platform (e.g. a bash-only upstream script on Windows) and must be
+ * installed manually; `unavailableReason` explains why in one sentence.
  */
-export const AgentInstallMethod = z.enum(['official-script', 'npm']);
+export const AgentInstallMethod = z.enum(['official-script', 'npm', 'unavailable']);
 export type AgentInstallMethod = z.infer<typeof AgentInstallMethod>;
 
 /**
  * One entry of the server-declared catalog. Disclosure, never input.
  *
  * `source` is what the operator is agreeing to run: the installer URL for
- * `official-script`, the package name for `npm`. `version` is non-null only
- * when Settings would install a *specific* version; since PA-104 Settings
- * installs the vendor's current release for every official-script agent,
- * because they all update themselves and a pin would stop being true within a
- * day of the first run (`selfUpdating`). Pins survive only in
- * `docker/agent-versions.env`, for image builds, and only where the installer
- * accepts one (`pinnable`).
+ * `official-script`, the package name for `npm`, or `''` for `unavailable`.
+ * `version` is non-null only when Settings would install a *specific* version;
+ * since PA-104 Settings installs the vendor's current release for every
+ * official-script agent, because they all update themselves and a pin would
+ * stop being true within a day of the first run (`selfUpdating`). Pins survive
+ * only in `docker/agent-versions.env`, for image builds, and only where the
+ * installer accepts one (`pinnable`).
  */
 export const InstallableAgent = z.object({
   id: z.enum(INSTALLABLE_AGENT_IDS),
@@ -87,6 +91,12 @@ export const InstallableAgent = z.object({
   selfUpdating: z.boolean(),
   /** How "Update" works for this agent, in words — e.g. "runs `claude update`". */
   updateDescription: z.string(),
+  /**
+   * When `method === 'unavailable'`, the human-readable reason this agent
+   * cannot be installed automatically on this host's platform (PA-274).
+   * Optional on the wire so pre-PA-274 hosts parse cleanly.
+   */
+  unavailableReason: z.string().nullable().optional(),
   /** Anything else the installer does that an operator should know before pressing Install. */
   notes: z.array(z.string()),
 });

@@ -4,8 +4,9 @@ import { buildChildEnv } from '../sessions/env.js';
 import { usageProbeCwd } from '../usage/probe-cwd.js';
 import { recordAgentVersion, type Db } from '../db/index.js';
 import type { AgentAdapter } from './types.js';
-import { resolveExecutable, type AgentRegistry } from './registry.js';
+import { buildExecutableSpawnSpec, resolveExecutable, type AgentRegistry } from './registry.js';
 import { catalogEntry } from './catalog.js';
+import { killProcessTree } from '../process-tree.js';
 
 /**
  * Generous for `<bin> --version`, which responds in <100ms for every adapter.
@@ -48,9 +49,12 @@ export async function probeAgentVersion(adapter: AgentAdapter): Promise<string |
   return new Promise<string | null>((resolve) => {
     let child;
     try {
-      child = spawn(executable, ['--version'], {
+      const spec = buildExecutableSpawnSpec(executable, ['--version']);
+      child = spawn(spec.command, spec.args, {
         cwd,
         env: buildChildEnv({ cwd }),
+        windowsHide: true,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
       });
     } catch {
       resolve(null);
@@ -63,11 +67,12 @@ export async function probeAgentVersion(adapter: AgentAdapter): Promise<string |
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Already gone
-      }
+      killProcessTree(child.pid, {
+        signal: 'SIGKILL',
+        fallbackKill: () => {
+          child.kill('SIGKILL');
+        },
+      });
       resolve(null);
     }, VERSION_PROBE_TIMEOUT_MS);
     timer.unref?.();

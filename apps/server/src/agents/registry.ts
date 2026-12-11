@@ -242,6 +242,8 @@ export interface ExecutableLookupOptions {
   envPath?: string;
   /** Override `os.homedir()`. */
   homeDir?: string;
+  /** Override `%LOCALAPPDATA%` on `win32` (defaults to `process.env.LOCALAPPDATA` or `<homeDir>\\AppData\\Local`). */
+  localAppData?: string;
 }
 
 export interface ExecutableCandidate {
@@ -263,6 +265,7 @@ interface ResolvedLookupOptions {
   searchDirs: readonly string[] | undefined;
   envPath: string;
   homeDir: string;
+  localAppData: string;
 }
 
 function resolveLookupOptions(
@@ -273,14 +276,22 @@ function resolveLookupOptions(
     typeof platformOrOpts === 'string'
       ? { ...maybeOpts, platform: platformOrOpts }
       : (platformOrOpts ?? maybeOpts ?? {});
+  const pathModule = opts.pathModule ?? path;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const localAppData =
+    opts.localAppData ??
+    (opts.homeDir !== undefined
+      ? pathModule.join(homeDir, 'AppData', 'Local')
+      : process.env.LOCALAPPDATA?.trim() || pathModule.join(homeDir, 'AppData', 'Local'));
   return {
     platform: opts.platform ?? process.platform,
     pathExt: opts.pathExt !== undefined ? opts.pathExt : process.env.PATHEXT,
-    pathModule: opts.pathModule ?? path,
+    pathModule,
     fsModule: opts.fsModule ?? fs,
     searchDirs: opts.searchDirs,
     envPath: opts.envPath !== undefined ? opts.envPath : (process.env.PATH ?? ''),
-    homeDir: opts.homeDir ?? os.homedir(),
+    homeDir,
+    localAppData,
   };
 }
 
@@ -333,12 +344,24 @@ export function officialAgentBinDirs(
   platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
   maybeOpts?: ExecutableLookupOptions,
 ): string[] {
-  const { pathModule: p, homeDir } = resolveLookupOptions(platformOrOpts, maybeOpts);
-  return [
+  const { platform, pathModule: p, homeDir, localAppData } = resolveLookupOptions(platformOrOpts, maybeOpts);
+  const dirs = [
     p.join(homeDir, '.opencode', 'bin'),
     p.join(homeDir, '.local', 'bin'),
     p.join(homeDir, '.pi', 'agent', 'bin'),
   ];
+  if (platform === 'win32') {
+    // Windows official installers for Codex (`chatgpt.com/codex/install.ps1`)
+    // and Antigravity CLI (`antigravity.google/cli/install.ps1`) place their
+    // visible launchers under `%LOCALAPPDATA%` rather than `%USERPROFILE%\.local\bin`
+    // (PA-274). Including them here lets a running server resolve a freshly
+    // installed CLI immediately without restarting to reload User registry PATH.
+    dirs.push(
+      p.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin'),
+      p.join(localAppData, 'agy', 'bin'),
+    );
+  }
+  return dirs;
 }
 
 /**
@@ -582,6 +605,68 @@ export function isWindowsShimPath(
   p: Pick<PathModule, 'extname'> = path,
 ): boolean {
   return WIN32_SHIM_EXTENSIONS.has(p.extname(filePath).toLowerCase());
+}
+
+export interface ExecutableSpawnSpec {
+  command: string;
+  args: string[];
+  /**
+   * True when `args` already carries a verbatim `cmd.exe /d /s /c "..."`
+   * command string (Windows `.cmd`/`.bat` shims only). Native `.exe` binaries
+   * and all POSIX executables are spawned directly with `false`.
+   */
+  windowsVerbatimArguments: boolean;
+}
+
+/**
+ * Characters that cannot be safely quoted inside a `cmd.exe /d /s /c "..."`
+ * invocation without risking command injection or unintended env expansion.
+ */
+const WIN32_CMD_UNSAFE_RE = /[\r\n\0"%!]/;
+
+function quoteWin32CmdToken(value: string, forceQuote: boolean): string {
+  if (WIN32_CMD_UNSAFE_RE.test(value)) {
+    throw new Error(`Refusing to pass unsafe characters to Windows cmd.exe shim: ${JSON.stringify(value)}`);
+  }
+  if (forceQuote || value === '' || /[\s&|<>()^;,]/.test(value)) {
+    return `"${value}"`;
+  }
+  return value;
+}
+
+/**
+ * Turn a resolved executable + argv into the exact `{ command, args }` to hand
+ * to `child_process.spawn` (PA-274).
+ *
+ * - On POSIX (`linux`, `darwin`) and for native Windows executables (`.exe`,
+ *   `.com`): spawns `executable` directly with argv only — never through a shell.
+ * - For Windows `.cmd`/`.bat` shims (e.g. `pi.cmd` from `pi.dev/install.ps1` or
+ *   `npm.cmd`): Node.js >= 18.20.2 / 22+ refuses to spawn `.cmd` directly
+ *   (`EINVAL`, CVE-2024-27980), so these are wrapped in `cmd.exe /d /s /c "..."`
+ *   with `windowsVerbatimArguments: true` and strict character validation.
+ */
+export function buildExecutableSpawnSpec(
+  executable: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  p: Pick<PathModule, 'extname'> = path,
+): ExecutableSpawnSpec {
+  if (platform !== 'win32' || !isWindowsShimPath(executable, p)) {
+    return {
+      command: executable,
+      args: [...args],
+      windowsVerbatimArguments: false,
+    };
+  }
+  const tokens = [
+    quoteWin32CmdToken(executable, true),
+    ...args.map((arg) => quoteWin32CmdToken(arg, false)),
+  ];
+  return {
+    command: 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${tokens.join(' ')}"`],
+    windowsVerbatimArguments: true,
+  };
 }
 
 function parseWin32PathExt(rawPathExt: string | undefined): {

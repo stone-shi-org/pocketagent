@@ -3,27 +3,38 @@ import path from 'node:path';
 import os from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentInfo, AgentInstallEvent, InstallableAgentListResponse } from '@pocketagent/protocol';
-import { INSTALLABLE_AGENT_IDS, installActionFor } from '@pocketagent/protocol';
+import {
+  INSTALLABLE_AGENT_IDS,
+  InstallableAgentListResponse as InstallableAgentListResponseSchema,
+  installActionFor,
+} from '@pocketagent/protocol';
 import { buildApp } from '../src/app.js';
 import { openDatabase } from '../src/db/index.js';
 import { catalogEntry, catalogPlatformProblem, installableAgents, isOfficialInstallPath } from '../src/agents/catalog.js';
 import { deriveSetupState, probeAgentAuth } from '../src/agents/auth-probe.js';
 import {
+  AgentInstallError,
+  AgentInstallService,
   agentBinaryReport,
   homeWritabilityProblem,
   installFailure,
   officialInstallerPath,
   outputTail,
+  resolvePowerShellInstallerInvocation,
+  type HomeWritabilityFs,
   type InstallRunner,
   type ScriptFetcher,
 } from '../src/agents/install.js';
 import {
   agentBinSearchDirs,
+  buildExecutableSpawnSpec,
+  createDefaultRegistry,
   executableSearchDirs,
   findExecutableCandidates,
   installPrefixBinDirs,
   isExplicitPath,
   normalizeDir,
+  officialAgentBinDirs,
   resolveExecutable,
   setAgentInstallPrefixSource,
   wrapLoginShellCommand,
@@ -1870,6 +1881,493 @@ describe('agent setup state over HTTP', () => {
     } finally {
       vi.unstubAllGlobals();
       host.restore();
+    }
+  });
+});
+
+describe('Windows agent install catalog, PowerShell runner, icacls preflight, and shim spawning (PA-274)', () => {
+  function win32FixtureFs(rootDir: string, drivePrefix = 'C:\\'): ExecutableFs & HomeWritabilityFs {
+    const toHostPath = (winPath: string): string => {
+      const resolved = path.win32.resolve(winPath);
+      const normPrefix = drivePrefix.toLowerCase();
+      if (!resolved.toLowerCase().startsWith(normPrefix)) {
+        throw Object.assign(new Error(`ENOENT: ${winPath}`), { code: 'ENOENT' });
+      }
+      const rel = resolved.slice(normPrefix.length).split('\\').filter(Boolean);
+      return path.join(rootDir, ...rel);
+    };
+    const toWinPath = (hostPath: string): string => {
+      const rel = path.relative(rootDir, hostPath);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return hostPath;
+      return path.win32.join(drivePrefix, ...rel.split(path.sep));
+    };
+    return {
+      existsSync: (p) => {
+        try {
+          return existsSync(toHostPath(p));
+        } catch {
+          return false;
+        }
+      },
+      accessSync: (p, mode) => fs.accessSync(toHostPath(p), mode),
+      statSync: (p) => fs.statSync(toHostPath(p)),
+      realpathSync: (p) => toWinPath(fs.realpathSync(toHostPath(p))),
+      openSync: (p, flags) => fs.openSync(toHostPath(p), flags),
+      closeSync: (fd) => fs.closeSync(fd),
+      unlinkSync: (p) => fs.unlinkSync(toHostPath(p)),
+    };
+  }
+
+  let tempDir: string;
+  beforeEach(() => {
+    tempDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'pa274-win-')));
+  });
+  afterEach(() => {
+    setAgentInstallPrefixSource(() => []);
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('exposes official PowerShell installers for claude/codex/agy/pi and marks opencode unavailable on win32', () => {
+    const winAgents = installableAgents('win32');
+    expect(winAgents.map((a) => a.id).sort()).toEqual([...INSTALLABLE_AGENT_IDS].sort());
+
+    const byId = Object.fromEntries(winAgents.map((a) => [a.id, a]));
+    expect(byId.claude).toMatchObject({
+      method: 'official-script',
+      source: 'https://claude.ai/install.ps1',
+      unavailableReason: null,
+      version: null,
+    });
+    expect(byId.codex).toMatchObject({
+      method: 'official-script',
+      source: 'https://chatgpt.com/codex/install.ps1',
+      unavailableReason: null,
+    });
+    expect(byId.agy).toMatchObject({
+      method: 'official-script',
+      source: 'https://antigravity.google/cli/install.ps1',
+      unavailableReason: null,
+    });
+    expect(byId.pi).toMatchObject({
+      method: 'official-script',
+      source: 'https://pi.dev/install.ps1',
+      unavailableReason: null,
+    });
+    expect(byId.opencode).toMatchObject({
+      method: 'unavailable',
+      source: '',
+      packageName: '',
+      version: null,
+      pinnable: false,
+    });
+    expect(byId.opencode?.unavailableReason).toMatch(/PowerShell|bash/i);
+    expect(byId.opencode?.unavailableReason).toContain('npm install -g @opencode/cli');
+
+    // Protocol schema accepts the win32 catalog verbatim.
+    expect(() =>
+      InstallableAgentListResponseSchema.parse({
+        agents: winAgents,
+        prefix: 'C:\\Users\\pa\\.npm-global',
+        prefixDetectable: true,
+      }),
+    ).not.toThrow();
+
+    // Every win32 official-script entry uses pwsh, HTTPS, safe argv, and supports win32.
+    for (const id of ['claude', 'codex', 'agy', 'pi'] as const) {
+      const entry = catalogEntry(id, 'win32');
+      expect(entry.method, id).toBe('official-script');
+      if (entry.method !== 'official-script') continue;
+      expect(entry.interpreter, id).toBe('pwsh');
+      expect(entry.scriptUrl, id).toMatch(/^https:\/\/.+\.ps1$/);
+      expect(catalogPlatformProblem(entry, 'win32'), id).toBeNull();
+      const argv = [...entry.installArgs, ...(entry.update.kind === 'binary' ? entry.update.args : [])];
+      for (const arg of argv) expect(arg, id).not.toMatch(/[;&|`$><\s]/);
+    }
+    const codexWin = catalogEntry('codex', 'win32');
+    expect(codexWin.method === 'official-script' && codexWin.env.CODEX_NON_INTERACTIVE).toBe('1');
+
+    const opencodeWin = catalogEntry('opencode', 'win32');
+    expect(opencodeWin.method).toBe('unavailable');
+    expect(catalogPlatformProblem(opencodeWin, 'win32')).toMatch(/bash/i);
+
+    // Linux/macOS catalogs remain untouched (all bash/sh official-script).
+    for (const id of INSTALLABLE_AGENT_IDS) {
+      const linuxEntry = catalogEntry(id, 'linux');
+      expect(linuxEntry.method, id).toBe('official-script');
+      if (linuxEntry.method === 'official-script') {
+        expect(['bash', 'sh']).toContain(linuxEntry.interpreter);
+      }
+      expect(catalogPlatformProblem(linuxEntry, 'linux'), id).toBeNull();
+      expect(catalogPlatformProblem(linuxEntry, 'darwin'), id).toBeNull();
+    }
+  });
+
+  it('includes Windows vendor %LOCALAPPDATA% official bin dirs and recognizes Windows official layouts', () => {
+    const winDirs = officialAgentBinDirs({
+      platform: 'win32',
+      pathModule: path.win32,
+      homeDir: 'C:\\Users\\pa',
+      localAppData: 'C:\\Users\\pa\\AppData\\Local',
+    });
+    expect(winDirs).toEqual([
+      'C:\\Users\\pa\\.opencode\\bin',
+      'C:\\Users\\pa\\.local\\bin',
+      'C:\\Users\\pa\\.pi\\agent\\bin',
+      'C:\\Users\\pa\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin',
+      'C:\\Users\\pa\\AppData\\Local\\agy\\bin',
+    ]);
+
+    // POSIX search dirs do not gain Windows AppData paths.
+    const linuxDirs = officialAgentBinDirs({
+      platform: 'linux',
+      pathModule: path.posix,
+      homeDir: '/home/pa',
+    });
+    expect(linuxDirs).toEqual([
+      '/home/pa/.opencode/bin',
+      '/home/pa/.local/bin',
+      '/home/pa/.pi/agent/bin',
+    ]);
+
+    expect(isOfficialInstallPath('claude', 'C:\\Users\\pa\\.local\\bin\\claude.exe', 'win32')).toBe(true);
+    expect(
+      isOfficialInstallPath('claude', 'C:\\Users\\pa\\.local\\share\\claude\\versions\\2.1.345\\claude.exe', 'win32'),
+    ).toBe(true);
+    expect(
+      isOfficialInstallPath('codex', 'C:\\Users\\pa\\.codex\\packages\\standalone\\releases\\0.157.0-x86_64-pc-windows-msvc\\bin\\codex.exe', 'win32'),
+    ).toBe(true);
+    expect(
+      isOfficialInstallPath('codex', 'C:\\Users\\pa\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe', 'win32'),
+    ).toBe(true);
+    expect(isOfficialInstallPath('agy', 'C:\\Users\\pa\\AppData\\Local\\agy\\bin\\agy.exe', 'win32')).toBe(true);
+    expect(isOfficialInstallPath('pi', 'C:\\Users\\pa\\.pi\\agent\\bin\\pi.cmd', 'win32')).toBe(true);
+    expect(isOfficialInstallPath('opencode', 'C:\\Users\\pa\\.opencode\\bin\\opencode.exe', 'win32')).toBe(true);
+    expect(isOfficialInstallPath('agy', 'C:\\Tools\\agy.exe', 'win32')).toBe(false);
+    expect(isOfficialInstallPath('codex', 'C:\\Users\\pa\\AppData\\Roaming\\npm\\codex.cmd', 'win32')).toBe(false);
+  });
+
+  it('prefers pwsh -NoProfile -File and falls back to powershell.exe -NoProfile -ExecutionPolicy Bypass -File without -Command', () => {
+    const fsMod = win32FixtureFs(tempDir);
+    const pwshFile = path.join(tempDir, 'Program Files', 'PowerShell', '7', 'pwsh.exe');
+    const psFile = path.join(tempDir, 'Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    mkdirSync(path.dirname(pwshFile), { recursive: true });
+    mkdirSync(path.dirname(psFile), { recursive: true });
+    writeFileSync(pwshFile, '');
+    writeFileSync(psFile, '');
+
+    const withPwsh = resolvePowerShellInstallerInvocation('C:\\Temp\\install.ps1', [], {
+      platform: 'win32',
+      pathModule: path.win32,
+      fsModule: fsMod,
+      homeDir: 'C:\\Users\\pa',
+      envPath: 'C:\\Program Files\\PowerShell\\7;C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+    });
+    expect(withPwsh).toEqual({
+      command: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+      args: ['-NoProfile', '-File', 'C:\\Temp\\install.ps1'],
+    });
+    expect(withPwsh.args).not.toContain('-Command');
+
+    const fallback = resolvePowerShellInstallerInvocation('C:\\Temp\\install.ps1', [], {
+      platform: 'win32',
+      pathModule: path.win32,
+      fsModule: fsMod,
+      homeDir: 'C:\\Users\\pa',
+      envPath: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+    });
+    expect(fallback).toEqual({
+      command: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\Temp\\install.ps1'],
+    });
+    expect(fallback.args).not.toContain('-Command');
+  });
+
+  it('reports Windows paths and an icacls hint (never chown) from homeWritabilityProblem on win32', () => {
+    const blockedDirs = new Set(['c:\\users\\pa\\.local', 'c:\\users\\pa\\.local\\share']);
+    const existingDirs = new Set([
+      'c:\\users\\pa',
+      'c:\\users\\pa\\.local',
+      'c:\\users\\pa\\.local\\share',
+    ]);
+    const fakeFs: HomeWritabilityFs = {
+      existsSync: (p) => existingDirs.has(p.toLowerCase()),
+      accessSync: (p) => {
+        if (blockedDirs.has(p.toLowerCase())) {
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        }
+      },
+      statSync: () => ({ uid: 0 }),
+    };
+
+    const problem = homeWritabilityProblem(['.local', '.local/bin', '.local/share'], {
+      platform: 'win32',
+      homeDir: 'C:\\Users\\pa',
+      pathModule: path.win32,
+      fsModule: fakeFs,
+      username: 'DESKTOP\\pa',
+    });
+    expect(problem).not.toBeNull();
+    expect(problem).toContain('C:\\Users\\pa\\.local');
+    expect(problem).not.toContain('C:\\Users\\pa\\.local\\share');
+    expect(problem).toContain('icacls "C:\\Users\\pa\\.local" /grant "DESKTOP\\pa:(OI)(CI)F" /T');
+    expect(problem).not.toContain('chown');
+    expect(problem).not.toContain('docker exec');
+
+    // Even if accessSync(W_OK) passes on Windows (NTFS ACLs ignore DOS read-only bit),
+    // the write-probe catches an unwritable directory.
+    const aclProbeFs: HomeWritabilityFs = {
+      existsSync: (p) => existingDirs.has(p.toLowerCase()),
+      accessSync: () => undefined,
+      statSync: () => ({ uid: 0 }),
+      openSync: (p) => {
+        if (p.toLowerCase().startsWith('c:\\users\\pa\\.local\\')) {
+          throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+        }
+        return 42;
+      },
+      closeSync: () => undefined,
+      unlinkSync: () => undefined,
+    };
+    const probeProblem = homeWritabilityProblem(['.local'], {
+      platform: 'win32',
+      homeDir: 'C:\\Users\\pa',
+      pathModule: path.win32,
+      fsModule: aclProbeFs,
+      username: 'pa',
+    });
+    expect(probeProblem).toContain('icacls "C:\\Users\\pa\\.local" /grant "pa:(OI)(CI)F" /T');
+  });
+
+  it('spawns native .exe directly and wraps .cmd/.bat shims safely via cmd.exe /d /s /c on win32', () => {
+    expect(
+      buildExecutableSpawnSpec('C:\\Users\\pa\\.local\\bin\\claude.exe', ['auth', 'status'], 'win32', path.win32),
+    ).toEqual({
+      command: 'C:\\Users\\pa\\.local\\bin\\claude.exe',
+      args: ['auth', 'status'],
+      windowsVerbatimArguments: false,
+    });
+
+    expect(
+      buildExecutableSpawnSpec('C:\\Users\\pa\\.pi\\agent\\bin\\pi.cmd', ['--offline', '--list-models'], 'win32', path.win32),
+    ).toEqual({
+      command: 'cmd.exe',
+      args: ['/d', '/s', '/c', '""C:\\Users\\pa\\.pi\\agent\\bin\\pi.cmd" --offline --list-models"'],
+      windowsVerbatimArguments: true,
+    });
+
+    expect(
+      buildExecutableSpawnSpec(
+        'C:\\Program Files (x86)\\nodejs\\npm.cmd',
+        ['uninstall', '--global', '--prefix=C:\\Users\\My User\\.npm-global', '@openai/codex'],
+        'win32',
+        path.win32,
+      ),
+    ).toEqual({
+      command: 'cmd.exe',
+      args: [
+        '/d',
+        '/s',
+        '/c',
+        '""C:\\Program Files (x86)\\nodejs\\npm.cmd" uninstall --global "--prefix=C:\\Users\\My User\\.npm-global" @openai/codex"',
+      ],
+      windowsVerbatimArguments: true,
+    });
+
+    // Fail closed on shell-breaking characters in .cmd shim arguments.
+    expect(() =>
+      buildExecutableSpawnSpec('C:\\Users\\pa\\.pi\\agent\\bin\\pi.cmd', ['bad\narg'], 'win32', path.win32),
+    ).toThrow(/unsafe characters/);
+    expect(() =>
+      buildExecutableSpawnSpec('C:\\Users\\pa\\.pi\\agent\\bin\\pi.cmd', ['%TEMP%'], 'win32', path.win32),
+    ).toThrow(/unsafe characters/);
+
+    // POSIX always spawns directly regardless of extension.
+    expect(buildExecutableSpawnSpec('/usr/local/bin/pi.cmd', ['--version'], 'linux', path.posix)).toEqual({
+      command: '/usr/local/bin/pi.cmd',
+      args: ['--version'],
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  it('installs claude via install.ps1 on win32, refuses HTML responses, updates claude.exe, and refuses opencode', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const fsMod = win32FixtureFs(tempDir);
+      const winHomeHost = path.join(tempDir, 'Users', 'pa');
+      const pwshHost = path.join(tempDir, 'Program Files', 'PowerShell', '7', 'pwsh.exe');
+      mkdirSync(winHomeHost, { recursive: true });
+      mkdirSync(path.dirname(pwshHost), { recursive: true });
+      writeFileSync(pwshHost, '');
+
+      const lookupOptions = {
+        platform: 'win32' as const,
+        pathModule: path.win32,
+        fsModule: fsMod,
+        homeDir: 'C:\\Users\\pa',
+        localAppData: 'C:\\Users\\pa\\AppData\\Local',
+        envPath: 'C:\\Program Files\\PowerShell\\7',
+      };
+      const homeWritabilityOptions = {
+        platform: 'win32' as const,
+        homeDir: 'C:\\Users\\pa',
+        pathModule: path.win32,
+        fsModule: fsMod,
+        username: 'pa',
+      };
+
+      const runs: Array<{ command: string; args: string[]; scriptContent?: string }> = [];
+      const fetchedUrls: string[] = [];
+      let nextBody = 'param([string]$Target = "latest")\nWrite-Output "Installed"\n';
+
+      const fetchScript: ScriptFetcher = async (url) => {
+        fetchedUrls.push(url);
+        return { body: Buffer.from(nextBody, 'utf8'), finalUrl: url };
+      };
+      const runner: InstallRunner = async ({ command, args, onOutput }) => {
+        const fileIdx = args.indexOf('-File');
+        const scriptPath = fileIdx >= 0 ? args[fileIdx + 1] : undefined;
+        runs.push({
+          command,
+          args,
+          ...(scriptPath && existsSync(scriptPath) ? { scriptContent: readFileSync(scriptPath, 'utf8') } : {}),
+        });
+        // Simulate claude.ai/install.ps1 placing claude.exe in %USERPROFILE%\.local\bin\claude.exe
+        const claudeExe = path.join(winHomeHost, '.local', 'bin', 'claude.exe');
+        mkdirSync(path.dirname(claudeExe), { recursive: true });
+        writeFileSync(claudeExe, '');
+        onOutput('Claude Code installed\n');
+        return { code: 0, timedOut: false, startError: null };
+      };
+
+      const registry = createDefaultRegistry({
+        shell: 'pwsh.exe',
+        claudeBin: 'claude',
+        agyBin: 'agy',
+        opencodeBin: 'opencode',
+        codexBin: 'codex',
+        piBin: 'pi',
+      });
+      const service = new AgentInstallService({
+        db,
+        agents: registry,
+        installPrefix: () => 'C:\\Users\\pa\\.npm-global',
+        platform: 'win32',
+        lookupOptions,
+        homeWritabilityOptions,
+        fetchScript,
+        runner,
+      });
+
+      // 1. opencode is refused synchronously with 409 unsupported_platform; never fetches or runs anything.
+      expect(() => service.start('opencode', 'install')).toThrow(AgentInstallError);
+      try {
+        service.start('opencode', 'install');
+      } catch (err) {
+        expect(err).toBeInstanceOf(AgentInstallError);
+        expect((err as AgentInstallError).code).toBe('unsupported_platform');
+        expect((err as AgentInstallError).status).toBe(409);
+        expect((err as AgentInstallError).message).toMatch(/PowerShell|bash/i);
+      }
+      expect(fetchedUrls).toHaveLength(0);
+      expect(runs).toHaveLength(0);
+
+      // 2. HTML error page for a .ps1 installer is refused before running pwsh.
+      nextBody = '<!DOCTYPE html><html><body>Access denied</body></html>';
+      const htmlEvents: AgentInstallEvent[] = [];
+      const htmlJob = service.start('claude', 'install');
+      htmlJob.subscribe(0, (e) => htmlEvents.push(e));
+      await service.settle();
+      const htmlFinished = htmlEvents.find((e) => e.kind === 'install_finished');
+      expect(htmlFinished?.kind === 'install_finished' && htmlFinished.ok).toBe(false);
+      expect(htmlFinished?.kind === 'install_finished' && htmlFinished.error).toMatch(/HTML\/XML/);
+      expect(runs).toHaveLength(0);
+
+      // 3. Valid install.ps1 downloads over HTTPS, logs sha256, runs pwsh -NoProfile -File <temp>.ps1, and verifies claude.exe.
+      nextBody = 'param([string]$Target = "latest")\nWrite-Output "Installed"\n';
+      const installEvents: AgentInstallEvent[] = [];
+      const installJob = service.start('claude', 'install');
+      installJob.subscribe(0, (e) => installEvents.push(e));
+      await service.settle();
+      const installFinished = installEvents.find((e) => e.kind === 'install_finished');
+      expect(installFinished?.kind === 'install_finished' && installFinished.ok).toBe(true);
+      expect(fetchedUrls.at(-1)).toBe('https://claude.ai/install.ps1');
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.command).toBe('C:\\Program Files\\PowerShell\\7\\pwsh.exe');
+      expect(runs[0]?.args.slice(0, 2)).toEqual(['-NoProfile', '-File']);
+      expect(runs[0]?.args[2]).toMatch(/install\.ps1$/);
+      expect(runs[0]?.args).not.toContain('-Command');
+      expect(runs[0]?.scriptContent).toContain('param([string]$Target');
+      const logText = installEvents
+        .filter((e) => e.kind === 'install_log')
+        .map((e) => e.text)
+        .join('');
+      expect(logText).toMatch(/sha256 [0-9a-f]{64}/);
+
+      // 4. Subsequent update runs `claude.exe update` directly against the official binary.
+      const updateEvents: AgentInstallEvent[] = [];
+      const updateJob = service.start('claude', 'update');
+      updateJob.subscribe(0, (e) => updateEvents.push(e));
+      await service.settle();
+      const updateFinished = updateEvents.find((e) => e.kind === 'install_finished');
+      expect(updateFinished?.kind === 'install_finished' && updateFinished.ok).toBe(true);
+      expect(runs).toHaveLength(2);
+      expect(runs[1]?.command).toBe('C:\\Users\\pa\\.local\\bin\\claude.exe');
+      expect(runs[1]?.args).toEqual(['update']);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('surfaces the win32 catalog and 409 unsupported_platform for opencode over HTTP routes', async () => {
+    const ws = makeWorkspace();
+    const db = openDatabase(':memory:');
+    const { app } = await buildApp({
+      config: makeConfig({ POCKETAGENT_WORKSPACE_ROOTS: ws.root }),
+      db,
+      plannerWorkspacesRoot: path.join(ws.root, 'pw'),
+      agentInstallPlatform: 'win32',
+      agentInstallFetchScript: async () => {
+        throw new Error('must not fetch');
+      },
+      agentInstallRunner: async () => {
+        throw new Error('must not run');
+      },
+    });
+    try {
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { token: TEST_TOKEN },
+      });
+      const cookie = loginRes.headers['set-cookie'] as string;
+
+      const listRes = await app.inject({
+        method: 'GET',
+        url: '/api/agents/installable',
+        headers: authHeaders(cookie),
+      });
+      expect(listRes.statusCode).toBe(200);
+      const body = listRes.json() as InstallableAgentListResponse;
+      const opencode = body.agents.find((a) => a.id === 'opencode');
+      expect(opencode?.method).toBe('unavailable');
+      expect(opencode?.unavailableReason).toMatch(/bash/i);
+      const claude = body.agents.find((a) => a.id === 'claude');
+      expect(claude?.method).toBe('official-script');
+      expect(claude?.source).toBe('https://claude.ai/install.ps1');
+
+      const installRes = await app.inject({
+        method: 'POST',
+        url: '/api/agents/install',
+        headers: authHeaders(cookie),
+        payload: { id: 'opencode', target: 'install' },
+      });
+      expect(installRes.statusCode).toBe(409);
+      expect(installRes.json().error.code).toBe('unsupported_platform');
+      expect(installRes.json().error.message).toMatch(/bash/i);
+    } finally {
+      await app.close();
+      db.close();
+      ws.cleanup();
     }
   });
 });
