@@ -39,6 +39,29 @@ describe('encodeProjectDir', () => {
       '-home-me-src-app--worktrees-feature-x',
     );
   });
+
+  it('encodes Windows paths using Claude Code non-alphanumeric replacement on win32', () => {
+    expect(encodeProjectDir('C:\\src\\pocketagent', 'win32')).toBe('C--src-pocketagent');
+    expect(encodeProjectDir('C:\\src\\pocketagent\\apps', 'win32')).toBe('C--src-pocketagent-apps');
+    expect(encodeProjectDir('C:\\src\\pocketagent\\.worktrees\\feature-x', 'win32')).toBe(
+      'C--src-pocketagent--worktrees-feature-x',
+    );
+    // Git on Windows prints C:/ forward-slash paths; they encode identically.
+    expect(encodeProjectDir('C:/src/pocketagent', 'win32')).toBe('C--src-pocketagent');
+    // SDK zm() replaces all non-[a-zA-Z0-9] (spaces, underscores, non-ASCII).
+    expect(encodeProjectDir('C:\\Users\\My Name\\app_1\\café', 'win32')).toBe(
+      'C--Users-My-Name-app-1-caf-',
+    );
+  });
+
+  it('preserves existing Linux and macOS behavior', () => {
+    expect(encodeProjectDir('/home/me/my_app/.worktrees/feature-x', 'linux')).toBe(
+      '-home-me-my_app--worktrees-feature-x',
+    );
+    expect(encodeProjectDir('/Users/me/my_app/.worktrees/feature-x', 'darwin')).toBe(
+      '-Users-me-my_app--worktrees-feature-x',
+    );
+  });
 });
 
 describe('readTranscriptMeta', () => {
@@ -886,5 +909,227 @@ describe('listRunningAgentCwds on darwin and unsupported platforms (PA-126)', ()
     expect(cwds).toEqual([]);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/unsupported on platform "win32"/);
+  });
+});
+
+describe('ConversationStore on win32 (PA-267)', () => {
+  let projectsDir: string;
+
+  /**
+   * Minimal win32 WorkspaceRegistry stub so Linux CI can test Windows paths
+   * and case-insensitive containment without touching a Windows filesystem.
+   */
+  const makeWin32Workspaces = (
+    roots: readonly string[],
+    canonicalize: (p: string) => string = (p) => path.win32.resolve(p),
+  ): WorkspaceRegistry => {
+    const isWinContained = (root: string, target: string): boolean => {
+      const r = path.win32.resolve(root).toLowerCase();
+      const t = path.win32.resolve(target).toLowerCase();
+      if (t === r) return true;
+      const rel = path.win32.relative(r, t);
+      return rel.length > 0 && !rel.startsWith('..') && !path.win32.isAbsolute(rel);
+    };
+
+    return {
+      getRoots: () => roots,
+      resolveWorkspacePath: async (requested: string) => {
+        const resolved = canonicalize(requested);
+        if (!roots.some((root) => isWinContained(root, resolved))) {
+          throw new Error('Directory is outside the configured workspace roots.');
+        }
+        return resolved;
+      },
+      labelFor: (canonicalPath: string) => canonicalPath,
+    } as unknown as WorkspaceRegistry;
+  };
+
+  const writeRawTranscript = (
+    encodedDirName: string,
+    id: string,
+    records: unknown[],
+  ): void => {
+    const dir = path.join(projectsDir, encodedDirName);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, `${id}.jsonl`),
+      records.map((r) => JSON.stringify(r)).join('\n'),
+    );
+  };
+
+  beforeEach(() => {
+    projectsDir = fs.mkdtempSync('/tmp/pa-win32-projects-');
+  });
+
+  afterEach(() => {
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+  });
+
+  it('discovers conversations and replays history for recorded Windows dirs including worktrees', async () => {
+    writeRawTranscript('C--src-pocketagent', 'conv-main', [
+      {
+        type: 'user',
+        uuid: 'u1',
+        sessionId: 'conv-main',
+        cwd: 'C:\\src\\pocketagent',
+        message: { content: 'Inspect Windows paths' },
+      },
+      {
+        type: 'assistant',
+        sessionId: 'conv-main',
+        message: { role: 'assistant', id: 'm1', content: [{ type: 'text', text: 'Done.' }] },
+      },
+    ]);
+    writeRawTranscript('C--src-pocketagent-apps', 'conv-apps', [
+      {
+        type: 'user',
+        uuid: 'u2',
+        sessionId: 'conv-apps',
+        cwd: 'C:\\src\\pocketagent\\apps',
+        message: { content: 'Check apps subdir' },
+      },
+      {
+        type: 'assistant',
+        sessionId: 'conv-apps',
+        message: { role: 'assistant', id: 'm2', content: [{ type: 'text', text: 'Checked.' }] },
+      },
+    ]);
+    writeRawTranscript('C--src-pocketagent--worktrees-feature-x', 'conv-wt', [
+      {
+        type: 'user',
+        uuid: 'u3',
+        sessionId: 'conv-wt',
+        cwd: 'C:\\src\\pocketagent\\.worktrees\\feature-x',
+        message: { content: 'Worktree prompt' },
+      },
+      {
+        type: 'assistant',
+        sessionId: 'conv-wt',
+        message: {
+          role: 'assistant',
+          id: 'm3',
+          content: [{ type: 'text', text: 'Worktree reply' }],
+        },
+      },
+    ]);
+
+    const store = new ConversationStore({
+      projectsDir,
+      workspaces: makeWin32Workspaces(['C:\\src\\pocketagent']),
+      listRunningCwds: async () => ['C:\\src\\pocketagent'],
+      platform: 'win32',
+    });
+
+    const listed = await store.list();
+    expect(listed.map((c) => c.id).sort()).toEqual(['conv-apps', 'conv-main', 'conv-wt']);
+    expect(listed.find((c) => c.id === 'conv-main')?.probablyLive).toBe(true);
+
+    const wtHistory = await store.history('conv-wt');
+    expect(wtHistory?.map((e) => e.kind)).toEqual(['user_prompt', 'text']);
+    expect(wtHistory?.[0]).toMatchObject({ text: 'Worktree prompt' });
+    expect(wtHistory?.[1]).toMatchObject({ text: 'Worktree reply' });
+
+    expect(
+      await store.titleFor('C:\\src\\pocketagent\\.worktrees\\feature-x', 'conv-wt'),
+    ).toBe('Worktree prompt');
+  });
+
+  it('compares encoded prefixes and directory names case-insensitively on win32', async () => {
+    writeRawTranscript('C--src-pocketagent', 'conv-case', [
+      {
+        type: 'user',
+        uuid: 'u1',
+        sessionId: 'conv-case',
+        cwd: 'C:\\src\\pocketagent',
+        message: { content: 'Case-insensitive match' },
+      },
+      {
+        type: 'assistant',
+        sessionId: 'conv-case',
+        message: { role: 'assistant', id: 'm1', content: [{ type: 'text', text: 'Matched.' }] },
+      },
+    ]);
+
+    const store = new ConversationStore({
+      projectsDir,
+      // Root and canonicalized cwd use different casing than the folder on disk.
+      workspaces: makeWin32Workspaces(
+        ['c:\\SRC\\PocketAgent'],
+        (p) => path.win32.resolve(p).toLowerCase(),
+      ),
+      listRunningCwds: async () => ['C:\\SRC\\POCKETAGENT'],
+      platform: 'win32',
+    });
+
+    const listed = await store.list();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      id: 'conv-case',
+      cwd: 'c:\\src\\pocketagent',
+      probablyLive: true,
+    });
+
+    const history = await store.history('conv-case');
+    expect(history?.map((e) => e.kind)).toEqual(['user_prompt', 'text']);
+    expect(await store.titleFor('C:\\SRC\\POCKETAGENT', 'conv-case')).toBe(
+      'Case-insensitive match',
+    );
+  });
+
+  it('enforces prefix boundaries and authoritative cwd containment on win32', async () => {
+    // Sibling without separator must not match `C--src-pocketagent`.
+    writeRawTranscript('C--src-pocketagent2', 'conv-sibling', [
+      {
+        type: 'user',
+        sessionId: 'conv-sibling',
+        cwd: 'C:\\src\\pocketagent2',
+        message: { content: 'Sibling' },
+      },
+    ]);
+    // Spoofed directory name whose recorded cwd is outside the workspace root.
+    writeRawTranscript('C--src-pocketagent-evil', 'conv-escape', [
+      {
+        type: 'user',
+        sessionId: 'conv-escape',
+        cwd: 'D:\\secret',
+        message: { content: 'Escape' },
+      },
+    ]);
+
+    const store = new ConversationStore({
+      projectsDir,
+      workspaces: makeWin32Workspaces(['C:\\src\\pocketagent']),
+      listRunningCwds: async () => [],
+      platform: 'win32',
+    });
+
+    expect(await store.list()).toEqual([]);
+    expect(await store.history('conv-escape')).toBeNull();
+  });
+
+  it('keeps prefix matching case-sensitive on POSIX platforms', async () => {
+    const ws = makeWorkspace();
+    try {
+      const upperEncoded = encodeProjectDir(ws.project, 'linux').toUpperCase();
+      writeRawTranscript(upperEncoded, 'conv-upper', [
+        {
+          type: 'user',
+          sessionId: 'conv-upper',
+          cwd: ws.project,
+          message: { content: 'Upper' },
+        },
+      ]);
+
+      const store = new ConversationStore({
+        projectsDir,
+        workspaces: new WorkspaceRegistry([ws.root]),
+        listRunningCwds: async () => [],
+        platform: 'linux',
+      });
+
+      expect(await store.list()).toEqual([]);
+    } finally {
+      ws.cleanup();
+    }
   });
 });

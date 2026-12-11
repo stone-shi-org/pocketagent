@@ -50,18 +50,22 @@ export interface ConversationStoreOptions {
   workspaces: WorkspaceRegistry;
   /** Injectable for tests; returns cwds of currently running agent processes. */
   listRunningCwds?: () => Promise<string[]>;
+  /** Injectable for tests; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
 }
 
 export class ConversationStore {
   private readonly projectsDir: string;
   private readonly workspaces: WorkspaceRegistry;
   private readonly listRunningCwds: () => Promise<string[]>;
+  private readonly platform: NodeJS.Platform;
 
   constructor(options: ConversationStoreOptions) {
     this.projectsDir =
       options.projectsDir ?? path.join(os.homedir(), '.claude', 'projects');
     this.workspaces = options.workspaces;
     this.listRunningCwds = options.listRunningCwds ?? listRunningAgentCwds;
+    this.platform = options.platform ?? process.platform;
   }
 
   /**
@@ -78,15 +82,19 @@ export class ConversationStore {
       return [];
     }
 
-    const liveCwds = new Set(await this.listRunningCwds());
+    const normalizeCwdKey = (value: string): string =>
+      this.platform === 'win32' ? value.toLowerCase() : value;
+    const liveCwds = new Set((await this.listRunningCwds()).map(normalizeCwdKey));
 
     // Cheap necessary condition: a conversation under root R lives in a
     // directory whose encoded name starts with the encoded root. This is a
     // prefix test on the *encoded* form, so it is unaffected by directory names
     // that themselves contain dashes.
-    const prefixes = this.workspaces.getRoots().map(encodeProjectDir);
+    const prefixes = this.workspaces
+      .getRoots()
+      .map((root) => encodeProjectDir(root, this.platform));
     const candidateDirs = entries.filter((entry) =>
-      prefixes.some((prefix) => entry === prefix || entry.startsWith(`${prefix}-`)),
+      matchesEncodedPrefix(entry, prefixes, this.platform),
     );
 
     const files: { file: string; mtime: number; size: number }[] = [];
@@ -140,9 +148,10 @@ export class ConversationStore {
       }
 
       const id = meta.sessionId ?? path.basename(entry.file, '.jsonl');
-      const directoryBusy = liveCwds.has(cwd);
-      const probablyLive = directoryBusy && !claimedLive.has(cwd);
-      if (probablyLive) claimedLive.add(cwd);
+      const liveKey = normalizeCwdKey(cwd);
+      const directoryBusy = liveCwds.has(liveKey);
+      const probablyLive = directoryBusy && !claimedLive.has(liveKey);
+      if (probablyLive) claimedLive.add(liveKey);
 
       results.push({
         id,
@@ -185,7 +194,8 @@ export class ConversationStore {
     } catch {
       return null;
     }
-    const file = path.join(this.projectsDir, encodeProjectDir(resolved), `${id}.jsonl`);
+    const dir = await this.resolveProjectDir(resolved);
+    const file = path.join(dir, `${id}.jsonl`);
     const meta = await readTranscriptMeta(file);
     return meta.title;
   }
@@ -213,7 +223,8 @@ export class ConversationStore {
    * scan; calling both back to back would pay for it twice for no reason.
    */
   async historyForConversation(info: ConversationInfo, maxEvents = 400): Promise<AgentEvent[]> {
-    const file = path.join(this.projectsDir, encodeProjectDir(info.cwd), `${info.id}.jsonl`);
+    const dir = await this.resolveProjectDir(info.cwd);
+    const file = path.join(dir, `${info.id}.jsonl`);
     let text: string;
     try {
       text = await fs.readFile(file, 'utf8');
@@ -237,6 +248,30 @@ export class ConversationStore {
     // Keep the tail: the end of a conversation is the part you are resuming
     // from, and it is what a phone should scroll to.
     return events.length > maxEvents ? events.slice(-maxEvents) : events;
+  }
+
+  private async resolveProjectDir(cwd: string): Promise<string> {
+    const encoded = encodeProjectDir(cwd, this.platform);
+    const exact = path.join(this.projectsDir, encoded);
+    if (this.platform !== 'win32') return exact;
+
+    try {
+      await fs.access(exact);
+      return exact;
+    } catch {
+      // On case-sensitive filesystems (e.g. Linux unit tests injecting
+      // `platform: 'win32'`) or when `cwd` casing differs from the folder
+      // Claude Code wrote, fall back to a case-insensitive lookup.
+      try {
+        const target = encoded.toLowerCase();
+        const entries = await fs.readdir(this.projectsDir);
+        const match = entries.find((entry) => entry.toLowerCase() === target);
+        if (match) return path.join(this.projectsDir, match);
+      } catch {
+        /* projectsDir missing or unreadable; let caller handle ENOENT */
+      }
+      return exact;
+    }
   }
 }
 
@@ -323,14 +358,31 @@ function imageFromContentBlocks(content: unknown[]): PromptImage | null {
   return null;
 }
 
+function matchesEncodedPrefix(
+  entry: string,
+  prefixes: readonly string[],
+  platform: NodeJS.Platform,
+): boolean {
+  const isWin32 = platform === 'win32';
+  const candidate = isWin32 ? entry.toLowerCase() : entry;
+  return prefixes.some((rawPrefix) => {
+    const prefix = isWin32 ? rawPrefix.toLowerCase() : rawPrefix;
+    if (candidate === prefix) return true;
+    // A Windows drive root like `C:\` encodes to `C--` (already ending with `-`),
+    // so children like `C:\src` encode to `C--src` rather than `C---src`.
+    if (isWin32 && prefix.endsWith('-')) return candidate.startsWith(prefix);
+    return candidate.startsWith(`${prefix}-`);
+  });
+}
+
 /**
- * `/data/homes/me/src/app` -> `-data-homes-me-src-app`.
+ * `/data/homes/me/src/app` -> `-data-homes-me-src-app` (POSIX)
+ * `C:\src\pocketagent` -> `C--src-pocketagent` (`win32`)
  *
- * Claude Code names a project directory by replacing every `/` *and every
- * `.`* with `-`. That is **lossy**: `src/agents-remote-control` and
- * `src/agents/remote/control` encode identically, so the mapping cannot be
- * inverted. Encoding forward is exact, which is why containment is decided by
- * a forward-encoded prefix test plus the `cwd` recorded inside the transcript
+ * The mapping is **lossy**: `src/agents-remote-control` and
+ * `src/agents/remote/control` encode identically, so it cannot be inverted.
+ * Encoding forward is exact, which is why containment is decided by a
+ * forward-encoded prefix test plus the `cwd` recorded inside the transcript
  * — never by decoding the name.
  *
  * The `.` replacement matters in practice for worktree sessions: their cwd is
@@ -338,8 +390,21 @@ function imageFromContentBlocks(content: unknown[]): PromptImage | null {
  * here made every worktree transcript's reconstructed path diverge from the
  * real one on disk — `historyForConversation` would ENOENT and silently
  * return an empty transcript instead of the real history.
+ *
+ * On `win32`, verified against `@anthropic-ai/claude-agent-sdk` (`sdk.mjs`,
+ * `zm()`): Claude Code sanitizes the project directory name with
+ * `e.replace(/[^a-zA-Z0-9]/g, "-")` (replacing `\`, `/`, `:`, `.`, spaces,
+ * underscores, and non-ASCII characters with `-`; `fo()` also truncates names
+ * over 200 chars with a base-36 hash suffix). Linux/macOS keeps `[/.]` → `-`
+ * so existing POSIX behavior is unchanged.
  */
-export function encodeProjectDir(cwd: string): string {
+export function encodeProjectDir(
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === 'win32') {
+    return cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  }
   return cwd.replace(/[/.]/g, '-');
 }
 
