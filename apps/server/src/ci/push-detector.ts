@@ -49,6 +49,17 @@ export interface DetectedPush {
   pushedAt: number;
 }
 
+export interface AttributionPushCommand {
+  /** Epoch ms when the agent invoked `git push`. */
+  at: number;
+  /** Resolved working directory targeted by the push command (accounting for `cd` / `git -C`). */
+  cwd: string;
+  /** Explicit destination branch names parsed from push refspecs (e.g. `HEAD:master` -> `master`). */
+  targetBranches?: readonly string[];
+  /** True when `--all` or `--mirror` was passed to `git push`. */
+  pushAll?: boolean;
+}
+
 export interface AttributionTurnCandidate {
   chatKind: 'session' | 'planner';
   sessionId: string | null;
@@ -57,6 +68,8 @@ export interface AttributionTurnCandidate {
   chatTitle: string;
   /** Working directories (main checkout, worktree, or subdirectories) active during this turn. */
   cwds: readonly string[];
+  /** Observed `git push` shell commands invoked during this turn. */
+  pushCommands?: readonly AttributionPushCommand[];
   startedAt: number;
   /** `null` while the turn is still in flight; epoch ms once finished. */
   endedAt: number | null;
@@ -189,21 +202,374 @@ export async function resolveCommonGitDir(dir: string): Promise<string | null> {
   return resolved?.commonGitDir ?? null;
 }
 
+const HEX_SHA_RE = /^[0-9a-f]{40}$/i;
+
+export interface GitHeadState {
+  branch: string | null;
+  sha: string | null;
+}
+
 /**
- * Read the checked-out branch name from `<gitDir>/HEAD` without spawning `git`.
- * Used strictly as a tie-breaker when two worktrees of the same repository are
- * active simultaneously.
+ * Resolve the ref SHA for `refName` (e.g. `refs/heads/main`) inside `commonGitDir`
+ * via loose ref file or `packed-refs` fallback — zero `git` subprocesses.
  */
-export async function readCurrentBranchFromDir(dir: string): Promise<string | null> {
+async function readRefShaFromCommonDir(commonGitDir: string, refName: string): Promise<string | null> {
+  if (!refName.startsWith('refs/') || refName.includes('..')) return null;
+
+  try {
+    const loose = (await fs.readFile(path.join(commonGitDir, refName), 'utf8')).trim();
+    if (HEX_SHA_RE.test(loose)) return loose.toLowerCase();
+  } catch {
+    // Loose ref may be packed into `packed-refs`.
+  }
+
+  try {
+    const packed = await fs.readFile(path.join(commonGitDir, 'packed-refs'), 'utf8');
+    for (const rawLine of packed.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+      const spaceIdx = line.indexOf(' ');
+      if (spaceIdx !== 40) continue;
+      if (line.slice(41).trim() === refName) {
+        const sha = line.slice(0, 40);
+        if (HEX_SHA_RE.test(sha)) return sha.toLowerCase();
+      }
+    }
+  } catch {
+    // `packed-refs` does not exist.
+  }
+
+  return null;
+}
+
+/**
+ * Read both the checked-out branch name and resolved HEAD commit SHA from
+ * `<gitDir>/HEAD` without spawning `git`.
+ */
+export async function readHeadStateFromDir(dir: string): Promise<GitHeadState> {
   const dirs = await resolveGitDirsForPath(dir);
-  if (!dirs) return null;
+  if (!dirs) return { branch: null, sha: null };
   try {
     const head = (await fs.readFile(path.join(dirs.gitDir, 'HEAD'), 'utf8')).trim();
-    const prefix = 'ref: refs/heads/';
-    return head.startsWith(prefix) ? head.slice(prefix.length) : null;
+    if (HEX_SHA_RE.test(head)) {
+      return { branch: null, sha: head.toLowerCase() };
+    }
+    const refPrefix = 'ref: ';
+    if (!head.startsWith(refPrefix)) return { branch: null, sha: null };
+    const refName = head.slice(refPrefix.length).trim();
+    const headsPrefix = 'refs/heads/';
+    const branch = refName.startsWith(headsPrefix) ? refName.slice(headsPrefix.length) : null;
+    const sha = await readRefShaFromCommonDir(dirs.commonGitDir, refName);
+    return { branch, sha };
   } catch {
-    return null;
+    return { branch: null, sha: null };
   }
+}
+
+/**
+ * Read the checked-out branch name from `<gitDir>/HEAD` without spawning `git`.
+ */
+export async function readCurrentBranchFromDir(dir: string): Promise<string | null> {
+  return (await readHeadStateFromDir(dir)).branch;
+}
+
+/**
+ * Read the resolved HEAD commit SHA from `<gitDir>/HEAD` without spawning `git`.
+ */
+export async function readHeadShaFromDir(dir: string): Promise<string | null> {
+  return (await readHeadStateFromDir(dir)).sha;
+}
+
+export interface DetectedGitPushCommand {
+  cwd: string;
+  targetBranches: string[];
+  pushAll: boolean;
+}
+
+const SHELL_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_WRAPPER_COMMANDS = new Set(['env', 'command', 'time', 'nice', 'nohup']);
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+]);
+const GIT_PUSH_VALUE_FLAGS = new Set([
+  '-o',
+  '--push-option',
+  '--receive-pack',
+  '--exec',
+  '--repo',
+  '--force-with-lease',
+  '--recurse-submodules',
+  '--signed',
+]);
+
+/** Split a shell command string into top-level command segments respecting quotes and escapes. */
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let cur = '';
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      cur += ch + command[i + 1]!;
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if (ch === '&' && command[i + 1] === '&') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      i++;
+      continue;
+    }
+    if (ch === '|') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      if (command[i + 1] === '|') i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+/** Tokenize a single shell command segment, stripping quotes and simple escapes. */
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      cur += segment[i + 1]!;
+      inToken = true;
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur);
+        cur = '';
+        inToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(cur);
+  return tokens;
+}
+
+function normalizePushRefTarget(rawRefspec: string): string | null {
+  const trimmed = rawRefspec.trim().replace(/^\+/, '');
+  if (!trimmed) return null;
+  const colonIdx = trimmed.indexOf(':');
+  const dst = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
+  if (!dst) return null; // branch deletion (`:branch`)
+  if (dst === 'HEAD') return null;
+  const stripped = dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : dst;
+  if (!stripped || stripped.startsWith('refs/')) return null;
+  return stripped;
+}
+
+function resolveShellDir(currentCwd: string, rawDir: string): string {
+  const cleaned = rawDir.trim();
+  if (!cleaned || cleaned.startsWith('$') || cleaned.startsWith('~')) return currentCwd;
+  return path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(currentCwd, cleaned);
+}
+
+/**
+ * Inspect a shell command string for non-dry-run `git ... push` invocations.
+ * Tracks `cd <dir>` across chained commands and `git -C <dir>` / `--work-tree`
+ * / `--git-dir` flags so cross-worktree pushes (`git -C /main push origin master`)
+ * resolve to the actual target checkout.
+ */
+export function detectGitPushCommands(
+  command: string,
+  baseCwd: string,
+): DetectedGitPushCommand[] {
+  if (!command || !command.includes('push') || !command.includes('git')) return [];
+
+  const results: DetectedGitPushCommand[] = [];
+  let currentCwd = baseCwd;
+
+  for (const segment of splitShellSegments(command)) {
+    const tokens = tokenizeShellSegment(segment);
+    if (tokens.length === 0) continue;
+
+    let idx = 0;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (SHELL_ENV_ASSIGN_RE.test(tok)) {
+        idx++;
+        continue;
+      }
+      if (SHELL_WRAPPER_COMMANDS.has(tok)) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+    if (idx >= tokens.length) continue;
+
+    const exe = tokens[idx]!;
+    if (exe === 'cd') {
+      const target = tokens[idx + 1];
+      if (target && target !== '-' && !target.startsWith('-')) {
+        currentCwd = resolveShellDir(currentCwd, target);
+      }
+      continue;
+    }
+
+    const exeBase = path.basename(exe).toLowerCase();
+    if (exeBase !== 'git' && exeBase !== 'git.exe') continue;
+    idx++;
+
+    let pushCwd = currentCwd;
+    let subcommand: string | null = null;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (!tok.startsWith('-')) {
+        subcommand = tok;
+        idx++;
+        break;
+      }
+      if (tok === '-C' && idx + 1 < tokens.length) {
+        pushCwd = resolveShellDir(pushCwd, tokens[idx + 1]!);
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith('-C') && tok.length > 2) {
+        pushCwd = resolveShellDir(pushCwd, tok.slice(2));
+        idx++;
+        continue;
+      }
+      if (tok === '--work-tree' && idx + 1 < tokens.length) {
+        pushCwd = resolveShellDir(pushCwd, tokens[idx + 1]!);
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith('--work-tree=')) {
+        pushCwd = resolveShellDir(pushCwd, tok.slice('--work-tree='.length));
+        idx++;
+        continue;
+      }
+      if (tok === '--git-dir' && idx + 1 < tokens.length) {
+        const gd = resolveShellDir(pushCwd, tokens[idx + 1]!);
+        pushCwd = path.basename(gd) === '.git' ? path.dirname(gd) : gd;
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith('--git-dir=')) {
+        const gd = resolveShellDir(pushCwd, tok.slice('--git-dir='.length));
+        pushCwd = path.basename(gd) === '.git' ? path.dirname(gd) : gd;
+        idx++;
+        continue;
+      }
+      if (GIT_GLOBAL_VALUE_FLAGS.has(tok) && idx + 1 < tokens.length) {
+        idx += 2;
+        continue;
+      }
+      idx++;
+    }
+
+    if (subcommand !== 'push') continue;
+
+    let dryRun = false;
+    let pushAll = false;
+    let deleteFlag = false;
+    const positionals: string[] = [];
+    let afterDoubleDash = false;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (!afterDoubleDash && tok === '--') {
+        afterDoubleDash = true;
+        idx++;
+        continue;
+      }
+      if (!afterDoubleDash && tok.startsWith('-')) {
+        if (tok === '--dry-run' || tok === '-n') dryRun = true;
+        else if (tok === '--all' || tok === '--mirror') pushAll = true;
+        else if (tok === '--delete' || tok === '-d') deleteFlag = true;
+        else if (GIT_PUSH_VALUE_FLAGS.has(tok) && idx + 1 < tokens.length) {
+          idx += 2;
+          continue;
+        }
+        idx++;
+        continue;
+      }
+      positionals.push(tok);
+      idx++;
+    }
+
+    if (dryRun || deleteFlag) continue;
+
+    // Positional args to `git push [<repository> [<refspec>...]]`:
+    // index 0 is the remote name/URL; indices 1..N are refspecs.
+    const targetBranches: string[] = [];
+    let sawNonDeletionRefspec = false;
+    for (let p = 1; p < positionals.length; p++) {
+      const raw = positionals[p]!.trim();
+      if (!raw.startsWith(':')) {
+        sawNonDeletionRefspec = true;
+      }
+      const branch = normalizePushRefTarget(raw);
+      if (branch && !targetBranches.includes(branch)) {
+        targetBranches.push(branch);
+      }
+    }
+    if (positionals.length > 1 && !sawNonDeletionRefspec) continue;
+
+    results.push({
+      cwd: pushCwd,
+      targetBranches,
+      pushAll,
+    });
+  }
+
+  return results;
 }
 
 /**
@@ -262,9 +628,21 @@ function sanitizeRemoteUrl(rawUrl: string): string {
   return rawUrl;
 }
 
+const PUSH_COMMAND_AFTER_WINDOW_MS = 180_000;
+
 /**
  * Attribute a detected push to an active or recently-active structured session
  * or Pocket Agent turn in a tree sharing `push.gitdir` within ±30 s of `pushedAt`.
+ *
+ * Matching rules (PA-259 hardening):
+ * - A candidate must share `push.gitdir` and overlap the ±30 s turn window.
+ * - Hard gate: at least one of `sawGitPush` (observed matching `git push` tool
+ *   call in the turn), `headShaMatches` (worktree HEAD SHA === `push.newSha`),
+ *   or `branchMatches` (worktree HEAD branch === `push.branch`) must hold.
+ *   Unrelated worktrees on different branches and commits are rejected instead
+ *   of absorbing pushes from other trees or human terminals.
+ * - Ranking prefers `sawGitPush` first, then `headShaMatches`, then
+ *   `branchMatches`, then turn-window proximity.
  *
  * Returns `null` when no agent turn matches (e.g. a human ran `git push`).
  */
@@ -276,6 +654,8 @@ export async function attributePush(
 ): Promise<PushAttribution | null> {
   interface ScoredMatch {
     candidate: AttributionTurnCandidate;
+    sawGitPush: boolean;
+    headShaMatches: boolean;
     branchMatches: boolean;
     strictInside: boolean;
     distanceMs: number;
@@ -283,7 +663,7 @@ export async function attributePush(
   }
 
   const commonDirCache = new Map<string, string | null>();
-  const branchCache = new Map<string, string | null>();
+  const headStateCache = new Map<string, GitHeadState>();
 
   const getCommonDir = async (cwd: string): Promise<string | null> => {
     if (commonDirCache.has(cwd)) return commonDirCache.get(cwd) ?? null;
@@ -292,13 +672,15 @@ export async function attributePush(
     return resolved;
   };
 
-  const getBranch = async (cwd: string): Promise<string | null> => {
-    if (branchCache.has(cwd)) return branchCache.get(cwd) ?? null;
-    const branch = await readCurrentBranchFromDir(cwd);
-    branchCache.set(cwd, branch);
-    return branch;
+  const getHeadState = async (cwd: string): Promise<GitHeadState> => {
+    const cached = headStateCache.get(cwd);
+    if (cached) return cached;
+    const state = await readHeadStateFromDir(cwd);
+    headStateCache.set(cwd, state);
+    return state;
   };
 
+  const pushShaLower = push.newSha.toLowerCase();
   const matches: ScoredMatch[] = [];
   for (const candidate of candidates) {
     const end = candidate.endedAt ?? now;
@@ -306,21 +688,55 @@ export async function attributePush(
       continue;
     }
 
-    const matchingCwds: string[] = [];
+    const candidateCwds = new Set<string>();
     for (const cwd of candidate.cwds) {
-      if (!cwd) continue;
+      if (cwd) candidateCwds.add(cwd);
+    }
+    for (const pc of candidate.pushCommands ?? []) {
+      if (pc.cwd) candidateCwds.add(pc.cwd);
+    }
+
+    const matchingCwds: string[] = [];
+    for (const cwd of candidateCwds) {
       if ((await getCommonDir(cwd)) === push.gitdir) {
         matchingCwds.push(cwd);
       }
     }
     if (matchingCwds.length === 0) continue;
 
+    let headShaMatches = false;
     let branchMatches = false;
     for (const cwd of matchingCwds) {
-      if ((await getBranch(cwd)) === push.branch) {
-        branchMatches = true;
+      const head = await getHeadState(cwd);
+      if (head.sha === pushShaLower) headShaMatches = true;
+      if (head.branch === push.branch) branchMatches = true;
+    }
+
+    let sawGitPush = false;
+    for (const pc of candidate.pushCommands ?? []) {
+      if (!pc.cwd) continue;
+      if ((await getCommonDir(pc.cwd)) !== push.gitdir) continue;
+      const maxAfter = Math.min(
+        end + windowMs,
+        pc.at + Math.max(windowMs, PUSH_COMMAND_AFTER_WINDOW_MS),
+      );
+      if (push.pushedAt < pc.at - windowMs || push.pushedAt > maxAfter) continue;
+
+      const pcHead = await getHeadState(pc.cwd);
+      const pcTargets = pc.targetBranches ?? [];
+      if (
+        pc.pushAll ||
+        pcTargets.includes(push.branch) ||
+        pcHead.sha === pushShaLower ||
+        pcHead.branch === push.branch
+      ) {
+        sawGitPush = true;
         break;
       }
+    }
+
+    if (!sawGitPush && !headShaMatches && !branchMatches) {
+      continue;
     }
 
     const strictInside = push.pushedAt >= candidate.startedAt && push.pushedAt <= end;
@@ -332,6 +748,8 @@ export async function attributePush(
 
     matches.push({
       candidate,
+      sawGitPush,
+      headShaMatches,
       branchMatches,
       strictInside,
       distanceMs,
@@ -342,6 +760,8 @@ export async function attributePush(
   if (matches.length === 0) return null;
 
   matches.sort((a, b) => {
+    if (a.sawGitPush !== b.sawGitPush) return a.sawGitPush ? -1 : 1;
+    if (a.headShaMatches !== b.headShaMatches) return a.headShaMatches ? -1 : 1;
     if (a.branchMatches !== b.branchMatches) return a.branchMatches ? -1 : 1;
     if (a.strictInside !== b.strictInside) return a.strictInside ? -1 : 1;
     if (a.distanceMs !== b.distanceMs) return a.distanceMs - b.distanceMs;

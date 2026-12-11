@@ -37,7 +37,11 @@ import {
   type ActiveTurnParkedKind,
 } from '../db/index.js';
 import type { AgentAdapter } from '../agents/types.js';
-import type { AttributionTurnCandidate } from '../ci/push-detector.js';
+import {
+  detectGitPushCommands,
+  type AttributionPushCommand,
+  type AttributionTurnCandidate,
+} from '../ci/push-detector.js';
 import type { AgentRegistry } from '../agents/registry.js';
 import { resolveApprovalDisclosure, resolveExecutable } from '../agents/registry.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
@@ -347,6 +351,8 @@ export class SessionManager {
     conversationId: string | null;
     title: string;
     cwd: string;
+    extraCwds: Set<string>;
+    pushCommands: AttributionPushCommand[];
     startedAt: number;
     endedAt: number | null;
   }[] = [];
@@ -1095,9 +1101,71 @@ export class SessionManager {
       conversationId: session.agentSessionId ?? null,
       title: this.displayTitle(session),
       cwd: session.spec.cwd,
+      extraCwds: new Set(),
+      pushCommands: [],
       startedAt,
       endedAt: null,
     });
+  }
+
+  private recordStructuredTurnToolUse(
+    session: StructuredLikeSession,
+    name: string,
+    input: Record<string, unknown>,
+  ): void {
+    if (
+      name !== 'Bash' &&
+      name !== 'bash' &&
+      name !== 'run_command' &&
+      name !== 'commandExecution' &&
+      name !== 'exec_command'
+    ) {
+      return;
+    }
+    const command =
+      typeof input.command === 'string'
+        ? input.command
+        : typeof input.CommandLine === 'string'
+          ? input.CommandLine
+          : null;
+    if (!command) return;
+
+    const rawToolCwd = typeof input.cwd === 'string' ? input.cwd.trim() : '';
+    const baseCwd = rawToolCwd
+      ? path.isAbsolute(rawToolCwd)
+        ? path.resolve(rawToolCwd)
+        : path.resolve(session.spec.cwd, rawToolCwd)
+      : session.spec.cwd;
+
+    const hits = detectGitPushCommands(command, baseCwd);
+    if (hits.length === 0) return;
+
+    const now = Date.now();
+    let open = this.structuredTurnHistory.find(
+      (entry) => entry.sessionId === session.id && entry.endedAt === null,
+    );
+    if (!open) {
+      const startedAt = session.busySince ?? now;
+      this.recordStructuredTurnStart(session, startedAt);
+      open = this.structuredTurnHistory.find(
+        (entry) => entry.sessionId === session.id && entry.endedAt === null,
+      );
+    }
+    if (!open) return;
+
+    for (const hit of hits) {
+      if (hit.cwd && hit.cwd !== open.cwd) {
+        open.extraCwds.add(hit.cwd);
+      }
+      if (open.pushCommands.length < 20) {
+        open.pushCommands.push({
+          at: now,
+          cwd: hit.cwd,
+          targetBranches: hit.targetBranches,
+          pushAll: hit.pushAll,
+        });
+      }
+    }
   }
 
   private recordStructuredTurnEnd(session: ManagedSession): void {
@@ -1138,16 +1206,29 @@ export class SessionManager {
     const out: AttributionTurnCandidate[] = [];
     const activeIds = new Set<string>();
 
+    const openBySessionId = new Map<
+      string,
+      (typeof this.structuredTurnHistory)[number]
+    >();
+    for (const entry of this.structuredTurnHistory) {
+      if (entry.endedAt === null) openBySessionId.set(entry.sessionId, entry);
+    }
+
     for (const session of this.live.values()) {
       if (!isMidTurn(session)) continue;
       activeIds.add(session.id);
+      const open = openBySessionId.get(session.id);
+      const cwds = open && open.extraCwds.size > 0
+        ? [session.spec.cwd, ...open.extraCwds]
+        : [session.spec.cwd];
       out.push({
         chatKind: 'session',
         sessionId: session.id,
         conversationId: session.transport === 'structured' ? (session.agentSessionId ?? null) : null,
         chatId: null,
         chatTitle: this.displayTitle(session),
-        cwds: [session.spec.cwd],
+        cwds,
+        ...(open && open.pushCommands.length > 0 ? { pushCommands: open.pushCommands } : {}),
         startedAt: session.busySince,
         endedAt: null,
       });
@@ -1156,6 +1237,7 @@ export class SessionManager {
     for (const entry of this.structuredTurnHistory) {
       if (entry.endedAt === null && activeIds.has(entry.sessionId)) continue;
       const live = this.live.get(entry.sessionId);
+      const cwds = entry.extraCwds.size > 0 ? [entry.cwd, ...entry.extraCwds] : [entry.cwd];
       out.push({
         chatKind: 'session',
         sessionId: entry.sessionId,
@@ -1165,7 +1247,8 @@ export class SessionManager {
             : entry.conversationId,
         chatId: null,
         chatTitle: live ? this.displayTitle(live) : entry.title,
-        cwds: [entry.cwd],
+        cwds,
+        ...(entry.pushCommands.length > 0 ? { pushCommands: entry.pushCommands } : {}),
         startedAt: entry.startedAt,
         endedAt: entry.endedAt,
       });
@@ -1308,6 +1391,9 @@ export class SessionManager {
       this.voiceTts?.attach(session);
       session.on('permission', (pending) => this.onPermissionChange(session.id, pending));
       session.on('event', (_seq, event) => {
+        if (event.kind === 'tool_use') {
+          this.recordStructuredTurnToolUse(session, event.name, event.input);
+        }
         if (event.kind === 'turn_complete') this.onTurnComplete(session, event.isError);
         if (event.kind === 'mode_changed') {
           this.persist(session);

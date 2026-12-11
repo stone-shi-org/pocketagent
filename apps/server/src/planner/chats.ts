@@ -55,7 +55,11 @@ import {
   upsertActiveTurn,
   upsertPlannerTimer,
 } from '../db/index.js';
-import type { AttributionTurnCandidate } from '../ci/push-detector.js';
+import {
+  detectGitPushCommands,
+  type AttributionPushCommand,
+  type AttributionTurnCandidate,
+} from '../ci/push-detector.js';
 import type { Config } from '../config/index.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import { isProtectedWorkspacePath, type DocWorkspaceService } from '../doc-workspaces/index.js';
@@ -1203,6 +1207,7 @@ export class PlannerChatService {
     chatId: string;
     title: string;
     cwds: Set<string>;
+    pushCommands: AttributionPushCommand[];
     startedAt: number;
     endedAt: number | null;
   }[] = [];
@@ -1247,6 +1252,7 @@ export class PlannerChatService {
       chatId,
       title: chat?.title ?? chat?.workspaceName ?? chatId,
       cwds,
+      pushCommands: [],
       startedAt: now,
       endedAt: null,
     });
@@ -1287,12 +1293,35 @@ export class PlannerChatService {
     }
 
     // For shell tools (`bash` / `exec_command`), also catch explicit workspace
-    // paths passed via `cd <path>` or `git -C <path>` when `args.cwd` was omitted.
+    // paths passed via `cd <path>` or `git -C <path>` when `args.cwd` was omitted,
+    // and record `git push` invocations for stronger push attribution.
     if ((tool.name === 'bash' || tool.name === 'exec_command') && typeof args.command === 'string') {
       const cmd = args.command;
       for (const root of this.opts.workspaces.getRoots()) {
         if (root && cmd.includes(root)) {
           open.cwds.add(root);
+        }
+      }
+      const base = this.workspacePathFor(chat);
+      const rawToolCwd = typeof args.cwd === 'string' ? args.cwd.trim() : '';
+      const baseCwd = rawToolCwd
+        ? path.isAbsolute(rawToolCwd)
+          ? path.resolve(rawToolCwd)
+          : path.resolve(base, rawToolCwd)
+        : base;
+      const hits = detectGitPushCommands(cmd, baseCwd);
+      if (hits.length > 0) {
+        const now = Date.now();
+        for (const hit of hits) {
+          if (hit.cwd) open.cwds.add(hit.cwd);
+          if (open.pushCommands.length < 20) {
+            open.pushCommands.push({
+              at: now,
+              cwd: hit.cwd,
+              targetBranches: hit.targetBranches,
+              pushAll: hit.pushAll,
+            });
+          }
         }
       }
     }
@@ -1330,6 +1359,7 @@ export class PlannerChatService {
         chatId: entry.chatId,
         chatTitle: chat?.title ?? chat?.workspaceName ?? entry.title,
         cwds: [...entry.cwds],
+        ...(entry.pushCommands.length > 0 ? { pushCommands: entry.pushCommands } : {}),
         startedAt: entry.startedAt,
         endedAt: stillPending ? null : entry.endedAt,
       });
