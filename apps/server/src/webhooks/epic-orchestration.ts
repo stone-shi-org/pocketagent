@@ -3304,6 +3304,38 @@ export class EpicOrchestrationService {
     if (readPlannerTimer(this.db, chatId) !== null) return;
     if (readPlannerQueuedPrompts(this.db, chatId).length > 0) return;
 
+    // A turn that ends with nothing in flight is not proof the epic is done:
+    // the orchestrator may have stopped to ask the person something while
+    // children it could still dispatch sit untouched. Settling that as
+    // `completed` (prod PA-264, 2026-12-11: 15 children `pending`, zero
+    // workers, the model's question answered into a closed run) ends the epic
+    // with nothing delivered and refuses the person's reply. So the run stays
+    // live and says so; a reply in this chat continues it, and interrupting
+    // the chat is how to end it. Not when the action budget is spent — then
+    // nothing more can be dispatched and settling is the honest answer.
+    const undispatched = this.undispatchedChildKeys(epic);
+    if (undispatched.length > 0 && epic.actions_used < epic.max_actions) {
+      const msg =
+        `Epic ${epic.epic_key} is waiting: the orchestrator ended its turn with ` +
+        `${undispatched.length} child ticket(s) still undelivered and no worker running ` +
+        `(${undispatched.join(', ')}). Reply in this chat to continue, or interrupt the chat to stop the epic.`;
+      this.deps.logger?.warn(
+        { epicId: epic.id, epicKey: epic.epic_key, chatId, undispatched: undispatched.length },
+        'epic orchestrator turn ended with undispatched children; keeping the run open',
+      );
+      updateEpicOrchestration(this.db, epic.id, { active_child_key: null, updated_at: now });
+      void this.deps.plannerChats.appendNotice(chatId, 'warn', msg).catch(() => undefined);
+      void this.deps.push
+        .send({
+          title: 'PocketAgent — epic waiting for you',
+          body: `${epic.epic_key}: orchestrator stopped with ${undispatched.length} child ticket(s) undelivered.`,
+          url: `/#/planner/${encodeURIComponent(chatId)}`,
+          tag: `epic-waiting-${epic.id}`,
+        })
+        .catch(() => undefined);
+      return;
+    }
+
     // Inspect children for any remaining `blocked` children or `pending`
     // children waiting on an unfinished/blocked dependency. When any remain,
     // settle with a partial-outcome warning listing every blocked child and its
@@ -3409,6 +3441,27 @@ export class EpicOrchestrationService {
     } else {
       settle();
     }
+  }
+
+  /**
+   * Children the orchestrator could still deliver right now: `pending` with
+   * every dependency finished, or `needs_changes` (a review asked for rework).
+   * `blocked`, `failed` and dependency-waiting children are excluded — those
+   * are the partial-outcome path, which a fresh run is the answer to.
+   */
+  private undispatchedChildKeys(epic: EpicOrchestrationRow): string[] {
+    const children = readEpicOrchestrationChildren(this.db, epic.id);
+    const byKey = new Map(children.map((c) => [c.child_key, c]));
+    return children
+      .filter((c) => {
+        if (c.state === 'needs_changes') return true;
+        if (c.state !== 'pending') return false;
+        return parseJsonStringArray(c.depends_on_json).every((d) => {
+          const dep = byKey.get(d);
+          return dep !== undefined && FINISHED_DEP_STATES.has(dep.state);
+        });
+      })
+      .map((c) => c.child_key);
   }
 
   /**
@@ -3549,6 +3602,16 @@ export class EpicOrchestrationService {
         this.isSessionActive(epic.reviewer_session_id) ||
         anyChildActive;
       if (hasLife) continue;
+      // An epic held open waiting for the person's reply (see
+      // `onOrchestratorTurnFinished`) has no process to lose, so a restart
+      // must not fail it: the reply still continues it afterwards.
+      if (
+        epic.state === 'running' &&
+        epic.actions_used < epic.max_actions &&
+        this.undispatchedChildKeys(epic).length > 0
+      ) {
+        continue;
+      }
 
       const reason =
         'The epic orchestration was interrupted before it could finish and had no resumable work.';

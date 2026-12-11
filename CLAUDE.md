@@ -1340,6 +1340,14 @@ child tickets of an Epic:
   it). Carried children count toward the action budget (a review can send them back for rework) and
   are never re-dispatched. `base_commit` still advances per run; the carried commit lists are what
   keep the epic-wide review pointed at the earlier children. Unverified mode does not carry over.
+- **An orchestrator turn that ends with nothing in flight is not a finished epic.** If children
+  are still deliverable (`pending` with every dependency finished, or `needs_changes`) and the
+  action budget is not spent, `onOrchestratorTurnFinished` keeps the run `running` and the
+  delivery open. It appends a `warn` notice (`Epic <KEY> is waiting: …`) and sends a push to
+  `/#/planner/<chatId>`. A reply in the chat continues the same run, and interrupting the chat
+  ends it (`failed`). The boot orphan sweep leaves such an epic alone. It used to settle as
+  `completed`: on prod (PA-264, 2026-12-11) the orchestrator stopped to ask for confirmation,
+  the epic closed with all 15 children `pending`, and the person's reply was refused.
 - **Parked approvals on the shared worktree:** when a child worker pauses on a human tool
   approval, `onWorkerPermissionChange` records `pending_approval = 1` in the child ledger, posts an
   info notice in the orchestrator chat, and sends a privacy-safe Web Push linking to

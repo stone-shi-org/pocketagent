@@ -215,6 +215,23 @@ function sseResponse(dataLines: string[]): Response {
   return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 }
 
+/**
+ * Waits until the orchestrator's turn has ended with undelivered children and
+ * the server has held the epic open for a human reply (the `Epic … is waiting`
+ * notice) — the counterpart of waiting for `succeeded` in tests whose
+ * orchestrator answers with text alone and never dispatches.
+ */
+async function waitForEpicWaiting(app: TestApp, hookId: string, epicKey: string): Promise<void> {
+  await waitFor(async () => {
+    const epic = readEpicOrchestration(app.db, hookId, epicKey);
+    if (!epic) return false;
+    const events = await app.context.plannerChats.history(epic.orchestrator_chat_id);
+    return events.some(
+      (e) => e.kind === 'notice' && e.level === 'warn' && e.text.includes(`Epic ${epicKey} is waiting`),
+    );
+  }, 15_000);
+}
+
 function textReply(content: string): Response {
   return sseResponse([JSON.stringify({ choices: [{ delta: { content } }] })]);
 }
@@ -2472,10 +2489,8 @@ describe('PA-200 epic orchestration end-to-end', () => {
     );
     const deliveryId = d.json().deliveryId as string;
 
-    await waitFor(
-      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
-      15_000,
-    );
+    await waitForEpicWaiting(h.app, h.hookId, 'PA-820');
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.status).toBe('running');
 
     // Initial dispatchable = 3 (PA-822, PA-823, PA-824) => 3 * (2 + 1) * 2 = 18
     expect(initialMaxActions).toBe(18);
@@ -2793,10 +2808,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
     );
     const deliveryId = d.json().deliveryId as string;
 
-    await waitFor(
-      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
-      15_000,
-    );
+    await waitForEpicWaiting(h.app, h.hookId, 'PA-840');
 
     // Verify JQL built from epicLinkFieldId (`cf[10108] = PA-840 OR parent = PA-840`) with limit: 50
     const searchCall = mcpServer!.calls.find((c) => c.tool === 'jira_search');
@@ -3103,10 +3115,8 @@ describe('PA-200 epic orchestration end-to-end', () => {
       jiraPayload({ key: 'PA-900', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
     );
     const deliveryId = d.json().deliveryId as string;
-    await waitFor(
-      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
-      15_000,
-    );
+    await waitForEpicWaiting(h.app, h.hookId, 'PA-900');
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.status).toBe('running');
 
     const searchCalls = mcpServer!.calls.filter((c) => c.tool === 'jira_search');
     expect(searchCalls.map((c) => c.args['start_at'])).toEqual([0, 5, 10]);
@@ -3519,10 +3529,8 @@ describe('PA-200 epic orchestration end-to-end', () => {
       jiraPayload({ key: 'PA-970', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
     );
     const deliveryId = d.json().deliveryId as string;
-    await waitFor(
-      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
-      15_000,
-    );
+    await waitForEpicWaiting(h.app, h.hookId, 'PA-970');
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.status).toBe('running');
 
     const searchCall = mcpServer!.calls.find((c) => c.tool === 'jira_search');
     expect(searchCall?.args['jql']).toBe('"Epic Link" = PA-970 OR parent = PA-970');
@@ -3567,10 +3575,8 @@ describe('PA-200 epic orchestration end-to-end', () => {
       jiraPayload({ key: 'PA-975', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
     );
     const cloudDeliveryId = dCloud.json().deliveryId as string;
-    await waitFor(
-      () => readWebhookDelivery(hCloud.app.db, cloudDeliveryId)?.status === 'succeeded',
-      15_000,
-    );
+    await waitForEpicWaiting(hCloud.app, hCloud.hookId, 'PA-975');
+    expect(readWebhookDelivery(hCloud.app.db, cloudDeliveryId)?.status).toBe('running');
 
     const cloudSearchCalls = mcpServer!.calls.filter((c) => c.tool === 'jira_search');
     expect(cloudSearchCalls.map((c) => c.args['jql'])).toEqual([
@@ -3583,6 +3589,95 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(readEpicOrchestrationChildren(hCloud.app.db, cloudEpic.id).map((c) => c.child_key)).toEqual([
       'PA-976',
     ]);
+  });
+
+  it('keeps the epic open when the orchestrator stops to ask with children undelivered, and the reply continues it to completion (prod PA-264)', async () => {
+    const dispatched: string[] = [];
+    sdkDecisionForPrompt = ({ prompt }) => {
+      const key = prompt.match(/Implement (PA-\d+)/)?.[1] ?? 'UNKNOWN';
+      dispatched.push(key);
+      return {
+        mode: 'complete',
+        text: `Implemented ${key}.`,
+        onPrompt: (cwd) => commitFile(cwd, 'pa1001.ts', 'export const x = 1;\n', `[${key}] implement`),
+      };
+    };
+
+    let step = 0;
+    let worktreeCwd = '';
+    const h = await setupHarness({
+      withMcp: true,
+      mcpSearchIssues: [
+        {
+          id: '11001',
+          key: 'PA-1001',
+          summary: 'Only child',
+          status: { name: 'To Do', category: 'To Do', color: 'default' },
+          labels: [],
+          issuelinks: [],
+        },
+      ],
+      maxRounds: 2,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            // What prod's orchestrator did: ask instead of dispatching.
+            return textReply('Do you confirm I should proceed with PA-1000?');
+          case 1:
+            return toolCallReply('get_epic_ledger', {});
+          case 2:
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-1001',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-1001.',
+            });
+          case 3:
+            return textReply('Waiting on PA-1001.');
+          default:
+            return textReply('PA-1001 delivered.');
+        }
+      },
+    });
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-1000', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+    await waitForEpicWaiting(h.app, h.hookId, 'PA-1000');
+
+    // Not settled: the run is live, the delivery open, and the person was told.
+    const held = readEpicOrchestration(h.app.db, h.hookId, 'PA-1000')!;
+    expect(held.state).toBe('running');
+    expect(held.finished_at).toBeNull();
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.status).toBe('running');
+    expect(h.pushEvents.some((p) => String(p.title).includes('epic waiting'))).toBe(true);
+
+    // A restart's orphan sweep must not fail an epic that is only waiting for a reply.
+    h.app.context.epicOrchestrations.reconcileOrphanedOrchestrationsAfterBoot();
+    expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-1000')!.state).toBe('running');
+
+    // The person's reply continues the same run.
+    const reply = await h.app.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${held.orchestrator_chat_id}/messages`,
+      headers: authHeaders(h.app.cookie),
+      payload: { content: 'Yes, go ahead.' },
+    });
+    expect(reply.statusCode, reply.body).toBe(200);
+    await waitFor(() => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded', 15_000);
+
+    expect(dispatched).toEqual(['PA-1001']);
+    const done = readEpicOrchestration(h.app.db, h.hookId, 'PA-1000')!;
+    expect(done.state).toBe('completed');
+    expect(readEpicOrchestrationChildren(h.app.db, done.id)[0]?.state).toBe('in_review');
   });
 
   it('handles outside-epic blockers (Done satisfied, open marked blocked without halting independent children) and gives Done precedence over agent-ready', async () => {
@@ -4107,10 +4202,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(JSON.parse(afterTestEpic.current_labels_json ?? '[]')).toEqual([]);
 
     releaseWorker?.();
-    await waitFor(
-      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded',
-      15_000,
-    );
+    await waitForEpicWaiting(h.app, h.hookId, 'PA-990');
 
     expect(readdSkippedDoneReply).toContain('cannot be initialized in state "skipped_done"');
     expect(unverifiedChildWriteReply).toContain(
