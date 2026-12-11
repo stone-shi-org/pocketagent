@@ -21,11 +21,24 @@
  */
 
 import * as fs from 'node:fs';
+import type * as FsSafeModule from '../fs-safe.js';
 import type * as XlsxSharedModule from './xlsx-shared.js';
 import type {
   ParsedSheetEntry,
   XlsxXfStyle,
 } from './xlsx-shared.js';
+
+let fsSafePromise: Promise<typeof FsSafeModule> | null = null;
+function loadFsSafe(): Promise<typeof FsSafeModule> {
+  if (!fsSafePromise) {
+    const specifier = new URL(
+      import.meta.url.endsWith('.ts') ? '../fs-safe.ts' : '../fs-safe.js',
+      import.meta.url,
+    ).href;
+    fsSafePromise = import(specifier) as Promise<typeof FsSafeModule>;
+  }
+  return fsSafePromise;
+}
 
 let xlsxSharedPromise: Promise<typeof XlsxSharedModule> | null = null;
 function loadXlsxShared(): Promise<typeof XlsxSharedModule> {
@@ -3019,9 +3032,10 @@ async function handleRequest(req: SheetWorkerRequest): Promise<SheetWorkerRespon
       const origFiles = await readZipSafe(origData, req.maxUnzippedBytes);
       const plan = await buildSheetEditPatch(origFiles, req.edits);
       const zipped = zipSync(plan.files, { level: 6 });
-      const fd = fs.openSync(
+      const { openNoFollow } = await loadFsSafe();
+      const fd = openNoFollow(
         req.outputPath,
-        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0),
+        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
         0o644,
       );
       try {

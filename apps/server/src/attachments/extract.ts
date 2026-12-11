@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { ExtractedAttachmentFile, PromptAttachment } from '@pocketagent/protocol';
+import { openNoFollow } from '../fs-safe.js';
 import { openExclusiveAttachment, type LandingTarget } from './index.js';
 import type {
   ExtractFileKind,
@@ -142,7 +143,7 @@ export function isUtf8Text(bytes: Buffer, partial = false): boolean {
 }
 
 export function readHead(absPath: string, bytes = TEXT_SNIFF_BYTES): Buffer {
-  const fd = fs.openSync(absPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const fd = openNoFollow(absPath, fs.constants.O_RDONLY);
   try {
     const buf = Buffer.alloc(bytes);
     const n = fs.readSync(fd, buf, 0, bytes, 0);

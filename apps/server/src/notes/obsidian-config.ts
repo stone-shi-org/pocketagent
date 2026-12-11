@@ -16,6 +16,7 @@ import {
   type ObsidianNewFileLocation,
   type ObsidianVaultConfig,
 } from '@pocketagent/protocol';
+import { openNoFollow } from '../fs-safe.js';
 import { isContained } from '../workspaces/index.js';
 
 /**
@@ -142,7 +143,7 @@ function readObsidianJsonFileWithLimit(
   const filePath = path.join(dirReal, fileName);
   let fd: number;
   try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    fd = openNoFollow(filePath, fs.constants.O_RDONLY);
   } catch {
     return null;
   }

@@ -16,6 +16,7 @@ import {
   resolveLibreOfficeExecutable,
   type SheetRunnerLimits,
 } from '../sheets/runner.js';
+import { openNoFollow } from '../fs-safe.js';
 import { readZipSafe, utf8, xmlEscape } from '../sheets/xlsx-shared.js';
 import { DOCX_MAX_UNZIPPED_BYTES } from './docx-engine.js';
 
@@ -1146,7 +1147,7 @@ export async function exportDocumentToPdf(
 export function assertDocxZipMagic(absPath: string): void {
   let fd: number;
   try {
-    fd = fs.openSync(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    fd = openNoFollow(absPath, fs.constants.O_RDONLY);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') throw new Error(`Document not found: ${absPath}`);

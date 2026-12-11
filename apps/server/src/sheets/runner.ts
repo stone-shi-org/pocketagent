@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveExecutable } from '../agents/registry.js';
+import { openNoFollow } from '../fs-safe.js';
 import {
   applyXmlSplices,
   findElements,
@@ -408,7 +409,7 @@ export async function recalculateWorkbookWithLibreOffice(
 function assertZipMagic(absPath: string): void {
   let fd: number;
   try {
-    fd = fs.openSync(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    fd = openNoFollow(absPath, fs.constants.O_RDONLY);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') throw new Error(`Workbook not found: ${absPath}`);

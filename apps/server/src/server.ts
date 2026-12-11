@@ -1,13 +1,14 @@
 import type { FastifyInstance } from 'fastify';
 import { buildApp, VERSION } from './app.js';
 import { RESTART_EXIT_CODE } from './admin/index.js';
-import { loadConfig, ConfigError } from './config/index.js';
+import { loadConfig, ensureDataDirReady, ConfigError } from './config/index.js';
 import { startMdnsAdvertiser } from './discovery/mdns.js';
 
 async function main(): Promise<void> {
   let config;
   try {
     config = loadConfig();
+    ensureDataDirReady(config);
   } catch (err) {
     if (err instanceof ConfigError) {
       process.stderr.write(`\nPocketAgent configuration error\n\n${err.message}\n\n`);

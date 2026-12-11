@@ -15,6 +15,13 @@ import { parseCodeServerTarget, type CodeServerTarget } from '../code-server/tar
 import type { ExecutableLookupOptions } from '../agents/registry.js';
 import { resolveDefaultShell } from '../agents/shell.js';
 import { canonicalizePath, canonicalPathKey, isContained, pathModuleFor } from '../path-identity.js';
+import {
+  assertWindowsDataDirAclSecure,
+  defaultWindowsDataDir,
+  prepareWindowsDataDir,
+  WindowsDataDirAclError,
+  type WindowsDataDirAclOptions,
+} from './windows-acl.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Repo root, whether running from `src/` (tsx/strip-types) or `dist/`. */
@@ -144,12 +151,19 @@ const RawEnv = z.object({
   POCKETAGENT_WEB_DIST: z.string().optional(),
 
   /**
-   * App-owned data root (PA-62). Unset is `<REPO_ROOT>/data`, so an existing
-   * install is unaffected; set, it relocates the database and the planner's
-   * own scratch/skills roots together, which is what a container needs to put
-   * all mutable state on one mounted volume.
+   * App-owned data root (PA-62 / PA-271). Unset is `<REPO_ROOT>/data` on POSIX
+   * and `%LOCALAPPDATA%\PocketAgent` on Windows (`win32`, where the directory
+   * inherits a user/SYSTEM/Administrators-only ACL); set, it relocates the
+   * database and the planner's own scratch/skills roots together.
    */
   POCKETAGENT_DATA_DIR: z.string().optional(),
+  /**
+   * PA-271 (Windows only): explicit opt-out from the startup Windows ACL check
+   * that refuses to boot when `POCKETAGENT_DATA_DIR` is readable/writable by
+   * `Users`, `Authenticated Users`, or `Everyone`, or when `icacls` cannot be
+   * run to verify it. Ignored on POSIX.
+   */
+  POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL: boolish(false),
 
   /**
    * Base64 of 32 raw bytes, encrypting the API key of every custom Claude
@@ -225,6 +239,11 @@ export interface Config {
    * `basename` change away from silently moving two unrelated directories.
    */
   dataDir: string;
+  /**
+   * PA-271 (Windows only): when true, bypasses the startup Windows ACL check on
+   * `dataDir` (set via `POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL=true`).
+   */
+  allowInsecureDataDirAcl?: boolean;
   /**
    * `<dataDir>/pocketagent.db`.
    *
@@ -641,31 +660,66 @@ function resolveDataDir(
   raw: string | undefined,
   workspaceRoots: string[],
   platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  allowInsecureDataDirAcl = false,
+  aclOpts?: WindowsDataDirAclOptions,
 ): string {
   const configured = raw?.trim();
-  if (!configured) return path.join(REPO_ROOT, 'data');
+  const pathMod = pathModuleFor(platform);
+  let resolved: string;
 
-  const expanded = configured.startsWith('~')
-    ? path.join(os.homedir(), configured.slice(1))
-    : configured;
-  const resolved = realpathUncreated(expanded, platform);
+  if (!configured) {
+    if (platform === 'win32') {
+      resolved = realpathUncreated(defaultWindowsDataDir(env), 'win32');
+    } else {
+      return path.join(REPO_ROOT, 'data');
+    }
+  } else {
+    const expanded = configured.startsWith('~')
+      ? pathMod.join(os.homedir(), configured.slice(1))
+      : configured;
+    resolved = realpathUncreated(expanded, platform);
 
-  if (resolved === pathModuleFor(platform).parse(resolved).root) {
-    throw new ConfigError('POCKETAGENT_DATA_DIR refuses to use "/" as the data root.');
+    if (resolved === pathMod.parse(resolved).root) {
+      throw new ConfigError('POCKETAGENT_DATA_DIR refuses to use "/" as the data root.');
+    }
+
+    for (const root of workspaceRoots) {
+      // On `darwin` (APFS) and `win32` (NTFS), `isContained` compares
+      // case-insensitively (unified via `path-identity.ts`) so differently-cased
+      // uncreated tails cannot bypass the workspace-root containment refusal.
+      if (isContained(root, resolved, platform)) {
+        throw new ConfigError(
+          `POCKETAGENT_DATA_DIR (${resolved}) is inside the workspace root ${root}.\n\n` +
+            `The data root holds pocketagent.db — webhook signing secrets and ` +
+            `encrypted provider API keys — plus the Pocket Agent scratch and skills ` +
+            `directories. An agent working in that tree can rewrite or delete all of ` +
+            `it. Point POCKETAGENT_DATA_DIR outside every workspace root.`,
+        );
+      }
+    }
   }
 
-  for (const root of workspaceRoots) {
-    // On `darwin` (APFS) and `win32` (NTFS), `isContained` compares
-    // case-insensitively (unified via `path-identity.ts`) so differently-cased
-    // uncreated tails cannot bypass the workspace-root containment refusal.
-    if (isContained(root, resolved, platform)) {
-      throw new ConfigError(
-        `POCKETAGENT_DATA_DIR (${resolved}) is inside the workspace root ${root}.\n\n` +
-          `The data root holds pocketagent.db — webhook signing secrets and ` +
-          `encrypted provider API keys — plus the Pocket Agent scratch and skills ` +
-          `directories. An agent working in that tree can rewrite or delete all of ` +
-          `it. Point POCKETAGENT_DATA_DIR outside every workspace root.`,
-      );
+  // PA-271: On Windows, POSIX 0600/0700 modes are ignored and new files inherit
+  // the parent directory's ACL. If the data root already exists, verify its ACL
+  // right here (mirroring the workspace-root refusal above); if it does not
+  // exist yet, first-boot `ensureDataDirReady` creates, hardens, and verifies it.
+  if (platform === 'win32') {
+    const existsFn = aclOpts?.existsSync ?? fs.existsSync;
+    if (existsFn(resolved)) {
+      try {
+        assertWindowsDataDirAclSecure(resolved, {
+          ...aclOpts,
+          platform,
+          env,
+          allowInsecure: allowInsecureDataDirAcl,
+        });
+      } catch (err) {
+        if (err instanceof WindowsDataDirAclError) {
+          throw new ConfigError(err.message);
+        }
+        throw err;
+      }
     }
   }
 
@@ -675,10 +729,35 @@ function resolveDataDir(
   return resolved;
 }
 
+/**
+ * PA-271: Ensures `config.dataDir` is created and protected by a private ACL on
+ * Windows (first-boot creation + `icacls` hardening + ACL verification). Throws
+ * `ConfigError` on failure so `server.ts` exits with EX_CONFIG (78).
+ *
+ * Complete no-op on POSIX (`linux`, `darwin`).
+ */
+export function ensureDataDirReady(
+  config: Pick<Config, 'dataDir' | 'allowInsecureDataDirAcl'>,
+  opts: WindowsDataDirAclOptions = {},
+): void {
+  try {
+    prepareWindowsDataDir(config.dataDir, {
+      ...opts,
+      allowInsecure: opts.allowInsecure ?? config.allowInsecureDataDirAcl ?? false,
+    });
+  } catch (err) {
+    if (err instanceof WindowsDataDirAclError) {
+      throw new ConfigError(err.message);
+    }
+    throw err;
+  }
+}
+
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   shellLookupOpts?: ExecutableLookupOptions,
+  aclOpts?: WindowsDataDirAclOptions,
 ): Config {
   const parsed = RawEnv.safeParse(env);
   if (!parsed.success) {
@@ -720,8 +799,15 @@ export function loadConfig(
   // test the data root against these.
   const workspaceRoots = canonicalizeRoots(rootsRaw, platform);
 
-  const dataDir = resolveDataDir(e.POCKETAGENT_DATA_DIR, workspaceRoots, platform);
-  const databasePath = path.join(dataDir, 'pocketagent.db');
+  const dataDir = resolveDataDir(
+    e.POCKETAGENT_DATA_DIR,
+    workspaceRoots,
+    platform,
+    env,
+    e.POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL,
+    aclOpts,
+  );
+  const databasePath = pathModuleFor(platform).join(dataDir, 'pocketagent.db');
 
   const webDistPath = e.POCKETAGENT_WEB_DIST
     ? path.resolve(e.POCKETAGENT_WEB_DIST)
@@ -794,6 +880,7 @@ export function loadConfig(
     workspaceRoots,
     allowedOrigins,
     dataDir,
+    allowInsecureDataDirAcl: e.POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL,
     databasePath,
     maxSessions: e.MAX_SESSIONS,
     browserIdleMinutes: e.POCKETAGENT_BROWSER_IDLE_MINUTES,

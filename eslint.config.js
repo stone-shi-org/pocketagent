@@ -38,6 +38,23 @@ export default tseslint.config(
       'no-control-regex': 'off',
       eqeqeq: ['error', 'smart'],
       'no-console': ['warn', { allow: ['warn', 'error'] }],
+      // PA-271: `fs.constants.O_NOFOLLOW` is undefined on Windows, so `flags | O_NOFOLLOW`
+      // silently drops symlink protection. Always use `openNoFollow` / `openNoFollowAsync`
+      // from `apps/server/src/fs-safe.ts`.
+      'no-restricted-properties': [
+        'error',
+        {
+          property: 'O_NOFOLLOW',
+          message:
+            'Use openNoFollow / openNoFollowAsync from apps/server/src/fs-safe.ts instead of raw O_NOFOLLOW (PA-271).',
+        },
+      ],
+    },
+  },
+  {
+    files: ['apps/server/src/fs-safe.ts', '**/*.test.ts', 'apps/server/tests/**'],
+    rules: {
+      'no-restricted-properties': 'off',
     },
   },
   {

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { openNoFollow } from '../fs-safe.js';
 import {
   addDaysIso,
   DEFAULT_DAILY_NOTE_FORMAT,
@@ -102,7 +103,7 @@ function readVaultTemplateSafely(vaultRealPath: string, templateRel: string): st
     if (!isContained(vaultRealPath, realTarget)) continue;
     let fd: number;
     try {
-      fd = fs.openSync(realTarget, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      fd = openNoFollow(realTarget, fs.constants.O_RDONLY);
     } catch {
       continue;
     }

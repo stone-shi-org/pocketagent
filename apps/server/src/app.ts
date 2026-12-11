@@ -27,7 +27,7 @@ import {
   PAGE_WATCH_TOKEN_SCHEME_PREFIX,
   SERVER_PROTOCOL_RANGE,
 } from '@pocketagent/protocol';
-import type { Config } from './config/index.js';
+import { ensureDataDirReady, type Config } from './config/index.js';
 import { AuthService, bearerTokenFrom, isOriginAllowed } from './auth/index.js';
 import {
   ClientErrorStore,
@@ -437,6 +437,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // Only close a database we opened. An injected one belongs to the caller,
   // which is what lets a test restart the app against the same data.
   const ownsDb = options.db === undefined;
+  if (ownsDb && config.databasePath !== ':memory:') {
+    ensureDataDirReady(config);
+  }
   const db = options.db ?? openDatabase(config.databasePath);
 
   // From here on `.env` is no longer consulted for anything in `SETTINGS_FIELDS`

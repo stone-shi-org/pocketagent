@@ -17,6 +17,7 @@ import {
   writeSetting,
   type Db,
 } from '../db/index.js';
+import { openNoFollowAsync } from '../fs-safe.js';
 import { canonicalPathKey } from '../path-identity.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import { MAX_FILE_READ_BYTES } from './tools.js';
@@ -1005,6 +1006,8 @@ async function collectExportEntries(root: string, skillName: string): Promise<Ex
         );
       }
       const st = await fsp.lstat(path.join(root, rel));
+      // Node/libuv `lstat` reports both Windows symlinks and NTFS junctions
+      // (`IO_REPARSE_TAG_MOUNT_POINT`) as `isSymbolicLink() === true`.
       if (st.isSymbolicLink()) {
         throw new SkillRegistryError(
           `"${skillName}" contains a symbolic link (${rel}). Links are never exported; replace it with the file itself.`,
@@ -1052,7 +1055,7 @@ async function collectExportEntries(root: string, skillName: string): Promise<Ex
 async function readNoFollow(file: string): Promise<Buffer> {
   let handle: fsp.FileHandle;
   try {
-    handle = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    handle = await openNoFollowAsync(file, fs.constants.O_RDONLY);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ELOOP') {
       throw new SkillRegistryError(`${path.basename(file)} became a symbolic link during the export.`, 'invalid', 400);

@@ -29,6 +29,7 @@ import {
   DocWorkspaceNotFoundError,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
+import { openNoFollow } from '../fs-safe.js';
 import { isContained } from '../workspaces/index.js';
 import type { NotesSyncService } from './sync.js';
 
@@ -486,7 +487,7 @@ export class NotesVaultConfigService {
     const filePath = path.join(configDirReal, VAULT_CONFIG_FILE);
     let fd: number;
     try {
-      fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      fd = openNoFollow(filePath, fs.constants.O_RDONLY);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
@@ -944,9 +945,9 @@ export class NotesVaultConfigService {
       const tmpPath = path.join(configDirReal, tmpName);
       let tmpFd: number | null = null;
       try {
-        tmpFd = fs.openSync(
+        tmpFd = openNoFollow(
           tmpPath,
-          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
           0o644,
         );
         fs.writeFileSync(tmpFd, nextBytes);

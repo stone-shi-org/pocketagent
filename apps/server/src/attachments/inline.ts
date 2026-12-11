@@ -8,6 +8,7 @@ import {
   sanitizeUntrustedText,
   type PromptAttachment,
 } from '@pocketagent/protocol';
+import { openNoFollow } from '../fs-safe.js';
 import { isContained } from '../workspaces/index.js';
 import type { PlannerChatMessage, PlannerUserContentPart } from '../planner/llm-client.js';
 import { isUtf8Text } from './extract.js';
@@ -338,7 +339,7 @@ export class AttachmentInliner {
     if (!abs) return { error: 'the file is no longer in the workspace' };
     let fd: number;
     try {
-      fd = fs.openSync(abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      fd = openNoFollow(abs, fs.constants.O_RDONLY);
     } catch {
       return { error: 'the file is no longer there' };
     }
@@ -370,7 +371,7 @@ export class AttachmentInliner {
     if (cached) return cached;
     let data: string;
     try {
-      const fd = fs.openSync(abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const fd = openNoFollow(abs, fs.constants.O_RDONLY);
       try {
         const buf = Buffer.alloc(stat.size);
         fs.readSync(fd, buf, 0, stat.size, 0);

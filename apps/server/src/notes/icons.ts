@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { unzipSync } from 'fflate';
+import { openNoFollow } from '../fs-safe.js';
 import {
   BUNDLED_ICON_PREFIX_MAP,
   createIconPackPrefix,
@@ -158,7 +159,7 @@ function readContainedFileNoFollow(
   const targetPath = path.join(parentReal, path.basename(absFilePath));
   let fd: number;
   try {
-    fd = fs.openSync(targetPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    fd = openNoFollow(targetPath, fs.constants.O_RDONLY);
   } catch {
     return null;
   }
@@ -203,6 +204,8 @@ function resolveSafeVaultSubdirReadOnly(vaultRealPath: string, relDir: string): 
     } catch {
       return null;
     }
+    // Node/libuv `lstatSync` reports both Windows symlinks and NTFS junctions
+    // (`IO_REPARSE_TAG_MOUNT_POINT`) as `isSymbolicLink() === true`.
     if (st.isSymbolicLink() || !st.isDirectory()) return null;
     cur = next;
   }
@@ -1278,9 +1281,9 @@ export class NotesIconService {
       const tmpPath = path.join(iconsReal, `.${rawName}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
       let tmpFd: number | null = null;
       try {
-        tmpFd = fs.openSync(
+        tmpFd = openNoFollow(
           tmpPath,
-          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
           0o644,
         );
         fs.writeFileSync(tmpFd, sanitizedBytes);

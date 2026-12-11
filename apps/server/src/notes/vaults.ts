@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { openNoFollow } from '../fs-safe.js';
 import {
   deleteAllPinnedNotesInVault,
   deleteAllStarredNotesInVault,
@@ -361,8 +362,7 @@ export class NotesVaultService {
       let mightBeKanban = false;
       let fd: number | null = null;
       try {
-        const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-        fd = fs.openSync(absCandidate, flags);
+        fd = openNoFollow(absCandidate, fs.constants.O_RDONLY);
         const bytesRead = fs.readSync(fd, headerBuf, 0, headerBuf.length, 0);
         if (bytesRead > 0) {
           const prefix = headerBuf.subarray(0, bytesRead).toString('utf8');
@@ -2192,6 +2192,8 @@ function readVaultTemplateSafely(vaultReal: string, templateRelRaw: string): str
         symlinkOrInvalid = true;
         break;
       }
+      // Node/libuv `lstatSync` reports both Windows symlinks and NTFS junctions
+      // (`IO_REPARSE_TAG_MOUNT_POINT`) as `isSymbolicLink() === true`.
       if (stat.isSymbolicLink()) {
         symlinkOrInvalid = true;
         break;
@@ -2213,7 +2215,7 @@ function readVaultTemplateSafely(vaultReal: string, templateRelRaw: string): str
 
     let fd: number;
     try {
-      fd = fs.openSync(realFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      fd = openNoFollow(realFile, fs.constants.O_RDONLY);
     } catch {
       continue;
     }

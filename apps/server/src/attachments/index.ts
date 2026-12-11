@@ -12,6 +12,7 @@ import {
   type PromptImage,
   type UploadAttachmentResponse,
 } from '@pocketagent/protocol';
+import { openNoFollow } from '../fs-safe.js';
 import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { isContained } from '../workspaces/index.js';
 
@@ -207,6 +208,9 @@ function prepareLandingDir(target: LandingTarget): { realRoot: string; realDir: 
       }
       stat = fs.lstatSync(current);
     }
+    // Node/libuv `lstatSync` reports both Windows symlinks and NTFS junctions
+    // (`IO_REPARSE_TAG_MOUNT_POINT`) as `isSymbolicLink() === true`, so this
+    // rejects junctions as well as symlinks.
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
       throw new AttachmentError(
         `Refusing to save an attachment: ${path.relative(realRoot, current)} is not a plain directory.`,
@@ -226,9 +230,9 @@ function writeGitignoreOnce(realRoot: string, dir: string): void {
   const file = path.join(realRoot, dir, '.gitignore');
   let fd: number;
   try {
-    fd = fs.openSync(
+    fd = openNoFollow(
       file,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
       0o644,
     );
   } catch (err) {
@@ -266,9 +270,9 @@ export function openExclusiveAttachment(
   for (let attempt = 0; attempt < MAX_NAME_ATTEMPTS; attempt++) {
     const absPath = path.join(realDir, nameFor());
     try {
-      const fd = fs.openSync(
+      const fd = openNoFollow(
         absPath,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
         0o644,
       );
       return { fd, absPath, relPath: path.relative(realRoot, absPath).split(path.sep).join('/') };
@@ -311,9 +315,9 @@ export function landAttachment(
 
 function writeExclusive(source: LandingSource, dest: string): void {
   if (source.kind === 'buffer') {
-    const fd = fs.openSync(
+    const fd = openNoFollow(
       dest,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
       0o644,
     );
     try {

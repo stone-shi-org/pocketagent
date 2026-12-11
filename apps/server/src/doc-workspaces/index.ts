@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { openNoFollow } from '../fs-safe.js';
 import type Database from 'better-sqlite3';
 import { zipSync } from 'fflate';
 import {
@@ -657,7 +658,7 @@ export function normalizeWorkspaceRelPath(raw: string): string {
 }
 
 function computeFileSha256(absPath: string): string {
-  const fd = fs.openSync(absPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const fd = openNoFollow(absPath, fs.constants.O_RDONLY);
   try {
     const hash = crypto.createHash('sha256');
     const buf = Buffer.allocUnsafe(64 * 1024);
@@ -1459,6 +1460,7 @@ export class DocWorkspaceService {
         } catch {
           continue;
         }
+        // Node/libuv `lstatSync` reports Windows NTFS junctions as symbolic links too.
         if (lstat.isSymbolicLink()) continue;
         const relPath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
         if (isGitIgnored(relPath, lstat.isDirectory())) continue;
@@ -3733,7 +3735,7 @@ export class DocWorkspaceService {
     const briefPath = path.join(realRoot, WORKSPACE_BRIEF_FILENAME);
     let fd: number;
     try {
-      fd = fs.openSync(briefPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      fd = openNoFollow(briefPath, fs.constants.O_RDONLY);
     } catch {
       return null;
     }
@@ -4702,7 +4704,7 @@ export class DocWorkspaceService {
     }
 
     if (kind === 'text') {
-      const fd = fs.openSync(absPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const fd = openNoFollow(absPath, fs.constants.O_RDONLY);
       let text = '';
       let truncated = false;
       try {
@@ -5157,7 +5159,7 @@ export class DocWorkspaceService {
     }
 
     const row = await this.ensureFileFresh(workspaceId, relPath);
-    const fd = fs.openSync(absPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const fd = openNoFollow(absPath, fs.constants.O_RDONLY);
     let buf: Buffer;
     try {
       buf = Buffer.allocUnsafe(stat.size);
@@ -5327,7 +5329,7 @@ export class DocWorkspaceService {
         }
       }
 
-      const fd = fs.openSync(absPath, fs.constants.O_WRONLY | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW);
+      const fd = openNoFollow(absPath, fs.constants.O_WRONLY | fs.constants.O_TRUNC);
       try {
         let offset = 0;
         while (offset < bytes.length) {
