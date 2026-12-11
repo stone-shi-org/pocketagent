@@ -721,7 +721,7 @@ export function PlannerPage({ onApiError, onBack, onOpenAgent }: Props): JSX.Ele
           <div className="planner-section">
             <h3>URL fetch</h3>
             <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-              Powers the <code>url_fetch</code> tool, via a Firecrawl-style <code>v1/scrape</code> endpoint.
+              Powers the <code>url_fetch</code> tool, via a Firecrawl-style <code>v2/scrape</code> endpoint (with <code>v1/scrape</code> fallback).
               Deliberately a separate provider from web search above — a search index and a
               page-fetch/scrape service are different products. A key is optional: some deployments (e.g.
               a self-hosted Firecrawl instance) need none.

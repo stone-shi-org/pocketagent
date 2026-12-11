@@ -125,6 +125,7 @@ import {
   PLANNER_TOOLS,
   UPDATE_EPIC_LEDGER_TOOL_NAME,
   postJsonToIntegration,
+  scrapeUrlWithFirecrawl,
 } from '../planner/tools.js';
 import { SkillRegistryError, type SkillSummary } from '../planner/skills.js';
 import { auditConfigChange } from './shared.js';
@@ -1652,12 +1653,11 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       };
       return noStore(reply).send(response);
     }
-    const url = `${settings.urlFetchBaseUrl.replace(/\/+$/, '')}/v1/scrape`;
-    const result = await postJsonToIntegration(
+    const result = await scrapeUrlWithFirecrawl(
       app.pocket.plannerLlmFetch ?? fetch,
-      url,
+      settings.urlFetchBaseUrl,
       resolvePlannerUrlFetchApiKey(db),
-      { url: 'https://example.com' },
+      'https://example.com',
     );
     const response: TestPlannerUrlFetchResponse = result.ok
       ? { ok: true, message: 'Received a response from the fetch endpoint.', latencyMs: Date.now() - startedAt }

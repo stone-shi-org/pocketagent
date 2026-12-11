@@ -353,7 +353,13 @@ describe('planner routes over HTTP', () => {
     if (href.startsWith('https://url-fetch-down.example.com/')) {
       throw new Error('simulated network failure: url-fetch-down.example.com is unreachable');
     }
-    if (href.includes('/v1/scrape')) {
+    if (href.startsWith('https://firecrawl-v1.example.com/') && href.includes('/v2/scrape')) {
+      return new Response(JSON.stringify({ success: false, code: 'NOT_FOUND' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (href.includes('/v2/scrape') || href.includes('/v1/scrape')) {
       return new Response(JSON.stringify({ markdown: '# Example' }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -1031,6 +1037,18 @@ describe('planner routes over HTTP', () => {
     await patch('/api/planner/settings', {
       urlFetchEnabled: true,
       urlFetchBaseUrl: 'https://firecrawl.example.com',
+    });
+    const res = await post('/api/planner/settings/url-fetch/test');
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.ok).toBe(true);
+    expect(typeof body.latencyMs).toBe('number');
+  });
+
+  it('POST .../url-fetch/test falls back to /v1/scrape when /v2/scrape returns 404', async () => {
+    await patch('/api/planner/settings', {
+      urlFetchEnabled: true,
+      urlFetchBaseUrl: 'https://firecrawl-v1.example.com',
     });
     const res = await post('/api/planner/settings/url-fetch/test');
     expect(res.statusCode).toBe(200);

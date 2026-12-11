@@ -1033,7 +1033,9 @@ async function resolveCreatablePath(deps: PlannerToolDeps, requested: string): P
     a caller (a tool's own `execute`, or `routes/planner.ts`'s "Test
     search"/"Test fetch" buttons) can share the exact same success/failure
     shape rather than each declaring its own. */
-export type JsonIntegrationResult = { ok: true; json: unknown } | { ok: false; message: string };
+export type JsonIntegrationResult =
+  | { ok: true; json: unknown }
+  | { ok: false; message: string; status?: number };
 
 /**
  * PA-31: one POST-JSON round trip to a third-party integration
@@ -1074,7 +1076,7 @@ export async function postJsonToIntegration(
     });
     const text = await res.text();
     if (!res.ok) {
-      return { ok: false, message: `HTTP ${res.status}: ${truncate(text, 500)}` };
+      return { ok: false, status: res.status, message: `HTTP ${res.status}: ${truncate(text, 500)}` };
     }
     try {
       return { ok: true, json: JSON.parse(text) };
@@ -1092,6 +1094,29 @@ export async function postJsonToIntegration(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * POST `{ url }` to a Firecrawl-compatible scrape endpoint: `/v2/scrape`
+ * first (Firecrawl v2 removed `/v1/*`), falling back to `/v1/scrape` only
+ * when the server answers 404 so older self-hosted v1 instances keep working.
+ */
+export async function scrapeUrlWithFirecrawl(
+  fetchImpl: typeof fetch,
+  baseUrl: string,
+  apiKey: string | null,
+  targetUrl: string,
+): Promise<JsonIntegrationResult> {
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
+  const v2Result = await postJsonToIntegration(fetchImpl, `${trimmedBase}/v2/scrape`, apiKey, {
+    url: targetUrl,
+  });
+  if (v2Result.ok || v2Result.status !== 404) {
+    return v2Result;
+  }
+  return postJsonToIntegration(fetchImpl, `${trimmedBase}/v1/scrape`, apiKey, {
+    url: targetUrl,
+  });
 }
 
 export function normalizeSheetEditsArgument(args: Record<string, unknown>): SheetCellEditInput[] | null {
@@ -3086,10 +3111,12 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
         return `Refusing to fetch a ${parsedUrl.protocol} URL.`;
       }
-      const url = `${deps.urlFetch.baseUrl.replace(/\/+$/, '')}/v1/scrape`;
-      const result = await postJsonToIntegration(deps.fetchImpl ?? fetch, url, deps.urlFetch.apiKey, {
-        url: target,
-      });
+      const result = await scrapeUrlWithFirecrawl(
+        deps.fetchImpl ?? fetch,
+        deps.urlFetch.baseUrl,
+        deps.urlFetch.apiKey,
+        target,
+      );
       if (!result.ok) return `URL fetch failed: ${result.message}`;
       return truncate(JSON.stringify(result.json), MAX_TOOL_RESULT_CHARS);
     },

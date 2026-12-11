@@ -1191,7 +1191,7 @@ describe('url_fetch', () => {
     expect(result).toMatch(/Refusing to fetch/);
   });
 
-  it('POSTs to <baseUrl>/v1/scrape with no Authorization header when no key is configured', async () => {
+  it('POSTs to <baseUrl>/v2/scrape with no Authorization header when no key is configured', async () => {
     t = await createTestApp();
     let requestUrl = '';
     let requestInit: RequestInit | undefined;
@@ -1210,10 +1210,59 @@ describe('url_fetch', () => {
       { url: 'https://example.com/page' },
     );
 
-    expect(requestUrl).toBe('https://firecrawl.example/v1/scrape');
+    expect(requestUrl).toBe('https://firecrawl.example/v2/scrape');
     expect((requestInit?.headers as Record<string, string>).authorization).toBeUndefined();
     expect(JSON.parse(String(requestInit?.body))).toEqual({ url: 'https://example.com/page' });
     expect(result).toBe(JSON.stringify({ markdown: '# Example' }));
+  });
+
+  it('falls back to <baseUrl>/v1/scrape when /v2/scrape returns 404', async () => {
+    t = await createTestApp();
+    const seenUrls: string[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      const href = String(url);
+      seenUrls.push(href);
+      if (href.endsWith('/v2/scrape')) {
+        return new Response(JSON.stringify({ error: 'NOT_FOUND' }), { status: 404 });
+      }
+      return new Response(JSON.stringify({ markdown: '# V1 Fallback' }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const tool = findPlannerTool('url_fetch')!;
+    const result = await tool.execute(
+      depsFor(t, undefined, {
+        urlFetch: { enabled: true, baseUrl: 'https://firecrawl-v1.example', apiKey: 'fc-key' },
+        fetchImpl,
+      }),
+      { url: 'https://example.com/page' },
+    );
+
+    expect(seenUrls).toEqual([
+      'https://firecrawl-v1.example/v2/scrape',
+      'https://firecrawl-v1.example/v1/scrape',
+    ]);
+    expect(result).toBe(JSON.stringify({ markdown: '# V1 Fallback' }));
+  });
+
+  it('does not fall back to /v1/scrape on non-404 errors from /v2/scrape', async () => {
+    t = await createTestApp();
+    const seenUrls: string[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      seenUrls.push(String(url));
+      return new Response('upstream error', { status: 502 });
+    }) as unknown as typeof fetch;
+
+    const tool = findPlannerTool('url_fetch')!;
+    const result = await tool.execute(
+      depsFor(t, undefined, {
+        urlFetch: { enabled: true, baseUrl: 'https://firecrawl.example', apiKey: null },
+        fetchImpl,
+      }),
+      { url: 'https://example.com/page' },
+    );
+
+    expect(seenUrls).toEqual(['https://firecrawl.example/v2/scrape']);
+    expect(result).toMatch(/URL fetch failed: HTTP 502/);
   });
 
   it('reports a timeout as a tool result rather than hanging the turn', async () => {
