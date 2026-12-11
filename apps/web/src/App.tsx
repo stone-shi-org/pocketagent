@@ -297,6 +297,9 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     }
   }, [hosts, phoneSummary.hubData, phoneSummary.standaloneData, nav, phoneHubMode, navigate]);
 
+  const handleGoList = useCallback(() => navigate({ name: 'list' }), [navigate]);
+  const handleBreakoutComposeNoop = useCallback(() => undefined, []);
+
   const phoneCiDock = useCiDockSummary(phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items);
   const phoneLiveStatus = phoneLiveEnabled
     ? {
@@ -349,9 +352,6 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   if (selection.mode === 'unknown') {
     return <UnknownHost hostId={selection.hostId} onAllHosts={() => nav.goToHost(null)} />;
   }
-
-  const handleGoList = useCallback(() => navigate({ name: 'list' }), [navigate]);
-  const handleBreakoutComposeNoop = useCallback(() => undefined, []);
 
   // PA-255 / PA-263: Notes breakout window (`#/breakout/notes/<vaultId>[/<notePath>]`
   // or `#/h/<hostId>/breakout/notes/...`). Bypasses `DesktopShell`, the host
