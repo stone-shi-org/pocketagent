@@ -16,12 +16,9 @@ import {
   FLOATING_SIDEBAR_FALLBACK_HEIGHT,
   FLOATING_SIDEBAR_IDLE_MS,
   FLOATING_SIDEBAR_MARGIN,
-  FLOATING_SIDEBAR_MINIMIZED_HEIGHT,
   FLOATING_SIDEBAR_WIDTH,
-  getFloatingSidebarMinimizedPref,
   loadFloatingSidebarPos,
   saveFloatingSidebarPos,
-  setFloatingSidebarMinimizedPref,
   type FloatingSidebarPos,
 } from '../agent/floating-sidebar-pref.js';
 import { DRAG_CLICK_THRESHOLD, moveFromDrag } from '../notes/floating-panel.js';
@@ -51,8 +48,8 @@ interface Props {
   onHubTemplates: () => void;
   onHubNotesSearch: () => void;
   onOpenHost: (hostId: string) => void;
-  /** Optional initial minimized state (used by tests; otherwise reads localStorage). */
-  initialMinimized?: boolean;
+  /** Minimizes/docks the floating panel into the HostRail (Hub) or TabBar (standalone). */
+  onMinimize: () => void;
   /** Optional idle fade override for testing/SSR snapshots. */
   initialIdle?: boolean;
   /** PA-252: standalone desktop LIVE pill fallback while the left sidebar is collapsed. */
@@ -116,7 +113,7 @@ export function FloatingSidebarPanel({
   onHubTemplates,
   onHubNotesSearch,
   onOpenHost,
-  initialMinimized,
+  onMinimize,
   initialIdle = false,
   liveDock = null,
 }: Props): JSX.Element {
@@ -127,9 +124,6 @@ export function FloatingSidebarPanel({
   const isDraggingRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isIdle, setIsIdle] = useState(initialIdle);
-  const [minimized, setMinimizedState] = useState<boolean>(
-    () => initialMinimized ?? getFloatingSidebarMinimizedPref(),
-  );
 
   const clearIdleTimer = useCallback(() => {
     if (idleTimerRef.current !== null) {
@@ -164,11 +158,6 @@ export function FloatingSidebarPanel({
     return clearIdleTimer;
   }, [initialIdle, scheduleIdleFade, clearIdleTimer]);
 
-  const setMinimized = useCallback((next: boolean) => {
-    setMinimizedState(next);
-    setFloatingSidebarMinimizedPref(next);
-  }, []);
-
   const railWidth = showRail ? 56 : 0;
   const measureSize = useCallback(() => {
     const rect = panelRef.current?.getBoundingClientRect();
@@ -177,11 +166,9 @@ export function FloatingSidebarPanel({
       height:
         rect && rect.height > 0
           ? Math.round(rect.height)
-          : minimized
-            ? FLOATING_SIDEBAR_MINIMIZED_HEIGHT
-            : FLOATING_SIDEBAR_FALLBACK_HEIGHT,
+          : FLOATING_SIDEBAR_FALLBACK_HEIGHT,
     };
-  }, [minimized]);
+  }, []);
 
   const currentBounds = useCallback(
     () => ({
@@ -216,7 +203,7 @@ export function FloatingSidebarPanel({
 
   useEffect(() => {
     reclamp();
-  }, [reclamp, route.name, hubView, minimized]);
+  }, [reclamp, route.name, hubView]);
 
   useEffect(() => {
     window.addEventListener('resize', reclamp);
@@ -440,7 +427,7 @@ export function FloatingSidebarPanel({
   return (
     <aside
       ref={panelRef}
-      className={`floating-sidebar-panel${isDragging ? ' is-dragging' : ''}${minimized ? ' is-minimized' : ''}${isIdle ? ' is-idle' : ''}`}
+      className={`floating-sidebar-panel${isDragging ? ' is-dragging' : ''}${isIdle ? ' is-idle' : ''}`}
       style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
       aria-label="Compact workspace panel"
       onPointerEnter={() => {
@@ -469,11 +456,11 @@ export function FloatingSidebarPanel({
           <button
             type="button"
             className="floating-sidebar-header-btn"
-            onClick={() => setMinimized(!minimized)}
-            aria-label={minimized ? 'Restore from mini' : 'Minimize panel'}
-            title={minimized ? 'Restore from mini' : 'Minimize panel'}
+            onClick={onMinimize}
+            aria-label="Minimize panel"
+            title="Minimize panel"
           >
-            <Icon name={minimized ? 'chevron-down' : 'minus'} size={14} />
+            <Icon name="minus" size={14} />
           </button>
           <button
             type="button"
@@ -487,7 +474,7 @@ export function FloatingSidebarPanel({
         </div>
       </div>
 
-      {!minimized && (hubView ? (
+      {hubView ? (
         <div className="floating-sidebar-body">
           <div className="floating-sidebar-section">
             <div className="floating-sidebar-section-label">Hub</div>
@@ -664,7 +651,7 @@ export function FloatingSidebarPanel({
             </div>
           )}
         </div>
-      ))}
+      )}
     </aside>
   );
 }

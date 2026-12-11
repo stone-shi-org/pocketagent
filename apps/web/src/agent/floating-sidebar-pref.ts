@@ -13,7 +13,6 @@ export interface FloatingSidebarPos {
 
 export const FLOATING_SIDEBAR_WIDTH = 248;
 export const FLOATING_SIDEBAR_FALLBACK_HEIGHT = 280;
-export const FLOATING_SIDEBAR_MINIMIZED_HEIGHT = 40;
 export const FLOATING_SIDEBAR_MARGIN = 12;
 export const FLOATING_SIDEBAR_IDLE_MS = 10_000;
 export const FLOATING_SIDEBAR_STORAGE_KEY = 'pocketagent:floating-sidebar.pos.v1';

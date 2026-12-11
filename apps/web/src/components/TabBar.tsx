@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ChatDotState } from '@pocketagent/protocol';
 import { ChatStatusDot } from './ChatStatusDot.js';
 import { Icon } from './Icon.js';
@@ -67,6 +67,8 @@ interface Props {
   onRevealInTree?: (id: string) => void;
   /** Optional predicate deciding whether "Reveal in file tree" is shown for a tab. */
   canRevealTab?: (id: string) => boolean;
+  /** Optional leading chrome rendered before the tab-list dropdown (e.g. standalone minimized sidebar dock). */
+  leadingSlot?: ReactNode;
 }
 
 /** Where a tab's right-click menu opens, and which tab it's for. */
@@ -109,6 +111,7 @@ export function TabBar({
   onCloseToRight,
   onRevealInTree,
   canRevealTab,
+  leadingSlot,
 }: Props): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null);
   const listTriggerRef = useRef<HTMLButtonElement>(null);
@@ -283,6 +286,8 @@ export function TabBar({
         aria-label={ariaLabel}
         data-testid={testId}
       >
+        {leadingSlot && <div className="tab-bar-leading">{leadingSlot}</div>}
+
         {/* Chrome's own "search tabs" chevron: a fixed-width dropdown ahead of
             the (shrinking) tab strip, listing every open tab regardless of
             whether it currently has room to show its own label. */}

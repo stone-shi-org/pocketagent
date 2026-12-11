@@ -65,8 +65,13 @@ import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
 import { VaultIcon } from '../components/VaultIcon.js';
 import { FloatingSidebarPanel } from '../components/FloatingSidebarPanel.js';
+import { SidebarDockButton } from '../components/SidebarDock.js';
 import { AgentLivePill } from '../components/AgentLiveDock.js';
 import { AgentStatusMiniPanel } from '../components/AgentStatusMiniPanel.js';
+import {
+  getFloatingSidebarMinimizedPref,
+  setFloatingSidebarMinimizedPref,
+} from '../agent/floating-sidebar-pref.js';
 import {
   loadAgentStatusPanelOpenPref,
   saveAgentStatusPanelOpenPref,
@@ -1256,6 +1261,9 @@ export function DesktopShell({
   const [layoutMode, setLayoutMode] = useLayoutMode();
   const [sidebarWidth, setSidebarWidth] = useState<number>(getSidebarWidthPref);
   const [sidebarCollapsedPref, setSidebarCollapsedPrefState] = useState<boolean>(getSidebarCollapsedPref);
+  const [floatingSidebarMinimized, setFloatingSidebarMinimizedState] = useState<boolean>(
+    getFloatingSidebarMinimizedPref,
+  );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [snapCollapsePreview, setSnapCollapsePreview] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
@@ -1265,6 +1273,11 @@ export function DesktopShell({
     setSidebarCollapsedPrefState(collapsedNext);
     setSidebarCollapsedPref(collapsedNext);
     if (collapsedNext) setMenuOpen(false);
+  }, []);
+
+  const setFloatingSidebarMinimized = useCallback((minimizedNext: boolean) => {
+    setFloatingSidebarMinimizedState(minimizedNext);
+    setFloatingSidebarMinimizedPref(minimizedNext);
   }, []);
 
   // Widening back past the dock threshold clears any temporary narrow overlay drawer
@@ -1282,7 +1295,35 @@ export function DesktopShell({
   const isDockedSidebar = canDockSidebar && !sidebarCollapsedPref;
   const isDrawerSidebar = !canDockSidebar && drawerOpen;
   const showSidebar = isDockedSidebar || isDrawerSidebar;
-  const showFloatingPanel = !showSidebar;
+  const showSidebarDock = !showSidebar && floatingSidebarMinimized;
+  const showFloatingPanel = !showSidebar && !floatingSidebarMinimized;
+
+  const sidebarRunningCount = useMemo(() => {
+    if (hubView) return 0;
+    let count = 0;
+    for (const host of visible) {
+      const hostId = host.endpoint.id;
+      const state = fleet.stateFor(hostId);
+      const planner = fleet.plannerFor(hostId);
+      for (const chat of planner.chats) {
+        if (plannerChatDotState(chat)) count++;
+      }
+      const seen = new Set<string>();
+      for (const project of state.projects ?? []) {
+        for (const chat of allChats([project])) {
+          if (!chat.live || !chat.sessionId || seen.has(chat.sessionId)) continue;
+          seen.add(chat.sessionId);
+          count++;
+        }
+      }
+      for (const shell of state.shells ?? []) {
+        if (!shell.live || !shell.sessionId || seen.has(shell.sessionId)) continue;
+        seen.add(shell.sessionId);
+        count++;
+      }
+    }
+    return count;
+  }, [hubView, visible, fleet]);
 
   useEffect(() => {
     if (!isDrawerSidebar) return;
@@ -1424,6 +1465,14 @@ export function DesktopShell({
                   totals: agentSummary.totals,
                   ciDock,
                   onRestore: () => setStatusPanelOpen(true),
+                }
+              : null
+          }
+          sidebarDock={
+            showSidebarDock
+              ? {
+                  runningCount: sidebarRunningCount,
+                  onRestore: () => setFloatingSidebarMinimized(false),
                 }
               : null
           }
@@ -1874,6 +1923,7 @@ export function DesktopShell({
           onHubTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
           onHubNotesSearch={() => openHubNotesSearch()}
           onOpenHost={(hostId) => nav.goToHost(hostId)}
+          onMinimize={() => setFloatingSidebarMinimized(true)}
           liveDock={
             !showRail && !statusPanelOpen
               ? {
@@ -1887,25 +1937,51 @@ export function DesktopShell({
       )}
 
       <main className="workspace">
-        {tabsAvailable && openTabs.length > 0 && (
-          <TabBar
-            tabs={tabsForBar}
-            activeId={activeTabId}
-            onSelect={(id) => {
-              const tab = openTabs.find((t) => t.id === id);
-              // Selecting a tab on another host switches the selected host
-              // with it — that is what makes "a live session on host A keeps
-              // streaming while you browse host B" reachable in both
-              // directions rather than a one-way trip.
-              if (tab) navOn(tab.hostId, tab.route);
-            }}
-            onClose={closeTab}
-            onReorder={reorderTabs}
-            onTogglePin={togglePinTab}
-            onCloseAll={closeAllTabs}
-            onCloseOthers={closeOtherTabs}
-          />
-        )}
+        {(() => {
+          const standaloneDockControls =
+            !showRail && showSidebarDock ? (
+              <>
+                <SidebarDockButton
+                  runningCount={sidebarRunningCount}
+                  onRestore={() => setFloatingSidebarMinimized(false)}
+                />
+                {!statusPanelOpen && (
+                  <AgentLivePill
+                    totals={agentSummary.totals}
+                    ciDock={ciDock}
+                    variant="sidebar"
+                    onClick={() => setStatusPanelOpen(true)}
+                  />
+                )}
+              </>
+            ) : null;
+          if (tabsAvailable && openTabs.length > 0) {
+            return (
+              <TabBar
+                tabs={tabsForBar}
+                activeId={activeTabId}
+                leadingSlot={standaloneDockControls}
+                onSelect={(id) => {
+                  const tab = openTabs.find((t) => t.id === id);
+                  // Selecting a tab on another host switches the selected host
+                  // with it — that is what makes "a live session on host A keeps
+                  // streaming while you browse host B" reachable in both
+                  // directions rather than a one-way trip.
+                  if (tab) navOn(tab.hostId, tab.route);
+                }}
+                onClose={closeTab}
+                onReorder={reorderTabs}
+                onTogglePin={togglePinTab}
+                onCloseAll={closeAllTabs}
+                onCloseOthers={closeOtherTabs}
+              />
+            );
+          }
+          if (standaloneDockControls) {
+            return <div className="standalone-dock-bar">{standaloneDockControls}</div>;
+          }
+          return null;
+        })()}
 
         {tabsAvailable && openTabs.length > 0 && (
           <div className={`tab-panels${activeTabId === null ? ' collapsed' : ''}`}>

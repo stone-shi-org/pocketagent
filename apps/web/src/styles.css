@@ -26301,10 +26301,6 @@ html.embed-mode .pinned-notes-body {
   border-color: var(--accent);
 }
 
-.floating-sidebar-panel.is-minimized {
-  width: 224px;
-}
-
 .floating-sidebar-header {
   display: flex;
   align-items: center;
@@ -26315,10 +26311,6 @@ html.embed-mode .pinned-notes-body {
   cursor: grab;
   user-select: none;
   touch-action: none;
-}
-
-.floating-sidebar-panel.is-minimized .floating-sidebar-header {
-  border-bottom: none;
 }
 
 .floating-sidebar-panel.is-dragging .floating-sidebar-header {
@@ -27081,6 +27073,85 @@ html.embed-mode .pinned-notes-body {
 .host-tile.agent-live-tile.is-empty:hover {
   background: var(--bg-elev);
   border-color: var(--border);
+}
+
+/* Docked minimized left sidebar tile in Hub HostRail (sits beside LIVE tile) */
+.host-tile.sidebar-dock-tile {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+
+.host-tile.sidebar-dock-tile:hover {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+
+.host-tile.sidebar-dock-tile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Standalone top-left dock controls inside TabBar or no-tabs fallback bar */
+.tab-bar-leading {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+}
+
+.standalone-dock-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 6px 8px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+}
+
+.sidebar-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  flex: none;
+  box-shadow: var(--shadow-sm);
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.sidebar-dock-btn:hover {
+  background: var(--bg-elev);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sidebar-dock-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sidebar-dock-btn-count {
+  font-size: 10px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  min-width: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  text-align: center;
 }
 
 .agent-live-grid {

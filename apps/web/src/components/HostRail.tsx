@@ -1,6 +1,7 @@
 import type { AgentStatusCounts } from '@pocketagent/protocol';
 import type { CiDockSummary } from '../agent/ci-dock.js';
 import { AgentLiveDockTile } from './AgentLiveDock.js';
+import { SidebarDockTile, type SidebarDockProps } from './SidebarDock.js';
 import { Icon } from './Icon.js';
 import {
   hostDotClass,
@@ -37,6 +38,7 @@ export function HostRail({
   canManage,
   hub = null,
   liveDock = null,
+  sidebarDock = null,
 }: {
   hosts: readonly HostRecord[];
   /** Null in the aggregated "all hosts" view — and while the Hub is selected. */
@@ -56,6 +58,12 @@ export function HostRail({
    * status panel is minimised/docked. Clicking restores the floating panel.
    */
   liveDock?: { totals: AgentStatusCounts | null; ciDock?: CiDockSummary | null; onRestore: () => void } | null;
+  /**
+   * Docked tile for the minimized floating left sidebar panel, placed beside
+   * the LIVE dock tile above the host divider. Clicking restores the floating
+   * compact panel.
+   */
+  sidebarDock?: SidebarDockProps | null;
   onSelectAll: () => void;
   onSelect: (hostId: string) => void;
   onAdd: () => void;
@@ -84,7 +92,13 @@ export function HostRail({
           onRestore={liveDock.onRestore}
         />
       )}
-      {(hub || liveDock) && hosts.length > 0 && (
+      {sidebarDock && (
+        <SidebarDockTile
+          runningCount={sidebarDock.runningCount}
+          onRestore={sidebarDock.onRestore}
+        />
+      )}
+      {(hub || liveDock || sidebarDock) && hosts.length > 0 && (
         <span className="host-rail-divider" aria-hidden="true" />
       )}
       {/* Nothing to aggregate without a host; the Hub tile is the whole rail then. */}
