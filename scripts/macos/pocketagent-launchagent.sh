@@ -76,7 +76,10 @@ find_node() {
 env_value() {
   local key=$1 file="$REPO/.env"
   [[ -f "$file" ]] || return 0
-  grep -E "^[[:space:]]*${key}=" "$file" | tail -n 1 | sed -E "s/^[[:space:]]*${key}=//; s/^['\"]//; s/['\"][[:space:]]*\$//"
+  # `|| true`: a key that is absent is not an error. Under `set -e -o pipefail`
+  # grep's exit 1 would otherwise abort the caller's `x=$(env_value KEY)` with
+  # no message at all (which is how `install` once exited silently).
+  { grep -E "^[[:space:]]*${key}=" "$file" || true; } | tail -n 1 | sed -E "s/^[[:space:]]*${key}=//; s/^['\"]//; s/['\"][[:space:]]*\$//"
 }
 
 render() {
@@ -249,4 +252,4 @@ main() {
   esac
 }
 
-main "$@"
+[[ "${PA_LAUNCHAGENT_SOURCE_ONLY:-}" == 1 ]] || main "$@"

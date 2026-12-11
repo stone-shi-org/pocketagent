@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -71,5 +73,22 @@ describe('macOS LaunchAgent plist', () => {
   it('refuses to install anywhere but macOS', () => {
     if (process.platform === 'darwin') return;
     expect(() => execFileSync('bash', [SCRIPT, 'install'], { encoding: 'utf8', stdio: 'pipe' })).toThrow(/for macOS/);
+  });
+
+  // Regression: install exited silently when .env had no HOST line, because
+  // grep's exit 1 under `set -e -o pipefail` aborted `host=$(env_value HOST)`.
+  it('reads .env keys without aborting when a key is absent', () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-launchagent-'));
+    try {
+      fs.writeFileSync(path.join(repo, '.env'), 'POCKETAGENT_AUTH_TOKEN="abc"\n');
+      const out = execFileSync(
+        'bash',
+        ['-c', `source "$1"; host=$(env_value HOST); token=$(env_value POCKETAGENT_AUTH_TOKEN); echo "ok host=[$host] token=[$token]"`, 'x', SCRIPT],
+        { encoding: 'utf8', env: { ...process.env, PA_REPO: repo, PA_LAUNCHAGENT_SOURCE_ONLY: '1' } },
+      );
+      expect(out.trim()).toBe('ok host=[] token=[abc]');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
   });
 });
