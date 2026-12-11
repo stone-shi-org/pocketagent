@@ -699,6 +699,10 @@ export function NotesVaultPage({
   const hasMountedNoteEffectRef = useRef(false);
   const onSelectNoteRef = useRef(onSelectNote);
   onSelectNoteRef.current = onSelectNote;
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  const onApiErrorRef = useRef(onApiError);
+  onApiErrorRef.current = onApiError;
   const notePathRef = useRef<string | undefined>(notePath);
   notePathRef.current = notePath;
   const noteTabsStateRef = useRef<NoteTabsState>(noteTabsState);
@@ -874,9 +878,9 @@ export function NotesVaultPage({
       setTreeError(null);
       return treeRes.entries;
     } catch (err) {
-      onApiError(err);
+      onApiErrorRef.current(err);
       if (err instanceof ApiError && err.status === 404) {
-        onBack();
+        onBackRef.current();
         return null;
       }
       setTreeError(err instanceof ApiError ? err.message : 'Could not load vault.');
@@ -884,7 +888,7 @@ export function NotesVaultPage({
     } finally {
       setLoadingTree(false);
     }
-  }, [api, vaultId, onApiError, onBack]);
+  }, [api, vaultId]);
 
   useEffect(() => {
     void api

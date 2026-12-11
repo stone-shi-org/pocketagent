@@ -14444,8 +14444,12 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .notes-vault-page {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg);
 }
 
@@ -14522,6 +14526,8 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   position: relative;
   display: flex;
   flex: 1;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
@@ -14746,10 +14752,13 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   justify-content: space-between;
   gap: 10px;
   padding: 3px 12px;
+  min-width: 0;
+  max-width: 100%;
   min-height: 30px;
   border-top: 1px solid var(--border);
   background: color-mix(in srgb, var(--bg-elev) 58%, var(--bg));
   flex: none;
+  overflow: hidden;
   font-size: 12px;
 }
 
@@ -15552,10 +15561,13 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 
 .notes-reader-scroll {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow-x: auto;
   overflow-y: auto;
   padding: 20px 28px 48px;
   width: 100%;
+  max-width: 100%;
   box-sizing: border-box;
 }
 
@@ -15866,9 +15878,12 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 
 .notes-editor-wrap {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .notes-plain-editor {
@@ -18079,10 +18094,13 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 
 .cm-notes-editor {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
   position: relative;
+  overflow: hidden;
   background: var(--bg);
   color: var(--text);
 }
@@ -18121,13 +18139,18 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 
 .cm-notes-host {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .cm-notes-editor .cm-editor {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
   height: 100%;
   background: var(--bg);
@@ -27427,11 +27450,16 @@ html.embed-mode .pinned-notes-body {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .notes-vault-page--breakout {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
   height: 100dvh;
+  overflow: hidden;
 }
 
 .notes-vault-page--breakout-desktop {
@@ -27502,6 +27530,9 @@ html.embed-mode .pinned-notes-body {
 .notes-topbar--breakout {
   padding: 6px 8px;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .notes-topbar--breakout .notes-topbar-title {

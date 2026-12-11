@@ -323,6 +323,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   const expandTimerRef = useRef<{ dir: string; timer: ReturnType<typeof setTimeout> } | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const prevShowFilterRef = useRef(showFilter);
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
 
   const clearExpandTimer = (): void => {
@@ -379,10 +380,12 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   };
 
   useEffect(() => {
+    const wasShown = prevShowFilterRef.current;
+    prevShowFilterRef.current = showFilter;
     if (embedded && !showFilter && filter) {
       setFilter('');
     }
-    if (embedded && showFilter) {
+    if (embedded && showFilter && !wasShown) {
       filterInputRef.current?.focus();
     }
   }, [embedded, showFilter, filter]);

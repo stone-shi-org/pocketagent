@@ -350,6 +350,9 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     return <UnknownHost hostId={selection.hostId} onAllHosts={() => nav.goToHost(null)} />;
   }
 
+  const handleGoList = useCallback(() => navigate({ name: 'list' }), [navigate]);
+  const handleBreakoutComposeNoop = useCallback(() => undefined, []);
+
   // PA-255 / PA-263: Notes breakout window (`#/breakout/notes/<vaultId>[/<notePath>]`
   // or `#/h/<hostId>/breakout/notes/...`). Bypasses `DesktopShell`, the host
   // rail, Pocket Agents, Shell, Projects, and session/chat tab strip on both
@@ -391,10 +394,10 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
                     : { name: 'notes-vault', vaultId: route.vaultId },
                 )
               }
-              onComposeInVault={() => undefined}
+              onComposeInVault={handleBreakoutComposeNoop}
               onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
               onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
-              onBack={() => navigate({ name: 'list' })}
+              onBack={handleGoList}
               onApiError={handleApiError}
             />
           </Suspense>
@@ -648,6 +651,8 @@ function PhoneRoute({
   /** PA-214: served from `/embed/` inside the extension side panel. */
   embedMode?: boolean;
 }): JSX.Element {
+  const handleGoList = useCallback(() => navigate({ name: 'list' }), [navigate]);
+
   if (route.name === 'terminal') {
     return (
       <SessionRoute
@@ -874,7 +879,7 @@ function PhoneRoute({
           onComposeInVault={(cwd) => navigate({ name: 'compose', cwd })}
           onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
           onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
-          onBack={() => navigate({ name: 'list' })}
+          onBack={handleGoList}
           onApiError={onApiError}
         />
       </Suspense>
