@@ -8796,4 +8796,66 @@ describe('PA-199: Durable turns & restart recovery', () => {
     expect(sContinued.isAlive()).toBe(true);
     expect(sContinued.id).not.toBe(sFork.id);
   });
+
+  it('measures boot re-activation spacing from actual turn launch so slow session spawn does not shrink the gap', async () => {
+    const launchOrder: Array<{ who: string; at: number }> = [];
+    sdkHangMode = 'complete';
+    sdkModeForCall = (_idx, opts) => {
+      if (opts.resume) launchOrder.push({ who: 'worker', at: Date.now() });
+      return 'complete';
+    };
+
+    const t = await env.boot({
+      durableTurnSpacingMs: 140,
+      plannerLlmFetch: (async () => {
+        launchOrder.push({ who: 'parent', at: Date.now() });
+        return textReply('parent resumed');
+      }) as unknown as typeof fetch,
+    });
+    await configurePlannerLlm(t);
+
+    const parent = t.context.plannerChats.create({ title: 'Parent', modelId: 'gpt-4o-mini' });
+    const worker = await t.context.sessions.create({
+      agent: 'claude',
+      cwd: t.projectDir,
+      cols: 80,
+      rows: 24,
+      transport: 'structured',
+      title: 'Slow-spawning worker',
+      plannerChatId: parent.id,
+    });
+    await waitFor(() => worker.agentSessionId !== null);
+    t.context.sessions.terminate(worker.id);
+    await waitFor(() => !t.context.sessions.get(worker.id)?.isAlive());
+
+    // Simulate interrupted worker + parent rows at boot.
+    upsertActiveTurn(t.db, {
+      kind: 'session',
+      target_id: worker.id,
+      origin: 'subagent',
+      parent_chat_id: parent.id,
+    });
+    upsertActiveTurn(t.db, {
+      kind: 'planner_chat',
+      target_id: parent.id,
+      origin: 'human',
+    });
+
+    // Inject a spawn delay LONGER than `durableTurnSpacingMs` (200ms > 140ms).
+    // Before stamping `lastLaunchAt` after `session.prompt()`, the parent launched
+    // with ~0ms gap right after the worker's prompt fired.
+    const origReactivate = t.context.sessions.reactivate.bind(t.context.sessions);
+    vi.spyOn(t.context.sessions, 'reactivate').mockImplementation(async (row, opts) => {
+      await sleep(200);
+      return origReactivate(row, opts);
+    });
+
+    await t.context.durableTurns.prepareBoot();
+    await t.context.durableTurns.startBootRecovery();
+
+    await waitFor(() => launchOrder.length >= 2);
+    expect(launchOrder[0]!.who).toBe('worker');
+    expect(launchOrder[1]!.who).toBe('parent');
+    expect(launchOrder[1]!.at - launchOrder[0]!.at).toBeGreaterThanOrEqual(100);
+  });
 });

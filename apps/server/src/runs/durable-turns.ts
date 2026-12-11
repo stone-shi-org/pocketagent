@@ -716,7 +716,10 @@ export class DurableTurnsService {
         }
 
         const item = this.pendingQueue.splice(idx, 1)[0]!;
-        this.lastLaunchAt = this.now();
+        // `lastLaunchAt` is stamped inside `reactivateSession` / `reactivatePlannerChat`
+        // right when the turn actually launches (after slow process spawn / pre-launch
+        // awaits, and never for deferred/cancelled items) so spawn time does not eat
+        // into the spacing window before the next launch.
         try {
           if (item.row.kind === 'session') {
             await this.reactivateSession(item);
@@ -1014,6 +1017,7 @@ export class DurableTurnsService {
       if (!sent) {
         throw new Error('Resumed session ended before its resume prompt could be delivered.');
       }
+      this.lastLaunchAt = this.now();
 
       // Gate ends here: the session is now live and mid-turn. Clear the boot
       // gate BEFORE promoting attached WS tabs so replayed `prompt_queued`
@@ -1191,6 +1195,7 @@ export class DurableTurnsService {
       preserveStartedAt: row.started_at,
     });
 
+    this.lastLaunchAt = this.now();
     // Kick synchronously up to its first await (`requireChat`, `hasLiveTurn`,
     // `beginTurn`, and `onGateHandoff` run right here) without blocking `pump()`
     // on `vaultWriteLock` or LLM I/O.
