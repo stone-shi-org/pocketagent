@@ -5,8 +5,10 @@ import type { PushPayload } from '@pocketagent/protocol';
 import {
   BuildTracker,
   CiConnectionStore,
+  fetchBambooActiveResults,
   mapBambooState,
   parseBambooResultItem,
+  testBambooConnection,
   type AttributedPush,
 } from '../src/ci/index.js';
 import { openDatabase, type Db } from '../src/db/index.js';
@@ -518,5 +520,306 @@ describe('PA-259: Bamboo response mapping & BuildTracker', () => {
     clock += 10_000;
     await tracker.pollOnce();
     expect(slowCalls).toBe(2);
+  });
+
+  it('omits comma-separated lifeCycleState (Bamboo 12.1.8 HTTP 400 quirk) and verifies /result in testBambooConnection', async () => {
+    const VALID_SINGLE_STATES = new Set(['Pending', 'Queued', 'InProgress', 'Finished', 'NotBuilt']);
+    const seenUrls: string[] = [];
+
+    const strictBamboo12Fetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      seenUrls.push(url.toString());
+      const auth = new Headers(init?.headers).get('authorization');
+      if (auth !== 'Bearer pat-ok') {
+        return jsonResponse({ message: 'Unauthorized' }, 401);
+      }
+      if (url.pathname === '/rest/api/latest/info') {
+        return jsonResponse({ version: '12.1.8', buildNumber: '120109', state: 'RUNNING' });
+      }
+      if (url.pathname === '/rest/api/latest/result') {
+        const lcs = url.searchParams.get('lifeCycleState');
+        if (lcs !== null && lcs !== '' && !VALID_SINGLE_STATES.has(lcs)) {
+          return jsonResponse({ message: 'Invalid lifeCycleState' }, 400);
+        }
+        return jsonResponse({ results: { result: [FIXTURE_IN_PROGRESS] } });
+      }
+      return jsonResponse({ results: { result: [] } });
+    };
+
+    const active = await fetchBambooActiveResults(BAMBOO_URL, 'pat-ok', 'conn-1', {
+      fetchImpl: strictBamboo12Fetch,
+    });
+    expect(active).toHaveLength(1);
+    expect(active[0]!.run.buildKey).toBe('PA-PD-242');
+    expect(seenUrls[0]).toBe(
+      `${BAMBOO_URL}/rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=100`,
+    );
+
+    seenUrls.length = 0;
+    const testOk = await testBambooConnection(BAMBOO_URL, 'pat-ok', {
+      fetchImpl: strictBamboo12Fetch,
+    });
+    expect(testOk).toEqual({
+      ok: true,
+      message: 'Connected to Bamboo 12.1.8 (RUNNING).',
+      serverVersion: '12.1.8',
+    });
+    expect(seenUrls).toEqual([
+      `${BAMBOO_URL}/rest/api/latest/info`,
+      `${BAMBOO_URL}/rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=1`,
+    ]);
+
+    // If /info succeeds but /result returns 403, testBambooConnection fails while preserving serverVersion.
+    const testDenied = await testBambooConnection(BAMBOO_URL, 'pat-ok', {
+      fetchImpl: async (input) => {
+        if (String(input).endsWith('/rest/api/latest/info')) {
+          return jsonResponse({ version: '12.1.8', state: 'RUNNING' });
+        }
+        return jsonResponse({ message: 'Forbidden' }, 403);
+      },
+    });
+    expect(testDenied.ok).toBe(false);
+    expect(testDenied.serverVersion).toBe('12.1.8');
+    expect(testDenied.message).toContain('403');
+  });
+
+  it('isolates Bamboo poll steps so non-retryable 400 on /result still discovers via byChangeset, and Step 1 discoveries survive Step 3 503', async () => {
+    const db = makeDb();
+    const connections = new CiConnectionStore({ db, encKey: ENC_KEY, logger: silentLogger });
+    connections.create({
+      kind: 'bamboo',
+      label: 'Bamboo',
+      baseUrl: BAMBOO_URL,
+      token: 'bamboo-secret-token-xyz',
+    });
+
+    const warnLogs: Record<string, unknown>[] = [];
+    const capturingLogger = {
+      ...silentLogger,
+      warn: (obj: Record<string, unknown>) => {
+        warnLogs.push(obj);
+      },
+    } as unknown as FastifyBaseLogger;
+
+    let mode: 'step1-400' | 'step3-503' = 'step1-400';
+    let clock = 1_765_400_000_000;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/rest/api/latest/result?')) {
+        if (mode === 'step1-400') {
+          return jsonResponse({ message: 'Bad Request' }, 400);
+        }
+        return jsonResponse({ results: { result: [FIXTURE_IN_PROGRESS] } });
+      }
+      if (url.includes(`/byChangeset/${SHA_PASS}`)) {
+        return jsonResponse({ results: { result: [FIXTURE_PASSED] } });
+      }
+      if (url.includes(`/byChangeset/${SHA_RUN}`)) {
+        if (mode === 'step3-503') {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return jsonResponse({ results: { result: [] } });
+      }
+      return jsonResponse({ results: { result: [] } });
+    };
+
+    const tracker = new BuildTracker({
+      db,
+      connections,
+      push: { send: async () => ({ sent: 0, pruned: 0 }) },
+      fetchImpl: fakeFetch,
+      pollIntervalMs: 60_000,
+      now: () => clock,
+      logger: capturingLogger,
+    });
+    trackers.push(tracker);
+    tracker.start();
+
+    // Case 1: Step 1 returns HTTP 400 -> Step 3 (`byChangeset`) still runs and resolves the build!
+    const wPass = tracker.recordPush(makeAttributedPush({ sha: SHA_PASS, branch: 'master', pushedAt: clock }))!;
+    await tracker.pollOnce();
+    expect(tracker.list().items.find((i) => i.id === wPass.id)?.state).toBe('passed');
+    expect(warnLogs.some((l) => l.step === 'active_results')).toBe(true);
+
+    // Case 2: Step 1 succeeds and discovers PA-PD-242 (InProgress), then Step 3 fails with 503 ->
+    // Step 1's discovery is STILL persisted (`running`) and backoff logs `step: 'by_changeset'`.
+    mode = 'step3-503';
+    warnLogs.length = 0;
+    clock += 5_000;
+    const wRun = tracker.recordPush(makeAttributedPush({ sha: SHA_RUN, branch: 'feat/step3', pushedAt: clock }))!;
+    await tracker.pollOnce();
+    const runItem = tracker.list().items.find((i) => i.id === wRun.id)!;
+    expect(runItem.state).toBe('running');
+    expect(runItem.primaryBuildKey).toBe('PA-PD-242');
+    expect(warnLogs.some((l) => l.step === 'by_changeset')).toBe(true);
+  });
+
+  it('attributes a build to the single best matching branch when the same SHA is pushed to two branches, deduplicates byChangeset, and stays sticky after finish', async () => {
+    const db = makeDb();
+    const connections = new CiConnectionStore({ db, encKey: ENC_KEY, logger: silentLogger });
+    connections.create({
+      kind: 'bamboo',
+      label: 'Bamboo',
+      baseUrl: BAMBOO_URL,
+      token: 'bamboo-secret-token-xyz',
+    });
+
+    const SHA_SAME = 'c0de25d5d81f79a9673cb1951be4f43c2e0cfd7c';
+    const tFeaturePush = Date.parse('2026-12-10T15:48:51-08:00');
+    const tBranchBuildStart = Date.parse('2026-12-10T15:48:55-08:00');
+    const tMasterPush = Date.parse('2026-12-10T15:54:08-08:00');
+    const tMasterBuildStart = Date.parse('2026-12-10T15:54:10-08:00');
+    const tMasterBuildEnd = Date.parse('2026-12-10T16:04:26-08:00');
+
+    let clock = tMasterPush + 5_000;
+    let phase: 'master-running' | 'master-passed' | 'with-branch-plan' = 'master-running';
+    let byChangesetCalls = 0;
+    const sentPushes: PushPayload[] = [];
+
+    const masterBuild = (finished: boolean) => ({
+      plan: { key: 'PA-PD', shortName: 'PA docker', type: 'chain', enabled: true },
+      buildResultKey: 'PA-PD-246',
+      buildNumber: 246,
+      buildStartedTime: new Date(tMasterBuildStart).toISOString(),
+      ...(finished
+        ? {
+            buildCompletedTime: new Date(tMasterBuildEnd).toISOString(),
+            buildDuration: tMasterBuildEnd - tMasterBuildStart,
+          }
+        : {
+            progress: { isValid: true, percentageCompleted: 0.4 },
+          }),
+      vcsRevisionKey: SHA_SAME,
+      notRunYet: false,
+      finished,
+      successful: finished,
+      state: finished ? 'Successful' : 'Unknown',
+      buildState: finished ? 'Successful' : 'Unknown',
+      lifeCycleState: finished ? 'Finished' : 'InProgress',
+    });
+
+    const branchPlanBuild = {
+      plan: { key: 'PA-PD0', shortName: 'PA docker (branch)', type: 'chain_branch', enabled: true },
+      buildResultKey: 'PA-PD0-1',
+      buildNumber: 1,
+      buildStartedTime: new Date(tBranchBuildStart).toISOString(),
+      buildCompletedTime: new Date(tBranchBuildStart + 60_000).toISOString(),
+      buildDuration: 60_000,
+      vcsRevisionKey: SHA_SAME,
+      notRunYet: false,
+      finished: true,
+      successful: true,
+      state: 'Successful',
+      buildState: 'Successful',
+      lifeCycleState: 'Finished',
+    };
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/rest/api/latest/result?')) {
+        return jsonResponse({
+          results: { result: [masterBuild(phase !== 'master-running')] },
+        });
+      }
+      if (url.endsWith('/rest/api/latest/result/PA-PD-246')) {
+        return jsonResponse(masterBuild(phase !== 'master-running'));
+      }
+      if (url.includes(`/byChangeset/${SHA_SAME}`)) {
+        byChangesetCalls += 1;
+        const list =
+          phase === 'with-branch-plan'
+            ? [branchPlanBuild, masterBuild(true)]
+            : [masterBuild(phase !== 'master-running')];
+        return jsonResponse({ results: { result: list } });
+      }
+      return jsonResponse({ results: { result: [] } });
+    };
+
+    const tracker = new BuildTracker({
+      db,
+      connections,
+      push: {
+        send: async (payload) => {
+          sentPushes.push(payload);
+          return { sent: 1, pruned: 0 };
+        },
+      },
+      fetchImpl: fakeFetch,
+      pollIntervalMs: 60_000,
+      now: () => clock,
+      logger: silentLogger,
+    });
+    trackers.push(tracker);
+    tracker.start();
+
+    // Push 1: feature branch (no build triggered)
+    const featureWatch = tracker.recordPush(
+      makeAttributedPush({
+        sha: SHA_SAME,
+        branch: 'pocket-agent-robot-icon',
+        pushedAt: tFeaturePush,
+        chatTitle: 'Pocket agent icon design',
+      }),
+    )!;
+    // Push 2: master with identical SHA (triggers PA-PD-246 2 s later)
+    const masterWatch = tracker.recordPush(
+      makeAttributedPush({
+        sha: SHA_SAME,
+        branch: 'master',
+        pushedAt: tMasterPush,
+        chatTitle: 'Pocket agent icon design',
+      }),
+    )!;
+
+    // Poll 1: PA-PD-246 is InProgress -> attaches ONLY to `master`, NOT `pocket-agent-robot-icon`;
+    // `byChangeset` is deduplicated to 1 request for the shared SHA.
+    await tracker.pollOnce();
+    expect(byChangesetCalls).toBe(1);
+    const itemsAfterRun = tracker.list().items;
+    const masterAfterRun = itemsAfterRun.find((i) => i.id === masterWatch.id)!;
+    const featureAfterRun = itemsAfterRun.find((i) => i.id === featureWatch.id)!;
+    expect(masterAfterRun.state).toBe('running');
+    expect(masterAfterRun.primaryBuildKey).toBe('PA-PD-246');
+    expect(featureAfterRun.state).toBe('waiting');
+    expect(featureAfterRun.builds).toHaveLength(0);
+
+    // Poll 2: PA-PD-246 finishes -> ONLY `master` transitions to `passed` and fires ONE notification.
+    phase = 'master-passed';
+    clock = tMasterBuildEnd + 2_000;
+    // Keep featureWatch still within its 15-min window? Note tMasterBuildEnd - tFeaturePush = 15m35s;
+    // test with a timestamp 2s BEFORE featureWatch's 15-min cutoff so featureWatch stays `waiting`
+    // for one extra poll and proves it does NOT steal PA-PD-246 from terminal `master`!
+    clock = tFeaturePush + 14 * 60 * 1000;
+    await tracker.pollOnce();
+    expect(sentPushes).toHaveLength(1);
+    expect(sentPushes[0]).toEqual({
+      title: 'Build passed · PA-PD-246',
+      body: 'master — Pocket agent icon design',
+      url: '/#/s/sess-42',
+      tag: `ci-${masterWatch.id}`,
+    });
+    expect(tracker.list().items.find((i) => i.id === masterWatch.id)?.state).toBe('passed');
+    expect(tracker.list().items.find((i) => i.id === featureWatch.id)?.state).toBe('waiting');
+    expect(tracker.list().items.find((i) => i.id === featureWatch.id)?.builds).toHaveLength(0);
+
+    // Poll 3: `master` is now terminal (`passed`), `featureWatch` is STILL `waiting` and polls again ->
+    // `featureWatch` MUST NOT steal `PA-PD-246` from terminal `master`!
+    clock += 10_000;
+    await tracker.pollOnce();
+    expect(tracker.list().items.find((i) => i.id === featureWatch.id)?.builds).toHaveLength(0);
+    expect(sentPushes).toHaveLength(1);
+
+    // Poll 4: if a branch plan `PA-PD0-1` (started at tFeaturePush + 4s) appears in byChangeset,
+    // it attaches cleanly to `featureWatch` without touching `masterWatch`!
+    phase = 'with-branch-plan';
+    clock += 10_000;
+    await tracker.pollOnce();
+    const finalFeature = tracker.list().items.find((i) => i.id === featureWatch.id)!;
+    const finalMaster = tracker.list().items.find((i) => i.id === masterWatch.id)!;
+    expect(finalFeature.state).toBe('passed');
+    expect(finalFeature.primaryBuildKey).toBe('PA-PD0-1');
+    expect(finalFeature.builds.map((b) => b.buildKey)).toEqual(['PA-PD0-1']);
+    expect(finalMaster.builds.map((b) => b.buildKey)).toEqual(['PA-PD-246']);
   });
 });

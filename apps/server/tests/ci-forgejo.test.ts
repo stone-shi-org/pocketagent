@@ -458,8 +458,10 @@ describe('PA-260: Forgejo 15.0.12 Actions client, remote matching, routing, and 
     trackers.push(tracker);
     tracker.start();
 
-    tracker.recordPush(makeAttributedPush({ remoteUrl: GITHUB_URL, sha: SHA_BAMBOO }));
-    tracker.recordPush(makeAttributedPush({ remoteUrl: '/tmp/local-bare.git', sha: SHA_IQB }));
+    expect(tracker.recordPush(makeAttributedPush({ remoteUrl: GITHUB_URL, sha: SHA_BAMBOO }))).toBeNull();
+    expect(tracker.recordPush(makeAttributedPush({ remoteUrl: '/tmp/local-bare.git', sha: SHA_IQB }))).toBeNull();
+    expect(tracker.list().items).toHaveLength(0);
+    expect(tracker.isPolling).toBe(false);
     await tracker.pollOnce();
 
     expect(fetchedUrls).toHaveLength(0);
@@ -936,5 +938,61 @@ describe('PA-260: Forgejo 15.0.12 Actions client, remote matching, routing, and 
     expect(await firstNudge).toBe(true);
     expect(pollCount).toBe(2);
     expect(tracker.list().items[0]!.state).toBe('passed');
+  });
+
+  it('uses Forgejo prettyref to attribute a same-SHA multi-branch push to the matching branch without duplicate notifications', async () => {
+    const db = makeDb();
+    const connections = new CiConnectionStore({ db, encKey: ENC_KEY, logger: silentLogger });
+    connections.create({
+      kind: 'forgejo',
+      label: 'Forgejo',
+      baseUrl: FORGEJO_URL,
+      sshHost: FORGEJO_SSH_HOST,
+      token: FORGEJO_PAT,
+    });
+
+    const clock = 1_765_400_000_000;
+    const sentPushes: PushPayload[] = [];
+    let fetchCalls = 0;
+
+    const tracker = new BuildTracker({
+      db,
+      connections,
+      push: {
+        send: async (payload) => {
+          sentPushes.push(payload);
+          return { sent: 1, pruned: 0 };
+        },
+      },
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return jsonResponse({
+          total_count: 1,
+          workflow_runs: [makeForgejoRunFixture({ prettyref: 'main', status: 'success' })],
+        });
+      },
+      pollIntervalMs: 60_000,
+      now: () => clock,
+      logger: silentLogger,
+    });
+    trackers.push(tracker);
+    tracker.start();
+
+    const featWatch = tracker.recordPush(
+      makeAttributedPush({ branch: 'feat/icon', sha: SHA_IQB, pushedAt: clock - 60_000 }),
+    )!;
+    const mainWatch = tracker.recordPush(
+      makeAttributedPush({ branch: 'main', sha: SHA_IQB, pushedAt: clock }),
+    )!;
+
+    await tracker.pollOnce();
+    expect(fetchCalls).toBe(1);
+    expect(sentPushes).toHaveLength(1);
+    expect(sentPushes[0]!.body).toContain('main — ');
+
+    const items = tracker.list().items;
+    expect(items.find((i) => i.id === mainWatch.id)?.state).toBe('passed');
+    expect(items.find((i) => i.id === featWatch.id)?.state).toBe('waiting');
+    expect(items.find((i) => i.id === featWatch.id)?.builds).toHaveLength(0);
   });
 });

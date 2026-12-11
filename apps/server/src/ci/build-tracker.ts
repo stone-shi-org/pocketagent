@@ -31,6 +31,7 @@ import {
   fetchForgejoRunsForCommit,
   matchForgejoConnection,
   type ForgejoParsedRemote,
+  type ForgejoParsedRun,
 } from './forgejo.js';
 import type { AttributedPush } from './push-detector.js';
 
@@ -60,6 +61,14 @@ export const MAX_CI_WATCHES = 100;
 const BASE_BACKOFF_MS = 10_000;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
 const CHECKOUT_FALLBACK_AGE_MS = 30_000;
+const BUILD_START_SKEW_GRACE_MS = 60_000;
+
+type BambooPollStep = 'active_results' | 'build_result' | 'by_changeset' | 'by_checkout_changeset';
+
+interface BuildAttributionCandidate {
+  row: CiWatchRow;
+  inFlight: boolean;
+}
 
 interface CiWatchRow {
   id: string;
@@ -172,11 +181,22 @@ export class BuildTracker {
   /**
    * Record an attributed agent push as a new watched commit.
    *
-   * Skipped when no CI connections are configured at all so hosts that do not
-   * use CI build watch never accumulate spurious `no-build` entries.
+   * Skipped when no configured CI connection can poll this push (e.g. no
+   * connections at all, or only Forgejo connections configured and the push
+   * remote does not match any of them) so hosts never accumulate phantom
+   * `no-build` entries.
    */
   recordPush(event: AttributedPush): AgentBuildWatch | null {
-    if (this.opts.connections.list().length === 0) {
+    const allConns = this.opts.connections.list();
+    if (allConns.length === 0) {
+      return null;
+    }
+
+    const matchesForgejo = allConns.some(
+      (c) => c.kind === 'forgejo' && matchForgejoConnection(event.push.remoteUrl, c) !== null,
+    );
+    const hasBamboo = allConns.some((c) => c.kind === 'bamboo');
+    if (!matchesForgejo && !hasBamboo) {
       return null;
     }
 
@@ -485,67 +505,89 @@ export class BuildTracker {
 
     let succeeded = false;
     try {
+      const inFlightRows = matchedWatches.map((m) => m.row);
+      const groupsBySha = this.buildAttributionGroups(inFlightRows);
       const discoveredByWatch = new Map<string, Map<string, CiBuildRun>>();
-      const runsCache = new Map<string, CiBuildRun[]>();
+      const recordBuild = (watchId: string, run: CiBuildRun): void => {
+        let map = discoveredByWatch.get(watchId);
+        if (!map) {
+          map = new Map();
+          discoveredByWatch.set(watchId, map);
+        }
+        map.set(run.buildKey, mergeTickBuildRun(map.get(run.buildKey), run));
+      };
+
+      const runsCache = new Map<string, ForgejoParsedRun[]>();
+      let pollErr: unknown = null;
 
       // Sequential per connection so at most 1 HTTP request is in flight per
       // Forgejo server at a time; deduplicate identical `(owner/repo, sha)`
       // queries within the same tick.
-      for (const { row, remote } of matchedWatches) {
-        const cacheKey = `${remote.fullName.toLowerCase()}\0${row.sha.toLowerCase()}`;
-        let runs = runsCache.get(cacheKey);
-        if (runs === undefined) {
-          const parsed = await fetchForgejoRunsForCommit(
-            connection.baseUrl,
-            token,
-            connection.id,
-            remote.owner,
-            remote.repo,
-            row.sha,
-            reqOpts,
-          );
-          runs = parsed.map((item) => item.run);
-          runsCache.set(cacheKey, runs);
-        }
-        if (runs.length === 0) continue;
+      try {
+        for (const { row, remote } of matchedWatches) {
+          const shaLower = row.sha.toLowerCase();
+          const cacheKey = `${remote.fullName.toLowerCase()}\0${shaLower}`;
+          let parsedRuns = runsCache.get(cacheKey);
+          if (parsedRuns === undefined) {
+            parsedRuns = await fetchForgejoRunsForCommit(
+              connection.baseUrl,
+              token,
+              connection.id,
+              remote.owner,
+              remote.repo,
+              row.sha,
+              reqOpts,
+            );
+            runsCache.set(cacheKey, parsedRuns);
+          }
+          if (parsedRuns.length === 0) continue;
 
-        let map = discoveredByWatch.get(row.id);
-        if (!map) {
-          map = new Map();
-          discoveredByWatch.set(row.id, map);
+          const group = groupsBySha.get(shaLower)?.get(row.repo_path);
+          for (const item of parsedRuns) {
+            const targetId = group
+              ? pickTargetWatchForBuild(group, item.run, discoveredByWatch, item.branchRef)
+              : row.id;
+            if (targetId) {
+              recordBuild(targetId, item.run);
+            }
+          }
         }
-        for (const run of runs) {
-          map.set(run.buildKey, run);
+      } catch (err) {
+        pollErr = err;
+      }
+
+      // Persist any discoveries collected before a later request failed.
+      if (!this.stopped) {
+        for (const [watchId, updates] of discoveredByWatch) {
+          await this.applyBuildUpdates(watchId, updates);
         }
       }
 
-      for (const [watchId, updates] of discoveredByWatch) {
-        await this.applyBuildUpdates(watchId, updates);
+      if (pollErr !== null) {
+        if (this.stopped) return;
+        state.repollRequested = false;
+        state.consecutiveErrors += 1;
+        const delayMs = Math.min(
+          MAX_BACKOFF_MS,
+          BASE_BACKOFF_MS * 2 ** (state.consecutiveErrors - 1),
+        );
+        state.nextAllowedAt = this.now() + delayMs;
+        const reason = pollErr instanceof ForgejoHttpError ? pollErr.message : 'poll error';
+        this.opts.logger.warn(
+          {
+            connectionId: connection.id,
+            consecutiveErrors: state.consecutiveErrors,
+            backoffMs: delayMs,
+            reason,
+          },
+          'Forgejo build watch poll failed; backing off',
+        );
+      } else {
+        // Reset backoff on clean poll cycle.
+        state.consecutiveErrors = 0;
+        state.nextAllowedAt = 0;
+        succeeded = true;
       }
-
-      // Reset backoff on clean poll cycle.
-      state.consecutiveErrors = 0;
-      state.nextAllowedAt = 0;
-      succeeded = true;
-    } catch (err) {
-      if (this.stopped) return;
-      state.repollRequested = false;
-      state.consecutiveErrors += 1;
-      const delayMs = Math.min(
-        MAX_BACKOFF_MS,
-        BASE_BACKOFF_MS * 2 ** (state.consecutiveErrors - 1),
-      );
-      state.nextAllowedAt = this.now() + delayMs;
-      const reason = err instanceof ForgejoHttpError ? err.message : 'poll error';
-      this.opts.logger.warn(
-        {
-          connectionId: connection.id,
-          consecutiveErrors: state.consecutiveErrors,
-          backoffMs: delayMs,
-          reason,
-        },
-        'Forgejo build watch poll failed; backing off',
-      );
     } finally {
       state.inFlight = false;
     }
@@ -586,13 +628,7 @@ export class BuildTracker {
     };
 
     try {
-      const watchesBySha = new Map<string, CiWatchRow[]>();
-      for (const row of inFlightRows) {
-        const sha = row.sha.toLowerCase();
-        const list = watchesBySha.get(sha);
-        if (list) list.push(row);
-        else watchesBySha.set(sha, [row]);
-      }
+      const groupsBySha = this.buildAttributionGroups(inFlightRows);
 
       const discoveredByWatch = new Map<string, Map<string, CiBuildRun>>();
       const recordBuild = (watchId: string, run: CiBuildRun): void => {
@@ -601,134 +637,242 @@ export class BuildTracker {
           map = new Map();
           discoveredByWatch.set(watchId, map);
         }
-        map.set(run.buildKey, run);
+        map.set(run.buildKey, mergeTickBuildRun(map.get(run.buildKey), run));
       };
 
-      const mergeParsed = (watchId: string, items: readonly BambooParsedBuild[]): void => {
-        for (const item of items) {
-          recordBuild(watchId, item.run);
+      let anyStepSucceeded = false;
+      const pollStatus: {
+        fatalErr: { step: BambooPollStep; err: unknown } | null;
+        lastNonFatalErr: { step: BambooPollStep; err: unknown } | null;
+      } = { fatalErr: null, lastNonFatalErr: null };
+
+      // Isolate endpoint-specific non-retryable 4xx errors (e.g. a server quirk
+      // on one Bamboo REST endpoint) so other steps still run and persist
+      // discoveries, while immediately aborting the tick on auth failures
+      // (401/403) or retryable outage/rate-limit errors (429/5xx/timeout).
+      const handleStepError = (step: BambooPollStep, err: unknown): boolean => {
+        if (this.stopped) return true;
+        const isAuth =
+          err instanceof BambooHttpError && (err.status === 401 || err.status === 403);
+        const isRetryable = err instanceof BambooHttpError ? err.retryable : true;
+        if (isAuth || isRetryable) {
+          pollStatus.fatalErr = { step, err };
+          return true;
         }
+        pollStatus.lastNonFatalErr = { step, err };
+        this.opts.logger.warn(
+          {
+            connectionId: connection.id,
+            step,
+            reason: err instanceof BambooHttpError ? err.message : 'poll error',
+          },
+          'Bamboo build watch poll step failed; continuing with remaining steps',
+        );
+        return false;
       };
 
-      // Step 1 (PA-258 §2.6): 1 server-wide active sweep for Pending/Queued/InProgress.
-      const activeResults = await fetchBambooActiveResults(
-        connection.baseUrl,
-        token,
-        connection.id,
-        reqOpts,
-      );
-      for (const item of activeResults) {
-        if (!item.vcsRevisionKey) continue;
-        const matchedWatches = watchesBySha.get(item.vcsRevisionKey.toLowerCase());
-        if (!matchedWatches) continue;
-        for (const row of matchedWatches) {
-          recordBuild(row.id, item.run);
+      // Step 1: 1 server-wide latest-results sweep across all top-level plans.
+      try {
+        const activeResults = await fetchBambooActiveResults(
+          connection.baseUrl,
+          token,
+          connection.id,
+          reqOpts,
+        );
+        anyStepSucceeded = true;
+        for (const item of activeResults) {
+          if (!item.vcsRevisionKey) continue;
+          const repoGroups = groupsBySha.get(item.vcsRevisionKey.toLowerCase());
+          if (!repoGroups) continue;
+          for (const group of repoGroups.values()) {
+            const targetId = pickTargetWatchForBuild(group, item.run, discoveredByWatch);
+            if (targetId) recordBuild(targetId, item.run);
+          }
         }
+      } catch (err) {
+        handleStepError('active_results', err);
       }
 
       // Step 2: Follow-up single-result fetch for every known non-terminal buildKey
       // belonging to this connection (captures `InProgress` -> `Finished`/`NotBuilt`
       // transitions and `progress.percentageCompleted`).
-      const trackedKeysByWatch = new Map<string, Set<string>>();
-      for (const row of inFlightRows) {
-        const existingBuilds = parseBuildsJson(row.builds_json);
-        for (const b of existingBuilds) {
-          if (b.connectionId !== connection.id) continue;
-          if (isCiBuildTerminalState(b.state)) continue;
-          let set = trackedKeysByWatch.get(row.id);
-          if (!set) {
-            set = new Set();
-            trackedKeysByWatch.set(row.id, set);
+      if (!pollStatus.fatalErr && !this.stopped) {
+        const trackedKeysByWatch = new Map<string, Set<string>>();
+        for (const row of inFlightRows) {
+          const existingBuilds = parseBuildsJson(row.builds_json);
+          for (const b of existingBuilds) {
+            if (b.connectionId !== connection.id) continue;
+            if (isCiBuildTerminalState(b.state)) continue;
+            let set = trackedKeysByWatch.get(row.id);
+            if (!set) {
+              set = new Set();
+              trackedKeysByWatch.set(row.id, set);
+            }
+            set.add(b.buildKey);
           }
-          set.add(b.buildKey);
         }
-      }
 
-      for (const [watchId, keys] of trackedKeysByWatch) {
-        for (const buildKey of keys) {
-          const single = await fetchBambooBuildResult(
-            connection.baseUrl,
-            token,
-            connection.id,
-            buildKey,
-            reqOpts,
-          );
-          if (single) {
-            recordBuild(watchId, single.run);
+        const singleResultCache = new Map<string, BambooParsedBuild | null>();
+        for (const [watchId, keys] of trackedKeysByWatch) {
+          if (pollStatus.fatalErr || this.stopped) break;
+          for (const buildKey of keys) {
+            if (pollStatus.fatalErr || this.stopped) break;
+            try {
+              let single = singleResultCache.get(buildKey);
+              if (single === undefined) {
+                single = await fetchBambooBuildResult(
+                  connection.baseUrl,
+                  token,
+                  connection.id,
+                  buildKey,
+                  reqOpts,
+                );
+                singleResultCache.set(buildKey, single);
+              }
+              anyStepSucceeded = true;
+              if (single) {
+                recordBuild(watchId, single.run);
+              }
+            } catch (err) {
+              if (handleStepError('build_result', err)) break;
+            }
           }
         }
       }
 
       // Step 3: Changeset lookup for `waiting` watches (and periodic multi-plan /
-      // branch-plan discovery for in-flight watches).
-      for (const row of inFlightRows) {
-        const pollCount = (this.watchPollCounts.get(row.id) ?? 0) + 1;
-        this.watchPollCounts.set(row.id, pollCount);
+      // branch-plan discovery for in-flight watches), deduplicated per SHA within
+      // the tick and routed through single-owner attribution.
+      if (!pollStatus.fatalErr && !this.stopped) {
+        const byChangesetCache = new Map<string, BambooParsedBuild[]>();
+        const byCheckoutCache = new Map<string, BambooParsedBuild[]>();
+        const byChangesetFailedShas = new Set<string>();
+        const byCheckoutFailedShas = new Set<string>();
 
-        const existingBuilds = parseBuildsJson(row.builds_json);
-        const hasKnownBuildsOnConn =
-          existingBuilds.some((b) => b.connectionId === connection.id) ||
-          (discoveredByWatch.get(row.id)?.size ?? 0) > 0;
+        for (const row of inFlightRows) {
+          if (pollStatus.fatalErr || this.stopped) break;
 
-        // Always query `byChangeset` while waiting; once a build is found, still
-        // check on poll 1 and every 3rd poll so multi-plan / branch-plan fan-out
-        // triggered by the same commit is discovered.
-        const shouldQueryChangeset = !hasKnownBuildsOnConn || pollCount === 1 || pollCount % 3 === 0;
-        if (!shouldQueryChangeset) continue;
+          const pollCount = (this.watchPollCounts.get(row.id) ?? 0) + 1;
+          this.watchPollCounts.set(row.id, pollCount);
 
-        const byChangeset = await fetchBambooByChangeset(
-          connection.baseUrl,
-          token,
-          connection.id,
-          row.sha,
-          reqOpts,
-        );
-        if (byChangeset.length > 0) {
-          mergeParsed(row.id, byChangeset);
-        } else if (
-          !hasKnownBuildsOnConn &&
-          (now - row.pushed_at >= CHECKOUT_FALLBACK_AGE_MS || pollCount % 3 === 0)
-        ) {
-          // PA-258 §2.1 / BAM-17147: fallback for zero-diff re-runs & initial branch pushes.
-          const byCheckout = await fetchBambooByCheckoutChangeset(
-            connection.baseUrl,
-            token,
-            connection.id,
-            row.sha,
-            reqOpts,
-          );
-          if (byCheckout.length > 0) {
-            mergeParsed(row.id, byCheckout);
+          const existingBuilds = parseBuildsJson(row.builds_json);
+          const hasKnownBuildsOnConn =
+            existingBuilds.some((b) => b.connectionId === connection.id) ||
+            (discoveredByWatch.get(row.id)?.size ?? 0) > 0;
+
+          // Always query `byChangeset` while waiting; once a build is found, still
+          // check on poll 1 and every 3rd poll so multi-plan / branch-plan fan-out
+          // triggered by the same commit is discovered.
+          const shouldQueryChangeset =
+            !hasKnownBuildsOnConn || pollCount === 1 || pollCount % 3 === 0;
+          if (!shouldQueryChangeset) continue;
+
+          const shaLower = row.sha.toLowerCase();
+          const group = groupsBySha.get(shaLower)?.get(row.repo_path);
+          let attributedToRow = false;
+
+          let byChangeset = byChangesetCache.get(shaLower);
+          if (byChangeset === undefined && !byChangesetFailedShas.has(shaLower)) {
+            try {
+              byChangeset = await fetchBambooByChangeset(
+                connection.baseUrl,
+                token,
+                connection.id,
+                row.sha,
+                reqOpts,
+              );
+              byChangesetCache.set(shaLower, byChangeset);
+              anyStepSucceeded = true;
+            } catch (err) {
+              byChangesetFailedShas.add(shaLower);
+              if (handleStepError('by_changeset', err)) break;
+            }
+          }
+
+          if (byChangeset && byChangeset.length > 0 && group) {
+            for (const item of byChangeset) {
+              const targetId = pickTargetWatchForBuild(group, item.run, discoveredByWatch);
+              if (targetId) {
+                recordBuild(targetId, item.run);
+                if (targetId === row.id) attributedToRow = true;
+              }
+            }
+          }
+
+          const stillNoBuildForRow =
+            !hasKnownBuildsOnConn &&
+            !attributedToRow &&
+            (discoveredByWatch.get(row.id)?.size ?? 0) === 0;
+
+          if (
+            !pollStatus.fatalErr &&
+            !this.stopped &&
+            stillNoBuildForRow &&
+            (now - row.pushed_at >= CHECKOUT_FALLBACK_AGE_MS || pollCount % 3 === 0)
+          ) {
+            // PA-258 §2.1 / BAM-17147: fallback for zero-diff re-runs & initial branch pushes.
+            let byCheckout = byCheckoutCache.get(shaLower);
+            if (byCheckout === undefined && !byCheckoutFailedShas.has(shaLower)) {
+              try {
+                byCheckout = await fetchBambooByCheckoutChangeset(
+                  connection.baseUrl,
+                  token,
+                  connection.id,
+                  row.sha,
+                  reqOpts,
+                );
+                byCheckoutCache.set(shaLower, byCheckout);
+                anyStepSucceeded = true;
+              } catch (err) {
+                byCheckoutFailedShas.add(shaLower);
+                if (handleStepError('by_checkout_changeset', err)) break;
+              }
+            }
+
+            if (byCheckout && byCheckout.length > 0 && group) {
+              for (const item of byCheckout) {
+                const targetId = pickTargetWatchForBuild(group, item.run, discoveredByWatch);
+                if (targetId) recordBuild(targetId, item.run);
+              }
+            }
           }
         }
       }
 
-      // Persist updates for any watch with discovered or updated builds.
-      for (const [watchId, updates] of discoveredByWatch) {
-        await this.applyBuildUpdates(watchId, updates);
+      // Always persist discoveries collected by whichever steps succeeded.
+      if (!this.stopped) {
+        for (const [watchId, updates] of discoveredByWatch) {
+          await this.applyBuildUpdates(watchId, updates);
+        }
       }
 
-      // Reset backoff on clean poll cycle.
-      state.consecutiveErrors = 0;
-      state.nextAllowedAt = 0;
-    } catch (err) {
       if (this.stopped) return;
-      state.consecutiveErrors += 1;
-      const delayMs = Math.min(
-        MAX_BACKOFF_MS,
-        BASE_BACKOFF_MS * 2 ** (state.consecutiveErrors - 1),
-      );
-      state.nextAllowedAt = this.now() + delayMs;
-      const reason = err instanceof BambooHttpError ? err.message : 'poll error';
-      this.opts.logger.warn(
-        {
-          connectionId: connection.id,
-          consecutiveErrors: state.consecutiveErrors,
-          backoffMs: delayMs,
-          reason,
-        },
-        'Bamboo build watch poll failed; backing off',
-      );
+
+      const backoffCause = pollStatus.fatalErr ?? (!anyStepSucceeded ? pollStatus.lastNonFatalErr : null);
+      if (backoffCause) {
+        state.consecutiveErrors += 1;
+        const delayMs = Math.min(
+          MAX_BACKOFF_MS,
+          BASE_BACKOFF_MS * 2 ** (state.consecutiveErrors - 1),
+        );
+        state.nextAllowedAt = this.now() + delayMs;
+        const reason =
+          backoffCause.err instanceof BambooHttpError ? backoffCause.err.message : 'poll error';
+        this.opts.logger.warn(
+          {
+            connectionId: connection.id,
+            step: backoffCause.step,
+            consecutiveErrors: state.consecutiveErrors,
+            backoffMs: delayMs,
+            reason,
+          },
+          'Bamboo build watch poll failed; backing off',
+        );
+      } else {
+        // Reset backoff when polling succeeded without a fatal/retryable error.
+        state.consecutiveErrors = 0;
+        state.nextAllowedAt = 0;
+      }
     } finally {
       state.inFlight = false;
     }
@@ -757,10 +901,15 @@ export class BuildTracker {
         next.finishedAt ??
         prev?.finishedAt ??
         (isCiBuildTerminalState(next.state) ? now : null);
+      const progressPct =
+        next.state === 'running'
+          ? (next.progressPct ?? prev?.progressPct)
+          : next.progressPct;
       mergedMap.set(key, {
         ...next,
         startedAt,
         finishedAt,
+        ...(progressPct !== undefined ? { progressPct } : {}),
       });
     }
 
@@ -944,6 +1093,37 @@ export class BuildTracker {
     }
   }
 
+  /**
+   * Build `sha -> repo_path -> candidates[]` spanning ALL persisted rows
+   * (including already-terminal watches) whose SHA is currently in flight.
+   * Including terminal sibling watches lets sticky ownership prevent an in-flight
+   * watch from duplicating a build already owned by a finished sibling branch.
+   */
+  private buildAttributionGroups(
+    inFlightRows: readonly CiWatchRow[],
+  ): Map<string, Map<string, BuildAttributionCandidate[]>> {
+    const activeShas = new Set(inFlightRows.map((r) => r.sha.toLowerCase()));
+    const inFlightIds = new Set(inFlightRows.map((r) => r.id));
+    const groupsBySha = new Map<string, Map<string, BuildAttributionCandidate[]>>();
+
+    for (const row of this.readAllRows()) {
+      const shaLower = row.sha.toLowerCase();
+      if (!activeShas.has(shaLower)) continue;
+      let byRepo = groupsBySha.get(shaLower);
+      if (!byRepo) {
+        byRepo = new Map();
+        groupsBySha.set(shaLower, byRepo);
+      }
+      let bucket = byRepo.get(row.repo_path);
+      if (!bucket) {
+        bucket = [];
+        byRepo.set(row.repo_path, bucket);
+      }
+      bucket.push({ row, inFlight: inFlightIds.has(row.id) });
+    }
+    return groupsBySha;
+  }
+
   private readAllRows(): CiWatchRow[] {
     return this.opts.db
       .prepare('SELECT * FROM ci_watches ORDER BY pushed_at DESC, created_at DESC')
@@ -999,6 +1179,83 @@ export class BuildTracker {
 
 function buildDedupeKey(b: Pick<CiBuildRun, 'connectionId' | 'buildKey'>): string {
   return `${b.connectionId}\0${b.buildKey}`;
+}
+
+function mergeTickBuildRun(prev: CiBuildRun | undefined, next: CiBuildRun): CiBuildRun {
+  if (!prev) return next;
+  if (isCiBuildTerminalState(prev.state) && !isCiBuildTerminalState(next.state)) {
+    return prev;
+  }
+  const startedAt = next.startedAt ?? prev.startedAt;
+  const finishedAt = next.finishedAt ?? prev.finishedAt;
+  const durationMs = next.durationMs ?? prev.durationMs;
+  const progressPct =
+    next.state === 'running' ? (next.progressPct ?? prev.progressPct) : next.progressPct;
+  return {
+    ...next,
+    startedAt,
+    finishedAt,
+    durationMs,
+    ...(progressPct !== undefined ? { progressPct } : {}),
+  };
+}
+
+/**
+ * Pick the single watch within a `(repo_path, sha)` group that owns a CI build
+ * run, or `null` when an already-terminal sibling watch already owns it.
+ *
+ * Prevents pushing the same commit SHA to a non-building feature branch and
+ * then to `master` from attaching the `master` build to both watches, firing
+ * duplicate notifications, or misattributing the build to the earlier branch.
+ */
+function pickTargetWatchForBuild(
+  group: readonly BuildAttributionCandidate[],
+  run: CiBuildRun,
+  discoveredByWatch: ReadonlyMap<string, ReadonlyMap<string, CiBuildRun>>,
+  preferredBranch?: string | null,
+): string | null {
+  const dedupeKey = buildDedupeKey(run);
+
+  // 1. Sticky ownership across all watches (in-flight and terminal) sharing (repo_path, sha).
+  for (const candidate of group) {
+    const inTick = discoveredByWatch.get(candidate.row.id)?.get(run.buildKey);
+    if (inTick && buildDedupeKey(inTick) === dedupeKey) {
+      return candidate.inFlight ? candidate.row.id : null;
+    }
+    const persisted = parseBuildsJson(candidate.row.builds_json);
+    if (persisted.some((b) => buildDedupeKey(b) === dedupeKey)) {
+      return candidate.inFlight ? candidate.row.id : null;
+    }
+  }
+
+  const inFlight = group.filter((c) => c.inFlight);
+  if (inFlight.length === 0) return null;
+  if (inFlight.length === 1) return inFlight[0]!.row.id;
+
+  let pool = inFlight;
+
+  if (preferredBranch) {
+    const branchMatched = pool.filter((c) => c.row.branch === preferredBranch);
+    if (branchMatched.length > 0) {
+      pool = branchMatched;
+    }
+  }
+
+  if (pool.length > 1 && run.startedAt !== null) {
+    const startedCutoff = run.startedAt + BUILD_START_SKEW_GRACE_MS;
+    const beforeStart = pool.filter((c) => c.row.pushed_at <= startedCutoff);
+    if (beforeStart.length > 0) {
+      pool = beforeStart;
+    }
+  }
+
+  const sorted = [...pool].sort(
+    (a, b) =>
+      b.row.pushed_at - a.row.pushed_at ||
+      b.row.created_at - a.row.created_at ||
+      a.row.id.localeCompare(b.row.id),
+  );
+  return sorted[0]!.row.id;
 }
 
 function hasBuildOnConnection(buildsJson: string, connectionId: string): boolean {

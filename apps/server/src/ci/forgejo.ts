@@ -61,6 +61,8 @@ export interface ForgejoParsedRemote {
 export interface ForgejoParsedRun {
   run: CiBuildRun;
   commitSha: string | null;
+  /** Branch/ref name from `prettyref` (used only in-memory for same-SHA disambiguation, never stored). */
+  branchRef: string | null;
 }
 
 export interface ForgejoTestOutcome {
@@ -318,6 +320,9 @@ export function parseForgejoRunItem(
   const rawSha = typeof obj.commit_sha === 'string' ? obj.commit_sha.trim() : '';
   const commitSha = HEX_40_RE.test(rawSha) ? rawSha.toLowerCase() : null;
 
+  const rawPrettyRef = typeof obj.prettyref === 'string' ? obj.prettyref.trim() : '';
+  const branchRef = rawPrettyRef.replace(/^refs\/heads\//, '') || null;
+
   return {
     run: {
       connectionId,
@@ -334,6 +339,7 @@ export function parseForgejoRunItem(
       ...(externalRunId !== null ? { externalRunId: String(externalRunId) } : {}),
     },
     commitSha,
+    branchRef,
   };
 }
 

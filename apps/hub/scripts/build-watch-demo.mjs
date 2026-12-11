@@ -304,11 +304,36 @@ async function startStubBamboo() {
     }
 
     if (url.pathname === '/rest/api/latest/result') {
-      const active = [...buildsByKey.values()]
-        .filter((b) => b.lifeCycleState === 'Pending' || b.lifeCycleState === 'Queued' || b.lifeCycleState === 'InProgress')
+      // Mirror real Bamboo 12.1.8 (`RestHelper.getLifeCycleStateQueryParam` ->
+      // `LifeCycleState.getInstance(val)`): reject comma-separated or unknown
+      // `lifeCycleState` query values with HTTP 400.
+      const VALID_LIFECYCLE_STATES = new Set(['Pending', 'Queued', 'InProgress', 'Finished', 'NotBuilt']);
+      const lifeCycleFilter = url.searchParams.get('lifeCycleState');
+      if (lifeCycleFilter !== null && lifeCycleFilter !== '' && !VALID_LIFECYCLE_STATES.has(lifeCycleFilter)) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message: `Invalid lifeCycleState: ${lifeCycleFilter}`, 'status-code': 400 }));
+        return;
+      }
+
+      const includeAllStates = url.searchParams.get('includeAllStates') === 'true';
+      const maxResultsParam = Number(url.searchParams.get('max-results') ?? '25');
+      const maxResults = Number.isFinite(maxResultsParam) && maxResultsParam > 0 ? Math.floor(maxResultsParam) : 25;
+
+      // Return latest build per plan, optionally filtered by single `lifeCycleState`.
+      const latestByPlan = new Map();
+      for (const b of buildsByKey.values()) {
+        if (lifeCycleFilter && b.lifeCycleState !== lifeCycleFilter) continue;
+        if (!includeAllStates && !lifeCycleFilter && b.lifeCycleState !== 'Finished') continue;
+        const prev = latestByPlan.get(b.planKey);
+        if (!prev || b.buildNumber > prev.buildNumber) {
+          latestByPlan.set(b.planKey, b);
+        }
+      }
+      const list = [...latestByPlan.values()]
+        .slice(0, maxResults)
         .map((b) => formatBambooResult(b, baseUrl));
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ results: { size: active.length, result: active } }));
+      res.end(JSON.stringify({ results: { size: list.length, result: list } }));
       return;
     }
 

@@ -72,6 +72,20 @@ describe('PA-259: /api/ci/* routes, encryption posture, auth refusals, and secre
         }
         return new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401 });
       }
+      if (url.startsWith('https://bamboo.local.shifamily.com/rest/api/latest/result?')) {
+        if (lastSeenAuthHeader !== `Bearer ${SECRET_BAMBOO_TOKEN}` && lastSeenAuthHeader !== `Bearer ${SECRET_NEW_TOKEN}`) {
+          return new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401 });
+        }
+        const parsed = new URL(url);
+        const lcs = parsed.searchParams.get('lifeCycleState');
+        if (lcs && lcs.includes(',')) {
+          return new Response(JSON.stringify({ message: 'Invalid lifeCycleState' }), { status: 400 });
+        }
+        return new Response(JSON.stringify({ results: { result: [] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       if (url === 'https://git.shifamily.com/api/v1/version') {
         return new Response(JSON.stringify({ version: '15.0.12+gitea-1.22.0' }), {
           status: 200,

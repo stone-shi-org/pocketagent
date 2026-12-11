@@ -13,7 +13,7 @@
 
 | Area | Recommendation | Key Caveat / Gotcha Discovered |
 | --- | --- | --- |
-| **Build watch 1 (PA-259) — Bamboo** | **Hybrid 3-endpoint lookup:**<br>1. Active server-wide poll (1 req / poll): `GET /rest/api/latest/result?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&expand=results.result&max-results=50`<br>2. Commit lookup (unmatched `waiting` watches, branch plans, multi-commit pushes): `GET /rest/api/latest/result/byChangeset/{sha}?expand=results.result` (fallback `byCheckoutChangeset/{sha}?expand=results.result` if empty)<br>3. Tracked build poll (once `buildResultKey` is known): `GET /rest/api/latest/result/{buildResultKey}` | - `GET /result/{plan}/latest` **skips `InProgress` builds** (verified live during `PA-PD-242`).<br>- Cancelled/stopped builds have `lifeCycleState: "NotBuilt"`, `buildState: "Unknown"`, and **`finished: false`** (verified live on `EM-EM-44` & `LIV-LIV-34`) — never use `finished` alone to test terminal state.<br>- Unexpanded list endpoints omit `vcsRevisionKey`; always pass `expand=results.result`.<br>- Never expand `changes`; discard `buildReason` / `reasonSummary`. |
+| **Build watch 1 (PA-259) — Bamboo** | **Hybrid 3-endpoint lookup:**<br>1. Latest-results server-wide poll (1 req / poll): `GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=100` *(omit `lifeCycleState`!)*<br>2. Commit lookup (unmatched `waiting` watches, branch plans, multi-commit pushes): `GET /rest/api/latest/result/byChangeset/{sha}?expand=results.result` (fallback `byCheckoutChangeset/{sha}?expand=results.result` if empty)<br>3. Tracked build poll (once `buildResultKey` is known): `GET /rest/api/latest/result/{buildResultKey}` | - **CRITICAL Bamboo 12.1.8 bug (verified live in `atlassian-bamboo-plugin-rest-12.1.8.jar` & access logs):** Despite Bamboo's OpenAPI spec describing comma-separated `lifeCycleState`, `ResultServiceImpl.addBuildSearchCriteria` calls `RestHelper.getLifeCycleStateQueryParam` → `LifeCycleState.getInstance(val)` (single enum lookup), returning **HTTP 400** on `lifeCycleState=Pending,Queued,InProgress`. Omit `lifeCycleState` and pass `includeAllStates=true` instead.<br>- `GET /result/{plan}/latest` **skips `InProgress` builds** (verified live during `PA-PD-242`).<br>- Cancelled/stopped builds have `lifeCycleState: "NotBuilt"`, `buildState: "Unknown"`, and **`finished: false`** (verified live on `EM-EM-44` & `LIV-LIV-34`) — never use `finished` alone to test terminal state.<br>- Unexpanded list endpoints omit `vcsRevisionKey`; always pass `expand=results.result`.<br>- Never expand `changes`; discard `buildReason` / `reasonSummary`. |
 | **Build watch 1b (PA-260) — Forgejo 15.0.12** | **Single endpoint:**<br>`GET /api/v1/repos/{owner}/{repo}/actions/runs?head_sha={sha}&limit=10`<br>Header: `Authorization: token <PAT>` (scope: `read:repository`, non-`public-only`) | - **CRITICAL host mismatch on `iqb` (verified live):** HTTPS base URL is `https://git.shifamily.com`, but `iqb`'s SSH remote is `ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git` (host **`git-ssh.shifamily.com`**, port `2222`). PA-259/PA-260 **must** support an optional `sshHost` / alternate Git host on Forgejo connections (and `ssh://user@host:port/owner/repo.git` parsing), or SSH pushes from `iqb` will never match.<br>- Unstarted/running `started`/`stopped` fields serialize as Unix epoch `"1970-01-01T00:00:00Z"` (not `null`); `duration` is **nanoseconds**.<br>- Discard untrusted `title` and `event_payload` immediately. |
 | **Push detection (PA-259)** | Tail `<common gitdir>/logs/refs/remotes/<remote>/<branch>` recursively (skip `HEAD`), match exact tab-delimited message `update by push`. | - `git reflog expire` / `git gc` **replaces the inode and shrinks file size** (verified live) — track `{ ino, offset }` per file and reset on inode change or shrink.<br>- Immune to `packed-refs`; incompatible with `reftable` (`git init --ref-format=reftable`); does not fire on tag-only pushes, raw-URL pushes, `--single-branch` non-tracked branches, or Gerrit `refs/for/*`. |
 | **Polling cost & ETag** | Poll every 10 s **only while watches are in flight**; stop when idle. **Do not implement ETag / `If-None-Match`.** | Neither Forgejo `15.0.12` nor Bamboo `12.1.8` emits `ETag` or honours `If-None-Match` (`304`) on CI result endpoints. LAN RTT is ~11–14 ms; idle cost is 0 req/s. |
@@ -196,9 +196,10 @@ Verified from Forgejo `v15.0.12` source (`routers/api/v1/api.go:253-267, 779, 88
   - Live HTTPS RTT and unauthenticated `401` response headers via `curl`
 - **Verified from official Atlassian Bamboo REST OpenAPI 3.0.1 spec** (`https://developer.atlassian.com/server/bamboo/rest/api-group-api/`) & Atlassian documentation:
   - Exact parameter lists and descriptions for `/api/latest/result/byChangeset/{csid}`, `/api/latest/result/byCheckoutChangeset/{csid}`, `/api/latest/result`, `/api/latest/result/{projectKey}-{buildKey}`, `/api/latest/result/status/{projectKey}-{buildKey}-{buildNumber}`, `/api/latest/queue`, and `LifeCycleState` enum
-- **Unverified live** (Bamboo PAT is held inside the Bamboo MCP server, which does not expose a `byChangeset` or `lifeCycleState` query tool):
-  - Direct live `GET /rest/api/latest/result/byChangeset/{sha}` during an `InProgress`/`Queued` build
-  - Direct live `lifeCycleState=Pending,Queued,InProgress` filter and authenticated `200 OK` HTTP headers (see §5 smoke check)
+- **Verified live (follow-up against live Bamboo 12.1.8 access logs & `atlassian-bamboo-plugin-rest-12.1.8.jar`):**
+  - `GET /rest/api/latest/result?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&expand=results.result&max-results=50` returns **HTTP 400** on Bamboo 12.1.8: `RestHelper.getLifeCycleStateQueryParam()` calls `LifeCycleState.getInstance(val)` (single enum, not comma-separated).
+  - `GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=100` (omitting `lifeCycleState`) calls `criteriaBuilder.setAllLifeCycleState()` and returns `200 OK` with `vcsRevisionKey` across all states (`Pending`, `Queued`, `InProgress`, `Finished`, `NotBuilt`).
+  - `ResultServiceImpl.getBuildResultsForChangeSetId` and `getBuildResultsForCheckoutChangeSetId` both call `prepareBuildHistoryResponse(list, uriInfo)`, honoring `expand=results.result`.
 
 ### 2.1 Does `GET /rest/api/latest/result/byChangeset/<sha>` Show Queued or In-Progress Builds?
 
@@ -370,8 +371,8 @@ function mapBambooState(lifeCycleState: string, buildState: string): BuildWatchS
 
 | Candidate Endpoint | Compact Payload Size (Measured) | Returns `InProgress`? | Returns `vcsRevisionKey`? | Needs `planKey`? | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **`GET /rest/api/latest/result?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&expand=results.result&max-results=50`** | ~180 B (0 active) / ~2.3 KB (1 active) | **Yes** *(top-level `/result?includeAllStates=true&expand=results.result` verified live with `PA-PD-242`; `lifeCycleState` filter per Bamboo OpenAPI spec)* | **Yes** *(requires `expand=results.result`)* | **No** | **Cheapest active discovery (1 req/poll for the whole server)**; covers all top-level plans at once. |
-| `GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=25` | 31.5 KB (all 15 plans) | **Yes** *(verified live)* | **Yes** | No | Fallback if `lifeCycleState` filter behaves unexpectedly; still only 1 req/poll. |
+| **`GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=100`** | 31.5 KB (all 15 plans) | **Yes** *(verified live with `PA-PD-242` & `PA-PD-246`)* | **Yes** *(requires `expand=results.result`)* | **No** | **Recommended server-wide sweep (1 req/poll)**; covers all top-level plans across `Pending`, `Queued`, `InProgress`, `Finished`, and `NotBuilt`. |
+| `GET /rest/api/latest/result?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&...` | *(HTTP 400 error)* | **NO — HTTP 400** *(verified live on Bamboo 12.1.8)* | N/A | No | **Do NOT use.** `RestHelper.getLifeCycleStateQueryParam` calls `LifeCycleState.getInstance(val)` (singular enum) and rejects comma-separated values with HTTP 400 despite Bamboo's OpenAPI docs. |
 | `GET /rest/api/latest/result?includeAllStates=true&max-results=25` *(no expand)* | 10.2 KB (15 plans) | Yes | **NO** *(verified live)* | No | Unusable for SHA matching without a follow-up request per active plan. |
 | **`GET /rest/api/latest/result/{buildResultKey}`** | ~2.1–2.5 KB | **Yes** *(verified live + includes `progress`)* | **Yes** | Known after discovery | **Best per-build follow-up** once `buildResultKey` is discovered. |
 | `GET /rest/api/latest/result/status/{buildResultKey}` | ~0.5 KB *(spec)* | Yes *(in-memory, zero DB)* | No | Known after discovery | Optional micro-optimization; returns `404` when finished, requiring a final `/result/{buildResultKey}` fetch anyway. |
@@ -406,12 +407,13 @@ Measured live on this Bamboo `12.1.8` instance across all three trigger styles p
 ### 2.6 Recommended Bamboo Poll Algorithm for PA-259
 
 Auth header: `Authorization: Bearer <PAT>` + `Accept: application/json` (Bamboo Data Center / Server PAT).
-Connection `Test` endpoint: `GET /rest/api/latest/info` (returns `version`, `state: "RUNNING"`, ~130 B).
+Connection `Test` endpoints: `GET /rest/api/latest/info` (returns `version`, `state: "RUNNING"`, ~130 B) followed by `GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=1` (verifies build-result read access and exact sweep query syntax).
 
 Each 10 s poll cycle (only when ≥1 Bamboo watch is in `waiting`, `queued`, or `running`; 1 in-flight request per connection):
-1. **Active sweep (1 request per Bamboo connection):**
-   `GET /rest/api/latest/result?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&expand=results.result&max-results=50`
-   Match any active result whose `vcsRevisionKey` equals a watched `sha` (attaches/updates its `buildResultKey` and `lifeCycleState`).
+1. **Latest-results sweep (1 request per Bamboo connection):**
+   `GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=100`
+   (`lifeCycleState` omitted because Bamboo 12.1.8 rejects comma-separated values with HTTP 400.)
+   Match any result whose `vcsRevisionKey` equals a watched `sha` (attaches/updates its `buildResultKey` and `lifeCycleState`, catching both active and fast-finishing builds).
 2. **Tracked build updates (1 request per known non-terminal `buildResultKey` not already resolved):**
    `GET /rest/api/latest/result/{buildResultKey}`
    Immediately captures `InProgress` → `Finished` (`Successful` / `Failed`) or `NotBuilt` (`cancelled`), plus optional `progress.percentageCompleted`.
@@ -551,7 +553,7 @@ content-length: 99
 
 - **Idle (no in-flight watches):** **0 req/s** on both servers.
 - **Typical active state — 1 Bamboo push building (`PA-PD`):**
-  - While `waiting` (typically 1 poll tick = 0–5 s for webhook plans, or 1–18 ticks for 180 s polling plans): `1` active sweep (`/result?includeAllStates=true&lifeCycleState=...`) + `1` `byChangeset/{sha}` = **2 req / 10 s** (~2.5 KB / 10 s, ~25 ms total LAN time).
+  - While `waiting` (typically 1 poll tick = 0–5 s for webhook plans, or 1–18 ticks for 180 s polling plans): `1` latest-results sweep (`/result?includeAllStates=true&expand=results.result&max-results=100`, ~31.5 KB for 15 plans) + `1` `byChangeset/{sha}` = **2 req / 10 s** (~32 KB / 10 s, ~25 ms total LAN time).
   - Once `buildResultKey` is found (`queued`/`running`): `1` active sweep + `1` `GET /result/{buildResultKey}` (or just `1` `/result/{buildResultKey}` if no `waiting` watches remain!) = **1–2 req / 10 s** (~2.5–4.8 KB / 10 s).
   - Over a 10-minute `PA-PD` build: ~60–120 lightweight GETs total (~150–300 KB total), negligible for a self-hosted Bamboo instance.
 - **Typical active state — 1 Forgejo push building (`iqb`):**
@@ -566,7 +568,6 @@ content-length: 99
 Three items could not be executed live in this environment (no raw Forgejo or Bamboo PAT in env; Linux host only) and should be smoke-checked during implementation:
 
 1. **Forgejo authenticated `iqb` call (PA-260):** Once a `read:repository` Forgejo PAT is saved in Settings → CI servers, run one `GET https://git.shifamily.com/api/v1/repos/stoneshi/interview-question-bank/actions/runs?head_sha=<recent-main-sha>&limit=10` and record the actual redacted JSON fixture (confirming `workflow_id`, `html_url`, `index_in_repo`, `started`/`stopped` timezone format, and byte size with `event_payload`).
-2. **Bamboo `byChangeset` & `lifeCycleState` filter live check (PA-259):** Once a Bamboo PAT is saved in Settings → CI servers, verify:
-   - `GET /rest/api/latest/result?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&expand=results.result&max-results=50` returns `200 OK` (and excludes `Finished` builds).
-   - `GET /rest/api/latest/result/byChangeset/<sha>?expand=results.result` returns `200 OK` with `vcsRevisionKey` populated (and confirm whether an `InProgress` build appears or is omitted, plus confirm no `ETag` header on `200 OK`).
+2. **Bamboo `byChangeset` & `lifeCycleState` filter live check (COMPLETED — caught live bug):**
+   - `GET /rest/api/latest/result?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&expand=results.result&max-results=50` returned **HTTP 400** on Bamboo 12.1.8 (`RestHelper.getLifeCycleStateQueryParam` calls `LifeCycleState.getInstance(val)` as a singular enum). Fixed by omitting `lifeCycleState` and using `GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=100` (verified `200 OK` live with `PA-PD-246`).
 3. **macOS Apple Git spot check (optional, PA-259):** On a macOS host with Apple Git, confirm `git push` against a throwaway `/tmp` bare repo appends `\tupdate by push` to `<common gitdir>/logs/refs/remotes/origin/<branch>` as guaranteed by upstream `transport.c`.

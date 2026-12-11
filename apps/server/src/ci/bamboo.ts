@@ -5,10 +5,14 @@ import { MAX_CI_LOG_LINES, readBoundedTailText } from './failure-logs.js';
  * PA-259: Atlassian Bamboo REST client & pure response mapper.
  *
  * Implements the 3-endpoint lookup strategy and state-mapping rules verified
- * live against Bamboo 12.1.8 in PA-258 (`docs/build-watch-phase0-findings.md` §2):
+ * live against Bamboo 12.1.8 (`docs/build-watch-phase0-findings.md` §2):
  *
- * 1. Active sweep (1 req / poll / connection):
- *    `GET /rest/api/latest/result?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&expand=results.result&max-results=50`
+ * 1. Latest-results sweep (1 req / poll / connection):
+ *    `GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=100`
+ *    (`lifeCycleState` is deliberately omitted: Bamboo 12.1.8's
+ *    `RestHelper.getLifeCycleStateQueryParam` passes the raw query value to
+ *    `LifeCycleState.getInstance(val)` as a single enum, returning HTTP 400 on
+ *    comma-separated lists.)
  * 2. Tracked build update (once `buildResultKey` is known):
  *    `GET /rest/api/latest/result/{buildResultKey}`
  * 3. Changeset lookup (for `waiting` watches, multi-plan fan-out, branch plans):
@@ -278,9 +282,10 @@ async function fetchBambooJson(
 }
 
 /**
- * Test Bamboo connectivity & PAT validity via `GET /rest/api/latest/info`
- * (PA-258 §2.6: returns `{ version, buildNumber, state }` on 200 and 401 on
- * invalid/missing PAT).
+ * Test Bamboo connectivity & PAT validity:
+ * 1. `GET /rest/api/latest/info` confirms server identity (`version`, `state`) and PAT auth.
+ * 2. `GET /rest/api/latest/result?includeAllStates=true&expand=results.result&max-results=1`
+ *    verifies the exact build-results sweep endpoint and query syntax work with the PAT.
  */
 export async function testBambooConnection(
   normalizedBaseUrl: string,
@@ -288,25 +293,51 @@ export async function testBambooConnection(
   opts: BambooRequestOptions = {},
 ): Promise<BambooTestOutcome> {
   const base = normalizedBaseUrl.replace(/\/+$/, '');
-  const url = `${base}/rest/api/latest/info`;
+  const infoUrl = `${base}/rest/api/latest/info`;
+  const sweepUrl =
+    `${base}/rest/api/latest/result` +
+    '?includeAllStates=true&expand=results.result&max-results=1';
+  let version: string | null = null;
   try {
-    const raw = await fetchBambooJson(url, token, opts);
+    const raw = await fetchBambooJson(infoUrl, token, opts);
     const obj = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
-    const version = typeof obj.version === 'string' && obj.version.trim() ? obj.version.trim() : null;
+    version = typeof obj.version === 'string' && obj.version.trim() ? obj.version.trim() : null;
     const state = typeof obj.state === 'string' && obj.state.trim() ? obj.state.trim() : null;
+
+    const sweepRaw = await fetchBambooJson(sweepUrl, token, opts);
+    if (
+      typeof sweepRaw !== 'object' ||
+      sweepRaw === null ||
+      typeof (sweepRaw as Record<string, unknown>).results !== 'object' ||
+      (sweepRaw as Record<string, unknown>).results === null
+    ) {
+      return {
+        ok: false,
+        message: 'Bamboo returned an unexpected response from /rest/api/latest/result.',
+        serverVersion: version,
+      };
+    }
+
     const detail = [version ? `Bamboo ${version}` : 'Bamboo', state ? `(${state})` : null]
       .filter(Boolean)
       .join(' ');
     return { ok: true, message: `Connected to ${detail}.`, serverVersion: version };
   } catch (err) {
     const message = err instanceof BambooHttpError ? err.message : 'Bamboo connection test failed.';
-    return { ok: false, message, serverVersion: null };
+    return { ok: false, message, serverVersion: version };
   }
 }
 
 /**
- * Active server-wide sweep (1 request per Bamboo connection per poll tick).
- * Covers Pending, Queued, and InProgress builds across all top-level plans.
+ * Server-wide latest-results sweep (1 request per Bamboo connection per poll tick).
+ *
+ * Deliberately omits `lifeCycleState`: despite Bamboo's OpenAPI docs describing a
+ * comma-separated filter, Bamboo 12.1.8's `ResultServiceImpl.addBuildSearchCriteria`
+ * calls `RestHelper.getLifeCycleStateQueryParam` -> `LifeCycleState.getInstance(val)`
+ * (single enum lookup), rejecting `Pending,Queued,InProgress` with HTTP 400.
+ * Passing `includeAllStates=true` without `lifeCycleState` returns the latest result
+ * per top-level plan across Pending, Queued, InProgress, Finished, and NotBuilt with
+ * `vcsRevisionKey` populated — covering both in-progress and fast-finishing builds.
  */
 export async function fetchBambooActiveResults(
   normalizedBaseUrl: string,
@@ -317,7 +348,7 @@ export async function fetchBambooActiveResults(
   const base = normalizedBaseUrl.replace(/\/+$/, '');
   const url =
     `${base}/rest/api/latest/result` +
-    '?includeAllStates=true&lifeCycleState=Pending,Queued,InProgress&expand=results.result&max-results=50';
+    '?includeAllStates=true&expand=results.result&max-results=100';
   const raw = await fetchBambooJson(url, token, opts);
   return parseBambooResultList(raw, base, connectionId);
 }
