@@ -10,6 +10,7 @@ import { AgentBinaryCopy, AgentSetupState } from './agent-install.js';
 import { CronJobSummary } from './cron.js';
 import { WebhookSummary } from './webhooks.js';
 import { ProtocolRange } from './protocol-negotiation.js';
+import { HostProfile, ProcessBackendId } from './capabilities.js';
 
 /**
  * Lifecycle of a server-owned PTY session.
@@ -664,6 +665,17 @@ export const HostInfo = z.object({
    */
   platform: z.string().max(32).optional(),
   arch: z.string().max(32).optional(),
+  /**
+   * PA-275: Measured host profile and feature support (`profile`,
+   * `profileReasons`, `processBackends`, `tmuxAdoption`, `systemdScope`).
+   * All optional so older backends and Hubs treat absent fields as a legacy
+   * full-feature host.
+   */
+  profile: HostProfile.optional(),
+  profileReasons: z.array(z.string()).optional(),
+  processBackends: z.array(ProcessBackendId).optional(),
+  tmuxAdoption: z.boolean().optional(),
+  systemdScope: z.boolean().optional(),
 });
 export type HostInfo = z.infer<typeof HostInfo>;
 

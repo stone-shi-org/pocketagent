@@ -12254,6 +12254,14 @@ button.chat-rate-limit-badge {
 .hub-platform-pill {
   color: var(--text);
 }
+/* PA-275: lite host profile badge and capability detail */
+.hub-profile-pill.lite {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.hub-cap-profile-lite {
+  color: var(--muted);
+}
 .hub-host-capabilities {
   display: flex;
   flex-direction: column;

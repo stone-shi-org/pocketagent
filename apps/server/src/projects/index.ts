@@ -36,6 +36,7 @@ import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { buildEffectiveSessionPins, isSessionPinned, readAllPinnedItems } from '../chats/pins.js';
 import { readChatReadMarks, sessionAttention, type ReadMarks } from '../chats/read-marks.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
+import type { HostProfileCapabilities } from '../capabilities/host-profile.js';
 import {
   AUTO_HIDDEN_DIRS,
   readCronJobs,
@@ -140,6 +141,14 @@ export interface ProjectServiceOptions {
    * home screen's "Notes" category rather than "Projects".
    */
   getNoteVaultPaths?: () => ReadonlySet<string>;
+  /**
+   * PA-275: Measured host profile and feature support (`profile`,
+   * `profileReasons`, `processBackends`, `tmuxAdoption`, `systemdScope`).
+   * Optional so direct unit constructions stay compatible.
+   */
+  getHostProfile?: () => HostProfileCapabilities;
+  /** Injectable platform for tests (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
 }
 
 export class ProjectService {
@@ -154,6 +163,8 @@ export class ProjectService {
   private readonly getQueuedWork: () => Map<string, QueuedRunSummary[]>;
   private readonly getRunningSessions: (() => number) | null;
   private readonly getNoteVaultPaths: () => ReadonlySet<string>;
+  private readonly getHostProfile: (() => HostProfileCapabilities) | null;
+  private readonly platform: NodeJS.Platform;
 
   constructor(options: ProjectServiceOptions) {
     this.workspaces = options.workspaces;
@@ -167,6 +178,8 @@ export class ProjectService {
     this.getQueuedWork = options.getQueuedWork ?? ((): Map<string, QueuedRunSummary[]> => new Map());
     this.getRunningSessions = options.getRunningSessions ?? null;
     this.getNoteVaultPaths = options.getNoteVaultPaths ?? ((): ReadonlySet<string> => new Set());
+    this.getHostProfile = options.getHostProfile ?? null;
+    this.platform = options.platform ?? process.platform;
   }
 
   /**
@@ -178,6 +191,7 @@ export class ProjectService {
    */
   host(): HostInfo {
     const seed = `${this.hostname} ${this.workspaces.getRoots().join(' ')}`;
+    const hostProfile = this.getHostProfile?.();
     return {
       id: crypto.createHash('sha256').update(seed).digest('base64url').slice(0, 16),
       name: shortHostname(this.hostname),
@@ -192,8 +206,17 @@ export class ProjectService {
       // or a future embedding) should not claim nothing is running.
       ...(this.getRunningSessions ? { runningSessions: this.getRunningSessions() } : {}),
       codeServerBaseUrl: this.getCodeServerBaseUrl(),
-      platform: process.platform,
+      platform: this.platform,
       arch: process.arch,
+      ...(hostProfile
+        ? {
+            profile: hostProfile.profile,
+            profileReasons: hostProfile.profileReasons,
+            processBackends: hostProfile.processBackends,
+            tmuxAdoption: hostProfile.tmuxAdoption,
+            systemdScope: hostProfile.systemdScope,
+          }
+        : {}),
     };
   }
 

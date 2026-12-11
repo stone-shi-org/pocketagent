@@ -26,6 +26,7 @@ import { DeleteWorktreeFlow } from './DeleteWorktreeFlow.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { isMissingAdoptTargetError } from './RecreateShellDialog.js';
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
+import { hostSupportsTmuxAdoption } from '../hosts/host-profile.js';
 import { hostUrl, type HostEndpoint } from '../api/host.js';
 import { BrowserTreeRow, useOpenBrowser } from './BrowserButton.js';
 import {
@@ -1364,7 +1365,7 @@ function ProjectSection({
               void state.removeProject(project.cwd);
             }}
             onNewTmuxSession={
-              project.isDeleted
+              project.isDeleted || !hostSupportsTmuxAdoption(state.host)
                 ? undefined
                 : () => {
                     setMenuState(null);

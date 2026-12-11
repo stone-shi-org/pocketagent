@@ -78,7 +78,14 @@ import {
 } from './db/index.js';
 import { WorkspaceRegistry, createWorkspaceStore } from './workspaces/index.js';
 import { applyRuntimeSettings } from './settings/index.js';
-import { createDefaultRegistry, resolveExecutable, setAgentInstallPrefixSource } from './agents/registry.js';
+import {
+  createDefaultRegistry,
+  resolveExecutable,
+  setAgentInstallPrefixSource,
+  type ExecutableLookupOptions,
+} from './agents/registry.js';
+import { findSystemdRun } from './backends/systemd-scope.js';
+import { detectHostProfile } from './capabilities/host-profile.js';
 import type { AgentAdapter } from './agents/types.js';
 import { CustomClaudeProviderStore } from './agents/custom-providers-store.js';
 import { createBackend, DirectPtyBackend } from './backends/index.js';
@@ -338,6 +345,10 @@ export interface BuildAppOptions {
   ciFetch?: typeof fetch;
   /** PA-259: enable background reflog push detector and 10 s CI poll loop (default true). */
   enableCiWatch?: boolean;
+  /** PA-275: injectable host platform & executable lookup for lite-host unit tests. */
+  hostPlatform?: NodeJS.Platform;
+  hostProfileLookupOpts?: ExecutableLookupOptions;
+  findSystemdRunFn?: () => string | null;
   /**
    * Where log lines go, instead of the configured transport.
    *
@@ -724,6 +735,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
    */
   let queuedWork: () => Map<string, QueuedRunSummary[]> = () => new Map();
 
+  const hostPlatform = options.hostPlatform ?? process.platform;
+  const hostProfileLookupOpts = options.hostProfileLookupOpts;
+  const findSystemdRunFn = options.findSystemdRunFn ?? findSystemdRun;
+  const getHostProfile = (tmuxBinOverride?: string) =>
+    detectHostProfile({
+      platform: hostPlatform,
+      tmuxBin: tmuxBinOverride ?? config.tmuxBin,
+      lookupOpts: hostProfileLookupOpts,
+      findSystemdRunFn,
+    });
+
   const projects = new ProjectService({
     workspaces,
     conversations,
@@ -741,6 +763,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     getRunningSessions: () => sessions.runningCount(),
     // PA-188: keep Notes vaults out of the home Projects list.
     getNoteVaultPaths: () => notesVaults.getVaultPaths(),
+    getHostProfile: () => getHostProfile(),
+    platform: hostPlatform,
   });
   const worktrees = new WorktreeService({ workspaces });
 
@@ -1371,6 +1395,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     autocompleteMetrics,
     ci,
     clientErrors,
+    hostPlatform,
+    ...(hostProfileLookupOpts !== undefined ? { hostProfileLookupOpts } : {}),
+    findSystemdRunFn,
+    getHostProfile,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
   };

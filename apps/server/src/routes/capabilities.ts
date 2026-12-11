@@ -16,6 +16,7 @@ import {
   refreshHardwareProbe,
   type HardwareDetectOptions,
 } from '../capabilities/hardware.js';
+import { detectHostProfile } from '../capabilities/host-profile.js';
 import { readAgentDefaults } from '../db/index.js';
 import type { PocketContext } from '../types.js';
 
@@ -38,6 +39,10 @@ export interface BuildCapabilitiesOptions {
    * PA-174: Optional override for hardware detection paths and fixtures in unit tests.
    */
   hardware?: HardwareDetectOptions;
+  /**
+   * PA-275: Optional override for `systemd-run` probe in unit tests.
+   */
+  findSystemdRunFn?: () => string | null;
 }
 
 /**
@@ -60,9 +65,15 @@ export async function buildHostCapabilities(
   pocket: PocketContext,
   opts?: BuildCapabilitiesOptions,
 ): Promise<HostCapabilities> {
-  const platform = opts?.platform ?? process.platform;
+  const platform = opts?.platform ?? pocket.hostPlatform ?? process.platform;
   const arch = opts?.arch ?? process.arch;
   const osVersion = opts?.osVersion ?? os.release();
+  const lookupOverrides = {
+    searchDirs: opts?.searchDirs ?? pocket.hostProfileLookupOpts?.searchDirs,
+    pathExt: opts?.pathExt ?? pocket.hostProfileLookupOpts?.pathExt,
+    pathModule: opts?.pathModule ?? pocket.hostProfileLookupOpts?.pathModule,
+    fsModule: opts?.fsModule ?? pocket.hostProfileLookupOpts?.fsModule,
+  };
 
   const agents = pocket.agents
     .list()
@@ -97,10 +108,7 @@ export async function buildHostCapabilities(
       (c) =>
         resolveExecutable(c, {
           platform,
-          searchDirs: opts?.searchDirs,
-          pathExt: opts?.pathExt,
-          pathModule: opts?.pathModule,
-          fsModule: opts?.fsModule,
+          ...lookupOverrides,
         }) !== null,
     );
     if (found) {
@@ -133,6 +141,15 @@ export async function buildHostCapabilities(
     arch,
     ...opts?.hardware,
   });
+  const hostProfile = detectHostProfile({
+    platform,
+    tmuxBin: pocket.config.tmuxBin,
+    lookupOpts: {
+      platform,
+      ...lookupOverrides,
+    },
+    findSystemdRunFn: opts?.findSystemdRunFn ?? pocket.findSystemdRunFn,
+  });
 
   return {
     capabilitiesVersion: CAPABILITIES_VERSION,
@@ -147,6 +164,11 @@ export async function buildHostCapabilities(
     pocketAgents,
     hasWorkspaceIndex,
     hardware,
+    profile: hostProfile.profile,
+    profileReasons: hostProfile.profileReasons,
+    processBackends: hostProfile.processBackends,
+    tmuxAdoption: hostProfile.tmuxAdoption,
+    systemdScope: hostProfile.systemdScope,
   };
 }
 

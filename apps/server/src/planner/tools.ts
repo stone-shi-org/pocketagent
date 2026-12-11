@@ -54,6 +54,10 @@ import {
   type Config,
 } from '../config/index.js';
 import { findSystemdRun } from '../backends/systemd-scope.js';
+import {
+  adoptTmuxSocketProblem,
+  processBackendProblem,
+} from '../capabilities/host-profile.js';
 import { isObsidianPath } from '../notes/obsidian-config.js';
 import { isProtectedMetadataSegment, isProtectedWorkspacePath } from '../doc-workspaces/index.js';
 import {
@@ -5887,6 +5891,28 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return `Refusing: ${parsed.error.issues[0]?.message ?? 'invalid settings patch.'}`;
       }
       const validated = parsed.data as Record<string, unknown>;
+      const effectiveTmuxBin =
+        typeof validated.tmuxBin === 'string' && validated.tmuxBin.trim()
+          ? validated.tmuxBin.trim()
+          : deps.config.tmuxBin;
+      if (typeof validated.backend === 'string') {
+        const backendProblem = processBackendProblem(validated.backend, {
+          platform: process.platform,
+          tmuxBin: effectiveTmuxBin,
+        });
+        if (backendProblem !== null) {
+          return `Refusing: ${backendProblem}`;
+        }
+      }
+      if (typeof validated.adoptTmuxSocket === 'string') {
+        const adoptProblem = adoptTmuxSocketProblem(validated.adoptTmuxSocket, {
+          platform: process.platform,
+          tmuxBin: effectiveTmuxBin,
+        });
+        if (adoptProblem !== null) {
+          return `Refusing: ${adoptProblem}`;
+        }
+      }
       const sliceProblem = tmuxSessionScopeSliceProblem(
         validated.tmuxSessionScopeSlice as string | null | undefined,
         process.platform,

@@ -370,6 +370,12 @@ export class TmuxBackend implements ProcessBackend {
   }
 
   async checkAvailable(): Promise<{ available: boolean; reason?: string }> {
+    if (process.platform === 'win32') {
+      return {
+        available: false,
+        reason: 'Process backend "tmux" is not supported on Windows — no tmux on Windows. Use POCKETAGENT_BACKEND=direct.',
+      };
+    }
     try {
       const { stdout } = await execFileAsync(this.bin, ['-V'], { env: this.serverEnv });
       return { available: true, reason: stdout.trim() };

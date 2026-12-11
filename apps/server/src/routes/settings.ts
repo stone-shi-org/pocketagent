@@ -5,7 +5,10 @@ import {
   resolveNotesVaultsDir,
   tmuxSessionScopeSliceProblem,
 } from '../config/index.js';
-import { findSystemdRun } from '../backends/systemd-scope.js';
+import {
+  adoptTmuxSocketProblem,
+  processBackendProblem,
+} from '../capabilities/host-profile.js';
 import { resolveExecutable } from '../agents/registry.js';
 import type { PocketContext } from '../types.js';
 import {
@@ -79,15 +82,45 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
     const patch = parsed.data as Record<string, unknown>;
+    const { config, sessions, db, hostPlatform, hostProfileLookupOpts, findSystemdRunFn } = app.pocket;
+    const effectiveTmuxBin =
+      typeof patch.tmuxBin === 'string' && patch.tmuxBin.trim() ? patch.tmuxBin.trim() : config.tmuxBin;
+    if (typeof patch.backend === 'string') {
+      const backendProblem = processBackendProblem(patch.backend, {
+        platform: hostPlatform,
+        tmuxBin: effectiveTmuxBin,
+        lookupOpts: hostProfileLookupOpts,
+      });
+      if (backendProblem !== null) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: backendProblem },
+        });
+      }
+    }
+    if (typeof patch.adoptTmuxSocket === 'string') {
+      const adoptProblem = adoptTmuxSocketProblem(patch.adoptTmuxSocket, {
+        platform: hostPlatform,
+        tmuxBin: effectiveTmuxBin,
+        lookupOpts: hostProfileLookupOpts,
+      });
+      if (adoptProblem !== null) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: adoptProblem },
+        });
+      }
+    }
     if (typeof patch.tmuxSessionScopeSlice === 'string') {
-      const sliceProblem = tmuxSessionScopeSliceProblem(patch.tmuxSessionScopeSlice, process.platform, findSystemdRun);
+      const sliceProblem = tmuxSessionScopeSliceProblem(
+        patch.tmuxSessionScopeSlice,
+        hostPlatform,
+        findSystemdRunFn,
+      );
       if (sliceProblem !== null) {
         return reply.code(400).send({
           error: { code: 'bad_request', message: sliceProblem },
         });
       }
     }
-    const { config, sessions, db } = app.pocket;
     if (typeof patch.notesVaultsDir === 'string') {
       const notesDirProblem = notesVaultsDirProblem(patch.notesVaultsDir, config.dataDir);
       if (notesDirProblem !== null) {

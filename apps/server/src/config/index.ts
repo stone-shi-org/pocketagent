@@ -14,6 +14,7 @@ import { isValidChromeExtensionId } from '../security-headers.js';
 import { parseCodeServerTarget, type CodeServerTarget } from '../code-server/target.js';
 import type { ExecutableLookupOptions } from '../agents/registry.js';
 import { resolveDefaultShell } from '../agents/shell.js';
+import { adoptTmuxSocketProblem, processBackendProblem } from '../capabilities/host-profile.js';
 import { canonicalizePath, canonicalPathKey, isContained, pathModuleFor } from '../path-identity.js';
 import {
   assertWindowsDataDirAclSecure,
@@ -837,6 +838,25 @@ export function loadConfig(
     }
   }
 
+  const backendProblem = processBackendProblem(e.POCKETAGENT_BACKEND, {
+    platform,
+    tmuxBin: e.POCKETAGENT_TMUX_BIN.trim(),
+    checkBinary: false,
+  });
+  if (backendProblem !== null) {
+    throw new ConfigError(backendProblem);
+  }
+
+  const adoptTmuxSocket = e.POCKETAGENT_ADOPT_TMUX_SOCKET.trim();
+  const adoptProblem = adoptTmuxSocketProblem(adoptTmuxSocket, {
+    platform,
+    tmuxBin: e.POCKETAGENT_TMUX_BIN.trim(),
+    checkBinary: false,
+  });
+  if (adoptProblem !== null) {
+    throw new ConfigError(adoptProblem);
+  }
+
   const tmuxSessionScopeSlice = e.POCKETAGENT_TMUX_SESSION_SCOPE_SLICE.trim() || null;
   const sliceProblem = tmuxSessionScopeSliceProblem(tmuxSessionScopeSlice, platform);
   if (sliceProblem !== null) {
@@ -907,7 +927,7 @@ export function loadConfig(
     backend: e.POCKETAGENT_BACKEND,
     tmuxBin: e.POCKETAGENT_TMUX_BIN.trim(),
     tmuxSocket: e.POCKETAGENT_TMUX_SOCKET.trim(),
-    adoptTmuxSocket: e.POCKETAGENT_ADOPT_TMUX_SOCKET.trim(),
+    adoptTmuxSocket,
     tmuxSessionScopeSlice,
     pushContact: e.POCKETAGENT_PUSH_CONTACT.trim(),
     isNetworkExposed,

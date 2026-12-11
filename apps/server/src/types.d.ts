@@ -60,6 +60,8 @@ import type { PromptHistoryStore } from './prompt-history/store.js';
 import type { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 import type { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import type { CiBuildWatchService } from './ci/index.js';
+import type { ExecutableLookupOptions } from './agents/registry.js';
+import type { HostProfileCapabilities } from './capabilities/host-profile.js';
 
 export interface PocketContext {
   config: Config;
@@ -189,6 +191,14 @@ export interface PocketContext {
   ci: CiBuildWatchService;
   /** Frontend crash & unhandled error logs collected from browser clients. */
   clientErrors: ClientErrorStore;
+  /**
+   * PA-275: Effective host platform and measured profile probe (injectable in
+   * tests so Windows / missing-tmux hosts can be exercised on Linux CI).
+   */
+  hostPlatform: NodeJS.Platform;
+  hostProfileLookupOpts?: ExecutableLookupOptions;
+  findSystemdRunFn: () => string | null;
+  getHostProfile: (tmuxBin?: string) => HostProfileCapabilities;
 }
 
 declare module 'fastify' {

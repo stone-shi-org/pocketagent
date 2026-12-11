@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   HOST_CAPABILITY_TAG_PATTERN,
+  type HostInfo,
   type SettingsResponse,
   type UpdateSettingsRequest,
 } from '@pocketagent/protocol';
+import {
+  hostLiteReasons,
+  hostSupportsSystemdScope,
+  hostSupportsTmux,
+  hostSystemdScopeUnavailableReason,
+  hostTmuxUnavailableReason,
+  isLiteHost,
+  type HostProfileFields,
+} from '../hosts/host-profile.js';
 import { ApiError } from '../api/client.js';
 import { Icon, type IconName } from '../components/Icon.js';
 import { CustomClaudeProvidersSection } from '../components/CustomClaudeProvidersSection.js';
@@ -69,13 +79,14 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
   // This host's own build (PA-107). `/api/hosts` rather than `/health`: behind
   // a Hub the default host is mounted at `/api/*` only, so a bare `/health`
   // there is the Hub's, not this host's.
-  const [serverVersion, setServerVersion] = useState<string | null>(null);
+  const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
+  const serverVersion = hostInfo?.version ?? null;
   useEffect(() => {
     let cancelled = false;
     api
       .listHosts()
       .then((response) => {
-        if (!cancelled) setServerVersion(response.hosts[0]?.version ?? null);
+        if (!cancelled) setHostInfo(response.hosts[0] ?? null);
       })
       .catch(() => undefined);
     return () => {
@@ -611,55 +622,33 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
         />
       </SectionCard>
 
-          <SectionCard title="Process Backend" icon="agents" desc="Changing options while sessions run applies to new sessions after restart.">
-            <SelectRow
-              label="Backend"
-              restart
-              value={settings.backend}
-              options={[
-                { value: 'direct', label: 'direct — child of this process' },
-                { value: 'tmux', label: 'tmux — survives server restarts' },
-              ]}
-              busy={busy('backend')}
-              onChange={(v) => saveNow('backend', v)}
-            />
-            <TextRow
-              label="tmux binary"
-              restart={restart.has('tmuxBin')}
-              value={settings.tmuxBin}
-              busy={busy('tmuxBin')}
-              onChange={(v) => saveDebounced('tmuxBin', v)}
-            />
-            <TextRow
-              label="tmux socket"
-              restart={restart.has('tmuxSocket')}
-              value={settings.tmuxSocket}
-              busy={busy('tmuxSocket')}
-              onChange={(v) => saveDebounced('tmuxSocket', v)}
-            />
-            <TextRow
-              label="Adopt tmux socket"
-              help="A foreign tmux socket whose panes may be adopted. Blank disables adoption."
-              restart={restart.has('adoptTmuxSocket')}
-              value={settings.adoptTmuxSocket}
-              busy={busy('adoptTmuxSocket')}
-              onChange={(v) => saveDebounced('adoptTmuxSocket', v)}
-            />
-            <TextRow
-              label="tmux systemd scope slice"
-              help="Runs the tmux server's own scope under this systemd --user slice. Blank disables it."
-              restart={restart.has('tmuxSessionScopeSlice')}
-              value={settings.tmuxSessionScopeSlice}
-              busy={busy('tmuxSessionScopeSlice')}
-              onChange={(v) => saveDebounced('tmuxSessionScopeSlice', v)}
-            />
-          </SectionCard>
+          <ProcessBackendSection
+            settings={settings}
+            hostInfo={hostInfo}
+            restart={restart}
+            busy={busy}
+            saveNow={saveNow}
+            saveDebounced={saveDebounced}
+          />
 
           <SectionCard
             title="This Host"
             icon="laptop"
             desc="The build this host is running, its capability card description and tags, and asking it to drain and restart. The image it comes back on is fixed by its unit, never chosen here."
           >
+            {isLiteHost(hostInfo) && (
+              <div className="settings-row">
+                <div className="settings-row-main">
+                  <div className="settings-row-info">
+                    <span className="settings-row-label">
+                      Host profile{' '}
+                      <span className="hub-pill hub-profile-pill lite">lite</span>
+                    </span>
+                    <p className="transport-hint">{hostLiteReasons(hostInfo).join(' ')}</p>
+                  </div>
+                </div>
+              </div>
+            )}
             <TextRow
               label="Host description"
               help="Free-text description published in this host’s capability card on the Hub and over MCP (e.g. hardware, signing certificates, or local archives)."
@@ -1109,12 +1098,117 @@ export function BoolRow({
   );
 }
 
+/**
+ * PA-275: Process Backend settings card.
+ *
+ * Exported as a standalone component so `.test.tsx` render tests can assert
+ * that a `lite` host hides `tmux` and tmux-specific rows (binary, socket,
+ * adoption, systemd scope slice) with a one-line reason while a `full` or
+ * legacy host renders all of them unchanged.
+ */
+export function ProcessBackendSection({
+  settings,
+  hostInfo,
+  restart,
+  busy,
+  saveNow,
+  saveDebounced,
+}: {
+  settings: Pick<
+    Settings,
+    'backend' | 'tmuxBin' | 'tmuxSocket' | 'adoptTmuxSocket' | 'tmuxSessionScopeSlice'
+  >;
+  hostInfo: HostProfileFields | null | undefined;
+  restart: ReadonlySet<string>;
+  busy: (key: string) => boolean;
+  saveNow: (key: keyof UpdateSettingsRequest, value: unknown) => void;
+  saveDebounced: (key: keyof UpdateSettingsRequest, value: unknown) => void;
+}): JSX.Element {
+  const tmuxSupported = hostSupportsTmux(hostInfo);
+  const systemdScopeSupported = hostSupportsSystemdScope(hostInfo);
+  const backendOptions = tmuxSupported
+    ? [
+        { value: 'direct', label: 'direct — child of this process' },
+        { value: 'tmux', label: 'tmux — survives server restarts' },
+      ]
+    : [{ value: 'direct', label: 'direct — child of this process' }];
+
+  return (
+    <SectionCard
+      title="Process Backend"
+      icon="agents"
+      desc={
+        tmuxSupported
+          ? 'Changing options while sessions run applies to new sessions after restart.'
+          : hostTmuxUnavailableReason(hostInfo)
+      }
+    >
+      <SelectRow
+        label="Backend"
+        help={tmuxSupported ? undefined : hostTmuxUnavailableReason(hostInfo)}
+        restart={tmuxSupported}
+        value={tmuxSupported ? settings.backend : 'direct'}
+        options={backendOptions}
+        busy={busy('backend')}
+        disabled={!tmuxSupported}
+        onChange={(v) => saveNow('backend', v)}
+      />
+      {tmuxSupported && (
+        <>
+          <TextRow
+            label="tmux binary"
+            restart={restart.has('tmuxBin')}
+            value={settings.tmuxBin}
+            busy={busy('tmuxBin')}
+            onChange={(v) => saveDebounced('tmuxBin', v)}
+          />
+          <TextRow
+            label="tmux socket"
+            restart={restart.has('tmuxSocket')}
+            value={settings.tmuxSocket}
+            busy={busy('tmuxSocket')}
+            onChange={(v) => saveDebounced('tmuxSocket', v)}
+          />
+          <TextRow
+            label="Adopt tmux socket"
+            help="A foreign tmux socket whose panes may be adopted. Blank disables adoption."
+            restart={restart.has('adoptTmuxSocket')}
+            value={settings.adoptTmuxSocket}
+            busy={busy('adoptTmuxSocket')}
+            onChange={(v) => saveDebounced('adoptTmuxSocket', v)}
+          />
+          {systemdScopeSupported ? (
+            <TextRow
+              label="tmux systemd scope slice"
+              help="Runs the tmux server's own scope under this systemd --user slice. Blank disables it."
+              restart={restart.has('tmuxSessionScopeSlice')}
+              value={settings.tmuxSessionScopeSlice}
+              busy={busy('tmuxSessionScopeSlice')}
+              onChange={(v) => saveDebounced('tmuxSessionScopeSlice', v)}
+            />
+          ) : (
+            <div className="settings-row">
+              <div className="settings-row-main">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">tmux systemd scope slice</span>
+                  <p className="transport-hint">{hostSystemdScopeUnavailableReason(hostInfo)}</p>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </SectionCard>
+  );
+}
+
 export function SelectRow({
   label,
   help,
   value,
   options,
   busy,
+  disabled,
   restart,
   onChange,
 }: {
@@ -1123,6 +1217,7 @@ export function SelectRow({
   value: string;
   options: { value: string; label: string }[];
   busy: boolean;
+  disabled?: boolean;
   restart?: boolean;
   onChange: (value: string) => void;
 }): JSX.Element {
@@ -1140,7 +1235,7 @@ export function SelectRow({
           <select
             className="settings-select"
             value={value}
-            disabled={busy}
+            disabled={busy || disabled}
             onChange={(e) => onChange(e.target.value)}
           >
             {options.map((o) => (

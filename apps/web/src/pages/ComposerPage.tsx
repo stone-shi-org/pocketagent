@@ -28,6 +28,7 @@ import { flattenProjects } from '../agent/search.js';
 import { resolveCurrentModel } from '../agent/transcript.js';
 import { formatRelative } from '../components/StatusBadge.js';
 import { useHostApi } from '../hosts/HostContext.js';
+import { hostTmuxUnavailableReason, isLiteHost } from '../hosts/host-profile.js';
 
 interface Props {
   /** Preselects the workspace when composing from a project header. */
@@ -163,12 +164,19 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
   // the more misleading of the two.
   const hostIncompatible =
     host !== null && !negotiateProtocol(PROTOCOL_VERSION, host.protocol).compatible;
+  const hostIsLite = isLiteHost(host);
   const hostOptions: SelectorOption[] = host
     ? [
         {
           value: host.id,
           label: host.name,
-          detail: hostIncompatible ? 'incompatible' : host.online ? 'online' : 'unreachable',
+          detail: hostIncompatible
+            ? 'incompatible'
+            : host.online
+              ? hostIsLite
+                ? 'online · lite'
+                : 'online'
+              : 'unreachable',
         },
       ]
     : [];
@@ -702,16 +710,21 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
                 {advancedOpen && (
                   <div className="composer-advanced-panel">
                     {canToggleTerminal && (
-                      <label className="planner-checkbox-row composer-advanced-row">
-                        <input
-                          type="checkbox"
-                          checked={transport === 'terminal'}
-                          onChange={(e) => setTransport(e.target.checked ? 'terminal' : 'structured')}
-                        />
-                        <span>
-                          Terminal mode — run the exact CLI with keystrokes instead of native chat
-                        </span>
-                      </label>
+                      <>
+                        <label className="planner-checkbox-row composer-advanced-row">
+                          <input
+                            type="checkbox"
+                            checked={transport === 'terminal'}
+                            onChange={(e) => setTransport(e.target.checked ? 'terminal' : 'structured')}
+                          />
+                          <span>
+                            Terminal mode — run the exact CLI with keystrokes instead of native chat
+                          </span>
+                        </label>
+                        {hostIsLite && (
+                          <p className="transport-hint">{hostTmuxUnavailableReason(host)}</p>
+                        )}
+                      </>
                     )}
                     {showFleetMcp && (
                       <label className="planner-checkbox-row composer-advanced-row">
@@ -774,6 +787,10 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
             ? 'Already running — this opens the live session.'
             : `Resuming as ${picked.chat.agentDisplayName} — a new branch; the original transcript is left untouched.`}
         </p>
+      )}
+
+      {!picked && !willBeStructured && hostIsLite && (
+        <p className="composer-note">{hostTmuxUnavailableReason(host)}</p>
       )}
 
       {setupAgentId !== null && (

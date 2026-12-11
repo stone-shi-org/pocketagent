@@ -259,6 +259,89 @@ describe('HubPage capability cards (PA-133)', () => {
     expect(html).not.toContain('hub-host-problem');
   });
 
+  it('renders a "lite" badge and profile reason on a Windows lite host card, and omits it on a full Linux host (PA-275)', () => {
+    const winLiteHost = makeHostRecord({
+      id: 'win01',
+      label: 'win-desktop',
+      capabilities: {
+        status: 'ok',
+        fetchedAt: Date.now(),
+        card: {
+          capabilitiesVersion: 1,
+          platform: 'win32',
+          arch: 'x64',
+          osVersion: '10.0.26200',
+          description: '',
+          tags: [],
+          agents: [],
+          executables: ['git', 'node'],
+          projects: [],
+          pocketAgents: [],
+          profile: 'lite',
+          profileReasons: ['Terminal sessions on this host end when the server restarts — no tmux on Windows'],
+          processBackends: ['direct'],
+          tmuxAdoption: false,
+          systemdScope: false,
+        },
+      },
+    });
+    const linuxFullHost = makeHostRecord({
+      id: 'lin01',
+      label: 'linux-box',
+      capabilities: {
+        status: 'ok',
+        fetchedAt: Date.now(),
+        card: {
+          capabilitiesVersion: 1,
+          platform: 'linux',
+          arch: 'x64',
+          osVersion: '6.8.0',
+          description: '',
+          tags: [],
+          agents: [],
+          executables: ['git'],
+          projects: [],
+          pocketAgents: [],
+          profile: 'full',
+          profileReasons: [],
+          processBackends: ['direct', 'tmux'],
+          tmuxAdoption: true,
+          systemdScope: true,
+        },
+      },
+    });
+
+    const winHtml = renderToStaticMarkup(
+      <HubPage
+        directory={makeDirectory([winLiteHost])}
+        onOpenHost={vi.fn()}
+        onOpenTemplates={vi.fn()}
+        onOpenTemplate={vi.fn()}
+        onOpenFleetChat={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+    expect(winHtml).toContain('Windows · x64');
+    expect(winHtml).toContain('hub-profile-pill lite');
+    expect(winHtml).toContain('>lite<');
+    expect(winHtml).toContain('<dt>Profile</dt>');
+    expect(winHtml).toContain('Terminal sessions on this host end when the server restarts — no tmux on Windows');
+
+    const linuxHtml = renderToStaticMarkup(
+      <HubPage
+        directory={makeDirectory([linuxFullHost])}
+        onOpenHost={vi.fn()}
+        onOpenTemplates={vi.fn()}
+        onOpenTemplate={vi.fn()}
+        onOpenFleetChat={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+    expect(linuxHtml).toContain('Linux · x64');
+    expect(linuxHtml).not.toContain('hub-profile-pill lite');
+    expect(linuxHtml).not.toContain('<dt>Profile</dt>');
+  });
+
   it('renders Tier 3 human-only maintenance controls with multi-select coding agent checkboxes, "Update Selected" and "Update All" on HubPage (PA-135, PA-180)', () => {
     const dev01 = makeHostRecord({ id: 'dev01', label: 'dev01' });
     const html = renderToStaticMarkup(

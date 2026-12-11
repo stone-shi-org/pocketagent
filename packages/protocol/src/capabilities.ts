@@ -130,6 +130,29 @@ export const HostCapabilityHardware = z.object({
 });
 export type HostCapabilityHardware = z.infer<typeof HostCapabilityHardware>;
 
+/**
+ * PA-275: Process backends a host can run terminal PTY sessions on.
+ *
+ * `direct` is always available (child PTY of the PocketAgent server, including
+ * Windows ConPTY). `tmux` provides sessions that survive server restarts and is
+ * only available on POSIX hosts where `tmux` is installed.
+ */
+export const PROCESS_BACKENDS = ['direct', 'tmux'] as const;
+export const ProcessBackendId = z.enum(PROCESS_BACKENDS);
+export type ProcessBackendId = z.infer<typeof ProcessBackendId>;
+
+/**
+ * PA-275: Capability profile advertised by a host.
+ *
+ * - `full`: durable terminal sessions (`tmux`) are supported on this host.
+ * - `lite`: only the `direct` PTY backend is supported (e.g. Windows or a host
+ *   without `tmux`); terminal sessions end when the server restarts and tmux
+ *   adoption is unavailable.
+ */
+export const HOST_PROFILES = ['full', 'lite'] as const;
+export const HostProfile = z.enum(HOST_PROFILES);
+export type HostProfile = z.infer<typeof HostProfile>;
+
 export const HostCapabilities = z.object({
   capabilitiesVersion: z.number().int().positive(),
   platform: z.string(),
@@ -145,5 +168,15 @@ export const HostCapabilities = z.object({
   hasWorkspaceIndex: z.boolean().optional(),
   /** PA-174: Auto-detected hardware summary (CPU, RAM incl. cgroup limits, GPUs, containerized). */
   hardware: HostCapabilityHardware.optional(),
+  /** PA-275: Host capability profile (`full` vs `lite`). Optional so older backends stay compatible. */
+  profile: HostProfile.optional(),
+  /** PA-275: Human-readable reasons why this host is running the `lite` profile (empty on `full`). */
+  profileReasons: z.array(z.string()).optional(),
+  /** PA-275: Process backends supported by this host (measured, e.g. `['direct']` when tmux is unavailable). */
+  processBackends: z.array(ProcessBackendId).optional(),
+  /** PA-275: Whether adopting foreign tmux panes / creating adoptable tmux sessions is supported. */
+  tmuxAdoption: z.boolean().optional(),
+  /** PA-275: Whether `tmuxSessionScopeSlice` (`systemd-run --user --scope`) is supported. */
+  systemdScope: z.boolean().optional(),
 });
 export type HostCapabilities = z.infer<typeof HostCapabilities>;

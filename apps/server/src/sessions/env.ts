@@ -12,6 +12,8 @@ export interface BuildEnvOptions {
   cwd: string;
   overrides?: Record<string, string>;
   base?: NodeJS.ProcessEnv;
+  /** Injectable platform for unit tests (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
 }
 
 /**
@@ -20,12 +22,15 @@ export interface BuildEnvOptions {
  */
 export function buildChildEnv(options: BuildEnvOptions): Record<string, string> {
   const base = options.base ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const isWin32 = platform === 'win32';
   const env: Record<string, string> = {};
 
   for (const [key, value] of Object.entries(base)) {
     if (value === undefined) continue;
-    if (BLOCKED_EXACT.has(key)) continue;
-    if (BLOCKED_PREFIXES.some((p) => key.startsWith(p))) continue;
+    const matchKey = isWin32 ? key.toUpperCase() : key;
+    if (BLOCKED_EXACT.has(matchKey)) continue;
+    if (BLOCKED_PREFIXES.some((p) => matchKey.startsWith(p))) continue;
     env[key] = value;
   }
 
@@ -37,6 +42,18 @@ export function buildChildEnv(options: BuildEnvOptions): Record<string, string> 
   env.LESS = env.LESS ?? '-R';
 
   for (const [key, value] of Object.entries(options.overrides ?? {})) {
+    // On Windows, `process.env` commonly carries `Path` (mixed case), so a
+    // plain JS object override `{ PATH: ... }` would otherwise leave both
+    // `Path` and `PATH` in the spawned environment block and let the stale
+    // `Path` win over `executableSearchDirs()` (PA-275).
+    if (isWin32) {
+      const upper = key.toUpperCase();
+      for (const existing of Object.keys(env)) {
+        if (existing !== key && existing.toUpperCase() === upper) {
+          delete env[existing];
+        }
+      }
+    }
     env[key] = value;
   }
 

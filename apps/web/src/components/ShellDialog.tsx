@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { isTerminalStatus, type AdoptableTarget, type SessionInfo } from '@pocketagent/protocol';
+import {
+  isTerminalStatus,
+  type AdoptableTarget,
+  type HostInfo,
+  type SessionInfo,
+  type WorkspaceEntry,
+} from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi } from '../hosts/HostContext.js';
+import { hostSupportsTmuxAdoption, hostTmuxUnavailableReason } from '../hosts/host-profile.js';
 
 const REFRESH_MS = 4000;
 
@@ -13,6 +20,8 @@ interface Props {
 
 export function ShellDialog({ onClose, onCreated, onApiError }: Props): JSX.Element {
   const api = useHostApi();
+  const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
+  const [workspaces, setWorkspaces] = useState<WorkspaceEntry[]>([]);
   const [targets, setTargets] = useState<AdoptableTarget[] | null>(null);
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -20,21 +29,27 @@ export function ShellDialog({ onClose, onCreated, onApiError }: Props): JSX.Elem
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
 
+  const tmuxAdoptionSupported = hostSupportsTmuxAdoption(hostInfo);
+
   const load = useCallback(async () => {
     try {
-      const [{ targets: adoptable }, { sessions: currentSessions }] = await Promise.all([
+      const [hostsRes, adoptableRes, sessionsRes, workspacesRes] = await Promise.all([
+        api.listHosts().catch(() => ({ hosts: [] as HostInfo[] })),
         api.listAdoptable(true),
         api.listSessions(),
+        api.listWorkspaces().catch(() => ({ workspaces: [] as WorkspaceEntry[] })),
       ]);
-      setTargets(adoptable);
-      setSessions(currentSessions);
+      setHostInfo(hostsRes.hosts[0] ?? null);
+      setWorkspaces(workspacesRes.workspaces);
+      setTargets(adoptableRes.targets);
+      setSessions(sessionsRes.sessions);
       setError(null);
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not load tmux sessions.');
       setTargets([]);
     }
-  }, [onApiError]);
+  }, [api, onApiError]);
 
   useEffect(() => {
     void load();
@@ -111,6 +126,75 @@ export function ShellDialog({ onClose, onCreated, onApiError }: Props): JSX.Elem
       setBusyId(null);
     }
   };
+
+  const startDirectShell = async () => {
+    const cwd = workspaces[0]?.path;
+    if (!cwd || creating) return;
+    setCreating(true);
+    setError(null);
+    try {
+      const created = await api.createSession({
+        agent: 'shell',
+        cwd,
+        cols: 80,
+        rows: 24,
+        transport: 'terminal',
+      });
+      onCreated(created.id);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not start shell session.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  if (!tmuxAdoptionSupported) {
+    return (
+      <div className="dialog-backdrop" role="presentation">
+        <div
+          className="dialog shell-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Shell"
+        >
+          <h2>Shell</h2>
+          <p className="transport-hint">{hostTmuxUnavailableReason(hostInfo)}</p>
+
+          {error && (
+            <div className="error-box" role="alert">
+              {error}
+            </div>
+          )}
+
+          {workspaces.length > 0 ? (
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void startDirectShell()}
+                disabled={creating}
+              >
+                {creating ? 'Starting…' : 'New direct shell'}
+              </button>
+              <button type="button" onClick={onClose}>
+                Close
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="empty">Add a workspace first to start a direct shell session.</div>
+              <div className="dialog-actions">
+                <button type="button" onClick={onClose}>
+                  Close
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="dialog-backdrop" role="presentation">

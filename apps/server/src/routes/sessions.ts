@@ -46,6 +46,7 @@ import { deriveSetupState, refreshAgentAuthStates } from '../agents/auth-probe.j
 import { refreshAgentVersions } from '../agents/version-probe.js';
 import { agentBinaryReport } from '../agents/install.js';
 import { refreshHardwareProbe } from '../capabilities/hardware.js';
+import { tmuxAdoptionUnavailableMessage } from '../capabilities/host-profile.js';
 import { auditConfigChange, resolveWorkspaceCwdOrReply } from './shared.js';
 
 export const sessionRoutes: FastifyPluginAsync = async (app) => {
@@ -709,8 +710,11 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     return reply.send({ conversation: info, events });
   });
 
-  /** Existing tmux panes that could be adopted. Empty unless enabled. */
+  /** Existing tmux panes that could be adopted. Empty unless enabled and supported by host profile. */
   app.get<{ Querystring: { all?: string } }>('/api/adoptable', async (request) => {
+    if (!app.pocket.getHostProfile().tmuxAdoption) {
+      return { enabled: false, targets: [] };
+    }
     const includeUnrestricted = request.query.all === '1' || request.query.all === 'true';
     const targets = await adoption.list(includeUnrestricted);
     return {
@@ -733,6 +737,14 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
    * listing and attaching would be a gate with nothing behind it.
    */
   app.post('/api/adoptable', async (request, reply) => {
+    if (!app.pocket.getHostProfile().tmuxAdoption) {
+      return reply.code(400).send({
+        error: {
+          code: 'adoption_unsupported',
+          message: tmuxAdoptionUnavailableMessage(app.pocket.hostPlatform),
+        },
+      });
+    }
     const parsed = CreateAdoptableSessionRequest.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({
@@ -1066,6 +1078,14 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     // not from the request body.
     let adopt: Parameters<typeof sessions.create>[0]['adopt'];
     if (body.adoptTargetId) {
+      if (!app.pocket.getHostProfile().tmuxAdoption) {
+        return reply.code(400).send({
+          error: {
+            code: 'adoption_unsupported',
+            message: tmuxAdoptionUnavailableMessage(app.pocket.hostPlatform),
+          },
+        });
+      }
       const target = await adoption.resolve(body.adoptTargetId, true);
       if (!target && !adoption.isEnabled()) {
         return reply.code(400).send({

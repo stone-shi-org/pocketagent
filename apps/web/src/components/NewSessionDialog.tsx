@@ -3,6 +3,7 @@ import type {
   AdoptableTarget,
   AgentInfo,
   ConversationInfo,
+  HostInfo,
   ProjectInfo,
   SessionTransport,
   WorkspaceEntry,
@@ -12,6 +13,11 @@ import { partitionComposerAgents, pickInitialComposerAgent } from '../agent/comp
 import { flattenProjects } from '../agent/search.js';
 import { formatRelative } from './StatusBadge.js';
 import { useHostApi } from '../hosts/HostContext.js';
+import {
+  hostSupportsTmuxAdoption,
+  hostTmuxUnavailableReason,
+  isLiteHost,
+} from '../hosts/host-profile.js';
 
 interface Props {
   onCreated: (sessionId: string) => void;
@@ -31,6 +37,7 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
   const [adoptEnabled, setAdoptEnabled] = useState(false);
   /** Only fetched for its `gitBranch` field, to label the "Main" and "Current" worktree options. */
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
 
   const [agent, setAgent] = useState('');
   const [cwd, setCwd] = useState('');
@@ -61,7 +68,7 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
       api.listWorkspaces(),
       api.listConversations().catch(() => ({ conversations: [] })),
       api.listAdoptable().catch(() => ({ enabled: false, targets: [] })),
-      api.listProjects().catch(() => ({ projects: [] as ProjectInfo[] })),
+      api.listProjects().catch(() => ({ host: null as HostInfo | null, projects: [] as ProjectInfo[] })),
     ])
       .then(([a, w, c, ad, p]) => {
         if (cancelled) return;
@@ -69,8 +76,9 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
         setWorkspaces(w.workspaces);
         setConversations(c.conversations);
         setAdoptable(ad.targets);
-        setAdoptEnabled(ad.enabled);
+        setAdoptEnabled(ad.enabled && hostSupportsTmuxAdoption(p.host));
         setProjects(p.projects);
+        setHostInfo(p.host ?? null);
         const initial = pickInitialComposerAgent(a.agents);
         setAgent(initial?.id ?? '');
         setTransport(initial?.defaultTransport ?? 'terminal');
@@ -361,7 +369,9 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
                     <p className="transport-hint">
                       {transport === 'structured'
                         ? 'Renders the agent natively and turns approvals into buttons.'
-                        : 'A real terminal: exact fidelity, answered with keystrokes.'}
+                        : isLiteHost(hostInfo)
+                          ? `A real terminal: exact fidelity, answered with keystrokes. ${hostTmuxUnavailableReason(hostInfo)}`
+                          : 'A real terminal: exact fidelity, answered with keystrokes.'}
                     </p>
                   </>
                 )}

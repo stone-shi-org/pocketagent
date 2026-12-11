@@ -619,6 +619,21 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
         agents: Array.isArray(caps?.agents) ? caps.agents : [],
         hasWorkspaceIndex: typeof caps?.hasWorkspaceIndex === 'boolean' ? caps.hasWorkspaceIndex : false,
         hardware: caps?.hardware ?? null,
+        ...(typeof (caps?.profile ?? host.profile) === 'string'
+          ? { profile: caps?.profile ?? host.profile }
+          : {}),
+        ...(Array.isArray(caps?.profileReasons ?? host.profileReasons)
+          ? { profileReasons: caps?.profileReasons ?? host.profileReasons }
+          : {}),
+        ...(Array.isArray(caps?.processBackends ?? host.processBackends)
+          ? { processBackends: caps?.processBackends ?? host.processBackends }
+          : {}),
+        ...(typeof (caps?.tmuxAdoption ?? host.tmuxAdoption) === 'boolean'
+          ? { tmuxAdoption: caps?.tmuxAdoption ?? host.tmuxAdoption }
+          : {}),
+        ...(typeof (caps?.systemdScope ?? host.systemdScope) === 'boolean'
+          ? { systemdScope: caps?.systemdScope ?? host.systemdScope }
+          : {}),
         runningSessions: host.runningSessions ?? null,
         codingAgents: ((agents.agents as Record<string, unknown>[] | undefined) ?? []).map((a) => ({
           id: a.id,

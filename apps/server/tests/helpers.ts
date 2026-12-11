@@ -146,6 +146,10 @@ export async function createTestApp(
     /** PA-259: inject fake fetch & opt into background CI watch polling in tests. */
     ciFetch?: typeof fetch;
     enableCiWatch?: boolean;
+    /** PA-275: inject host platform / executable lookup / systemd-run probe in tests. */
+    hostPlatform?: BuildAppOptions['hostPlatform'];
+    hostProfileLookupOpts?: BuildAppOptions['hostProfileLookupOpts'];
+    findSystemdRunFn?: BuildAppOptions['findSystemdRunFn'];
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -191,6 +195,9 @@ export async function createTestApp(
     enableNotesSync: extra.enableNotesSync ?? false,
     enableCiWatch: extra.enableCiWatch ?? false,
     ...(extra.ciFetch ? { ciFetch: extra.ciFetch } : {}),
+    ...(extra.hostPlatform ? { hostPlatform: extra.hostPlatform } : {}),
+    ...(extra.hostProfileLookupOpts ? { hostProfileLookupOpts: extra.hostProfileLookupOpts } : {}),
+    ...(extra.findSystemdRunFn ? { findSystemdRunFn: extra.findSystemdRunFn } : {}),
     ...(extra.notesSyncSweepTickMs !== undefined ? { notesSyncSweepTickMs: extra.notesSyncSweepTickMs } : {}),
     ...(extra.notesSyncGitEnv ? { notesSyncGitEnv: extra.notesSyncGitEnv } : {}),
     ...(extra.notesVaultOptions ? { notesVaultOptions: extra.notesVaultOptions } : {}),

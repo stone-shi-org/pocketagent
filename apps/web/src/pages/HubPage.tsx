@@ -39,6 +39,7 @@ import {
   hostStatusSummary,
   type HostRecord,
 } from '../hosts/host-status.js';
+import { hostLiteReasons, isLiteHost } from '../hosts/host-profile.js';
 
 interface Props {
   directory: HostDirectory;
@@ -575,6 +576,8 @@ function HostCard({
   const caps = host.capabilities ?? null;
   const card = caps?.status === 'ok' ? caps.card : null;
   const availableAgents = card !== null ? card.agents.filter((a) => a.available) : [];
+  const lite = card !== null && isLiteHost(card);
+  const liteReasons = card !== null ? hostLiteReasons(card) : [];
   return (
     <article className="hub-host-card">
       <header className="hub-host-card-head">
@@ -587,6 +590,14 @@ function HostCard({
             title={`${card.platform} ${card.arch} · ${card.osVersion}`}
           >
             {formatPlatformBadge(card.platform, card.arch)}
+          </span>
+        )}
+        {lite && (
+          <span
+            className="hub-pill hub-profile-pill lite"
+            title={liteReasons.join(' ')}
+          >
+            lite
           </span>
         )}
         {card?.hardware !== undefined && (
@@ -654,6 +665,14 @@ function HostCard({
             </div>
           )}
           <dl className="hub-host-facts hub-host-cap-facts">
+            {lite && (
+              <>
+                <dt>Profile</dt>
+                <dd className="hub-cap-profile-lite">
+                  Lite{liteReasons.length > 0 ? ` — ${liteReasons.join(' ')}` : ''}
+                </dd>
+              </>
+            )}
             {card.hardware !== undefined && (
               <>
                 <dt>Hardware</dt>
