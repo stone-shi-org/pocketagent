@@ -1,0 +1,24 @@
+# Default to LF line endings across all platforms so patches, shell scripts,
+# and configs remain consistent regardless of core.autocrlf on Windows.
+* text=auto eol=lf
+
+# Explicitly enforce LF for files that break when checked out with CRLF.
+*.patch text eol=lf
+*.sh text eol=lf
+scripts/macos/* text eol=lf
+
+# Windows batch scripts require CRLF in cmd.exe.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets (explicitly marked so Git never attempts EOL conversion).
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
