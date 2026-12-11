@@ -20,6 +20,7 @@ import {
   NewerVersionNotice,
 } from './FormatVersionNotices.js';
 import { NoteViewErrorBoundary } from './NoteViewErrorBoundary.js';
+import { isChunkLoadError, reportClientError } from '../api/client-errors.js';
 import type {
   BlockViewRegistration,
   NoteViewComponentProps,
@@ -124,6 +125,16 @@ export function RegisteredNoteViewHost({
       fallbackMarkdownHtml={fallbackMarkdownHtml}
       fallbackRaw={viewProps.content}
       onShowSource={onShowSource}
+      onError={(error, info) =>
+        reportClientError({
+          kind: isChunkLoadError(error) ? 'chunk_load_error' : 'react_error',
+          message: error.message || error.name || 'Note view render error',
+          name: error.name || 'Error',
+          stack: error.stack ?? null,
+          componentStack: info.componentStack ?? null,
+          boundary: `note-view:${registration.id}`,
+        })
+      }
     >
       <Suspense fallback={<div className="spinner">Loading {registration.label}…</div>}>
         <ViewComponent
@@ -192,6 +203,16 @@ export function RegisteredVirtualViewHost({
       <NoteViewErrorBoundary
         viewLabel={registration.label}
         resetKey={`${registration.id}:${viewProps.vaultId}:${viewProps.refreshNonce}`}
+        onError={(error, info) =>
+          reportClientError({
+            kind: isChunkLoadError(error) ? 'chunk_load_error' : 'react_error',
+            message: error.message || error.name || 'Virtual note view render error',
+            name: error.name || 'Error',
+            stack: error.stack ?? null,
+            componentStack: info.componentStack ?? null,
+            boundary: `note-virtual:${registration.id}`,
+          })
+        }
       >
         <Suspense fallback={<div className="spinner">Loading {registration.label}…</div>}>
           <ViewComponent {...viewProps} />
@@ -243,6 +264,16 @@ export function RegisteredBlockViewHost({
       fallbackMarkdownHtml={fallbackMarkdownHtml}
       fallbackRaw={rawFence}
       compact
+      onError={(error, info) =>
+        reportClientError({
+          kind: isChunkLoadError(error) ? 'chunk_load_error' : 'react_error',
+          message: error.message || error.name || 'Note block render error',
+          name: error.name || 'Error',
+          stack: error.stack ?? null,
+          componentStack: info.componentStack ?? null,
+          boundary: `note-block:${registration.id}`,
+        })
+      }
     >
       <Suspense fallback={<div className="notes-block-loading">Loading {registration.label}…</div>}>
         <BlockComponent

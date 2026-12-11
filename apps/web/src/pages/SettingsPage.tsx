@@ -17,6 +17,7 @@ import { PageWatchSection } from '../components/PageWatchSection.js';
 import { PasskeysSection } from '../components/PasskeysSection.js';
 import { ApproveDevicePanel } from '../components/ApproveDevicePanel.js';
 import { AuthSessionsSection } from '../components/AuthSessionsSection.js';
+import { ClientErrorsSection } from '../components/ClientErrorsSection.js';
 import { PromptHistorySection } from '../components/PromptHistorySection.js';
 import { getTerminalFontOverride, setTerminalFontOverride } from '../agent/terminal-font-pref.js';
 import { parseLayoutMode } from '../agent/layout-mode-pref.js';
@@ -385,6 +386,17 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           onApiError={onApiError}
           scope={hubVersion !== null ? 'hub' : 'server'}
           refreshTrigger={sessionsRefreshTrigger}
+        />
+      </SectionCard>
+
+      <SectionCard
+        title="Frontend crash logs"
+        icon="info"
+        desc="Trace browser errors, React render crashes, and stale-bundle reloads across desktop and iPhone."
+      >
+        <ClientErrorsSection
+          onApiError={onApiError}
+          scope={hubVersion !== null ? 'hub' : 'server'}
         />
       </SectionCard>
 

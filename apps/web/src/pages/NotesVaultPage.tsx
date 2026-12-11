@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazyWithRetry } from '../lazy-with-retry.js';
 import {
   CALENDAR_VIRTUAL_PATH,
   chatDotState,
@@ -255,10 +256,12 @@ function initNoteTabsForVault(
  * PA-194 (Notes 7): Lazily load CodeMirror 6 only on desktop (`useIsDesktop()`)
  * so phone browsers keep the Notes 1 plain editor and never download the CM6 chunk.
  */
-const CodeMirrorNoteEditor = lazy(() =>
-  import('../components/CodeMirrorNoteEditor.js').then((m) => ({
-    default: m.CodeMirrorNoteEditor,
-  })),
+const CodeMirrorNoteEditor = lazyWithRetry(
+  () =>
+    import('../components/CodeMirrorNoteEditor.js').then((m) => ({
+      default: m.CodeMirrorNoteEditor,
+    })),
+  'CodeMirrorNoteEditor',
 );
 
 type NoteViewMode = 'read' | 'live' | 'source';

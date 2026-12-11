@@ -109,6 +109,8 @@ describe('resolveProxyTarget', () => {
     expect(resolveProxyTarget('/api/auth/device/deny').kind).toBe('hub');
     expect(resolveProxyTarget('/api/auth/sessions').kind).toBe('hub');
     expect(resolveProxyTarget('/api/auth/sessions/sess-1').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/client-errors').kind).toBe('hub');
+    expect(resolveProxyTarget('/api/client-errors/extra').kind).toBe('hub');
     expect(resolveProxyTarget('/health').kind).toBe('hub');
   });
 
@@ -131,6 +133,8 @@ describe('resolveProxyTarget', () => {
     // bundle from inside the Hub's origin.
     expect(resolveProxyTarget('/h/dev01/assets/x.js').kind).toBe('reject');
     expect(resolveProxyTarget('/h/dev01/').kind).toBe('reject');
+    expect(resolveProxyTarget('/h/dev01/api/client-errors').kind).toBe('reject');
+    expect(resolveProxyTarget('/h/dev01/api/client-errors/foo').kind).toBe('reject');
   });
 
   it('routes /h/<id>/code and /h/<id>/code/* as code-proxy while keeping bare /code/* and siblings off the proxy (PA-238)', () => {

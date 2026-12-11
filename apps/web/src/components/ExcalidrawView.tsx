@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazyWithRetry } from '../lazy-with-retry.js';
 import type {
   BinaryFileData,
   BinaryFiles,
@@ -51,7 +52,10 @@ import { Icon } from './Icon.js';
  * - Corrupt or oversized drawings fall back to Markdown with a clear notice.
  */
 
-const LazyExcalidrawCanvas = lazy(() => import('./ExcalidrawCanvas.js'));
+const LazyExcalidrawCanvas = lazyWithRetry(
+  () => import('./ExcalidrawCanvas.js'),
+  'ExcalidrawCanvas',
+);
 
 const AUTOSAVE_DEBOUNCE_MS = 850;
 

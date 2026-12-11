@@ -54,6 +54,10 @@ const ALLOWED = new Map<string, string>([
     'components/AuthSessionsSection.tsx',
     'PA-224: lists and revokes /api/auth/sessions on the origin that served this bundle (Hub or standalone server). Browser login sessions belong to the login origin and are never proxied to individual hosts behind a Hub.',
   ],
+  [
+    'components/ClientErrorsSection.tsx',
+    'Lists and clears /api/client-errors on the origin that served this bundle (Hub or standalone server). Frontend crash reports belong to the serving origin and are never proxied to individual hosts behind a Hub.',
+  ],
 ]);
 
 const ROOT = new URL('..', import.meta.url).pathname;

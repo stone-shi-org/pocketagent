@@ -1,4 +1,5 @@
-import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
+import { type ComponentType, type LazyExoticComponent } from 'react';
+import { lazyWithRetry } from '../lazy-with-retry.js';
 import type {
   DocFileEntry,
   FormatReleaseEntry,
@@ -231,7 +232,7 @@ export class NoteViewRegistry {
     if (reg.component) return reg.component;
     let cached = this.lazyVirtualCache.get(reg);
     if (!cached) {
-      cached = lazy(reg.loader);
+      cached = lazyWithRetry(reg.loader, `note-virtual:${reg.id}`);
       this.lazyVirtualCache.set(reg, cached);
     }
     return cached;
@@ -314,7 +315,7 @@ export class NoteViewRegistry {
     if (reg.component) return reg.component;
     let cached = this.lazyNoteCache.get(reg);
     if (!cached) {
-      cached = lazy(reg.loader);
+      cached = lazyWithRetry(reg.loader, `note-view:${reg.id}`);
       this.lazyNoteCache.set(reg, cached);
     }
     return cached;
@@ -326,7 +327,7 @@ export class NoteViewRegistry {
     if (reg.component) return reg.component;
     let cached = this.lazyBlockCache.get(reg);
     if (!cached) {
-      cached = lazy(reg.loader);
+      cached = lazyWithRetry(reg.loader, `note-block:${reg.id}`);
       this.lazyBlockCache.set(reg, cached);
     }
     return cached;

@@ -7,6 +7,7 @@ import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import {
+  ClientErrorStore,
   DeviceApprovalStore,
   authCookieOptions,
   bearerTokenFrom,
@@ -51,6 +52,7 @@ import { hubAgentSummaryRoutes } from './routes/agents-summary.js';
 import { hubCiBuildsRoutes } from './routes/ci-builds.js';
 import { hubMcpTokenRoutes } from './routes/mcp-tokens.js';
 import { hubNotesRoutes } from './routes/notes.js';
+import { hubClientErrorsRoutes } from './routes/client-errors.js';
 import { HubPushService } from './push/service.js';
 import { PushNotificationRelay } from './push/relay.js';
 import { Provisioner } from './templates/provisioner.js';
@@ -140,6 +142,8 @@ export interface HubContext {
   readonly mcpAttach: HubMcpAttachService;
   /** PA-171: backends whose webhooks may dispatch remote runs through this Hub. */
   readonly webhookRouting: WebhookRoutingService;
+  /** Frontend crash & unhandled error logs collected from Hub browser clients. */
+  readonly clientErrors: ClientErrorStore;
 }
 
 declare module 'fastify' {
@@ -358,6 +362,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     ensureDispatchProvenance: (host) => fleet.ensureDispatchProvenance(host),
   });
   webhookRoutingRef.current = webhookRouting;
+  const clientErrors = new ClientErrorStore(db);
 
   const context: HubContext = {
     config,
@@ -382,6 +387,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     fleet,
     mcpAttach,
     webhookRouting,
+    clientErrors,
   };
   app.decorate('hub', context);
 
@@ -528,6 +534,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   await app.register(hubFleetRoutes);
   await app.register(hubAgentSummaryRoutes);
   await app.register(hubCiBuildsRoutes);
+  await app.register(hubClientErrorsRoutes);
   await app.register(hubMcpTokenRoutes);
   await app.register(hubNotesRoutes, {
     ...(options.notesSearchTimeoutMs === undefined ? {} : { timeoutMs: options.notesSearchTimeoutMs }),
@@ -705,7 +712,12 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       // SPA shell and a 200 would make a refusal indistinguishable from a
       // route that exists — the exact oracle the backend avoids by keeping
       // `/api/hooks/` under `/api/`.
-      if (request.url.startsWith('/api/') || request.url.startsWith('/h/')) {
+      if (
+        request.url.startsWith('/api/') ||
+        request.url.startsWith('/h/') ||
+        request.url.startsWith('/assets/') ||
+        request.url.startsWith('/excalidraw-assets/')
+      ) {
         return reply.code(404).send({ error: { code: 'not_found', message: 'Not found.' } });
       }
       return sendIndex(reply);

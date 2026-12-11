@@ -27,6 +27,7 @@ import { HubWebhookRoutingCard } from '../components/HubWebhookRoutingCard.js';
 import { PasskeysSection } from '../components/PasskeysSection.js';
 import { ApproveDevicePanel } from '../components/ApproveDevicePanel.js';
 import { AuthSessionsSection } from '../components/AuthSessionsSection.js';
+import { ClientErrorsSection } from '../components/ClientErrorsSection.js';
 import { fleetChatFor } from '../hosts/fleet.js';
 import { Icon } from '../components/Icon.js';
 import { formatRelative } from '../components/StatusBadge.js';
@@ -369,6 +370,13 @@ export function HubPage({
             scope="hub"
             refreshTrigger={sessionsRefreshTrigger}
           />
+        </div>
+      </section>
+
+      <section className="hub-section" aria-labelledby="hub-client-errors-heading">
+        <h2 id="hub-client-errors-heading">Frontend crash logs</h2>
+        <div className="hub-passkeys-card">
+          <ClientErrorsSection onApiError={onApiError} scope="hub" />
         </div>
       </section>
 

@@ -8,6 +8,7 @@ export * from './prompt-image.js';
 export * from './prompt-attachment.js';
 export * from './prompt-history.js';
 export * from './autocomplete-metrics.js';
+export * from './client-errors.js';
 export * from './protocol-negotiation.js';
 export * from './version-drift.js';
 export * from './voice-audio.js';

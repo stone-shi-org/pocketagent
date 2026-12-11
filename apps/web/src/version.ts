@@ -2,10 +2,10 @@
 // build (or dev server start) time — see that file and vite-env.d.ts.
 
 /** First 8 chars of the git revision this bundle was built from, `-dev` suffixed if the tree was dirty. */
-export const APP_VERSION = __APP_VERSION__;
+export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'unknown';
 
 /** ISO timestamp of when `vite build` (or `vite`/`vite preview`) started. */
-export const BUILD_TIME = __BUILD_TIME__;
+export const BUILD_TIME = typeof __BUILD_TIME__ !== 'undefined' ? __BUILD_TIME__ : 'unknown';
 
 export function formatBuildInfo(): string {
   const when = new Date(BUILD_TIME);

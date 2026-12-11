@@ -30,6 +30,7 @@ import {
 import type { Config } from './config/index.js';
 import { AuthService, bearerTokenFrom, isOriginAllowed } from './auth/index.js';
 import {
+  ClientErrorStore,
   DeviceApprovalStore,
   authCookieOptions,
   cookieMaxAgeSeconds,
@@ -124,6 +125,7 @@ import { ensureHardwareProbed } from './capabilities/hardware.js';
 import { chatReadRoutes } from './routes/chat-read.js';
 import { promptHistoryRoutes } from './routes/prompt-history.js';
 import { autocompleteMetricsRoutes } from './routes/autocomplete-metrics.js';
+import { clientErrorsRoutes } from './routes/client-errors.js';
 import { PromptHistoryStore } from './prompt-history/store.js';
 import { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 import { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
@@ -484,6 +486,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const codeServerSockets = new CodeServerSocketRegistry();
   const promptHistory = new PromptHistoryStore(db);
   const autocompleteMetrics = new AutocompleteMetricsStore(db);
+  const clientErrors = new ClientErrorStore(db);
   // PA-246: prune expired autocomplete metrics (90d) and events (14d / 20k rows) at boot.
   let lastAutocompletePruneAt = (options.authClock ?? Date.now)();
   autocompleteMetrics.prune(lastAutocompletePruneAt);
@@ -1353,6 +1356,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     promptAutocomplete,
     autocompleteMetrics,
     ci,
+    clientErrors,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
   };
@@ -1765,6 +1769,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(chatReadRoutes);
   await app.register(promptHistoryRoutes);
   await app.register(autocompleteMetricsRoutes);
+  await app.register(clientErrorsRoutes);
   await app.register(attachmentRoutes);
   await app.register(agentInstallRoutes);
   await app.register(agentSummaryRoutes);
@@ -1989,7 +1994,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // Deep links such as /#/s/abc are client-routed; anything that is not an
     // API or `/code` path falls back to the shell.
     app.setNotFoundHandler(async (request, reply) => {
-      if (request.url.startsWith('/api/') || isCodeServerPath(request.url)) {
+      if (
+        request.url.startsWith('/api/') ||
+        isCodeServerPath(request.url) ||
+        request.url.startsWith('/assets/') ||
+        request.url.startsWith('/excalidraw-assets/')
+      ) {
         return reply.code(404).send({ error: { code: 'not_found', message: 'Not found.' } });
       }
       return sendIndex(reply);

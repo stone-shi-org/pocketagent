@@ -29,6 +29,8 @@ import {
   NotesVaultPage,
 } from './lazy-pages.js';
 import { api } from './api/client.js';
+import { flushPendingClientErrors } from './api/client-errors.js';
+import { ErrorBoundary } from './components/ErrorBoundary.js';
 import { useHostDirectory } from './hosts/directory.js';
 import { buildRemoteHostLinks, type RemoteHostLinks } from './hosts/webhook-remote.js';
 import { HostProvider, clientFor } from './hosts/HostContext.js';
@@ -94,6 +96,12 @@ export function App(): JSX.Element {
   useEffect(() => {
     return registerAudioUnlockListeners();
   }, []);
+
+  useEffect(() => {
+    if (auth === 'authenticated') {
+      void flushPendingClientErrors();
+    }
+  }, [auth]);
 
   if (auth === 'checking') {
     return <div className="spinner">Loading…</div>;
@@ -356,33 +364,41 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         endpoint={nav.endpointFor(breakoutHostId)}
         {...(breakoutHostRecord?.hubHostId ? { hubHostId: breakoutHostRecord.hubHostId } : {})}
       >
-        <Suspense fallback={<PageFallback />}>
-          <NotesVaultPage
-            key={`breakout:${breakoutHostId}:${route.vaultId}`}
-            vaultId={route.vaultId}
-            {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
-            breakout
-            onSelectNote={(nextPath) =>
-              navigate(
-                nextPath
-                  ? { name: 'notes-breakout', vaultId: route.vaultId, notePath: nextPath }
-                  : { name: 'notes-breakout', vaultId: route.vaultId },
-              )
-            }
-            onOpenInFullApp={() =>
-              navigate(
-                route.notePath
-                  ? { name: 'notes-vault', vaultId: route.vaultId, notePath: route.notePath }
-                  : { name: 'notes-vault', vaultId: route.vaultId },
-              )
-            }
-            onComposeInVault={() => undefined}
-            onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
-            onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
-            onBack={() => navigate({ name: 'list' })}
-            onApiError={handleApiError}
-          />
-        </Suspense>
+        <ErrorBoundary
+          boundary="notes-breakout"
+          resetKey={`breakout:${breakoutHostId}:${route.vaultId}`}
+          variant="page"
+          onBack={() => navigate({ name: 'list' })}
+          backLabel="Home"
+        >
+          <Suspense fallback={<PageFallback />}>
+            <NotesVaultPage
+              key={`breakout:${breakoutHostId}:${route.vaultId}`}
+              vaultId={route.vaultId}
+              {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
+              breakout
+              onSelectNote={(nextPath) =>
+                navigate(
+                  nextPath
+                    ? { name: 'notes-breakout', vaultId: route.vaultId, notePath: nextPath }
+                    : { name: 'notes-breakout', vaultId: route.vaultId },
+                )
+              }
+              onOpenInFullApp={() =>
+                navigate(
+                  route.notePath
+                    ? { name: 'notes-vault', vaultId: route.vaultId, notePath: route.notePath }
+                    : { name: 'notes-vault', vaultId: route.vaultId },
+                )
+              }
+              onComposeInVault={() => undefined}
+              onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
+              onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
+              onBack={() => navigate({ name: 'list' })}
+              onApiError={handleApiError}
+            />
+          </Suspense>
+        </ErrorBoundary>
       </HostProvider>
     );
   }
@@ -393,14 +409,16 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   // owns the host rail, which switches what the sidebar is about.
   if (desktop) {
     return (
-      <DesktopShell
-        route={route}
-        nav={nav}
-        directory={directory}
-        onNavigate={navigate}
-        onApiError={handleApiError}
-        onLogout={logout}
-      />
+      <ErrorBoundary boundary="desktop-shell" variant="page">
+        <DesktopShell
+          route={route}
+          nav={nav}
+          directory={directory}
+          onNavigate={navigate}
+          onApiError={handleApiError}
+          onLogout={logout}
+        />
+      </ErrorBoundary>
     );
   }
 
@@ -525,7 +543,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   // per-host providers, because the aggregated home shows several at once.
   if (route.name === 'list') {
     return (
-      <>
+      <ErrorBoundary boundary="phone-list" resetKey={route.name} variant="page">
         <ProjectsPage
           nav={nav}
           directory={directory}
@@ -573,7 +591,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
           liveStatus={phoneLiveStatus}
         />
         {phoneStatusSheet}
-      </>
+      </ErrorBoundary>
     );
   }
 
@@ -585,14 +603,22 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
       endpoint={nav.endpointFor(hostId)}
       {...(hostRecord?.hubHostId ? { hubHostId: hostRecord.hubHostId } : {})}
     >
-      <PhoneRoute
-        route={route}
-        navigate={navigate}
-        remoteHosts={remoteHosts}
-        onApiError={handleApiError}
-        hubVersion={directory.hubVersion}
-        embedMode={embedMode}
-      />
+      <ErrorBoundary
+        boundary={`phone-route:${route.name}`}
+        resetKey={`${hostId}:${JSON.stringify(route)}`}
+        variant="page"
+        onBack={() => navigate({ name: 'list' })}
+        backLabel="Home"
+      >
+        <PhoneRoute
+          route={route}
+          navigate={navigate}
+          remoteHosts={remoteHosts}
+          onApiError={handleApiError}
+          hubVersion={directory.hubVersion}
+          embedMode={embedMode}
+        />
+      </ErrorBoundary>
     </HostProvider>
   );
 }

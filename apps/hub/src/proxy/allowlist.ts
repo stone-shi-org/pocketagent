@@ -89,6 +89,11 @@ export const PROXY_DENY_PREFIXES: readonly { prefix: string; why: string }[] = [
     prefix: '/api/auth/sessions/',
     why: 'browser login sessions belong to the Hub origin and are never proxied to a backend',
   },
+  {
+    // Frontend crash reports belong to the origin serving the browser bundle.
+    prefix: '/api/client-errors/',
+    why: 'client error reports belong to the Hub origin and are never proxied to a backend',
+  },
 ];
 
 export type ProxyTarget =
@@ -222,6 +227,9 @@ export function resolveProxyTarget(rawUrl: string): ProxyTarget {
   // Backend auth routes like `/api/auth/hubs` must reach the default host.
   if (isHubAuthPath(decoded)) return { kind: 'hub' };
   if (decoded.startsWith('/api/push/') || decoded === '/api/push') return { kind: 'hub' };
+  if (decoded.startsWith('/api/client-errors/') || decoded === '/api/client-errors') {
+    return { kind: 'hub' };
+  }
 
   if (decoded.startsWith('/api/')) {
     // PA-66 D6b: the default host is mounted at the bare root as well, so an

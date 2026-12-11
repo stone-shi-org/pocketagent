@@ -299,6 +299,10 @@ import type {
   ToggleNoteTaskResponse,
   UpdateNoteTaskRequest,
   UpdateNoteTaskResponse,
+  ClientErrorDevice,
+  ClientErrorKind,
+  ClientErrorListResponse,
+  ClearClientErrorsResponse,
 } from '@pocketagent/protocol';
 import { AgentStatusSummary } from '@pocketagent/protocol';
 import { DEFAULT_HOST, hostUrl, type HostEndpoint } from './host.js';
@@ -662,6 +666,24 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     revokeAuthSession: (id: string) =>
       request<RevokeAuthSessionResponse>(`/api/auth/sessions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+
+    listClientErrors: (opts?: {
+      limit?: number;
+      device?: ClientErrorDevice;
+      kind?: ClientErrorKind;
+    }) => {
+      const params = new URLSearchParams();
+      if (opts?.limit !== undefined) params.set('limit', String(opts.limit));
+      if (opts?.device) params.set('device', opts.device);
+      if (opts?.kind) params.set('kind', opts.kind);
+      const qs = params.toString();
+      return request<ClientErrorListResponse>(`/api/client-errors${qs ? `?${qs}` : ''}`);
+    },
+
+    clearClientErrors: () =>
+      request<ClearClientErrorsResponse>('/api/client-errors', {
         method: 'DELETE',
       }),
 

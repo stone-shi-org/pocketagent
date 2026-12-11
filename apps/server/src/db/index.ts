@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SessionStatus } from '@pocketagent/protocol';
+import { CLIENT_ERRORS_DDL } from '@pocketagent/node-kit';
 
 export type Db = Database.Database;
 
@@ -2634,6 +2635,10 @@ export const MIGRATIONS: readonly string[] = [
   ${CI_CONNECTIONS_DDL}
   ${CI_WATCHES_DDL}
   `,
+  // Frontend crash & unhandled error log ring buffer.
+  `
+  ${CLIENT_ERRORS_DDL}
+  `,
 ];
 
 /**
@@ -3528,6 +3533,8 @@ export function openDatabase(databasePath: string): Db {
   // PA-259, same positional-migration hazard: ensure CI build watch tables exist.
   db.exec(CI_CONNECTIONS_DDL);
   db.exec(CI_WATCHES_DDL);
+  // Frontend crash & unhandled error logs: ensure table exists on existing DBs.
+  db.exec(CLIENT_ERRORS_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;

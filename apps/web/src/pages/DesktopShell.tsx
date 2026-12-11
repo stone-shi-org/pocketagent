@@ -136,6 +136,7 @@ import {
 } from '../agent/sidebar-width-pref.js';
 
 import { ShellDialog } from '../components/ShellDialog.js';
+import { ErrorBoundary } from '../components/ErrorBoundary.js';
 
 interface Props {
   route: Route;
@@ -1919,6 +1920,13 @@ export function DesktopShell({
                 {...(tabHostRecord?.hubHostId ? { hubHostId: tabHostRecord.hubHostId } : {})}
               >
                 <div className={`tab-panel${tab.id === activeTabId ? '' : ' inactive'}`}>
+                <ErrorBoundary
+                  boundary={`desktop-tab:${tab.route.name}`}
+                  resetKey={`${tab.id}:${JSON.stringify(tab.route)}`}
+                  variant="inline"
+                  onBack={() => forceCloseTab(tab.id)}
+                  backLabel="Close tab"
+                >
                 {tab.route.name === 'terminal' ? (
                   <SessionRoute
                     sessionId={tab.route.sessionId}
@@ -2118,6 +2126,7 @@ export function DesktopShell({
                     />
                   </Suspense>
                 )}
+                </ErrorBoundary>
                 </div>
               </HostProvider>
               );
@@ -2126,6 +2135,7 @@ export function DesktopShell({
         )}
 
         {route.name === 'hub-notes-search' && directory.source === 'hub' ? (
+          <ErrorBoundary boundary="desktop-pane:hub-notes-search" resetKey={route.query ?? ''} variant="inline">
           <Suspense fallback={<PageFallback />}>
             <HubNotesSearchPage
               hosts={hosts}
@@ -2143,7 +2153,9 @@ export function DesktopShell({
               onApiError={onApiError}
             />
           </Suspense>
+          </ErrorBoundary>
         ) : route.name === 'hub-agents' && directory.source === 'hub' ? (
+          <ErrorBoundary boundary="desktop-pane:hub-agents" variant="inline">
           <Suspense fallback={<PageFallback />}>
             <HubAgentsDashboardPage
               onOpenHostAgents={(hostId) => onNavigate({ name: 'agents' }, { hostId })}
@@ -2152,9 +2164,11 @@ export function DesktopShell({
               onApiError={onApiError}
             />
           </Suspense>
+          </ErrorBoundary>
         ) : hubView && !isHubTemplateRoute(route) ? (
           /* PA-110. Host-less, like the template pane below: nothing here is
              any one machine's, and with no host there is no provider to give. */
+          <ErrorBoundary boundary="desktop-pane:hub" variant="inline">
           <Suspense fallback={<PageFallback />}>
             <HubPage
               directory={directory}
@@ -2166,8 +2180,16 @@ export function DesktopShell({
               onApiError={onApiError}
             />
           </Suspense>
+          </ErrorBoundary>
         ) : route.name === 'compose' ? (
           <HostProvider endpoint={nav.endpointFor(here)}>
+            <ErrorBoundary
+              boundary="desktop-pane:compose"
+              resetKey={`${here}:${route.cwd ?? ''}`}
+              variant="inline"
+              onBack={() => onNavigate({ name: 'list' })}
+              backLabel="Close"
+            >
             <ComposerPage
               // Keyed on cwd *and host* so picking a different project's "new
               // chat" — or the same directory on another machine — remounts
@@ -2182,6 +2204,7 @@ export function DesktopShell({
               }}
               onApiError={onApiError}
             />
+            </ErrorBoundary>
           </HostProvider>
         ) : isHubTemplateRoute(route) && directory.source === 'hub' ? (
           /* PA-70. A full pane like `compose` and the fleet view rather than a

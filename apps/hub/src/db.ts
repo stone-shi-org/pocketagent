@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { CLIENT_ERRORS_DDL } from '@pocketagent/node-kit';
 
 export type HubDb = Database.Database;
 
@@ -349,6 +350,10 @@ export const HUB_MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_hub_passkeys_rp_id ON hub_passkeys (rp_id);
   CREATE INDEX IF NOT EXISTS idx_hub_passkeys_created_at ON hub_passkeys (created_at);
+  `,
+  // 8 — Frontend crash & unhandled error log ring buffer.
+  `
+  ${CLIENT_ERRORS_DDL}
   `,
 ];
 

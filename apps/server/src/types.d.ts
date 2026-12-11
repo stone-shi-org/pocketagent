@@ -1,7 +1,7 @@
 import type { Config } from './config/index.js';
 import type { BrowserService } from './browser/service.js';
 import type { AuthService, AuthSession } from './auth/index.js';
-import type { DeviceApprovalStore, PasskeyService } from '@pocketagent/node-kit';
+import type { ClientErrorStore, DeviceApprovalStore, PasskeyService } from '@pocketagent/node-kit';
 import type { HubCredentialIdentity, HubCredentialStore } from './auth/hub-credentials.js';
 import type { SessionManager } from './sessions/manager.js';
 import type { ServerLocalCommandRegistry } from './sessions/local-commands.js';
@@ -187,6 +187,8 @@ export interface PocketContext {
   autocompleteMetrics: AutocompleteMetricsStore;
   /** PA-259: Agent build watch — encrypted CI server connections, push detector, and Bamboo tracker. */
   ci: CiBuildWatchService;
+  /** Frontend crash & unhandled error logs collected from browser clients. */
+  clientErrors: ClientErrorStore;
 }
 
 declare module 'fastify' {

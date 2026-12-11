@@ -40,6 +40,17 @@ export {
   parseSettingsEncKey,
 } from './secret-box.js';
 export { bearerTokenFrom, generateToken, safeTokenEqual } from './tokens.js';
+export {
+  CLIENT_ERRORS_DDL,
+  ClientErrorStore,
+  type ClientErrorDbLike,
+  type ClientErrorStatement,
+  type ClientErrorStoreOptions,
+  type StoredClientErrorDevice,
+  type StoredClientErrorInput,
+  type StoredClientErrorKind,
+  type StoredClientErrorRow,
+} from './client-errors.js';
 export { isOriginAllowed } from './origin.js';
 // PA-66 / PA-228 / PA-238: Explicit HTTP proxy body framing, hop-by-hop header
 // set, forwarding/navigation helpers, and safe error-code extraction shared
