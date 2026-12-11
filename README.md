@@ -229,45 +229,50 @@ systemctl --user enable --now pocketagent
 loginctl enable-linger "$USER"     # keep it running when you are logged out
 ```
 
-**macOS (`launchd`):**
-
-```xml
-<!-- ~/Library/LaunchAgents/com.pocketagent.server.plist -->
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.pocketagent.server</string>
-  <key>WorkingDirectory</key>
-  <string>/Users/me/src/pocketagent</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/opt/homebrew/bin/node</string>
-    <string>apps/server/dist/server.js</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>NODE_ENV</key>
-    <string>production</string>
-    <key>PATH</key>
-    <string>/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-  </dict>
-</dict>
-</plist>
-```
+**macOS (`launchd`):** run the bundled installer from the checkout, as yourself, on a Mac you
+are logged in to:
 
 ```bash
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.pocketagent.server.plist
-launchctl kickstart -k "gui/$(id -u)/com.pocketagent.server"
+pnpm install && pnpm build
+pnpm generate-token                                # once; then set POCKETAGENT_WORKSPACE_ROOTS in .env
+scripts/macos/pocketagent-launchagent.sh install   # add --keep-awake on an always-on Mac
+scripts/macos/pocketagent-launchagent.sh status    # launchd state, pid, last exit, and /health
+scripts/macos/pocketagent-launchagent.sh logs      # tail ~/Library/Logs/PocketAgent/server.log
 ```
+
+It writes `~/Library/LaunchAgents/com.pocketagent.server.plist` and loads it into your GUI
+session (`launchctl bootstrap gui/<uid>`). `restart` (`launchctl kickstart -k`) and
+`uninstall` (`launchctl bootout`, then removes the plist) are the other subcommands, and
+`render` prints the plist without touching anything. Re-run `install` after moving the checkout
+or changing Node; it replaces the running copy. Server settings stay in `.env`, which the server
+reads itself, so no token ever lands in the plist.
+
+It is a **LaunchAgent, deliberately not a LaunchDaemon**:
+
+- **It runs as you, with your `$HOME`.** The agents' logins (`~/.claude`, `~/.codex`, …) and
+  history are there. A daemon runs as root or a service user and would see every agent as
+  signed out and no conversations at all.
+- **It runs in your GUI session** (`LimitLoadToSessionType` `Aqua`). A daemon has no desktop:
+  it can never be granted Screen Recording or Accessibility, which desktop control will need.
+- **The cost: it runs only while you are logged in.** On an always-on Mac, turn on automatic
+  login (System Settings → Users & Groups) and pass `--keep-awake`, which wraps node in
+  `caffeinate -i` so idle sleep does not take the host offline. Over SSH with nobody logged in,
+  `install` refuses and says why: there is no GUI session to load into.
+
+The installer also:
+
+- sets `PATH` from your login shell, so Homebrew `node`, `git` and `tmux` and `~/.local/bin`
+  (where `claude` installs) are found — launchd's own `PATH` has none of them;
+- sets `KeepAlive` to `true`, so both a drain-then-restart (exit 75) and a stray `SIGTERM`
+  (exit 0) come back;
+- checks Node 22+, a built `dist/`, and a `.env` with a token, and warns when `HOST` is
+  loopback, since a Hub on another machine cannot reach it;
+- warns when `node` is a version-manager path (nvm, fnm, Volta), which breaks when you switch
+  versions.
+
+Stop it with the script (or `launchctl bootout gui/$(id -u)/com.pocketagent.server`), never with
+`pkill -f dist/server.js`, which matches every PocketAgent you run in any checkout. The log file
+is not rotated; it is small at the default level, and you can truncate it while running.
 
 With the default `direct` backend, restarting the service **kills every running session**.
 Set `POCKETAGENT_BACKEND=tmux` and they survive restarts — see
@@ -525,6 +530,31 @@ notification relay is connected, and Bind/Edit/Remove/Export), the backends hear
 network, config templates, and a test notification. Selecting a host switches everything to
 that host's own view, and the **⋯** menu follows the selection: with the Hub selected it offers
 Hub items only (hosts, templates), with a host selected it offers that server's settings only.
+
+### Adding a Mac to a Hub
+
+A Mac runs a backend natively from a source checkout, so it can do work a Linux container cannot,
+such as Xcode builds. Getting one onto a Hub:
+
+1. **Prerequisites:** `xcode-select --install`, then `brew install node@22 pnpm tmux git`, and
+   install and sign in to the agents you want (Settings can install them later too).
+2. **Build and configure:** clone, `pnpm install && pnpm build`, `pnpm generate-token`, and in
+   `.env` set `POCKETAGENT_WORKSPACE_ROOTS`, plus `HOST` to an address the Hub can reach. The
+   Mac's Tailscale address (`tailscale ip -4`) is the recommended choice. A LAN address works on
+   the same network. `0.0.0.0` exposes the port on every interface.
+   Optionally set `POCKETAGENT_BACKEND=tmux` so terminal sessions survive restarts, and
+   `POCKETAGENT_MDNS_ADVERTISE=true` so a Hub on the same LAN lists it under **On this network**.
+3. **Run it:** `scripts/macos/pocketagent-launchagent.sh install --keep-awake` (see
+   [Running it as a service](#running-it-as-a-service)). The first time node listens on a
+   network address, macOS may ask whether to allow incoming connections: allow it.
+4. **Add it on the Hub:** Hub page → **Add host**, with `http://<HOST>:8787` and the Mac's
+   `POCKETAGENT_AUTH_TOKEN`. The Hub swaps the token for a revocable credential and keeps
+   neither. The host then shows as `darwin` in its capabilities, which is what the Fleet agent
+   routes Xcode and iOS work on.
+
+`NODE_ENV=production` (set by the plist) makes the login cookie `Secure`. That does not matter
+through a Hub, which talks to the Mac with its own credential. If you also open the Mac's UI
+directly over plain HTTP, set `POCKETAGENT_COOKIE_SECURE=false`.
 
 ### Finding backends on your network
 

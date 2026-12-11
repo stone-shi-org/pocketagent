@@ -32,6 +32,8 @@ pnpm demo:code-server-ui  # PA-228/PA-238: /code/ & Hub /h/<id>/code/ SSO revers
 pnpm demo:autocomplete-ui  # PA-242..PA-247: server-side prompt history migration, cross-device sync, inline ghost-text completion (zero network requests while typing when unset), frecency ranking, n-gram next-word predictor, mid-word vocabulary completion, 500-entry benchmark, model continuation via /api/complete + Autocomplete model, Request type (Auto probe / Plain / Chat) & Context (Basic / Rich) settings card, nonce-fenced rich context prompt order, async metrics counters & 7-day table + JSONL event log download/clear + opt-in log-text switch, Ctrl+Right/Tab/Ctrl+Z/Esc, phone Use button, picker delete, Settings clear — real Chrome
 pnpm demo:build-watch     # PA-260..PA-262 (Epic PA-257): two scratch backends + Hub + stub Bamboo & Forgejo + local bare git remotes (incl. sshHost iqb) + RFC 8291 push receiver; Settings CI test, scripted agent pushes -> Bamboo queued/running/failed & passed + Forgejo running/passed & failed in Hub Live Panel, LIVE dock ▼ badge, #/hub/agents Builds card, PA-262 "Send failure to agent" (Bamboo + Forgejo log endpoints -> fenced user message in pushing chat), phone sheet, deep-link open, offline host degradation — real Chrome
 
+scripts/macos/pocketagent-launchagent.sh install [--keep-awake]  # macOS: per-user LaunchAgent (GUI session, your $HOME), not a LaunchDaemon; also status|logs|restart|uninstall|render
+
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck
 ./build.sh -p           # CI: build every image target; publish only from a release tag
