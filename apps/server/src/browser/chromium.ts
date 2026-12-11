@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildChildEnv } from '../sessions/env.js';
+import { killProcessTree, type ProcessTreeLogger } from '../process-tree.js';
 
 /**
  * PA-178: finding and launching the shared Chromium.
@@ -193,20 +194,19 @@ export function launchChromium(
   });
 }
 
-/** Signal the whole process group the browser leads; never a pattern match. */
-export function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
-  // `-0` would signal *this* process's own group, and `-1` every process we
-  // may signal — never a browser's.
-  if (child.pid === undefined || child.pid <= 1) return;
-  try {
-    process.kill(-child.pid, signal);
-  } catch {
-    try {
+/** Signal the whole process group (or Windows process tree) the browser leads; never a pattern match. */
+export function killGroup(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  logger?: ProcessTreeLogger,
+): void {
+  killProcessTree(child.pid, {
+    signal,
+    fallbackKill: () => {
       child.kill(signal);
-    } catch {
-      // already gone
-    }
-  }
+    },
+    logger,
+  });
 }
 
 /**

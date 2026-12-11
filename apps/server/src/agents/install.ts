@@ -38,6 +38,7 @@ import {
 import type { AgentRegistry } from './registry.js';
 import { deriveSetupState, probeAgentAuth } from './auth-probe.js';
 import { probeAndRecordAgentVersion } from './version-probe.js';
+import { killProcessTree, type ProcessTreeLogger } from '../process-tree.js';
 
 /**
  * An install is slow — a 200 MB download over a domestic connection — and a
@@ -364,7 +365,7 @@ export class AgentInstallService {
       });
     };
 
-    const runner = this.deps.runner ?? defaultRunner;
+    const runner = this.deps.runner ?? createDefaultRunner(this.deps.logger);
     let scriptDir: string | null = null;
     try {
       let command: string;
@@ -821,29 +822,38 @@ export function installFailure(outcome: RunOutcome, what: string): string | null
  * stdout and stderr are merged on purpose — progress goes to one and results to
  * the other, and an operator wants them interleaved in the order they happened.
  */
-const defaultRunner: InstallRunner = ({ command, args, env, unsetEnv, cwd, onOutput }) =>
-  new Promise((resolve) => {
-    const childEnv = buildChildEnv({ cwd, overrides: env });
-    for (const key of unsetEnv) delete childEnv[key];
-    let child;
-    try {
-      child = spawn(command, args, { cwd, env: childEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (err) {
-      resolve({ code: null, timedOut: false, startError: (err as Error).message });
-      return;
-    }
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
+function createDefaultRunner(logger?: ProcessTreeLogger): InstallRunner {
+  return ({ command, args, env, unsetEnv, cwd, onOutput }) =>
+    new Promise((resolve) => {
+      const childEnv = buildChildEnv({ cwd, overrides: env });
+      for (const key of unsetEnv) delete childEnv[key];
+      let child;
       try {
-        if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        // Already gone.
+        child = spawn(command, args, {
+          cwd,
+          env: childEnv,
+          detached: process.platform !== 'win32',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        resolve({ code: null, timedOut: false, startError: (err as Error).message });
+        return;
       }
-      resolve({ code: null, timedOut: true, startError: null });
-    }, INSTALL_TIMEOUT_MS);
-    timer.unref?.();
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        killProcessTree(child.pid, {
+          signal: 'SIGKILL',
+          fallbackKill: () => {
+            child.kill('SIGKILL');
+          },
+          logger,
+        });
+        resolve({ code: null, timedOut: true, startError: null });
+      }, INSTALL_TIMEOUT_MS);
+      timer.unref?.();
 
     const onChunk = (chunk: Buffer): void => onOutput(chunk.toString('utf8'));
     child.stdout?.on('data', onChunk);
@@ -861,6 +871,7 @@ const defaultRunner: InstallRunner = ({ command, args, env, unsetEnv, cwd, onOut
       resolve({ code, timedOut: false, startError: null });
     });
   });
+}
 
 const defaultFetchScript: ScriptFetcher = async (url) => {
   const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(SCRIPT_FETCH_TIMEOUT_MS) });

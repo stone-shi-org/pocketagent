@@ -1,3 +1,133 @@
+diff --git a/lib/conpty_console_list_agent.js b/lib/conpty_console_list_agent.js
+index 8c4fca9022a6d6f015bca87f61625cde2278f428..b7ed69967609e00b7ff8125750734626a17396cb 100644
+--- a/lib/conpty_console_list_agent.js
++++ b/lib/conpty_console_list_agent.js
+@@ -10,7 +10,20 @@ Object.defineProperty(exports, "__esModule", { value: true });
+ var utils_1 = require("./utils");
+ var getConsoleProcessList = utils_1.loadNativeModule('conpty_console_list').module.getConsoleProcessList;
+ var shellPid = parseInt(process.argv[2], 10);
+-var consoleProcessList = getConsoleProcessList(shellPid);
+-process.send({ consoleProcessList: consoleProcessList });
++var consoleProcessList = [];
++if (Number.isInteger(shellPid) && shellPid > 0) {
++    try {
++        consoleProcessList = getConsoleProcessList(shellPid);
++    }
++    catch (err) {
++        var message = err && typeof err.message === 'string' ? err.message : String(err);
++        if (!message.includes('AttachConsole failed')) {
++            console.warn('[node-pty] conpty_console_list_agent failed for pid ' + shellPid + ':', err);
++        }
++    }
++}
++if (typeof process.send === 'function') {
++    process.send({ consoleProcessList: consoleProcessList });
++}
+ process.exit(0);
+ //# sourceMappingURL=conpty_console_list_agent.js.map
+\ No newline at end of file
+diff --git a/lib/windowsPtyAgent.js b/lib/windowsPtyAgent.js
+index a358ffb177357e177661033c1b092f9c9d0e5f5a..82336968fb533c12223624eb64c19c25e3bf1a02 100644
+--- a/lib/windowsPtyAgent.js
++++ b/lib/windowsPtyAgent.js
+@@ -137,16 +137,20 @@ var WindowsPtyAgent = /** @class */ (function () {
+             if (!this._useConptyDll) {
+                 this._inSocket.readable = false;
+                 this._outSocket.readable = false;
+-                this._getConsoleProcessList().then(function (consoleProcessList) {
+-                    consoleProcessList.forEach(function (pid) {
+-                        try {
+-                            process.kill(pid);
+-                        }
+-                        catch (e) {
+-                            // Ignore if process cannot be found (kill ESRCH error)
+-                        }
++                if (this._innerPid > 0) {
++                    this._getConsoleProcessList().then(function (consoleProcessList) {
++                        if (!Array.isArray(consoleProcessList)) return;
++                        consoleProcessList.forEach(function (pid) {
++                            if (!Number.isInteger(pid) || pid <= 1) return;
++                            try {
++                                process.kill(pid);
++                            }
++                            catch (e) {
++                                // Ignore if process cannot be found (kill ESRCH error)
++                            }
++                        });
+                     });
+-                });
++                }
+                 this._ptyNative.kill(this._pty, this._useConptyDll);
+                 this._conoutSocketWorker.dispose();
+             }
+@@ -169,6 +173,7 @@ var WindowsPtyAgent = /** @class */ (function () {
+             var processList = this._ptyNative.getProcessList(this._pid);
+             this._ptyNative.kill(this._pid, this._innerPid);
+             processList.forEach(function (pid) {
++                if (!Number.isInteger(pid) || pid <= 1) return;
+                 try {
+                     process.kill(pid);
+                 }
+@@ -180,17 +185,53 @@ var WindowsPtyAgent = /** @class */ (function () {
+     };
+     WindowsPtyAgent.prototype._getConsoleProcessList = function () {
+         var _this = this;
++        if (!Number.isInteger(_this._innerPid) || _this._innerPid <= 0) {
++            return Promise.resolve([]);
++        }
+         return new Promise(function (resolve) {
+-            var agent = child_process_1.fork(path.join(__dirname, 'conpty_console_list_agent'), [_this._innerPid.toString()]);
+-            agent.on('message', function (message) {
++            var settled = false;
++            var finish = function (list) {
++                if (settled) return;
++                settled = true;
+                 clearTimeout(timeout);
+-                resolve(message.consoleProcessList);
+-            });
++                resolve(list);
++            };
++            var agent;
++            try {
++                agent = child_process_1.fork(path.join(__dirname, 'conpty_console_list_agent'), [_this._innerPid.toString()]);
++            }
++            catch (err) {
++                console.warn('[node-pty] failed to fork conpty_console_list_agent for pid ' + _this._innerPid + ':', err);
++                resolve([_this._innerPid]);
++                return;
++            }
+             var timeout = setTimeout(function () {
+                 // Something went wrong, just send back the shell PID
+-                agent.kill();
+-                resolve([_this._innerPid]);
++                try {
++                    agent.kill();
++                }
++                catch (_e) {
++                    // Already gone.
++                }
++                finish([_this._innerPid]);
+             }, 5000);
++            if (timeout.unref) {
++                timeout.unref();
++            }
++            agent.on('message', function (message) {
++                var list = message && Array.isArray(message.consoleProcessList) ? message.consoleProcessList : [_this._innerPid];
++                finish(list);
++            });
++            agent.on('error', function (err) {
++                console.warn('[node-pty] conpty_console_list_agent error for pid ' + _this._innerPid + ':', err);
++                finish([_this._innerPid]);
++            });
++            agent.on('exit', function (code) {
++                if (code && !settled) {
++                    console.warn('[node-pty] conpty_console_list_agent exited with code ' + code + ' for pid ' + _this._innerPid);
++                }
++                finish([_this._innerPid]);
++            });
+         });
+     };
+     Object.defineProperty(WindowsPtyAgent.prototype, "exitCode", {
 diff --git a/scripts/post-install.js b/scripts/post-install.js
 index 8dbac507ea9c64169ea500a0115816056c0bc309..6eb81ebe93f03e7c7dfdb4f6c4d81923354f0c10 100644
 --- a/scripts/post-install.js

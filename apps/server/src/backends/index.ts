@@ -3,7 +3,12 @@ import { TmuxBackend } from './tmux.js';
 import type { BackendId, ProcessBackend } from './types.js';
 
 export * from './types.js';
-export { DirectPtyBackend } from './direct.js';
+export {
+  DirectProcessHandle,
+  DirectPtyBackend,
+  type DirectProcessHandleOptions,
+  type DirectPtyBackendOptions,
+} from './direct.js';
 export { TmuxBackend, tmuxSessionName, sessionIdFromTmuxName } from './tmux.js';
 
 export interface CreateBackendOptions {
@@ -27,5 +32,7 @@ export function createBackend(options: CreateBackendOptions): ProcessBackend {
       ...(options.tmuxSessionScopeSlice !== undefined ? { sessionScopeSlice: options.tmuxSessionScopeSlice } : {}),
     });
   }
-  return new DirectPtyBackend();
+  return new DirectPtyBackend({
+    ...(options.logger !== undefined ? { logger: options.logger } : {}),
+  });
 }

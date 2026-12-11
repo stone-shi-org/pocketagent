@@ -97,6 +97,7 @@ export class PtySession extends EventEmitter<PtySessionEvents> {
   readonly epoch: string;
 
   private backend: ProcessBackend;
+  private readonly platform: NodeJS.Platform;
   private handle: ProcessHandle | null = null;
   private classifier = new HeuristicTerminalClassifier();
 
@@ -135,12 +136,18 @@ export class PtySession extends EventEmitter<PtySessionEvents> {
    */
   private killRequested = false;
 
-  constructor(spec: PtySessionSpec, backend: ProcessBackend, epoch?: string) {
+  constructor(
+    spec: PtySessionSpec,
+    backend: ProcessBackend,
+    epoch?: string,
+    platform: NodeJS.Platform = process.platform,
+  ) {
     super();
     this.id = spec.id;
     this.spec = spec;
     this.plannerChatId = spec.plannerChatId ?? null;
     this.backend = backend;
+    this.platform = platform;
     this._cols = spec.cols;
     this._rows = spec.rows;
     this.buffer = new OutputBuffer(spec.outputBufferBytes);
@@ -364,7 +371,9 @@ export class PtySession extends EventEmitter<PtySessionEvents> {
       this.write('\x1c');
       return;
     }
-    if (sig === 'SIGKILL' || sig === 'SIGTERM') this.killRequested = true;
+    if (sig === 'SIGKILL' || sig === 'SIGTERM' || (sig === 'SIGHUP' && this.platform === 'win32')) {
+      this.killRequested = true;
+    }
     this.handle.kill(sig);
   }
 

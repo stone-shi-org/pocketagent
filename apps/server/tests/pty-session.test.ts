@@ -122,3 +122,38 @@ describe('PtySession.busy', () => {
     expect(session.busy).toBe(false);
   });
 });
+
+describe('PtySession.signal (PA-269)', () => {
+  it('writes Ctrl+C for SIGINT and delegates SIGTERM/SIGKILL/SIGHUP to handle.kill on win32', () => {
+    const writes: string[] = [];
+    const kills: NodeJS.Signals[] = [];
+    let emitExit: ((code: number | null, sig: number | null) => void) | null = null;
+    const handle: ProcessHandle = {
+      pid: 4321,
+      externalId: null,
+      write: (data) => writes.push(data),
+      resize: () => {},
+      kill: (sig) => kills.push(sig),
+      onData: () => {},
+      onExit: (listener) => {
+        emitExit = listener;
+      },
+      detach: () => {},
+    };
+
+    const session = new PtySession(makeSpec(), fakeBackend, undefined, 'win32');
+    session.adopt(handle, Date.now());
+
+    session.signal('SIGINT');
+    expect(writes).toEqual(['\x03']);
+    expect(kills).toEqual([]);
+
+    session.signal('SIGTERM');
+    session.signal('SIGKILL');
+    session.signal('SIGHUP');
+    expect(kills).toEqual(['SIGTERM', 'SIGKILL', 'SIGHUP']);
+
+    emitExit!(1, null);
+    expect(session.status).toBe('killed');
+  });
+});

@@ -746,7 +746,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     agents,
     workspaces,
     backend,
-    directBackend: new DirectPtyBackend(),
+    directBackend: new DirectPtyBackend({ logger: app.log }),
     localCommands,
     push,
     // Read live off the mutated `config` object so `PATCH /api/settings`

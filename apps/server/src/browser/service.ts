@@ -322,7 +322,7 @@ export class BrowserService {
     try {
       cdp = await (this.opts.connect ?? ((url) => CdpConnection.connect(url)))(launched.browserWsUrl);
     } catch (err) {
-      killGroup(launched.child, 'SIGKILL');
+      killGroup(launched.child, 'SIGKILL', this.opts.logger);
       throw new BrowserError(`The browser started but could not be reached: ${(err as Error).message}`, 'failed');
     }
     let resolveExited!: () => void;
@@ -384,7 +384,7 @@ export class BrowserService {
     cdp.onClose(() => {
       // Our control connection dying with the process still up would leave a
       // browser nobody can see or stop — so the process goes with it.
-      if (inst.state !== 'stopping') killGroup(launched.child, 'SIGKILL');
+      if (inst.state !== 'stopping') killGroup(launched.child, 'SIGKILL', this.opts.logger);
     });
     this.instances.set(id, inst);
     try {
@@ -457,7 +457,7 @@ export class BrowserService {
       new Promise<boolean>((r) => setTimeout(() => r(false), CLOSE_GRACE_MS)),
     ]);
     if (!exitedInTime) {
-      killGroup(inst.launched.child, 'SIGKILL');
+      killGroup(inst.launched.child, 'SIGKILL', this.opts.logger);
       await Promise.race([inst.exited, new Promise((r) => setTimeout(r, 2000))]);
       // An exit event that never comes still must not strand the slot.
       if (this.instances.get(id) === inst) {

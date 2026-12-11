@@ -33,6 +33,7 @@ import { treeRootOf } from '../git/worktree-paths.js';
 import { buildChildEnv } from '../sessions/env.js';
 import { executableSearchDirs, resolveExecutable, type AgentRegistry } from '../agents/registry.js';
 import { buildShellCommandArgs } from '../agents/shell.js';
+import { killProcessTree } from '../process-tree.js';
 import type { PlannerWorkspaceRegistry } from './workspaces.js';
 import type { PlannerMemoryService } from './memory.js';
 import type { McpRegistryService } from './mcp/registry-service.js';
@@ -6348,17 +6349,12 @@ function runShellCommand(
     }
 
     const killGroup = (): void => {
-      if (child.pid === undefined) return;
-      try {
-        // Negative pid: the whole process group `detached` gave the shell.
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        try {
+      killProcessTree(child.pid, {
+        signal: 'SIGKILL',
+        fallbackKill: () => {
           child.kill('SIGKILL');
-        } catch {
-          /* already gone */
-        }
-      }
+        },
+      });
     };
 
     const finish = (spawnError: string | null = null): void => {

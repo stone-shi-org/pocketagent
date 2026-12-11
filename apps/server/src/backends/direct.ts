@@ -1,6 +1,28 @@
 import * as pty from 'node-pty';
 import type { IPty } from 'node-pty';
+import {
+  isAlreadyGoneError,
+  killProcessTree,
+  logKillError,
+  type ProcessTreeExecFile,
+  type ProcessTreeLogger,
+} from '../process-tree.js';
 import type { ExitListener, ProcessBackend, ProcessHandle, ProcessSpec } from './types.js';
+
+export interface DirectProcessHandleOptions {
+  logger?: ProcessTreeLogger;
+  /** Injectable for tests; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+  /** Injectable for tests; defaults to `killProcessTree`. */
+  killTree?: typeof killProcessTree;
+  /** Injectable for tests; forwarded to `killProcessTree`. */
+  execFile?: ProcessTreeExecFile;
+}
+
+export interface DirectPtyBackendOptions extends DirectProcessHandleOptions {
+  /** Injectable for tests; defaults to `pty.spawn`. */
+  spawnPty?: typeof pty.spawn;
+}
 
 /**
  * Forks the agent directly from this process with node-pty.
@@ -9,12 +31,20 @@ import type { ExitListener, ProcessBackend, ProcessHandle, ProcessSpec } from '.
  * the server. That is a deliberate, visible trade-off rather than a bug — see
  * TmuxBackend for the durable option.
  */
-class DirectProcessHandle implements ProcessHandle {
+export class DirectProcessHandle implements ProcessHandle {
   readonly externalId = null;
   private proc: IPty | null;
+  private readonly logger: ProcessTreeLogger | undefined;
+  private readonly platform: NodeJS.Platform;
+  private readonly killTree: typeof killProcessTree;
+  private readonly execFile: ProcessTreeExecFile | undefined;
 
-  constructor(proc: IPty) {
+  constructor(proc: IPty, options: DirectProcessHandleOptions = {}) {
     this.proc = proc;
+    this.logger = options.logger;
+    this.platform = options.platform ?? process.platform;
+    this.killTree = options.killTree ?? killProcessTree;
+    this.execFile = options.execFile;
   }
 
   get pid(): number | null {
@@ -34,10 +64,34 @@ class DirectProcessHandle implements ProcessHandle {
   }
 
   kill(signal: NodeJS.Signals): void {
+    const proc = this.proc;
+    if (!proc) return;
+    const pid = proc.pid;
+    if (this.platform === 'win32') {
+      try {
+        // node-pty's WindowsTerminal.kill throws "Signals not supported on
+        // windows." whenever a signal argument is passed.
+        proc.kill();
+      } catch (err) {
+        if (!isAlreadyGoneError(err)) {
+          logKillError(this.logger, { pid, signal, err }, 'failed to kill PTY process');
+        }
+      }
+      this.killTree(pid, {
+        signal,
+        logger: this.logger,
+        platform: this.platform,
+        ...(this.execFile ? { execFile: this.execFile } : {}),
+      });
+      return;
+    }
+
     try {
-      this.proc?.kill(signal);
-    } catch {
-      // Already gone.
+      proc.kill(signal);
+    } catch (err) {
+      if (!isAlreadyGoneError(err)) {
+        logKillError(this.logger, { pid, signal, err }, 'failed to signal PTY process');
+      }
     }
   }
 
@@ -62,19 +116,25 @@ export class DirectPtyBackend implements ProcessBackend {
   readonly id = 'direct' as const;
   readonly displayName = 'Direct (node-pty)';
   readonly survivesServerRestart = false;
+  private readonly options: DirectPtyBackendOptions;
+
+  constructor(options: DirectPtyBackendOptions = {}) {
+    this.options = options;
+  }
 
   async checkAvailable(): Promise<{ available: boolean }> {
     return { available: true };
   }
 
   async start(spec: ProcessSpec): Promise<ProcessHandle> {
-    const proc = pty.spawn(spec.command, spec.args, {
+    const spawnFn = this.options.spawnPty ?? pty.spawn;
+    const proc = spawnFn(spec.command, spec.args, {
       name: 'xterm-256color',
       cols: spec.cols,
       rows: spec.rows,
       cwd: spec.cwd,
       env: spec.env,
     });
-    return new DirectProcessHandle(proc);
+    return new DirectProcessHandle(proc, this.options);
   }
 }
