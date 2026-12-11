@@ -19,6 +19,8 @@ import {
   type ViewUpdate,
 } from '@codemirror/view';
 import {
+  extractTaskLineMetaSpans,
+  formatTaskMetaPill,
   hasExcalidrawFrontmatter,
   isCanvasPath,
   isExcalidrawPath,
@@ -26,6 +28,7 @@ import {
   parseExcalidrawDocument,
   stripCanvasExtension,
   type DocFileEntry,
+  type TaskMetaField,
 } from '@pocketagent/protocol';
 import { renderMarkdown } from '../agent/markdown.js';
 import { findNextInlineMath, renderKatexFragment } from '../agent/math.js';
@@ -1209,6 +1212,45 @@ class MarkdownLinkWidget extends WidgetType {
   }
 }
 
+class TaskMetaWidget extends WidgetType {
+  constructor(
+    readonly field: TaskMetaField,
+    readonly value: string,
+    readonly editPos: number,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof TaskMetaWidget &&
+      other.field === this.field &&
+      other.value === this.value &&
+      other.editPos === this.editPos
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const pill = formatTaskMetaPill(this.field, this.value);
+    const span = document.createElement('span');
+    span.className = `note-task-pill note-task-pill--${pill.classModifier} cm-note-task-pill`;
+    span.setAttribute('data-task-field', this.field);
+    span.setAttribute('data-task-value', this.value);
+    span.textContent = pill.label;
+    span.title = `${pill.title} (Click to edit)`;
+    span.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      focusPosInView(view, this.editPos);
+    });
+    return span;
+  }
+
+  override ignoreEvent(event: Event): boolean {
+    return event.type === 'mousedown' || event.type === 'click' || event.type === 'pointerdown';
+  }
+}
+
 class TagWidget extends WidgetType {
   constructor(
     readonly tag: string,
@@ -2261,6 +2303,7 @@ export function buildInlineDecorationsForLine(
   }
 
   let scanStartOffset = 0;
+  let isTaskLine = false;
 
   // 2. ATX Heading (`#`..`######`)
   const headingMatch = ATX_HEADING_RE.exec(text);
@@ -2296,6 +2339,7 @@ export function buildInlineDecorationsForLine(
     const restAfterBq = text.slice(scanStartOffset);
     const taskMatch = TASK_LIST_RE.exec(restAfterBq);
     if (taskMatch) {
+      isTaskLine = true;
       const indentLen = taskMatch[1]!.length;
       const marker = taskMatch[2]!;
       const spaceLen = taskMatch[3]!.length;
@@ -2429,6 +2473,26 @@ export function buildInlineDecorationsForLine(
     overlapsAny(from, to, codeSpans) ||
     overlapsAny(from, to, mathSpans) ||
     overlapsAny(from, to, claimedReplace);
+
+  // Pass A3: Task metadata fields (`[due:: YYYY-MM-DD]`, `[priority:: high]`, `📅 YYYY-MM-DD`, `⏫`, etc.)
+  // on task list lines. Must run before Markdown link & tag passes so `[due:: ...]` is not styled as a link.
+  if (isTaskLine) {
+    const metaSpans = extractTaskLineMetaSpans(text);
+    for (const tok of metaSpans) {
+      const from = line.from + tok.start;
+      const to = line.from + tok.end;
+      if (inProtected(from, to)) continue;
+      if (!isActive) {
+        claimReplace(
+          from,
+          to,
+          Decoration.replace({ widget: new TaskMetaWidget(tok.field, tok.value, from) }),
+        );
+      } else {
+        ranges.push(Decoration.mark({ class: 'cm-note-task-meta-active' }).range(from, to));
+      }
+    }
+  }
 
   // Pass B: Inline Obsidian embeds `![[...]]`
   {

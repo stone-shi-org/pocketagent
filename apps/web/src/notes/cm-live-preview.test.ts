@@ -899,4 +899,47 @@ describe('CodeMirror 6 Live Preview — LaTeX Math', () => {
     });
     expect(state.field(livePreviewBlockField).cache.standaloneEmbeds.length).toBe(1);
   });
+
+  it('renders task due date and priority metadata as pills when inactive and muted spans when active', () => {
+    const doc = [
+      '- [ ] Study group 2 [due::2026-12-15] [priority::high] `[due::2099-01-01]`',
+      '- [ ] Emoji task 📅 2026-12-16 ⏫',
+      '- Regular bullet [due::2026-12-20]',
+      'Footer',
+    ].join('\n');
+
+    // Cursor on Footer line: both task lines are inactive -> pills replace metadata tokens.
+    const inactiveState = createLiveState(doc, doc.length);
+    const inactiveDecos = collectDecorations(
+      buildLivePreviewInlineDecorations(inactiveState, [{ from: 0, to: inactiveState.doc.length }]),
+    );
+    const pillWidgets = inactiveDecos.filter(
+      (d) =>
+        d.spec.widget &&
+        typeof (d.spec.widget as { field?: unknown }).field === 'string' &&
+        typeof (d.spec.widget as { value?: unknown }).value === 'string',
+    );
+    expect(
+      pillWidgets.map((w) => {
+        const widget = w.spec.widget as { field: string; value: string };
+        return `${widget.field}:${widget.value}`;
+      }),
+    ).toEqual(['due:2026-12-15', 'priority:high', 'due:2026-12-16', 'priority:high']);
+    // Non-task bullet must NOT produce a task pill.
+    expect(
+      pillWidgets.some((w) => (w.spec.widget as { value: string }).value === '2026-12-20'),
+    ).toBe(false);
+
+    // Cursor on line 1: line 1 metadata tokens get `cm-note-task-meta-active` instead of widget replacement.
+    const activeState = createLiveState(doc, 10);
+    const activeDecos = collectDecorations(
+      buildLivePreviewInlineDecorations(activeState, [{ from: 0, to: activeState.doc.length }]),
+    );
+    const activeMetaMarks = activeDecos.filter(
+      (d) => d.spec.class === 'cm-note-task-meta-active',
+    );
+    expect(activeMetaMarks.length).toBe(2);
+    expect(doc.slice(activeMetaMarks[0]!.from, activeMetaMarks[0]!.to)).toBe('[due::2026-12-15]');
+    expect(doc.slice(activeMetaMarks[1]!.from, activeMetaMarks[1]!.to)).toBe('[priority::high]');
+  });
 });

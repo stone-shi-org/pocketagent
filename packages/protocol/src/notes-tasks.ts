@@ -253,14 +253,16 @@ export type TaskMetaField =
   | 'priority'
   | 'repeat';
 
-interface MatchedMetaToken {
+export interface TaskMetaSpan {
   field: TaskMetaField;
   value: string;
   format: 'dataview' | 'emoji';
-  /** Start/end offsets relative to the task body string (after `] `). */
+  /** 0-based inclusive/exclusive offsets relative to the inspected string. */
   start: number;
   end: number;
 }
+
+type MatchedMetaToken = TaskMetaSpan;
 
 export interface ParsedNoteTask {
   line: number;
@@ -396,19 +398,11 @@ function validateMetaValue(field: TaskMetaField, rawValue: string): string | nul
   return trimmed;
 }
 
-function parseTaskLineInternal(rawLine: string, lineNumber: number): ParsedTaskLineInternal | null {
-  const m = TASK_LINE_RE.exec(rawLine);
-  if (!m) return null;
-
-  const indent = m[1] ?? '';
-  const bullet = m[2]!;
-  const statusChar = m[3]!;
-  const spaceAfterBracket = m[4] ?? '';
-  const body = m[5] ?? '';
-
-  const bracketIdx = rawLine.indexOf('[', indent.length + bullet.length);
-  const bodyStart = bracketIdx + 3 + spaceAfterBracket.length;
-
+function scanTaskMetaTokens(body: string): {
+  metaTokens: MatchedMetaToken[];
+  blockId: string | null;
+  blockIdSpan: { start: number; end: number } | null;
+} {
   const codeSpans = findInlineCodeSpans(body);
   const metaTokens: MatchedMetaToken[] = [];
   const claimedSpans: CharSpan[] = [...codeSpans];
@@ -539,8 +533,24 @@ function parseTaskLineInternal(rawLine: string, lineNumber: number): ParsedTaskL
     claimedSpans.push({ start, end: trimmedEnd });
   }
 
-  // Sort metadata tokens by position and collect final field values.
   metaTokens.sort((a, b) => a.start - b.start);
+  return { metaTokens, blockId, blockIdSpan };
+}
+
+function parseTaskLineInternal(rawLine: string, lineNumber: number): ParsedTaskLineInternal | null {
+  const m = TASK_LINE_RE.exec(rawLine);
+  if (!m) return null;
+
+  const indent = m[1] ?? '';
+  const bullet = m[2]!;
+  const statusChar = m[3]!;
+  const spaceAfterBracket = m[4] ?? '';
+  const body = m[5] ?? '';
+
+  const bracketIdx = rawLine.indexOf('[', indent.length + bullet.length);
+  const bodyStart = bracketIdx + 3 + spaceAfterBracket.length;
+
+  const { metaTokens, blockId, blockIdSpan } = scanTaskMetaTokens(body);
 
   const fields: Record<TaskMetaField, string | null> = {
     due: null,
@@ -637,6 +647,71 @@ export function parseTaskLine(rawLine: string, lineNumber: number): ParsedNoteTa
     repeat: internal.repeat,
     tags: internal.tags,
     blockId: internal.blockId,
+  };
+}
+
+/**
+ * Extracts validated task metadata token spans from a full task line, returning
+ * 0-based `[start, end)` offsets relative to `rawLine`. Returns `[]` for non-task lines.
+ */
+export function extractTaskLineMetaSpans(rawLine: string): TaskMetaSpan[] {
+  const internal = parseTaskLineInternal(rawLine, 1);
+  if (!internal) return [];
+  return internal.metaTokens.map((t) => ({
+    field: t.field,
+    value: t.value,
+    format: t.format,
+    start: internal.bodyStart + t.start,
+    end: internal.bodyStart + t.end,
+  }));
+}
+
+/**
+ * Extracts validated task metadata token spans from an inline task body string
+ * (offsets relative to `body`). Skips inline code spans.
+ */
+export function extractTaskBodyMetaSpans(body: string): TaskMetaSpan[] {
+  return scanTaskMetaTokens(body).metaTokens;
+}
+
+const TASK_META_PILL_LABELS: Readonly<
+  Record<Exclude<TaskMetaField, 'priority' | 'repeat'>, { prefix: string; titlePrefix: string }>
+> = {
+  due: { prefix: 'due', titlePrefix: 'Due date' },
+  scheduled: { prefix: 'sched', titlePrefix: 'Scheduled date' },
+  start: { prefix: 'start', titlePrefix: 'Start date' },
+  created: { prefix: 'created', titlePrefix: 'Created date' },
+  completion: { prefix: 'done', titlePrefix: 'Completed date' },
+  cancelled: { prefix: 'cancelled', titlePrefix: 'Cancelled date' },
+};
+
+/**
+ * Shared display formatter for inline task metadata pills in Live Preview and
+ * Read Mode so both render the same labels and tooltips.
+ */
+export function formatTaskMetaPill(
+  field: TaskMetaField,
+  value: string,
+): { label: string; title: string; classModifier: string } {
+  if (field === 'priority') {
+    return {
+      label: value,
+      title: `Priority: ${value}`,
+      classModifier: `priority-${value}`,
+    };
+  }
+  if (field === 'repeat') {
+    return {
+      label: `${REPEAT_EMOJI} ${value}`,
+      title: `Repeats: ${value}`,
+      classModifier: 'repeat',
+    };
+  }
+  const meta = TASK_META_PILL_LABELS[field];
+  return {
+    label: `${meta.prefix} ${value}`,
+    title: `${meta.titlePrefix}: ${value}`,
+    classModifier: field,
   };
 }
 

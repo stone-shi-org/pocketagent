@@ -1,5 +1,7 @@
 import { Marked, type Token, type TokenizerAndRendererExtension, type Tokens } from 'marked';
 import {
+  extractTaskBodyMetaSpans,
+  formatTaskMetaPill,
   hasExcalidrawFrontmatter,
   isCanvasPath,
   isExcalidrawPath,
@@ -7,6 +9,7 @@ import {
   parseExcalidrawDocument,
   stripCanvasExtension,
   type DocFileEntry,
+  type TaskMetaField,
 } from '@pocketagent/protocol';
 import { renderArtifactImage, renderArtifactLink, type ArtifactResolver } from '../agent/artifact-refs.js';
 import { createMathExtensions } from '../agent/math.js';
@@ -106,6 +109,126 @@ export function annotateMarkedBlockSourceLines(tokens: readonly Token[], startLi
 }
 
 const MAX_EMBED_DEPTH = 3;
+
+const EMPTY_TASK_CHECKBOX_RE = /^\[([ xX])\][ \t]*$/;
+
+function renderTaskCheckboxHtml(checked: boolean): string {
+  const checkedAttr = checked ? 'true' : 'false';
+  const label = checked ? 'Completed task' : 'Incomplete task';
+  return `<span class="note-task-checkbox${checked ? ' is-checked' : ''}" role="checkbox" aria-checked="${checkedAttr}" aria-label="${label}"></span>`;
+}
+
+function renderTaskMetaPillHtml(field: TaskMetaField, value: string): string {
+  const pill = formatTaskMetaPill(field, value);
+  return `<span class="note-task-pill note-task-pill--${escapeHtml(pill.classModifier)}" data-task-field="${escapeHtml(field)}" data-task-value="${escapeHtml(value)}" title="${escapeHtml(pill.title)}">${escapeHtml(pill.label)}</span>`;
+}
+
+function transformInlineTaskMetaTokens(tokens: readonly Token[]): Token[] {
+  const out: Token[] = [];
+  for (const tok of tokens) {
+    if (
+      tok.type === 'paragraph' ||
+      tok.type === 'strong' ||
+      tok.type === 'em' ||
+      tok.type === 'del' ||
+      (tok.type === 'text' && Array.isArray((tok as Tokens.Text).tokens))
+    ) {
+      const container = tok as Tokens.Generic & { tokens?: Token[] };
+      if (Array.isArray(container.tokens)) {
+        out.push({
+          ...tok,
+          tokens: transformInlineTaskMetaTokens(container.tokens),
+        });
+        continue;
+      }
+    }
+
+    if (tok.type === 'text' && !Array.isArray((tok as Tokens.Text).tokens)) {
+      const textTok = tok as Tokens.Text;
+      const raw = typeof textTok.raw === 'string' ? textTok.raw : textTok.text;
+      const spans = extractTaskBodyMetaSpans(raw);
+      if (spans.length === 0) {
+        out.push(tok);
+        continue;
+      }
+      let cursor = 0;
+      for (const span of spans) {
+        if (span.start > cursor) {
+          const slice = raw.slice(cursor, span.start);
+          out.push({
+            type: 'text',
+            raw: slice,
+            text: slice,
+            escaped: textTok.escaped,
+          });
+        }
+        const htmlTok: Tokens.HTML = {
+          type: 'html',
+          raw: raw.slice(span.start, span.end),
+          text: renderTaskMetaPillHtml(span.field, span.value),
+          block: false,
+          pre: false,
+        };
+        out.push(htmlTok);
+        cursor = span.end;
+      }
+      if (cursor < raw.length) {
+        const tail = raw.slice(cursor);
+        out.push({
+          type: 'text',
+          raw: tail,
+          text: tail,
+          escaped: textTok.escaped,
+        });
+      }
+      continue;
+    }
+
+    // Leave codespan, link, image, html, wikilinks, tags, nested lists, blockquotes untouched.
+    out.push(tok);
+  }
+  return out;
+}
+
+function prepareTaskListItem(token: Tokens.ListItem): {
+  isTask: boolean;
+  checked: boolean;
+  tokens: Token[];
+} {
+  if (token.task) {
+    return {
+      isTask: true,
+      checked: Boolean(token.checked),
+      tokens: transformInlineTaskMetaTokens(token.tokens),
+    };
+  }
+
+  // `marked` parses an empty `- [ ]` or `- [x]` (no trailing text) as a plain list item.
+  const first = token.tokens[0];
+  if (first && (first.type === 'text' || first.type === 'paragraph')) {
+    const firstText = (first as Tokens.Text | Tokens.Paragraph).text ?? '';
+    const m = EMPTY_TASK_CHECKBOX_RE.exec(firstText);
+    if (m) {
+      const checked = m[1] === 'x' || m[1] === 'X';
+      const syntheticCheckbox: Tokens.Checkbox = {
+        type: 'checkbox',
+        raw: first.raw,
+        checked,
+      };
+      const nextTokens: Token[] =
+        first.type === 'paragraph'
+          ? [{ ...first, tokens: [syntheticCheckbox] } as Tokens.Paragraph, ...token.tokens.slice(1)]
+          : [syntheticCheckbox, ...token.tokens.slice(1)];
+      return {
+        isTask: true,
+        checked,
+        tokens: nextTokens,
+      };
+    }
+  }
+
+  return { isTask: false, checked: false, tokens: token.tokens };
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -524,8 +647,17 @@ export function createNoteMarked(
         if (!lineAttr) return false;
         return `<p${lineAttr}>${this.parser.parseInline(token.tokens)}</p>\n`;
       },
+      checkbox(token: Tokens.Checkbox) {
+        return renderTaskCheckboxHtml(Boolean(token.checked));
+      },
       listitem(token: Tokens.ListItem) {
         const lineAttr = sourceLineAttr(token);
+        const prepared = prepareTaskListItem(token);
+        if (prepared.isTask) {
+          const checkedClass = prepared.checked ? ' is-checked' : '';
+          const checkedAttr = prepared.checked ? 'true' : 'false';
+          return `<li class="note-task-list-item${checkedClass}" data-task-checked="${checkedAttr}"${lineAttr}>${this.parser.parse(prepared.tokens)}</li>\n`;
+        }
         if (!lineAttr) return false;
         return `<li${lineAttr}>${this.parser.parse(token.tokens)}</li>\n`;
       },

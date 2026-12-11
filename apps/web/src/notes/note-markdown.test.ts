@@ -188,4 +188,34 @@ describe('markdownToHtml with Obsidian noteContext (PA-188)', () => {
     expect(embedIdx).toBeGreaterThan(-1);
     expect(withOffset.slice(embedIdx)).not.toContain('data-source-line=');
   });
+
+  it('renders task list checkboxes and metadata pills in Read mode without <input> tags', () => {
+    const md = [
+      '- [ ] Study group 2 [due::2026-12-15] [priority::high] `[due::2099-01-01]`',
+      '- [x] Ship docs 📅 2026-12-10 ⏫ #release',
+      '- [ ]',
+      '- Regular bullet [due::2026-12-20]',
+    ].join('\n');
+
+    for (const offset of [undefined, 3]) {
+      const html = markdownToHtml(
+        md,
+        null,
+        offset !== undefined ? { ...makeCtx(), sourceLineOffset: offset } : makeCtx(),
+      );
+      expect(html).not.toContain('<input');
+      expect(html).toContain('class="note-task-list-item" data-task-checked="false"');
+      expect(html).toContain('class="note-task-list-item is-checked" data-task-checked="true"');
+      expect(html).toContain('<span class="note-task-checkbox" role="checkbox" aria-checked="false"');
+      expect(html).toContain('<span class="note-task-checkbox is-checked" role="checkbox" aria-checked="true"');
+      expect(html).toContain('data-task-field="due" data-task-value="2026-12-15"');
+      expect(html).toContain('>due 2026-12-15</span>');
+      expect(html).toContain('data-task-field="priority" data-task-value="high"');
+      expect(html).toContain('>high</span>');
+      expect(html).toContain('data-task-field="due" data-task-value="2026-12-10"');
+      expect(html).toContain('<code>[due::2099-01-01]</code>');
+      // Non-task bullet must NOT convert [due::...] into a task pill
+      expect(html).not.toContain('data-task-value="2026-12-20"');
+    }
+  });
 });
