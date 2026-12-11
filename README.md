@@ -56,7 +56,7 @@ or use private remote-control APIs. It launches `claude` exactly the way you wou
 
 ## Requirements
 
-- **Linux or macOS** (Apple Silicon and Intel; Windows is not supported)
+- **Linux, macOS, or Windows 10/11** (Apple Silicon, Intel, x64; on Windows, only the `direct` backend is used)
 - **Node.js 22+**
 - **pnpm 12+**
 - A C++ toolchain for the two native modules (`node-pty`, `better-sqlite3`):
@@ -274,18 +274,70 @@ Stop it with the script (or `launchctl bootout gui/$(id -u)/com.pocketagent.serv
 `pkill -f dist/server.js`, which matches every PocketAgent you run in any checkout. The log file
 is not rotated; it is small at the default level, and you can truncate it while running.
 
+**Windows (Task Scheduler):** run the bundled installer from the checkout in PowerShell, as yourself,
+on a PC you are signed in to:
+
+```powershell
+pnpm install
+pnpm build
+pnpm generate-token                                     # once; then set POCKETAGENT_WORKSPACE_ROOTS in .env
+.\scripts\windows\pocketagent-task.ps1 install          # add -KeepAwake (or --keep-awake) on an always-on PC
+.\scripts\windows\pocketagent-task.ps1 status           # task state, PIDs, and /health
+.\scripts\windows\pocketagent-task.ps1 logs             # tail %LOCALAPPDATA%\PocketAgent\server.log
+```
+
+It registers a per-user logon task (`PocketAgent`) and starts it immediately. `restart`, `uninstall`,
+and `render` (prints the Task Scheduler XML without touching anything; accepts `-KeepAwake` and
+`-ToConsole`) are the other subcommands. Re-run `install` after moving the checkout or changing Node;
+server settings stay in `.env`, which the server reads itself, so no token ever lands in the task
+XML.
+
+It is a **per-user interactive logon task, deliberately not a Windows service**:
+
+- **A Windows service runs in session 0, which has no desktop.** Screen capture and desktop control
+  fail in session 0, and service accounts lack your `%USERPROFILE%` agent logins (`~/.claude`,
+  `~/.codex`, …).
+- **The logon task runs as you, in your interactive desktop session** (`AtLogOn`,
+  `LogonType InteractiveToken`, `RunLevel LeastPrivilege`), launched headlessly through
+  `conhost.exe --headless` (on Windows 11, `-WindowStyle Hidden` alone still leaves a Windows
+  Terminal entry on the taskbar). It prefers PowerShell 7 (`pwsh.exe`) when installed and falls back
+  to Windows PowerShell 5.1 (`powershell.exe`); the script itself is pure ASCII with LF line endings
+  and runs in both.
+- **Why a supervisor loop:** Windows Task Scheduler's "restart on failure" only retries a task that
+  fails to *start* — it never restarts a task whose process exits 75. The `supervise` loop restarts
+  `node.exe` after 5 s on exit 75 or any non-zero crash, and stays stopped on exit 0. The child
+  runs inside a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and `restart`/`uninstall`
+  also tree-kill the recorded PIDs via `taskkill /T /F /PID`, so stopping the task never leaves an
+  orphaned `node.exe` behind.
+- **Logs and keep-awake:** logs are written to `%LOCALAPPDATA%\PocketAgent\server.log` (the same
+  folder as the default Windows data root) and rotated to `server.log.1` at 10 MiB. Passing
+  `-KeepAwake` holds a `SetThreadExecutionState` assertion while the supervisor is running and
+  releases it automatically when stopped.
+- **Auto-logon caveat:** Windows automatic logon applies **only at boot**. If you explicitly sign
+  out, Windows waits at the password screen and the logon task does not run until someone signs back
+  in.
+- **Returning to the console after RDP:** closing an RDP window leaves the user session disconnected
+  (`Disc`), which hides the desktop from capture. Run
+  `.\scripts\windows\pocketagent-task.ps1 install-to-console` once from an **elevated
+  (Administrator)** PowerShell prompt (or pass `-WithToConsole` to `install` while elevated) to
+  register the fixed `PocketAgentToConsole` SYSTEM task scoped to your user SID (`GRGX`). Afterwards,
+  either run `.\scripts\windows\pocketagent-task.ps1 to-console` or click **Return to console**
+  under **Settings → This Host** to run `tscon <id> /dest:console` without a password or UAC prompt.
+
 With the default `direct` backend, restarting the service **kills every running session**.
-Set `POCKETAGENT_BACKEND=tmux` and they survive restarts — see
+Set `POCKETAGENT_BACKEND=tmux` (Linux/macOS only) and they survive restarts — see
 [Process backends](#process-backends).
 
 A note on the restart policy, because it interacts with
 [Restarting a host](#restarting-a-host). When asked to restart over the API the server drains
 and exits with status **75**, deliberately non-zero, so that systemd's `on-failure` *and*
-`always`, `launchd`'s `KeepAlive` (`SuccessfulExit=false` or `true`), and Docker's `always`,
+`always`, `launchd`'s `KeepAlive` (`SuccessfulExit=false` or `true`), the Windows Task Scheduler
+supervisor loop, and Docker's `always`,
 `unless-stopped` and `on-failure` all bring it back — a clean `exit(0)` is a *successful* exit,
-which `on-failure` and `SuccessfulExit=false` correctly ignore, and the endpoint would then be a
-remote off switch. The only policy that cannot work is `Restart=no` (or omitting `KeepAlive`),
-and there the endpoint refuses to exit at all rather than taking the host down.
+which `on-failure`, `SuccessfulExit=false`, and the Windows supervisor loop correctly ignore, and
+the endpoint would then be a remote off switch. The only policy that cannot work is `Restart=no`
+(or omitting `KeepAlive`), and there the endpoint refuses to exit at all rather than taking the
+host down.
 
 Independently of that, `Restart=always` (or `<key>KeepAlive</key><true/>` under `launchd`) is
 the safer choice: a `SIGTERM` from anywhere — a stray `pkill -f dist/server.js` aimed at a
@@ -555,6 +607,37 @@ such as Xcode builds. Getting one onto a Hub:
 `NODE_ENV=production` (set by the plist) makes the login cookie `Secure`. That does not matter
 through a Hub, which talks to the Mac with its own credential. If you also open the Mac's UI
 directly over plain HTTP, set `POCKETAGENT_COOKIE_SECURE=false`.
+
+### Adding a Windows PC to a Hub
+
+A Windows PC runs a backend natively from a source checkout so it can take Windows-native work and
+desktop sessions. Getting one onto a Hub:
+
+1. **Prerequisites:** Git for Windows, Node.js 22+, pnpm 12+ (via `corepack enable`), and optionally
+   PowerShell 7 (`pwsh`). `node-pty` and `better-sqlite3` ship Windows prebuilds, so a C++ toolchain
+   is normally not needed. Install and sign in to the agents you want (e.g. Claude Code, whose
+   official installer places `claude.exe` in `%USERPROFILE%\.local\bin`).
+2. **Build and configure:** clone, run `pnpm install`, `pnpm build`, and `pnpm generate-token`, and in
+   `.env` set `POCKETAGENT_WORKSPACE_ROOTS`, plus `HOST` to an address the Hub can reach. The PC's
+   Tailscale address (`tailscale ip -4`) is the recommended choice; a LAN address works on the same
+   network. `direct` is the only backend on Windows. Optionally set
+   `POCKETAGENT_MDNS_ADVERTISE=true` so a Hub on the same LAN lists it under **On this network**.
+   The default Windows data root is `%LOCALAPPDATA%\PocketAgent` (user-only ACL).
+3. **Run it:** `.\scripts\windows\pocketagent-task.ps1 install -KeepAwake` (see
+   [Running it as a service](#running-it-as-a-service)). If Windows Defender Firewall prompts when
+   `node.exe` listens on a network address, allow private/Tailscale networks. If you ever access
+   the PC over RDP, also run `.\scripts\windows\pocketagent-task.ps1 install-to-console` once from
+   an elevated PowerShell prompt so you can reattach a disconnected RDP session to the console from
+   the script or **Settings → This Host**.
+4. **Add it on the Hub:** Hub page → **Add host**, with `http://<HOST>:8787` and the PC's
+   `POCKETAGENT_AUTH_TOKEN`. The Hub swaps the token for a revocable credential and keeps neither.
+   The host then shows as `win32` in its capabilities.
+
+`NODE_ENV=production` (set by the supervisor loop) makes the login cookie `Secure`. That does not
+matter through a Hub, which talks to the PC with its own credential. If you also open the PC's UI
+directly over plain HTTP, set `POCKETAGENT_COOKIE_SECURE=false`. Keep in mind that Windows
+auto-logon applies only at boot: after an explicit sign-out Windows waits at the sign-in screen and
+the logon task does not run until someone signs back in.
 
 ### Finding backends on your network
 

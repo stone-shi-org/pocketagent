@@ -33,6 +33,7 @@ pnpm demo:autocomplete-ui  # PA-242..PA-247: server-side prompt history migratio
 pnpm demo:build-watch     # PA-260..PA-262 (Epic PA-257): two scratch backends + Hub + stub Bamboo & Forgejo + local bare git remotes (incl. sshHost iqb) + RFC 8291 push receiver; Settings CI test, scripted agent pushes -> Bamboo queued/running/failed & passed + Forgejo running/passed & failed in Hub Live Panel, LIVE dock ▼ badge, #/hub/agents Builds card, PA-262 "Send failure to agent" (Bamboo + Forgejo log endpoints -> fenced user message in pushing chat), phone sheet, deep-link open, offline host degradation — real Chrome
 
 scripts/macos/pocketagent-launchagent.sh install [--keep-awake]  # macOS: per-user LaunchAgent (GUI session, your $HOME), not a LaunchDaemon; also status|logs|restart|uninstall|render
+scripts\windows\pocketagent-task.ps1 install [-KeepAwake] [-WithToConsole]  # Windows: per-user interactive logon task + supervisor loop (conhost --headless, exit-75 restart), not a service; also status|logs|restart|uninstall|render|install-to-console|to-console
 
 pnpm version:set 1.2.3  # the repo's semver, written to all six package.json files (PA-65, PA-66)
 ./test.sh               # CI: install --frozen-lockfile, vitest (JUnit XML), lint, typecheck

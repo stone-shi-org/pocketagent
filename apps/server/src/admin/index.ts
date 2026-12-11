@@ -2,6 +2,11 @@ import type { DrainBlocker } from '@pocketagent/protocol';
 import type { FastifyBaseLogger } from 'fastify';
 import type { SessionManager } from '../sessions/manager.js';
 import type { PlannerChatService } from '../planner/chats.js';
+import {
+  createWindowsConsoleRunner,
+  type ReturnToConsoleResult,
+  type WindowsConsoleRunner,
+} from './windows-console.js';
 
 /**
  * PA-69: choosing a safe moment to stop.
@@ -35,6 +40,7 @@ export interface AdminServiceOptions {
   sessions: SessionManager;
   plannerChats: PlannerChatService;
   logger?: FastifyBaseLogger;
+  windowsConsole?: WindowsConsoleRunner;
 }
 
 /**
@@ -59,8 +65,30 @@ export const RESTART_EXIT_CODE = 75;
 
 export class AdminService {
   private restartHook: RestartHook | null = null;
+  private windowsConsole: WindowsConsoleRunner;
 
-  constructor(private readonly opts: AdminServiceOptions) {}
+  constructor(private readonly opts: AdminServiceOptions) {
+    this.windowsConsole = opts.windowsConsole ?? createWindowsConsoleRunner();
+  }
+
+  /** Replace the Windows return-to-console runner (used by tests). */
+  setWindowsConsoleRunner(runner: WindowsConsoleRunner): void {
+    this.windowsConsole = runner;
+  }
+
+  async returnToConsoleSupported(): Promise<boolean> {
+    return this.windowsConsole.isAvailable();
+  }
+
+  async returnToConsole(): Promise<ReturnToConsoleResult> {
+    const result = await this.windowsConsole.returnToConsole();
+    if (result.ok) {
+      this.opts.logger?.info({ taskName: result.taskName }, 'triggered Windows return-to-console task');
+    } else {
+      this.opts.logger?.warn({ code: result.code }, 'Windows return-to-console task did not run');
+    }
+    return result;
+  }
 
   /**
    * Installed once, by `server.ts`. Not a constructor argument because the

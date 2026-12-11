@@ -98,8 +98,27 @@ export const DrainStateResponse = z.object({
    */
   durableTurnsHumanEnabled: z.boolean().optional(),
   durableTurnsUnattendedEnabled: z.boolean().optional(),
+  /**
+   * PA-273: true on Windows hosts where the `PocketAgentToConsole` SYSTEM
+   * scheduled task is installed and callable by this user, enabling the
+   * one-click return-to-console action after an RDP disconnect. Always false
+   * (or absent on older servers) on Linux and macOS.
+   */
+  returnToConsoleSupported: z.boolean().optional(),
 });
 export type DrainStateResponse = z.infer<typeof DrainStateResponse>;
+
+/**
+ * PA-273: `POST /api/admin/return-to-console` — triggers the fixed
+ * `PocketAgentToConsole` SYSTEM scheduled task on Windows to move a
+ * disconnected RDP session back to the physical console (`tscon`).
+ * Accepts no target user, session id, or task name from the caller.
+ */
+export const ReturnToConsoleResponse = z.object({
+  ok: z.literal(true),
+  taskName: z.string(),
+});
+export type ReturnToConsoleResponse = z.infer<typeof ReturnToConsoleResponse>;
 
 /**
  * `POST /api/admin/restart` — drain and exit; the supervisor restarts us.

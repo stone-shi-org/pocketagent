@@ -3,6 +3,7 @@ import {
   RestartRequest,
   type DrainStateResponse,
   type RestartAcceptedResponse,
+  type ReturnToConsoleResponse,
 } from '@pocketagent/protocol';
 import { RESTART_EXIT_CODE } from '../admin/index.js';
 
@@ -41,6 +42,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       blockers: admin.blockers(),
       durableTurnsHumanEnabled: config.durableTurnsHumanEnabled,
       durableTurnsUnattendedEnabled: config.durableTurnsUnattendedEnabled,
+      returnToConsoleSupported: await admin.returnToConsoleSupported(),
     };
   });
 
@@ -75,7 +77,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
           error: {
             code: 'restart_unsupported',
             message:
-              'This process cannot ask a supervisor to restart it, so it will not exit. Run it under systemd, launchd (macOS), or Docker with a restart policy.',
+              'This process cannot ask a supervisor to restart it, so it will not exit. Run it under systemd, launchd (macOS), Task Scheduler (Windows), or Docker with a restart policy.',
           },
         });
       }
@@ -112,6 +114,33 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       // 202, not 200: the work this describes has been accepted and has not
       // happened yet. The process is still up when these bytes leave.
       return reply.code(202).send(response);
+    },
+  );
+
+  /**
+   * PA-273: Reattach a disconnected Windows RDP user session back to the
+   * physical console by triggering the fixed `PocketAgentToConsole` SYSTEM
+   * scheduled task. Accepts no parameters from the caller.
+   */
+  app.post(
+    '/api/admin/return-to-console',
+    { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
+    async (_request, reply) => {
+      const result = await admin.returnToConsole();
+      if (!result.ok) {
+        const status = result.code === 'task_failed' ? 500 : 501;
+        return reply.code(status).send({
+          error: {
+            code: result.code,
+            message: result.message,
+          },
+        });
+      }
+      const response: ReturnToConsoleResponse = {
+        ok: true,
+        taskName: result.taskName,
+      };
+      return reply.code(200).send(response);
     },
   );
 };

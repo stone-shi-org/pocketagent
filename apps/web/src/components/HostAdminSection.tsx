@@ -42,6 +42,9 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
   const [version, setVersion] = useState<string | null>(null);
   const [blockers, setBlockers] = useState<DrainBlocker[] | null>(null);
   const [supported, setSupported] = useState<boolean | null>(null);
+  const [returnToConsoleSupported, setReturnToConsoleSupported] = useState(false);
+  const [consoleBusy, setConsoleBusy] = useState(false);
+  const [consoleMessage, setConsoleMessage] = useState<string | null>(null);
   const [durableHuman, setDurableHuman] = useState<boolean>(true);
   const [durableUnattended, setDurableUnattended] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -57,6 +60,7 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
       const state = await api.getDrainState();
       setBlockers(state.blockers);
       setSupported(state.restartSupported);
+      setReturnToConsoleSupported(state.returnToConsoleSupported === true);
       setDurableHuman(state.durableTurnsHumanEnabled ?? true);
       setDurableUnattended(state.durableTurnsUnattendedEnabled ?? true);
       setError(null);
@@ -140,6 +144,21 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
     }
   }
 
+  async function returnToConsole(): Promise<void> {
+    setConsoleBusy(true);
+    setConsoleMessage(null);
+    setError(null);
+    try {
+      await api.returnToConsole();
+      setConsoleMessage('Triggered return-to-console task. The desktop session should now be attached to the physical console.');
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not return session to console.');
+    } finally {
+      setConsoleBusy(false);
+    }
+  }
+
   const blocked = blockers !== null && blockers.length > 0;
   const anyDurable = durableHuman || durableUnattended;
   const bothDurable = durableHuman && durableUnattended;
@@ -153,9 +172,9 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
     <>
       <p className="transport-hint" style={{ marginBottom: 10 }}>
         This host is running <strong>{version ?? 'an unreported version'}</strong>. Restarting asks
-        it to finish what it is doing and exit; whatever supervises it — systemd, launchd, Docker —
-        starts it again, on whatever image or checkout that unit points at. This app never downloads
-        or installs anything, and cannot choose a version.
+        it to finish what it is doing and exit; whatever supervises it — systemd, launchd, Task
+        Scheduler, Docker — starts it again, on whatever image or checkout that unit points at. This
+        app never downloads or installs anything, and cannot choose a version.
       </p>
 
       {error && (
@@ -179,15 +198,15 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
           This host has not answered for two minutes. It exited cleanly, so if it has not come
           back its supervisor is not configured to restart it — check for{' '}
           <code>Restart=always</code> or <code>Restart=on-failure</code> in the systemd unit,{' '}
-          <code>KeepAlive</code> (<code>SuccessfulExit=false</code>) in the launchd plist, or a
-          restart policy on the container.
+          <code>KeepAlive</code> (<code>SuccessfulExit=false</code>) in the launchd plist, the
+          Windows supervisor task, or a restart policy on the container.
         </div>
       )}
 
       {supported === false && (
         <div className="notice inline warn" role="status">
           This process has no supervisor that could restart it, so it will not exit on request.
-          Run it under systemd, launchd, or Docker with a restart policy.
+          Run it under systemd, launchd, Task Scheduler (Windows), or Docker with a restart policy.
         </div>
       )}
 
@@ -264,6 +283,30 @@ export function HostAdminSection({ onApiError }: Props): JSX.Element {
               {blocked ? 'Restart anyway' : 'Restart'}
             </button>
           </div>
+
+          {returnToConsoleSupported && (
+            <>
+              {consoleMessage && (
+                <div className="notice inline info" role="status">
+                  {consoleMessage}
+                </div>
+              )}
+              <div className="planner-model-row">
+                <span className="planner-row-meta">
+                  Disconnected from RDP? Move this user’s Windows session back to the physical
+                  console so screen capture and desktop control work again.
+                </span>
+                <button
+                  type="button"
+                  className="planner-btn"
+                  disabled={consoleBusy}
+                  onClick={() => void returnToConsole()}
+                >
+                  {consoleBusy ? 'Returning…' : 'Return to console'}
+                </button>
+              </div>
+            </>
+          )}
         </>
       )}
 

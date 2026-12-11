@@ -25,6 +25,7 @@ import type {
   DiscoveredFolder,
   DrainStateResponse,
   RestartAcceptedResponse,
+  ReturnToConsoleResponse,
   AgentInfo,
   AgentInstallEvent,
   InstallAgentTarget,
@@ -862,6 +863,16 @@ export function createApiClient(endpoint: HostEndpoint) {
       request<RestartAcceptedResponse>('/api/admin/restart', {
         method: 'POST',
         body: JSON.stringify({ force }),
+      }),
+
+    /**
+     * PA-273: Reattach a disconnected Windows RDP session to the physical
+     * console via the fixed `PocketAgentToConsole` SYSTEM scheduled task.
+     */
+    returnToConsole: () =>
+      request<ReturnToConsoleResponse>('/api/admin/return-to-console', {
+        method: 'POST',
+        body: '{}',
       }),
 
     /**
