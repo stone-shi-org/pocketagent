@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CiDockSummary } from '../agent/ci-dock.js';
 import {
   chatDotState,
+  isScheduledPlannerChat,
   plannerChatDotLabel,
   plannerChatDotState,
+  plannerChatSummaryDot,
   type AgentStatusCounts,
   type ChatDotState,
   type NoteVaultInfo,
+  type PlannerChat,
 } from '@pocketagent/protocol';
 import type { Route } from '../hooks/useHashRoute.js';
 import type { HostRecord } from '../hosts/host-status.js';
@@ -84,6 +87,58 @@ function isInteractiveDragTarget(target: EventTarget | null): boolean {
   return Boolean(
     target.closest('button, a, input, select, textarea, [role="button"], [data-no-drag]'),
   );
+}
+
+function isScheduledCodingChat(
+  chat: { cronJobId?: string | null | undefined; plannerChatId?: string | null | undefined },
+  plannerById: ReadonlyMap<string, PlannerChat>,
+): boolean {
+  if (chat.cronJobId) return true;
+  if (chat.plannerChatId) {
+    const parent = plannerById.get(chat.plannerChatId);
+    if (parent && isScheduledPlannerChat(parent, plannerById)) return true;
+  }
+  return false;
+}
+
+/**
+ * Counts active/running items shown in the detached compact sidebar panel (used
+ * by the docked HostRail tile and standalone TabBar button). Excludes unread
+ * outputs from scheduled tasks (cron Pocket Agent chats, their subagents, and
+ * cron-spawned coding sessions) so unattended runs do not inflate the count.
+ */
+export function countFloatingSidebarRunning(
+  visible: readonly HostRecord[],
+  fleet: Pick<HostFleet, 'stateFor' | 'plannerFor'>,
+): number {
+  let count = 0;
+  for (const host of visible) {
+    const hostId = host.endpoint.id;
+    const state = fleet.stateFor(hostId);
+    const planner = fleet.plannerFor(hostId);
+    const plannerById = new Map(planner.chats.map((c) => [c.id, c]));
+
+    for (const chat of planner.chats) {
+      if (plannerChatSummaryDot(chat, plannerById)) count++;
+    }
+
+    const seenSessions = new Set<string>();
+    for (const project of state.projects ?? []) {
+      for (const chat of allChats([project])) {
+        if (!chat.live || !chat.sessionId || seenSessions.has(chat.sessionId)) continue;
+        seenSessions.add(chat.sessionId);
+        if (chatDotState(chat) === 'unread' && isScheduledCodingChat(chat, plannerById)) continue;
+        count++;
+      }
+    }
+
+    for (const shell of state.shells ?? []) {
+      if (!shell.live || !shell.sessionId || seenSessions.has(shell.sessionId)) continue;
+      seenSessions.add(shell.sessionId);
+      count++;
+    }
+  }
+  return count;
 }
 
 /**
@@ -339,11 +394,15 @@ export function FloatingSidebarPanel({
       const state = fleet.stateFor(hostId);
       const planner = fleet.plannerFor(hostId);
 
-      // 1. Actively running / attention-needing Pocket Agent chats (and active planner chat)
+      // 1. Actively running / attention-needing Pocket Agent chats (and active planner chat),
+      // excluding unread finished outputs from scheduled tasks (and their subagents).
+      const plannerById = new Map(planner.chats.map((c) => [c.id, c]));
       for (const chat of planner.chats) {
-        const dot = plannerChatDotState(chat);
         const isCurrent =
           hostId === here && route.name === 'planner-chat' && route.chatId === chat.id;
+        const dot = isCurrent
+          ? plannerChatDotState(chat)
+          : plannerChatSummaryDot(chat, plannerById);
         if (!dot && !isCurrent) continue;
         items.push({
           key: `planner:${hostId}:${chat.id}`,
@@ -359,7 +418,8 @@ export function FloatingSidebarPanel({
         });
       }
 
-      // 2. Live coding agent sessions across projects/worktrees
+      // 2. Live coding agent sessions across projects/worktrees (excluding unread
+      // finished outputs from scheduled tasks unless currently open).
       const seenSessions = new Set<string>();
       for (const project of state.projects ?? []) {
         const projectRows = allChats([project]);
@@ -368,6 +428,8 @@ export function FloatingSidebarPanel({
           seenSessions.add(chat.sessionId);
           const isCurrent =
             hostId === here && route.name === 'terminal' && route.sessionId === chat.sessionId;
+          const dot = chatDotState(chat);
+          if (!isCurrent && dot === 'unread' && isScheduledCodingChat(chat, plannerById)) continue;
           items.push({
             key: `session:${hostId}:${chat.sessionId}`,
             kind: 'session',
@@ -378,7 +440,7 @@ export function FloatingSidebarPanel({
             subtitle: multiVisible
               ? `${chat.agentDisplayName} · ${project.name} · ${host.label}`
               : `${chat.agentDisplayName} · ${project.name}`,
-            dot: chatDotState(chat),
+            dot,
             active: isCurrent,
           });
         }

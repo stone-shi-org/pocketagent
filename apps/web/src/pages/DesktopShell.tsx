@@ -64,7 +64,10 @@ import { NotesSection } from '../components/NotesSection.js';
 import { HubNotesSearch } from '../components/HubNotesSearch.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
 import { VaultIcon } from '../components/VaultIcon.js';
-import { FloatingSidebarPanel } from '../components/FloatingSidebarPanel.js';
+import {
+  countFloatingSidebarRunning,
+  FloatingSidebarPanel,
+} from '../components/FloatingSidebarPanel.js';
 import { SidebarDockButton } from '../components/SidebarDock.js';
 import { AgentLivePill } from '../components/AgentLiveDock.js';
 import { AgentStatusMiniPanel } from '../components/AgentStatusMiniPanel.js';
@@ -1298,32 +1301,10 @@ export function DesktopShell({
   const showSidebarDock = !showSidebar && floatingSidebarMinimized;
   const showFloatingPanel = !showSidebar && !floatingSidebarMinimized;
 
-  const sidebarRunningCount = useMemo(() => {
-    if (hubView) return 0;
-    let count = 0;
-    for (const host of visible) {
-      const hostId = host.endpoint.id;
-      const state = fleet.stateFor(hostId);
-      const planner = fleet.plannerFor(hostId);
-      for (const chat of planner.chats) {
-        if (plannerChatDotState(chat)) count++;
-      }
-      const seen = new Set<string>();
-      for (const project of state.projects ?? []) {
-        for (const chat of allChats([project])) {
-          if (!chat.live || !chat.sessionId || seen.has(chat.sessionId)) continue;
-          seen.add(chat.sessionId);
-          count++;
-        }
-      }
-      for (const shell of state.shells ?? []) {
-        if (!shell.live || !shell.sessionId || seen.has(shell.sessionId)) continue;
-        seen.add(shell.sessionId);
-        count++;
-      }
-    }
-    return count;
-  }, [hubView, visible, fleet]);
+  const sidebarRunningCount = useMemo(
+    () => (hubView ? 0 : countFloatingSidebarRunning(visible, fleet)),
+    [hubView, visible, fleet],
+  );
 
   useEffect(() => {
     if (!isDrawerSidebar) return;

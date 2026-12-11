@@ -4,7 +4,7 @@ import type { NoteVaultInfo, PlannerChat, ProjectInfo, ShellSessionSummary } fro
 import { hostEndpoint } from '../api/host.js';
 import type { HostRecord } from '../hosts/host-status.js';
 import type { ProjectsState } from './ProjectList.js';
-import { FloatingSidebarPanel } from './FloatingSidebarPanel.js';
+import { countFloatingSidebarRunning, FloatingSidebarPanel } from './FloatingSidebarPanel.js';
 import { HostRail } from './HostRail.js';
 import { SidebarDockButton, SidebarDockTile } from './SidebarDock.js';
 import { TabBar } from './TabBar.js';
@@ -327,6 +327,179 @@ describe('FloatingSidebarPanel (PA-219)', () => {
     expect(dropdownIdx).toBeGreaterThan(livePillIdx);
     expect(html).toContain('aria-label="Restore sidebar panel (2 running)"');
     expect(html).toContain('sidebar-dock-btn-count');
+  });
+
+  it('excludes unread scheduled task outputs while keeping active/running scheduled runs and regular unread chats', () => {
+    const unreadCronPlanner = {
+      id: 'cron-planner-unread',
+      workspaceId: 'ws-1',
+      workspaceName: 'Ops',
+      title: 'Hourly digest (unread)',
+      lastModelId: null,
+      createdAt: 1000,
+      lastActivityAt: 2000,
+      skipToolApprovalsEnabled: true,
+      cronJobId: 'job-1',
+      busy: false,
+      unread: true,
+    } as unknown as PlannerChat;
+
+    const unreadCronSubagent = {
+      id: 'cron-planner-sub-unread',
+      parentChatId: 'cron-planner-unread',
+      workspaceId: 'ws-1',
+      workspaceName: 'Ops',
+      title: 'Digest subagent (unread)',
+      lastModelId: null,
+      createdAt: 1000,
+      lastActivityAt: 2000,
+      skipToolApprovalsEnabled: true,
+      busy: false,
+      unread: true,
+    } as unknown as PlannerChat;
+
+    const runningCronPlanner = {
+      id: 'cron-planner-running',
+      workspaceId: 'ws-1',
+      workspaceName: 'Ops',
+      title: 'Nightly sync (running)',
+      lastModelId: null,
+      createdAt: 1000,
+      lastActivityAt: 2000,
+      skipToolApprovalsEnabled: true,
+      cronJobId: 'job-2',
+      busy: true,
+      unread: false,
+    } as unknown as PlannerChat;
+
+    const regularUnreadPlanner = {
+      id: 'regular-planner-unread',
+      workspaceId: 'ws-1',
+      workspaceName: 'Chief of Staff',
+      title: 'Regular unread chat',
+      lastModelId: null,
+      createdAt: 1000,
+      lastActivityAt: 2000,
+      skipToolApprovalsEnabled: false,
+      busy: false,
+      unread: true,
+    } as unknown as PlannerChat;
+
+    const unreadCronCoding = {
+      ...runningProjectChat,
+      id: 'sess-cron-unread',
+      sessionId: 'sess-cron-unread',
+      title: 'Cron coding unread',
+      busySince: null,
+      unread: true,
+      cronJobId: 'job-3',
+    };
+
+    const unreadCronSpawnedCoding = {
+      ...runningProjectChat,
+      id: 'sess-cron-child-unread',
+      sessionId: 'sess-cron-child-unread',
+      title: 'Cron-spawned coding unread',
+      busySince: null,
+      unread: true,
+      cronJobId: null,
+      plannerChatId: 'cron-planner-unread',
+    };
+
+    const runningCronCoding = {
+      ...runningProjectChat,
+      id: 'sess-cron-running',
+      sessionId: 'sess-cron-running',
+      title: 'Cron coding running',
+      busySince: 900,
+      unread: false,
+      cronJobId: 'job-4',
+    };
+
+    const mixedFleet = {
+      stateFor: () =>
+        ({
+          projects: [
+            {
+              cwd: '/data/repo',
+              name: 'my-repo',
+              chats: [unreadCronCoding, unreadCronSpawnedCoding, runningCronCoding],
+              worktrees: [],
+            } as unknown as ProjectInfo,
+          ],
+          shells: [],
+        }) as unknown as ProjectsState,
+      plannerFor: () => ({
+        workspaces: [],
+        chats: [unreadCronPlanner, unreadCronSubagent, runningCronPlanner, regularUnreadPlanner],
+        docWorkspaces: [],
+        loading: false,
+        error: null,
+        refresh: async () => {},
+      }),
+      vaultsFor: () => [],
+    };
+
+    const html = renderToStaticMarkup(
+      <FloatingSidebarPanel
+        hubView={false}
+        route={{ name: 'list' }}
+        here="local"
+        hosts={[host]}
+        visible={[host]}
+        singleHost
+        showRail={false}
+        fleet={mixedFleet}
+        onExpandSidebar={noop}
+        onCompose={noop}
+        onNewShell={noop}
+        onOpenAgents={noop}
+        onOpenSession={noop}
+        onOpenPlannerChat={noop}
+        onOpenVaultTitle={noop}
+        onHubOverview={noop}
+        onHubTemplates={noop}
+        onHubNotesSearch={noop}
+        onOpenHost={noop}
+        onMinimize={noop}
+      />,
+    );
+
+    expect(html).not.toContain('Hourly digest (unread)');
+    expect(html).not.toContain('Digest subagent (unread)');
+    expect(html).not.toContain('Cron coding unread');
+    expect(html).not.toContain('Cron-spawned coding unread');
+    expect(html).toContain('Nightly sync (running)');
+    expect(html).toContain('Regular unread chat');
+    expect(html).toContain('Cron coding running');
+    expect(countFloatingSidebarRunning([host], mixedFleet)).toBe(3);
+
+    // Still shown when currently open in the active pane.
+    const activeHtml = renderToStaticMarkup(
+      <FloatingSidebarPanel
+        hubView={false}
+        route={{ name: 'planner-chat', chatId: 'cron-planner-unread' }}
+        here="local"
+        hosts={[host]}
+        visible={[host]}
+        singleHost
+        showRail={false}
+        fleet={mixedFleet}
+        onExpandSidebar={noop}
+        onCompose={noop}
+        onNewShell={noop}
+        onOpenAgents={noop}
+        onOpenSession={noop}
+        onOpenPlannerChat={noop}
+        onOpenVaultTitle={noop}
+        onHubOverview={noop}
+        onHubTemplates={noop}
+        onHubNotesSearch={noop}
+        onOpenHost={noop}
+        onMinimize={noop}
+      />,
+    );
+    expect(activeHtml).toContain('Hourly digest (unread)');
   });
 
   it('applies translucent idle class when idle timeout has elapsed on expanded panel', () => {
