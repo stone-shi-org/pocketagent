@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,9 +20,14 @@ import {
 import {
   agentBinSearchDirs,
   executableSearchDirs,
+  findExecutableCandidates,
+  installPrefixBinDirs,
+  isExplicitPath,
+  normalizeDir,
   resolveExecutable,
   setAgentInstallPrefixSource,
   wrapLoginShellCommand,
+  type ExecutableFs,
 } from '../src/agents/registry.js';
 import { agyFileTokenStorageEnv, createAgyAdapter } from '../src/agents/agy.js';
 import { createClaudeAdapter } from '../src/agents/claude.js';
@@ -533,6 +538,227 @@ describe('image PATH matches the resolver (PA-104)', () => {
         /does not support platform "win32" \(supported platforms: linux, darwin\)/,
       );
     }
+  });
+});
+
+describe('Windows executable resolution and PATHEXT (PA-266)', () => {
+  /**
+   * Maps virtual Windows paths (`C:\...`) onto a real temporary directory on
+   * Linux so `path.win32` and `PATHEXT` resolution can be exercised against real
+   * files (`claude.exe`, `codex.cmd`) without needing a Windows host.
+   */
+  function win32FixtureFs(rootDir: string, drivePrefix = 'C:\\'): ExecutableFs {
+    const toHostPath = (winPath: string): string => {
+      const resolved = path.win32.resolve(winPath);
+      const normPrefix = drivePrefix.toLowerCase();
+      if (!resolved.toLowerCase().startsWith(normPrefix)) {
+        throw Object.assign(new Error(`ENOENT: ${winPath}`), { code: 'ENOENT' });
+      }
+      const rel = resolved.slice(normPrefix.length).split('\\').filter(Boolean);
+      return path.join(rootDir, ...rel);
+    };
+    const toWinPath = (hostPath: string): string => {
+      const rel = path.relative(rootDir, hostPath);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return hostPath;
+      return path.win32.join(drivePrefix, ...rel.split(path.sep));
+    };
+    return {
+      accessSync: (p, mode) => fs.accessSync(toHostPath(p), mode),
+      statSync: (p) => fs.statSync(toHostPath(p)),
+      realpathSync: (p) => toWinPath(fs.realpathSync(toHostPath(p))),
+    };
+  }
+
+  let tempDir: string;
+  beforeEach(() => {
+    tempDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'pa266-win-')));
+  });
+  afterEach(() => {
+    setAgentInstallPrefixSource(() => []);
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('resolves .exe and .cmd shims via PATHEXT in a fixture directory, preferring .exe over .cmd', () => {
+    const binDir = path.join(tempDir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    // Deliberately omit POSIX +x bits: Windows only checks existence + PATHEXT.
+    writeFileSync(path.join(binDir, 'claude.exe'), '');
+    writeFileSync(path.join(binDir, 'claude.cmd'), '');
+    writeFileSync(path.join(binDir, 'codex'), '#!/bin/sh\n');
+    writeFileSync(path.join(binDir, 'codex.cmd'), '@echo off\r\n');
+    writeFileSync(path.join(binDir, 'legacy.com'), '');
+    writeFileSync(path.join(binDir, 'helper.bat'), '@echo off\r\n');
+
+    expect(findExecutableCandidates('claude', { platform: 'win32', searchDirs: [binDir] })).toEqual([
+      { path: path.join(binDir, 'claude.exe'), realPath: path.join(binDir, 'claude.exe'), shim: false },
+    ]);
+    // Even if PATHEXT lists .CMD before .EXE, .exe still wins.
+    expect(
+      findExecutableCandidates('claude', {
+        platform: 'win32',
+        pathExt: '.CMD;.EXE;.BAT',
+        searchDirs: [binDir],
+      }),
+    ).toEqual([
+      { path: path.join(binDir, 'claude.exe'), realPath: path.join(binDir, 'claude.exe'), shim: false },
+    ]);
+
+    // Bare `codex` ignores extensionless POSIX wrapper and returns the .cmd shim marked `shim: true`.
+    expect(findExecutableCandidates('codex', { platform: 'win32', searchDirs: [binDir] })).toEqual([
+      { path: path.join(binDir, 'codex.cmd'), realPath: path.join(binDir, 'codex.cmd'), shim: true },
+    ]);
+    expect(findExecutableCandidates('legacy', { platform: 'win32', searchDirs: [binDir] })).toEqual([
+      { path: path.join(binDir, 'legacy.com'), realPath: path.join(binDir, 'legacy.com'), shim: false },
+    ]);
+    expect(findExecutableCandidates('helper', { platform: 'win32', searchDirs: [binDir] })).toEqual([
+      { path: path.join(binDir, 'helper.bat'), realPath: path.join(binDir, 'helper.bat'), shim: true },
+    ]);
+
+    // Explicit extension in bare name does not double-append PATHEXT.
+    expect(resolveExecutable('claude.exe', { platform: 'win32', searchDirs: [binDir] })).toBe(
+      path.join(binDir, 'claude.exe'),
+    );
+    expect(findExecutableCandidates('codex.cmd', { platform: 'win32', searchDirs: [binDir] })).toEqual([
+      { path: path.join(binDir, 'codex.cmd'), realPath: path.join(binDir, 'codex.cmd'), shim: true },
+    ]);
+
+    // Linux behavior must not regress: bare `claude` does not match `claude.exe` on Linux.
+    expect(resolveExecutable('claude', { platform: 'linux', searchDirs: [binDir] })).toBeNull();
+  });
+
+  it('works with injected path.win32, PA-104 search order, officialInstall, and otherCopies', () => {
+    const winHome = 'C:\\Users\\pa';
+    const fsMod = win32FixtureFs(tempDir);
+    const createWinFile = (...segments: string[]) => {
+      const full = path.join(tempDir, ...segments);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, '');
+    };
+
+    createWinFile('Users', 'pa', '.local', 'bin', 'claude.exe');
+    createWinFile('Tools', 'claude.exe');
+    createWinFile('Users', 'pa', '.npm-global', 'bin', 'claude.cmd');
+    createWinFile('Tools', 'codex.cmd');
+    createWinFile('Users', 'pa', '.npm-global', 'bin', 'codex.cmd');
+
+    const opts = {
+      platform: 'win32' as const,
+      pathModule: path.win32,
+      fsModule: fsMod,
+      homeDir: winHome,
+      envPath: 'C:\\Tools;C:\\USERS\\PA\\.NPM-GLOBAL\\BIN;c:\\tools\\',
+      pathExt: '.COM;.EXE;.BAT;.CMD',
+    };
+
+    const claudeReport = agentBinaryReport('claude', 'claude', opts);
+    expect(claudeReport).toEqual({
+      resolvedPath: 'C:\\Users\\pa\\.local\\bin\\claude.exe',
+      officialInstall: true,
+      otherCopies: [
+        {
+          path: 'C:\\Tools\\claude.exe',
+          realPath: 'C:\\Tools\\claude.exe',
+          kind: 'other',
+        },
+        {
+          path: 'C:\\Users\\pa\\.npm-global\\bin\\claude.cmd',
+          realPath: 'C:\\Users\\pa\\.npm-global\\bin\\claude.cmd',
+          kind: 'install-prefix',
+        },
+      ],
+    });
+
+    // When only .cmd shims exist, PA-104 order picks PATH over install-prefix and marks them as shims.
+    const codexCandidates = findExecutableCandidates('codex', opts);
+    expect(codexCandidates).toEqual([
+      { path: 'C:\\Tools\\codex.cmd', realPath: 'C:\\Tools\\codex.cmd', shim: true },
+      {
+        path: 'C:\\Users\\pa\\.npm-global\\bin\\codex.cmd',
+        realPath: 'C:\\Users\\pa\\.npm-global\\bin\\codex.cmd',
+        shim: true,
+      },
+    ]);
+
+    // When a later directory has a native .exe and an earlier directory has a .cmd shim, .exe wins.
+    createWinFile('MoreTools', 'codex.exe');
+    const codexWithExe = findExecutableCandidates('codex', {
+      ...opts,
+      envPath: 'C:\\Tools;C:\\MoreTools',
+    });
+    expect(codexWithExe[0]).toEqual({
+      path: 'C:\\MoreTools\\codex.exe',
+      realPath: 'C:\\MoreTools\\codex.exe',
+      shim: false,
+    });
+    expect(resolveExecutable('codex', { ...opts, envPath: 'C:\\Tools;C:\\MoreTools' })).toBe(
+      'C:\\MoreTools\\codex.exe',
+    );
+
+    // Explicit Windows paths (with or without .exe) resolve directly.
+    expect(isExplicitPath('C:\\Users\\pa\\.local\\bin\\claude.exe', opts)).toBe(true);
+    expect(isExplicitPath('claude', opts)).toBe(false);
+    expect(findExecutableCandidates('C:\\Users\\pa\\.local\\bin\\claude.exe', opts)).toEqual([
+      {
+        path: 'C:\\Users\\pa\\.local\\bin\\claude.exe',
+        realPath: 'C:\\Users\\pa\\.local\\bin\\claude.exe',
+        shim: false,
+      },
+    ]);
+    expect(findExecutableCandidates('C:\\Users\\pa\\.local\\bin\\claude', opts)).toEqual([
+      {
+        path: 'C:\\Users\\pa\\.local\\bin\\claude.exe',
+        realPath: 'C:\\Users\\pa\\.local\\bin\\claude.exe',
+        shim: false,
+      },
+    ]);
+  });
+
+  it('compares directories case-insensitively on Windows in unique/normalizeDir and search dir helpers', () => {
+    expect(normalizeDir('C:\\Users\\PA\\.local\\bin\\', 'win32', path.win32)).toBe(
+      'c:\\users\\pa\\.local\\bin',
+    );
+    expect(normalizeDir('C:/Users/pa/.local/bin', 'win32', path.win32)).toBe(
+      'c:\\users\\pa\\.local\\bin',
+    );
+    // Linux remains case-sensitive.
+    expect(normalizeDir('/Opt/Tools/', 'linux', path.posix)).toBe('/Opt/Tools');
+
+    setAgentInstallPrefixSource(() => ['C:\\USERS\\PA\\.LOCAL']);
+    const prefixBins = installPrefixBinDirs({
+      platform: 'win32',
+      pathModule: path.win32,
+      homeDir: 'C:\\Users\\pa',
+    });
+    expect(prefixBins).toEqual(['C:\\Users\\pa\\.npm-global\\bin']);
+
+    const dirs = executableSearchDirs({
+      platform: 'win32',
+      pathModule: path.win32,
+      homeDir: 'C:\\Users\\pa',
+      envPath: 'C:\\Tools;c:\\tools\\;C:\\USERS\\PA\\.NPM-GLOBAL\\BIN;C:\\Users\\pa\\.local\\bin',
+    });
+    // C:\Tools appears once, ~/.local/bin appears once (official first), and ~/.npm-global/bin is demoted to the end.
+    expect(dirs.filter((d) => d.toLowerCase() === 'c:\\tools')).toHaveLength(1);
+    expect(dirs.filter((d) => d.toLowerCase() === 'c:\\users\\pa\\.local\\bin')).toHaveLength(1);
+    expect(dirs.at(-1)).toBe('C:\\Users\\pa\\.npm-global\\bin');
+  });
+
+  it('recognizes Windows official install layouts case-insensitively', () => {
+    expect(isOfficialInstallPath('claude', 'C:\\Users\\pa\\.local\\bin\\claude.exe', 'win32')).toBe(true);
+    expect(isOfficialInstallPath('claude', 'C:\\USERS\\PA\\.LOCAL\\BIN\\CLAUDE.EXE', 'win32')).toBe(true);
+    expect(
+      isOfficialInstallPath('claude', 'C:\\Users\\pa\\.local\\share\\claude\\versions\\2.1.345\\claude.exe', 'win32'),
+    ).toBe(true);
+    expect(isOfficialInstallPath('claude', 'C:\\Users\\pa\\.npm-global\\bin\\claude.cmd', 'win32')).toBe(false);
+    expect(
+      isOfficialInstallPath('codex', 'C:\\Users\\pa\\.codex\\packages\\standalone\\codex.exe', 'win32'),
+    ).toBe(true);
+    expect(isOfficialInstallPath('opencode', 'C:\\Users\\pa\\.opencode\\bin\\opencode.exe', 'win32')).toBe(true);
+    expect(isOfficialInstallPath('agy', 'C:\\Users\\pa\\.local\\bin\\agy.exe', 'win32')).toBe(true);
+    expect(
+      isOfficialInstallPath('pi', 'C:\\Users\\pa\\.pi\\agent\\install\\node_modules\\.bin\\pi.cmd', 'win32'),
+    ).toBe(true);
+    expect(isOfficialInstallPath('pi', 'C:\\Users\\pa\\AppData\\Roaming\\npm\\pi.cmd', 'win32')).toBe(false);
   });
 });
 

@@ -10,7 +10,7 @@ import {
   type NotableExecutable,
 } from '@pocketagent/protocol';
 import { deriveSetupState } from '../agents/auth-probe.js';
-import { resolveExecutable } from '../agents/registry.js';
+import { resolveExecutable, type ExecutableFs, type PathModule } from '../agents/registry.js';
 import {
   buildHostHardware,
   refreshHardwareProbe,
@@ -28,6 +28,12 @@ export interface BuildCapabilitiesOptions {
    * omitted, `resolveExecutable(bin, platform)` walks `executableSearchDirs(platform)`.
    */
   searchDirs?: readonly string[];
+  /** Optional override for `PATHEXT` in unit tests. */
+  pathExt?: string;
+  /** Optional override for `node:path` in unit tests. */
+  pathModule?: PathModule;
+  /** Optional override for `node:fs` in unit tests. */
+  fsModule?: ExecutableFs;
   /**
    * PA-174: Optional override for hardware detection paths and fixtures in unit tests.
    */
@@ -81,11 +87,22 @@ export async function buildHostCapabilities(
   const executables: NotableExecutable[] = [];
   for (const bin of NOTABLE_EXECUTABLES) {
     if (DARWIN_ONLY_EXECUTABLES.has(bin) && platform !== 'darwin') continue;
-    const candidates = bin === 'libreoffice' ? ['libreoffice', 'soffice'] : [bin];
-    const found =
-      opts?.searchDirs !== undefined
-        ? candidates.some((c) => hasExecutableInDirs(c, opts.searchDirs!))
-        : candidates.some((c) => resolveExecutable(c, platform) !== null);
+    const candidates =
+      bin === 'libreoffice'
+        ? ['libreoffice', 'soffice']
+        : bin === 'python3' && platform === 'win32'
+          ? ['python3', 'python']
+          : [bin];
+    const found = candidates.some(
+      (c) =>
+        resolveExecutable(c, {
+          platform,
+          searchDirs: opts?.searchDirs,
+          pathExt: opts?.pathExt,
+          pathModule: opts?.pathModule,
+          fsModule: opts?.fsModule,
+        }) !== null,
+    );
     if (found) {
       executables.push(bin);
     }
@@ -131,19 +148,6 @@ export async function buildHostCapabilities(
     hasWorkspaceIndex,
     hardware,
   };
-}
-
-function hasExecutableInDirs(bin: string, dirs: readonly string[]): boolean {
-  for (const dir of dirs) {
-    const candidate = path.join(dir, bin);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) return true;
-    } catch {
-      // Not present or not executable in this directory.
-    }
-  }
-  return false;
 }
 
 /**

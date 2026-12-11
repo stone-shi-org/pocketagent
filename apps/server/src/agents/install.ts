@@ -31,6 +31,9 @@ import {
   executableSearchDirs,
   findExecutableCandidates,
   installPrefixBinDirs,
+  normalizeDir,
+  type ExecutableLookupOptions,
+  type PathModule,
 } from './registry.js';
 import type { AgentRegistry } from './registry.js';
 import { deriveSetupState, probeAgentAuth } from './auth-probe.js';
@@ -635,8 +638,8 @@ export function officialInstallerPath(platform: NodeJS.Platform = process.platfo
 
 /** The npm-prefix copy of a binary, if the search order finds one. */
 function prefixCopyOf(binName: string): { path: string; realPath: string } | null {
-  const prefixBins = new Set(installPrefixBinDirs().map((d) => path.resolve(d)));
-  return findExecutableCandidates(binName).find((c) => prefixBins.has(path.dirname(c.path))) ?? null;
+  const prefixBins = new Set(installPrefixBinDirs().map((d) => normalizeDir(d)));
+  return findExecutableCandidates(binName).find((c) => prefixBins.has(normalizeDir(path.dirname(c.path)))) ?? null;
 }
 
 /**
@@ -653,33 +656,39 @@ function prefixCopyOf(binName: string): { path: string; realPath: string } | nul
 export function agentBinaryReport(
   agentId: string,
   bin: string | undefined,
+  opts?: ExecutableLookupOptions,
 ): { resolvedPath: string | null; officialInstall: boolean | null; otherCopies: AgentBinaryCopy[] } {
   const none = { resolvedPath: null, officialInstall: null, otherCopies: [] };
   if (bin === undefined || !(INSTALLABLE_AGENT_IDS as readonly string[]).includes(agentId)) return none;
   const installable = agentId as InstallableAgentId;
-  const candidates = findExecutableCandidates(bin);
+  const platform = opts?.platform ?? process.platform;
+  const p = opts?.pathModule ?? path;
+  const candidates = findExecutableCandidates(bin, opts);
   const running = candidates[0];
   if (running === undefined) return none;
-  const prefixBins = new Set(installPrefixBinDirs().map((d) => path.resolve(d)));
-  const imageHome = agentImageHome();
-  const seen = new Set([running.realPath]);
+  const prefixBins = new Set(installPrefixBinDirs(opts).map((d) => normalizeDir(d, platform, p)));
+  const imageHome = agentImageHome(p);
+  const keyFor = (filePath: string) => (platform === 'win32' ? p.resolve(filePath).toLowerCase() : filePath);
+  const seen = new Set([keyFor(running.realPath)]);
   const otherCopies: AgentBinaryCopy[] = [];
   for (const copy of candidates.slice(1)) {
-    if (seen.has(copy.realPath)) continue;
-    seen.add(copy.realPath);
+    const key = keyFor(copy.realPath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const imagePrefix = imageHome !== null ? `${keyFor(imageHome)}${p.sep}` : null;
     otherCopies.push({
       path: copy.path,
       realPath: copy.realPath,
-      kind: prefixBins.has(path.dirname(copy.path))
+      kind: prefixBins.has(normalizeDir(p.dirname(copy.path), platform, p))
         ? 'install-prefix'
-        : imageHome !== null && copy.realPath.startsWith(`${imageHome}${path.sep}`)
+        : imagePrefix !== null && key.startsWith(imagePrefix)
           ? 'image'
           : 'other',
     });
   }
   return {
     resolvedPath: running.path,
-    officialInstall: isOfficialInstallPath(installable, running.realPath),
+    officialInstall: isOfficialInstallPath(installable, running.realPath, platform),
     otherCopies,
   };
 }
@@ -697,9 +706,9 @@ export function agentBinaryReport(
  * remove it on the host" — as the first cut did on test01 — was advice that
  * cannot be followed.
  */
-function agentImageHome(): string | null {
+function agentImageHome(p: PathModule = path): string | null {
   const raw = process.env.AGENT_IMAGE_HOME?.trim();
-  return raw ? path.resolve(raw) : null;
+  return raw ? p.resolve(raw) : null;
 }
 
 /**

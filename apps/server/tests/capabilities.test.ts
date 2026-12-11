@@ -150,6 +150,45 @@ describe('PA-133: Host capability cards', () => {
     expect(linuxCard.executables).toContain('docker');
   });
 
+  it('resolves git.exe, node.exe, and python.exe via PATHEXT on Windows (PA-266)', async () => {
+    t = await createTestApp();
+    const binDir = path.join(tempDir!, 'win-bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    for (const exe of ['git.exe', 'node.exe', 'python.exe', 'xcodebuild.exe']) {
+      fs.writeFileSync(path.join(binDir, exe), '');
+    }
+
+    const winCard = await buildHostCapabilities(t.context, {
+      platform: 'win32',
+      arch: 'x64',
+      osVersion: '10.0.26200',
+      searchDirs: [binDir],
+      pathExt: '.COM;.EXE;.BAT;.CMD',
+    });
+    expect(winCard.platform).toBe('win32');
+    expect(winCard.executables).toContain('git');
+    expect(winCard.executables).toContain('node');
+    expect(winCard.executables).toContain('python3');
+    expect(winCard.executables).not.toContain('xcodebuild');
+    expect(winCard.executables).not.toContain('xcrun');
+
+    // Also verify with injected path.win32 + C:\Tools search dir backed by the same fixture dir.
+    const win32Card = await buildHostCapabilities(t.context, {
+      platform: 'win32',
+      arch: 'x64',
+      osVersion: '10.0.26200',
+      searchDirs: ['C:\\Tools'],
+      pathExt: '.COM;.EXE;.BAT;.CMD',
+      pathModule: path.win32,
+      fsModule: {
+        accessSync: (p, mode) => fs.accessSync(path.join(binDir, path.win32.basename(p)), mode),
+        statSync: (p) => fs.statSync(path.join(binDir, path.win32.basename(p))),
+        realpathSync: (p) => p,
+      },
+    });
+    expect(win32Card.executables).toEqual(['git', 'node', 'python3']);
+  });
+
   it('spawns zero subprocesses when serving GET /api/capabilities', async () => {
     const repoDir = path.join(tempDir!, 'sample-repo');
     fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });

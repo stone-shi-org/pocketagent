@@ -205,6 +205,86 @@ export function createDefaultRegistry(options: RegistryOptions): AgentRegistry {
 }
 
 /**
+ * Minimal `node:path` surface used by executable lookup so tests on Linux can
+ * inject `path.win32` without coupling to Node's full `PlatformPath`.
+ */
+export interface PathModule {
+  readonly sep: string;
+  readonly delimiter: string;
+  join(...paths: string[]): string;
+  resolve(...paths: string[]): string;
+  dirname(p: string): string;
+  basename(p: string): string;
+  extname(p: string): string;
+}
+
+/**
+ * Minimal `node:fs` surface used by executable lookup so tests on Linux can
+ * map virtual Windows paths (e.g. `C:\Users\pa\...`) onto real fixture files.
+ */
+export interface ExecutableFs {
+  accessSync(path: string, mode?: number): void;
+  statSync(path: string): { isFile(): boolean };
+  realpathSync(path: string): string;
+}
+
+export interface ExecutableLookupOptions {
+  platform?: NodeJS.Platform;
+  /** Override `process.env.PATHEXT` on `win32` (defaults to `.COM;.EXE;.BAT;.CMD`). */
+  pathExt?: string;
+  /** Override `node:path` (e.g. `path.win32` in unit tests on Linux). */
+  pathModule?: PathModule;
+  /** Override `node:fs` (e.g. for `path.win32` fixture tests on Linux). */
+  fsModule?: ExecutableFs;
+  /** Override `executableSearchDirs` (e.g. capability probing or unit tests). */
+  searchDirs?: readonly string[];
+  /** Override `process.env.PATH`. */
+  envPath?: string;
+  /** Override `os.homedir()`. */
+  homeDir?: string;
+}
+
+export interface ExecutableCandidate {
+  path: string;
+  realPath: string;
+  /**
+   * True for `.cmd`/`.bat` shims on Windows, which cannot be spawned directly
+   * without `cmd.exe /c` or `shell: true` and are returned only when no native
+   * executable (`.exe`/`.com`) exists.
+   */
+  shim: boolean;
+}
+
+interface ResolvedLookupOptions {
+  platform: NodeJS.Platform;
+  pathExt: string | undefined;
+  pathModule: PathModule;
+  fsModule: ExecutableFs;
+  searchDirs: readonly string[] | undefined;
+  envPath: string;
+  homeDir: string;
+}
+
+function resolveLookupOptions(
+  platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
+  maybeOpts?: ExecutableLookupOptions,
+): ResolvedLookupOptions {
+  const opts: ExecutableLookupOptions =
+    typeof platformOrOpts === 'string'
+      ? { ...maybeOpts, platform: platformOrOpts }
+      : (platformOrOpts ?? maybeOpts ?? {});
+  return {
+    platform: opts.platform ?? process.platform,
+    pathExt: opts.pathExt !== undefined ? opts.pathExt : process.env.PATHEXT,
+    pathModule: opts.pathModule ?? path,
+    fsModule: opts.fsModule ?? fs,
+    searchDirs: opts.searchDirs,
+    envPath: opts.envPath !== undefined ? opts.envPath : (process.env.PATH ?? ''),
+    homeDir: opts.homeDir ?? os.homedir(),
+  };
+}
+
+/**
  * Whether a configured executable names an explicit path rather than a bare
  * name to be resolved.
  *
@@ -215,10 +295,18 @@ export function createDefaultRegistry(options: RegistryOptions): AgentRegistry {
  * Shared with `AgentRegistry.list`'s `binOverridden` so the rule is stated
  * once. `undefined` (an adapter that declares no `bin`) is not an override.
  */
-export function isExplicitPath(bin: string | undefined): boolean {
+export function isExplicitPath(
+  bin: string | undefined,
+  platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
+  maybeOpts?: ExecutableLookupOptions,
+): boolean {
   if (bin === undefined) return false;
-  const expanded = bin.startsWith('~') ? path.join(os.homedir(), bin.slice(1)) : bin;
-  return expanded.includes('/') || expanded.includes(path.sep);
+  const opts = resolveLookupOptions(platformOrOpts, maybeOpts);
+  const expanded = bin.startsWith('~') ? opts.pathModule.join(opts.homeDir, bin.slice(1)) : bin;
+  if (expanded.includes('/') || expanded.includes('\\') || expanded.includes(opts.pathModule.sep)) {
+    return true;
+  }
+  return opts.platform === 'win32' && /^[A-Za-z]:/.test(expanded);
 }
 
 /**
@@ -241,12 +329,15 @@ export function isExplicitPath(bin: string | undefined): boolean {
  * `~/.opencode/bin` precedes `~/.local/bin` because that is the order the
  * installers leave in a login PATH; no agent currently installs into both.
  */
-export function officialAgentBinDirs(): string[] {
-  const home = os.homedir();
+export function officialAgentBinDirs(
+  platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
+  maybeOpts?: ExecutableLookupOptions,
+): string[] {
+  const { pathModule: p, homeDir } = resolveLookupOptions(platformOrOpts, maybeOpts);
   return [
-    path.join(home, '.opencode', 'bin'),
-    path.join(home, '.local', 'bin'),
-    path.join(home, '.pi', 'agent', 'bin'),
+    p.join(homeDir, '.opencode', 'bin'),
+    p.join(homeDir, '.local', 'bin'),
+    p.join(homeDir, '.pi', 'agent', 'bin'),
   ];
 }
 
@@ -275,15 +366,25 @@ export function setAgentInstallPrefixSource(source: () => string[]): void {
  * a copy here is found only when nothing else is, which is exactly the
  * npm-fallback case, and otherwise it is reported as an extra copy.
  */
-export function installPrefixBinDirs(): string[] {
-  const home = os.homedir();
+export function installPrefixBinDirs(
+  platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
+  maybeOpts?: ExecutableLookupOptions,
+): string[] {
+  const opts = resolveLookupOptions(platformOrOpts, maybeOpts);
+  const { platform, pathModule: p, homeDir } = opts;
   // An operator who pointed the prefix at `~/.local` must not thereby demote
   // `~/.local/bin`, which is where the official installs live.
-  const official = new Set(officialAgentBinDirs().map(normalizeDir));
-  return unique([
-    path.join(home, '.npm-global', 'bin'),
-    ...installPrefixes().map((p) => path.join(p.replace(/\/+$/, ''), 'bin')),
-  ]).filter((dir) => !official.has(normalizeDir(dir)));
+  const official = new Set(
+    officialAgentBinDirs(opts).map((dir) => normalizeDir(dir, platform, p)),
+  );
+  return unique(
+    [
+      p.join(homeDir, '.npm-global', 'bin'),
+      ...installPrefixes().map((prefix) => p.join(prefix, 'bin')),
+    ],
+    platform,
+    p,
+  ).filter((dir) => !official.has(normalizeDir(dir, platform, p)));
 }
 
 /**
@@ -295,9 +396,17 @@ export function installPrefixBinDirs(): string[] {
  * `~/.cargo/bin` is kept from before; `~/.bun/bin` and `~/.deno/bin` stay
  * absent — this list grows on evidence, not on speculation.
  */
-export function agentBinSearchDirs(): string[] {
-  const home = os.homedir();
-  return unique([...officialAgentBinDirs(), path.join(home, '.cargo', 'bin'), ...installPrefixBinDirs()]);
+export function agentBinSearchDirs(
+  platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
+  maybeOpts?: ExecutableLookupOptions,
+): string[] {
+  const opts = resolveLookupOptions(platformOrOpts, maybeOpts);
+  const { platform, pathModule: p, homeDir } = opts;
+  return unique(
+    [...officialAgentBinDirs(opts), p.join(homeDir, '.cargo', 'bin'), ...installPrefixBinDirs(opts)],
+    platform,
+    p,
+  );
 }
 
 /**
@@ -314,9 +423,10 @@ export function agentBinSearchDirs(): string[] {
 export function darwinSystemBinDirs(
   pathDirs: readonly string[],
   platform: NodeJS.Platform = process.platform,
+  p: PathModule = path,
 ): string[] {
   if (platform !== 'darwin') return [];
-  if (!pathDirs.some((dir) => normalizeDir(dir) === '/usr/bin')) return [];
+  if (!pathDirs.some((dir) => normalizeDir(dir, platform, p) === '/usr/bin')) return [];
   return ['/opt/homebrew/bin', '/usr/local/bin'];
 }
 
@@ -327,21 +437,29 @@ export function darwinSystemBinDirs(
  * "other copies" report and post-install verification cannot disagree about
  * which copy runs.
  */
-export function executableSearchDirs(platform: NodeJS.Platform = process.platform): string[] {
-  const home = os.homedir();
-  const prefixBins = installPrefixBinDirs();
-  const demoted = new Set(prefixBins.map(normalizeDir));
-  const pathDirs = (process.env.PATH ?? '')
-    .split(path.delimiter)
+export function executableSearchDirs(
+  platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
+  maybeOpts?: ExecutableLookupOptions,
+): string[] {
+  const opts = resolveLookupOptions(platformOrOpts, maybeOpts);
+  const { platform, pathModule: p, envPath, homeDir } = opts;
+  const prefixBins = installPrefixBinDirs(opts);
+  const demoted = new Set(prefixBins.map((dir) => normalizeDir(dir, platform, p)));
+  const pathDirs = envPath
+    .split(p.delimiter)
     .filter(Boolean)
-    .filter((dir) => !demoted.has(normalizeDir(dir)));
-  return unique([
-    ...officialAgentBinDirs(),
-    ...darwinSystemBinDirs(pathDirs, platform),
-    ...pathDirs,
-    path.join(home, '.cargo', 'bin'),
-    ...prefixBins,
-  ]);
+    .filter((dir) => !demoted.has(normalizeDir(dir, platform, p)));
+  return unique(
+    [
+      ...officialAgentBinDirs(opts),
+      ...darwinSystemBinDirs(pathDirs, platform, p),
+      ...pathDirs,
+      p.join(homeDir, '.cargo', 'bin'),
+      ...prefixBins,
+    ],
+    platform,
+    p,
+  );
 }
 
 /**
@@ -372,8 +490,8 @@ export function wrapLoginShellCommand(
   }
   const home = os.homedir();
   const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
-  const prepend = unique([...officialAgentBinDirs(), ...darwinSystemBinDirs(pathDirs, platform)]);
-  const append = unique([path.join(home, '.cargo', 'bin'), ...installPrefixBinDirs()]);
+  const prepend = unique([...officialAgentBinDirs(), ...darwinSystemBinDirs(pathDirs, platform)], platform);
+  const append = unique([path.join(home, '.cargo', 'bin'), ...installPrefixBinDirs()], platform);
   const quote = (dirs: string[]) =>
     dirs.map((d) => `'${d.replace(/'/g, "'\\''")}'`).join(path.delimiter);
   return `export PATH=${quote(prepend)}:"$PATH":${quote(append)}\n${command}`;
@@ -382,9 +500,10 @@ export function wrapLoginShellCommand(
 /** Resolve a bare name against the search order above, or validate an explicit path. */
 export function resolveExecutable(
   bin: string,
-  platform: NodeJS.Platform = process.platform,
+  platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
+  maybeOpts?: ExecutableLookupOptions,
 ): string | null {
-  return findExecutableCandidates(bin, platform)[0]?.path ?? null;
+  return findExecutableCandidates(bin, platformOrOpts, maybeOpts)[0]?.path ?? null;
 }
 
 /**
@@ -394,40 +513,190 @@ export function resolveExecutable(
  * Deduplicated by directory, not by real path: two entries that resolve to the
  * same file are both returned, so a caller can tell "a second copy" (different
  * `realPath`) from "a second link to the same copy" and only report the first.
+ *
+ * On `win32`, tries `PATHEXT` extensions (default `.COM;.EXE;.BAT;.CMD`),
+ * preferring `.exe` (and other native executables) over `.cmd`/`.bat` shims,
+ * which are returned only when no native executable exists and marked `shim: true`.
  */
 export function findExecutableCandidates(
   bin: string,
-  platform: NodeJS.Platform = process.platform,
-): { path: string; realPath: string }[] {
-  const expanded = bin.startsWith('~') ? path.join(os.homedir(), bin.slice(1)) : bin;
-  if (isExplicitPath(bin)) {
-    return isExecutable(expanded) ? [withRealPath(path.resolve(expanded))] : [];
+  platformOrOpts?: NodeJS.Platform | ExecutableLookupOptions,
+  maybeOpts?: ExecutableLookupOptions,
+): ExecutableCandidate[] {
+  const opts = resolveLookupOptions(platformOrOpts, maybeOpts);
+  const { platform, pathExt, pathModule: p, fsModule: fsMod, searchDirs, homeDir } = opts;
+  const expanded = bin.startsWith('~') ? p.join(homeDir, bin.slice(1)) : bin;
+
+  if (isExplicitPath(bin, opts)) {
+    if (platform === 'win32') {
+      const candidate = probeWin32Path(expanded, pathExt, p, fsMod, true);
+      return candidate ? [candidate] : [];
+    }
+    return isExecutable(expanded, platform, fsMod)
+      ? [withRealPath(p.resolve(expanded), false, fsMod)]
+      : [];
   }
-  const found: { path: string; realPath: string }[] = [];
-  for (const dir of executableSearchDirs(platform)) {
-    const candidate = path.join(dir, expanded);
-    if (isExecutable(candidate)) found.push(withRealPath(candidate));
+
+  const dirs =
+    searchDirs !== undefined
+      ? unique(searchDirs, platform, p)
+      : executableSearchDirs(opts);
+
+  if (platform === 'win32') {
+    const nonShimFound: ExecutableCandidate[] = [];
+    const shimFound: ExecutableCandidate[] = [];
+    for (const dir of dirs) {
+      const candidate = probeWin32Path(p.join(dir, expanded), pathExt, p, fsMod, false);
+      if (!candidate) continue;
+      if (candidate.shim) {
+        shimFound.push(candidate);
+      } else {
+        nonShimFound.push(candidate);
+      }
+    }
+    return [...nonShimFound, ...shimFound];
+  }
+
+  const found: ExecutableCandidate[] = [];
+  for (const dir of dirs) {
+    const candidate = p.join(dir, expanded);
+    if (isExecutable(candidate, platform, fsMod)) {
+      found.push(withRealPath(candidate, false, fsMod));
+    }
   }
   return found;
 }
 
-function withRealPath(candidate: string): { path: string; realPath: string } {
+const DEFAULT_WIN32_PATHEXT = '.COM;.EXE;.BAT;.CMD';
+const WIN32_SHIM_EXTENSIONS = new Set(['.bat', '.cmd']);
+const DEFAULT_WIN32_EXT_SET = new Set(['.com', '.exe', '.bat', '.cmd']);
+
+export function isWindowsShimPath(
+  filePath: string,
+  p: Pick<PathModule, 'extname'> = path,
+): boolean {
+  return WIN32_SHIM_EXTENSIONS.has(p.extname(filePath).toLowerCase());
+}
+
+function parseWin32PathExt(rawPathExt: string | undefined): {
+  nativeExts: string[];
+  shimExts: string[];
+  allSet: Set<string>;
+} {
+  const source = rawPathExt && rawPathExt.trim() !== '' ? rawPathExt : DEFAULT_WIN32_PATHEXT;
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const part of source.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const withDot = trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
+    const lower = withDot.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    ordered.push(withDot);
+  }
+  const nativeExts: string[] = [];
+  const shimExts: string[] = [];
+  for (const ext of ordered) {
+    if (WIN32_SHIM_EXTENSIONS.has(ext.toLowerCase())) {
+      shimExts.push(ext);
+    } else if (ext.toLowerCase() === '.exe') {
+      nativeExts.unshift(ext);
+    } else {
+      nativeExts.push(ext);
+    }
+  }
+  return { nativeExts, shimExts, allSet: seen };
+}
+
+function win32ExtVariants(ext: string): string[] {
+  // On real Windows NTFS is case-insensitive, so probing lowercase `.exe` once
+  // avoids extra stat calls and yields canonical lowercase filenames. On POSIX
+  // hosts simulating win32 in unit tests, also probe the original/upper forms.
+  if (process.platform === 'win32') {
+    return [ext.toLowerCase()];
+  }
+  return Array.from(new Set([ext.toLowerCase(), ext, ext.toUpperCase()]));
+}
+
+function probeWin32Path(
+  basePath: string,
+  rawPathExt: string | undefined,
+  p: PathModule,
+  fsMod: ExecutableFs,
+  resolveForExplicit: boolean,
+): ExecutableCandidate | null {
+  const pathext = parseWin32PathExt(rawPathExt);
+  const existingExt = p.extname(basePath).toLowerCase();
+  if (existingExt !== '' && (pathext.allSet.has(existingExt) || DEFAULT_WIN32_EXT_SET.has(existingExt))) {
+    if (isExecutable(basePath, 'win32', fsMod)) {
+      return withRealPath(
+        resolveForExplicit ? p.resolve(basePath) : basePath,
+        isWindowsShimPath(basePath, p),
+        fsMod,
+      );
+    }
+    return null;
+  }
+
+  for (const ext of pathext.nativeExts) {
+    for (const variant of win32ExtVariants(ext)) {
+      const candidate = `${basePath}${variant}`;
+      if (isExecutable(candidate, 'win32', fsMod)) {
+        return withRealPath(resolveForExplicit ? p.resolve(candidate) : candidate, false, fsMod);
+      }
+    }
+  }
+  for (const ext of pathext.shimExts) {
+    for (const variant of win32ExtVariants(ext)) {
+      const candidate = `${basePath}${variant}`;
+      if (isExecutable(candidate, 'win32', fsMod)) {
+        return withRealPath(resolveForExplicit ? p.resolve(candidate) : candidate, true, fsMod);
+      }
+    }
+  }
+
+  // Allow an explicit path with a non-PATHEXT extension (e.g. a custom tool)
+  // while never matching extensionless POSIX wrapper scripts for bare names.
+  if (resolveForExplicit && existingExt !== '' && isExecutable(basePath, 'win32', fsMod)) {
+    return withRealPath(p.resolve(basePath), false, fsMod);
+  }
+  return null;
+}
+
+function withRealPath(candidate: string, shim: boolean, fsMod: ExecutableFs): ExecutableCandidate {
   try {
-    return { path: candidate, realPath: fs.realpathSync(candidate) };
+    return { path: candidate, realPath: fsMod.realpathSync(candidate), shim };
   } catch {
-    return { path: candidate, realPath: candidate };
+    return { path: candidate, realPath: candidate, shim };
   }
 }
 
-function normalizeDir(dir: string): string {
-  return path.resolve(dir).replace(/\/+$/, '');
+export function normalizeDir(
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+  p: PathModule = path,
+): string {
+  const resolved = p.resolve(dir);
+  if (platform === 'win32') {
+    const trimmed =
+      !/^[A-Za-z]:[/\\]$/.test(resolved) && !/^[/\\]$/.test(resolved)
+        ? resolved.replace(/[/\\]+$/, '')
+        : resolved;
+    return trimmed.toLowerCase();
+  }
+  return resolved.replace(/\/+$/, '');
 }
 
-function unique(dirs: string[]): string[] {
+function unique(
+  dirs: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  p: PathModule = path,
+): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const dir of dirs) {
-    const key = normalizeDir(dir);
+    const key = normalizeDir(dir, platform, p);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(dir);
@@ -435,10 +704,18 @@ function unique(dirs: string[]): string[] {
   return out;
 }
 
-function isExecutable(candidate: string): boolean {
+function isExecutable(
+  candidate: string,
+  platform: NodeJS.Platform = process.platform,
+  fsMod: ExecutableFs = fs,
+): boolean {
   try {
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return fs.statSync(candidate).isFile();
+    // On Windows X_OK only checks existence (F_OK), and PATHEXT determines
+    // executability. Using F_OK under win32 keeps Linux unit-test fixtures
+    // faithful without requiring POSIX +x permission bits on .exe/.cmd files.
+    const mode = platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK;
+    fsMod.accessSync(candidate, mode);
+    return fsMod.statSync(candidate).isFile();
   } catch {
     return false;
   }

@@ -160,7 +160,7 @@ const CATALOG: Readonly<Record<InstallableAgentId, CatalogEntry>> = Object.freez
     imagePinVar: 'CLAUDE_CODE_VERSION',
     env: {},
     update: { kind: 'binary', args: ['update'], description: 'Runs `claude update` on the copy that runs.' },
-    officialPathFragments: ['/.local/share/claude/versions/'],
+    officialPathFragments: ['/.local/share/claude/versions/', '/.local/bin/claude.exe'],
     legacyNpmPackage: '@anthropic-ai/claude-code',
     homeDirs: ['.local', '.local/bin', '.local/share', '.local/state', '.claude', '.cache'],
     selfUpdating: true,
@@ -209,7 +209,7 @@ const CATALOG: Readonly<Record<InstallableAgentId, CatalogEntry>> = Object.freez
     env: {},
     // The installer replaces `~/.opencode/bin/opencode` in place.
     update: { kind: 'script', description: 'Re-runs the official installer, which replaces ~/.opencode/bin/opencode in place.' },
-    officialPathFragments: ['/.opencode/bin/opencode'],
+    officialPathFragments: ['/.opencode/bin/opencode', '/.opencode/bin/opencode.exe'],
     legacyNpmPackage: 'opencode-ai',
     npmVersionPackage: '@opencode/cli',
     homeDirs: ['.opencode', '.local', '.local/share', '.local/state', '.config', '.cache'],
@@ -234,7 +234,7 @@ const CATALOG: Readonly<Record<InstallableAgentId, CatalogEntry>> = Object.freez
     // The installer exits without doing anything when `agy` already exists,
     // so an update must be `agy update`.
     update: { kind: 'binary', args: ['update'], description: 'Runs `agy update` on the copy that runs.' },
-    officialPathFragments: ['/.local/bin/agy'],
+    officialPathFragments: ['/.local/bin/agy', '/.local/bin/agy.exe'],
     legacyNpmPackage: null,
     homeDirs: ['.local', '.local/bin', '.cache'],
     selfUpdating: true,
@@ -332,9 +332,20 @@ export function catalogPlatformProblem(
  * naming the copy that runs instead. An npm-method agent's official location
  * is its prefix, which the install service checks itself.
  */
-export function isOfficialInstallPath(id: InstallableAgentId, realPath: string): boolean {
+export function isOfficialInstallPath(
+  id: InstallableAgentId,
+  realPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   const entry = CATALOG[id];
   if (entry.method !== 'official-script') return false;
+  if (platform === 'win32') {
+    const normalized = path.win32.resolve(realPath).replace(/\\/g, '/').toLowerCase();
+    return entry.officialPathFragments.some((fragment) => {
+      const f = fragment.replace(/\\/g, '/').toLowerCase();
+      return f.endsWith('/') ? normalized.includes(f) : normalized.endsWith(f);
+    });
+  }
   const normalized = path.resolve(realPath);
   return entry.officialPathFragments.some((fragment) =>
     fragment.endsWith('/') ? normalized.includes(fragment) : normalized.endsWith(fragment),
