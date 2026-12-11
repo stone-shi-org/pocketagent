@@ -76,6 +76,8 @@ export interface BrowserServiceOptions {
   majorVersion?: (executable: string) => string;
   connect?: (url: string) => Promise<CdpConnection>;
   now?: () => number;
+  /** Injectable for tests; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
 }
 
 export type BrowserInstanceEvent =
@@ -158,7 +160,8 @@ export class BrowserService {
 
   private resolveExecutable(): string | null {
     if (this.executable === undefined) {
-      this.executable = (this.opts.findExecutable ?? findChromiumExecutable)();
+      const platform = this.opts.platform ?? process.platform;
+      this.executable = (this.opts.findExecutable ?? (() => findChromiumExecutable(process.env, platform)))();
     }
     return this.executable;
   }
@@ -168,7 +171,7 @@ export class BrowserService {
       return {
         available: false,
         reason:
-          'No Chromium is installed for Playwright on this host (PLAYWRIGHT_BROWSERS_PATH). The `all` image ships one.',
+          'No Chromium is installed for Playwright on this host (PLAYWRIGHT_BROWSERS_PATH). The `all` image ships one; restart PocketAgent after installing.',
       };
     }
     return { available: true, reason: null };
@@ -304,18 +307,19 @@ export class BrowserService {
     this.ensureProfileRoot();
     const profileDir = this.profileDirFor(id);
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    this.major ??= (this.opts.majorVersion ?? chromiumMajorVersion)(executable);
-    this.sandbox ??= await (this.opts.probeSandbox ?? probeSandbox)(executable, this.major);
+    const platform = this.opts.platform ?? process.platform;
+    this.major ??= (this.opts.majorVersion ?? ((exe) => chromiumMajorVersion(exe, platform)))(executable);
+    this.sandbox ??= await (this.opts.probeSandbox ?? ((exe, major) => probeSandbox(exe, major, platform)))(executable, this.major);
     if (!this.sandbox) {
       this.opts.logger?.warn(
         { id },
         'Chromium renderer sandbox is unavailable on this host (no unprivileged user namespaces); running with --no-sandbox, as Playwright does',
       );
     }
-    const args = buildChromiumArgs({ profileDir, sandbox: this.sandbox, majorVersion: this.major });
+    const args = buildChromiumArgs({ profileDir, sandbox: this.sandbox, majorVersion: this.major, platform });
     let launched: LaunchedChromium;
     try {
-      launched = await (this.opts.launch ?? ((exe, a) => launchChromium(exe, a)))(executable, args);
+      launched = await (this.opts.launch ?? ((exe, a) => launchChromium(exe, a, { platform })))(executable, args);
     } catch (err) {
       throw new BrowserError(`The browser could not start: ${(err as Error).message}`, 'failed');
     }
@@ -323,7 +327,7 @@ export class BrowserService {
     try {
       cdp = await (this.opts.connect ?? ((url) => CdpConnection.connect(url)))(launched.browserWsUrl);
     } catch (err) {
-      killGroup(launched.child, 'SIGKILL', this.opts.logger);
+      killGroup(launched.child, 'SIGKILL', this.opts.logger, platform);
       throw new BrowserError(`The browser started but could not be reached: ${(err as Error).message}`, 'failed');
     }
     let resolveExited!: () => void;
@@ -385,7 +389,7 @@ export class BrowserService {
     cdp.onClose(() => {
       // Our control connection dying with the process still up would leave a
       // browser nobody can see or stop — so the process goes with it.
-      if (inst.state !== 'stopping') killGroup(launched.child, 'SIGKILL', this.opts.logger);
+      if (inst.state !== 'stopping') killGroup(launched.child, 'SIGKILL', this.opts.logger, platform);
     });
     this.instances.set(id, inst);
     try {
@@ -458,7 +462,7 @@ export class BrowserService {
       new Promise<boolean>((r) => setTimeout(() => r(false), CLOSE_GRACE_MS)),
     ]);
     if (!exitedInTime) {
-      killGroup(inst.launched.child, 'SIGKILL', this.opts.logger);
+      killGroup(inst.launched.child, 'SIGKILL', this.opts.logger, this.opts.platform);
       await Promise.race([inst.exited, new Promise((r) => setTimeout(r, 2000))]);
       // An exit event that never comes still must not strand the slot.
       if (this.instances.get(id) === inst) {

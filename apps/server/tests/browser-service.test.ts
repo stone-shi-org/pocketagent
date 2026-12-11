@@ -1,11 +1,23 @@
+import type { execFileSync, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BROWSER_ID_PATTERN, isViewerNavigableUrl } from '@pocketagent/protocol';
-import { buildChromiumArgs, findChromiumExecutable, userAgentFor } from '../src/browser/chromium.js';
+import {
+  buildChromiumArgs,
+  chromiumMajorVersion,
+  findChromiumExecutable,
+  launchChromium,
+  parseDevToolsListeningLine,
+  probeSandbox,
+  userAgentFor,
+  type ChromiumLookupFs,
+} from '../src/browser/chromium.js';
 import { BrowserService, projectBrowserId } from '../src/browser/service.js';
 import { selectionProbe } from '../src/browser/viewer-session.js';
 import { PlannerWorkspaceRegistry, type PlannerWorkspaceStore, type PlannerWorkspaceRow } from '../src/planner/workspaces.js';
@@ -72,6 +84,42 @@ describe('buildChromiumArgs (PA-178)', () => {
     expect(args.at(-1)).toBe('about:blank');
   });
 
+  it('keeps Linux/macOS flags intact and builds Windows-appropriate args and user agent (PA-272)', () => {
+    const linuxArgs = buildChromiumArgs({ profileDir: '/p', sandbox: true, majorVersion: '145', platform: 'linux' });
+    expect(linuxArgs).toContain('--password-store=basic');
+    expect(linuxArgs).toContain('--disable-dev-shm-usage');
+
+    const darwinArgs = buildChromiumArgs({ profileDir: '/p', sandbox: true, majorVersion: '145', platform: 'darwin' });
+    expect(darwinArgs).toContain('--password-store=basic');
+    expect(darwinArgs).toContain('--disable-dev-shm-usage');
+    expect(userAgentFor('145', 'darwin')).toBe(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36',
+    );
+
+    const winArgs = buildChromiumArgs({
+      profileDir: 'C:\\Users\\pa\\AppData\\Local\\PocketAgent\\browser-profiles\\pocket-x',
+      sandbox: true,
+      majorVersion: '145',
+      platform: 'win32',
+    });
+    expect(winArgs).toContain('--headless=new');
+    expect(winArgs).toContain('--remote-debugging-address=127.0.0.1');
+    expect(winArgs).toContain('--remote-debugging-port=0');
+    expect(winArgs).toContain('--user-data-dir=C:\\Users\\pa\\AppData\\Local\\PocketAgent\\browser-profiles\\pocket-x');
+    expect(winArgs).toContain('--disable-blink-features=AutomationControlled');
+    expect(winArgs).toContain('--force-device-scale-factor=2');
+    expect(winArgs).not.toContain('--password-store=basic');
+    expect(winArgs).not.toContain('--disable-dev-shm-usage');
+    expect(winArgs).not.toContain('--no-sandbox');
+    expect(winArgs.at(-1)).toBe('about:blank');
+    expect(userAgentFor('145', 'win32')).toBe(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36',
+    );
+    expect(winArgs).toContain(
+      '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36',
+    );
+  });
+
   it('finds Chromium only in the closed list of Playwright layouts', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pa178-pw-'));
     try {
@@ -89,6 +137,218 @@ describe('buildChromiumArgs (PA-178)', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Windows Chromium discovery and launch (PA-272)', () => {
+  function virtualWinFs(files: readonly string[], dirs: readonly string[] = []): ChromiumLookupFs {
+    const fileSet = new Set(files.map((f) => f.toLowerCase()));
+    const dirSet = new Set(dirs.map((d) => d.toLowerCase()));
+    const childrenByDir = new Map<string, Set<string>>();
+    const addParents = (fullPath: string): void => {
+      let cur = fullPath;
+      for (;;) {
+        const parent = path.win32.dirname(cur);
+        if (parent === cur) break;
+        const name = path.win32.basename(cur);
+        const key = parent.toLowerCase();
+        let set = childrenByDir.get(key);
+        if (!set) {
+          set = new Set();
+          childrenByDir.set(key, set);
+        }
+        set.add(name);
+        cur = parent;
+      }
+    };
+    for (const f of files) addParents(f);
+    for (const d of dirs) addParents(d);
+    return {
+      readdirSync(dir: string): string[] {
+        const entries = childrenByDir.get(dir.toLowerCase());
+        if (!entries) throw Object.assign(new Error(`ENOENT: ${dir}`), { code: 'ENOENT' });
+        return [...entries];
+      },
+      accessSync(target: string): void {
+        const key = target.toLowerCase();
+        if (!fileSet.has(key) && !dirSet.has(key)) {
+          throw Object.assign(new Error(`ENOENT: ${target}`), { code: 'ENOENT' });
+        }
+      },
+      statSync(target: string): { isFile(): boolean } {
+        const key = target.toLowerCase();
+        if (fileSet.has(key)) return { isFile: () => true };
+        if (dirSet.has(key)) return { isFile: () => false };
+        throw Object.assign(new Error(`ENOENT: ${target}`), { code: 'ENOENT' });
+      },
+    };
+  }
+
+  it('finds %LOCALAPPDATA%\\ms-playwright\\chromium-<rev>\\chrome-win64\\chrome.exe, newest revision first', () => {
+    const fsModule = virtualWinFs([
+      'C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1140\\chrome-win\\chrome.exe',
+      'C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win64\\chrome.exe',
+      'C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium_headless_shell-1300\\chrome-win64\\chrome.exe',
+    ]);
+    const found = findChromiumExecutable(
+      { LOCALAPPDATA: 'C:\\Users\\pa\\AppData\\Local' },
+      'win32',
+      { pathModule: path.win32, fsModule, homeDir: 'C:\\Users\\pa' },
+    );
+    expect(found).toBe('C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win64\\chrome.exe');
+  });
+
+  it('falls back to <home>\\AppData\\Local\\ms-playwright when LOCALAPPDATA is unset', () => {
+    const fsModule = virtualWinFs([
+      'C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win64\\chrome.exe',
+    ]);
+    const found = findChromiumExecutable({}, 'win32', {
+      pathModule: path.win32,
+      fsModule,
+      homeDir: 'C:\\Users\\pa',
+    });
+    expect(found).toBe('C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win64\\chrome.exe');
+  });
+
+  it('supports older chrome-win\\chrome.exe layout and prefers chrome-win64\\chrome.exe within a revision', () => {
+    const olderOnly = virtualWinFs([
+      'C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1097\\chrome-win\\chrome.exe',
+    ]);
+    expect(
+      findChromiumExecutable({ LOCALAPPDATA: 'C:\\Users\\pa\\AppData\\Local' }, 'win32', {
+        pathModule: path.win32,
+        fsModule: olderOnly,
+        homeDir: 'C:\\Users\\pa',
+      }),
+    ).toBe('C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1097\\chrome-win\\chrome.exe');
+
+    const both = virtualWinFs([
+      'C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win\\chrome.exe',
+      'C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win64\\chrome.exe',
+    ]);
+    expect(
+      findChromiumExecutable({ LOCALAPPDATA: 'C:\\Users\\pa\\AppData\\Local' }, 'win32', {
+        pathModule: path.win32,
+        fsModule: both,
+        homeDir: 'C:\\Users\\pa',
+      }),
+    ).toBe('C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win64\\chrome.exe');
+  });
+
+  it('searches PLAYWRIGHT_BROWSERS_PATH before %LOCALAPPDATA%\\ms-playwright and ignores PLAYWRIGHT_BROWSERS_PATH=0', () => {
+    const fsModule = virtualWinFs([
+      'D:\\pw-custom\\chromium-1200\\chrome-win64\\chrome.exe',
+      'C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win64\\chrome.exe',
+    ]);
+    expect(
+      findChromiumExecutable(
+        { PLAYWRIGHT_BROWSERS_PATH: 'D:\\pw-custom', LOCALAPPDATA: 'C:\\Users\\pa\\AppData\\Local' },
+        'win32',
+        { pathModule: path.win32, fsModule, homeDir: 'C:\\Users\\pa' },
+      ),
+    ).toBe('D:\\pw-custom\\chromium-1200\\chrome-win64\\chrome.exe');
+
+    expect(
+      findChromiumExecutable(
+        { PLAYWRIGHT_BROWSERS_PATH: '0', LOCALAPPDATA: 'C:\\Users\\pa\\AppData\\Local' },
+        'win32',
+        { pathModule: path.win32, fsModule, homeDir: 'C:\\Users\\pa' },
+      ),
+    ).toBe('C:\\Users\\pa\\AppData\\Local\\ms-playwright\\chromium-1247\\chrome-win64\\chrome.exe');
+  });
+
+  it('finds non-executable-bit chrome.exe in real fixture directories on win32 and ignores directories named chrome.exe', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pa272-win-'));
+    try {
+      const badDir = path.join(root, 'chromium-1250', 'chrome-win64', 'chrome.exe');
+      fs.mkdirSync(badDir, { recursive: true });
+      const goodDir = path.join(root, 'chromium-1247', 'chrome-win64');
+      fs.mkdirSync(goodDir, { recursive: true });
+      fs.writeFileSync(path.join(goodDir, 'chrome.exe'), 'MZ', { mode: 0o644 });
+
+      expect(findChromiumExecutable({ PLAYWRIGHT_BROWSERS_PATH: root }, 'win32')).toBe(
+        path.join(goodDir, 'chrome.exe'),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips Linux-only sandbox probing on win32 and keeps the sandbox enabled', async () => {
+    await expect(probeSandbox('C:\\nonexistent\\chrome.exe', '145', 'win32')).resolves.toBe(true);
+  });
+
+  it('reads major version from the Windows Chromium manifest without spawning chrome.exe, falling back to --version', () => {
+    const execSpy = vi.fn(() => Buffer.from('Google Chrome for Testing 155.0.8059.12\r\n'));
+    const manifestDir = {
+      readdirSync: () => ['chrome.exe', '145.0.7632.6.manifest', 'chrome.dll'],
+    } as unknown as Pick<typeof fs, 'readdirSync'>;
+    expect(
+      chromiumMajorVersion('C:\\pw\\chromium-1247\\chrome-win64\\chrome.exe', {
+        platform: 'win32',
+        pathModule: path.win32,
+        fsModule: manifestDir,
+        execFileSync: execSpy as unknown as typeof execFileSync,
+      }),
+    ).toBe('145');
+    expect(execSpy).not.toHaveBeenCalled();
+
+    const noManifestDir = {
+      readdirSync: () => ['chrome.exe'],
+    } as unknown as Pick<typeof fs, 'readdirSync'>;
+    expect(
+      chromiumMajorVersion('C:\\pw\\chromium-1247\\chrome-win64\\chrome.exe', {
+        platform: 'win32',
+        pathModule: path.win32,
+        fsModule: noManifestDir,
+        execFileSync: execSpy as unknown as typeof execFileSync,
+      }),
+    ).toBe('155');
+    expect(execSpy).toHaveBeenCalledWith(
+      'C:\\pw\\chromium-1247\\chrome-win64\\chrome.exe',
+      ['--version'],
+      expect.objectContaining({ windowsHide: true }),
+    );
+  });
+
+  it('parses DevTools listening lines with CRLF and across stderr chunks, and spawns non-detached hidden on win32', async () => {
+    expect(parseDevToolsListeningLine('DevTools listening on ws://127.0.0.1:54321/devtools/browser/abc-123')).toBe(null);
+    expect(
+      parseDevToolsListeningLine('\r\nDevTools listening on ws://127.0.0.1:54321/devtools/browser/abc-123\r\n'),
+    ).toEqual({
+      browserWsUrl: 'ws://127.0.0.1:54321/devtools/browser/abc-123',
+      cdpUrl: 'http://127.0.0.1:54321',
+    });
+
+    const spawnCalls: { opts: Record<string, unknown> }[] = [];
+    const fakeSpawn = ((_exe: string, _args: string[], opts: Record<string, unknown>) => {
+      spawnCalls.push({ opts });
+      const child = new EventEmitter() as EventEmitter & { pid: number; stderr: PassThrough; kill: () => boolean };
+      child.pid = 900_000_123;
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stderr.write('\r\nDevTools listening on ws://127.0.0.1:59123/devtools/browser/1111');
+        setImmediate(() => {
+          child.stderr.write('-2222-3333\r\n');
+        });
+      });
+      return child;
+    }) as unknown as typeof spawn;
+
+    const launchedWin = await launchChromium('C:\\pw\\chrome.exe', ['--headless=new'], {
+      platform: 'win32',
+      spawnFn: fakeSpawn,
+    });
+    expect(launchedWin.browserWsUrl).toBe('ws://127.0.0.1:59123/devtools/browser/1111-2222-3333');
+    expect(launchedWin.cdpUrl).toBe('http://127.0.0.1:59123');
+    expect(spawnCalls[0]!.opts).toMatchObject({ detached: false, windowsHide: true });
+
+    await launchChromium('/opt/pw/chrome', ['--headless=new'], {
+      platform: 'linux',
+      spawnFn: fakeSpawn,
+    });
+    expect(spawnCalls[1]!.opts).toMatchObject({ detached: true, windowsHide: true });
   });
 });
 
@@ -265,11 +525,31 @@ describe('BrowserService (PA-178)', () => {
     await expect(service!.clearData('..')).rejects.toMatchObject({ code: 'invalid' });
   });
 
-  it('reports itself unavailable, and launches nothing, where no Chromium resolves', async () => {
-    await setup({ findExecutable: () => null });
-    expect(service!.list().available).toBe(false);
-    await expect(service!.ensure('pocket-agent-1')).rejects.toMatchObject({ code: 'unavailable' });
+  it('reports itself unavailable with restart guidance, caches resolution, and launches nothing where no Chromium resolves', async () => {
+    const findExecutable = vi.fn(() => null);
+    await setup({ findExecutable });
+    const listed = service!.list();
+    expect(listed.available).toBe(false);
+    expect(listed.unavailableReason).toContain('restart PocketAgent after installing');
+    expect(service!.available().reason).toBe(listed.unavailableReason);
+    await expect(service!.ensure('pocket-agent-1')).rejects.toMatchObject({
+      code: 'unavailable',
+      message: expect.stringContaining('restart PocketAgent after installing'),
+    });
+    // Resolved executable is cached for the server's lifetime.
+    expect(findExecutable).toHaveBeenCalledTimes(1);
     expect(fake.launches).toHaveLength(0);
+  });
+
+  it('keeps sandbox on and passes Windows UA when running on win32 (PA-272)', async () => {
+    await setup({ platform: 'win32', probeSandbox: undefined });
+    await service!.ensure('pocket-agent-1');
+    expect(service!.sandboxAvailable()).toBe(true);
+    expect(fake.launches[0]).not.toContain('--no-sandbox');
+    expect(fake.launches[0]).not.toContain('--disable-dev-shm-usage');
+    expect(fake.launches[0]).toContain(
+      '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36',
+    );
   });
 });
 

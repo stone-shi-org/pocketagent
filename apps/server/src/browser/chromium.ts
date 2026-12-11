@@ -19,30 +19,70 @@ import { killProcessTree, type ProcessTreeLogger } from '../process-tree.js';
  * no executable, no flag, no URL — and the CDP endpoint binds `127.0.0.1`.
  */
 
+export interface ChromiumLookupFs {
+  readdirSync(dir: string): string[];
+  accessSync(target: string, mode?: number): void;
+  statSync?(target: string): { isFile(): boolean };
+}
+
+export interface FindChromiumOptions {
+  /** Override `node:path` (e.g. `path.win32` in unit tests on Linux). */
+  pathModule?: Pick<typeof path, 'join'>;
+  /** Override `node:fs` (e.g. for `path.win32` fixture tests on Linux). */
+  fsModule?: ChromiumLookupFs;
+  /** Override `os.homedir()`. */
+  homeDir?: string;
+}
+
 /**
  * Where to look: `$PLAYWRIGHT_BROWSERS_PATH` (the image sets `/opt/pw-browsers`)
  * else Playwright's per-user cache. Newest revision first. A closed list of
  * layouts, never a search of the filesystem.
  */
-export function findChromiumExecutable(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | null {
+export function findChromiumExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  opts: FindChromiumOptions = {},
+): string | null {
+  const pathMod = opts.pathModule ?? path;
+  const fsMod: ChromiumLookupFs = opts.fsModule ?? fs;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const localAppData = env.LOCALAPPDATA?.trim();
+  const defaultRoot =
+    platform === 'darwin'
+      ? pathMod.join(homeDir, 'Library', 'Caches', 'ms-playwright')
+      : platform === 'win32'
+        ? localAppData
+          ? pathMod.join(localAppData, 'ms-playwright')
+          : pathMod.join(homeDir, 'AppData', 'Local', 'ms-playwright')
+        : pathMod.join(homeDir, '.cache', 'ms-playwright');
   const roots = [
     env.PLAYWRIGHT_BROWSERS_PATH && env.PLAYWRIGHT_BROWSERS_PATH !== '0' ? env.PLAYWRIGHT_BROWSERS_PATH : null,
-    platform === 'darwin'
-      ? path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright')
-      : path.join(os.homedir(), '.cache', 'ms-playwright'),
+    defaultRoot,
   ].filter((r): r is string => r !== null);
-  const layouts =
+  const layouts: readonly (readonly string[])[] =
     platform === 'darwin'
       ? [
-          'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-          'chrome-mac/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-          'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+          ['chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'],
+          ['chrome-mac', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'],
+          ['chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'],
         ]
-      : ['chrome-linux64/chrome', 'chrome-linux/chrome'];
+      : platform === 'win32'
+        ? [
+            ['chrome-win64', 'chrome.exe'],
+            ['chrome-win', 'chrome.exe'],
+          ]
+        : [
+            ['chrome-linux64', 'chrome'],
+            ['chrome-linux', 'chrome'],
+          ];
+  // On Windows X_OK only checks existence (F_OK); using F_OK under win32 keeps
+  // Linux unit-test fixtures faithful without requiring POSIX +x bits on `.exe`.
+  const accessMode = platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK;
   for (const root of roots) {
     let revisions: string[];
     try {
-      revisions = fs
+      revisions = fsMod
         .readdirSync(root)
         .filter((d) => /^chromium-\d+$/.test(d))
         .sort((a, b) => Number(b.slice(9)) - Number(a.slice(9)));
@@ -51,9 +91,10 @@ export function findChromiumExecutable(env: NodeJS.ProcessEnv = process.env, pla
     }
     for (const rev of revisions) {
       for (const layout of layouts) {
-        const candidate = path.join(root, rev, layout);
+        const candidate = pathMod.join(root, rev, ...layout);
         try {
-          fs.accessSync(candidate, fs.constants.X_OK);
+          fsMod.accessSync(candidate, accessMode);
+          if (fsMod.statSync && !fsMod.statSync(candidate).isFile()) continue;
           return candidate;
         } catch {
           // next layout
@@ -64,10 +105,48 @@ export function findChromiumExecutable(env: NodeJS.ProcessEnv = process.env, pla
   return null;
 }
 
-/** The major version, from `chrome --version` ("Google Chrome for Testing 155.0.8059.12"). */
-export function chromiumMajorVersion(executable: string): string {
+export interface ChromiumVersionOptions {
+  platform?: NodeJS.Platform;
+  pathModule?: Pick<typeof path, 'dirname'>;
+  fsModule?: Pick<typeof fs, 'readdirSync'>;
+  execFileSync?: typeof execFileSync;
+}
+
+/**
+ * The major version, from `chrome --version` ("Google Chrome for Testing 155.0.8059.12").
+ *
+ * On Windows, Chromium's distribution ships a sibling `<major>.<minor>.<build>.<patch>.manifest`
+ * file next to `chrome.exe`. Reading that first avoids spawning a GUI-subsystem
+ * binary just to read its version string; we still fall back to `chrome.exe --version`
+ * with `windowsHide: true` if no manifest is present.
+ */
+export function chromiumMajorVersion(
+  executable: string,
+  platformOrOpts?: NodeJS.Platform | ChromiumVersionOptions,
+): string {
+  const opts: ChromiumVersionOptions =
+    typeof platformOrOpts === 'string' ? { platform: platformOrOpts } : (platformOrOpts ?? {});
+  const platform = opts.platform ?? process.platform;
+  if (platform === 'win32') {
+    const pathMod = opts.pathModule ?? path;
+    const fsMod = opts.fsModule ?? fs;
+    try {
+      const entries = fsMod.readdirSync(pathMod.dirname(executable));
+      for (const entry of entries) {
+        const match = String(entry).match(/^(\d+)\.\d+\.\d+\.\d+\.manifest$/i);
+        if (match) return match[1]!;
+      }
+    } catch {
+      // fall through to `--version`
+    }
+  }
+  const execFn = opts.execFileSync ?? execFileSync;
   try {
-    const out = execFileSync(executable, ['--version'], { timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+    const out = execFn(executable, ['--version'], {
+      timeout: 10_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    }).toString();
     return out.match(/(\d+)\.\d+\.\d+/)?.[1] ?? '0';
   } catch {
     return '0';
@@ -82,9 +161,13 @@ export function chromiumMajorVersion(executable: string): string {
  * `Emulation.setUserAgentOverride` so the *agent's* CDP sessions get it too.
  */
 export function userAgentFor(major: string, platform = process.platform): string {
-  const os =
-    platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
-  return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  const osToken =
+    platform === 'darwin'
+      ? 'Macintosh; Intel Mac OS X 10_15_7'
+      : platform === 'win32'
+        ? 'Windows NT 10.0; Win64; x64'
+        : 'X11; Linux x86_64';
+  return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
 export interface ChromiumArgsInput {
@@ -102,6 +185,7 @@ export interface ChromiumArgsInput {
 export const BROWSER_RENDER_SCALE = 2;
 
 export function buildChromiumArgs(input: ChromiumArgsInput): string[] {
+  const platform = input.platform ?? process.platform;
   return [
     '--headless=new',
     // Loopback only, port chosen by the kernel and read back from stderr.
@@ -110,15 +194,14 @@ export function buildChromiumArgs(input: ChromiumArgsInput): string[] {
     `--user-data-dir=${input.profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
-    // No keyring in a container or a service; without it Chromium blocks on
-    // an unlock prompt nobody can see.
-    '--password-store=basic',
-    '--disable-dev-shm-usage',
+    // POSIX only: no keyring daemon in a container or service (Windows uses
+    // DPAPI without prompting), and Windows has no `/dev/shm`.
+    ...(platform === 'win32' ? [] : ['--password-store=basic', '--disable-dev-shm-usage']),
     // `navigator.webdriver` is true under `--remote-debugging-port` even with
     // no `--enable-automation`; Google's sign-in refused it until this and the
     // user agent below were both set (either alone was still refused).
     '--disable-blink-features=AutomationControlled',
-    `--user-agent=${userAgentFor(input.majorVersion, input.platform)}`,
+    `--user-agent=${userAgentFor(input.majorVersion, platform)}`,
     // Measured: headless screencast frames come at the view's CSS size
     // whatever `Emulation.setDeviceMetricsOverride`'s scale says (390×700 at
     // dsf 3), so a phone stretched a 1× image and the viewer looked blurry.
@@ -140,7 +223,22 @@ export interface LaunchedChromium {
   cdpUrl: string;
 }
 
-const DEVTOOLS_LINE = /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[A-Za-z0-9-]+)/;
+const DEVTOOLS_LINE = /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[A-Za-z0-9-]+)(?=\r?\n)/;
+
+/** Parse Chromium's `DevTools listening on ws://...` stderr line (handles LF and CRLF, waits for line end). */
+export function parseDevToolsListeningLine(text: string): { browserWsUrl: string; cdpUrl: string } | null {
+  const match = text.match(DEVTOOLS_LINE);
+  if (!match) return null;
+  return { browserWsUrl: match[1]!, cdpUrl: `http://127.0.0.1:${match[2]}` };
+}
+
+export interface LaunchChromiumOptions {
+  timeoutMs?: number;
+  cwd?: string;
+  platform?: NodeJS.Platform;
+  /** Injectable for unit tests; defaults to `node:child_process`'s `spawn`. */
+  spawnFn?: typeof spawn;
+}
 
 /**
  * Spawn Chromium and wait for its DevTools line. stderr is read only for that
@@ -150,15 +248,20 @@ const DEVTOOLS_LINE = /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/devtool
 export function launchChromium(
   executable: string,
   args: string[],
-  opts: { timeoutMs?: number; cwd?: string } = {},
+  opts: LaunchChromiumOptions = {},
 ): Promise<LaunchedChromium> {
   const cwd = opts.cwd ?? os.tmpdir();
-  const child = spawn(executable, args, {
+  const platform = opts.platform ?? process.platform;
+  const spawnImpl = opts.spawnFn ?? spawn;
+  const child = spawnImpl(executable, args, {
     cwd,
     env: buildChildEnv({ cwd }),
     stdio: ['ignore', 'ignore', 'pipe'],
-    // Its own process group, so stopping it takes its renderers with it.
-    detached: true,
+    // POSIX: its own process group, so stopping it takes its renderers with it.
+    // Windows: `killProcessTree` uses `taskkill /T /F /PID`, and `detached: true`
+    // opens a console window on Windows unless hidden/non-detached.
+    detached: platform !== 'win32',
+    windowsHide: true,
   });
   return new Promise((resolve, reject) => {
     let tail = '';
@@ -170,20 +273,20 @@ export function launchChromium(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      killGroup(child, 'SIGKILL');
+      killGroup(child, 'SIGKILL', undefined, platform);
       reject(err);
     };
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
       if (settled) return;
       tail = (tail + chunk).slice(-4000);
-      const match = tail.match(DEVTOOLS_LINE);
-      if (match && child.pid !== undefined) {
+      const parsed = parseDevToolsListeningLine(tail);
+      if (parsed && child.pid !== undefined) {
         settled = true;
         clearTimeout(timer);
         // Keep draining so a full pipe can never block the browser.
         child.stderr?.on('data', () => undefined);
-        resolve({ child, pid: child.pid, browserWsUrl: match[1]!, cdpUrl: `http://127.0.0.1:${match[2]}` });
+        resolve({ child, pid: child.pid, browserWsUrl: parsed.browserWsUrl, cdpUrl: parsed.cdpUrl });
       }
     });
     child.once('error', (err) => fail(err));
@@ -199,9 +302,11 @@ export function killGroup(
   child: ChildProcess,
   signal: NodeJS.Signals,
   logger?: ProcessTreeLogger,
+  platform: NodeJS.Platform = process.platform,
 ): void {
   killProcessTree(child.pid, {
     signal,
+    platform,
     fallbackKill: () => {
       child.kill(signal);
     },
@@ -210,20 +315,29 @@ export function killGroup(
 }
 
 /**
- * Whether the renderer sandbox works here. In a container without
+ * Whether the renderer sandbox works here. In a Linux container without
  * unprivileged user namespaces Chromium aborts with "No usable sandbox!"; the
  * spike reproduced it on the `all` image. Probed once with a throwaway
  * profile, so a failure costs one short-lived process.
+ *
+ * On Windows, Chromium's renderer sandbox uses restricted tokens / AppContainer
+ * rather than Linux user namespaces and does not hit the container
+ * `CLONE_NEWUSER` failure; skip the throwaway probe and keep the sandbox on.
  */
-export async function probeSandbox(executable: string, majorVersion: string): Promise<boolean> {
+export async function probeSandbox(
+  executable: string,
+  majorVersion: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  if (platform === 'win32') return true;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-browser-probe-'));
   try {
     const launched = await launchChromium(
       executable,
-      buildChromiumArgs({ profileDir: dir, sandbox: true, majorVersion }),
-      { timeoutMs: 15_000 },
+      buildChromiumArgs({ profileDir: dir, sandbox: true, majorVersion, platform }),
+      { timeoutMs: 15_000, platform },
     );
-    killGroup(launched.child, 'SIGKILL');
+    killGroup(launched.child, 'SIGKILL', undefined, platform);
     return true;
   } catch {
     return false;
