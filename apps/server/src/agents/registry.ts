@@ -484,6 +484,12 @@ export function wrapLoginShellCommand(
   command: string,
   platform: NodeJS.Platform = process.platform,
 ): string {
+  // Windows shells (pwsh/powershell/cmd, or even Git Bash where `;` is the host
+  // path delimiter rather than `:`) do not source `/etc/profile` or `/etc/zprofile`,
+  // and `runShellCommand` already injects `executableSearchDirs()` into `PATH`.
+  if (platform === 'win32') {
+    return command;
+  }
   const base = path.basename(shell);
   if (!['sh', 'bash', 'zsh', 'dash', 'ksh'].includes(base)) {
     return command;

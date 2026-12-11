@@ -6,6 +6,7 @@ import {
   tmuxSessionScopeSliceProblem,
 } from '../config/index.js';
 import { findSystemdRun } from '../backends/systemd-scope.js';
+import { resolveExecutable } from '../agents/registry.js';
 import type { PocketContext } from '../types.js';
 import {
   SETTINGS_FIELDS,
@@ -126,6 +127,12 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       // after Fastify's own construction, so this is the one field that needs
       // an explicit push alongside the generic mutate-and-persist above.
       if (field.key === 'logLevel') app.log.level = value as string;
+      if (field.key === 'shell' && resolveExecutable(value as string) === null) {
+        request.log.warn(
+          { shell: value },
+          `Configured shell (${String(value)}) was not found or is not executable.`,
+        );
+      }
     }
 
     if (patch.skipPermissionsEnabled !== undefined) {

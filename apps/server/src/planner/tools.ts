@@ -31,7 +31,8 @@ import type { WorktreeService } from '../git/worktree.js';
 import { WorktreeError } from '../git/worktree.js';
 import { treeRootOf } from '../git/worktree-paths.js';
 import { buildChildEnv } from '../sessions/env.js';
-import { executableSearchDirs, wrapLoginShellCommand, type AgentRegistry } from '../agents/registry.js';
+import { executableSearchDirs, resolveExecutable, type AgentRegistry } from '../agents/registry.js';
+import { buildShellCommandArgs } from '../agents/shell.js';
 import type { PlannerWorkspaceRegistry } from './workspaces.js';
 import type { PlannerMemoryService } from './memory.js';
 import type { McpRegistryService } from './mcp/registry-service.js';
@@ -6322,7 +6323,8 @@ function runShellCommand(
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(shell, ['-lc', wrapLoginShellCommand(shell, command)], {
+      const executable = resolveExecutable(shell) ?? shell;
+      child = spawn(executable, buildShellCommandArgs(shell, command), {
         cwd,
         env: buildChildEnv({
           cwd,
@@ -6330,6 +6332,7 @@ function runShellCommand(
         }),
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
+        windowsHide: true,
       });
     } catch (err) {
       resolve({

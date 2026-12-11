@@ -12,6 +12,8 @@ import {
 import { parseSettingsEncKey } from '../crypto/secret-box.js';
 import { isValidChromeExtensionId } from '../security-headers.js';
 import { parseCodeServerTarget, type CodeServerTarget } from '../code-server/target.js';
+import type { ExecutableLookupOptions } from '../agents/registry.js';
+import { resolveDefaultShell } from '../agents/shell.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Repo root, whether running from `src/` (tsx/strip-types) or `dist/`. */
@@ -704,6 +706,7 @@ function resolveDataDir(
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  shellLookupOpts?: ExecutableLookupOptions,
 ): Config {
   const parsed = RawEnv.safeParse(env);
   if (!parsed.success) {
@@ -832,7 +835,7 @@ export function loadConfig(
         : ['1', 'true', 'yes', 'on'].includes(e.POCKETAGENT_COOKIE_SECURE.trim().toLowerCase()),
     trustProxy: e.POCKETAGENT_TRUST_PROXY,
     globalSkipPermissionsDefault: e.POCKETAGENT_GLOBAL_SKIP_PERMISSIONS,
-    shell: e.POCKETAGENT_SHELL?.trim() || env.SHELL || (platform === 'darwin' ? '/bin/zsh' : '/bin/bash'),
+    shell: resolveDefaultShell(env, platform, shellLookupOpts),
     claudeBin: e.POCKETAGENT_CLAUDE_BIN.trim(),
     agyBin: e.POCKETAGENT_AGY_BIN.trim(),
     opencodeBin: e.POCKETAGENT_OPENCODE_BIN.trim(),

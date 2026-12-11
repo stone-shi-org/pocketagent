@@ -78,7 +78,7 @@ import {
 } from './db/index.js';
 import { WorkspaceRegistry, createWorkspaceStore } from './workspaces/index.js';
 import { applyRuntimeSettings } from './settings/index.js';
-import { createDefaultRegistry, setAgentInstallPrefixSource } from './agents/registry.js';
+import { createDefaultRegistry, resolveExecutable, setAgentInstallPrefixSource } from './agents/registry.js';
 import type { AgentAdapter } from './agents/types.js';
 import { CustomClaudeProviderStore } from './agents/custom-providers-store.js';
 import { createBackend, DirectPtyBackend } from './backends/index.js';
@@ -471,6 +471,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // may not want on disk. Lifecycle events are logged explicitly instead.
     logController: new LogController({ disableRequestLogging: true }),
   });
+
+  if (resolveExecutable(config.shell) === null) {
+    app.log.warn(
+      { shell: config.shell },
+      `Configured shell (${config.shell}) was not found or is not executable; ` +
+        `terminal shell sessions and planner shell commands will fail until shell is updated in Settings.`,
+    );
+  }
 
   const auth = new AuthService(db, config.authToken, () => config.sessionTtlMs, {
     maxLifetimeMs: () => config.sessionMaxLifetimeMs,

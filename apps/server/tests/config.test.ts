@@ -352,6 +352,42 @@ describe('config', () => {
       expect(loadConfig(base, 'darwin').shell).toBe('/bin/zsh');
       expect(loadConfig(base, 'linux').shell).toBe('/bin/bash');
     });
+
+    it('ignores $SHELL on win32 and defaults to pwsh.exe -> powershell.exe -> cmd.exe (PA-268)', () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-268-cfg-'));
+      try {
+        const sshEnv = (extra: Record<string, string | undefined> = {}) =>
+          env({
+            POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+            POCKETAGENT_SHELL: undefined,
+            SHELL: 'c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe',
+            ...extra,
+          });
+
+        // Neither pwsh.exe nor powershell.exe present -> falls back to cmd.exe, ignoring $SHELL.
+        expect(loadConfig(sshEnv({ PATH: tempDir }), 'win32').shell).toBe('cmd.exe');
+
+        // Only powershell.exe present -> selects powershell.exe, still ignoring $SHELL (even Git Bash $SHELL).
+        fs.writeFileSync(path.join(tempDir, 'powershell.exe'), '');
+        expect(
+          loadConfig(sshEnv({ PATH: tempDir, SHELL: '/usr/bin/bash' }), 'win32').shell,
+        ).toBe('powershell.exe');
+
+        // pwsh.exe present alongside powershell.exe -> prefers pwsh.exe.
+        fs.writeFileSync(path.join(tempDir, 'pwsh.exe'), '');
+        expect(loadConfig(sshEnv({ PATH: tempDir }), 'win32').shell).toBe('pwsh.exe');
+
+        // Explicit POCKETAGENT_SHELL still wins on win32.
+        expect(
+          loadConfig(
+            sshEnv({ PATH: tempDir, POCKETAGENT_SHELL: 'C:\\Windows\\System32\\cmd.exe' }),
+            'win32',
+          ).shell,
+        ).toBe('C:\\Windows\\System32\\cmd.exe');
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe('POCKETAGENT_SESSION_MAX_LIFETIME_HOURS (PA-223)', () => {
