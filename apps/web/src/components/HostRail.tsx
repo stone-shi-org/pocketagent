@@ -1,4 +1,5 @@
 import type { AgentStatusCounts } from '@pocketagent/protocol';
+import type { CiDockSummary } from '../agent/ci-dock.js';
 import { AgentLiveDockTile } from './AgentLiveDock.js';
 import { Icon } from './Icon.js';
 import {
@@ -54,7 +55,7 @@ export function HostRail({
    * PA-252: LIVE dock tile directly under the Hub tile when the floating mini
    * status panel is minimised/docked. Clicking restores the floating panel.
    */
-  liveDock?: { totals: AgentStatusCounts | null; unseenFailedBuilds?: number; onRestore: () => void } | null;
+  liveDock?: { totals: AgentStatusCounts | null; ciDock?: CiDockSummary | null; onRestore: () => void } | null;
   onSelectAll: () => void;
   onSelect: (hostId: string) => void;
   onAdd: () => void;
@@ -79,9 +80,7 @@ export function HostRail({
       {liveDock && (
         <AgentLiveDockTile
           totals={liveDock.totals}
-          {...(liveDock.unseenFailedBuilds !== undefined
-            ? { unseenFailedBuilds: liveDock.unseenFailedBuilds }
-            : {})}
+          {...(liveDock.ciDock ? { ciDock: liveDock.ciDock } : {})}
           onRestore={liveDock.onRestore}
         />
       )}

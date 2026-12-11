@@ -1,4 +1,5 @@
 import { Suspense, useCallback, useState } from 'react';
+import type { CiDockSummary } from '../agent/ci-dock.js';
 import type { AgentStatusCounts } from '@pocketagent/protocol';
 import { AddHostDialog } from '../components/AddHostDialog.js';
 import { AgentLivePill } from '../components/AgentLiveDock.js';
@@ -47,7 +48,7 @@ export function HubHomePage({
   onApiError: (error: unknown) => void;
   onLogout: () => void;
   /** PA-252: phone header LIVE pill opening the live-agents bottom sheet. */
-  liveStatus?: { totals: AgentStatusCounts | null; unseenFailedBuilds?: number; onOpen: () => void } | null;
+  liveStatus?: { totals: AgentStatusCounts | null; ciDock?: CiDockSummary | null; onOpen: () => void } | null;
 }): JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const [layoutMode, setLayoutMode] = useLayoutMode();
@@ -84,9 +85,7 @@ export function HubHomePage({
         {liveStatus && (
           <AgentLivePill
             totals={liveStatus.totals}
-            {...(liveStatus.unseenFailedBuilds !== undefined
-              ? { unseenFailedBuilds: liveStatus.unseenFailedBuilds }
-              : {})}
+            {...(liveStatus.ciDock ? { ciDock: liveStatus.ciDock } : {})}
             variant="phone"
             onClick={liveStatus.onOpen}
           />

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { EMPTY_CI_DOCK } from '../agent/ci-dock.js';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   aggregateHubAgentSummaries,
@@ -335,28 +336,28 @@ describe('PA-261: Hub Live Panel, LIVE dock badge, phone AgentStatusSheet, and A
         hub={{ active: true, onSelect: vi.fn() }}
         liveDock={{
           totals: emptyCounts,
-          unseenFailedBuilds: 2,
+          ciDock: { ...EMPTY_CI_DOCK, unseenFailed: 2 },
           onRestore: vi.fn(),
         }}
       />,
     );
-    expect(railWithFail).toContain('agent-live-ci-fail');
+    expect(railWithFail).toContain('agent-live-ci-chip--failed');
     expect(railWithFail).toContain('data-ci-unseen-failed="2"');
     expect(railWithFail).toContain('data-ci-state="failed"');
     expect(railWithFail).toContain('2 failed CI builds');
 
     const tileSeen = renderToStaticMarkup(
-      <AgentLiveDockTile totals={emptyCounts} unseenFailedBuilds={0} onRestore={vi.fn()} />,
+      <AgentLiveDockTile totals={emptyCounts} ciDock={{ ...EMPTY_CI_DOCK, unseenFailed: 0 }} onRestore={vi.fn()} />,
     );
-    expect(tileSeen).not.toContain('agent-live-ci-fail');
+    expect(tileSeen).not.toContain('agent-live-ci-chip--failed');
     expect(tileSeen).toContain('data-live-state="empty"');
 
     const phonePillWithFail = renderToStaticMarkup(
-      <AgentLivePill totals={emptyCounts} unseenFailedBuilds={1} variant="phone" onClick={vi.fn()} />,
+      <AgentLivePill totals={emptyCounts} ciDock={{ ...EMPTY_CI_DOCK, unseenFailed: 1 }} variant="phone" onClick={vi.fn()} />,
     );
     expect(phonePillWithFail).toContain('data-live-variant="phone"');
     expect(phonePillWithFail).toContain('data-ci-unseen-failed="1"');
-    expect(phonePillWithFail).toContain('agent-live-ci-fail');
+    expect(phonePillWithFail).toContain('agent-live-ci-chip--failed');
   });
 
   it('renders the Builds card on Hub Agents dashboard (#/hub/agents) with host chips, deep links, and unavailable/unreachable statuses (never "no builds")', () => {

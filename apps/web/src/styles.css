@@ -27517,20 +27517,52 @@ html.embed-mode .pinned-notes-body {
   pointer-events: none;
 }
 
-/* LIVE pill & dock tile failed-build badge */
-.agent-live-ci-fail {
+/* LIVE pill & dock tile CI marks: one chip per shape (failed, running,
+   queued, recently passed), a count only when more than one, so the dock
+   never shows more than four marks (agent/ci-dock.ts). */
+.agent-live-ci {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  flex: none;
+}
+
+.host-tile.agent-live-tile .agent-live-ci {
+  max-width: 40px;
+}
+
+.agent-live-ci-chip {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 1px 4px;
+  padding: 1px 3px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
-  color: var(--danger);
   font-size: 9.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
-  flex: none;
+}
+
+.agent-live-ci-chip--failed {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+
+.agent-live-ci-chip--running {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.agent-live-ci-chip--pending {
+  background: color-mix(in srgb, var(--text-dim) 10%, transparent);
+  color: var(--text-dim);
+}
+
+.agent-live-ci-chip--passed {
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  color: var(--ok);
 }
 
 /* Chat row trailing CI build marker (ProjectList & PocketAgentsSection) */

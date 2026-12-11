@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CiDockSummary } from '../agent/ci-dock.js';
 import {
   chatDotState,
   plannerChatDotLabel,
@@ -55,7 +56,7 @@ interface Props {
   /** Optional idle fade override for testing/SSR snapshots. */
   initialIdle?: boolean;
   /** PA-252: standalone desktop LIVE pill fallback while the left sidebar is collapsed. */
-  liveDock?: { totals: AgentStatusCounts | null; unseenFailedBuilds?: number; onRestore: () => void } | null;
+  liveDock?: { totals: AgentStatusCounts | null; ciDock?: CiDockSummary | null; onRestore: () => void } | null;
 }
 
 interface RunningEntry {
@@ -591,9 +592,7 @@ export function FloatingSidebarPanel({
             <div className="floating-sidebar-live-row">
               <AgentLivePill
                 totals={liveDock.totals}
-                {...(liveDock.unseenFailedBuilds !== undefined
-                  ? { unseenFailedBuilds: liveDock.unseenFailedBuilds }
-                  : {})}
+                {...(liveDock.ciDock ? { ciDock: liveDock.ciDock } : {})}
                 variant="sidebar"
                 onClick={liveDock.onRestore}
               />

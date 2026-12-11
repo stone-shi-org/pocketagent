@@ -1,4 +1,5 @@
 import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../hosts/tree-pref.js';
+import { useCiDockSummary } from '../agent/ci-dock.js';
 import {
   CALENDAR_VIRTUAL_PATH,
   chatDotState,
@@ -398,7 +399,9 @@ export function DesktopShell({
     enabled: hubMode,
     onApiError,
   });
-  const unseenFailedBuilds = hubMode ? hubCiBuilds.unseenFailedCount : ciBuilds.unseenFailedCount;
+  // Dock/pill CI marks: running, queued, unseen failures, and passes for
+  // CI_DOCK_PASSED_TTL_MS (agent/ci-dock.ts).
+  const ciDock = useCiDockSummary(hubMode ? hubCiBuilds.items : ciBuilds.items);
   const [statusPanelOpen, setStatusPanelOpenState] = useState<boolean>(loadAgentStatusPanelOpenPref);
   const setStatusPanelOpen = useCallback((open: boolean) => {
     setStatusPanelOpenState(open);
@@ -1419,7 +1422,7 @@ export function DesktopShell({
             !statusPanelOpen
               ? {
                   totals: agentSummary.totals,
-                  unseenFailedBuilds,
+                  ciDock,
                   onRestore: () => setStatusPanelOpen(true),
                 }
               : null
@@ -1600,7 +1603,7 @@ export function DesktopShell({
           <div className="sidebar-live-row">
             <AgentLivePill
               totals={agentSummary.totals}
-              unseenFailedBuilds={unseenFailedBuilds}
+              ciDock={ciDock}
               variant="sidebar"
               onClick={() => setStatusPanelOpen(true)}
             />
@@ -1875,7 +1878,7 @@ export function DesktopShell({
             !showRail && !statusPanelOpen
               ? {
                   totals: agentSummary.totals,
-                  unseenFailedBuilds,
+                  ciDock,
                   onRestore: () => setStatusPanelOpen(true),
                 }
               : null

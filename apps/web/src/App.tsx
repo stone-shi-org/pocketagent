@@ -1,4 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { useCiDockSummary } from './agent/ci-dock.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
 import { ApiError } from './api/client.js';
 import { useHashRoute, type Route } from './hooks/useHashRoute.js';
@@ -296,12 +297,11 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     }
   }, [hosts, phoneSummary.hubData, phoneSummary.standaloneData, nav, phoneHubMode, navigate]);
 
+  const phoneCiDock = useCiDockSummary(phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items);
   const phoneLiveStatus = phoneLiveEnabled
     ? {
         totals: phoneSummary.totals,
-        unseenFailedBuilds: phoneHubMode
-          ? phoneHubCiBuilds.unseenFailedCount
-          : phoneCiBuilds.unseenFailedCount,
+        ciDock: phoneCiDock,
         onOpen: () => setPhoneStatusSheetOpen(true),
       }
     : null;

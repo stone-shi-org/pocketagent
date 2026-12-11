@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { EMPTY_CI_DOCK } from '../agent/ci-dock.js';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
   AgentBuildWatch,
@@ -234,22 +235,22 @@ describe('PA-259: CiBuildMark & Live Panel Builds section', () => {
     };
 
     const pillNoFail = renderToStaticMarkup(
-      <AgentLivePill totals={emptyCounts} unseenFailedBuilds={0} variant="sidebar" onClick={vi.fn()} />,
+      <AgentLivePill totals={emptyCounts} ciDock={{ ...EMPTY_CI_DOCK, unseenFailed: 0 }} variant="sidebar" onClick={vi.fn()} />,
     );
     expect(pillNoFail).toContain('data-live-state="empty"');
-    expect(pillNoFail).not.toContain('agent-live-ci-fail');
+    expect(pillNoFail).not.toContain('agent-live-ci-chip--failed');
 
     const pillWithFail = renderToStaticMarkup(
-      <AgentLivePill totals={emptyCounts} unseenFailedBuilds={2} variant="sidebar" onClick={vi.fn()} />,
+      <AgentLivePill totals={emptyCounts} ciDock={{ ...EMPTY_CI_DOCK, unseenFailed: 2 }} variant="sidebar" onClick={vi.fn()} />,
     );
     expect(pillWithFail).toContain('data-live-state="active"');
     expect(pillWithFail).toContain('data-ci-unseen-failed="2"');
-    expect(pillWithFail).toContain('agent-live-ci-fail');
+    expect(pillWithFail).toContain('agent-live-ci-chip--failed');
     expect(pillWithFail).toContain('data-ci-state="failed"');
     expect(pillWithFail).toContain('2 failed CI builds');
 
     const dockWithFail = renderToStaticMarkup(
-      <AgentLiveDockTile totals={emptyCounts} unseenFailedBuilds={1} onRestore={vi.fn()} />,
+      <AgentLiveDockTile totals={emptyCounts} ciDock={{ ...EMPTY_CI_DOCK, unseenFailed: 1 }} onRestore={vi.fn()} />,
     );
     expect(dockWithFail).toContain('data-live-state="active"');
     expect(dockWithFail).toContain('data-ci-unseen-failed="1"');

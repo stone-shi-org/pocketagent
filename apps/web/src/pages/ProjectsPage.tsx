@@ -1,4 +1,5 @@
 import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../hosts/tree-pref.js';
+import type { CiDockSummary } from '../agent/ci-dock.js';
 import type { AgentStatusCounts } from '@pocketagent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentLivePill } from '../components/AgentLiveDock.js';
@@ -79,7 +80,7 @@ interface Props {
   /** PA-251: the Hub's live Agents dashboard (`#/hub/agents`), offered under Hub in `HostSheet`. */
   onOpenHubAgents?: () => void;
   /** PA-252: phone header LIVE pill opening the live-agents bottom sheet. */
-  liveStatus?: { totals: AgentStatusCounts | null; unseenFailedBuilds?: number; onOpen: () => void } | null;
+  liveStatus?: { totals: AgentStatusCounts | null; ciDock?: CiDockSummary | null; onOpen: () => void } | null;
 }
 
 /**
@@ -226,9 +227,7 @@ export function ProjectsPage({
         {liveStatus && (
           <AgentLivePill
             totals={liveStatus.totals}
-            {...(liveStatus.unseenFailedBuilds !== undefined
-              ? { unseenFailedBuilds: liveStatus.unseenFailedBuilds }
-              : {})}
+            {...(liveStatus.ciDock ? { ciDock: liveStatus.ciDock } : {})}
             variant="phone"
             onClick={liveStatus.onOpen}
           />
