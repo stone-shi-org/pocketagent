@@ -19,6 +19,7 @@ import {
 import {
   LEGACY_CLAUDE_PROVIDERS_MIGRATED_KEY,
   readSetting,
+  writeAgentDefaults,
   writeSetting,
   type Db,
 } from '../db/index.js';
@@ -262,6 +263,12 @@ export class CustomClaudeProviderStore {
         row.id,
       );
     this.registerRow(row);
+    // When the operator explicitly saves `defaultModel` on a custom Claude
+    // provider, align `agent_defaults.model` so the Composer immediately
+    // picks the configured default instead of a previously cached model.
+    if (req.defaultModel !== undefined) {
+      writeAgentDefaults(this.db, row.id, { model: row.default_model });
+    }
     this.logger.info(
       {
         provider: row.id,

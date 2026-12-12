@@ -87,6 +87,7 @@ export function createClaudeProviderAdapter(opts: ClaudeProviderOptions): AgentA
     // provider explicitly opted out of it.
     requiresAttendedUse: opts.requiresAttendedUse ?? true,
     staticModels: opts.staticModels,
+    ...(model ? { defaultModel: model } : {}),
     providerDisclosure:
       `This session runs Claude Code against ${opts.providerLabel}, not Anthropic. ` +
       `Prompts and file contents from this directory are sent to that provider, and ` +

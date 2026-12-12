@@ -67,6 +67,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     return {
       agents: agents.list().map((agent) => {
         const cached = readAgentDefaults(db, agent.id);
+        const adapter = agents.get(agent.id);
         let cachedModels: ModelInfo[] = [];
         if (cached?.models_json) {
           try {
@@ -75,9 +76,19 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
             // A malformed cache row must never break the agent list.
           }
         }
+        // For adapters with a declared static catalog (custom Claude providers),
+        // drop a stale cached model that is no longer in the catalog and fall
+        // back to the adapter's configured `defaultModel` rather than `null`
+        // (which made the Composer pick `staticModels[0]`).
+        const rawCachedModel = cached?.model ?? null;
+        const validCachedModel =
+          rawCachedModel &&
+          (agent.staticModels.length === 0 || agent.staticModels.some((m) => m.value === rawCachedModel))
+            ? rawCachedModel
+            : null;
         return {
           ...agent,
-          defaultModel: cached?.model ?? null,
+          defaultModel: validCachedModel ?? adapter?.defaultModel ?? null,
           defaultEffort: cached?.effort ?? null,
           // An adapter-declared catalog replaces the observed cache rather than
           // being merged into it. A Claude Code variant pointed at a third-party

@@ -85,6 +85,14 @@ export interface AgentAdapter {
   staticModels?: ModelInfo[];
 
   /**
+   * Default model declared by the adapter itself (e.g. a custom Claude
+   * provider's configured `defaultModel`). Used by `GET /api/agents` when
+   * `agent_defaults` has no cached model yet (or its cached model is no longer
+   * in `staticModels`), so the UI does not fall back to `staticModels[0]`.
+   */
+  defaultModel?: string;
+
+  /**
    * A standing disclosure shown for every session this adapter starts.
    *
    * Absent for anything whose behaviour is fully described by its name. Set it

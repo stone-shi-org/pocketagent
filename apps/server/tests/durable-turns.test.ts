@@ -511,7 +511,7 @@ describe('PA-199: Durable turns & restart recovery', () => {
       const resumedCall = sdkCallRecords[1]!;
       expect(resumedCall.options.resume).toBe(oldConvId);
       expect(resumedCall.options.forkSession).not.toBe(true);
-      expect(resumedCall.setModels).toContain('claude-sonnet-4-6');
+      expect(resumedCall.options.model).toBe('claude-sonnet-4-6');
       expect(resumedCall.flagSettings).toContainEqual(expect.objectContaining({ effortLevel: 'high' }));
       expect(resumedCall.options.permissionMode).toBe('bypassPermissions');
       expect(resumedCall.options.mcpServers).toBeDefined();

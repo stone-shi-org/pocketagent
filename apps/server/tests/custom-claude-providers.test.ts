@@ -888,4 +888,88 @@ describe('PA-154: Custom Claude linked to Anthropic-enabled Providers & Models e
     expect(rejectedRes.statusCode).toBe(400);
     expect(rejectedRes.json().error.message).toMatch(/Anthropic endpoint/i);
   });
+
+  it('surfaces configured defaultModel on GET /api/agents and honors explicit defaultModel edits', async () => {
+    const omniRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/planner/providers',
+      headers: authHeaders(ctx.cookie),
+      payload: {
+        label: 'Omniroute',
+        kind: 'openai-compatible',
+        baseUrl: 'https://omniroute.example.test/v1',
+        apiKey: 'sk-omni',
+        endpoints: ['openai', 'anthropic'],
+      },
+    });
+    expect(omniRes.statusCode).toBe(201);
+    const omni = omniRes.json();
+
+    // Put a different model first in the catalog to verify GET /api/agents does
+    // not fall back to models[0] when no session has run yet.
+    for (const [modelId, label] of [
+      ['agent-local-medium', 'Local Medium'],
+      ['agent-light', 'Light'],
+      ['agent-medium', 'Medium'],
+    ] as const) {
+      const mRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/planner/models',
+        headers: authHeaders(ctx.cookie),
+        payload: { providerId: omni.id, modelId, label },
+      });
+      expect(mRes.statusCode).toBe(201);
+    }
+
+    const createRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/custom-claude-providers',
+      headers: authHeaders(ctx.cookie),
+      payload: {
+        name: 'claude-code-omni',
+        providerId: omni.id,
+        defaultModel: 'agent-medium',
+        smallModel: 'agent-light',
+      },
+    });
+    expect(createRes.statusCode, createRes.body).toBe(201);
+    const created = createRes.json();
+
+    const listAgents = async () => {
+      const res = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/agents',
+        headers: authHeaders(ctx.cookie),
+      });
+      expect(res.statusCode).toBe(200);
+      return (res.json().agents as Array<{ id: string; defaultModel: string | null }>).find(
+        (a) => a.id === created.id,
+      );
+    };
+
+    // Fresh custom Claude provider reports its configured defaultModel, not null.
+    expect((await listAgents())?.defaultModel).toBe('agent-medium');
+
+    // A stale cached model not in staticModels falls back to configured defaultModel.
+    ctx.context.db
+      .prepare('INSERT OR REPLACE INTO agent_defaults (agent_id, model, updated_at) VALUES (?, ?, ?)')
+      .run(created.id, 'removed-model', Date.now());
+    expect((await listAgents())?.defaultModel).toBe('agent-medium');
+
+    // A valid cached model (e.g. from a prior session) is remembered, until the
+    // user explicitly saves a new defaultModel in Custom Claude settings.
+    ctx.context.db
+      .prepare('INSERT OR REPLACE INTO agent_defaults (agent_id, model, updated_at) VALUES (?, ?, ?)')
+      .run(created.id, 'agent-local-medium', Date.now());
+    expect((await listAgents())?.defaultModel).toBe('agent-local-medium');
+
+    const patchRes = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/custom-claude-providers/${encodeURIComponent(created.id)}`,
+      headers: authHeaders(ctx.cookie),
+      payload: { defaultModel: 'agent-light' },
+    });
+    expect(patchRes.statusCode, patchRes.body).toBe(200);
+    expect((await listAgents())?.defaultModel).toBe('agent-light');
+  });
 });

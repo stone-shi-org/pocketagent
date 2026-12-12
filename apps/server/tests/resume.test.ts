@@ -383,6 +383,21 @@ describe('model switching', () => {
     await session.terminate();
   });
 
+  it('passes initial spec.model via SDK Options.model instead of calling setModel at startup', async () => {
+    const session = makeSession({ model: 'agent-local-medium' });
+    const events: unknown[] = [];
+    session.on('event', (_seq, event) => events.push(event));
+    await session.start();
+
+    expect(captured[0]?.options.model).toBe('agent-local-medium');
+    expect(setModelCalls).toEqual([]);
+    expect(events.find((e: any) => e.kind === 'model_changed')).toEqual({
+      kind: 'model_changed',
+      model: 'agent-local-medium',
+    });
+    await session.terminate();
+  });
+
   it('calls setModel on the live query and confirms with model_changed', async () => {
     const session = makeSession();
     const events: unknown[] = [];

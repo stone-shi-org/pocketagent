@@ -1785,7 +1785,12 @@ export class SessionManager {
       const cachedDefaults = input.resumeAgentSessionId
         ? null
         : readAgentDefaults(this.opts.db, input.agent);
-      const model = input.model ?? cachedDefaults?.model ?? undefined;
+      const cachedModel =
+        cachedDefaults?.model &&
+        (!adapter.staticModels?.length || adapter.staticModels.some((m) => m.value === cachedDefaults.model))
+          ? cachedDefaults.model
+          : null;
+      const model = input.model ?? cachedModel ?? undefined;
       const effort = input.effort !== undefined ? input.effort : (cachedDefaults?.effort ?? undefined);
 
       if (adapter.structuredKind === 'agy-cli') {

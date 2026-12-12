@@ -183,15 +183,13 @@ export interface StructuredSessionSpec {
    */
   skipPermissions?: boolean;
   /**
-   * Model to switch to right after spawn, before any prompt is queued —
-   * either an explicit per-session choice or the per-agent cached default
-   * (see `AgentInfo.defaultModel`, `db/index.ts`'s `agent_defaults` table).
-   * Undefined means "the agent's own default", same as before this existed.
-   * Applied via `setModel` in `start()` rather than a spawn-time `Options`
-   * field: the SDK's `Options` has no such field, only the live `Query`
-   * handle's `setModel` does, and calling it before the first prompt is
-   * queued makes "effective on the next prompt" mean "effective immediately"
-   * for a brand-new session.
+   * Model to start this session with — either an explicit per-session choice
+   * or the per-agent cached default (see `AgentInfo.defaultModel`,
+   * `db/index.ts`'s `agent_defaults` table). Undefined means "the agent's own
+   * default". Passed via `Options.model` (`--model`) at spawn rather than a
+   * post-spawn `queryHandle.setModel()` call: `setModel()` triggers Claude
+   * Code CLI's live 1-token validation probe with a hardcoded 15s timeout,
+   * which fails on slow/cold-loading local models behind third-party gateways.
    */
   model?: string;
   /**
@@ -563,6 +561,7 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       ...(this.spec.resumeAgentSessionId && this.spec.forkSession === true
         ? { forkSession: true }
         : {}),
+      ...(this.spec.model ? { model: this.spec.model } : {}),
       ...(this.spec.maxBudgetUsd !== undefined ? { maxBudgetUsd: this.spec.maxBudgetUsd } : {}),
       ...(this.spec.executablePath ? { pathToClaudeCodeExecutable: this.spec.executablePath } : {}),
       ...(this.spec.additionalDirectories && this.spec.additionalDirectories.length > 0
@@ -599,13 +598,12 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     this.setStatus('running');
     this.emitEvent({ kind: 'modes_available', modes: this.availableModes() });
     this.emitEvent({ kind: 'mode_changed', mode: initialPermissionMode });
+    if (this.spec.model) {
+      this.emitEvent({ kind: 'model_changed', model: this.spec.model });
+    }
     void this.pump();
     void this.fetchInitialCommands();
     void this.fetchInitialModels();
-    // Applied before any prompt is queued (see `StructuredSessionSpec.model`'s
-    // doc comment), so "effective on the next prompt" lands on the very first
-    // one instead of requiring a switch after the fact.
-    if (this.spec.model) void this.setModel(this.spec.model);
     if (this.spec.effort !== undefined) void this.setEffort(this.spec.effort);
   }
 
