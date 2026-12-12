@@ -11,6 +11,7 @@ import {
   defaultWindowsDataDir,
   findDisallowedDataDirAces,
   hardenWindowsDataDirAcl,
+  isAllowedDataDirOwnerSid,
   isAllowedDataDirSid,
   normalizeSddlSid,
   parseProbeStdout,
@@ -214,6 +215,47 @@ describe('Windows data-dir defaults & SID-based ACL protection (PA-271)', () => 
       expect(isAllowedDataDirSid('LA', BUILTIN_ADMIN_SID)).toBe(true);
     });
 
+    it('restricts directory owner (O:) to current user SID, SYSTEM, Administrators (and LA only for -500)', () => {
+      expect(isAllowedDataDirOwnerSid(USER_SID, USER_SID)).toBe(true);
+      expect(isAllowedDataDirOwnerSid('SY', USER_SID)).toBe(true);
+      expect(isAllowedDataDirOwnerSid(SID_SYSTEM, USER_SID)).toBe(true);
+      expect(isAllowedDataDirOwnerSid('BA', USER_SID)).toBe(true);
+      expect(isAllowedDataDirOwnerSid(SID_ADMINISTRATORS, USER_SID)).toBe(true);
+      expect(isAllowedDataDirOwnerSid('LA', BUILTIN_ADMIN_SID)).toBe(true);
+
+      // Disallowed owners: another user, Users (BU), Authenticated Users, Everyone, CREATOR OWNER, LA for non-500
+      expect(isAllowedDataDirOwnerSid(OTHER_USER_SID, USER_SID)).toBe(false);
+      expect(isAllowedDataDirOwnerSid('BU', USER_SID)).toBe(false);
+      expect(isAllowedDataDirOwnerSid('S-1-5-32-545', USER_SID)).toBe(false);
+      expect(isAllowedDataDirOwnerSid('AU', USER_SID)).toBe(false);
+      expect(isAllowedDataDirOwnerSid('WD', USER_SID)).toBe(false);
+      expect(isAllowedDataDirOwnerSid('CO', USER_SID)).toBe(false);
+      expect(isAllowedDataDirOwnerSid(SID_CREATOR_OWNER, USER_SID)).toBe(false);
+      expect(isAllowedDataDirOwnerSid('LA', USER_SID)).toBe(false);
+    });
+
+    it('parses O: owner alongside D: DACL and rejects malformed O:', () => {
+      const parsedUser = parseSddlDacl(CLEAN_USER_SYSTEM_ADMINS_SDDL);
+      expect(parsedUser?.ownerRaw).toBe(USER_SID);
+      expect(parsedUser?.ownerSid).toBe(USER_SID);
+
+      const parsedBa = parseSddlDacl(GERMAN_C_ROOT_SDDL);
+      expect(parsedBa?.ownerRaw).toBe('BA');
+      expect(parsedBa?.ownerSid).toBe(SID_ADMINISTRATORS);
+
+      const parsedMissingOwner = parseSddlDacl(
+        `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${USER_SID})`,
+      );
+      expect(parsedMissingOwner).not.toBeNull();
+      expect(parsedMissingOwner!.ownerRaw).toBeNull();
+      expect(parsedMissingOwner!.ownerSid).toBeNull();
+
+      // Empty or malformed O: returns null (fail closed as probe_failed)
+      expect(parseSddlDacl(`O:D:PAI(A;OICI;FA;;;SY)`)).toBeNull();
+      expect(parseSddlDacl(`O:NOT_A_SIDD:PAI(A;OICI;FA;;;SY)`)).toBeNull();
+      expect(parseSddlDacl(`junkO:SYD:PAI(A;OICI;FA;;;SY)`)).toBeNull();
+    });
+
     it('parses German/English C:\\pa-data SDDL and flags Benutzer (BU), Authentifizierte Benutzer (AU), Jeder (WD)', () => {
       const parsed = parseSddlDacl(GERMAN_C_ROOT_SDDL);
       expect(parsed).not.toBeNull();
@@ -367,6 +409,94 @@ describe('Windows data-dir defaults & SID-based ACL protection (PA-271)', () => 
       }
     });
 
+    it('REFUSES an allowlisted DACL when owned by another local user or Users (BU / S-1-5-32-545)', () => {
+      const cleanDacl = `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${USER_SID})`;
+
+      // 1. Pre-created by another local user (attacker retains WRITE_DAC via ownership)
+      try {
+        assertWindowsDataDirAclSecure('C:\\pa-data', {
+          platform: 'win32',
+          probeAcl: () => ({ currentUserSid: USER_SID, sddl: `O:${OTHER_USER_SID}${cleanDacl}` }),
+        });
+        expect.unreachable('expected refusal for foreign user owner');
+      } catch (err) {
+        expect(err).toBeInstanceOf(WindowsDataDirAclError);
+        const aclErr = err as WindowsDataDirAclError;
+        expect(aclErr.reason).toBe('untrusted_owner');
+        expect(aclErr.message).toContain(OTHER_USER_SID);
+        expect(aclErr.message).toContain(`icacls "C:\\pa-data" /setowner "*${USER_SID}"`);
+        expect(aclErr.message).toContain(ALLOW_INSECURE_DATA_DIR_ACL_ENV);
+      }
+
+      // 2. Owned by BUILTIN\Users (alias BU and explicit numeric SID)
+      for (const ownerToken of ['BU', 'S-1-5-32-545']) {
+        try {
+          assertWindowsDataDirAclSecure('C:\\pa-data', {
+            platform: 'win32',
+            probeAcl: () => ({ currentUserSid: USER_SID, sddl: `O:${ownerToken}${cleanDacl}` }),
+          });
+          expect.unreachable(`expected refusal for owner ${ownerToken}`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(WindowsDataDirAclError);
+          const aclErr = err as WindowsDataDirAclError;
+          expect(aclErr.reason).toBe('untrusted_owner');
+          expect(aclErr.message).toContain('S-1-5-32-545');
+          if (ownerToken === 'BU') {
+            expect(aclErr.message).toContain('BU');
+          }
+          expect(aclErr.message).toContain(`/setowner "*${USER_SID}"`);
+        }
+      }
+
+      // 3. Owned by CREATOR OWNER (CO) or LA for a non-500 user is also refused
+      for (const ownerToken of ['CO', 'LA']) {
+        expect(() =>
+          assertWindowsDataDirAclSecure('C:\\pa-data', {
+            platform: 'win32',
+            probeAcl: () => ({ currentUserSid: USER_SID, sddl: `O:${ownerToken}${cleanDacl}` }),
+          }),
+        ).toThrow(WindowsDataDirAclError);
+      }
+    });
+
+    it('PASSES for trusted owners (current user SID, BA, SY, and LA for -500 built-in Admin)', () => {
+      const cleanDacl = `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${USER_SID})`;
+      for (const ownerToken of [USER_SID, 'BA', SID_ADMINISTRATORS, 'SY', SID_SYSTEM]) {
+        expect(() =>
+          assertWindowsDataDirAclSecure('C:\\pa-data', {
+            platform: 'win32',
+            probeAcl: () => ({ currentUserSid: USER_SID, sddl: `O:${ownerToken}${cleanDacl}` }),
+          }),
+        ).not.toThrow();
+      }
+
+      const adminDacl = `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)`;
+      expect(() =>
+        assertWindowsDataDirAclSecure('C:\\pa-data', {
+          platform: 'win32',
+          probeAcl: () => ({ currentUserSid: BUILTIN_ADMIN_SID, sddl: `O:LA${adminDacl}` }),
+        }),
+      ).not.toThrow();
+    });
+
+    it('fails closed as probe_failed when O: owner is missing or unparseable', () => {
+      const cleanDacl = `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${USER_SID})`;
+
+      for (const sddl of [cleanDacl, `O:BAD_OWNER${cleanDacl}`, `O:${cleanDacl}`]) {
+        try {
+          assertWindowsDataDirAclSecure('C:\\pa-data', {
+            platform: 'win32',
+            probeAcl: () => ({ currentUserSid: USER_SID, sddl }),
+          });
+          expect.unreachable('expected probe_failed for missing/unparseable O:');
+        } catch (err) {
+          expect(err).toBeInstanceOf(WindowsDataDirAclError);
+          expect((err as WindowsDataDirAclError).reason).toBe('probe_failed');
+          expect((err as Error).message).toContain(ALLOW_INSECURE_DATA_DIR_ACL_ENV);
+        }
+      }
+    });
+
     it('REFUSES NULL DACL and empty DACL', () => {
       expect(() =>
         assertWindowsDataDirAclSecure('C:\\pa-data', {
@@ -508,7 +638,7 @@ describe('Windows data-dir defaults & SID-based ACL protection (PA-271)', () => 
       ]);
     });
 
-    it('probes without mutating an already-existing data dir, refusing localized German broad ACLs', () => {
+    it('probes without mutating an already-existing data dir, refusing localized German broad ACLs and foreign owners', () => {
       const mkdirSync = vi.fn();
       const run = vi.fn<ExecFileSyncFn>(() => probeStdout(GERMAN_C_ROOT_SDDL));
 
@@ -524,6 +654,28 @@ describe('Windows data-dir defaults & SID-based ACL protection (PA-271)', () => 
 
       expect(mkdirSync).not.toHaveBeenCalled();
       expect(run).toHaveBeenCalledTimes(1);
+
+      // Attacker pre-created directory with a clean DACL while remaining owner -> refused without mutating
+      const foreignOwnerRun = vi.fn<ExecFileSyncFn>(() =>
+        probeStdout(
+          `O:${OTHER_USER_SID}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${USER_SID})`,
+        ),
+      );
+      try {
+        prepareWindowsDataDir('C:\\pa-data', {
+          platform: 'win32',
+          env: { PATH: '' },
+          existsSync: () => true,
+          mkdirSync,
+          execFileSync: foreignOwnerRun,
+        });
+        expect.unreachable('expected untrusted_owner refusal');
+      } catch (err) {
+        expect(err).toBeInstanceOf(WindowsDataDirAclError);
+        expect((err as WindowsDataDirAclError).reason).toBe('untrusted_owner');
+      }
+      expect(mkdirSync).not.toHaveBeenCalled();
+      expect(foreignOwnerRun).toHaveBeenCalledTimes(1);
     });
 
     it('hardenWindowsDataDirAcl fails closed when icacls errors unless allowInsecure is set', () => {
@@ -597,7 +749,7 @@ describe('Windows data-dir defaults & SID-based ACL protection (PA-271)', () => 
       );
       expect(ok.dataDir).toBe('C:\\pa-data');
 
-      // Explicit opt-out env var bypasses refusal
+      // Explicit opt-out env var bypasses refusal (for broad DACL, foreign owner, and missing O:)
       const bypassed = loadConfig(
         baseEnv({
           POCKETAGENT_DATA_DIR: 'C:\\pa-data',
@@ -612,6 +764,35 @@ describe('Windows data-dir defaults & SID-based ACL protection (PA-271)', () => 
       );
       expect(bypassed.dataDir).toBe('C:\\pa-data');
       expect(bypassed.allowInsecureDataDirAcl).toBe(true);
+
+      // Foreign-owned existing dir with clean DACL is refused by loadConfig unless opted out
+      const foreignOwnedSddl =
+        `O:${OTHER_USER_SID}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${USER_SID})`;
+      expect(() =>
+        loadConfig(
+          baseEnv({ POCKETAGENT_DATA_DIR: 'C:\\pa-data' }),
+          'win32',
+          undefined,
+          {
+            existsSync: () => true,
+            execFileSync: () => probeStdout(foreignOwnedSddl),
+          },
+        ),
+      ).toThrow(ConfigError);
+
+      const bypassedOwner = loadConfig(
+        baseEnv({
+          POCKETAGENT_DATA_DIR: 'C:\\pa-data',
+          [ALLOW_INSECURE_DATA_DIR_ACL_ENV]: 'true',
+        }),
+        'win32',
+        undefined,
+        {
+          existsSync: () => true,
+          execFileSync: () => probeStdout(foreignOwnedSddl),
+        },
+      );
+      expect(bypassedOwner.dataDir).toBe('C:\\pa-data');
     });
   });
 });

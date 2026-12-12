@@ -18,13 +18,21 @@
  *   via argv-only PowerShell (`pwsh.exe` -> `powershell.exe` -> pinned
  *   `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`), passing the
  *   directory path exclusively via an environment variable (never string interpolation).
- * - We evaluate the DACL using a strict **allowlist** by SID: only the current
- *   user's SID, `SYSTEM` (`S-1-5-18` / `SY`), `Administrators` (`S-1-5-32-544` / `BA`),
- *   and `CREATOR OWNER` (`S-1-3-0` / `CO`) may hold allow entries. Any other allow
- *   ACE (Users `S-1-5-32-545`/`BU`, Authenticated Users `S-1-5-11`/`AU`, Everyone
- *   `S-1-1-0`/`WD`, Guests `S-1-5-32-546`/`BG`, Anonymous `S-1-5-7`/`AN`, another
- *   user's SID, etc.), a NULL/empty DACL, or any probe/parse failure fails closed
- *   unless `POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL=true` is explicitly set.
+ * - We evaluate BOTH the directory owner (`O:`) and the DACL (`D:`) using a strict
+ *   **allowlist** by SID:
+ *   - Owner (`O:`): only the current user's SID, `SYSTEM` (`S-1-5-18` / `SY`), or
+ *     `Administrators` (`S-1-5-32-544` / `BA`) (plus `LA` only when the current
+ *     user is the `-500` built-in local Administrator). A directory's owner can
+ *     always rewrite its DACL (`WRITE_DAC`), so a pre-created directory owned by
+ *     another local account must be refused even if its current DACL looks clean.
+ *   - DACL (`D:`): only the current user's SID, `SYSTEM` (`S-1-5-18` / `SY`),
+ *     `Administrators` (`S-1-5-32-544` / `BA`), and `CREATOR OWNER` (`S-1-3-0` / `CO`)
+ *     may hold allow entries.
+ *   Any other owner or allow ACE (Users `S-1-5-32-545`/`BU`, Authenticated Users
+ *   `S-1-5-11`/`AU`, Everyone `S-1-1-0`/`WD`, Guests `S-1-5-32-546`/`BG`, Anonymous
+ *   `S-1-5-7`/`AN`, another user's SID, etc.), a missing/unparseable `O:`, a
+ *   NULL/empty DACL, or any probe/parse failure fails closed unless
+ *   `POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL=true` is explicitly set.
  * - First-boot hardening uses `icacls` argv-only with SIDs (`*<userSid>` and
  *   `*S-1-5-18`) rather than localized account names.
  *
@@ -50,6 +58,7 @@ export const SID_ADMINISTRATORS = 'S-1-5-32-544';
 export const SID_CREATOR_OWNER = 'S-1-3-0';
 
 const ALWAYS_ALLOWED_SIDS = new Set<string>([SID_SYSTEM, SID_ADMINISTRATORS, SID_CREATOR_OWNER]);
+const ALWAYS_ALLOWED_OWNER_SIDS = new Set<string>([SID_SYSTEM, SID_ADMINISTRATORS]);
 
 /**
  * Static PowerShell commands (argv-only `-Command`, never interpolated with user
@@ -155,6 +164,10 @@ export interface ParsedSddlAce {
 }
 
 export interface ParsedSddlDacl {
+  /** Raw `O:` owner token from SDDL (e.g. `BA`, `SY`, `S-1-5-21-...`), or `null` if `O:` is absent. */
+  ownerRaw: string | null;
+  /** Canonical normalized `O:` owner SID (e.g. `S-1-5-32-544`, `S-1-5-18`, `S-1-5-21-...`), or `null` if `O:` is absent. */
+  ownerSid: string | null;
   /** True when the SDDL has no `D:` section or `D:NO_ACCESS_CONTROL` (Everyone Full Control). */
   nullDacl: boolean;
   flags: string;
@@ -188,12 +201,12 @@ export interface WindowsDataDirAclOptions {
 
 export class WindowsDataDirAclError extends Error {
   override readonly name = 'WindowsDataDirAclError';
-  readonly reason: 'broad_acl' | 'probe_failed' | 'harden_failed';
+  readonly reason: 'broad_acl' | 'untrusted_owner' | 'probe_failed' | 'harden_failed';
   readonly offendingAces: ParsedSddlAce[];
 
   constructor(
     message: string,
-    reason: 'broad_acl' | 'probe_failed' | 'harden_failed',
+    reason: 'broad_acl' | 'untrusted_owner' | 'probe_failed' | 'harden_failed',
     offendingAces: ParsedSddlAce[] = [],
   ) {
     super(message);
@@ -350,6 +363,35 @@ export function isAllowedDataDirSid(rawOrNormalizedSid: string, currentUserSid: 
   return false;
 }
 
+/**
+ * Strict SID allowlist for PocketAgent's Windows data-root owner (`O:`):
+ * only the current user's SID, `SYSTEM` (`S-1-5-18` / `SY`), or
+ * `Administrators` (`S-1-5-32-544` / `BA`) may own the directory (plus `LA`
+ * only when the current user is the `-500` built-in local Administrator).
+ *
+ * A directory's owner implicitly holds `WRITE_DAC` and can rewrite its ACL at
+ * any time, so a foreign owner must be refused even when the current DACL only
+ * lists allowlisted SIDs. Note that unlike the DACL, `CREATOR OWNER` (`S-1-3-0`)
+ * is not an allowlisted owner.
+ */
+export function isAllowedDataDirOwnerSid(
+  rawOrNormalizedSid: string,
+  currentUserSid: string,
+): boolean {
+  const canonical = normalizeSddlSid(rawOrNormalizedSid);
+  if (ALWAYS_ALLOWED_OWNER_SIDS.has(canonical)) return true;
+
+  const normalizedUser = currentUserSid.trim().toUpperCase();
+  if (!isValidWindowsSid(normalizedUser)) return false;
+  if (canonical === normalizedUser) return true;
+  if (canonical === 'LA' && BUILTIN_LOCAL_ADMIN_SID_RE.test(normalizedUser)) return true;
+
+  return false;
+}
+
+function isValidSddlTrustee(rawSid: string): boolean {
+  return Boolean(rawSid) && (/^[A-Z]{2}$/i.test(rawSid) || isValidWindowsSid(rawSid));
+}
 function splitAceFields(body: string): string[] {
   const fields: string[] = [];
   let depth = 0;
@@ -371,12 +413,12 @@ function splitAceFields(body: string): string[] {
 }
 
 /**
- * Parses the Discretionary ACL (`D:`) section of a Windows SDDL string into
- * structured ACEs. Returns `null` on malformed or unrecognizable input so
- * callers always fail closed.
+ * Parses the Owner (`O:`) and Discretionary ACL (`D:`) sections of a Windows
+ * SDDL string. Returns `null` on malformed or unrecognizable input (including a
+ * present-but-unparseable `O:` owner) so callers always fail closed.
  *
- * Only `D:` is inspected for access control (`O:`, `G:`, and `S:` audit/mandatory
- * label sections are validated structurally and ignored for allow decisions).
+ * `G:` and `S:` (audit/mandatory label) sections are validated structurally and
+ * ignored for access-control decisions.
  */
 export function parseSddlDacl(sddl: string): ParsedSddlDacl | null {
   const trimmed = sddl.trim();
@@ -401,37 +443,51 @@ export function parseSddlDacl(sddl: string): ParsedSddlDacl | null {
       sections.push({ tag, start: i - 1, bodyStart: i + 1 });
     }
   }
-  if (depth !== 0 || sections.length === 0) return null;
+  if (depth !== 0 || sections.length === 0 || sections[0]!.start !== 0) return null;
 
-  // Ensure no duplicate section tags and locate `D:`.
+  // Ensure no duplicate section tags and locate `O:` and `D:`.
   const seen = new Set<string>();
+  let ownerBody: string | null = null;
   let daclBody: string | null = null;
   for (let idx = 0; idx < sections.length; idx++) {
     const sec = sections[idx]!;
     if (seen.has(sec.tag)) return null;
     seen.add(sec.tag);
-    if (sec.tag === 'D') {
-      const end = idx + 1 < sections.length ? sections[idx + 1]!.start : trimmed.length;
+    const end = idx + 1 < sections.length ? sections[idx + 1]!.start : trimmed.length;
+    if (sec.tag === 'O') {
+      ownerBody = trimmed.slice(sec.bodyStart, end);
+    } else if (sec.tag === 'D') {
       daclBody = trimmed.slice(sec.bodyStart, end);
     }
   }
 
+  let ownerRaw: string | null = null;
+  let ownerSid: string | null = null;
+  if (ownerBody !== null) {
+    const cleanedOwner = ownerBody.trim();
+    if (!isValidSddlTrustee(cleanedOwner)) {
+      return null;
+    }
+    ownerRaw = cleanedOwner;
+    ownerSid = normalizeSddlSid(cleanedOwner);
+  }
+
   // Missing `D:` section means a NULL DACL (grants Everyone Full Control).
   if (daclBody === null) {
-    return { nullDacl: true, flags: '', aces: [] };
+    return { ownerRaw, ownerSid, nullDacl: true, flags: '', aces: [] };
   }
 
   const firstParen = daclBody.indexOf('(');
   const flags = (firstParen === -1 ? daclBody : daclBody.slice(0, firstParen)).trim();
   if (flags.toUpperCase() === 'NO_ACCESS_CONTROL') {
-    return { nullDacl: true, flags, aces: [] };
+    return { ownerRaw, ownerSid, nullDacl: true, flags, aces: [] };
   }
   if (flags && !/^(?:P|AR|AI)+$/i.test(flags)) {
     return null;
   }
 
   if (firstParen === -1) {
-    return { nullDacl: false, flags, aces: [] };
+    return { ownerRaw, ownerSid, nullDacl: false, flags, aces: [] };
   }
 
   const acePortion = daclBody.slice(firstParen);
@@ -478,7 +534,7 @@ export function parseSddlDacl(sddl: string): ParsedSddlDacl | null {
       return null;
     }
 
-    if (!rawSid || (!/^[A-Z]{2}$/i.test(rawSid) && !isValidWindowsSid(rawSid))) {
+    if (!isValidSddlTrustee(rawSid)) {
       return null;
     }
 
@@ -496,7 +552,7 @@ export function parseSddlDacl(sddl: string): ParsedSddlDacl | null {
     });
   }
 
-  return { nullDacl: false, flags, aces };
+  return { ownerRaw, ownerSid, nullDacl: false, flags, aces };
 }
 
 /**
@@ -568,6 +624,23 @@ function formatSidForError(ace: ParsedSddlAce): string {
   return `${who} — ${ace.raw}`;
 }
 
+function formatOwnerForError(ownerSid: string, ownerRaw: string): string {
+  const upperRaw = ownerRaw.toUpperCase();
+  const label = SID_DISPLAY_LABELS[ownerSid] ?? SID_DISPLAY_LABELS[upperRaw];
+  const aliasPart = upperRaw !== ownerSid ? `SDDL alias ${upperRaw}` : '';
+  const details = [label, aliasPart].filter(Boolean).join(', ');
+  return details ? `${ownerSid} (${details})` : ownerSid;
+}
+
+function formatOwnerRemediationCommand(
+  dataDir: string,
+  userSid: string | null,
+  fallbackPrincipal: string | null,
+): string {
+  const userArg = userSid ? `*${userSid}` : (fallbackPrincipal ?? '%USERNAME%');
+  return `icacls "${dataDir}" /setowner "${userArg}"`;
+}
+
 function formatRemediationCommand(
   dataDir: string,
   userSid: string | null,
@@ -636,10 +709,13 @@ export function hardenWindowsDataDirAcl(
 
 /**
  * Probes `dataDir`'s Windows ACL in locale-independent SDDL form and enforces
- * a strict SID allowlist (`currentUserSid`, `S-1-5-18`, `S-1-5-32-544`, `S-1-3-0`).
+ * a strict SID allowlist on both the owner (`O:`: `currentUserSid`, `S-1-5-18`,
+ * `S-1-5-32-544`) and the DACL (`D:`: plus `S-1-3-0`).
  *
  * Throws `WindowsDataDirAclError` if:
- * - any non-allowlisted SID holds an allow ACE,
+ * - the `O:` owner is missing or unparseable (`probe_failed`),
+ * - the `O:` owner is not in the trusted owner allowlist (`untrusted_owner`),
+ * - any non-allowlisted SID holds an allow ACE (`broad_acl`),
  * - the security descriptor has a NULL or empty DACL, or
  * - the probe fails or returns unparseable output (fail closed).
  *
@@ -723,6 +799,31 @@ export function assertWindowsDataDirAclSecure(
   }
 
   const fallbackPrincipal = resolveCurrentWindowsPrincipal(baseEnv, opts.getUsername);
+
+  if (!parsed.ownerSid || !parsed.ownerRaw) {
+    throw new WindowsDataDirAclError(
+      `Unable to verify owner (O:) in Windows SDDL for POCKETAGENT_DATA_DIR (${dataDir}).\n\n` +
+        `PocketAgent fails closed when it cannot confirm that the data root is owned by your account, ` +
+        `SYSTEM, or Administrators. Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you explicitly ` +
+        `opt out of the Windows ACL check.`,
+      'probe_failed',
+    );
+  }
+
+  if (!isAllowedDataDirOwnerSid(parsed.ownerSid, probe.currentUserSid)) {
+    throw new WindowsDataDirAclError(
+      `Refusing to start: POCKETAGENT_DATA_DIR (${dataDir}) is owned by ${formatOwnerForError(parsed.ownerSid, parsed.ownerRaw)}, ` +
+        `which is outside the trusted owner allowlist (${probe.currentUserSid}, ${SID_SYSTEM} SYSTEM, ${SID_ADMINISTRATORS} Administrators).\n\n` +
+        `A directory's owner can always rewrite its ACL to grant themselves read or write access to ` +
+        `pocketagent.db (webhook signing secrets, encrypted provider API keys), VAPID keys, and staged attachments.\n\n` +
+        `Take ownership and lock down the ACL:\n\n` +
+        `    ${formatOwnerRemediationCommand(dataDir, probe.currentUserSid, fallbackPrincipal)}\n` +
+        `    ${formatRemediationCommand(dataDir, probe.currentUserSid, fallbackPrincipal)}\n\n` +
+        `Or move POCKETAGENT_DATA_DIR to the default %LOCALAPPDATA%\\PocketAgent (user, SYSTEM, Administrators only). ` +
+        `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you deliberately accept an untrusted owner.`,
+      'untrusted_owner',
+    );
+  }
 
   if (parsed.nullDacl) {
     throw new WindowsDataDirAclError(
