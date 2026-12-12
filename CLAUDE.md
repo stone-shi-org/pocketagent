@@ -2308,17 +2308,25 @@ and implements the exact same canonical MCP stdio tool surface and error contrac
   (Retina-aware per-display screenshots via `SCScreenshotManager` on macOS 14+ / `SCStream` fallback
   on macOS 13), `CGEvent` (pointer & Unicode keyboard input), and Accessibility (`AXUIElement` tree
   inspection & pattern invocation, preferred over pixels).
-- **TCC preflight & `permission_missing` state:** Uses ONLY non-prompting preflight checks
-  (`CGPreflightScreenCaptureAccess()`, `AXIsProcessTrusted()`) — never `CGRequestScreenCaptureAccess`,
-  `AXIsProcessTrustedWithOptions` prompting, `tccutil`, AppleScript, or TCC database edits. Missing
-  grants surface as distinct capability state `permission_missing` carrying `missingPermissions`
-  (`id`, `label`, and exact `System Settings > Privacy & Security > Screen Recording` / `Accessibility`
-  paths) on `/api/capabilities`, `/api/hosts`, Hub host cards, and **Settings → Desktop Control**.
-- **Stable code signing & macOS boundary errors:** `helpers/macos-desktop/build.sh` builds a
-  universal (`arm64` + `x86_64`) release binary with embedded `Info.plist` (`com.pocketagent.desktophelper`)
-  and hardened runtime (`--options runtime`), signing with `POCKETAGENT_CODESIGN_IDENTITY` so rebuilds
-  preserve TCC grants (ad-hoc fallback prints a loud warning). Refuses `AXSecureTextField` with
-  `password_field_refused`, and detects/reports `screen_locked`, `login_window`, `secure_input_enabled`
+- **TCC preflight, responsible process, & `permission_missing` state:** Uses ONLY non-prompting
+  preflight checks (`CGPreflightScreenCaptureAccess()`, `AXIsProcessTrusted()`) — never
+  `CGRequestScreenCaptureAccess`, `AXIsProcessTrustedWithOptions` prompting, `tccutil`, AppleScript,
+  or TCC database edits. Because the helper is spawned as a stdio child of `node` under the
+  LaunchAgent, macOS attributes TCC grants to the responsible parent `node` binary (`process.execPath`),
+  not `pocketagent-desktop-helper`. Missing grants surface as distinct capability state
+  `permission_missing` carrying `missingPermissions` (`id`, `label`, and exact `System Settings >
+  Privacy & Security > Screen Recording` / `Accessibility` paths) and `responsibleBinary` (the exact
+  `node` path to add, noting the broad-grant trade-off that every script run by that `node` binary
+  inherits the grant) on `/api/capabilities`, `/api/hosts`, Hub host cards, and **Settings → Desktop
+  Control**.
+- **Code signing & macOS boundary errors:** `helpers/macos-desktop/build.sh` builds a universal
+  (`arm64` + `x86_64`) release binary with embedded `Info.plist` (`com.pocketagent.desktophelper`)
+  and hardened runtime (`--options runtime`), signing with `POCKETAGENT_CODESIGN_IDENTITY` (ad-hoc
+  fallback prints a loud warning; signing the helper prepares for a future standalone `.app` bundle
+  follow-up documented in `docs/desktop-helper-contract.md`, though under the current stdio-child
+  model macOS TCC still evaluates against `node`). Refuses `AXSecureTextField` with
+  `password_field_refused`, detects focused app synchronously via `kAXFocusedApplicationAttribute`,
+  and detects/reports `screen_locked`, `login_window`, `secure_input_enabled`
   (`IsSecureEventInputEnabled()`), and `display_asleep` (`CGDisplayIsAsleep`).
 
 ### Telegram channel (PA-53)

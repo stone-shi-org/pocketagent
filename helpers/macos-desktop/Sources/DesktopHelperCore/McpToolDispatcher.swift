@@ -87,17 +87,153 @@ public final class McpToolDispatcher: @unchecked Sendable {
 
     public static func buildToolCatalog() -> [[String: Any]] {
         [
-            toolDef(name: "desktop_screenshot", description: "Capture monitor screenshot", readOnly: true),
-            toolDef(name: "desktop_list_windows", description: "List visible top-level windows", readOnly: true),
-            toolDef(name: "desktop_ui_tree", description: "Inspect window Accessibility tree", readOnly: true),
-            toolDef(name: "desktop_ui_find", description: "Find Accessibility elements", readOnly: true),
-            toolDef(name: "desktop_click", description: "Click at display coordinates", readOnly: false),
-            toolDef(name: "desktop_move", description: "Move mouse pointer to display coordinates", readOnly: false),
-            toolDef(name: "desktop_scroll", description: "Scroll mouse wheel", readOnly: false),
-            toolDef(name: "desktop_type", description: "Type Unicode text into focused control", readOnly: false),
-            toolDef(name: "desktop_key", description: "Press a key or key chord", readOnly: false),
-            toolDef(name: "desktop_ui_invoke", description: "Invoke an Accessibility pattern on a referenced element", readOnly: false),
-            toolDef(name: "desktop_focus_window", description: "Focus a window by id", readOnly: false),
+            toolDef(
+                name: "desktop_screenshot",
+                description: "Capture monitor screenshot",
+                readOnly: true,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "monitor": ["type": "integer"],
+                        "format": ["type": "string", "enum": ["jpeg", "png"]],
+                        "quality": ["type": "integer"],
+                        "maxWidth": ["type": "integer"],
+                        "maxHeight": ["type": "integer"],
+                    ],
+                ]
+            ),
+            toolDef(
+                name: "desktop_list_windows",
+                description: "List visible top-level windows",
+                readOnly: true,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "includeMinimized": ["type": "boolean"],
+                    ],
+                ]
+            ),
+            toolDef(
+                name: "desktop_ui_tree",
+                description: "Inspect window Accessibility tree",
+                readOnly: true,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "windowId": ["type": "string"],
+                        "maxDepth": ["type": "integer"],
+                        "maxNodes": ["type": "integer"],
+                    ],
+                ]
+            ),
+            toolDef(
+                name: "desktop_ui_find",
+                description: "Find Accessibility elements",
+                readOnly: true,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "windowId": ["type": "string"],
+                        "name": ["type": "string"],
+                        "controlType": ["type": "string"],
+                        "automationId": ["type": "string"],
+                        "maxResults": ["type": "integer"],
+                    ],
+                ]
+            ),
+            toolDef(
+                name: "desktop_click",
+                description: "Click at display coordinates",
+                readOnly: false,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "x": ["type": "number"],
+                        "y": ["type": "number"],
+                        "button": ["type": "string", "enum": ["left", "right", "middle"]],
+                        "clickCount": ["type": "integer"],
+                    ],
+                    "required": ["x", "y"],
+                ]
+            ),
+            toolDef(
+                name: "desktop_move",
+                description: "Move mouse pointer to display coordinates",
+                readOnly: false,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "x": ["type": "number"],
+                        "y": ["type": "number"],
+                    ],
+                    "required": ["x", "y"],
+                ]
+            ),
+            toolDef(
+                name: "desktop_scroll",
+                description: "Scroll mouse wheel",
+                readOnly: false,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "x": ["type": "number"],
+                        "y": ["type": "number"],
+                        "deltaX": ["type": "number"],
+                        "deltaY": ["type": "number"],
+                    ],
+                ]
+            ),
+            toolDef(
+                name: "desktop_type",
+                description: "Type Unicode text into focused control",
+                readOnly: false,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "text": ["type": "string"],
+                        "submit": ["type": "boolean"],
+                    ],
+                    "required": ["text"],
+                ]
+            ),
+            toolDef(
+                name: "desktop_key",
+                description: "Press a key or key chord",
+                readOnly: false,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "key": ["type": "string"],
+                    ],
+                    "required": ["key"],
+                ]
+            ),
+            toolDef(
+                name: "desktop_ui_invoke",
+                description: "Invoke an Accessibility pattern on a referenced element",
+                readOnly: false,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "ref": ["type": "string"],
+                        "action": ["type": "string", "enum": ["invoke", "set_value", "toggle", "expand", "collapse", "select", "focus"]],
+                        "value": ["type": "string"],
+                    ],
+                    "required": ["ref"],
+                ]
+            ),
+            toolDef(
+                name: "desktop_focus_window",
+                description: "Focus a window by id",
+                readOnly: false,
+                inputSchema: [
+                    "type": "object",
+                    "properties": [
+                        "windowId": ["type": "string"],
+                    ],
+                    "required": ["windowId"],
+                ]
+            ),
         ]
     }
 
@@ -250,12 +386,17 @@ public final class McpToolDispatcher: @unchecked Sendable {
 
     // MARK: - Formatting helpers
 
-    private static func toolDef(name: String, description: String, readOnly: Bool) -> [String: Any] {
+    private static func toolDef(
+        name: String,
+        description: String,
+        readOnly: Bool,
+        inputSchema: [String: Any]
+    ) -> [String: Any] {
         [
             "name": name,
             "description": description,
-            "inputSchema": ["type": "object", "properties": [String: Any]()],
-            "annotations": ["readOnlyHint": readOnly, "destructiveHint": false],
+            "inputSchema": inputSchema,
+            "annotations": ["readOnlyHint": readOnly, "destructiveHint": !readOnly],
         ]
     }
 
@@ -336,12 +477,19 @@ public final class McpToolDispatcher: @unchecked Sendable {
         args[key] as? String
     }
 
+    private func isJsonBoolean(_ raw: Any) -> Bool {
+        #if canImport(CoreFoundation)
+        if let n = raw as? NSNumber {
+            return CFGetTypeID(n) == CFBooleanGetTypeID()
+        }
+        #endif
+        return raw is Bool
+    }
+
     private func optionalInt(_ args: [String: Any], _ key: String) -> Int? {
-        guard let raw = args[key] else { return nil }
+        guard let raw = args[key], !isJsonBoolean(raw) else { return nil }
         if let i = raw as? Int { return i }
         if let n = raw as? NSNumber {
-            // Reject booleans bridged as NSNumber.
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
             return n.intValue
         }
         return nil
@@ -358,19 +506,18 @@ public final class McpToolDispatcher: @unchecked Sendable {
     }
 
     private func optionalDouble(_ args: [String: Any], _ key: String) -> Double? {
-        guard let raw = args[key] else { return nil }
+        guard let raw = args[key], !isJsonBoolean(raw) else { return nil }
         if let d = raw as? Double { return d }
         if let i = raw as? Int { return Double(i) }
         if let n = raw as? NSNumber {
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
             return n.doubleValue
         }
         return nil
     }
 
     private func optionalBool(_ args: [String: Any], _ key: String) -> Bool? {
-        guard let raw = args[key] else { return nil }
-        if let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+        guard let raw = args[key], isJsonBoolean(raw) else { return nil }
+        if let n = raw as? NSNumber {
             return n.boolValue
         }
         return raw as? Bool

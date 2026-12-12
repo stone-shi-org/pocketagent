@@ -131,8 +131,8 @@ public enum StateClassifier {
             let paths = missing.map { "\($0.label): \($0.settingsPath)" }.joined(separator: "; ")
             return DesktopErrorPayload(
                 code: DesktopErrorCodes.permissionDenied,
-                message: "macOS \(names) permission is missing for PocketAgent Desktop Helper.",
-                hint: "Grant access in \(paths). The helper never requests or modifies TCC permissions automatically.",
+                message: "macOS \(names) permission is missing for the responsible parent process running PocketAgent Desktop Helper.",
+                hint: "Grant access to the Node binary that runs PocketAgent (the LaunchAgent's responsible process) in \(paths). The helper never requests or modifies TCC permissions automatically.",
                 missingPermissions: missing
             )
         }

@@ -98,6 +98,7 @@ Helpers MUST detect and report boundary conditions explicitly rather than failin
   screenX = monitorBounds.x + px / scale
   screenY = monitorBounds.y + py / scale
   ```
+- **Scroll delta semantics (Windows & macOS):** Positive `deltaY` scrolls **down** and positive `deltaX` scrolls **right** (matching DOM wheel conventions). On both platforms, small magnitudes (`|delta| <= 20`) are interpreted as wheel notches / lines, and larger magnitudes (`|delta| > 20`) are interpreted as pixel deltas at `40 px` per notch/line, clamped to `[-50, 50]` notches per call. Windows converts notches to `WHEEL_DELTA` (`120 × notches`, negated for vertical); macOS converts notches to Quartz `.line` scroll wheel units (negated on both axes so positive `deltaY` scrolls down and positive `deltaX` scrolls right).
 
 ---
 
@@ -150,10 +151,12 @@ This runs `swift test`, builds a universal (`arm64` + `x86_64`) release binary w
 helpers/macos-desktop/dist/pocketagent-desktop-helper
 ```
 
-- **Stable signing identity:** macOS TCC binds Screen Recording and Accessibility grants to the helper's code signature. Leaving `POCKETAGENT_CODESIGN_IDENTITY` unset falls back to ad-hoc signing (`--sign -`) with a loud warning — ad-hoc cdhashes change on every rebuild, which silently invalidates previous TCC grants.
-- **TCC permissions:** The helper checks both `CGPreflightScreenCaptureAccess()` and `AXIsProcessTrusted()` without prompting or attempting any self-grant (no `tccutil`, no AppleScript, no TCC database access). Grant permissions once in:
+- **TCC responsible process & security trade-off (current stdio-child model):** Because `apps/server` spawns `pocketagent-desktop-helper` directly as a stdio child of `node` under `scripts/macos/pocketagent-launchagent.sh`, macOS TCC evaluates Screen Recording and Accessibility grants against the **responsible parent `node` executable** (reported as `desktopControl.responsibleBinary`, resolved from `process.execPath`), **not** against `pocketagent-desktop-helper`. Signing `pocketagent-desktop-helper` with a stable `POCKETAGENT_CODESIGN_IDENTITY` is still recommended for hardened-runtime hygiene and future `.app`-bundle compatibility, but it does **not** isolate TCC attribution under stdio spawning. Grant both permissions to that exact `node` binary path in:
   - `System Settings > Privacy & Security > Screen Recording`
   - `System Settings > Privacy & Security > Accessibility`
+  - **Broad-grant trade-off:** Granting Screen Recording and Accessibility to a `node` binary grants those permissions to **every** script executed by that same `node` binary under the user's account, and upgrading Node to a new path requires re-granting. Operators must accept this trade-off (or dedicate a separate `node` binary to PocketAgent) when enabling Desktop Control on macOS today.
+- **Recommended follow-up (isolated `.app` bundle):** To scope TCC grants exclusively to `com.pocketagent.desktophelper` (so rebuilding with a stable `POCKETAGENT_CODESIGN_IDENTITY` preserves grants without granting `node` globally), package the helper as a signed `PocketAgentDesktopHelper.app` bundle launched as its own responsible process — either via LaunchServices (`open -a`) or a dedicated per-user `launchd` LaunchAgent job — communicating with `apps/server` over a `0600` user-private Unix domain socket carrying the exact same NDJSON JSON-RPC 2.0 protocol with a per-launch ephemeral bearer token.
+- **Non-prompting TCC checks:** The helper checks both `CGPreflightScreenCaptureAccess()` and `AXIsProcessTrusted()` without prompting or attempting any self-grant (no `tccutil`, no AppleScript, no TCC database access).
 - **LaunchAgent:** PocketAgent must run in the logged-in Aqua GUI session via `scripts/macos/pocketagent-launchagent.sh install` (optionally `--keep-awake` so display/idle sleep does not block captures).
 
 To run the Swift unit tests on macOS:

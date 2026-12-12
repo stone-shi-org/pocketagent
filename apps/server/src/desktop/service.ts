@@ -100,6 +100,11 @@ export interface DesktopHelperServiceOptions {
   isEnabled: () => boolean;
   /** Injectable spawn command for Linux/Windows tests using a fake stdio helper script. */
   spawnCommand?: DesktopHelperSpawnCommand | null;
+  /**
+   * PA-279 (macOS): override for the responsible parent executable path that macOS
+   * TCC attributes grants to (defaults to resolved `process.execPath`). Used in tests.
+   */
+  responsibleBinaryPath?: string;
   /** Idle stop timeout when no coding session holds a lease (ms). 0 disables timer. */
   idleMs?: number;
   /** Request timeout per JSON-RPC call (ms). */
@@ -248,10 +253,40 @@ function mapErrorCodeToCapabilityState(code: string | undefined): DesktopControl
   }
 }
 
+function resolveResponsibleBinaryPath(override?: string): string {
+  if (override && override.trim()) return override.trim();
+  try {
+    return fs.realpathSync(process.execPath);
+  } catch {
+    return process.execPath;
+  }
+}
+
+function buildDarwinPermissionMissingReason(
+  responsibleBinary: string,
+  missingPermissions: DesktopMissingPermission[],
+  fallbackMessage?: string,
+): string {
+  if (missingPermissions.length === 0) {
+    return (
+      (fallbackMessage ? `${fallbackMessage} ` : '') +
+      `Add ${responsibleBinary} in System Settings > Privacy & Security (macOS evaluates TCC permissions against the parent node binary run by the LaunchAgent; granting it grants access to every script run by that node binary).`
+    );
+  }
+  const names = missingPermissions.map((p) => p.label).join(' and ');
+  const paths = missingPermissions.map((p) => p.settingsPath).join('; ');
+  return (
+    `macOS ${names} permission is missing. Add ${responsibleBinary} in ${paths}. ` +
+    `Because the desktop helper runs as a stdio child of node under the LaunchAgent, macOS attributes TCC grants to that node binary rather than pocketagent-desktop-helper ` +
+    `(security trade-off: granting ${responsibleBinary} gives the same permission to every script run by that node binary).`
+  );
+}
+
 export class DesktopHelperService {
   private readonly platform: NodeJS.Platform;
   private readonly configuredBin: string | null;
   private readonly spawnCommandOverride: DesktopHelperSpawnCommand | null;
+  private readonly responsibleBinary: string;
   private readonly idleMs: number;
   private readonly callTimeoutMs: number;
 
@@ -271,6 +306,7 @@ export class DesktopHelperService {
     this.platform = opts.platform ?? process.platform;
     this.configuredBin = opts.configuredBin ?? null;
     this.spawnCommandOverride = opts.spawnCommand ?? null;
+    this.responsibleBinary = resolveResponsibleBinaryPath(opts.responsibleBinaryPath);
     this.idleMs = opts.idleMs ?? DESKTOP_DEFAULT_IDLE_MS;
     this.callTimeoutMs = opts.callTimeoutMs ?? DESKTOP_TOOL_TIMEOUT_MS;
   }
@@ -375,14 +411,19 @@ export class DesktopHelperService {
       await this.ensureStarted();
       const raw = (await this.sendRpc('desktop/health', {}, DESKTOP_INIT_TIMEOUT_MS)) as HelperHealthResult;
       const missingPermissions = parseMissingPermissions(raw?.missingPermissions);
+      const mappedState = mapErrorCodeToCapabilityState(raw?.code);
+      const isDarwinPermissionMissing = this.platform === 'darwin' && mappedState === 'permission_missing';
       const measured: HostCapabilityDesktopControl = raw?.ok
         ? { available: true, enabled: true, state: 'ready' }
         : {
             available: false,
             enabled: true,
-            state: mapErrorCodeToCapabilityState(raw?.code),
-            reason: [raw?.message, raw?.hint].filter(Boolean).join(' ') || 'Desktop helper reported an unavailable desktop session.',
+            state: mappedState,
+            reason: isDarwinPermissionMissing
+              ? buildDarwinPermissionMissingReason(this.responsibleBinary, missingPermissions, raw?.message)
+              : [raw?.message, raw?.hint].filter(Boolean).join(' ') || 'Desktop helper reported an unavailable desktop session.',
             ...(missingPermissions.length > 0 ? { missingPermissions } : {}),
+            ...(isDarwinPermissionMissing ? { responsibleBinary: this.responsibleBinary } : {}),
           };
       this.lastMeasuredStatus = measured;
       this.lastMeasuredAt = Date.now();
@@ -482,7 +523,19 @@ export class DesktopHelperService {
       };
 
       if (raw?.isError) {
-        const err = this.parseHelperError(raw);
+        const parsedErr = this.parseHelperError(raw);
+        const err =
+          this.platform === 'darwin' && parsedErr.code === 'permission_denied'
+            ? new DesktopToolError(
+                parsedErr.code,
+                parsedErr.message,
+                buildDarwinPermissionMissingReason(
+                  this.responsibleBinary,
+                  parsedErr.missingPermissions ?? [],
+                ),
+                parsedErr.missingPermissions,
+              )
+            : parsedErr;
         // Update cached status if the helper just observed a session/desktop state transition.
         if (
           err.code === 'secure_desktop' ||
@@ -495,12 +548,20 @@ export class DesktopHelperService {
           err.code === 'secure_input_enabled' ||
           err.code === 'dpi_unaware'
         ) {
+          const isDarwinPermissionMissing = this.platform === 'darwin' && err.code === 'permission_denied';
           this.lastMeasuredStatus = {
             available: false,
             enabled: true,
             state: mapErrorCodeToCapabilityState(err.code),
-            reason: [err.message, err.hint].filter(Boolean).join(' '),
+            reason: isDarwinPermissionMissing
+              ? buildDarwinPermissionMissingReason(
+                  this.responsibleBinary,
+                  err.missingPermissions ?? [],
+                  err.message,
+                )
+              : [err.message, err.hint].filter(Boolean).join(' '),
             ...(err.missingPermissions?.length ? { missingPermissions: err.missingPermissions } : {}),
+            ...(isDarwinPermissionMissing ? { responsibleBinary: this.responsibleBinary } : {}),
           };
           this.lastMeasuredAt = Date.now();
         }

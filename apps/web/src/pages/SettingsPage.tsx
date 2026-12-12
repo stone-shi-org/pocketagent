@@ -1160,9 +1160,18 @@ export function DesktopControlSection({
                 <span className="settings-row-label">
                   Missing macOS permission{missingPermissions.length === 1 ? '' : 's'}
                 </span>
+                {dc?.responsibleBinary && (
+                  <p className="transport-hint">
+                    Grant access to <code>{dc.responsibleBinary}</code> (the parent <code>node</code> binary
+                    run by the LaunchAgent — macOS evaluates TCC permissions against the responsible parent
+                    process, which grants the same access to every script run by that <code>node</code> binary).
+                  </p>
+                )}
                 {missingPermissions.map((perm) => (
                   <p key={perm.id} className="transport-hint">
-                    <strong>{perm.label}:</strong> Grant access in {perm.settingsPath}
+                    <strong>{perm.label}:</strong>{' '}
+                    {dc?.responsibleBinary ? `Add ${dc.responsibleBinary} in ` : 'Grant access in '}
+                    {perm.settingsPath}
                   </p>
                 ))}
               </div>

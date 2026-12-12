@@ -56,9 +56,9 @@ public final class WindowController: WindowControlling, @unchecked Sendable {
         }
 
         if #available(macOS 14.0, *) {
-            app.activate()
+            _ = app.activate(options: [])
         } else {
-            app.activate(options: [.activateIgnoringOtherApps])
+            _ = app.activate(options: [.activateIgnoringOtherApps])
         }
 
         // Unminimize and raise the specific matching AX window if accessible.
@@ -155,7 +155,10 @@ public final class WindowController: WindowControlling, @unchecked Sendable {
         }
 
         let selfPid = ProcessInfo.processInfo.processIdentifier
-        let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        // Query WindowServer synchronously via Accessibility kAXFocusedApplicationAttribute
+        // so focused-window detection never goes stale while main RunLoop is idle in readLine.
+        // Falls back to NSWorkspace.shared.frontmostApplication only when AX is unavailable.
+        let frontmostPid = AccessibilityController.focusedApplicationPid() ?? -1
         var markedFrontmostFocused = false
         var results: [DesktopWindowDto] = []
 

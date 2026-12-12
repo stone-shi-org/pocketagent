@@ -9,11 +9,13 @@
 #       Code-signing identity from `security find-identity -v -p codesigning`
 #       (for example, a Developer ID Application cert or a stable local
 #       Keychain code-signing certificate).
-#       CRITICAL FOR TCC: macOS binds Screen Recording and Accessibility grants
-#       to the helper's code-signing designated requirement. If unset, this
-#       script falls back to ad-hoc signing (`-`), whose cdhash changes on
-#       EVERY rebuild — meaning macOS will silently revoke both TCC grants
-#       every time you rebuild the helper.
+#       Note on macOS TCC attribution: while the helper runs as a stdio child
+#       of `node` under the PocketAgent LaunchAgent, macOS attributes Screen
+#       Recording and Accessibility permissions to the responsible parent
+#       `node` executable (not this helper binary). Using a stable signing
+#       identity is still recommended for hardened-runtime verification and
+#       forward compatibility with a standalone `.app` bundle; if unset, this
+#       script falls back to ad-hoc signing (`-`) with a warning.
 #
 #   POCKETAGENT_CODESIGN_TIMESTAMP=1
 #       Pass `--timestamp` to `codesign` (recommended for Apple Developer ID
@@ -117,14 +119,17 @@ else
 ================================================================================
 WARNING: POCKETAGENT_CODESIGN_IDENTITY is not set — falling back to AD-HOC signing!
 
-An ad-hoc signature (`--sign -`) changes its cdhash on EVERY rebuild.
-macOS TCC binds Screen Recording and Accessibility permissions to the code
-signature, so EVERY rebuild with an ad-hoc signature will silently lose your
-TCC grants and require re-granting them in System Settings.
+An ad-hoc signature (`--sign -`) changes its cdhash on EVERY rebuild. If the
+helper is ever launched as its own responsible process (e.g. a future `.app`
+bundle), an ad-hoc signature will lose TCC grants on every rebuild.
 
-To preserve TCC grants across rebuilds, create or select a stable code-signing
-certificate in Keychain Access (or an Apple Developer ID Application cert) and
-re-run with:
+NOTE (current stdio-child process model): while PocketAgent spawns this helper
+directly from `node` under the LaunchAgent, macOS evaluates Screen Recording
+and Accessibility TCC permissions against the responsible parent `node` binary
+(not `pocketagent-desktop-helper`).
+
+To sign with a stable certificate in Keychain Access (or an Apple Developer ID
+Application cert), re-run with:
 
   POCKETAGENT_CODESIGN_IDENTITY="Your Certificate Name" helpers/macos-desktop/build.sh
 ================================================================================

@@ -1297,6 +1297,7 @@ describe('PA-278 Windows desktop helper & server integration', () => {
           hostPlatform: 'darwin',
           desktopOptions: {
             platform: 'darwin',
+            responsibleBinaryPath: '/opt/homebrew/bin/node',
             spawnCommand: { command: process.execPath, args: [FAKE_HELPER_PATH, '--state', state.file] },
             idleMs: 0,
           },
@@ -1314,7 +1315,7 @@ describe('PA-278 Windows desktop helper & server integration', () => {
       expect(enableRes.statusCode).toBe(200);
       expect(enableRes.json().settings.desktopControlEnabled).toBe(true);
 
-      // Capability card reports distinct permission_missing state + exact System Settings path (not a generic error).
+      // Capability card reports distinct permission_missing state + exact responsible node binary + System Settings path.
       const capsRes = await t.app.inject({
         method: 'POST',
         url: '/api/capabilities/refresh',
@@ -1325,6 +1326,7 @@ describe('PA-278 Windows desktop helper & server integration', () => {
         available: false,
         enabled: true,
         state: 'permission_missing',
+        responsibleBinary: '/opt/homebrew/bin/node',
         missingPermissions: [
           {
             id: 'accessibility',
@@ -1333,7 +1335,9 @@ describe('PA-278 Windows desktop helper & server integration', () => {
           },
         ],
       });
+      expect(capsRes.json().desktopControl.reason).toContain('/opt/homebrew/bin/node');
       expect(capsRes.json().desktopControl.reason).toContain('System Settings > Privacy & Security > Accessibility');
+      expect(capsRes.json().desktopControl.reason).toContain('every script run by that node binary');
 
       // /api/hosts reflects the cached permission_missing state synchronously.
       const hostsRes = await t.app.inject({
@@ -1345,6 +1349,7 @@ describe('PA-278 Windows desktop helper & server integration', () => {
       expect(hostsRes.json().hosts[0].desktopControl).toMatchObject({
         available: false,
         state: 'permission_missing',
+        responsibleBinary: '/opt/homebrew/bin/node',
         missingPermissions: [
           {
             id: 'accessibility',
@@ -1419,6 +1424,7 @@ describe('PA-278 Windows desktop helper & server integration', () => {
 
       const svc = new DesktopHelperService({
         platform: 'darwin',
+        responsibleBinaryPath: '/opt/homebrew/bin/node',
         isEnabled: () => true,
         spawnCommand: { command: process.execPath, args: [FAKE_HELPER_PATH, '--state', state.file] },
         idleMs: 0,
@@ -1437,12 +1443,14 @@ describe('PA-278 Windows desktop helper & server integration', () => {
         (err: unknown) =>
           err instanceof DesktopToolError &&
           err.code === 'permission_denied' &&
+          err.hint?.includes('/opt/homebrew/bin/node') === true &&
           err.missingPermissions?.[0]?.id === 'screen_recording' &&
           err.missingPermissions?.[0]?.settingsPath === 'System Settings > Privacy & Security > Screen Recording',
       );
       expect(svc.cachedStatus()).toMatchObject({
         available: false,
         state: 'permission_missing',
+        responsibleBinary: '/opt/homebrew/bin/node',
         missingPermissions: [
           {
             id: 'screen_recording',
@@ -1479,12 +1487,15 @@ describe('PA-278 Windows desktop helper & server integration', () => {
       expect(swiftFiles.length).toBeGreaterThanOrEqual(8);
 
       const allSwiftSource = swiftFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
-      // Must check TCC via preflight APIs, secure input, display sleep, and AXSecureTextField.
+      // Must check TCC via preflight APIs, secure input, display sleep, AXSecureTextField,
+      // CFMutableData explicit bridge, and synchronous kAXFocusedApplicationAttribute.
       expect(allSwiftSource).toContain('CGPreflightScreenCaptureAccess');
       expect(allSwiftSource).toContain('AXIsProcessTrusted');
       expect(allSwiftSource).toContain('IsSecureEventInputEnabled');
       expect(allSwiftSource).toContain('CGDisplayIsAsleep');
       expect(allSwiftSource).toContain('AXSecureTextField');
+      expect(allSwiftSource).toContain('outData as CFMutableData');
+      expect(allSwiftSource).toContain('kAXFocusedApplicationAttribute');
 
       // Must NEVER auto-grant or prompt for TCC permissions (strip comments before asserting).
       const stripComments = (src: string): string =>

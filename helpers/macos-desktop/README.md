@@ -14,11 +14,9 @@ Native Swift desktop control helper for macOS, speaking the shared cross-platfor
 
 Requires macOS 13+ with Xcode or Xcode Command Line Tools (`swift`, `lipo`, `codesign`).
 
-### Stable Signing Identity (Strongly Recommended)
+### Code Signing
 
-macOS binds **Screen Recording** and **Accessibility** TCC permissions to the helper's code signature (`CFBundleIdentifier = com.pocketagent.desktophelper`, hardened runtime). If you rebuild with an ad-hoc signature, the cdhash changes on every build and macOS silently invalidates previous TCC grants.
-
-Set `POCKETAGENT_CODESIGN_IDENTITY` to a stable certificate in your Keychain (either an Apple Developer ID Application certificate or a local self-signed Code Signing certificate created in **Keychain Access → Certificate Assistant → Create a Certificate**):
+Set `POCKETAGENT_CODESIGN_IDENTITY` to a stable certificate in your Keychain (either an Apple Developer ID Application certificate or a local self-signed Code Signing certificate created in **Keychain Access → Certificate Assistant → Create a Certificate**) to sign the universal binary with `CFBundleIdentifier = com.pocketagent.desktophelper` and hardened runtime (`--options runtime`):
 
 ```bash
 # List available code-signing identities:
@@ -28,7 +26,7 @@ security find-identity -v -p codesigning
 POCKETAGENT_CODESIGN_IDENTITY="PocketAgent Local Dev" helpers/macos-desktop/build.sh
 ```
 
-Running `helpers/macos-desktop/build.sh` without `POCKETAGENT_CODESIGN_IDENTITY` falls back to ad-hoc signing (`--sign -`) with a loud warning.
+Running `helpers/macos-desktop/build.sh` without `POCKETAGENT_CODESIGN_IDENTITY` falls back to ad-hoc signing (`--sign -`) with a warning.
 
 The signed universal executable is placed at:
 
@@ -38,16 +36,21 @@ helpers/macos-desktop/dist/pocketagent-desktop-helper
 
 Compiled binaries are gitignored and must never be committed.
 
-## Granting TCC Permissions (Once Per Machine)
+## Granting TCC Permissions (Responsible Process & Security Trade-Off)
 
 The helper **never** attempts to grant or request TCC permissions itself (no `tccutil`, no AppleScript prompts, no TCC database edits, and only non-prompting `CGPreflightScreenCaptureAccess()` / `AXIsProcessTrusted()` checks).
 
-Grant both permissions once in System Settings for `helpers/macos-desktop/dist/pocketagent-desktop-helper`:
+**Important — which binary to add in System Settings:**
+Because `apps/server` spawns `pocketagent-desktop-helper` as a stdio child of `node` under the per-user LaunchAgent (`scripts/macos/pocketagent-launchagent.sh`), macOS TCC attributes Screen Recording and Accessibility checks to the **responsible parent `node` binary** (not `pocketagent-desktop-helper`). Signing `pocketagent-desktop-helper` alone does **not** change TCC attribution under this stdio-child model.
 
-1. **Screen Recording:** `System Settings > Privacy & Security > Screen Recording`
-2. **Accessibility:** `System Settings > Privacy & Security > Accessibility`
+Grant both permissions once in System Settings for the **exact `node` binary path** shown on the host's capability card / **Settings → Desktop Control** (for example `/opt/homebrew/bin/node`, resolved from `process.execPath`):
 
-Missing permissions are surfaced distinctly (`permission_missing`) with these exact paths on the host's capability card, the Hub host list, and **Settings → Desktop Control**.
+1. **Screen Recording:** `System Settings > Privacy & Security > Screen Recording` → add that `node` binary
+2. **Accessibility:** `System Settings > Privacy & Security > Accessibility` → add that `node` binary
+
+**Security trade-off:** Granting Screen Recording and Accessibility to that `node` executable grants those permissions to **every** script executed by that same `node` binary under your user account (and upgrading Node to a new path requires re-granting). Operators who want tighter isolation should either dedicate a separate Node binary to PocketAgent or track the planned standalone `.app` bundle follow-up documented in [docs/desktop-helper-contract.md](../../docs/desktop-helper-contract.md).
+
+Missing permissions are surfaced distinctly (`permission_missing`, along with `responsibleBinary` and `missingPermissions`) on the host's capability card, the Hub host list, and **Settings → Desktop Control**.
 
 ## Running Unit Tests
 

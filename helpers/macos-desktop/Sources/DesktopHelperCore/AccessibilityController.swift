@@ -452,15 +452,11 @@ public final class AccessibilityController: AccessibilityControlling, @unchecked
             return (axWin, win.id, title)
         }
 
-        // Default to the foreground application's focused or main window.
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            throw DesktopHelperError(
-                code: DesktopErrorCodes.windowNotFound,
-                message: "No foreground macOS application window is currently active."
-            )
-        }
-        let pid = frontApp.processIdentifier
-        let appElement = AXUIElementCreateApplication(pid)
+        // Default to the currently focused application via Accessibility
+        // (`kAXFocusedApplicationAttribute`), which queries WindowServer
+        // synchronously without depending on main-RunLoop NSWorkspace notifications.
+        // Falls back to `NSWorkspace.shared.frontmostApplication` only if AX fails.
+        let (appElement, pid, fallbackAppName) = try Self.resolveFocusedApplication()
 
         var winRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
@@ -477,17 +473,66 @@ public final class AccessibilityController: AccessibilityControlling, @unchecked
                   let first = axWindows.first else {
                 throw DesktopHelperError(
                     code: DesktopErrorCodes.windowNotFound,
-                    message: "No accessible window is open for foreground app '\(frontApp.localizedName ?? "unknown")'."
+                    message: "No accessible window is open for foreground app '\(fallbackAppName)'."
                 )
             }
             axWin = first
         }
 
-        let title = Self.readString(axWin, attribute: kAXTitleAttribute) ?? (frontApp.localizedName ?? "")
+        let title = Self.readString(axWin, attribute: kAXTitleAttribute) ?? fallbackAppName
         let visible = (try? windows.listWindows(includeMinimized: false)) ?? []
         let matchedId = visible.first(where: { $0.pid == Int(pid) && ($0.focused || $0.title == title) })?.id
             ?? AccessibilityHelpers.formatWindowId(windowNumber: 0, pid: pid)
         return (axWin, matchedId, title)
+    }
+
+    /// Returns the PID of the currently focused macOS application using
+    /// `kAXFocusedApplicationAttribute` (synchronous IPC to WindowServer, immune
+    /// to main-RunLoop staleness), falling back to `NSWorkspace.shared.frontmostApplication`
+    /// only when Accessibility is unavailable.
+    internal static func focusedApplicationPid() -> pid_t? {
+        let systemWide = AXUIElementCreateSystemWide()
+        var appRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedApplicationAttribute as CFString,
+            &appRef
+        ) == .success,
+           let appElement = asAXUIElement(appRef) {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(appElement, &pid) == .success, pid > 0 {
+                return pid
+            }
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    private static func resolveFocusedApplication() throws -> (element: AXUIElement, pid: pid_t, name: String) {
+        let systemWide = AXUIElementCreateSystemWide()
+        var appRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedApplicationAttribute as CFString,
+            &appRef
+        ) == .success,
+           let appElement = asAXUIElement(appRef) {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(appElement, &pid) == .success, pid > 0 {
+                let name = readString(appElement, attribute: kAXTitleAttribute)
+                    ?? NSRunningApplication(processIdentifier: pid)?.localizedName
+                    ?? "unknown"
+                return (appElement, pid, name)
+            }
+        }
+
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            throw DesktopHelperError(
+                code: DesktopErrorCodes.windowNotFound,
+                message: "No foreground macOS application window is currently active."
+            )
+        }
+        let pid = frontApp.processIdentifier
+        return (AXUIElementCreateApplication(pid), pid, frontApp.localizedName ?? "unknown")
     }
 
     private func buildNodeDto(element: AXUIElement, ref: String, depth: Int) -> DesktopUiNodeDto {

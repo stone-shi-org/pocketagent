@@ -753,7 +753,9 @@ describe('HubPage capability cards (PA-133)', () => {
             available: false,
             enabled: true,
             state: 'permission_missing',
-            reason: 'macOS Accessibility permission is missing for PocketAgent Desktop Helper.',
+            responsibleBinary: '/opt/homebrew/bin/node',
+            reason:
+              'macOS Accessibility permission is missing. Add /opt/homebrew/bin/node in System Settings > Privacy & Security > Accessibility.',
             missingPermissions: [
               {
                 id: 'accessibility',
@@ -779,6 +781,7 @@ describe('HubPage capability cards (PA-133)', () => {
 
     expect(html).toContain('<dt>Desktop control</dt>');
     expect(html).toContain('Missing permission');
+    expect(html).toContain('/opt/homebrew/bin/node');
     expect(html).toContain('Accessibility (System Settings &gt; Privacy &amp; Security &gt; Accessibility)');
     expect(html).not.toContain('Unavailable');
   });

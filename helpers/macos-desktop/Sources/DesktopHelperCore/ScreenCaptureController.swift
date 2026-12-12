@@ -115,6 +115,7 @@ public final class ScreenCaptureController: ScreenCapturing, @unchecked Sendable
         config.width = plan.outputWidth
         config.height = plan.outputHeight
         config.showsCursor = true
+        // SCStreamConfiguration.scalesToFit is available since macOS 12.3.
         config.scalesToFit = true
         config.pixelFormat = kCVPixelFormatType_32BGRA
 
@@ -155,15 +156,13 @@ public final class ScreenCaptureController: ScreenCapturing, @unchecked Sendable
             maxBytes: DesktopContract.maxScreenshotBytes
         )
 
-        let actualWidth = cgImage.width
-        let actualHeight = cgImage.height
-        let actualScale = Double(actualWidth) / Double(monitorBounds.width)
+        let actualScale = Double(encoded.width) / Double(monitorBounds.width)
 
         return DesktopScreenshotDto(
             mediaType: encoded.mediaType,
             data: encoded.data.base64EncodedString(),
-            width: actualWidth,
-            height: actualHeight,
+            width: encoded.width,
+            height: encoded.height,
             monitorIndex: index,
             monitorBounds: monitorBounds,
             scale: actualScale,
@@ -197,11 +196,11 @@ public final class ScreenCaptureController: ScreenCapturing, @unchecked Sendable
         preferPng: Bool,
         quality: Int,
         maxBytes: Int
-    ) throws -> (data: Data, mediaType: String) {
+    ) throws -> (data: Data, mediaType: String, width: Int, height: Int) {
         if preferPng {
             if let png = encodeImage(image, utType: UTType.png.identifier as CFString, jpegQuality: nil),
                png.count <= maxBytes {
-                return (png, "image/png")
+                return (png, "image/png", image.width, image.height)
             }
         }
 
@@ -210,28 +209,69 @@ public final class ScreenCaptureController: ScreenCapturing, @unchecked Sendable
             qualities.append(fallback)
         }
 
-        var lastData: Data?
+        if let jpeg = encodeJpegWithinCap(image, qualities: qualities, maxBytes: maxBytes) {
+            return (jpeg, "image/jpeg", image.width, image.height)
+        }
+
+        // Still over the 1.5 MB cap at quality 30: downscale in 0.75x steps until
+        // it fits under maxBytes, keeping returned width/height accurate for scale.
+        var currentImage = image
+        for _ in 0..<4 {
+            let nextW = max(160, Int((Double(currentImage.width) * 0.75).rounded()))
+            let nextH = max(160, Int((Double(currentImage.height) * 0.75).rounded()))
+            if nextW >= currentImage.width && nextH >= currentImage.height {
+                break
+            }
+            guard let scaled = downscaleImage(currentImage, width: nextW, height: nextH) else {
+                break
+            }
+            currentImage = scaled
+            if let jpeg = encodeJpegWithinCap(currentImage, qualities: [60, 45, 30], maxBytes: maxBytes) {
+                return (jpeg, "image/jpeg", currentImage.width, currentImage.height)
+            }
+        }
+
+        throw DesktopHelperError(
+            code: DesktopErrorCodes.actionFailed,
+            message: "Captured screenshot exceeds the maximum size limit of \(maxBytes) bytes even after downscaling."
+        )
+    }
+
+    private static func encodeJpegWithinCap(
+        _ image: CGImage,
+        qualities: [Int],
+        maxBytes: Int
+    ) -> Data? {
         for q in qualities {
             if let jpeg = encodeImage(
                 image,
                 utType: UTType.jpeg.identifier as CFString,
                 jpegQuality: Double(q) / 100.0
-            ) {
-                lastData = jpeg
-                if jpeg.count <= maxBytes {
-                    return (jpeg, "image/jpeg")
-                }
+            ),
+               jpeg.count <= maxBytes {
+                return jpeg
             }
         }
+        return nil
+    }
 
-        if let data = lastData {
-            return (data, "image/jpeg")
+    private static func downscaleImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
         }
-
-        throw DesktopHelperError(
-            code: DesktopErrorCodes.actionFailed,
-            message: "Failed to encode captured screenshot image."
-        )
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 
     private static func encodeImage(
@@ -240,12 +280,12 @@ public final class ScreenCaptureController: ScreenCapturing, @unchecked Sendable
         jpegQuality: Double?
     ) -> Data? {
         let outData = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(outData, utType, 1, nil) else {
+        guard let dest = CGImageDestinationCreateWithData(outData as CFMutableData, utType, 1, nil) else {
             return nil
         }
         let options: CFDictionary?
         if let jpegQuality {
-            options = [kCGImageDestinationLossyCompressionQuality: jpegQuality] as CFDictionary
+            options = [kCGImageDestinationLossyCompressionQuality as String: NSNumber(value: jpegQuality)] as CFDictionary
         } else {
             options = nil
         }
@@ -264,9 +304,11 @@ public final class ScreenCaptureController: ScreenCapturing, @unchecked Sendable
     ) async throws -> CGImage {
         let queue = DispatchQueue(label: "com.pocketagent.desktophelper.screencapture")
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
+        var retainedOutput: SingleFrameStreamOutput?
 
         let image: CGImage = try await withCheckedThrowingContinuation { continuation in
             let output = SingleFrameStreamOutput(continuation: continuation)
+            retainedOutput = output
             do {
                 try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
             } catch {
@@ -292,6 +334,7 @@ public final class ScreenCaptureController: ScreenCapturing, @unchecked Sendable
         }
 
         try? await stream.stopCapture()
+        _ = retainedOutput
         return image
     }
 }

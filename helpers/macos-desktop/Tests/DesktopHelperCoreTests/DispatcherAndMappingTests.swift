@@ -61,10 +61,16 @@ final class DispatcherAndMappingTests: XCTestCase {
             let name = entry["name"] as? String ?? ""
             let annotations = entry["annotations"] as? [String: Any]
             let readOnly = annotations?["readOnlyHint"] as? Bool
+            let destructive = annotations?["destructiveHint"] as? Bool
+            let schema = entry["inputSchema"] as? [String: Any]
+            XCTAssertEqual(schema?["type"] as? String, "object", "Expected object inputSchema for \(name)")
+            XCTAssertNotNil(schema?["properties"] as? [String: Any], "Expected properties for \(name)")
             if DesktopContract.readOnlyTools.contains(name) {
                 XCTAssertEqual(readOnly, true, "Expected \(name) to be readOnly")
+                XCTAssertEqual(destructive, false, "Expected \(name) destructiveHint=false")
             } else {
                 XCTAssertEqual(readOnly, false, "Expected \(name) to be mutating")
+                XCTAssertEqual(destructive, true, "Expected \(name) destructiveHint=true")
             }
         }
     }
@@ -144,5 +150,9 @@ final class DispatcherAndMappingTests: XCTestCase {
         XCTAssertTrue(typeLine?.contains("password_field_refused") == true)
         XCTAssertFalse(typeLine?.contains("SUPER_SECRET_PASSWORD") == true)
         XCTAssertFalse(logged.joined(separator: "\n").contains("SUPER_SECRET_PASSWORD"))
+
+        // JSON boolean `true` must never be accepted where a numeric coordinate is required.
+        let boolCoordLine = await dispatcher.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_click","arguments":{"x":true,"y":100}}}"#)
+        XCTAssertTrue(boolCoordLine?.contains("invalid_input") == true)
     }
 }

@@ -275,14 +275,9 @@ public final class InputController: InputControlling, @unchecked Sendable {
 
     /// Posts Unicode text in chunks of up to 16 UTF-16 code units because
     /// `CGEventKeyboardSetUnicodeString` truncates buffers longer than 20 UniChars.
+    /// Splits on grapheme/scalar boundaries so surrogate pairs are never broken.
     private func postUnicodeString(_ text: String, source: CGEventSource?) throws {
-        let units = Array(text.utf16)
-        let chunkSize = 16
-        var offset = 0
-
-        while offset < units.count {
-            let end = min(units.count, offset + chunkSize)
-            let chunk = Array(units[offset..<end])
+        for chunk in CoordinateMath.chunkUtf16Safely(text, maxCodeUnits: 16) {
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
                 throw DesktopHelperError(
@@ -296,7 +291,6 @@ public final class InputController: InputControlling, @unchecked Sendable {
             }
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
-            offset = end
         }
     }
 

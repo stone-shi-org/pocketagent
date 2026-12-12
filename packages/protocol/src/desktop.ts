@@ -195,6 +195,12 @@ export const HostCapabilityDesktopControl = z.object({
   reason: z.string().optional(),
   /** PA-279 (macOS): missing TCC permissions and exact System Settings paths when `state === 'permission_missing'`. */
   missingPermissions: z.array(DesktopMissingPermission).optional(),
+  /**
+   * PA-279 (macOS): exact responsible binary path that macOS evaluates TCC grants
+   * against (the parent `node` executable run by the LaunchAgent under the current
+   * stdio-child process model), surfaced when `state === 'permission_missing'`.
+   */
+  responsibleBinary: z.string().optional(),
 });
 export type HostCapabilityDesktopControl = z.infer<typeof HostCapabilityDesktopControl>;
 

@@ -190,7 +190,9 @@ describe('DesktopControlSection (PA-278)', () => {
             available: false,
             enabled: true,
             state: 'permission_missing',
-            reason: 'macOS Screen Recording and Accessibility permission is missing for PocketAgent Desktop Helper.',
+            responsibleBinary: '/opt/homebrew/bin/node',
+            reason:
+              'macOS Screen Recording and Accessibility permission is missing. Add /opt/homebrew/bin/node in System Settings > Privacy & Security > Screen Recording; System Settings > Privacy & Security > Accessibility.',
             missingPermissions: [
               {
                 id: 'screen_recording',
@@ -210,6 +212,8 @@ describe('DesktopControlSection (PA-278)', () => {
       />,
     );
     expect(missingPermHtml).toContain('Missing macOS permissions');
+    expect(missingPermHtml).toContain('/opt/homebrew/bin/node');
+    expect(missingPermHtml).toContain('every script run by that');
     expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Screen Recording');
     expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Accessibility');
     expect(missingPermHtml).not.toContain('disabled=""');

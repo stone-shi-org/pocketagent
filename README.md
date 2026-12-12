@@ -1434,10 +1434,12 @@ What to know before you do:
   requires approval. Password fields (`UIA IsPassword` / `AXSecureTextField`) are refused,
   UAC/lock screens (`secure_desktop` / `screen_locked` / `login_window`), elevated Windows apps
   (`target_elevated`), macOS Secure Event Input (`secure_input_enabled`), sleeping displays
-  (`display_asleep`), and missing macOS TCC permissions (`permission_missing` with exact System
-  Settings paths, never auto-granted) are reported honestly for a human at the machine, disconnected
-  RDP sessions (`session_disconnected`) point to **Return to console** (PA-273), and frames/typed
-  text are never logged or persisted.
+  (`display_asleep`), and missing macOS TCC permissions (`permission_missing` with the exact
+  responsible `node` binary path — because macOS attributes TCC grants to the parent `node` binary
+  run by the LaunchAgent, granting it grants access to every script run by that `node` binary — and
+  exact System Settings paths, never auto-granted) are reported honestly for a human at the machine,
+  disconnected RDP sessions (`session_disconnected`) point to **Return to console** (PA-273), and
+  frames/typed text are never logged or persisted.
 - **Protocol versions.** Both MCP eras are served on the same URL: the stateless
   **2026-07-28** revision (version on every request, `server/discover`, `subscriptions/listen`)
   and every handshake-based revision from **2025-11-25** back to **2024-10-07**. A client picks

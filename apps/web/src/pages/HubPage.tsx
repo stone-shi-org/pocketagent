@@ -905,13 +905,15 @@ function formatDesktopControlSummary(dc: {
   state: string;
   reason?: string;
   missingPermissions?: readonly { id: string; label: string; settingsPath: string }[];
+  responsibleBinary?: string;
 }): string {
   if (dc.state === 'permission_missing' || dc.state === 'permission-required') {
+    const binaryPrefix = dc.responsibleBinary ? `add ${dc.responsibleBinary} in ` : '';
     if (dc.missingPermissions && dc.missingPermissions.length > 0) {
       const list = dc.missingPermissions
         .map((p) => `${p.label} (${p.settingsPath})`)
         .join(', ');
-      return `Missing permission${dc.missingPermissions.length === 1 ? '' : 's'} — ${list}`;
+      return `Missing permission${dc.missingPermissions.length === 1 ? '' : 's'} — ${binaryPrefix}${list}`;
     }
     return dc.reason ? `Missing permissions — ${dc.reason}` : 'Missing permissions';
   }

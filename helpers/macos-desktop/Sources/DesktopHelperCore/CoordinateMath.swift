@@ -70,16 +70,72 @@ public enum CoordinateMath {
         )
     }
 
-    /// Converts contract scroll deltas (`deltaY > 0` = scroll down,
-    /// `deltaX > 0` = scroll right) into Quartz `.line` scroll wheel values
-    /// (`wheel1 < 0` = scroll down, `wheel2 < 0` = scroll right).
+    /// Converts contract scroll deltas into Quartz `.line` scroll wheel values.
+    ///
+    /// Matches the cross-platform scroll contract (and Windows `CoordinateMath.cs`):
+    /// - Small magnitudes (`|delta| <= 20`) are treated as scroll notches/lines.
+    /// - Larger magnitudes (`|delta| > 20`) are treated as pixel deltas (~40 px per notch).
+    /// - Clamped to `[-50, 50]` notches.
+    /// - Positive `deltaY` scrolls DOWN (Quartz `wheel1 < 0`);
+    ///   positive `deltaX` scrolls RIGHT (Quartz `wheel2 < 0`).
     public static func scrollWheelDeltas(deltaX: Double, deltaY: Double) -> (wheel1: Int32, wheel2: Int32) {
-        let clampedY = max(-5000.0, min(5000.0, deltaY.isFinite ? deltaY : 0.0))
-        let clampedX = max(-5000.0, min(5000.0, deltaX.isFinite ? deltaX : 0.0))
-        return (
-            wheel1: Int32((-clampedY).rounded()),
-            wheel2: Int32((-clampedX).rounded())
+        (
+            wheel1: axisDeltaToQuartzLines(deltaY),
+            wheel2: axisDeltaToQuartzLines(deltaX)
         )
+    }
+
+    private static func axisDeltaToQuartzLines(_ delta: Double) -> Int32 {
+        guard delta.isFinite, abs(delta) >= 1e-9 else { return 0 }
+        let clamped = max(-5000.0, min(5000.0, delta))
+        let notches = abs(clamped) <= 20.0 ? clamped : (clamped / 40.0)
+        let bounded = max(-50.0, min(50.0, notches))
+        let rounded = Int32((-bounded).rounded())
+        if rounded == 0 {
+            return clamped > 0 ? -1 : 1
+        }
+        return rounded
+    }
+
+    /// Splits a String into chunks of at most `maxCodeUnits` UTF-16 code units
+    /// (`CGEventKeyboardSetUnicodeString` truncates past 20 UniChars) without
+    /// ever splitting a UTF-16 surrogate pair or breaking a grapheme cluster
+    /// unless a single grapheme cluster itself exceeds `maxCodeUnits`.
+    public static func chunkUtf16Safely(_ text: String, maxCodeUnits: Int = 16) -> [[UInt16]] {
+        let limit = max(2, maxCodeUnits)
+        var chunks: [[UInt16]] = []
+        var current: [UInt16] = []
+
+        func appendScalarUnits(_ scalar: Unicode.Scalar) {
+            let units = Array(scalar.utf16) // 1 or 2 code units; never split
+            if !current.isEmpty && current.count + units.count > limit {
+                chunks.append(current)
+                current = []
+            }
+            current.append(contentsOf: units)
+        }
+
+        for char in text {
+            let charUnits = Array(char.utf16)
+            if charUnits.count <= limit {
+                if !current.isEmpty && current.count + charUnits.count > limit {
+                    chunks.append(current)
+                    current = []
+                }
+                current.append(contentsOf: charUnits)
+            } else {
+                // Single grapheme cluster exceeds chunk limit: fall back to scalar boundaries
+                // so surrogate pairs are still never split.
+                for scalar in char.unicodeScalars {
+                    appendScalarUnits(scalar)
+                }
+            }
+        }
+
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
     }
 
     public static func clampInt(_ value: Int, min lower: Int, max upper: Int) -> Int {
