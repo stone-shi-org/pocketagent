@@ -1434,9 +1434,10 @@ What to know before you do:
   requires approval. Password fields (`UIA IsPassword` / `AXSecureTextField`) are refused,
   UAC/lock screens (`secure_desktop` / `screen_locked` / `login_window`), elevated Windows apps
   (`target_elevated`), macOS Secure Event Input (`secure_input_enabled`), sleeping displays
-  (`display_asleep`), and missing macOS TCC permissions (`permission_missing` with the exact
-  responsible `node` binary path — because macOS attributes TCC grants to the parent `node` binary
-  run by the LaunchAgent, granting it grants access to every script run by that `node` binary — and
+  (`display_asleep`), and missing macOS TCC permissions (`permission_missing` naming the exact
+  `realpath`-resolved responsible binary shown on the capability card — `node` under both normal and
+  `--keep-awake` LaunchAgent modes, e.g. Homebrew's `Cellar/node/<ver>/bin/node` which must be
+  re-granted after Node upgrades; granting it grants access to every script run by that binary — and
   exact System Settings paths, never auto-granted) are reported honestly for a human at the machine,
   disconnected RDP sessions (`session_disconnected`) point to **Return to console** (PA-273), and
   frames/typed text are never logged or persisted.

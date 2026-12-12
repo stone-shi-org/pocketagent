@@ -84,6 +84,15 @@ final class DispatcherAndMappingTests: XCTestCase {
         XCTAssertNil(AccessibilityHelpers.parseWindowId("hwnd:0x1234"))
     }
 
+    func testTruncateLabelCapsLongAndMultilineAppNames() {
+        XCTAssertEqual(AccessibilityHelpers.truncateLabel("   "), "unknown")
+        XCTAssertEqual(AccessibilityHelpers.truncateLabel("TextEdit\nExtra"), "TextEdit Extra")
+        let longName = String(repeating: "A", count: 200)
+        let truncated = AccessibilityHelpers.truncateLabel(longName)
+        XCTAssertEqual(truncated.count, 121) // 120 chars + ellipsis
+        XCTAssertTrue(truncated.hasSuffix("…"))
+    }
+
     func testDispatcherReportsPermissionMissingHealthAndRedactsLogs() async {
         final class FakeState: SessionStateProviding, @unchecked Sendable {
             let snap: MacSessionSnapshot

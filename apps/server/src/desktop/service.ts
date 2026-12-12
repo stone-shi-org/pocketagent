@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -163,9 +163,15 @@ export interface DesktopHelperServiceOptions {
   spawnCommand?: DesktopHelperSpawnCommand | null;
   /**
    * PA-279 (macOS): override for the responsible parent executable path that macOS
-   * TCC attributes grants to (defaults to resolved `process.execPath`). Used in tests.
+   * TCC attributes grants to (defaults to resolving the topmost launchd child
+   * ancestor on darwin, or resolved `process.execPath`). Used in tests.
    */
   responsibleBinaryPath?: string;
+  /**
+   * PA-279 (macOS): optional injectable parent-process reader for unit-testing
+   * wrapper detection (e.g. legacy `caffeinate` LaunchAgent plists) without macOS `ps`.
+   */
+  readProcessInfo?: (pid: number) => { ppid: number; comm: string } | null;
   /** Idle stop timeout when no coding session holds a lease (ms). 0 disables timer. */
   idleMs?: number;
   /** Request timeout per JSON-RPC call (ms). */
@@ -373,39 +379,110 @@ function mapErrorCodeToCapabilityState(code: string | undefined): DesktopControl
   }
 }
 
-function resolveResponsibleBinaryPath(override?: string): string {
-  if (override && override.trim()) return override.trim();
+function defaultReadDarwinProcessInfo(pid: number): { ppid: number; comm: string } | null {
   try {
-    return fs.realpathSync(process.execPath);
+    // On macOS, `ps -ww -o ppid=,comm= -p <pid>` prints the parent PID followed
+    // by the executable path without 15-char truncation.
+    const out = execFileSync('/bin/ps', ['-ww', '-o', 'ppid=,comm=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const match = /^(\d+)\s+(.+)$/.exec(out);
+    if (!match?.[1] || !match[2]) return null;
+    const ppid = Number.parseInt(match[1], 10);
+    const comm = match[2].trim();
+    if (!Number.isFinite(ppid) || !comm) return null;
+    return { ppid, comm };
   } catch {
-    return process.execPath;
+    return null;
   }
+}
+
+function tryRealpath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+/**
+ * Resolves the executable path that macOS TCC attributes Screen Recording and
+ * Accessibility grants to for this server process and its stdio desktop helper.
+ *
+ * - Under the current LaunchAgent (`scripts/macos/pocketagent-launchagent.sh`),
+ *   `launchd` (PID 1) launches `node` directly in both normal and `--keep-awake`
+ *   modes, so `ppid === 1` and this returns `realpath(process.execPath)`.
+ * - If an older LaunchAgent plist still wraps `node` in `/usr/bin/caffeinate`
+ *   (or another wrapper launched by `launchd`), walks parent PIDs up to the
+ *   direct child of PID 1 and returns that wrapper's executable path honestly.
+ */
+export function resolveResponsibleBinaryPath(opts: {
+  override?: string;
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  pid?: number;
+  ppid?: number;
+  readProcessInfo?: (pid: number) => { ppid: number; comm: string } | null;
+} = {}): string {
+  if (opts.override && opts.override.trim()) return opts.override.trim();
+  const selfReal = tryRealpath(opts.execPath ?? process.execPath);
+  const platform = opts.platform ?? process.platform;
+  const ppid = opts.ppid ?? process.ppid;
+  if (platform !== 'darwin' || ppid <= 1) {
+    return selfReal;
+  }
+
+  // Only invoke `/bin/ps` when actually running on macOS (or when a test injects `readProcessInfo`).
+  const reader =
+    opts.readProcessInfo ?? (process.platform === 'darwin' ? defaultReadDarwinProcessInfo : null);
+  if (!reader) return selfReal;
+
+  let curPid = ppid;
+  let responsibleComm: string | null = null;
+  const visited = new Set<number>([opts.pid ?? process.pid]);
+  for (let hop = 0; hop < 16 && curPid > 1; hop++) {
+    if (visited.has(curPid)) break;
+    visited.add(curPid);
+    const info = reader(curPid);
+    if (!info) break;
+    responsibleComm = info.comm;
+    if (info.ppid <= 1) {
+      return tryRealpath(responsibleComm);
+    }
+    curPid = info.ppid;
+  }
+
+  return responsibleComm ? tryRealpath(responsibleComm) : selfReal;
 }
 
 function buildDarwinPermissionMissingReason(
   responsibleBinary: string,
   missingPermissions: DesktopMissingPermission[],
 ): string {
+  const isCaffeinate = path.basename(responsibleBinary) === 'caffeinate';
+  const legacyCaffeinateHint = isCaffeinate
+    ? ` (Detected legacy caffeinate wrapper: re-run scripts/macos/pocketagent-launchagent.sh install --keep-awake so node runs directly under launchd instead of granting /usr/bin/caffeinate.)`
+    : '';
+  const consequence =
+    `Because the desktop helper runs as a stdio child under the LaunchAgent, macOS attributes TCC grants to the responsible process (${responsibleBinary}) rather than pocketagent-desktop-helper ` +
+    `(security trade-off: granting ${responsibleBinary} gives the same permission to every process or script run by that binary).` +
+    legacyCaffeinateHint;
+
   if (missingPermissions.length === 0) {
-    return (
-      `macOS desktop permission is missing. ` +
-      `Add ${responsibleBinary} in System Settings > Privacy & Security (macOS evaluates TCC permissions against the parent node binary run by the LaunchAgent; granting it grants access to every script run by that node binary).`
-    );
+    return `macOS desktop permission is missing. Add ${responsibleBinary} in System Settings > Privacy & Security. ${consequence}`;
   }
   const names = missingPermissions.map((p) => p.label).join(' and ');
   const paths = missingPermissions.map((p) => p.settingsPath).join('; ');
-  return (
-    `macOS ${names} permission is missing. Add ${responsibleBinary} in ${paths}. ` +
-    `Because the desktop helper runs as a stdio child of node under the LaunchAgent, macOS attributes TCC grants to that node binary rather than pocketagent-desktop-helper ` +
-    `(security trade-off: granting ${responsibleBinary} gives the same permission to every script run by that node binary).`
-  );
+  return `macOS ${names} permission is missing. Add ${responsibleBinary} in ${paths}. ${consequence}`;
 }
 
 export class DesktopHelperService {
   private readonly platform: NodeJS.Platform;
   private readonly configuredBin: string | null;
   private readonly spawnCommandOverride: DesktopHelperSpawnCommand | null;
-  private readonly responsibleBinary: string;
+  private cachedResponsibleBinary: string | null = null;
   private readonly idleMs: number;
   private readonly callTimeoutMs: number;
 
@@ -425,9 +502,19 @@ export class DesktopHelperService {
     this.platform = opts.platform ?? process.platform;
     this.configuredBin = opts.configuredBin ?? null;
     this.spawnCommandOverride = opts.spawnCommand ?? null;
-    this.responsibleBinary = resolveResponsibleBinaryPath(opts.responsibleBinaryPath);
     this.idleMs = opts.idleMs ?? DESKTOP_DEFAULT_IDLE_MS;
     this.callTimeoutMs = opts.callTimeoutMs ?? DESKTOP_TOOL_TIMEOUT_MS;
+  }
+
+  private getResponsibleBinary(): string {
+    if (this.cachedResponsibleBinary === null) {
+      this.cachedResponsibleBinary = resolveResponsibleBinaryPath({
+        override: this.opts.responsibleBinaryPath,
+        platform: this.platform,
+        readProcessInfo: this.opts.readProcessInfo,
+      });
+    }
+    return this.cachedResponsibleBinary;
   }
 
   /** Whether the helper child process is currently alive. */
@@ -532,17 +619,18 @@ export class DesktopHelperService {
       const missingPermissions = parseMissingPermissions(raw?.missingPermissions);
       const mappedState = mapErrorCodeToCapabilityState(raw?.code);
       const isDarwinPermissionMissing = this.platform === 'darwin' && mappedState === 'permission_missing';
+      const responsibleBinary = isDarwinPermissionMissing ? this.getResponsibleBinary() : undefined;
       const measured: HostCapabilityDesktopControl = raw?.ok
         ? { available: true, enabled: true, state: 'ready' }
         : {
             available: false,
             enabled: true,
             state: mappedState,
-            reason: isDarwinPermissionMissing
-              ? buildDarwinPermissionMissingReason(this.responsibleBinary, missingPermissions)
+            reason: isDarwinPermissionMissing && responsibleBinary
+              ? buildDarwinPermissionMissingReason(responsibleBinary, missingPermissions)
               : canonicalDesktopStateReason(raw?.code),
             ...(missingPermissions.length > 0 ? { missingPermissions } : {}),
-            ...(isDarwinPermissionMissing ? { responsibleBinary: this.responsibleBinary } : {}),
+            ...(responsibleBinary ? { responsibleBinary } : {}),
           };
       this.lastMeasuredStatus = measured;
       this.lastMeasuredAt = Date.now();
@@ -648,13 +736,17 @@ export class DesktopHelperService {
 
       if (raw?.isError) {
         const parsedErr = this.parseHelperError(raw);
-        const err =
+        const darwinResponsible =
           this.platform === 'darwin' && parsedErr.code === 'permission_denied'
+            ? this.getResponsibleBinary()
+            : undefined;
+        const err =
+          darwinResponsible
             ? new DesktopToolError(
                 parsedErr.code,
                 parsedErr.message,
                 buildDarwinPermissionMissingReason(
-                  this.responsibleBinary,
+                  darwinResponsible,
                   parsedErr.missingPermissions ?? [],
                 ),
                 parsedErr.missingPermissions,
@@ -673,19 +765,18 @@ export class DesktopHelperService {
           err.code === 'secure_input_enabled' ||
           err.code === 'dpi_unaware'
         ) {
-          const isDarwinPermissionMissing = this.platform === 'darwin' && err.code === 'permission_denied';
           this.lastMeasuredStatus = {
             available: false,
             enabled: true,
             state: mapErrorCodeToCapabilityState(err.code),
-            reason: isDarwinPermissionMissing
+            reason: darwinResponsible
               ? buildDarwinPermissionMissingReason(
-                  this.responsibleBinary,
+                  darwinResponsible,
                   err.missingPermissions ?? [],
                 )
               : canonicalDesktopStateReason(err.code),
             ...(err.missingPermissions?.length ? { missingPermissions: err.missingPermissions } : {}),
-            ...(isDarwinPermissionMissing ? { responsibleBinary: this.responsibleBinary } : {}),
+            ...(darwinResponsible ? { responsibleBinary: darwinResponsible } : {}),
           };
           this.lastMeasuredAt = Date.now();
         }

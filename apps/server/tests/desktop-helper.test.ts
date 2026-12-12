@@ -18,6 +18,7 @@ import {
   MACOS_HELPER_BUILD_CMD,
   WINDOWS_HELPER_BUILD_CMD,
   desktopControlSettingProblem,
+  resolveResponsibleBinaryPath,
 } from '../src/desktop/service.js';
 import { MCP_TOOLS } from '../src/mcp-server/tools.js';
 import { DESKTOP_TOOL_NAMES, PLANNER_TOOLS, findPlannerTool } from '../src/planner/tools.js';
@@ -1623,7 +1624,7 @@ describe('PA-278 Windows desktop helper & server integration', () => {
       });
       expect(capsRes.json().desktopControl.reason).toContain('/opt/homebrew/bin/node');
       expect(capsRes.json().desktopControl.reason).toContain('System Settings > Privacy & Security > Accessibility');
-      expect(capsRes.json().desktopControl.reason).toContain('every script run by that node binary');
+      expect(capsRes.json().desktopControl.reason).toContain('every process or script run by that binary');
 
       // /api/hosts reflects the cached permission_missing state synchronously.
       const hostsRes = await t.app.inject({
@@ -1745,6 +1746,54 @@ describe('PA-278 Windows desktop helper & server integration', () => {
           },
         ],
       });
+    });
+
+    it('resolves responsible binary honestly for direct launchd node vs legacy caffeinate wrapper (PA-279 Round 2)', async () => {
+      // 1. Direct launchd child (ppid === 1, normal and new --keep-awake modes): returns node executable.
+      const directNode = resolveResponsibleBinaryPath({
+        platform: 'darwin',
+        execPath: '/opt/homebrew/Cellar/node/22.14.0/bin/node',
+        pid: 500,
+        ppid: 1,
+      });
+      expect(directNode).toBe('/opt/homebrew/Cellar/node/22.14.0/bin/node');
+
+      // 2. Legacy plist wrapping node in /usr/bin/caffeinate (ppid -> caffeinate -> launchd pid 1):
+      // reports /usr/bin/caffeinate honestly instead of misleadingly naming node.
+      const legacyWrapper = resolveResponsibleBinaryPath({
+        platform: 'darwin',
+        execPath: '/opt/homebrew/Cellar/node/22.14.0/bin/node',
+        pid: 502,
+        ppid: 501,
+        readProcessInfo: (pid) =>
+          pid === 501 ? { ppid: 1, comm: '/usr/bin/caffeinate' } : null,
+      });
+      expect(legacyWrapper).toBe('/usr/bin/caffeinate');
+
+      // 3. End-to-end DesktopHelperService probe under legacy caffeinate wrapper surfaces
+      // /usr/bin/caffeinate + instructions to re-run pocketagent-launchagent.sh install --keep-awake.
+      const state = makeFakeStateFile({
+        mode: 'permission_missing',
+        missingPermissions: ['screen_recording'],
+      });
+      cleanups.push(() => state.cleanup());
+
+      const svc = new DesktopHelperService({
+        platform: 'darwin',
+        readProcessInfo: () => ({ ppid: 1, comm: '/usr/bin/caffeinate' }),
+        isEnabled: () => true,
+        spawnCommand: { command: process.execPath, args: [FAKE_HELPER_PATH, '--state', state.file] },
+        idleMs: 0,
+      });
+      cleanups.push(() => svc.closeAll());
+
+      const probed = await svc.probeStatus(true);
+      expect(probed.state).toBe('permission_missing');
+      if (process.ppid > 1) {
+        expect(probed.responsibleBinary).toBe('/usr/bin/caffeinate');
+        expect(probed.reason).toContain('/usr/bin/caffeinate');
+        expect(probed.reason).toContain('pocketagent-launchagent.sh install --keep-awake');
+      }
     });
 
     it('enforces static TCC non-prompting, signing script, and no-logging invariants on Swift helper sources', () => {

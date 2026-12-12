@@ -473,7 +473,7 @@ public final class AccessibilityController: AccessibilityControlling, @unchecked
                   let first = axWindows.first else {
                 throw DesktopHelperError(
                     code: DesktopErrorCodes.windowNotFound,
-                    message: "No accessible window is open for foreground app '\(fallbackAppName)'."
+                    message: "No accessible window is open for foreground app '\(AccessibilityHelpers.truncateLabel(fallbackAppName))'."
                 )
             }
             axWin = first

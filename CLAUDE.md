@@ -2308,15 +2308,21 @@ and implements the exact same canonical MCP stdio tool surface and error contrac
   (Retina-aware per-display screenshots via `SCScreenshotManager` on macOS 14+ / `SCStream` fallback
   on macOS 13), `CGEvent` (pointer & Unicode keyboard input), and Accessibility (`AXUIElement` tree
   inspection & pattern invocation, preferred over pixels).
-- **TCC preflight, responsible process, & `permission_missing` state:** Uses ONLY non-prompting
-  preflight checks (`CGPreflightScreenCaptureAccess()`, `AXIsProcessTrusted()`) — never
+- **TCC preflight, responsible process, `--keep-awake`, & `permission_missing` state:** Uses ONLY
+  non-prompting preflight checks (`CGPreflightScreenCaptureAccess()`, `AXIsProcessTrusted()`) — never
   `CGRequestScreenCaptureAccess`, `AXIsProcessTrustedWithOptions` prompting, `tccutil`, AppleScript,
-  or TCC database edits. Because the helper is spawned as a stdio child of `node` under the
-  LaunchAgent, macOS attributes TCC grants to the responsible parent `node` binary (`process.execPath`),
-  not `pocketagent-desktop-helper`. Missing grants surface as distinct capability state
-  `permission_missing` carrying `missingPermissions` (`id`, `label`, and exact `System Settings >
-  Privacy & Security > Screen Recording` / `Accessibility` paths) and `responsibleBinary` (the exact
-  `node` path to add, noting the broad-grant trade-off that every script run by that `node` binary
+  or TCC database edits. Because the helper is spawned as a stdio child under the LaunchAgent, macOS
+  attributes TCC grants to the responsible process launched by `launchd`. `pocketagent-launchagent.sh`
+  always launches `node` directly in `ProgramArguments` (with `--keep-awake`, it sets
+  `POCKETAGENT_KEEP_AWAKE=1` so `apps/server/src/macos/keep-awake.ts` spawns
+  `/usr/bin/caffeinate -i -w <node pid>` as a child instead of wrapping `node`), keeping `node` as
+  the responsible process in both modes; `resolveResponsibleBinaryPath` also walks parent PIDs up to
+  PID 1 on darwin so any legacy `caffeinate`-wrapped plist is still reported honestly. Missing grants
+  surface as distinct capability state `permission_missing` carrying `missingPermissions` (`id`,
+  `label`, and exact `System Settings > Privacy & Security > Screen Recording` / `Accessibility`
+  paths) and `responsibleBinary` (the `realpath`-resolved binary path — e.g. Homebrew's
+  `Cellar/node/<ver>/bin/node` rather than `/opt/homebrew/bin/node`, so Homebrew Node upgrades
+  require re-granting — noting the broad-grant trade-off that every process/script run by that binary
   inherits the grant) on `/api/capabilities`, `/api/hosts`, Hub host cards, and **Settings → Desktop
   Control**.
 - **Code signing & macOS boundary errors:** `helpers/macos-desktop/build.sh` builds a universal

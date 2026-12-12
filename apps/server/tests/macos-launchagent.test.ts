@@ -1,8 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { MACOS_CAFFEINATE_BIN, startMacKeepAwake } from '../src/macos/keep-awake.js';
 
 // scripts/macos/pocketagent-launchagent.sh can only install on macOS, but its
 // `render` subcommand is plain bash and runs anywhere, so the plist it writes
@@ -56,13 +58,12 @@ describe.skipIf(process.platform === 'win32')('macOS LaunchAgent plist (requires
     expect(plist).not.toMatch(/POCKETAGENT_/);
   });
 
-  it('wraps node in caffeinate -i with --keep-awake', () => {
-    expect(programArguments(render(['--keep-awake']))).toEqual([
-      '/usr/bin/caffeinate',
-      '-i',
-      '/opt/homebrew/bin/node',
-      'apps/server/dist/server.js',
-    ]);
+  it('keeps node as the direct launchd job and sets POCKETAGENT_KEEP_AWAKE=1 with --keep-awake (PA-279)', () => {
+    const plist = render(['--keep-awake']);
+    // node stays the launchd ProgramArguments executable (not wrapped in caffeinate)
+    // so macOS TCC attributes Screen Recording / Accessibility to node, not caffeinate.
+    expect(programArguments(plist)).toEqual(['/opt/homebrew/bin/node', 'apps/server/dist/server.js']);
+    expect(valueAfter(plist, 'POCKETAGENT_KEEP_AWAKE')).toBe('1');
   });
 
   it('XML-escapes paths', () => {
@@ -91,5 +92,57 @@ describe.skipIf(process.platform === 'win32')('macOS LaunchAgent plist (requires
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+describe('macOS keep-awake child process (PA-279)', () => {
+  function makeFakeChild() {
+    const ee = new EventEmitter() as EventEmitter & {
+      pid: number;
+      killed: boolean;
+      exitCode: number | null;
+      unref: ReturnType<typeof vi.fn>;
+      kill: ReturnType<typeof vi.fn>;
+    };
+    ee.pid = 4242;
+    ee.killed = false;
+    ee.exitCode = null;
+    ee.unref = vi.fn();
+    ee.kill = vi.fn(() => {
+      ee.killed = true;
+      return true;
+    });
+    return ee;
+  }
+
+  it('spawns /usr/bin/caffeinate -i -w <pid> as a child only on darwin when POCKETAGENT_KEEP_AWAKE=1', () => {
+    const child = makeFakeChild();
+    const spawnFn = vi.fn(() => child as unknown as ChildProcess);
+
+    const handle = startMacKeepAwake({
+      platform: 'darwin',
+      enabled: '1',
+      pid: 9876,
+      spawnFn: spawnFn as never,
+    });
+    expect(handle).not.toBeNull();
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    expect(spawnFn).toHaveBeenCalledWith(MACOS_CAFFEINATE_BIN, ['-i', '-w', '9876'], { stdio: 'ignore' });
+    expect(child.unref).toHaveBeenCalledTimes(1);
+
+    handle!.stop();
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+    // Second stop() is a no-op.
+    handle!.stop();
+    expect(child.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('never spawns caffeinate on Linux, Windows, or when disabled', () => {
+    const spawnFn = vi.fn();
+    expect(startMacKeepAwake({ platform: 'linux', enabled: '1', spawnFn: spawnFn as never })).toBeNull();
+    expect(startMacKeepAwake({ platform: 'win32', enabled: '1', spawnFn: spawnFn as never })).toBeNull();
+    expect(startMacKeepAwake({ platform: 'darwin', enabled: '0', spawnFn: spawnFn as never })).toBeNull();
+    expect(startMacKeepAwake({ platform: 'darwin', enabled: undefined, spawnFn: spawnFn as never })).toBeNull();
+    expect(spawnFn).not.toHaveBeenCalled();
   });
 });

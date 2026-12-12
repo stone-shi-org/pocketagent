@@ -213,7 +213,7 @@ describe('DesktopControlSection (PA-278)', () => {
     );
     expect(missingPermHtml).toContain('Missing macOS permissions');
     expect(missingPermHtml).toContain('/opt/homebrew/bin/node');
-    expect(missingPermHtml).toContain('every script run by that');
+    expect(missingPermHtml).toContain('every process or script run by it');
     expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Screen Recording');
     expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Accessibility');
     expect(missingPermHtml).not.toContain('disabled=""');

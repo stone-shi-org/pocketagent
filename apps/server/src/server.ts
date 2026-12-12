@@ -3,6 +3,7 @@ import { buildApp, VERSION } from './app.js';
 import { RESTART_EXIT_CODE } from './admin/index.js';
 import { loadConfig, ensureDataDirReady, ConfigError } from './config/index.js';
 import { startMdnsAdvertiser } from './discovery/mdns.js';
+import { startMacKeepAwake } from './macos/keep-awake.js';
 
 async function main(): Promise<void> {
   let config;
@@ -51,6 +52,10 @@ async function main(): Promise<void> {
   // PA-110. After `listen`, so nothing is advertised that cannot yet be
   // reached; here rather than in `buildApp` so no test ever multicasts.
   const advertiser = await startMdnsAdvertiser(config, VERSION, app.log);
+  // PA-279: macOS `--keep-awake` runs `caffeinate -i -w <pid>` as a child of
+  // `node` (never wrapping `node` in launchd ProgramArguments) so `node` stays
+  // the responsible process for macOS TCC. No-op on Linux/Windows or when unset.
+  const keepAwake = startMacKeepAwake({ logger: app.log });
 
   let shuttingDown = false;
   const shutdown = async (signal: string, exitCode = 0): Promise<void> => {
@@ -63,6 +68,7 @@ async function main(): Promise<void> {
       // that will not close must not hold the shutdown open.
       await Promise.race([
         (async () => {
+          keepAwake?.stop();
           await advertiser?.stop();
           await app.close();
         })(),

@@ -90,14 +90,18 @@ render() {
   shell=${PA_SHELL:-${SHELL:-/bin/zsh}}
   lang=${LANG:-en_US.UTF-8}
 
-  local args
+  # PA-279: Always launch `node` directly as the launchd job (never wrap `node`
+  # in `/usr/bin/caffeinate`). macOS TCC attributes Screen Recording and
+  # Accessibility grants to the responsible process launchd starts; wrapping in
+  # `caffeinate` would make `/usr/bin/caffeinate` the responsible process instead
+  # of `node`. With `--keep-awake`, setting `POCKETAGENT_KEEP_AWAKE=1` tells
+  # `server.js` to spawn `/usr/bin/caffeinate -i -w <node pid>` as a child,
+  # keeping `node` as the responsible process and releasing the assertion on exit.
+  local keep_awake_env=""
   if [[ "$keep_awake" == 1 ]]; then
-    # caffeinate -i holds an idle-sleep assertion for as long as node runs.
-    args="    <string>/usr/bin/caffeinate</string>
-    <string>-i</string>
-    <string>$(xml_escape "$node")</string>"
-  else
-    args="    <string>$(xml_escape "$node")</string>"
+    keep_awake_env="
+    <key>POCKETAGENT_KEEP_AWAKE</key>
+    <string>1</string>"
   fi
 
   cat <<EOF
@@ -113,7 +117,7 @@ render() {
   <string>$(xml_escape "$REPO")</string>
   <key>ProgramArguments</key>
   <array>
-$args
+    <string>$(xml_escape "$node")</string>
     <string>apps/server/dist/server.js</string>
   </array>
   <key>LimitLoadToSessionType</key>
@@ -137,7 +141,7 @@ $args
     <key>SHELL</key>
     <string>$(xml_escape "$shell")</string>
     <key>LANG</key>
-    <string>$(xml_escape "$lang")</string>
+    <string>$(xml_escape "$lang")</string>${keep_awake_env}
   </dict>
 </dict>
 </plist>

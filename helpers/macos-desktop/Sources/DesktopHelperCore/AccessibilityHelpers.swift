@@ -139,4 +139,17 @@ public enum AccessibilityHelpers {
         if value.count <= maxLength { return value }
         return String(value.prefix(maxLength)) + "…"
     }
+
+    /// Truncates untrusted app/window labels interpolated into error messages
+    /// to at most `maxLength` characters (default 120, matching Windows helper
+    /// `CreateTargetElevatedError` in PA-278).
+    public static func truncateLabel(_ label: String, maxLength: Int = 120) -> String {
+        let cleaned = label
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { return "unknown" }
+        if cleaned.count <= maxLength { return cleaned }
+        return String(cleaned.prefix(maxLength)) + "…"
+    }
 }
