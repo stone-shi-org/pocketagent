@@ -218,11 +218,25 @@ export function measureInkDataBytes(inkData: NoteAnnotationInkData): number {
   return new TextEncoder().encode(JSON.stringify(inkData)).byteLength;
 }
 
+export interface EnforceInkLimitsResult {
+  inkData: NoteAnnotationInkData;
+  /** Number of oldest strokes trimmed due to the 500-stroke or 100 KB cap. */
+  droppedStrokeCount: number;
+  /** Why strokes were dropped, or null when all strokes were retained. */
+  dropReason: 'stroke_limit' | 'size_limit' | 'both' | null;
+  /** True when progressive RDP simplification tightened strokes to fit within 100 KB. */
+  simplified: boolean;
+}
+
 /**
  * Enforces the `<= 500` strokes and `<= 100 KB` serialized JSON caps, progressively
- * tightening RDP simplification if a large multi-stroke drawing approaches 100 KB.
+ * tightening RDP simplification if a large multi-stroke drawing approaches 100 KB,
+ * and reports whether any oldest strokes had to be dropped so the UI can warn the user.
  */
-export function enforceInkLimits(inkData: NoteAnnotationInkData): NoteAnnotationInkData {
+export function enforceInkLimitsWithReport(
+  inkData: NoteAnnotationInkData,
+): EnforceInkLimitsResult {
+  const droppedForCount = Math.max(0, inkData.strokes.length - MAX_INK_STROKES);
   let next: NoteAnnotationInkData = {
     version: 1,
     mode: inkData.mode,
@@ -232,7 +246,12 @@ export function enforceInkLimits(inkData: NoteAnnotationInkData): NoteAnnotation
   };
 
   if (measureInkDataBytes(next) <= CLIENT_INK_BYTE_BUDGET) {
-    return next;
+    return {
+      inkData: next,
+      droppedStrokeCount: droppedForCount,
+      dropReason: droppedForCount > 0 ? 'stroke_limit' : null,
+      simplified: false,
+    };
   }
 
   for (const eps of [2.0, 3.5, 6.0, 10.0]) {
@@ -243,19 +262,48 @@ export function enforceInkLimits(inkData: NoteAnnotationInkData): NoteAnnotation
       ),
     };
     if (measureInkDataBytes(next) <= CLIENT_INK_BYTE_BUDGET) {
-      return next;
+      return {
+        inkData: next,
+        droppedStrokeCount: droppedForCount,
+        dropReason: droppedForCount > 0 ? 'stroke_limit' : null,
+        simplified: true,
+      };
     }
   }
 
   // Last resort: drop oldest strokes until within byte cap
   const trimmed = [...next.strokes];
+  let droppedForSize = 0;
   while (
     trimmed.length > 1 &&
     measureInkDataBytes({ ...next, strokes: trimmed }) > CLIENT_INK_BYTE_BUDGET
   ) {
     trimmed.shift();
+    droppedForSize += 1;
   }
-  return { ...next, strokes: trimmed };
+  const droppedStrokeCount = droppedForCount + droppedForSize;
+  const dropReason =
+    droppedForCount > 0 && droppedForSize > 0
+      ? 'both'
+      : droppedForSize > 0
+        ? 'size_limit'
+        : droppedForCount > 0
+          ? 'stroke_limit'
+          : null;
+  return {
+    inkData: { ...next, strokes: trimmed },
+    droppedStrokeCount,
+    dropReason,
+    simplified: true,
+  };
+}
+
+/**
+ * Enforces the `<= 500` strokes and `<= 100 KB` serialized JSON caps, progressively
+ * tightening RDP simplification if a large multi-stroke drawing approaches 100 KB.
+ */
+export function enforceInkLimits(inkData: NoteAnnotationInkData): NoteAnnotationInkData {
+  return enforceInkLimitsWithReport(inkData).inkData;
 }
 
 // ---------------------------------------------------------------------------

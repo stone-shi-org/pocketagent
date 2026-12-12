@@ -205,7 +205,10 @@ import { useVaultEvents } from '../notes/useVaultEvents.js';
 import { useVaultIcons } from '../notes/vault-icons-store.js';
 import { useExcalidrawEmbedHydration } from '../notes/useExcalidrawEmbedHydration.js';
 import { useMermaidHydration } from '../notes/useMermaidHydration.js';
-import { useNoteAnnotations } from '../notes/useNoteAnnotations.js';
+import {
+  useNoteAnnotations,
+  type RefreshAnnotationsOptions,
+} from '../notes/useNoteAnnotations.js';
 import { buildPlainTextIndex, extractSelectionAnchor } from '../notes/annotations-dom.js';
 import {
   ANNOTATION_WRITEBACK_IDLE_MS,
@@ -656,7 +659,9 @@ export function NotesVaultPage({
   const [backlinksError, setBacklinksError] = useState<string | null>(null);
   const [backlinksOpen, setBacklinksOpen] = useState(false);
   const [annotationsOpen, setAnnotationsOpen] = useState(false);
-  const refreshAnnotationsRef = useRef<() => Promise<unknown>>(() => Promise.resolve(null));
+  const refreshAnnotationsRef = useRef<(opts?: RefreshAnnotationsOptions) => Promise<unknown>>(
+    () => Promise.resolve(null),
+  );
 
   // PA-204 (Notes v2): Outline panel state (per-vault persisted open/floating/docked/position) + right-side dock tab
   const [outlinePref, setOutlinePrefState] = useState<OutlinePanelPref>(() =>
@@ -1787,7 +1792,7 @@ export function NotesVaultPage({
       }
       if (event.type === 'annotations_changed') {
         if (activePathRef.current && event.path === activePathRef.current) {
-          void refreshAnnotationsRef.current();
+          void refreshAnnotationsRef.current({ eventVersion: event.version ?? null });
         }
         return;
       }
@@ -6921,6 +6926,24 @@ export function NotesVaultPage({
                             className="pa-ann-icon-btn"
                             aria-label="Dismiss annotation error"
                             onClick={noteAnnotations.dismissError}
+                          >
+                            <Icon name="close" size={13} />
+                          </button>
+                        </div>
+                      )}
+                      {noteAnnotations.inkNotice && (
+                        <div
+                          className="pa-ann-ink-notice-banner pa-ann-note-banner"
+                          role="status"
+                          data-testid="pa-ann-ink-limit-notice"
+                        >
+                          <Icon name="alert-triangle" size={14} />
+                          <span>{noteAnnotations.inkNotice}</span>
+                          <button
+                            type="button"
+                            className="pa-ann-icon-btn"
+                            aria-label="Dismiss ink limit notice"
+                            onClick={noteAnnotations.dismissInkNotice}
                           >
                             <Icon name="close" size={13} />
                           </button>

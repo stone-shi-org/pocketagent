@@ -1365,15 +1365,34 @@ try {
   await sketchCardLoc.scrollIntoViewIfNeeded();
   const sketchSvgBox = await sketchCardLoc.locator('.pa-sketch-pad-wrap svg.pa-ink-svg').boundingBox();
   if (sketchSvgBox) {
+    // Draw 3 rapid consecutive strokes overlapping the 420ms debounce & SSE self-echo window
     await cdpPenStroke([
       { x: sketchSvgBox.x + 40, y: sketchSvgBox.y + 40, force: 0.6 },
       { x: sketchSvgBox.x + 140, y: sketchSvgBox.y + 110, force: 0.8 },
       { x: sketchSvgBox.x + 240, y: sketchSvgBox.y + 70, force: 0.7 },
     ]);
+    await sleep(220);
+    await cdpPenStroke([
+      { x: sketchSvgBox.x + 60, y: sketchSvgBox.y + 130, force: 0.65 },
+      { x: sketchSvgBox.x + 190, y: sketchSvgBox.y + 150, force: 0.8 },
+    ]);
+    await sleep(220);
+    await cdpPenStroke([
+      { x: sketchSvgBox.x + 260, y: sketchSvgBox.y + 40, force: 0.6 },
+      { x: sketchSvgBox.x + 340, y: sketchSvgBox.y + 120, force: 0.75 },
+    ]);
   }
   check(
-    await until(async () => (await sketchCardLoc.locator('svg.pa-ink-svg path').count()) >= 1, 6000),
-    'Drew freehand stroke inside SketchCalloutCard',
+    await until(async () => (await sketchCardLoc.locator('svg.pa-ink-svg path').count()) >= 3, 6000),
+    'Drew 3 rapid consecutive strokes inside SketchCalloutCard without SSE self-echo drop',
+  );
+  check(
+    await until(async () => {
+      if (!sketchServerId || !fs.existsSync(path.join(inkDirDisk, `${sketchServerId}.json`))) return false;
+      const parsed = JSON.parse(fs.readFileSync(path.join(inkDirDisk, `${sketchServerId}.json`), 'utf8'));
+      return Array.isArray(parsed.strokes) && parsed.strokes.length === 3;
+    }, 8000),
+    'All 3 rapid SketchCalloutCard strokes persisted intact to .ink/<id>.json',
   );
 
   // 12d. Page Ink (ProseInkOverlay) on desktop wide block (later verified as narrow-viewport chip on phone!)
@@ -1402,20 +1421,47 @@ try {
     await until(async () => (await page.locator('.pa-prose-ink-box svg.pa-ink-svg path').count()) >= 1, 6000),
     'Page Ink stroke anchored to wide paragraph block',
   );
-  // Wait for debounced PATCH to persist all 3 ink files before switching modes
+  // Immediately draw a 2nd Page Ink stroke and switch notes BEFORE the 420ms debounce fires
+  // to verify pending ink saves flush on note change instead of being discarded!
+  if (prefaceBox) {
+    await cdpPenStroke([
+      { x: prefaceBox.x + 300, y: prefaceBox.y + prefaceBox.height * 0.35, force: 0.65 },
+      { x: prefaceBox.x + 410, y: prefaceBox.y + prefaceBox.height * 0.7, force: 0.8 },
+    ]);
+  }
+  // Switch straight to Replication.md before 420ms debounce elapses
+  await page.locator('.vault-tree-row', { hasText: 'Replication' }).first().click();
+  check(
+    await until(async () => {
+      const txt = await page.locator('article.notes-reader').textContent().catch(() => '');
+      return Boolean(txt && txt.includes('State-machine replication'));
+    }, 8000),
+    'Switched immediately to Replication.md before ink debounce elapsed',
+  );
+  // Verify the flushed Page Ink save persisted BOTH strokes to .ink/*.json on disk!
   check(
     await until(async () => {
       if (!fs.existsSync(inkDirDisk)) return false;
       const files = fs.readdirSync(inkDirDisk).filter((f) => f.endsWith('.json'));
       if (files.length < 3) return false;
-      return files.every((f) => {
+      let proseHasTwo = false;
+      for (const f of files) {
         const parsed = JSON.parse(fs.readFileSync(path.join(inkDirDisk, f), 'utf8'));
-        return Array.isArray(parsed.strokes) && parsed.strokes.length >= 1;
-      });
+        if (!Array.isArray(parsed.strokes) || parsed.strokes.length < 1) return false;
+        if (parsed.mode === 'prose_overlay' && parsed.strokes.length === 2) {
+          proseHasTwo = true;
+        }
+      }
+      return proseHasTwo;
     }, 8000),
-    'All 3 ink annotations (diagram, sketch, prose) persisted to .ink/*.json',
+    'Note switch flushed pending ink save (all 3 ink files persisted incl. 2 Page Ink strokes)',
   );
-  await page.locator('[data-testid="pa-pencil-palette"] button[aria-label="Close Pencil palette"]').click();
+  // Switch back to Distributed Systems v2.md for Annotations dock & Live Preview widget checks
+  await page.locator('.vault-tree-row', { hasText: 'Distributed Systems v2' }).first().click();
+  check(
+    await until(async () => (await page.locator('.pa-prose-ink-box svg.pa-ink-svg path').count()) >= 2, 8000),
+    'Returning to Distributed Systems v2.md restored both flushed Page Ink strokes',
+  );
 
   // 12e. Ink filter chip in Annotations dock + SVG thumbnails
   if (!(await page.locator('[data-testid="pa-ann-docked"]').isVisible().catch(() => false))) {

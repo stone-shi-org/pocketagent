@@ -140,7 +140,7 @@ function isMermaidSourcePre(el: HTMLElement): boolean {
 }
 
 export function shouldSkipDomElement(el: HTMLElement): boolean {
-  if (SKIP_ELEMENT_TAGS.has(el.tagName)) return true;
+  if (SKIP_ELEMENT_TAGS.has((el.tagName || '').toUpperCase())) return true;
   if (el.getAttribute('data-annotation-ui') === 'true') return true;
   if (el.getAttribute('data-mermaid-hydrated') === '1') return true;
   const ttsSkip = el.getAttribute('data-tts-skip');

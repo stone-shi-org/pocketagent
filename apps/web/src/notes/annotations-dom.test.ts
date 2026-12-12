@@ -704,4 +704,19 @@ describe('notes annotations DOM engine', () => {
     expect(p2.nextElementSibling).toBe(blockHost!.hostEl as unknown as FakeElement);
     expect(p1.nextElementSibling).toBe(textHost!.hostEl as unknown as FakeElement);
   });
+
+  it('skips text inside bare inline lowercase <svg> elements (SVG namespace case-insensitivity)', () => {
+    // In browsers, SVGElement.tagName is lowercase "svg", not uppercase "SVG".
+    const svgEl = el('svg', {}, [el('text', {}, ['Hidden SVG Label'])]);
+    svgEl.tagName = 'svg';
+    const body = el('article', [
+      el('p', ['Before diagram.']),
+      svgEl,
+      el('p', ['After diagram.']),
+    ]);
+    const idx = buildPlainTextIndex(body as unknown as HTMLElement);
+    expect(idx.fullText).toContain('Before diagram.');
+    expect(idx.fullText).toContain('After diagram.');
+    expect(idx.fullText).not.toContain('Hidden SVG Label');
+  });
 });

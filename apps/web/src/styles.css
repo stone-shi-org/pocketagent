@@ -29735,6 +29735,22 @@ mark.pa-ann-mark:focus-visible {
   position: relative;
 }
 
+.pa-ann-ink-notice-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn, #d97706) 42%, var(--border));
+  background: color-mix(in srgb, var(--warn, #d97706) 11%, var(--bg-elev, var(--bg)));
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.pa-ann-ink-notice-banner > span {
+  flex: 1;
+}
+
 .pa-pencil-mode-pill {
   gap: 5px;
 }

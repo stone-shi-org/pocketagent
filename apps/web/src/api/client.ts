@@ -2566,22 +2566,33 @@ export function createApiClient(endpoint: HostEndpoint) {
     },
 
     /** PA-282 (Notes Annotations 2/5): Create an annotation on a note with optimistic concurrency `baseVersion`. */
-    createNoteAnnotation: (id: string, body: CreateNoteAnnotationRequest) =>
+    createNoteAnnotation: (
+      id: string,
+      body: CreateNoteAnnotationRequest,
+      opts?: { keepalive?: boolean },
+    ) =>
       request<NoteAnnotationMutationResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/annotations`,
         {
           method: 'POST',
           body: JSON.stringify(body),
+          ...(opts?.keepalive ? { keepalive: true } : {}),
         },
       ),
 
     /** PA-282 (Notes Annotations 2/5): Update an annotation (fields or re-attached anchor) with `baseVersion`. */
-    updateNoteAnnotation: (id: string, annId: string, body: UpdateNoteAnnotationRequest) =>
+    updateNoteAnnotation: (
+      id: string,
+      annId: string,
+      body: UpdateNoteAnnotationRequest,
+      opts?: { keepalive?: boolean },
+    ) =>
       request<NoteAnnotationMutationResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/annotations/${encodeURIComponent(annId)}`,
         {
           method: 'PATCH',
           body: JSON.stringify(body),
+          ...(opts?.keepalive ? { keepalive: true } : {}),
         },
       ),
 
