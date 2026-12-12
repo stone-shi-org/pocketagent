@@ -126,12 +126,14 @@ const DESKTOP_MCP_TOOLS: readonly DesktopMcpToolDef[] = [
     readOnly: true,
     async handler(desktop, principal, args) {
       const raw = (await desktop.callTool('desktop_list_windows', args)) as Record<string, unknown>;
+      const windowCount = Array.isArray(raw.windows) ? raw.windows.length : 0;
       const fenced = wrapUntrustedFileFence(
         'desktop:windows',
         JSON.stringify(raw, null, 2),
         `desktop-windows:${principal.sessionId}`,
       );
-      return { kind: 'json', value: { windows: raw.windows ?? [], fenced } };
+      // Never return raw window titles/process names outside the untrusted fence.
+      return { kind: 'json', value: { windowCount, windows: fenced } };
     },
   },
   {
@@ -285,9 +287,23 @@ const DESKTOP_MCP_TOOLS: readonly DesktopMcpToolDef[] = [
       value: z.string().max(DESKTOP_MAX_TYPE_CHARS).optional(),
     },
     readOnly: false,
-    async handler(desktop, _principal, args) {
+    async handler(desktop, principal, args) {
       const value = (await desktop.callTool('desktop_ui_invoke', args)) as Record<string, unknown>;
-      return { kind: 'json', value };
+      const fenced = wrapUntrustedFileFence(
+        `desktop:ui-invoke:${String(value.ref ?? args.ref ?? 'element')}`,
+        JSON.stringify(value, null, 2),
+        `desktop-ui-invoke:${principal.sessionId}`,
+      );
+      // Element names come from untrusted apps/web pages — keep them strictly inside the fence.
+      return {
+        kind: 'json',
+        value: {
+          ok: value.ok ?? true,
+          ref: value.ref ?? args.ref,
+          action: value.action ?? args.action ?? 'invoke',
+          result: fenced,
+        },
+      };
     },
   },
   {
@@ -298,9 +314,22 @@ const DESKTOP_MCP_TOOLS: readonly DesktopMcpToolDef[] = [
       windowId: z.string().min(1).max(128),
     },
     readOnly: false,
-    async handler(desktop, _principal, args) {
+    async handler(desktop, principal, args) {
       const value = (await desktop.callTool('desktop_focus_window', args)) as Record<string, unknown>;
-      return { kind: 'json', value };
+      const fenced = wrapUntrustedFileFence(
+        `desktop:focus-window:${String(value.id ?? args.windowId ?? 'window')}`,
+        JSON.stringify(value, null, 2),
+        `desktop-focus-window:${principal.sessionId}`,
+      );
+      // Window title and process name are untrusted — keep them strictly inside the fence.
+      return {
+        kind: 'json',
+        value: {
+          id: value.id ?? args.windowId,
+          focused: value.focused === true,
+          window: fenced,
+        },
+      };
     },
   },
 ];
@@ -488,7 +517,7 @@ export class DesktopMcpServerService {
           annotations: {
             title: tool.title,
             readOnlyHint: tool.readOnly,
-            destructiveHint: false,
+            destructiveHint: !tool.readOnly,
             openWorldHint: false,
           },
         },

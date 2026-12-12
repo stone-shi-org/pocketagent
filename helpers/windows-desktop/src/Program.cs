@@ -9,10 +9,11 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        // Use UTF-8 without BOM on stdio so NDJSON JSON-RPC framing is clean.
+        // Use explicit UTF-8 (no BOM) streams over standard I/O rather than setting
+        // Console.InputEncoding/OutputEncoding, which can throw when launched headless without a console.
         var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-        Console.InputEncoding = utf8NoBom;
-        Console.OutputEncoding = utf8NoBom;
+        using var stdin = new StreamReader(Console.OpenStandardInput(), utf8NoBom, detectEncodingFromByteOrderMarks: false);
+        using var stdout = new StreamWriter(Console.OpenStandardOutput(), utf8NoBom) { AutoFlush = true };
 
         var state = new DesktopStateChecker();
         state.InitializeAtStartup();
@@ -26,8 +27,7 @@ internal static class Program
         if (args.Length > 0 && string.Equals(args[0], "--health", StringComparison.Ordinal))
         {
             DesktopHealthDto health = state.GetHealth();
-            Console.Out.WriteLine(System.Text.Json.JsonSerializer.Serialize(health, DesktopContract.JsonOptions));
-            Console.Out.Flush();
+            stdout.WriteLine(System.Text.Json.JsonSerializer.Serialize(health, DesktopContract.JsonOptions));
             return health.Ok ? 0 : 1;
         }
 
@@ -46,13 +46,12 @@ internal static class Program
         Console.Error.WriteLine($"[desktop-helper] started dpiAware={state.IsDpiAwarePerMonitorV2}");
 
         string? line;
-        while ((line = Console.In.ReadLine()) is not null)
+        while ((line = stdin.ReadLine()) is not null)
         {
             string? response = dispatcher.HandleLine(line);
             if (response is not null)
             {
-                Console.Out.WriteLine(response);
-                Console.Out.Flush();
+                stdout.WriteLine(response);
             }
         }
 

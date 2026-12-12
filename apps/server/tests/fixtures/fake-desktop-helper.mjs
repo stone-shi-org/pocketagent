@@ -29,6 +29,8 @@ function readState() {
     focusedIsPassword: false,
     elevatedWindowId: 'hwnd:0xADMIN01',
     normalWindowId: 'hwnd:0x10042',
+    normalWindowTitle: 'Untitled - Notepad',
+    buttonName: 'Save',
   };
   if (!statePath) return defaults;
   try {
@@ -183,7 +185,7 @@ function handleToolCall(name, args) {
         windows: [
           {
             id: state.normalWindowId,
-            title: 'Untitled - Notepad',
+            title: state.normalWindowTitle,
             processName: 'Notepad',
             pid: 4120,
             bounds: { x: 100, y: 100, width: 800, height: 600 },
@@ -220,7 +222,7 @@ function handleToolCall(name, args) {
       }
       return okResult({
         id: state.normalWindowId,
-        title: 'Untitled - Notepad',
+        title: state.normalWindowTitle,
         processName: 'Notepad',
         pid: 4120,
         bounds: { x: 100, y: 100, width: 800, height: 600 },
@@ -233,7 +235,7 @@ function handleToolCall(name, args) {
     case 'desktop_ui_tree':
       return okResult({
         windowId: args.windowId || state.normalWindowId,
-        windowTitle: 'Untitled - Notepad',
+        windowTitle: state.normalWindowTitle,
         nodeCount: 3,
         truncated: false,
         nodes: [
@@ -250,7 +252,7 @@ function handleToolCall(name, args) {
           {
             ref: 'u2',
             controlType: 'Button',
-            name: 'Save',
+            name: state.buttonName,
             automationId: 'SaveButton',
             bounds: { x: 120, y: 120, width: 64, height: 28 },
             enabled: true,
@@ -275,14 +277,14 @@ function handleToolCall(name, args) {
     case 'desktop_ui_find':
       return okResult({
         windowId: args.windowId || state.normalWindowId,
-        windowTitle: 'Untitled - Notepad',
+        windowTitle: state.normalWindowTitle,
         matchCount: 1,
         truncated: false,
         matches: [
           {
             ref: 'u2',
             controlType: 'Button',
-            name: args.name || 'Save',
+            name: args.name || state.buttonName,
             automationId: args.automationId || 'SaveButton',
             bounds: { x: 120, y: 120, width: 64, height: 28 },
             enabled: true,
@@ -311,7 +313,7 @@ function handleToolCall(name, args) {
         const val = String(args.value ?? '');
         return okResult({ ok: true, ref, action, charsSet: val.length });
       }
-      return okResult({ ok: true, ref, action });
+      return okResult({ ok: true, ref, action, controlType: 'Button', name: state.buttonName });
     }
 
     case 'desktop_click':

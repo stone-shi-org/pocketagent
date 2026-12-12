@@ -113,4 +113,35 @@ public sealed class ErrorClassifierTests
         Assert.True(ErrorClassifier.IsTargetElevated(ErrorClassifier.IntegrityMedium, ErrorClassifier.IntegritySystem, null));
         Assert.True(ErrorClassifier.IsTargetElevated(ErrorClassifier.IntegrityMedium, null, ErrorClassifier.Win32ErrorAccessDenied));
     }
+
+    [Fact]
+    public void PasswordCheck_EnsureNotPasswordForWrite_AllowsOnlyExplicitFalseAndFailsClosedOtherwise()
+    {
+        // Explicit false -> allowed.
+        PasswordCheck.EnsureNotPasswordForWrite(() => false);
+
+        // Explicit true -> password_field_refused.
+        var pwEx = Assert.Throws<DesktopHelperException>(() => PasswordCheck.EnsureNotPasswordForWrite(() => true));
+        Assert.Equal(DesktopErrorCodes.PasswordFieldRefused, pwEx.Code);
+
+        // Null / no focused element -> fails closed with action_failed.
+        var nullEx = Assert.Throws<DesktopHelperException>(() => PasswordCheck.EnsureNotPasswordForWrite(() => null));
+        Assert.Equal(DesktopErrorCodes.ActionFailed, nullEx.Code);
+        Assert.Contains("password field", nullEx.Message);
+
+        // Any unexpected UIA/COM exception -> fails closed with action_failed.
+        var errEx = Assert.Throws<DesktopHelperException>(() =>
+            PasswordCheck.EnsureNotPasswordForWrite(() => throw new System.InvalidOperationException("COM error")));
+        Assert.Equal(DesktopErrorCodes.ActionFailed, errEx.Code);
+        Assert.Contains("password field", errEx.Message);
+    }
+
+    [Fact]
+    public void PasswordCheck_IsPasswordForReadRedaction_FailsClosedOnNullOrException()
+    {
+        Assert.False(PasswordCheck.IsPasswordForReadRedaction(() => false));
+        Assert.True(PasswordCheck.IsPasswordForReadRedaction(() => true));
+        Assert.True(PasswordCheck.IsPasswordForReadRedaction(() => null));
+        Assert.True(PasswordCheck.IsPasswordForReadRedaction(() => throw new System.InvalidOperationException("UIA unavailable")));
+    }
 }

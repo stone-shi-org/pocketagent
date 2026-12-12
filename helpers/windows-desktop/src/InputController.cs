@@ -165,7 +165,7 @@ public sealed class InputController
             inputs.Add(MakeKeyInput(modifiers[i], 0, Win32Native.KEYEVENTF_KEYUP));
         }
 
-        SendOrThrow(inputs.ToArray());
+        SendOrThrow(inputs.ToArray(), modifiers);
         return new { ok = true, key = keyChord };
     }
 
@@ -276,30 +276,32 @@ public sealed class InputController
 
     private static void EnsureFocusedElementIsNotPassword()
     {
-        try
+        // Fail closed: if FocusedElement is null or UIA throws (COM error, focus transition,
+        // element gone), refuse typing rather than risking entry into a password field.
+        PasswordCheck.EnsureNotPasswordForWrite(() =>
         {
             AutomationElement? focused = AutomationElement.FocusedElement;
-            if (focused is not null && focused.Current.IsPassword)
-            {
-                throw ErrorClassifier.CreatePasswordFieldRefusedError();
-            }
-        }
-        catch (DesktopHelperException)
-        {
-            throw;
-        }
-        catch
-        {
-            // FocusedElement can throw ElementNotAvailable if focus is in transition; do not mask other errors.
-        }
+            if (focused is null) return null;
+            return focused.Current.IsPassword;
+        });
     }
 
-    private void SendOrThrow(Win32Native.INPUT[] inputs)
+    private void SendOrThrow(Win32Native.INPUT[] inputs, IReadOnlyList<ushort>? heldModifiers = null)
     {
         uint sent = Win32Native.SendInput((uint)inputs.Length, inputs, InputSize);
-        if (sent == 0)
+        if (sent != (uint)inputs.Length)
         {
             int err = Marshal.GetLastWin32Error();
+            // On a partial key-chord send, best-effort release any modifiers so no key stays stuck.
+            if (sent > 0 && heldModifiers is not null && heldModifiers.Count > 0)
+            {
+                var release = new Win32Native.INPUT[heldModifiers.Count];
+                for (int i = 0; i < heldModifiers.Count; i++)
+                {
+                    release[i] = MakeKeyInput(heldModifiers[heldModifiers.Count - 1 - i], 0, Win32Native.KEYEVENTF_KEYUP);
+                }
+                Win32Native.SendInput((uint)release.Length, release, InputSize);
+            }
             // Re-check desktop state so a concurrent UAC prompt reports secure_desktop instead of generic error 5.
             _state.EnsureDesktopReady();
             if (err == ErrorClassifier.Win32ErrorAccessDenied)
@@ -310,7 +312,9 @@ public sealed class InputController
             }
             throw new DesktopHelperException(
                 DesktopErrorCodes.ActionFailed,
-                $"SendInput failed (Win32 error {err}).");
+                sent == 0
+                    ? $"SendInput failed (Win32 error {err})."
+                    : $"SendInput partially failed ({sent}/{inputs.Length} events sent, Win32 error {err}).");
         }
     }
 

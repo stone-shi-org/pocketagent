@@ -211,25 +211,163 @@ public sealed class McpToolDispatcher
 
     private static object[] BuildToolCatalog() => new object[]
     {
-        ToolDef("desktop_screenshot", "Capture monitor screenshot", true),
-        ToolDef("desktop_list_windows", "List visible top-level windows", true),
-        ToolDef("desktop_ui_tree", "Inspect window UI Automation tree", true),
-        ToolDef("desktop_ui_find", "Find UI Automation elements", true),
-        ToolDef("desktop_click", "Click at physical screen coordinates", false),
-        ToolDef("desktop_move", "Move mouse pointer to screen coordinates", false),
-        ToolDef("desktop_scroll", "Scroll mouse wheel", false),
-        ToolDef("desktop_type", "Type Unicode text into focused control", false),
-        ToolDef("desktop_key", "Press a key or key chord", false),
-        ToolDef("desktop_ui_invoke", "Invoke a UI Automation pattern on a referenced element", false),
-        ToolDef("desktop_focus_window", "Focus a window by id", false),
+        ToolDef(
+            "desktop_screenshot",
+            "Capture monitor screenshot",
+            true,
+            new
+            {
+                type = "object",
+                properties = new
+                {
+                    monitor = new { type = "integer" },
+                    format = new { type = "string", @enum = new[] { "jpeg", "png" } },
+                    quality = new { type = "integer" },
+                    maxWidth = new { type = "integer" },
+                    maxHeight = new { type = "integer" },
+                },
+            }),
+        ToolDef(
+            "desktop_list_windows",
+            "List visible top-level windows",
+            true,
+            new
+            {
+                type = "object",
+                properties = new { includeMinimized = new { type = "boolean" } },
+            }),
+        ToolDef(
+            "desktop_ui_tree",
+            "Inspect window UI Automation tree",
+            true,
+            new
+            {
+                type = "object",
+                properties = new
+                {
+                    windowId = new { type = "string" },
+                    maxDepth = new { type = "integer" },
+                    maxNodes = new { type = "integer" },
+                },
+            }),
+        ToolDef(
+            "desktop_ui_find",
+            "Find UI Automation elements",
+            true,
+            new
+            {
+                type = "object",
+                properties = new
+                {
+                    windowId = new { type = "string" },
+                    name = new { type = "string" },
+                    controlType = new { type = "string" },
+                    automationId = new { type = "string" },
+                    maxResults = new { type = "integer" },
+                },
+            }),
+        ToolDef(
+            "desktop_click",
+            "Click at physical screen coordinates",
+            false,
+            new
+            {
+                type = "object",
+                properties = new
+                {
+                    x = new { type = "number" },
+                    y = new { type = "number" },
+                    button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
+                    clickCount = new { type = "integer" },
+                },
+                required = new[] { "x", "y" },
+            }),
+        ToolDef(
+            "desktop_move",
+            "Move mouse pointer to screen coordinates",
+            false,
+            new
+            {
+                type = "object",
+                properties = new
+                {
+                    x = new { type = "number" },
+                    y = new { type = "number" },
+                },
+                required = new[] { "x", "y" },
+            }),
+        ToolDef(
+            "desktop_scroll",
+            "Scroll mouse wheel",
+            false,
+            new
+            {
+                type = "object",
+                properties = new
+                {
+                    x = new { type = "number" },
+                    y = new { type = "number" },
+                    deltaX = new { type = "number" },
+                    deltaY = new { type = "number" },
+                },
+            }),
+        ToolDef(
+            "desktop_type",
+            "Type Unicode text into focused control",
+            false,
+            new
+            {
+                type = "object",
+                properties = new
+                {
+                    text = new { type = "string" },
+                    submit = new { type = "boolean" },
+                },
+                required = new[] { "text" },
+            }),
+        ToolDef(
+            "desktop_key",
+            "Press a key or key chord",
+            false,
+            new
+            {
+                type = "object",
+                properties = new { key = new { type = "string" } },
+                required = new[] { "key" },
+            }),
+        ToolDef(
+            "desktop_ui_invoke",
+            "Invoke a UI Automation pattern on a referenced element",
+            false,
+            new
+            {
+                type = "object",
+                properties = new
+                {
+                    @ref = new { type = "string" },
+                    action = new { type = "string", @enum = new[] { "invoke", "set_value", "toggle", "expand", "collapse", "select", "focus" } },
+                    value = new { type = "string" },
+                },
+                required = new[] { "ref" },
+            }),
+        ToolDef(
+            "desktop_focus_window",
+            "Focus a window by id",
+            false,
+            new
+            {
+                type = "object",
+                properties = new { windowId = new { type = "string" } },
+                required = new[] { "windowId" },
+            }),
     };
 
-    private static object ToolDef(string name, string description, bool readOnly) => new
+    private static object ToolDef(string name, string description, bool readOnly, object inputSchema) => new
     {
         name,
         description,
-        inputSchema = new { type = "object", properties = new { } },
-        annotations = new { readOnlyHint = readOnly, destructiveHint = false },
+        inputSchema,
+        annotations = new { readOnlyHint = readOnly, destructiveHint = !readOnly },
     };
 
     private static string SerializeResult(object? id, object result) =>

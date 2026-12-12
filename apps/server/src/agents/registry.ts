@@ -645,11 +645,21 @@ function quoteWin32CmdToken(value: string, forceQuote: boolean): string {
  *   (`EINVAL`, CVE-2024-27980), so these are wrapped in `cmd.exe /d /s /c "..."`
  *   with `windowsVerbatimArguments: true` and strict character validation.
  */
+/**
+ * Resolves `cmd.exe` under `%SystemRoot%\System32` rather than via PATH
+ * (on Windows PATH search checks the current working directory first).
+ */
+export function windowsCmdExePath(systemRoot?: string): string {
+  const root = systemRoot || process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
+  return `${root.replace(/[\\/]+$/, '')}\\System32\\cmd.exe`;
+}
+
 export function buildExecutableSpawnSpec(
   executable: string,
   args: readonly string[],
   platform: NodeJS.Platform = process.platform,
   p: Pick<PathModule, 'extname'> = path,
+  systemRoot?: string,
 ): ExecutableSpawnSpec {
   if (platform !== 'win32' || !isWindowsShimPath(executable, p)) {
     return {
@@ -663,7 +673,7 @@ export function buildExecutableSpawnSpec(
     ...args.map((arg) => quoteWin32CmdToken(arg, false)),
   ];
   return {
-    command: 'cmd.exe',
+    command: windowsCmdExePath(systemRoot),
     args: ['/d', '/s', '/c', `"${tokens.join(' ')}"`],
     windowsVerbatimArguments: true,
   };

@@ -27,9 +27,20 @@ export interface KillProcessTreeOptions {
   kill?: (pid: number, signal?: NodeJS.Signals | number) => void;
   /** Injectable for tests; defaults to `execFile`. */
   execFile?: ProcessTreeExecFile;
+  /** Injectable Windows SystemRoot for tests (defaults to `process.env.SystemRoot || 'C:\\Windows'`). */
+  systemRoot?: string;
 }
 
 const TASKKILL_TIMEOUT_MS = 10_000;
+
+/**
+ * Resolves `taskkill.exe` under `%SystemRoot%\System32` rather than via PATH
+ * (on Windows PATH search checks the current working directory first).
+ */
+export function windowsTaskkillPath(systemRoot?: string): string {
+  const root = systemRoot || process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
+  return `${root.replace(/[\\/]+$/, '')}\\System32\\taskkill.exe`;
+}
 
 export function isPosixAlreadyGoneError(err: unknown): boolean {
   return (err as { code?: unknown } | null | undefined)?.code === 'ESRCH';
@@ -100,7 +111,7 @@ export function killProcessTree(
       });
     try {
       execFileFn(
-        'taskkill',
+        windowsTaskkillPath(options.systemRoot),
         ['/T', '/F', '/PID', String(pid)],
         { windowsHide: true, timeout: TASKKILL_TIMEOUT_MS },
         (err, stdout, stderr) => {

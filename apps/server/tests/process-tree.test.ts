@@ -6,6 +6,7 @@ import {
   isAlreadyGoneError,
   isWindowsTaskkillAlreadyGone,
   killProcessTree,
+  windowsTaskkillPath,
   type ProcessTreeExecFile,
   type ProcessTreeLogger,
 } from '../src/process-tree.js';
@@ -58,7 +59,7 @@ describe('killProcessTree (PA-269)', () => {
   });
 
   describe('on win32', () => {
-    it('invokes taskkill /T /F /PID <pid> via argv with windowsHide and no shell', () => {
+    it('invokes pinned %SystemRoot%\\System32\\taskkill.exe /T /F /PID <pid> via argv with windowsHide and no shell', () => {
       const logger = makeLogger();
       const execFile = vi.fn<ProcessTreeExecFile>((_file, _args, _opts, cb) => {
         cb(null, 'SUCCESS: The process with PID 4321 has been terminated.\r\n', '');
@@ -68,10 +69,15 @@ describe('killProcessTree (PA-269)', () => {
 
       expect(execFile).toHaveBeenCalledTimes(1);
       const [file, args, opts] = execFile.mock.calls[0]!;
-      expect(file).toBe('taskkill');
+      expect(file).toBe(windowsTaskkillPath());
+      expect(file).toMatch(/\\System32\\taskkill\.exe$/i);
       expect(args).toEqual(['/T', '/F', '/PID', '4321']);
       expect(opts.windowsHide).toBe(true);
       expect(logger.warns).toEqual([]);
+
+      // Respects explicit systemRoot override.
+      killProcessTree(4321, { platform: 'win32', execFile, logger, systemRoot: 'D:\\Win\\' });
+      expect(execFile.mock.calls[1]![0]).toBe('D:\\Win\\System32\\taskkill.exe');
     });
 
     it('treats process-not-found exit code 128 or taskkill not-found messages as already gone', () => {
@@ -217,7 +223,7 @@ describe('DirectPtyBackend / DirectProcessHandle (PA-269)', () => {
     expect(fakeProc.killCalls).toEqual([[], [], []]);
     expect(execFile).toHaveBeenCalledTimes(3);
     for (const call of execFile.mock.calls) {
-      expect(call[0]).toBe('taskkill');
+      expect(call[0]).toBe(windowsTaskkillPath());
       expect(call[1]).toEqual(['/T', '/F', '/PID', '7788']);
       expect(call[2].windowsHide).toBe(true);
     }

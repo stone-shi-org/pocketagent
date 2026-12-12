@@ -2331,7 +2331,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
       try {
         const res = await deps.desktop.callTool('desktop_ui_invoke', args);
-        return JSON.stringify(res, null, 2);
+        return wrapUntrustedFileFence(
+          'desktop:ui-invoke',
+          JSON.stringify(res, null, 2),
+          `planner-desktop-ui-invoke:${deps.plannerChatId ?? 'chat'}`,
+        );
       } catch (err) {
         return { content: formatDesktopToolError(err), isError: true };
       }
@@ -2355,7 +2359,11 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
       try {
         const res = await deps.desktop.callTool('desktop_focus_window', args);
-        return JSON.stringify(res, null, 2);
+        return wrapUntrustedFileFence(
+          'desktop:focus-window',
+          JSON.stringify(res, null, 2),
+          `planner-desktop-focus-window:${deps.plannerChatId ?? 'chat'}`,
+        );
       } catch (err) {
         return { content: formatDesktopToolError(err), isError: true };
       }

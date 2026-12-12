@@ -28,6 +28,7 @@ import {
 import {
   agentBinSearchDirs,
   buildExecutableSpawnSpec,
+  windowsCmdExePath,
   createDefaultRegistry,
   executableSearchDirs,
   findExecutableCandidates,
@@ -2150,10 +2151,14 @@ describe('Windows agent install catalog, PowerShell runner, icacls preflight, an
     expect(
       buildExecutableSpawnSpec('C:\\Users\\pa\\.pi\\agent\\bin\\pi.cmd', ['--offline', '--list-models'], 'win32', path.win32),
     ).toEqual({
-      command: 'cmd.exe',
+      command: windowsCmdExePath(),
       args: ['/d', '/s', '/c', '""C:\\Users\\pa\\.pi\\agent\\bin\\pi.cmd" --offline --list-models"'],
       windowsVerbatimArguments: true,
     });
+    expect(windowsCmdExePath()).toMatch(/\\System32\\cmd\.exe$/i);
+    expect(
+      buildExecutableSpawnSpec('C:\\Users\\pa\\.pi\\agent\\bin\\pi.cmd', ['--version'], 'win32', path.win32, 'D:\\Win\\').command,
+    ).toBe('D:\\Win\\System32\\cmd.exe');
 
     expect(
       buildExecutableSpawnSpec(
@@ -2163,7 +2168,7 @@ describe('Windows agent install catalog, PowerShell runner, icacls preflight, an
         path.win32,
       ),
     ).toEqual({
-      command: 'cmd.exe',
+      command: windowsCmdExePath(),
       args: [
         '/d',
         '/s',

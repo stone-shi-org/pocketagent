@@ -162,6 +162,12 @@ public static class ErrorClassifier
             "Refusing to type into a password field. Ask a person at the machine to enter credentials directly.",
             "Never ask for or type passwords through desktop automation.");
 
+    public static DesktopHelperException CreatePasswordCheckUnavailableError() =>
+        new(
+            DesktopErrorCodes.ActionFailed,
+            "Could not verify the focused control is not a password field; refusing to enter text.",
+            "Focus a verified non-password control and retry, or ask a person at the machine to enter text directly.");
+
     public static string IntegrityRidLabel(uint rid) => rid switch
     {
         < IntegrityLow => "untrusted",
@@ -171,4 +177,60 @@ public static class ErrorClassifier
         < IntegritySystem => "high",
         _ => "system",
     };
+}
+
+/// <summary>
+/// Pure fail-closed password-field decision helpers (PA-278).
+/// Kept free of UIA dependencies so every branch is directly unit-testable.
+/// </summary>
+public static class PasswordCheck
+{
+    /// <summary>
+    /// Verifies that a write/typing target is definitively NOT a password field.
+    /// - probe returns true  -> throws password_field_refused
+    /// - probe returns false -> allowed
+    /// - probe returns null (no focused element / ambiguous) or throws -> fails CLOSED with action_failed
+    /// </summary>
+    public static void EnsureNotPasswordForWrite(Func<bool?> probeIsPassword)
+    {
+        bool? result;
+        try
+        {
+            result = probeIsPassword();
+        }
+        catch (DesktopHelperException)
+        {
+            throw;
+        }
+        catch
+        {
+            throw ErrorClassifier.CreatePasswordCheckUnavailableError();
+        }
+
+        if (result == true)
+        {
+            throw ErrorClassifier.CreatePasswordFieldRefusedError();
+        }
+
+        if (result != false)
+        {
+            throw ErrorClassifier.CreatePasswordCheckUnavailableError();
+        }
+    }
+
+    /// <summary>
+    /// Determines whether a control's value must be redacted when reading UI trees.
+    /// Fails CLOSED: any exception or ambiguous result is treated as a password field.
+    /// </summary>
+    public static bool IsPasswordForReadRedaction(Func<bool?> probeIsPassword)
+    {
+        try
+        {
+            return probeIsPassword() != false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
 }

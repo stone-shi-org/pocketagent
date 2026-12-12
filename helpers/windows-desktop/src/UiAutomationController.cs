@@ -55,6 +55,10 @@ public sealed class UiAutomationController
         int maxResults = Math.Clamp(requestedMaxResults ?? 50, 1, 200);
         var (root, resolvedWindowId, windowTitle) = ResolveRootElement(windowId);
 
+        // Replace previous ref table so stale COM/UIA objects cannot grow unboundedly across calls.
+        _refs.Clear();
+        _nextRef = 1;
+
         var matches = new List<DesktopUiNodeDto>();
         bool truncated = false;
         int visited = 0;
@@ -86,7 +90,6 @@ public sealed class UiAutomationController
         string normalizedAction = string.IsNullOrWhiteSpace(action) ? "invoke" : action.Trim().ToLowerInvariant();
         string elementName;
         string controlTypeName;
-        bool isPassword;
         IntPtr targetHwnd;
 
         try
@@ -94,7 +97,6 @@ public sealed class UiAutomationController
             var cur = element.Current;
             elementName = cur.Name ?? string.Empty;
             controlTypeName = FormatControlType(cur.ControlType);
-            isPassword = cur.IsPassword;
             targetHwnd = ResolveOwningHwnd(element);
         }
         catch (ElementNotAvailableException)
@@ -109,9 +111,22 @@ public sealed class UiAutomationController
             _state.EnsureWindowNotElevated(targetHwnd, elementName);
         }
 
-        if (normalizedAction == "set_value" && isPassword)
+        if (normalizedAction == "set_value")
         {
-            throw ErrorClassifier.CreatePasswordFieldRefusedError();
+            // Fail closed: refuse set_value if IsPassword is true OR cannot be verified.
+            PasswordCheck.EnsureNotPasswordForWrite(() =>
+            {
+                try
+                {
+                    return element.Current.IsPassword;
+                }
+                catch (ElementNotAvailableException)
+                {
+                    throw new DesktopHelperException(
+                        DesktopErrorCodes.ElementNotFound,
+                        $"Element '{elementRef}' is no longer available. Refresh with desktop_ui_tree or desktop_ui_find.");
+                }
+            });
         }
 
         try
@@ -397,18 +412,35 @@ public sealed class UiAutomationController
             string refId = $"u{_nextRef++}";
             _refs[refId] = element;
 
-            bool isPassword = cur.IsPassword;
+            // Fail closed on read redaction: if IsPassword throws, treat the control as a password field.
+            bool isPassword = PasswordCheck.IsPasswordForReadRedaction(() => cur.IsPassword);
             var patterns = new List<string>();
             string? value = null;
 
             if (element.TryGetCurrentPattern(InvokePattern.Pattern, out _)) patterns.Add("invoke");
             if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
             {
-                if (!vp.Current.IsReadOnly && !isPassword) patterns.Add("set_value");
+                bool isReadOnly = true;
+                try
+                {
+                    isReadOnly = vp.Current.IsReadOnly;
+                }
+                catch
+                {
+                    isReadOnly = true;
+                }
+                if (!isReadOnly && !isPassword) patterns.Add("set_value");
                 if (!isPassword)
                 {
-                    string rawVal = vp.Current.Value ?? string.Empty;
-                    value = rawVal.Length > 200 ? rawVal.Substring(0, 200) : rawVal;
+                    try
+                    {
+                        string rawVal = vp.Current.Value ?? string.Empty;
+                        value = rawVal.Length > 200 ? rawVal.Substring(0, 200) : rawVal;
+                    }
+                    catch
+                    {
+                        value = null;
+                    }
                 }
             }
             if (element.TryGetCurrentPattern(TogglePattern.Pattern, out _)) patterns.Add("toggle");
