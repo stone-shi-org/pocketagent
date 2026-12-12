@@ -5,8 +5,9 @@
  * tabs doesn't drop a WebSocket — see its own doc comment for why. Losing that
  * whole layout on every refresh (back to the one tab the URL hash encodes)
  * would make the strip feel like it was never really there, so the ordered
- * list is mirrored to `localStorage` too, same as `terminal-font-pref.ts` and
- * `adopted-size-prefs.ts`.
+ * list is persisted per browser window in `sessionStorage` (so multiple Chrome
+ * windows open to the same PocketAgent keep independent tab strips and orders)
+ * and mirrored to `localStorage` as an initial seed for brand-new windows.
  *
  * Deliberately protocol-agnostic (no `Route` import here): this only ever
  * stores the fields each tabbable route kind needs, and every read is
@@ -79,9 +80,56 @@ function isStoredRouteShape(value: unknown): value is StoredRouteShape {
   return false;
 }
 
+function getSessionStorage(): Storage | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function getLocalStorage(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function readPersistedOpenTabsRaw(): string | null {
+  const ss = getSessionStorage();
+  if (ss) {
+    try {
+      const windowRaw = ss.getItem(KEY);
+      if (windowRaw !== null) return windowRaw;
+    } catch {
+      /* ignore sessionStorage read errors */
+    }
+  }
+  const ls = getLocalStorage();
+  if (ls) {
+    try {
+      const seedRaw = ls.getItem(KEY);
+      if (seedRaw !== null) {
+        // Seed this window's isolated sessionStorage copy so subsequent writes in
+        // another Chrome window never clobber this window's tab strip.
+        try {
+          ss?.setItem(KEY, seedRaw);
+        } catch {
+          /* best effort */
+        }
+        return seedRaw;
+      }
+    } catch {
+      /* ignore localStorage read errors */
+    }
+  }
+  return null;
+}
+
 export function loadOpenTabRoutes(defaultHostId: string): StoredTabRoute[] {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = readPersistedOpenTabsRaw();
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -100,9 +148,15 @@ export function loadOpenTabRoutes(defaultHostId: string): StoredTabRoute[] {
 }
 
 export function saveOpenTabRoutes(routes: StoredTabRoute[]): void {
+  const serialized = JSON.stringify(routes);
   try {
-    localStorage.setItem(KEY, JSON.stringify(routes));
+    getSessionStorage()?.setItem(KEY, serialized);
   } catch {
-    /* private browsing, or no storage at all — best effort only */
+    /* private browsing, or no sessionStorage — best effort only */
+  }
+  try {
+    getLocalStorage()?.setItem(KEY, serialized);
+  } catch {
+    /* private browsing, or no localStorage — best effort only */
   }
 }

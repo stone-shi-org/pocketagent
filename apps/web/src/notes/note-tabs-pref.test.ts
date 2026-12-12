@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   loadNoteTabsState,
   MAX_PERSISTED_NOTE_TRAIL,
@@ -177,5 +177,77 @@ describe('note-tabs-pref persistence (PA-248)', () => {
     );
     expect(loadNoteTabsState('local', 'vault-1', storage, 'main')).toEqual(mainTabs);
     expect(loadNoteTabsState('local', 'vault-1', storage, 'breakout')).toEqual(breakoutTabs);
+  });
+
+  describe('per-window sessionStorage isolation', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('keeps each browser window isolated via sessionStorage while seeding new windows from localStorage', () => {
+      const sharedLocal = createMemoryStorage();
+      const windowASession = createMemoryStorage();
+      const windowBSession = createMemoryStorage();
+      vi.stubGlobal('localStorage', sharedLocal);
+
+      const initialState: NoteTabsState = {
+        tabs: [
+          {
+            id: 't1',
+            path: 'Alpha.md',
+            history: { entries: ['Alpha.md'], index: 0 },
+            lastUsedAt: 10,
+          },
+          {
+            id: 't2',
+            path: 'Beta.md',
+            history: { entries: ['Beta.md'], index: 0 },
+            lastUsedAt: 20,
+          },
+        ],
+        activeTabId: 't1',
+      };
+
+      // Window A opens Alpha + Beta
+      vi.stubGlobal('sessionStorage', windowASession);
+      saveNoteTabsState('local', 'vault-1', initialState);
+
+      // Brand-new Window B seeds from shared localStorage into its own sessionStorage
+      vi.stubGlobal('sessionStorage', windowBSession);
+      expect(loadNoteTabsState('local', 'vault-1')).toEqual(initialState);
+
+      // Window A reorders and opens a third note — updates Window A sessionStorage + shared localStorage
+      const rearrangedA: NoteTabsState = {
+        tabs: [
+          {
+            id: 't2',
+            path: 'Beta.md',
+            history: { entries: ['Beta.md'], index: 0 },
+            lastUsedAt: 20,
+          },
+          {
+            id: 't3',
+            path: 'Gamma.md',
+            history: { entries: ['Gamma.md'], index: 0 },
+            lastUsedAt: 30,
+          },
+        ],
+        activeTabId: 't3',
+      };
+      vi.stubGlobal('sessionStorage', windowASession);
+      saveNoteTabsState('local', 'vault-1', rearrangedA);
+
+      // Window B reloads/remounts the vault and still sees its own original tab strip
+      vi.stubGlobal('sessionStorage', windowBSession);
+      expect(loadNoteTabsState('local', 'vault-1')).toEqual(initialState);
+
+      // Window B closes all note tabs; an explicitly empty state stays empty rather than re-seeding from localStorage
+      saveNoteTabsState('local', 'vault-1', emptyNoteTabsState());
+      expect(loadNoteTabsState('local', 'vault-1')).toEqual(emptyNoteTabsState());
+
+      // Window A still keeps its own tabs untouched
+      vi.stubGlobal('sessionStorage', windowASession);
+      expect(loadNoteTabsState('local', 'vault-1')).toEqual(rearrangedA);
+    });
   });
 });

@@ -119,9 +119,49 @@ describe('open tabs preference', () => {
     // plain-Node test environment (and the same shape a browser's private
     // mode throwing on every access would take).
     vi.stubGlobal('localStorage', undefined);
+    vi.stubGlobal('sessionStorage', undefined);
     expect(() =>
       saveOpenTabRoutes([{ name: 'terminal', sessionId: 's-1', hostId: 'local' }]),
     ).not.toThrow();
+    expect(loadOpenTabRoutes('local')).toEqual([]);
+  });
+
+  it('isolates live tab order per window in sessionStorage while seeding new windows from localStorage', () => {
+    const sharedLocal = fakeStorage();
+    const windowASession = fakeStorage();
+    const windowBSession = fakeStorage();
+
+    // Window A starts and saves [s-1, s-2]
+    vi.stubGlobal('localStorage', sharedLocal);
+    vi.stubGlobal('sessionStorage', windowASession);
+    saveOpenTabRoutes([
+      { name: 'terminal', sessionId: 's-1', hostId: 'local' },
+      { name: 'terminal', sessionId: 's-2', hostId: 'local' },
+    ]);
+
+    // Brand-new Window B seeds from shared localStorage
+    vi.stubGlobal('sessionStorage', windowBSession);
+    expect(loadOpenTabRoutes('local').map((t) => (t.name === 'terminal' ? t.sessionId : ''))).toEqual([
+      's-1',
+      's-2',
+    ]);
+
+    // Window A rearranges to [s-2, s-3] and overwrites shared localStorage
+    vi.stubGlobal('sessionStorage', windowASession);
+    saveOpenTabRoutes([
+      { name: 'terminal', sessionId: 's-2', hostId: 'local' },
+      { name: 'terminal', sessionId: 's-3', hostId: 'local' },
+    ]);
+
+    // Window B reloads and still keeps its own [s-1, s-2] order from windowBSession
+    vi.stubGlobal('sessionStorage', windowBSession);
+    expect(loadOpenTabRoutes('local').map((t) => (t.name === 'terminal' ? t.sessionId : ''))).toEqual([
+      's-1',
+      's-2',
+    ]);
+
+    // Closing all tabs in Window B persists [] in windowBSession without reverting to localStorage
+    saveOpenTabRoutes([]);
     expect(loadOpenTabRoutes('local')).toEqual([]);
   });
 });

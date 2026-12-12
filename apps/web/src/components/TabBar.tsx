@@ -78,6 +78,45 @@ interface ContextMenuState {
   y: number;
 }
 
+/** Minimum pointer travel (px) before a tab press turns into a drag-reorder. */
+export const TAB_DRAG_THRESHOLD_PX = 6;
+
+/**
+ * Computes the destination index for a dragged tab using neighbor midpoints:
+ * - Moving left only advances once `clientX` crosses a left neighbor's midpoint.
+ * - Moving right only advances once `clientX` crosses a right neighbor's midpoint.
+ *
+ * Ignoring the dragged tab's own midpoint guarantees that clicking the right
+ * half of a tab (or jittering inside its bounds) never teleports it right.
+ */
+export function computeTabDragTargetIndex(
+  clientX: number,
+  fromIndex: number,
+  minIndex: number,
+  maxIndex: number,
+  rects: readonly { left: number; width: number }[],
+): number {
+  if (fromIndex < minIndex || fromIndex > maxIndex) return fromIndex;
+
+  for (let i = minIndex; i < fromIndex; i++) {
+    const rect = rects[i];
+    if (!rect) continue;
+    if (clientX < rect.left + rect.width / 2) {
+      return i;
+    }
+  }
+
+  for (let i = maxIndex; i > fromIndex; i--) {
+    const rect = rects[i];
+    if (!rect) continue;
+    if (clientX > rect.left + rect.width / 2) {
+      return i;
+    }
+  }
+
+  return fromIndex;
+}
+
 /**
  * The desktop workspace's browser-style tab strip.
  *
@@ -115,7 +154,15 @@ export function TabBar({
 }: Props): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null);
   const listTriggerRef = useRef<HTMLButtonElement>(null);
-  const dragId = useRef<string | null>(null);
+  const dragStateRef = useRef<{
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    active: boolean;
+  } | null>(null);
+  const liveOrderRef = useRef<string[] | null>(null);
+  const suppressClickRef = useRef(false);
   const [liveOrder, setLiveOrder] = useState<string[] | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   // Position, not just a boolean: both this and the right-click menu below
@@ -170,15 +217,45 @@ export function TabBar({
     // A click on the close button lands here first (it's inside the tab); let
     // it through as a click instead of arming a drag.
     if ((e.target as HTMLElement).closest('button')) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragId.current = id;
-    setDraggingId(id);
+    // Arm a potential drag without capturing the pointer or re-rendering yet;
+    // actual drag mode starts only after passing `TAB_DRAG_THRESHOLD_PX` so
+    // ordinary clicks and window-focus clicks never jitter or lose `onClick`.
+    dragStateRef.current = {
+      id,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      active: false,
+    };
   }
 
   function drag(e: React.PointerEvent<HTMLDivElement>): void {
-    const id = dragId.current;
+    const state = dragStateRef.current;
     const container = containerRef.current;
-    if (!id || !container) return;
+    if (!state || state.pointerId !== e.pointerId || !container) return;
+    // If the mouse button was released outside the tab before pointer capture
+    // was acquired, abort the armed gesture cleanly.
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      dragStateRef.current = null;
+      return;
+    }
+    if (!state.active) {
+      if (Math.hypot(e.clientX - state.startX, e.clientY - state.startY) < TAB_DRAG_THRESHOLD_PX) {
+        return;
+      }
+      state.active = true;
+      try {
+        // Capture on the stable `.tab-bar` container rather than the individual
+        // tab element: reordering keyed tabs moves the tab node in the DOM, which
+        // would release capture and fire `lostpointercapture` mid-drag.
+        container.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore if element detached or capture unavailable */
+      }
+      setDraggingId(state.id);
+    }
+
+    const id = state.id;
     const items = Array.from(container.querySelectorAll<HTMLElement>('[data-tab-id]'));
     const ids = items.map((el) => el.dataset.tabId as string);
     const fromIndex = ids.indexOf(id);
@@ -188,31 +265,54 @@ export function TabBar({
     const pinnedCount = ids.filter((tid) => byId.get(tid)?.pinned).length;
     const minIndex = draggedTab.pinned ? 0 : pinnedCount;
     const maxIndex = draggedTab.pinned ? Math.max(0, pinnedCount - 1) : items.length - 1;
-    let toIndex = maxIndex;
-    for (let i = minIndex; i <= maxIndex; i++) {
-      const item = items[i];
-      if (!item) continue;
-      const rect = item.getBoundingClientRect();
-      if (e.clientX < rect.left + rect.width / 2) {
-        toIndex = i;
-        break;
-      }
-    }
+    const rects = items.map((el) => el.getBoundingClientRect());
+    const toIndex = computeTabDragTargetIndex(e.clientX, fromIndex, minIndex, maxIndex, rects);
     if (toIndex === fromIndex) return;
     const next = ids.slice();
     next.splice(fromIndex, 1);
     next.splice(toIndex, 0, id);
+    liveOrderRef.current = next;
     setLiveOrder(next);
   }
 
   function endDrag(e: React.PointerEvent<HTMLDivElement>): void {
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    const state = dragStateRef.current;
+    if (!state || state.pointerId !== e.pointerId) return;
+    const container = containerRef.current;
+    if (container?.hasPointerCapture(e.pointerId)) {
+      container.releasePointerCapture(e.pointerId);
     }
-    dragId.current = null;
-    setDraggingId(null);
-    if (liveOrder) onReorder(liveOrder);
-    setLiveOrder(null);
+    const wasActive = state.active;
+    const finalOrder = liveOrderRef.current;
+    dragStateRef.current = null;
+    liveOrderRef.current = null;
+    if (wasActive) {
+      setDraggingId(null);
+      setLiveOrder(null);
+      // Suppress the trailing synthetic click after a real drag so dropping a
+      // reordered tab doesn't also unexpectedly switch selection.
+      suppressClickRef.current = true;
+      setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+      if (finalOrder) onReorder(finalOrder);
+    }
+  }
+
+  function cancelDrag(e: React.PointerEvent<HTMLDivElement>): void {
+    const state = dragStateRef.current;
+    if (!state || state.pointerId !== e.pointerId) return;
+    const container = containerRef.current;
+    if (container?.hasPointerCapture(e.pointerId)) {
+      container.releasePointerCapture(e.pointerId);
+    }
+    const wasActive = state.active;
+    dragStateRef.current = null;
+    liveOrderRef.current = null;
+    if (wasActive) {
+      setDraggingId(null);
+      setLiveOrder(null);
+    }
   }
 
   const renderTab = (tab: Tab): JSX.Element => (
@@ -231,10 +331,13 @@ export function TabBar({
         .filter(Boolean)
         .join(' ')}
       onPointerDown={(e) => startDrag(e, tab.id)}
-      onPointerMove={drag}
-      onPointerUp={endDrag}
-      onPointerCancel={endDrag}
-      onClick={() => onSelect(tab.id)}
+      onClick={() => {
+        if (suppressClickRef.current) {
+          suppressClickRef.current = false;
+          return;
+        }
+        onSelect(tab.id);
+      }}
       onDoubleClick={() => onDoubleClickTab?.(tab.id)}
       onAuxClick={(e) => {
         if (closeOnMiddleClick && e.button === 1) {
@@ -285,6 +388,10 @@ export function TabBar({
         role="tablist"
         aria-label={ariaLabel}
         data-testid={testId}
+        onPointerMove={drag}
+        onPointerUp={endDrag}
+        onPointerCancel={cancelDrag}
+        onLostPointerCapture={cancelDrag}
       >
         {leadingSlot && <div className="tab-bar-leading">{leadingSlot}</div>}
 

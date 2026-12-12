@@ -1,5 +1,10 @@
 /**
- * PA-248: Per-(hostId, vaultId) persistence of desktop note tabs in `localStorage`.
+ * PA-248: Per-(hostId, vaultId) persistence of desktop note tabs.
+ *
+ * Uses per-window `sessionStorage` as the primary store so multiple browser
+ * windows open to the same PocketAgent vault keep independent tab strips and
+ * ordering across reloads/remounts, while `localStorage` serves as the initial
+ * seed for brand-new windows.
  *
  * Stores open tabs, pinned set, preview flag, active tab id, and each tab's
  * capped link-following trail so reloading the page restores the vault's tab
@@ -35,6 +40,14 @@ export function noteTabsStorageKey(
 ): string {
   const scopePart = scope === 'breakout' ? 'breakout:' : '';
   return `${KEY_PREFIX}${scopePart}${encodeURIComponent(hostId)}:${encodeURIComponent(vaultId)}`;
+}
+
+function defaultSessionStorage(): StorageLike | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch {
+    return null;
+  }
 }
 
 function defaultLocalStorage(): StorageLike | null {
@@ -87,12 +100,45 @@ function parseStoredHistory(raw: unknown, fallbackPath: string): NoteNavHistory 
 export function loadNoteTabsState(
   hostId: string,
   vaultId: string,
-  storage: StorageLike | null = defaultLocalStorage(),
+  storage?: StorageLike | null,
   scope: NoteTabsStorageScope = 'main',
 ): NoteTabsState {
-  if (!storage || !hostId || !vaultId) return emptyNoteTabsState();
+  if (!hostId || !vaultId) return emptyNoteTabsState();
+  const key = noteTabsStorageKey(hostId, vaultId, scope);
   try {
-    const raw = storage.getItem(noteTabsStorageKey(hostId, vaultId, scope));
+    let raw: string | null = null;
+    if (storage !== undefined) {
+      if (!storage) return emptyNoteTabsState();
+      raw = storage.getItem(key);
+    } else {
+      const ss = defaultSessionStorage();
+      if (ss) {
+        try {
+          raw = ss.getItem(key);
+        } catch {
+          raw = null;
+        }
+      }
+      if (raw === null) {
+        const ls = defaultLocalStorage();
+        if (ls) {
+          try {
+            raw = ls.getItem(key);
+            if (raw !== null) {
+              // Seed this window's sessionStorage copy so another Chrome window
+              // rearranging tabs never clobbers this window's note tabs.
+              try {
+                ss?.setItem(key, raw);
+              } catch {
+                /* best effort */
+              }
+            }
+          } catch {
+            raw = null;
+          }
+        }
+      }
+    }
     if (!raw) return emptyNoteTabsState();
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return emptyNoteTabsState();
@@ -152,29 +198,45 @@ export function saveNoteTabsState(
   hostId: string,
   vaultId: string,
   state: NoteTabsState,
-  storage: StorageLike | null = defaultLocalStorage(),
+  storage?: StorageLike | null,
   scope: NoteTabsStorageScope = 'main',
 ): void {
-  if (!storage || !hostId || !vaultId) return;
+  if (!hostId || !vaultId) return;
+  const key = noteTabsStorageKey(hostId, vaultId, scope);
+  const payload: StoredNoteTabsPayload = {
+    tabs: state.tabs.map((tab) => {
+      const trimmed = trimHistoryForPersistence(tab.history, MAX_PERSISTED_NOTE_TRAIL);
+      return {
+        id: tab.id,
+        path: tab.path,
+        ...(tab.pinned ? { pinned: true as const } : {}),
+        ...(tab.preview && !tab.pinned ? { preview: true as const } : {}),
+        history: {
+          entries: [...trimmed.entries],
+          index: trimmed.index,
+        },
+        lastUsedAt: tab.lastUsedAt,
+      };
+    }),
+    activeTabId: state.activeTabId,
+  };
+  const serialized = JSON.stringify(payload);
+  if (storage !== undefined) {
+    if (!storage) return;
+    try {
+      storage.setItem(key, serialized);
+    } catch {
+      /* private browsing or quota full — best effort only */
+    }
+    return;
+  }
   try {
-    const payload: StoredNoteTabsPayload = {
-      tabs: state.tabs.map((tab) => {
-        const trimmed = trimHistoryForPersistence(tab.history, MAX_PERSISTED_NOTE_TRAIL);
-        return {
-          id: tab.id,
-          path: tab.path,
-          ...(tab.pinned ? { pinned: true as const } : {}),
-          ...(tab.preview && !tab.pinned ? { preview: true as const } : {}),
-          history: {
-            entries: [...trimmed.entries],
-            index: trimmed.index,
-          },
-          lastUsedAt: tab.lastUsedAt,
-        };
-      }),
-      activeTabId: state.activeTabId,
-    };
-    storage.setItem(noteTabsStorageKey(hostId, vaultId, scope), JSON.stringify(payload));
+    defaultSessionStorage()?.setItem(key, serialized);
+  } catch {
+    /* private browsing or quota full — best effort only */
+  }
+  try {
+    defaultLocalStorage()?.setItem(key, serialized);
   } catch {
     /* private browsing or quota full — best effort only */
   }
