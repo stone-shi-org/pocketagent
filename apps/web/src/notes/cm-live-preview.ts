@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
+  Facet,
   StateEffect,
   StateField,
   type EditorState,
@@ -94,6 +95,67 @@ export interface LivePreviewContext {
   onNavigateNote: (path: string, heading?: string | null, opts?: { newTab?: boolean }) => void;
   onCreateNote: (rawTarget: string) => void;
   onSelectTag: (tag: string) => void;
+}
+
+export interface LivePreviewWidgetOverlay {
+  className: string;
+  attrs: Record<string, string>;
+}
+
+export interface LivePreviewWidgetOverlayProvider {
+  resolve: (state: EditorState, from: number, to: number) => LivePreviewWidgetOverlay | null;
+  revision: (state: EditorState) => string;
+}
+
+/**
+ * PA-283: Optional overlay facet registered by `editorAnnotationsExtension` so
+ * inline link/wikilink replacement widgets (`WikilinkWidget`, `MarkdownLinkWidget`)
+ * inherit covering annotation mark classes and attributes on inactive lines.
+ */
+export const livePreviewWidgetOverlayFacet = Facet.define<
+  LivePreviewWidgetOverlayProvider,
+  readonly LivePreviewWidgetOverlayProvider[]
+>();
+
+function resolveWidgetOverlay(
+  state: EditorState | undefined,
+  from: number,
+  to: number,
+): LivePreviewWidgetOverlay | null {
+  if (!state) return null;
+  const providers = state.facet(livePreviewWidgetOverlayFacet);
+  for (const p of providers) {
+    const hit = p.resolve(state, from, to);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function computeOverlayRevision(state: EditorState): string {
+  const providers = state.facet(livePreviewWidgetOverlayFacet);
+  if (providers.length === 0) return '';
+  return providers.map((p) => p.revision(state)).join('|');
+}
+
+function overlaysEqual(
+  a: LivePreviewWidgetOverlay | null,
+  b: LivePreviewWidgetOverlay | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.className === b.className &&
+    a.attrs['data-ann-ids'] === b.attrs['data-ann-ids'] &&
+    a.attrs['data-ann-primary'] === b.attrs['data-ann-primary']
+  );
+}
+
+function applyWidgetOverlay(el: HTMLElement, overlay: LivePreviewWidgetOverlay | null): void {
+  if (!overlay) return;
+  el.className = `${el.className} ${overlay.className}`.trim();
+  for (const [k, v] of Object.entries(overlay.attrs)) {
+    el.setAttribute(k, v);
+  }
 }
 
 export const setLivePreviewContextEffect = StateEffect.define<LivePreviewContext>();
@@ -1059,6 +1121,7 @@ class WikilinkWidget extends WidgetType {
     readonly editPos: number,
     readonly isMissingEmbed: boolean,
     readonly ctx: LivePreviewContext,
+    readonly overlay: LivePreviewWidgetOverlay | null = null,
   ) {
     super();
   }
@@ -1071,6 +1134,7 @@ class WikilinkWidget extends WidgetType {
       other.resolved.displayText === this.resolved.displayText &&
       other.isMissingEmbed === this.isMissingEmbed &&
       other.editPos === this.editPos &&
+      overlaysEqual(other.overlay, this.overlay) &&
       (other.resolved.resolved && this.resolved.resolved
         ? other.resolved.path === this.resolved.path && other.resolved.heading === this.resolved.heading
         : true)
@@ -1083,6 +1147,7 @@ class WikilinkWidget extends WidgetType {
     a.className = this.resolved.resolved
       ? 'note-wikilink cm-note-wikilink'
       : `note-wikilink note-wikilink-unresolved cm-note-wikilink${this.isMissingEmbed ? ' note-embed-missing' : ''}`;
+    applyWidgetOverlay(a, this.overlay);
     a.textContent = this.resolved.displayText;
 
     if (this.resolved.resolved) {
@@ -1133,6 +1198,7 @@ class MarkdownLinkWidget extends WidgetType {
     readonly unresolvedMdTarget: string | null,
     readonly editPos: number,
     readonly ctx: LivePreviewContext,
+    readonly overlay: LivePreviewWidgetOverlay | null = null,
   ) {
     super();
   }
@@ -1144,7 +1210,8 @@ class MarkdownLinkWidget extends WidgetType {
       other.href === this.href &&
       other.resolvedVaultPath === this.resolvedVaultPath &&
       other.unresolvedMdTarget === this.unresolvedMdTarget &&
-      other.editPos === this.editPos
+      other.editPos === this.editPos &&
+      overlaysEqual(other.overlay, this.overlay)
     );
   }
 
@@ -1172,6 +1239,7 @@ class MarkdownLinkWidget extends WidgetType {
       a.href = '#';
       a.className = 'cm-note-mdlink-plain';
     }
+    applyWidgetOverlay(a, this.overlay);
 
     a.addEventListener('click', (e) => {
       e.preventDefault();
@@ -2278,6 +2346,7 @@ export function buildInlineDecorationsForLine(
   line: Line,
   isActive: boolean,
   ctx: LivePreviewContext,
+  state?: EditorState,
 ): Range<Decoration>[] {
   const ranges: Range<Decoration>[] = [];
   const text = line.text;
@@ -2533,7 +2602,15 @@ export function buildInlineDecorationsForLine(
           from,
           to,
           Decoration.replace({
-            widget: new WikilinkWidget(resolved, parsed, inner, from + 2, false, ctx),
+            widget: new WikilinkWidget(
+              resolved,
+              parsed,
+              inner,
+              from + 2,
+              false,
+              ctx,
+              resolveWidgetOverlay(state, from, to),
+            ),
           }),
         );
       } else {
@@ -2648,6 +2725,7 @@ export function buildInlineDecorationsForLine(
               unresolvedMdTarget,
               from + 1,
               ctx,
+              resolveWidgetOverlay(state, from, to),
             ),
           }),
         );
@@ -2754,7 +2832,7 @@ export function buildLivePreviewInlineDecorations(
         visitedLines.add(line.number);
         if (!excludedLines.has(line.number)) {
           const isActive = isLineInActiveRanges(line.number, activeRanges);
-          const lineDecos = buildInlineDecorationsForLine(line, isActive, ctx);
+          const lineDecos = buildInlineDecorationsForLine(line, isActive, ctx, state);
           for (const d of lineDecos) ranges.push(d);
         }
       }
@@ -2781,9 +2859,11 @@ const livePreviewInlinePlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
     activeRanges: Array<[number, number]>;
+    overlayRev: string;
 
     constructor(view: EditorView) {
       this.activeRanges = getActiveLineRanges(view.state);
+      this.overlayRev = computeOverlayRevision(view.state);
       this.decorations = buildLivePreviewInlineDecorations(view.state, view.visibleRanges);
     }
 
@@ -2791,8 +2871,11 @@ const livePreviewInlinePlugin = ViewPlugin.fromClass(
       const contextChanged = update.transactions.some((tr) =>
         tr.effects.some((e) => e.is(setLivePreviewContextEffect)),
       );
-      if (update.docChanged || update.viewportChanged || contextChanged) {
+      const nextOverlayRev = computeOverlayRevision(update.state);
+      const overlayChanged = nextOverlayRev !== this.overlayRev;
+      if (update.docChanged || update.viewportChanged || contextChanged || overlayChanged) {
         this.activeRanges = getActiveLineRanges(update.state);
+        this.overlayRev = nextOverlayRev;
         this.decorations = buildLivePreviewInlineDecorations(
           update.state,
           update.view.visibleRanges,

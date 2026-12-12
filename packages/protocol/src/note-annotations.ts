@@ -442,6 +442,33 @@ export const UpdateNoteAnnotationRequest = z.object({
 });
 export type UpdateNoteAnnotationRequest = z.infer<typeof UpdateNoteAnnotationRequest>;
 
+/**
+ * PA-283 (Notes Annotations 3/5): Single anchor update entry inside a batched
+ * `PATCH /api/notes/vaults/:id/annotations` write-back after editor edits.
+ */
+export const BatchNoteAnnotationAnchorPatchItem = z.object({
+  id: NoteAnnotationId,
+  quote: z
+    .object({
+      exact: z.string().optional(),
+      prefix: z.string().optional(),
+      suffix: z.string().optional(),
+    })
+    .optional(),
+  startOffset: z.number().int().min(0).max(MAX_INT32).optional(),
+  endOffset: z.number().int().min(0).max(MAX_INT32).optional(),
+  headingAnchor: z.string().nullable().optional(),
+});
+export type BatchNoteAnnotationAnchorPatchItem = z.infer<typeof BatchNoteAnnotationAnchorPatchItem>;
+
+export const BatchUpdateNoteAnnotationsRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  /** Required SHA-256 of current sidecar on disk; stale writes return 409 version_conflict. */
+  baseVersion: z.string().trim().min(8).max(128),
+  updates: z.array(BatchNoteAnnotationAnchorPatchItem).min(1).max(MAX_ANNOTATIONS_PER_NOTE),
+});
+export type BatchUpdateNoteAnnotationsRequest = z.infer<typeof BatchUpdateNoteAnnotationsRequest>;
+
 export const DeleteNoteAnnotationRequest = z.object({
   path: z.string().trim().min(1).max(1024),
   baseVersion: z.string().trim().min(8).max(128),
@@ -484,6 +511,15 @@ export const NoteAnnotationMutationResponse = z.object({
   version: z.string(),
 });
 export type NoteAnnotationMutationResponse = z.infer<typeof NoteAnnotationMutationResponse>;
+
+export const NoteAnnotationsBatchMutationResponse = z.object({
+  annotations: z.array(NoteAnnotation),
+  updatedIds: z.array(NoteAnnotationId),
+  version: z.string(),
+});
+export type NoteAnnotationsBatchMutationResponse = z.infer<
+  typeof NoteAnnotationsBatchMutationResponse
+>;
 
 export const NoteAnnotationDeleteResponse = z.object({
   ok: z.literal(true),

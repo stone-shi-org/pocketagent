@@ -126,7 +126,7 @@ export function buildExternalContentSpecs(
   lineSepCompartment: Compartment,
   nextContent: string,
   selection: { anchor: number; head?: number },
-  remoteAnnotation: Annotation<boolean>,
+  remoteAnnotation: Annotation<boolean> | readonly Annotation<unknown>[],
 ): TransactionSpec[] {
   const nextSep = detectLineSeparator(nextContent);
   const currentSep = state.lineBreak;
@@ -134,18 +134,21 @@ export function buildExternalContentSpecs(
   const anchor = Math.max(0, Math.min(selection.anchor, nextLen));
   const head =
     selection.head === undefined ? anchor : Math.max(0, Math.min(selection.head, nextLen));
+  const extraAnnotations: Annotation<unknown>[] = Array.isArray(remoteAnnotation)
+    ? [...remoteAnnotation]
+    : [remoteAnnotation as Annotation<unknown>];
 
   const specs: TransactionSpec[] = [];
   if (nextSep !== currentSep) {
     specs.push({
       effects: lineSepCompartment.reconfigure(EditorState.lineSeparator.of(nextSep)),
-      annotations: [remoteAnnotation, Transaction.addToHistory.of(false)],
+      annotations: [...extraAnnotations, Transaction.addToHistory.of(false)],
     });
   }
   specs.push({
     changes: { from: 0, to: state.doc.length, insert: nextContent },
     selection: { anchor, head },
-    annotations: [remoteAnnotation, Transaction.addToHistory.of(false)],
+    annotations: [...extraAnnotations, Transaction.addToHistory.of(false)],
   });
   return specs;
 }

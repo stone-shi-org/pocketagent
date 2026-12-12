@@ -1,19 +1,16 @@
 #!/usr/bin/env node
 /* global window, document, NodeFilter */
 /**
- * PA-282 (Epic PA-280, Notes Annotations 2/5) acceptance criteria in real Chrome
- * at desktop (1440x900) and phone (iPhone 13) viewports:
- * - Create highlight (1-click color dot), remark, and callout via selection bar
- * - Short-term callout smart defaults + match-all highlighting across paragraphs
- * - Inline callout card portaled below its block with Obsidian `.callout` + "Personal" badge
- * - Wikilink navigation inside `<mark>` still works
- * - Annotations third tab in NotesRightDock (filter chips, search, show/hide toggle)
- * - Edit note text from disk (prepend new section, shifting offsets) -> watcher reloads & re-anchors cleanly
- * - Rename note -> browser and sidecar annotations follow intact
- * - Unanchored bucket ("Unanchored (note edited)") -> Re-attach-by-selection & delete
- * - Invalid sidecar JSON -> read-only banner without modifying corrupt file
+ * PA-282 / PA-283 / PA-284 (Epic PA-280, Notes Annotations 2/5, 3/5, 4/5)
+ * acceptance criteria in real Chrome at desktop (1440x900) and phone (iPhone 13) viewports:
+ * - Read mode: highlight, remark, callout, match-all, inline callout cards, wikilink navigation,
+ *   Annotations dock tab, outside-edit re-anchor, rename follow, unanchored re-attach, invalid sidecar
+ * - Ask AI -> Annotate & agent create_note_annotation approval preview (PA-284)
+ * - Live & Source modes (PA-283): CodeMirror 6 marks, widget dots, inline callout block widgets,
+ *   no-op byte-identical note & zero sidecar write, annotate in Live, type above and inside a
+ *   highlight, save (batched anchor write-back), reload in Read mode confirming identical spans
  * - Phone (iPhone 13 / coarse pointer): docked bottom selection bar, highlight creation,
- *   pinned bottom-sheet popover, and Annotations phone sheet
+ *   Annotations phone sheet, and plain `<textarea>` edit mode with no CodeMirror mounted
  *
  * Self-contained: starts a scratch backend with throwaway data root, workspace,
  * and HOME (never touches prod state; killed strictly by its own pid).
@@ -819,13 +816,247 @@ try {
     'Persisted sidecar contains source="agent" annotation on "linearizable visibility"',
   );
 
-  // Close floating chat panel before invalid sidecar check
+  // Close floating chat panel before Live/Source checks
   const minBtn = page.locator('button[aria-label="Minimize AI chat"]').first();
   if (await minBtn.isVisible().catch(() => false)) {
     await minBtn.click();
   }
 
-  // 10. Invalid sidecar banner
+  // 10. PA-283: Desktop Live & Source modes — no-op byte-identity & zero sidecar write
+  heading('Desktop (PA-283): Live & Source mode decorations + byte-identical no-op (zero sidecar write)');
+  const noteDiskPath = path.join(vault.path, 'Distributed Systems v2.md');
+  const sidecarDiskPath = path.join(vault.path, '.annotations', 'Distributed Systems v2.md.json');
+  const noteBytesBeforeNoop = fs.readFileSync(noteDiskPath);
+  const sidecarBytesBeforeNoop = fs.readFileSync(sidecarDiskPath);
+  const sidecarMtimeBeforeNoop = fs.statSync(sidecarDiskPath).mtimeMs;
+
+  await page.locator('[data-note-mode="live"]').click();
+  check(
+    await until(async () => {
+      const marks = await page.locator('.cm-content .pa-ann-cm-mark[data-pa-ann-mark="1"]').count();
+      const dots = await page.locator('.cm-content .pa-ann-cm-dot[data-pa-ann-dot="1"]').count();
+      const inlineCards = await page
+        .locator('.cm-content .pa-ann-cm-inline-host .callout.pa-ann-inline-card')
+        .count();
+      const highlightedWikilink = await page
+        .locator('.cm-content a.note-wikilink.pa-ann-cm-mark')
+        .count();
+      return marks >= 6 && dots >= 3 && inlineCards >= 2 && highlightedWikilink >= 1;
+    }, 10000),
+    'Live mode painted annotation marks (incl. highlighted wikilink), widget dots, and inline callout block widgets',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa283-live-preview-annotations.png') });
+
+  // Switch to Source mode -> marks & inline callouts remain visible
+  await page.locator('[data-note-mode="source"]').click();
+  check(
+    await until(async () => {
+      const marks = await page.locator('.cm-content .pa-ann-cm-mark[data-pa-ann-mark="1"]').count();
+      const inlineCards = await page
+        .locator('.cm-content .pa-ann-cm-inline-host .callout.pa-ann-inline-card')
+        .count();
+      return marks >= 6 && inlineCards >= 2;
+    }, 8000),
+    'Source mode painted annotation marks and inline callout block widgets',
+  );
+
+  // Switch back to Read mode with zero edits -> byte-identical note AND zero sidecar write!
+  await page.locator('[data-note-mode="read"]').click();
+  check(
+    await until(async () => (await page.locator('article.notes-reader').isVisible())),
+    'Switched back to Read mode after no-op Live/Source visit',
+  );
+  await sleep(300);
+  check(
+    fs.readFileSync(noteDiskPath).equals(noteBytesBeforeNoop),
+    'No-op Live/Source open/close produced byte-identical note on disk',
+  );
+  check(
+    fs.readFileSync(sidecarDiskPath).equals(sidecarBytesBeforeNoop) &&
+      fs.statSync(sidecarDiskPath).mtimeMs === sidecarMtimeBeforeNoop,
+    'No-op Live/Source open/close performed zero sidecar writes',
+  );
+
+  // 11. PA-283: Annotate in Live, type above & inside highlight, save, reload in Read mode
+  heading('Desktop (PA-283): Annotate in Live, type above & inside highlight, save, reload in Read');
+  await page.locator('[data-note-mode="live"]').click();
+  check(
+    await until(async () => (await page.locator('.cm-content').isVisible()), 8000),
+    'Re-entered Live mode for editing test',
+  );
+
+  // Select an un-annotated phrase "transient network partitions" using a real mouse drag inside CodeMirror 6 `.cm-content`
+  const dragBox = await page.evaluate((needle) => {
+    const content = document.querySelector('.cm-content');
+    if (!content) return null;
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const p = node.parentElement;
+        if (!p || p.closest('[data-annotation-ui="true"]')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    const nodes = [];
+    let full = '';
+    let cur;
+    while ((cur = walker.nextNode())) {
+      const start = full.length;
+      const text = cur.textContent || '';
+      full += text;
+      nodes.push({ node: cur, start, end: full.length });
+    }
+    const idx = full.indexOf(needle);
+    if (idx === -1) return null;
+    const endIdx = idx + needle.length;
+    const startEntry = nodes.find((n) => idx >= n.start && idx < n.end);
+    const endEntry = nodes.find((n) => endIdx > n.start && endIdx <= n.end);
+    if (!startEntry || !endEntry) return null;
+
+    const range = document.createRange();
+    range.setStart(startEntry.node, idx - startEntry.start);
+    range.setEnd(endEntry.node, endIdx - endEntry.start);
+    const r = range.getBoundingClientRect();
+    if (!r || r.width === 0) return null;
+    return { x1: r.left + 1, x2: r.right - 1, y: r.top + r.height / 2 };
+  }, 'transient network partitions');
+  check(Boolean(dragBox), 'Located "transient network partitions" coordinates in Live Preview');
+  if (dragBox) {
+    await page.mouse.move(dragBox.x1, dragBox.y);
+    await page.mouse.down();
+    await page.mouse.move(dragBox.x2, dragBox.y, { steps: 8 });
+    await page.mouse.up();
+  }
+  check(
+    await until(async () => await page.locator('.pa-selection-bar').isVisible(), 8000),
+    'Desktop selection bar appeared for Live Preview editor selection',
+  );
+  await page.locator('.pa-selection-bar button[aria-label="Highlight Pink"]').click();
+  check(
+    await until(async () => {
+      const pink = page
+        .locator('.cm-content .pa-ann-cm-mark.pa-ann-color-pink')
+        .filter({ hasText: 'transient network partitions' });
+      return (await pink.count()) >= 1;
+    }, 8000),
+    'Pink highlight created from Live Preview selection bar and painted immediately',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa283-live-annotate-new.png') });
+
+  // Capture stored offset of an existing annotation before editing above it
+  const sidecarBeforeEdit = JSON.parse(fs.readFileSync(sidecarDiskPath, 'utf8'));
+  const splitVotesBefore = sidecarBeforeEdit.annotations.find(
+    (a) => a.quote?.exact === 'split votes',
+  );
+
+  // Type ABOVE the highlights (click on "# Distributed Systems" heading line, press Home, insert preamble)
+  const headingCoords = await page.evaluate(() => {
+    const lines = Array.from(document.querySelectorAll('.cm-content .cm-line'));
+    const target = lines.find((l) => (l.textContent || '').includes('Distributed Systems'));
+    if (!target) return null;
+    const r = target.getBoundingClientRect();
+    return { x: r.left + 8, y: r.top + r.height / 2 };
+  });
+  check(Boolean(headingCoords), 'Located heading line above highlights in Live Preview');
+  if (headingCoords) {
+    await page.mouse.click(headingCoords.x, headingCoords.y);
+  }
+  await page.keyboard.press('Home');
+  await page.keyboard.type('Live edit preamble line.');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter');
+
+  // Now type INSIDE the newly created pink highlight ("transient network partitions" -> "transient brief network partitions")
+  const insideCoords = await page.evaluate(() => {
+    const pinks = Array.from(document.querySelectorAll('.cm-content .pa-ann-cm-mark.pa-ann-color-pink'));
+    const pink = pinks.find((el) => (el.textContent || '').includes('transient network partitions'));
+    if (!pink) return null;
+    const walker = document.createTreeWalker(pink, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const txt = node.textContent || '';
+      const pos = txt.indexOf('network');
+      if (pos >= 0) {
+        const range = document.createRange();
+        range.setStart(node, pos);
+        range.setEnd(node, Math.min(txt.length, pos + 1));
+        const r = range.getBoundingClientRect();
+        if (r && r.height > 0) {
+          return { x: r.left + 1, y: r.top + r.height / 2 };
+        }
+      }
+    }
+    return null;
+  });
+  check(Boolean(insideCoords), 'Located cursor coordinates inside pink highlight in Live Preview');
+  if (insideCoords) {
+    await page.mouse.click(insideCoords.x, insideCoords.y);
+  }
+  await page.keyboard.type('brief ');
+
+  check(
+    await until(async () => {
+      const pink = page
+        .locator('.cm-content .pa-ann-cm-mark.pa-ann-color-pink')
+        .filter({ hasText: 'transient brief network partitions' });
+      return (await pink.count()) >= 1;
+    }, 8000),
+    'Live mapping expanded pink highlight in-place to "transient brief network partitions"',
+  );
+
+  // Trigger explicit Save (Ctrl+S) -> saves note AND runs batched PATCH write-back
+  await page.keyboard.press('Control+s');
+  check(
+    await until(async () => {
+      const noteText = fs.readFileSync(noteDiskPath, 'utf8');
+      if (
+        !noteText.includes('Live edit preamble line.') ||
+        !noteText.includes('transient brief network partitions')
+      ) {
+        return false;
+      }
+      const sc = JSON.parse(fs.readFileSync(sidecarDiskPath, 'utf8'));
+      const pinkSaved = sc.annotations.find(
+        (a) => a.color === 'pink' && a.quote?.exact === 'transient brief network partitions',
+      );
+      const splitAfter = sc.annotations.find((a) => a.quote?.exact === 'split votes');
+      return Boolean(
+        pinkSaved &&
+          splitAfter &&
+          splitVotesBefore &&
+          splitAfter.startOffset > splitVotesBefore.startOffset,
+      );
+    }, 10000),
+    'Save committed edited note and batched sidecar anchor write-back (updated quote + shifted offsets)',
+  );
+
+  // Reload page in Read mode and confirm identical spans!
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  if (await page.locator('[data-note-mode="read"]').isVisible().catch(() => false)) {
+    const isReadActive = await page
+      .locator('[data-note-mode="read"]')
+      .getAttribute('aria-pressed')
+      .catch(() => null);
+    if (isReadActive !== 'true') {
+      await page.locator('[data-note-mode="read"]').click();
+    }
+  }
+  check(
+    await until(async () => {
+      const pink = page
+        .locator('article.notes-reader mark[data-pa-ann-mark="1"].pa-ann-color-pink')
+        .filter({ hasText: 'transient brief network partitions' });
+      if ((await pink.count()) < 1) return false;
+      const inlineCards = await page
+        .locator('article.notes-reader .pa-ann-inline-host .callout.pa-ann-inline-card')
+        .count();
+      const unanchored = await page.locator('[data-testid="pa-ann-unanchored-bucket"]').count();
+      return inlineCards >= 2 && unanchored === 0;
+    }, 10000),
+    'Reloaded Read mode confirmed identical edited highlight span ("transient brief network partitions") and zero orphaned annotations',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa283-read-after-live-save.png') });
+
+  // 12. Invalid sidecar banner
   heading('Desktop: Invalid sidecar state shows read-only banner without overwriting file');
   const brokenBefore = fs.readFileSync(path.join(vault.path, '.annotations', 'Broken.md.json'), 'utf8');
   await page.goto(`${BASE}/#/notes/${encodeURIComponent(vault.id)}/${encodeURIComponent('Broken.md')}`, {
@@ -881,6 +1112,20 @@ try {
   );
   await phonePage.screenshot({ path: path.join(SHOTS, 'pa282-phone-annotations-sheet.png') });
   await phonePage.locator('[data-testid="pa-ann-sheet"] button[aria-label="Close annotations panel"]').click();
+
+  // PA-283: Phone Edit mode keeps plain <textarea> with zero CodeMirror / annotation decorations
+  const phoneEditBtn = phonePage.locator('button[aria-label="Edit note"], button:has-text("Edit")').first();
+  if (await phoneEditBtn.isVisible().catch(() => false)) {
+    await phoneEditBtn.click();
+    check(
+      await until(async () => await phonePage.locator('textarea.notes-plain-editor').isVisible(), 6000),
+      'Phone Edit mode kept plain <textarea> editor',
+    );
+    check(
+      (await phonePage.locator('.cm-content').count()) === 0,
+      'Phone Edit mode mounted zero CodeMirror annotation decorations',
+    );
+  }
 
   await phoneCtx.close();
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  BatchUpdateNoteAnnotationsRequest,
   CreateDayPlannerBlockRequest,
   CreateNoteAnnotationRequest,
   CreateNoteRequest,
@@ -1188,6 +1189,27 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       try {
         const res = await app.pocket.noteAnnotations.create(id, parsed.data);
         return noStore(reply).code(201).send(res);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/notes/vaults/:id/annotations',
+    { bodyLimit: 2_500_000 },
+    async (request, reply) => {
+      if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+      const { id } = request.params as { id: string };
+      const parsed = BatchUpdateNoteAnnotationsRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+        });
+      }
+      try {
+        const res = await app.pocket.noteAnnotations.batchUpdate(id, parsed.data);
+        return noStore(reply).send(res);
       } catch (err) {
         return mapNotesError(reply, err);
       }

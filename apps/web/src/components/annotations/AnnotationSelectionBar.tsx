@@ -52,6 +52,12 @@ export interface AnnotationSelectionBarProps {
   onAskAi?: (anchor: NoteSelectionAnchor) => void;
   onConfirmReattach?: (annotation: NoteAnnotation, anchor: NoteSelectionAnchor) => void;
   onCancelReattach?: () => void;
+  /**
+   * PA-283: Externally driven selection snapshot (used by desktop CodeMirror 6
+   * Live & Source modes so the editor reuses this exact toolbar).
+   */
+  externalSnapshot?: SelectionSnapshot | null;
+  onDismissExternalSnapshot?: () => void;
   /** Optional overrides used for deterministic SSR/unit testing in Node. */
   testSnapshot?: SelectionSnapshot | null;
   testMode?: 'desktop' | 'coarse';
@@ -142,6 +148,8 @@ export function AnnotationSelectionBar({
   onAskAi,
   onConfirmReattach,
   onCancelReattach,
+  externalSnapshot,
+  onDismissExternalSnapshot,
   testSnapshot,
   testMode,
 }: AnnotationSelectionBarProps): JSX.Element | null {
@@ -151,8 +159,10 @@ export function AnnotationSelectionBar({
   );
   const lastBarInteractionRef = useRef(0);
 
-  const activePopover = testSnapshot !== undefined ? testSnapshot : popover;
-  const isCoarse = testMode ? testMode === 'coarse' : coarseDevice;
+  const isExternalDriven = externalSnapshot !== undefined;
+  const activePopover =
+    testSnapshot !== undefined ? testSnapshot : isExternalDriven ? externalSnapshot : popover;
+  const isCoarse = testMode ? testMode === 'coarse' : isExternalDriven ? false : coarseDevice;
 
   useVisualViewportInset(Boolean(activePopover && isCoarse));
 
@@ -162,7 +172,7 @@ export function AnnotationSelectionBar({
   }, [testMode]);
 
   useEffect(() => {
-    if (testSnapshot !== undefined) return;
+    if (testSnapshot !== undefined || isExternalDriven) return;
     let selTimer: number | null = null;
 
     const updateSelection = (): void => {
@@ -235,12 +245,16 @@ export function AnnotationSelectionBar({
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('scroll', onScroll);
     };
-  }, [containerRef, vaultId, notePath, noteTitle, testSnapshot]);
+  }, [containerRef, vaultId, notePath, noteTitle, testSnapshot, isExternalDriven]);
 
   if (!activePopover || !activePopover.anchor) return null;
   const anchor = activePopover.anchor;
 
   const clearNativeAndDismiss = (): void => {
+    if (isExternalDriven) {
+      onDismissExternalSnapshot?.();
+      return;
+    }
     if (typeof window !== 'undefined') {
       window.getSelection()?.removeAllRanges();
     }

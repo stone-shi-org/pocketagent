@@ -25,6 +25,7 @@ import {
   type NoteVaultEvent,
   type NoteVaultInfo,
   type NoteVersionConflictDetail,
+  type PlainTextIndex,
   type VaultIndexNoteItem,
   type VaultConfigResponse,
   type VaultSyncStatus,
@@ -202,10 +203,18 @@ import { useVaultIcons } from '../notes/vault-icons-store.js';
 import { useExcalidrawEmbedHydration } from '../notes/useExcalidrawEmbedHydration.js';
 import { useMermaidHydration } from '../notes/useMermaidHydration.js';
 import { useNoteAnnotations } from '../notes/useNoteAnnotations.js';
-import { extractSelectionAnchor } from '../notes/annotations-dom.js';
+import { buildPlainTextIndex, extractSelectionAnchor } from '../notes/annotations-dom.js';
+import {
+  ANNOTATION_WRITEBACK_IDLE_MS,
+  AnnotationWriteBackScheduler,
+} from '../notes/annotation-writeback.js';
+import type { EditorAnnotationsResolutionSummary } from '../notes/cm-annotations.js';
 import { AnnotationComposer } from '../components/annotations/AnnotationComposer.js';
 import { AnnotationPopover } from '../components/annotations/AnnotationPopover.js';
-import { AnnotationSelectionBar } from '../components/annotations/AnnotationSelectionBar.js';
+import {
+  AnnotationSelectionBar,
+  type SelectionSnapshot,
+} from '../components/annotations/AnnotationSelectionBar.js';
 import { AnnotationsPanel } from '../components/annotations/AnnotationsPanel.js';
 import { InlineCalloutCard } from '../components/annotations/InlineCalloutCard.js';
 import { toNoteSelectionAnchor, type NoteSelectionAnchor } from '../components/annotations/helpers.js';
@@ -740,6 +749,16 @@ export function NotesVaultPage({
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const cmEditorRef = useRef<CodeMirrorNoteEditorHandle | null>(null);
 
+  // PA-283: Desktop Live/Source CodeMirror annotation resolution, selection bar, and batched anchor write-back.
+  const [editorAnnotationResolution, setEditorAnnotationResolution] =
+    useState<EditorAnnotationsResolutionSummary | null>(null);
+  const [editorSelectionSnapshot, setEditorSelectionSnapshot] =
+    useState<SelectionSnapshot | null>(null);
+  const annotationWriteBackSchedulerRef = useRef(new AnnotationWriteBackScheduler());
+  const scheduleAnnotationWriteBackRef = useRef<
+    (targetPath: string, savedContent: string, opts: { immediate: boolean }) => Promise<void>
+  >(async () => undefined);
+
   // PA-256: Preserve scroll & cursor/selection position across Read ↔ Live ↔ Source switches.
   const modeRestoreSeqRef = useRef(0);
   const [pendingModeRestore, setPendingModeRestore] = useState<ModeRestoreTarget | null>(null);
@@ -1106,6 +1125,10 @@ export function NotesVaultPage({
             } else {
               setSaveState('dirty');
             }
+            // PA-283: After saving, batch-refresh any shifted/edited annotation anchors in one sidecar write.
+            await scheduleAnnotationWriteBackRef.current(targetPath, contentToSave, {
+              immediate: draftRef.current === contentToSave,
+            });
           }
           void loadLinkIndexData();
           scheduleBacklinksRefresh();
@@ -1379,6 +1402,8 @@ export function NotesVaultPage({
         ? preserveCodeMirrorCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd)
         : preserveCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd);
       if (isDesktopRef.current && modeRef.current !== 'read' && cmEditorRef.current) {
+        annotationWriteBackSchedulerRef.current.cancel();
+        setEditorSelectionSnapshot(null);
         cmEditorRef.current.applyExternalContent(
           loaded.content,
           nextCursor,
@@ -2865,6 +2890,9 @@ export function NotesVaultPage({
           if (!ok) return; // Stay in edit mode when conflict banner is showing
           if (activePathRef.current !== activeDocPath || modeRef.current === 'read') return;
         }
+        // Flush any debounced idle annotation anchor write-back before unmounting CodeMirror.
+        await annotationWriteBackSchedulerRef.current.flushNow();
+        setEditorSelectionSnapshot(null);
 
         let anchor: ModeScrollAnchor | null = null;
         if (isDesktopRef.current && cmEditorRef.current) {
@@ -4343,6 +4371,30 @@ export function NotesVaultPage({
     };
   }, [doc, entries, api, vaultId, embeddedNotes, aliasesByPath]);
 
+  const buildRenderedPlainTextIndex = useCallback(
+    (markdown: string): PlainTextIndex | null => {
+      if (!doc || typeof document === 'undefined') return null;
+      const parsed = parseFrontmatter(markdown);
+      const startLine = frontmatterBodyStartLine(markdown);
+      const html = renderNoteMarkdownHtml(parsed.body, startLine);
+      if (!html) return null;
+      const div = document.createElement('div');
+      div.innerHTML = html;
+      return buildPlainTextIndex(div);
+    },
+    [doc, renderNoteMarkdownHtml],
+  );
+
+  const getEditorAnnotationRect = useCallback(
+    (annId: string) => cmEditorRef.current?.getAnnotationRect(annId) ?? null,
+    [],
+  );
+
+  const handleEditorFocusAnnotation = useCallback(
+    (annId: string) => cmEditorRef.current?.focusAnnotation(annId) ?? null,
+    [],
+  );
+
   const isMarkdownReadView = Boolean(doc && (!matchedNoteView || customViewBypass));
   const noteAnnotations = useNoteAnnotations({
     api,
@@ -4351,11 +4403,61 @@ export function NotesVaultPage({
     notePath: doc?.path ?? null,
     mode,
     isMarkdownReadView,
+    isDesktop,
     renderedHtml,
     articleRef,
+    editorResolution: editorAnnotationResolution,
+    getEditorAnnotationRect,
+    onEditorFocusAnnotation: handleEditorFocusAnnotation,
     onApiError,
   });
   refreshAnnotationsRef.current = noteAnnotations.refreshAnnotations;
+
+  // PA-283: Clear editor selection snapshot and cancel stale write-back timers on note switch / unmount.
+  useEffect(() => {
+    setEditorSelectionSnapshot(null);
+    setEditorAnnotationResolution(null);
+    annotationWriteBackSchedulerRef.current.cancel();
+  }, [doc?.path]);
+
+  useEffect(() => {
+    const scheduler = annotationWriteBackSchedulerRef.current;
+    return () => {
+      scheduler.cancel();
+    };
+  }, []);
+
+  const batchUpdateAnchorsRef = useRef(noteAnnotations.batchUpdateAnchors);
+  batchUpdateAnchorsRef.current = noteAnnotations.batchUpdateAnchors;
+
+  scheduleAnnotationWriteBackRef.current = async (
+    targetPath: string,
+    savedContent: string,
+    opts: { immediate: boolean },
+  ): Promise<void> => {
+    if (!isDesktopRef.current || modeRef.current === 'read') return;
+    if (activePathRef.current !== targetPath) return;
+    const editor = cmEditorRef.current;
+    if (!editor) return;
+
+    const runWriteBack = async (): Promise<void> => {
+      if (unmountedRef.current || activePathRef.current !== targetPath) return;
+      const liveEditor = cmEditorRef.current;
+      if (!liveEditor) return;
+      const updates = liveEditor.collectAnchorWriteBackUpdates(savedContent);
+      if (updates.length === 0) return;
+      const res = await batchUpdateAnchorsRef.current(updates);
+      if (res && !unmountedRef.current && activePathRef.current === targetPath) {
+        cmEditorRef.current?.markAnnotationsSynced(res.annotations);
+      }
+    };
+
+    if (opts.immediate) {
+      await annotationWriteBackSchedulerRef.current.flushNow(runWriteBack);
+    } else {
+      annotationWriteBackSchedulerRef.current.schedule(runWriteBack, ANNOTATION_WRITEBACK_IDLE_MS);
+    }
+  };
 
   const handleAskAiFromSelection = useCallback(
     (anchor: NoteSelectionAnchor) => {
@@ -4419,9 +4521,9 @@ export function NotesVaultPage({
     (ann: NoteAnnotation) => {
       if (!isDesktop) {
         setChatPanelOpen(false);
-      }
-      if (mode !== 'read') {
-        void handleSelectMode('read');
+        if (mode !== 'read') {
+          void handleSelectMode('read');
+        }
       }
       noteAnnotations.focusAnnotation(ann);
     },
@@ -6205,7 +6307,8 @@ export function NotesVaultPage({
                 )}
               </div>
             ) : doc ? (
-              mode === 'read' ? (
+              <>
+                {mode === 'read' ? (
                 <div ref={readerScrollRef} className="notes-reader-scroll">
                   {matchedNoteView && !customViewBypass ? (
                     <RegisteredNoteViewHost
@@ -6363,48 +6466,62 @@ export function NotesVaultPage({
                         onConfirmReattach={(ann, anchor) => void noteAnnotations.confirmReattach(ann, anchor)}
                         onCancelReattach={noteAnnotations.cancelReattach}
                       />
-                      {noteAnnotations.popoverState && (
-                        <AnnotationPopover
-                          annotations={noteAnnotations.popoverState.annIds
-                            .map((id) => noteAnnotations.annotations.find((a) => a.id === id))
-                            .filter((a): a is NoteAnnotation => Boolean(a))}
-                          activeId={noteAnnotations.popoverState.activeId}
-                          mode={noteAnnotations.popoverState.mode}
-                          isSecondary={noteAnnotations.popoverState.isSecondary}
-                          anchorRect={noteAnnotations.popoverState.anchorRect}
-                          busy={noteAnnotations.busy}
-                          readOnly={noteAnnotations.sidecarState === 'invalid'}
-                          noteRenderContext={annotationNoteRenderContext}
-                          onSelectAnnotation={noteAnnotations.selectPopoverAnnotation}
-                          onRecolor={(ann, color) => void noteAnnotations.recolorAnnotation(ann, color)}
-                          onToggleDisplayMode={(ann) => void noteAnnotations.toggleDisplayMode(ann)}
-                          onEdit={noteAnnotations.editAnnotation}
-                          onAskAi={handleAskAiFromAnnotation}
-                          onDelete={(ann) => void noteAnnotations.deleteAnnotation(ann)}
-                          onClose={noteAnnotations.closePopover}
-                          onPointerEnterPopover={noteAnnotations.onPointerEnterPopover}
-                          onPointerLeavePopover={noteAnnotations.onPointerLeavePopover}
-                        />
-                      )}
-                      {noteAnnotations.composerState && (
-                        <AnnotationComposer
-                          mode={noteAnnotations.composerState.mode}
-                          initialKind={noteAnnotations.composerState.initialKind}
-                          quoteExact={noteAnnotations.composerState.quoteExact}
-                          anchor={noteAnnotations.composerState.anchor}
-                          existing={noteAnnotations.composerState.existing}
-                          anchorRect={noteAnnotations.composerState.anchorRect}
-                          busy={noteAnnotations.busy}
-                          error={noteAnnotations.composerState.error}
-                          onSubmit={noteAnnotations.submitComposer}
-                          onCancel={noteAnnotations.cancelComposer}
-                        />
-                      )}
                     </>
                   )}
                 </div>
               ) : isDesktop ? (
                 <div className="notes-editor-wrap notes-cm-wrap">
+                  {noteAnnotations.sidecarState === 'invalid' && (
+                    <div
+                      className="pa-ann-invalid-banner pa-ann-note-banner"
+                      role="alert"
+                      data-testid="pa-ann-note-invalid-banner"
+                    >
+                      <Icon name="alert-triangle" size={14} />
+                      <div className="pa-ann-invalid-banner-text">
+                        <strong>Annotations file can&apos;t be read; not modified.</strong>
+                        {noteAnnotations.sidecarError && <span>{noteAnnotations.sidecarError}</span>}
+                      </div>
+                    </div>
+                  )}
+                  {noteAnnotations.error && (
+                    <div
+                      className="pa-ann-error-banner pa-ann-note-banner"
+                      role="alert"
+                      data-testid="pa-ann-note-error-banner"
+                    >
+                      <span>{noteAnnotations.error}</span>
+                      <button
+                        type="button"
+                        className="pa-ann-icon-btn"
+                        aria-label="Dismiss annotation error"
+                        onClick={noteAnnotations.dismissError}
+                      >
+                        <Icon name="close" size={13} />
+                      </button>
+                    </div>
+                  )}
+                  {noteAnnotations.reattachingAnnotation && (
+                    <div
+                      className="pa-ann-reattach-banner pa-ann-note-banner"
+                      role="status"
+                      data-testid="pa-ann-note-reattach-banner"
+                    >
+                      <span>
+                        Select text in this note to re-attach “
+                        {noteAnnotations.reattachingAnnotation.title ||
+                          noteAnnotations.reattachingAnnotation.quote.exact.slice(0, 60)}
+                        ”.
+                      </span>
+                      <button
+                        type="button"
+                        className="pa-ann-link-btn"
+                        onClick={noteAnnotations.cancelReattach}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
                   <Suspense fallback={<div className="spinner">Loading editor…</div>}>
                     <CodeMirrorNoteEditor
                       ref={cmEditorRef}
@@ -6464,8 +6581,37 @@ export function NotesVaultPage({
                       onRestoreApplied={(seq) =>
                         setPendingModeRestore((prev) => (prev?.seq === seq ? null : prev))
                       }
+                      annotations={noteAnnotations.annotations}
+                      annotationsVisible={noteAnnotations.annotationsVisible}
+                      annotationsBusy={noteAnnotations.busy}
+                      annotationsReadOnly={noteAnnotations.sidecarState === 'invalid'}
+                      annotationNoteRenderContext={annotationNoteRenderContext}
+                      onEditorAnnotationsChange={setEditorAnnotationResolution}
+                      onEditorSelectionSnapshot={setEditorSelectionSnapshot}
+                      onOpenAnnotationPopover={noteAnnotations.openPopoverAtRect}
+                      onHoverLeaveAnnotation={noteAnnotations.scheduleHoverClose}
+                      onCloseAnnotationPopover={noteAnnotations.closePopover}
+                      onSwitchAnnotationToPopover={(ann) => void noteAnnotations.toggleDisplayMode(ann)}
+                      onEditAnnotation={noteAnnotations.editAnnotation}
+                      onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                      buildRenderedPlainTextIndex={buildRenderedPlainTextIndex}
                     />
                   </Suspense>
+                  <AnnotationSelectionBar
+                    containerRef={articleRef}
+                    vaultId={vaultId}
+                    notePath={doc.path}
+                    noteTitle={doc.name}
+                    readOnly={noteAnnotations.sidecarState === 'invalid'}
+                    reattachingAnnotation={noteAnnotations.reattachingAnnotation}
+                    externalSnapshot={editorSelectionSnapshot}
+                    onDismissExternalSnapshot={() => cmEditorRef.current?.clearSelectionBar()}
+                    onQuickHighlight={(color, anchor) => void noteAnnotations.createHighlight(color, anchor)}
+                    onStartCompose={noteAnnotations.startCompose}
+                    onAskAi={handleAskAiFromSelection}
+                    onConfirmReattach={(ann, anchor) => void noteAnnotations.confirmReattach(ann, anchor)}
+                    onCancelReattach={noteAnnotations.cancelReattach}
+                  />
                 </div>
               ) : (
                 <div className="notes-editor-wrap">
@@ -6482,8 +6628,46 @@ export function NotesVaultPage({
                     spellCheck
                   />
                 </div>
-              )
-            ) : isImagePath(notePath) ? (
+              )}
+              {doc && noteAnnotations.popoverState && (
+                <AnnotationPopover
+                  annotations={noteAnnotations.popoverState.annIds
+                    .map((id) => noteAnnotations.annotations.find((a) => a.id === id))
+                    .filter((a): a is NoteAnnotation => Boolean(a))}
+                  activeId={noteAnnotations.popoverState.activeId}
+                  mode={noteAnnotations.popoverState.mode}
+                  isSecondary={noteAnnotations.popoverState.isSecondary}
+                  anchorRect={noteAnnotations.popoverState.anchorRect}
+                  busy={noteAnnotations.busy}
+                  readOnly={noteAnnotations.sidecarState === 'invalid'}
+                  noteRenderContext={annotationNoteRenderContext}
+                  onSelectAnnotation={noteAnnotations.selectPopoverAnnotation}
+                  onRecolor={(ann, color) => void noteAnnotations.recolorAnnotation(ann, color)}
+                  onToggleDisplayMode={(ann) => void noteAnnotations.toggleDisplayMode(ann)}
+                  onEdit={noteAnnotations.editAnnotation}
+                  onAskAi={handleAskAiFromAnnotation}
+                  onDelete={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                  onClose={noteAnnotations.closePopover}
+                  onPointerEnterPopover={noteAnnotations.onPointerEnterPopover}
+                  onPointerLeavePopover={noteAnnotations.onPointerLeavePopover}
+                />
+              )}
+              {doc && noteAnnotations.composerState && (
+                <AnnotationComposer
+                  mode={noteAnnotations.composerState.mode}
+                  initialKind={noteAnnotations.composerState.initialKind}
+                  quoteExact={noteAnnotations.composerState.quoteExact}
+                  anchor={noteAnnotations.composerState.anchor}
+                  existing={noteAnnotations.composerState.existing}
+                  anchorRect={noteAnnotations.composerState.anchorRect}
+                  busy={noteAnnotations.busy}
+                  error={noteAnnotations.composerState.error}
+                  onSubmit={noteAnnotations.submitComposer}
+                  onCancel={noteAnnotations.cancelComposer}
+                />
+              )}
+            </>
+          ) : isImagePath(notePath) ? (
               <div className="notes-attachment-view">
                 <img
                   src={api.docWorkspaceFileDownloadUrl(vaultId, notePath, true)}
@@ -6599,13 +6783,11 @@ export function NotesVaultPage({
                 reattachingAnnotation={noteAnnotations.reattachingAnnotation}
                 onToggleAnnotationsVisible={noteAnnotations.toggleAnnotationsVisible}
                 onFocusAnnotation={(ann) => {
-                  if (mode !== 'read') void handleSelectMode('read');
                   noteAnnotations.focusAnnotation(ann);
                 }}
                 onEditAnnotation={noteAnnotations.editAnnotation}
                 onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
                 onStartReattach={(ann) => {
-                  if (mode !== 'read') void handleSelectMode('read');
                   noteAnnotations.startReattach(ann);
                 }}
                 onCancelReattach={noteAnnotations.cancelReattach}

@@ -24,6 +24,7 @@ import {
   parseAnnotationSidecarJson,
   reanchorAnnotation,
   serializeAnnotationSidecar,
+  type BatchUpdateNoteAnnotationsRequest,
   type CreateNoteAnnotationRequest,
   type DocWorkspace,
   type NoteAnnotation,
@@ -32,6 +33,7 @@ import {
   type NoteAnnotationKind,
   type NoteAnnotationMutationResponse,
   type NoteAnnotationsAllResponse,
+  type NoteAnnotationsBatchMutationResponse,
   type NoteAnnotationsListResponse,
   type NoteAnnotationSidecar,
   type PlainTextIndex,
@@ -893,6 +895,147 @@ export class NoteAnnotationsService {
 
       const saved = canonicalSidecar.annotations.find((a) => a.id === annId) ?? updatedAnn;
       return { annotation: saved, version };
+    });
+  }
+
+  /**
+   * PA-283 (Notes Annotations 3/5): Atomically updates anchor selectors/offsets
+   * for multiple annotations on a note in a single locked sidecar write.
+   *
+   * No-op invariant: if every item in `updates` resolves to the exact same
+   * persisted fields already on disk, no `updatedAt` timestamp is bumped and
+   * zero disk/version writes occur.
+   */
+  async batchUpdate(
+    vaultId: string,
+    input: BatchUpdateNoteAnnotationsRequest,
+    ctx?: AnnotationMutationContext,
+  ): Promise<NoteAnnotationsBatchMutationResponse> {
+    const { vaultRealPath, relPath } = this.requireMarkdownNote(vaultId, input.path);
+    const seenIds = new Set<string>();
+    for (const item of input.updates) {
+      if (seenIds.has(item.id)) {
+        throw new NoteAnnotationsError(
+          `Duplicate annotation id in batch update: ${item.id}`,
+          'bad_request',
+          400,
+        );
+      }
+      seenIds.add(item.id);
+    }
+
+    const sidecarRelPath = annotationSidecarRelPath(relPath);
+    const sidecarAbsPath = this.resolveSafeSidecarAbsPath(vaultRealPath, sidecarRelPath);
+
+    return this.runUnderLocks(vaultId, sidecarAbsPath, ctx, () => {
+      this.requireMarkdownNote(vaultId, relPath);
+
+      const current = this.readRawSidecar(vaultRealPath, relPath);
+      if (current.state === 'invalid') {
+        throw new NoteAnnotationsError(
+          `Cannot modify invalid or newer-version annotation sidecar: ${current.error ?? 'invalid format'}`,
+          'invalid_sidecar',
+          409,
+        );
+      }
+
+      if (input.baseVersion !== current.version) {
+        throw new NoteAnnotationsError(
+          'Annotation sidecar changed since last read; reload and retry.',
+          'version_conflict',
+          409,
+          { currentVersion: current.version },
+        );
+      }
+
+      if (!current.sidecar) {
+        throw new NoteAnnotationsError(
+          `Annotation not found: ${input.updates[0]?.id ?? 'unknown'}`,
+          'not_found',
+          404,
+        );
+      }
+
+      const byId = new Map<string, number>();
+      for (let i = 0; i < current.sidecar.annotations.length; i++) {
+        const ann = current.sidecar.annotations[i]!;
+        if (ann.deleted !== true) byId.set(ann.id, i);
+      }
+
+      const nowMs = ctx?.nowMs ?? Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const nextList = [...current.sidecar.annotations];
+      const updatedIds: string[] = [];
+
+      for (const item of input.updates) {
+        const idx = byId.get(item.id);
+        if (idx === undefined) {
+          throw new NoteAnnotationsError(`Annotation not found: ${item.id}`, 'not_found', 404);
+        }
+        const existingAnn = nextList[idx]!;
+        const normalized = normalizeUpdateNoteAnnotationInput(
+          existingAnn,
+          {
+            ...(item.quote !== undefined ? { quote: item.quote } : {}),
+            ...(item.startOffset !== undefined ? { startOffset: item.startOffset } : {}),
+            ...(item.endOffset !== undefined ? { endOffset: item.endOffset } : {}),
+            ...(item.headingAnchor !== undefined ? { headingAnchor: item.headingAnchor } : {}),
+          },
+          { allowInk: false },
+        );
+        if (!normalized.ok) {
+          throw new NoteAnnotationsError(normalized.message, normalized.code, 400);
+        }
+
+        const nextVal = normalized.value;
+        const changed =
+          nextVal.startOffset !== existingAnn.startOffset ||
+          nextVal.endOffset !== existingAnn.endOffset ||
+          nextVal.headingAnchor !== existingAnn.headingAnchor ||
+          nextVal.matchAll !== existingAnn.matchAll ||
+          nextVal.quote.exact !== existingAnn.quote.exact ||
+          nextVal.quote.prefix !== existingAnn.quote.prefix ||
+          nextVal.quote.suffix !== existingAnn.quote.suffix;
+
+        if (!changed) continue;
+
+        nextList[idx] = {
+          ...nextVal,
+          updatedAt: nowIso,
+        };
+        updatedIds.push(item.id);
+      }
+
+      if (updatedIds.length === 0) {
+        const live = current.sidecar.annotations.filter((a) => a.deleted !== true);
+        return {
+          annotations: live,
+          updatedIds: [],
+          version: current.version!,
+        };
+      }
+
+      const compacted = compactExpiredAnnotationTombstones(nextList, nowMs);
+      const nextSidecar: NoteAnnotationSidecar = {
+        version: NOTE_ANNOTATIONS_SCHEMA_VERSION,
+        note: relPath,
+        annotations: compacted,
+      };
+
+      const { version, canonicalSidecar } = this.commitSidecarWrite({
+        vaultId,
+        vaultRealPath,
+        noteRelPath: relPath,
+        sidecarRelPath,
+        sidecarAbsPath,
+        prevBytes: current.rawBytes,
+        nextSidecar,
+        actor: ctx?.actor ?? 'user',
+        summary: `Updated ${updatedIds.length} annotation anchor${updatedIds.length === 1 ? '' : 's'} on ${relPath}`,
+      });
+
+      const live = canonicalSidecar.annotations.filter((a) => a.deleted !== true);
+      return { annotations: live, updatedIds, version };
     });
   }
 

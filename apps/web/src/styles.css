@@ -29637,3 +29637,94 @@ mark.pa-ann-mark:focus-visible {
   color: var(--text-muted);
   line-height: 1.45;
 }
+
+/* ---- PA-283 (Epic PA-280): CodeMirror 6 Live & Source Annotations ---- */
+
+.cm-content .pa-ann-cm-mark {
+  border-radius: 3px;
+  padding: 1px 0;
+  transition: background-color 0.15s, box-shadow 0.2s;
+}
+
+.cm-content .pa-ann-cm-mark.pa-ann-color-yellow {
+  background: rgba(250, 204, 21, 0.34);
+  --pa-ann-accent: #ca8a04;
+}
+
+.cm-content .pa-ann-cm-mark.pa-ann-color-green {
+  background: rgba(74, 222, 128, 0.28);
+  --pa-ann-accent: #16a34a;
+}
+
+.cm-content .pa-ann-cm-mark.pa-ann-color-blue {
+  background: rgba(96, 165, 250, 0.28);
+  --pa-ann-accent: #2563eb;
+}
+
+.cm-content .pa-ann-cm-mark.pa-ann-color-pink {
+  background: rgba(244, 114, 182, 0.28);
+  --pa-ann-accent: #db2777;
+}
+
+.cm-content .pa-ann-cm-mark.pa-ann-color-purple {
+  background: rgba(167, 139, 250, 0.28);
+  --pa-ann-accent: #7c3aed;
+}
+
+.cm-content .pa-ann-cm-mark.pa-ann-kind-remark {
+  border-bottom: 2px solid var(--pa-ann-accent, #ca8a04);
+}
+
+.cm-content .pa-ann-cm-mark.pa-ann-kind-callout {
+  border-bottom: 2px dotted var(--pa-ann-accent, #ca8a04);
+}
+
+.cm-content .pa-ann-cm-mark.pa-ann-secondary {
+  opacity: 0.92;
+}
+
+.cm-content .pa-ann-cm-mark .note-wikilink,
+.cm-content .pa-ann-cm-mark a {
+  color: inherit;
+}
+
+.cm-content .pa-ann-cm-dot {
+  display: inline-block;
+  vertical-align: super;
+  width: 7px;
+  height: 7px;
+  margin-left: 2px;
+  margin-right: 1px;
+  padding: 0;
+  border: 1.5px solid var(--bg);
+  border-radius: 999px;
+  background: var(--pa-ann-dot-color, #eab308);
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.22);
+  cursor: pointer;
+  line-height: 1;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+
+.cm-content .pa-ann-cm-dot:hover,
+.cm-content .pa-ann-cm-dot:focus-visible {
+  transform: scale(1.3);
+  box-shadow: 0 0 0 2px var(--accent);
+  outline: none;
+}
+
+.cm-content .pa-ann-cm-inline-host {
+  margin: 0;
+  padding: 6px 0 10px;
+}
+
+.cm-content .pa-ann-cm-inline-inner {
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
+  font-size: 14px;
+  line-height: 1.55;
+  white-space: normal;
+}
+
+.notes-cm-wrap > .pa-ann-note-banner {
+  margin: 8px 16px 0;
+  flex-shrink: 0;
+}

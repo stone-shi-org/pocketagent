@@ -256,12 +256,14 @@ import type {
   VaultIndexNotesResponse,
   NoteRenamePreviewRequest,
   NoteRenamePreviewResponse,
+  BatchUpdateNoteAnnotationsRequest,
   CreateNoteAnnotationRequest,
   DeleteNoteAnnotationRequest,
   NoteAnnotationDeleteResponse,
   NoteAnnotationKind,
   NoteAnnotationMutationResponse,
   NoteAnnotationsAllResponse,
+  NoteAnnotationsBatchMutationResponse,
   NoteAnnotationsListResponse,
   UpdateNoteAnnotationRequest,
   NoteRenameRequest,
@@ -2577,6 +2579,16 @@ export function createApiClient(endpoint: HostEndpoint) {
     updateNoteAnnotation: (id: string, annId: string, body: UpdateNoteAnnotationRequest) =>
       request<NoteAnnotationMutationResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/annotations/${encodeURIComponent(annId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-283 (Notes Annotations 3/5): Batch-refresh annotation anchors after editor save with `baseVersion`. */
+    batchUpdateNoteAnnotations: (id: string, body: BatchUpdateNoteAnnotationsRequest) =>
+      request<NoteAnnotationsBatchMutationResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/annotations`,
         {
           method: 'PATCH',
           body: JSON.stringify(body),

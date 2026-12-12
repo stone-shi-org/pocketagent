@@ -12,6 +12,7 @@ import {
   NoteAnnotationDeleteResponse,
   NoteAnnotationMutationResponse,
   NoteAnnotationsAllResponse,
+  NoteAnnotationsBatchMutationResponse,
   NoteAnnotationsListResponse,
   serializeAnnotationSidecar,
   type NoteAnnotation,
@@ -1096,6 +1097,15 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
       },
       {
         method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}/annotations`,
+        payload: {
+          path: 'Auth.md',
+          baseVersion: '0'.repeat(64),
+          updates: [{ id: annId, startOffset: 0, endOffset: 6 }],
+        },
+      },
+      {
+        method: 'PATCH',
         url: `/api/notes/vaults/${vault.id}/annotations/${annId}`,
         payload: { path: 'Auth.md', baseVersion: '0'.repeat(64), color: 'blue' },
       },
@@ -1221,5 +1231,201 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
     expect(reattached.annotation.quote.exact).toBe('Replacement target');
     expect(reattached.annotation.startOffset).toBe(33);
     expect(reattached.annotation.endOffset).toBe(51);
+  });
+
+  it('PA-283: PATCH /annotations batches multiple anchor refreshes into one sidecar write with baseVersion & no-op guard', async () => {
+    const { app, vault } = await createVaultWithNotes({
+      'Batch.md': '# Batch\n\nFirst target span.\n\nSecond target span.\n',
+    });
+
+    const c1 = NoteAnnotationMutationResponse.parse(
+      (
+        await app.app.inject({
+          method: 'POST',
+          url: `/api/notes/vaults/${vault.id}/annotations`,
+          headers: authHeaders(app.cookie),
+          payload: {
+            path: 'Batch.md',
+            baseVersion: null,
+            kind: 'highlight',
+            color: 'yellow',
+            quote: { exact: 'First target', prefix: 'Batch\n', suffix: ' span.' },
+            startOffset: 6,
+            endOffset: 18,
+            headingAnchor: 'batch',
+          },
+        })
+      ).json(),
+    );
+
+    const c2 = NoteAnnotationMutationResponse.parse(
+      (
+        await app.app.inject({
+          method: 'POST',
+          url: `/api/notes/vaults/${vault.id}/annotations`,
+          headers: authHeaders(app.cookie),
+          payload: {
+            path: 'Batch.md',
+            baseVersion: c1.version,
+            kind: 'remark',
+            color: 'blue',
+            body: 'Keep this remark',
+            quote: { exact: 'Second target', prefix: 'span.\n', suffix: ' span.' },
+            startOffset: 25,
+            endOffset: 38,
+            headingAnchor: 'batch',
+          },
+        })
+      ).json(),
+    );
+
+    const sidecarPath = path.join(vault.path, annotationSidecarRelPath('Batch.md'));
+    const bytesBeforeNoop = fs.readFileSync(sidecarPath);
+    const versionsBefore = app.app.pocket.docWorkspaces.listFileVersions(
+      vault.id,
+      annotationSidecarRelPath('Batch.md'),
+    ).versions.length;
+
+    // 1. No-op batch PATCH: identical anchor fields -> zero disk write, same version, unchanged updatedAt.
+    const noopRes = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Batch.md',
+        baseVersion: c2.version,
+        updates: [
+          {
+            id: c1.annotation.id,
+            quote: { exact: 'First target', prefix: 'Batch\n', suffix: ' span.' },
+            startOffset: 6,
+            endOffset: 18,
+            headingAnchor: 'batch',
+          },
+        ],
+      },
+    });
+    expect(noopRes.statusCode).toBe(200);
+    const noopParsed = NoteAnnotationsBatchMutationResponse.parse(noopRes.json());
+    expect(noopParsed.updatedIds).toEqual([]);
+    expect(noopParsed.version).toBe(c2.version);
+    expect(fs.readFileSync(sidecarPath).equals(bytesBeforeNoop)).toBe(true);
+    expect(
+      app.app.pocket.docWorkspaces.listFileVersions(vault.id, annotationSidecarRelPath('Batch.md'))
+        .versions.length,
+    ).toBe(versionsBefore);
+
+    // 2. Real batch PATCH: shifts both annotations in ONE sidecar write + ONE version row.
+    const batchRes = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Batch.md',
+        baseVersion: c2.version,
+        updates: [
+          {
+            id: c1.annotation.id,
+            quote: { exact: 'First edited target', prefix: 'Intro\nBatch\n', suffix: ' span.' },
+            startOffset: 12,
+            endOffset: 31,
+            headingAnchor: 'batch',
+          },
+          {
+            id: c2.annotation.id,
+            quote: { exact: 'Second target', prefix: 'span.\n', suffix: ' span.' },
+            startOffset: 38,
+            endOffset: 51,
+            headingAnchor: 'batch',
+          },
+        ],
+      },
+    });
+    expect(batchRes.statusCode).toBe(200);
+    const batchParsed = NoteAnnotationsBatchMutationResponse.parse(batchRes.json());
+    expect(batchParsed.updatedIds).toEqual([c1.annotation.id, c2.annotation.id]);
+    expect(batchParsed.version).not.toBe(c2.version);
+    const updated1 = batchParsed.annotations.find((a) => a.id === c1.annotation.id)!;
+    const updated2 = batchParsed.annotations.find((a) => a.id === c2.annotation.id)!;
+    expect(updated1.quote.exact).toBe('First edited target');
+    expect(updated1.startOffset).toBe(12);
+    expect(updated1.endOffset).toBe(31);
+    expect(updated2.startOffset).toBe(38);
+    expect(updated2.endOffset).toBe(51);
+    expect(updated2.body).toBe('Keep this remark');
+    expect(
+      app.app.pocket.docWorkspaces.listFileVersions(vault.id, annotationSidecarRelPath('Batch.md'))
+        .versions.length,
+    ).toBe(versionsBefore + 1);
+
+    // 3. Stale baseVersion returns 409 version_conflict.
+    const conflictRes = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Batch.md',
+        baseVersion: c2.version,
+        updates: [{ id: c1.annotation.id, startOffset: 15, endOffset: 34 }],
+      },
+    });
+    expect(conflictRes.statusCode).toBe(409);
+    expect((conflictRes.json() as { error: { code: string } }).error.code).toBe('version_conflict');
+
+    // 4. Duplicate ids return 400 bad_request.
+    const dupRes = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Batch.md',
+        baseVersion: batchParsed.version,
+        updates: [
+          { id: c1.annotation.id, startOffset: 12, endOffset: 31 },
+          { id: c1.annotation.id, startOffset: 13, endOffset: 32 },
+        ],
+      },
+    });
+    expect(dupRes.statusCode).toBe(400);
+
+    // 5. Unknown id returns 404 not_found.
+    const missingRes = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Batch.md',
+        baseVersion: batchParsed.version,
+        updates: [{ id: generateUlid(), startOffset: 0, endOffset: 5 }],
+      },
+    });
+    expect(missingRes.statusCode).toBe(404);
+
+    // 6. Auth boundary: MCP token rejected on batch PATCH; bound Hub token allowed.
+    const mcp = app.context.mcpTokens.mint('mcp-batch-deny', [...MCP_SCOPES]);
+    const mcpDeny = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: { authorization: `Bearer ${mcp.token}` },
+      payload: {
+        path: 'Batch.md',
+        baseVersion: batchParsed.version,
+        updates: [{ id: c1.annotation.id, startOffset: 14, endOffset: 33 }],
+      },
+    });
+    expect(mcpDeny.statusCode).toBe(401);
+
+    const hub = app.context.hubCredentials.mint('batch-hub');
+    const hubBatch = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: { authorization: `Bearer ${hub.token}` },
+      payload: {
+        path: 'Batch.md',
+        baseVersion: batchParsed.version,
+        updates: [{ id: c1.annotation.id, startOffset: 14, endOffset: 33 }],
+      },
+    });
+    expect(hubBatch.statusCode).toBe(200);
   });
 });

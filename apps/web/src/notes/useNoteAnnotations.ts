@@ -12,9 +12,11 @@ import {
 import {
   generateUlid,
   resolveAnnotationsForNote,
+  type BatchNoteAnnotationAnchorPatchItem,
   type NoteAnnotation,
   type NoteAnnotationColor,
   type NoteAnnotationSidecarState,
+  type NoteAnnotationsBatchMutationResponse,
   type NoteAnnotationsListResponse,
   type ResolvedAnnotationEntry,
 } from '@pocketagent/protocol';
@@ -27,6 +29,7 @@ import {
   unwrapAnnotations,
   type InlineHostMount,
 } from './annotations-dom.js';
+import type { EditorAnnotationsResolutionSummary } from './cm-annotations.js';
 import type { AnnotationComposerSubmitPayload } from '../components/annotations/AnnotationComposer.js';
 import {
   ANNOTATION_HOVER_CLOSE_DELAY_MS,
@@ -121,8 +124,16 @@ export interface UseNoteAnnotationsOptions {
   mode: 'read' | 'live' | 'source';
   /** True when Read mode is showing the Markdown article (not a custom view like Canvas/Excalidraw). */
   isMarkdownReadView: boolean;
+  /** True on desktop where Live/Source uses CodeMirror 6 with live annotation decorations. */
+  isDesktop?: boolean;
   renderedHtml: string;
   articleRef: RefObject<HTMLElement | null>;
+  /** PA-283: Live resolved/orphaned resolution reported by CodeMirror 6 in Live/Source modes. */
+  editorResolution?: EditorAnnotationsResolutionSummary | null;
+  /** PA-283: Looks up an annotation's bounding rect in CodeMirror 6. */
+  getEditorAnnotationRect?: (annId: string) => AnchoredRect | null;
+  /** PA-283: Scrolls & pulses an annotation in CodeMirror 6 and returns its bounding rect. */
+  onEditorFocusAnnotation?: (annId: string) => AnchoredRect | null;
   onApiError?: (err: unknown) => void;
 }
 
@@ -151,10 +162,21 @@ export interface UseNoteAnnotationsReturn {
   recolorAnnotation: (ann: NoteAnnotation, color: NoteAnnotationColor) => Promise<void>;
   toggleDisplayMode: (ann: NoteAnnotation) => Promise<void>;
   deleteAnnotation: (ann: NoteAnnotation) => Promise<void>;
+  batchUpdateAnchors: (
+    updates: BatchNoteAnnotationAnchorPatchItem[],
+  ) => Promise<NoteAnnotationsBatchMutationResponse | null>;
   startReattach: (ann: NoteAnnotation) => void;
   cancelReattach: () => void;
   confirmReattach: (ann: NoteAnnotation, anchor: NoteSelectionAnchor) => Promise<void>;
   focusAnnotation: (ann: NoteAnnotation) => void;
+  openPopoverAtRect: (
+    annIds: string[],
+    activeId: string,
+    isSecondary: boolean,
+    anchorRect: AnchoredRect,
+    popoverMode: 'hover' | 'pinned',
+  ) => void;
+  scheduleHoverClose: () => void;
   selectPopoverAnnotation: (id: string) => void;
   closePopover: () => void;
   onPointerEnterPopover: () => void;
@@ -178,8 +200,12 @@ export function useNoteAnnotations({
   notePath,
   mode,
   isMarkdownReadView,
+  isDesktop = true,
   renderedHtml,
   articleRef,
+  editorResolution = null,
+  getEditorAnnotationRect,
+  onEditorFocusAnnotation,
   onApiError,
 }: UseNoteAnnotationsOptions): UseNoteAnnotationsReturn {
   const [annotations, setAnnotations] = useState<NoteAnnotation[]>([]);
@@ -233,6 +259,13 @@ export function useNoteAnnotations({
   useEffect(() => {
     setAnnotationsVisible(readAnnotationsVisible(vaultId, hostId));
   }, [vaultId, hostId]);
+
+  // Dismiss any stale popover when switching Read <-> Live <-> Source so old
+  // DOM coordinates never float at (0, 0) in the new view.
+  useEffect(() => {
+    clearHoverTimers();
+    setPopoverState(null);
+  }, [mode, clearHoverTimers]);
 
   const applyListResponse = useCallback((res: NoteAnnotationsListResponse) => {
     versionRef.current = res.version;
@@ -462,6 +495,8 @@ export function useNoteAnnotations({
           const r = mark.getBoundingClientRect();
           anchorRect = { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height };
         }
+      } else if (getEditorAnnotationRect) {
+        anchorRect = getEditorAnnotationRect(ann.id);
       }
       setComposerState({
         mode: 'edit',
@@ -472,7 +507,7 @@ export function useNoteAnnotations({
         error: null,
       });
     },
-    [articleRef, sidecarState],
+    [articleRef, getEditorAnnotationRect, sidecarState],
   );
 
   const cancelComposer = useCallback(() => setComposerState(null), []);
@@ -736,6 +771,48 @@ export function useNoteAnnotations({
     [api, vaultId, sidecarState, refetchCurrent, onApiError],
   );
 
+  const batchUpdateAnchors = useCallback(
+    async (
+      updates: BatchNoteAnnotationAnchorPatchItem[],
+    ): Promise<NoteAnnotationsBatchMutationResponse | null> => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || updates.length === 0 || sidecarState === 'invalid') return null;
+      if (!versionRef.current) return null;
+
+      try {
+        let activeUpdates = updates;
+        const { result } = await runAnnotationMutationWithRetry({
+          getVersion: () => versionRef.current,
+          mutate: (baseVersion) => {
+            if (!baseVersion) throw new Error('Missing sidecar version.');
+            return api.batchUpdateNoteAnnotations(vaultId, {
+              path: targetPath,
+              baseVersion,
+              updates: activeUpdates,
+            });
+          },
+          refetch: refetchCurrent,
+          canRetryAfterRefetch: (fresh) => {
+            const existingIds = new Set(fresh.annotations.map((a) => a.id));
+            activeUpdates = activeUpdates.filter((u) => existingIds.has(u.id));
+            return activeUpdates.length > 0 && fresh.version !== null;
+          },
+        });
+
+        if (notePathRef.current !== targetPath) return result;
+        versionRef.current = result.version;
+        if (result.updatedIds.length > 0) {
+          setAnnotations(result.annotations);
+        }
+        return result;
+      } catch (err) {
+        onApiError?.(err);
+        return null;
+      }
+    },
+    [api, vaultId, sidecarState, refetchCurrent, onApiError],
+  );
+
   const startReattach = useCallback(
     (ann: NoteAnnotation) => {
       if (sidecarState === 'invalid') return;
@@ -811,21 +888,51 @@ export function useNoteAnnotations({
     [api, vaultId, sidecarState, refetchCurrent, onApiError],
   );
 
-  const openPopoverForMark = useCallback((mark: Element, popoverMode: 'hover' | 'pinned') => {
-    const { annIds, primaryId, isSecondary } = parseMarkAnnotationIds(mark);
-    if (annIds.length === 0) return;
-    const validIds = annIds.filter((id) => annotationsRef.current.some((a) => a.id === id));
-    if (validIds.length === 0) return;
-    const activeId = primaryId && validIds.includes(primaryId) ? primaryId : validIds[0]!;
-    const r = mark.getBoundingClientRect();
-    setPopoverState({
-      annIds: validIds,
-      activeId,
-      mode: popoverMode,
-      isSecondary,
-      anchorRect: { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height },
-    });
-  }, []);
+  const openPopoverAtRect = useCallback(
+    (
+      annIds: string[],
+      activeId: string,
+      isSecondary: boolean,
+      anchorRect: AnchoredRect,
+      popoverMode: 'hover' | 'pinned',
+    ) => {
+      if (annIds.length === 0) return;
+      const validIds = annIds.filter((id) => annotationsRef.current.some((a) => a.id === id));
+      if (validIds.length === 0) return;
+      const resolvedActive = activeId && validIds.includes(activeId) ? activeId : validIds[0]!;
+      if (hoverCloseTimerRef.current !== null) {
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+      }
+      setPopoverState((prev) => {
+        if (popoverMode === 'hover' && prev?.mode === 'pinned') return prev;
+        return {
+          annIds: validIds,
+          activeId: resolvedActive,
+          mode: popoverMode,
+          isSecondary,
+          anchorRect,
+        };
+      });
+    },
+    [],
+  );
+
+  const openPopoverForMark = useCallback(
+    (mark: Element, popoverMode: 'hover' | 'pinned') => {
+      const { annIds, primaryId, isSecondary } = parseMarkAnnotationIds(mark);
+      if (annIds.length === 0) return;
+      const r = mark.getBoundingClientRect();
+      openPopoverAtRect(
+        annIds,
+        primaryId ?? annIds[0]!,
+        isSecondary,
+        { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height },
+        popoverMode,
+      );
+    },
+    [openPopoverAtRect],
+  );
 
   const scheduleHoverClose = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
@@ -939,11 +1046,27 @@ export function useNoteAnnotations({
     [annotationsVisible, vaultId, hostId],
   );
 
-  // Execute scroll + pulse + open popover once the mark is painted in the DOM.
+  // Execute scroll + pulse + open popover once the mark is painted in the DOM (Read or desktop Live/Source).
   useEffect(() => {
-    if (!pendingFocusId || mode !== 'read' || !isMarkdownReadView) return;
+    if (!pendingFocusId || !annotationsVisible) return;
+    if (mode !== 'read') {
+      if (!isDesktop || !onEditorFocusAnnotation) return;
+      const rect = onEditorFocusAnnotation(pendingFocusId);
+      if (rect) {
+        setPopoverState({
+          annIds: [pendingFocusId],
+          activeId: pendingFocusId,
+          mode: 'pinned',
+          isSecondary: false,
+          anchorRect: rect,
+        });
+      }
+      setPendingFocusId(null);
+      return;
+    }
+    if (!isMarkdownReadView) return;
     const el = articleRef.current;
-    if (!el || !annotationsVisible) return;
+    if (!el) return;
 
     const allMarks = Array.from(el.querySelectorAll<HTMLElement>(`mark[${MARK_ATTR}="1"]`));
     const matchingMarks = allMarks.filter((m) => parseMarkAnnotationIds(m).annIds.includes(pendingFocusId));
@@ -979,7 +1102,17 @@ export function useNoteAnnotations({
       }
     }
     setPendingFocusId(null);
-  }, [pendingFocusId, mode, isMarkdownReadView, articleRef, annotationsVisible, inlineHosts, annotations]);
+  }, [
+    pendingFocusId,
+    mode,
+    isDesktop,
+    isMarkdownReadView,
+    articleRef,
+    annotationsVisible,
+    inlineHosts,
+    annotations,
+    onEditorFocusAnnotation,
+  ]);
 
   const selectPopoverAnnotation = useCallback((id: string) => {
     setPopoverState((prev) => (prev ? { ...prev, activeId: id } : prev));
@@ -990,10 +1123,17 @@ export function useNoteAnnotations({
     setPopoverState(null);
   }, [clearHoverTimers]);
 
+  const effectiveResolution =
+    mode === 'read'
+      ? resolution
+      : isDesktop && editorResolution
+        ? editorResolution
+        : resolution;
+
   return {
     annotations,
-    resolved: resolution.resolved,
-    orphaned: resolution.orphaned,
+    resolved: effectiveResolution.resolved,
+    orphaned: effectiveResolution.orphaned,
     inlineHosts,
     annotationsVisible,
     sidecarState,
@@ -1015,10 +1155,13 @@ export function useNoteAnnotations({
     recolorAnnotation,
     toggleDisplayMode,
     deleteAnnotation,
+    batchUpdateAnchors,
     startReattach,
     cancelReattach,
     confirmReattach,
     focusAnnotation,
+    openPopoverAtRect,
+    scheduleHoverClose,
     selectPopoverAnnotation,
     closePopover,
     onPointerEnterPopover,
